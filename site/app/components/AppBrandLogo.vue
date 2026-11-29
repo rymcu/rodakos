@@ -9,7 +9,7 @@ const { compact = false } = defineProps<{
     <span class="font-edix text-highlighted text-lg tracking-wider">RODAKOS</span>
     <UBadge
       v-if="!compact"
-      label="v0.1.6"
+      label="v0.1.7"
       color="primary"
       variant="subtle"
       size="xs"

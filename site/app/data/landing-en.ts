@@ -3,9 +3,9 @@ import type { LandingCopy } from '~/types/landing'
 
 export const LANDING_COPY_EN: LandingCopy = {
   meta: {
-    title: 'RodakOS — Open-Source Local-First Pocket "Phone OS" for ESP32-S3',
+    title: 'RodakOS — A Phone-Like OS for Small ESP32-S3 Touchscreen Boards',
     description:
-      'Open-source ESP32-S3 firmware built on ESP-IDF 6.0.2 and LVGL 9.3. Packs 16 native touch apps, local MultiNet wake with frame-synced voice captions, USB-free SRP6a LAN onboarding, and immutable Recovery signed OTA on a 320×240 screen.'
+      'Open-source ESP32-S3 firmware with a swipeable home screen and 16 apps on a 320×240 touchscreen. Say the wake word to talk to it, use most features offline, and get signed updates backed by a separate recovery system. Built on ESP-IDF 6.0.2 and LVGL 9.3.'
   },
   nav: {
     links: [
@@ -22,15 +22,15 @@ export const LANDING_COPY_EN: LandingCopy = {
     localeToggleLabel: '中文'
   },
   hero: {
-    badge: 'Open-Source ESP32-S3 Pocket Phone OS · ESP-IDF 6.0.2 · LVGL 9.3 · v0.1.6',
-    titleLine1: 'Turn a 320×240 ESP32-S3 Display into',
-    titleLine2: 'a Calm, Verifiable Pocket "Phone OS".',
+    badge: 'Open-Source Firmware · ESP32-S3 · ESP-IDF 6.0.2 · v0.1.7',
+    titleLine1: 'Turn a small ESP32-S3 touchscreen board',
+    titleLine2: 'into a device that works like a phone.',
     description:
-      'RodakOS is an open-source embedded firmware experiment for RYMCU BigSmart. Inside 16 MB flash and 8 MB PSRAM, it brings together a paged touch Home, 16 native apps, local wake word with live reply captions, pinned LAN trust onboarding, and immutable Recovery OTA.',
+      'RodakOS is open-source firmware for ESP32-S3, currently built for the RYMCU BigSmart board. Flash it and you get a swipeable home screen, 16 apps (calendar, camera, music, recorder, files and more), a voice assistant you wake by name with on-screen captions, and signed updates installed by a separate recovery system. Most features work without any network.',
     primaryCta: 'Explore on GitHub',
     secondaryCta: 'Try Protocol Lab',
     docsCta: 'Read Architecture Docs',
-    hint: 'Open firmware at rymcu/rodakos · 53 ASan/UBSan release suites + 224 contract fixtures · Companion to the Rodak workbench',
+    hint: 'Fully open source · 53 automated test suites + 224 protocol samples · Pair with the Rodak desktop app for voice chat and remote control',
     previewTabs: [
       {
         id: 'home',
@@ -101,7 +101,7 @@ export const LANDING_COPY_EN: LandingCopy = {
       }
     ],
     showcase: {
-      realRenderBadge: 'Live Interactive Vector OS',
+      realRenderBadge: 'Live Demo — Tap to Try',
       demoDataNote:
         'Redrawn to real LVGL 9.3 layouts and palettes: pull down for Control Center, swipe Home/Calendar, and use POWER, IO0 (Home), and IO10 (single Control Center / double Smart / long Lock).',
       themeLabel: 'Switch firmware preset:',
@@ -124,23 +124,23 @@ export const LANDING_COPY_EN: LandingCopy = {
   },
   highlights: {
     headline: 'Why RodakOS',
-    title: 'Real embedded discipline inside 16 MB flash and 8 MB PSRAM',
+    title: 'A tiny microcontroller that feels as smooth as a phone — and updates safely',
     description:
-      'Explicit HAL boundaries, predictable internal DMA headroom, pinned LAN trust, and recovery-guarded updates — each backed by reproducible host and hardware evidence.',
+      'The ESP32-S3 has only about 512 KB of fast on-chip RAM, plus 8 MB of slower external PSRAM. From touch input and memory use to pairing and updates, every design choice is covered by automated tests, and what has or has not been verified on real hardware is listed openly below.',
     items: [
       {
         id: 'shell',
         icon: 'i-lucide-layers',
-        badge: 'Phone OS Shell',
-        title: 'Single Lifecycle Host & Non-Destructive Global Overlays',
+        badge: 'System Shell',
+        title: 'Lock Screen and Control Center Open Without Closing Your App',
         description:
           'A frozen static registry validates unique IDs and aliases; PhoneAppHost owns OnCreate/Resume/Pause/Destroy while PhoneShell renders Lock Screen, Control Center, and the Voice Bar on lv_layer_top().'
       },
       {
         id: 'on-demand',
         icon: 'i-lucide-cpu',
-        badge: 'On-Demand HAL',
-        title: 'Heavy Hardware Opens on Demand and Returns Internal DMA',
+        badge: 'On-Demand Hardware',
+        title: 'Camera and Mic Turn On Only When Needed, Then Free Their Memory',
         description:
           'Audio codecs, GC0308 camera, voice, and SD storage stay closed at boot. Resident stacks and the LVGL heap live in PSRAM, returning the largest internal DMA block to the 8 KiB gate after Camera exits.'
       },
@@ -148,31 +148,31 @@ export const LANDING_COPY_EN: LandingCopy = {
         id: 'wake',
         icon: 'i-lucide-mic',
         badge: 'Local Wake',
-        title: 'Zero Idle Cloud Socket — Full-Duplex Barge-In on Wake',
+        title: 'Offline While Idle — Say the Wake Word to Talk, Interrupt Anytime',
         description:
           'Embedded ESP-SR MultiNet listens locally with wake-time AEC and AGC. No WebSocket opens while idle; once woken, a dedicated playback task keeps speaker writes from stalling uplink barge-in.'
       },
       {
         id: 'trust',
         icon: 'i-lucide-shield-check',
-        badge: 'Pinned LAN Trust',
-        title: 'USB-Free 6-Digit SRP6a First Setup & Shared Server Trust',
+        badge: 'Secure Pairing',
+        title: 'Pair Without a USB Cable — Just Enter the 6-Digit Code on Screen',
         description:
           'Establish server trust over USB or over the LAN using a 6-digit on-screen SRP6a code. HTTPS, MQTTS, and WSS share one pinned .local identity; DNS-SD candidates are verified via TLS before promotion.'
       },
       {
         id: 'ota',
         icon: 'i-lucide-refresh-cw',
-        badge: 'Immutable Recovery',
-        title: '2.5 MiB Immutable Recovery + 13.3 MiB Signed SD-Staged OTA',
+        badge: 'Safe Updates',
+        title: 'Updates Are Verified Before Writing, With a Separate Recovery System Alongside',
         description:
           'Staging OTA payloads on SD keeps one 13.3125 MiB ota_0 slot for firmware and speech models. Only the immutable factory Recovery may rewrite ota_0, guarded by an isolated journal and per-task RSA-2048 signatures.'
       },
       {
         id: 'verified',
         icon: 'i-lucide-flask-conical',
-        badge: '53+ Host Suites',
-        title: 'Real LVGL 9.3 Host Regression & Hash-Checked Overlays',
+        badge: '53+ Test Suites',
+        title: 'Run the Full Regression Suite on Your PC — No Board Needed',
         description:
           '65 test directories under tests/, with release checks running 53 C++ ASan/UBSan suites plus glyph and Python verifiers. CMake checks upstream hashes before applying managed-component patches.'
       }
@@ -180,7 +180,7 @@ export const LANDING_COPY_EN: LandingCopy = {
   },
   appsShell: {
     headline: 'Shell & 16 Built-In Apps',
-    title: 'A standalone pocket utility offline — a full voice companion with Rodak',
+    title: 'A handy gadget on its own — add Rodak and it talks back',
     description:
       'All 16 built-in apps register statically through PhoneAppRegistry and share theme tokens, layout helpers, and path-scoped storage leases. Most utilities work completely offline.',
     offlineBadge: 'Offline Ready',
@@ -188,19 +188,19 @@ export const LANDING_COPY_EN: LandingCopy = {
     features: [
       {
         icon: 'i-lucide-panels-top-left',
-        title: '3-Page Resident Render Window (Up to 8 Pages + All Apps)',
+        title: 'Up to 8 Home Pages — Only the Visible Ones Stay Loaded',
         description:
           'Home keeps lightweight tile shells for every page but materializes icon grids only for the active page and its two immediate neighbors, releasing far pages asynchronously after scroll.'
       },
       {
         icon: 'i-lucide-hand',
-        title: 'Cached GT911 Polling Bridge — Never Call I2C in LVGL',
+        title: 'Touch Is Read in the Background, So the UI Never Freezes',
         description:
           'Low-priority background tasks poll GT911 touch and QMI8658 motion into cached state so LVGL callbacks never touch I2C, preventing touch hangs on interrupt-less wiring.'
       },
       {
         icon: 'i-lucide-sliders-horizontal',
-        title: 'Customisable IO10 Side Key Actions',
+        title: 'Customizable Side Key: Click, Double-Click, Long Press',
         description:
           'Single click toggles Control Center, double click opens Smart, and long press locks the device — all overridable via NVS-backed bindings cached cleanly in RAM.'
       }
@@ -394,8 +394,8 @@ export const LANDING_COPY_EN: LandingCopy = {
     ]
   },
   voice: {
-    headline: 'Device Voice Pipeline & Open Protocols',
-    title: 'From local wake word to frame-synced captions — governed by open contracts',
+    headline: 'Voice Assistant & Open Protocols',
+    title: 'From wake word to on-screen captions, every message format is public',
     description:
       'Every control channel and audio frame is specified in open machine-readable contracts (rodak-aiot/v1 and rodak-realtime-voice/v1) with OpenAPI, AsyncAPI, JSON Schemas, 224 fixtures, a 14-chapter handbook, and a browser protocol lab.',
     diagramBadge: '5-Stage Firmware Pipeline',
@@ -484,21 +484,21 @@ export const LANDING_COPY_EN: LandingCopy = {
       },
       {
         icon: 'i-lucide-history',
-        title: '64-Entry Replay Ledger',
+        title: 'Commands Never Run Twice After a Reconnect',
         description:
           'Commands keep a bounded 64-entry authority cache with connection-epoch isolation so stale callbacks and reconnect races never double-apply state.'
       },
       {
         icon: 'i-lucide-file-code-2',
-        title: 'Machine-Readable Contracts & 224 Fixtures',
+        title: 'Open Specs — Build Your Own Compatible Server',
         description:
           'OpenAPI, AsyncAPI, and JSON Schemas live under contracts/ with 224 valid and invalid fixtures you can inspect and test live in the browser Protocol Lab.'
       }
     ]
   },
   hardware: {
-    headline: 'Hardware, 3D Enclosure & Ecosystem',
-    title: 'Clean HAL abstraction from open dev board to printable desktop handset',
+    headline: 'Hardware, Enclosure & Companion Tools',
+    title: 'Open circuit board, 3D-printable case, desktop companion — build the whole thing yourself',
     description:
       'Board definitions stay inside rodakos_hal_boards + Espressif Board Manager. Pair BigSmart-Open and its parametric 3D enclosure with the Rodak workbench for a complete local AIoT loop.',
     projects: [
@@ -538,7 +538,7 @@ export const LANDING_COPY_EN: LandingCopy = {
       }
     ],
     enclosureHeadline: 'Parametric Enclosure & Flash Layout',
-    enclosureTitle: 'BigSmart-Open build123d 3D enclosure & SD-staged 16 MB Recovery layout',
+    enclosureTitle: 'A ready-to-print open-source case, and a flash layout that makes room for big firmware',
     enclosureDescription:
       'The companion BigSmart-Open hardware repository hosts the zero-interference parametric 6-part FDM enclosure with a 15° desktop cradle, while RodakOS uses SD-staged OTA to give the main slot 13.3125 MiB alongside an immutable 2.5 MiB Recovery partition.',
     enclosureCta: 'Read Hardware & Enclosure Guide',
@@ -611,7 +611,7 @@ export const LANDING_COPY_EN: LandingCopy = {
   },
   buildFlash: {
     headline: 'Build, Flash & Verify',
-    title: 'Flash visually with Rodak, or build cleanly from ESP-IDF 6.0.2 source',
+    title: 'Flash in a few clicks with Rodak, or build everything from source',
     description:
       'Project scripts pin ESP-IDF 6.0.2 and its recommended Xtensa GCC without requiring a global PowerShell profile, and verify immutable Recovery hashes before writing flash.',
     quickstart: {
@@ -679,10 +679,10 @@ bash tools/run_release_host_checks.sh "$HOME/.cache/rodakos-release"`,
     },
     copyLabel: 'Copy',
     copiedLabel: 'Copied',
-    readinessTitle: 'Release Readiness & Open Production Gates',
+    readinessTitle: 'What Is Left Before a Production Release',
     readinessBadge: 'Production Release: NO_GO',
     readinessDesc:
-      'On the v0.1.6 source baseline, Home, local wake, realtime voice, synced captions & inbox, LAN SRP6a onboarding, WebRTC streaming, and software-reset OTA matrices each have dated BigSmart candidate records. Production release stays NO_GO until these 3 physical gates close:',
+      'On the v0.1.7 source baseline, Home, local wake, realtime voice, synced captions & inbox, LAN SRP6a onboarding, WebRTC streaming, and software-reset OTA matrices each have dated BigSmart candidate records. Production release stays NO_GO until these 3 physical gates close:',
     readinessGates: [
       {
         issue: '#30',
@@ -703,8 +703,8 @@ bash tools/run_release_host_checks.sh "$HOME/.cache/rodakos-release"`,
     readinessCta: 'Inspect Dated Hardware Evidence'
   },
   faq: {
-    headline: 'Straight Engineering Answers',
-    title: 'Clear boundaries on offline use, NO_GO status, flashing & non-goals',
+    headline: 'Straight Answers',
+    title: 'What works offline, why it is not production-ready yet, and how to flash it',
     description:
       'Every capability is tracked by evidence level (Implemented, Host-verified, Hardware-verified) so you know exactly what is proven today.',
     items: [
@@ -718,7 +718,7 @@ bash tools/run_release_host_checks.sh "$HOME/.cache/rodakos-release"`,
         label: 'Why is production release still marked NO_GO? Can makers flash it today?',
         icon: 'i-lucide-clipboard-check',
         content:
-          'Yes — makers and firmware developers can build and run the v0.1.6 baseline today (covered by 53 ASan/UBSan release suites and dated candidate hardware runs). Keeping production release at NO_GO reflects strict release discipline: we will not declare production readiness until offline production signing (#30), physical power-cut testing (#29), and an 8-hour ordinary-build soak (#28) have dated hardware evidence.'
+          'Yes — makers and firmware developers can build and run the v0.1.7 baseline today (covered by 53 ASan/UBSan release suites and dated candidate hardware runs). Keeping production release at NO_GO reflects strict release discipline: we will not declare production readiness until offline production signing (#30), physical power-cut testing (#29), and an 8-hour ordinary-build soak (#28) have dated hardware evidence.'
       },
       {
         label: 'Why must I use flash_and_test.ps1 instead of root idf.py flash?',
@@ -739,16 +739,16 @@ bash tools/run_release_host_checks.sh "$HOME/.cache/rodakos-release"`,
           'Only RYMCU BigSmart (ESP32-S3, 16 MB flash, 8 MB PSRAM) is currently supported and validated. Hardware configuration is isolated in components/rodakos_hal_boards/ with Espressif Board Manager, so new ports belong under boards/<vendor>/<board>/ with explicit build selection and hardware acceptance.'
       }
     ],
-    ctaTitle: 'Own every line of firmware and every pixel on your desk companion',
+    ctaTitle: 'Firmware, UI and protocols are all open — the device is fully yours',
     ctaDescription:
-      'Clone rymcu/rodakos to run all 53 ASan/UBSan host release suites locally, read the 14-chapter protocol handbook, or try the interactive protocol lab in your browser.',
+      'Clone rymcu/rodakos to build and test it yourself, or open the Protocol Lab in your browser to see exactly what the device and server exchange.',
     primaryCta: 'Explore on GitHub',
     secondaryCta: 'Read Documentation',
     tertiaryCta: 'Open Protocol Lab'
   },
   footer: {
     tagline:
-      'Open-source local-first pocket "Phone OS" firmware for ESP32-S3, built for BigSmart-Open hardware and paired with the Rodak workbench.',
+      'Open-source handheld firmware for ESP32-S3, built for the BigSmart-Open board and designed to pair with the Rodak desktop app.',
     copyright:
       'Copyright © 2026 RYMCU · RodakOS (Open-source firmware · Contracts and hardware evidence in GitHub are authoritative)',
     columns: [
