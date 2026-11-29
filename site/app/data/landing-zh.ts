@@ -3,9 +3,9 @@ import type { LandingCopy } from '~/types/landing'
 
 export const LANDING_COPY_ZH: LandingCopy = {
   meta: {
-    title: 'RodakOS — 面向 ESP32-S3 的开源本地优先掌上 “Phone OS”',
+    title: 'RodakOS — 给 ESP32-S3 小屏开发板装上一套像手机一样的系统',
     description:
-      '基于 ESP-IDF 6.0.2 与 LVGL 9.3 打造的开源 ESP32-S3 终端固件。在 320×240 触控屏上集成 16 款原生应用、离线 MultiNet 唤醒与逐帧字幕、免 USB 的 LAN 6 位码配网，以及不可变 Recovery 签名 OTA。'
+      '开源的 ESP32-S3 固件：在 320×240 触摸屏上提供可翻页桌面和 16 款应用，说“你好达克”即可语音对话，大部分功能不联网也能用，升级前先验签并保留独立恢复系统。基于 ESP-IDF 6.0.2 与 LVGL 9.3。'
   },
   nav: {
     links: [
@@ -22,15 +22,15 @@ export const LANDING_COPY_ZH: LandingCopy = {
     localeToggleLabel: 'EN'
   },
   hero: {
-    badge: 'ESP32-S3 开源微型 Phone OS · ESP-IDF 6.0.2 · LVGL 9.3 · v0.1.6',
-    titleLine1: '把一块 320×240 的 ESP32-S3 屏幕，',
-    titleLine2: '变成一台真正可控的掌上 “Phone OS”。',
+    badge: '开源固件 · ESP32-S3 · ESP-IDF 6.0.2 · v0.1.7',
+    titleLine1: '给 ESP32-S3 小屏开发板，',
+    titleLine2: '装上一套像手机一样好用的系统。',
     description:
-      'RodakOS 是面向 RYMCU BigSmart 的开源终端固件实验。在 16 MB Flash 与 8 MB PSRAM 边界内，把多页触控桌面、16 款原生应用、本地离线唤醒与逐帧语音字幕、局域网可信配网以及不可变 Recovery 安全升级，收拢成一套清晰、克制、工程可验证的本地体验。',
+      'RodakOS 是开源的 ESP32-S3 固件，目前适配 RYMCU BigSmart 开发板。刷入后你会得到：可翻页的触摸桌面，日历、相机、音乐、录音、文件管理等 16 款应用，喊一声就能对话并显示字幕的语音助手，以及先验签再写入、并保留独立恢复系统的安全升级。大部分功能不联网就能用。',
     primaryCta: '查看源码仓库',
     secondaryCta: '体验协议实验室',
     docsCta: '阅读架构文档',
-    hint: '开源固件 rymcu/rodakos · 53 套 ASan/UBSan 发布回归 + 224 条契约夹具 · 原生协同 Rodak 本地工作台',
+    hint: '源码完全开放 · 53 套自动化回归测试 + 224 条协议样例 · 搭配 Rodak 桌面端可语音对话与远程管理',
     previewTabs: [
       {
         id: 'home',
@@ -101,7 +101,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
       }
     ],
     showcase: {
-      realRenderBadge: '实时矢量可交互原型',
+      realRenderBadge: '可直接点按的在线演示',
       demoDataNote:
         '按真实 LVGL 9.3 布局与四套色板重绘：顶部下滑开控制中心、桌面/日历左右滑翻页；实体键对应 POWER、IO0（回桌面）与 IO10（单击控制中心 / 双击 Smart / 长按锁屏）。',
       themeLabel: '切换固件原生主题：',
@@ -123,23 +123,23 @@ export const LANDING_COPY_ZH: LandingCopy = {
   },
   highlights: {
     headline: '为什么是 RodakOS',
-    title: '在 16 MB Flash 与 8 MB PSRAM 边界内，把可控与可靠做到实处',
+    title: '一颗小小的单片机，也能用得像手机一样顺手、升级稳妥',
     description:
-      '从 HAL 抽象、内部 DMA 预算、可信配网到 Recovery 救砖升级，每一层都有明确边界与可复现的主机/真机证据护航。',
+      'ESP32-S3 芯片自带的高速内存只有约 512 KB，另有 8 MB 较慢的外挂内存（PSRAM）。从触摸、内存、配网到升级，每一项设计都有自动化测试覆盖；哪些已在真机上验证、哪些还没有，页面下方逐项公开。',
     items: [
       {
         id: 'shell',
         icon: 'i-lucide-layers',
-        badge: 'Phone OS Shell',
-        title: '单一生命周期宿主与不打断应用的全局叠层',
+        badge: '系统外壳',
+        title: '锁屏、控制中心随时呼出，不打断正在用的应用',
         description:
           '静态注册表校验应用 ID 与别名唯一性；PhoneAppHost 独占 OnCreate/Resume/Pause/Destroy 生命周期，锁屏、控制中心与底部语音栏挂载于 lv_layer_top()，呼出不销毁当前应用。'
       },
       {
         id: 'on-demand',
         icon: 'i-lucide-cpu',
-        badge: '按需硬件',
-        title: '重硬件按需开启，退出即回收内部 DMA 内存',
+        badge: '按需开硬件',
+        title: '相机、麦克风用时才打开，退出就把内存还回去',
         description:
           '音频编解码器、GC0308 相机、语音与 SD 卡均不在开机时常驻打开；常驻栈与 LVGL 堆迁入 PSRAM，本地/远程相机退出后最大连续内部 DMA 块回落恢复至 8 KiB 门槛。'
       },
@@ -147,31 +147,31 @@ export const LANDING_COPY_ZH: LandingCopy = {
         id: 'wake',
         icon: 'i-lucide-mic',
         badge: '本地唤醒',
-        title: '待机零云端连接，唤醒即全双工打断对话',
+        title: '待机不联网，喊“你好达克”就能对话，还能随时插话',
         description:
           '嵌入式 ESP-SR MultiNet 本地识别“你好达克”，前置唤醒期 AEC 与 AGC；待机不建立 WebSocket，唤醒后按需建连，独立播放任务保证扬声器阻塞永不拖慢上行打断。'
       },
       {
         id: 'trust',
         icon: 'i-lucide-shield-check',
-        badge: '可信局域网',
-        title: '屏显 6 位 SRP6a 码免 USB 首次建信与证书钉扎',
+        badge: '安全配网',
+        title: '不用插 USB，输入屏幕上的 6 位码就能完成配对',
         description:
           '除 USB 写入外，支持在局域网中通过屏幕 6 位验证码（SRP6a）安全建立服务端身份；HTTPS、MQTTS 与 WSS 共享固定 .local 信任根，DNS-SD 候选路由经 TLS 核验才生效。'
       },
       {
         id: 'ota',
         icon: 'i-lucide-refresh-cw',
-        badge: '不可变 Recovery',
-        title: '2.5 MiB 不可变 Recovery + 13.3 MiB 单槽签名 OTA',
+        badge: '安全升级',
+        title: '升级包先验签再写入，主系统之外还有一套独立恢复系统',
         description:
           'OTA 载荷暂存至 SD 卡而非切半浪费内部 Flash；独立的工厂 Recovery 是唯一允许改写 ota_0 的运行时，配合隔离 A/B 日志与每任务 RSA-2048 离线签名校验防止变砖。'
       },
       {
         id: 'verified',
         icon: 'i-lucide-flask-conical',
-        badge: '53+ 套主机回归',
-        title: '真实 LVGL 9.3 主机回归与依赖补丁哈希门禁',
+        badge: '53+ 套测试',
+        title: '不接开发板，也能在电脑上跑完整套回归测试',
         description:
           'tests/ 下 65 个主机测试目录，发布回归自动运行 53 套 ASan/UBSan C++ 套件及字形/Python 校验；托管组件补丁在 CMake 构建期核对上游源码哈希，杜绝静默漂移。'
       }
@@ -179,7 +179,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
   },
   appsShell: {
     headline: 'Shell 机制与 16 款内置应用',
-    title: '离线是一台独立的掌上工具机，连上 Rodak 是全屋语音伙伴',
+    title: '不联网也是一台好用的小工具，连上 Rodak 就能语音对话',
     description:
       '全部 16 款内置应用采用静态模块化注册，共享统一主题色槽、布局辅助与路径租约安全边界；绝大多数日常与多媒体工具无需联网即可独立使用。',
     offlineBadge: '离线可用',
@@ -187,19 +187,19 @@ export const LANDING_COPY_ZH: LandingCopy = {
     features: [
       {
         icon: 'i-lucide-panels-top-left',
-        title: '三页驻留渲染窗口（最多 8 页 + All Apps）',
+        title: '桌面最多 8 页，只加载眼前这几页，翻页不卡',
         description:
           'Home 为每页保留轻量 tile 外壳，但仅保留当前页与左右相邻页的图标按钮树；滑动结束后异步释放远页控件，避免 25+ 应用场景下的内部内存峰值。'
       },
       {
         icon: 'i-lucide-hand',
-        title: 'GT911 缓存轮询桥与零 I2C 渲染阻塞',
+        title: '触摸在后台读取，界面不会因此卡死',
         description:
           '低优先级后台任务独立读取 GT911 触摸与 QMI8658 传感器并写入缓存，LVGL 渲染回调永不直接操作 I2C 总线，彻底规避无中断脚硬件上的触控死锁。'
       },
       {
         icon: 'i-lucide-sliders-horizontal',
-        title: 'IO10 物理侧键快捷映射（NVS 可自定义）',
+        title: '侧键可自定义：单击、双击、长按各有用途',
         description:
           '默认单击切换控制中心、双击直达 Smart 灯控、长按立即锁屏；自定义按键绑定保存在 NVS 并缓存于内存，与 PSRAM 栈任务安全隔离。'
       }
@@ -393,8 +393,8 @@ export const LANDING_COPY_ZH: LandingCopy = {
     ]
   },
   voice: {
-    headline: '固件端语音链路与开放协议',
-    title: '从本地唤醒到逐帧字幕，每一条通道都有机器可读契约',
+    headline: '语音助手与开放协议',
+    title: '从喊出唤醒词到屏幕出字幕，每一步怎么传都公开可查',
     description:
       '全链路控制面与音频帧均以机器可读契约公开定义：rodak-aiot/v1 与 rodak-realtime-voice/v1 随仓库提供 OpenAPI / AsyncAPI / JSON Schema、224 条正反例夹具、14 篇协议手册与浏览器交互实验室。',
     diagramBadge: '固件侧 5 阶段语音链路',
@@ -483,21 +483,21 @@ export const LANDING_COPY_ZH: LandingCopy = {
       },
       {
         icon: 'i-lucide-history',
-        title: '64 条权威防重放账本',
+        title: '断线重连也不会重复执行命令',
         description:
           '命令结果保留最近 64 条不可变重放缓存并校验连接纪元，旧连接回调与过期队列在切换时自动丢弃，契约边界可在浏览器里逐条验证。'
       },
       {
         icon: 'i-lucide-file-code-2',
-        title: 'OpenAPI / AsyncAPI 机器可读规范',
+        title: '公开规范，可以自己写兼容的服务端',
         description:
           '所有 HTTP、MQTT 与实时语音帧格式均附带 JSON Schema 与 224 条正/反例 Fixtures，方便你编写兼容设备、模拟器或第三方服务端。'
       }
     ]
   },
   hardware: {
-    headline: '硬件平台、3D 外壳与双端生态',
-    title: '软硬彻底解耦，从开源开发板到可打印桌面成品一气呵成',
+    headline: '硬件、外壳与配套工具',
+    title: '开源电路板、可 3D 打印的外壳、电脑端配套工具，整套都能自己做',
     description:
       '硬件抽象由 RodakOS 自维护的 rodakos_hal_boards 与 Espressif Board Manager 驱动；搭配 BigSmart-Open 主板与开源 build123d 参数化 3D 外壳，以及 Rodak 本地工作台，形成完整的个人 AIoT 闭环。',
     projects: [
@@ -537,7 +537,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
       }
     ],
     enclosureHeadline: '开源结构工程与存储架构',
-    enclosureTitle: 'BigSmart-Open 全参数 build123d 3D 外壳，配合 16 MB 单大槽 Recovery 分区',
+    enclosureTitle: '可直接打印的开源外壳，以及给大固件腾出空间的存储布局',
     enclosureDescription:
       'BigSmart-Open 硬件仓库配套开源面向双麦声学隔离与 FDM 免支撑打印的 6 件套参数化外壳（含 15° 桌面底座）；固件底层 Flash 分区则通过 SD 卡暂存 OTA，释放 13.3125 MiB 给主程序与本地语音模型。',
     enclosureCta: '查看硬件与 3D 外壳指南',
@@ -609,7 +609,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
   },
   buildFlash: {
     headline: '上手与源码构建',
-    title: '可视化配网一键上手，或从 ESP-IDF 6.0.2 源码完整复现',
+    title: '不想装开发环境就用 Rodak 一键刷机，开发者也能从源码完整构建',
     description:
       '项目脚本严格锁定 ESP-IDF 6.0.2 与配套 Xtensa GCC，无需配置全局 PowerShell profile；刷机脚本在写盘前自动核验分区表与不可变 Recovery 哈希。',
     quickstart: {
@@ -677,10 +677,10 @@ bash tools/run_release_host_checks.sh "$HOME/.cache/rodakos-release"`,
     },
     copyLabel: '复制命令',
     copiedLabel: '已复制',
-    readinessTitle: '当前发布门禁状态透明公示',
+    readinessTitle: '离正式版还差什么',
     readinessBadge: 'Production Release: NO_GO',
     readinessDesc:
-      '当前源码基线为 v0.1.6，多页桌面、本地唤醒与语音对话、逐帧字幕与消息中心、LAN SRP6a 配网、WebRTC 同传及软件重启 OTA 矩阵已在各自带日期的候选构建上取得 BigSmart 真机记录；在以下 3 项物理发布门禁补齐实测证据前，生产发布保持 NO_GO：',
+      '当前源码基线为 v0.1.7，多页桌面、本地唤醒与语音对话、逐帧字幕与消息中心、LAN SRP6a 配网、WebRTC 同传及软件重启 OTA 矩阵已在各自带日期的候选构建上取得 BigSmart 真机记录；在以下 3 项物理发布门禁补齐实测证据前，生产发布保持 NO_GO：',
     readinessGates: [
       {
         issue: '#30',
@@ -702,7 +702,7 @@ bash tools/run_release_host_checks.sh "$HOME/.cache/rodakos-release"`,
   },
   faq: {
     headline: '上手前讲清楚',
-    title: '关于开源范围、离线边界、刷机规则与路线图的坦诚回答',
+    title: '离线能做什么、为什么还不是正式版、怎么刷机，直接回答',
     description: '我们用证据级别（Implemented / Host-verified / Hardware-verified）描述每一项能力，不夸大未完成的物理验证。',
     items: [
       {
@@ -715,7 +715,7 @@ bash tools/run_release_host_checks.sh "$HOME/.cache/rodakos-release"`,
         label: '为什么强调生产发布仍为 NO_GO？现在适合创客和开发者刷来体验吗？',
         icon: 'i-lucide-clipboard-check',
         content:
-          '非常适合创客折腾和二次开发。当前源码基线（v0.1.6）覆盖 53 套 ASan/UBSan 主机发布回归，核心功能也已在对应带日期的候选构建上取得真机记录；标注 NO_GO 是因为 RodakOS 对“生产级可靠”设定了严格的物理验收门槛——必须完成生产离线签名根部署（#30）、真实可控断电治具矩阵（#29）与 8 小时普通构建烤机（#28）才会摘除 NO_GO 标签。'
+          '非常适合创客折腾和二次开发。当前源码基线（v0.1.7）覆盖 53 套 ASan/UBSan 主机发布回归，核心功能也已在对应带日期的候选构建上取得真机记录；标注 NO_GO 是因为 RodakOS 对“生产级可靠”设定了严格的物理验收门槛——必须完成生产离线签名根部署（#30）、真实可控断电治具矩阵（#29）与 8 小时普通构建烤机（#28）才会摘除 NO_GO 标签。'
       },
       {
         label: '为什么不能直接跑根 idf.py flash，而要用 flash_and_test.ps1？',
@@ -736,16 +736,16 @@ bash tools/run_release_host_checks.sh "$HOME/.cache/rodakos-release"`,
           '当前唯一官方支持并验证的硬件是 RYMCU BigSmart（ESP32-S3，16 MB Flash，8 MB PSRAM）。由于底层已全面迁移至 rodakos_hal_boards + Espressif Board Manager，社区开发者可以在 boards/<vendor>/<board>/ 下新增板级 YAML 与适配器，通过显式构建选型和硬件验收流程完成新板卡移植。'
       }
     ],
-    ctaTitle: '把掌上开源终端的每一行代码与每一颗像素，稳稳握回自己手里',
+    ctaTitle: '固件、界面、协议全部开源，设备完全由你掌控',
     ctaDescription:
-      '克隆 rymcu/rodakos 源码立即在 WSL 跑起 53 套 ASan/UBSan 主机回归测试，或打开协议交互实验室亲手拆解 RAV1 音频帧与 OTA 签名校验。',
+      '克隆 rymcu/rodakos 自己构建和测试，或在浏览器里打开协议实验室，看看设备和服务端之间到底传了什么。',
     primaryCta: '访问 GitHub 仓库',
     secondaryCta: '阅读开发文档',
     tertiaryCta: '体验协议交互实验室'
   },
   footer: {
     tagline:
-      '面向 ESP32-S3 的开源本地优先掌上 “Phone OS” 固件，原生适配 BigSmart-Open 硬件并协同 Rodak 本地工作台。',
+      '开源的 ESP32-S3 掌上设备固件，适配 BigSmart-Open 开发板，可搭配 Rodak 桌面端使用。',
     copyright: 'Copyright © 2026 RYMCU · RodakOS（开源固件 · 契约文件与硬件证据以 GitHub 仓库为准）',
     columns: [
       {

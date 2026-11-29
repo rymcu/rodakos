@@ -1825,7 +1825,7 @@ onBeforeUnmount(() => {
                 <LandingRodakIonIcon name="information-circle-outline" :size="15" :color="t.primary" /> 关于本机
               </span>
               <span class="inline-flex items-center gap-[4px] text-[12px]" :style="{ color: t.textTertiary }">
-                v0.1.6
+                v0.1.7
                 <LandingRodakIonIcon name="chevron-forward-outline" :size="14" :color="t.textTertiary" />
               </span>
             </button>
@@ -1948,7 +1948,7 @@ onBeforeUnmount(() => {
           <div class="flex items-center justify-between rounded-[10px] px-[12px] py-[10px]" :style="{ backgroundColor: t.bgSecondary }">
             <div>
               <div class="text-[14px] font-semibold">RYMCU BigSmart</div>
-              <div class="mt-[2px] text-[11.5px]" :style="{ color: t.textTertiary }">RodakOS v0.1.6 · ESP-IDF 6.0.2</div>
+              <div class="mt-[2px] text-[11.5px]" :style="{ color: t.textTertiary }">RodakOS v0.1.7 · ESP-IDF 6.0.2</div>
             </div>
             <span class="rounded-full px-[8px] py-[2px] text-[11px] font-medium" :style="{ backgroundColor: t.bgTertiary, color: t.success }">
               Recovery OK
