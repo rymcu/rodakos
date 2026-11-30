@@ -129,7 +129,7 @@
         "inbox_changed": {
           "type": "string",
           "pattern": "^devices/.+/inbox/changed$",
-          "description": "Draft (contract section 7.6). Present only when the broker ACL allows the message center signal; RodakOS subscribes only then."
+          "description": "Draft (contract section 7.6). Rodak 1.1.1 and later always send it, and the broker allows the subscription for the device's own key. Optional for older servers. RodakOS subscribes only when it equals devices/{deviceKey}/inbox/changed."
         },
         "home_prefix": {
           "type": "string",
