@@ -482,8 +482,10 @@ The channel definitions are in [`asyncapi.yaml`](../contracts/rodak-aiot/v1/asyn
 ### 7.6 Message center (draft)
 
 > Status: draft. RodakOS implements the device side and Rodak implements the server side: the token
-> response lists `unifiedMqtt.topics.inbox_changed`, the broker allows that subscription, and the
-> snapshot and action endpoints below answer. The wire shape can still change.
+> response lists `unifiedMqtt.topics.inbox_changed`, and the snapshot and action endpoints below
+> answer. The broker ACL does not allow `inbox/changed` yet (§7.3); until it does, the device's
+> subscription is refused and the message center relies on its HTTPS refresh. The wire shape can
+> still change.
 
 The server keeps notices and todo reminders for the bound device and decides separately whether
 to also announce one by voice. `voice.announce` (§8.4) is a short-lived playback request and is
@@ -547,7 +549,9 @@ request returns business code `409`.
 
 Hardware evidence (2026-11-27, BigSmart with Rodak): a server-side change produced `inbox/changed`
 and a device sync within a second; a snooze of +10 minutes and a completion tapped on the device
-were each applied once on the server with their own `opId`, and the device stayed up.
+were each applied once on the server with their own `opId`, and the device stayed up. The record
+does not state the broker ACL used in that run. Under the ACL in §7.3 the signal is not delivered,
+and sync relies on the HTTPS refresh.
 
 ## 8. Commands
 
@@ -927,6 +931,7 @@ Current test counts and build evidence are in [AIoT implementation notes](aiot-i
 
 | Date | Change |
 | --- | --- |
+| 2026-11-30 | §7.6 status aligned with §7.3: the broker ACL does not allow `inbox/changed` yet, so the subscription is refused and the message center relies on HTTPS refresh. |
 | 2026-11-27 | Draft message center (§7.6): `inbox/changed` dirty signal, `GET /api/v1/aiot/devices/inbox` snapshot and `POST /api/v1/aiot/devices/inbox/actions` with `opId` and `expectedRevision`. RodakOS implements the device side; the server side is not implemented. |
 | 2026-11-20 | Corrected to the server's behavior: business errors keep HTTP 200 (except the artifact route and access-token rejection); binding statuses `pending`/`awaiting-device`/`confirmed`/`expired`/`revoked`; confirmed `expiresAt` is Unix seconds; `/auth/token` rejects with 400/403/404; full token response with `mqttConnectInfo`; `home_enabled` is an integer; desired shadow carries both state copies and `_meta`; `realtimeVoice` is always sent; stream commands carry `rodak/videoSignal`; OTA notify/check/ticket/manifest fields; OTA result needs a boolean `success`; artifact `Range` follows RFC 9110. Added `/trust`, the HTTP fallbacks and cross-field schema rules. |
 | 2026-11-20 | Split into contract, [command semantics](mqtt-command-semantics.md) and [implementation notes](aiot-implementation-notes.md). Added diagrams, tables and `contracts/rodak-aiot/v1/`. |

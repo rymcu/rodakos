@@ -145,7 +145,7 @@ suite；新增入口仍需新提交上的 CI 结果。
 [Actions 37514192380](https://github.com/rymcu/rodakos/actions/runs/37514192380)
 已通过 Linux host 与 PowerShell 两个 job。下载日志中的源码和 IDF 身份匹配；29 个
 CMake 项目、41 个 CTest 目标、767 个 harness 用例及 52 个 Python 测试通过，C/C++
-开启 ASan/UBSan 与泄漏检查。其中 authority v3 的 `server_trust` 为 29 项、真实 SDK
+开启 ASan/UBSan 与泄漏检查。其中 authority v3 的 `server_trust` 为 29 项（该历史提交的数量，当前为 54 项）、真实 SDK
 `server_trust_nvs_storage` 为 6 项，均为零失败。
 
 已下载复核工件 `rodakos-host-9a093c57b8f3026c2f9e1c5523e4d600181593b1`：
