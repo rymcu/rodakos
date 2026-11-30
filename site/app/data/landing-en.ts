@@ -30,7 +30,7 @@ export const LANDING_COPY_EN: LandingCopy = {
     primaryCta: 'Explore on GitHub',
     secondaryCta: 'Try Protocol Lab',
     docsCta: 'Read Architecture Docs',
-    hint: 'Fully open source · 53 automated test suites + 224 protocol samples · Pair with the Rodak desktop app for voice chat and remote control',
+    hint: 'Open-source firmware · 53 automated test suites + 224 protocol samples · Pair with the Rodak desktop app for voice chat and remote control',
     previewTabs: [
       {
         id: 'home',
@@ -73,7 +73,7 @@ export const LANDING_COPY_EN: LandingCopy = {
         title: 'Gyro · 154×154 RGB565 Bubble Level & Six-Axis Centered Bars',
         alt: 'Real LVGL 9.3 320×240 render of the RodakOS Gyro app with a circular bubble canvas on the left and roll, pitch, yaw readouts plus zero and freeze controls on the right.',
         caption:
-          'Samples QMI8658 on a background task so I2C never runs inside the LVGL thread. Supports relative zeroing, freeze-frame inspection, and a six-axis live bar view.',
+          'Samples QMI8658 on a background task, keeping I2C out of the LVGL thread. Supports relative zeroing, freeze-frame inspection, and a six-axis live bar view.',
         darkSrc: 'screenshots/gyro-dark.webp',
         lightSrc: 'screenshots/gyro-light.webp'
       },
@@ -142,15 +142,15 @@ export const LANDING_COPY_EN: LandingCopy = {
         badge: 'On-Demand Hardware',
         title: 'Camera and Mic Turn On Only When Needed, Then Free Their Memory',
         description:
-          'Audio codecs, GC0308 camera, voice, and SD storage stay closed at boot. Resident stacks and the LVGL heap live in PSRAM, returning the largest internal DMA block to the 8 KiB gate after Camera exits.'
+          'Audio codecs, GC0308 camera, voice, and SD storage stay closed at boot. Resident stacks and the LVGL heap live in PSRAM, and after local or remote Camera exits, health logs check the largest internal and DMA blocks to confirm memory came back.'
       },
       {
         id: 'wake',
         icon: 'i-lucide-mic',
         badge: 'Local Wake',
-        title: 'Offline While Idle — Say the Wake Word to Talk, Interrupt Anytime',
+        title: 'Listens Locally While Idle — Say the Wake Word to Talk, Interrupt Anytime',
         description:
-          'Embedded ESP-SR MultiNet listens locally with wake-time AEC and AGC. No WebSocket opens while idle; once woken, a dedicated playback task keeps speaker writes from stalling uplink barge-in.'
+          'Embedded ESP-SR MultiNet listens locally with wake-time AEC and AGC. No voice WebSocket opens while idle; it connects only after wake. Playback runs on its own task, so a stalled speaker write does not hold up capture and you can still interrupt.'
       },
       {
         id: 'trust',
@@ -166,7 +166,7 @@ export const LANDING_COPY_EN: LandingCopy = {
         badge: 'Safe Updates',
         title: 'Updates Are Verified Before Writing, With a Separate Recovery System Alongside',
         description:
-          'Staging OTA payloads on SD keeps one 13.3125 MiB ota_0 slot for firmware and speech models. Only the immutable factory Recovery may rewrite ota_0, guarded by an isolated journal and per-task RSA-2048 signatures.'
+          'Staging OTA payloads on SD keeps one 13.3125 MiB ota_0 slot for firmware and speech models. Only the immutable factory Recovery may rewrite ota_0, guarded by an isolated journal and per-task RSA-2048 signatures to lower the risk of a bricked update; real power-cut testing is still pending.'
       },
       {
         id: 'verified',
@@ -174,7 +174,7 @@ export const LANDING_COPY_EN: LandingCopy = {
         badge: '53+ Test Suites',
         title: 'Run the Full Regression Suite on Your PC — No Board Needed',
         description:
-          '65 test directories under tests/, with release checks running 53 C++ ASan/UBSan suites plus glyph and Python verifiers. CMake checks upstream hashes before applying managed-component patches.'
+          '65 test directories under tests/, with release checks running 53 C++ ASan/UBSan suites plus glyph and Python verifiers. CMake checks upstream hashes before applying managed-component patches, so an upstream change fails the build instead of silently breaking a patch.'
       }
     ]
   },
@@ -182,7 +182,7 @@ export const LANDING_COPY_EN: LandingCopy = {
     headline: 'Shell & 16 Built-In Apps',
     title: 'A handy gadget on its own — add Rodak and it talks back',
     description:
-      'All 16 built-in apps register statically through PhoneAppRegistry and share theme tokens, layout helpers, and path-scoped storage leases. Most utilities work completely offline.',
+      'All 16 built-in apps register statically through PhoneAppRegistry and share theme tokens, layout helpers, and path-scoped storage leases. Most utilities work offline.',
     offlineBadge: 'Offline Ready',
     cloudBadge: 'With Rodak',
     features: [
@@ -194,9 +194,9 @@ export const LANDING_COPY_EN: LandingCopy = {
       },
       {
         icon: 'i-lucide-hand',
-        title: 'Touch Is Read in the Background, So the UI Never Freezes',
+        title: 'Touch Is Read in the Background, Keeping the UI Responsive',
         description:
-          'Low-priority background tasks poll GT911 touch and QMI8658 motion into cached state so LVGL callbacks never touch I2C, preventing touch hangs on interrupt-less wiring.'
+          'Low-priority background tasks poll GT911 touch and QMI8658 motion into cached state so LVGL callbacks do not touch I2C, avoiding the touch hangs earlier builds hit on boards without an interrupt pin.'
       },
       {
         icon: 'i-lucide-sliders-horizontal',
@@ -409,11 +409,11 @@ export const LANDING_COPY_EN: LandingCopy = {
         step: '01',
         title: 'Local Wake',
         engine: 'ESP-SR MultiNet + AEC/AGC',
-        metric: 'Zero Idle Socket',
+        metric: 'No Idle Voice Socket',
         icon: 'i-lucide-ear',
         summary: 'Runs local wake-word detection on device with synchronous wake-time AEC and AGC, playing a short chime on match.',
         highlights: [
-          'Zero network voice sockets open while listening locally',
+          'No voice WebSocket and no audio upload while listening locally',
           'Detection window automatically restarts across silent intervals',
           'Reserves ES7210 ADC headroom during loud playback to keep barge-in clean'
         ]
@@ -441,7 +441,7 @@ export const LANDING_COPY_EN: LandingCopy = {
         icon: 'i-lucide-audio-waveform',
         summary: 'assistant_io decodes RAV1 frames into a 50-frame queue (~3s) while a separate assistant_play task (6 KiB PSRAM stack) feeds ES8311.',
         highlights: [
-          'Speaker writes never block uplink capture, keeping barge-in responsive',
+          'A blocked speaker write does not stall uplink capture, so barge-in stays responsive',
           'Fixed 4-slot 16-bit I2S TX frame avoids DMA ring fragmentation in internal RAM',
           'Four message gates (generation, sessionId, playbackEpoch, sequence) reject stale frames'
         ]
@@ -465,9 +465,9 @@ export const LANDING_COPY_EN: LandingCopy = {
         step: '05',
         title: 'Announce & Receipts',
         engine: 'MQTT voice.announce',
-        metric: 'Zero MCP Surface',
+        metric: 'No MCP Tools',
         icon: 'i-lucide-megaphone',
-        summary: 'Server-initiated voice.announce opens playback-only sessions (implemented in source; service state-machine host test and hardware runs remain on the roadmap). Firmware exposes zero MCP tools; volume and light run as correlated MQTT effects.',
+        summary: 'Server-initiated voice.announce opens playback-only sessions (implemented in source; service state-machine host test and hardware runs remain on the roadmap). Firmware registers no MCP tools; volume and light run as correlated MQTT effects.',
         highlights: [
           'MQTT callback only queues the announce request and ACKs promptly',
           'Volume and light effects bind to connection epochs without blind replay',
@@ -484,9 +484,9 @@ export const LANDING_COPY_EN: LandingCopy = {
       },
       {
         icon: 'i-lucide-history',
-        title: 'Commands Never Run Twice After a Reconnect',
+        title: 'Resent Commands Replay Their Result Instead of Running Again',
         description:
-          'Commands keep a bounded 64-entry authority cache with connection-epoch isolation so stale callbacks and reconnect races never double-apply state.'
+          'The device keeps the latest 64 command results; a repeated command returns its stored result. Stale callbacks and queues from an old connection are dropped. Commands evicted from the cache or sent after a reboot are outside this guarantee.'
       },
       {
         icon: 'i-lucide-file-code-2',
@@ -540,7 +540,7 @@ export const LANDING_COPY_EN: LandingCopy = {
     enclosureHeadline: 'Parametric Enclosure & Flash Layout',
     enclosureTitle: 'A ready-to-print open-source case, and a flash layout that makes room for big firmware',
     enclosureDescription:
-      'The companion BigSmart-Open hardware repository hosts the zero-interference parametric 6-part FDM enclosure with a 15° desktop cradle, while RodakOS uses SD-staged OTA to give the main slot 13.3125 MiB alongside an immutable 2.5 MiB Recovery partition.',
+      'The companion BigSmart-Open hardware repository hosts the interference-checked parametric 6-part FDM enclosure with a 15° desktop cradle, while RodakOS uses SD-staged OTA to give the main slot 13.3125 MiB alongside an immutable 2.5 MiB Recovery partition.',
     enclosureCta: 'Read Hardware & Enclosure Guide',
     enclosureFeatures: [
       {
@@ -640,7 +640,7 @@ export const LANDING_COPY_EN: LandingCopy = {
       highlights: [
         'generate_board_config.ps1 owns Board Manager generation and path normalization',
         'flash_and_test.ps1 hashes Recovery before refreshing only otadata and ota_0',
-        'Offline production signing keeps private keys completely off the build host',
+        'Offline production signing keeps private keys off the build host',
         '53 ASan/UBSan C++ suites plus Python checks run under WSL/Linux without hardware'
       ],
       primaryLabel: 'Read Build & Flash Guide',
@@ -660,10 +660,15 @@ export const LANDING_COPY_EN: LandingCopy = {
 # 2. First build (generates Board Manager tables and builds ota_0)
 .\\build_rodakos.ps1
 
-# 3. Verify partition table + Recovery hash, then refresh without erasing NVS
+# 3. Build the merged Recovery image and signed OTA package (required before flashing)
+.\\build_ota_bundle.ps1 -SigningKeyPath C:\\secure\\ota-private.pem \`
+  -VerificationKeyPath C:\\secure\\ota-public.pem \`
+  -SigningTaskNo <rodak-task> -SigningVersion <compiled-version>
+
+# 4. Verify partition table + Recovery hash, then refresh without erasing NVS
 .\\flash_and_test.ps1 -Port COM3 -VerifyOnly
 .\\flash_and_test.ps1 -Port COM3 -NoMonitor`,
-      hostTestsCode: `# Run any host UI or model suite from the repo root under WSL Debian / Linux
+      hostTestsCode: `# Run any host UI or model suite from the repo root under WSL Debian / Linux (no ASan/UBSan by default)
 cmake -S tests/home_ui \\
       -B ~/.cache/rodakos-home-ui -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build ~/.cache/rodakos-home-ui
@@ -739,7 +744,7 @@ bash tools/run_release_host_checks.sh "$HOME/.cache/rodakos-release"`,
           'Only RYMCU BigSmart (ESP32-S3, 16 MB flash, 8 MB PSRAM) is currently supported and validated. Hardware configuration is isolated in components/rodakos_hal_boards/ with Espressif Board Manager, so new ports belong under boards/<vendor>/<board>/ with explicit build selection and hardware acceptance.'
       }
     ],
-    ctaTitle: 'Firmware, UI and protocols are all open — the device is fully yours',
+    ctaTitle: 'Firmware, UI and protocols are all open — the device is yours',
     ctaDescription:
       'Clone rymcu/rodakos to build and test it yourself, or open the Protocol Lab in your browser to see exactly what the device and server exchange.',
     primaryCta: 'Explore on GitHub',

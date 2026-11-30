@@ -30,7 +30,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
     primaryCta: '查看源码仓库',
     secondaryCta: '体验协议实验室',
     docsCta: '阅读架构文档',
-    hint: '源码完全开放 · 53 套自动化回归测试 + 224 条协议样例 · 搭配 Rodak 桌面端可语音对话与远程管理',
+    hint: '固件源码开放 · 53 套自动化回归测试 + 224 条协议样例 · 搭配 Rodak 桌面端可语音对话与远程管理',
     previewTabs: [
       {
         id: 'home',
@@ -73,7 +73,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
         title: 'Gyro 水平仪 · 154×154 RGB565 气泡表盘与六轴条图',
         alt: 'RodakOS 真实 LVGL 9.3 渲染的 Gyro 水平仪界面，左侧为 154×154 圆形气泡画布，右侧显示滚转、俯仰、偏航角度以及归零和定格按钮。',
         caption:
-          'QMI8658 六轴采样在独立后台任务完成，绝不阻塞 LVGL 线程；支持相对归零、画面定格以及六轴实时居中条图切换。',
+          'QMI8658 六轴采样在独立后台任务完成，不在 LVGL 线程里访问 I2C；支持相对归零、画面定格以及六轴实时居中条图切换。',
         darkSrc: 'screenshots/gyro-dark.webp',
         lightSrc: 'screenshots/gyro-light.webp'
       },
@@ -141,15 +141,15 @@ export const LANDING_COPY_ZH: LandingCopy = {
         badge: '按需开硬件',
         title: '相机、麦克风用时才打开，退出就把内存还回去',
         description:
-          '音频编解码器、GC0308 相机、语音与 SD 卡均不在开机时常驻打开；常驻栈与 LVGL 堆迁入 PSRAM，本地/远程相机退出后最大连续内部 DMA 块回落恢复至 8 KiB 门槛。'
+          '音频编解码器、GC0308 相机、语音与 SD 卡均不在开机时常驻打开；常驻栈与 LVGL 堆迁入 PSRAM，本地/远程相机退出后，按健康日志中的内部与 DMA 最大连续块逐次核对内存是否回收。'
       },
       {
         id: 'wake',
         icon: 'i-lucide-mic',
         badge: '本地唤醒',
-        title: '待机不联网，喊“你好达克”就能对话，还能随时插话',
+        title: '待机只在本机听唤醒词，喊“你好达克”就能对话，还能随时插话',
         description:
-          '嵌入式 ESP-SR MultiNet 本地识别“你好达克”，前置唤醒期 AEC 与 AGC；待机不建立 WebSocket，唤醒后按需建连，独立播放任务保证扬声器阻塞永不拖慢上行打断。'
+          '嵌入式 ESP-SR MultiNet 本地识别“你好达克”，前置唤醒期 AEC 与 AGC；待机不建立语音 WebSocket，唤醒后才建连；播放放在独立任务里，扬声器写入卡住时不会拖住上行采集，用户仍能开口打断。'
       },
       {
         id: 'trust',
@@ -165,7 +165,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
         badge: '安全升级',
         title: '升级包先验签再写入，主系统之外还有一套独立恢复系统',
         description:
-          'OTA 载荷暂存至 SD 卡而非切半浪费内部 Flash；独立的工厂 Recovery 是唯一允许改写 ota_0 的运行时，配合隔离 A/B 日志与每任务 RSA-2048 离线签名校验防止变砖。'
+          'OTA 载荷暂存至 SD 卡而非切半浪费内部 Flash；独立的工厂 Recovery 是唯一允许改写 ota_0 的运行时，配合隔离 A/B 日志与每任务 RSA-2048 签名校验，降低升级变砖的风险；真实断电场景尚未实测。'
       },
       {
         id: 'verified',
@@ -173,7 +173,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
         badge: '53+ 套测试',
         title: '不接开发板，也能在电脑上跑完整套回归测试',
         description:
-          'tests/ 下 65 个主机测试目录，发布回归自动运行 53 套 ASan/UBSan C++ 套件及字形/Python 校验；托管组件补丁在 CMake 构建期核对上游源码哈希，杜绝静默漂移。'
+          'tests/ 下 65 个主机测试目录，发布回归自动运行 53 套 ASan/UBSan C++ 套件及字形/Python 校验；托管组件补丁在 CMake 构建期核对上游源码哈希，上游一变构建就会失败，补丁不会悄悄失效。'
       }
     ]
   },
@@ -193,9 +193,9 @@ export const LANDING_COPY_ZH: LandingCopy = {
       },
       {
         icon: 'i-lucide-hand',
-        title: '触摸在后台读取，界面不会因此卡死',
+        title: '触摸在后台读取，不会拖慢界面',
         description:
-          '低优先级后台任务独立读取 GT911 触摸与 QMI8658 传感器并写入缓存，LVGL 渲染回调永不直接操作 I2C 总线，彻底规避无中断脚硬件上的触控死锁。'
+          '低优先级后台任务独立读取 GT911 触摸与 QMI8658 传感器并写入缓存，LVGL 渲染回调不直接访问 I2C 总线，避免了早期在无中断脚硬件上出现过的触控卡死。'
       },
       {
         icon: 'i-lucide-sliders-horizontal',
@@ -408,11 +408,11 @@ export const LANDING_COPY_ZH: LandingCopy = {
         step: '01',
         title: '本地唤醒',
         engine: 'ESP-SR MultiNet + AEC/AGC',
-        metric: '待机零网络',
+        metric: '待机不建语音连接',
         icon: 'i-lucide-ear',
         summary: '在芯片端持续运行低功耗本地唤醒词“你好达克”，前置同步回声消除与自动增益控制，命中后播放唤醒提示音。',
         highlights: [
-          '待机态无 VoiceWs 连接，隐私与带宽占用均为零',
+          '待机时不建立语音 WebSocket，不向服务端上传声音',
           '检测窗口在静音段自动重置，并受共享音频焦点协调',
           '高音量播放时为 ES7210 保留 ADC 余量，降低自激误判'
         ]
@@ -428,7 +428,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
         highlights: [
           '与 HTTPS / MQTTS 共用同一可信服务端证书与访问令牌',
           '若远程相机 WebRTC 流正在运行，语音会话先有序停止推流再建连',
-          '刷新被拒时直接结束本次尝试，绝不擅自重置配对身份'
+          '刷新被拒时结束本次尝试，不会自动清除配对身份'
         ]
       },
       {
@@ -440,7 +440,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
         icon: 'i-lucide-audio-waveform',
         summary: 'assistant_io 负责收发与解码并写入 50 帧队列（约 3 秒），独立 assistant_play 任务（6 KiB PSRAM 栈）写向 ES8311 扬声器。',
         highlights: [
-          '扬声器写阻塞永不影响上行采集，开口即可触发设备端打断',
+          '扬声器写入阻塞时不影响上行采集，开口即可打断',
           '四槽 16-bit 固定 I2S TX 帧格式，避免切换声道撕裂内部 DMA 连续块',
           '四道消息门控（generation / sessionId / playbackEpoch / sequence）拦截陈旧音频帧'
         ]
@@ -464,7 +464,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
         step: '05',
         title: '主动播报',
         engine: 'MQTT voice.announce',
-        metric: '零 MCP 攻击面',
+        metric: '不注册 MCP 工具',
         icon: 'i-lucide-megaphone',
         summary: '服务端可通过 MQTT 下发 voice.announce 触发纯播报会话（源码已实现，服务状态机测试与真机验收仍在路线图待补项中）；固件不注册 MCP 工具，音量与灯光走带关联回执的 MQTT 效果通道。',
         highlights: [
@@ -483,9 +483,9 @@ export const LANDING_COPY_ZH: LandingCopy = {
       },
       {
         icon: 'i-lucide-history',
-        title: '断线重连也不会重复执行命令',
+        title: '重连后重发的命令只回放结果，不再执行一次',
         description:
-          '命令结果保留最近 64 条不可变重放缓存并校验连接纪元，旧连接回调与过期队列在切换时自动丢弃，契约边界可在浏览器里逐条验证。'
+          '设备保留最近 64 条命令结果；重复下发的命令直接返回已有结果。旧连接的回调和过期队列在切换时丢弃。超出 64 条或设备重启后，不在这一保护范围内。'
       },
       {
         icon: 'i-lucide-file-code-2',
@@ -546,7 +546,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
         icon: 'i-lucide-box',
         title: '6 个免支撑打印件 + 可分离 15° 桌面底座',
         description:
-          '机身 106.0 × 86.0 × 33.2 mm，B-rep 全量零干涉校验，含双麦气密导声台、3525 喇叭隔音围墙与 0.60 mm 隐形柔光 RGB 仓。'
+          '机身 106.0 × 86.0 × 33.2 mm，通过 B-rep 全量干涉检查，含双麦气密导声台、3525 喇叭隔音围墙与 0.60 mm 隐形柔光 RGB 仓。'
       },
       {
         icon: 'i-lucide-wrench',
@@ -604,7 +604,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
       }
     ],
     enclosureImageCaption:
-      '来自 BigSmart-Open/enclosure/v6_parametric 的参数化装配爆炸图与 15° 桌面底座视角（build123d 自动校验零干涉）。',
+      '来自 BigSmart-Open/enclosure/v6_parametric 的参数化装配爆炸图与 15° 桌面底座视角（build123d 自动做干涉检查）。',
     enclosureImageAlt: 'RodakOS build123d 全参数化 3D 打印外壳爆炸装配图与 15 度桌面底座渲染图。'
   },
   buildFlash: {
@@ -638,7 +638,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
       highlights: [
         'generate_board_config.ps1 自动生成并规范化 Board Manager 代码',
         'flash_and_test.ps1 先核验 Recovery 哈希再仅刷新 otadata 与 ota_0',
-        '离线生产签名支持私钥永不接触构建机（-OfflineSigning）',
+        '离线生产签名模式下私钥不经过构建机（-OfflineSigning）',
         '53 套 ASan/UBSan 发布回归及 Python 契约测试可在 WSL/Linux 下脱离开发板运行'
       ],
       primaryLabel: '阅读完整构建手册',
@@ -658,10 +658,15 @@ export const LANDING_COPY_ZH: LandingCopy = {
 # 2. 首次构建（自动生成 Board Manager 配置并编译 ota_0）
 .\\build_rodakos.ps1
 
-# 3. 核验分区表与不可变 Recovery 哈希，再无擦除刷新主应用
+# 3. 生成 Recovery 合并镜像与签名 OTA 包（刷机前必需）
+.\\build_ota_bundle.ps1 -SigningKeyPath C:\\secure\\ota-private.pem \`
+  -VerificationKeyPath C:\\secure\\ota-public.pem \`
+  -SigningTaskNo <rodak-task> -SigningVersion <compiled-version>
+
+# 4. 核验分区表与不可变 Recovery 哈希，再无擦除刷新主应用
 .\\flash_and_test.ps1 -Port COM3 -VerifyOnly
 .\\flash_and_test.ps1 -Port COM3 -NoMonitor`,
-      hostTestsCode: `# 在仓库根目录的 WSL Debian / Linux 下独立运行任意主机端 UI 或模型测试套件
+      hostTestsCode: `# 在仓库根目录的 WSL Debian / Linux 下独立运行任意主机端 UI 或模型测试套件（单套默认不启用 ASan/UBSan）
 cmake -S tests/home_ui \\
       -B ~/.cache/rodakos-home-ui -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build ~/.cache/rodakos-home-ui
@@ -709,7 +714,7 @@ bash tools/run_release_host_checks.sh "$HOME/.cache/rodakos-release"`,
         label: '没有电脑端 Rodak 服务端时，刷了 RodakOS 的 BigSmart 能干什么？',
         icon: 'i-lucide-wifi-off',
         content:
-          '完全可以独立运行。多页触控桌面、设置、本地 4 套配色主题、时钟、1900–2100 离线农历日历、相册、MP3/WAV 音乐播放、20 柱电平表录音、GC0308 相机拍照、SD 文件管理、QMI8658 气泡水平仪、USB U 盘模式与局域网 Wake-on-LAN 均不依赖 Rodak。只有在需要实时语音对话、消息中心待办同步、WebRTC 远程画面同传、在线外观编译与云端 OTA 时，才需连接局域网内的 Rodak 服务端。'
+          '可以独立运行。多页触控桌面、设置、本地 4 套配色主题、时钟、1900–2100 离线农历日历、相册、MP3/WAV 音乐播放、20 柱电平表录音、GC0308 相机拍照、SD 文件管理、QMI8658 气泡水平仪、USB U 盘模式与局域网 Wake-on-LAN 均不依赖 Rodak。只有在需要实时语音对话、消息中心待办同步、WebRTC 远程画面同传、在线外观编译与云端 OTA 时，才需连接局域网内的 Rodak 服务端。'
       },
       {
         label: '为什么强调生产发布仍为 NO_GO？现在适合创客和开发者刷来体验吗？',
@@ -727,7 +732,7 @@ bash tools/run_release_host_checks.sh "$HOME/.cache/rodakos-release"`,
         label: '支持在 ESP32-S3 上从 SD 卡动态加载第三方二进制 App 或插件吗？',
         icon: 'i-lucide-package-x',
         content:
-          '不支持，这也是文档中明确写明的 Non-Goals。当前全部应用以静态链接方式注册到 PhoneAppRegistry，确保确定性的内存与生命周期边界；未来如果引入第三方 MiniApp，将设计独立签名沙箱与能力代理，不会把原生 PhoneServices 直接暴露给未受信任代码。'
+          '不支持，这也是文档中明确写明的 Non-Goals。当前全部应用以静态链接方式注册到 PhoneAppRegistry，让内存与生命周期边界可预测；未来如果引入第三方 MiniApp，将设计独立签名沙箱与能力代理，不会把原生 PhoneServices 直接暴露给未受信任代码。'
       },
       {
         label: '目前支持哪些硬件开发板？可以移植到其他 ESP32-S3 板子吗？',
@@ -736,7 +741,7 @@ bash tools/run_release_host_checks.sh "$HOME/.cache/rodakos-release"`,
           '当前唯一官方支持并验证的硬件是 RYMCU BigSmart（ESP32-S3，16 MB Flash，8 MB PSRAM）。由于底层已全面迁移至 rodakos_hal_boards + Espressif Board Manager，社区开发者可以在 boards/<vendor>/<board>/ 下新增板级 YAML 与适配器，通过显式构建选型和硬件验收流程完成新板卡移植。'
       }
     ],
-    ctaTitle: '固件、界面、协议全部开源，设备完全由你掌控',
+    ctaTitle: '固件、界面、协议全部开源，设备由你自己掌控',
     ctaDescription:
       '克隆 rymcu/rodakos 自己构建和测试，或在浏览器里打开协议实验室，看看设备和服务端之间到底传了什么。',
     primaryCta: '访问 GitHub 仓库',
