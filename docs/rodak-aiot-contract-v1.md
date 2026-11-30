@@ -461,8 +461,8 @@ compatibility window; the first match wins, in table order.
 | `devices/{k}/inbox/changed` | server → device | 0 | no | [inbox-changed](../contracts/rodak-aiot/v1/schemas/inbox-changed.schema.json) (draft, §7.6) |
 
 - The broker ACL allows exactly these device topics plus the Home prefix and its descendants.
-  It does not check QoS or retain. The draft `inbox/changed` (§7.6) is not in the ACL yet; until it
-  is, the device's subscription is refused and the message center relies on its HTTPS refresh.
+  It does not check QoS or retain. Since Rodak 1.1.1 the subscribe ACL includes the draft
+  `inbox/changed` (§7.6) for the device's own key and refuses it for any other key.
 - `effects/receipt` is fixed to `devices/{k}/effects/receipt`. It is not in `topics`, and
   `mqttConnectInfo.publishTopics` omits it, but the broker allows it.
 - Each subscription triggers its own delivery: `shadow/desired` → the current desired snapshot;
@@ -482,9 +482,9 @@ The channel definitions are in [`asyncapi.yaml`](../contracts/rodak-aiot/v1/asyn
 ### 7.6 Message center (draft)
 
 > Status: draft. RodakOS implements the device side and Rodak implements the server side: the token
-> response lists `unifiedMqtt.topics.inbox_changed`, and the snapshot and action endpoints below
-> answer. The broker ACL does not allow `inbox/changed` yet (§7.3); until it does, the device's
-> subscription is refused and the message center relies on its HTTPS refresh. The wire shape can
+> response lists `unifiedMqtt.topics.inbox_changed`, the broker allows that subscription (§7.3),
+> and the snapshot and action endpoints below answer. The device also refreshes over HTTPS on MQTT
+> connect and at most every 15 minutes, so a lost signal only delays a sync. The wire shape can
 > still change.
 
 The server keeps notices and todo reminders for the bound device and decides separately whether
@@ -549,9 +549,7 @@ request returns business code `409`.
 
 Hardware evidence (2026-11-27, BigSmart with Rodak): a server-side change produced `inbox/changed`
 and a device sync within a second; a snooze of +10 minutes and a completion tapped on the device
-were each applied once on the server with their own `opId`, and the device stayed up. The record
-does not state the broker ACL used in that run. Under the ACL in §7.3 the signal is not delivered,
-and sync relies on the HTTPS refresh.
+were each applied once on the server with their own `opId`, and the device stayed up.
 
 ## 8. Commands
 
@@ -931,7 +929,7 @@ Current test counts and build evidence are in [AIoT implementation notes](aiot-i
 
 | Date | Change |
 | --- | --- |
-| 2026-11-30 | §7.6 status aligned with §7.3: the broker ACL does not allow `inbox/changed` yet, so the subscription is refused and the message center relies on HTTPS refresh. |
+| 2026-11-30 | §7.3 corrected to Rodak 1.1.1: the broker subscribe ACL allows `inbox/changed` for the device's own key; a subscription for another device's key gets SUBACK return code 128. Reverts the same-day §7.6 note that said the subscription was refused. |
 | 2026-11-27 | Draft message center (§7.6): `inbox/changed` dirty signal, `GET /api/v1/aiot/devices/inbox` snapshot and `POST /api/v1/aiot/devices/inbox/actions` with `opId` and `expectedRevision`. RodakOS implements the device side; the server side is not implemented. |
 | 2026-11-20 | Corrected to the server's behavior: business errors keep HTTP 200 (except the artifact route and access-token rejection); binding statuses `pending`/`awaiting-device`/`confirmed`/`expired`/`revoked`; confirmed `expiresAt` is Unix seconds; `/auth/token` rejects with 400/403/404; full token response with `mqttConnectInfo`; `home_enabled` is an integer; desired shadow carries both state copies and `_meta`; `realtimeVoice` is always sent; stream commands carry `rodak/videoSignal`; OTA notify/check/ticket/manifest fields; OTA result needs a boolean `success`; artifact `Range` follows RFC 9110. Added `/trust`, the HTTP fallbacks and cross-field schema rules. |
 | 2026-11-20 | Split into contract, [command semantics](mqtt-command-semantics.md) and [implementation notes](aiot-implementation-notes.md). Added diagrams, tables and `contracts/rodak-aiot/v1/`. |
