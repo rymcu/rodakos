@@ -176,7 +176,7 @@ The network migration never rewrites or grants publisher trust.
 ## Validation
 
 `tests/server_trust` compiles the production trust codec, HTTP TLS configuration,
-DNS-SD filtering and `DeviceCloudConfigService`. Its 29 Debug and ASan/UBSan tests
+DNS-SD filtering and `DeviceCloudConfigService`. Its 54 Debug and ASan/UBSan tests
 with leak detection cover public-key digest mismatch, URL confusion, downgrade,
 TLS-open failure before secret writes, successful existing-binding promotion,
 credential rejection without pairing, malicious MQTT descriptors, spoofed discovery
@@ -655,7 +655,7 @@ source commit. Full metadata is retained in `build/logs/trusted-network-compact-
 
 SDK configuration, dependencies, immutable Recovery and development signing are
 unchanged. The production flavor disables Home population and fault injection.
-The 29 trust-service cases and six actual-SDK NVS cases passed Debug and
+The 29 trust-service cases of that source (54 today) and six actual-SDK NVS cases passed Debug and
 ASan/UBSan/leak checks. Authority v3 keeps one shared pin while retaining strict
 v1/v2 reads and complete-record replacement. The package is a repair for the
 reproduced storage-capacity weakness. Its subsequent bounded USB/port/resource
