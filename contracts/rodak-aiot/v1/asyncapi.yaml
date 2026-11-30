@@ -16,8 +16,8 @@ info:
     current device's devices/{k}/ topics, except shadow/desired; devices validate every inbound
     payload.
 
-    Broker ACL: a device may subscribe only to the four `receive`
-    channels below and publish only to the five `send` channels, plus the configured Home prefix
+    Broker ACL: a device may subscribe only to the five `receive`
+    channels below (including the draft `inbox/changed`) and publish only to the five `send` channels, plus the configured Home prefix
     (default `rymcu/home/v1`) and its descendants. The ACL does not check QoS or retain.
 servers:
   legacy:
