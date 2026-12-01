@@ -10,9 +10,31 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <utility>
 #include <vector>
+
+namespace {
+
+// Allocation accounting is per thread, so a scenario observes only its own calls.
+thread_local bool count_allocations = false;
+thread_local size_t allocations = 0;
+thread_local bool fail_next_allocation = false;
+
+}  // namespace
+
+void* operator new(std::size_t size) {
+    if (count_allocations) ++allocations;
+    if (fail_next_allocation) {
+        fail_next_allocation = false;
+        throw std::bad_alloc();
+    }
+    if (void* block = std::malloc(size == 0 ? 1 : size)) return block;
+    throw std::bad_alloc();
+}
+void operator delete(void* block) noexcept { std::free(block); }
+void operator delete(void* block, std::size_t) noexcept { std::free(block); }
 
 namespace {
 
@@ -31,6 +53,14 @@ constexpr ResourceMask kRecorder = ResourceBit(ArbitratedResource::kVoiceRecorde
 constexpr ResourceMask kDisplay = ResourceBit(ArbitratedResource::kRemoteDisplayStream);
 constexpr ResourceMask kCamera = ResourceBit(ArbitratedResource::kRemoteCameraStream);
 constexpr ResourceMask kAppearance = ResourceBit(ArbitratedResource::kAppearanceUpdate);
+
+#ifdef RODAK_ARBITER_NEGATIVE_CONTROL
+// Built against the 965b446 sources, which have no in-progress result. No old result equals
+// this value, so a check that expects single-flight fails on its own assertion.
+constexpr auto kInProgress = static_cast<VoiceTransportPreparation>(0x7F);
+#else
+constexpr auto kInProgress = VoiceTransportPreparation::kPreparationInProgress;
+#endif
 
 // Mirrors the services main.cc consults today, one flag per resource.
 struct World {
@@ -476,5 +506,267 @@ RODAK_TEST("resource arbiter keeps a running hook alive across a concurrent repl
         RODAK_CHECK_EQ(releases.load(), 1);
     });
 }
+
+
+// A hook target that counts a second concurrent caller and returns instead of blocking, so the
+// old implementation fails on the overlap assertion rather than hanging.
+struct BlockingHook {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool entered = false;
+    bool release = false;
+    std::atomic<int> inside{0};
+    std::atomic<int> overlaps{0};
+    std::atomic<int> calls{0};
+    std::atomic<bool>* camera = nullptr;
+
+    void Run() {
+        calls.fetch_add(1);
+        if (inside.fetch_add(1) != 0) {
+            overlaps.fetch_add(1);
+            inside.fetch_sub(1);
+            return;
+        }
+        // Like the stream service, the running flag drops before teardown has released SRAM.
+        if (camera != nullptr) camera->store(false);
+        std::unique_lock<std::mutex> lock(mutex);
+        entered = true;
+        changed.notify_all();
+        changed.wait(lock, [&] { return release; });
+        inside.fetch_sub(1);
+    }
+    void WaitEntered() {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [&] { return entered; });
+    }
+    void Release() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            release = true;
+        }
+        changed.notify_all();
+    }
+};
+
+RODAK_TEST("resource arbiter never runs one hook target on two threads at once") {
+    RunWithDeadline("single-flight preparation", [] {
+        ResourceArbiter arbiter;
+        BlockingHook hook;
+        RODAK_CHECK(InstallHook(arbiter, [&hook] { hook.Run(); }));
+
+        auto first = VoiceTransportPreparation::kNoPreemptionHook;
+        std::thread voice([&] { first = arbiter.PrepareVoiceTransport(); });
+        hook.WaitEntered();
+        const auto second = arbiter.PrepareVoiceTransport();
+        hook.Release();
+        voice.join();
+
+        RODAK_CHECK_EQ(hook.overlaps.load(), 0);
+        RODAK_CHECK_EQ(hook.calls.load(), 1);
+        RODAK_CHECK(second == kInProgress);
+        RODAK_CHECK(first == VoiceTransportPreparation::kRemoteCameraUnverified);
+        // Single-flight covers overlapping calls only; the next preparation runs the hook again.
+        RODAK_CHECK(arbiter.PrepareVoiceTransport() ==
+                    VoiceTransportPreparation::kRemoteCameraUnverified);
+        RODAK_CHECK_EQ(hook.calls.load(), 2);
+    });
+}
+
+RODAK_TEST("resource arbiter reports no success while another preemption is still tearing down") {
+    RunWithDeadline("preparation in progress", [] {
+        ResourceArbiter arbiter;
+        std::atomic<bool> camera{true};
+        BlockingHook hook;
+        hook.camera = &camera;
+        RODAK_CHECK(arbiter.RegisterProbe(kCamera, [&camera] {
+            return camera.load() ? kCamera : 0;
+        }) == ProbeRegistration::kRegistered);
+        RODAK_CHECK(InstallHook(arbiter, [&hook] { hook.Run(); }));
+
+        auto first = VoiceTransportPreparation::kNoPreemptionHook;
+        std::thread voice([&] { first = arbiter.PrepareVoiceTransport(); });
+        hook.WaitEntered();
+        // The probe already reads idle, but the first teardown has not returned yet.
+        RODAK_CHECK_FALSE(camera.load());
+        const auto second = arbiter.PrepareVoiceTransport();
+        hook.Release();
+        voice.join();
+
+        RODAK_CHECK(second == kInProgress);
+        RODAK_CHECK(first == VoiceTransportPreparation::kRemoteCameraStopped);
+        RODAK_CHECK_EQ(hook.overlaps.load(), 0);
+#ifndef RODAK_ARBITER_NEGATIVE_CONTROL
+        RODAK_CHECK(rodakos::NeedsDirectCameraStop(second));
+#endif
+    });
+}
+
+RODAK_TEST("resource arbiter refuses re-entry from its own hook and probe without waiting") {
+    RunWithDeadline("re-entrant preparation", [] {
+        ResourceArbiter arbiter;
+        bool camera = true;
+        int hook_calls = 0;
+        bool probe_reentered = false;
+        auto from_hook = VoiceTransportPreparation::kNoPreemptionHook;
+        auto from_probe = VoiceTransportPreparation::kNoPreemptionHook;
+        RODAK_CHECK(arbiter.RegisterProbe(kCamera, [&] {
+            // Re-enters once, so the old re-entrant implementation cannot recurse forever.
+            if (!probe_reentered) {
+                probe_reentered = true;
+                from_probe = arbiter.PrepareVoiceTransport();
+            }
+            return camera ? kCamera : 0;
+        }) == ProbeRegistration::kRegistered);
+        RODAK_CHECK(InstallHook(arbiter, [&] {
+            if (++hook_calls == 1) from_hook = arbiter.PrepareVoiceTransport();
+            camera = false;
+        }));
+        const auto outer = arbiter.PrepareVoiceTransport();
+        RODAK_CHECK(from_probe == kInProgress);
+        RODAK_CHECK(from_hook == kInProgress);
+        RODAK_CHECK_EQ(hook_calls, 1);
+        RODAK_CHECK(outer == VoiceTransportPreparation::kRemoteCameraStopped);
+    });
+}
+
+// TSan target: the hook is a mutable callable with plain state. Concurrent preparations must
+// be serialized by the arbiter, so no access here is a data race.
+RODAK_TEST("resource arbiter serializes a mutable hook target across voice threads") {
+    ResourceArbiter arbiter;
+    std::atomic<int> total{0};
+    RODAK_CHECK(InstallHook(arbiter, [count = 0, &total]() mutable {
+        ++count;
+        total.store(count, std::memory_order_relaxed);
+    }));
+    std::atomic<int> ran{0};
+    std::atomic<int> refused{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 2000; ++i) {
+                const auto result = arbiter.PrepareVoiceTransport();
+                if (result == VoiceTransportPreparation::kRemoteCameraUnverified) {
+                    ran.fetch_add(1);
+                } else if (result == kInProgress) {
+                    refused.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    RODAK_CHECK_EQ(ran.load() + refused.load(), 4 * 2000);
+    // Serialized increments are never lost, so the target saw exactly the calls that ran it.
+    RODAK_CHECK_EQ(total.load(), ran.load());
+}
+
+RODAK_TEST("resource arbiter never reports a resource its registration view lacks") {
+    RunWithDeadline("registration view", [] {
+        constexpr int kRounds = 2000;
+        int split_views = 0;
+        int rounds = 0;
+        for (; rounds < kRounds && split_views == 0; ++rounds) {
+            ResourceArbiter arbiter;
+            std::atomic<bool> start{false};
+            std::atomic<bool> stop{false};
+            // Traffic on the old arbiter lock delays the registered mask behind slot
+            // publication; the single registration word has no such gap to widen.
+            std::thread contender([&] {
+                while (!start.load()) {}
+                while (!stop.load()) (void)arbiter.RegisteredResources();
+            });
+            std::thread registrar([&] {
+                while (!start.load()) {}
+                (void)arbiter.RegisterProbe(kCamera, [] { return kCamera; });
+            });
+            start.store(true);
+            for (;;) {
+                const ResourceMask active = arbiter.ActiveResources(kCamera);
+                const ResourceMask registered = arbiter.RegisteredResources();
+                if (active != 0) {
+                    if ((registered & kCamera) == 0) ++split_views;
+                    break;
+                }
+            }
+            stop.store(true);
+            registrar.join();
+            contender.join();
+            RODAK_CHECK_EQ(arbiter.RegisteredResources(), kCamera);
+        }
+        if (split_views != 0) {
+            std::fprintf(stderr, "split registration view after %d rounds\n", rounds);
+        }
+        RODAK_CHECK_EQ(split_views, 0);
+    });
+}
+
+RODAK_TEST("resource arbiter refuses a second claim while the first is still registering") {
+    for (int round = 0; round < 200; ++round) {
+        ResourceArbiter arbiter;
+        std::atomic<bool> start{false};
+        std::atomic<int> registered{0};
+        std::atomic<int> overlaps{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&] {
+                while (!start.load()) {}
+                const auto result = arbiter.RegisterProbe(kCamera | kOta, [] { return kCamera; });
+                if (result == ProbeRegistration::kRegistered) registered.fetch_add(1);
+                if (result == ProbeRegistration::kOverlap) overlaps.fetch_add(1);
+            });
+        }
+        start.store(true);
+        for (auto& thread : threads) thread.join();
+        RODAK_CHECK_EQ(registered.load(), 1);
+        RODAK_CHECK_EQ(overlaps.load(), 3);
+        RODAK_CHECK_EQ(arbiter.RegisteredResources(), kCamera | kOta);
+        RODAK_CHECK_EQ(arbiter.ActiveResources(rodakos::kAllArbitratedResources), kCamera);
+    }
+}
+
+RODAK_TEST("resource arbiter prepares voice without allocating") {
+    ResourceArbiter arbiter;
+    bool camera = true;
+    RODAK_CHECK(arbiter.RegisterProbe(kCamera, [&camera] { return camera ? kCamera : 0; }) ==
+                ProbeRegistration::kRegistered);
+    RODAK_CHECK(InstallHook(arbiter, [&camera] { camera = false; }));
+    allocations = 0;
+    count_allocations = true;
+    const auto stopped = arbiter.PrepareVoiceTransport();
+    const auto idle = arbiter.PrepareVoiceTransport();
+    count_allocations = false;
+    RODAK_CHECK(stopped == VoiceTransportPreparation::kRemoteCameraStopped);
+    RODAK_CHECK(idle == VoiceTransportPreparation::kNothingToPreempt);
+    RODAK_CHECK_EQ(allocations, size_t{0});
+}
+
+RODAK_TEST("resource arbiter keeps the previous hook when installing a new one cannot allocate") {
+    ResourceArbiter arbiter;
+    int previous_calls = 0;
+    int replacement_calls = 0;
+    RODAK_CHECK(InstallHook(arbiter, [&previous_calls] { ++previous_calls; }));
+    ResourceArbiter::PreemptionHook replacement = [&replacement_calls] { ++replacement_calls; };
+    fail_next_allocation = true;
+    const bool installed = arbiter.SetRemoteCameraPreemptionHook(std::move(replacement));
+    const bool injected = !fail_next_allocation;
+    fail_next_allocation = false;
+    RODAK_CHECK(injected);
+    RODAK_CHECK_FALSE(installed);
+    RODAK_CHECK(arbiter.PrepareVoiceTransport() ==
+                VoiceTransportPreparation::kRemoteCameraUnverified);
+    RODAK_CHECK_EQ(previous_calls, 1);
+    RODAK_CHECK_EQ(replacement_calls, 0);
+}
+
+#ifndef RODAK_ARBITER_NEGATIVE_CONTROL
+RODAK_TEST("resource arbiter tells the wiring when to stop the Camera itself") {
+    using rodakos::NeedsDirectCameraStop;
+    RODAK_CHECK_FALSE(NeedsDirectCameraStop(VoiceTransportPreparation::kNothingToPreempt));
+    RODAK_CHECK_FALSE(NeedsDirectCameraStop(VoiceTransportPreparation::kRemoteCameraStopped));
+    RODAK_CHECK(NeedsDirectCameraStop(VoiceTransportPreparation::kRemoteCameraStillRunning));
+    RODAK_CHECK(NeedsDirectCameraStop(VoiceTransportPreparation::kRemoteCameraUnverified));
+    RODAK_CHECK(NeedsDirectCameraStop(VoiceTransportPreparation::kNoPreemptionHook));
+    RODAK_CHECK(NeedsDirectCameraStop(VoiceTransportPreparation::kPreparationInProgress));
+}
+#endif
 
 }  // namespace

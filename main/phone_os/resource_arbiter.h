@@ -74,7 +74,18 @@ enum class VoiceTransportPreparation : uint8_t {
     // No probe owns the Camera bit, so the hook ran blind and its effect cannot be confirmed.
     kRemoteCameraUnverified,
     kNoPreemptionHook,
+    // Another preparation, possibly the hook re-entering, owns the preemption right now. This
+    // call ran no probe or hook and returned at once, so the Camera may still be streaming.
+    kPreparationInProgress,
 };
+
+// Only these two results prove the stream is gone. Any other result leaves the caller to stop
+// the Camera itself, and that stop may block on the streaming service's own lock, outside the
+// arbiter, until a preemption still in progress elsewhere completes.
+constexpr bool NeedsDirectCameraStop(VoiceTransportPreparation result) {
+    return result != VoiceTransportPreparation::kNothingToPreempt &&
+           result != VoiceTransportPreparation::kRemoteCameraStopped;
+}
 
 enum class ProbeRegistration : uint8_t {
     kRegistered,
@@ -86,6 +97,17 @@ enum class ProbeRegistration : uint8_t {
 // state of its own: each owning service reports through one probe, so a stale counter can never
 // disagree with the service. Probes and hooks always run with the arbiter lock released, because
 // they take service locks that may in turn be held by code that queries the arbiter.
+//
+// Wiring (A3a) obligations, since the arbiter cannot enforce them itself:
+// - Check SetRemoteCameraPreemptionHook's result. On false no hook of the caller's is
+//   installed, so keep the legacy before-transport Camera stop instead of relying on the
+//   arbiter.
+// - In the voice before-transport callback, whenever NeedsDirectCameraStop(result) is true,
+//   call StopWebRtcCameraStream() directly, not gated on IsRunning(): the running flag can
+//   drop while another task's teardown is still releasing SRAM. The stop is idempotent and
+//   takes the stream operation lock, so it waits for a preemption running elsewhere. It must
+//   not run on a thread that is inside the hook, whose stop already holds that lock.
+// - Check UnprobedResources(...) is empty for both consumers once every probe is registered.
 class ResourceArbiter {
 public:
     using Probe = std::function<ResourceMask()>;
@@ -94,9 +116,11 @@ public:
     // Probes own disjoint, non-empty bit sets, so one slot per resource is always enough.
     static constexpr size_t kMaxProbes = kArbitratedResourceCount;
 
-    // Each resource bit has exactly one owner; a second claim is refused rather than merged.
-    // A probe's answer is masked to the bits it owns. Registration is serialized on its own
-    // lock, so a probe's constructor may query the arbiter but must not register again.
+    // Each resource bit has exactly one owner; a second claim is refused rather than merged,
+    // including a claim racing one that has not finished yet. A probe's answer is masked to the
+    // bits it owns. Registration takes no lock. Probes may run on several threads at once,
+    // because every busy gate polls on its own worker, so a probe must be safe to call
+    // concurrently with itself.
     ProbeRegistration RegisterProbe(ResourceMask owned, Probe probe);
 
     // Voice preempts the remote Camera stream without resuming it afterwards: a streaming
@@ -113,7 +137,8 @@ public:
     // the unset busy gate they replace, so the wiring step must check this is empty.
     ResourceMask UnprobedResources(ResourceConsumer consumer) const;
 
-    // Evaluates only probes that own a bit in `of_interest`.
+    // Evaluates only probes that own a bit in `of_interest`. A bit any query reports active is
+    // already in RegisteredResources(), because both read the same registration word.
     ResourceMask ActiveResources(ResourceMask of_interest) const;
     ResourceMask BusyReasons(ResourceConsumer consumer) const;
     // Stops at the first busy owner, in registration order, so idle owners further down are
@@ -122,6 +147,10 @@ public:
     // The returned gate refers to this arbiter, which must outlive every holder of the gate.
     std::function<bool()> GateFor(ResourceConsumer consumer) const;
 
+    // Single-flight and nonblocking: one call at a time probes the Camera and runs the hook,
+    // so the hook target never runs on two threads at once. A call that overlaps another,
+    // including one from inside the hook or a probe, returns kPreparationInProgress at once.
+    // It allocates nothing; probes and hooks are the caller's code and may.
     VoiceTransportPreparation PrepareVoiceTransport() const;
 
 private:
@@ -130,16 +159,29 @@ private:
         Probe probe;
     };
 
-    // Slots are append-only: a slot below the published count is never written again, so a
-    // query reads it without the lock and without copying the probe on every poll.
-    std::array<Slot, kMaxProbes> slots_;
-    std::atomic<size_t> published_{0};
-    std::mutex registration_mutex_;
+    // One word holds both the owned mask and which slots are readable, so a reader can never
+    // find a probe whose bits RegisteredResources() does not yet report, or the reverse.
+    static constexpr unsigned kReadyShift = 16;
+    static_assert(kAllArbitratedResources < (ResourceMask{1} << kReadyShift),
+                  "owned bits must fit below the ready-slot bits");
+    static_assert(kMaxProbes <= 32 - kReadyShift, "ready-slot bits must fit the word");
 
-    // Held only to read or swap plain words and shared handles; no callable is constructed,
-    // copied, run or destroyed under it.
+    // Evaluates the ready probes of one registration view that own a bit in `of_interest`.
+    ResourceMask ActiveIn(uint32_t view, ResourceMask of_interest) const;
+
+    // A slot is written once by the registration that claimed it, before its ready bit is set,
+    // and never again, so readers call its probe without a lock and without a copy.
+    std::array<Slot, kMaxProbes> slots_;
+    // Owned bits of claims, finished or not, and the next slot index above kReadyShift.
+    std::atomic<uint32_t> claims_{0};
+    // Owned bits and ready-slot bits of finished registrations.
+    std::atomic<uint32_t> view_{0};
+
+    mutable std::atomic<bool> preparing_{false};
+
+    // Held only to read or swap the shared handle; no callable is constructed, copied, run or
+    // destroyed under it.
     mutable std::mutex mutex_;
-    ResourceMask registered_ = 0;
     std::shared_ptr<const PreemptionHook> camera_preemption_;
 };
 
