@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 
 namespace rodakos {
@@ -94,13 +95,18 @@ public:
     static constexpr size_t kMaxProbes = kArbitratedResourceCount;
 
     // Each resource bit has exactly one owner; a second claim is refused rather than merged.
-    // A probe's answer is masked to the bits it owns.
+    // A probe's answer is masked to the bits it owns. Registration is serialized on its own
+    // lock, so a probe's constructor may query the arbiter but must not register again.
     ProbeRegistration RegisterProbe(ResourceMask owned, Probe probe);
 
     // Voice preempts the remote Camera stream without resuming it afterwards: a streaming
     // session leaves too little contiguous internal SRAM for the voice transport task, and a
     // resumed stream would need a fresh viewer request anyway. The hook must be idempotent.
-    void SetRemoteCameraPreemptionHook(PreemptionHook hook);
+    // The lock only swaps a shared handle, so a replaced hook's target is destroyed after the
+    // lock is released, possibly by a PrepareVoiceTransport call still running it. Each
+    // non-empty hook costs one allocation here, never on the voice path; when it fails the
+    // previous hook stays in place and this returns false.
+    bool SetRemoteCameraPreemptionHook(PreemptionHook hook);
 
     ResourceMask RegisteredResources() const;
     // Resources a consumer would yield to but nobody reports. Gates fail open on them, matching
@@ -128,10 +134,13 @@ private:
     // query reads it without the lock and without copying the probe on every poll.
     std::array<Slot, kMaxProbes> slots_;
     std::atomic<size_t> published_{0};
+    std::mutex registration_mutex_;
 
+    // Held only to read or swap plain words and shared handles; no callable is constructed,
+    // copied, run or destroyed under it.
     mutable std::mutex mutex_;
     ResourceMask registered_ = 0;
-    PreemptionHook camera_preemption_;
+    std::shared_ptr<const PreemptionHook> camera_preemption_;
 };
 
 }  // namespace rodakos

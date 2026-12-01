@@ -3,7 +3,15 @@
 #include "test_framework.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <memory>
+#include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -319,6 +327,154 @@ RODAK_TEST("resource arbiter answers consistently while owners change concurrent
     camera.store(true);
     RODAK_CHECK(arbiter.PrepareVoiceTransport() == VoiceTransportPreparation::kRemoteCameraStopped);
     RODAK_CHECK(hook_calls.load() >= 1);
+}
+
+// A callback that re-enters the arbiter while its lock is held self-deadlocks, which an
+// assertion cannot report. The scenario runs on its own thread and the process exits with 124
+// after a short bound, well before the CTest timeout; a stuck thread cannot be joined.
+template <typename Scenario>
+void RunWithDeadline(const char* name, Scenario scenario) {
+    std::mutex mutex;
+    std::condition_variable finished;
+    bool done = false;
+    std::exception_ptr failure;
+    std::thread worker([&] {
+        try {
+            scenario();
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        done = true;
+        finished.notify_one();
+    });
+    std::unique_lock<std::mutex> lock(mutex);
+    if (!finished.wait_for(lock, std::chrono::seconds(5), [&] { return done; })) {
+        std::fprintf(stderr, "[FAIL] %s: deadlocked re-entering the arbiter lock\n", name);
+        std::fflush(stderr);
+        std::_Exit(124);
+    }
+    lock.unlock();
+    worker.join();
+    if (failure) std::rethrow_exception(failure);
+}
+
+// The single install point for the lock-discipline regressions below, so the negative control
+// can rebuild them against the original void-returning API.
+template <typename Hook>
+bool InstallHook(ResourceArbiter& arbiter, Hook&& hook) {
+    return arbiter.SetRemoteCameraPreemptionHook(std::forward<Hook>(hook));
+}
+
+// Destroyed last by whoever drops the final shared_ptr, which then queries the arbiter.
+struct ReentrantRelease {
+    const ResourceArbiter* arbiter = nullptr;
+    std::atomic<int>* releases = nullptr;
+    ~ReentrantRelease() {
+        (void)arbiter->RegisteredResources();
+        releases->fetch_add(1);
+    }
+};
+
+RODAK_TEST("resource arbiter destroys a replaced hook target outside its lock") {
+    RunWithDeadline("replaced hook release", [] {
+        ResourceArbiter arbiter;
+        std::atomic<int> releases{0};
+        int calls = 0;
+        auto guard = std::make_shared<ReentrantRelease>();
+        guard->arbiter = &arbiter;
+        guard->releases = &releases;
+        RODAK_CHECK(InstallHook(arbiter, [guard, &calls] { ++calls; }));
+        guard.reset();
+        RODAK_CHECK_EQ(releases.load(), 0);
+        RODAK_CHECK(InstallHook(arbiter, [&calls] { calls += 10; }));
+        RODAK_CHECK_EQ(releases.load(), 1);
+        RODAK_CHECK(arbiter.PrepareVoiceTransport() ==
+                    VoiceTransportPreparation::kRemoteCameraUnverified);
+        RODAK_CHECK_EQ(calls, 10);
+    });
+}
+
+// Copying this callable queries the arbiter once armed, as a capture with a locking copy
+// constructor would.
+struct ReentrantCopyHook {
+    const ResourceArbiter* arbiter = nullptr;
+    std::shared_ptr<std::atomic<bool>> armed;
+    std::shared_ptr<std::atomic<int>> copies;
+    std::shared_ptr<std::atomic<int>> calls;
+    ReentrantCopyHook() = default;
+    ReentrantCopyHook(const ReentrantCopyHook& other)
+        : arbiter(other.arbiter), armed(other.armed), copies(other.copies), calls(other.calls) {
+        if (armed && armed->load()) {
+            (void)arbiter->RegisteredResources();
+            copies->fetch_add(1);
+        }
+    }
+    ReentrantCopyHook& operator=(const ReentrantCopyHook&) = delete;
+    void operator()() const { calls->fetch_add(1); }
+};
+
+RODAK_TEST("resource arbiter never copies a hook callable under its lock") {
+    RunWithDeadline("hook snapshot copy", [] {
+        ResourceArbiter arbiter;
+        ReentrantCopyHook hook;
+        hook.arbiter = &arbiter;
+        hook.armed = std::make_shared<std::atomic<bool>>(false);
+        hook.copies = std::make_shared<std::atomic<int>>(0);
+        hook.calls = std::make_shared<std::atomic<int>>(0);
+        const auto armed = hook.armed;
+        const auto copies = hook.copies;
+        const auto calls = hook.calls;
+        RODAK_CHECK(InstallHook(arbiter, hook));
+        armed->store(true);
+        RODAK_CHECK(arbiter.PrepareVoiceTransport() ==
+                    VoiceTransportPreparation::kRemoteCameraUnverified);
+        RODAK_CHECK(arbiter.PrepareVoiceTransport() ==
+                    VoiceTransportPreparation::kRemoteCameraUnverified);
+        RODAK_CHECK_EQ(calls->load(), 2);
+        // The snapshot shares the stored target, so the voice path copies no callable at all.
+        RODAK_CHECK_EQ(copies->load(), 0);
+    });
+}
+
+RODAK_TEST("resource arbiter keeps a running hook alive across a concurrent replacement") {
+    RunWithDeadline("concurrent hook replacement", [] {
+        ResourceArbiter arbiter;
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool entered = false;
+        bool release = false;
+        std::atomic<int> releases{0};
+        auto guard = std::make_shared<ReentrantRelease>();
+        guard->arbiter = &arbiter;
+        guard->releases = &releases;
+        RODAK_CHECK(InstallHook(arbiter, [guard, &mutex, &changed, &entered, &release] {
+            std::unique_lock<std::mutex> lock(mutex);
+            entered = true;
+            changed.notify_all();
+            changed.wait(lock, [&] { return release; });
+        }));
+        guard.reset();
+
+        auto result = VoiceTransportPreparation::kNoPreemptionHook;
+        std::thread voice([&] { result = arbiter.PrepareVoiceTransport(); });
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            changed.wait(lock, [&] { return entered; });
+        }
+        // The arbiter now holds the new hook and the voice thread the only handle to the old,
+        // which must survive until the call that is still running it returns.
+        RODAK_CHECK(InstallHook(arbiter, [] {}));
+        RODAK_CHECK_EQ(releases.load(), 0);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            release = true;
+        }
+        changed.notify_all();
+        voice.join();
+        RODAK_CHECK(result == VoiceTransportPreparation::kRemoteCameraUnverified);
+        RODAK_CHECK_EQ(releases.load(), 1);
+    });
 }
 
 }  // namespace
