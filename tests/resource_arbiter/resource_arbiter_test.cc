@@ -396,12 +396,23 @@ bool InstallHook(ResourceArbiter& arbiter, Hook&& hook) {
     return arbiter.SetRemoteCameraPreemptionHook(std::forward<Hook>(hook));
 }
 
-// Destroyed last by whoever drops the final shared_ptr, which then queries the arbiter.
+// Destroyed last by whoever drops the final shared_ptr, which then queries the arbiter. When
+// armed, it also re-enters the hook setter once, which takes the hook mutex, so a target
+// destroyed under that mutex self-deadlocks instead of passing.
 struct ReentrantRelease {
     const ResourceArbiter* arbiter = nullptr;
     std::atomic<int>* releases = nullptr;
+    ResourceArbiter* reinstall_into = nullptr;
+    ResourceArbiter::PreemptionHook reinstall;
+    std::atomic<int>* reinstalled = nullptr;
     ~ReentrantRelease() {
         (void)arbiter->RegisteredResources();
+        if (ResourceArbiter* target = reinstall_into) {
+            reinstall_into = nullptr;
+            if (target->SetRemoteCameraPreemptionHook(std::move(reinstall))) {
+                reinstalled->fetch_add(1);
+            }
+        }
         releases->fetch_add(1);
     }
 };
@@ -410,15 +421,21 @@ RODAK_TEST("resource arbiter destroys a replaced hook target outside its lock") 
     RunWithDeadline("replaced hook release", [] {
         ResourceArbiter arbiter;
         std::atomic<int> releases{0};
+        std::atomic<int> reinstalled{0};
         int calls = 0;
         auto guard = std::make_shared<ReentrantRelease>();
         guard->arbiter = &arbiter;
         guard->releases = &releases;
+        guard->reinstall_into = &arbiter;
+        guard->reinstall = [&calls] { calls += 10; };
+        guard->reinstalled = &reinstalled;
         RODAK_CHECK(InstallHook(arbiter, [guard, &calls] { ++calls; }));
         guard.reset();
         RODAK_CHECK_EQ(releases.load(), 0);
-        RODAK_CHECK(InstallHook(arbiter, [&calls] { calls += 10; }));
+        RODAK_CHECK(InstallHook(arbiter, [&calls] { calls += 100; }));
         RODAK_CHECK_EQ(releases.load(), 1);
+        // The old target's destructor replaced the hook just installed, from outside the lock.
+        RODAK_CHECK_EQ(reinstalled.load(), 1);
         RODAK_CHECK(arbiter.PrepareVoiceTransport() ==
                     VoiceTransportPreparation::kRemoteCameraUnverified);
         RODAK_CHECK_EQ(calls, 10);
@@ -595,8 +612,13 @@ RODAK_TEST("resource arbiter reports no success while another preemption is stil
         RODAK_CHECK(second == kInProgress);
         RODAK_CHECK(first == VoiceTransportPreparation::kRemoteCameraStopped);
         RODAK_CHECK_EQ(hook.overlaps.load(), 0);
-#ifndef RODAK_ARBITER_NEGATIVE_CONTROL
-        RODAK_CHECK(rodakos::NeedsDirectCameraStop(second));
+#if !defined(RODAK_ARBITER_NEGATIVE_CONTROL) && !defined(RODAK_ARBITER_REJECTED_CONTRACT)
+        // Overlap never licenses a stop from here or a transport open, in any context.
+        RODAK_CHECK(rodakos::NextVoiceTransportStep(second, rodakos::CameraStopContext::kUnproven) ==
+                    rodakos::VoiceTransportStep::kDeferWithoutTransport);
+        RODAK_CHECK(rodakos::NextVoiceTransportStep(second,
+                                                    rodakos::CameraStopContext::kStopCapable) ==
+                    rodakos::VoiceTransportStep::kDeferWithoutTransport);
 #endif
     });
 }
@@ -758,14 +780,274 @@ RODAK_TEST("resource arbiter keeps the previous hook when installing a new one c
 }
 
 #ifndef RODAK_ARBITER_NEGATIVE_CONTROL
-RODAK_TEST("resource arbiter tells the wiring when to stop the Camera itself") {
-    using rodakos::NeedsDirectCameraStop;
-    RODAK_CHECK_FALSE(NeedsDirectCameraStop(VoiceTransportPreparation::kNothingToPreempt));
-    RODAK_CHECK_FALSE(NeedsDirectCameraStop(VoiceTransportPreparation::kRemoteCameraStopped));
-    RODAK_CHECK(NeedsDirectCameraStop(VoiceTransportPreparation::kRemoteCameraStillRunning));
-    RODAK_CHECK(NeedsDirectCameraStop(VoiceTransportPreparation::kRemoteCameraUnverified));
-    RODAK_CHECK(NeedsDirectCameraStop(VoiceTransportPreparation::kNoPreemptionHook));
-    RODAK_CHECK(NeedsDirectCameraStop(VoiceTransportPreparation::kPreparationInProgress));
+#ifndef RODAK_ARBITER_REJECTED_CONTRACT
+RODAK_TEST("resource arbiter maps each observation to a step that never opens the transport alone") {
+    using rodakos::CameraStopContext;
+    using rodakos::NextVoiceTransportStep;
+    using rodakos::VoiceTransportStep;
+    constexpr VoiceTransportPreparation kUnconfirmed[] = {
+        VoiceTransportPreparation::kRemoteCameraStillRunning,
+        VoiceTransportPreparation::kRemoteCameraUnverified,
+        VoiceTransportPreparation::kNoPreemptionHook,
+    };
+    for (const auto result : kUnconfirmed) {
+        RODAK_CHECK(NextVoiceTransportStep(result, CameraStopContext::kStopCapable) ==
+                    VoiceTransportStep::kStopThenConfirmRetirement);
+        RODAK_CHECK(NextVoiceTransportStep(result, CameraStopContext::kUnproven) ==
+                    VoiceTransportStep::kDeferWithoutTransport);
+    }
+    for (const auto context : {CameraStopContext::kUnproven, CameraStopContext::kStopCapable}) {
+        // An idle observation still owes the retirement barrier and never stops anything.
+        RODAK_CHECK(NextVoiceTransportStep(VoiceTransportPreparation::kNothingToPreempt, context) ==
+                    VoiceTransportStep::kConfirmRetirement);
+        RODAK_CHECK(NextVoiceTransportStep(VoiceTransportPreparation::kRemoteCameraStopped,
+                                           context) == VoiceTransportStep::kConfirmRetirement);
+        // The rejected contract mapped this to a direct, blocking stop.
+        RODAK_CHECK(NextVoiceTransportStep(VoiceTransportPreparation::kPreparationInProgress,
+                                           context) == VoiceTransportStep::kDeferWithoutTransport);
+    }
+}
+#endif
+
+// The rejected be42cea directive, kept verbatim so the regressions below can show that the
+// same scenario drives it into the hazard the current contract avoids.
+constexpr bool RejectedNeedsDirectCameraStop(VoiceTransportPreparation result) {
+    return result != VoiceTransportPreparation::kNothingToPreempt &&
+           result != VoiceTransportPreparation::kRemoteCameraStopped;
+}
+
+// Models the remote Camera behind StopWebRtcCameraStream: a nonrecursive operation lock held
+// for the whole stop, a running flag that drops during native cleanup, and a peer task whose
+// retirement is only joined afterwards. Acquiring the held operation lock is recorded rather
+// than performed, because in the service it waits for a holder that is waiting for us.
+struct StreamModel {
+    std::atomic<bool> operation_held{false};
+    std::atomic<bool> running{false};
+    std::atomic<bool> retired{true};
+    std::atomic<int> blocked_stops{0};
+    std::atomic<int> direct_stops{0};
+    std::atomic<int> transport_opens{0};
+    std::atomic<int> unretired_opens{0};
+
+    void Start() {
+        retired.store(false);
+        running.store(true);
+    }
+    bool DirectStop() {
+        if (operation_held.exchange(true)) {
+            blocked_stops.fetch_add(1);
+            return false;
+        }
+        direct_stops.fetch_add(1);
+        running.store(false);
+        retired.store(true);
+        operation_held.store(false);
+        return true;
+    }
+    // The hook's own stop: `while_stopping` runs between native cleanup and the retirement
+    // join, as a re-entrant callback or a task the stop joins would.
+    template <typename Body>
+    void HookStop(Body&& while_stopping) {
+        RODAK_CHECK_FALSE(operation_held.exchange(true));
+        running.store(false);
+        while_stopping();
+        retired.store(true);
+        operation_held.store(false);
+    }
+    bool RetirementConfirmed() const { return !running.load() && retired.load(); }
+    void OpenTransport() {
+        transport_opens.fetch_add(1);
+        if (!retired.load()) unretired_opens.fetch_add(1);
+    }
+};
+
+enum class Wiring : uint8_t { kContract, kRejected };
+
+struct VoiceStart {
+    VoiceTransportPreparation result;
+    bool opened;
+};
+
+// A voice start's before-transport step. `between` runs after the arbiter answered and before
+// the barrier, where a viewer could start the Camera again.
+template <typename Between>
+VoiceStart StartVoice(const ResourceArbiter& arbiter, StreamModel& stream,
+                      [[maybe_unused]] bool stop_capable, Wiring wiring, Between&& between) {
+    const auto result = arbiter.PrepareVoiceTransport();
+#ifdef RODAK_ARBITER_REJECTED_CONTRACT
+    // Control build against be42cea: its header is the contract, so run what it prescribed.
+    wiring = Wiring::kRejected;
+    RODAK_CHECK(rodakos::NeedsDirectCameraStop(result) == RejectedNeedsDirectCameraStop(result));
+#endif
+    if (wiring == Wiring::kRejected) {
+        if (RejectedNeedsDirectCameraStop(result) && !stream.DirectStop()) return {result, false};
+        between();
+        stream.OpenTransport();
+        return {result, true};
+    }
+#ifndef RODAK_ARBITER_REJECTED_CONTRACT
+    using rodakos::VoiceTransportStep;
+    const auto step = rodakos::NextVoiceTransportStep(
+        result, stop_capable ? rodakos::CameraStopContext::kStopCapable
+                             : rodakos::CameraStopContext::kUnproven);
+    if (step == VoiceTransportStep::kDeferWithoutTransport) return {result, false};
+    if (step == VoiceTransportStep::kStopThenConfirmRetirement && !stream.DirectStop()) {
+        return {result, false};
+    }
+    between();
+    if (!stream.RetirementConfirmed()) return {result, false};
+    stream.OpenTransport();
+    return {result, true};
+#else
+    return {result, false};
+#endif
+}
+
+VoiceStart StartVoice(const ResourceArbiter& arbiter, StreamModel& stream, bool stop_capable,
+                      Wiring wiring) {
+    return StartVoice(arbiter, stream, stop_capable, wiring, [] {});
+}
+
+struct NestedRun {
+    VoiceStart outer;
+    VoiceStart nested;
+    int blocked_stops;
+    int transport_opens;
+    int unretired_opens;
+};
+
+// The hook stops the Camera, and while that stop still holds the operation lock a voice start
+// runs inside it: on the hook's own thread, or on a peer task the stop joins.
+NestedRun RunNestedVoiceStart(Wiring wiring, bool nested_claims_stop_capable, bool on_peer_task) {
+    ResourceArbiter arbiter;
+    StreamModel stream;
+    stream.Start();
+    RODAK_CHECK(arbiter.RegisterProbe(kCamera, [&stream] {
+        return stream.running.load() ? kCamera : 0;
+    }) == ProbeRegistration::kRegistered);
+    VoiceStart nested{VoiceTransportPreparation::kNoPreemptionHook, false};
+    RODAK_CHECK(InstallHook(arbiter, [&] {
+        stream.HookStop([&] {
+            const auto voice = [&] {
+                nested = StartVoice(arbiter, stream, nested_claims_stop_capable, wiring);
+            };
+            if (on_peer_task) {
+                std::thread peer(voice);
+                peer.join();
+            } else {
+                voice();
+            }
+        });
+    }));
+    const auto outer = StartVoice(arbiter, stream, true, wiring);
+    return {outer, nested, stream.blocked_stops.load(), stream.transport_opens.load(),
+            stream.unretired_opens.load()};
+}
+
+RODAK_TEST("resource arbiter never lets a nested voice start stop the Camera it is inside") {
+    RunWithDeadline("nested voice start", [] {
+        for (const bool on_peer_task : {false, true}) {
+            // Even a nested caller that wrongly claims a stop-capable context must defer.
+            for (const bool claims_stop_capable : {false, true}) {
+                const auto run = RunNestedVoiceStart(Wiring::kContract, claims_stop_capable,
+                                                     on_peer_task);
+                RODAK_CHECK(run.nested.result == kInProgress);
+                RODAK_CHECK_FALSE(run.nested.opened);
+                RODAK_CHECK_EQ(run.blocked_stops, 0);
+                RODAK_CHECK(run.outer.result == VoiceTransportPreparation::kRemoteCameraStopped);
+                RODAK_CHECK(run.outer.opened);
+                RODAK_CHECK_EQ(run.transport_opens, 1);
+                RODAK_CHECK_EQ(run.unretired_opens, 0);
+            }
+            // The rejected directive reaches the operation lock the stop still holds, which in
+            // the service never returns.
+            const auto rejected = RunNestedVoiceStart(Wiring::kRejected, true, on_peer_task);
+            RODAK_CHECK(rejected.nested.result == kInProgress);
+            RODAK_CHECK(RejectedNeedsDirectCameraStop(rejected.nested.result));
+            RODAK_CHECK_EQ(rejected.blocked_stops, 1);
+        }
+    });
+}
+
+// An MQTT or peer-initiated teardown that does not own the arbiter flight: native cleanup has
+// cleared the running flag, but the peer task's retirement has not been joined.
+RODAK_TEST("resource arbiter treats a cleared running flag as no proof of Camera retirement") {
+    for (const auto wiring : {Wiring::kContract, Wiring::kRejected}) {
+        ResourceArbiter arbiter;
+        StreamModel stream;
+        stream.Start();
+        int hook_calls = 0;
+        RODAK_CHECK(arbiter.RegisterProbe(kCamera, [&stream] {
+            return stream.running.load() ? kCamera : 0;
+        }) == ProbeRegistration::kRegistered);
+        RODAK_CHECK(InstallHook(arbiter, [&hook_calls] { ++hook_calls; }));
+        stream.running.store(false);
+
+        const auto start = StartVoice(arbiter, stream, true, wiring);
+        RODAK_CHECK(start.result == VoiceTransportPreparation::kNothingToPreempt);
+        RODAK_CHECK_EQ(hook_calls, 0);
+        if (wiring == Wiring::kRejected) {
+            // The rejected contract read this observation as proof and opened the transport
+            // while the peer task still held its SRAM.
+            RODAK_CHECK_FALSE(RejectedNeedsDirectCameraStop(start.result));
+            RODAK_CHECK(start.opened);
+            RODAK_CHECK_EQ(stream.unretired_opens.load(), 1);
+            continue;
+        }
+        RODAK_CHECK_FALSE(start.opened);
+        RODAK_CHECK_EQ(stream.transport_opens.load(), 0);
+        RODAK_CHECK_EQ(stream.direct_stops.load(), 0);
+
+        stream.retired.store(true);
+        const auto retried = StartVoice(arbiter, stream, true, wiring);
+        RODAK_CHECK(retried.result == VoiceTransportPreparation::kNothingToPreempt);
+        RODAK_CHECK(retried.opened);
+        RODAK_CHECK_EQ(stream.unretired_opens.load(), 0);
+    }
+}
+
+RODAK_TEST("resource arbiter treats a returned hook as no proof of Camera retirement") {
+    for (const auto wiring : {Wiring::kContract, Wiring::kRejected}) {
+        ResourceArbiter arbiter;
+        StreamModel stream;
+        stream.Start();
+        RODAK_CHECK(arbiter.RegisterProbe(kCamera, [&stream] {
+            return stream.running.load() ? kCamera : 0;
+        }) == ProbeRegistration::kRegistered);
+        // Native cleanup only: the hook returns while a trampoline still owns the retirement.
+        RODAK_CHECK(InstallHook(arbiter, [&stream] { stream.running.store(false); }));
+
+        const auto start = StartVoice(arbiter, stream, true, wiring);
+        RODAK_CHECK(start.result == VoiceTransportPreparation::kRemoteCameraStopped);
+        if (wiring == Wiring::kRejected) {
+            RODAK_CHECK(start.opened);
+            RODAK_CHECK_EQ(stream.unretired_opens.load(), 1);
+            continue;
+        }
+        RODAK_CHECK_FALSE(start.opened);
+        RODAK_CHECK_EQ(stream.transport_opens.load(), 0);
+    }
+}
+
+RODAK_TEST("resource arbiter treats an idle observation as no reservation against a new Camera") {
+    for (const auto wiring : {Wiring::kContract, Wiring::kRejected}) {
+        ResourceArbiter arbiter;
+        StreamModel stream;
+        RODAK_CHECK(arbiter.RegisterProbe(kCamera, [&stream] {
+            return stream.running.load() ? kCamera : 0;
+        }) == ProbeRegistration::kRegistered);
+        RODAK_CHECK(InstallHook(arbiter, [] {}));
+        // A viewer starts the stream after the probe read idle.
+        const auto start = StartVoice(arbiter, stream, true, wiring, [&stream] { stream.Start(); });
+        RODAK_CHECK(start.result == VoiceTransportPreparation::kNothingToPreempt);
+        if (wiring == Wiring::kRejected) {
+            RODAK_CHECK(start.opened);
+            RODAK_CHECK_EQ(stream.unretired_opens.load(), 1);
+            continue;
+        }
+        RODAK_CHECK_FALSE(start.opened);
+        RODAK_CHECK_EQ(stream.transport_opens.load(), 0);
+    }
 }
 #endif
 

@@ -67,24 +67,65 @@ constexpr ResourceMask VoiceSessionMask(bool focus_active, bool transport_active
            (recorder_active ? ResourceBit(ArbitratedResource::kVoiceRecorder) : 0);
 }
 
+// Every result is an observation of one moment, never a permission. None of them proves the
+// Camera's native retirement, and none reserves the Camera against a viewer starting it again
+// right after the probe ran.
 enum class VoiceTransportPreparation : uint8_t {
+    // The Camera probe read idle.
     kNothingToPreempt,
+    // The hook returned and the probe then read idle.
     kRemoteCameraStopped,
     kRemoteCameraStillRunning,
     // No probe owns the Camera bit, so the hook ran blind and its effect cannot be confirmed.
     kRemoteCameraUnverified,
     kNoPreemptionHook,
-    // Another preparation, possibly the hook re-entering, owns the preemption right now. This
-    // call ran no probe or hook and returned at once, so the Camera may still be streaming.
+    // Another preparation owns the preemption right now: an overlapping voice start, or this
+    // call re-entered from inside the hook, a probe, or a task the hook's stop is joining. No
+    // probe or hook ran and the call returned at once, so the Camera may still be streaming and
+    // its stop may hold locks this thread needs.
     kPreparationInProgress,
 };
 
-// Only these two results prove the stream is gone. Any other result leaves the caller to stop
-// the Camera itself, and that stop may block on the streaming service's own lock, outside the
-// arbiter, until a preemption still in progress elsewhere completes.
-constexpr bool NeedsDirectCameraStop(VoiceTransportPreparation result) {
-    return result != VoiceTransportPreparation::kNothingToPreempt &&
-           result != VoiceTransportPreparation::kRemoteCameraStopped;
+// Where the voice start runs relative to the Camera's stop path. Only the caller can know.
+enum class CameraStopContext : uint8_t {
+    // Anything not proven stop-capable, including the hook's own thread, a probe, and any task
+    // the Camera stop joins or waits for.
+    kUnproven,
+    // Proven by construction: not inside the hook or a probe, not a task the Camera stop joins
+    // or waits for, and holding no lock that stop path takes.
+    kStopCapable,
+};
+
+enum class VoiceTransportStep : uint8_t {
+    // Fail or defer this voice start. Do not open the transport, do not wait for the
+    // preparation in flight, and do not stop the Camera from here.
+    kDeferWithoutTransport,
+    // The Camera may still stream. Stop it synchronously here, then pass the retirement barrier
+    // before opening the transport.
+    kStopThenConfirmRetirement,
+    // The probe read idle. Open the transport only once the retirement barrier passes.
+    kConfirmRetirement,
+};
+
+// No step opens the transport on the arbiter's word alone. An overlapping or re-entrant call
+// always defers, whatever the context claims: the flight it collided with may be the very stop
+// a direct stop here would wait for.
+constexpr VoiceTransportStep NextVoiceTransportStep(VoiceTransportPreparation result,
+                                                    CameraStopContext context) {
+    switch (result) {
+        case VoiceTransportPreparation::kNothingToPreempt:
+        case VoiceTransportPreparation::kRemoteCameraStopped:
+            return VoiceTransportStep::kConfirmRetirement;
+        case VoiceTransportPreparation::kRemoteCameraStillRunning:
+        case VoiceTransportPreparation::kRemoteCameraUnverified:
+        case VoiceTransportPreparation::kNoPreemptionHook:
+            return context == CameraStopContext::kStopCapable
+                       ? VoiceTransportStep::kStopThenConfirmRetirement
+                       : VoiceTransportStep::kDeferWithoutTransport;
+        case VoiceTransportPreparation::kPreparationInProgress:
+            break;
+    }
+    return VoiceTransportStep::kDeferWithoutTransport;
 }
 
 enum class ProbeRegistration : uint8_t {
@@ -99,14 +140,27 @@ enum class ProbeRegistration : uint8_t {
 // they take service locks that may in turn be held by code that queries the arbiter.
 //
 // Wiring (A3a) obligations, since the arbiter cannot enforce them itself:
-// - Check SetRemoteCameraPreemptionHook's result. On false no hook of the caller's is
-//   installed, so keep the legacy before-transport Camera stop instead of relying on the
-//   arbiter.
-// - In the voice before-transport callback, whenever NeedsDirectCameraStop(result) is true,
-//   call StopWebRtcCameraStream() directly, not gated on IsRunning(): the running flag can
-//   drop while another task's teardown is still releasing SRAM. The stop is idempotent and
-//   takes the stream operation lock, so it waits for a preemption running elsewhere. It must
-//   not run on a thread that is inside the hook, whose stop already holds that lock.
+// - Act on NextVoiceTransportStep(result, context), never on the result alone. Report
+//   kStopCapable only when proven by construction; a guard like the voice service's
+//   start-in-progress flag can be part of that proof but is not one by itself.
+// - kDeferWithoutTransport must reach both voice-start paths as a failed or deferred start.
+//   Returning early from a void before-transport callback is not that: the interaction is
+//   still current and the transport would open anyway.
+// - Retirement barrier: open the transport only once the Camera's native retirement is
+//   confirmed, meaning its peer task has been joined and that task's SRAM released. Either the
+//   registered Camera probe keeps reporting the bit until that retirement completes, or the
+//   caller joins it synchronously from a stop-capable context. A probe that only reads the
+//   running flag, a hook that has returned, or IsRunning() == false is not confirmation,
+//   because the stream service drops its running flag in native cleanup before the retirement
+//   is joined. If the barrier cannot be confirmed, defer without the transport.
+// - The window between the probe and the transport open is the wiring's own: nothing here
+//   stops a viewer from starting the Camera again in it.
+// - Check SetRemoteCameraPreemptionHook's result. On false, or if forming the PreemptionHook
+//   argument throws first, no hook of the caller's is installed: keep the legacy
+//   before-transport Camera stop and its retirement wait. If that legacy path cannot finish
+//   safely from the voice context, fail the start rather than continue unconfirmed. Pass a
+//   function pointer or capture-free lambda: libstdc++ stores either inside std::function, so
+//   forming the argument cannot fail before the setter can report it.
 // - Check UnprobedResources(...) is empty for both consumers once every probe is registered.
 class ResourceArbiter {
 public:
@@ -149,8 +203,9 @@ public:
 
     // Single-flight and nonblocking: one call at a time probes the Camera and runs the hook,
     // so the hook target never runs on two threads at once. A call that overlaps another,
-    // including one from inside the hook or a probe, returns kPreparationInProgress at once.
-    // It allocates nothing; probes and hooks are the caller's code and may.
+    // including one from inside the hook or a probe, returns kPreparationInProgress at once,
+    // which only ever means to defer. It allocates nothing; probes and hooks are the caller's
+    // code and may.
     VoiceTransportPreparation PrepareVoiceTransport() const;
 
 private:
