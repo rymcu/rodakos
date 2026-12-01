@@ -1,37 +1,6 @@
 #include "phone_os/resource_arbiter.h"
 
-#include <new>
-#include <utility>
-
 namespace rodakos {
-
-namespace {
-
-constexpr ResourceMask kCamera = ResourceBit(ArbitratedResource::kRemoteCameraStream);
-
-class PreparationFlight {
-public:
-    explicit PreparationFlight(std::atomic<bool>& busy) : busy_(busy) {
-        bool expected = false;
-        // Acquire pairs with the release below, so each hook run happens after the previous
-        // one finished and a mutable hook target is never touched by two threads at once.
-        owner_ = busy_.compare_exchange_strong(expected, true, std::memory_order_acquire,
-                                               std::memory_order_relaxed);
-    }
-    ~PreparationFlight() {
-        if (owner_) busy_.store(false, std::memory_order_release);
-    }
-    PreparationFlight(const PreparationFlight&) = delete;
-    PreparationFlight& operator=(const PreparationFlight&) = delete;
-
-    bool owner() const { return owner_; }
-
-private:
-    std::atomic<bool>& busy_;
-    bool owner_ = false;
-};
-
-}  // namespace
 
 ProbeRegistration ResourceArbiter::RegisterProbe(ResourceMask owned, Probe probe) {
     if (owned == 0 || (owned & ~kAllArbitratedResources) != 0 || !probe) {
@@ -54,23 +23,6 @@ ProbeRegistration ResourceArbiter::RegisterProbe(ResourceMask owned, Probe probe
     slots_[index].probe.swap(probe);
     view_.fetch_or(owned | (uint32_t{1} << (kReadyShift + index)), std::memory_order_release);
     return ProbeRegistration::kRegistered;
-}
-
-bool ResourceArbiter::SetRemoteCameraPreemptionHook(PreemptionHook hook) {
-    std::shared_ptr<const PreemptionHook> replaced;
-    if (hook) {
-        try {
-            replaced = std::make_shared<const PreemptionHook>(std::move(hook));
-        } catch (const std::bad_alloc&) {
-            return false;
-        }
-    }
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        camera_preemption_.swap(replaced);
-    }
-    // `replaced` now holds the previous hook; its target may be destroyed here, after unlock.
-    return true;
 }
 
 ResourceMask ResourceArbiter::RegisteredResources() const {
@@ -114,33 +66,6 @@ bool ResourceArbiter::IsBusyFor(ResourceConsumer consumer) const {
 
 std::function<bool()> ResourceArbiter::GateFor(ResourceConsumer consumer) const {
     return [this, consumer]() { return IsBusyFor(consumer); };
-}
-
-VoiceTransportPreparation ResourceArbiter::PrepareVoiceTransport() const {
-    // Waiting here could deadlock a hook that re-enters, and a second runner would race the
-    // first on one target or report a stream as gone while its teardown is still running.
-    const PreparationFlight flight(preparing_);
-    if (!flight.owner()) return VoiceTransportPreparation::kPreparationInProgress;
-
-    const uint32_t view = view_.load(std::memory_order_acquire);
-    if ((view & kCamera) != 0 && ActiveIn(view, kCamera) == 0) {
-        return VoiceTransportPreparation::kNothingToPreempt;
-    }
-    std::shared_ptr<const PreemptionHook> hook;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        hook = camera_preemption_;
-    }
-    if (!hook) return VoiceTransportPreparation::kNoPreemptionHook;
-    (*hook)();
-    // A concurrent replacement may leave this snapshot as the last owner; drop it before the
-    // probe below so the old target is destroyed here, still outside the lock.
-    hook.reset();
-    // A Camera probe registered while the hook ran can confirm the outcome after all.
-    const uint32_t after = view_.load(std::memory_order_acquire);
-    if ((after & kCamera) == 0) return VoiceTransportPreparation::kRemoteCameraUnverified;
-    return ActiveIn(after, kCamera) == 0 ? VoiceTransportPreparation::kRemoteCameraStopped
-                                         : VoiceTransportPreparation::kRemoteCameraStillRunning;
 }
 
 }  // namespace rodakos
