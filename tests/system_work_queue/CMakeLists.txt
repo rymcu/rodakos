@@ -29,9 +29,9 @@ target_link_libraries(rodakos_system_work_queue_tests PRIVATE rodakos_task_retir
 target_link_options(rodakos_system_work_queue_tests PRIVATE
     "-Wl,--wrap=xTaskCreatePinnedToCoreWithCaps" "-Wl,--wrap=xTaskNotifyGive")
 
-foreach(scenario start_config lanes capacity admission start_failure semaphore_failure
+foreach(scenario start_config lanes capacity admission start_failure lwip_tls
         stop_drain stop_cancel cancel_tag worker_calls delayed poster_race
-        concurrent_drain concurrent_cancel)
+        concurrent_drain concurrent_cancel discard_inflight stop_reentry drain_tick)
     add_test(NAME system_work_queue_${scenario} COMMAND rodakos_system_work_queue_tests ${scenario})
     set_tests_properties(system_work_queue_${scenario} PROPERTIES TIMEOUT 30)
 endforeach()

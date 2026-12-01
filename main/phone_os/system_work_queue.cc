@@ -42,9 +42,12 @@ SystemWorkQueue::~SystemWorkQueue() {
     {
         QueueLock lock;
         // A lane cannot join itself; destroying the queue there would free its stack.
-        Require(!IsLaneTaskLocked(xTaskGetCurrentTaskHandle()));
+        // A discard callback still uses the slot that it would free.
+        const TaskHandle_t current = xTaskGetCurrentTaskHandle();
+        Require(!IsLaneTaskLocked(current) && !IsDiscarderLocked(current));
     }
-    Stop(WorkStopMode::kCancel);
+    // False here means another Stop still uses this object.
+    Require(Stop(WorkStopMode::kCancel));
 }
 
 bool SystemWorkQueue::Start(const SystemWorkQueueConfig& config) {
@@ -68,7 +71,7 @@ bool SystemWorkQueue::Start(const SystemWorkQueueConfig& config) {
     if (!started) {
         {
             QueueLock lock;
-            state_ = State::kStopping;
+            state_ = State::kAborting;
         }
         StopLanes();
         {
@@ -99,8 +102,6 @@ bool SystemWorkQueue::StartLane(WorkLane id, uint32_t stack_bytes, uint32_t caps
         lane.handle = nullptr;
         lane.running = false;
         lane.running_tag = nullptr;
-        lane.ready = false;
-        lane.failed = false;
         lane.stack_min_free = UINT32_MAX;
     }
     lane.ticket = ReserveTaskRetirement(retirement_, LaneEntry, &lane);
@@ -115,27 +116,12 @@ bool SystemWorkQueue::StartLane(WorkLane id, uint32_t stack_bytes, uint32_t caps
         return false;
     }
     {
+        // The lane body starts only after publication, so it cannot clear this first.
         QueueLock lock;
-        // A lane that already failed cleared its handle; the pump may free it now.
-        if (!lane.failed) lane.handle = handle;
+        lane.handle = handle;
     }
     PublishTaskRetirement(lane.ticket, handle);
-    // The lane reports after taking its LwIP semaphore, so Start can fail closed on
-    // OOM instead of leaving a lane that would allocate on its first socket.
-    for (;;) {
-        {
-            QueueLock lock;
-            if (lane.ready) return true;
-            if (lane.failed) {
-            lane.handle = nullptr;
-            break;
-        }
-        }
-        vTaskDelay(1);
-    }
-    lane.ticket.Join();
-    lane.ticket.Reset();
-    return false;
+    return true;
 }
 
 void SystemWorkQueue::LaneEntry(void* context) {
@@ -144,27 +130,14 @@ void SystemWorkQueue::LaneEntry(void* context) {
 }
 
 void SystemWorkQueue::RunLane(Lane& lane) {
-    bool usable = true;
-#if LWIP_NETCONN_SEM_PER_THREAD
-    // netconn_thread_init() asserts on OOM; the getter reports it instead. Taking the
-    // semaphore now keeps a later socket from splitting fragmented internal RAM.
-    if (lane.id == WorkLane::kInternal) usable = LWIP_NETCONN_THREAD_SEM_GET() != nullptr;
-    if (!usable) ESP_LOGE(TAG, "LwIP thread semaphore unavailable for the internal lane");
-#endif
-    {
-        QueueLock lock;
-        lane.ready = usable;
-        lane.failed = !usable;
-        if (!usable) lane.handle = nullptr;
-    }
-    while (usable) {
+    for (;;) {
         WorkItem item;
         bool have_item = false;
         TickType_t wait = portMAX_DELAY;
-        const TickType_t now = xTaskGetTickCount();
         {
             QueueLock lock;
-            const int index = PickLocked(lane.id, now, wait);
+            // Sampled under the lock so that preemption cannot age it before the pick.
+            const int index = PickLocked(lane.id, xTaskGetTickCount(), wait);
             if (index >= 0) {
                 Slot& slot = slots_[index];
                 item = slot.item;
@@ -174,7 +147,7 @@ void SystemWorkQueue::RunLane(Lane& lane) {
                 slot = {};
                 --pending_;
                 have_item = true;
-            } else if (state_ == State::kStopping) {
+            } else if (IsClosingLocked()) {
                 // A notifier holds a bare handle until it leaves posters_in_flight_.
                 // Exiting earlier would let the permanent pump free this TCB first.
                 if (!HasLiveLocked(lane.id) && posters_in_flight_ == 0) {
@@ -202,9 +175,14 @@ void SystemWorkQueue::RunLane(Lane& lane) {
         if (stack_free < lane.stack_min_free) lane.stack_min_free = stack_free;
     }
 #if LWIP_NETCONN_SEM_PER_THREAD
-    // The semaphore is per-thread TLS, so only this task can free it. Cleanup without
-    // one would call the allocating getter again and then compare a null semaphore.
-    if (usable && lane.id == WorkLane::kInternal) netconn_thread_cleanup();
+#ifndef LWIP_NETCONN_THREAD_SEM_FREE
+#error "LWIP_NETCONN_THREAD_SEM_FREE is required to release a lane's LwIP semaphore"
+#endif
+    // The semaphore is per-thread TLS, so only this task can free it. On ESP-IDF
+    // 6.0.2 the macro is sys_thread_sem_deinit(): it frees only a registered
+    // semaphore and allocates nothing. netconn_thread_cleanup() would first call the
+    // allocating getter on a lane that never used LwIP.
+    LWIP_NETCONN_THREAD_SEM_FREE();
 #endif
 }
 
@@ -224,7 +202,6 @@ PostResult SystemWorkQueue::Enqueue(WorkLane lane, const WorkItem& item, TickTyp
         (lane != WorkLane::kInternal && lane != WorkLane::kOrdinary)) {
         return PostResult::kInvalid;
     }
-    const TickType_t now = xTaskGetTickCount();
     TaskHandle_t worker = nullptr;
     {
         QueueLock lock;
@@ -242,7 +219,17 @@ PostResult SystemWorkQueue::Enqueue(WorkLane lane, const WorkItem& item, TickTyp
             ++rejected_full_;
             return PostResult::kFull;
         }
-        *free_slot = {item, tag, now + delay, next_sequence_++, target, true, delay != 0, false};
+        Slot& slot = *free_slot;
+        slot = {};
+        slot.item = item;
+        slot.tag = tag;
+        // portTICK_TYPE_IS_ATOMIC is 1 on Xtensa, so this read takes no lock and is
+        // valid here. It dates the item at its admission.
+        slot.due = xTaskGetTickCount() + delay;
+        slot.sequence = next_sequence_++;
+        slot.lane = target;
+        slot.used = true;
+        slot.delayed = delay != 0;
         if (++pending_ > pending_high_water_) pending_high_water_ = pending_;
         // The lane cannot return while this count is nonzero, so the handle stays
         // valid for the notification below even though it is sent without the lock.
@@ -259,7 +246,7 @@ int SystemWorkQueue::PickLocked(WorkLane lane, TickType_t now, TickType_t& wait)
     int best = -1;
     for (size_t index = 0; index < kCapacity; ++index) {
         const Slot& slot = slots_[index];
-        if (!slot.used || slot.doomed || slot.lane != lane) continue;
+        if (!slot.used || slot.doomed || slot.discarding || slot.lane != lane) continue;
         if (slot.delayed && IsBefore(now, slot.due)) {
             const TickType_t remaining = slot.due - now;
             if (remaining < wait) wait = remaining;
@@ -274,7 +261,7 @@ int SystemWorkQueue::PickLocked(WorkLane lane, TickType_t now, TickType_t& wait)
 
 bool SystemWorkQueue::HasLiveLocked(WorkLane lane) const {
     for (const auto& slot : slots_) {
-        if (slot.used && !slot.doomed && slot.lane == lane) return true;
+        if (slot.used && !slot.doomed && !slot.discarding && slot.lane == lane) return true;
     }
     return false;
 }
@@ -286,37 +273,87 @@ bool SystemWorkQueue::IsLaneTaskLocked(TaskHandle_t task) const {
     return false;
 }
 
+bool SystemWorkQueue::IsDiscarderLocked(TaskHandle_t task) const {
+    for (const auto& slot : slots_) {
+        if (slot.used && slot.discarding && slot.discarder == task) return true;
+    }
+    return false;
+}
+
+bool SystemWorkQueue::HasDiscardLocked() const {
+    for (const auto& slot : slots_) {
+        if (slot.used && slot.discarding) return true;
+    }
+    return false;
+}
+
+bool SystemWorkQueue::IsClosingLocked() const {
+    return state_ == State::kStopping || state_ == State::kAborting;
+}
+
+WorkItem SystemWorkQueue::ClaimLocked(Slot& slot, TaskHandle_t discarder) {
+    slot.discarding = true;
+    slot.discarder = discarder;
+    --pending_;
+    return slot.item;
+}
+
+void SystemWorkQueue::FinishDiscard(size_t index, const WorkItem& item) {
+    if (item.discard != nullptr) item.discard(item.context);
+    QueueLock lock;
+    slots_[index] = {};
+    ++discarded_;
+}
+
 size_t SystemWorkQueue::Cancel(const void* tag) {
     if (tag == nullptr) return 0;
+    const TaskHandle_t current = xTaskGetCurrentTaskHandle();
     size_t cancelled = 0;
+    uint32_t limit = 0;
+    {
+        QueueLock lock;
+        limit = next_sequence_;
+    }
+    uint32_t serials[kLaneCount] = {};
+    // Same-tag discards that other tasks had in flight, by slot and sequence.
+    bool watched[kCapacity] = {};
+    uint32_t sequences[kCapacity] = {};
     for (;;) {
         WorkItem item;
+        size_t claimed = kCapacity;
         {
             QueueLock lock;
-            Slot* found = nullptr;
-            for (auto& slot : slots_) {
-                if (slot.used && slot.tag == tag) {
-                    found = &slot;
+            for (size_t index = 0; index < kCapacity; ++index) {
+                const Slot& slot = slots_[index];
+                // A discard callback that posts with |tag| again must not keep this
+                // loop going, so only items posted before Cancel started qualify.
+                if (slot.used && !slot.discarding && slot.tag == tag &&
+                    IsBefore(slot.sequence, limit)) {
+                    claimed = index;
                     break;
                 }
             }
-            if (found == nullptr) break;
-            item = found->item;
-            *found = {};
-            --pending_;
-            ++discarded_;
+            if (claimed == kCapacity) {
+                // Callbacks never wait here: the other lane may be waiting for this
+                // lane, and a discarder could be waiting for its own frame.
+                if (IsLaneTaskLocked(current) || IsDiscarderLocked(current)) return cancelled;
+                for (size_t index = 0; index < kLaneCount; ++index) {
+                    serials[index] = lanes_[index].run_serial;
+                }
+                for (size_t index = 0; index < kCapacity; ++index) {
+                    const Slot& slot = slots_[index];
+                    watched[index] = slot.used && slot.discarding && slot.tag == tag;
+                    sequences[index] = slot.sequence;
+                }
+                break;
+            }
+            item = ClaimLocked(slots_[claimed], current);
         }
-        if (item.discard != nullptr) item.discard(item.context);
+        FinishDiscard(claimed, item);
         ++cancelled;
     }
-    const TaskHandle_t current = xTaskGetCurrentTaskHandle();
-    uint32_t serials[kLaneCount] = {};
-    {
-        QueueLock lock;
-        if (IsLaneTaskLocked(current)) return cancelled;
-        for (size_t index = 0; index < kLaneCount; ++index) serials[index] = lanes_[index].run_serial;
-    }
-    // Only the runs observed here are awaited; a later Post cannot extend the wait.
+    // Only the runs and discards observed above are awaited; a later Post cannot
+    // extend the wait.
     for (;;) {
         bool busy = false;
         {
@@ -325,6 +362,11 @@ size_t SystemWorkQueue::Cancel(const void* tag) {
                 const Lane& lane = lanes_[index];
                 busy = busy || (lane.running && lane.running_tag == tag &&
                                 lane.run_serial == serials[index]);
+            }
+            for (size_t index = 0; index < kCapacity; ++index) {
+                const Slot& slot = slots_[index];
+                busy = busy || (watched[index] && slot.used && slot.discarding &&
+                                slot.sequence == sequences[index]);
             }
         }
         if (!busy) return cancelled;
@@ -335,10 +377,14 @@ size_t SystemWorkQueue::Cancel(const void* tag) {
 bool SystemWorkQueue::Stop(WorkStopMode mode) {
     const TaskHandle_t current = xTaskGetCurrentTaskHandle();
     for (;;) {
-        const TickType_t now = xTaskGetTickCount();
         {
             QueueLock lock;
-            if (IsLaneTaskLocked(current)) return false;
+            // Each refusal here would otherwise wait for its caller's own frame: a
+            // lane joins itself, a discarder waits for its own discard, and a second
+            // Stop can come, on this task or through another one, from a callback
+            // that the first Stop waits for.
+            if (IsLaneTaskLocked(current) || IsDiscarderLocked(current)) return false;
+            if (state_ == State::kStopping) return false;
             if (state_ == State::kStopped) return true;
             if (state_ == State::kIdle) {
                 // Nothing was started, so there is no lane or item to reclaim.
@@ -346,6 +392,9 @@ bool SystemWorkQueue::Stop(WorkStopMode mode) {
                 return true;
             }
             if (state_ == State::kRunning) {
+                // Admission closes in this critical section, so this is the Drain
+                // tick. portTICK_TYPE_IS_ATOMIC is 1 on Xtensa, so the read takes no lock.
+                const TickType_t now = xTaskGetTickCount();
                 state_ = State::kStopping;
                 for (auto& slot : slots_) {
                     if (!slot.used) continue;
@@ -355,36 +404,42 @@ bool SystemWorkQueue::Stop(WorkStopMode mode) {
                 break;
             }
         }
-        // Another Start or Stop owns the transition; Stop returns once it settles.
+        // Start owns the transition and runs no callbacks; Stop waits for it.
         vTaskDelay(1);
     }
-    while (DiscardOneDoomed()) {
+    while (DiscardOneDoomed(current)) {
     }
     StopLanes();
+    // A Cancel on another task may still be in a discard that uses its slot.
+    for (;;) {
+        {
+            QueueLock lock;
+            if (!HasDiscardLocked()) break;
+        }
+        vTaskDelay(1);
+    }
     retirement_.Close();
     QueueLock lock;
     state_ = State::kStopped;
     return true;
 }
 
-bool SystemWorkQueue::DiscardOneDoomed() {
+bool SystemWorkQueue::DiscardOneDoomed(TaskHandle_t current) {
     WorkItem item;
+    size_t claimed = kCapacity;
     {
         QueueLock lock;
-        Slot* found = nullptr;
-        for (auto& slot : slots_) {
-            if (slot.used && slot.doomed) {
-                found = &slot;
+        for (size_t index = 0; index < kCapacity; ++index) {
+            const Slot& slot = slots_[index];
+            if (slot.used && slot.doomed && !slot.discarding) {
+                claimed = index;
                 break;
             }
         }
-        if (found == nullptr) return false;
-        item = found->item;
-        *found = {};
-        --pending_;
-        ++discarded_;
+        if (claimed == kCapacity) return false;
+        item = ClaimLocked(slots_[claimed], current);
     }
-    if (item.discard != nullptr) item.discard(item.context);
+    FinishDiscard(claimed, item);
     return true;
 }
 
@@ -392,7 +447,7 @@ void SystemWorkQueue::StopLanes() {
     TaskHandle_t handles[kLaneCount] = {};
     {
         QueueLock lock;
-        Require(state_ == State::kStopping);
+        Require(IsClosingLocked());
         // Stop wakes the lanes as one more poster, under the same exit rule.
         ++posters_in_flight_;
         for (size_t index = 0; index < kLaneCount; ++index) handles[index] = lanes_[index].handle;
@@ -410,10 +465,7 @@ void SystemWorkQueue::StopLanes() {
         lane.ticket.Reset();
     }
     QueueLock lock;
-    for (auto& lane : lanes_) {
-        lane.handle = nullptr;
-        lane.ready = false;
-    }
+    for (auto& lane : lanes_) lane.handle = nullptr;
 }
 
 bool SystemWorkQueue::IsRunning() const {

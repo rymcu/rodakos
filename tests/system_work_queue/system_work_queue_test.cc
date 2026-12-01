@@ -2,6 +2,7 @@
 #include "system_work_queue_host.h"
 #include "task_retirement_host.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <vector>
 
 #include "esp_heap_caps.h"
+#include "lwip/api.h"
 
 namespace {
 using rodakos::PostResult;
@@ -68,6 +70,8 @@ struct Job {
     const void* tag = nullptr;
     std::atomic<int> cancel_result{-1};
     std::atomic<int> stop_result{-1};
+    Gate* discard_gate = nullptr;
+    void (*on_discard)(Job&) = nullptr;
 };
 
 void RunJob(void* context) noexcept {
@@ -87,6 +91,8 @@ void RunJob(void* context) noexcept {
 void DiscardJob(void* context) noexcept {
     auto& job = *static_cast<Job*>(context);
     Check(!retirement_host::IsWorkerTask(), "discard runs on the Stop or Cancel caller");
+    if (job.discard_gate) job.discard_gate->Enter();
+    if (job.on_discard) job.on_discard(job);
     ++job.discards;
 }
 WorkItem ItemFor(Job& job) { return {RunJob, DiscardJob, &job}; }
@@ -124,19 +130,28 @@ void StartConfig() {
             Check(creation.priority == 5 && creation.core == 1, "configured priority and core");
         }
         Check(retirement_host::Snapshot().last_stack_bytes == 4096, "real WithCaps got the depth");
-        const auto semaphores = swq_host::Semaphores();
-        Check(semaphores.allocated == 1 && semaphores.live == 1 &&
-              semaphores.last_owner == "sys_work",
-              "only the internal lane owns an LwIP semaphore, taken before Start returns");
         const auto allocations = retirement_host::Snapshot().allocation_calls;
         Job job;
         Check(queue.Post(WorkLane::kInternal, ItemFor(job)) == PostResult::kQueued, "post");
         Await([&] { return job.runs == 1; }, "item ran");
+        // Start does not claim LwIP readiness, so neither it nor a lane that has run
+        // non-network work may touch the allocating LwIP TLS getter.
+        Check(swq_host::Semaphores().attempts == 0,
+              "Start and an unused lane allocate no LwIP semaphore");
+        Job network;
+        network.extra = [](Job&) { Check(LWIP_NETCONN_THREAD_SEM_GET() != nullptr, "LwIP get"); };
+        Check(queue.Post(WorkLane::kInternal, ItemFor(network)) == PostResult::kQueued, "net");
+        Await([&] { return network.runs == 1; }, "network item ran");
+        const auto used = swq_host::Semaphores();
+        Check(used.attempts == 1 && used.live == 1 && used.last_owner == "sys_work",
+              "first LwIP use allocates once on its lane");
         Check(queue.Stop(WorkStopMode::kDrain), "stop");
         Check(retirement_host::Snapshot().allocation_calls == allocations,
               "Post, run and Stop allocate nothing");
         const auto after = swq_host::Semaphores();
-        Check(after.freed == 1 && after.live == 0, "internal lane frees its semaphore once");
+        Check(after.attempts == 1 && after.freed == 1 && after.live == 0 &&
+              after.freers == std::vector<std::string>({"sys_work"}),
+              "registered semaphore freed by its own lane");
         Check(!queue.IsRunning(), "stopped");
         Check(!queue.Start(Config(true)), "a stopped queue never restarts");
         Check(queue.Stop(WorkStopMode::kDrain), "repeated Stop is a no-op");
@@ -287,7 +302,7 @@ void StartFailureAt(int attempt, bool oom, bool ordinary, const char* marker) {
     const auto state = retirement_host::Snapshot();
     Check(state.live_tasks == 0 && state.live_task_buffers == 0,
           "failed start leaves no task, stack or TCB");
-    Check(swq_host::Semaphores().live == 0, "failed start leaves no LwIP semaphore");
+    Check(swq_host::Semaphores().attempts == 0, "failed start touches no LwIP semaphore");
     swq_host::FailCreationAttempt(-1);
     Check(queue.Start(Config(ordinary)), "start retried after failure");
     Check(retirement_host::Snapshot().tasks_created > created, "retry created lanes");
@@ -299,27 +314,54 @@ void StartFailureAt(int attempt, bool oom, bool ordinary, const char* marker) {
 void StartFailure() {
     StartFailureAt(0, false, true, "internal lane creation failure fails Start");
     StartFailureAt(0, true, false, "internal lane OOM in real WithCaps fails Start");
-    const auto freed = swq_host::Semaphores().freed;
+    // The first, successful internal lane is rolled back through the normal lane exit.
     StartFailureAt(1, false, true, "ordinary lane failure fails Start");
-    // The first, successful internal lane took and must release its semaphore on rollback.
-    Check(swq_host::Semaphores().freed >= freed + 2, "rolled-back internal lane freed semaphore");
     StartFailureAt(1, true, true, "ordinary lane OOM in real WithCaps fails Start");
+    Check(swq_host::Semaphores().attempts == 0, "rollback and exit allocate no LwIP semaphore");
     CheckReclaimed();
 }
 
-void SemaphoreFailure() {
-    swq_host::FailNextSemaphore();
+void UseLwip(Job&) { (void)LWIP_NETCONN_THREAD_SEM_GET(); }
+
+// ESP-IDF 6.0.2 LwIP TLS outcomes on a lane: OOM, a registration that sys_arch.c:541
+// silently drops, and a registered semaphore on each lane. None may make lane exit
+// allocate, and each registered semaphore is freed once by its own lane.
+void LwipTls() {
     SystemWorkQueue queue;
-    Check(!queue.Start(Config(true)), "LwIP semaphore OOM fails Start");
-    Check(swq_host::Creations().size() == 1, "ordinary lane not attempted after internal failure");
-    const auto state = retirement_host::Snapshot();
-    Check(state.live_tasks == 0 && state.task_deletes == 1, "failed internal lane reclaimed");
-    const auto semaphores = swq_host::Semaphores();
-    Check(semaphores.allocated == 0 && semaphores.freed == 0 && semaphores.attempts == 1,
-          "no cleanup call re-allocates a semaphore that was never obtained");
-    Check(queue.Start(Config(true)), "retry after semaphore OOM");
-    Check(swq_host::Semaphores().live == 1, "retry takes the semaphore");
-    Check(queue.Stop(WorkStopMode::kCancel), "stop");
+    Check(queue.Start(Config(true)), "start");
+    Job oom;
+    oom.extra = [](Job&) { Check(LWIP_NETCONN_THREAD_SEM_GET() == nullptr, "OOM is null"); };
+    swq_host::FailNextSemaphore();
+    Check(queue.Post(WorkLane::kInternal, ItemFor(oom)) == PostResult::kQueued, "oom");
+    Await([&] { return oom.runs == 1; }, "OOM item ran");
+    Job unregistered;
+    unregistered.extra = UseLwip;
+    swq_host::FailNextRegistration();
+    Check(queue.Post(WorkLane::kOrdinary, ItemFor(unregistered)) == PostResult::kQueued, "reg");
+    Await([&] { return unregistered.runs == 1; }, "unregistered item ran");
+    const auto failed = swq_host::Semaphores();
+    Check(failed.attempts == 2 && failed.live == 0 && failed.unregistered == 1,
+          "the pinned IDF failures leave nothing registered");
+    Check(queue.Stop(WorkStopMode::kDrain), "stop");
+    const auto exited = swq_host::Semaphores();
+    Check(exited.attempts == 2 && exited.freed == 0, "lane exit never allocates a semaphore");
+    CheckReclaimed();
+
+    SystemWorkQueue both;
+    Check(both.Start(Config(true)), "restart");
+    Job internal_job, ordinary_job;
+    internal_job.extra = ordinary_job.extra = UseLwip;
+    Check(both.Post(WorkLane::kInternal, ItemFor(internal_job)) == PostResult::kQueued, "i");
+    Check(both.Post(WorkLane::kOrdinary, ItemFor(ordinary_job)) == PostResult::kQueued, "o");
+    Await([&] { return internal_job.runs == 1 && ordinary_job.runs == 1; }, "LwIP items ran");
+    Check(swq_host::Semaphores().live == 2, "each lane registered its own semaphore");
+    Check(both.Stop(WorkStopMode::kCancel), "stop both");
+    const auto freed = swq_host::Semaphores();
+    auto freers = freed.freers;
+    std::sort(freers.begin(), freers.end());
+    Check(freed.attempts == 4 && freed.live == 0 &&
+          freers == std::vector<std::string>({"sys_work", "sys_work_io"}),
+          "registered semaphore freed by its own lane");
     CheckReclaimed();
 }
 
@@ -501,6 +543,197 @@ void Delayed() {
     CheckReclaimed();
 }
 
+int owner_c = 0;
+
+// Stop and Cancel claim a slot before |discard| and free it only after it returns.
+// A Cancel for the same tag and an external Stop must wait for that discard.
+void DiscardInflight() {
+    {
+        SystemWorkQueue queue;
+        Check(queue.Start(Config(false)), "start");
+        Gate in_discard;
+        Job job;
+        job.discard_gate = &in_discard;
+        Check(queue.PostDelayed(WorkLane::kInternal, ItemFor(job), SystemWorkQueue::kMaxDelayTicks,
+                                &owner_c) == PostResult::kQueued, "delayed");
+        std::atomic<bool> stopped{false};
+        std::thread stopper([&] { Check(queue.Stop(WorkStopMode::kDrain), "stop"); stopped = true; });
+        Check(in_discard.Wait(), "Stop is in the discard");
+        std::atomic<int> cancelled{-1};
+        std::thread canceller([&] { cancelled = static_cast<int>(queue.Cancel(&owner_c)); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        Check(cancelled == -1, "Cancel waits for an in-flight discard with its tag");
+        Check(!stopped, "Stop waits for its own discard");
+        in_discard.Release();
+        canceller.join();
+        stopper.join();
+        Check(cancelled == 0 && job.discards == 1 && job.runs == 0,
+              "the in-flight item is discarded once, by Stop");
+        CheckReclaimed();
+    }
+    {
+        SystemWorkQueue queue;
+        Check(queue.Start(Config(true)), "start");
+        Gate in_discard;
+        Job job;
+        job.discard_gate = &in_discard;
+        Check(queue.PostDelayed(WorkLane::kInternal, ItemFor(job), SystemWorkQueue::kMaxDelayTicks,
+                                &owner_c) == PostResult::kQueued, "delayed");
+        std::atomic<int> cancelled{-1};
+        std::thread canceller([&] { cancelled = static_cast<int>(queue.Cancel(&owner_c)); });
+        Check(in_discard.Wait(), "Cancel is in the discard");
+        std::atomic<bool> stopped{false};
+        std::thread stopper([&] { Check(queue.Stop(WorkStopMode::kCancel), "stop"); stopped = true; });
+        Await([&] { return !queue.IsRunning(); }, "Stop closed admission");
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        Check(!stopped, "Stop waits for a Cancel discard still using its context");
+        in_discard.Release();
+        canceller.join();
+        stopper.join();
+        Check(cancelled == 1 && job.discards == 1 && job.runs == 0,
+              "the in-flight item is discarded once, by Cancel");
+        const auto stats = queue.Stats();
+        Check(stats.discarded == 1 && stats.pending == 0, "stats after discard");
+        CheckReclaimed();
+    }
+}
+
+std::atomic<int> helper_stop{-1};
+
+// A discard callback may call Stop or Cancel itself, or wait for another task that
+// calls Stop. Each would otherwise wait for the callback's own frame.
+void StopReentry() {
+    {
+        SystemWorkQueue queue;
+        Check(queue.Start(Config(false)), "start");
+        Job job;
+        job.queue = &queue;
+        job.tag = &owner_c;
+        job.on_discard = [](Job& self) {
+            self.stop_result = self.queue->Stop(WorkStopMode::kCancel) ? 1 : 0;
+            self.cancel_result = static_cast<int>(self.queue->Cancel(self.tag));
+        };
+        Check(queue.PostDelayed(WorkLane::kInternal, ItemFor(job), SystemWorkQueue::kMaxDelayTicks,
+                                &owner_c) == PostResult::kQueued, "delayed");
+        std::atomic<bool> stopped{false};
+        std::thread stopper([&] { Check(queue.Stop(WorkStopMode::kCancel), "stop"); stopped = true; });
+        Await([&] { return stopped.load(); }, "Stop in its own discard returns at once");
+        stopper.join();
+        Check(job.stop_result == 0 && job.cancel_result == 0,
+              "same-task Stop and Cancel in a discard are refused without waiting");
+        CheckReclaimed();
+    }
+    {
+        SystemWorkQueue queue;
+        Check(queue.Start(Config(false)), "start");
+        Job job;
+        job.queue = &queue;
+        // The discard hands Stop to another task and waits for it: a real causal chain.
+        job.on_discard = [](Job& self) {
+            helper_stop = -1;
+            std::thread helper([&] { helper_stop = self.queue->Stop(WorkStopMode::kDrain) ? 1 : 0; });
+            Await([] { return helper_stop != -1; }, "Stop on a task a discard waits for returns");
+            helper.join();
+        };
+        Check(queue.PostDelayed(WorkLane::kInternal, ItemFor(job), SystemWorkQueue::kMaxDelayTicks)
+              == PostResult::kQueued, "delayed");
+        Check(queue.Stop(WorkStopMode::kCancel), "outer stop");
+        Check(helper_stop == 0, "a second Stop during Stop is refused");
+        Check(job.discards == 1, "discarded once");
+        CheckReclaimed();
+    }
+    {
+        SystemWorkQueue queue;
+        Check(queue.Start(Config(false)), "start");
+        Job job;
+        job.queue = &queue;
+        job.on_discard = [](Job& self) {
+            self.stop_result = self.queue->Stop(WorkStopMode::kCancel) ? 1 : 0;
+        };
+        Check(queue.PostDelayed(WorkLane::kInternal, ItemFor(job), SystemWorkQueue::kMaxDelayTicks,
+                                &owner_c) == PostResult::kQueued, "delayed");
+        std::atomic<int> cancelled{-1};
+        std::thread canceller([&] { cancelled = static_cast<int>(queue.Cancel(&owner_c)); });
+        Await([&] { return cancelled != -1; }, "Stop in a Cancel discard returns at once");
+        canceller.join();
+        Check(job.stop_result == 0 && queue.IsRunning(), "Stop in a Cancel discard is refused");
+        Check(queue.Stop(WorkStopMode::kDrain), "external stop");
+        CheckReclaimed();
+    }
+    {
+        // A running item that an external Stop waits for hands Stop to another task.
+        SystemWorkQueue queue;
+        Check(queue.Start(Config(false)), "start");
+        Job job;
+        job.queue = &queue;
+        job.extra = [](Job& self) {
+            Await([&] { return !self.queue->IsRunning(); }, "external Stop closed admission");
+            helper_stop = -1;
+            std::thread helper([&] { helper_stop = self.queue->Stop(WorkStopMode::kDrain) ? 1 : 0; });
+            Await([] { return helper_stop != -1; }, "Stop on a task a run waits for returns");
+            helper.join();
+        };
+        Check(queue.Post(WorkLane::kInternal, ItemFor(job)) == PostResult::kQueued, "post");
+        Check(queue.Stop(WorkStopMode::kDrain), "external stop");
+        Check(helper_stop == 0 && job.runs == 1, "a Stop caused by a running item is refused");
+        CheckReclaimed();
+    }
+}
+
+// Stop must decide which delayed items are due at the tick where admission closes.
+// A tick sampled before that, then preempted, would discard work due at the close.
+void DrainTick() {
+    SystemWorkQueue queue;
+    Check(queue.Start(Config(false)), "start");
+    Gate hold;
+    Job blocker;
+    blocker.gate = &hold;
+    Check(queue.Post(WorkLane::kInternal, ItemFor(blocker)) == PostResult::kQueued, "blocker");
+    Check(hold.Wait(), "lane busy");
+    constexpr TickType_t kDelay = 40;
+    swq_host::TickRead admitted;
+    swq_host::PreemptNextTickRead(nullptr, &admitted);
+    Job job;
+    Check(queue.PostDelayed(WorkLane::kInternal, ItemFor(job), kDelay) == PostResult::kQueued,
+          "delayed");
+    Check(admitted.seen, "admission tick observed");
+    const TickType_t due = admitted.value + kDelay;
+    Gate preempted;
+    swq_host::TickRead sampled;
+    std::atomic<bool> stopped{false};
+    std::thread stopper([&] {
+        swq_host::PreemptNextTickRead(&preempted, &sampled);
+        Check(queue.Stop(WorkStopMode::kDrain), "stop");
+        stopped = true;
+    });
+    bool was_preempted = false;
+    const auto deadline = Clock::now() + std::chrono::seconds(3);
+    for (;;) {
+        if (preempted.Wait(std::chrono::milliseconds(1))) {
+            was_preempted = true;
+            break;
+        }
+        if (!queue.IsRunning() || stopped) break;
+        if (Clock::now() >= deadline) Fail("Stop neither closed admission nor sampled a tick");
+    }
+    if (was_preempted) {
+        // The early sample is held until the item is due; only then does Stop close.
+        std::this_thread::sleep_for(std::chrono::milliseconds(kDelay + 15));
+    }
+    preempted.Release();
+    Await([&] { return !queue.IsRunning(); }, "Stop closed admission");
+    hold.Release();
+    stopper.join();
+    Check(job.runs + job.discards == 1, "the delayed item is called once");
+    // Admission closed after the item fell due, so Drain must run it.
+    if (was_preempted) Check(job.runs == 1, "work due when admission closes is drained");
+    Check(sampled.seen && sampled.in_critical, "Drain tick is sampled where admission closes");
+    const bool due_at_close = static_cast<int32_t>(sampled.value - due) >= 0;
+    Check(due_at_close ? job.runs == 1 : job.discards == 1,
+          "Drain fate follows the tick sampled at admission close");
+    CheckReclaimed();
+}
+
 // A poster can be preempted between slot admission and its notify. Stop must not let
 // the lane retire (and its TCB be freed) while that poster still holds the handle.
 void PosterRace() {
@@ -581,13 +814,16 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(scenario, "capacity")) Capacity();
     else if (!std::strcmp(scenario, "admission")) Admission();
     else if (!std::strcmp(scenario, "start_failure")) StartFailure();
-    else if (!std::strcmp(scenario, "semaphore_failure")) SemaphoreFailure();
+    else if (!std::strcmp(scenario, "lwip_tls")) LwipTls();
     else if (!std::strcmp(scenario, "stop_drain")) StopDrain();
     else if (!std::strcmp(scenario, "stop_cancel")) StopCancel();
     else if (!std::strcmp(scenario, "cancel_tag")) CancelTag();
     else if (!std::strcmp(scenario, "worker_calls")) WorkerCalls();
     else if (!std::strcmp(scenario, "delayed")) Delayed();
     else if (!std::strcmp(scenario, "poster_race")) PosterRace();
+    else if (!std::strcmp(scenario, "discard_inflight")) DiscardInflight();
+    else if (!std::strcmp(scenario, "stop_reentry")) StopReentry();
+    else if (!std::strcmp(scenario, "drain_tick")) DrainTick();
     else if (!std::strcmp(scenario, "concurrent_drain")) Concurrent(WorkStopMode::kDrain);
     else if (!std::strcmp(scenario, "concurrent_cancel")) Concurrent(WorkStopMode::kCancel);
     else return 2;
