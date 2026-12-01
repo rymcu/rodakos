@@ -1,0 +1,324 @@
+#include "phone_os/resource_arbiter.h"
+
+#include "test_framework.h"
+
+#include <atomic>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using rodakos::ArbitratedResource;
+using rodakos::ProbeRegistration;
+using rodakos::ResourceArbiter;
+using rodakos::ResourceBit;
+using rodakos::ResourceConsumer;
+using rodakos::ResourceMask;
+using rodakos::VoiceTransportPreparation;
+
+constexpr ResourceMask kOta = ResourceBit(ArbitratedResource::kOtaUpdate);
+constexpr ResourceMask kFocus = ResourceBit(ArbitratedResource::kVoiceFocus);
+constexpr ResourceMask kTransport = ResourceBit(ArbitratedResource::kVoiceTransport);
+constexpr ResourceMask kRecorder = ResourceBit(ArbitratedResource::kVoiceRecorder);
+constexpr ResourceMask kDisplay = ResourceBit(ArbitratedResource::kRemoteDisplayStream);
+constexpr ResourceMask kCamera = ResourceBit(ArbitratedResource::kRemoteCameraStream);
+constexpr ResourceMask kAppearance = ResourceBit(ArbitratedResource::kAppearanceUpdate);
+
+// Mirrors the services main.cc consults today, one flag per resource.
+struct World {
+    bool ota = false;
+    bool focus = false;
+    bool transport = false;
+    bool recorder = false;
+    bool display = false;
+    bool camera = false;
+    bool appearance = false;
+
+    // Verbatim from main.cc before the arbiter.
+    bool LegacyAppearanceGate() const {
+        return ota || focus || transport || recorder || display || camera;
+    }
+    bool LegacyInboxGate() const {
+        return ota || focus || transport || recorder || display || camera || appearance;
+    }
+};
+
+void RegisterWorld(ResourceArbiter& arbiter, const World& world) {
+    RODAK_CHECK(arbiter.RegisterProbe(kOta, [&world] { return world.ota ? kOta : 0; }) ==
+                ProbeRegistration::kRegistered);
+    RODAK_CHECK(arbiter.RegisterProbe(rodakos::kVoiceSessionResources, [&world] {
+        return rodakos::VoiceSessionMask(world.focus, world.transport, world.recorder);
+    }) == ProbeRegistration::kRegistered);
+    RODAK_CHECK(arbiter.RegisterProbe(kDisplay, [&world] { return world.display ? kDisplay : 0; }) ==
+                ProbeRegistration::kRegistered);
+    RODAK_CHECK(arbiter.RegisterProbe(kCamera, [&world] { return world.camera ? kCamera : 0; }) ==
+                ProbeRegistration::kRegistered);
+    RODAK_CHECK(arbiter.RegisterProbe(kAppearance, [&world] {
+        return world.appearance ? kAppearance : 0;
+    }) == ProbeRegistration::kRegistered);
+}
+
+RODAK_TEST("resource arbiter matches legacy Appearance and Inbox gates in every state") {
+    World world;
+    ResourceArbiter arbiter;
+    RegisterWorld(arbiter, world);
+    RODAK_CHECK_EQ(arbiter.UnprobedResources(ResourceConsumer::kAppearanceUpdate), ResourceMask{0});
+    RODAK_CHECK_EQ(arbiter.UnprobedResources(ResourceConsumer::kInboxSync), ResourceMask{0});
+    const auto appearance_gate = arbiter.GateFor(ResourceConsumer::kAppearanceUpdate);
+    const auto inbox_gate = arbiter.GateFor(ResourceConsumer::kInboxSync);
+    for (uint32_t bits = 0; bits < (1u << 7); ++bits) {
+        world.ota = (bits & 1u) != 0;
+        world.focus = (bits & 2u) != 0;
+        world.transport = (bits & 4u) != 0;
+        world.recorder = (bits & 8u) != 0;
+        world.display = (bits & 16u) != 0;
+        world.camera = (bits & 32u) != 0;
+        world.appearance = (bits & 64u) != 0;
+        RODAK_CHECK_EQ(appearance_gate(), world.LegacyAppearanceGate());
+        RODAK_CHECK_EQ(inbox_gate(), world.LegacyInboxGate());
+        RODAK_CHECK_EQ(arbiter.IsBusyFor(ResourceConsumer::kAppearanceUpdate),
+                       arbiter.BusyReasons(ResourceConsumer::kAppearanceUpdate) != 0);
+        RODAK_CHECK_EQ(arbiter.IsBusyFor(ResourceConsumer::kInboxSync),
+                       arbiter.BusyReasons(ResourceConsumer::kInboxSync) != 0);
+    }
+}
+
+RODAK_TEST("resource arbiter keeps the Appearance to Inbox yield one-way") {
+    World world;
+    ResourceArbiter arbiter;
+    RegisterWorld(arbiter, world);
+    world.appearance = true;
+    RODAK_CHECK_FALSE(arbiter.IsBusyFor(ResourceConsumer::kAppearanceUpdate));
+    RODAK_CHECK(arbiter.IsBusyFor(ResourceConsumer::kInboxSync));
+    RODAK_CHECK_EQ(arbiter.BusyReasons(ResourceConsumer::kInboxSync), kAppearance);
+    RODAK_CHECK_EQ(arbiter.BusyReasons(ResourceConsumer::kAppearanceUpdate), ResourceMask{0});
+    static_assert((rodakos::YieldMaskFor(ResourceConsumer::kAppearanceUpdate) & kAppearance) == 0,
+                  "Appearance must not wait for its own worker");
+    static_assert((rodakos::YieldMaskFor(ResourceConsumer::kInboxSync) & kAppearance) != 0,
+                  "Inbox must yield to an Appearance update");
+}
+
+RODAK_TEST("resource arbiter reports each busy reason separately") {
+    World world;
+    ResourceArbiter arbiter;
+    RegisterWorld(arbiter, world);
+    world.ota = true;
+    world.recorder = true;
+    world.camera = true;
+    RODAK_CHECK_EQ(arbiter.BusyReasons(ResourceConsumer::kInboxSync), kOta | kRecorder | kCamera);
+    RODAK_CHECK_EQ(arbiter.ActiveResources(rodakos::kVoiceSessionResources), kRecorder);
+    RODAK_CHECK_EQ(arbiter.ActiveResources(kDisplay), ResourceMask{0});
+}
+
+RODAK_TEST("resource arbiter maps voice state flags to resource bits") {
+    RODAK_CHECK_EQ(rodakos::VoiceSessionMask(false, false, false), ResourceMask{0});
+    RODAK_CHECK_EQ(rodakos::VoiceSessionMask(true, false, false), kFocus);
+    RODAK_CHECK_EQ(rodakos::VoiceSessionMask(false, true, false), kTransport);
+    RODAK_CHECK_EQ(rodakos::VoiceSessionMask(false, false, true), kRecorder);
+    RODAK_CHECK_EQ(rodakos::VoiceSessionMask(true, true, true), rodakos::kVoiceSessionResources);
+}
+
+RODAK_TEST("resource arbiter refuses invalid, overlapping and excess probes") {
+    ResourceArbiter arbiter;
+    RODAK_CHECK(arbiter.RegisterProbe(0, [] { return ResourceMask{0}; }) ==
+                ProbeRegistration::kInvalid);
+    RODAK_CHECK(arbiter.RegisterProbe(ResourceMask{1} << 31, [] { return ResourceMask{0}; }) ==
+                ProbeRegistration::kInvalid);
+    RODAK_CHECK(arbiter.RegisterProbe(kOta, nullptr) == ProbeRegistration::kInvalid);
+    RODAK_CHECK_EQ(arbiter.RegisteredResources(), ResourceMask{0});
+
+    RODAK_CHECK(arbiter.RegisterProbe(kOta | kCamera, [] { return ResourceMask{0}; }) ==
+                ProbeRegistration::kRegistered);
+    RODAK_CHECK(arbiter.RegisterProbe(kCamera, [] { return kCamera; }) ==
+                ProbeRegistration::kOverlap);
+    RODAK_CHECK_FALSE(arbiter.IsBusyFor(ResourceConsumer::kInboxSync));
+}
+
+RODAK_TEST("resource arbiter fits one probe per resource and refuses any more") {
+    ResourceArbiter arbiter;
+    for (size_t i = 0; i < rodakos::kArbitratedResourceCount; ++i) {
+        RODAK_CHECK(arbiter.RegisterProbe(ResourceMask{1} << i, [] { return ResourceMask{0}; }) ==
+                    ProbeRegistration::kRegistered);
+    }
+    RODAK_CHECK_EQ(arbiter.RegisteredResources(), rodakos::kAllArbitratedResources);
+    RODAK_CHECK(arbiter.RegisterProbe(kOta, [] { return ResourceMask{0}; }) ==
+                ProbeRegistration::kOverlap);
+    RODAK_CHECK(arbiter.RegisterProbe(ResourceMask{1} << rodakos::kArbitratedResourceCount,
+                                      [] { return ResourceMask{0}; }) ==
+                ProbeRegistration::kInvalid);
+}
+
+RODAK_TEST("resource arbiter masks a probe answer to the bits it owns") {
+    ResourceArbiter arbiter;
+    RODAK_CHECK(arbiter.RegisterProbe(kAppearance, [] { return rodakos::kAllArbitratedResources; }) ==
+                ProbeRegistration::kRegistered);
+    RODAK_CHECK_FALSE(arbiter.IsBusyFor(ResourceConsumer::kAppearanceUpdate));
+    RODAK_CHECK_EQ(arbiter.BusyReasons(ResourceConsumer::kInboxSync), kAppearance);
+    RODAK_CHECK_EQ(arbiter.ActiveResources(rodakos::kAllArbitratedResources), kAppearance);
+}
+
+RODAK_TEST("resource arbiter fails open and names resources nobody reports") {
+    ResourceArbiter arbiter;
+    RODAK_CHECK_FALSE(arbiter.IsBusyFor(ResourceConsumer::kAppearanceUpdate));
+    RODAK_CHECK_FALSE(arbiter.IsBusyFor(ResourceConsumer::kInboxSync));
+    RODAK_CHECK_EQ(arbiter.UnprobedResources(ResourceConsumer::kAppearanceUpdate),
+                   rodakos::kForegroundResources);
+    RODAK_CHECK_EQ(arbiter.UnprobedResources(ResourceConsumer::kInboxSync),
+                   rodakos::kForegroundResources | kAppearance);
+    RODAK_CHECK(arbiter.RegisterProbe(kOta | kDisplay, [] { return ResourceMask{0}; }) ==
+                ProbeRegistration::kRegistered);
+    RODAK_CHECK_EQ(arbiter.UnprobedResources(ResourceConsumer::kAppearanceUpdate),
+                   rodakos::kVoiceSessionResources | kCamera);
+}
+
+RODAK_TEST("resource arbiter skips owners outside the request and stops at the first busy one") {
+    ResourceArbiter arbiter;
+    int ota_calls = 0;
+    int appearance_calls = 0;
+    int camera_calls = 0;
+    RODAK_CHECK(arbiter.RegisterProbe(kOta, [&] { ++ota_calls; return kOta; }) ==
+                ProbeRegistration::kRegistered);
+    RODAK_CHECK(arbiter.RegisterProbe(kAppearance, [&] { ++appearance_calls; return kAppearance; }) ==
+                ProbeRegistration::kRegistered);
+    RODAK_CHECK(arbiter.RegisterProbe(kCamera, [&] { ++camera_calls; return kCamera; }) ==
+                ProbeRegistration::kRegistered);
+
+    RODAK_CHECK(arbiter.IsBusyFor(ResourceConsumer::kInboxSync));
+    RODAK_CHECK_EQ(ota_calls, 1);
+    RODAK_CHECK_EQ(appearance_calls, 0);
+    RODAK_CHECK_EQ(camera_calls, 0);
+
+    RODAK_CHECK_EQ(arbiter.ActiveResources(kCamera), kCamera);
+    RODAK_CHECK_EQ(ota_calls, 1);
+    RODAK_CHECK_EQ(appearance_calls, 0);
+    RODAK_CHECK_EQ(camera_calls, 1);
+
+    RODAK_CHECK_EQ(arbiter.BusyReasons(ResourceConsumer::kAppearanceUpdate), kOta | kCamera);
+    RODAK_CHECK_EQ(appearance_calls, 0);
+}
+
+RODAK_TEST("resource arbiter runs probes and hooks with its lock released") {
+    ResourceArbiter arbiter;
+    bool camera = true;
+    int hook_calls = 0;
+    // Each callback re-enters every locking entry point; std::mutex is not recursive, so a
+    // callback run under the lock deadlocks and the CTest timeout fails the suite.
+    RODAK_CHECK(arbiter.RegisterProbe(kCamera, [&] {
+        (void)arbiter.RegisteredResources();
+        (void)arbiter.UnprobedResources(ResourceConsumer::kInboxSync);
+        return camera ? kCamera : 0;
+    }) == ProbeRegistration::kRegistered);
+    RODAK_CHECK(arbiter.RegisterProbe(kOta, [&] {
+        RODAK_CHECK(arbiter.RegisterProbe(kOta, [] { return ResourceMask{0}; }) ==
+                    ProbeRegistration::kOverlap);
+        return ResourceMask{0};
+    }) == ProbeRegistration::kRegistered);
+    arbiter.SetRemoteCameraPreemptionHook([&] {
+        ++hook_calls;
+        (void)arbiter.RegisteredResources();
+        RODAK_CHECK(arbiter.IsBusyFor(ResourceConsumer::kAppearanceUpdate));
+        arbiter.SetRemoteCameraPreemptionHook([&] { ++hook_calls; camera = false; });
+        camera = false;
+    });
+    RODAK_CHECK(arbiter.IsBusyFor(ResourceConsumer::kInboxSync));
+    RODAK_CHECK(arbiter.PrepareVoiceTransport() == VoiceTransportPreparation::kRemoteCameraStopped);
+    RODAK_CHECK_EQ(hook_calls, 1);
+    camera = true;
+    RODAK_CHECK(arbiter.PrepareVoiceTransport() == VoiceTransportPreparation::kRemoteCameraStopped);
+    RODAK_CHECK_EQ(hook_calls, 2);
+}
+
+RODAK_TEST("resource arbiter preempts the remote Camera only while it runs") {
+    ResourceArbiter arbiter;
+    bool camera = false;
+    int hook_calls = 0;
+    RODAK_CHECK(arbiter.RegisterProbe(kCamera, [&] { return camera ? kCamera : 0; }) ==
+                ProbeRegistration::kRegistered);
+    arbiter.SetRemoteCameraPreemptionHook([&] { ++hook_calls; camera = false; });
+
+    RODAK_CHECK(arbiter.PrepareVoiceTransport() == VoiceTransportPreparation::kNothingToPreempt);
+    RODAK_CHECK_EQ(hook_calls, 0);
+
+    camera = true;
+    RODAK_CHECK(arbiter.PrepareVoiceTransport() == VoiceTransportPreparation::kRemoteCameraStopped);
+    RODAK_CHECK_EQ(hook_calls, 1);
+    RODAK_CHECK_FALSE(camera);
+
+    // Preemption is one-shot: nothing restarts the stream, and a second voice session only
+    // stops a stream a viewer has started again in between.
+    RODAK_CHECK(arbiter.PrepareVoiceTransport() == VoiceTransportPreparation::kNothingToPreempt);
+    RODAK_CHECK_EQ(hook_calls, 1);
+    RODAK_CHECK_FALSE(camera);
+    camera = true;
+    RODAK_CHECK(arbiter.PrepareVoiceTransport() == VoiceTransportPreparation::kRemoteCameraStopped);
+    RODAK_CHECK_EQ(hook_calls, 2);
+}
+
+RODAK_TEST("resource arbiter reports a Camera stream that survives preemption") {
+    ResourceArbiter arbiter;
+    int hook_calls = 0;
+    RODAK_CHECK(arbiter.RegisterProbe(kCamera, [] { return kCamera; }) ==
+                ProbeRegistration::kRegistered);
+    RODAK_CHECK(arbiter.PrepareVoiceTransport() == VoiceTransportPreparation::kNoPreemptionHook);
+    arbiter.SetRemoteCameraPreemptionHook([&] { ++hook_calls; });
+    RODAK_CHECK(arbiter.PrepareVoiceTransport() ==
+                VoiceTransportPreparation::kRemoteCameraStillRunning);
+    RODAK_CHECK_EQ(hook_calls, 1);
+    arbiter.SetRemoteCameraPreemptionHook(nullptr);
+    RODAK_CHECK(arbiter.PrepareVoiceTransport() == VoiceTransportPreparation::kNoPreemptionHook);
+    RODAK_CHECK_EQ(hook_calls, 1);
+}
+
+RODAK_TEST("resource arbiter still preempts when no probe owns the Camera") {
+    ResourceArbiter arbiter;
+    int hook_calls = 0;
+    RODAK_CHECK(arbiter.PrepareVoiceTransport() == VoiceTransportPreparation::kNoPreemptionHook);
+    arbiter.SetRemoteCameraPreemptionHook([&] { ++hook_calls; });
+    RODAK_CHECK(arbiter.PrepareVoiceTransport() == VoiceTransportPreparation::kRemoteCameraUnverified);
+    RODAK_CHECK_EQ(hook_calls, 1);
+}
+
+RODAK_TEST("resource arbiter answers consistently while owners change concurrently") {
+    ResourceArbiter arbiter;
+    std::atomic<bool> ota{false};
+    std::atomic<bool> camera{false};
+    std::atomic<int> hook_calls{0};
+    RODAK_CHECK(arbiter.RegisterProbe(kOta, [&] { return ota.load() ? kOta : 0; }) ==
+                ProbeRegistration::kRegistered);
+    arbiter.SetRemoteCameraPreemptionHook([&] { hook_calls.fetch_add(1); camera.store(false); });
+
+    std::vector<std::thread> threads;
+    threads.emplace_back([&] {
+        // Registration racing with queries must publish the slot before readers can see it.
+        RODAK_CHECK(arbiter.RegisterProbe(kCamera, [&] { return camera.load() ? kCamera : 0; }) ==
+                    ProbeRegistration::kRegistered);
+        RODAK_CHECK(arbiter.RegisterProbe(kAppearance, [] { return ResourceMask{0}; }) ==
+                    ProbeRegistration::kRegistered);
+    });
+    threads.emplace_back([&] {
+        for (int i = 0; i < 20000; ++i) {
+            ota.store((i & 1) != 0);
+            camera.store((i & 2) != 0);
+        }
+    });
+    for (int t = 0; t < 3; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 5000; ++i) {
+                const ResourceMask reasons = arbiter.BusyReasons(ResourceConsumer::kInboxSync);
+                RODAK_CHECK_EQ(reasons & ~(kOta | kCamera), ResourceMask{0});
+                (void)arbiter.IsBusyFor(ResourceConsumer::kAppearanceUpdate);
+                (void)arbiter.PrepareVoiceTransport();
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    RODAK_CHECK_EQ(arbiter.RegisteredResources(), kOta | kCamera | kAppearance);
+    ota.store(false);
+    camera.store(false);
+    RODAK_CHECK_FALSE(arbiter.IsBusyFor(ResourceConsumer::kInboxSync));
+    camera.store(true);
+    RODAK_CHECK(arbiter.PrepareVoiceTransport() == VoiceTransportPreparation::kRemoteCameraStopped);
+    RODAK_CHECK(hook_calls.load() >= 1);
+}
+
+}  // namespace
