@@ -31,7 +31,8 @@ target_link_options(rodakos_system_work_queue_tests PRIVATE
 
 foreach(scenario start_config lanes capacity admission start_failure lwip_tls
         stop_drain stop_cancel cancel_tag worker_calls delayed poster_race
-        concurrent_drain concurrent_cancel discard_inflight stop_reentry drain_tick)
+        concurrent_drain concurrent_cancel discard_inflight stop_reentry drain_tick
+        cancel_later_run cancel_later_discard cancel_slot_reuse long_lived)
     add_test(NAME system_work_queue_${scenario} COMMAND rodakos_system_work_queue_tests ${scenario})
     set_tests_properties(system_work_queue_${scenario} PROPERTIES TIMEOUT 30)
 endforeach()

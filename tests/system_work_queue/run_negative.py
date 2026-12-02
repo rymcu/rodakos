@@ -32,11 +32,12 @@ CASES = [
        '        {\n            QueueLock lock;\n            state_ = State::kIdle;')],
      'SWQ_TEST_ASSERT: failed start leaves no task, stack or TCB'),
     ('lifo_order', 'lanes',
-     [('        if (best < 0 || IsBefore(slot.sequence, slots_[best].sequence)) {',
-       '        if (best < 0 || IsBefore(slots_[best].sequence, slot.sequence)) {')],
+     [('        if (best < 0 || slot.order < slots_[best].order) {',
+       '        if (best < 0 || slot.order > slots_[best].order) {')],
      'SWQ_TEST_ASSERT: same-lane FIFO'),
     ('no_capacity_check', 'capacity',
-     [('        if (free_slot == nullptr) {\n            ++rejected_full_;\n            return PostResult::kFull;\n        }',
+     [(('        if (free_slot == nullptr || pending_ >= kCapacity) {\n            ++rejected_full_;\n'
+        '            return PostResult::kFull;\n        }'),
        '        if (free_slot == nullptr) free_slot = &slots_[0];')],
      'SWQ_TEST_ASSERT: full queue rejects'),
     ('drain_discards_due_work', 'stop_drain',
@@ -48,7 +49,8 @@ CASES = [
        '                    slot.doomed = (mode == WorkStopMode::kCancel && false) ||')],
      'SWQ_TEST_ASSERT: cancel discards pending work'),
     ('cancel_does_not_wait', 'cancel_tag',
-     [('        if (!busy) return cancelled;', '        if (true) return cancelled;')],
+     [('            if (!busy || IsLaneTaskLocked(current) || IsDiscarderLocked(current)) {',
+       '            if (true) {')],
      'SWQ_TEST_ASSERT: Cancel waits for a running item with its tag'),
     ('worker_stop_allowed', 'worker_calls',
      [('            if (IsLaneTaskLocked(current) || IsDiscarderLocked(current)) return false;',
@@ -64,13 +66,14 @@ CASES = [
     # d1f3a9b freed the slot before calling discard, so waiters lost the context.
     ('slot_freed_before_discard', 'discard_inflight',
      [(('    if (item.discard != nullptr) item.discard(item.context);\n    QueueLock lock;\n'
-        '    slots_[index] = {};\n    ++discarded_;\n'),
-       ('    {\n        QueueLock lock;\n        slots_[index] = {};\n        ++discarded_;\n    }\n'
-        '    if (item.discard != nullptr) item.discard(item.context);\n'))],
+        '    RetireLocked(slots_[index]);\n    ++discarded_;\n'),
+       ('    {\n        QueueLock lock;\n        RetireLocked(slots_[index]);\n        ++discarded_;\n'
+        '    }\n    if (item.discard != nullptr) item.discard(item.context);\n'))],
      'SWQ_TEST_ASSERT: Cancel waits for an in-flight discard with its tag'),
     ('cancel_ignores_foreign_discard', 'discard_inflight',
-     [('                    watched[index] = slot.used && slot.discarding && slot.tag == tag;',
-       '                    watched[index] = false;')],
+     [(('            const bool live = slot.phase == Phase::kPending || slot.phase == Phase::kRunning ||\n'
+        '                              slot.phase == Phase::kDiscarding;'),
+       '            const bool live = slot.phase == Phase::kPending || slot.phase == Phase::kRunning;')],
      'SWQ_TEST_ASSERT: Cancel waits for an in-flight discard with its tag'),
     ('stop_ignores_cancel_discard', 'discard_inflight',
      [('            if (!HasDiscardLocked()) break;', '            break;')],
@@ -80,8 +83,8 @@ CASES = [
        '            if (IsLaneTaskLocked(current)) return false;')],
      'SWQ_TEST_ASSERT: Stop in a Cancel discard returns at once'),
     ('discarder_cancel_waits', 'stop_reentry',
-     [('                if (IsLaneTaskLocked(current) || IsDiscarderLocked(current)) return cancelled;',
-       '                if (IsLaneTaskLocked(current)) return cancelled;')],
+     [('            if (!busy || IsLaneTaskLocked(current) || IsDiscarderLocked(current)) {',
+       '            if (!busy || IsLaneTaskLocked(current)) {')],
      'SWQ_TEST_ASSERT: Stop in its own discard returns at once'),
     # d1f3a9b let a second Stop wait for the first one to finish.
     ('nested_stop_waits', 'stop_reentry',
@@ -95,6 +98,28 @@ CASES = [
       ('                const TickType_t now = xTaskGetTickCount();\n                state_ = State::kStopping;',
        '                const TickType_t now = early;\n                state_ = State::kStopping;')],
      'SWQ_TEST_ASSERT: work due when admission closes is drained'),
+    # 729313f waited for any running item or discard with the tag, so a same-tag
+    # item admitted after Cancel started could extend the wait without bound.
+    ('cancel_waits_later_run', 'cancel_later_run',
+     [('                const bool awaited = cohort[index];',
+       '                const bool awaited = cohort[index] || slot.tag == tag;')],
+     'SWQ_TEST_ASSERT: Cancel never waits for a later same-tag run'),
+    ('cancel_waits_later_discard', 'cancel_later_discard',
+     [('                const bool awaited = cohort[index];',
+       '                const bool awaited = cohort[index] || slot.tag == tag;')],
+     'SWQ_TEST_ASSERT: Cancel never waits for a later same-tag discard'),
+    # 729313f claimed any pending same-tag item whose wrapping sequence looked older.
+    ('cancel_claims_later_post', 'cancel_later_run',
+     [('            if (!cohort[index] || slot.phase != Phase::kPending) continue;',
+       '            if ((!cohort[index] && slot.tag != tag) || slot.phase != Phase::kPending) continue;')],
+     'SWQ_TEST_ASSERT: Cancel never claims a later same-tag admission'),
+    # Freeing a finished cohort slot while Cancel still names it is ABA reuse.
+    ('cohort_slot_reused', 'cancel_slot_reuse',
+     [('    if (watchers == 0) return;\n', '    if (true) return;\n')],
+     'SWQ_TEST_ASSERT: Cancel never mistakes a reused slot for its cohort'),
+    ('ranks_not_compacted', 'long_lived',
+     [('            --other.order;\n', '')],
+     'SWQ_TEST_ASSERT: long-lived item keeps its FIFO place'),
 ]
 
 

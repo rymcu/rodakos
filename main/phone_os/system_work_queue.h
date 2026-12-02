@@ -30,9 +30,10 @@ using WorkFunction = void (*)(void* context) noexcept;
 // is called on the lane task. |discard| is called on the task that called Stop or
 // Cancel, without any queue lock held. A rejected Post calls neither, so the caller
 // still owns |context|. |discard| may be null when dropping the item needs no cleanup.
-// While |discard| runs, the item keeps its slot, so Cancel for its tag and Stop wait
-// for it. A |run| or |discard| callback must not wait for a task that calls Stop, or
-// Cancel with the callback's tag; that task waits for the callback to return.
+// While |discard| runs, the item keeps its slot, so Stop waits for it, and so does a
+// Cancel for its tag that began before the discard ended (see Cancel). A |run| or
+// |discard| callback must not wait for a task that calls Stop, or Cancel with the
+// callback's tag; that task waits for the callback to return.
 struct WorkItem {
     WorkFunction run = nullptr;
     WorkFunction discard = nullptr;
@@ -76,6 +77,13 @@ struct SystemWorkQueueStats {
 // from any task, including a lane worker; nothing here is ISR-safe. Cancel and Stop
 // wait for running items and discards in flight, so their callers must not hold a
 // lock that an item callback takes.
+//
+// Destruction requires external quiescence. Before the destructor starts, the owner
+// must stop making new calls on the object from every task and wait until each call
+// already in progress (Start, Post, PostDelayed, Cancel, Stop, IsRunning, Stats) has
+// returned. A Stop that returns true fences the lanes and every run and discard
+// callback; it does not fence other tasks' frames inside this object, such as a
+// Cancel still checking its items or a Post still returning.
 class SystemWorkQueue {
 public:
     static constexpr size_t kCapacity = 16;
@@ -83,8 +91,9 @@ public:
     static constexpr TickType_t kMaxDelayTicks = pdMS_TO_TICKS(60 * 1000);
 
     SystemWorkQueue() = default;
-    // Must not run on a lane worker, in a discard callback or during another Stop.
-    // Stops with kCancel when still running.
+    // Must not run on a lane worker, in a discard callback or during another Stop,
+    // and only after external quiescence (see above). Stops with kCancel when still
+    // running.
     ~SystemWorkQueue();
     SystemWorkQueue(const SystemWorkQueue&) = delete;
     SystemWorkQueue& operator=(const SystemWorkQueue&) = delete;
@@ -96,15 +105,20 @@ public:
     bool Start(const SystemWorkQueueConfig& config);
     // Same-lane items that are due run in Post order. |tag| is an owner identity for
     // Cancel; usually the owning service's this pointer. nullptr is untagged.
+    // kFull when kCapacity items are pending, or when every slot is held by running
+    // items, discards in flight and finished items that a Cancel still tracks.
     PostResult Post(WorkLane lane, const WorkItem& item, const void* tag = nullptr);
     // 0 < delay <= kMaxDelayTicks, otherwise kInvalid.
     PostResult PostDelayed(WorkLane lane, const WorkItem& item, TickType_t delay,
                            const void* tag = nullptr);
-    // Discards pending items with |tag| on the calling task. It then waits until no
-    // lane runs, and no other task discards, an item with |tag| that it saw when none
-    // was left pending. After return none is pending, running or being discarded
-    // unless a new Post raced Cancel. From a lane worker or inside a discard callback
-    // it never waits, so callbacks that cancel each other's tags cannot deadlock.
+    // Linearizes at entry: one critical section takes the cohort of items with |tag|
+    // that are pending, running or being discarded. Cancel discards, on the calling
+    // task, each cohort item that is still pending, and then waits until every other
+    // cohort item has finished its run or its discard by another task. It never
+    // claims or waits for an item admitted after entry, including one that its own
+    // discard callback posts. Returns the number of items it discarded. From a lane
+    // worker or inside a discard callback it still discards but never waits, so
+    // callbacks that cancel each other's tags cannot deadlock.
     size_t Cancel(const void* tag);
     // Closes admission and samples the Drain tick in the same critical section.
     // Returns after both lane tasks have returned and been reclaimed and no discard
@@ -120,33 +134,39 @@ private:
     // kAborting is a failed Start rolling back; unlike kStopping it runs no callbacks.
     enum class State : uint8_t { kIdle, kStarting, kAborting, kRunning, kStopping, kStopped };
     static constexpr size_t kLaneCount = 2;
+    // A running item keeps its slot, so each lane can hold one beyond kCapacity.
+    static constexpr size_t kSlotCount = kCapacity + kLaneCount;
+
+    // An item moves kPending -> kRunning or kDiscarding -> kDone and never back, and
+    // the slot returns to kFree only when no Cancel watches it. A watching Cancel can
+    // therefore name the item by its slot index alone; no counter can wrap under it.
+    enum class Phase : uint8_t { kFree = 0, kPending, kRunning, kDiscarding, kDone };
 
     struct Slot {
         WorkItem item;
         const void* tag;
         TickType_t due;
-        uint32_t sequence;
-        // The task in |item.discard| while |discarding| is set.
+        // The task in |item.discard| while the phase is kDiscarding.
         TaskHandle_t discarder;
+        // Cancels holding this item in their entry cohort. Bounded by the tasks that
+        // can be inside Cancel at once, and checked before each increment.
+        uint32_t watchers;
         WorkLane lane;
-        bool used;
+        Phase phase;
+        // Admission rank among the lane's pending items, always below kCapacity. It
+        // replaces a global sequence, whose wrap would misorder long-lived items.
+        uint8_t order;
         bool delayed;
         // Set when Stop starts. A doomed item is never run; Stop discards it.
         bool doomed;
-        // Claimed by Stop or Cancel. The slot stays used until |discard| returns, so
-        // a waiter still sees the context; nothing else may claim or run it.
-        bool discarding;
     };
 
     struct Lane {
         SystemWorkQueue* queue = nullptr;
         TaskRetirementTicket ticket;
         TaskHandle_t handle = nullptr;
-        const void* running_tag = nullptr;
-        uint32_t run_serial = 0;
         uint32_t stack_min_free = UINT32_MAX;
         WorkLane id = WorkLane::kInternal;
-        bool running = false;
     };
 
     static void LaneEntry(void* context);
@@ -160,15 +180,17 @@ private:
     bool IsDiscarderLocked(TaskHandle_t task) const;
     bool HasDiscardLocked() const;
     bool IsClosingLocked() const;
+    void LeavePendingLocked(Slot& slot);
+    void RetireLocked(Slot& slot);
+    void ReleaseLocked(Slot& slot);
     WorkItem ClaimLocked(Slot& slot, TaskHandle_t discarder);
     void FinishDiscard(size_t index, const WorkItem& item);
     bool DiscardOneDoomed(TaskHandle_t current);
 
     TaskRetirementOwner retirement_;
-    Slot slots_[kCapacity] = {};
+    Slot slots_[kSlotCount] = {};
     Lane lanes_[kLaneCount];
     SystemWorkQueueConfig config_;
-    uint32_t next_sequence_ = 1;
     uint32_t posters_in_flight_ = 0;
     uint32_t pending_ = 0;
     uint32_t pending_high_water_ = 0;

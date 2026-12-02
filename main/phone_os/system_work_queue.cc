@@ -14,7 +14,7 @@ namespace {
 constexpr const char* TAG = "SystemWorkQueue";
 
 // The queue object may live in PSRAM, but a spinlock word must stay in internal RAM.
-// One lock serves every queue; each critical section only scans kCapacity slots.
+// One lock serves every queue; each critical section only scans kSlotCount slots.
 portMUX_TYPE queue_lock = portMUX_INITIALIZER_UNLOCKED;
 
 class QueueLock {
@@ -48,6 +48,10 @@ SystemWorkQueue::~SystemWorkQueue() {
     }
     // False here means another Stop still uses this object.
     Require(Stop(WorkStopMode::kCancel));
+    // Only a Cancel still in its frame can hold a slot after Stop, and that breaks
+    // the external quiescence that destruction requires.
+    QueueLock lock;
+    for (const auto& slot : slots_) Require(slot.phase == Phase::kFree);
 }
 
 bool SystemWorkQueue::Start(const SystemWorkQueueConfig& config) {
@@ -100,8 +104,6 @@ bool SystemWorkQueue::StartLane(WorkLane id, uint32_t stack_bytes, uint32_t caps
         lane.queue = this;
         lane.id = id;
         lane.handle = nullptr;
-        lane.running = false;
-        lane.running_tag = nullptr;
         lane.stack_min_free = UINT32_MAX;
     }
     lane.ticket = ReserveTaskRetirement(retirement_, LaneEntry, &lane);
@@ -132,21 +134,19 @@ void SystemWorkQueue::LaneEntry(void* context) {
 void SystemWorkQueue::RunLane(Lane& lane) {
     for (;;) {
         WorkItem item;
-        bool have_item = false;
+        int index = -1;
         TickType_t wait = portMAX_DELAY;
         {
             QueueLock lock;
             // Sampled under the lock so that preemption cannot age it before the pick.
-            const int index = PickLocked(lane.id, xTaskGetTickCount(), wait);
+            index = PickLocked(lane.id, xTaskGetTickCount(), wait);
             if (index >= 0) {
+                // The item keeps its slot while it runs, so a Cancel that took it at
+                // entry still finds it by the slot index.
                 Slot& slot = slots_[index];
                 item = slot.item;
-                lane.running = true;
-                lane.running_tag = slot.tag;
-                ++lane.run_serial;
-                slot = {};
-                --pending_;
-                have_item = true;
+                LeavePendingLocked(slot);
+                slot.phase = Phase::kRunning;
             } else if (IsClosingLocked()) {
                 // A notifier holds a bare handle until it leaves posters_in_flight_.
                 // Exiting earlier would let the permanent pump free this TCB first.
@@ -161,7 +161,7 @@ void SystemWorkQueue::RunLane(Lane& lane) {
                 wait = 1;
             }
         }
-        if (!have_item) {
+        if (index < 0) {
             ulTaskNotifyTake(pdTRUE, wait);
             continue;
         }
@@ -169,8 +169,7 @@ void SystemWorkQueue::RunLane(Lane& lane) {
         const uint32_t stack_free = static_cast<uint32_t>(
             uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t));
         QueueLock lock;
-        lane.running = false;
-        lane.running_tag = nullptr;
+        RetireLocked(slots_[index]);
         ++executed_;
         if (stack_free < lane.stack_min_free) lane.stack_min_free = stack_free;
     }
@@ -209,13 +208,13 @@ PostResult SystemWorkQueue::Enqueue(WorkLane lane, const WorkItem& item, TickTyp
         const WorkLane target =
             lane == WorkLane::kOrdinary && !ordinary_lane_ ? WorkLane::kInternal : lane;
         Slot* free_slot = nullptr;
+        uint8_t order = 0;
         for (auto& slot : slots_) {
-            if (!slot.used) {
-                free_slot = &slot;
-                break;
-            }
+            // A kDone slot still names a finished item to a Cancel; it is not free.
+            if (slot.phase == Phase::kFree && free_slot == nullptr) free_slot = &slot;
+            if (slot.phase == Phase::kPending && slot.lane == target) ++order;
         }
-        if (free_slot == nullptr) {
+        if (free_slot == nullptr || pending_ >= kCapacity) {
             ++rejected_full_;
             return PostResult::kFull;
         }
@@ -226,9 +225,9 @@ PostResult SystemWorkQueue::Enqueue(WorkLane lane, const WorkItem& item, TickTyp
         // portTICK_TYPE_IS_ATOMIC is 1 on Xtensa, so this read takes no lock and is
         // valid here. It dates the item at its admission.
         slot.due = xTaskGetTickCount() + delay;
-        slot.sequence = next_sequence_++;
         slot.lane = target;
-        slot.used = true;
+        slot.phase = Phase::kPending;
+        slot.order = order;
         slot.delayed = delay != 0;
         if (++pending_ > pending_high_water_) pending_high_water_ = pending_;
         // The lane cannot return while this count is nonzero, so the handle stays
@@ -244,15 +243,15 @@ PostResult SystemWorkQueue::Enqueue(WorkLane lane, const WorkItem& item, TickTyp
 
 int SystemWorkQueue::PickLocked(WorkLane lane, TickType_t now, TickType_t& wait) const {
     int best = -1;
-    for (size_t index = 0; index < kCapacity; ++index) {
+    for (size_t index = 0; index < kSlotCount; ++index) {
         const Slot& slot = slots_[index];
-        if (!slot.used || slot.doomed || slot.discarding || slot.lane != lane) continue;
+        if (slot.phase != Phase::kPending || slot.doomed || slot.lane != lane) continue;
         if (slot.delayed && IsBefore(now, slot.due)) {
             const TickType_t remaining = slot.due - now;
             if (remaining < wait) wait = remaining;
             continue;
         }
-        if (best < 0 || IsBefore(slot.sequence, slots_[best].sequence)) {
+        if (best < 0 || slot.order < slots_[best].order) {
             best = static_cast<int>(index);
         }
     }
@@ -261,7 +260,7 @@ int SystemWorkQueue::PickLocked(WorkLane lane, TickType_t now, TickType_t& wait)
 
 bool SystemWorkQueue::HasLiveLocked(WorkLane lane) const {
     for (const auto& slot : slots_) {
-        if (slot.used && !slot.doomed && !slot.discarding && slot.lane == lane) return true;
+        if (slot.phase == Phase::kPending && !slot.doomed && slot.lane == lane) return true;
     }
     return false;
 }
@@ -275,14 +274,14 @@ bool SystemWorkQueue::IsLaneTaskLocked(TaskHandle_t task) const {
 
 bool SystemWorkQueue::IsDiscarderLocked(TaskHandle_t task) const {
     for (const auto& slot : slots_) {
-        if (slot.used && slot.discarding && slot.discarder == task) return true;
+        if (slot.phase == Phase::kDiscarding && slot.discarder == task) return true;
     }
     return false;
 }
 
 bool SystemWorkQueue::HasDiscardLocked() const {
     for (const auto& slot : slots_) {
-        if (slot.used && slot.discarding) return true;
+        if (slot.phase == Phase::kDiscarding) return true;
     }
     return false;
 }
@@ -291,85 +290,98 @@ bool SystemWorkQueue::IsClosingLocked() const {
     return state_ == State::kStopping || state_ == State::kAborting;
 }
 
-WorkItem SystemWorkQueue::ClaimLocked(Slot& slot, TaskHandle_t discarder) {
-    slot.discarding = true;
-    slot.discarder = discarder;
+void SystemWorkQueue::LeavePendingLocked(Slot& slot) {
+    // Ranks of a lane's pending items stay 0..n-1 in admission order.
+    for (auto& other : slots_) {
+        if (other.phase == Phase::kPending && other.lane == slot.lane &&
+            other.order > slot.order) {
+            --other.order;
+        }
+    }
     --pending_;
+}
+
+void SystemWorkQueue::RetireLocked(Slot& slot) {
+    const uint32_t watchers = slot.watchers;
+    slot = {};
+    if (watchers == 0) return;
+    // A Cancel still names this slot, so it must not take a new item until the
+    // last watcher releases it.
+    slot.watchers = watchers;
+    slot.phase = Phase::kDone;
+}
+
+void SystemWorkQueue::ReleaseLocked(Slot& slot) {
+    Require(slot.watchers != 0);
+    if (--slot.watchers == 0 && slot.phase == Phase::kDone) slot = {};
+}
+
+WorkItem SystemWorkQueue::ClaimLocked(Slot& slot, TaskHandle_t discarder) {
+    LeavePendingLocked(slot);
+    slot.phase = Phase::kDiscarding;
+    slot.discarder = discarder;
     return slot.item;
 }
 
 void SystemWorkQueue::FinishDiscard(size_t index, const WorkItem& item) {
     if (item.discard != nullptr) item.discard(item.context);
     QueueLock lock;
-    slots_[index] = {};
+    RetireLocked(slots_[index]);
     ++discarded_;
 }
 
 size_t SystemWorkQueue::Cancel(const void* tag) {
     if (tag == nullptr) return 0;
     const TaskHandle_t current = xTaskGetCurrentTaskHandle();
-    size_t cancelled = 0;
-    uint32_t limit = 0;
+    // The entry cohort, taken in one critical section. Each member slot keeps its
+    // item until this call releases it, so no later admission can take its index.
+    bool cohort[kSlotCount] = {};
     {
         QueueLock lock;
-        limit = next_sequence_;
+        for (size_t index = 0; index < kSlotCount; ++index) {
+            Slot& slot = slots_[index];
+            const bool live = slot.phase == Phase::kPending || slot.phase == Phase::kRunning ||
+                              slot.phase == Phase::kDiscarding;
+            if (!live || slot.tag != tag) continue;
+            // One watcher per Cancel frame, so this bound is never reached in practice.
+            Require(slot.watchers != UINT32_MAX);
+            ++slot.watchers;
+            cohort[index] = true;
+        }
     }
-    uint32_t serials[kLaneCount] = {};
-    // Same-tag discards that other tasks had in flight, by slot and sequence.
-    bool watched[kCapacity] = {};
-    uint32_t sequences[kCapacity] = {};
-    for (;;) {
+    size_t cancelled = 0;
+    for (size_t index = 0; index < kSlotCount; ++index) {
         WorkItem item;
-        size_t claimed = kCapacity;
         {
             QueueLock lock;
-            for (size_t index = 0; index < kCapacity; ++index) {
-                const Slot& slot = slots_[index];
-                // A discard callback that posts with |tag| again must not keep this
-                // loop going, so only items posted before Cancel started qualify.
-                if (slot.used && !slot.discarding && slot.tag == tag &&
-                    IsBefore(slot.sequence, limit)) {
-                    claimed = index;
-                    break;
-                }
-            }
-            if (claimed == kCapacity) {
-                // Callbacks never wait here: the other lane may be waiting for this
-                // lane, and a discarder could be waiting for its own frame.
-                if (IsLaneTaskLocked(current) || IsDiscarderLocked(current)) return cancelled;
-                for (size_t index = 0; index < kLaneCount; ++index) {
-                    serials[index] = lanes_[index].run_serial;
-                }
-                for (size_t index = 0; index < kCapacity; ++index) {
-                    const Slot& slot = slots_[index];
-                    watched[index] = slot.used && slot.discarding && slot.tag == tag;
-                    sequences[index] = slot.sequence;
-                }
-                break;
-            }
-            item = ClaimLocked(slots_[claimed], current);
+            Slot& slot = slots_[index];
+            // A member that a lane started or another task claimed after entry is
+            // awaited below rather than claimed.
+            if (!cohort[index] || slot.phase != Phase::kPending) continue;
+            item = ClaimLocked(slot, current);
         }
-        FinishDiscard(claimed, item);
+        FinishDiscard(index, item);
         ++cancelled;
     }
-    // Only the runs and discards observed above are awaited; a later Post cannot
-    // extend the wait.
     for (;;) {
-        bool busy = false;
         {
             QueueLock lock;
-            for (size_t index = 0; index < kLaneCount; ++index) {
-                const Lane& lane = lanes_[index];
-                busy = busy || (lane.running && lane.running_tag == tag &&
-                                lane.run_serial == serials[index]);
-            }
-            for (size_t index = 0; index < kCapacity; ++index) {
+            bool busy = false;
+            for (size_t index = 0; index < kSlotCount; ++index) {
                 const Slot& slot = slots_[index];
-                busy = busy || (watched[index] && slot.used && slot.discarding &&
-                                slot.sequence == sequences[index]);
+                const bool awaited = cohort[index];
+                busy = busy || (awaited && (slot.phase == Phase::kRunning ||
+                                            slot.phase == Phase::kDiscarding));
+            }
+            // Callbacks never wait here: the other lane may be waiting for this
+            // lane, and a discarder could be waiting for its own frame.
+            if (!busy || IsLaneTaskLocked(current) || IsDiscarderLocked(current)) {
+                for (size_t index = 0; index < kSlotCount; ++index) {
+                    if (cohort[index]) ReleaseLocked(slots_[index]);
+                }
+                return cancelled;
             }
         }
-        if (!busy) return cancelled;
         vTaskDelay(1);
     }
 }
@@ -397,7 +409,7 @@ bool SystemWorkQueue::Stop(WorkStopMode mode) {
                 const TickType_t now = xTaskGetTickCount();
                 state_ = State::kStopping;
                 for (auto& slot : slots_) {
-                    if (!slot.used) continue;
+                    if (slot.phase != Phase::kPending) continue;
                     slot.doomed = mode == WorkStopMode::kCancel ||
                                   (slot.delayed && IsBefore(now, slot.due));
                 }
@@ -426,17 +438,17 @@ bool SystemWorkQueue::Stop(WorkStopMode mode) {
 
 bool SystemWorkQueue::DiscardOneDoomed(TaskHandle_t current) {
     WorkItem item;
-    size_t claimed = kCapacity;
+    size_t claimed = kSlotCount;
     {
         QueueLock lock;
-        for (size_t index = 0; index < kCapacity; ++index) {
+        for (size_t index = 0; index < kSlotCount; ++index) {
             const Slot& slot = slots_[index];
-            if (slot.used && slot.doomed && !slot.discarding) {
+            if (slot.phase == Phase::kPending && slot.doomed) {
                 claimed = index;
                 break;
             }
         }
-        if (claimed == kCapacity) return false;
+        if (claimed == kSlotCount) return false;
         item = ClaimLocked(slots_[claimed], current);
     }
     FinishDiscard(claimed, item);

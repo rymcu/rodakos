@@ -759,6 +759,184 @@ void PosterRace() {
     CheckReclaimed();
 }
 
+int owner_d = 0;
+std::atomic<bool> cancel_delayed{false};
+thread_local bool is_canceller = false;
+void NoteDelay(TickType_t) { if (is_canceller) cancel_delayed = true; }
+
+// Cancel takes its cohort at entry. A cohort item that starts running after entry is
+// awaited, but a same-tag item admitted after entry is neither claimed nor awaited.
+void CancelLaterRun() {
+    SystemWorkQueue queue;
+    Check(queue.Start(Config(false)), "start");
+    {
+        Gate in_discard, run_hold;
+        Job first, moved;
+        first.discard_gate = &in_discard;
+        moved.gate = &run_hold;
+        Check(queue.PostDelayed(WorkLane::kInternal, ItemFor(first), SystemWorkQueue::kMaxDelayTicks,
+                                &owner_a) == PostResult::kQueued, "first");
+        Check(queue.PostDelayed(WorkLane::kInternal, ItemFor(moved), 50, &owner_a) ==
+              PostResult::kQueued, "moved");
+        std::atomic<int> cancelled{-1};
+        std::thread canceller([&] { cancelled = static_cast<int>(queue.Cancel(&owner_a)); });
+        Check(in_discard.Wait(), "Cancel is in its first cohort discard");
+        Check(run_hold.Wait(), "a cohort item started running after entry");
+        in_discard.Release();
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        Check(cancelled == -1, "Cancel waits for a cohort item that started after entry");
+        run_hold.Release();
+        canceller.join();
+        Check(cancelled == 1 && first.discards == 1 && moved.runs == 1 && moved.discards == 0,
+              "the cohort item that started running is run, not discarded");
+    }
+    {
+        Gate in_discard, run_hold;
+        Job first, later, parked;
+        first.discard_gate = &in_discard;
+        later.gate = &run_hold;
+        Check(queue.PostDelayed(WorkLane::kInternal, ItemFor(first), SystemWorkQueue::kMaxDelayTicks,
+                                &owner_a) == PostResult::kQueued, "first");
+        std::atomic<int> cancelled{-1};
+        std::thread canceller([&] { cancelled = static_cast<int>(queue.Cancel(&owner_a)); });
+        Check(in_discard.Wait(), "Cancel is in its cohort discard");
+        Check(queue.Post(WorkLane::kInternal, ItemFor(later), &owner_a) == PostResult::kQueued,
+              "later");
+        Check(run_hold.Wait(), "a later same-tag item is running");
+        Check(queue.PostDelayed(WorkLane::kInternal, ItemFor(parked), SystemWorkQueue::kMaxDelayTicks,
+                                &owner_a) == PostResult::kQueued, "parked");
+        in_discard.Release();
+        Await([&] { return cancelled != -1; }, "Cancel never waits for a later same-tag run");
+        canceller.join();
+        Check(cancelled == 1 && parked.discards == 0,
+              "Cancel never claims a later same-tag admission");
+        Check(later.runs == 0 && later.discards == 0, "the later run is still in progress");
+        run_hold.Release();
+        Await([&] { return later.runs == 1; }, "later item ran");
+        Check(queue.Cancel(&owner_a) == 1 && parked.discards == 1, "a new Cancel takes it");
+    }
+    Check(queue.Stop(WorkStopMode::kDrain), "stop");
+    CheckReclaimed();
+}
+
+// A same-tag item admitted after a Cancel's entry and then discarded by another
+// Cancel is not part of the first Cancel's cohort.
+void CancelLaterDiscard() {
+    SystemWorkQueue queue;
+    Check(queue.Start(Config(false)), "start");
+    Gate first_gate, later_gate;
+    Job first, later;
+    first.discard_gate = &first_gate;
+    later.discard_gate = &later_gate;
+    Check(queue.PostDelayed(WorkLane::kInternal, ItemFor(first), SystemWorkQueue::kMaxDelayTicks,
+                            &owner_a) == PostResult::kQueued, "first");
+    std::atomic<int> cancelled_first{-1};
+    std::thread first_canceller([&] {
+        cancelled_first = static_cast<int>(queue.Cancel(&owner_a));
+    });
+    Check(first_gate.Wait(), "first Cancel is in its discard");
+    Check(queue.PostDelayed(WorkLane::kInternal, ItemFor(later), SystemWorkQueue::kMaxDelayTicks,
+                            &owner_a) == PostResult::kQueued, "later");
+    std::atomic<int> cancelled_later{-1};
+    std::thread later_canceller([&] {
+        cancelled_later = static_cast<int>(queue.Cancel(&owner_a));
+    });
+    Check(later_gate.Wait(), "second Cancel is discarding the later item");
+    first_gate.Release();
+    Await([&] { return cancelled_first != -1; }, "Cancel never waits for a later same-tag discard");
+    first_canceller.join();
+    Check(cancelled_first == 1 && first.discards == 1 && later.discards == 0,
+          "first Cancel returns while the later discard is in flight");
+    later_gate.Release();
+    later_canceller.join();
+    Check(cancelled_later == 1 && later.discards == 1, "second Cancel discards the later item");
+    Check(queue.Stop(WorkStopMode::kDrain), "stop");
+    Check(queue.Stats().discarded == 2, "stats after discards");
+    CheckReclaimed();
+}
+
+// A cohort item that finishes while Cancel still waits keeps its slot, so a later
+// item cannot take that slot and be mistaken for the cohort item (ABA).
+void CancelSlotReuse() {
+    SystemWorkQueue queue;
+    Check(queue.Start(Config(true)), "start");
+    Gate run_x, run_w, run_z;
+    Job x, w, z;
+    x.gate = &run_x;
+    w.gate = &run_w;
+    z.gate = &run_z;
+    Check(queue.Post(WorkLane::kInternal, ItemFor(x), &owner_a) == PostResult::kQueued, "x");
+    Check(run_x.Wait(), "x running");
+    Check(queue.Post(WorkLane::kOrdinary, ItemFor(w), &owner_a) == PostResult::kQueued, "w");
+    Check(run_w.Wait(), "w running");
+    cancel_delayed = false;
+    retirement_host::SetDelayHook(NoteDelay);
+    std::atomic<int> cancelled{-1};
+    std::thread canceller([&] {
+        is_canceller = true;
+        cancelled = static_cast<int>(queue.Cancel(&owner_a));
+    });
+    Await([] { return cancel_delayed.load(); }, "Cancel waits for its running cohort");
+    retirement_host::SetDelayHook(nullptr);
+    run_x.Release();
+    // executed counts in the critical section that retires the slot; x.runs does not.
+    Await([&] { return queue.Stats().executed == 1; }, "x finished and left running");
+    Check(queue.Post(WorkLane::kInternal, ItemFor(z), &owner_a) == PostResult::kQueued, "z");
+    Check(run_z.Wait(), "a later same-tag item is running");
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    Check(cancelled == -1, "Cancel still waits for the running cohort item");
+    run_w.Release();
+    Await([&] { return cancelled != -1; }, "Cancel never mistakes a reused slot for its cohort");
+    canceller.join();
+    Check(cancelled == 0 && w.runs == 1, "nothing pending to cancel");
+    run_z.Release();
+    Check(queue.Stop(WorkStopMode::kDrain), "stop");
+    Check(z.runs == 1, "z ran");
+    CheckReclaimed();
+}
+
+// A pending item outlives many reuses of the other slots. Its place in its lane and
+// its tag must survive, with no counter whose wrap could reorder or hide it.
+void LongLived() {
+    SystemWorkQueue queue;
+    Check(queue.Start(Config(false)), "start");
+    Gate hold;
+    Job blocker;
+    blocker.gate = &hold;
+    Check(queue.Post(WorkLane::kInternal, ItemFor(blocker)) == PostResult::kQueued, "blocker");
+    Check(hold.Wait(), "lane busy");
+    std::mutex order_mutex;
+    std::vector<int> order;
+    Job ahead, x, parked, z;
+    for (auto* job : {&ahead, &x, &z}) {
+        job->order_mutex = &order_mutex;
+        job->order = &order;
+    }
+    x.id = 1;
+    z.id = 2;
+    Check(queue.Post(WorkLane::kInternal, ItemFor(ahead), &owner_b) == PostResult::kQueued, "q");
+    Check(queue.Post(WorkLane::kInternal, ItemFor(x), &owner_a) == PostResult::kQueued, "x");
+    Check(queue.PostDelayed(WorkLane::kInternal, ItemFor(parked), SystemWorkQueue::kMaxDelayTicks,
+                            &owner_d) == PostResult::kQueued, "parked");
+    Check(queue.Cancel(&owner_b) == 1 && ahead.discards == 1, "the item ahead is cancelled");
+    const auto allocations = retirement_host::Snapshot().allocation_calls;
+    for (int round = 0; round < 2000; ++round) {
+        Job churn;
+        Check(queue.Post(WorkLane::kInternal, ItemFor(churn), &owner_c) == PostResult::kQueued,
+              "churn");
+        Check(queue.Cancel(&owner_c) == 1 && churn.discards == 1, "churn cancelled");
+    }
+    Check(retirement_host::Snapshot().allocation_calls == allocations, "churn allocates nothing");
+    Check(queue.Cancel(&owner_d) == 1 && parked.discards == 1,
+          "Cancel still finds a long-lived item");
+    Check(queue.Post(WorkLane::kInternal, ItemFor(z)) == PostResult::kQueued, "z");
+    hold.Release();
+    Await([&] { return z.runs == 1; }, "z ran");
+    Check(order == std::vector<int>({1, 2}), "long-lived item keeps its FIFO place");
+    Check(queue.Stop(WorkStopMode::kDrain), "stop");
+    CheckReclaimed();
+}
+
 void Concurrent(WorkStopMode mode) {
     SystemWorkQueue queue;
     Check(queue.Start(Config(true)), "start");
@@ -824,6 +1002,10 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(scenario, "discard_inflight")) DiscardInflight();
     else if (!std::strcmp(scenario, "stop_reentry")) StopReentry();
     else if (!std::strcmp(scenario, "drain_tick")) DrainTick();
+    else if (!std::strcmp(scenario, "cancel_later_run")) CancelLaterRun();
+    else if (!std::strcmp(scenario, "cancel_later_discard")) CancelLaterDiscard();
+    else if (!std::strcmp(scenario, "cancel_slot_reuse")) CancelSlotReuse();
+    else if (!std::strcmp(scenario, "long_lived")) LongLived();
     else if (!std::strcmp(scenario, "concurrent_drain")) Concurrent(WorkStopMode::kDrain);
     else if (!std::strcmp(scenario, "concurrent_cancel")) Concurrent(WorkStopMode::kCancel);
     else return 2;
