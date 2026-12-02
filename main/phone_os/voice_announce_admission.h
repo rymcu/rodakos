@@ -1,31 +1,19 @@
 #pragma once
 
+#include "phone_os/voice_assistant_service.h"
+
+#include <array>
 #include <atomic>
 #include <cinttypes>
 #include <cstdint>
 #include <functional>
-#include <mutex>
 #include <string>
-#include <type_traits>
 #include <utility>
 
 #include <esp_log.h>
+#include <freertos/FreeRTOS.h>
 
 namespace rodakos {
-
-// One admitted voice.announce (realtime voice §8.2). Stamped once at local admission and copied
-// whole through the immediate, deferred and retry paths, so no hop re-stamps its age, its order
-// or the binding it was accepted under.
-struct VoiceAnnounceRecord {
-    uint32_t seq = 0;
-    // DeviceCloudConfig::binding_epoch of the MQTT client whose authenticated command carried it.
-    uint32_t binding_epoch = 0;
-    // Local admission order; a later accepted announce supersedes an earlier one not yet started.
-    uint32_t admission = 0;
-    // Device monotonic clock. Only a local discard gate; it is never sent as a server deadline.
-    int64_t admitted_us = 0;
-};
-static_assert(std::is_trivially_copyable_v<VoiceAnnounceRecord>);
 
 inline constexpr int64_t kVoiceAnnounceLocalTtlUs = 30LL * 1000 * 1000;
 inline constexpr uint32_t kVoiceAnnounceHandoffDelayMs = 100;
@@ -39,86 +27,26 @@ inline bool IsVoiceAnnounceExpired(const VoiceAnnounceRecord& record, int64_t no
     return now_us >= VoiceAnnounceClaimDeadline(record);
 }
 
-enum class VoiceAnnounceDeferResult {
-    kUnavailable,
-    kDeferred,
-    // Idle now: nothing was stored and the caller queues the record itself.
-    kIdle,
-};
-
-// One record and a change token. The lock guards only this POD copy.
-class VoiceAnnounceSlot {
-public:
-    void Offer(const VoiceAnnounceRecord& record) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        record_ = record;
-        attempts_ = 0;
-        ++token_;
-    }
-    // An occupant past its claim window can never run, for example because the wake task
-    // dropped its queued command when it stopped; it must not block later admissions.
-    bool OfferUnlessLive(const VoiceAnnounceRecord& record, int64_t now_us, uint32_t& token) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (record_.seq != 0 && !IsVoiceAnnounceExpired(record_, now_us)) return false;
-        record_ = record;
-        attempts_ = 0;
-        token = ++token_;
-        return true;
-    }
-    bool Peek(VoiceAnnounceRecord& record, uint32_t& token) const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (record_.seq == 0) return false;
-        record = record_;
-        token = token_;
-        return true;
-    }
-    bool Take(VoiceAnnounceRecord& record) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (record_.seq == 0) return false;
-        record = record_;
-        ResetLocked();
-        return true;
-    }
-    // A later Offer changes the token, so a stale caller can neither drop nor count against it.
-    bool ClearIf(uint32_t token) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (record_.seq == 0 || token_ != token) return false;
-        ResetLocked();
-        return true;
-    }
-    int RecordQueueFailure(uint32_t token) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (record_.seq == 0 || token_ != token) return -1;
-        return ++attempts_;
-    }
-
-private:
-    void ResetLocked() {
-        record_ = {};
-        ++token_;
-        attempts_ = 0;
-    }
-
-    mutable std::mutex mutex_;
-    VoiceAnnounceRecord record_{};
-    uint32_t token_ = 0;
-    int attempts_ = 0;
-};
-
 // Admission and handoff for server-initiated announce. Firmware instantiates it with
 // VoiceAssistantService; host tests link the same code against the real service or a fake.
+//
+// Every queued wake-task call carries only a ticket. A record runs only from the call that
+// owns its ticket, so a call the wake task dropped (for example when it stopped) can neither
+// run nor block a later admission, and a stale call never consumes a replacement record.
+// The spinlock guards only the fixed tables below: it never allocates, and no callback,
+// hook, log or wait runs while it is held.
 template <typename Assistant>
 class VoiceAnnounceAdmission {
 public:
     struct Hooks {
         std::function<int64_t()> now_us;
         std::function<bool()> music_playing;
-        // Current DeviceCloudConfigService binding epoch. May take the (recursive) cloud lock.
+        // Current DeviceCloudConfigService binding stamp. May take the (recursive) cloud lock.
         std::function<uint32_t()> binding_epoch;
-        // Queue RunImmediate() / RunDeferred() on the task that may block on the network. The
-        // queued callables capture only static objects, so queueing allocates nothing.
-        std::function<bool()> queue_immediate;
-        std::function<bool()> queue_deferred;
+        // Queue RunImmediate(ticket) / RunDeferred(ticket) on the task that may block on the
+        // network. The queued callable captures only the ticket, so queueing allocates nothing.
+        std::function<bool(uint32_t ticket)> queue_immediate;
+        std::function<bool(uint32_t ticket)> queue_deferred;
         // Restart the one-shot handoff timer that calls OnTimer().
         std::function<void(uint32_t delay_ms)> arm_timer;
     };
@@ -147,15 +75,16 @@ public:
             return "busy";
         }
         if (deferred == VoiceAnnounceDeferResult::kIdle) {
-            uint32_t token = 0;
-            // A live occupant means an earlier record has not reached its task yet; the single
-            // wake task queue would refuse this one as well.
-            const bool queued = immediate_.OfferUnlessLive(record, record.admitted_us, token) &&
-                                hooks_.queue_immediate();
+            // The wake task queue alone decides acceptance, as before this record existed.
+            // The record is stored first because the queued call may run at once.
+            if (++next_immediate_ticket_ == 0) ++next_immediate_ticket_;
+            const uint32_t ticket = next_immediate_ticket_;
+            StoreImmediate(ticket, record);
+            const bool queued = hooks_.queue_immediate(ticket);
             ESP_LOGI(kTag, "voice.announce queue result: seq=%" PRIu32 " queued=%d",
                      seq, queued ? 1 : 0);
             if (!queued) {
-                if (token != 0) immediate_.ClearIf(token);
+                TakeImmediate(ticket, nullptr);
                 return "busy";
             }
         }
@@ -166,31 +95,52 @@ public:
         return {};
     }
 
-    // Assistant deferred callback; runs under the Assistant service lock. Bookkeeping only.
+    // Called by the task that completed Assistant cleanup, after it released the service
+    // lock. Bookkeeping only. A handoff older than the stored one is ignored, so two cleanups
+    // finishing out of order cannot restore a replaced record.
     void OnAssistantIdle(const VoiceAnnounceRecord& record) {
-        handoff_.Offer(record);
-        hooks_.arm_timer(kVoiceAnnounceHandoffDelayMs);
+        if (record.seq == 0) return;
+        bool stored = false;
+        {
+            CriticalSection section(lock_);
+            if (handoff_.ticket == 0 ||
+                static_cast<int32_t>(record.admission - handoff_.record.admission) >= 0) {
+                if (++next_handoff_ticket_ == 0) ++next_handoff_ticket_;
+                handoff_ = {next_handoff_ticket_, record, 0};
+                stored = true;
+            }
+        }
+        if (stored) hooks_.arm_timer(kVoiceAnnounceHandoffDelayMs);
     }
 
     // Handoff timer task. The wake notification task may be busy; retry for a bounded time.
     void OnTimer() {
         VoiceAnnounceRecord record;
-        uint32_t token = 0;
-        if (!handoff_.Peek(record, token)) return;
+        uint32_t ticket = 0;
+        {
+            CriticalSection section(lock_);
+            ticket = handoff_.ticket;
+            record = handoff_.record;
+        }
+        if (ticket == 0) return;
         // The shared timer task never waits for the cloud lock; Run checks the binding.
         const char* discard = DiscardReason(record, false);
         if (discard != nullptr) {
-            if (handoff_.ClearIf(token)) {
+            if (TakeHandoff(ticket, nullptr)) {
                 ESP_LOGW(kTag, "Deferred announce discarded before handoff: seq=%" PRIu32 " reason=%s",
                          record.seq, discard);
             }
             return;
         }
-        if (hooks_.queue_deferred()) return;
-        const int attempts = handoff_.RecordQueueFailure(token);
+        if (hooks_.queue_deferred(ticket)) return;
+        int attempts = -1;
+        {
+            CriticalSection section(lock_);
+            if (handoff_.ticket == ticket) attempts = ++handoff_.attempts;
+        }
         if (attempts < 0) return;
         if (attempts >= kVoiceAnnounceMaxQueueAttempts) {
-            if (handoff_.ClearIf(token)) {
+            if (TakeHandoff(ticket, nullptr)) {
                 ESP_LOGW(kTag, "Deferred announce dropped: seq=%" PRIu32, record.seq);
             }
             return;
@@ -199,27 +149,87 @@ public:
     }
 
     // Wake notification task.
-    void RunImmediate() {
+    void RunImmediate(uint32_t ticket) {
         VoiceAnnounceRecord record;
-        if (!immediate_.Take(record)) return;
+        if (!TakeImmediate(ticket, &record)) return;
         ESP_LOGI(kTag, "voice.announce command dequeued: seq=%" PRIu32, record.seq);
         Run(record);
     }
 
-    // Wake notification task. Runs whichever handed-off record is newest when dequeued.
-    void RunDeferred() {
+    // Wake notification task. A call whose ticket was replaced by a newer handoff runs nothing.
+    void RunDeferred(uint32_t ticket) {
         VoiceAnnounceRecord record;
-        if (!handoff_.Take(record)) return;
+        if (!TakeHandoff(ticket, &record)) return;
         ESP_LOGI(kTag, "Deferred announce dequeued: seq=%" PRIu32, record.seq);
         Run(record);
     }
 
 private:
+    class CriticalSection {
+    public:
+        explicit CriticalSection(portMUX_TYPE& mux) : mux_(mux) { portENTER_CRITICAL(&mux_); }
+        ~CriticalSection() { portEXIT_CRITICAL(&mux_); }
+        CriticalSection(const CriticalSection&) = delete;
+        CriticalSection& operator=(const CriticalSection&) = delete;
+
+    private:
+        portMUX_TYPE& mux_;
+    };
+
+    struct Entry {
+        uint32_t ticket = 0;
+        VoiceAnnounceRecord record{};
+    };
+    struct Handoff {
+        uint32_t ticket = 0;
+        VoiceAnnounceRecord record{};
+        int attempts = 0;
+    };
+
+    // The wake task accepts a call only while it has none queued or running, and a refused
+    // ticket is withdrawn at once, so at most one queued call can still be waiting to take its
+    // record and it holds the newest ticket. Older entries belong to calls the task dropped;
+    // replacing the oldest of three entries therefore never discards a record that can still run.
+    void StoreImmediate(uint32_t ticket, const VoiceAnnounceRecord& record) {
+        CriticalSection section(lock_);
+        Entry* oldest = &immediate_[0];
+        for (auto& entry : immediate_) {
+            if (entry.ticket == 0) {
+                oldest = &entry;
+                break;
+            }
+            if (ticket - entry.ticket > ticket - oldest->ticket) oldest = &entry;
+        }
+        *oldest = {ticket, record};
+    }
+
+    bool TakeImmediate(uint32_t ticket, VoiceAnnounceRecord* record) {
+        CriticalSection section(lock_);
+        for (auto& entry : immediate_) {
+            if (ticket == 0 || entry.ticket != ticket) continue;
+            if (record != nullptr) *record = entry.record;
+            entry = {};
+            return true;
+        }
+        return false;
+    }
+
+    bool TakeHandoff(uint32_t ticket, VoiceAnnounceRecord* record) {
+        CriticalSection section(lock_);
+        if (ticket == 0 || handoff_.ticket != ticket) return false;
+        if (record != nullptr) *record = handoff_.record;
+        handoff_ = {};
+        return true;
+    }
+
     const char* DiscardReason(const VoiceAnnounceRecord& record, bool check_binding) {
         const uint32_t latest = latest_admission_.load(std::memory_order_acquire);
         if (static_cast<int32_t>(record.admission - latest) < 0) return "superseded";
         if (IsVoiceAnnounceExpired(record, hooks_.now_us())) return "expired";
-        if (check_binding && hooks_.binding_epoch() != record.binding_epoch) return "binding_changed";
+        if (check_binding &&
+            (record.binding_epoch == 0 || hooks_.binding_epoch() != record.binding_epoch)) {
+            return "binding_changed";
+        }
         return nullptr;
     }
 
@@ -231,8 +241,8 @@ private:
             return;
         }
         const uint32_t epoch = record.binding_epoch;
-        // The epoch only increases. A match after credential preparation has loaded its snapshot
-        // proves that snapshot belongs to this binding; the WebSocket open rechecks it.
+        // The stamp only advances. A match after credential preparation has loaded its
+        // snapshot proves that snapshot belongs to this binding; open and commit recheck it.
         if (!assistant_.StartAnnounce(record.seq, VoiceAnnounceClaimDeadline(record),
                 [this, epoch]() { return hooks_.binding_epoch() == epoch; })) {
             ESP_LOGW(kTag, "Announce session did not start: seq=%" PRIu32, record.seq);
@@ -245,9 +255,12 @@ private:
     Hooks hooks_;
     // Written only by Admit on the MQTT worker.
     uint32_t next_admission_ = 0;
+    uint32_t next_immediate_ticket_ = 0;
     std::atomic<uint32_t> latest_admission_{0};
-    VoiceAnnounceSlot immediate_;
-    VoiceAnnounceSlot handoff_;
+    portMUX_TYPE lock_ = portMUX_INITIALIZER_UNLOCKED;
+    std::array<Entry, 3> immediate_{};
+    Handoff handoff_{};
+    uint32_t next_handoff_ticket_ = 0;
 };
 
 }  // namespace rodakos

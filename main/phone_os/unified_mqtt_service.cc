@@ -1258,6 +1258,18 @@ bool UnifiedMqttService::IsCommandContextCurrentLocked(
            connection_epoch_ == context.connection_epoch;
 }
 
+bool UnifiedMqttService::IsAnnounceReplayCurrentLocked(MqttCommandLedger::Ticket ticket,
+                                                       uint32_t binding_epoch) const {
+    // The ledger holds at most kCapacity entries, so every announce it can still replay is
+    // among the last kCapacity announce completions recorded here.
+    for (const auto& scope : announce_replay_scopes_) {
+        if (scope.ticket.authority == ticket.authority && scope.ticket.sequence == ticket.sequence) {
+            return binding_epoch != 0 && scope.binding_epoch == binding_epoch;
+        }
+    }
+    return false;
+}
+
 bool UnifiedMqttService::IsStreamPublicationCurrentLocked(
     const StreamLeasePtr& lease, bool terminal, bool display) const {
     if (lease == nullptr) return true;
@@ -1941,9 +1953,18 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
             return;
         }
         // config_ is replaced only when a client attaches, which also advances the epoch the
-        // context was just matched against, so this is the binding that authenticated it.
+        // context was just matched against. Its stamp was derived with the identity it attached,
+        // so this is the binding that authenticated the command.
         binding_epoch = config_.binding_epoch;
         admission = command_ledger_.Begin(command_no, payload);
+        // The ledger survives a same-identity rebind; an announce result replays only to the
+        // binding that admitted it. Byte collisions keep the ledger's own result.
+        if (command == "voice.announce" &&
+            admission.disposition == MqttCommandLedger::Disposition::kReplay &&
+            !IsAnnounceReplayCurrentLocked(admission.ticket, binding_epoch)) {
+            admission.acknowledgement =
+                "{\"status\":\"error\",\"errorCode\":\"command_result_unavailable\"}";
+        }
     }
     if (admission.disposition != MqttCommandLedger::Disposition::kExecute) {
         if (exact_stop && admission.disposition == MqttCommandLedger::Disposition::kReplay) {
@@ -2244,7 +2265,12 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
         // A completed operation remains replayable after a transport epoch
         // changes. The ledger ticket rejects completion after authority reset.
-        command_ledger_.Complete(admission.ticket, ack_payload, completion_scope);
+        if (command_ledger_.Complete(admission.ticket, ack_payload, completion_scope) &&
+            command == "voice.announce") {
+            announce_replay_scopes_[next_announce_replay_scope_] = {admission.ticket, binding_epoch};
+            next_announce_replay_scope_ =
+                (next_announce_replay_scope_ + 1) % announce_replay_scopes_.size();
+        }
     }
 
     if (QueueCommandPublication(context, ack_payload)) {

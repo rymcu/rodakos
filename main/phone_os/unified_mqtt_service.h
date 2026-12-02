@@ -44,7 +44,8 @@ public:
         const std::string& payload, DisplayControlReply reply)>;
     // 服务端发起播报（voice.announce）：接受时返回空串，否则返回 ACK 的 errorCode（如 busy）。
     // 只做判断与排队，不在 MQTT 线程上建立语音会话。binding_epoch 是收到该命令的 MQTT
-    // 客户端接入时所用配置的 DeviceCloudConfig::binding_epoch。
+    // 客户端接入时所用配置的 DeviceCloudConfig::binding_epoch；0 表示没有当前绑定。重放的
+    // ACK 只回给同一绑定。
     using VoiceAnnounceHandler =
         std::function<std::string(uint32_t announce_seq, bool urgent, uint32_t binding_epoch)>;
     UnifiedMqttService(DeviceCloudConfigService& config_service,
@@ -182,6 +183,8 @@ private:
                                  bool display_stream = false);
     void DrainCommandPublications(esp_mqtt_client_handle_t event_client);
     bool IsCommandContextCurrentLocked(const CommandPublishContext& context) const;
+    bool IsAnnounceReplayCurrentLocked(MqttCommandLedger::Ticket ticket,
+                                       uint32_t binding_epoch) const;
     bool IsStreamPublicationCurrentLocked(const StreamLeasePtr& lease,
                                          bool terminal, bool display) const;
     void RevokeStreamLease(const StreamLeasePtr& lease);
@@ -210,6 +213,15 @@ private:
     MqttVolumeEffect volume_effect_;
     MqttLightEffect light_effect_;
     MqttCommandLedger command_ledger_;
+    // Binding stamp each completed voice.announce was admitted under, keyed by its ledger
+    // ticket. Fixed at the ledger's capacity and guarded by mqtt_mutex_; a replay whose entry
+    // is gone or whose binding is no longer attached fails closed.
+    struct AnnounceReplayScope {
+        MqttCommandLedger::Ticket ticket;
+        uint32_t binding_epoch = 0;
+    };
+    std::array<AnnounceReplayScope, MqttCommandLedger::kCapacity> announce_replay_scopes_{};
+    size_t next_announce_replay_scope_ = 0;
     BatteryStateProvider* battery_provider_ = nullptr;
     LightService* light_service_ = nullptr;
     VoiceWakeService* voice_wake_ = nullptr;

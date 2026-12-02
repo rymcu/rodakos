@@ -3,7 +3,6 @@
 #include "phone_os/audio_focus_service.h"
 #include "phone_os/pcm_level_meter.h"
 #include "phone_os/task-retirement.h"
-#include "phone_os/voice_announce_admission.h"
 #include "phone_os/voice_assistant_state.h"
 #include "phone_os/voice_assistant_reconnect_coordinator.h"
 #include "phone_os/voice_assistant_transport.h"
@@ -20,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <type_traits>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -29,6 +29,28 @@ namespace rodakos {
 
 class AudioOutputService;
 class VoiceAssistantAudioCodec;
+
+// One admitted voice.announce (realtime voice §8.2). Stamped once at local admission and copied
+// whole through the immediate, deferred and retry paths, so no hop re-stamps its age, its order
+// or the binding it was accepted under. VoiceAnnounceAdmission owns the admission policy.
+struct VoiceAnnounceRecord {
+    uint32_t seq = 0;
+    // DeviceCloudConfig::binding_epoch of the attached MQTT configuration whose client
+    // authenticated the command; 0 never matches a current binding.
+    uint32_t binding_epoch = 0;
+    // Local admission order; a later accepted announce supersedes an earlier one not yet started.
+    uint32_t admission = 0;
+    // Device monotonic clock. Only a local discard gate; it is never sent as a server deadline.
+    int64_t admitted_us = 0;
+};
+static_assert(std::is_trivially_copyable_v<VoiceAnnounceRecord>);
+
+enum class VoiceAnnounceDeferResult {
+    kUnavailable,
+    kDeferred,
+    // Idle now: nothing was stored and the caller queues the record itself.
+    kIdle,
+};
 
 class VoiceAssistantService final : public VoiceTurnProgressProvider {
 public:
@@ -54,7 +76,8 @@ public:
     void StopInteractionIfCurrent(uint32_t generation);
     // 服务端发起播报（rodak-realtime-voice §8.2）：只放音会话，不开麦、不发 input.start，
     // 服务端说完发 session.end 即结束。空闲才接受；会阻塞到会话建立，勿在 MQTT 线程调用。
-    // claim_deadline_us（设备单调时钟）到达后不再占用会话；can_open 在凭据准备与建连前复核。
+    // claim_deadline_us（设备单调时钟）在占用、提交时复核；can_open 在占用前、凭据准备内外、
+    // 申请音频焦点与建连前、以及提交前复核（不在服务锁内调用）。提交之后都不再检查。
     bool StartAnnounce(uint32_t announce_seq, int64_t claim_deadline_us = 0,
                        std::function<bool()> can_open = {});
     // 空闲、可以马上开一个播报会话（只是快照，StartAnnounce 仍会复核）。
@@ -64,8 +87,8 @@ public:
     // 一次加锁内判断：空闲则返回 kIdle、不保存；正在对话（例如语音点歌后还在播"正在播放"）
     // 则把整条记录留到这轮交互结束再交出，同一时间只留最新一条。
     VoiceAnnounceDeferResult DeferAnnounceUnlessIdle(const VoiceAnnounceRecord& record);
-    // 在服务锁内、交互清理完成时调用：只能登记与唤醒，不得联网、阻塞、回调本服务或析构对象。
-    // Init 之前设置一次。
+    // 交互清理完成后、在释放服务锁之后由完成清理的任务调用：只能登记与唤醒，不得联网、
+    // 阻塞或回调本服务。Init 之前设置一次，之后不再修改。
     void SetDeferredAnnounceCallback(std::function<void(const VoiceAnnounceRecord&)> callback) {
         deferred_announce_callback_ = std::move(callback);
     }
@@ -120,7 +143,10 @@ private:
                            CloudDiagnosticCode diagnostic = CloudDiagnosticCode::kVoiceUnavailable,
                            uint32_t expected_recording_transport_generation = 0);
     void FinishTransportFailure(const VoiceTransportFailure& failure, uint32_t expected_generation);
-    void CompleteInteractionCleanupLocked(uint32_t generation);
+    // Returns the deferred announce whose ownership the completed cleanup transfers; the
+    // caller passes it to HandOffDeferredAnnounce after releasing mutex_.
+    VoiceAnnounceRecord CompleteInteractionCleanupLocked(uint32_t generation);
+    void HandOffDeferredAnnounce(const VoiceAnnounceRecord& record);
     void CompleteStartAttempt(TaskHandle_t task);
     void WaitForCleanupComplete(uint32_t generation);
     void ReleaseFocusIfNeeded(uint32_t token, bool should_release);

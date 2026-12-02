@@ -37,8 +37,13 @@ RODAK_TEST("main announce wiring routes every production hook through the admiss
     RODAK_CHECK(Has(block, ".now_us = [] { return esp_timer_get_time(); }"));
     RODAK_CHECK(Has(block, "rodakos::AudioPlaybackStatus::kPlaying"));
     RODAK_CHECK(Has(block, ".binding_epoch = [] { return device_cloud_config_service.BindingEpoch(); }"));
-    RODAK_CHECK(Has(block, "QueueDiagnosticCommand([] { announce_admission.RunImmediate(); })"));
-    RODAK_CHECK(Has(block, "QueueDiagnosticCommand([] { announce_admission.RunDeferred(); })"));
+    // Each queued wake call captures only its ticket, so a dropped or stale call owns nothing.
+    RODAK_CHECK(Has(block, ".queue_immediate = [](uint32_t ticket)"));
+    RODAK_CHECK(Has(block, "[ticket] { announce_admission.RunImmediate(ticket); }"));
+    RODAK_CHECK(Has(block, ".queue_deferred = [](uint32_t ticket)"));
+    RODAK_CHECK(Has(block, "[ticket] { announce_admission.RunDeferred(ticket); }"));
+    RODAK_CHECK_FALSE(Has(block, "RunImmediate();"));
+    RODAK_CHECK_FALSE(Has(block, "RunDeferred();"));
     RODAK_CHECK(Has(block, "esp_timer_start_once(deferred_announce_timer"));
     RODAK_CHECK(Has(block, "announce_admission.OnAssistantIdle(record)"));
     RODAK_CHECK(Has(block, "return announce_admission.Admit(announce_seq, urgent, binding_epoch);"));

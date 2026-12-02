@@ -38,6 +38,7 @@
 #include "phone_os/voice_audio_frontend.h"
 #include "phone_os/voice_wake_echo_diagnostic.h"
 #include "phone_os/voice_aec_diagnostic_console.h"
+#include "phone_os/voice_announce_admission.h"
 #include "phone_os/voice_assistant_service.h"
 #include "phone_os/voice_assistant_transport.h"
 #include "phone_os/voice_wake_service.h"
@@ -762,9 +763,10 @@ extern "C" void app_main(void) {
                audio_output_service.IsOpenForOwner("audio-playback");
     });
     audio_service.SetBeforeOutputOpen([] { voice_wake_service.ReleaseInputForMedia(); });
-    // 交互收尾回调在服务锁内：只登记整条记录并启动一次性定时器，真正排队放到 esp_timer
-    // 任务里，唤醒通知任务暂时占用时重试。记录自带本地准入时刻（30 s 后在占用会话前丢弃）
-    // 与准入时的设备绑定，换绑后的旧记录不会拿新凭据建连。
+    // 交互收尾后（已释放服务锁）只登记整条记录并启动一次性定时器，真正排队放到 esp_timer
+    // 任务里，唤醒通知任务暂时占用时重试。每次排队只带一个票号：被唤醒任务丢弃或已被新记录
+    // 替换的调用什么都不运行。记录自带本地准入时刻（30 s 后在占用会话前丢弃）与准入时的设备
+    // 绑定，换绑后的旧记录不会拿新凭据建连。
     using AnnounceAdmission = rodakos::VoiceAnnounceAdmission<rodakos::VoiceAssistantService>;
     EXT_RAM_BSS_ATTR static AnnounceAdmission announce_admission(voice_assistant_service);
     static esp_timer_handle_t deferred_announce_timer = nullptr;
@@ -784,11 +786,13 @@ extern "C" void app_main(void) {
         },
         .binding_epoch = [] { return device_cloud_config_service.BindingEpoch(); },
         // 会话建立要等网络，放到 wake_notify 任务上做，MQTT 线程只排队。
-        .queue_immediate = [] {
-            return voice_audio_frontend.QueueDiagnosticCommand([] { announce_admission.RunImmediate(); });
+        .queue_immediate = [](uint32_t ticket) {
+            return voice_audio_frontend.QueueDiagnosticCommand(
+                [ticket] { announce_admission.RunImmediate(ticket); });
         },
-        .queue_deferred = [] {
-            return voice_audio_frontend.QueueDiagnosticCommand([] { announce_admission.RunDeferred(); });
+        .queue_deferred = [](uint32_t ticket) {
+            return voice_audio_frontend.QueueDiagnosticCommand(
+                [ticket] { announce_admission.RunDeferred(ticket); });
         },
         .arm_timer = [](uint32_t delay_ms) {
             esp_timer_stop(deferred_announce_timer);

@@ -182,6 +182,8 @@ RODAK_TEST("voice.announce keeps invalid_payload and voice_unavailable before th
 
 RODAK_TEST("voice.announce duplicate command replays its ACK without a second admission") {
     mqtt_host::Fixture fixture;
+    // A bound identity always carries a nonzero stamp; an unbound one fails closed (below).
+    SetBindingEpoch(5);
     AnnounceProbe probe;
     probe.Install(fixture.service);
     fixture.Start();
@@ -240,4 +242,57 @@ RODAK_TEST("voice.announce label stays with the authenticated client across a sa
     RODAK_CHECK_EQ(calls.size(), size_t{2});
     RODAK_CHECK_EQ(calls[0].binding_epoch, 10u);
     RODAK_CHECK_EQ(calls[1].binding_epoch, 12u);
+}
+
+RODAK_TEST("voice.announce ACK replays to its own binding and never across a same-identity rebind") {
+    mqtt_host::Fixture fixture;
+    SetBindingEpoch(10);
+    AnnounceProbe probe;
+    probe.Install(fixture.service);
+    fixture.Start();
+    const auto first = Command(fixture, Announce(30), "announce-replay-scope");
+    CheckOk(first);
+    const auto ping = Command(fixture, "ping", "ping-replay-scope");
+    // Same binding: duplicates and an ordinary reconnect replay the frozen first ACK.
+    RODAK_CHECK_EQ(Command(fixture, Announce(30), "announce-replay-scope"), first);
+    mqtt_host::Disconnect();
+    mqtt_host::Connect();
+    RODAK_CHECK(mqtt_host::WaitUntil([&]() { return fixture.service.IsConnected(); }));
+    RODAK_CHECK_EQ(Command(fixture, Announce(30), "announce-replay-scope"), first);
+    // Raw-byte collision semantics stay the ledger's.
+    CheckFailure(Command(fixture, Announce(31), "announce-replay-scope"), "command_conflict");
+
+    // Explicit same-identity rebind: same secret and authority, so the ledger survives, but the
+    // replacement client attaches with the new binding stamp.
+    auto* original = mqtt_host::CurrentClient();
+    SetBindingEpoch(12);
+    mqtt_host::Disconnect();
+    mqtt_host::RejectCredentials();
+    RODAK_CHECK(mqtt_host::WaitUntil([&]() {
+        return mqtt_host::CurrentClient() != nullptr && mqtt_host::CurrentClient() != original &&
+               fixture.service.IsConnected();
+    }));
+    CheckFailure(Command(fixture, Announce(30), "announce-replay-scope"), "command_result_unavailable");
+    // The refused replay neither re-executes nor rewrites the frozen entry.
+    RODAK_CHECK_EQ(probe.Calls().size(), size_t{1});
+    CheckFailure(Command(fixture, Announce(31), "announce-replay-scope"), "command_conflict");
+    // Non-announce commands keep their existing replay across the same rebind.
+    RODAK_CHECK_EQ(Command(fixture, "ping", "ping-replay-scope"), ping);
+    // A new announce under the new binding executes and replays to that binding.
+    const auto rebound = Command(fixture, Announce(32), "announce-rebound");
+    CheckOk(rebound);
+    RODAK_CHECK_EQ(probe.Calls().back().binding_epoch, 12u);
+    RODAK_CHECK_EQ(Command(fixture, Announce(32), "announce-rebound"), rebound);
+}
+
+RODAK_TEST("voice.announce replay with an unbound attached stamp fails closed") {
+    mqtt_host::Fixture fixture;
+    SetBindingEpoch(0);
+    AnnounceProbe probe;
+    probe.Install(fixture.service);
+    fixture.Start();
+    CheckOk(Command(fixture, Announce(40), "announce-zero-stamp"));
+    RODAK_CHECK_EQ(probe.Calls().front().binding_epoch, 0u);
+    CheckFailure(Command(fixture, Announce(40), "announce-zero-stamp"), "command_result_unavailable");
+    RODAK_CHECK_EQ(probe.Calls().size(), size_t{1});
 }

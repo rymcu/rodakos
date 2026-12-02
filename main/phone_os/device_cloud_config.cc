@@ -857,7 +857,9 @@ bool DeviceCloudConfigService::Load(DeviceCloudConfig& config) {
     config.aiot_token_expires_at_ms = config.aiot_access_token == fresh_access_token_
         ? credential_freshness_.expires_at_ms() : 0;
     config.cloud_generation = config_generation_;
-    config.binding_epoch = binding_epoch_;
+    // Derived from the identity read above in this critical section, never copied onto a
+    // snapshot loaded elsewhere.
+    config.binding_epoch = BindingStampLocked(config);
     if (!diagnostic_initialized_ || diagnostic_generation_ != config_generation_) {
         ObserveDiagnosticConfig(config);
     }
@@ -1069,7 +1071,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
             {
                 std::lock_guard<std::recursive_mutex> lock(config_mutex_);
                 // The server dropped this identity; whatever it accepts next is a new binding.
-                ++binding_epoch_;
+                AdvanceBindingEpochLocked();
             }
             if (!allow_pairing || !config.server_trust.empty()) {
                 context.Fail("Rodak rejected device credentials; reconnect from Settings", CloudDiagnosticCode::kCredentialsRejected);
@@ -1116,11 +1118,9 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
     }
     config.aiot_pending = true;
     {
+        // A pending identity has no binding stamp. Completion advances the epoch when the
+        // previous identity was not settled (see PersistAiotCredentials).
         std::lock_guard<std::recursive_mutex> lock(config_mutex_);
-        // Pairing replaces whatever binding this identity had, even when the server later
-        // confirms the same device key.
-        ++binding_epoch_;
-        config.binding_epoch = binding_epoch_;
         if (!PersistAiotIdentity(config)) {
             context.Fail("Failed to persist AIoT device secret");
             context.ClearBootstrap();
@@ -1620,13 +1620,17 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
                             if (!authority_saved) (void)authority_settings.Commit();
                         }
                         credentials_persisted = authority_saved && PersistAiotIdentity(config);
+                        // A token rotation, route move or transport refresh of a settled identity
+                        // keeps its binding; a newly confirmed or different identity is a new
+                        // binding. A transport refresh clears the cached MQTT namespace, so an
+                        // empty previous device key is not a different identity.
                         if (credentials_persisted &&
-                            (!previous_config->aiot_registered || !previous_config->aiot_activated ||
+                            (previous_config->binding_epoch == 0 ||
                              previous_config->aiot_device_secret != config.aiot_device_secret ||
-                             previous_config->mqtt_device_key != config.mqtt_device_key)) {
-                            ++binding_epoch_;
+                             (!previous_config->mqtt_device_key.empty() &&
+                              previous_config->mqtt_device_key != config.mqtt_device_key))) {
+                            AdvanceBindingEpochLocked();
                         }
-                        if (credentials_persisted) config.binding_epoch = binding_epoch_;
                         if (credentials_persisted && !config.server_trust.empty()) {
                             if (config.server_authority_record != promoted_authority) {
                                 ++config_generation_;
@@ -1636,6 +1640,9 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
                             config.server_requires_bound_identity = true;
                             config.cloud_generation = config_generation_;
                         }
+                        // The same lock covers the commit above, so this is the stamp a Load
+                        // of exactly these persisted fields would derive.
+                        if (credentials_persisted) config.binding_epoch = BindingStampLocked(config);
                         config.has_aiot_config = HasCompleteAiotConfig(config);
                         if (credentials_persisted) {
                             fresh_access_token_ = config.aiot_access_token;
@@ -1665,6 +1672,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
                     rollback_ok = authority_restored && realtime_voice_restored && aiot_restored && mqtt_restored;
                     if (!rollback_ok) {
                         ESP_LOGE(TAG, "Failed to restore cloud credentials after AIoT transaction failure");
+                        AdvanceBindingEpochLocked();
                     }
                 }
             }
@@ -1934,7 +1942,21 @@ bool DeviceCloudConfigService::IsVoiceConfigCurrent(const DeviceCloudConfig& con
 
 uint32_t DeviceCloudConfigService::BindingEpoch() const {
     std::lock_guard<std::recursive_mutex> lock(config_mutex_);
-    return binding_epoch_;
+    return binding_transition_ ? 0 : binding_epoch_;
+}
+
+void DeviceCloudConfigService::AdvanceBindingEpochLocked() {
+    if (++binding_epoch_ == 0) ++binding_epoch_;
+}
+
+uint32_t DeviceCloudConfigService::BindingStampLocked(const DeviceCloudConfig& config) const {
+    // Every path that leaves this settled state advances the epoch under the same lock, so a
+    // stamp equal to BindingEpoch() proves the persisted identity is still the stamped binding.
+    const bool settled = config.aiot_registered && config.aiot_activated &&
+                         !config.aiot_device_secret.empty() && !config.aiot_pending &&
+                         !config.unbind_pending && !config.has_pairing_request &&
+                         !config.server_trust_error;
+    return settled && !binding_transition_ ? binding_epoch_ : 0;
 }
 
 bool DeviceCloudConfigService::ApplyIfMqttConfigCurrent(
@@ -2051,12 +2073,15 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveSerialProvisioning(
             !settings.SetString(kServerAuthorityKey, candidate) || !settings.Commit()) {
             (void)settings.Commit();
             ++config_generation_;
-            ++binding_epoch_;
+            AdvanceBindingEpochLocked();
             SetError("Server authority persistence is uncertain; cloud access blocked");
             return ProvisioningUrlSaveResult::kStateUncertain;
         }
         ++config_generation_;
-        ++binding_epoch_;
+        // Installing trust for the first time, or a desktop binding attempt (nonce), is a new
+        // binding. Re-provisioning the installed authority without one is a transport refresh
+        // of the same identity: its registered markers stay and so does the stamp.
+        if (previous->server_trust.empty() || !binding_nonce.empty()) AdvanceBindingEpochLocked();
         fresh_access_token_.clear();
         credential_freshness_.ObserveRefresh(false, 0, 0);
         credential_renewal_.Clear();
@@ -2066,6 +2091,8 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveSerialProvisioning(
     }
     const auto result = SaveProvisioningUrl(normalized, ProvisioningUrlSaveMode::kForceRefresh);
     if (result == ProvisioningUrlSaveResult::kSaved) {
+        // The desktop may bind this proof to another owner even on the same endpoint.
+        if (!binding_nonce.empty()) AdvanceBindingEpochLocked();
         binding_proof = std::move(proof);
     }
     return result;
@@ -2167,6 +2194,7 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveTrustSetup(
     previous->pairing_status = "confirmed";
     previous->aiot_pending = true;
     if (!PersistAiotIdentity(*previous)) {
+        AdvanceBindingEpochLocked();
         SetError("Failed to persist first setup pairing request");
         return ProvisioningUrlSaveResult::kStateUncertain;
     }
@@ -2176,12 +2204,14 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveTrustSetup(
         !settings.SetString(kServerAuthorityKey, encoded) || !settings.Commit()) {
         (void)settings.Commit();
         ++config_generation_;
-        ++binding_epoch_;
+        AdvanceBindingEpochLocked();
         SetError("Server authority persistence is uncertain; cloud access blocked");
         return ProvisioningUrlSaveResult::kStateUncertain;
     }
     ++config_generation_;
-    ++binding_epoch_;
+    // First setup is only reachable while unbound; the pending pairing stamps 0 until the
+    // first confirmed token. Advance anyway so nothing stamped earlier can match afterwards.
+    AdvanceBindingEpochLocked();
     fresh_access_token_.clear();
     credential_freshness_.ObserveRefresh(false, 0, 0);
     credential_renewal_.Clear();
@@ -2265,12 +2295,17 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
             rollback_settings.Commit();
         if (!url_restored) {
             ESP_LOGE(TAG, "Failed to restore provisioning URL after write failure");
+            AdvanceBindingEpochLocked();
         }
         last_error_ = "Failed to persist provisioning URL";
         return ClassifyProvisioningUrlSaveFailure(url_restored, true, true);
     }
     ++config_generation_;
-    ++binding_epoch_;
+    // The same-endpoint forced refresh keeps the settled identity markers above, so it is the
+    // same binding. Any other committed save clears the identity; advance so its later
+    // re-binding cannot reuse a stamp taken before this save.
+    const bool same_binding = mode == ProvisioningUrlSaveMode::kForceRefresh &&
+                              same_effective_url && previous_config->binding_epoch != 0;
 
     const bool realtime_voice_cleared = PersistRealtimeVoiceConfig(*empty_config);
     const bool aiot_cleared = realtime_voice_cleared && PersistAiotIdentity(*empty_config);
@@ -2286,11 +2321,13 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
         const bool mqtt_restored = PersistMqttConfig(*previous_config);
         if (!url_restored || !realtime_voice_restored || !aiot_restored || !mqtt_restored) {
             ESP_LOGE(TAG, "Failed to restore device cloud config after credential invalidation error");
+            AdvanceBindingEpochLocked();
         }
         last_error_ = "Failed to invalidate cached device cloud credentials";
         return ClassifyProvisioningUrlSaveFailure(
             url_restored, realtime_voice_restored && aiot_restored, mqtt_restored);
     }
+    if (!same_binding) AdvanceBindingEpochLocked();
 
     last_error_.clear();
     return ProvisioningUrlSaveResult::kSaved;
@@ -2298,10 +2335,22 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
 
 bool DeviceCloudConfigService::Unbind(DeviceCloudConfig& config) {
     std::lock_guard<std::mutex> refresh_lock(refresh_mutex_);
+    // No stamp matches while the unbind runs. A failure that changed nothing returns the same
+    // binding; once the server acknowledged or local cleanup began, the old binding is gone.
+    bool binding_changed = false;
+    struct TransitionEnd {
+        DeviceCloudConfigService& service;
+        const bool& changed;
+        ~TransitionEnd() {
+            std::lock_guard<std::recursive_mutex> lock(service.config_mutex_);
+            if (changed) service.AdvanceBindingEpochLocked();
+            service.binding_transition_ = false;
+        }
+    } transition_end{*this, binding_changed};
     {
         std::lock_guard<std::recursive_mutex> lock(config_mutex_);
         ++config_generation_;
-        ++binding_epoch_;
+        binding_transition_ = true;
         credential_freshness_.ObserveRefresh(false, 0, 0);
         credential_renewal_.Clear();
         Load(config);
@@ -2351,6 +2400,7 @@ bool DeviceCloudConfigService::Unbind(DeviceCloudConfig& config) {
             return false;
         }
         cJSON_Delete(root);
+        binding_changed = true;
         config.unbind_server_acknowledged = true;
         config.unbind_pending = true;
         {
@@ -2363,6 +2413,7 @@ bool DeviceCloudConfigService::Unbind(DeviceCloudConfig& config) {
     }
 
     DeviceCloudConfig empty;
+    binding_changed = true;
     empty.provisioning_url = config.provisioning_url;
     empty.server_trust = config.server_trust;
     empty.server_connect_address = config.server_connect_address;

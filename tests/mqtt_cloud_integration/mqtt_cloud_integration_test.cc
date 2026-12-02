@@ -495,7 +495,9 @@ RODAK_TEST("Real cloud unbind and same-identity rebind each advance the binding 
     trust_test::booleans["device_cloud/activated"] = true;
     const auto trust = trust_test::TestTrust();
     std::string proof;
-    const auto saved = f.cloud.SaveSerialProvisioning(trust_test::BootstrapUrl(), "", proof, &trust);
+    // The explicit rebind is a desktop binding attempt, which carries a nonce.
+    const auto saved = f.cloud.SaveSerialProvisioning(trust_test::BootstrapUrl(), std::string(64, 'c'),
+                                                      proof, &trust);
     if (saved != rodakos::ProvisioningUrlSaveResult::kSaved) std::cerr << f.cloud.last_error() << std::endl;
     RODAK_CHECK(saved == rodakos::ProvisioningUrlSaveResult::kSaved);
     trust_test::RespondBound();
@@ -508,7 +510,7 @@ RODAK_TEST("Real cloud unbind and same-identity rebind each advance the binding 
     RODAK_CHECK_EQ(rebound.binding_epoch, f.cloud.BindingEpoch());
 }
 
-RODAK_TEST("Real cloud MQTT attach fence rejects a snapshot from before a rebind") {
+RODAK_TEST("Real cloud MQTT attach fence rejects a snapshot from before a USB reprovisioning") {
     Fixture f;
     AnnounceEpochs probe;
     probe.Install(f.mqtt);
@@ -549,8 +551,9 @@ RODAK_TEST("Real cloud MQTT attach fence rejects a snapshot from before a rebind
         }
     }
     RODAK_CHECK(rejected_candidate);
-    RODAK_CHECK(f.cloud.BindingEpoch() != first);
-    // The rebind leaves the old binding without an attached client to label another announce.
+    // A nonce-less USB re-provisioning of the installed authority is a transport refresh: the
+    // generation fence still rejects the stale candidate, but the binding stays.
+    RODAK_CHECK_EQ(f.cloud.BindingEpoch(), first);
     RODAK_CHECK(mqtt_host::CurrentClient() == nullptr ||
                 mqtt_host::ClientSnapshots().back().credential != "pre-rebind-token");
     RODAK_CHECK_EQ(probe.Count(), size_t{1});
@@ -566,4 +569,166 @@ RODAK_TEST("Real cloud server credential rejection advances the binding epoch") 
     DeviceCloudConfig rejected;
     RODAK_CHECK_FALSE(f.cloud.Refresh(rejected));
     RODAK_CHECK(f.cloud.BindingEpoch() != first);
+}
+
+RODAK_TEST("Real cloud stamp is derived with the loaded identity and is zero while unsettled") {
+    Fixture f;
+    DeviceCloudConfig bound;
+    RODAK_CHECK(f.cloud.Refresh(bound));
+    const uint32_t epoch = f.cloud.BindingEpoch();
+    RODAK_CHECK(epoch != 0);
+    RODAK_CHECK_EQ(bound.binding_epoch, epoch);
+    // An identity read in a pending or unbinding state never carries the current stamp.
+    trust_test::booleans["device_cloud/pending"] = true;
+    DeviceCloudConfig pending;
+    f.cloud.Load(pending);
+    RODAK_CHECK_EQ(pending.binding_epoch, 0u);
+    trust_test::booleans["device_cloud/pending"] = false;
+    trust_test::booleans["device_cloud/unbind_pending"] = true;
+    DeviceCloudConfig unbinding;
+    f.cloud.Load(unbinding);
+    RODAK_CHECK_EQ(unbinding.binding_epoch, 0u);
+    trust_test::booleans["device_cloud/unbind_pending"] = false;
+    DeviceCloudConfig settled;
+    f.cloud.Load(settled);
+    RODAK_CHECK_EQ(settled.binding_epoch, epoch);
+}
+
+RODAK_TEST("Real cloud unbind exposes no binding while running and a failed request keeps it") {
+    Fixture f;
+    DeviceCloudConfig bound;
+    RODAK_CHECK(f.cloud.Refresh(bound));
+    const uint32_t epoch = f.cloud.BindingEpoch();
+    const auto origin = rodakos::ServerTrustUrlOrigin(trust_test::BootstrapUrl());
+    uint32_t during = epoch;
+    DeviceCloudConfig observed;
+    trust_test::on_http_open = [&](const std::string& url) {
+        if (url.find("/binding/unbind") == std::string::npos) return;
+        during = f.cloud.BindingEpoch();
+        f.cloud.Load(observed);
+    };
+    // The server refuses: nothing changed, so the same binding is still current afterwards.
+    trust_test::replies[origin + "/api/v1/aiot/devices/binding/unbind"] = {500, R"({"code":500})"};
+    DeviceCloudConfig failed;
+    RODAK_CHECK_FALSE(f.cloud.Unbind(failed));
+    RODAK_CHECK_EQ(during, 0u);
+    RODAK_CHECK_EQ(observed.binding_epoch, 0u);
+    RODAK_CHECK_EQ(f.cloud.BindingEpoch(), epoch);
+    // Acknowledged unbind ends the binding even when local cleanup later succeeds.
+    trust_test::replies[origin + "/api/v1/aiot/devices/binding/unbind"] = {200,
+        R"({"code":200,"data":{"status":"unbound"}})"};
+    DeviceCloudConfig unbound;
+    RODAK_CHECK(f.cloud.Unbind(unbound));
+    trust_test::on_http_open = {};
+    RODAK_CHECK(f.cloud.BindingEpoch() != epoch);
+    RODAK_CHECK_EQ(unbound.binding_epoch, 0u);
+}
+
+RODAK_TEST("Real cloud revocation during MQTT attach leaves no client stamped with a stale binding") {
+    Fixture f;
+    AnnounceEpochs probe;
+    probe.Install(f.mqtt);
+    f.Start();
+    DeviceCloudConfig before;
+    RODAK_CHECK(f.cloud.Load(before));
+    const uint32_t first = f.cloud.BindingEpoch();
+    const auto origin = rodakos::ServerTrustUrlOrigin(trust_test::BootstrapUrl());
+    trust_test::replies[origin + "/api/v1/aiot/devices/binding/unbind"] = {200,
+        R"({"code":200,"data":{"status":"unbound"}})"};
+    // Revocation lands while a replacement client initializes, between its snapshot and attach.
+    std::atomic<unsigned> init_calls{0};
+    std::atomic<bool> revoked{false};
+    mqtt_host::SetSdkHook([&](mqtt_host::SdkOperation operation, auto*) {
+        if (operation != mqtt_host::SdkOperation::kInit || ++init_calls != 1) return;
+        DeviceCloudConfig unbound;
+        revoked = f.cloud.Unbind(unbound);
+    });
+    RotateToken("pre-revoke-token");
+    mqtt_host::Disconnect();
+    mqtt_host::RejectCredentials();
+    RODAK_CHECK(mqtt_host::WaitUntil([&] {
+        const auto clients = mqtt_host::ClientSnapshots();
+        return revoked && clients.size() >= 2 && clients.back().destroyed;
+    }));
+    mqtt_host::SetSdkHook({});
+    RODAK_CHECK(revoked);
+    RODAK_CHECK(f.cloud.BindingEpoch() != first);
+    for (const auto& client : mqtt_host::ClientSnapshots()) {
+        if (client.credential == "pre-revoke-token") RODAK_CHECK(client.destroyed);
+    }
+    RODAK_CHECK_FALSE(f.mqtt.IsConnected());
+    RODAK_CHECK_EQ(probe.Count(), size_t{0});
+}
+
+RODAK_TEST("Real cloud same endpoint transport refresh and completed rollback keep the binding") {
+    trust_test::Reset();
+    trust_test::SeedBoundLegacy();
+    mqtt_host::ResetGuard reset;
+    rodakos::DeviceCloudConfigService cloud;
+    trust_test::RespondBound();
+    DeviceCloudConfig legacy;
+    cloud.Load(legacy);
+    const auto legacy_origin = rodakos::ServerTrustUrlOrigin(legacy.provisioning_url);
+    trust_test::replies[legacy.provisioning_url] = trust_test::replies[trust_test::BootstrapUrl()];
+    trust_test::replies[legacy_origin + "/api/v1/aiot/devices/auth/token"] =
+        trust_test::replies[rodakos::ServerTrustUrlOrigin(trust_test::BootstrapUrl()) +
+                            "/api/v1/aiot/devices/auth/token"];
+    DeviceCloudConfig bound;
+    RODAK_CHECK(cloud.Refresh(bound));
+    const uint32_t epoch = cloud.BindingEpoch();
+    RODAK_CHECK(epoch != 0);
+    // Unchanged URL: no-op.
+    RODAK_CHECK(cloud.SaveProvisioningUrl(legacy.provisioning_url) ==
+                rodakos::ProvisioningUrlSaveResult::kUnchanged);
+    RODAK_CHECK_EQ(cloud.BindingEpoch(), epoch);
+    // Same canonical endpoint forced transport refresh keeps the binding and its markers.
+    RODAK_CHECK(cloud.SaveProvisioningUrl(legacy.provisioning_url,
+        rodakos::ProvisioningUrlSaveMode::kForceRefresh) == rodakos::ProvisioningUrlSaveResult::kSaved);
+    RODAK_CHECK_EQ(cloud.BindingEpoch(), epoch);
+    RODAK_CHECK(cloud.Refresh(bound));
+    RODAK_CHECK_EQ(cloud.BindingEpoch(), epoch);
+    RODAK_CHECK_EQ(bound.binding_epoch, epoch);
+    // A completed rollback of a failed endpoint change restores the same binding.
+    trust_test::write_error_key = "unified_mqtt/broker_address";
+    trust_test::write_error_remaining = 1;
+    const auto rolled_back = cloud.SaveProvisioningUrl(
+        "http://192.168.137.2:9080/api/v1/aiot/devices/bootstrap");
+    trust_test::write_error_key.clear();
+    RODAK_CHECK(rolled_back == rodakos::ProvisioningUrlSaveResult::kFailedRolledBack);
+    RODAK_CHECK_EQ(cloud.BindingEpoch(), epoch);
+    // A committed endpoint change clears the identity and starts a new binding.
+    RODAK_CHECK(cloud.SaveProvisioningUrl("http://192.168.137.2:9080/api/v1/aiot/devices/bootstrap") ==
+                rodakos::ProvisioningUrlSaveResult::kSaved);
+    RODAK_CHECK(cloud.BindingEpoch() != epoch);
+}
+
+RODAK_TEST("Real cloud uncertain trust persistence ends the binding conservatively") {
+    Fixture f;
+    DeviceCloudConfig bound;
+    RODAK_CHECK(f.cloud.Refresh(bound));
+    const uint32_t epoch = f.cloud.BindingEpoch();
+    trust_test::write_error_key = "device_cloud/server_auth";
+    const auto trust = trust_test::TestTrust();
+    std::string proof;
+    RODAK_CHECK(f.cloud.SaveSerialProvisioning(trust_test::BootstrapUrl(), "", proof, &trust) ==
+                rodakos::ProvisioningUrlSaveResult::kStateUncertain);
+    trust_test::write_error_key.clear();
+    RODAK_CHECK(f.cloud.BindingEpoch() != epoch);
+}
+
+RODAK_TEST("Real cloud desktop binding nonce on the installed authority is a rebind") {
+    Fixture f;
+    DeviceCloudConfig bound;
+    RODAK_CHECK(f.cloud.Refresh(bound));
+    const uint32_t epoch = f.cloud.BindingEpoch();
+    const auto trust = trust_test::TestTrust();
+    std::string proof;
+    RODAK_CHECK(f.cloud.SaveSerialProvisioning(trust_test::BootstrapUrl(), "", proof, &trust) ==
+                rodakos::ProvisioningUrlSaveResult::kSaved);
+    RODAK_CHECK_EQ(f.cloud.BindingEpoch(), epoch);
+    RODAK_CHECK(f.cloud.SaveSerialProvisioning(trust_test::BootstrapUrl(), std::string(64, 'b'),
+                                               proof, &trust) ==
+                rodakos::ProvisioningUrlSaveResult::kSaved);
+    RODAK_CHECK_FALSE(proof.empty());
+    RODAK_CHECK(f.cloud.BindingEpoch() != epoch);
 }
