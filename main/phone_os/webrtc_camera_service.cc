@@ -302,11 +302,20 @@ bool WebRtcCameraService::IsChannelOpen() const {
     return channel_open_;
 }
 
-// IDF's S3 PSRAM workaround disables S32C1I, so the trait reports false there; this word only
-// ever uses plain 32-bit loads and stores, which need no lock on either target.
-static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t));
+// The S3 build keeps IDF's PSRAM workaround (-mdisable-hardware-atomics), so the type-wide
+// std::atomic<uint32_t>::is_always_lock_free is false there and is not the contract. The
+// contract is narrower: lifecycle_ is one naturally aligned 32-bit word that only ever sees an
+// acquire load here and release stores below, never a read-modify-write. These asserts pin the
+// width and alignment; that the S3 lowering of those two operations is a fenced plain load or
+// store with no lock, helper call or retry is checked on the production object, not here.
+#ifndef ESP_PLATFORM
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+#endif
 
 WebRtcCameraService::LifecycleObservation WebRtcCameraService::ObserveLifecycle() const {
+    static_assert(sizeof(lifecycle_) == sizeof(uint32_t));
+    static_assert(alignof(decltype(lifecycle_)) == sizeof(uint32_t));
+    static_assert(alignof(WebRtcCameraService) >= alignof(decltype(lifecycle_)));
     return static_cast<LifecycleObservation>(lifecycle_.load(std::memory_order_acquire));
 }
 

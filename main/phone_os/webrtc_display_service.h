@@ -168,7 +168,8 @@ private:
     uint16_t video_stream_id_ = 0;
     uint16_t control_stream_id_ = 0;
     bool control_channel_open_ = false;
-    // Written only under mutex_; read by ObserveLifecycle without it.
+    // Written only under mutex_ by release stores; read by ObserveLifecycle's acquire load
+    // without it. No other atomic operation may touch it; see the asserts in ObserveLifecycle.
     std::atomic<uint32_t> lifecycle_{static_cast<uint32_t>(LifecycleObservation::kIdle)};
     int64_t last_move_at_us_ = 0;
     std::vector<uint8_t> pending_jpeg_;

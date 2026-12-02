@@ -113,7 +113,8 @@ private:
     bool running_ = false;
     bool channel_open_ = false;
     bool channel_requested_ = false;
-    // Written only under mutex_; read by ObserveLifecycle without it.
+    // Written only under mutex_ by release stores; read by ObserveLifecycle's acquire load
+    // without it. No other atomic operation may touch it; see the asserts in ObserveLifecycle.
     std::atomic<uint32_t> lifecycle_{static_cast<uint32_t>(LifecycleObservation::kIdle)};
 };
 
