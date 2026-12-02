@@ -4,6 +4,8 @@
 #include "phone_os/server_trust_transport.h"
 
 #include <atomic>
+#include <mutex>
+#include <vector>
 #include <chrono>
 #include <condition_variable>
 #include <future>
@@ -395,4 +397,173 @@ RODAK_TEST("MQTT refuses a real pinned cache that requires missing AIoT credenti
     mqtt_host::JoinWorkers();
     RODAK_CHECK(mqtt_host::ClientSnapshots().empty());
     RODAK_CHECK_EQ(mqtt_host::Restarts(), 0U);
+}
+
+namespace {
+struct AnnounceEpochs {
+    std::mutex mutex;
+    std::vector<uint32_t> epochs;
+    void Install(rodakos::UnifiedMqttService& mqtt) {
+        mqtt.SetVoiceAnnounceHandler([this](uint32_t, bool, uint32_t epoch) {
+            std::lock_guard<std::mutex> lock(mutex);
+            epochs.push_back(epoch);
+            return std::string();
+        });
+    }
+    uint32_t Last() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return epochs.empty() ? 0 : epochs.back();
+    }
+    size_t Count() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return epochs.size();
+    }
+};
+
+uint32_t AnnounceThrough(Fixture& f, AnnounceEpochs& probe, const DeviceCloudConfig& config,
+                         const std::string& command_no) {
+    const size_t before = probe.Count();
+    mqtt_host::Message("devices/" + config.mqtt_device_key + "/commands/" + command_no,
+                       R"({"command":"voice.announce","announceSeq":5})");
+    f.Barrier(config);
+    RODAK_CHECK_EQ(probe.Count(), before + 1);
+    return probe.Last();
+}
+}
+
+RODAK_TEST("Real cloud binding epoch survives route moves token rotation and reconnects") {
+    Fixture f;
+    AnnounceEpochs probe;
+    probe.Install(f.mqtt);
+    StationRoute("192.168.137.20", "192.168.137.1", false);
+    f.Start();
+    DeviceCloudConfig before;
+    RODAK_CHECK(f.cloud.Load(before));
+    const uint32_t epoch = f.cloud.BindingEpoch();
+    RODAK_CHECK_EQ(before.binding_epoch, epoch);
+    RODAK_CHECK_EQ(AnnounceThrough(f, probe, before, "epoch-initial"), epoch);
+
+    // An authenticated LAN route move advances cloud_generation but is the same binding.
+    auto* original = mqtt_host::CurrentClient();
+    OfferRoute("192.168.50.9");
+    StationRoute("192.168.50.20", "192.168.50.1");
+    RODAK_CHECK(mqtt_host::WaitUntil([&] {
+        return mqtt_host::CurrentClient() != original && f.mqtt.IsConnected();
+    }));
+    DeviceCloudConfig moved;
+    RODAK_CHECK(f.cloud.Load(moved));
+    RODAK_CHECK(moved.cloud_generation > before.cloud_generation);
+    RODAK_CHECK_EQ(moved.binding_epoch, epoch);
+    RODAK_CHECK_EQ(AnnounceThrough(f, probe, moved, "epoch-route"), epoch);
+
+    // Same-identity token rotation and a plain transport reconnect keep it too.
+    auto* routed = mqtt_host::CurrentClient();
+    RotateToken("rotated-token");
+    trust_test::RespondBoundAt("192.168.50.9");
+    mqtt_host::Disconnect();
+    mqtt_host::RejectCredentials();
+    RODAK_CHECK(mqtt_host::WaitUntil([&] {
+        return mqtt_host::CurrentClient() != routed && f.mqtt.IsConnected();
+    }));
+    mqtt_host::Disconnect();
+    mqtt_host::Connect();
+    RODAK_CHECK(mqtt_host::WaitUntil([&] { return f.mqtt.IsConnected(); }));
+    DeviceCloudConfig rotated;
+    RODAK_CHECK(f.cloud.Load(rotated));
+    RODAK_CHECK_EQ(f.cloud.BindingEpoch(), epoch);
+    RODAK_CHECK_EQ(AnnounceThrough(f, probe, rotated, "epoch-rotated"), epoch);
+}
+
+RODAK_TEST("Real cloud unbind and same-identity rebind each advance the binding epoch") {
+    Fixture f;
+    DeviceCloudConfig bound;
+    RODAK_CHECK(f.cloud.Refresh(bound));
+    const uint32_t first = f.cloud.BindingEpoch();
+    RODAK_CHECK_EQ(bound.binding_epoch, first);
+    const auto origin = rodakos::ServerTrustUrlOrigin(trust_test::BootstrapUrl());
+    trust_test::replies[origin + "/api/v1/aiot/devices/binding/unbind"] = {200,
+        R"({"code":200,"data":{"status":"unbound"}})"};
+    DeviceCloudConfig unbound;
+    RODAK_CHECK(f.cloud.Unbind(unbound));
+    const uint32_t after_unbind = f.cloud.BindingEpoch();
+    RODAK_CHECK(after_unbind != first);
+    // Unbind clears the local identity. Model the server binding the same secret and device key
+    // again: only the epoch distinguishes the new binding from the old one.
+    RODAK_CHECK(unbound.aiot_device_secret.empty());
+    trust_test::strings["device_cloud/device_secret"] = bound.aiot_device_secret;
+    trust_test::booleans["device_cloud/registered"] = true;
+    trust_test::booleans["device_cloud/activated"] = true;
+    const auto trust = trust_test::TestTrust();
+    std::string proof;
+    const auto saved = f.cloud.SaveSerialProvisioning(trust_test::BootstrapUrl(), "", proof, &trust);
+    if (saved != rodakos::ProvisioningUrlSaveResult::kSaved) std::cerr << f.cloud.last_error() << std::endl;
+    RODAK_CHECK(saved == rodakos::ProvisioningUrlSaveResult::kSaved);
+    trust_test::RespondBound();
+    DeviceCloudConfig rebound;
+    RODAK_CHECK(f.cloud.Refresh(rebound));
+    RODAK_CHECK_EQ(rebound.aiot_device_secret, bound.aiot_device_secret);
+    RODAK_CHECK_EQ(rebound.mqtt_device_key, bound.mqtt_device_key);
+    RODAK_CHECK(f.cloud.BindingEpoch() != first);
+    RODAK_CHECK(f.cloud.BindingEpoch() != after_unbind);
+    RODAK_CHECK_EQ(rebound.binding_epoch, f.cloud.BindingEpoch());
+}
+
+RODAK_TEST("Real cloud MQTT attach fence rejects a snapshot from before a rebind") {
+    Fixture f;
+    AnnounceEpochs probe;
+    probe.Install(f.mqtt);
+    f.Start();
+    DeviceCloudConfig before;
+    RODAK_CHECK(f.cloud.Load(before));
+    const uint32_t first = f.cloud.BindingEpoch();
+    RODAK_CHECK_EQ(AnnounceThrough(f, probe, before, "fence-before"), first);
+    // USB reprovisioning of the same identity lands while a replacement client initializes.
+    std::atomic<unsigned> init_calls{0};
+    std::atomic<bool> replaced{false};
+    mqtt_host::SetSdkHook([&](mqtt_host::SdkOperation operation, auto*) {
+        if (operation != mqtt_host::SdkOperation::kInit || ++init_calls != 1) return;
+        const auto trust = trust_test::TestTrust();
+        std::string proof;
+        replaced = f.cloud.SaveSerialProvisioning(trust_test::BootstrapUrl(), "", proof, &trust) ==
+                   rodakos::ProvisioningUrlSaveResult::kSaved;
+        trust_test::RespondBound();
+    });
+    RotateToken("pre-rebind-token");
+    mqtt_host::Disconnect();
+    mqtt_host::RejectCredentials();
+    RODAK_CHECK(mqtt_host::WaitUntil([&] {
+        const auto clients = mqtt_host::ClientSnapshots();
+        return mqtt_host::Restarts() != 0 || (replaced && clients.size() >= 2 &&
+            (clients.back().destroyed || clients.back().connected));
+    }));
+    mqtt_host::SetSdkHook({});
+    RODAK_CHECK(replaced);
+    const auto events = mqtt_host::LifecycleEvents();
+    bool rejected_candidate = false;
+    for (const auto& client : mqtt_host::ClientSnapshots()) {
+        if (client.credential != "pre-rebind-token") continue;
+        rejected_candidate = true;
+        RODAK_CHECK(client.destroyed);
+        for (const auto& event : events) {
+            RODAK_CHECK(event.client_id != client.id || event.action != "start");
+        }
+    }
+    RODAK_CHECK(rejected_candidate);
+    RODAK_CHECK(f.cloud.BindingEpoch() != first);
+    // The rebind leaves the old binding without an attached client to label another announce.
+    RODAK_CHECK(mqtt_host::CurrentClient() == nullptr ||
+                mqtt_host::ClientSnapshots().back().credential != "pre-rebind-token");
+    RODAK_CHECK_EQ(probe.Count(), size_t{1});
+}
+
+RODAK_TEST("Real cloud server credential rejection advances the binding epoch") {
+    Fixture f;
+    DeviceCloudConfig bound;
+    RODAK_CHECK(f.cloud.Refresh(bound));
+    const uint32_t first = f.cloud.BindingEpoch();
+    const auto origin = rodakos::ServerTrustUrlOrigin(trust_test::BootstrapUrl());
+    trust_test::replies[origin + "/api/v1/aiot/devices/auth/token"] = {401, R"({"code":401})"};
+    DeviceCloudConfig rejected;
+    RODAK_CHECK_FALSE(f.cloud.Refresh(rejected));
+    RODAK_CHECK(f.cloud.BindingEpoch() != first);
 }

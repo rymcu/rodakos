@@ -857,6 +857,7 @@ bool DeviceCloudConfigService::Load(DeviceCloudConfig& config) {
     config.aiot_token_expires_at_ms = config.aiot_access_token == fresh_access_token_
         ? credential_freshness_.expires_at_ms() : 0;
     config.cloud_generation = config_generation_;
+    config.binding_epoch = binding_epoch_;
     if (!diagnostic_initialized_ || diagnostic_generation_ != config_generation_) {
         ObserveDiagnosticConfig(config);
     }
@@ -1065,6 +1066,11 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
             token_response.status_code == 404 || business_code == 401 ||
             business_code == 403 || business_code == 404) {
             if (credentials_rejected != nullptr) *credentials_rejected = true;
+            {
+                std::lock_guard<std::recursive_mutex> lock(config_mutex_);
+                // The server dropped this identity; whatever it accepts next is a new binding.
+                ++binding_epoch_;
+            }
             if (!allow_pairing || !config.server_trust.empty()) {
                 context.Fail("Rodak rejected device credentials; reconnect from Settings", CloudDiagnosticCode::kCredentialsRejected);
                 context.ClearBootstrap();
@@ -1111,6 +1117,10 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
     config.aiot_pending = true;
     {
         std::lock_guard<std::recursive_mutex> lock(config_mutex_);
+        // Pairing replaces whatever binding this identity had, even when the server later
+        // confirms the same device key.
+        ++binding_epoch_;
+        config.binding_epoch = binding_epoch_;
         if (!PersistAiotIdentity(config)) {
             context.Fail("Failed to persist AIoT device secret");
             context.ClearBootstrap();
@@ -1610,6 +1620,13 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
                             if (!authority_saved) (void)authority_settings.Commit();
                         }
                         credentials_persisted = authority_saved && PersistAiotIdentity(config);
+                        if (credentials_persisted &&
+                            (!previous_config->aiot_registered || !previous_config->aiot_activated ||
+                             previous_config->aiot_device_secret != config.aiot_device_secret ||
+                             previous_config->mqtt_device_key != config.mqtt_device_key)) {
+                            ++binding_epoch_;
+                        }
+                        if (credentials_persisted) config.binding_epoch = binding_epoch_;
                         if (credentials_persisted && !config.server_trust.empty()) {
                             if (config.server_authority_record != promoted_authority) {
                                 ++config_generation_;
@@ -1915,6 +1932,11 @@ bool DeviceCloudConfigService::IsVoiceConfigCurrent(const DeviceCloudConfig& con
     return config.cloud_generation == config_generation_;
 }
 
+uint32_t DeviceCloudConfigService::BindingEpoch() const {
+    std::lock_guard<std::recursive_mutex> lock(config_mutex_);
+    return binding_epoch_;
+}
+
 bool DeviceCloudConfigService::ApplyIfMqttConfigCurrent(
     const DeviceCloudConfig& snapshot, const std::function<bool()>& apply) {
     auto current = std::unique_ptr<DeviceCloudConfig>(new (std::nothrow) DeviceCloudConfig);
@@ -1930,7 +1952,7 @@ bool DeviceCloudConfigService::ApplyIfMqttConfigCurrent(
     // Compare the credentials and routing material under the persistence lock so
     // a voice refresh cannot supersede a previously loaded MQTT snapshot at attach.
     const auto mqtt_snapshot = [](const DeviceCloudConfig& config) {
-        return std::tie(config.cloud_generation, config.provisioning_url,
+        return std::tie(config.cloud_generation, config.binding_epoch, config.provisioning_url,
             config.server_trust.version, config.server_trust.server_id,
             config.server_trust.tls_name, config.server_trust.ca_pem,
             config.server_connect_address, config.server_trust_error,
@@ -2029,10 +2051,12 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveSerialProvisioning(
             !settings.SetString(kServerAuthorityKey, candidate) || !settings.Commit()) {
             (void)settings.Commit();
             ++config_generation_;
+            ++binding_epoch_;
             SetError("Server authority persistence is uncertain; cloud access blocked");
             return ProvisioningUrlSaveResult::kStateUncertain;
         }
         ++config_generation_;
+        ++binding_epoch_;
         fresh_access_token_.clear();
         credential_freshness_.ObserveRefresh(false, 0, 0);
         credential_renewal_.Clear();
@@ -2152,10 +2176,12 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveTrustSetup(
         !settings.SetString(kServerAuthorityKey, encoded) || !settings.Commit()) {
         (void)settings.Commit();
         ++config_generation_;
+        ++binding_epoch_;
         SetError("Server authority persistence is uncertain; cloud access blocked");
         return ProvisioningUrlSaveResult::kStateUncertain;
     }
     ++config_generation_;
+    ++binding_epoch_;
     fresh_access_token_.clear();
     credential_freshness_.ObserveRefresh(false, 0, 0);
     credential_renewal_.Clear();
@@ -2244,6 +2270,7 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
         return ClassifyProvisioningUrlSaveFailure(url_restored, true, true);
     }
     ++config_generation_;
+    ++binding_epoch_;
 
     const bool realtime_voice_cleared = PersistRealtimeVoiceConfig(*empty_config);
     const bool aiot_cleared = realtime_voice_cleared && PersistAiotIdentity(*empty_config);
@@ -2274,6 +2301,7 @@ bool DeviceCloudConfigService::Unbind(DeviceCloudConfig& config) {
     {
         std::lock_guard<std::recursive_mutex> lock(config_mutex_);
         ++config_generation_;
+        ++binding_epoch_;
         credential_freshness_.ObserveRefresh(false, 0, 0);
         credential_renewal_.Clear();
         Load(config);

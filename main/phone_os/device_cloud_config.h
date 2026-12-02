@@ -38,6 +38,10 @@ struct DeviceCloudConfig {
     // Monotonic freshness is deliberately never persisted across a reboot.
     int64_t aiot_token_expires_at_ms = 0;
     uint32_t cloud_generation = 0;
+    // Advances only when the device binding itself may change: unbind, a new binding, or a
+    // provisioning/trust reset. Route moves, promotion and token rotation keep it, unlike
+    // cloud_generation. Not persisted; it only fences in-memory work against a rebind.
+    uint32_t binding_epoch = 0;
     bool aiot_registered = false;
     bool aiot_activated = false;
     bool aiot_pending = false;
@@ -122,6 +126,9 @@ public:
     // 内、且拿得到刷新锁时才发请求；返回是否发起了续期。
     bool RenewAccessTokenIfDue();
     bool IsVoiceConfigCurrent(const DeviceCloudConfig& config) const;
+    // Current DeviceCloudConfig::binding_epoch. Takes the configuration lock; safe to call
+    // from a voice open guard, which may already hold it.
+    uint32_t BindingEpoch() const;
     // The callback is the MQTT admission linearization point. It may only
     // attach prepared state; no SDK calls, joins, HTTP or resource cleanup.
     bool ApplyIfMqttConfigCurrent(const DeviceCloudConfig& snapshot,
@@ -174,6 +181,7 @@ private:
     mutable std::recursive_mutex config_mutex_;
     std::mutex refresh_mutex_;
     uint32_t config_generation_ = 0;
+    uint32_t binding_epoch_ = 0;
     std::string last_error_;
     mutable CloudDiagnosticCode diagnostic_ = CloudDiagnosticCode::kUnconfigured;
     mutable uint32_t diagnostic_generation_ = 0;

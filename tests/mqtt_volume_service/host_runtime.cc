@@ -533,6 +533,9 @@ bool DeviceCloudConfigService::Load(DeviceCloudConfig& config) {
 bool DeviceCloudConfigService::IsVoiceConfigCurrent(const DeviceCloudConfig& config) const {
     return config.cloud_generation == mqtt_host::Config().cloud_generation;
 }
+uint32_t DeviceCloudConfigService::BindingEpoch() const {
+    return mqtt_host::Config().binding_epoch;
+}
 bool DeviceCloudConfigService::ApplyIfMqttConfigCurrent(
     const DeviceCloudConfig& snapshot, const std::function<bool()>& apply) {
     std::lock_guard<std::mutex> lock(state_mutex);
@@ -541,7 +544,7 @@ bool DeviceCloudConfigService::ApplyIfMqttConfigCurrent(
         (stored_config.server_requires_bound_identity && !stored_config.has_aiot_config)) return false;
     // Mirror the full guarded snapshot contract; real persistence is tested by the separate Cloud TU.
     const auto fields = [](const DeviceCloudConfig& config) {
-        return std::tie(config.cloud_generation, config.provisioning_url,
+        return std::tie(config.cloud_generation, config.binding_epoch, config.provisioning_url,
             config.server_trust.version, config.server_trust.server_id,
             config.server_trust.tls_name, config.server_trust.ca_pem,
             config.server_connect_address, config.server_trust_error,

@@ -104,6 +104,10 @@ public:
         if (can_continue && !can_continue()) return false;
         return prepare_ok;
     }
+    void SetSessionAnnounce(uint32_t announce_seq) override {
+        if (announce_seq != 0) opened_announces.push_back(announce_seq);
+    }
+    std::vector<uint32_t> opened_announces;
     bool OpenAudioChannel(rodakos::VoiceOpenGuard can_continue = {}) override {
         if (can_continue && !can_continue()) return false;
         ++generation;
@@ -1636,5 +1640,357 @@ RODAK_TEST("quiet VAD noise flicker in listening mode does not light up user spe
     f.recorder.PushFrame(std::move(hiss));
     RODAK_CHECK(WaitUntil([&] { return f.recorder.popped.load() == before + 1; }));
     RODAK_CHECK_FALSE(f.service.GetStatusLightSnapshot().user_speech);
+}
+#endif
+
+#ifndef RODAK_ASSISTANT_LEGACY_BASELINE
+#include "phone_os/voice_announce_admission.h"
+#include <future>
+
+namespace {
+using Admission = rodakos::VoiceAnnounceAdmission<rodakos::VoiceAssistantService>;
+
+// The production admission template driven against the real VoiceAssistantService. The wake
+// task queue, timer and clock are deterministic stand-ins with main.cc's acceptance rules.
+struct AnnounceHarness {
+    explicit AnnounceHarness(Fixture& fixture) : f(fixture), admission(fixture.service) {
+        admission.SetHooks({
+            .now_us = [this] { return now_us.load(); },
+            .music_playing = [this] { return music_playing.load(); },
+            .binding_epoch = [this] { ++epoch_reads; return epoch.load(); },
+            .queue_immediate = [this] { return Queue([this] { admission.RunImmediate(); }); },
+            .queue_deferred = [this] { return Queue([this] { admission.RunDeferred(); }); },
+            .arm_timer = [this](uint32_t delay_ms) {
+                std::lock_guard<std::mutex> lock(mutex);
+                armed.push_back(delay_ms);
+            },
+        });
+        f.service.SetDeferredAnnounceCallback([this](const rodakos::VoiceAnnounceRecord& record) {
+            ++idle_callbacks;
+            admission.OnAssistantIdle(record);
+        });
+    }
+    ~AnnounceHarness() {
+        f.service.StopInteraction();
+        f.service.SetDeferredAnnounceCallback({});
+    }
+    bool Queue(std::function<void()> command) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (wake_busy || pending) return false;
+        pending = std::move(command);
+        return true;
+    }
+    // Runs the queued command as the wake notification task would.
+    bool RunWake() {
+        std::function<void()> command;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            command = std::move(pending);
+            pending = {};
+        }
+        if (!command) return false;
+        command();
+        return true;
+    }
+    bool HasPending() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return static_cast<bool>(pending);
+    }
+    std::vector<uint32_t> Armed() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return armed;
+    }
+    void SetWakeBusy(bool busy) {
+        std::lock_guard<std::mutex> lock(mutex);
+        wake_busy = busy;
+    }
+    void AdvanceUs(int64_t delta) { now_us += delta; }
+    bool Announcing(uint32_t seq) {
+        const auto& opened = f.transport.opened_announces;
+        return f.service.IsAnnouncing() && !opened.empty() && opened.back() == seq;
+    }
+
+    Fixture& f;
+    Admission admission;
+    std::atomic<int64_t> now_us{esp_timer_get_time()};
+    std::atomic<bool> music_playing{false};
+    std::atomic<uint32_t> epoch{4};
+    std::atomic<unsigned> epoch_reads{0};
+    std::atomic<unsigned> idle_callbacks{0};
+    std::mutex mutex;
+    std::function<void()> pending;
+    bool wake_busy = false;
+    std::vector<uint32_t> armed;
+};
+
+// Cleanup on another thread with a bounded wait: a callback that blocked under the service lock
+// would hang here instead of passing.
+void EndCurrentInteraction(Fixture& f) {
+    auto stopped = std::async(std::launch::async, [&] { f.service.StopInteraction(); });
+    RODAK_CHECK(stopped.wait_for(3s) == std::future_status::ready);
+}
+}
+
+RODAK_TEST("announce admission ACKs only after the wake task accepts the record and opens nothing") {
+    Fixture f;
+    AnnounceHarness h(f);
+    RODAK_CHECK_EQ(h.admission.Admit(11, false, 4), "");
+    RODAK_CHECK(h.HasPending());
+    // Admission returns before any credential, focus or WebSocket work.
+    RODAK_CHECK_EQ(f.transport.prepare_calls, 0u);
+    RODAK_CHECK(f.transport.opened_announces.empty());
+    RODAK_CHECK_EQ(h.epoch_reads.load(), 0u);
+    // One wake task command at a time: a second immediate admission gets a busy ACK.
+    RODAK_CHECK_EQ(h.admission.Admit(12, false, 4), "busy");
+    RODAK_CHECK(h.RunWake());
+    RODAK_CHECK(h.Announcing(11));
+    RODAK_CHECK_EQ(f.transport.opened_announces.size(), size_t{1});
+    RODAK_CHECK_FALSE(h.RunWake());
+}
+
+RODAK_TEST("announce admission rejects a busy wake task without keeping the record") {
+    Fixture f;
+    AnnounceHarness h(f);
+    h.SetWakeBusy(true);
+    RODAK_CHECK_EQ(h.admission.Admit(21, false, 4), "busy");
+    h.SetWakeBusy(false);
+    RODAK_CHECK_FALSE(h.HasPending());
+    RODAK_CHECK_EQ(h.admission.Admit(22, false, 4), "");
+    RODAK_CHECK(h.RunWake());
+    RODAK_CHECK(f.transport.opened_announces == std::vector<uint32_t>{22});
+}
+
+RODAK_TEST("announce immediate record dropped by a stopping wake task expires instead of blocking") {
+    Fixture f;
+    AnnounceHarness h(f);
+    RODAK_CHECK_EQ(h.admission.Admit(25, false, 4), "");
+    // The wake task discards its pending command when it stops; the record never runs.
+    {
+        std::lock_guard<std::mutex> lock(h.mutex);
+        h.pending = {};
+    }
+    RODAK_CHECK_EQ(h.admission.Admit(26, false, 4), "busy");
+    h.AdvanceUs(rodakos::kVoiceAnnounceLocalTtlUs);
+    RODAK_CHECK_EQ(h.admission.Admit(27, false, 4), "");
+    RODAK_CHECK(h.RunWake());
+    RODAK_CHECK(f.transport.opened_announces == std::vector<uint32_t>{27});
+}
+
+RODAK_TEST("announce admission keeps the music rule normal busy and urgent admitted") {
+    Fixture f;
+    AnnounceHarness h(f);
+    h.music_playing = true;
+    RODAK_CHECK_EQ(h.admission.Admit(31, false, 4), "busy");
+    RODAK_CHECK_FALSE(h.HasPending());
+    RODAK_CHECK_EQ(h.admission.Admit(32, true, 4), "");
+    RODAK_CHECK(h.RunWake());
+    RODAK_CHECK(h.Announcing(32));
+}
+
+RODAK_TEST("announce start failure after a local ACK only logs and stays idle") {
+    Fixture f;
+    AnnounceHarness h(f);
+    f.transport.prepare_ok = false;
+    f.transport.failure = {rodakos::VoiceTransportFailureKind::kNetwork, "test_network", "", true, 0,
+        rodakos::CloudDiagnosticCode::kNetworkUnavailable};
+    RODAK_CHECK_EQ(h.admission.Admit(41, false, 4), "");
+    RODAK_CHECK(h.RunWake());
+    RODAK_CHECK_EQ(f.transport.prepare_calls, 1u);
+    RODAK_CHECK(f.transport.opened_announces.empty());
+    RODAK_CHECK_FALSE(f.service.IsAnnouncing());
+    RODAK_CHECK_FALSE(h.HasPending());
+    RODAK_CHECK(h.Armed().empty());
+}
+
+RODAK_TEST("announce deferral is one latest-wins record and both ACKs are ok") {
+    Fixture f;
+    AnnounceHarness h(f);
+    f.StartInitialized();
+    RODAK_CHECK_EQ(h.admission.Admit(51, false, 4), "");
+    h.AdvanceUs(1000);
+    RODAK_CHECK_EQ(h.admission.Admit(52, false, 4), "");
+    RODAK_CHECK_FALSE(h.HasPending());
+    EndCurrentInteraction(f);
+    RODAK_CHECK_EQ(h.idle_callbacks.load(), 1u);
+    RODAK_CHECK(h.Armed() == std::vector<uint32_t>{rodakos::kVoiceAnnounceHandoffDelayMs});
+    h.admission.OnTimer();
+    RODAK_CHECK(h.RunWake());
+    RODAK_CHECK(f.transport.opened_announces == std::vector<uint32_t>{52});
+    // A stale timer after the handoff finds nothing to queue.
+    h.admission.OnTimer();
+    RODAK_CHECK_FALSE(h.HasPending());
+}
+
+RODAK_TEST("announce deferred record keeps its first admission clock through handoff and retries") {
+    for (const int64_t age_ms : {29999, 30000}) {
+        Fixture f;
+        AnnounceHarness h(f);
+        f.StartInitialized();
+        RODAK_CHECK_EQ(h.admission.Admit(61, false, 4), "");
+        h.AdvanceUs(5'000'000);
+        EndCurrentInteraction(f);
+        // The wake task is occupied; each retry carries the same record and admission clock.
+        h.SetWakeBusy(true);
+        h.admission.OnTimer();
+        h.admission.OnTimer();
+        RODAK_CHECK_EQ(h.Armed().size(), size_t{3});
+        h.SetWakeBusy(false);
+        h.AdvanceUs(age_ms * 1000 - 5'000'000);
+        h.admission.OnTimer();
+        if (age_ms < 30000) {
+            RODAK_CHECK(h.RunWake());
+            RODAK_CHECK(h.Announcing(61));
+        } else {
+            RODAK_CHECK_FALSE(h.HasPending());
+            RODAK_CHECK(f.transport.opened_announces.empty());
+        }
+    }
+}
+
+RODAK_TEST("announce discards at 30 s before the claim even after the wake task accepted it") {
+    for (const int64_t age_ms : {29999, 30000}) {
+        Fixture f;
+        AnnounceHarness h(f);
+        RODAK_CHECK_EQ(h.admission.Admit(71, false, 4), "");
+        h.AdvanceUs(age_ms * 1000);
+        RODAK_CHECK(h.RunWake());
+        RODAK_CHECK_EQ(f.service.IsAnnouncing(), age_ms < 30000);
+        RODAK_CHECK_EQ(f.transport.prepare_calls, age_ms < 30000 ? 1u : 0u);
+    }
+}
+
+RODAK_TEST("announce claim deadline is checked by the real service and not after commit") {
+    Fixture f;
+    RODAK_CHECK_FALSE(f.service.StartAnnounce(81, esp_timer_get_time() - 1));
+    RODAK_CHECK_EQ(f.transport.prepare_calls, 0u);
+    RODAK_CHECK_FALSE(f.service.IsAnnouncing());
+    // A deadline that passes after commit does not end committed playback.
+    RODAK_CHECK(f.service.StartAnnounce(82, esp_timer_get_time() + 20'000));
+    std::this_thread::sleep_for(40ms);
+    RODAK_CHECK(f.service.IsAnnouncing());
+    RODAK_CHECK(f.service.GetState().transport_active);
+}
+
+RODAK_TEST("announce bounded retry drops after 40 refusals and ignores a superseded token") {
+    Fixture f;
+    AnnounceHarness h(f);
+    f.StartInitialized();
+    RODAK_CHECK_EQ(h.admission.Admit(91, false, 4), "");
+    EndCurrentInteraction(f);
+    h.SetWakeBusy(true);
+    for (int attempt = 1; attempt < rodakos::kVoiceAnnounceMaxQueueAttempts; ++attempt) {
+        h.admission.OnTimer();
+    }
+    // A newer handoff during the old retries restarts the count instead of being dropped.
+    rodakos::VoiceAnnounceRecord newer{92, 4, 0, h.now_us.load()};
+    newer.admission = 0x7fffffff;
+    h.admission.OnAssistantIdle(newer);
+    h.admission.OnTimer();
+    h.SetWakeBusy(false);
+    h.admission.OnTimer();
+    RODAK_CHECK(h.RunWake());
+    RODAK_CHECK(h.Announcing(92));
+    f.service.StopInteraction();
+
+    f.StartInitialized();
+    RODAK_CHECK_EQ(h.admission.Admit(93, false, 4), "");
+    EndCurrentInteraction(f);
+    h.SetWakeBusy(true);
+    for (int attempt = 0; attempt < rodakos::kVoiceAnnounceMaxQueueAttempts; ++attempt) {
+        h.admission.OnTimer();
+    }
+    h.SetWakeBusy(false);
+    h.admission.OnTimer();
+    RODAK_CHECK_FALSE(h.HasPending());
+    RODAK_CHECK(f.transport.opened_announces == std::vector<uint32_t>{92});
+}
+
+RODAK_TEST("announce later immediate admission supersedes an earlier handoff waiting for its timer") {
+    Fixture f;
+    AnnounceHarness h(f);
+    f.StartInitialized();
+    RODAK_CHECK_EQ(h.admission.Admit(101, false, 4), "");
+    EndCurrentInteraction(f);
+    RODAK_CHECK_EQ(h.admission.Admit(102, false, 4), "");
+    RODAK_CHECK(h.RunWake());
+    RODAK_CHECK(h.Announcing(102));
+    f.service.StopInteraction();
+    h.admission.OnTimer();
+    RODAK_CHECK_FALSE(h.HasPending());
+    RODAK_CHECK(f.transport.opened_announces == std::vector<uint32_t>{102});
+}
+
+RODAK_TEST("announce binding fence holds at dequeue prepare and open but not across a reconnect") {
+    {
+        Fixture f;
+        AnnounceHarness h(f);
+        RODAK_CHECK_EQ(h.admission.Admit(111, false, 4), "");
+        h.epoch = 5;
+        RODAK_CHECK(h.RunWake());
+        RODAK_CHECK_EQ(f.transport.prepare_calls, 0u);
+        RODAK_CHECK_FALSE(f.service.IsAnnouncing());
+    }
+    {
+        Fixture f;
+        AnnounceHarness h(f);
+        RODAK_CHECK_EQ(h.admission.Admit(112, false, 4), "");
+        f.transport.on_prepare = [&] { h.epoch = 5; };
+        RODAK_CHECK(h.RunWake());
+        f.transport.on_prepare = {};
+        RODAK_CHECK_EQ(f.transport.prepare_calls, 1u);
+        RODAK_CHECK(f.transport.opened_announces.empty());
+        RODAK_CHECK_FALSE(f.service.IsAnnouncing());
+    }
+    {
+        Fixture f;
+        AnnounceHarness h(f);
+        RODAK_CHECK_EQ(h.admission.Admit(113, false, 4), "");
+        f.transport.on_open = [&] { h.epoch = 6; };
+        RODAK_CHECK(h.RunWake());
+        f.transport.on_open = {};
+        RODAK_CHECK_FALSE(f.service.IsAnnouncing());
+        RODAK_CHECK_FALSE(f.service.GetState().transport_active);
+    }
+    {
+        // Same binding: the record runs after the deferred handoff.
+        Fixture f;
+        AnnounceHarness h(f);
+        f.StartInitialized();
+        RODAK_CHECK_EQ(h.admission.Admit(114, false, 4), "");
+        EndCurrentInteraction(f);
+        h.admission.OnTimer();
+        RODAK_CHECK(h.RunWake());
+        RODAK_CHECK(h.Announcing(114));
+    }
+}
+
+RODAK_TEST("announce idle callback under the service lock does only bookkeeping") {
+    Fixture f;
+    AnnounceHarness h(f);
+    f.StartInitialized();
+    RODAK_CHECK_EQ(h.admission.Admit(121, false, 4), "");
+    std::atomic<bool> stop{false};
+    // Concurrent admissions and phase reads during cleanup finish within a bounded wait.
+    auto admitter = std::async(std::launch::async, [&] {
+        unsigned admitted = 0;
+        while (!stop) {
+            if (h.admission.Admit(122, true, 4).empty()) ++admitted;
+            (void)f.service.GetPhaseSnapshot();
+            std::this_thread::sleep_for(1ms);
+        }
+        return admitted;
+    });
+    std::this_thread::sleep_for(5ms);
+    EndCurrentInteraction(f);
+    stop = true;
+    RODAK_CHECK(admitter.wait_for(3s) == std::future_status::ready);
+    RODAK_CHECK(admitter.get() > 0u);
+    RODAK_CHECK_EQ(h.epoch_reads.load(), 0u);
+    RODAK_CHECK_EQ(f.transport.prepare_calls, 1u);
+    // Exactly one admitted record runs; nothing ran inside the callback.
+    h.admission.OnTimer();
+    h.RunWake();
+    RODAK_CHECK_EQ(f.transport.opened_announces.size(), size_t{1});
+    RODAK_CHECK_FALSE(h.HasPending());
 }
 #endif

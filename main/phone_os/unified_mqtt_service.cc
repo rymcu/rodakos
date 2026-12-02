@@ -1933,12 +1933,16 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
         CleanupRevokedStreamsLocked();
     }
     MqttCommandLedger::Admission admission;
+    uint32_t binding_epoch = 0;
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
         if (!IsCommandContextCurrentLocked(context) || !effect_authority_active_) {
             cJSON_Delete(request);
             return;
         }
+        // config_ is replaced only when a client attaches, which also advances the epoch the
+        // context was just matched against, so this is the binding that authenticated it.
+        binding_epoch = config_.binding_epoch;
         admission = command_ledger_.Begin(command_no, payload);
     }
     if (admission.disposition != MqttCommandLedger::Disposition::kExecute) {
@@ -2211,7 +2215,8 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
         } else if (!voice_announce_handler_) {
             error_code = "voice_unavailable";
         } else {
-            error_code = voice_announce_handler_(static_cast<uint32_t>(seq_json->valuedouble), urgent);
+            error_code = voice_announce_handler_(
+                static_cast<uint32_t>(seq_json->valuedouble), urgent, binding_epoch);
             success = error_code.empty();
         }
     } else if (command == "ping" || IsPingCommand(payload)) {

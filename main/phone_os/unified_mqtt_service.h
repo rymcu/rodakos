@@ -43,8 +43,10 @@ public:
     using DisplayControlCallback = std::function<void(const StreamLeasePtr& lease,
         const std::string& payload, DisplayControlReply reply)>;
     // 服务端发起播报（voice.announce）：接受时返回空串，否则返回 ACK 的 errorCode（如 busy）。
-    // 只做判断与排队，不在 MQTT 线程上建立语音会话。
-    using VoiceAnnounceHandler = std::function<std::string(uint32_t announce_seq, bool urgent)>;
+    // 只做判断与排队，不在 MQTT 线程上建立语音会话。binding_epoch 是收到该命令的 MQTT
+    // 客户端接入时所用配置的 DeviceCloudConfig::binding_epoch。
+    using VoiceAnnounceHandler =
+        std::function<std::string(uint32_t announce_seq, bool urgent, uint32_t binding_epoch)>;
     UnifiedMqttService(DeviceCloudConfigService& config_service,
                        OtaUpdateService& ota_update,
                        AudioOutputService* audio_output,
