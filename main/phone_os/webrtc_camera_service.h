@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -58,6 +59,14 @@ public:
     bool IsRunning() const;
     bool IsChannelOpen() const;
 
+    // kIdle and kRunning equal IsRunning() once Start and Stop have settled. kUnsettled covers
+    // Start setup and rollback, a requested stop and the terminal callback. An observation is
+    // a snapshot only: kIdle proves no peer task retirement and reserves nothing against a
+    // later Start.
+    enum class LifecycleObservation : uint32_t { kIdle = 0, kUnsettled = 1, kRunning = 2 };
+    // Takes no lock, so it answers while a Start, Stop or callback holds the service mutex.
+    LifecycleObservation ObserveLifecycle() const;
+
 private:
     static int OnPeerState(esp_peer_state_t state, void* ctx);
     static int OnPeerMessage(esp_peer_msg_t* message, void* ctx);
@@ -72,6 +81,9 @@ private:
     bool SendJpegChunks(const std::vector<uint8_t>& jpeg);
     void EmitState(esp_peer_state_t state);
     void EmitMessage(esp_peer_msg_t* message);
+    // Both are called with mutex_ held.
+    void MarkLifecycleUnsettled();
+    void PublishCommittedLifecycle();
 
     CameraService* camera_service_ = nullptr;
     // esp_peer_new_connection may synchronously emit the local SDP callback.
@@ -101,6 +113,8 @@ private:
     bool running_ = false;
     bool channel_open_ = false;
     bool channel_requested_ = false;
+    // Written only under mutex_; read by ObserveLifecycle without it.
+    std::atomic<uint32_t> lifecycle_{static_cast<uint32_t>(LifecycleObservation::kIdle)};
 };
 
 }  // namespace rodakos

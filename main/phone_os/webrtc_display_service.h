@@ -69,6 +69,14 @@ public:
     bool IsRunning() const;
     bool IsChannelOpen() const;
 
+    // kIdle and kRunning equal IsRunning() once Start and Stop have settled. kUnsettled covers
+    // Start setup and rollback, a requested stop and the terminal callback. An observation is
+    // a snapshot only: kIdle proves no peer task retirement and reserves nothing against a
+    // later Start.
+    enum class LifecycleObservation : uint32_t { kIdle = 0, kUnsettled = 1, kRunning = 2 };
+    // Takes no lock, so it answers while a Start, Stop or callback holds the service mutex.
+    LifecycleObservation ObserveLifecycle() const;
+
 private:
     struct DurationStats {
         uint64_t samples = 0;
@@ -125,6 +133,9 @@ private:
     void QueueControlAck(const DisplayControlAckTracker::InstancePtr& instance,
                          uint32_t sequence, bool accepted, const char* reason);
     void FlushControlAcks();
+    // Both are called with mutex_ held.
+    void MarkLifecycleUnsettled();
+    void PublishCommittedLifecycle();
 
     DisplayService* display_service_ = nullptr;
     // esp_peer_new_connection may synchronously emit the local SDP callback.
@@ -157,6 +168,8 @@ private:
     uint16_t video_stream_id_ = 0;
     uint16_t control_stream_id_ = 0;
     bool control_channel_open_ = false;
+    // Written only under mutex_; read by ObserveLifecycle without it.
+    std::atomic<uint32_t> lifecycle_{static_cast<uint32_t>(LifecycleObservation::kIdle)};
     int64_t last_move_at_us_ = 0;
     std::vector<uint8_t> pending_jpeg_;
     uint32_t pending_jpeg_sequence_ = 0;
