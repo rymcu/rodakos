@@ -43,6 +43,29 @@ struct Fixture {
     bool Running(bool camera_kind) {
         return camera_kind ? camera_peer.IsRunning() : display_peer.IsRunning();
     }
+    uint32_t Observe(bool camera_kind) {
+        return camera_kind ? static_cast<uint32_t>(camera_peer.ObserveLifecycle())
+                           : static_cast<uint32_t>(display_peer.ObserveLifecycle());
+    }
+};
+
+constexpr uint32_t kIdle =
+    static_cast<uint32_t>(rodakos::WebRtcCameraService::LifecycleObservation::kIdle);
+constexpr uint32_t kUnsettled =
+    static_cast<uint32_t>(rodakos::WebRtcCameraService::LifecycleObservation::kUnsettled);
+constexpr uint32_t kRunning =
+    static_cast<uint32_t>(rodakos::WebRtcCameraService::LifecycleObservation::kRunning);
+static_assert(kUnsettled ==
+              static_cast<uint32_t>(rodakos::WebRtcDisplayService::LifecycleObservation::kUnsettled));
+constexpr uint32_t kNoAnswer = 0xffffffffu;
+
+// Asks from another thread so a getter that takes the owner's lock is reported, not hung on.
+struct OffThreadRead {
+    std::atomic<uint32_t> value{kNoAnswer};
+    std::thread thread;
+    template <typename F> explicit OffThreadRead(F read)
+        : thread([this, read] { value = read(); }) {}
+    ~OffThreadRead() { thread.join(); }
 };
 
 template <typename F> bool Wait(F&& predicate, std::chrono::milliseconds timeout = 2500ms) {
@@ -92,8 +115,12 @@ RODAK_TEST("retirement peer late Stop waits for callback destruction and allows 
         token.reset();
         RODAK_CHECK(fixture.Start(camera_kind, std::move(callback)));
         host::EmitState(host::LatestPeer(), ESP_PEER_STATE_DISCONNECTED);
+        const bool legacy_running_after_request = fixture.Running(camera_kind);
+        const uint32_t requested = fixture.Observe(camera_kind);
         host::RunPeerTasks();
         const bool entered = destructor.Wait();
+        // Native cleanup has published idle, but the old generation's stack is still live.
+        const uint32_t native_cleanup_done = fixture.Observe(camera_kind);
         std::atomic<bool> returned{false};
         std::thread stopping([&] { fixture.Stop(camera_kind); returned = true; });
         std::this_thread::sleep_for(30ms);
@@ -105,6 +132,9 @@ RODAK_TEST("retirement peer late Stop waits for callback destruction and allows 
         host::JoinTasks();
         RODAK_CHECK(entered);
         RODAK_CHECK_EQ(callbacks.load(), 1u);
+        RODAK_CHECK(legacy_running_after_request);
+        RODAK_CHECK_EQ(requested, kUnsettled);
+        RODAK_CHECK_EQ(native_cleanup_done, kIdle);
         RODAK_CHECK_FALSE(returned_early);
         RODAK_CHECK_EQ(deleted_early, 0u);
         RODAK_CHECK_EQ(retirement_host::Snapshot().task_deletes, 1u);
@@ -133,6 +163,8 @@ RODAK_TEST("retirement peer Stop joins old generation while callback destructor 
         const bool returned_early = old_joined.load();
         destructor.Release();
         const bool joined_old_only = Wait([&] { return old_joined.load(); }, 500ms);
+        // The predecessor's cleanup has fully returned and must not have overwritten this.
+        const uint32_t replacement_observed = fixture.Observe(camera_kind);
         // Always release the replacement before reporting a failed assertion so
         // a cross-generation negative control does not merely time out.
         fixture.Stop(camera_kind);
@@ -143,6 +175,8 @@ RODAK_TEST("retirement peer Stop joins old generation while callback destructor 
         RODAK_CHECK(replacement_running);
         RODAK_CHECK_FALSE(returned_early);
         RODAK_CHECK(joined_old_only);
+        RODAK_CHECK_EQ(replacement_observed, kRunning);
+        RODAK_CHECK_EQ(fixture.Observe(camera_kind), kIdle);
         RODAK_CHECK(host::IsClosed(old_peer));
         RODAK_CHECK_EQ(retirement_host::Snapshot().task_deletes, 2u);
         RODAK_CHECK_EQ(retirement_host::Snapshot().live_task_buffers, 0u);
@@ -168,6 +202,11 @@ RODAK_TEST("retirement autonomous peer failure is reclaimed by permanent pump wi
         RODAK_CHECK_EQ(callbacks.load(), 1u);
         RODAK_CHECK(host::IsClosed(peer));
         RODAK_CHECK_FALSE(fixture.Running(camera_kind));
+        RODAK_CHECK_EQ(fixture.Observe(camera_kind), kIdle);
+        RODAK_CHECK(fixture.Start(camera_kind));
+        RODAK_CHECK_EQ(fixture.Observe(camera_kind), kRunning);
+        fixture.Stop(camera_kind);
+        RODAK_CHECK_EQ(fixture.Observe(camera_kind), kIdle);
         RODAK_CHECK_EQ(retirement_host::Snapshot().cleanup_create_attempts, 0u);
         RODAK_CHECK_EQ(retirement_host::Snapshot().live_task_buffers, 0u);
     }
@@ -207,6 +246,7 @@ RODAK_TEST("camera peer without an open channel closes at the connect deadline a
     RODAK_CHECK_EQ(terminal.load(), 1u);
     RODAK_CHECK(host::IsClosed(peer));
     RODAK_CHECK_FALSE(fixture.camera_peer.IsRunning());
+    RODAK_CHECK_EQ(static_cast<uint32_t>(fixture.camera_peer.ObserveLifecycle()), kIdle);
     RODAK_CHECK_FALSE(fixture.camera.preview_running);
     RODAK_CHECK_FALSE(fixture.camera.jpeg_running);
     RODAK_CHECK_EQ(retirement_host::Snapshot().live_task_buffers, 0u);
@@ -276,5 +316,158 @@ RODAK_TEST("retirement peer concurrent Stop and pump delete one original task") 
         RODAK_CHECK_EQ(joined.load(), 2u);
         RODAK_CHECK_EQ(retirement_host::Snapshot().task_deletes, 1u);
         RODAK_CHECK_EQ(retirement_host::Snapshot().live_task_buffers, 0u);
+    }
+}
+
+namespace {
+retirement_host::Gate* start_pause = nullptr;
+void PauseStartBeforeTaskPublication(TaskHandle_t) { start_pause->Enter(); }
+
+struct PausedAnswers {
+    uint32_t lock_free = kNoAnswer;
+    bool locked_getter_blocked = false;
+};
+
+// While the owner is paused holding its service lock, ask both getters from other threads.
+// Release always happens before the readers are joined, so a lock-taking getter fails the
+// check instead of hanging the suite.
+PausedAnswers AskWhilePaused(Fixture& fixture, bool camera_kind, retirement_host::Gate& pause) {
+    PausedAnswers answers;
+    OffThreadRead observer([&] { return fixture.Observe(camera_kind); });
+    OffThreadRead legacy([&] { return static_cast<uint32_t>(fixture.Running(camera_kind)); });
+    Wait([&] { return observer.value.load() != kNoAnswer; }, 500ms);
+    answers.lock_free = observer.value.load();
+    // Give the locked getter the same chance to answer; it must still be waiting.
+    std::this_thread::sleep_for(50ms);
+    answers.locked_getter_blocked = legacy.value.load() == kNoAnswer;
+    pause.Release();
+    return answers;
+}
+}  // namespace
+
+RODAK_TEST("lifecycle observation answers while Start holds the service lock in native setup") {
+    for (bool camera_kind : {false, true}) {
+        Fixture fixture;
+        retirement_host::Gate pause;
+        start_pause = &pause;
+        // The pause runs inside xTaskCreateWithCaps, after running_ is set under mutex_. The
+        // hook needs the new task started so it can reach its publication wait.
+        retirement_host::SetAutoStart(true);
+        retirement_host::SetBeforeCreateReturnsHook(PauseStartBeforeTaskPublication);
+        std::atomic<bool> started{false};
+        std::thread starting([&] { started = fixture.Start(camera_kind); });
+        const bool paused = pause.Wait();
+        const auto answers = AskWhilePaused(fixture, camera_kind, pause);
+        starting.join();
+        retirement_host::SetBeforeCreateReturnsHook(nullptr);
+        retirement_host::SetAutoStart(false);
+        start_pause = nullptr;
+        RODAK_CHECK(paused);
+        RODAK_CHECK(answers.locked_getter_blocked);
+        RODAK_CHECK_EQ(answers.lock_free, kUnsettled);
+        RODAK_CHECK(started.load());
+        RODAK_CHECK_EQ(fixture.Observe(camera_kind), kRunning);
+        fixture.Stop(camera_kind);
+        RODAK_CHECK_EQ(fixture.Observe(camera_kind), kIdle);
+    }
+}
+
+RODAK_TEST("lifecycle observation answers while the terminal callback holds the service lock") {
+    for (bool camera_kind : {false, true}) {
+        Fixture fixture;
+        retirement_host::Gate pause;
+        std::atomic<bool> reentrant_start{true};
+        std::atomic<uint32_t> after_reentry{kNoAnswer};
+        RODAK_CHECK(fixture.Start(camera_kind, [&](auto) {
+            // Same-thread reentry passes the recursive lock; Start must refuse it without
+            // replacing the predecessor's unsettled observation.
+            reentrant_start = fixture.Start(camera_kind);
+            after_reentry = fixture.Observe(camera_kind);
+            pause.Enter();
+        }));
+        std::thread stopping([&] { fixture.Stop(camera_kind); });
+        const bool paused = pause.Wait();
+        const auto answers = AskWhilePaused(fixture, camera_kind, pause);
+        stopping.join();
+        RODAK_CHECK(paused);
+        RODAK_CHECK(answers.locked_getter_blocked);
+        RODAK_CHECK_EQ(answers.lock_free, kUnsettled);
+        RODAK_CHECK_FALSE(reentrant_start.load());
+        RODAK_CHECK_EQ(after_reentry.load(), kUnsettled);
+        RODAK_CHECK_FALSE(fixture.Running(camera_kind));
+        RODAK_CHECK_EQ(fixture.Observe(camera_kind), kIdle);
+    }
+}
+
+RODAK_TEST("lifecycle observation stays a known value and settles with the legacy flag across cycles") {
+    for (bool camera_kind : {false, true}) {
+        Fixture fixture;
+        std::atomic<bool> done{false};
+        std::atomic<uint32_t> unknown{0};
+        std::thread reader([&] {
+            while (!done.load()) {
+                const uint32_t value = fixture.Observe(camera_kind);
+                if (value != kIdle && value != kUnsettled && value != kRunning) ++unknown;
+            }
+        });
+        bool settled = true;
+        for (int cycle = 0; cycle < 20; ++cycle) {
+            settled = settled && fixture.Start(camera_kind);
+            settled = settled && fixture.Observe(camera_kind) == kRunning && fixture.Running(camera_kind);
+            fixture.Stop(camera_kind);
+            settled = settled && fixture.Observe(camera_kind) == kIdle && !fixture.Running(camera_kind);
+        }
+        done = true;
+        reader.join();
+        RODAK_CHECK(settled);
+        RODAK_CHECK_EQ(unknown.load(), 0u);
+    }
+}
+
+namespace {
+std::atomic<retirement_host::Gate*> worker_park{nullptr};
+std::atomic<bool> request_stop_in_start{false};
+void ParkWorkersBeforePublication(TickType_t) {
+    // Outside a worker this matches the fixture's default hook, so it may stay installed.
+    if (!retirement_host::IsWorkerTask()) retirement_host::RunTasks();
+    else if (auto* park = worker_park.load()) park->Enter();
+}
+void RequestStopInsideStart(TaskHandle_t) {
+    // Runs on the Start thread while it still holds the service lock, like a terminal state
+    // that esp_peer reports synchronously during setup.
+    if (request_stop_in_start) host::EmitState(host::LatestPeer(), ESP_PEER_STATE_DISCONNECTED);
+}
+}  // namespace
+
+RODAK_TEST("lifecycle observation stays unsettled when a stop is requested inside Start") {
+    for (bool camera_kind : {false, true}) {
+        Fixture fixture;
+        retirement_host::Gate park;
+        worker_park = &park;
+        request_stop_in_start = true;
+        std::atomic<size_t> terminal{0};
+        // The peer task parks before its body, so it cannot finish the stop until released.
+        retirement_host::SetAutoStart(true);
+        retirement_host::SetDelayHook(ParkWorkersBeforePublication);
+        retirement_host::SetBeforeCreateReturnsHook(RequestStopInsideStart);
+        const bool started = fixture.Start(camera_kind, [&](auto) { ++terminal; });
+        retirement_host::SetBeforeCreateReturnsHook(nullptr);
+        request_stop_in_start = false;
+        const bool legacy_running = fixture.Running(camera_kind);
+        const uint32_t observed_after_start = fixture.Observe(camera_kind);
+        park.Release();
+        const bool reclaimed = Wait([&] {
+            rodakos::PumpTaskRetirements();
+            return retirement_host::Snapshot().task_deletes == 1;
+        });
+        retirement_host::SetAutoStart(false);
+        worker_park = nullptr;
+        RODAK_CHECK(started);
+        RODAK_CHECK(legacy_running);
+        RODAK_CHECK_EQ(observed_after_start, kUnsettled);
+        RODAK_CHECK(reclaimed);
+        RODAK_CHECK_EQ(terminal.load(), 1u);
+        RODAK_CHECK_FALSE(fixture.Running(camera_kind));
+        RODAK_CHECK_EQ(fixture.Observe(camera_kind), kIdle);
     }
 }

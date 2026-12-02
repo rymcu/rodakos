@@ -51,6 +51,7 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
     if (closing_ || running_ || peer_task_ != nullptr) {
         return false;
     }
+    MarkLifecycleUnsettled();
 
     Config normalized = config;
     config_ = normalized;
@@ -66,6 +67,7 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
                                        normalized.width, normalized.height)) {
         signaling_callback_ = {};
         state_callback_ = {};
+        PublishCommittedLifecycle();
         return false;
     }
 
@@ -95,6 +97,7 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
         signaling_callback_ = {};
         state_callback_ = {};
         peer_ = nullptr;
+        PublishCommittedLifecycle();
         return false;
     }
     peer_resources_.Begin(TAG);
@@ -112,6 +115,7 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
         state_callback_ = {};
         peer_ = nullptr;
         peer_resources_.Log(TAG, "start-failed-cleanup", open_ret);
+        PublishCommittedLifecycle();
         return false;
     }
 
@@ -128,6 +132,7 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
         signaling_callback_ = {};
         state_callback_ = {};
         peer_resources_.Log(TAG, "start-failed-cleanup", connection_ret);
+        PublishCommittedLifecycle();
         return false;
     }
 
@@ -156,6 +161,7 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
         signaling_callback_ = {};
         state_callback_ = {};
         peer_resources_.Log(TAG, "start-failed-cleanup", ESP_PEER_ERR_NO_MEM);
+        PublishCommittedLifecycle();
         return false;
     }
     peer_task_ = created_peer_task;
@@ -172,6 +178,7 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
         Stop();
         return false;
     }
+    PublishCommittedLifecycle();
     return true;
 }
 
@@ -186,6 +193,7 @@ void WebRtcCameraService::Stop() {
             terminal_state_ = ESP_PEER_STATE_CLOSED;
             stop_requested_ = true;
         }
+        if (needs_cleanup) MarkLifecycleUnsettled();
     }
     if (retirement) {
         // The native cleanup flag precedes callback destruction. Wait for the
@@ -205,6 +213,7 @@ void WebRtcCameraService::RequestStop(esp_peer_state_t state) {
         terminal_state_ = state;
         stop_requested_ = true;
     }
+    MarkLifecycleUnsettled();
     channel_open_ = false;
 }
 
@@ -243,6 +252,9 @@ void WebRtcCameraService::FinishStop() {
         }
         peer_task_ = nullptr;
         peer_task_ready_ = false;
+        // Settle only after the terminal callback and under the lock Start must take, so a
+        // predecessor's cleanup never publishes over its replacement's observation.
+        PublishCommittedLifecycle();
     }
 }
 
@@ -288,6 +300,36 @@ bool WebRtcCameraService::IsRunning() const {
 bool WebRtcCameraService::IsChannelOpen() const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     return channel_open_;
+}
+
+// The S3 build keeps IDF's PSRAM workaround (-mdisable-hardware-atomics), so the type-wide
+// std::atomic<uint32_t>::is_always_lock_free is false there and is not the contract. The
+// contract is narrower: lifecycle_ is one naturally aligned 32-bit word that only ever sees an
+// acquire load here and release stores below, never a read-modify-write. These asserts pin the
+// width and alignment; that the S3 lowering of those two operations is a fenced plain load or
+// store with no lock, helper call or retry is checked on the production object, not here.
+#ifndef ESP_PLATFORM
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+#endif
+
+WebRtcCameraService::LifecycleObservation WebRtcCameraService::ObserveLifecycle() const {
+    static_assert(sizeof(lifecycle_) == sizeof(uint32_t));
+    static_assert(alignof(decltype(lifecycle_)) == sizeof(uint32_t));
+    static_assert(alignof(WebRtcCameraService) >= alignof(decltype(lifecycle_)));
+    return static_cast<LifecycleObservation>(lifecycle_.load(std::memory_order_acquire));
+}
+
+void WebRtcCameraService::MarkLifecycleUnsettled() {
+    lifecycle_.store(static_cast<uint32_t>(LifecycleObservation::kUnsettled),
+                     std::memory_order_release);
+}
+
+void WebRtcCameraService::PublishCommittedLifecycle() {
+    // A requested stop keeps running_ set until FinishStop has released the session.
+    const auto observation = !running_ ? LifecycleObservation::kIdle
+                             : stop_requested_ ? LifecycleObservation::kUnsettled
+                                               : LifecycleObservation::kRunning;
+    lifecycle_.store(static_cast<uint32_t>(observation), std::memory_order_release);
 }
 
 int WebRtcCameraService::OnPeerState(esp_peer_state_t state, void* ctx) {

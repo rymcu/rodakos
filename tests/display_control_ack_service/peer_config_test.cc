@@ -41,11 +41,24 @@ struct Fixture {
     bool Running(bool camera_kind) {
         return camera_kind ? camera_peer.IsRunning() : display_peer.IsRunning();
     }
+    uint32_t Observe(bool camera_kind) {
+        return camera_kind ? static_cast<uint32_t>(camera_peer.ObserveLifecycle())
+                           : static_cast<uint32_t>(display_peer.ObserveLifecycle());
+    }
     bool MediaRunning(bool camera_kind) {
         return camera_kind ? camera.preview_running || camera.jpeg_running
                            : display.capture_running || display.jpeg_running;
     }
 };
+
+using CameraLifecycle = rodakos::WebRtcCameraService::LifecycleObservation;
+using DisplayLifecycle = rodakos::WebRtcDisplayService::LifecycleObservation;
+constexpr uint32_t kIdle = static_cast<uint32_t>(CameraLifecycle::kIdle);
+constexpr uint32_t kUnsettled = static_cast<uint32_t>(CameraLifecycle::kUnsettled);
+constexpr uint32_t kRunning = static_cast<uint32_t>(CameraLifecycle::kRunning);
+static_assert(kIdle == static_cast<uint32_t>(DisplayLifecycle::kIdle));
+static_assert(kUnsettled == static_cast<uint32_t>(DisplayLifecycle::kUnsettled));
+static_assert(kRunning == static_cast<uint32_t>(DisplayLifecycle::kRunning));
 
 void CheckConfig(const host::OpenAttempt& attempt) {
     RODAK_CHECK(attempt.default_abi_valid);
@@ -76,8 +89,10 @@ void CheckNoMemoryRecovery(bool camera_kind) {
     Fixture fixture;
     host::SetLogCapture(true);
     host::SetOpenResult(ESP_PEER_ERR_NO_MEM);
+    RODAK_CHECK_EQ(fixture.Observe(camera_kind), kIdle);
     RODAK_CHECK_FALSE(fixture.Start(camera_kind));
     RODAK_CHECK_FALSE(fixture.Running(camera_kind));
+    RODAK_CHECK_EQ(fixture.Observe(camera_kind), kIdle);
     RODAK_CHECK_FALSE(fixture.MediaRunning(camera_kind));
     RODAK_CHECK_EQ(host::LatestPeer(), nullptr);
     auto attempts = host::OpenAttempts();
@@ -88,7 +103,9 @@ void CheckNoMemoryRecovery(bool camera_kind) {
     fixture.Stop();
     host::SetOpenResult(ESP_PEER_ERR_NONE);
     RODAK_CHECK(fixture.Start(camera_kind));
+    RODAK_CHECK_EQ(fixture.Observe(camera_kind), kRunning);
     fixture.Stop();
+    RODAK_CHECK_EQ(fixture.Observe(camera_kind), kIdle);
     attempts = host::OpenAttempts();
     RODAK_CHECK_EQ(attempts.size(), 2u);
     CheckConfig(attempts.back());
@@ -189,14 +206,17 @@ RODAK_TEST("camera and display cleanup later startup failures before retry") {
             }
             RODAK_CHECK_FALSE(fixture.Start(camera_kind));
             RODAK_CHECK_FALSE(fixture.Running(camera_kind));
+            RODAK_CHECK_EQ(fixture.Observe(camera_kind), kIdle);
             RODAK_CHECK_FALSE(fixture.MediaRunning(camera_kind));
             RODAK_CHECK(host::IsClosed(host::LatestPeer()));
             host::SetConnectionResult(ESP_PEER_ERR_NONE);
             host::SetTaskCreationAllowed(true);
             fixture.camera.jpeg_allowed = fixture.display.jpeg_allowed = true;
             RODAK_CHECK(fixture.Start(camera_kind));
+            RODAK_CHECK_EQ(fixture.Observe(camera_kind), kRunning);
             CheckConfig(host::OpenAttempts().back());
             fixture.Stop();
+            RODAK_CHECK_EQ(fixture.Observe(camera_kind), kIdle);
         }
     }
 }
@@ -207,19 +227,25 @@ RODAK_TEST("camera and display terminal callbacks remain with original stopped l
         host::SetCloseStateCallback(true);
         size_t first_terminal = 0;
         size_t second_terminal = 0;
+        uint32_t first_terminal_observation = kRunning;
         RODAK_CHECK(fixture.Start(camera_kind, [&](auto state) {
             RODAK_CHECK_EQ(state, ESP_PEER_STATE_CLOSED);
+            first_terminal_observation = fixture.Observe(camera_kind);
             ++first_terminal;
         }));
         const auto old_peer = host::LatestPeer();
         fixture.Stop();
         RODAK_CHECK_EQ(first_terminal, 1u);
+        // The legacy flag is already clear in the terminal callback; the session is not settled.
+        RODAK_CHECK_EQ(first_terminal_observation, kUnsettled);
+        RODAK_CHECK_EQ(fixture.Observe(camera_kind), kIdle);
         RODAK_CHECK(host::IsClosed(old_peer));
         RODAK_CHECK(fixture.Start(camera_kind, [&](auto state) {
             RODAK_CHECK_EQ(state, ESP_PEER_STATE_CLOSED);
             ++second_terminal;
         }));
         RODAK_CHECK(host::LatestPeer() != old_peer);
+        RODAK_CHECK_EQ(fixture.Observe(camera_kind), kRunning);
         RODAK_CHECK_EQ(second_terminal, 0u);
         fixture.Stop();
         RODAK_CHECK_EQ(first_terminal, 1u);

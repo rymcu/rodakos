@@ -120,6 +120,7 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
     if (closing_ || running_ || peer_task_ != nullptr) {
         return false;
     }
+    MarkLifecycleUnsettled();
 
     Config normalized = config;
     config_ = normalized;
@@ -170,6 +171,7 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
         control_callback_ = {};
         control_acks_->Close();
         config_.stream_lease.reset();
+        PublishCommittedLifecycle();
         return false;
     }
 
@@ -203,6 +205,7 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
         control_acks_->Close();
         peer_ = nullptr;
         config_.stream_lease.reset();
+        PublishCommittedLifecycle();
         return false;
     }
     peer_resources_.Begin(TAG);
@@ -223,6 +226,7 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
         peer_ = nullptr;
         config_.stream_lease.reset();
         peer_resources_.Log(TAG, "start-failed-cleanup", open_ret);
+        PublishCommittedLifecycle();
         return false;
     }
 
@@ -240,6 +244,7 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
         control_acks_->Close();
         config_.stream_lease.reset();
         peer_resources_.Log(TAG, "start-failed-cleanup", connection_ret);
+        PublishCommittedLifecycle();
         return false;
     }
 
@@ -271,6 +276,7 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
         control_acks_->Close();
         config_.stream_lease.reset();
         peer_resources_.Log(TAG, "start-failed-cleanup", ESP_PEER_ERR_NO_MEM);
+        PublishCommittedLifecycle();
         return false;
     }
     peer_task_ = created_peer_task;
@@ -287,6 +293,7 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
         Stop();
         return false;
     }
+    PublishCommittedLifecycle();
     return true;
 }
 
@@ -302,6 +309,7 @@ void WebRtcDisplayService::Stop() {
             stop_requested_ = true;
         }
         if (needs_cleanup) {
+            MarkLifecycleUnsettled();
             if (config_.stream_lease) config_.stream_lease->Revoke();
             control_acks_->Close();
         }
@@ -324,6 +332,7 @@ void WebRtcDisplayService::RequestStop(esp_peer_state_t state) {
         terminal_state_ = state;
         stop_requested_ = true;
     }
+    MarkLifecycleUnsettled();
     if (config_.stream_lease) config_.stream_lease->Revoke();
     channel_open_ = false;
     control_acks_->Close();
@@ -382,6 +391,9 @@ void WebRtcDisplayService::FinishStop() {
         }
         peer_task_ = nullptr;
         peer_task_ready_ = false;
+        // Settle only after the terminal callback and under the lock Start must take, so a
+        // predecessor's cleanup never publishes over its replacement's observation.
+        PublishCommittedLifecycle();
     }
 }
 
@@ -427,6 +439,36 @@ bool WebRtcDisplayService::IsRunning() const {
 bool WebRtcDisplayService::IsChannelOpen() const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     return channel_open_;
+}
+
+// The S3 build keeps IDF's PSRAM workaround (-mdisable-hardware-atomics), so the type-wide
+// std::atomic<uint32_t>::is_always_lock_free is false there and is not the contract. The
+// contract is narrower: lifecycle_ is one naturally aligned 32-bit word that only ever sees an
+// acquire load here and release stores below, never a read-modify-write. These asserts pin the
+// width and alignment; that the S3 lowering of those two operations is a fenced plain load or
+// store with no lock, helper call or retry is checked on the production object, not here.
+#ifndef ESP_PLATFORM
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+#endif
+
+WebRtcDisplayService::LifecycleObservation WebRtcDisplayService::ObserveLifecycle() const {
+    static_assert(sizeof(lifecycle_) == sizeof(uint32_t));
+    static_assert(alignof(decltype(lifecycle_)) == sizeof(uint32_t));
+    static_assert(alignof(WebRtcDisplayService) >= alignof(decltype(lifecycle_)));
+    return static_cast<LifecycleObservation>(lifecycle_.load(std::memory_order_acquire));
+}
+
+void WebRtcDisplayService::MarkLifecycleUnsettled() {
+    lifecycle_.store(static_cast<uint32_t>(LifecycleObservation::kUnsettled),
+                     std::memory_order_release);
+}
+
+void WebRtcDisplayService::PublishCommittedLifecycle() {
+    // A requested stop keeps running_ set until FinishStop has released the session.
+    const auto observation = !running_ ? LifecycleObservation::kIdle
+                             : stop_requested_ ? LifecycleObservation::kUnsettled
+                                               : LifecycleObservation::kRunning;
+    lifecycle_.store(static_cast<uint32_t>(observation), std::memory_order_release);
 }
 
 int WebRtcDisplayService::OnPeerState(esp_peer_state_t state, void* ctx) {
