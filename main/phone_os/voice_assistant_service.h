@@ -12,6 +12,7 @@
 #include "phone_os/voice_playback_queue.h"
 #include "phone_os/voice_recorder_service.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <deque>
@@ -83,8 +84,31 @@ public:
     VoiceTurnProgressSnapshot GetTurnProgressSnapshot() override;
     uint32_t GetVoiceDisplayRevision() override;
 
+    // Without kUnsettled, the resource bits equal GetState's focus_active, transport_active and
+    // recorder_active and stopping is false. kUnsettled covers recorder Init, Deinit, an
+    // admitted wake or announce start, a pending reconnect and cleanup until its final phase;
+    // the resource bits then show only the flags committed so far. An observation is a
+    // snapshot only: it proves no assistant task retirement, reserves nothing against a later
+    // start, and the transport bit is the service's committed listen state, not WebSocket
+    // ownership.
+    struct ResourceObservation {
+        static constexpr uint32_t kFocus = 1U << 0;
+        static constexpr uint32_t kTransport = 1U << 1;
+        static constexpr uint32_t kRecorder = 1U << 2;
+        static constexpr uint32_t kUnsettled = 1U << 3;
+        uint32_t bits = 0;
+        bool focus_active() const { return (bits & kFocus) != 0; }
+        bool transport_active() const { return (bits & kTransport) != 0; }
+        bool recorder_active() const { return (bits & kRecorder) != 0; }
+        bool unsettled() const { return (bits & kUnsettled) != 0; }
+    };
+    // Takes no lock, so it answers while Init, a start, reconnect or cleanup holds the mutex.
+    ResourceObservation ObserveResources() const;
+
 private:
     void SetPhaseLocked(VoiceAssistantPhase phase, const char* message);
+    // Called with mutex_ held after any change to the flags ObserveResources reports.
+    void PublishObservationLocked(bool transition = false);
     bool IsInteractionCurrent(uint32_t generation);
     void FinishInteraction(VoiceAssistantPhase final_phase,
                            const std::string& message,
@@ -170,6 +194,9 @@ private:
     bool start_in_progress_ = false;
     bool cleanup_resources_released_ = false;
     bool reconnect_pending_ = false;
+    // Written only under mutex_ by release stores; read by ObserveResources' acquire load
+    // without it. No other atomic operation may touch it; see the asserts in ObserveResources.
+    std::atomic<uint32_t> observation_{0};
     uint32_t focus_token_ = 0;
     uint32_t transport_generation_ = 0;
     uint32_t vad_sequence_ = 0;

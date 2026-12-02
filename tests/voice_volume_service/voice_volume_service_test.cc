@@ -52,9 +52,14 @@ std::string Call(int id = 1) {
 
 class Recorder final : public rodakos::VoiceRecorderService {
 public:
-    bool Init() override { return true; }
+    // Production calls Init with the service mutex held.
+    bool Init() override { if (on_init) on_init(); return true; }
     void Deinit() override { running = false; if (on_deinit) on_deinit(); }
-    bool Start(const rodakos::VoiceRecorderConfig&) override { running = true; return true; }
+    bool Start(const rodakos::VoiceRecorderConfig&) override {
+        if (!start_ok) return false;
+        running = true;
+        return true;
+    }
     void Stop() override { running = false; }
     bool IsRunning() const override {
         const bool snapshot = running;
@@ -76,11 +81,15 @@ public:
     std::mutex frames_mutex;
     std::vector<rodakos::VoicePcmFrame> frames;
     std::atomic<unsigned> popped{0};
-    const char* name() const override { return "esp-sr-multinet"; }
+    const char* name() const override { if (on_name) on_name(); return "esp-sr-multinet"; }
     const char* last_error() const override { return "host recorder error"; }
+    // GetState calls name() with the service mutex held.
+    std::function<void()> on_name;
+    std::function<void()> on_init;
     std::function<void()> on_deinit;
     std::function<void()> on_running_snapshot;
     std::atomic<unsigned> empty_polls{0};
+    std::atomic<bool> start_ok{true};
     void FailCapture() { running = false; }
 private:
     std::atomic<bool> running{false};
@@ -470,6 +479,275 @@ RODAK_TEST("delayed capture failure endpoint rejects an old interaction after re
     RODAK_CHECK_EQ(state.phase, rodakos::VoiceAssistantPhase::kListening);
     RODAK_CHECK(state.transport_active && state.recorder_active && state.focus_active);
     RODAK_CHECK_FALSE(state.stopping);
+}
+
+namespace {
+using Observation = rodakos::VoiceAssistantService::ResourceObservation;
+constexpr uint32_t kAllActive = Observation::kFocus | Observation::kTransport |
+                                Observation::kRecorder;
+
+uint32_t LegacyBits(const rodakos::VoiceAssistantState& state) {
+    return (state.focus_active ? Observation::kFocus : 0U) |
+           (state.transport_active ? Observation::kTransport : 0U) |
+           (state.recorder_active ? Observation::kRecorder : 0U);
+}
+
+uint32_t ResourceBits(uint32_t bits) { return bits & kAllActive; }
+
+// A settled observation must equal the legacy flags exactly.
+bool SettledAndMatches(const rodakos::VoiceAssistantService& service,
+                       const rodakos::VoiceAssistantState& state, uint32_t expected) {
+    const uint32_t bits = service.ObserveResources().bits;
+    return bits == expected && LegacyBits(state) == expected && !state.stopping;
+}
+
+// Recorder::name() runs inside GetState's critical section, so the word read there must already
+// carry every flag GetState copies in that same section.
+struct CoherenceProbe {
+    explicit CoherenceProbe(Fixture& fixture) : f(fixture) {
+        f.recorder.on_name = [this] { probed_bits = f.service.ObserveResources().bits; probed = true; };
+    }
+    ~CoherenceProbe() {
+        rodakos_test::SetAfterSemaphoreGiveHook({});
+        f.recorder.on_name = {};
+    }
+    void Sample() {
+        probed = false;
+        const auto state = f.service.GetState();
+        if (!probed) { ++mismatches; return; }
+        ++samples;
+        const bool unsettled = (probed_bits & Observation::kUnsettled) != 0;
+        if (ResourceBits(probed_bits) != LegacyBits(state) || (state.stopping && !unsettled)) {
+            if (mismatches.fetch_add(1) == 0) first_bad = probed_bits | (LegacyBits(state) << 8);
+        }
+        if (unsettled) ++unsettled_samples;
+    }
+    void SampleEveryUnlock() {
+        rodakos_test::SetAfterSemaphoreGiveHook([this] { Sample(); });
+    }
+    Fixture& f;
+    static thread_local uint32_t probed_bits;
+    static thread_local bool probed;
+    std::atomic<unsigned> samples{0};
+    std::atomic<unsigned> unsettled_samples{0};
+    std::atomic<unsigned> mismatches{0};
+    std::atomic<uint32_t> first_bad{0};
+};
+thread_local uint32_t CoherenceProbe::probed_bits = 0;
+thread_local bool CoherenceProbe::probed = false;
+}  // namespace
+
+RODAK_TEST("resource observation answers while Init pauses with the service lock held") {
+    Fixture f;
+    constexpr auto kBound = 2s;
+    std::atomic<bool> observed{false}, observed_while_held{false};
+    std::atomic<bool> locked_getter_returned{false}, owner_released{false};
+    std::atomic<uint32_t> held_bits{0xFFFFFFFFU};
+    std::atomic<bool> locked_getter_blocked{false};
+    std::thread reader, locked_getter;
+    // The owner stays inside recorder Init, holding the mutex, until the reader answers.
+    f.recorder.on_init = [&] {
+        locked_getter = std::thread([&] {
+            (void)f.service.GetPhaseSnapshot();
+            locked_getter_returned = true;
+        });
+        reader = std::thread([&] {
+            held_bits = f.service.ObserveResources().bits;
+            observed = true;
+        });
+        const auto deadline = std::chrono::steady_clock::now() + kBound;
+        while (!observed.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        std::this_thread::sleep_for(50ms);
+        observed_while_held = observed.load();
+        locked_getter_blocked = !locked_getter_returned.load();
+        owner_released = true;
+    };
+    RODAK_CHECK(f.service.ObserveResources().bits == 0U);
+    RODAK_CHECK(f.service.Init());
+    f.recorder.on_init = {};
+    reader.join();
+    locked_getter.join();
+    std::cout << "HELD_LOCK_OBSERVATION observed_while_held=" << observed_while_held.load()
+              << " bits=" << held_bits.load()
+              << " lock_taking_getter_blocked=" << locked_getter_blocked.load() << std::endl;
+    RODAK_CHECK(owner_released.load());
+    RODAK_CHECK(observed_while_held.load());
+    RODAK_CHECK(locked_getter_blocked.load());
+    RODAK_CHECK(locked_getter_returned.load());
+    // Unsettled init claims no resource it has not committed.
+    RODAK_CHECK_EQ(held_bits.load(), Observation::kUnsettled);
+    RODAK_CHECK(SettledAndMatches(f.service, f.service.GetState(), 0U));
+
+    std::atomic<uint32_t> deinit_bits{0};
+    f.recorder.on_deinit = [&] { deinit_bits = f.service.ObserveResources().bits; };
+    f.service.Deinit();
+    f.recorder.on_deinit = {};
+    RODAK_CHECK_EQ(deinit_bits.load(), Observation::kUnsettled);
+    RODAK_CHECK(SettledAndMatches(f.service, f.service.GetState(), 0U));
+}
+
+RODAK_TEST("resource observation follows wake admission flags and settles to legacy state") {
+    Fixture f;
+    std::atomic<uint32_t> prepare_bits{0}, prepare_legacy{0xFF}, open_bits{0}, open_legacy{0xFF};
+    f.transport.on_prepare = [&] {
+        prepare_bits = f.service.ObserveResources().bits;
+        prepare_legacy = LegacyBits(f.service.GetState());
+    };
+    f.transport.on_open = [&] {
+        open_bits = f.service.ObserveResources().bits;
+        open_legacy = LegacyBits(f.service.GetState());
+    };
+    RODAK_CHECK(f.Start());
+    f.transport.on_prepare = {};
+    f.transport.on_open = {};
+    RODAK_CHECK_EQ(prepare_bits.load(), Observation::kUnsettled | Observation::kRecorder);
+    RODAK_CHECK_EQ(prepare_legacy.load(), Observation::kRecorder);
+    RODAK_CHECK_EQ(open_bits.load(),
+                   Observation::kUnsettled | Observation::kFocus | Observation::kRecorder);
+    RODAK_CHECK_EQ(open_legacy.load(), Observation::kFocus | Observation::kRecorder);
+    RODAK_CHECK(SettledAndMatches(f.service, f.service.GetState(), kAllActive));
+    f.service.StopInteraction();
+    RODAK_CHECK(SettledAndMatches(f.service, f.service.GetState(), 0U));
+}
+
+RODAK_TEST("resource observation follows announce flags without a recorder claim") {
+    Fixture f;
+    std::atomic<uint32_t> prepare_bits{0xFF}, open_bits{0}, open_legacy{0xFF};
+    f.transport.on_prepare = [&] { prepare_bits = f.service.ObserveResources().bits; };
+    f.transport.on_open = [&] {
+        open_bits = f.service.ObserveResources().bits;
+        open_legacy = LegacyBits(f.service.GetState());
+    };
+    RODAK_CHECK(f.service.StartAnnounce(7));
+    f.transport.on_prepare = {};
+    f.transport.on_open = {};
+    RODAK_CHECK_EQ(prepare_bits.load(), Observation::kUnsettled);
+    RODAK_CHECK_EQ(open_bits.load(), Observation::kUnsettled | Observation::kFocus);
+    RODAK_CHECK_EQ(open_legacy.load(), Observation::kFocus);
+    const auto state = f.service.GetState();
+    RODAK_CHECK(state.announce);
+    RODAK_CHECK(SettledAndMatches(f.service, state,
+                                  Observation::kFocus | Observation::kTransport));
+    f.service.StopInteraction();
+    RODAK_CHECK(SettledAndMatches(f.service, f.service.GetState(), 0U));
+}
+
+RODAK_TEST("resource observation drops transport during real reconnect and restores it") {
+    Fixture f;
+    f.StartInitialized();
+    const auto old_transport = f.transport.connection_generation();
+    std::atomic<uint32_t> reopen_bits{0}, reopen_legacy{0xFF};
+    f.transport.on_open = [&] {
+        reopen_bits = f.service.ObserveResources().bits;
+        reopen_legacy = LegacyBits(f.service.GetState());
+    };
+    f.transport.FailConnection();
+    RODAK_CHECK(WaitUntil([&] {
+        return f.transport.connection_generation() != old_transport &&
+               f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
+    }));
+    f.transport.on_open = {};
+    RODAK_CHECK_EQ(reopen_bits.load(),
+                   Observation::kUnsettled | Observation::kFocus | Observation::kRecorder);
+    RODAK_CHECK_EQ(reopen_legacy.load(), Observation::kFocus | Observation::kRecorder);
+    RODAK_CHECK(SettledAndMatches(f.service, f.service.GetState(), kAllActive));
+}
+
+RODAK_TEST("resource observation settles after startup failures and a later retry") {
+    Fixture f;
+    f.recorder.start_ok = false;
+    RODAK_CHECK_FALSE(f.Start());
+    auto state = f.service.GetState();
+    RODAK_CHECK_EQ(state.phase, rodakos::VoiceAssistantPhase::kError);
+    RODAK_CHECK(SettledAndMatches(f.service, state, 0U));
+    f.recorder.start_ok = true;
+
+    // Preparation fails after the recorder was admitted, from the start task itself.
+    f.transport.prepare_ok = false;
+    f.transport.failure = {rodakos::VoiceTransportFailureKind::kConfiguration,
+        "credential_refresh_failed", "", false, 0, rodakos::CloudDiagnosticCode::kRefreshFailed};
+    RODAK_CHECK_FALSE(f.Start());
+    state = f.service.GetState();
+    RODAK_CHECK_EQ(state.phase, rodakos::VoiceAssistantPhase::kError);
+    RODAK_CHECK(SettledAndMatches(f.service, state, 0U));
+    f.transport.prepare_ok = true;
+
+    f.StartInitialized();
+    RODAK_CHECK(SettledAndMatches(f.service, f.service.GetState(), kAllActive));
+}
+
+RODAK_TEST("resource observation keeps flags through cleanup and clears them as one group") {
+    Fixture f;
+    f.StartInitialized();
+    std::atomic<uint32_t> closing_bits{0}, closing_legacy{0xFF};
+    std::atomic<bool> closing_stopping{false};
+    f.transport.on_close = [&] {
+        closing_bits = f.service.ObserveResources().bits;
+        const auto state = f.service.GetState();
+        closing_legacy = LegacyBits(state);
+        closing_stopping = state.stopping;
+    };
+    f.service.StopInteraction();
+    f.transport.on_close = {};
+    RODAK_CHECK(closing_stopping.load());
+    RODAK_CHECK_EQ(closing_bits.load(), Observation::kUnsettled | kAllActive);
+    RODAK_CHECK_EQ(closing_legacy.load(), kAllActive);
+    RODAK_CHECK(SettledAndMatches(f.service, f.service.GetState(), 0U));
+}
+
+RODAK_TEST("old interaction and transport cleanups cannot publish over a newer observation") {
+    Fixture f;
+    uint32_t old_interaction = 0, interaction = 0;
+    RODAK_CHECK(f.service.StartInteraction(
+        rodakos::VoiceAssistantTrigger::kWakeWord, "", {}, &old_interaction));
+    const auto first_transport = f.transport.connection_generation();
+    f.service.StopInteraction();
+    RODAK_CHECK(f.service.StartInteraction(
+        rodakos::VoiceAssistantTrigger::kWakeWord, "", {}, &interaction));
+    rodakos_test::SubmitDelayedRecordingFailure(f.service, old_interaction, first_transport);
+    RODAK_CHECK(SettledAndMatches(f.service, f.service.GetState(), kAllActive));
+
+    const auto old_transport = f.transport.connection_generation();
+    f.transport.FailConnection();
+    RODAK_CHECK(WaitUntil([&] {
+        return f.transport.connection_generation() != old_transport &&
+               f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
+    }));
+    rodakos_test::SubmitDelayedRecordingFailure(f.service, interaction, old_transport);
+    RODAK_CHECK(SettledAndMatches(f.service, f.service.GetState(), kAllActive));
+}
+
+RODAK_TEST("resource observation is coherent with locked flags at every real unlock") {
+    Fixture f;
+    CoherenceProbe probe(f);
+    probe.SampleEveryUnlock();
+    RODAK_CHECK(f.service.Init());
+    f.transport.prepare_ok = false;
+    f.transport.failure = {rodakos::VoiceTransportFailureKind::kConfiguration,
+        "credential_refresh_failed", "", false, 0, rodakos::CloudDiagnosticCode::kRefreshFailed};
+    RODAK_CHECK_FALSE(f.Start());
+    f.transport.prepare_ok = true;
+    RODAK_CHECK(f.Start());
+    const auto old_transport = f.transport.connection_generation();
+    f.transport.FailConnection();
+    RODAK_CHECK(WaitUntil([&] {
+        return f.transport.connection_generation() != old_transport &&
+               f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
+    }));
+    f.service.StopInteraction();
+    RODAK_CHECK(f.service.StartAnnounce(9));
+    f.service.StopInteraction();
+    f.service.Deinit();
+    rodakos_test::SetAfterSemaphoreGiveHook({});
+    std::cout << "COHERENCE samples=" << probe.samples.load()
+              << " unsettled=" << probe.unsettled_samples.load()
+              << " mismatches=" << probe.mismatches.load() << std::endl;
+    RODAK_CHECK_EQ(probe.mismatches.load(), 0u);
+    RODAK_CHECK(probe.samples.load() > 50u);
+    RODAK_CHECK(probe.unsettled_samples.load() > 0u);
+    RODAK_CHECK(SettledAndMatches(f.service, f.service.GetState(), 0U));
 }
 
 #endif
