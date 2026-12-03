@@ -38,14 +38,6 @@
 namespace rodakos {
 namespace {
 constexpr const char* TAG = "UnifiedMqtt";
-// Subscribed only when the server lists the topic: a broker whose ACL lacks it may drop the
-// whole connection on an unauthorized SUBSCRIBE. The device key must match, as for other topics.
-std::string InboxChangedTopic(const DeviceCloudConfig& config) {
-    const std::string expected = "devices/" + config.mqtt_device_key + "/inbox/changed";
-    return !config.mqtt_device_key.empty() && config.mqtt_topic_inbox_changed == expected
-               ? expected
-               : std::string();
-}
 constexpr int kTelemetryIntervalMs = 30 * 1000;
 constexpr int kConnectionRetryInitialMs = 2 * 1000;
 constexpr int kConnectionRetryMaxMs = 60 * 1000;
@@ -448,6 +440,23 @@ UnifiedMqttService::UnifiedMqttService(DeviceCloudConfigService& config_service,
       battery_provider_(battery_provider),
       light_service_(light_service) {
     publish_ack_semaphore_ = xSemaphoreCreateBinaryStatic(&publish_ack_semaphore_storage_);
+    dispatch_.AddCommand(PingCommandRoute());
+    dispatch_.AddCommand(voice_announce_command_.Route());
+}
+
+bool UnifiedMqttService::RegisterTopicRoute(const MqttTopicRoute& route) {
+    std::lock_guard<std::recursive_mutex> lifecycle_lock(lifecycle_mutex_);
+    return dispatch_.AddTopic(route);
+}
+
+bool UnifiedMqttService::RegisterCommandRoute(const MqttCommandRoute& route) {
+    std::lock_guard<std::recursive_mutex> lifecycle_lock(lifecycle_mutex_);
+    return dispatch_.AddCommand(route);
+}
+
+bool UnifiedMqttService::RegisterConnectedHook(const MqttConnectedHook& hook) {
+    std::lock_guard<std::recursive_mutex> lifecycle_lock(lifecycle_mutex_);
+    return dispatch_.AddConnected(hook);
 }
 
 void UnifiedMqttService::BindOtaProgressPublisher() {
@@ -468,6 +477,8 @@ bool UnifiedMqttService::Start() {
     if (!started_.compare_exchange_strong(expected, true)) {
         return true;
     }
+    // The worker and SDK callbacks read the table without a lock from here on.
+    dispatch_.Seal();
     message_queue_ = xQueueCreate(8, sizeof(PendingMessage*));
     worker_running_.store(true);
     if (message_queue_ == nullptr ||
@@ -1258,11 +1269,11 @@ bool UnifiedMqttService::IsCommandContextCurrentLocked(
            connection_epoch_ == context.connection_epoch;
 }
 
-bool UnifiedMqttService::IsAnnounceReplayCurrentLocked(MqttCommandLedger::Ticket ticket,
-                                                       uint32_t binding_epoch) const {
-    // The ledger holds at most kCapacity entries, so every announce it can still replay is
-    // among the last kCapacity announce completions recorded here.
-    for (const auto& scope : announce_replay_scopes_) {
+bool UnifiedMqttService::IsBindingReplayCurrentLocked(MqttCommandLedger::Ticket ticket,
+                                                      uint32_t binding_epoch) const {
+    // The ledger holds at most kCapacity entries, so every binding-scoped result it can still
+    // replay is among the last kCapacity such completions recorded here.
+    for (const auto& scope : binding_replay_scopes_) {
         if (scope.ticket.authority == ticket.authority && scope.ticket.sequence == ticket.sequence) {
             return binding_epoch != 0 && scope.binding_epoch == binding_epoch;
         }
@@ -1671,7 +1682,7 @@ void UnifiedMqttService::OnConnected(uint32_t generation) {
     auto* service = this;
     if (service != nullptr && service->IsCurrentClientGeneration(generation)) {
         service->SubscribeTopics();
-        if (service->connected_handler_) service->connected_handler_();
+        for (const auto& hook : service->dispatch_.connected_hooks()) hook.handle(hook.context);
         if (service->IsCurrentClientGeneration(generation)) {
             service->ota_update_.OnNetworkReady();
             if (service->appearance_ != nullptr) service->appearance_->OnNetworkReady();
@@ -1696,20 +1707,21 @@ void UnifiedMqttService::OnConnected(uint32_t generation) {
 void UnifiedMqttService::SubscribeTopics() {
     std::lock_guard<std::mutex> api_lock(client_api_mutex_);
     esp_mqtt_client_handle_t client = nullptr;
-    std::array<std::string, 5> topics;
+    std::array<std::string, 4 + MqttDispatchTable::kMaxTopicRoutes> topics;
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
         if (!started_.load() || client_ == nullptr) {
             return;
         }
         client = client_;
-        topics = {
-            config_.mqtt_topic_shadow_desired,
-            config_.mqtt_topic_ota_notify,
-            config_.mqtt_topic_commands,
-            config_.mqtt_topic_pc_status,
-            inbox_changed_handler_ ? InboxChangedTopic(config_) : std::string(),
-        };
+        topics[0] = config_.mqtt_topic_shadow_desired;
+        topics[1] = config_.mqtt_topic_ota_notify;
+        topics[2] = config_.mqtt_topic_commands;
+        topics[3] = config_.mqtt_topic_pc_status;
+        size_t next = 4;
+        for (const auto& route : dispatch_.topic_routes()) {
+            topics[next++] = MqttDispatchTable::SubscriptionTopic(config_, route);
+        }
     }
     for (const std::string& topic : topics) {
         if (!topic.empty() && esp_mqtt_client_subscribe(client, topic.c_str(), 0) < 0) {
@@ -1725,10 +1737,12 @@ void UnifiedMqttService::HandleMessage(const std::string& topic,
     const std::string shadow_topic = CopyTopic(&DeviceCloudConfig::mqtt_topic_shadow_desired);
     const std::string commands_topic = CopyTopic(&DeviceCloudConfig::mqtt_topic_commands);
     const std::string pc_status_topic = CopyTopic(&DeviceCloudConfig::mqtt_topic_pc_status);
-    const std::string inbox_topic = CopyTopic(&DeviceCloudConfig::mqtt_topic_inbox_changed);
-    if (inbox_changed_handler_ && !inbox_topic.empty() && topic == inbox_topic) {
-        inbox_changed_handler_(payload);
-        return;
+    for (const auto& route : dispatch_.topic_routes()) {
+        const std::string route_topic = CopyTopic(route.topic);
+        if (!route_topic.empty() && topic == route_topic) {
+            route.handle(route.context, payload);
+            return;
+        }
     }
     if (topic == ota_topic) {
         if (appearance_ != nullptr && appearance_->IsBusy()) {
@@ -1932,6 +1946,8 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
     const bool display_command = command == "display.stream.start" ||
         command == "display.stream.stop" || command == "display.stream.signal";
     const bool stream_stop = command == "camera.stream.stop" || command == "display.stream.stop";
+    const MqttCommandRoute* route =
+        camera_command || display_command ? nullptr : dispatch_.FindCommand(command);
     const cJSON* start_command_json = cJSON_GetObjectItemCaseSensitive(request, "startCommandNo");
     const bool exact_stop = stream_stop && start_command_json != nullptr;
     const std::string stop_start_command = cJSON_IsString(start_command_json) && start_command_json->valuestring != nullptr
@@ -1959,9 +1975,9 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
         admission = command_ledger_.Begin(command_no, payload);
         // The ledger survives a same-identity rebind; an announce result replays only to the
         // binding that admitted it. Byte collisions keep the ledger's own result.
-        if (command == "voice.announce" &&
+        if (route != nullptr && route->binding_scoped_replay &&
             admission.disposition == MqttCommandLedger::Disposition::kReplay &&
-            !IsAnnounceReplayCurrentLocked(admission.ticket, binding_epoch)) {
+            !IsBindingReplayCurrentLocked(admission.ticket, binding_epoch)) {
             admission.acknowledgement =
                 "{\"status\":\"error\",\"errorCode\":\"command_result_unavailable\"}";
         }
@@ -2222,30 +2238,13 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
         // operation. Finish its own peer before the next command can start one.
         CleanupRevokedStreamsLocked();
         operation_lock.unlock();
-    } else if (command == "voice.announce") {
-        // realtime voice §8.2：命令只带序号，正文经随后建立的语音会话下发。
-        handled = true;
-        const cJSON* seq_json = cJSON_GetObjectItemCaseSensitive(request, "announceSeq");
-        const cJSON* priority_json = cJSON_GetObjectItemCaseSensitive(request, "priority");
-        const bool urgent = cJSON_IsString(priority_json) && priority_json->valuestring != nullptr &&
-                            std::strcmp(priority_json->valuestring, "urgent") == 0;
-        if (!cJSON_IsNumber(seq_json) || seq_json->valuedouble < 1 ||
-            seq_json->valuedouble > 4294967295.0 ||
-            seq_json->valuedouble != static_cast<double>(static_cast<uint32_t>(seq_json->valuedouble))) {
-            error_code = "invalid_payload";
-        } else if (!voice_announce_handler_) {
-            error_code = "voice_unavailable";
-        } else {
-            error_code = voice_announce_handler_(
-                static_cast<uint32_t>(seq_json->valuedouble), urgent, binding_epoch);
-            success = error_code.empty();
+    } else {
+        // A bare JSON string "ping" has no command field but keeps its old ping reply.
+        if (route == nullptr && IsPingCommand(payload)) route = dispatch_.FindCommand("ping");
+        if (route != nullptr) {
+            handled = true;
+            success = route->handle(route->context, {request, binding_epoch}, result, error_code);
         }
-    } else if (command == "ping" || IsPingCommand(payload)) {
-        handled = true;
-        success = true;
-        cJSON_AddBoolToObject(result, "pong", true);
-        const esp_app_desc_t* app = esp_app_get_description();
-        cJSON_AddStringToObject(result, "firmware", app != nullptr ? app->version : "unknown");
     }
 
     cJSON* root = cJSON_CreateObject();
@@ -2266,10 +2265,10 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
         // A completed operation remains replayable after a transport epoch
         // changes. The ledger ticket rejects completion after authority reset.
         if (command_ledger_.Complete(admission.ticket, ack_payload, completion_scope) &&
-            command == "voice.announce") {
-            announce_replay_scopes_[next_announce_replay_scope_] = {admission.ticket, binding_epoch};
-            next_announce_replay_scope_ =
-                (next_announce_replay_scope_ + 1) % announce_replay_scopes_.size();
+            route != nullptr && route->binding_scoped_replay) {
+            binding_replay_scopes_[next_binding_replay_scope_] = {admission.ticket, binding_epoch};
+            next_binding_replay_scope_ =
+                (next_binding_replay_scope_ + 1) % binding_replay_scopes_.size();
         }
     }
 

@@ -20,6 +20,7 @@ add_executable(mqtt_cloud_integration_tests
     ../light_service/host_driver.cc
     "${APP_MODEL}/third_party/cjson/cJSON.c"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/unified_mqtt_service.cc"
+    "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_dispatch_handler.cc"
     "${RODAK_CLOUD_SOURCE}"
     "${MAIN}/phone_os/server_trust.cc"
     "${MAIN}/phone_os/server_trust_route.cc"
@@ -55,6 +56,8 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/production-sources.json"
     "{\n  \"mode\": \"complete-mqtt-and-cloud-translation-units\"")
 foreach(source IN ITEMS "${RODAK_MQTT_SOURCE_ROOT}/phone_os/unified_mqtt_service.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/unified_mqtt_service.h"
+    "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_dispatch_handler.cc"
+    "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_dispatch_handler.h"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_credential_refresh_policy.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_credential_refresh_policy.h"
     "${RODAK_CLOUD_SOURCE}" "${MAIN}/phone_os/device_cloud_config.h")

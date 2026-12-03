@@ -7,6 +7,7 @@
 #include "phone_os/mqtt_volume_effect.h"
 #include "phone_os/mqtt_light_effect.h"
 #include "phone_os/mqtt_command_ledger.h"
+#include "phone_os/mqtt_dispatch_handler.h"
 #include "phone_os/stream_lease.h"
 
 #include <array>
@@ -46,8 +47,7 @@ public:
     // 只做判断与排队，不在 MQTT 线程上建立语音会话。binding_epoch 是收到该命令的 MQTT
     // 客户端接入时所用配置的 DeviceCloudConfig::binding_epoch；0 表示没有当前绑定。重放的
     // ACK 只回给同一绑定。
-    using VoiceAnnounceHandler =
-        std::function<std::string(uint32_t announce_seq, bool urgent, uint32_t binding_epoch)>;
+    using VoiceAnnounceHandler = MqttVoiceAnnounceCommand::Handler;
     UnifiedMqttService(DeviceCloudConfigService& config_service,
                        OtaUpdateService& ota_update,
                        AudioOutputService* audio_output,
@@ -80,18 +80,12 @@ public:
     }
     void StopWebRtcDisplayStream();
     void SetVoiceAnnounceHandler(VoiceAnnounceHandler handler) {
-        voice_announce_handler_ = std::move(handler);
+        voice_announce_command_.SetHandler(std::move(handler));
     }
-    // devices/<key>/inbox/changed (AIoT contract section 7.6). Runs on the MQTT worker; the
-    // handler only parses the small payload and wakes its own task. Set before Start().
-    void SetInboxChangedHandler(std::function<void(const std::string&)> handler) {
-        inbox_changed_handler_ = std::move(handler);
-    }
-    // Runs on the MQTT worker after each successful connect, so signals missed while offline
-    // are recovered without waiting for the next poll. The handler only wakes its own task.
-    void SetConnectedHandler(std::function<void()> handler) {
-        connected_handler_ = std::move(handler);
-    }
+    // Routes are fixed before the first Start(); a later or over-capacity registration fails.
+    bool RegisterTopicRoute(const MqttTopicRoute& route);
+    bool RegisterCommandRoute(const MqttCommandRoute& route);
+    bool RegisterConnectedHook(const MqttConnectedHook& hook);
     void SetAppearanceService(AppearanceService* appearance);
     bool IsConnected() const { return connected_.load(); }
     bool Publish(const std::string& topic, const std::string& payload);
@@ -183,8 +177,8 @@ private:
                                  bool display_stream = false);
     void DrainCommandPublications(esp_mqtt_client_handle_t event_client);
     bool IsCommandContextCurrentLocked(const CommandPublishContext& context) const;
-    bool IsAnnounceReplayCurrentLocked(MqttCommandLedger::Ticket ticket,
-                                       uint32_t binding_epoch) const;
+    bool IsBindingReplayCurrentLocked(MqttCommandLedger::Ticket ticket,
+                                      uint32_t binding_epoch) const;
     bool IsStreamPublicationCurrentLocked(const StreamLeasePtr& lease,
                                          bool terminal, bool display) const;
     void RevokeStreamLease(const StreamLeasePtr& lease);
@@ -213,15 +207,17 @@ private:
     MqttVolumeEffect volume_effect_;
     MqttLightEffect light_effect_;
     MqttCommandLedger command_ledger_;
-    // Binding stamp each completed voice.announce was admitted under, keyed by its ledger
-    // ticket. Fixed at the ledger's capacity and guarded by mqtt_mutex_; a replay whose entry
-    // is gone or whose binding is no longer attached fails closed.
-    struct AnnounceReplayScope {
+    // Binding stamp each completed binding-scoped command was admitted under, keyed by its
+    // ledger ticket. Fixed at the ledger's capacity and guarded by mqtt_mutex_; a replay whose
+    // entry is gone or whose binding is no longer attached fails closed.
+    struct BindingReplayScope {
         MqttCommandLedger::Ticket ticket;
         uint32_t binding_epoch = 0;
     };
-    std::array<AnnounceReplayScope, MqttCommandLedger::kCapacity> announce_replay_scopes_{};
-    size_t next_announce_replay_scope_ = 0;
+    std::array<BindingReplayScope, MqttCommandLedger::kCapacity> binding_replay_scopes_{};
+    size_t next_binding_replay_scope_ = 0;
+    MqttDispatchTable dispatch_;
+    MqttVoiceAnnounceCommand voice_announce_command_;
     BatteryStateProvider* battery_provider_ = nullptr;
     LightService* light_service_ = nullptr;
     VoiceWakeService* voice_wake_ = nullptr;
@@ -232,9 +228,6 @@ private:
     std::atomic<bool> appearance_report_pending_{false};
     std::string deferred_ota_payload_;
     DisplayControlCallback display_control_callback_;
-    VoiceAnnounceHandler voice_announce_handler_;
-    std::function<void(const std::string&)> inbox_changed_handler_;
-    std::function<void()> connected_handler_;
     BatteryMonitor fallback_battery_monitor_;
     DeviceCloudConfig config_;
     uint32_t mqtt_sdk_stack_min_free_ = UINT32_MAX;

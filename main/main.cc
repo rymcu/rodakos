@@ -910,10 +910,20 @@ extern "C" void app_main(void) {
         return InboxBusyGate(ota_update_service, voice_assistant_service,
                              web_rtc_display_service, web_rtc_camera_service, appearance_service);
     });
-    unified_mqtt_service.SetInboxChangedHandler([](const std::string& payload) {
-        inbox_service.OnChangedSignal(payload);
-    });
-    unified_mqtt_service.SetConnectedHandler([]() { inbox_service.RequestSync(); });
+    // devices/<key>/inbox/changed (AIoT contract section 7.6) and each successful connect only
+    // wake the inbox task, so they run on the MQTT worker without network or storage work.
+    if (!unified_mqtt_service.RegisterTopicRoute({
+            .topic = &rodakos::DeviceCloudConfig::mqtt_topic_inbox_changed,
+            .device_suffix = "/inbox/changed",
+            .handle = [](void*, const std::string& payload) { inbox_service.OnChangedSignal(payload); },
+        })) {
+        ESP_LOGE(TAG, "Inbox changed MQTT route was not registered");
+    }
+    if (!unified_mqtt_service.RegisterConnectedHook({
+            .handle = [](void*) { inbox_service.RequestSync(); },
+        })) {
+        ESP_LOGE(TAG, "Inbox MQTT connect hook was not registered");
+    }
     ESP_LOGI(TAG, "WebRTC display service ready - starts on MQTT display.stream.start");
 
 #ifdef RODAKOS_RELEASE_TESTS
