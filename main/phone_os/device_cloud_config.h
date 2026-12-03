@@ -46,6 +46,10 @@ struct DeviceCloudConfig {
     // rotation and same-endpoint transport refreshes keep it. Not persisted; it only fences
     // in-memory work against a rebind.
     uint32_t binding_epoch = 0;
+    // Proven binding transitions seen by the service when this snapshot was loaded. A
+    // credential request carries it so a later rejection can be matched to its binding
+    // without allocating or rereading NVS. Not persisted.
+    uint32_t binding_revision = 0;
     bool aiot_registered = false;
     bool aiot_activated = false;
     bool aiot_pending = false;
@@ -187,12 +191,17 @@ private:
                   CloudDiagnosticCode diagnostic = CloudDiagnosticCode::kRefreshFailed);
     void ObserveDiagnosticConfig(const DeviceCloudConfig& config);
     void PublishDiagnostic(CloudDiagnosticCode diagnostic) const;
-    // Both require config_mutex_.
+    // All three require config_mutex_. SupersedeBindingLocked records a committed explicit
+    // rebind or identity reset, next to its epoch advance. Uncertain persistence, a rejection
+    // and a pending pairing are not proof of a successor binding and never call it.
     void AdvanceBindingEpochLocked();
+    void SupersedeBindingLocked();
     uint32_t BindingStampLocked(const DeviceCloudConfig& config) const;
-    // Serializes a server rejection against the current configuration and identity. Returns
-    // false for a superseded request, which must not touch the current binding.
-    bool RetireRejectedBinding(const DeviceCloudConfig& request, uint32_t request_generation);
+    // Serializes a definitive server rejection without allocating or reading NVS. Announce
+    // eligibility is retired unless a proven later binding replaced the request's binding.
+    // Returns whether the request still belongs to the current configuration, i.e. whether
+    // the caller may report rejected credentials and start pairing.
+    bool RetireRejectedBinding(uint32_t request_generation, uint32_t request_binding_revision);
 
     mutable std::recursive_mutex config_mutex_;
     std::mutex refresh_mutex_;
@@ -203,6 +212,11 @@ private:
     // Set by a server rejection of the current identity for the rest of this boot. Every stamp
     // is 0 until a later credential transaction completes and persists (never persisted).
     bool binding_rejected_ = false;
+    // Counts committed explicit rebinds and identity resets (SupersedeBindingLocked) only:
+    // never a rejection, a route or transport refresh, a token rotation or uncertain
+    // persistence. Load copies it beside the identity it reads, so a rejected request is
+    // matched to its binding without a reread or an allocation.
+    uint32_t binding_revision_ = 0;
     std::string last_error_;
     mutable CloudDiagnosticCode diagnostic_ = CloudDiagnosticCode::kUnconfigured;
     mutable uint32_t diagnostic_generation_ = 0;

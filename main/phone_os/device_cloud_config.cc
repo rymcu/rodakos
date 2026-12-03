@@ -860,6 +860,7 @@ bool DeviceCloudConfigService::Load(DeviceCloudConfig& config) {
     // Derived from the identity read above in this critical section, never copied onto a
     // snapshot loaded elsewhere.
     config.binding_epoch = BindingStampLocked(config);
+    config.binding_revision = binding_revision_;
     if (!diagnostic_initialized_ || diagnostic_generation_ != config_generation_) {
         ObserveDiagnosticConfig(config);
     }
@@ -876,6 +877,8 @@ struct DeviceCloudConfigService::AiotRefreshContext {
     CloudDiagnosticCode* failure;
     int64_t refresh_started_ms;
     uint32_t config_generation;
+    // Binding revision of the identity snapshot this request carries (see Load).
+    uint32_t binding_revision;
     std::string bootstrap_url;
     std::string origin;
     std::string error;
@@ -928,7 +931,10 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
     {
         std::lock_guard<std::recursive_mutex> lock(config_mutex_);
         config_generation = config.cloud_generation;
-        if (config_generation != config_generation_) {
+        // An unbind advances the generation when it starts and the binding revision when it
+        // ends; a snapshot from inside that window is as superseded as an older generation.
+        if (config_generation != config_generation_ ||
+            config.binding_revision != binding_revision_) {
             if (failure != nullptr) *failure = CloudDiagnosticCode::kCancelled;
             last_error_ = "AIoT refresh snapshot was superseded before connection";
             return false;
@@ -936,7 +942,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
     }
     AiotRefreshContext context{*this, config, can_continue, deadline_ms, allow_pairing,
                                credentials_rejected, failure, refresh_started_ms,
-                               config_generation, {}, {}, {}, {}};
+                               config_generation, config.binding_revision, {}, {}, {}, {}};
     if (config.server_trust_error) {
         context.Fail("Server trust record is unreadable; refusing cloud access",
                      CloudDiagnosticCode::kTrustUnavailable);
@@ -1063,13 +1069,16 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
             context.ClearBootstrap();
             return false;
         }
-        const int business_code = ResponseBusinessCode(token_response);
-        if (token_response.status_code == 401 || token_response.status_code == 403 ||
-            token_response.status_code == 404 || business_code == 401 ||
-            business_code == 403 || business_code == 404) {
-            if (!RetireRejectedBinding(config, context.config_generation)) {
-                // A response for a superseded configuration or identity says nothing about the
-                // current one: it neither retires the current binding nor starts pairing.
+        const auto rejection_code = [](int code) {
+            return code == 401 || code == 403 || code == 404;
+        };
+        // An HTTP status rejection is definitive before the body is parsed, so it reaches the
+        // eligibility decision without allocating.
+        if (rejection_code(token_response.status_code) ||
+            rejection_code(ResponseBusinessCode(token_response))) {
+            if (!RetireRejectedBinding(context.config_generation, context.binding_revision)) {
+                // A response for a superseded configuration or binding says nothing about the
+                // current one: it neither reports rejected credentials nor starts pairing.
                 context.Fail("Rodak rejected a superseded credential request",
                              CloudDiagnosticCode::kCancelled);
                 context.ClearBootstrap();
@@ -1962,28 +1971,28 @@ bool DeviceCloudConfigService::RunIfBindingCurrent(uint32_t binding_epoch, void 
     return true;
 }
 
-bool DeviceCloudConfigService::RetireRejectedBinding(const DeviceCloudConfig& request,
-                                                     uint32_t request_generation) {
-    auto current = std::unique_ptr<DeviceCloudConfig>(new (std::nothrow) DeviceCloudConfig);
+bool DeviceCloudConfigService::RetireRejectedBinding(uint32_t request_generation,
+                                                     uint32_t request_binding_revision) {
+    // Runs before any allocation or NVS read on the rejection path, so neither a transient
+    // read failure nor memory pressure can leave the rejected stamp live. Both inputs were
+    // captured with the request snapshot under this lock.
     std::lock_guard<std::recursive_mutex> lock(config_mutex_);
-    if (request_generation != config_generation_) return false;
-    if (current != nullptr) {
-        Load(*current);
-        // A request built from an identity or authority that is no longer persisted is late.
-        if (current->aiot_device_secret != request.aiot_device_secret ||
-            current->server_trust.server_id != request.server_trust.server_id) {
-            return false;
-        }
-    }
-    // Without memory to compare, retiring is the conservative answer for announce eligibility.
+    // Only a proven later binding shows that the rejection was for a binding already gone. A
+    // configuration generation change (route move, transport refresh, uncertain persistence)
+    // proves nothing about the identity, so it retires announce eligibility as well.
+    if (request_binding_revision != binding_revision_) return false;
     // Advancing once retires the stamp; a repeated rejection keeps the latch and the epoch.
     if (!binding_rejected_) AdvanceBindingEpochLocked();
     binding_rejected_ = true;
-    return true;
+    return request_generation == config_generation_;
 }
 
 void DeviceCloudConfigService::AdvanceBindingEpochLocked() {
     if (++binding_epoch_ == 0) ++binding_epoch_;
+}
+
+void DeviceCloudConfigService::SupersedeBindingLocked() {
+    ++binding_revision_;
 }
 
 uint32_t DeviceCloudConfigService::BindingStampLocked(const DeviceCloudConfig& config) const {
@@ -2118,7 +2127,10 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveSerialProvisioning(
         // Installing trust for the first time, or a desktop binding attempt (nonce), is a new
         // binding. Re-provisioning the installed authority without one is a transport refresh
         // of the same identity: its registered markers stay and so does the stamp.
-        if (previous->server_trust.empty() || !binding_nonce.empty()) AdvanceBindingEpochLocked();
+        if (previous->server_trust.empty() || !binding_nonce.empty()) {
+            AdvanceBindingEpochLocked();
+            SupersedeBindingLocked();
+        }
         fresh_access_token_.clear();
         credential_freshness_.ObserveRefresh(false, 0, 0);
         credential_renewal_.Clear();
@@ -2129,7 +2141,10 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveSerialProvisioning(
     const auto result = SaveProvisioningUrl(normalized, ProvisioningUrlSaveMode::kForceRefresh);
     if (result == ProvisioningUrlSaveResult::kSaved) {
         // The desktop may bind this proof to another owner even on the same endpoint.
-        if (!binding_nonce.empty()) AdvanceBindingEpochLocked();
+        if (!binding_nonce.empty()) {
+            AdvanceBindingEpochLocked();
+            SupersedeBindingLocked();
+        }
         binding_proof = std::move(proof);
     }
     return result;
@@ -2249,6 +2264,7 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveTrustSetup(
     // First setup is only reachable while unbound; the pending pairing stamps 0 until the
     // first confirmed token. Advance anyway so nothing stamped earlier can match afterwards.
     AdvanceBindingEpochLocked();
+    SupersedeBindingLocked();
     fresh_access_token_.clear();
     credential_freshness_.ObserveRefresh(false, 0, 0);
     credential_renewal_.Clear();
@@ -2364,7 +2380,10 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
         return ClassifyProvisioningUrlSaveFailure(
             url_restored, realtime_voice_restored && aiot_restored, mqtt_restored);
     }
-    if (!same_binding) AdvanceBindingEpochLocked();
+    if (!same_binding) {
+        AdvanceBindingEpochLocked();
+        SupersedeBindingLocked();
+    }
 
     last_error_.clear();
     return ProvisioningUrlSaveResult::kSaved;
@@ -2380,7 +2399,10 @@ bool DeviceCloudConfigService::Unbind(DeviceCloudConfig& config) {
         const bool& changed;
         ~TransitionEnd() {
             std::lock_guard<std::recursive_mutex> lock(service.config_mutex_);
-            if (changed) service.AdvanceBindingEpochLocked();
+            if (changed) {
+                service.AdvanceBindingEpochLocked();
+                service.SupersedeBindingLocked();
+            }
             service.binding_transition_ = false;
         }
     } transition_end{*this, binding_changed};
