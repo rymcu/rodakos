@@ -15,15 +15,23 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <arpa/inet.h>
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/lsan_interface.h>
+#endif
 
 namespace {
 // Watches one definitive rejection on the test thread. After the token response buffer is
 // allocated, any allocation before the binding stamp reads 0 is counted and, with fail set,
 // refused (nothrow returns null, throwing new throws), as under real memory pressure.
+// The response buffer is the first fallible step after the status is known; the probe records
+// the live stamp at that point and can refuse the buffer itself.
 struct RejectionAllocationProbe {
     rodakos::DeviceCloudConfigService* cloud = nullptr;
     bool fail = false;
+    bool fail_buffer = false;
+    std::function<void()> on_buffer;
     bool buffer_seen = false;
+    uint32_t stamp_at_buffer = 0;
     bool latched = false;
     bool inside = false;
     unsigned before_latch = 0;
@@ -44,6 +52,9 @@ bool AllowAllocation(size_t bytes) {
         allow = !probe->fail;
     } else if (bytes == kResponseBufferBytes) {
         probe->buffer_seen = true;
+        probe->stamp_at_buffer = probe->cloud->BindingEpoch();
+        if (probe->on_buffer) probe->on_buffer();
+        allow = !probe->fail_buffer;
     }
     probe->inside = false;
     return allow;
@@ -1107,6 +1118,307 @@ RODAK_TEST("Real cloud rejection retires the binding when the identity is unread
             RODAK_CHECK_FALSE(FenceRuns(f.cloud, retired));
         }
     }
+}
+
+namespace {
+// Installs cJSON allocation hooks for one scope.
+struct CjsonHooks {
+    explicit CjsonHooks(void* (*allocate)(size_t)) {
+        cJSON_Hooks hooks{allocate, &std::free};
+        cJSON_InitHooks(&hooks);
+    }
+    ~CjsonHooks() { cJSON_InitHooks(nullptr); }
+};
+
+// Refuses the next `remaining` cJSON allocations. A refused first allocation fails a whole
+// cJSON_Parse, so each refusal is exactly one failed decode of the token response.
+struct RefuseCjson {
+    static inline unsigned remaining = 0;
+    static inline unsigned refused = 0;
+    static void* Allocate(size_t bytes) {
+        if (remaining != 0) {
+            --remaining;
+            ++refused;
+            return nullptr;
+        }
+        return std::malloc(bytes);
+    }
+};
+
+// A refused response buffer throws out of the request and skips the HTTP client cleanup,
+// an existing exception path outside this change; its client is not reported as a leak.
+template <typename Function>
+void WithoutLeakReports(bool disable, Function&& function) {
+    if (!disable) {
+        function();
+        return;
+    }
+#if defined(__SANITIZE_ADDRESS__)
+    __lsan::ScopedDisabler disabler;
+#endif
+    function();
+}
+}
+
+RODAK_TEST("Real cloud known rejection status retires before any response body step") {
+    enum class Exit { kBufferRefused, kTooLarge, kCancelledAfterRead, kCancelledInRead };
+    for (const int status : {401, 403, 404}) {
+        for (const Exit exit : {Exit::kBufferRefused, Exit::kTooLarge, Exit::kCancelledAfterRead,
+                                Exit::kCancelledInRead}) {
+            // The post-read cancellation needs a same-binding save that only an unpinned
+            // endpoint accepts while the request holds the refresh lock.
+            const bool legacy = exit == Exit::kCancelledAfterRead;
+            Fixture f(!legacy);
+            trust_test::Reply accepted;
+            std::string token_url = TokenUrl();
+            DeviceCloudConfig bound;
+            if (legacy) token_url = BindLegacy(f.cloud, accepted);
+            else RODAK_CHECK(f.cloud.Refresh(bound));
+            const uint32_t retired = f.cloud.BindingEpoch();
+            RODAK_CHECK(retired != 0);
+            DeviceCloudConfig before;
+            f.cloud.Load(before);
+
+            trust_test::replies[token_url] = {status, exit == Exit::kTooLarge
+                ? std::string(16384, ' ') : std::string(R"({"code":200})")};
+            RejectionAllocationProbe probe;
+            probe.cloud = &f.cloud;
+            probe.fail_buffer = exit == Exit::kBufferRefused;
+            bool stop = false;
+            bool saved = false;
+            if (exit == Exit::kCancelledInRead) probe.on_buffer = [&] { stop = true; };
+            if (exit == Exit::kCancelledAfterRead) {
+                probe.on_buffer = [&] {
+                    saved = f.cloud.SaveProvisioningUrl(before.provisioning_url,
+                        rodakos::ProvisioningUrlSaveMode::kForceRefresh) ==
+                        rodakos::ProvisioningUrlSaveResult::kSaved;
+                };
+            }
+            trust_test::on_http_open = [&](const std::string& url) {
+                if (url == token_url) rejection_probe = &probe;
+            };
+            trust_test::requests.clear();
+            bool threw = false;
+            bool refreshed = false;
+            rodakos::CloudDiagnosticCode failure = rodakos::CloudDiagnosticCode::kReady;
+            WithoutLeakReports(exit == Exit::kBufferRefused, [&] {
+                try {
+                    if (exit == Exit::kCancelledInRead) {
+                        f.cloud.InvalidateAccessTokenFreshness(bound.aiot_access_token);
+                        refreshed = f.cloud.PrepareVoiceConfig(
+                            bound, [&] { return !stop; }, &failure);
+                    } else {
+                        DeviceCloudConfig rejected;
+                        refreshed = f.cloud.Refresh(rejected);
+                    }
+                } catch (const std::bad_alloc&) {
+                    threw = true;
+                }
+            });
+            rejection_probe = nullptr;
+            trust_test::on_http_open = {};
+            RODAK_CHECK(probe.buffer_seen);
+            // The rejection was settled from the status alone, before the first body step.
+            RODAK_CHECK_EQ(probe.stamp_at_buffer, 0u);
+            RODAK_CHECK_FALSE(refreshed);
+            RODAK_CHECK_EQ(threw, exit == Exit::kBufferRefused);
+            CheckRetired(f.cloud, retired);
+            // Each exit keeps its own existing failure flow.
+            if (exit == Exit::kTooLarge) {
+                RODAK_CHECK_EQ(f.cloud.last_error(), "AIoT HTTP response is too large");
+            }
+            if (exit == Exit::kCancelledInRead) {
+                RODAK_CHECK(failure == rodakos::CloudDiagnosticCode::kCancelled);
+            }
+            if (exit == Exit::kCancelledAfterRead) {
+                RODAK_CHECK(saved);
+                RODAK_CHECK(f.cloud.diagnostic() != rodakos::CloudDiagnosticCode::kCredentialsRejected);
+                RODAK_CHECK_FALSE(RequestedPairing());
+                DeviceCloudConfig current;
+                f.cloud.Load(current);
+                RODAK_CHECK_EQ(current.binding_revision, before.binding_revision);
+            }
+
+            // The verified, fully persisted transaction still restores a fresh stamp.
+            if (legacy) trust_test::replies[token_url] = accepted;
+            else trust_test::RespondBound();
+            DeviceCloudConfig restored;
+            RODAK_CHECK(f.cloud.Refresh(restored));
+            const uint32_t fresh = f.cloud.BindingEpoch();
+            RODAK_CHECK(fresh != 0);
+            RODAK_CHECK(fresh != retired);
+            RODAK_CHECK_EQ(restored.binding_epoch, fresh);
+        }
+    }
+}
+
+RODAK_TEST("Real cloud status that is not a rejection leaves the binding to the response") {
+    Fixture f;
+    DeviceCloudConfig bound;
+    RODAK_CHECK(f.cloud.Refresh(bound));
+    const uint32_t epoch = f.cloud.BindingEpoch();
+    trust_test::replies[TokenUrl()] = {500, std::string(16384, ' ')};
+    DeviceCloudConfig failed;
+    RODAK_CHECK_FALSE(f.cloud.Refresh(failed));
+    RODAK_CHECK_EQ(f.cloud.BindingEpoch(), epoch);
+    RODAK_CHECK(FenceRuns(f.cloud, epoch));
+}
+
+RODAK_TEST("Real cloud HTTP 200 rejection retires on the first successful decode only") {
+    for (const char* code : {"401", "403", "404"}) {
+        // The first decode runs out of memory and the second one sees the rejection.
+        Fixture f;
+        DeviceCloudConfig bound;
+        RODAK_CHECK(f.cloud.Refresh(bound));
+        const uint32_t retired = f.cloud.BindingEpoch();
+        trust_test::replies[TokenUrl()] = {200, std::string(R"({"code":)") + code + "}"};
+        std::unique_ptr<CjsonHooks> hooks;
+        RefuseCjson::refused = 0;
+        trust_test::on_http_open = [&](const std::string& url) {
+            if (url != TokenUrl() || hooks) return;
+            RefuseCjson::remaining = 1;
+            hooks = std::make_unique<CjsonHooks>(&RefuseCjson::Allocate);
+        };
+        DeviceCloudConfig rejected;
+        RODAK_CHECK_FALSE(f.cloud.Refresh(rejected));
+        trust_test::on_http_open = {};
+        hooks.reset();
+        RODAK_CHECK_EQ(RefuseCjson::refused, 1u);
+        CheckRetired(f.cloud, retired);
+        // The response still fails through the existing token refresh error.
+        RODAK_CHECK(f.cloud.last_error().find("AIoT token refresh failed") == 0);
+        // A repeated rejection keeps the latch and the retired stamp.
+        trust_test::replies[TokenUrl()] = {200, std::string(R"({"code":)") + code + "}"};
+        RODAK_CHECK_FALSE(f.cloud.Refresh(rejected));
+        CheckRetired(f.cloud, retired);
+        trust_test::RespondBound();
+        DeviceCloudConfig restored;
+        RODAK_CHECK(f.cloud.Refresh(restored));
+        RODAK_CHECK(f.cloud.BindingEpoch() != 0);
+        RODAK_CHECK(f.cloud.BindingEpoch() != retired);
+    }
+
+    // Without a decoded numeric rejection the response proves nothing about the binding:
+    // every decode out of memory, malformed JSON, a non-numeric or other code.
+    struct Case { const char* body; unsigned refuse; };
+    for (const Case c : {Case{R"({"code":401})", 2}, Case{"not json", 0},
+                         Case{R"({"code":"401"})", 0}, Case{R"({"code":500})", 0},
+                         Case{"[401]", 0}, Case{"", 0}}) {
+        Fixture f;
+        DeviceCloudConfig bound;
+        RODAK_CHECK(f.cloud.Refresh(bound));
+        const uint32_t epoch = f.cloud.BindingEpoch();
+        trust_test::replies[TokenUrl()] = {200, c.body};
+        std::unique_ptr<CjsonHooks> hooks;
+        RefuseCjson::refused = 0;
+        trust_test::on_http_open = [&](const std::string& url) {
+            if (url != TokenUrl() || hooks) return;
+            RefuseCjson::remaining = c.refuse;
+            hooks = std::make_unique<CjsonHooks>(&RefuseCjson::Allocate);
+        };
+        DeviceCloudConfig failed;
+        RODAK_CHECK_FALSE(f.cloud.Refresh(failed));
+        trust_test::on_http_open = {};
+        hooks.reset();
+        RefuseCjson::remaining = 0;
+        RODAK_CHECK_EQ(RefuseCjson::refused, c.refuse);
+        RODAK_CHECK_EQ(f.cloud.BindingEpoch(), epoch);
+        RODAK_CHECK(FenceRuns(f.cloud, epoch));
+        RODAK_CHECK(f.cloud.diagnostic() != rodakos::CloudDiagnosticCode::kCredentialsRejected);
+    }
+}
+
+namespace {
+// At the first cJSON allocation after the token request opened (decoding its response), runs
+// `race` with the device secret unreadable for the first read only: the Load inside the race
+// reads it as empty, and the next cJSON allocation (the same Load) makes it readable again.
+struct TransientSecretRead {
+    static inline int phase = 0;
+    static inline std::function<void()> race;
+    static void* Allocate(size_t bytes) {
+        if (phase == 1) {
+            phase = 2;
+            auto run = std::move(race);
+            race = {};
+            trust_test::read_error_key = "device_cloud/device_secret";
+            run();
+        } else if (phase == 2) {
+            phase = 3;
+            trust_test::read_error_key.clear();
+        }
+        return std::malloc(bytes);
+    }
+};
+}
+
+RODAK_TEST("Real cloud same binding refresh with a transiently zero stamp still meets a later rejection") {
+    trust_test::Reset();
+    trust_test::SeedBoundLegacy();
+    mqtt_host::ResetGuard reset;
+    rodakos::DeviceCloudConfigService cloud;
+    trust_test::Reply accepted;
+    const auto token_url = BindLegacy(cloud, accepted);
+    const uint32_t retired = cloud.BindingEpoch();
+    RODAK_CHECK(retired != 0);
+    DeviceCloudConfig before;
+    cloud.Load(before);
+
+    // The rejection is decoded only after a same-endpoint refresh committed the unchanged
+    // identity from a snapshot whose stamp read 0.
+    trust_test::replies[token_url] = {200, R"({"code":401})"};
+    bool refreshed = false;
+    uint32_t transient = 0;
+    std::unique_ptr<CjsonHooks> hooks;
+    TransientSecretRead::phase = 0;
+    trust_test::on_http_open = [&](const std::string& url) {
+        if (url != token_url || hooks) return;
+        TransientSecretRead::race = [&] {
+            refreshed = cloud.SaveProvisioningUrl(before.provisioning_url,
+                rodakos::ProvisioningUrlSaveMode::kForceRefresh) ==
+                rodakos::ProvisioningUrlSaveResult::kSaved;
+            transient = cloud.BindingEpoch();
+        };
+        TransientSecretRead::phase = 1;
+        hooks = std::make_unique<CjsonHooks>(&TransientSecretRead::Allocate);
+    };
+    trust_test::requests.clear();
+    DeviceCloudConfig stale;
+    RODAK_CHECK_FALSE(cloud.Refresh(stale));
+    trust_test::on_http_open = {};
+    hooks.reset();
+    RODAK_CHECK_EQ(TransientSecretRead::phase, 3);
+    RODAK_CHECK(trust_test::read_error_key.empty());
+    RODAK_CHECK(refreshed);
+    // The zero snapshot stamp advanced the epoch as before: proof it was read as zero.
+    RODAK_CHECK(transient != 0);
+    RODAK_CHECK(transient != retired);
+    // The identity is unchanged, so the later rejection still retires the binding.
+    CheckRetired(cloud, retired);
+    RODAK_CHECK_FALSE(FenceRuns(cloud, transient));
+    RODAK_CHECK(cloud.diagnostic() != rodakos::CloudDiagnosticCode::kCredentialsRejected);
+    RODAK_CHECK_FALSE(RequestedPairing());
+    DeviceCloudConfig current;
+    cloud.Load(current);
+    RODAK_CHECK_EQ(current.aiot_device_secret, before.aiot_device_secret);
+    RODAK_CHECK_EQ(current.binding_revision, before.binding_revision);
+
+    // Only the verified, fully persisted transaction restores a fresh stamp.
+    trust_test::replies[token_url] = accepted;
+    DeviceCloudConfig restored;
+    RODAK_CHECK(cloud.Refresh(restored));
+    const uint32_t fresh = cloud.BindingEpoch();
+    RODAK_CHECK(fresh != 0);
+    RODAK_CHECK(fresh != retired);
+    RODAK_CHECK(fresh != transient);
+    RODAK_CHECK_EQ(restored.binding_epoch, fresh);
+    // A readable same-binding refresh keeps that stamp and the revision.
+    RODAK_CHECK(cloud.SaveProvisioningUrl(before.provisioning_url,
+        rodakos::ProvisioningUrlSaveMode::kForceRefresh) == rodakos::ProvisioningUrlSaveResult::kSaved);
+    RODAK_CHECK_EQ(cloud.BindingEpoch(), fresh);
+    RODAK_CHECK(cloud.Refresh(restored));
+    RODAK_CHECK_EQ(cloud.BindingEpoch(), fresh);
+    cloud.Load(current);
+    RODAK_CHECK_EQ(current.binding_revision, before.binding_revision);
 }
 
 RODAK_TEST("Real cloud MQTT reconnect after a rejection keeps announce eligibility retired") {

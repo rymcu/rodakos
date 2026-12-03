@@ -133,7 +133,15 @@ struct HttpResponse {
     CloudDiagnosticCode failure = CloudDiagnosticCode::kNetworkUnavailable;
 };
 
-int ResponseBusinessCode(const HttpResponse& response) {
+// Non-owning hook for the token request. It sees each HTTP status and each decoded numeric
+// business code as soon as it is known, before any further fallible work on that response.
+struct ResponseCodeObserver {
+    void (*observe)(void* context, int code);
+    void* context;
+};
+
+int ResponseBusinessCode(const HttpResponse& response,
+                         const ResponseCodeObserver* code_observer = nullptr) {
     cJSON* root = cJSON_Parse(response.body.c_str());
     if (!cJSON_IsObject(root)) {
         cJSON_Delete(root);
@@ -141,6 +149,9 @@ int ResponseBusinessCode(const HttpResponse& response) {
     }
     const cJSON* code = cJSON_GetObjectItemCaseSensitive(root, "code");
     const int value = cJSON_IsNumber(code) ? code->valueint : 0;
+    if (code_observer != nullptr && cJSON_IsNumber(code)) {
+        code_observer->observe(code_observer->context, value);
+    }
     cJSON_Delete(root);
     return value;
 }
@@ -250,7 +261,8 @@ bool PerformHttpRequest(const DeviceCloudConfig& cloud, const std::string& url,
                        HttpResponse& output,
                        std::string& error,
                        const std::function<bool()>& can_continue = {},
-                       int64_t deadline_ms = 0) {
+                       int64_t deadline_ms = 0,
+                       const ResponseCodeObserver* status_observer = nullptr) {
     if (can_continue && !can_continue()) {
         output.failure = CloudDiagnosticCode::kCancelled;
         error = "AIoT HTTP request cancelled";
@@ -359,6 +371,11 @@ bool PerformHttpRequest(const DeviceCloudConfig& cloud, const std::string& url,
     }
 
     output.status_code = esp_http_client_get_status_code(client);
+    // A definitive status must not wait on the body buffer, the read, the size limit or a
+    // later cancellation, any of which can still fail this request.
+    if (status_observer != nullptr) {
+        status_observer->observe(status_observer->context, output.status_code);
+    }
     std::vector<char> response(max_response_bytes + 1, '\0');
     int read_len = 0;
     if (deadline_ms == 0) {
@@ -416,7 +433,7 @@ cJSON* ResponseData(cJSON* root, std::string& error) {
 }
 
 bool ParseResponse(const HttpResponse& response, cJSON*& root, cJSON*& data,
-                   std::string& error) {
+                   std::string& error, const ResponseCodeObserver* code_observer = nullptr) {
     if (response.status_code < 200 || response.status_code >= 300) {
         error = "AIoT HTTP status " + std::to_string(response.status_code);
         return false;
@@ -425,6 +442,11 @@ bool ParseResponse(const HttpResponse& response, cJSON*& root, cJSON*& data,
     if (root == nullptr) {
         error = "AIoT response is not JSON";
         return false;
+    }
+    // This may be the first successful decode when an earlier one ran out of memory.
+    if (code_observer != nullptr && cJSON_IsObject(root)) {
+        const cJSON* code = cJSON_GetObjectItemCaseSensitive(root, "code");
+        if (cJSON_IsNumber(code)) code_observer->observe(code_observer->context, code->valueint);
     }
     data = ResponseData(root, error);
     if (data == nullptr) {
@@ -1061,22 +1083,37 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
         const std::string token_json = JsonToString(token_body);
         cJSON_Delete(token_body);
 
+        // The eligibility decision runs inside the request, the moment a rejection code is
+        // known: from the status, before the body is buffered or read, or from the first
+        // successful decode of the body. Neither allocates nor reads NVS. Everything else
+        // about the response keeps its existing flow.
+        struct TokenRejection {
+            DeviceCloudConfigService* service;
+            uint32_t config_generation;
+            uint32_t binding_revision;
+            bool rejected;
+            bool current;
+        } rejection{this, context.config_generation, context.binding_revision, false, false};
+        const ResponseCodeObserver rejection_observer{
+            +[](void* state, int code) {
+                auto& seen = *static_cast<TokenRejection*>(state);
+                if (seen.rejected || (code != 401 && code != 403 && code != 404)) return;
+                seen.rejected = true;
+                seen.current = seen.service->RetireRejectedBinding(seen.config_generation,
+                                                                   seen.binding_revision);
+            },
+            &rejection};
         HttpResponse token_response;
         if (!PerformHttpRequest(config, origin + kAiotTokenPath, HTTP_METHOD_POST, token_json, {},
                                 kMaxAiotResponseBytes, token_response, error,
-                                request_allowed, deadline_ms)) {
+                                request_allowed, deadline_ms, &rejection_observer)) {
             context.Fail(error, token_response.failure);
             context.ClearBootstrap();
             return false;
         }
-        const auto rejection_code = [](int code) {
-            return code == 401 || code == 403 || code == 404;
-        };
-        // An HTTP status rejection is definitive before the body is parsed, so it reaches the
-        // eligibility decision without allocating.
-        if (rejection_code(token_response.status_code) ||
-            rejection_code(ResponseBusinessCode(token_response))) {
-            if (!RetireRejectedBinding(context.config_generation, context.binding_revision)) {
+        if (!rejection.rejected) (void)ResponseBusinessCode(token_response, &rejection_observer);
+        if (rejection.rejected) {
+            if (!rejection.current) {
                 // A response for a superseded configuration or binding says nothing about the
                 // current one: it neither reports rejected credentials nor starts pairing.
                 context.Fail("Rodak rejected a superseded credential request",
@@ -1094,7 +1131,8 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
             // remote unbind). Fail closed and fall through to a new challenge.
             ResetAiotCredentials(config);
             ResetMqttConfig(config);
-        } else if (!ParseResponse(token_response, token_root, token_data, error)) {
+        } else if (!ParseResponse(token_response, token_root, token_data, error,
+                                  &rejection_observer)) {
             context.Fail("AIoT token refresh failed: " + error);
             context.ClearBootstrap();
             return false;
@@ -2354,11 +2392,16 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
         return ClassifyProvisioningUrlSaveFailure(url_restored, true, true);
     }
     ++config_generation_;
-    // The same-endpoint forced refresh keeps the settled identity markers above, so it is the
-    // same binding. Any other committed save clears the identity; advance so its later
-    // re-binding cannot reuse a stamp taken before this save.
-    const bool same_binding = mode == ProvisioningUrlSaveMode::kForceRefresh &&
-                              same_effective_url && previous_config->binding_epoch != 0;
+    // The same-endpoint forced refresh of a stamped binding keeps its stamp. Any other
+    // committed save advances the epoch so a later re-binding cannot reuse a stamp taken
+    // before this save.
+    const bool same_stamp = mode == ProvisioningUrlSaveMode::kForceRefresh &&
+                            same_effective_url && previous_config->binding_epoch != 0;
+    // Only the committed identity decides whether a later binding replaced this one: a save
+    // that keeps the persisted secret and settled markers keeps the binding, whatever the
+    // snapshot's stamp was (a transient read or a rejection latch can zero it).
+    const bool identity_kept = empty_config->aiot_registered && empty_config->aiot_activated &&
+                               !empty_config->aiot_device_secret.empty();
 
     const bool realtime_voice_cleared = PersistRealtimeVoiceConfig(*empty_config);
     const bool aiot_cleared = realtime_voice_cleared && PersistAiotIdentity(*empty_config);
@@ -2380,10 +2423,8 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
         return ClassifyProvisioningUrlSaveFailure(
             url_restored, realtime_voice_restored && aiot_restored, mqtt_restored);
     }
-    if (!same_binding) {
-        AdvanceBindingEpochLocked();
-        SupersedeBindingLocked();
-    }
+    if (!same_stamp) AdvanceBindingEpochLocked();
+    if (!identity_kept) SupersedeBindingLocked();
 
     last_error_.clear();
     return ProvisioningUrlSaveResult::kSaved;
