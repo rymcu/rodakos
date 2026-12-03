@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <future>
+#include <limits>
 #include <arpa/inet.h>
 
 namespace {
@@ -731,4 +732,179 @@ RODAK_TEST("Real cloud desktop binding nonce on the installed authority is a reb
                 rodakos::ProvisioningUrlSaveResult::kSaved);
     RODAK_CHECK_FALSE(proof.empty());
     RODAK_CHECK(f.cloud.BindingEpoch() != epoch);
+}
+
+namespace {
+std::string TokenUrl() {
+    return rodakos::ServerTrustUrlOrigin(trust_test::BootstrapUrl()) +
+           "/api/v1/aiot/devices/auth/token";
+}
+
+void NoopCommit(void* ran) { *static_cast<bool*>(ran) = true; }
+
+bool FenceRuns(rodakos::DeviceCloudConfigService& cloud, uint32_t stamp) {
+    bool ran = false;
+    const bool admitted = cloud.RunIfBindingCurrent(stamp, &NoopCommit, &ran);
+    RODAK_CHECK_EQ(admitted, ran);
+    return admitted;
+}
+
+// Every view of the binding agrees on 0: the live stamp, a fresh cache load and the fence.
+void CheckRetired(rodakos::DeviceCloudConfigService& cloud, uint32_t retired) {
+    RODAK_CHECK_EQ(cloud.BindingEpoch(), 0u);
+    DeviceCloudConfig loaded;
+    cloud.Load(loaded);
+    RODAK_CHECK(loaded.aiot_registered && loaded.aiot_activated);
+    RODAK_CHECK_EQ(loaded.binding_epoch, 0u);
+    RODAK_CHECK_FALSE(FenceRuns(cloud, retired));
+    RODAK_CHECK_FALSE(FenceRuns(cloud, 0));
+}
+}
+
+RODAK_TEST("Real cloud rejection retires the current binding until a verified persisted refresh") {
+    Fixture f;
+    DeviceCloudConfig bound;
+    RODAK_CHECK(f.cloud.Refresh(bound));
+    const uint32_t retired = f.cloud.BindingEpoch();
+    RODAK_CHECK(retired != 0);
+    RODAK_CHECK(FenceRuns(f.cloud, retired));
+
+    trust_test::replies[TokenUrl()] = {401, R"({"code":401})"};
+    DeviceCloudConfig rejected;
+    RODAK_CHECK_FALSE(f.cloud.Refresh(rejected));
+    RODAK_CHECK_EQ(rejected.binding_epoch, 0u);
+    CheckRetired(f.cloud, retired);
+    // Repeated rejection is idempotent.
+    RODAK_CHECK_FALSE(f.cloud.Refresh(rejected));
+    CheckRetired(f.cloud, retired);
+
+    // A temporary refresh failure does not restore eligibility.
+    trust_test::RespondBound();
+    trust_test::replies[TokenUrl()].tls_ok = false;
+    DeviceCloudConfig unreachable;
+    RODAK_CHECK_FALSE(f.cloud.Refresh(unreachable));
+    CheckRetired(f.cloud, retired);
+
+    // Nor does a nonce-less transport refresh of the installed authority.
+    trust_test::RespondBound();
+    const auto trust = trust_test::TestTrust();
+    std::string proof;
+    RODAK_CHECK(f.cloud.SaveSerialProvisioning(trust_test::BootstrapUrl(), "", proof, &trust) ==
+                rodakos::ProvisioningUrlSaveResult::kSaved);
+    CheckRetired(f.cloud, retired);
+
+    // A completed rollback and an uncertain rollback of the credential transaction keep it.
+    for (const bool rollback_fails : {false, true}) {
+        trust_test::RespondBound();
+        trust_test::write_error_key = "unified_mqtt/password";
+        trust_test::write_error_remaining =
+            rollback_fails ? std::numeric_limits<unsigned>::max() : 1;
+        DeviceCloudConfig failed;
+        RODAK_CHECK_FALSE(f.cloud.Refresh(failed));
+        trust_test::write_error_key.clear();
+        trust_test::write_error_remaining = std::numeric_limits<unsigned>::max();
+        RODAK_CHECK(f.cloud.last_error().find("persist") != std::string::npos ||
+                    f.cloud.last_error().find("uncertain") != std::string::npos);
+        CheckRetired(f.cloud, retired);
+    }
+
+    // Only a verified refresh whose credentials completely persist restores it, freshly stamped.
+    trust_test::RespondBound();
+    DeviceCloudConfig restored;
+    RODAK_CHECK(f.cloud.Refresh(restored));
+    const uint32_t fresh = f.cloud.BindingEpoch();
+    RODAK_CHECK(fresh != 0);
+    RODAK_CHECK(fresh != retired);
+    RODAK_CHECK_EQ(restored.binding_epoch, fresh);
+    DeviceCloudConfig reloaded;
+    RODAK_CHECK(f.cloud.Load(reloaded));
+    RODAK_CHECK_EQ(reloaded.binding_epoch, fresh);
+    RODAK_CHECK(FenceRuns(f.cloud, fresh));
+    RODAK_CHECK_FALSE(FenceRuns(f.cloud, retired));
+    // Ordinary same-binding token rotation after restoration keeps the fresh stamp.
+    RotateToken("after-restore-token");
+    DeviceCloudConfig rotated;
+    RODAK_CHECK(f.cloud.Refresh(rotated));
+    RODAK_CHECK_EQ(f.cloud.BindingEpoch(), fresh);
+}
+
+RODAK_TEST("Real cloud late rejection of a superseded request cannot retire the successor") {
+    // Unpinned legacy endpoint: a forced same-endpoint transport refresh supersedes the
+    // configuration generation without changing the binding.
+    trust_test::Reset();
+    trust_test::SeedBoundLegacy();
+    mqtt_host::ResetGuard reset;
+    rodakos::DeviceCloudConfigService cloud;
+    trust_test::RespondBound();
+    DeviceCloudConfig legacy;
+    cloud.Load(legacy);
+    const auto origin = rodakos::ServerTrustUrlOrigin(legacy.provisioning_url);
+    const auto token_url = origin + "/api/v1/aiot/devices/auth/token";
+    trust_test::replies[legacy.provisioning_url] = trust_test::replies[trust_test::BootstrapUrl()];
+    const auto accepted = trust_test::replies[TokenUrl()];
+    trust_test::replies[token_url] = accepted;
+    DeviceCloudConfig bound;
+    RODAK_CHECK(cloud.Refresh(bound));
+    const uint32_t epoch = cloud.BindingEpoch();
+    RODAK_CHECK(epoch != 0);
+
+    // The old request is in flight when its configuration is superseded; its 401 lands late.
+    trust_test::replies[token_url] = {401, R"({"code":401})"};
+    bool superseded = false;
+    trust_test::on_http_open = [&](const std::string& url) {
+        if (url != token_url || superseded) return;
+        superseded = true;
+        RODAK_CHECK(cloud.SaveProvisioningUrl(legacy.provisioning_url,
+            rodakos::ProvisioningUrlSaveMode::kForceRefresh) ==
+            rodakos::ProvisioningUrlSaveResult::kSaved);
+    };
+    DeviceCloudConfig stale;
+    RODAK_CHECK_FALSE(cloud.Refresh(stale));
+    trust_test::on_http_open = {};
+    RODAK_CHECK(superseded);
+    RODAK_CHECK_EQ(cloud.BindingEpoch(), epoch);
+    RODAK_CHECK(FenceRuns(cloud, epoch));
+    // The successor verifies normally and keeps its binding.
+    trust_test::replies[token_url] = accepted;
+    DeviceCloudConfig successor;
+    RODAK_CHECK(cloud.Refresh(successor));
+    RODAK_CHECK_EQ(cloud.BindingEpoch(), epoch);
+    RODAK_CHECK_EQ(successor.binding_epoch, epoch);
+
+    // A late rejection of an identity that is no longer the persisted one is ignored as well.
+    trust_test::replies[token_url] = {401, R"({"code":401})"};
+    bool replaced = false;
+    trust_test::on_http_open = [&](const std::string& url) {
+        if (url != token_url || replaced) return;
+        replaced = true;
+        trust_test::strings["device_cloud/device_secret"] = "successor-device-secret";
+    };
+    DeviceCloudConfig old_identity;
+    RODAK_CHECK_FALSE(cloud.Refresh(old_identity));
+    trust_test::on_http_open = {};
+    RODAK_CHECK(replaced);
+    RODAK_CHECK(cloud.BindingEpoch() != 0);
+    DeviceCloudConfig current;
+    cloud.Load(current);
+    RODAK_CHECK_EQ(current.aiot_device_secret, "successor-device-secret");
+    RODAK_CHECK_EQ(current.binding_epoch, cloud.BindingEpoch());
+}
+
+RODAK_TEST("Real cloud MQTT reconnect after a rejection keeps announce eligibility retired") {
+    Fixture f;
+    f.Start();
+    const uint32_t retired = f.cloud.BindingEpoch();
+    RODAK_CHECK(retired != 0);
+    auto* original = mqtt_host::CurrentClient();
+    trust_test::replies[TokenUrl()] = {401, R"({"code":401})"};
+    mqtt_host::Disconnect();
+    mqtt_host::RejectCredentials();
+    RODAK_CHECK(mqtt_host::WaitUntil([&] { return f.cloud.BindingEpoch() == 0; }));
+    CheckRetired(f.cloud, retired);
+    // An ordinary transport reconnect of the retained client does not restore eligibility.
+    RODAK_CHECK_EQ(mqtt_host::CurrentClient(), original);
+    mqtt_host::Connect();
+    RODAK_CHECK(mqtt_host::WaitUntil([&] { return f.mqtt.IsConnected(); }));
+    CheckRetired(f.cloud, retired);
+    RODAK_CHECK_EQ(mqtt_host::Restarts(), 0U);
 }

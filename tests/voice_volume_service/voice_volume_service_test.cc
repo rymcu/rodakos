@@ -1663,6 +1663,29 @@ struct AnnounceHarness {
             .now_us = [this] { return now_us.load(); },
             .music_playing = [this] { return music_playing.load(); },
             .binding_epoch = [this] { ++epoch_reads; return epoch.load(); },
+            // Mirrors DeviceCloudConfigService::RunIfBindingCurrent: the cloud lock is held
+            // across the binding check and the commit.
+            .commit_if_binding = [this](uint32_t stamp, void (*commit)(void*), void* context) {
+                std::function<void()> hook;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    hook = std::exchange(before_fence, {});
+                }
+                if (hook) hook();
+                std::lock_guard<std::recursive_mutex> cloud_lock(cloud);
+                ++fence_calls;
+                if (stamp == 0 || stamp != epoch.load()) return false;
+                rodakos_test::BeginAllocationProbe();
+                commit(context);
+                fence_allocations += rodakos_test::EndAllocationProbe().count;
+                std::function<void()> after;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    after = std::exchange(after_commit, {});
+                }
+                if (after) after();
+                return true;
+            },
             .queue_immediate = [this](uint32_t ticket) {
                 return Queue([this, ticket] { admission.RunImmediate(ticket); });
             },
@@ -1726,6 +1749,16 @@ struct AnnounceHarness {
         wake_busy = busy;
     }
     void AdvanceUs(int64_t delta) { now_us += delta; }
+    // A binding invalidation, serialized on the cloud lock as in DeviceCloudConfigService.
+    void Invalidate(uint32_t next) {
+        std::lock_guard<std::recursive_mutex> cloud_lock(cloud);
+        epoch = next;
+    }
+    // Runs once on the starting task just before the final commit fence takes the cloud lock.
+    void BeforeFence(std::function<void()> hook) {
+        std::lock_guard<std::mutex> lock(mutex);
+        before_fence = std::move(hook);
+    }
     bool Announcing(uint32_t seq) {
         const auto& opened = f.transport.opened_announces;
         return f.service.IsAnnouncing() && !opened.empty() && opened.back() == seq;
@@ -1738,6 +1771,12 @@ struct AnnounceHarness {
     std::atomic<uint32_t> epoch{4};
     std::atomic<unsigned> epoch_reads{0};
     std::atomic<unsigned> idle_callbacks{0};
+    std::recursive_mutex cloud;
+    std::atomic<unsigned> fence_calls{0};
+    std::atomic<size_t> fence_allocations{0};
+    std::function<void()> before_fence;
+    // Runs once inside the fence after the commit, still holding the cloud lock.
+    std::function<void()> after_commit;
     std::mutex mutex;
     std::function<void()> pending;
     bool wake_busy = false;
@@ -1749,6 +1788,75 @@ struct AnnounceHarness {
 void EndCurrentInteraction(Fixture& f) {
     auto stopped = std::async(std::launch::async, [&] { f.service.StopInteraction(); });
     RODAK_CHECK(stopped.wait_for(3s) == std::future_status::ready);
+}
+
+// Holds the real Assistant service lock from another thread: GetState calls the recorder's
+// name() with the lock held, and this hook parks there until Release.
+class AssistantLockHolder {
+public:
+    explicit AssistantLockHolder(Fixture& fixture) : f_(fixture) {
+        // Installed before any interaction starts; only the holder thread parks in it.
+        f_.recorder.on_name = [this] {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (std::this_thread::get_id() != holder_id_) return;
+            held_ = true;
+            changed_.notify_all();
+            changed_.wait_for(lock, 5s, [this] { return released_; });
+            held_ = false;
+        };
+    }
+    ~AssistantLockHolder() {
+        Release();
+        if (thread_.joinable()) thread_.join();
+        f_.recorder.on_name = {};
+    }
+    bool Hold() {
+        thread_ = std::thread([this] {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                holder_id_ = std::this_thread::get_id();
+            }
+            (void)f_.service.GetState();
+        });
+        std::unique_lock<std::mutex> lock(mutex_);
+        return changed_.wait_for(lock, 3s, [this] { return held_; });
+    }
+    bool held() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return held_;
+    }
+    void Release() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        released_ = true;
+        changed_.notify_all();
+    }
+
+private:
+    Fixture& f_;
+    std::thread thread_;
+    std::thread::id holder_id_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    bool held_ = false;
+    bool released_ = false;
+};
+
+bool WaitFor(const std::function<bool()>& predicate, std::chrono::milliseconds bound) {
+    const auto deadline = std::chrono::steady_clock::now() + bound;
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
+
+// Ordinary rollback after an announce that opened but never committed.
+void CheckRolledBack(Fixture& f) {
+    RODAK_CHECK_FALSE(f.service.IsAnnouncing());
+    RODAK_CHECK_FALSE(f.transport.IsAudioChannelOpen());
+    const auto state = f.service.GetState();
+    RODAK_CHECK_FALSE(state.focus_active || state.transport_active || state.stopping);
+    RODAK_CHECK_EQ(state.phase, rodakos::VoiceAssistantPhase::kIdle);
 }
 }
 
@@ -2204,5 +2312,132 @@ RODAK_TEST("announce concurrent admissions handoffs and wake calls keep one owne
     auto opened = f.transport.opened_announces;
     std::sort(opened.begin(), opened.end());
     RODAK_CHECK(std::adjacent_find(opened.begin(), opened.end()) == opened.end());
+}
+
+RODAK_TEST("announce commit fence retries Assistant lock contention without holding the cloud lock") {
+    Fixture f;
+    AnnounceHarness h(f);
+    AssistantLockHolder holder(f);
+    RODAK_CHECK_EQ(h.admission.Admit(301, false, 4), "");
+    h.BeforeFence([&] { RODAK_CHECK(holder.Hold()); });
+    auto run = std::async(std::launch::async, [&] { return h.RunWake(); });
+    // The starting task keeps retrying the fence while the Assistant lock is held elsewhere.
+    RODAK_CHECK(WaitFor([&] { return h.fence_calls.load() >= 3; }, 2000ms));
+    // Between attempts it holds neither lock: a binding writer can take the cloud lock.
+    bool cloud_free = false;
+    for (int i = 0; i < 200 && !cloud_free; ++i) {
+        if (h.cloud.try_lock()) {
+            cloud_free = true;
+            h.cloud.unlock();
+        } else {
+            std::this_thread::sleep_for(1ms);
+        }
+    }
+    RODAK_CHECK(cloud_free);
+    // Transient contention is neither a failure nor a commit.
+    RODAK_CHECK(run.wait_for(0ms) != std::future_status::ready);
+    RODAK_CHECK(holder.held());
+    holder.Release();
+    RODAK_CHECK(run.wait_for(3s) == std::future_status::ready);
+    RODAK_CHECK(run.get());
+    const auto state = f.service.GetState();
+    RODAK_CHECK(state.transport_active);
+    RODAK_CHECK_EQ(state.phase, rodakos::VoiceAssistantPhase::kSpeaking);
+    RODAK_CHECK(h.Announcing(301));
+    RODAK_CHECK_EQ(h.fence_allocations.load(), size_t{0});
+}
+
+RODAK_TEST("announce binding change while the Assistant lock is held never commits and rolls back") {
+    Fixture f;
+    AnnounceHarness h(f);
+    AssistantLockHolder holder(f);
+    RODAK_CHECK_EQ(h.admission.Admit(311, false, 4), "");
+    h.BeforeFence([&] { RODAK_CHECK(holder.Hold()); });
+    auto run = std::async(std::launch::async, [&] { return h.RunWake(); });
+    RODAK_CHECK(WaitFor([&] { return h.fence_calls.load() >= 2; }, 2000ms));
+    // The invalidation serializes on the cloud lock between two fence attempts.
+    h.Invalidate(12);
+    holder.Release();
+    RODAK_CHECK(run.wait_for(3s) == std::future_status::ready);
+    RODAK_CHECK(f.transport.opened_announces == std::vector<uint32_t>{311});
+    CheckRolledBack(f);
+    // Ordinary cleanup leaves the service ready for the next interaction.
+    RODAK_CHECK(f.Start());
+}
+
+RODAK_TEST("announce deadline crossed while the Assistant lock is held never commits") {
+    Fixture f;
+    AnnounceHarness h(f);
+    AssistantLockHolder holder(f);
+    // The real clock drives the claim deadline: admit 80 ms before the window closes.
+    h.now_us = esp_timer_get_time() - rodakos::kVoiceAnnounceLocalTtlUs + 80'000;
+    RODAK_CHECK_EQ(h.admission.Admit(321, false, 4), "");
+    const int64_t deadline = h.now_us.load() + rodakos::kVoiceAnnounceLocalTtlUs;
+    h.BeforeFence([&] { RODAK_CHECK(holder.Hold()); });
+    auto run = std::async(std::launch::async, [&] { return h.RunWake(); });
+    RODAK_CHECK(WaitFor([&] { return esp_timer_get_time() > deadline + 20'000; }, 2000ms));
+    holder.Release();
+    RODAK_CHECK(run.wait_for(3s) == std::future_status::ready);
+    RODAK_CHECK(f.transport.opened_announces == std::vector<uint32_t>{321});
+    CheckRolledBack(f);
+}
+
+RODAK_TEST("announce deadline crossed while waiting for the cloud lock is sampled under both locks") {
+    Fixture f;
+    AnnounceHarness h(f);
+    h.now_us = esp_timer_get_time() - rodakos::kVoiceAnnounceLocalTtlUs + 80'000;
+    RODAK_CHECK_EQ(h.admission.Admit(331, false, 4), "");
+    const int64_t deadline = h.now_us.load() + rodakos::kVoiceAnnounceLocalTtlUs;
+    // Another cloud writer holds the binding lock across the deadline; the fence's first and
+    // only attempt finds the Assistant lock free but must still see the expired clock.
+    std::promise<void> locked;
+    std::promise<void> release;
+    auto writer = std::async(std::launch::async, [&] {
+        std::lock_guard<std::recursive_mutex> cloud_lock(h.cloud);
+        locked.set_value();
+        release.get_future().wait();
+    });
+    locked.get_future().wait();
+    auto run = std::async(std::launch::async, [&] { return h.RunWake(); });
+    RODAK_CHECK(WaitFor([&] { return esp_timer_get_time() > deadline + 20'000; }, 2000ms));
+    RODAK_CHECK_EQ(h.fence_calls.load(), 0u);
+    release.set_value();
+    RODAK_CHECK(writer.wait_for(3s) == std::future_status::ready);
+    RODAK_CHECK(run.wait_for(3s) == std::future_status::ready);
+    RODAK_CHECK_EQ(h.fence_calls.load(), 1u);
+    RODAK_CHECK(f.transport.opened_announces == std::vector<uint32_t>{331});
+    CheckRolledBack(f);
+}
+
+RODAK_TEST("announce committed in the fence is not expired or stopped by later time or rebinds") {
+    Fixture f;
+    AnnounceHarness h(f);
+    h.now_us = esp_timer_get_time() - rodakos::kVoiceAnnounceLocalTtlUs + 200'000;
+    RODAK_CHECK_EQ(h.admission.Admit(341, false, 4), "");
+    const int64_t deadline = h.now_us.load() + rodakos::kVoiceAnnounceLocalTtlUs;
+    // A binding invalidation waiting on the cloud lock lands only after Speaking is published.
+    std::future<rodakos::VoiceAssistantState> seen_by_invalidation;
+    {
+        std::lock_guard<std::mutex> lock(h.mutex);
+        h.after_commit = [&] {
+            seen_by_invalidation = std::async(std::launch::async, [&] {
+                h.Invalidate(13);
+                return f.service.GetState();
+            });
+        };
+    }
+    RODAK_CHECK(h.RunWake());
+    RODAK_CHECK(seen_by_invalidation.wait_for(3s) == std::future_status::ready);
+    const auto at_invalidation = seen_by_invalidation.get();
+    RODAK_CHECK(at_invalidation.transport_active);
+    RODAK_CHECK_EQ(at_invalidation.phase, rodakos::VoiceAssistantPhase::kSpeaking);
+    RODAK_CHECK(WaitFor([&] { return esp_timer_get_time() > deadline + 20'000; }, 2000ms));
+    const auto later = f.service.GetState();
+    RODAK_CHECK(later.transport_active);
+    RODAK_CHECK_EQ(later.phase, rodakos::VoiceAssistantPhase::kSpeaking);
+    RODAK_CHECK(f.transport.IsAudioChannelOpen());
+    RODAK_CHECK(h.Announcing(341));
+    RODAK_CHECK_EQ(h.fence_calls.load(), 1u);
+    RODAK_CHECK_EQ(h.fence_allocations.load(), size_t{0});
 }
 #endif

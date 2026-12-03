@@ -785,6 +785,9 @@ extern "C" void app_main(void) {
                    rodakos::AudioPlaybackStatus::kPlaying;
         },
         .binding_epoch = [] { return device_cloud_config_service.BindingEpoch(); },
+        .commit_if_binding = [](uint32_t epoch, void (*commit)(void*), void* context) {
+            return device_cloud_config_service.RunIfBindingCurrent(epoch, commit, context);
+        },
         // 会话建立要等网络，放到 wake_notify 任务上做，MQTT 线程只排队。
         .queue_immediate = [](uint32_t ticket) {
             return voice_audio_frontend.QueueDiagnosticCommand(

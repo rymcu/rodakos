@@ -43,6 +43,9 @@ public:
         std::function<bool()> music_playing;
         // Current DeviceCloudConfigService binding stamp. May take the (recursive) cloud lock.
         std::function<uint32_t()> binding_epoch;
+        // DeviceCloudConfigService::RunIfBindingCurrent: the final announce commit runs under
+        // the cloud lock only while this binding is live.
+        std::function<bool(uint32_t epoch, void (*commit)(void*), void* context)> commit_if_binding;
         // Queue RunImmediate(ticket) / RunDeferred(ticket) on the task that may block on the
         // network. The queued callable captures only the ticket, so queueing allocates nothing.
         std::function<bool(uint32_t ticket)> queue_immediate;
@@ -242,9 +245,16 @@ private:
         }
         const uint32_t epoch = record.binding_epoch;
         // The stamp only advances. A match after credential preparation has loaded its
-        // snapshot proves that snapshot belongs to this binding; open and commit recheck it.
+        // snapshot proves that snapshot belongs to this binding; open rechecks it, and the
+        // final commit runs inside the binding fence.
+        VoiceAnnounceCommitFence fence;
+        if (hooks_.commit_if_binding) {
+            fence = [this, epoch](void (*commit)(void*), void* context) {
+                return hooks_.commit_if_binding(epoch, commit, context);
+            };
+        }
         if (!assistant_.StartAnnounce(record.seq, VoiceAnnounceClaimDeadline(record),
-                [this, epoch]() { return hooks_.binding_epoch() == epoch; })) {
+                [this, epoch]() { return hooks_.binding_epoch() == epoch; }, std::move(fence))) {
             ESP_LOGW(kTag, "Announce session did not start: seq=%" PRIu32, record.seq);
         }
     }

@@ -45,6 +45,11 @@ struct VoiceAnnounceRecord {
 };
 static_assert(std::is_trivially_copyable_v<VoiceAnnounceRecord>);
 
+// Announce commit fence. Calls commit(context) at most once, synchronously, while holding the
+// lock that serializes binding invalidation, and only while the announce's binding is still the
+// live eligible one; returns whether it ran. That lock is ordered before the Assistant lock.
+using VoiceAnnounceCommitFence = std::function<bool(void (*commit)(void*), void* context)>;
+
 enum class VoiceAnnounceDeferResult {
     kUnavailable,
     kDeferred,
@@ -77,9 +82,12 @@ public:
     // 服务端发起播报（rodak-realtime-voice §8.2）：只放音会话，不开麦、不发 input.start，
     // 服务端说完发 session.end 即结束。空闲才接受；会阻塞到会话建立，勿在 MQTT 线程调用。
     // claim_deadline_us（设备单调时钟）在占用、提交时复核；can_open 在占用前、凭据准备内外、
-    // 申请音频焦点与建连前、以及提交前复核（不在服务锁内调用）。提交之后都不再检查。
+    // 申请音频焦点与建连前复核（不在服务锁内调用）。最终提交在 commit_fence 持有的绑定锁内只
+    // 尝试本服务锁、不等待；争用时放开两把锁在本任务上重试，直到原截止时间。提交之后都不再检查。
+    // 没有 commit_fence 时以 can_open 代替（不与绑定失效原子）。
     bool StartAnnounce(uint32_t announce_seq, int64_t claim_deadline_us = 0,
-                       std::function<bool()> can_open = {});
+                       std::function<bool()> can_open = {},
+                       VoiceAnnounceCommitFence commit_fence = {});
     // 空闲、可以马上开一个播报会话（只是快照，StartAnnounce 仍会复核）。
     bool IsIdleForAnnounce();
     // 当前交互是服务端发起的只放音播报（快照）。唤醒回调只读这一位，不复制完整状态。
@@ -147,6 +155,9 @@ private:
     // caller passes it to HandOffDeferredAnnounce after releasing mutex_.
     VoiceAnnounceRecord CompleteInteractionCleanupLocked(uint32_t generation);
     void HandOffDeferredAnnounce(const VoiceAnnounceRecord& record);
+    struct AnnounceCommit;
+    // Runs inside the announce commit fence; see StartAnnounce.
+    static void TryCommitAnnounce(void* attempt);
     void CompleteStartAttempt(TaskHandle_t task);
     void WaitForCleanupComplete(uint32_t generation);
     void ReleaseFocusIfNeeded(uint32_t token, bool should_release);

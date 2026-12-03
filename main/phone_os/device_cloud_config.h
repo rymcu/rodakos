@@ -133,6 +133,12 @@ public:
     // Current binding stamp, 0 while an unbind is in progress. Takes the configuration lock;
     // safe to call from a voice open guard, which may already hold it.
     uint32_t BindingEpoch() const;
+    // Announce commit fence: runs commit(context) synchronously under the configuration lock
+    // only while binding_epoch is the live, eligible stamp, and returns whether it ran. Every
+    // binding invalidation takes the same lock, so it lands wholly before or after the commit.
+    // commit must be bounded local state only: it may try (never wait for) a lock ordered after
+    // this one, and must not allocate, log, do I/O, join or call back into this service.
+    bool RunIfBindingCurrent(uint32_t binding_epoch, void (*commit)(void*), void* context) const;
     // The callback is the MQTT admission linearization point. It may only
     // attach prepared state; no SDK calls, joins, HTTP or resource cleanup.
     bool ApplyIfMqttConfigCurrent(const DeviceCloudConfig& snapshot,
@@ -184,6 +190,9 @@ private:
     // Both require config_mutex_.
     void AdvanceBindingEpochLocked();
     uint32_t BindingStampLocked(const DeviceCloudConfig& config) const;
+    // Serializes a server rejection against the current configuration and identity. Returns
+    // false for a superseded request, which must not touch the current binding.
+    bool RetireRejectedBinding(const DeviceCloudConfig& request, uint32_t request_generation);
 
     mutable std::recursive_mutex config_mutex_;
     std::mutex refresh_mutex_;
@@ -191,6 +200,9 @@ private:
     // Starts nonzero: a zero stamp means "no current binding".
     uint32_t binding_epoch_ = 1;
     bool binding_transition_ = false;
+    // Set by a server rejection of the current identity for the rest of this boot. Every stamp
+    // is 0 until a later credential transaction completes and persists (never persisted).
+    bool binding_rejected_ = false;
     std::string last_error_;
     mutable CloudDiagnosticCode diagnostic_ = CloudDiagnosticCode::kUnconfigured;
     mutable uint32_t diagnostic_generation_ = 0;

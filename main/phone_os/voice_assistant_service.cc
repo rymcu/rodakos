@@ -582,8 +582,49 @@ VoiceAnnounceDeferResult VoiceAssistantService::DeferAnnounceUnlessIdle(
     return result;
 }
 
+struct VoiceAssistantService::AnnounceCommit {
+    VoiceAssistantService* service = nullptr;
+    int64_t claim_deadline_us = 0;
+    uint32_t interaction_generation = 0;
+    uint32_t transport_generation = 0;
+    // Without a fence no other lock is held, so the commit may wait for mutex_ as before.
+    bool wait = false;
+    bool contended = false;
+    bool expired = false;
+    bool committed = false;
+};
+
+void VoiceAssistantService::TryCommitAnnounce(void* context) {
+    // Runs under the caller's binding lock: bounded local state only. No allocation, logging,
+    // I/O, join, callback or wait; mutex_ is only tried, so the Cloud -> Assistant order never
+    // blocks while Cloud is held.
+    auto& attempt = *static_cast<AnnounceCommit*>(context);
+    auto& service = *attempt.service;
+    if (xSemaphoreTake(service.mutex_, attempt.wait ? portMAX_DELAY : 0) != pdTRUE) {
+        attempt.contended = true;
+        return;
+    }
+    // Sampled with both locks held: a claim that crosses its deadline while either lock is
+    // contended never commits.
+    const int64_t now_us = esp_timer_get_time();
+    attempt.expired = attempt.claim_deadline_us != 0 && now_us >= attempt.claim_deadline_us;
+    if (!attempt.expired && service.interaction_generation_ == attempt.interaction_generation &&
+        !service.stopping_ && service.focus_active_ &&
+        service.transport_generation_ == attempt.transport_generation) {
+        // 直接进入 Speaking：服务端紧接着下发 output.start；唤醒词据此打断播报。
+        service.SetPhaseLocked(VoiceAssistantPhase::kSpeaking, "Announcing");
+        // Speaking 阶段唤醒看门狗不计时：先挂上回复停滞计时，服务端迟迟不说也会结束会话。
+        service.conversation_policy_.OnSpeakingStarted(now_us / 1000);
+        service.transport_active_ = true;
+        attempt.committed = true;
+        service.PublishObservationLocked();
+    }
+    xSemaphoreGive(service.mutex_);
+}
+
 bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq, int64_t claim_deadline_us,
-                                          std::function<bool()> can_open) {
+                                          std::function<bool()> can_open,
+                                          VoiceAnnounceCommitFence commit_fence) {
     if (mutex_ == nullptr || announce_seq == 0) {
         return false;
     }
@@ -748,29 +789,37 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq, int64_t claim_d
         FinishTransportFailure(failure, interaction_generation);
         return false;
     }
-    // The binding guard may take the cloud lock, which is ordered before mutex_, so it runs
-    // here; the commit below is the linearization point and rechecks the clock under mutex_.
-    const bool binding_current = !can_open || can_open();
-
-    bool committed = false;
-    bool expired_at_commit = false;
-    xSemaphoreTake(mutex_, portMAX_DELAY);
-    expired_at_commit = !claim_open();
-    if (binding_current && !expired_at_commit &&
-        interaction_generation_ == interaction_generation && !stopping_ && focus_active_ &&
-        transport_generation_ == opened_transport_generation) {
-        // 直接进入 Speaking：服务端紧接着下发 output.start；唤醒词据此打断播报。
-        SetPhaseLocked(VoiceAssistantPhase::kSpeaking, "Announcing");
-        // Speaking 阶段唤醒看门狗不计时：先挂上回复停滞计时，服务端迟迟不说也会结束会话。
-        conversation_policy_.OnSpeakingStarted(esp_timer_get_time() / 1000);
-        transport_active_ = true;
-        committed = true;
-        PublishObservationLocked();
+    // Final local claim. The fence holds the binding lock (ordered before mutex_) and runs the
+    // commit only while this announce's binding is live, so a binding invalidation lands either
+    // wholly before the commit or after Speaking is published. While the binding lock is held
+    // mutex_ is only tried: on contention both are released and this task retries until the
+    // original claim deadline; a short contention is never reported as a failure.
+    AnnounceCommit attempt;
+    attempt.service = this;
+    attempt.claim_deadline_us = claim_deadline_us;
+    attempt.interaction_generation = interaction_generation;
+    attempt.transport_generation = opened_transport_generation;
+    attempt.wait = !commit_fence;
+    bool binding_current = true;
+    for (;;) {
+        attempt.contended = false;
+        if (commit_fence) {
+            binding_current = commit_fence(&VoiceAssistantService::TryCommitAnnounce, &attempt);
+        } else {
+            binding_current = !can_open || can_open();
+            if (binding_current) TryCommitAnnounce(&attempt);
+        }
+        if (!binding_current || !attempt.contended) break;
+        if (!claim_open()) {
+            attempt.expired = true;
+            break;
+        }
+        vTaskDelay(1);
     }
-    xSemaphoreGive(mutex_);
+    const bool committed = binding_current && attempt.committed;
     if (!committed) {
         ESP_LOGW(TAG, "Announce session failed: seq=%" PRIu32 " stage=%s", announce_seq,
-                 expired_at_commit ? "expired" : (binding_current ? "commit" : "binding"));
+                 attempt.expired ? "expired" : (binding_current ? "commit" : "binding"));
         FinishInteraction(VoiceAssistantPhase::kIdle, "Ready", interaction_generation);
         return false;
     }

@@ -1067,12 +1067,15 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
         if (token_response.status_code == 401 || token_response.status_code == 403 ||
             token_response.status_code == 404 || business_code == 401 ||
             business_code == 403 || business_code == 404) {
-            if (credentials_rejected != nullptr) *credentials_rejected = true;
-            {
-                std::lock_guard<std::recursive_mutex> lock(config_mutex_);
-                // The server dropped this identity; whatever it accepts next is a new binding.
-                AdvanceBindingEpochLocked();
+            if (!RetireRejectedBinding(config, context.config_generation)) {
+                // A response for a superseded configuration or identity says nothing about the
+                // current one: it neither retires the current binding nor starts pairing.
+                context.Fail("Rodak rejected a superseded credential request",
+                             CloudDiagnosticCode::kCancelled);
+                context.ClearBootstrap();
+                return false;
             }
+            if (credentials_rejected != nullptr) *credentials_rejected = true;
             if (!allow_pairing || !config.server_trust.empty()) {
                 context.Fail("Rodak rejected device credentials; reconnect from Settings", CloudDiagnosticCode::kCredentialsRejected);
                 context.ClearBootstrap();
@@ -1623,14 +1626,17 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
                         // A token rotation, route move or transport refresh of a settled identity
                         // keeps its binding; a newly confirmed or different identity is a new
                         // binding. A transport refresh clears the cached MQTT namespace, so an
-                        // empty previous device key is not a different identity.
+                        // empty previous device key is not a different identity. Only this
+                        // completed transaction lifts a server rejection, and it always does so
+                        // with a fresh stamp (a rejected identity loads with stamp 0 above).
                         if (credentials_persisted &&
-                            (previous_config->binding_epoch == 0 ||
+                            (previous_config->binding_epoch == 0 || binding_rejected_ ||
                              previous_config->aiot_device_secret != config.aiot_device_secret ||
                              (!previous_config->mqtt_device_key.empty() &&
                               previous_config->mqtt_device_key != config.mqtt_device_key))) {
                             AdvanceBindingEpochLocked();
                         }
+                        if (credentials_persisted) binding_rejected_ = false;
                         if (credentials_persisted && !config.server_trust.empty()) {
                             if (config.server_authority_record != promoted_authority) {
                                 ++config_generation_;
@@ -1942,7 +1948,38 @@ bool DeviceCloudConfigService::IsVoiceConfigCurrent(const DeviceCloudConfig& con
 
 uint32_t DeviceCloudConfigService::BindingEpoch() const {
     std::lock_guard<std::recursive_mutex> lock(config_mutex_);
-    return binding_transition_ ? 0 : binding_epoch_;
+    return binding_transition_ || binding_rejected_ ? 0 : binding_epoch_;
+}
+
+bool DeviceCloudConfigService::RunIfBindingCurrent(uint32_t binding_epoch, void (*commit)(void*),
+                                                   void* context) const {
+    std::lock_guard<std::recursive_mutex> lock(config_mutex_);
+    if (commit == nullptr || binding_epoch == 0 || binding_transition_ || binding_rejected_ ||
+        binding_epoch != binding_epoch_) {
+        return false;
+    }
+    commit(context);
+    return true;
+}
+
+bool DeviceCloudConfigService::RetireRejectedBinding(const DeviceCloudConfig& request,
+                                                     uint32_t request_generation) {
+    auto current = std::unique_ptr<DeviceCloudConfig>(new (std::nothrow) DeviceCloudConfig);
+    std::lock_guard<std::recursive_mutex> lock(config_mutex_);
+    if (request_generation != config_generation_) return false;
+    if (current != nullptr) {
+        Load(*current);
+        // A request built from an identity or authority that is no longer persisted is late.
+        if (current->aiot_device_secret != request.aiot_device_secret ||
+            current->server_trust.server_id != request.server_trust.server_id) {
+            return false;
+        }
+    }
+    // Without memory to compare, retiring is the conservative answer for announce eligibility.
+    // Advancing once retires the stamp; a repeated rejection keeps the latch and the epoch.
+    if (!binding_rejected_) AdvanceBindingEpochLocked();
+    binding_rejected_ = true;
+    return true;
 }
 
 void DeviceCloudConfigService::AdvanceBindingEpochLocked() {
@@ -1956,7 +1993,7 @@ uint32_t DeviceCloudConfigService::BindingStampLocked(const DeviceCloudConfig& c
                          !config.aiot_device_secret.empty() && !config.aiot_pending &&
                          !config.unbind_pending && !config.has_pairing_request &&
                          !config.server_trust_error;
-    return settled && !binding_transition_ ? binding_epoch_ : 0;
+    return settled && !binding_transition_ && !binding_rejected_ ? binding_epoch_ : 0;
 }
 
 bool DeviceCloudConfigService::ApplyIfMqttConfigCurrent(

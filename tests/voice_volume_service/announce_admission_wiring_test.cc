@@ -37,6 +37,9 @@ RODAK_TEST("main announce wiring routes every production hook through the admiss
     RODAK_CHECK(Has(block, ".now_us = [] { return esp_timer_get_time(); }"));
     RODAK_CHECK(Has(block, "rodakos::AudioPlaybackStatus::kPlaying"));
     RODAK_CHECK(Has(block, ".binding_epoch = [] { return device_cloud_config_service.BindingEpoch(); }"));
+    // The final announce commit runs inside the cloud binding fence.
+    RODAK_CHECK(Has(block, ".commit_if_binding = [](uint32_t epoch, void (*commit)(void*), void* context)"));
+    RODAK_CHECK(Has(block, "return device_cloud_config_service.RunIfBindingCurrent(epoch, commit, context);"));
     // Each queued wake call captures only its ticket, so a dropped or stale call owns nothing.
     RODAK_CHECK(Has(block, ".queue_immediate = [](uint32_t ticket)"));
     RODAK_CHECK(Has(block, "[ticket] { announce_admission.RunImmediate(ticket); }"));
