@@ -8,6 +8,7 @@
 #include "phone_os/mqtt_light_effect.h"
 #include "phone_os/mqtt_command_ledger.h"
 #include "phone_os/mqtt_dispatch_handler.h"
+#include "phone_os/mqtt_ota_appearance_handler.h"
 #include "phone_os/stream_lease.h"
 
 #include <array>
@@ -202,7 +203,6 @@ private:
                        const CommandPublishContext& context);
 
     DeviceCloudConfigService& config_service_;
-    OtaUpdateService& ota_update_;
     AudioOutputService* audio_output_ = nullptr;
     MqttVolumeEffect volume_effect_;
     MqttLightEffect light_effect_;
@@ -224,9 +224,6 @@ private:
     std::string last_voice_identity_report_;
     WebRtcCameraService* web_rtc_camera_service_ = nullptr;
     WebRtcDisplayService* web_rtc_display_service_ = nullptr;
-    AppearanceService* appearance_ = nullptr;
-    std::atomic<bool> appearance_report_pending_{false};
-    std::string deferred_ota_payload_;
     DisplayControlCallback display_control_callback_;
     BatteryMonitor fallback_battery_monitor_;
     DeviceCloudConfig config_;
@@ -256,6 +253,7 @@ private:
     uint64_t display_latest_nonce_ = 0;
     bool stream_cleanup_pending_ = false;
     mutable std::mutex mqtt_mutex_;
+    MqttOtaAppearanceHandler ota_appearance_;
     ControlGateTiming control_gate_timing_{};
     bool control_gate_timing_pending_ = false;
     int64_t control_gate_next_log_us_ = 0;

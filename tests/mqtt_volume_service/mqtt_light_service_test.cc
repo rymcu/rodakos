@@ -436,3 +436,122 @@ RODAK_TEST("MQTT duplicate root or metadata keys cannot enter unrelated legacy s
     RODAK_CHECK_EQ(voice.identity_calls, 1u);
     RODAK_CHECK_EQ(appearance.desired_calls, 1u);
 }
+
+namespace {
+constexpr const char* kDesiredAppearance =
+    R"({"revision":5,"deploymentId":"deployment","releaseId":"release","keyId":"key","mode":"custom","extra":true})";
+constexpr const char* kProjectedAppearance =
+    R"({"deploymentId":"deployment","releaseId":"release","keyId":"key","mode":"custom","revision":5})";
+
+std::string LegacyAppearance(const char* appearance, bool nested = false) {
+    const std::string desired = std::string(R"({"appearance":)") + appearance + "}";
+    return nested ? R"({"state":{"desired":)" + desired + "}}" : R"({"desired":)" + desired + "}";
+}
+
+size_t ShadowReports() {
+    size_t count = 0;
+    for (const auto& item : Publications())
+        if (item.topic == Config().mqtt_topic_shadow_report) ++count;
+    return count;
+}
+
+// Built without cJSON_Parse, so composing a frame does not touch the parser's global state.
+cJSON* DesiredAppearanceObject() {
+    cJSON* appearance = cJSON_CreateObject();
+    cJSON_AddNumberToObject(appearance, "revision", 5);
+    cJSON_AddStringToObject(appearance, "deploymentId", "deployment");
+    cJSON_AddStringToObject(appearance, "releaseId", "release");
+    cJSON_AddStringToObject(appearance, "keyId", "key");
+    cJSON_AddStringToObject(appearance, "mode", "custom");
+    cJSON_AddBoolToObject(appearance, "extra", true);
+    return appearance;
+}
+}  // namespace
+
+RODAK_TEST("MQTT legacy desired appearance reaches the service only as its projected fields") {
+    rodakos::AppearanceService appearance;
+    Fixture f;
+    f.service.SetAppearanceService(&appearance);
+    f.Start();
+    f.Barrier();
+    size_t reports = ShadowReports();
+    f.Send(LegacyAppearance(kDesiredAppearance), true);
+    f.Barrier();
+    RODAK_CHECK_EQ(appearance.DesiredCalls(), 1u);
+    RODAK_CHECK_EQ(appearance.LastDesired(), kProjectedAppearance);
+    RODAK_CHECK(WaitUntil([&]() { return ShadowReports() > reports; }));
+    f.Send(LegacyAppearance(kDesiredAppearance, true));
+    f.Barrier();
+    RODAK_CHECK_EQ(appearance.DesiredCalls(), 2u);
+    // An invalid object is not applied, but still asks for a report of the current state.
+    reports = ShadowReports();
+    f.Send(LegacyAppearance(R"({"revision":0,"deploymentId":"d","keyId":"k","mode":"custom"})"));
+    f.Barrier();
+    RODAK_CHECK_EQ(appearance.DesiredCalls(), 2u);
+    RODAK_CHECK(WaitUntil([&]() { return ShadowReports() > reports; }));
+    // A non-object value is neither applied nor reported on.
+    f.Barrier();
+    reports = ShadowReports();
+    f.Send(LegacyAppearance(R"("custom")"));
+    f.Barrier();
+    f.Barrier();
+    RODAK_CHECK_EQ(appearance.DesiredCalls(), 2u);
+    RODAK_CHECK_EQ(ShadowReports(), reports);
+}
+
+RODAK_TEST("MQTT correlated effect frames cannot carry an appearance change") {
+    rodakos::AppearanceService appearance;
+    Fixture f;
+    f.service.SetAppearanceService(&appearance);
+    const auto with_appearance = [](cJSON* root) {
+        cJSON_AddItemToObject(Field(root, "desired"), "appearance", DesiredAppearanceObject());
+    };
+    // Every frame is built before the worker starts parsing, because cJSON keeps a global parse
+    // error pointer that a concurrent test-thread parse would race on.
+    const auto light = Edit(LightRequest(), with_appearance);
+    const auto volume = Edit(Request("appearance-volume", 30, 2), with_appearance);
+    const auto unknown_schema = Edit(LightRequest(3), [&](cJSON* root) {
+        with_appearance(root);
+        Replace(Meta(root), "schema", cJSON_CreateString("rodak.mqtt-appearance-effect.v1"));
+    });
+    const auto malformed_meta = Edit(LightRequest(4), [&](cJSON* root) {
+        with_appearance(root);
+        Replace(root, "_meta", cJSON_CreateString("not-an-object"));
+    });
+    f.Start();
+    f.Send(light);
+    f.Receipt();
+    f.Send(volume);
+    f.Receipt(1);
+    // Malformed or unknown correlation metadata still grants no legacy domain.
+    f.Send(unknown_schema);
+    f.Send(malformed_meta);
+    f.Barrier();
+    RODAK_CHECK_EQ(appearance.DesiredCalls(), 0u);
+}
+
+RODAK_TEST("MQTT desired appearance from a stale epoch or without effect authority is dropped") {
+    rodakos::AppearanceService appearance;
+    Fixture f;
+    f.service.SetAppearanceService(&appearance);
+    f.Start();
+    PauseDequeue(true);
+    f.Send(LegacyAppearance(kDesiredAppearance));
+    RODAK_CHECK(WaitDequeued());
+    Disconnect();
+    Connect();
+    PauseDequeue(false);
+    f.Barrier();
+    RODAK_CHECK_EQ(appearance.DesiredCalls(), 0u);
+    Disconnect();
+    auto config = Config();
+    config.unbind_pending = true;
+    config.has_mqtt_config = false;
+    SetConfig(config);
+    RejectCredentials();
+    Connect();
+    f.Barrier();
+    f.Send(LegacyAppearance(kDesiredAppearance));
+    f.Barrier();
+    RODAK_CHECK_EQ(appearance.DesiredCalls(), 0u);
+}

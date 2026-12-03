@@ -1,7 +1,11 @@
 #include "service_fixture.h"
+#include "phone_os/appearance_service.h"
 #include "phone_os/mqtt_dispatch_handler.h"
+#include "phone_os/mqtt_ota_appearance_handler.h"
 
 #include <atomic>
+#include <chrono>
+#include <future>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -373,4 +377,262 @@ RODAK_TEST("built-in ping and voice.announce keep their literal shapes through t
     RODAK_CHECK_EQ(Field(Ack(fixture, "ann-3",
         "{\"command\":\"voice.announce\",\"announceSeq\":0}"), "errorCode"), "invalid_payload");
     RODAK_CHECK_EQ(announces.load(), 2u);
+}
+
+namespace {
+const std::string kOtaTopic = "devices/test-device/ota/notify";
+const std::string kOtaProgressTopic = "devices/test-device/ota/progress";
+
+std::vector<std::string> ShadowReportsSince(size_t index) {
+    std::vector<std::string> reports;
+    const auto items = Publications();
+    for (; index < items.size(); ++index)
+        if (items[index].topic == "devices/test-device/shadow/report") reports.push_back(items[index].payload);
+    return reports;
+}
+
+std::string Project(const std::string& appearance, size_t capacity = 384) {
+    const auto json = Parse(appearance);
+    std::string buffer(capacity, '\0');
+    if (!rodakos::MqttOtaAppearanceHandler::ProjectDesired(json.get(), buffer.data(), capacity))
+        return "rejected";
+    return buffer.c_str();
+}
+}  // namespace
+
+RODAK_TEST("appearance projection keeps only known fields in a fixed order and rejects unsafe values") {
+    RODAK_CHECK_EQ(Project(R"({"mode":"custom","revision":7,"keyId":"key-1","releaseId":"r_1",)"
+                           R"("deploymentId":"dep","extra":"x\"y"})"),
+                   R"({"deploymentId":"dep","releaseId":"r_1","keyId":"key-1","mode":"custom","revision":7})");
+    RODAK_CHECK_EQ(
+        Project(R"({"deploymentId":"dep","releaseId":"","keyId":"k","mode":"builtin","revision":4294967295})"),
+        R"({"deploymentId":"dep","releaseId":"","keyId":"k","mode":"builtin","revision":4294967295})");
+    const std::string longest(64, 'a');
+    RODAK_CHECK(Project("{\"deploymentId\":\"" + longest + "\",\"releaseId\":\"" + longest +
+                        "\",\"keyId\":\"" + longest + "\",\"mode\":\"custom\",\"revision\":1}") != "rejected");
+    const std::string too_long(65, 'a');
+    for (const std::string& rejected : {
+             std::string(R"({"deploymentId":"","releaseId":"r","keyId":"k","mode":"custom","revision":1})"),
+             std::string(R"({"deploymentId":"d","releaseId":"r","keyId":"","mode":"custom","revision":1})"),
+             std::string(R"({"releaseId":"r","keyId":"k","mode":"custom","revision":1})"),
+             std::string(R"({"deploymentId":"d","keyId":"k","mode":"custom","revision":1})"),
+             std::string(R"({"deploymentId":"d/x","releaseId":"r","keyId":"k","mode":"custom","revision":1})"),
+             std::string(R"({"deploymentId":"d","releaseId":"r\"","keyId":"k","mode":"custom","revision":1})"),
+             std::string(R"({"deploymentId":"d","releaseId":"r","keyId":"k","mode":"Custom","revision":1})"),
+             std::string(R"({"deploymentId":"d","releaseId":"r","keyId":"k","mode":"custom","revision":0})"),
+             std::string(R"({"deploymentId":"d","releaseId":"r","keyId":"k","mode":"custom","revision":1.5})"),
+             std::string(R"({"deploymentId":"d","releaseId":"r","keyId":"k","mode":"custom","revision":4294967296})"),
+             std::string(R"({"deploymentId":"d","releaseId":"r","keyId":"k","mode":"custom","revision":"1"})"),
+             std::string(R"({"deploymentId":1,"releaseId":"r","keyId":"k","mode":"custom","revision":1})"),
+             "{\"deploymentId\":\"" + too_long +
+                 "\",\"releaseId\":\"r\",\"keyId\":\"k\",\"mode\":\"custom\",\"revision\":1}",
+         }) {
+        RODAK_CHECK_EQ(Project(rejected), "rejected");
+    }
+    // The projection fails closed instead of truncating into the caller's buffer.
+    RODAK_CHECK_EQ(
+        Project(R"({"deploymentId":"d","releaseId":"r","keyId":"k","mode":"custom","revision":1})", 40),
+        "rejected");
+}
+
+RODAK_TEST("OTA notify reaches the OTA service at once while Appearance is idle") {
+    rodakos::AppearanceService appearance;
+    Fixture fixture;
+    fixture.service.SetAppearanceService(&appearance);
+    fixture.Start();
+    const std::string notify = "{\"taskNo\":\"" + std::string(96, 't') + "\"}";
+    Message(kOtaTopic, notify, true);
+    fixture.Barrier();
+    RODAK_CHECK(fixture.ota.Notifications() == std::vector<std::string>{notify});
+}
+
+RODAK_TEST("OTA notify waits in one slot while Appearance is busy and only the latest runs once") {
+    rodakos::AppearanceService appearance;
+    Fixture fixture;
+    fixture.service.SetAppearanceService(&appearance);
+    fixture.Start();
+    appearance.busy.store(true);
+    Message(kOtaTopic, "{\"taskNo\":\"first\"}");
+    fixture.Barrier();
+    Message(kOtaTopic, "{\"taskNo\":\"second\"}");
+    fixture.Barrier();
+    fixture.Barrier();
+    RODAK_CHECK(fixture.ota.Notifications().empty());
+    appearance.busy.store(false);
+    RODAK_CHECK(WaitUntil([&]() { return !fixture.ota.Notifications().empty(); }));
+    fixture.Barrier();
+    fixture.Barrier();
+    RODAK_CHECK(fixture.ota.Notifications() == std::vector<std::string>{"{\"taskNo\":\"second\"}"});
+    Message(kOtaTopic, "{\"taskNo\":\"third\"}");
+    fixture.Barrier();
+    RODAK_CHECK_EQ(fixture.ota.Notifications().size(), size_t{2});
+    RODAK_CHECK_EQ(fixture.ota.Notifications().back(), "{\"taskNo\":\"third\"}");
+}
+
+RODAK_TEST("deferred OTA is released before the next queued message once Appearance is idle") {
+    rodakos::AppearanceService appearance;
+    Fixture fixture;
+    fixture.service.SetAppearanceService(&appearance);
+    fixture.Start();
+    appearance.busy.store(true);
+    Message(kOtaTopic, "{\"taskNo\":\"deferred\"}");
+    fixture.Barrier();
+    RODAK_CHECK(fixture.ota.Notifications().empty());
+    // The worker drains the slot once per pass, between messages. A notify queued behind a
+    // message the worker already holds therefore comes after the older deferred one.
+    PauseDequeue(true);
+    Message("devices/test-device/pc_status", "{}");
+    RODAK_CHECK(WaitDequeued());
+    Message(kOtaTopic, "{\"taskNo\":\"fresh\"}");
+    appearance.busy.store(false);
+    PauseDequeue(false);
+    RODAK_CHECK(WaitUntil([&]() { return fixture.ota.Notifications().size() == 2; }));
+    fixture.Barrier();
+    RODAK_CHECK(fixture.ota.Notifications() ==
+                (std::vector<std::string>{"{\"taskNo\":\"deferred\"}", "{\"taskNo\":\"fresh\"}"}));
+}
+
+RODAK_TEST("a notify the worker already holds goes straight through before the slot drains") {
+    rodakos::AppearanceService appearance;
+    Fixture fixture;
+    fixture.service.SetAppearanceService(&appearance);
+    fixture.Start();
+    appearance.busy.store(true);
+    Message(kOtaTopic, "{\"taskNo\":\"deferred\"}");
+    fixture.Barrier();
+    // Busy is read when the message is handled, not when it was queued: a notify taken while
+    // Appearance was busy but handled after it went idle is not deferred, and the older slot
+    // follows on the next pass.
+    PauseDequeue(true);
+    Message(kOtaTopic, "{\"taskNo\":\"held\"}");
+    RODAK_CHECK(WaitDequeued());
+    appearance.busy.store(false);
+    PauseDequeue(false);
+    RODAK_CHECK(WaitUntil([&]() { return fixture.ota.Notifications().size() == 2; }));
+    fixture.Barrier();
+    RODAK_CHECK(fixture.ota.Notifications() ==
+                (std::vector<std::string>{"{\"taskNo\":\"held\"}", "{\"taskNo\":\"deferred\"}"}));
+}
+
+RODAK_TEST("OTA notify without an Appearance service is never deferred") {
+    Fixture fixture;
+    fixture.Start();
+    Message(kOtaTopic, "{\"taskNo\":\"plain\"}");
+    fixture.Barrier();
+    RODAK_CHECK(fixture.ota.Notifications() == std::vector<std::string>{"{\"taskNo\":\"plain\"}"});
+}
+
+RODAK_TEST("OTA notify from a stale epoch or an unrelated topic never reaches the OTA service") {
+    rodakos::AppearanceService appearance;
+    Fixture fixture;
+    fixture.service.SetAppearanceService(&appearance);
+    fixture.Start();
+    PauseDequeue(true);
+    Message(kOtaTopic, "{\"taskNo\":\"stale\"}", true);
+    RODAK_CHECK(WaitDequeued());
+    Disconnect();
+    Connect();
+    PauseDequeue(false);
+    fixture.Barrier();
+    Message(kOtaTopic + "/extra", "{\"taskNo\":\"other\"}");
+    Message(kOtaProgressTopic, "{\"taskNo\":\"echo\"}");
+    fixture.Barrier();
+    RODAK_CHECK(fixture.ota.Notifications().empty());
+    // A stale message cannot fill the deferred slot either.
+    appearance.busy.store(true);
+    PauseDequeue(true);
+    Message(kOtaTopic, "{\"taskNo\":\"stale-deferred\"}");
+    RODAK_CHECK(WaitDequeued());
+    Disconnect();
+    Connect();
+    PauseDequeue(false);
+    fixture.Barrier();
+    appearance.busy.store(false);
+    fixture.Barrier();
+    fixture.Barrier();
+    RODAK_CHECK(fixture.ota.Notifications().empty());
+}
+
+RODAK_TEST("OTA progress publisher is bound for the started service and dropped by Stop") {
+    Fixture fixture;
+    RODAK_CHECK_FALSE(fixture.ota.HasPublisher());
+    fixture.Start();
+    RODAK_CHECK(fixture.ota.HasPublisher());
+    const size_t previous = Publications().size();
+    RODAK_CHECK(fixture.ota.EmitProgress("{\"progress\":10}", false));
+    // The host SDK never acknowledges QoS 1, so a reliable publish stays pending until Stop
+    // retires its client and releases the waiter.
+    auto reliable = std::async(std::launch::async, [&]() {
+        return fixture.ota.EmitProgress("{\"progress\":100}", true);
+    });
+    RODAK_CHECK(WaitUntil([&]() {
+        const auto items = Publications();
+        for (size_t index = previous; index < items.size(); ++index)
+            if (items[index].topic == kOtaProgressTopic && items[index].payload == "{\"progress\":100}")
+                return items[index].via_outbox;
+        return false;
+    }));
+    std::vector<std::string> progress;
+    const auto items = Publications();
+    for (size_t index = previous; index < items.size(); ++index)
+        if (items[index].topic == kOtaProgressTopic) progress.push_back(items[index].payload);
+    RODAK_CHECK(progress == (std::vector<std::string>{"{\"progress\":10}", "{\"progress\":100}"}));
+    fixture.service.Stop();
+    JoinWorkers();
+    const bool released = reliable.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    RODAK_CHECK(released);
+    if (released) RODAK_CHECK_FALSE(reliable.get());
+    RODAK_CHECK_FALSE(fixture.ota.HasPublisher());
+    RODAK_CHECK_FALSE(fixture.ota.EmitProgress("{\"progress\":11}", false));
+    fixture.Start();
+    RODAK_CHECK(fixture.ota.HasPublisher());
+}
+
+RODAK_TEST("OTA and Appearance learn of every connect") {
+    rodakos::AppearanceService appearance;
+    Fixture fixture;
+    fixture.service.SetAppearanceService(&appearance);
+    fixture.Start();
+    RODAK_CHECK(WaitUntil([&]() { return fixture.ota.network_ready.load() == 1; }));
+    RODAK_CHECK(appearance.network_ready.load() >= 1u);
+    Disconnect();
+    Connect();
+    RODAK_CHECK(WaitUntil([&]() { return fixture.ota.network_ready.load() == 2; }));
+    RODAK_CHECK(WaitUntil([&]() { return appearance.network_ready.load() >= 2u; }));
+}
+
+RODAK_TEST("Appearance state change publishes one shadow report carrying its reported object") {
+    rodakos::AppearanceService appearance;
+    rodakos::AppearanceService replaced;
+    Fixture fixture;
+    fixture.service.SetAppearanceService(&replaced);
+    RODAK_CHECK(replaced.HasStatePublisher());
+    fixture.service.SetAppearanceService(&appearance);
+    RODAK_CHECK_FALSE(replaced.HasStatePublisher());
+    RODAK_CHECK(appearance.HasStatePublisher());
+    fixture.Start();
+    fixture.Barrier();
+    appearance.SetReported(R"({"revision":3,"status":"active"})");
+    const size_t previous = Publications().size();
+    appearance.NotifyStateChanged();
+    RODAK_CHECK(WaitUntil([&]() { return !ShadowReportsSince(previous).empty(); }));
+    fixture.Barrier();
+    const auto reports = ShadowReportsSince(previous);
+    RODAK_CHECK_EQ(reports.size(), size_t{1});
+    const auto report = Parse(reports.front());
+    const cJSON* reported = Get(report.get(), "appearance");
+    RODAK_CHECK_EQ(Get(reported, "revision")->valueint, 3);
+    RODAK_CHECK_EQ(std::string(cJSON_GetStringValue(Get(reported, "status"))), "active");
+    // A reported value that is not an object is left out instead of corrupting the report.
+    appearance.SetReported("[1]");
+    const size_t next = Publications().size();
+    appearance.NotifyStateChanged();
+    RODAK_CHECK(WaitUntil([&]() { return !ShadowReportsSince(next).empty(); }));
+    RODAK_CHECK(Get(Parse(ShadowReportsSince(next).front()).get(), "appearance") == nullptr);
+    // A change while offline is held, not published on the wire.
+    Disconnect();
+    const size_t offline = Publications().size();
+    appearance.NotifyStateChanged();
+    fixture.Barrier();
+    RODAK_CHECK(ShadowReportsSince(offline).empty());
 }

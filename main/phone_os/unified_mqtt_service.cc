@@ -3,12 +3,9 @@
 
 #include "phone_os/audio_output_service.h"
 #include "phone_os/realtime_voice_contract.h"
-#include "phone_os/ota_update_service.h"
 #include "phone_os/voice_wake_service.h"
 #include "phone_os/webrtc_camera_service.h"
 #include "phone_os/webrtc_display_service.h"
-#include "phone_os/appearance_service.h"
-#include "rodak_appearance_policy.h"
 
 #include <cJSON.h>
 #include <esp_app_desc.h>
@@ -303,38 +300,6 @@ bool HasUsableMqttConfig(const DeviceCloudConfig& config) {
             config.mqtt_broker_address == config.server_trust.tls_name);
 }
 
-bool ProjectAppearanceDesired(const cJSON* appearance, char* buffer, size_t capacity) {
-    const auto text = [&](const char* name) -> const char* {
-        const cJSON* item = cJSON_GetObjectItemCaseSensitive(appearance, name);
-        return cJSON_IsString(item) && item->valuestring != nullptr ? item->valuestring : nullptr;
-    };
-    const auto identifier = [](const char* value, bool allow_empty) {
-        if (value == nullptr) return false;
-        const size_t length = std::strlen(value);
-        if (length > 64 || (!allow_empty && length == 0)) return false;
-        for (size_t i = 0; i < length; ++i) {
-            const unsigned char ch = value[i];
-            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                  (ch >= '0' && ch <= '9') || ch == '_' || ch == '-')) return false;
-        }
-        return true;
-    };
-    const char* deployment = text("deploymentId");
-    const char* release = text("releaseId");
-    const char* key = text("keyId");
-    const char* mode = text("mode");
-    const cJSON* revision = cJSON_GetObjectItemCaseSensitive(appearance, "revision");
-    if (!identifier(deployment, false) || !identifier(release, true) || !identifier(key, false) ||
-        mode == nullptr || (std::strcmp(mode, "custom") != 0 && std::strcmp(mode, "builtin") != 0) ||
-        !cJSON_IsNumber(revision) || !std::isfinite(revision->valuedouble) ||
-        std::floor(revision->valuedouble) != revision->valuedouble ||
-        revision->valuedouble < 1 || revision->valuedouble > 0xffffffffu) return false;
-    const int length = std::snprintf(buffer, capacity,
-        "{\"deploymentId\":\"%s\",\"releaseId\":\"%s\",\"keyId\":\"%s\",\"mode\":\"%s\",\"revision\":%u}",
-        deployment, release, key, mode, static_cast<unsigned>(revision->valuedouble));
-    return length > 0 && static_cast<size_t>(length) < capacity;
-}
-
 const char* PeerMessageTypeName(esp_peer_msg_type_t type) {
     switch (type) {
         case ESP_PEER_MSG_TYPE_SDP:
@@ -433,12 +398,12 @@ UnifiedMqttService::UnifiedMqttService(DeviceCloudConfigService& config_service,
                                        BatteryStateProvider* battery_provider,
                                        LightService* light_service)
     : config_service_(config_service),
-      ota_update_(ota_update),
       audio_output_(audio_output),
       volume_effect_(audio_output),
       light_effect_(light_service),
       battery_provider_(battery_provider),
-      light_service_(light_service) {
+      light_service_(light_service),
+      ota_appearance_(ota_update, mqtt_mutex_) {
     publish_ack_semaphore_ = xSemaphoreCreateBinaryStatic(&publish_ack_semaphore_storage_);
     dispatch_.AddCommand(PingCommandRoute());
     dispatch_.AddCommand(voice_announce_command_.Route());
@@ -460,7 +425,7 @@ bool UnifiedMqttService::RegisterConnectedHook(const MqttConnectedHook& hook) {
 }
 
 void UnifiedMqttService::BindOtaProgressPublisher() {
-    ota_update_.SetProgressPublisher([this](const std::string& payload, bool wait_for_ack) {
+    ota_appearance_.BindProgressPublisher([this](const std::string& payload, bool wait_for_ack) {
         const std::string topic = CopyTopic(&DeviceCloudConfig::mqtt_topic_ota_progress);
         return wait_for_ack ? PublishWithAck(topic, payload) : Publish(topic, payload);
     });
@@ -540,7 +505,7 @@ void UnifiedMqttService::Stop() {
     // Revoke command and input admission before waiting for a Start/Stop that
     // may already own the resource operation lock.
     CleanupRevokedStreams();
-    ota_update_.SetProgressPublisher({});
+    ota_appearance_.UnbindProgressPublisher();
     if (telemetry_timer != nullptr) {
         DeleteTimerAndWait(telemetry_timer);
     }
@@ -726,15 +691,11 @@ void UnifiedMqttService::WorkerLoop() {
         }
         if (telemetry_pending_.exchange(false) && started_.load()) {
             PublishTelemetry();
-            if (appearance_ != nullptr) appearance_->OnNetworkReady();
+            ota_appearance_.OnTelemetryPublished();
         }
-        if (appearance_report_pending_.exchange(false) && connected_.load()) PublishShadowReport();
+        if (ota_appearance_.TakeReportPending() && connected_.load()) PublishShadowReport();
         PublishChangedVoiceIdentity();
-        if (appearance_ == nullptr || !appearance_->IsBusy()) {
-            std::string deferred;
-            { std::lock_guard<std::mutex> lock(mqtt_mutex_); deferred.swap(deferred_ota_payload_); }
-            if (!deferred.empty()) ota_update_.HandleNotification(deferred);
-        }
+        ota_appearance_.RunDeferredOta();
         PendingMessage* raw = nullptr;
         if (xQueueReceive(message_queue_, &raw, pdMS_TO_TICKS(kBackgroundTaskPollMs)) == pdTRUE) {
             std::unique_ptr<PendingMessage> message(raw);
@@ -1684,8 +1645,7 @@ void UnifiedMqttService::OnConnected(uint32_t generation) {
         service->SubscribeTopics();
         for (const auto& hook : service->dispatch_.connected_hooks()) hook.handle(hook.context);
         if (service->IsCurrentClientGeneration(generation)) {
-            service->ota_update_.OnNetworkReady();
-            if (service->appearance_ != nullptr) service->appearance_->OnNetworkReady();
+            service->ota_appearance_.OnConnected();
             service->PublishTelemetry();
             service->PublishShadowReport();
         }
@@ -1745,12 +1705,7 @@ void UnifiedMqttService::HandleMessage(const std::string& topic,
         }
     }
     if (topic == ota_topic) {
-        if (appearance_ != nullptr && appearance_->IsBusy()) {
-            std::lock_guard<std::mutex> lock(mqtt_mutex_);
-            deferred_ota_payload_ = payload;
-            return;
-        }
-        ota_update_.HandleNotification(payload);
+        ota_appearance_.HandleOtaNotification(payload);
         return;
     }
     if (topic == shadow_topic) {
@@ -1821,14 +1776,7 @@ void UnifiedMqttService::ApplyDesiredShadow(const std::string& payload,
     cJSON* volume = cJSON_IsObject(desired)
                         ? cJSON_GetObjectItemCaseSensitive(desired, "volume")
                         : nullptr;
-    cJSON* appearance = cJSON_IsObject(desired)
-                            ? cJSON_GetObjectItemCaseSensitive(desired, "appearance") : nullptr;
-    if (cJSON_IsObject(appearance) && appearance_ != nullptr) {
-        char encoded_appearance[384] = {};
-        if (ProjectAppearanceDesired(appearance, encoded_appearance, sizeof(encoded_appearance))) {
-            appearance_->ApplyDesiredJson(encoded_appearance);
-        }
-    }
+    const bool appearance = ota_appearance_.ApplyDesired(desired);
     cJSON* light = cJSON_IsObject(desired)
                        ? cJSON_GetObjectItemCaseSensitive(desired, "light")
                        : nullptr;
@@ -1848,7 +1796,7 @@ void UnifiedMqttService::ApplyDesiredShadow(const std::string& payload,
             ESP_LOGW(TAG, "Rejected desired voice identity: %s", error.c_str());
         }
     }
-    if (cJSON_IsNumber(volume) || cJSON_IsObject(light) || voice_identity != nullptr || cJSON_IsObject(appearance)) {
+    if (cJSON_IsNumber(volume) || cJSON_IsObject(light) || voice_identity != nullptr || appearance) {
         PublishShadowReport();
     }
     cJSON_Delete(root);
@@ -2344,11 +2292,7 @@ void UnifiedMqttService::PublishShadowReport(const VoiceWakeState* voice_state) 
     const esp_app_desc_t* app = esp_app_get_description();
     cJSON* root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "firmware", app != nullptr ? app->version : "unknown");
-    if (appearance_ != nullptr) {
-        cJSON* appearance = cJSON_Parse(appearance_->ReportedJson().c_str());
-        if (cJSON_IsObject(appearance)) cJSON_AddItemToObject(root, "appearance", appearance);
-        else cJSON_Delete(appearance);
-    }
+    ota_appearance_.AddReported(root);
     if (audio_output_ != nullptr) {
         cJSON_AddNumberToObject(root, "volume", audio_output_->volume());
     }
@@ -2395,9 +2339,7 @@ void UnifiedMqttService::PublishShadowReport(const VoiceWakeState* voice_state) 
 }
 
 void UnifiedMqttService::SetAppearanceService(AppearanceService* appearance) {
-    if (appearance_ != nullptr) appearance_->SetStatePublisher({});
-    appearance_ = appearance;
-    if (appearance_ != nullptr) appearance_->SetStatePublisher([this]() { appearance_report_pending_.store(true); });
+    ota_appearance_.SetAppearance(appearance);
 }
 
 bool UnifiedMqttService::Publish(const std::string& topic, const std::string& payload) {
