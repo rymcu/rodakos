@@ -1145,18 +1145,12 @@ struct RefuseCjson {
     }
 };
 
-// A refused response buffer throws out of the request and skips the HTTP client cleanup,
-// an existing exception path outside this change; its client is not reported as a leak.
-template <typename Function>
-void WithoutLeakReports(bool disable, Function&& function) {
-    if (!disable) {
-        function();
-        return;
-    }
+// Under LeakSanitizer, asks for a leak scan now and fails the case if anything is unreachable,
+// such as an HTTP client that an exception carried past its cleanup.
+void CheckNoLeakedAllocations() {
 #if defined(__SANITIZE_ADDRESS__)
-    __lsan::ScopedDisabler disabler;
+    RODAK_CHECK_EQ(__lsan_do_recoverable_leak_check(), 0);
 #endif
-    function();
 }
 }
 
@@ -1201,20 +1195,18 @@ RODAK_TEST("Real cloud known rejection status retires before any response body s
             bool threw = false;
             bool refreshed = false;
             rodakos::CloudDiagnosticCode failure = rodakos::CloudDiagnosticCode::kReady;
-            WithoutLeakReports(exit == Exit::kBufferRefused, [&] {
-                try {
-                    if (exit == Exit::kCancelledInRead) {
-                        f.cloud.InvalidateAccessTokenFreshness(bound.aiot_access_token);
-                        refreshed = f.cloud.PrepareVoiceConfig(
-                            bound, [&] { return !stop; }, &failure);
-                    } else {
-                        DeviceCloudConfig rejected;
-                        refreshed = f.cloud.Refresh(rejected);
-                    }
-                } catch (const std::bad_alloc&) {
-                    threw = true;
+            try {
+                if (exit == Exit::kCancelledInRead) {
+                    f.cloud.InvalidateAccessTokenFreshness(bound.aiot_access_token);
+                    refreshed = f.cloud.PrepareVoiceConfig(
+                        bound, [&] { return !stop; }, &failure);
+                } else {
+                    DeviceCloudConfig rejected;
+                    refreshed = f.cloud.Refresh(rejected);
                 }
-            });
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
             rejection_probe = nullptr;
             trust_test::on_http_open = {};
             RODAK_CHECK(probe.buffer_seen);
@@ -1222,6 +1214,8 @@ RODAK_TEST("Real cloud known rejection status retires before any response body s
             RODAK_CHECK_EQ(probe.stamp_at_buffer, 0u);
             RODAK_CHECK_FALSE(refreshed);
             RODAK_CHECK_EQ(threw, exit == Exit::kBufferRefused);
+            // Every exit, including the exception, released the token request's HTTP client.
+            CheckNoLeakedAllocations();
             CheckRetired(f.cloud, retired);
             // Each exit keeps its own existing failure flow.
             if (exit == Exit::kTooLarge) {
@@ -1265,30 +1259,48 @@ RODAK_TEST("Real cloud status that is not a rejection leaves the binding to the 
 }
 
 RODAK_TEST("Real cloud HTTP 200 rejection retires on the first successful decode only") {
+    struct Rejection { std::string body; unsigned refuse; bool credentials; };
+    std::vector<Rejection> rejections;
     for (const char* code : {"401", "403", "404"}) {
         // The first decode runs out of memory and the second one sees the rejection.
+        rejections.push_back({std::string(R"({"code":)") + code + "}", 1, false});
+    }
+    // An exact code surrounded by legal JSON whitespace is a rejection from either decode.
+    for (const unsigned refuse : {0u, 1u}) {
+        for (const std::string& body : {std::string(" \t\r\n" R"({"code":401})" "\n \t\r"),
+                                       std::string(R"({ "code" : 403.0 , "message" : "gone" })" "\r\n"),
+                                       std::string(R"({"code":4.04e2})")}) {
+            rejections.push_back({body, refuse, refuse == 0});
+        }
+    }
+    for (const Rejection& r : rejections) {
         Fixture f;
         DeviceCloudConfig bound;
         RODAK_CHECK(f.cloud.Refresh(bound));
         const uint32_t retired = f.cloud.BindingEpoch();
-        trust_test::replies[TokenUrl()] = {200, std::string(R"({"code":)") + code + "}"};
+        trust_test::replies[TokenUrl()] = {200, r.body};
         std::unique_ptr<CjsonHooks> hooks;
         RefuseCjson::refused = 0;
         trust_test::on_http_open = [&](const std::string& url) {
             if (url != TokenUrl() || hooks) return;
-            RefuseCjson::remaining = 1;
+            RefuseCjson::remaining = r.refuse;
             hooks = std::make_unique<CjsonHooks>(&RefuseCjson::Allocate);
         };
         DeviceCloudConfig rejected;
         RODAK_CHECK_FALSE(f.cloud.Refresh(rejected));
         trust_test::on_http_open = {};
         hooks.reset();
-        RODAK_CHECK_EQ(RefuseCjson::refused, 1u);
+        RODAK_CHECK_EQ(RefuseCjson::refused, r.refuse);
         CheckRetired(f.cloud, retired);
-        // The response still fails through the existing token refresh error.
-        RODAK_CHECK(f.cloud.last_error().find("AIoT token refresh failed") == 0);
+        if (r.credentials) {
+            // A first decode keeps its existing rejected-credentials flow.
+            RODAK_CHECK(f.cloud.diagnostic() == rodakos::CloudDiagnosticCode::kCredentialsRejected);
+        } else {
+            // The response still fails through the existing token refresh error.
+            RODAK_CHECK(f.cloud.last_error().find("AIoT token refresh failed") == 0);
+        }
         // A repeated rejection keeps the latch and the retired stamp.
-        trust_test::replies[TokenUrl()] = {200, std::string(R"({"code":)") + code + "}"};
+        trust_test::replies[TokenUrl()] = {200, r.body};
         RODAK_CHECK_FALSE(f.cloud.Refresh(rejected));
         CheckRetired(f.cloud, retired);
         trust_test::RespondBound();
@@ -1300,10 +1312,27 @@ RODAK_TEST("Real cloud HTTP 200 rejection retires on the first successful decode
 
     // Without a decoded numeric rejection the response proves nothing about the binding:
     // every decode out of memory, malformed JSON, a non-numeric or other code.
-    struct Case { const char* body; unsigned refuse; };
-    for (const Case c : {Case{R"({"code":401})", 2}, Case{"not json", 0},
-                         Case{R"({"code":"401"})", 0}, Case{R"({"code":500})", 0},
-                         Case{"[401]", 0}, Case{"", 0}}) {
+    struct Case { std::string body; unsigned refuse; };
+    std::vector<Case> cases = {{R"({"code":401})", 2}, {"not json", 0},
+                               {R"({"code":"401"})", 0}, {R"({"code":500})", 0},
+                               {"[401]", 0}, {"", 0}};
+    // Nor does a body only partly decoded or a number that merely rounds to a rejection
+    // code, whether the first decode reads it or the retry after an out-of-memory decode.
+    for (const unsigned refuse : {0u, 1u}) {
+        for (const std::string& body : {std::string(R"({"code":401}trailing-junk)"),
+                                       std::string(R"({"code":403})" "\0" "junk", 17),
+                                       std::string(R"({"code":403})" "\0", 13),
+                                       std::string(R"({"code":404.5})"),
+                                       std::string(R"({"code":401.9})"),
+                                       std::string(R"({"code":403.000001})"),
+                                       std::string(R"({"code":-401})"),
+                                       std::string(R"({"code":4294967697})"),
+                                       std::string("\x01" R"({"code":401})"),
+                                       std::string(R"({"code":401} {"code":401})")}) {
+            cases.push_back({body, refuse});
+        }
+    }
+    for (const Case& c : cases) {
         Fixture f;
         DeviceCloudConfig bound;
         RODAK_CHECK(f.cloud.Refresh(bound));

@@ -140,19 +140,67 @@ struct ResponseCodeObserver {
     void* context;
 };
 
+using JsonTree = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
+
+bool IsJsonWhitespace(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+}
+
+// Decodes a token response into the same tree cJSON_Parse(body.c_str()) built, and reports
+// whether that value spans the whole body apart from trailing JSON whitespace. Only a complete
+// body may be classified as a rejection; the tree keeps its previous acceptance for the rest
+// of the response flow. cJSON skips every byte up to 0x20 as whitespace, so a complete body
+// also carries no raw control byte other than JSON whitespace.
+JsonTree ParseTokenBody(const std::string& body, bool& complete) {
+    complete = false;
+    const char* parse_end = nullptr;
+    JsonTree root(cJSON_ParseWithLengthOpts(body.data(), body.size(), &parse_end, 0),
+                  &cJSON_Delete);
+    if (!root) return root;
+    const char* const begin = body.data();
+    const char* const end = begin + body.size();
+    if (parse_end == nullptr || parse_end < begin || parse_end > end) {
+        root.reset();
+        return root;
+    }
+    const size_t nul = body.find('\0');
+    if (nul != std::string::npos) {
+        // cJSON_Parse stopped at the first NUL, so a value reaching past it never decoded.
+        if (parse_end > begin + nul) root.reset();
+        return root;
+    }
+    complete = std::all_of(parse_end, end, IsJsonWhitespace) &&
+               std::none_of(begin, end, [](char ch) {
+                   return static_cast<unsigned char>(ch) < 0x20 && !IsJsonWhitespace(ch);
+               });
+    return root;
+}
+
+// Tells the token observer about a business code only when the complete body carries exactly
+// one of the rejection codes; a fractional, saturated or otherwise unclassified number does not.
+void ObserveTokenRejection(const cJSON* root, bool complete,
+                           const ResponseCodeObserver* code_observer) {
+    if (code_observer == nullptr || !complete || !cJSON_IsObject(root)) return;
+    const cJSON* code = cJSON_GetObjectItemCaseSensitive(root, "code");
+    if (!cJSON_IsNumber(code)) return;
+    for (const int rejection : {401, 403, 404}) {
+        if (code->valuedouble == static_cast<double>(rejection)) {
+            code_observer->observe(code_observer->context, rejection);
+            return;
+        }
+    }
+}
+
 int ResponseBusinessCode(const HttpResponse& response,
                          const ResponseCodeObserver* code_observer = nullptr) {
-    cJSON* root = cJSON_Parse(response.body.c_str());
-    if (!cJSON_IsObject(root)) {
-        cJSON_Delete(root);
-        return 0;
-    }
-    const cJSON* code = cJSON_GetObjectItemCaseSensitive(root, "code");
+    bool complete = false;
+    const JsonTree root = code_observer != nullptr
+        ? ParseTokenBody(response.body, complete)
+        : JsonTree(cJSON_Parse(response.body.c_str()), &cJSON_Delete);
+    if (!cJSON_IsObject(root.get())) return 0;
+    const cJSON* code = cJSON_GetObjectItemCaseSensitive(root.get(), "code");
     const int value = cJSON_IsNumber(code) ? code->valueint : 0;
-    if (code_observer != nullptr && cJSON_IsNumber(code)) {
-        code_observer->observe(code_observer->context, value);
-    }
-    cJSON_Delete(root);
+    ObserveTokenRejection(root.get(), complete, code_observer);
     return value;
 }
 
@@ -253,6 +301,29 @@ bool IsForbiddenLegacyProvisioningHost(const std::string& url) {
             host.ends_with(".tenclass.net"));
 }
 
+// Owns one HTTP client so that every exit, including an exception from body work after the
+// status is known, releases it exactly once and in the existing close-then-cleanup order.
+class HttpClientOwner {
+public:
+    explicit HttpClientOwner(esp_http_client_handle_t client) : client_(client) {}
+    ~HttpClientOwner() { Finish(open_); }
+    HttpClientOwner(const HttpClientOwner&) = delete;
+    HttpClientOwner& operator=(const HttpClientOwner&) = delete;
+
+    esp_http_client_handle_t get() const { return client_; }
+    void MarkOpen() { open_ = true; }
+    void Finish(bool close) {
+        if (client_ == nullptr) return;
+        if (close) esp_http_client_close(client_);
+        esp_http_client_cleanup(client_);
+        client_ = nullptr;
+    }
+
+private:
+    esp_http_client_handle_t client_;
+    bool open_ = false;
+};
+
 bool PerformHttpRequest(const DeviceCloudConfig& cloud, const std::string& url,
                        esp_http_client_method_t method,
                        const std::string& body,
@@ -288,7 +359,8 @@ bool PerformHttpRequest(const DeviceCloudConfig& cloud, const std::string& url,
         return false;
     }
 
-    esp_http_client_handle_t client = esp_http_client_init(&http_config);
+    HttpClientOwner owner(esp_http_client_init(&http_config));
+    const esp_http_client_handle_t client = owner.get();
     if (client == nullptr) {
         output.failure = CloudDiagnosticCode::kRefreshFailed;
         error = "Failed to create AIoT HTTP client";
@@ -296,7 +368,7 @@ bool PerformHttpRequest(const DeviceCloudConfig& cloud, const std::string& url,
     }
     if (!ConfigureServerTrustHttpHost(cloud, url, client)) {
         output.failure = CloudDiagnosticCode::kTrustUnavailable;
-        esp_http_client_cleanup(client);
+        owner.Finish(false);
         error = "Cannot configure AIoT logical HTTP host";
         return false;
     }
@@ -312,8 +384,7 @@ bool PerformHttpRequest(const DeviceCloudConfig& cloud, const std::string& url,
         }
         error = "AIoT HTTP request cancelled";
         output.failure = CloudDiagnosticCode::kCancelled;
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
+        owner.Finish(true);
         return true;
     };
     if (cancelled()) {
@@ -339,9 +410,10 @@ bool PerformHttpRequest(const DeviceCloudConfig& cloud, const std::string& url,
 #endif
     if (open_result != ESP_OK) {
         error = std::string("AIoT HTTP open failed: ") + esp_err_to_name(open_result);
-        esp_http_client_cleanup(client);
+        owner.Finish(false);
         return false;
     }
+    owner.MarkOpen();
     if (cancelled()) {
         return false;
     }
@@ -351,8 +423,7 @@ bool PerformHttpRequest(const DeviceCloudConfig& cloud, const std::string& url,
         if (written != static_cast<int>(body.size())) {
             error = written < 0 ? "AIoT HTTP request write failed"
                                 : "AIoT HTTP request write incomplete";
-            esp_http_client_close(client);
-            esp_http_client_cleanup(client);
+            owner.Finish(true);
             return false;
         }
     }
@@ -362,8 +433,7 @@ bool PerformHttpRequest(const DeviceCloudConfig& cloud, const std::string& url,
 
     if (esp_http_client_fetch_headers(client) < 0) {
         error = "AIoT HTTP response headers failed";
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
+        owner.Finish(true);
         return false;
     }
     if (cancelled()) {
@@ -398,8 +468,7 @@ bool PerformHttpRequest(const DeviceCloudConfig& cloud, const std::string& url,
             read_len += received;
         }
     }
-    esp_http_client_close(client);
-    esp_http_client_cleanup(client);
+    owner.Finish(true);
     if (can_continue && !can_continue()) {
         error = "AIoT HTTP request cancelled";
         output.failure = CloudDiagnosticCode::kCancelled;
@@ -438,16 +507,15 @@ bool ParseResponse(const HttpResponse& response, cJSON*& root, cJSON*& data,
         error = "AIoT HTTP status " + std::to_string(response.status_code);
         return false;
     }
-    root = cJSON_Parse(response.body.c_str());
+    bool complete = false;
+    root = code_observer != nullptr ? ParseTokenBody(response.body, complete).release()
+                                    : cJSON_Parse(response.body.c_str());
     if (root == nullptr) {
         error = "AIoT response is not JSON";
         return false;
     }
     // This may be the first successful decode when an earlier one ran out of memory.
-    if (code_observer != nullptr && cJSON_IsObject(root)) {
-        const cJSON* code = cJSON_GetObjectItemCaseSensitive(root, "code");
-        if (cJSON_IsNumber(code)) code_observer->observe(code_observer->context, code->valueint);
-    }
+    ObserveTokenRejection(root, complete, code_observer);
     data = ResponseData(root, error);
     if (data == nullptr) {
         cJSON_Delete(root);
