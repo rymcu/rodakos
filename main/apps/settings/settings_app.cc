@@ -141,6 +141,8 @@ bool SettingsApp::OnThemeChanged(PhoneAppContext& context) {
 
 void SettingsApp::DestroyUi() {
     CloseUsbDiskDialog();
+    CloseFactoryResetDialog();
+    CloseFactoryResetHoldPage();
     ClosePasswordDialog();
     CloseForgetWiFiDialog();
     CloseButtonActionDialog();
@@ -203,6 +205,9 @@ void SettingsApp::ResetUiPointers() {
     usb_disk_sd_label_ = nullptr;
     usb_disk_enter_button_ = nullptr;
     usb_disk_sd_ready_ = false;
+    factory_reset_dialog_ = nullptr;
+    factory_reset_hold_page_ = nullptr;
+    factory_reset_hold_timer_ = nullptr;
     button_action_dialog_ = nullptr;
     usb_disk_hint_page_ = nullptr;
     header_title_label_ = nullptr;
@@ -432,6 +437,14 @@ bool SettingsApp::OnBackRequested() {
         return true;
     }
     // Full-screen layers close first, so back never leaves one on top of another page.
+    if (factory_reset_hold_page_ != nullptr) {
+        CloseFactoryResetHoldPage();
+        return true;
+    }
+    if (factory_reset_dialog_ != nullptr) {
+        CloseFactoryResetDialog();
+        return true;
+    }
     if (datetime_picker_ != nullptr) {
         CloseDateTimePicker();
         return true;

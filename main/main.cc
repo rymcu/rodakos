@@ -56,6 +56,7 @@
 #include "phone_ui/phone_fonts.h"
 #include "settings.h"
 #include "usb_msc_mode.h"
+#include "factory_reset.h"
 
 #include <driver/gpio.h>
 #include <esp_board_manager.h>
@@ -486,6 +487,7 @@ extern "C" void app_main(void) {
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+    RunPendingFactoryReset();
 
     const bool enter_msc_by_flag = ConsumeUsbMscModeBootRequest();
     const bool enter_msc_by_button = CheckMscButtonAtStartup();

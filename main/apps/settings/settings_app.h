@@ -72,6 +72,8 @@ public:
     void ReloadUiForTheme();
     void OnCloudSummaryReady(SettingsCloudSummary summary);
     void OnUsbDiskSdProbed(bool ready);
+    // Runs on the LVGL thread when the IO10 hold confirmation is accepted.
+    void StartFactoryReset();
     void OnWiFiScanAsyncComplete(const std::vector<WiFiScanResult>& results);
     void OnWiFiConnectAsyncComplete(WiFiStatus status,
                                     const std::string& ssid,
@@ -130,6 +132,11 @@ private:
     void CloseUsbDiskDialog();
     void EnterUsbDiskMode();
     void ShowUsbDiskEnablePage();
+    void ShowFactoryResetDialog();
+    void CloseFactoryResetDialog();
+    void ShowFactoryResetHoldPage();
+    // Also disarms the IO10 capture, so the key gets its normal bindings back.
+    void CloseFactoryResetHoldPage();
     void ShowNtpServerDialog();
     void CloseNtpServerDialog();
     void CloseNtpServerDialogAsync();
@@ -184,6 +191,9 @@ private:
     lv_obj_t* usb_disk_sd_label_ = nullptr;
     lv_obj_t* usb_disk_enter_button_ = nullptr;
     bool usb_disk_sd_ready_ = false;
+    lv_obj_t* factory_reset_dialog_ = nullptr;
+    lv_obj_t* factory_reset_hold_page_ = nullptr;
+    lv_timer_t* factory_reset_hold_timer_ = nullptr;
     lv_obj_t* header_title_label_ = nullptr;
 
     // 日期与时间页面控件
