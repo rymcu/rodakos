@@ -22,6 +22,7 @@
 #include "phone_os/button_binding_service.h"
 #include "phone_os/time_service.h"
 #include "phone_os/battery_monitor.h"
+#include "phone_os/cloud_binding_coordinator.h"
 #include "phone_os/device_cloud_config.h"
 #include "phone_os/inbox_service.h"
 #include "phone_os/serial_provisioning_service.h"
@@ -1024,13 +1025,24 @@ extern "C" void app_main(void) {
     services.SetMotion(&motion_service);
     services.SetButtons(&button_binding_service);
     services.SetAudioFocus(&audio_focus_service);
+    static rodakos::CloudBindingCoordinator cloud_binding_coordinator;
+    cloud_binding_coordinator.SetHooks({
+        .on_inbox_unbound = []() { inbox_service.OnBindingChanged(false); },
+        .on_inbox_bound = []() { inbox_service.OnBindingChanged(true); },
+        .on_appearance_forget = []() { appearance_service.ForgetPublisher(); },
+        .on_stop_camera_stream = []() { unified_mqtt_service.StopWebRtcCameraStream(); },
+        .on_stop_display_stream = []() { unified_mqtt_service.StopWebRtcDisplayStream(); },
+        .on_stop_voice = []() { voice_assistant_service.StopInteraction(); },
+        .on_stop_mqtt = []() { unified_mqtt_service.Stop(); },
+        .on_mqtt_reconnect = []() { unified_mqtt_service.ReconnectAfterCredentialChange(); },
+    });
     services.SetDeviceCloud(&device_cloud_config_service);
+    services.SetCloudBindingCoordinator(&cloud_binding_coordinator);
     // 首次接入只固定了服务器证书；凭据由现有的 status → token 流程取得，再通知 MQTT 重连
     lan_onboarding_service.SetCompletedCallback([]() {
         unified_mqtt_service.RequestCredentialRefresh();
     });
     services.SetLanOnboarding(&lan_onboarding_service);
-    services.SetSerialProvisioning(&serial_provisioning_service);
     services.SetVoiceAssistant(&voice_assistant_service);
     services.SetVoiceTurnProgress(&voice_assistant_service);
     services.SetVoiceWake(&voice_wake_service);
@@ -1045,18 +1057,6 @@ extern "C" void app_main(void) {
     // holds its own mutex while it waits for the LVGL lock.
     services.SetScreenShareProbe([]() { return display_service.IsCapturePublishing(); });
     services.SetRemoteControlProbe([]() { return g_remote_inputs.IsEnabled(); });
-    services.SetDeviceCloudUnboundCallback([]() {
-        inbox_service.OnBindingChanged(false);
-        appearance_service.ForgetPublisher();
-        unified_mqtt_service.StopWebRtcCameraStream();
-        unified_mqtt_service.StopWebRtcDisplayStream();
-        voice_assistant_service.StopInteraction();
-        unified_mqtt_service.Stop();
-    });
-    services.SetDeviceCloudBoundCallback([]() {
-        inbox_service.OnBindingChanged(true);
-        unified_mqtt_service.ReconnectAfterCredentialChange();
-    });
 
     EXT_RAM_BSS_ATTR static PhoneSystem system(ui, services);
     // Runs on the LVGL task before the first frame of a display share is captured.

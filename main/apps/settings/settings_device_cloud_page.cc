@@ -2,6 +2,7 @@
 #include "apps/settings/settings_app_internal.h"
 #include "apps/settings/device_cloud_page_model.h"
 
+#include "phone_os/cloud_binding_coordinator.h"
 #include "phone_os/device_cloud_config.h"
 #include "phone_os/device_pairing_policy.h"
 #include "phone_os/lan_onboarding_service.h"
@@ -28,6 +29,7 @@ bool IsExpectedPairingWait(const std::string& error) {
 struct CloudRefreshPayload {
     std::shared_ptr<SettingsCloudRefreshGuard> guard;
     rodakos::DeviceCloudConfigService* service = nullptr;
+    rodakos::CloudBindingCoordinator* coordinator = nullptr;
     uint32_t generation = 0;
     bool ok = false;
     rodakos::DeviceCloudConfig config;
@@ -37,6 +39,7 @@ struct CloudRefreshPayload {
 struct CloudUnbindPayload {
     std::shared_ptr<SettingsCloudRefreshGuard> guard;
     rodakos::DeviceCloudConfigService* service = nullptr;
+    rodakos::CloudBindingCoordinator* coordinator = nullptr;
     uint32_t generation = 0;
     bool ok = false;
     rodakos::DeviceCloudConfig config;
@@ -62,9 +65,16 @@ void CloudRefreshCompleteCallback(void* user_data) {
 void CloudRefreshTask(void* arg) {
     auto* payload = static_cast<CloudRefreshPayload*>(arg);
     if (payload != nullptr && payload->service != nullptr) {
-        payload->ok = payload->service->Refresh(payload->config);
+        rodakos::CloudBindingTransition transition;
+        payload->ok = payload->service->Refresh(payload->config, &transition);
         if (!payload->ok) {
             payload->error = payload->service->last_error();
+        }
+        // Apply system binding transition on the background worker before attempting UI delivery,
+        // so leaving Settings or losing the UI async callback never drops MQTT/Inbox updates.
+        if (payload->coordinator != nullptr) {
+            payload->coordinator->ApplyTransition(transition);
+            payload->coordinator->EndOperation();
         }
         bool queued = false;
         if (lvgl_port_lock(1000)) {
@@ -80,6 +90,9 @@ void CloudRefreshTask(void* arg) {
             delete payload;
         }
     } else {
+        if (payload != nullptr && payload->coordinator != nullptr) {
+            payload->coordinator->EndOperation();
+        }
         delete payload;
     }
     vTaskDelete(nullptr);
@@ -99,8 +112,15 @@ void CloudUnbindCompleteCallback(void* user_data) {
 void CloudUnbindTask(void* arg) {
     auto* payload = static_cast<CloudUnbindPayload*>(arg);
     if (payload != nullptr && payload->service != nullptr) {
-        payload->ok = payload->service->Unbind(payload->config);
+        rodakos::CloudBindingTransition transition;
+        payload->ok = payload->service->Unbind(payload->config, &transition);
         payload->error = payload->ok ? std::string() : payload->service->last_error();
+        // Run the six-step unbind teardown off the LVGL thread and independently of page lifetime,
+        // including when the server acknowledged unbind but local cleanup still needs recovery.
+        if (payload->coordinator != nullptr) {
+            payload->coordinator->ApplyTransition(transition);
+            payload->coordinator->EndOperation();
+        }
         bool queued = false;
         if (lvgl_port_lock(1000)) {
             queued = lv_async_call(CloudUnbindCompleteCallback, payload) == LV_RESULT_OK;
@@ -113,6 +133,9 @@ void CloudUnbindTask(void* arg) {
             delete payload;
         }
     } else {
+        if (payload != nullptr && payload->coordinator != nullptr) {
+            payload->coordinator->EndOperation();
+        }
         delete payload;
     }
     vTaskDelete(nullptr);
@@ -396,7 +419,10 @@ void SettingsApp::UpdateDeviceCloudPage() {
     in.pairing_pending = pairing_pending;
     in.pairing_error = (config.has_pairing_request && !pairing_pending) || !cloud_pairing_error_.empty();
     in.refresh_failed = local_failure != SettingsCloudRefreshFailure::kNone;
-    in.refresh_in_progress = cloud_refresh_guard_ && cloud_refresh_guard_->refresh_in_progress.load();
+    auto* coordinator = context_ != nullptr ? context_->services().cloud_binding_coordinator() : nullptr;
+    in.refresh_in_progress =
+        (cloud_refresh_guard_ && cloud_refresh_guard_->refresh_in_progress.load()) ||
+        (coordinator != nullptr && coordinator->IsOperationInProgress());
     in.diagnostic_needs_attention = diagnostic != rodakos::CloudDiagnosticCode::kReady &&
                                     diagnostic != rodakos::CloudDiagnosticCode::kRefreshing &&
                                     diagnostic != rodakos::CloudDiagnosticCode::kUnconfigured;
@@ -590,6 +616,7 @@ void SettingsApp::CloseDeviceCloudUnbindDialog() {
 void SettingsApp::UnbindDeviceCloud() {
     auto* wifi = context_ != nullptr ? context_->services().wifi() : nullptr;
     auto* service = context_ != nullptr ? context_->services().device_cloud() : nullptr;
+    auto* coordinator = context_ != nullptr ? context_->services().cloud_binding_coordinator() : nullptr;
     if (wifi == nullptr || wifi->GetStatus() != WiFiStatus::kConnected) {
         ui_->ShowToastUnlocked("需联网后才能解除绑定");
         return;
@@ -600,11 +627,18 @@ void SettingsApp::UnbindDeviceCloud() {
         ui_->ShowToastUnlocked("设备服务忙碌");
         return;
     }
+    if (coordinator != nullptr && !coordinator->TryBeginOperation()) {
+        cloud_refresh_guard_->refresh_in_progress.store(false);
+        ui_->ShowToastUnlocked("设备服务忙碌");
+        return;
+    }
     auto* payload = new CloudUnbindPayload;
     payload->guard = cloud_refresh_guard_;
     payload->service = service;
+    payload->coordinator = coordinator;
     payload->generation = cloud_refresh_guard_->refresh_generation.load();
     if (xTaskCreate(CloudUnbindTask, "cloud_unbind", 6144, payload, 3, nullptr) != pdPASS) {
+        if (coordinator != nullptr) coordinator->EndOperation();
         cloud_refresh_guard_->refresh_in_progress.store(false);
         delete payload;
         ui_->ShowToastUnlocked("无法启动解绑任务");
@@ -614,6 +648,7 @@ void SettingsApp::UnbindDeviceCloud() {
 void SettingsApp::RefreshDeviceCloud() {
     auto* wifi = context_ != nullptr ? context_->services().wifi() : nullptr;
     auto* device_cloud = context_ != nullptr ? context_->services().device_cloud() : nullptr;
+    auto* coordinator = context_ != nullptr ? context_->services().cloud_binding_coordinator() : nullptr;
     if (device_cloud == nullptr || !cloud_refresh_guard_) {
         ui_->ShowToastUnlocked("设备服务不可用");
         return;
@@ -627,6 +662,11 @@ void SettingsApp::RefreshDeviceCloud() {
         ui_->ShowToastUnlocked("正在连接，请稍候");
         return;
     }
+    if (coordinator != nullptr && !coordinator->TryBeginOperation()) {
+        cloud_refresh_guard_->refresh_in_progress.store(false);
+        ui_->ShowToastUnlocked("正在连接，请稍候");
+        return;
+    }
 
     cloud_pairing_error_.clear();
     cloud_refresh_guard_->refresh_failure.store(SettingsCloudRefreshFailure::kNone);
@@ -636,11 +676,13 @@ void SettingsApp::RefreshDeviceCloud() {
     auto* payload = new CloudRefreshPayload;
     payload->guard = cloud_refresh_guard_;
     payload->service = device_cloud;
+    payload->coordinator = coordinator;
     payload->generation = cloud_refresh_guard_->refresh_generation.load();
 
     const BaseType_t ret = xTaskCreate(
         CloudRefreshTask, "cloud_refresh", 6144, payload, 3, nullptr);
     if (ret != pdPASS) {
+        if (coordinator != nullptr) coordinator->EndOperation();
         cloud_refresh_guard_->refresh_failure.store(SettingsCloudRefreshFailure::kTaskStart);
         cloud_refresh_guard_->refresh_in_progress.store(false);
         delete payload;
@@ -673,9 +715,6 @@ void SettingsApp::OnDeviceCloudRefreshComplete(bool ok,
     cloud_pairing_error_ = (!ok && !waiting) ? CloudDiagnosticTitleZh(diagnostic) : std::string();
     UpdateDeviceCloudPage();
     if (ok && config.has_aiot_config) {
-        if (context_ != nullptr) {
-            context_->services().NotifyDeviceCloudBound();
-        }
         ui_->ShowToastUnlocked(diagnostic == rodakos::CloudDiagnosticCode::kReady
                                   ? "设备连接已更新" : CloudDiagnosticTitleZh(diagnostic));
     } else if (!ok && !waiting) {
@@ -696,9 +735,6 @@ void SettingsApp::OnDeviceCloudUnbindComplete(bool ok,
         cloud_pairing_code_.clear();
     }
     UpdateDeviceCloudPage();
-    if (ok && context_ != nullptr) {
-        context_->services().NotifyDeviceCloudUnbound();
-    }
     ui_->ShowToastUnlocked(ok ? "设备已解除绑定" : "设备解绑失败，请检查网络后重试");
 }
 
