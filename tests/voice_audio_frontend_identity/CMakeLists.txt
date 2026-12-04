@@ -65,12 +65,16 @@ add_executable(rodakos_voice_audio_frontend_identity_tests
     "${RODAKOS_ROOT}/main/phone_os/voice_pcm_assembler.cc"
     "${RODAKOS_ROOT}/main/phone_os/voice_mic_selector.cc"
     "${RODAKOS_ROOT}/main/phone_os/voice_aec_diagnostic_capture.cc"
+    "${RODAKOS_ROOT}/main/phone_os/voice_diagnostic_audio_buffer.cc"
+    "${RODAKOS_ROOT}/main/phone_os/voice_wake_evaluator.cc"
     "${RODAKOS_ROOT}/main/phone_os/voice_wake_frontend.cc"
     wake_frontend_runtime.cc)
 if(NOT RODAK_FRONTEND_NEGATIVE_CHILD)
     target_sources(rodakos_voice_audio_frontend_identity_tests PRIVATE wake_frontend_test.cc)
-    # Frozen negative-control frontends predate the wake evaluation API.
-    target_sources(rodakos_voice_audio_frontend_identity_tests PRIVATE wake_evaluation_test.cc)
+    # Frozen negative-control frontends predate the wake evaluation and announce work APIs.
+    target_sources(rodakos_voice_audio_frontend_identity_tests PRIVATE
+        wake_evaluation_test.cc
+        announce_work_test.cc)
 endif()
 if(RODAK_FRONTEND_OBSERVATION_TESTS)
     target_sources(rodakos_voice_audio_frontend_identity_tests PRIVATE afe_observation_test.cc)
@@ -100,6 +104,8 @@ if(RODAK_FRONTEND_TEST_OBSERVER_INTEGRATION)
         "${RODAKOS_ROOT}/main/phone_os/voice_pcm_assembler.cc"
         "${RODAKOS_ROOT}/main/phone_os/voice_mic_selector.cc"
         "${RODAKOS_ROOT}/main/phone_os/voice_aec_diagnostic_capture.cc"
+        "${RODAKOS_ROOT}/main/phone_os/voice_diagnostic_audio_buffer.cc"
+        "${RODAKOS_ROOT}/main/phone_os/voice_wake_evaluator.cc"
         "${RODAKOS_ROOT}/main/phone_os/voice_wake_frontend.cc"
         wake_frontend_runtime.cc
         $<TARGET_OBJECTS:rodakos_frontend_observer_modules>)

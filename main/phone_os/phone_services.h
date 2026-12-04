@@ -15,6 +15,7 @@ class AudioOutputService;
 class AudioService;
 class ButtonBindingService;
 class CameraService;
+class CloudBindingCoordinator;
 class DeviceCloudConfigService;
 class FileService;
 class InboxService;
@@ -23,7 +24,6 @@ class LightService;
 class MotionService;
 class MusicPlayerService;
 class RecordingService;
-class SerialProvisioningService;
 class SetupQrScanService;
 class VoiceAssistantService;
 class VoiceWakeService;
@@ -75,13 +75,15 @@ public:
     void SetDeviceCloud(rodakos::DeviceCloudConfigService* device_cloud) { device_cloud_ = device_cloud; }
     rodakos::DeviceCloudConfigService* device_cloud() { return device_cloud_; }
 
+    void SetCloudBindingCoordinator(rodakos::CloudBindingCoordinator* coordinator) {
+        cloud_binding_coordinator_ = coordinator;
+    }
+    rodakos::CloudBindingCoordinator* cloud_binding_coordinator() {
+        return cloud_binding_coordinator_;
+    }
+
     void SetLanOnboarding(rodakos::LanOnboardingService* onboarding) { lan_onboarding_ = onboarding; }
     rodakos::LanOnboardingService* lan_onboarding() { return lan_onboarding_; }
-
-    void SetSerialProvisioning(rodakos::SerialProvisioningService* provisioning) {
-        serial_provisioning_ = provisioning;
-    }
-    rodakos::SerialProvisioningService* serial_provisioning() { return serial_provisioning_; }
 
     void SetVoiceAssistant(rodakos::VoiceAssistantService* voice_assistant) { voice_assistant_ = voice_assistant; }
     rodakos::VoiceAssistantService* voice_assistant() { return voice_assistant_; }
@@ -122,23 +124,6 @@ public:
     }
     bool IsRemoteControlActive() const { return remote_control_probe_ && remote_control_probe_(); }
 
-    void SetDeviceCloudUnboundCallback(std::function<void()> callback) {
-        device_cloud_unbound_callback_ = std::move(callback);
-    }
-    void NotifyDeviceCloudUnbound() {
-        if (device_cloud_unbound_callback_) {
-            device_cloud_unbound_callback_();
-        }
-    }
-    void SetDeviceCloudBoundCallback(std::function<void()> callback) {
-        device_cloud_bound_callback_ = std::move(callback);
-    }
-    void NotifyDeviceCloudBound() {
-        if (device_cloud_bound_callback_) {
-            device_cloud_bound_callback_();
-        }
-    }
-
 private:
     rodakos::AppearanceService* appearance_ = nullptr;
     BacklightAdapter* backlight_ = nullptr;
@@ -154,8 +139,8 @@ private:
     rodakos::ButtonBindingService* buttons_ = nullptr;
     rodakos::AudioFocusService* audio_focus_ = nullptr;
     rodakos::DeviceCloudConfigService* device_cloud_ = nullptr;
+    rodakos::CloudBindingCoordinator* cloud_binding_coordinator_ = nullptr;
     rodakos::LanOnboardingService* lan_onboarding_ = nullptr;
-    rodakos::SerialProvisioningService* serial_provisioning_ = nullptr;
     rodakos::VoiceAssistantService* voice_assistant_ = nullptr;
     rodakos::VoiceTurnProgressProvider* voice_turn_progress_ = nullptr;
     rodakos::VoiceWakeService* voice_wake_ = nullptr;
@@ -168,6 +153,4 @@ private:
     std::function<bool()> screen_share_probe_;
     std::function<bool()> remote_control_probe_;
     rodakos::SetupQrScanService* setup_qr_scan_ = nullptr;
-    std::function<void()> device_cloud_unbound_callback_;
-    std::function<void()> device_cloud_bound_callback_;
 };

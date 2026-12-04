@@ -272,13 +272,22 @@ void OtaUpdateService::RunWithInternalStack(const std::function<void()>& work) {
         work();
         return;
     }
+    RunOnInternalWorkTask(work);
+}
+
+void OtaUpdateService::RunOnInternalWorkTask(const std::function<void()>& work) {
+    TaskHandle_t target = internal_work_task_.load();
+    if (target == nullptr || xTaskGetCurrentTaskHandle() == target) {
+        work();
+        return;
+    }
+    std::lock_guard<std::mutex> call_lock(internal_work_call_mutex_);
     {
         std::lock_guard<std::mutex> lock(internal_work_mutex_);
-        // Only the single download task hands work over, so the slot is always free here.
         internal_work_ = &work;
         internal_work_waiter_ = xTaskGetCurrentTaskHandle();
     }
-    if (internal_work_task_ != nullptr) xTaskNotifyGive(internal_work_task_);
+    xTaskNotifyGive(target);
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 }
 
@@ -333,9 +342,9 @@ bool OtaUpdateService::PrepareHttpCredentials(DeviceCloudConfig& cloud) {
 }
 
 void OtaUpdateService::RefreshCloudConfig() {
-    // A refresh runs a TLS bootstrap and persists new credentials to NVS. The deep TLS stack
-    // overflowed the 6 KiB ota_report task, and NVS needs an internal stack, so it runs here.
-    RunWithInternalStack([this]() {
+    // A refresh runs a TLS bootstrap and persists new credentials to NVS. Hand it off to the
+    // 8 KiB app_main internal stack even when called from a 6 KiB ota_report/ota_state_retry task.
+    RunOnInternalWorkTask([this]() {
         DeviceCloudConfig current;
         config_service_.Load(current);
         // A 401 means Rodak rejected this token, so the next preparation must not trust it.
@@ -1117,6 +1126,15 @@ void OtaUpdateService::OnNetworkReady(bool on_worker_task) {
     if (!reporting_.compare_exchange_strong(expected, true)) {
         return;
     }
+    if (on_worker_task) {
+        // The retry worker already owns a 6 KiB internal stack. Run one report attempt
+        // inline so fragmented internal RAM cannot block retries on a nested task create.
+        if (report_retry_timer_ != nullptr) {
+            xTimerStop(report_retry_timer_, 0);
+        }
+        RunSingleReportAttempt();
+        return;
+    }
     if (xTaskCreate(ReportTask, "ota_report", 6144, this, 3, nullptr) != pdPASS) {
         reporting_.store(false);
         ScheduleStateRetry("OTA result task creation failure");
@@ -1138,12 +1156,18 @@ void OtaUpdateService::StagedHandoffTask(void* arg) {
 }
 
 bool OtaUpdateService::ScheduleStateRetry(const char* reason) {
+    return ScheduleStateRetryAfter(kReportTaskCreationRetryMs, reason);
+}
+
+bool OtaUpdateService::ScheduleStateRetryAfter(int delay_ms, const char* reason) {
+    (void)reason;
+    const int clamped_ms = std::max(1, delay_ms);
     if (report_retry_timer_ == nullptr ||
-        xTimerReset(report_retry_timer_, 0) != pdPASS) {
+        xTimerChangePeriod(report_retry_timer_, pdMS_TO_TICKS(clamped_ms), 0) != pdPASS) {
         ESP_LOGE(TAG, "Failed to schedule OTA state retry after %s", reason);
         return false;
     }
-    ESP_LOGW(TAG, "Scheduled OTA state retry after %s", reason);
+    ESP_LOGW(TAG, "Scheduled OTA state retry in %d ms after %s", clamped_ms, reason);
     return true;
 }
 
@@ -1175,15 +1199,28 @@ void OtaUpdateService::RetryTask(void* arg) {
     vTaskDelete(nullptr);
 }
 
+void OtaUpdateService::RunSingleReportAttempt() {
+    const bool completed = ReportPendingResult();
+    int retry_delay_ms = 0;
+    {
+        std::lock_guard<std::mutex> lock(report_mutex_);
+        if (completed) {
+            report_backoff_ms_ = kReportRetryInitialMs;
+        } else {
+            retry_delay_ms = report_backoff_ms_;
+            report_backoff_ms_ = std::min(report_backoff_ms_ * 2, kReportRetryMaxMs);
+        }
+    }
+    reporting_.store(false);
+    if (!completed) {
+        ScheduleStateRetryAfter(retry_delay_ms, "OTA result delivery failure");
+    }
+}
+
 void OtaUpdateService::ReportTask(void* arg) {
     auto* service = static_cast<OtaUpdateService*>(arg);
     if (service != nullptr) {
-        int retry_delay_ms = kReportRetryInitialMs;
-        while (!service->ReportPendingResult()) {
-            vTaskDelay(pdMS_TO_TICKS(retry_delay_ms));
-            retry_delay_ms = std::min(retry_delay_ms * 2, kReportRetryMaxMs);
-        }
-        service->reporting_.store(false);
+        service->RunSingleReportAttempt();
     }
     vTaskDelete(nullptr);
 }

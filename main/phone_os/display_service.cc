@@ -127,20 +127,6 @@ uint8_t* AllocAligned(size_t size) {
     return buffer;
 }
 
-void RefreshDisplayForCapture(void* user_data) {
-    auto* service = static_cast<rodakos::DisplayService*>(user_data);
-    if (service == nullptr) return;
-    service->RunBeforeFirstFrame();
-    lv_display_t* display = service->display();
-    if (display == nullptr) return;
-    lv_obj_invalidate(lv_display_get_screen_active(display));
-    lv_obj_invalidate(lv_display_get_layer_bottom(display));
-    lv_obj_invalidate(lv_display_get_layer_top(display));
-    lv_obj_invalidate(lv_display_get_layer_sys(display));
-    // 在 LVGL 任务中刷新，确保会话从完整画面开始。
-    lv_refr_now(display);
-}
-
 }  // namespace
 
 struct DisplayService::EncodeMetrics {
@@ -327,7 +313,9 @@ DisplayService::~DisplayService() {
     {
         std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
         if (display_ != nullptr && lvgl_port_lock(0)) {
-            lv_async_call_cancel(&RefreshDisplayForCapture, this);
+            for (auto& slot : refresh_slots_) {
+                lv_async_call_cancel(&DisplayService::RefreshDisplayForCapture, &slot);
+            }
             DetachWithLvglLock();
             lvgl_port_unlock();
         }
@@ -384,6 +372,7 @@ bool DisplayService::StartCapture(int width, int height) {
         return false;
     }
     if (mutex_ == nullptr) return false;
+    uint32_t generation = 0;
     try {
         SemaphoreLock lock(mutex_);
         if (closing_) {
@@ -391,11 +380,8 @@ bool DisplayService::StartCapture(int width, int height) {
             return false;
         }
         if (capture_running_) return true;
-        // Overlays read this before the refresh below runs, so the first captured frame never
-        // shows text they hide during a share.
-        capture_publishing_.store(true, std::memory_order_release);
         const size_t frame_size = static_cast<size_t>(width) * height * 2;
-        // 两份缓冲都可用后再发布，分配失败不能留下半初始化的镜像。
+        // 两份缓冲都可用后再发布，分配失败不能留下半初始化的镜像或卡住共享遮蔽态。
         std::vector<uint8_t> mirror(frame_size, 0);
         DisplayFrame latest;
         latest.rgb565.resize(frame_size, 0);
@@ -405,12 +391,18 @@ bool DisplayService::StartCapture(int width, int height) {
             while (xSemaphoreTake(frame_ready_semaphore_, 0) == pdTRUE) {
             }
         }
+        if (++capture_generation_ == 0) ++capture_generation_;
+        generation = capture_generation_;
         has_frame_ = false;
         frame_pending_ = false;
+        first_frame_ready_ = false;
         frame_count_ = 0;
         width_ = width;
         height_ = height;
         capture_running_ = true;
+        // Overlays read this before the initial refresh runs, while HandleDisplayEvent stays
+        // closed until this generation's privacy hook finishes on the LVGL task.
+        capture_publishing_.store(true, std::memory_order_release);
         last_error_ = "";
     } catch (const std::bad_alloc&) {
         SetError("Not enough memory for display capture");
@@ -419,16 +411,27 @@ bool DisplayService::StartCapture(int width, int height) {
     // MQTT 只安排刷新，实际绘制在 LVGL 任务完成。
     bool refresh_queued = false;
     if (lvgl_port_lock(1000)) {
-        refresh_queued = lv_async_call(&RefreshDisplayForCapture, this) == LV_RESULT_OK;
+        // RefreshSlot is read only on the LVGL task under lvgl_port_lock, so cancelling and
+        // rewriting a slot here cannot race with RefreshDisplayForCapture.
+        RefreshSlot* slot = &refresh_slots_[next_refresh_slot_++ % refresh_slots_.size()];
+        lv_async_call_cancel(&DisplayService::RefreshDisplayForCapture, slot);
+        slot->service = this;
+        slot->generation = generation;
+        refresh_queued =
+            lv_async_call(&DisplayService::RefreshDisplayForCapture, slot) == LV_RESULT_OK;
         lvgl_port_unlock();
     }
     if (!refresh_queued) {
         {
             SemaphoreLock lock(mutex_);
-            capture_running_ = false;
-            capture_publishing_.store(false, std::memory_order_release);
-            std::vector<uint8_t>().swap(mirror_rgb565_);
-            latest_frame_ = {};
+            if (capture_generation_ == generation) {
+                if (++capture_generation_ == 0) ++capture_generation_;
+                capture_running_ = false;
+                first_frame_ready_ = false;
+                capture_publishing_.store(false, std::memory_order_release);
+                std::vector<uint8_t>().swap(mirror_rgb565_);
+                latest_frame_ = {};
+            }
         }
         SetError("Failed to schedule the initial display refresh");
         return false;
@@ -443,7 +446,9 @@ void DisplayService::StopCapture() {
     if (mutex_ == nullptr) return;
     {
         SemaphoreLock lock(mutex_);
+        if (++capture_generation_ == 0) ++capture_generation_;
         capture_running_ = false;
+        first_frame_ready_ = false;
         capture_publishing_.store(false, std::memory_order_release);
         std::vector<uint8_t>().swap(mirror_rgb565_);
         latest_frame_ = {};
@@ -451,6 +456,42 @@ void DisplayService::StopCapture() {
         frame_pending_ = false;
     }
     if (frame_ready_semaphore_ != nullptr) xSemaphoreGive(frame_ready_semaphore_);
+}
+
+void DisplayService::RefreshDisplayForCapture(void* user_data) {
+    auto* slot = static_cast<RefreshSlot*>(user_data);
+    if (slot == nullptr || slot->service == nullptr) return;
+    DisplayService* service = slot->service;
+    const uint32_t generation = slot->generation;
+    if (!service->PrepareInitialCaptureRefresh(generation)) return;
+    lv_display_t* display = service->display();
+    if (display == nullptr) return;
+    lv_obj_invalidate(lv_display_get_screen_active(display));
+    lv_obj_invalidate(lv_display_get_layer_bottom(display));
+    lv_obj_invalidate(lv_display_get_layer_top(display));
+    lv_obj_invalidate(lv_display_get_layer_sys(display));
+    // 在 LVGL 任务中刷新，确保会话从完整画面开始。
+    lv_refr_now(display);
+}
+
+bool DisplayService::PrepareInitialCaptureRefresh(uint32_t generation) {
+    if (mutex_ == nullptr || generation == 0) return false;
+    {
+        SemaphoreLock lock(mutex_);
+        if (!capture_running_ || capture_generation_ != generation || first_frame_ready_) {
+            return false;
+        }
+    }
+    RunBeforeFirstFrame();
+    {
+        SemaphoreLock lock(mutex_);
+        if (!capture_running_ || capture_generation_ != generation) {
+            return false;
+        }
+        first_frame_ready_ = true;
+        frame_pending_ = false;
+    }
+    return true;
 }
 
 void DisplayService::RunBeforeFirstFrame() {
@@ -568,7 +609,8 @@ void DisplayService::HandleDisplayEvent(lv_event_t* event) {
     const lv_event_code_t code = lv_event_get_code(event);
     if ((code != LV_EVENT_FLUSH_START && code != LV_EVENT_FLUSH_FINISH) || mutex_ == nullptr) return;
     SemaphoreLock lock(mutex_);
-    const bool active = capture_running_ && width_ > 0 && height_ > 0 && !mirror_rgb565_.empty();
+    const bool active = capture_running_ && first_frame_ready_ && width_ > 0 && height_ > 0 &&
+                        !mirror_rgb565_.empty();
     if (!active) return;
     auto* display = static_cast<lv_display_t*>(lv_event_get_current_target(event));
     if (code == LV_EVENT_FLUSH_FINISH) {

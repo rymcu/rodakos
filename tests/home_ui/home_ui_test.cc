@@ -206,8 +206,8 @@ lv_obj_t* HomeButton(HomeApp& home, uint32_t index = 0) {
 }
 
 lv_obj_t* CancelButton(HomeApp& home) {
-    RODAK_CHECK(home.layout_editor_ != nullptr);
-    lv_obj_t* toolbar = lv_obj_get_child(home.layout_editor_, 0);
+    RODAK_CHECK(home.arrange_.editor() != nullptr);
+    lv_obj_t* toolbar = lv_obj_get_child(home.arrange_.editor(), 0);
     RODAK_CHECK(toolbar != nullptr);
     return lv_obj_get_child(toolbar, 0);
 }
@@ -219,8 +219,11 @@ size_t ResidentPageCount(const HomeApp& home) {
 
 struct HomeFixture {
     explicit HomeFixture(size_t app_count, std::shared_ptr<uint8_t> wallpaper = {},
-                         rodakos::InboxSummaryProvider* inbox = nullptr)
-        : ui(320, 240), context(ui, navigation, registry, services, settings) {
+                         rodakos::InboxSummaryProvider* inbox = nullptr,
+                         std::shared_ptr<rodakos::HomePageSession> page_session = nullptr)
+        : ui(320, 240),
+          context(ui, navigation, registry, services, settings),
+          home(std::move(page_session)) {
         if (wallpaper) ui.SetWallpaper(std::move(wallpaper), 320, 240);
         if (inbox != nullptr) {
             services.SetInboxSummary(inbox);
@@ -326,8 +329,8 @@ public:
 void EnterArrange(HomeFixture& fixture) {
     LongPress(HomeButton(fixture.home));
     RODAK_CHECK(fixture.home.HasEditingTarget());
-    RODAK_CHECK(fixture.home.layout_editor_ != nullptr);
-    RODAK_CHECK(FindLabel(fixture.home.layout_editor_, "Arrange") != nullptr);
+    RODAK_CHECK(fixture.home.arrange_.editor() != nullptr);
+    RODAK_CHECK(FindLabel(fixture.home.arrange_.editor(), "Arrange") != nullptr);
     RODAK_CHECK(fixture.navigation.launches.empty());
 }
 
@@ -536,17 +539,19 @@ RODAK_TEST("status bar shows a fixed message center entry between clock and stat
     ResetScreen();
     ResetSettings();
     {
-        // Without the Messages app the header stays as before.
+        // Without the Messages app the header stays at the 1 s clock cadence.
         HomeFixture plain(4);
         RODAK_CHECK(plain.home.inbox_button_ == nullptr);
-        RODAK_CHECK(plain.home.inbox_timer_ == nullptr);
+        RODAK_CHECK(plain.home.header_timer_ != nullptr);
+        RODAK_CHECK_FALSE(plain.home.header_timer_fast_);
     }
     FixedInboxProvider inbox;
     inbox.summary.bound = true;
     inbox.summary.revision = 1;
     HomeFixture fixture(4, {}, &inbox);
     RODAK_CHECK(fixture.home.inbox_button_ != nullptr);
-    RODAK_CHECK(fixture.home.inbox_timer_ != nullptr);
+    RODAK_CHECK(fixture.home.header_timer_ != nullptr);
+    RODAK_CHECK(fixture.home.header_timer_fast_);
     // No unread: nothing shows in the header.
     RODAK_CHECK(lv_obj_has_flag(fixture.home.inbox_button_, LV_OBJ_FLAG_HIDDEN));
 
@@ -596,10 +601,50 @@ RODAK_TEST("tapping the message center entry queues a deferred launch") {
     RODAK_CHECK_EQ(fixture.navigation.launches.size(), 1U);
     RODAK_CHECK_EQ(fixture.navigation.launches.front(), std::string("messages"));
     fixture.home.DestroyUi();
-    RODAK_CHECK(fixture.home.inbox_timer_ == nullptr);
+    RODAK_CHECK(fixture.home.header_timer_ == nullptr);
     RODAK_CHECK(fixture.home.inbox_button_ == nullptr);
     RODAK_CHECK(fixture.home.OnThemeChanged(fixture.context));
     RODAK_CHECK(fixture.home.inbox_button_ != nullptr);
+    RODAK_CHECK(fixture.home.header_timer_ != nullptr);
+    RODAK_CHECK(fixture.home.header_timer_fast_);
+}
+
+RODAK_TEST("merged 500ms header timer preserves 30s battery refresh cadence") {
+    ResetScreen();
+    ResetSettings();
+    struct CountingBatteryProvider final : rodakos::BatteryStateProvider {
+        int reads = 0;
+        rodakos::BatterySnapshot Read() override {
+            ++reads;
+            return rodakos::BatterySnapshot{
+                .level_percent = 80,
+                .voltage_mv = 4050,
+                .charging = false,
+                .charging_valid = true,
+            };
+        }
+    } battery;
+    FixedInboxProvider inbox;
+    inbox.summary.bound = true;
+    inbox.summary.revision = 1;
+    HomeFixture fixture(4, {}, &inbox);
+    fixture.services.SetBattery(&battery);
+    // Start counting from a clean cycle.
+    fixture.home.battery_refresh_ticks_ = 1;
+    fixture.home.header_tick_phase_ = 0;
+    battery.reads = 0;
+
+    // 58 half-second ticks = 29 full seconds -> battery not sampled yet (ticks 1..29).
+    for (int tick = 0; tick < 58; ++tick) {
+        fixture.home.OnHeaderTimerTick();
+    }
+    RODAK_CHECK_EQ(battery.reads, 0);
+    // Tick 59 is phase 1 (29.5s): updates inbox only, still no battery read.
+    fixture.home.OnHeaderTimerTick();
+    RODAK_CHECK_EQ(battery.reads, 0);
+    // Tick 60 is phase 2 (30.0s): runs UpdateClock at battery_refresh_ticks_ == 0 -> samples battery.
+    fixture.home.OnHeaderTimerTick();
+    RODAK_CHECK_EQ(battery.reads, 1);
 }
 
 RODAK_TEST("Home asks the voice overlay to yield while editing or in a folder") {
@@ -642,7 +687,7 @@ RODAK_TEST("dragging after long press neither launches nor opens Arrange") {
     LongPressThenDrag(HomeButton(fixture.home, 2), 20);
     RODAK_CHECK(fixture.navigation.launches.empty());
     RODAK_CHECK_FALSE(fixture.home.HasEditingTarget());
-    RODAK_CHECK(fixture.home.layout_editor_ == nullptr);
+    RODAK_CHECK(fixture.home.arrange_.editor() == nullptr);
 }
 
 RODAK_TEST("cumulative and returned drags stay suppressed") {
@@ -817,8 +862,9 @@ RODAK_TEST("recreated Home resolves the restored tile offset before paging") {
     ResetScreen();
     ResetSettings();
 
+    auto shared_session = std::make_shared<rodakos::HomePageSession>();
     {
-        HomeFixture fixture(13);
+        HomeFixture fixture(13, {}, nullptr, shared_session);
         lv_obj_update_layout(fixture.home.tileview_);
         lv_tileview_set_tile(
             fixture.home.tileview_, fixture.home.page_tiles_[0], LV_ANIM_OFF);
@@ -833,10 +879,10 @@ RODAK_TEST("recreated Home resolves the restored tile offset before paging") {
         RODAK_CHECK_EQ(fixture.home.ActivePageIndex(), 1U);
     }
 
-    // 模块级 HomePageSession 现在恢复到第二页。仅恢复 tile 索引还不够，
+    // 共享的 HomePageSession 恢复到第二页。仅恢复 tile 索引还不够，
     // viewport 也必须定位到百分比坐标解析后的 x，否则下一次滑动会把方向
     // 应用到第一页的旧偏移量。
-    HomeFixture recreated(13);
+    HomeFixture recreated(13, {}, nullptr, shared_session);
     const int32_t page_width = lv_obj_get_content_width(recreated.home.tileview_);
     RODAK_CHECK_EQ(recreated.home.ActivePageIndex(), 1U);
     RODAK_CHECK(lv_obj_get_scroll_x(recreated.home.tileview_) >= page_width - 2);
@@ -845,6 +891,64 @@ RODAK_TEST("recreated Home resolves the restored tile offset before paging") {
     Swipe(HomeButton(recreated.home), 160);
     Pump(1200);
     RODAK_CHECK_EQ(recreated.home.ActivePageIndex(), 0U);
+}
+
+RODAK_TEST("RegisterHomeApp factory shares HomePageSession across Home recreations without global state") {
+    ResetScreen();
+    ResetSettings();
+
+    PhoneUi ui(320, 240);
+    PhoneNavigation navigation;
+    PhoneAppRegistry registry;
+    PhoneServices services;
+    Settings settings;
+    PhoneAppContext context(ui, navigation, registry, services, settings);
+    RegisterHomeApp(registry);
+    for (size_t index = 0; index < 13; ++index) {
+        char id[16];
+        char title[24];
+        std::snprintf(id, sizeof(id), "app%03u", static_cast<unsigned>(index));
+        std::snprintf(title, sizeof(title), "App %03u", static_cast<unsigned>(index));
+        PhoneAppDescriptor descriptor;
+        descriptor.id = id;
+        descriptor.title = title;
+        descriptor.icon = "*";
+        descriptor.create = []() { return nullptr; };
+        registry.Register(std::move(descriptor));
+    }
+    RODAK_CHECK(registry.Finalize());
+    const PhoneAppDescriptor* desc = registry.FindHome();
+    RODAK_CHECK(desc != nullptr);
+
+    {
+        auto first = desc->create();
+        auto* home = static_cast<HomeApp*>(first.get());
+        RODAK_CHECK(home->OnCreate(context));
+        Pump();
+        Swipe(HomeButton(*home), -160);
+        Pump(1200);
+        RODAK_CHECK_EQ(home->ActivePageIndex(), 1U);
+        home->OnDestroy();
+        Pump();
+        lv_obj_clean(lv_screen_active());
+        Pump();
+    }
+
+    {
+        auto second = desc->create();
+        auto* home = static_cast<HomeApp*>(second.get());
+        RODAK_CHECK(home->OnCreate(context));
+        Pump();
+        RODAK_CHECK_EQ(home->ActivePageIndex(), 1U);
+        home->OnDestroy();
+        Pump();
+        lv_obj_clean(lv_screen_active());
+        Pump();
+    }
+
+    // An independent HomeFixture owns an isolated session and starts on page 0.
+    HomeFixture isolated(13);
+    RODAK_CHECK_EQ(isolated.home.ActivePageIndex(), 0U);
 }
 
 RODAK_TEST("a vertical quick swipe on one page is not an app tap") {
@@ -864,8 +968,8 @@ RODAK_TEST("Cancel discards a moved draft without writing Settings") {
     const auto original = fixture.home.layout_;
 
     EnterArrange(fixture);
-    Click(fixture.home.editor_next_button_);
-    RODAK_CHECK_NE(fixture.home.draft_layout_, original);
+    Click(fixture.home.arrange_.next_button());
+    RODAK_CHECK_NE(fixture.home.arrange_.draft_layout(), original);
     Click(CancelButton(fixture.home));
 
     RODAK_CHECK_FALSE(fixture.home.HasEditingTarget());
@@ -882,9 +986,9 @@ RODAK_TEST("Done persists one changed draft with one guarded commit") {
     const auto original = fixture.home.layout_;
 
     EnterArrange(fixture);
-    Click(fixture.home.editor_next_button_);
-    RODAK_CHECK_NE(fixture.home.draft_layout_, original);
-    Click(fixture.home.editor_done_button_);
+    Click(fixture.home.arrange_.next_button());
+    RODAK_CHECK_NE(fixture.home.arrange_.draft_layout(), original);
+    Click(fixture.home.arrange_.done_button());
 
     RODAK_CHECK_FALSE(fixture.home.HasEditingTarget());
     RODAK_CHECK_NE(fixture.home.layout_, original);
@@ -902,8 +1006,8 @@ RODAK_TEST("repeated Home closes Arrange and drops its draft") {
     const auto original = fixture.home.layout_;
 
     EnterArrange(fixture);
-    Click(fixture.home.editor_next_button_);
-    RODAK_CHECK_NE(fixture.home.draft_layout_, original);
+    Click(fixture.home.arrange_.next_button());
+    RODAK_CHECK_NE(fixture.home.arrange_.draft_layout(), original);
     RODAK_CHECK(fixture.home.OnHomeRequested());
 
     RODAK_CHECK_FALSE(fixture.home.HasEditingTarget());
@@ -918,8 +1022,8 @@ RODAK_TEST("theme rebuild retains the unsaved Arrange session") {
     HomeFixture fixture(4);
 
     EnterArrange(fixture);
-    Click(fixture.home.editor_next_button_);
-    const auto draft = fixture.home.draft_layout_;
+    Click(fixture.home.arrange_.next_button());
+    const auto draft = fixture.home.arrange_.draft_layout();
     rodakos_home_ui_test::SetCommittedSetting("display", "theme", "light");
     fixture.ui.SetThemeName("light");
     RODAK_CHECK_EQ(
@@ -932,8 +1036,8 @@ RODAK_TEST("theme rebuild retains the unsaved Arrange session") {
 
     RODAK_CHECK_FALSE(fixture.home.page_window_refresh_pending_);
     RODAK_CHECK(fixture.home.HasEditingTarget());
-    RODAK_CHECK_EQ(fixture.home.draft_layout_, draft);
-    RODAK_CHECK(FindLabel(fixture.home.layout_editor_, "Arrange") != nullptr);
+    RODAK_CHECK_EQ(fixture.home.arrange_.draft_layout(), draft);
+    RODAK_CHECK(FindLabel(fixture.home.arrange_.editor(), "Arrange") != nullptr);
     RODAK_CHECK_EQ(rodakos_theme_get()->bg_primary, 0xFFFFFFU);
     RODAK_CHECK_EQ(SettingsState().write_calls, 0);
     RODAK_CHECK_EQ(SettingsState().commit_calls, 0);
@@ -1117,9 +1221,9 @@ RODAK_TEST("97 apps expose All Apps and asynchronously retain only adjacent page
     lv_obj_t* all_apps_label = FindLabel(fixture.home.page_tiles_[7], "All Apps");
     RODAK_CHECK(all_apps_label != nullptr);
     Click(lv_obj_get_parent(all_apps_label));
-    RODAK_CHECK_EQ(fixture.home.collection_state_.kind,
-                   HomeApp::CollectionKind::kAllApps);
-    RODAK_CHECK(FindLabel(fixture.home.collection_view_, "All Apps") != nullptr);
+    RODAK_CHECK_EQ(fixture.home.collection_modal_.state().kind,
+                   rodakos::HomeCollectionModal::Kind::kAllApps);
+    RODAK_CHECK(FindLabel(fixture.home.collection_modal_.view(), "All Apps") != nullptr);
 }
 
 RODAK_TEST("failed neighbor page allocation preserves active page and allows retry") {
@@ -1345,8 +1449,10 @@ RODAK_TEST("folder previews, collection rows and Arrange header use slot colors"
     }
 
     Click(folder_tile);
-    RODAK_CHECK_EQ(fixture.home.collection_state_.kind, HomeApp::CollectionKind::kFolder);
-    lv_obj_t* music_row = lv_obj_get_parent(FindLabel(fixture.home.collection_view_, "music"));
+    RODAK_CHECK_EQ(fixture.home.collection_modal_.state().kind,
+                   rodakos::HomeCollectionModal::Kind::kFolder);
+    lv_obj_t* music_row =
+        lv_obj_get_parent(FindLabel(fixture.home.collection_modal_.view(), "music"));
     RODAK_CHECK(music_row != nullptr);
     lv_obj_t* row_icon = lv_obj_get_child(music_row, 0);
     RODAK_CHECK_EQ(lv_obj_get_width(row_icon), 28);
@@ -1358,7 +1464,7 @@ RODAK_TEST("folder previews, collection rows and Arrange header use slot colors"
 
     LongPress(music_row);
     RODAK_CHECK(fixture.home.HasEditingTarget());
-    lv_obj_t* header_icon = lv_obj_get_child(fixture.home.layout_editor_, 1);
+    lv_obj_t* header_icon = lv_obj_get_child(fixture.home.arrange_.editor(), 1);
     RODAK_CHECK_EQ(lv_obj_get_width(header_icon), 40);
     RODAK_CHECK_EQ(lv_obj_get_style_radius(header_icon, 0), 12);
     RODAK_CHECK(lv_color_eq(lv_obj_get_style_bg_color(header_icon, 0), media));
@@ -1376,10 +1482,10 @@ RODAK_TEST("folder previews of unregistered apps fall back to the neutral slot")
     // draft, which can still reference an app that is no longer registered.
     LongPress(HomeButton(fixture.home, 0));
     RODAK_CHECK(fixture.home.HasEditingTarget());
-    fixture.home.draft_layout_.items.front().apps.push_back("removed_app");
+    fixture.home.arrange_.mutable_draft_layout().items.front().apps.push_back("removed_app");
     fixture.home.CreateLayoutEditorUi();
     Pump();
-    lv_obj_t* header_icon = lv_obj_get_child(fixture.home.layout_editor_, 1);
+    lv_obj_t* header_icon = lv_obj_get_child(fixture.home.arrange_.editor(), 1);
     RODAK_CHECK_EQ(lv_obj_get_child_count(header_icon), 3U);
     RODAK_CHECK_EQ(lv_obj_get_style_radius(lv_obj_get_child(header_icon, 0), 0), 3);
     RODAK_CHECK(lv_color_eq(lv_obj_get_style_bg_color(lv_obj_get_child(header_icon, 2), 0),

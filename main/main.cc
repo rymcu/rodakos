@@ -3,15 +3,13 @@
 #include "rodakos_adapters/wifi_config.h"
 #include "rodakos_adapters/file_service.h"
 #include "rodakos_adapters/audio_codec_input.h"
-#include "rodakos_adapters/i2c_bus_guard.h"
 #include "rodakos_adapters/qmi8658_motion_sensor.h"
 #include "phone_os/phone_system.h"
 #include "phone_os/phone_navigation.h"
 #include "phone_os/task-retirement.h"
 #include "phone_os/phone_services.h"
 #include "phone_os/appearance_service.h"
-#include "phone_os/touch_pointer_state.h"
-#include "phone_os/remote_input_controller.h"
+#include "phone_os/input_router.h"
 #include "phone_os/audio_focus_service.h"
 #include "phone_os/audio_output_service.h"
 #include "phone_os/audio_service.h"
@@ -22,6 +20,7 @@
 #include "phone_os/button_binding_service.h"
 #include "phone_os/time_service.h"
 #include "phone_os/battery_monitor.h"
+#include "phone_os/cloud_binding_coordinator.h"
 #include "phone_os/device_cloud_config.h"
 #include "phone_os/inbox_service.h"
 #include "phone_os/serial_provisioning_service.h"
@@ -34,17 +33,17 @@
 #include "phone_os/display_service.h"
 #include "phone_os/jpeg_encode_gate.h"
 #include "phone_os/webrtc_display_service.h"
-#include "phone_os/resource_arbiter.h"
+#include "phone_os/busy_gate_policy.h"
 #include "phone_os/voice_audio_frontend.h"
 #include "phone_os/voice_wake_echo_diagnostic.h"
-#include "phone_os/voice_aec_diagnostic_console.h"
+#include "phone_os/voice_serial_diagnostics.h"
 #include "phone_os/voice_announce_admission.h"
 #include "phone_os/voice_assistant_service.h"
 #include "phone_os/voice_assistant_transport.h"
 #include "phone_os/voice_wake_service.h"
 #include "phone_os/voice_status_light_service.h"
 #ifdef RODAKOS_RELEASE_TESTS
-#include "phone_os/voice_lifecycle_diagnostic.h"
+#include "phone_os/release_test_wiring.h"
 #endif
 #include <esp_timer.h>
 #include <atomic>
@@ -52,7 +51,6 @@
 #include "phone_os/web_file_system_service.h"
 #include "phone_os/realtime_voice_transport.h"
 #include "phone_ui/phone_ui.h"
-#include "phone_ui/remote_text_input.h"
 #include "phone_ui/boot_animation.h"
 #include "phone_ui/rodakos_theme.h"
 #include "phone_ui/phone_fonts.h"
@@ -63,10 +61,8 @@
 #include <driver/gpio.h>
 #include <esp_board_manager.h>
 #include <dev_display_lcd.h>
-#include <dev_lcd_touch.h>
 #include <esp_lvgl_port.h>
 #include <esp_err.h>
-#include <esp_lcd_touch.h>
 #include <esp_log.h>
 #include <esp_log_level.h>
 #include <esp_heap_caps.h>
@@ -94,410 +90,11 @@ constexpr const char* TAG = "RodakOS";
 // Two RGB565 DMA buffers cost four internal bytes per pixel row. Keep the
 // persistent display budget below the wake-audio and authenticated MQTT needs.
 constexpr uint32_t kDisplayDrawBufferRows = 24;
-using DisplayControlReply = rodakos::UnifiedMqttService::DisplayControlReply;
-
-struct TouchInputBridge {
-    esp_lcd_touch_handle_t handle = nullptr;
-    lv_indev_t* indev = nullptr;
-    TaskHandle_t task = nullptr;
-    portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
-    bool running = false;
-    bool pressed = false;
-    lv_point_t point = {0, 0};
-    uint32_t consecutive_errors = 0;
-    uint32_t press_log_count = 0;
-    uint32_t poll_count = 0;
-    uint8_t release_samples = 0;
-    bool suppress_until_release = false;
-    uint8_t suppress_release_samples = 0;
-    bool remote_pressed = false;
-    lv_point_t remote_point = {0, 0};
-    bool remote_active = false;
-    bool remote_control_enabled = false;
-    bool remote_text_target_available = false;
-    lv_obj_t* remote_indicator = nullptr;
-    rodakos::TouchPointerState pointer_state;
-};
-
-TouchInputBridge g_touch_input;
-PhoneNavigation* g_remote_navigation = nullptr;
-
-// BUSY_GATE_OBSERVATION_BEGIN (tests/resource_arbiter compiles this block on the host)
-// The background busy gates read only lock-free owner observations, so a poll can never wait
-// on a lock an owner holds across its start, stop or cleanup. Each owner is sampled once and
-// its resource and transition bits come from that one sample. Owners are sampled one after
-// another, so the result is no atomic view across owners, and a clear result reserves and
-// retires nothing.
-struct ObservedBusyOwners {
-    rodakos::ResourceMask active = 0;
-    // An owner in transition, or one reporting a value this code does not know. It defers like
-    // an active owner but claims no resource bit: the observation does not say which it holds.
-    bool unsettled = false;
-};
-
-template <typename VoiceObservation>
-void AddVoiceObservation(ObservedBusyOwners& owners, VoiceObservation voice) {
-    constexpr uint32_t kKnown = VoiceObservation::kFocus | VoiceObservation::kTransport |
-                                VoiceObservation::kRecorder | VoiceObservation::kUnsettled;
-    owners.active |= rodakos::VoiceSessionMask(voice.focus_active(), voice.transport_active(),
-                                               voice.recorder_active());
-    if (voice.unsettled() || (voice.bits & ~kKnown) != 0) owners.unsettled = true;
-}
-
-template <typename LifecycleObservation>
-void AddStreamObservation(ObservedBusyOwners& owners, LifecycleObservation lifecycle,
-                          rodakos::ArbitratedResource resource) {
-    switch (lifecycle) {
-        case LifecycleObservation::kIdle:
-            return;
-        case LifecycleObservation::kRunning:
-            owners.active |= rodakos::ResourceBit(resource);
-            return;
-        case LifecycleObservation::kUnsettled:
-            break;
-    }
-    owners.unsettled = true;
-}
-
-template <typename Ota, typename Voice, typename Display, typename Camera>
-ObservedBusyOwners ObserveForegroundOwners(const Ota& ota, const Voice& voice,
-                                           const Display& display, const Camera& camera) {
-    ObservedBusyOwners owners;
-    if (ota.IsBusy()) {
-        owners.active |= rodakos::ResourceBit(rodakos::ArbitratedResource::kOtaUpdate);
-    }
-    AddVoiceObservation(owners, voice.ObserveResources());
-    AddStreamObservation(owners, display.ObserveLifecycle(),
-                         rodakos::ArbitratedResource::kRemoteDisplayStream);
-    AddStreamObservation(owners, camera.ObserveLifecycle(),
-                         rodakos::ArbitratedResource::kRemoteCameraStream);
-    return owners;
-}
-
-bool ShouldDeferObserved(rodakos::ResourceConsumer consumer, const ObservedBusyOwners& owners) {
-    return owners.unsettled || rodakos::ShouldDefer(consumer, owners.active);
-}
-
-// Takes no Appearance owner: its gate runs inside its own worker, which already reports busy.
-template <typename Ota, typename Voice, typename Display, typename Camera>
-bool AppearanceBusyGate(const Ota& ota, const Voice& voice, const Display& display,
-                        const Camera& camera) {
-    return ShouldDeferObserved(rodakos::ResourceConsumer::kAppearanceUpdate,
-                               ObserveForegroundOwners(ota, voice, display, camera));
-}
-
-template <typename Ota, typename Voice, typename Display, typename Camera, typename Appearance>
-bool InboxBusyGate(const Ota& ota, const Voice& voice, const Display& display,
-                   const Camera& camera, const Appearance& appearance) {
-    ObservedBusyOwners owners = ObserveForegroundOwners(ota, voice, display, camera);
-    if (appearance.IsBusy()) {
-        owners.active |= rodakos::ResourceBit(rodakos::ArbitratedResource::kAppearanceUpdate);
-    }
-    return ShouldDeferObserved(rodakos::ResourceConsumer::kInboxSync, owners);
-}
-// BUSY_GATE_OBSERVATION_END
-
-void WakeRemoteInput() {
-    lv_indev_t* indev = nullptr;
-    portENTER_CRITICAL(&g_touch_input.lock);
-    indev = g_touch_input.indev;
-    portEXIT_CRITICAL(&g_touch_input.lock);
-    if (indev != nullptr) lvgl_port_task_wake(LVGL_PORT_EVENT_TOUCH, indev);
-}
-
-void ApplyDeferredRemoteAction(void* user_data) {
-    std::unique_ptr<std::function<void()>> action(
-        static_cast<std::function<void()>*>(user_data));
-    (*action)();
-}
-
-rodakos::RemoteInputController g_remote_inputs({
-    .text = [](const std::string& kind, const std::string& value) {
-        const auto result = rodakos::ApplyRemoteTextInput(kind, value);
-        return rodakos::RemoteInputResult{result.accepted, result.reason};
-    },
-    .navigate = [](const std::string& action) {
-        return g_remote_navigation != nullptr &&
-            (action == "back" ? g_remote_navigation->Back() : g_remote_navigation->ReturnHome());
-    },
-    .defer_navigation = [](std::function<void()> action) {
-        auto pending = std::make_unique<std::function<void()>>(std::move(action));
-        if (lv_async_call(ApplyDeferredRemoteAction, pending.get()) != LV_RESULT_OK) return false;
-        pending.release();
-        return true;
-    },
-    .wake = WakeRemoteInput,
-});
 
 void CompleteSerialLaunch(void*, bool launched) {
     std::fprintf(stdout, "RODAK_APP_LAUNCH_COMPLETE {\"ok\":%s}\n",
                  launched ? "true" : "false");
     std::fflush(stdout);
-}
-
-void ResetTouchInputBridge(void* user_data) {
-    auto* touch = static_cast<TouchInputBridge*>(user_data);
-    if (touch == nullptr) return;
-    const bool remote_enabled = g_remote_inputs.IsEnabled();
-    portENTER_CRITICAL(&touch->lock);
-    const bool had_pressed_input = touch->pressed || touch->remote_pressed;
-    touch->pressed = false;
-    touch->remote_pressed = false;
-    touch->remote_active = remote_enabled;
-    touch->remote_control_enabled = remote_enabled;
-    touch->remote_text_target_available = false;
-    touch->release_samples = 0;
-    // Only an actual held contact needs the post-transition release gate.
-    touch->suppress_until_release = had_pressed_input;
-    touch->suppress_release_samples = 0;
-    portEXIT_CRITICAL(&touch->lock);
-    g_remote_inputs.ResetForPageTransition();
-}
-
-void HandleRemoteControlPayload(const rodakos::StreamLeasePtr& lease,
-                                const std::string& payload, DisplayControlReply reply) {
-    g_remote_inputs.Handle(lease, payload, std::move(reply));
-    const bool enabled = g_remote_inputs.IsEnabled();
-    portENTER_CRITICAL(&g_touch_input.lock);
-    g_touch_input.remote_control_enabled = enabled;
-    g_touch_input.remote_active = enabled;
-    if (!enabled) {
-        g_touch_input.remote_pressed = false;
-        g_touch_input.remote_text_target_available = false;
-        if (!g_touch_input.pressed) {
-            g_touch_input.suppress_until_release = false;
-            g_touch_input.suppress_release_samples = 0;
-        }
-    }
-    portEXIT_CRITICAL(&g_touch_input.lock);
-}
-
-void TouchReadCallback(lv_indev_t* indev, lv_indev_data_t* data) {
-    auto* touch = static_cast<TouchInputBridge*>(lv_indev_get_driver_data(indev));
-    if (touch == nullptr) {
-        data->state = LV_INDEV_STATE_RELEASED;
-        return;
-    }
-    g_remote_inputs.ProcessActions();
-    lv_obj_t* focused = rodakos::CurrentRemoteTextareaTarget();
-    const bool focused_textarea = focused != nullptr && lv_obj_check_type(focused, &lv_textarea_class);
-    bool cancelled_remote_gesture = false;
-    // This runs on every LVGL input read. A lambda that captures several references does
-    // not fit in std::function's local buffer, so each read would allocate on the heap, and
-    // a failed allocation throws std::bad_alloc in the LVGL task and aborts. One pointer
-    // fits in the local buffer, so the callback holds only a pointer to this frame.
-    struct ReadFrame {
-        TouchInputBridge* touch;
-        lv_indev_t* indev;
-        lv_indev_data_t* data;
-        bool focused_textarea;
-        bool* cancelled_remote_gesture;
-    } frame{touch, indev, data, focused_textarea, &cancelled_remote_gesture};
-    // The production controller performs the final lease/grant admission around
-    // this LVGL input delivery; a cached global enable flag is never authority.
-    g_remote_inputs.ReadPointer([frame = &frame](const rodakos::RemotePointerSample& remote) {
-        TouchInputBridge* touch = frame->touch;
-        lv_indev_data_t* data = frame->data;
-        const bool focused_textarea = frame->focused_textarea;
-        portENTER_CRITICAL(&touch->lock);
-        const bool pressed = touch->pressed;
-        const lv_point_t point = touch->point;
-        touch->remote_pressed = remote.pressed;
-        touch->remote_point = {static_cast<lv_coord_t>(remote.x), static_cast<lv_coord_t>(remote.y)};
-        touch->remote_active = remote.enabled;
-        touch->remote_control_enabled = remote.enabled;
-        touch->remote_text_target_available = remote.enabled && focused_textarea;
-        portEXIT_CRITICAL(&touch->lock);
-        if (touch->remote_indicator != nullptr) {
-            if (remote.enabled) lv_obj_clear_flag(touch->remote_indicator, LV_OBJ_FLAG_HIDDEN);
-            else lv_obj_add_flag(touch->remote_indicator, LV_OBJ_FLAG_HIDDEN);
-        }
-        const lv_point_t remote_point{static_cast<lv_coord_t>(remote.x), static_cast<lv_coord_t>(remote.y)};
-        if (touch->pointer_state.Read(pressed, point, remote.pressed, remote_point, *data,
-                                      remote.cancel_generation)) {
-            lv_indev_reset(frame->indev, nullptr);
-            *frame->cancelled_remote_gesture = true;
-        }
-    });
-    // A cancellation releases prev_state before an already queued replacement
-    // press is read; ordinary down/move/up still get separate input cycles.
-    data->continue_reading = cancelled_remote_gesture;
-}
-
-void TouchPollTask(void* arg) {
-    auto* touch = static_cast<TouchInputBridge*>(arg);
-    TickType_t last_wake = xTaskGetTickCount();
-    const TickType_t period = pdMS_TO_TICKS(20);
-
-    while (touch->running) {
-        esp_err_t ret = ESP_OK;
-        {
-            rodakos::I2cBusAccessLock i2c_lock;
-            ret = esp_lcd_touch_read_data(touch->handle);
-        }
-        bool pressed = false;
-        uint8_t point_count = 0;
-        uint16_t x = 0;
-        uint16_t y = 0;
-
-        if (ret == ESP_OK) {
-            esp_lcd_touch_point_data_t point_data[1] = {};
-            ret = esp_lcd_touch_get_data(touch->handle, point_data, &point_count, 1);
-            if (ret == ESP_OK && point_count > 0) {
-                pressed = true;
-                x = point_data[0].x;
-                y = point_data[0].y;
-            }
-        }
-
-        bool reported_pressed = false;
-        bool changed = false;
-        bool local_pressed_now = false;
-        lv_indev_t* indev = nullptr;
-        uint32_t error_count = 0;
-
-        portENTER_CRITICAL(&touch->lock);
-        indev = touch->indev;
-        if (ret == ESP_OK) {
-            touch->consecutive_errors = 0;
-            if (touch->suppress_until_release) {
-                touch->pressed = false;
-                touch->release_samples = 0;
-                if (pressed) {
-                    local_pressed_now = true;
-                    touch->remote_pressed = false;
-                    touch->suppress_release_samples = 0;
-                } else {
-                    if (touch->suppress_release_samples < 2) {
-                        touch->suppress_release_samples++;
-                    }
-                    if (touch->suppress_release_samples >= 2) {
-                        touch->suppress_until_release = false;
-                    }
-                }
-            } else if (pressed) {
-                local_pressed_now = true;
-                touch->remote_pressed = false;
-                touch->release_samples = 0;
-                changed = !touch->pressed || touch->point.x != x || touch->point.y != y;
-                touch->pressed = true;
-                touch->point.x = x;
-                touch->point.y = y;
-            } else {
-                if (touch->pressed && touch->release_samples < 2) {
-                    touch->release_samples++;
-                }
-                if (touch->pressed && touch->release_samples >= 2) {
-                    touch->pressed = false;
-                    changed = true;
-                }
-            }
-            reported_pressed = touch->pressed;
-        } else {
-            touch->consecutive_errors++;
-            error_count = touch->consecutive_errors;
-            if (touch->consecutive_errors >= 3) {
-                changed = touch->pressed;
-                touch->pressed = false;
-                touch->release_samples = 0;
-                touch->suppress_until_release = false;
-                touch->suppress_release_samples = 0;
-            }
-            reported_pressed = touch->pressed;
-        }
-        portEXIT_CRITICAL(&touch->lock);
-        if (local_pressed_now) {
-            g_remote_inputs.OnLocalTouch();
-        }
-
-        if (ret != ESP_OK && (error_count == 1 || (error_count % 50) == 0)) {
-            ESP_LOGW(TAG, "Touch read failed (%s), count=%" PRIu32, esp_err_to_name(ret), error_count);
-        }
-        if (changed && indev != nullptr) {
-            if (reported_pressed) {
-                touch->press_log_count++;
-                if (touch->press_log_count <= 8 || (touch->press_log_count % 25) == 0) {
-                    ESP_LOGI(TAG, "Touch pressed: x=%u y=%u", static_cast<unsigned>(x), static_cast<unsigned>(y));
-                }
-            } else {
-                ESP_LOGI(TAG, "Touch released");
-            }
-            lvgl_port_task_wake(LVGL_PORT_EVENT_TOUCH, indev);
-        }
-        touch->poll_count++;
-        if ((touch->poll_count % 750) == 0) {
-            ESP_LOGI(TAG, "Touch poll alive: ret=%s points=%u pressed=%d errors=%" PRIu32,
-                     esp_err_to_name(ret), static_cast<unsigned>(point_count),
-                     reported_pressed ? 1 : 0, error_count);
-        }
-
-        vTaskDelayUntil(&last_wake, period);
-    }
-
-    // Unreachable today: nothing clears `running` after the task starts. A real stop entry must
-    // use the task retirement path, because self-delete allocates an internal cleanup task.
-    vTaskDeleteWithCaps(nullptr);
-}
-
-lv_indev_t* InitTouchInput(lv_display_t* disp) {
-    void* touch_handle = nullptr;
-    esp_err_t ret = esp_board_manager_get_device_handle("lcd_touch", &touch_handle);
-    if (ret != ESP_OK || touch_handle == nullptr) {
-        ESP_LOGW(TAG, "Touch device not available: %s", esp_err_to_name(ret));
-        return nullptr;
-    }
-
-    auto* touch_handles = static_cast<dev_lcd_touch_handles_t*>(touch_handle);
-    if (touch_handles->touch_handle == nullptr) {
-        ESP_LOGW(TAG, "Touch driver handle is NULL");
-        return nullptr;
-    }
-
-    g_touch_input.handle = touch_handles->touch_handle;
-    g_touch_input.running = true;
-
-    if (!lvgl_port_lock(1000)) {
-        ESP_LOGW(TAG, "Failed to lock LVGL for touch input registration");
-        g_touch_input.running = false;
-        return nullptr;
-    }
-
-    lv_indev_t* indev = lv_indev_create();
-    if (indev != nullptr) {
-        lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
-        lv_indev_set_read_cb(indev, TouchReadCallback);
-        lv_indev_set_disp(indev, disp);
-        lv_indev_set_driver_data(indev, &g_touch_input);
-        g_touch_input.indev = indev;
-    }
-    lvgl_port_unlock();
-
-    if (indev == nullptr) {
-        ESP_LOGW(TAG, "Failed to create LVGL touch input device");
-        g_touch_input.running = false;
-        return nullptr;
-    }
-
-    // The poll path never touches flash or NVS, and the I2C ISR is not IRAM-safe, so the
-    // permanent stack can live in PSRAM and leave internal SRAM to DMA and network tasks.
-#if CONFIG_SOC_CPU_CORES_NUM > 1
-    const BaseType_t task_ret = xTaskCreatePinnedToCoreWithCaps(
-        TouchPollTask, "touch_poll", 4096, &g_touch_input, 2, &g_touch_input.task, 0,
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-#else
-    const BaseType_t task_ret = xTaskCreateWithCaps(
-        TouchPollTask, "touch_poll", 4096, &g_touch_input, 2, &g_touch_input.task,
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-#endif
-    if (task_ret != pdPASS) {
-        ESP_LOGW(TAG, "Failed to start touch polling task");
-        g_touch_input.running = false;
-        g_touch_input.indev = nullptr;
-        return nullptr;
-    }
-
-    ESP_LOGI(TAG, "Touch input registered with cached polling");
-    return indev;
 }
 
 // ESP-IDF creates a 16-byte vector descriptor the first time it uses a CPU interrupt line, and
@@ -666,13 +263,11 @@ extern "C" void app_main(void) {
         return;
     }
 
-    lv_indev_t* touch_indev = InitTouchInput(disp);
-    ui.SetPrimaryInput(touch_indev);
-    ui.SetInputResetCallback(ResetTouchInputBridge, &g_touch_input);
-    ui.SetPhysicalInputCallback([](void* data) {
-        (void)data;
-        return !g_remote_inputs.IsEnabled();
-    }, &g_touch_input);
+    static rodakos::InputRouter input_router;
+    if (input_router.InitTouchInput(disp) != nullptr) {
+        ESP_LOGI(TAG, "Touch input registered with cached polling");
+    }
+    input_router.BindUi(ui);
 
     ESP_LOGI(TAG, "LVGL port initialized");
 
@@ -792,11 +387,11 @@ extern "C" void app_main(void) {
         },
         // 会话建立要等网络，放到 wake_notify 任务上做，MQTT 线程只排队。
         .queue_immediate = [](uint32_t ticket) {
-            return voice_audio_frontend.QueueDiagnosticCommand(
+            return voice_audio_frontend.SubmitAnnounceWork(
                 [ticket] { announce_admission.RunImmediate(ticket); });
         },
         .queue_deferred = [](uint32_t ticket) {
-            return voice_audio_frontend.QueueDiagnosticCommand(
+            return voice_audio_frontend.SubmitAnnounceWork(
                 [ticket] { announce_admission.RunDeferred(ticket); });
         },
         .arm_timer = [](uint32_t delay_ms) {
@@ -817,42 +412,10 @@ extern "C" void app_main(void) {
         wifi, device_cloud_config_service,
         []() { unified_mqtt_service.RequestCredentialRefresh(); },
         [](const std::string& command) {
-            if (command.rfind("aec_", 0) == 0) {
-                return rodakos::HandleVoiceAecDiagnosticCommand(voice_audio_frontend, command);
-            }
-            if (command == "audio_replay") {
-                return voice_audio_frontend.ReplayDiagnosticAudio();
-            }
-            if (command == "audio_live") {
-                voice_audio_frontend.ClearDiagnosticAudio();
-                ESP_LOGI(TAG, "USB diagnostic injection disabled; using physical microphones");
-                return true;
-            }
-            if (command.rfind("wake_eval ", 0) == 0) {
-                // A command override rebuilds the MultiNet graph; keep that off the serial task.
-                return voice_audio_frontend.QueueDiagnosticCommand([arguments = command.substr(10)]() {
-                    voice_audio_frontend.StartWakeEvaluation(arguments);
-                });
-            }
-            if (command.rfind("wake_echo ", 0) == 0) {
-                return rodakos::StartWakeEchoDiagnostic(audio_output_service, command.substr(10));
-            }
-            if (command == "wake") {
-                return voice_audio_frontend.QueueDiagnosticCommand([]() {
-                    if (voice_assistant_service.GetPhaseSnapshot() ==
-                            rodakos::VoiceAssistantPhase::kSpeaking ||
-                        voice_audio_frontend.ArmDiagnosticAudio()) {
-                        voice_wake_service.NotifyWakeWordDetected("USB simulated wake");
-                    }
-                });
-            }
-            if (command == "stop") {
-                return voice_audio_frontend.QueueDiagnosticCommand([]() {
-                    voice_assistant_service.StopInteraction();
-                    voice_audio_frontend.ClearDiagnosticAudio();
-                });
-            }
-            return voice_audio_frontend.LoadDiagnosticAudio(command);
+            return rodakos::HandleVoiceSerialDiagnosticCommand(
+                {voice_audio_frontend, audio_output_service, voice_assistant_service,
+                 voice_wake_service},
+                command);
         });
     static rodakos::WakeOnLanService wake_on_lan_service(wifi);
     if (!rodakos::SerialProvisioningService::RecoverPendingTransaction(
@@ -903,14 +466,15 @@ extern "C" void app_main(void) {
     EXT_RAM_BSS_ATTR static rodakos::WebRtcDisplayService web_rtc_display_service(&display_service);
     unified_mqtt_service.SetWebRtcDisplayService(&web_rtc_display_service);
     appearance_service.SetBusyGate([]() {
-        return AppearanceBusyGate(ota_update_service, voice_assistant_service,
-                                  web_rtc_display_service, web_rtc_camera_service);
+        return rodakos::AppearanceBusyGate(ota_update_service, voice_assistant_service,
+                                           web_rtc_display_service, web_rtc_camera_service);
     });
     // 消息中心同步只要很小的 TLS 连接，但同样让出内部 SRAM 和 DMA 给语音、视频流和 OTA。
     EXT_RAM_BSS_ATTR static rodakos::InboxService inbox_service(device_cloud_config_service);
     inbox_service.SetBusyGate([]() {
-        return InboxBusyGate(ota_update_service, voice_assistant_service,
-                             web_rtc_display_service, web_rtc_camera_service, appearance_service);
+        return rodakos::InboxBusyGate(ota_update_service, voice_assistant_service,
+                                      web_rtc_display_service, web_rtc_camera_service,
+                                      appearance_service);
     });
     // devices/<key>/inbox/changed (AIoT contract section 7.6) and each successful connect only
     // wake the inbox task, so they run on the MQTT worker without network or storage work.
@@ -929,85 +493,20 @@ extern "C" void app_main(void) {
     ESP_LOGI(TAG, "WebRTC display service ready - starts on MQTT display.stream.start");
 
 #ifdef RODAKOS_RELEASE_TESTS
-    static rodakos::VoiceLifecycleDiagnostic voice_lifecycle_diagnostic({
-        .busy_reason = [](void*) -> const char* {
-            if (ota_update_service.IsBusy()) return "ota_busy";
-            if (camera_service.GetState().preview_running || web_rtc_camera_service.IsRunning())
-                return "camera_busy";
-            if (web_rtc_display_service.IsRunning()) return "display_busy";
-            const auto recording = recording_service.GetState().status;
-            if (recording == rodakos::RecordingStatus::kStarting ||
-                recording == rodakos::RecordingStatus::kRecording ||
-                recording == rodakos::RecordingStatus::kStopping) return "recording_busy";
-            if (audio_service.IsBusy()) return "music_busy";
-            const auto focus = audio_focus_service.GetState();
-            if (focus.active && focus.owner != "voice-assistant") return "audio_focus_busy";
-            // An active assistant session is the intended three-task test target.
-            return nullptr;
-        },
-        .snapshot = [](void*) {
-            rodakos::VoiceLifecycleSnapshot snapshot;
-            snapshot.tasks.assistant = xTaskGetHandle("assistant_io") != nullptr;
-            snapshot.tasks.capture = xTaskGetHandle("voice_frontend") != nullptr;
-            snapshot.tasks.supervisor = xTaskGetHandle("voice_wake") != nullptr;
-            const auto assistant = voice_assistant_service.GetState();
-            snapshot.assistant_stopping = assistant.stopping;
-            using DiagnosticPhase = rodakos::VoiceLifecycleAssistantPhase;
-            switch (assistant.phase) {
-                case rodakos::VoiceAssistantPhase::kIdle: snapshot.assistant_phase = DiagnosticPhase::kIdle; break;
-                case rodakos::VoiceAssistantPhase::kConnecting: snapshot.assistant_phase = DiagnosticPhase::kConnecting; break;
-                case rodakos::VoiceAssistantPhase::kListening: snapshot.assistant_phase = DiagnosticPhase::kListening; break;
-                case rodakos::VoiceAssistantPhase::kSpeaking: snapshot.assistant_phase = DiagnosticPhase::kSpeaking; break;
-                case rodakos::VoiceAssistantPhase::kError: snapshot.assistant_phase = DiagnosticPhase::kError; break;
-            }
-            snapshot.uptime_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
-            snapshot.internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-            snapshot.internal_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-            snapshot.internal_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-            snapshot.psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            snapshot.psram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            return snapshot;
-        },
-        .wake_state = [](void*) {
-            const auto state = voice_wake_service.GetState();
-            return rodakos::VoiceLifecycleWakeState{state.enabled, state.listening};
-        },
-        .deinit = [](void*) { voice_wake_service.Deinit(); },
-        .restart = [](void*) { return voice_wake_service.Start(); },
-        .emit = rodakos::PrintVoiceLifecycleEvent
+    rodakos::InstallReleaseTestDiagnostics({
+        ota_update_service,
+        camera_service,
+        web_rtc_camera_service,
+        web_rtc_display_service,
+        recording_service,
+        audio_service,
+        audio_focus_service,
+        voice_assistant_service,
+        voice_wake_service,
+        unified_mqtt_service,
+        lan_onboarding_service,
+        serial_provisioning_service,
     });
-    serial_provisioning_service.SetVoiceLifecycleDiagnostic(&voice_lifecycle_diagnostic);
-    serial_provisioning_service.SetMqttDropCallback(
-        []() { return unified_mqtt_service.DropTransportForTest(); });
-    // 硬件验收：discover / connect <index> / manual <ipv4> <port> / cancel / status
-    serial_provisioning_service.SetLanOnboardingTestCallback([](const std::string& command) {
-        if (command == "discover") return lan_onboarding_service.StartDiscovery();
-        if (command == "cancel") {
-            lan_onboarding_service.Cancel();
-            return true;
-        }
-        const auto snapshot = lan_onboarding_service.Snapshot();
-        if (command == "status") {
-            ESP_LOGI(TAG, "LAN onboarding status: phase=%d servers=%u code=%s message=%s",
-                     static_cast<int>(snapshot.phase), static_cast<unsigned>(snapshot.servers.size()),
-                     snapshot.code.c_str(), snapshot.message.c_str());
-            return true;
-        }
-        if (command.rfind("connect ", 0) == 0) {
-            const size_t index = std::strtoul(command.c_str() + 8, nullptr, 10);
-            return index < snapshot.servers.size() &&
-                lan_onboarding_service.Connect(snapshot.servers[index]);
-        }
-        if (command.rfind("manual ", 0) == 0) {
-            char address[48] = {};
-            unsigned port = 0;
-            return std::sscanf(command.c_str() + 7, "%47s %u", address, &port) == 2 &&
-                port > 0 && port < 65536 &&
-                lan_onboarding_service.ConnectManual(address, static_cast<uint16_t>(port));
-        }
-        return false;
-    });
-    ESP_LOGW(TAG, "RODAKOS_RELEASE_TESTS active: USB voice lifecycle diagnostic enabled");
 #endif
 
     static PhoneServices services;
@@ -1024,13 +523,24 @@ extern "C" void app_main(void) {
     services.SetMotion(&motion_service);
     services.SetButtons(&button_binding_service);
     services.SetAudioFocus(&audio_focus_service);
+    static rodakos::CloudBindingCoordinator cloud_binding_coordinator;
+    cloud_binding_coordinator.SetHooks({
+        .on_inbox_unbound = []() { inbox_service.OnBindingChanged(false); },
+        .on_inbox_bound = []() { inbox_service.OnBindingChanged(true); },
+        .on_appearance_forget = []() { appearance_service.ForgetPublisher(); },
+        .on_stop_camera_stream = []() { unified_mqtt_service.StopWebRtcCameraStream(); },
+        .on_stop_display_stream = []() { unified_mqtt_service.StopWebRtcDisplayStream(); },
+        .on_stop_voice = []() { voice_assistant_service.StopInteraction(); },
+        .on_stop_mqtt = []() { unified_mqtt_service.Stop(); },
+        .on_mqtt_reconnect = []() { unified_mqtt_service.ReconnectAfterCredentialChange(); },
+    });
     services.SetDeviceCloud(&device_cloud_config_service);
+    services.SetCloudBindingCoordinator(&cloud_binding_coordinator);
     // 首次接入只固定了服务器证书；凭据由现有的 status → token 流程取得，再通知 MQTT 重连
     lan_onboarding_service.SetCompletedCallback([]() {
         unified_mqtt_service.RequestCredentialRefresh();
     });
     services.SetLanOnboarding(&lan_onboarding_service);
-    services.SetSerialProvisioning(&serial_provisioning_service);
     services.SetVoiceAssistant(&voice_assistant_service);
     services.SetVoiceTurnProgress(&voice_assistant_service);
     services.SetVoiceWake(&voice_wake_service);
@@ -1044,19 +554,7 @@ extern "C" void app_main(void) {
     // Lock-free: the Shell and Messages read it on LVGL timers, and the WebRTC display Start
     // holds its own mutex while it waits for the LVGL lock.
     services.SetScreenShareProbe([]() { return display_service.IsCapturePublishing(); });
-    services.SetRemoteControlProbe([]() { return g_remote_inputs.IsEnabled(); });
-    services.SetDeviceCloudUnboundCallback([]() {
-        inbox_service.OnBindingChanged(false);
-        appearance_service.ForgetPublisher();
-        unified_mqtt_service.StopWebRtcCameraStream();
-        unified_mqtt_service.StopWebRtcDisplayStream();
-        voice_assistant_service.StopInteraction();
-        unified_mqtt_service.Stop();
-    });
-    services.SetDeviceCloudBoundCallback([]() {
-        inbox_service.OnBindingChanged(true);
-        unified_mqtt_service.ReconnectAfterCredentialChange();
-    });
+    services.SetRemoteControlProbe([]() { return input_router.IsRemoteControlEnabled(); });
 
     EXT_RAM_BSS_ATTR static PhoneSystem system(ui, services);
     // Runs on the LVGL task before the first frame of a display share is captured.
@@ -1070,18 +568,17 @@ extern "C" void app_main(void) {
         return system.navigation().RequestLaunch(requested_id, CompleteSerialLaunch);
     });
 
-    g_remote_navigation = &system.navigation();
-    unified_mqtt_service.SetWebRtcDisplayControlCallback(HandleRemoteControlPayload);
-    if (lvgl_port_lock(1000)) {
-        g_touch_input.remote_indicator = lv_label_create(lv_layer_top());
-        lv_label_set_text(g_touch_input.remote_indicator, "远程控制中");
-        // 默认 LVGL 字体只覆盖拉丁字符；使用组合字体渲染中文状态，避免显示五个缺字方框。
-        lv_obj_set_style_text_font(g_touch_input.remote_indicator, &phone_font_14, 0);
-        lv_obj_set_style_text_color(g_touch_input.remote_indicator, lv_color_hex(0xff4d4f), 0);
-        lv_obj_align(g_touch_input.remote_indicator, LV_ALIGN_TOP_MID, 0, 2);
-        lv_obj_add_flag(g_touch_input.remote_indicator, LV_OBJ_FLAG_HIDDEN);
-        lvgl_port_unlock();
-    }
+    input_router.AttachNavigation(&system.navigation());
+    input_router.SetRemoteIndicatorCallback(
+        [](void* ctx, bool visible) {
+            static_cast<PhoneSystem*>(ctx)->SetRemoteControlIndicatorVisible(visible);
+        },
+        &system);
+    unified_mqtt_service.SetWebRtcDisplayControlCallback(
+        [](const rodakos::StreamLeasePtr& lease, const std::string& payload,
+           rodakos::UnifiedMqttService::DisplayControlReply reply) {
+            input_router.HandleRemoteControlPayload(lease, payload, std::move(reply));
+        });
 
     boot_animation.Finish();
 
@@ -1151,7 +648,7 @@ extern "C" void app_main(void) {
     while (true) {
 #ifdef RODAKOS_RELEASE_TESTS
         // Outside all service/UI/serial locks, on the permanent internal-stack task.
-        voice_lifecycle_diagnostic.Pump();
+        rodakos::PumpReleaseTestDiagnostics();
 #endif
         rodakos::PumpTaskRetirements();
         ota_update_service.PumpInternalStackWork();

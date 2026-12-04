@@ -1,7 +1,7 @@
-// Compiles the BUSY_GATE_OBSERVATION block of main/main.cc against fake owners, so the gate
-// mapping that ships is the one under test. The fakes mirror the owner observation types and
+// Co-compiles main/phone_os/busy_gate_policy.h against fake owners, so the gate mapping that
+// ships in firmware is the one under test. The fakes mirror the owner observation types and
 // also offer the legacy getters, which count calls so a gate that falls back to them fails.
-#include "phone_os/resource_arbiter.h"
+#include "phone_os/busy_gate_policy.h"
 
 #include "test_framework.h"
 
@@ -32,7 +32,11 @@ void operator delete(void* block, std::size_t) noexcept { std::free(block); }
 
 namespace {
 
+using rodakos::AppearanceBusyGate;
 using rodakos::ArbitratedResource;
+using rodakos::InboxBusyGate;
+using rodakos::ObservedBusyOwners;
+using rodakos::ObserveForegroundOwners;
 using rodakos::ResourceBit;
 using rodakos::ResourceConsumer;
 using rodakos::ResourceMask;
@@ -116,8 +120,6 @@ struct FakeStream {
     }
 };
 
-#include "busy_gate_observation.inc"
-
 struct Owners {
     FakeFlagOwner ota;
     FakeVoice voice;
@@ -148,8 +150,8 @@ bool LegacyInboxGate(bool ota, bool focus, bool transport, bool recorder, bool d
     return ota || focus || transport || recorder || display || camera || appearance;
 }
 
-std::string ReadMainCc() {
-    std::ifstream file(BUSY_GATE_MAIN_CC);
+std::string ReadFile(const char* path) {
+    std::ifstream file(path);
     RODAK_CHECK(file.good());
     std::stringstream text;
     text << file.rdbuf();
@@ -350,18 +352,19 @@ RODAK_TEST("a gate polled across owner transitions never reports a busy owner as
     RODAK_CHECK_EQ(owners.LegacyReads(), 0);
 }
 
-RODAK_TEST("main.cc installs the observation gates in place of the legacy getters") {
-    const std::string text = ReadMainCc();
-    const std::string block =
-        Between(text, "// BUSY_GATE_OBSERVATION_BEGIN", "// BUSY_GATE_OBSERVATION_END");
+RODAK_TEST("main.cc installs the shared busy_gate_policy gates in place of the legacy getters") {
+    const std::string policy_text = ReadFile(BUSY_GATE_POLICY_HEADER);
     for (const char* forbidden : {"GetState", "IsRunning", "lock_guard", "unique_lock", "mutex",
                                   "std::function", "new ", "Wait", "Register", "GateFor"}) {
-        RODAK_CHECK(block.find(forbidden) == std::string::npos);
+        RODAK_CHECK(policy_text.find(forbidden) == std::string::npos);
     }
+
+    const std::string text = ReadFile(BUSY_GATE_MAIN_CC);
+    RODAK_CHECK(text.find("#include \"phone_os/busy_gate_policy.h\"") != std::string::npos);
 
     const std::string appearance_gate =
         Between(text, "appearance_service.SetBusyGate([]() {", "});");
-    RODAK_CHECK(appearance_gate.find("AppearanceBusyGate(ota_update_service, "
+    RODAK_CHECK(appearance_gate.find("rodakos::AppearanceBusyGate(ota_update_service, "
                                      "voice_assistant_service,") != std::string::npos);
     RODAK_CHECK(appearance_gate.find("web_rtc_display_service, web_rtc_camera_service);") !=
                 std::string::npos);
@@ -370,10 +373,11 @@ RODAK_TEST("main.cc installs the observation gates in place of the legacy getter
     RODAK_CHECK(appearance_gate.find("IsRunning") == std::string::npos);
 
     const std::string inbox_gate = Between(text, "inbox_service.SetBusyGate([]() {", "});");
-    RODAK_CHECK(inbox_gate.find("InboxBusyGate(ota_update_service, voice_assistant_service,") !=
+    RODAK_CHECK(inbox_gate.find("rodakos::InboxBusyGate(ota_update_service, "
+                                "voice_assistant_service,") != std::string::npos);
+    RODAK_CHECK(inbox_gate.find("web_rtc_display_service, web_rtc_camera_service,") !=
                 std::string::npos);
-    RODAK_CHECK(inbox_gate.find("web_rtc_display_service, web_rtc_camera_service, "
-                                "appearance_service);") != std::string::npos);
+    RODAK_CHECK(inbox_gate.find("appearance_service);") != std::string::npos);
     RODAK_CHECK(inbox_gate.find("GetState") == std::string::npos);
     RODAK_CHECK(inbox_gate.find("IsRunning") == std::string::npos);
 

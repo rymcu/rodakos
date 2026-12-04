@@ -1,4 +1,5 @@
 #include "apps/settings/settings_app.h"
+#include "phone_os/cloud_binding_coordinator.h"
 #include "phone_os/phone_app_context.h"
 #include "phone_os/phone_app_registry.h"
 #include "phone_os/phone_navigation.h"
@@ -22,10 +23,13 @@ struct Fixture {
     Settings settings;
     PhoneAppContext context{ui, navigation, registry, services, settings};
     rodakos::DeviceCloudConfigService cloud;
+    rodakos::CloudBindingCoordinator coordinator;
     WiFiAdapter wifi;
     SettingsApp app;
     bool destroyed = false;
+    unsigned inbox_bound_resets = 0;
     unsigned bound_notifications = 0;
+    std::vector<std::string> unbind_steps;
     Fixture() {
         cloud_ui_test::Reset();
         cloud_ui_test::task_create_ok = true;
@@ -33,8 +37,19 @@ struct Fixture {
         cloud_ui_test::config.aiot_registered = true;
         cloud_ui_test::config.aiot_activated = true;
         cloud_ui_test::state.code = rodakos::CloudDiagnosticCode::kCredentialsExpired;
-        services.SetDeviceCloud(&cloud); services.SetWiFi(&wifi);
-        services.SetDeviceCloudBoundCallback([&] { ++bound_notifications; });
+        coordinator.SetHooks({
+            .on_inbox_unbound = [&] { unbind_steps.push_back("inbox"); },
+            .on_inbox_bound = [&] { ++inbox_bound_resets; },
+            .on_appearance_forget = [&] { unbind_steps.push_back("appearance"); },
+            .on_stop_camera_stream = [&] { unbind_steps.push_back("camera"); },
+            .on_stop_display_stream = [&] { unbind_steps.push_back("display"); },
+            .on_stop_voice = [&] { unbind_steps.push_back("voice"); },
+            .on_stop_mqtt = [&] { unbind_steps.push_back("mqtt"); },
+            .on_mqtt_reconnect = [&] { ++bound_notifications; },
+        });
+        services.SetDeviceCloud(&cloud);
+        services.SetCloudBindingCoordinator(&coordinator);
+        services.SetWiFi(&wifi);
         ui.SetThemeName("dark");
         RODAK_CHECK(app.OnCreate(context)); Pump();
         app.ShowPage(SettingsPage::kDeviceCloud); Pump();
@@ -88,24 +103,27 @@ RODAK_TEST("A rejected credential refresh keeps the binding and never displays r
     RODAK_CHECK_EQ(std::string(lv_label_get_text(f.app.cloud_pairing_button_label_)), "详情");
 }
 
-RODAK_TEST("Settings destruction ignores delayed cloud completion without changing the voice lifecycle") {
+RODAK_TEST("Settings destruction ignores delayed UI callback while background bound transition still runs") {
     Fixture f;
     f.app.RefreshDeviceCloud();
     f.app.OnDestroy(); f.destroyed = true;
     cloud_ui_test::config.has_aiot_config = true;
     cloud_ui_test::RunTask(); Pump();
-    RODAK_CHECK_EQ(f.bound_notifications, 0U);
+    RODAK_CHECK_EQ(f.inbox_bound_resets, 1U);
+    RODAK_CHECK_EQ(f.bound_notifications, 1U);
     RODAK_CHECK_EQ(cloud_ui_test::unbinds, 0U);
+    RODAK_CHECK_FALSE(f.coordinator.IsOperationInProgress());
 }
 
-RODAK_TEST("A stale refresh generation cannot publish a callback or clear the current operation") {
+RODAK_TEST("A stale refresh generation ignores UI update while background transition still runs") {
     Fixture f;
     f.app.RefreshDeviceCloud();
     f.app.cloud_refresh_guard_->refresh_generation.fetch_add(1);
     cloud_ui_test::config.has_aiot_config = true;
     cloud_ui_test::RunTask(); Pump();
-    RODAK_CHECK_EQ(f.bound_notifications, 0U);
+    RODAK_CHECK_EQ(f.bound_notifications, 1U);
     RODAK_CHECK(f.app.cloud_refresh_guard_->refresh_in_progress.load());
+    RODAK_CHECK_FALSE(f.coordinator.IsOperationInProgress());
 }
 
 RODAK_TEST("Settings refresh task allocation failure immediately leaves retry available") {
@@ -156,11 +174,17 @@ RODAK_TEST("Lost refresh callback is recovered by the UI timer and a later retry
     RODAK_CHECK_EQ(std::string(lv_label_get_text(f.app.cloud_status_label_)), "未收到连接结果");
     RODAK_CHECK_EQ(std::string(lv_label_get_text(f.app.cloud_guide_label_)), "请稍后点「重试」。");
     RODAK_CHECK(cloud_ui_test::state.code == rodakos::CloudDiagnosticCode::kReady);
-    RODAK_CHECK_EQ(f.bound_notifications, 0U);
+    // Background transition ran even though LVGL lock timed out and UI callback was lost.
+    RODAK_CHECK_EQ(f.bound_notifications, 1U);
+    RODAK_CHECK_EQ(f.inbox_bound_resets, 1U);
     lv_test_wait(4050); Pump();
     RODAK_CHECK_EQ(cloud_ui_test::refreshes, 1U);
+    // Retrying for the same already-bound identity reconnects MQTT without wiping Inbox again.
+    cloud_ui_test::next_refresh_transition = {
+        rodakos::CloudBindingTransitionKind::kBoundSameIdentityRefresh, 2u, 0u};
     f.app.RefreshDeviceCloud(); cloud_ui_test::RunTask(); Pump();
-    RODAK_CHECK_EQ(f.bound_notifications, 1U);
+    RODAK_CHECK_EQ(f.bound_notifications, 2U);
+    RODAK_CHECK_EQ(f.inbox_bound_resets, 1U);
     RODAK_CHECK_EQ(std::string(lv_label_get_text(f.app.cloud_pairing_button_label_)), "详情");
 }
 
@@ -264,4 +288,34 @@ RODAK_TEST("A page requested by another app opens first and back returns to that
     }
     cloud_ui_test::RunTask();
     lv_test_wait(1850); Pump(); lv_obj_clean(lv_screen_active());
+}
+
+RODAK_TEST("Unbind completes six-step system teardown off UI thread even if Settings exits or cleanup fails") {
+    Fixture f;
+    f.app.UnbindDeviceCloud();
+    // Leaving and re-entering Settings while unbind is in flight cannot spawn a second task.
+    f.app.OnDestroy();
+    f.destroyed = true;
+    {
+        SettingsApp reopened;
+        RODAK_CHECK(reopened.OnCreate(f.context)); Pump();
+        reopened.ShowPage(SettingsPage::kDeviceCloud); Pump();
+        reopened.UnbindDeviceCloud();
+        reopened.OnDestroy();
+    }
+    // Simulate server-acknowledged unbind whose local cleanup returned false.
+    cloud_ui_test::unbind_ok = false;
+    cloud_ui_test::next_unbind_transition = {
+        rodakos::CloudBindingTransitionKind::kUnbound, 5u, 2u};
+    cloud_ui_test::ui_lock_available = false;
+    cloud_ui_test::RunTask();
+    cloud_ui_test::ui_lock_available = true;
+    Pump();
+
+    RODAK_CHECK_EQ(cloud_ui_test::unbinds, 1U);
+    RODAK_CHECK_FALSE(f.coordinator.IsOperationInProgress());
+    const std::vector<std::string> expected = {
+        "inbox", "appearance", "camera", "display", "voice", "mqtt",
+    };
+    RODAK_CHECK(f.unbind_steps == expected);
 }

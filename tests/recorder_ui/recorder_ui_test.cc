@@ -9,10 +9,12 @@
 #include "stdio_faults.h"
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -555,4 +557,64 @@ RODAK_TEST("recording file names map to Chinese dates; other names are kept") {
     }
     RODAK_CHECK(dated);
     RODAK_CHECK(boot);
+}
+
+RODAK_TEST("speaker test tone enforces atomic single flight and recovers after task or write failure") {
+    Fixture f;
+    f.Create();
+    f.output.configured_volume = 60;
+
+    // Task creation failure must release the claim so the next click can retry.
+    audio_host::fail_task_creation = true;
+    lv_obj_send_event(f.app.tone_button_, LV_EVENT_CLICKED, nullptr);
+    RODAK_CHECK_EQ(f.output.open_calls.load(), 0u);
+    audio_host::fail_task_creation = false;
+
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool entered = false;
+    bool release = false;
+    f.output.fail_write = true;
+    f.output.open_hook = [&] {
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        entered = true;
+        gate_cv.notify_all();
+        gate_cv.wait(lock, [&] { return release; });
+    };
+
+    // Repeated clicks while active must launch only one tone task.
+    lv_obj_send_event(f.app.tone_button_, LV_EVENT_CLICKED, nullptr);
+    {
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        RODAK_CHECK(gate_cv.wait_for(lock, std::chrono::seconds(2), [&] { return entered; }));
+    }
+    lv_obj_send_event(f.app.tone_button_, LV_EVENT_CLICKED, nullptr);
+    lv_obj_send_event(f.app.tone_button_, LV_EVENT_CLICKED, nullptr);
+    RODAK_CHECK_EQ(f.output.open_calls.load(), 1u);
+
+    // Exiting and re-entering Recorder while the tone runs keeps single-flight intact.
+    f.app.OnDestroy();
+    f.created = false;
+    f.Create();
+    lv_obj_send_event(f.app.tone_button_, LV_EVENT_CLICKED, nullptr);
+    RODAK_CHECK_EQ(f.output.open_calls.load(), 1u);
+
+    {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        release = true;
+        gate_cv.notify_all();
+    }
+    audio_host::JoinTasks();
+    RODAK_CHECK_EQ(f.output.close_calls.load(), 1u);
+    RODAK_CHECK_EQ(f.output.volume(), 60);
+
+    // After a write failure completes, the next click runs a fresh tone cleanly.
+    f.output.open_hook = {};
+    f.output.fail_write = false;
+    lv_obj_send_event(f.app.tone_button_, LV_EVENT_CLICKED, nullptr);
+    audio_host::JoinTasks();
+    RODAK_CHECK_EQ(f.output.open_calls.load(), 2u);
+    RODAK_CHECK_EQ(f.output.close_calls.load(), 2u);
+    RODAK_CHECK_FALSE(f.output.written.empty());
+    RODAK_CHECK_EQ(f.output.volume(), 60);
 }

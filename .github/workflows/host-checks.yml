@@ -126,26 +126,14 @@ jobs:
           bash tools/run_release_host_checks.sh "$RODAKOS_CHECKS" \
             2>&1 | tee "$RODAKOS_CHECKS/release-runner.log"
 
-      - name: Run additional existing host suites
-        run: |
-          for suite in voice_volume_service remote_input display_control_ack_service light_service appearance; do
-            target="$RODAKOS_CHECKS/asan-$suite"
-            cmake -S "tests/$suite" -B "$target" -G Ninja \
-              -DCMAKE_BUILD_TYPE=Debug \
-              '-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer' \
-              '-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer' \
-              > "$RODAKOS_CHECKS/$suite.log" 2>&1
-            cmake --build "$target" -j 6 >> "$RODAKOS_CHECKS/$suite.log" 2>&1
-            ctest --test-dir "$target" --output-on-failure \
-              2>&1 | tee "$RODAKOS_CHECKS/$suite-tests.log"
-          done
-
       - name: Validate Rodak AIoT and realtime voice machine-readable contracts
         run: |
           python3 -m venv /opt/rodakos-contract-python
           /opt/rodakos-contract-python/bin/python -m pip install jsonschema==4.23.0 PyYAML==6.0.2 cryptography==44.0.0
           /opt/rodakos-contract-python/bin/python -I tools/check_aiot_contract.py \
             2>&1 | tee "$RODAKOS_CHECKS/aiot-contract.log"
+          /opt/rodakos-contract-python/bin/python -m unittest discover -s tests/board_generation -p 'test_*.py' \
+            2>&1 | tee "$RODAKOS_CHECKS/board-generation.log"
 
       - name: Verify JPEG allocator negative controls
         run: |

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(rodakos_ota_security_tests LANGUAGES CXX)
+project(rodakos_ota_security_tests LANGUAGES C CXX)
 enable_testing()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
@@ -34,3 +34,31 @@ target_compile_options(recovery_tests PRIVATE -Wall -Wextra -Wpedantic)
 target_link_options(recovery_tests PRIVATE -Wl,--wrap=fopen)
 target_link_libraries(recovery_tests PRIVATE "${MBEDCRYPTO_LIBRARY}")
 add_test(NAME recovery_state_machine COMMAND recovery_tests)
+
+find_package(Threads REQUIRED)
+set(RODAK_MAIN "${CMAKE_CURRENT_SOURCE_DIR}/../../main")
+set(REPORT_SHIMS "${CMAKE_CURRENT_BINARY_DIR}/report_shims")
+foreach(SHIM IN ITEMS
+    esp_app_desc.h esp_cpu.h esp_err.h esp_heap_caps.h esp_http_client.h
+    esp_image_format.h esp_log.h esp_memory_utils.h esp_ota_ops.h
+    esp_partition.h esp_system.h nvs.h nvs_flash.h
+    freertos/FreeRTOS.h freertos/task.h freertos/timers.h)
+    file(WRITE "${REPORT_SHIMS}/${SHIM}" "#pragma once\n#include \"ota_report_host.h\"\n")
+endforeach()
+add_executable(ota_report_service_tests
+    ../app_model/test_main.cc
+    ota_report_service_test.cc
+    report_fakes/ota_report_host.cc
+    ../app_model/third_party/cjson/cJSON.c
+    "${RODAK_MAIN}/phone_os/ota_update_service.cc"
+    "${OTA}/rodak_ota_state.cc"
+    "${OTA}/rodak_ota_signature.cc"
+    "${OTA}/rodak_ota_signature_format.cc"
+    "${OTA}/rodak_release_fault.cc")
+target_include_directories(ota_report_service_tests BEFORE PRIVATE
+    report_fakes "${REPORT_SHIMS}" ../app_model ../app_model/third_party/cjson
+    "${RODAK_MAIN}" "${OTA}/include" "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(ota_report_service_tests PRIVATE cxx_std_20)
+target_compile_options(ota_report_service_tests PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(ota_report_service_tests PRIVATE "${MBEDCRYPTO_LIBRARY}" Threads::Threads)
+add_test(NAME ota_report_service COMMAND ota_report_service_tests)

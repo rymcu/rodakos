@@ -121,6 +121,10 @@ void PhoneSystem::HidePrivateContentNow() {
     }
 }
 
+void PhoneSystem::SetRemoteControlIndicatorVisible(bool visible) {
+    shell_.SetRemoteControlIndicatorVisible(visible);
+}
+
 bool PhoneSystem::Lock() {
     return shell_.Lock();
 }

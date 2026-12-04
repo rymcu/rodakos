@@ -326,6 +326,9 @@ void InboxService::SyncOnce() {
     uint32_t epoch = 0;
     if (!LoadCloud(config, epoch)) {
         MutexLock lock(mutex_);
+        // A binding transition advanced binding_epoch_ while LoadCloud was running; keep the
+        // newer epoch's sync_requested_ and wake schedule intact.
+        if (epoch != binding_epoch_) return;
         sync_requested_ = false;
         // Without an identity there is nothing to fetch until a bind change or a request.
         next_sync_not_before_us_ = esp_timer_get_time() + kPollIntervalUs;

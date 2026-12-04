@@ -108,7 +108,7 @@ RODAK_TEST("Wake evaluation replaces microphone input after the lead and never o
     RODAK_CHECK(fixture.Listen());
     RODAK_CHECK(fixture.Load(kChunk, 1234));
     RODAK_CHECK(fixture.frontend.StartWakeEvaluation("250 20"));
-    RODAK_CHECK(fixture.frontend.wake_evaluation_active_);
+    RODAK_CHECK(fixture.frontend.wake_evaluator_.active());
     RODAK_CHECK(DetectionThreshold() > 0.249F && DetectionThreshold() < 0.251F);
 
     fixture.Feed(1);
@@ -124,7 +124,7 @@ RODAK_TEST("Wake evaluation replaces microphone input after the lead and never o
     SetDetection(true);
     SetDetectionProbability(0.42F);
     fixture.Feed(1);
-    RODAK_CHECK_EQ(fixture.frontend.wake_evaluation_detections_, 1U);
+    RODAK_CHECK_EQ(fixture.frontend.wake_evaluator_.detections(), 1U);
     RODAK_CHECK_FALSE(fixture.woke);
     RODAK_CHECK_EQ(fixture.frontend.mode_, VoiceAudioFrontend::Mode::kWakeOnly);
     RODAK_CHECK_FALSE(fixture.frontend.wake_notification_pending_);
@@ -140,9 +140,9 @@ RODAK_TEST("Wake evaluation restores threshold and stops after the tail") {
     const size_t cleans = CleanCount();
     // One chunk of audio, then 1500 ms of tail at 16 kHz.
     fixture.Feed(1 + (1500 * 16 + kChunk - 1) / kChunk);
-    RODAK_CHECK_FALSE(fixture.frontend.wake_evaluation_active_);
-    RODAK_CHECK_FALSE(fixture.frontend.diagnostic_audio_active_);
-    RODAK_CHECK(fixture.frontend.wake_evaluation_timeouts_ > 0U);
+    RODAK_CHECK_FALSE(fixture.frontend.wake_evaluator_.active());
+    RODAK_CHECK_FALSE(fixture.frontend.diagnostic_audio_.active());
+    RODAK_CHECK(fixture.frontend.wake_evaluator_.timeouts() > 0U);
     RODAK_CHECK(CleanCount() > cleans);
     RODAK_CHECK(DetectionThreshold() > 0.139F && DetectionThreshold() < 0.141F);
     RODAK_CHECK_FALSE(fixture.woke);
@@ -162,7 +162,7 @@ RODAK_TEST("Wake evaluation command override is restored when listening stops") 
     RODAK_CHECK(fixture.frontend.StartWakeEvaluation("140 0 hai da ke"));
     RODAK_CHECK_EQ(RegisteredCommand(), "hai da ke");
     fixture.frontend.StopListening();
-    RODAK_CHECK_FALSE(fixture.frontend.wake_evaluation_active_);
+    RODAK_CHECK_FALSE(fixture.frontend.wake_evaluator_.active());
     RODAK_CHECK_EQ(RegisteredCommand(), "ni hao da ke");
     RODAK_CHECK(fixture.frontend.wake_model_ready_);
 }
@@ -171,11 +171,11 @@ RODAK_TEST("A chunk built before an evaluation started is not fed to its window"
     Fixture fixture;
     RODAK_CHECK(fixture.Listen());
     RODAK_CHECK(fixture.Load(kChunk, 1234));
-    const uint32_t stale_epoch = fixture.frontend.wake_evaluation_epoch_;
+    const uint32_t stale_epoch = fixture.frontend.wake_evaluator_.epoch();
     RODAK_CHECK(fixture.frontend.StartWakeEvaluation("140 0"));
     std::vector<int16_t> stale(kChunk, 999);
     fixture.frontend.ProcessWakeSamples(stale, fixture.frontend.wake_generation_, stale_epoch, false);
-    RODAK_CHECK_EQ(fixture.frontend.wake_evaluation_fed_samples_, 0U);
+    RODAK_CHECK_EQ(fixture.frontend.wake_evaluator_.fed_samples(), 0U);
     fixture.Feed(1);
     RODAK_CHECK_EQ(LastDetectSamples().front(), 1234);
 }
@@ -205,7 +205,7 @@ RODAK_TEST("Failed command restore fences the model until the next listen rebuil
     RODAK_CHECK(fixture.frontend.StartWakeEvaluation("140 0 hai da ke"));
     SetCommandUpdateResult(false);
     fixture.frontend.ClearDiagnosticAudio();
-    RODAK_CHECK_FALSE(fixture.frontend.wake_evaluation_active_);
+    RODAK_CHECK_FALSE(fixture.frontend.wake_evaluator_.active());
     RODAK_CHECK_FALSE(fixture.frontend.wake_model_ready_);
     RODAK_CHECK_EQ(fixture.frontend.multinet_data_, nullptr);
     RODAK_CHECK_EQ(fixture.frontend.mode_, VoiceAudioFrontend::Mode::kIdle);

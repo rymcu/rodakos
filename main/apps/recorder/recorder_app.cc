@@ -12,11 +12,13 @@
 #include "phone_ui/rodakos_theme.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <inttypes.h>
 #include <memory>
+#include <new>
 #include <string>
 
 #include <esp_log.h>
@@ -36,7 +38,7 @@ constexpr int16_t kToneAmplitude = 20000;
 constexpr int kRecordingPlaybackVolume = 90;
 constexpr const char* kToneOutputOwner = "recorder-tone";
 constexpr lv_coord_t kListRowHeight = 48;
-bool s_tone_running = false;
+std::atomic<bool> s_tone_running{false};
 
 struct ToneTaskPayload {
     rodakos::AudioOutputService* output = nullptr;
@@ -108,7 +110,7 @@ void ToneTask(void* arg) {
         ESP_LOGW(TAG, "Speaker test tone could not open audio output");
     }
 
-    s_tone_running = false;
+    s_tone_running.store(false, std::memory_order_release);
     vTaskDelete(nullptr);
 }
 
@@ -858,20 +860,29 @@ void RecorderApp::ToggleRecording() {
 }
 
 void RecorderApp::StartSpeakerTest() {
-    if (audio_output_ == nullptr || s_tone_running) return;
+    if (audio_output_ == nullptr) return;
     if (recording_ != nullptr && IsRecordingActive(recording_->GetState().status)) {
         if (ui_ != nullptr) ui_->ShowToastUnlocked("请先停止录音");
+        return;
+    }
+    bool expected = false;
+    if (!s_tone_running.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return;
     }
     if (audio_ != nullptr) audio_->ReleasePlaybackHardware();
     // The tone task samples the current volume as the value it restores afterwards.
     RestorePlaybackVolume();
 
-    auto* payload = new ToneTaskPayload();
+    auto* payload = new (std::nothrow) ToneTaskPayload();
+    if (payload == nullptr) {
+        s_tone_running.store(false, std::memory_order_release);
+        ESP_LOGW(TAG, "Failed to allocate speaker test tone payload");
+        if (ui_ != nullptr) ui_->ShowToastUnlocked("暂时无法试音");
+        return;
+    }
     payload->output = audio_output_;
-    s_tone_running = true;
     if (xTaskCreate(ToneTask, "rec_tone", kToneTaskStackWords, payload, 4, nullptr) != pdPASS) {
-        s_tone_running = false;
+        s_tone_running.store(false, std::memory_order_release);
         delete payload;
         ESP_LOGW(TAG, "Failed to create speaker test tone task");
         if (ui_ != nullptr) ui_->ShowToastUnlocked("暂时无法试音");

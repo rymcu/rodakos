@@ -1,14 +1,12 @@
-# ResourceArbiter and busy-gate host target
+# Resource yield policy and busy-gate host target
 
 This suite builds two executables. Both use the shared `tests/app_model` test framework.
 
-- `resource_arbiter_tests` compiles the production `main/phone_os/resource_arbiter.{h,cc}`. It
-  checks the yield policy and the probe registry.
-- `busy_gate_wiring_tests` compiles the `BUSY_GATE_OBSERVATION` block that ships in
-  `main/main.cc`. CMake copies the text between `// BUSY_GATE_OBSERVATION_BEGIN` and
-  `// BUSY_GATE_OBSERVATION_END` into the build tree. The test then compiles that copy against
-  fake OTA, Voice, Display, Camera and Appearance owners. The suite therefore tests the gate
-  mapping that the firmware compiles. Configuration fails if the markers are missing.
+- `resource_arbiter_tests` compiles the production header-only `main/phone_os/resource_arbiter.h`.
+  It checks the one-way yield bitmask policy and source hygiene.
+- `busy_gate_wiring_tests` co-compiles `main/phone_os/busy_gate_policy.h` directly against fake
+  OTA, Voice, Display, Camera and Appearance owners, and checks that `main/main.cc` wires
+  `rodakos::AppearanceBusyGate` and `rodakos::InboxBusyGate` in the expected order.
 
 ```sh
 cmake -S tests/resource_arbiter -B ~/.cache/rodakos-resource-arbiter -G Ninja \
@@ -25,21 +23,12 @@ ASan/UBSan and leak detection.
 
 ## Policy cases (`resource_arbiter_policy`)
 
-- The Appearance and Inbox gates match the earlier hand-written gates in every owner state.
+- The Appearance and Inbox yield masks match the earlier hand-written gates in every owner state.
 - The yield is one-way: Inbox yields to an Appearance update, and Appearance never yields to
   Inbox or to itself.
-- Busy reasons are reported per resource. Voice focus, transport and recorder flags map to
-  their own bits.
-- The registry refuses empty, overlapping and excess probes, including a second claim that
-  races a claim still in progress. A probe answer is masked to the bits that the probe owns.
-- A resource that no probe reports fails open, and `UnprobedResources` names it.
-- A query probes only owners in its mask and stops at the first busy owner.
-- Concurrent owner changes, probes that re-enter every query and registration, and readers of
-  a partly published registration never see a resource missing from the registration view.
-- Registration and polling allocate nothing.
-- The public API exposes observations only. It has no stop, join or transport entry point. A
-  source scan checks that the arbiter sources hold no lock or thread and make no join or
-  effectful callback.
+- Voice focus, transport and recorder flags map to their own bits.
+- A source scan checks that `resource_arbiter.h` stays pure header-only policy without locks,
+  threads, joins, callbacks or an unused probe registry.
 
 ## Wiring cases (`busy_gate_wiring`)
 
@@ -51,7 +40,8 @@ ASan/UBSan and leak detection.
   sample.
 - Polling allocates nothing.
 - A gate polled across owner transitions never reports a busy owner as idle.
-- `main.cc` installs the observation gates in place of the earlier getters.
+- `main.cc` includes `phone_os/busy_gate_policy.h` and installs the shared observation gates in
+  place of the earlier getters.
 
 ## Negative controls
 
@@ -64,7 +54,6 @@ assertion. CTest does not run these controls automatically.
 
 The owners are fakes. The suite does not prove the atomicity of the real Voice, Camera and
 Display snapshots. Their own suites cover that: `voice_volume_service` and
-`display_control_ack_service`. The production firmware registers no `ResourceArbiter` probes. The
-Appearance and Inbox gates call the observation block directly. Only those two consumers read
-the observations, which reserve nothing and prove no SRAM recovery. The suite provides no
-evidence of device timing, internal SRAM or DMA headroom.
+`display_control_ack_service`. Only the Appearance and Inbox gates read the observations, which
+reserve nothing and prove no SRAM recovery. The suite provides no evidence of device timing,
+internal SRAM or DMA headroom.

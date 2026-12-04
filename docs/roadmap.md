@@ -1,6 +1,6 @@
 # RodakOS Roadmap
 
-Updated 2026-12-04. This page lists the current baseline and the open work.
+Updated 2026-12-05. This page lists the current baseline and the open work.
 [OTA release readiness](ota-release-readiness.md) and the feature documents linked below keep
 the dated candidate evidence (packages, hashes, serial windows). The
 [documentation archive](archive/README.md) keeps earlier versions of this page.
@@ -92,6 +92,20 @@ gates are local tests, local builds, package verification and recorded device wi
   ([work queue](architecture.md#system-work-queue-foundation)). Host suites
   `system_work_queue`, `resource_arbiter` and `mqtt_dispatch` run in the release host runner.
   These changes add no device evidence.
+- **Wave 2 firmware core modularization & defect fixes** (implemented and host-verified):
+  `DisplayService` gates the first shared frame behind the LVGL privacy-hide redraw and rolls back
+  `capture_publishing_` on OOM; `RecorderApp` enforces atomic single-flight for speaker test tones;
+  `CloudBindingCoordinator` runs Settings Bound/Unbound transitions in the background with Inbox
+  epoch guarding; `main.cc` delegates input routing (`InputRouter`), shared busy-gate policy
+  (`busy_gate_policy.h`), serial voice diagnostics, and `RODAKOS_RELEASE_TESTS`-only wiring;
+  `HomeApp` splits into `HomeCollectionModal` and `HomeArrangeController` with a merged header timer
+  and factory-injected `HomePageSession`; `VoiceAudioFrontend` adds `SubmitAnnounceWork` and splits
+  out `VoiceDiagnosticAudioBuffer` and `VoiceWakeEvaluator`; `DeviceCloudConfigService` splits JSON,
+  HTTP, 3-namespace NVS, and rollback transactions while preserving on-device NVS layout; and
+  `OtaUpdateService` reclaims the 6 KiB `ota_report` internal stack across exponential timer backoff
+  while routing `RefreshCloudConfig()` to the `app_main` stack (`tests/ota_security`
+  `ota_report_service`). No hardware run is recorded for these refactors; existing device gates
+  remain open.
 
 ## Open work
 

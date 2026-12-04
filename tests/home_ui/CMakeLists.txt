@@ -12,13 +12,17 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 get_filename_component(RODAKOS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(LVGL_ROOT "${RODAKOS_ROOT}/managed_components/lvgl__lvgl")
 
-set(LV_BUILD_CONF_PATH "${CMAKE_CURRENT_SOURCE_DIR}/lv_conf.h" CACHE FILEPATH "" FORCE)
-set(CONFIG_LV_BUILD_DEMOS OFF CACHE BOOL "" FORCE)
-set(CONFIG_LV_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(CONFIG_LV_USE_THORVG_INTERNAL OFF CACHE BOOL "" FORCE)
-add_subdirectory("${LVGL_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/lvgl")
-set(RODAK_TASK_RETIREMENT_BUILD_TESTS OFF)
-add_subdirectory("${RODAKOS_ROOT}/tests/task_retirement" "${CMAKE_CURRENT_BINARY_DIR}/task-retirement")
+if(NOT TARGET lvgl)
+    set(LV_BUILD_CONF_PATH "${CMAKE_CURRENT_SOURCE_DIR}/lv_conf.h" CACHE FILEPATH "" FORCE)
+    set(CONFIG_LV_BUILD_DEMOS OFF CACHE BOOL "" FORCE)
+    set(CONFIG_LV_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(CONFIG_LV_USE_THORVG_INTERNAL OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${LVGL_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/lvgl")
+endif()
+if(NOT TARGET rodakos_task_retirement_host)
+    set(RODAK_TASK_RETIREMENT_BUILD_TESTS OFF)
+    add_subdirectory("${RODAKOS_ROOT}/tests/task_retirement" "${CMAKE_CURRENT_BINARY_DIR}/task-retirement")
+endif()
 
 add_executable(rodakos_home_ui_tests
     test_main.cc
@@ -33,6 +37,8 @@ add_executable(rodakos_home_ui_tests
     "${RODAKOS_ROOT}/components/rodakos_fonts/src/rodakos_icons_20_4.c"
     "${RODAKOS_ROOT}/components/rodakos_fonts/src/rodakos_icons_30_4.c"
     "${RODAKOS_ROOT}/main/apps/home/home_app.cc"
+    "${RODAKOS_ROOT}/main/apps/home/home_collection_modal.cc"
+    "${RODAKOS_ROOT}/main/apps/home/home_arrange_controller.cc"
     "${RODAKOS_ROOT}/main/apps/home/home_layout_model.cc"
     "${RODAKOS_ROOT}/main/apps/home/home_layout_codec.cc"
     "${RODAKOS_ROOT}/main/apps/home/home_layout_store.cc"

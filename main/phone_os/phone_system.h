@@ -42,6 +42,8 @@ public:
     // A display share is about to capture its first frame (LVGL task, lock held): hide the
     // voice bar and let the current app hide private text before that frame is drawn.
     void HidePrivateContentNow();
+    // LVGL task: show or hide PhoneShell's top-layer remote control indicator.
+    void SetRemoteControlIndicatorVisible(bool visible);
 
 private:
     PhoneUi& ui_;

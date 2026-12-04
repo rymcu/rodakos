@@ -6,6 +6,7 @@ find_library(MBEDX509_LIBRARY mbedx509 REQUIRED)
 add_executable(server_trust_tests
     ../app_model/test_main.cc
     server_trust_test.cc
+    device_cloud_json_test.cc
     host_runtime.cc
     ../app_model/third_party/cjson/cJSON.c
     ../../main/phone_os/server_trust.cc
@@ -13,6 +14,10 @@ add_executable(server_trust_tests
     ../../main/phone_os/server_trust_transport.cc
     ../../main/phone_os/server_trust_discovery.cc
     ../../main/phone_os/device_cloud_config.cc
+    ../../main/phone_os/device_cloud_http.cc
+    ../../main/phone_os/device_cloud_json.cc
+    ../../main/phone_os/device_cloud_nvs.cc
+    ../../main/phone_os/device_cloud_transactions.cc
     ../../main/phone_os/device_pairing_protocol.cc
     ../../main/phone_os/realtime_voice_contract.cc
     ../../main/phone_os/serial_provisioning_protocol.cc

@@ -94,6 +94,8 @@ bool PhoneShell::Initialize() {
     preferences_.lock_on_boot = settings.GetBool("lock_boot", false);
     preferences_.control_center_gesture_enabled = settings.GetBool("cc_gesture", true);
 
+    CreateRemoteControlIndicator();
+
     lv_indev_t* indev = ui_.primary_input();
     if (indev == nullptr) {
         ESP_LOGW(TAG, "Primary touch input unavailable; shell overlays disabled");
@@ -506,6 +508,33 @@ void PhoneShell::UpdateLockNoticeHint() {
 
 void PhoneShell::HidePrivateContentNow() {
     UpdateVoiceOverlay();
+}
+
+void PhoneShell::SetRemoteControlIndicatorVisible(bool visible) {
+    if (remote_indicator_ == nullptr || !lv_obj_is_valid(remote_indicator_)) {
+        return;
+    }
+    if (visible) {
+        lv_obj_clear_flag(remote_indicator_, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(remote_indicator_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+void PhoneShell::CreateRemoteControlIndicator() {
+    if (remote_indicator_ != nullptr && lv_obj_is_valid(remote_indicator_)) {
+        return;
+    }
+    remote_indicator_ = lv_label_create(lv_layer_top());
+    if (remote_indicator_ == nullptr) {
+        return;
+    }
+    lv_label_set_text(remote_indicator_, "远程控制中");
+    // 默认 LVGL 字体只覆盖拉丁字符；使用组合字体渲染中文状态，避免显示五个缺字方框。
+    lv_obj_set_style_text_font(remote_indicator_, &phone_font_14, 0);
+    lv_obj_set_style_text_color(remote_indicator_, lv_color_hex(0xff4d4f), 0);
+    lv_obj_align(remote_indicator_, LV_ALIGN_TOP_MID, 0, 2);
+    lv_obj_add_flag(remote_indicator_, LV_OBJ_FLAG_HIDDEN);
 }
 
 void PhoneShell::RefreshTheme() {

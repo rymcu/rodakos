@@ -64,14 +64,18 @@ Important pieces:
   `OnDestroy`. It also dispatches the optional repeated-Home request hook without exposing app
   instances to navigation policy.
 - `PhoneNavigation`: app launch, return-home, theme, lock, Control Center, and Shell-preference routing.
-- `PhoneShell`: owns Lock Screen and Control Center on `lv_layer_top()` without replacing or destroying the current app.
+- `PhoneShell`: owns Lock Screen, Control Center, and the remote-control indicator on `lv_layer_top()` without replacing or destroying the current app.
   It also owns the bottom voice bar (turn progress and reply captions), which yields to the Shell
   modals, a soft keyboard, an app that asks for the bottom area, a toast and any display share.
 - `PhoneServices`: dependency container for hardware and system services.
-- `DeviceCloudConfigService`: binding, credential refresh, and optional USB-installed TLS
-  authority. A single active/pending record guards trusted endpoint promotion. Bounded
-  DNS-SD results only suggest routes for TLS verification. HTTPS, MQTT, voice, OTA and
-  Appearance share the installed server trust. See
+- `DeviceCloudConfigService` and `CloudBindingCoordinator`: binding, credential refresh, and optional
+  USB-installed TLS authority. Bounded JSON decoding (`device_cloud_json`), stateful HTTP transport
+  (`device_cloud_http`), stateless 3-namespace NVS primitives (`device_cloud_nvs`), and multi-namespace
+  commit/rollback transactions (`device_cloud_transactions`) stay separated behind the service lock
+  without extra locks or cached shadow state. `CloudBindingCoordinator` serializes background
+  Settings Bound/Unbound system transitions outside Settings UI lifetime. A single active/pending
+  record guards trusted endpoint promotion. Bounded DNS-SD results only suggest routes for TLS
+  verification. HTTPS, MQTT, voice, OTA and Appearance share the installed server trust. See
   [trusted server discovery](trusted-server-discovery.md) for the remaining address and recovery gates.
 - `AppearanceService`: publisher pinning, signed SD resources, bounded boot loading, revision trials
   and local theme overrides. It is independent of firmware OTA and exposed through `PhoneServices`.
@@ -82,7 +86,9 @@ Native app capabilities are descriptive metadata, not a security boundary. A fut
 
 Home layout is app-owned state under `main/apps/home/`: a strict versioned JSON codec, pure exact-ID
 model, Registry reconciliation, eight-page projection, guarded short-lived NVS store, discrete root
-reordering, non-nested folder commands, single-save draft sessions, and a runtime-only page anchor.
+reordering, non-nested folder commands, single-save draft sessions (`HomeArrangeController`),
+folder/`All Apps` modal ownership (`HomeCollectionModal`), a single merged header timer, and a
+factory-injected `HomePageSession` anchor.
 Only a confirmed store save advances the live revision. Uncertain writes freeze editing for that Home
 session. Descriptor metadata remains static. User order and folders never mutate `PhoneAppDescriptor`
 or Registry order.
@@ -154,7 +160,7 @@ gates. The host suite validates Home behavior and object lifetime but cannot rep
   ticks. `PhoneUi` retains a shared RGB565 Home wallpaper and follows the global theme colors.
 - `image_library` scans and loads JPG/PNG/BMP images from FileService-backed storage, preferring SPIRAM.
 
-`main.cc` registers GT911 touch through a cached polling bridge: a low-priority task reads the touch controller and LVGL reads cached coordinates. This avoids doing I2C reads directly inside the LVGL task. `PhoneUi` retains the primary LVGL input device so system gestures can observe LVGL events without accessing GT911 or I2C.
+`InputRouter` (`main/phone_os/input_router.{h,cc}`) owns the GT911 cached polling bridge (PSRAM stack, I2C outside the LVGL lock) and merges `RemoteInputController` events into LVGL, delegating the `"远程控制中"` status indicator to `PhoneShell`. `PhoneUi` retains the primary LVGL input device so system gestures can observe LVGL events without accessing GT911 or I2C. `voice_serial_diagnostics.{h,cc}` handles always-present USB voice diagnostic routing, while `release_test_wiring.{h,cc}` is compiled only under `RODAKOS_RELEASE_TESTS=ON`.
 
 ## Built-In Apps
 
@@ -346,8 +352,9 @@ one-way yield policy. Appearance yields to OTA, the voice session (focus, transp
 recorder), the remote Display stream and the remote Camera stream. Inbox yields to the same
 owners and also to an Appearance update. Appearance never yields to Inbox.
 
-The `BUSY_GATE_OBSERVATION` block in `main.cc` builds the two gates. Each gate polls the owners
-on the consumer's own worker. It reads `OtaUpdateService::IsBusy()`,
+The shared `main/phone_os/busy_gate_policy.h` header builds the two gates, and `main.cc` wires
+them directly into `AppearanceService` and `InboxService`. Each gate polls the owners on the
+consumer's own worker. It reads `OtaUpdateService::IsBusy()`,
 `VoiceAssistantService::ObserveResources()`, and `ObserveLifecycle()` from the WebRTC Display
 and Camera services. The Inbox gate also reads `AppearanceService::IsBusy()`. The Voice, Camera
 and Display snapshots are lock-free atomic loads, so a poll never waits on a lock that an owner
@@ -358,10 +365,8 @@ These snapshots are observations only. Owners are sampled one after another, so 
 not an atomic view across owners. A clear result reserves nothing, proves no task retirement or
 SRAM recovery, and does not let any caller start a voice transport or a stream. Only the
 Appearance and Inbox gates read the snapshots. No other operation is arbitrated through them.
-The `ResourceArbiter` probe registry is compiled and host-tested, but `main.cc` registers no
-probes. The production gates use the observation block directly.
-`tests/resource_arbiter/` covers the policy and compiles the shipped `main.cc` block against fake
-owners. See its [README](../tests/resource_arbiter/README.md).
+`tests/resource_arbiter/` co-compiles `resource_arbiter.h` and `busy_gate_policy.h` against fake
+owners and checks `main.cc`'s wiring. See its [README](../tests/resource_arbiter/README.md).
 
 ### Server-initiated announce admission
 
@@ -495,6 +500,10 @@ interaction and transport generations. The locked phase-only getter is observati
 Existing admission and wake-generation checks remain authoritative. See
 [034 evidence](ota-release-readiness.md#2026-10-08-afe-output-readiness-and-voice-recovery-034).
 
+
+`VoiceAudioFrontend` exposes a named `SubmitAnnounceWork` API for production `voice.announce` tickets on its single `wake_notify` internal-stack worker, while on-demand PSRAM diagnostic clip storage (`VoiceDiagnosticAudioBuffer`) and wake-evaluation sampling/stats (`VoiceWakeEvaluator`) stay in dedicated collaborators.
+
+`OtaUpdateService` runs one report attempt per task and exits immediately, driving 2 s–30 s exponential backoff through its existing static FreeRTOS timer (`ota_state_retry` executes retries inline without spawning a nested `ota_report` task) so no 6 KiB internal stack is held across weak-network sleeps. Deep TLS `RefreshCloudConfig()` calls route through `RunOnInternalWorkTask()` to the 8 KiB `app_main` stack.
 
 ### Deferred serial and Camera navigation
 
