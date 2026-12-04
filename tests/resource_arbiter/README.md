@@ -4,11 +4,9 @@ This suite builds two executables. Both use the shared `tests/app_model` test fr
 
 - `resource_arbiter_tests` compiles the production `main/phone_os/resource_arbiter.{h,cc}`. It
   checks the yield policy and the probe registry.
-- `busy_gate_wiring_tests` compiles the `BUSY_GATE_OBSERVATION` block that ships in
-  `main/main.cc`. CMake copies the text between `// BUSY_GATE_OBSERVATION_BEGIN` and
-  `// BUSY_GATE_OBSERVATION_END` into the build tree. The test then compiles that copy against
-  fake OTA, Voice, Display, Camera and Appearance owners. The suite therefore tests the gate
-  mapping that the firmware compiles. Configuration fails if the markers are missing.
+- `busy_gate_wiring_tests` co-compiles `main/phone_os/busy_gate_policy.h` directly against fake
+  OTA, Voice, Display, Camera and Appearance owners, and checks that `main/main.cc` wires
+  `rodakos::AppearanceBusyGate` and `rodakos::InboxBusyGate` in the expected order.
 
 ```sh
 cmake -S tests/resource_arbiter -B ~/.cache/rodakos-resource-arbiter -G Ninja \
