@@ -48,6 +48,9 @@ public:
     bool IsRunning() const override;
     bool PopFrame(VoicePcmFrame& frame) override;
 
+    // Production voice.announce tickets share the internal-stack wake_notify worker
+    // because starting a session reads NVS and opens sockets with lwIP pre-init.
+    bool SubmitAnnounceWork(std::function<void()> task);
     // USB diagnostics reuse the internal-stack worker because voice startup accesses NVS.
     bool QueueDiagnosticCommand(std::function<void()> command);
     bool LoadDiagnosticAudio(const std::string& command);
@@ -76,6 +79,11 @@ private:
         kWakeOnly,
         kConversation,
     };
+    enum class NotificationWorkKind {
+        kNone,
+        kAnnounce,
+        kDiagnostic,
+    };
 
     static void CaptureTaskEntry(void* arg);
     static void AfeFetchTaskEntry(void* arg);
@@ -86,6 +94,7 @@ private:
     void ReleaseModelLocked();
     bool EnsureCaptureTaskLocked();
     bool EnsureWakeNotificationTaskLocked();
+    bool QueueNotificationWork(std::function<void()> work, NotificationWorkKind kind);
     bool EnsureInputForMode(Mode mode);
     void CaptureTask();
     bool StartAfe(uint32_t generation);
@@ -126,7 +135,8 @@ private:
     bool wake_notification_active_ = false;
     bool wake_notification_pending_ = false;
     std::function<void(const std::string&)> pending_wake_callback_;
-    std::function<void()> pending_diagnostic_command_;
+    std::function<void()> pending_notification_work_;
+    NotificationWorkKind pending_notification_work_kind_ = NotificationWorkKind::kNone;
     int16_t* diagnostic_audio_ = nullptr;
     size_t diagnostic_audio_samples_ = 0;
     size_t diagnostic_audio_loaded_ = 0;

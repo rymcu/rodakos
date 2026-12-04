@@ -273,7 +273,8 @@ void VoiceAudioFrontend::Deinit() {
     conversation_assembler_.Reset();
     wake_notification_pending_ = false;
     pending_wake_callback_ = {};
-    pending_diagnostic_command_ = {};
+    pending_notification_work_ = {};
+    pending_notification_work_kind_ = NotificationWorkKind::kNone;
     pending_wake_word_.clear();
     pending_wake_generation_ = 0;
     xSemaphoreGive(mutex_);
@@ -920,7 +921,7 @@ bool VoiceAudioFrontend::LoadDiagnosticAudio(const std::string& command) {
     LifecycleLock lifecycle(lifecycle_mutex_);
     xSemaphoreTake(mutex_, portMAX_DELAY);
     if (!initialized_ || mode_ != Mode::kWakeOnly || diagnostic_audio_active_ ||
-        wake_notification_active_ || wake_notification_pending_ || pending_diagnostic_command_) {
+        wake_notification_active_ || wake_notification_pending_ || pending_notification_work_) {
         xSemaphoreGive(mutex_);
         return false;
     }
@@ -973,16 +974,29 @@ bool VoiceAudioFrontend::LoadDiagnosticAudio(const std::string& command) {
     return accepted;
 }
 
+bool VoiceAudioFrontend::SubmitAnnounceWork(std::function<void()> task) {
+    return QueueNotificationWork(std::move(task), NotificationWorkKind::kAnnounce);
+}
+
 bool VoiceAudioFrontend::QueueDiagnosticCommand(std::function<void()> command) {
-    if (!command || mutex_ == nullptr || lifecycle_mutex_ == nullptr) return false;
+    return QueueNotificationWork(std::move(command), NotificationWorkKind::kDiagnostic);
+}
+
+bool VoiceAudioFrontend::QueueNotificationWork(std::function<void()> work,
+                                               NotificationWorkKind kind) {
+    if (!work || kind == NotificationWorkKind::kNone ||
+        mutex_ == nullptr || lifecycle_mutex_ == nullptr) {
+        return false;
+    }
     LifecycleLock lifecycle(lifecycle_mutex_);
     xSemaphoreTake(mutex_, portMAX_DELAY);
     const bool accepted = initialized_ && !deinitializing_ &&
                           wake_notification_task_ != nullptr &&
                           !wake_notification_stopping_ && !wake_notification_active_ &&
-                          !wake_notification_pending_ && !pending_diagnostic_command_;
+                          !wake_notification_pending_ && !pending_notification_work_;
     if (accepted) {
-        pending_diagnostic_command_ = std::move(command);
+        pending_notification_work_ = std::move(work);
+        pending_notification_work_kind_ = kind;
         xTaskNotifyGive(wake_notification_task_);
     }
     xSemaphoreGive(mutex_);
@@ -1009,7 +1023,8 @@ void VoiceAudioFrontend::WakeNotificationTaskEntry(void* arg) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
         std::function<void(const std::string&)> callback;
-        std::function<void()> diagnostic_command;
+        std::function<void()> notification_work;
+        NotificationWorkKind notification_work_kind = NotificationWorkKind::kNone;
         std::string wake_word;
         bool stopping = false;
         bool should_notify = false;
@@ -1018,7 +1033,9 @@ void VoiceAudioFrontend::WakeNotificationTaskEntry(void* arg) {
             stopping = owner->wake_notification_stopping_;
             if (!stopping) {
                 owner->wake_notification_active_ = true;
-                diagnostic_command = std::move(owner->pending_diagnostic_command_);
+                notification_work = std::move(owner->pending_notification_work_);
+                notification_work_kind = owner->pending_notification_work_kind_;
+                owner->pending_notification_work_kind_ = NotificationWorkKind::kNone;
             }
             if (!stopping && owner->wake_notification_pending_) {
                 callback = std::move(owner->pending_wake_callback_);
@@ -1044,9 +1061,12 @@ void VoiceAudioFrontend::WakeNotificationTaskEntry(void* arg) {
                      static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr) *
                                            sizeof(StackType_t)));
         }
-        if (diagnostic_command) {
-            diagnostic_command();
-            ESP_LOGI(TAG, "USB voice diagnostic handled: stack_min_free=%u bytes",
+        if (notification_work) {
+            notification_work();
+            const char* label = notification_work_kind == NotificationWorkKind::kAnnounce
+                                    ? "Voice announce work"
+                                    : "USB voice diagnostic";
+            ESP_LOGI(TAG, "%s handled: stack_min_free=%u bytes", label,
                      static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr) *
                                            sizeof(StackType_t)));
         }
@@ -2086,7 +2106,7 @@ void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint3
         const bool can_notify = wake_generation_ == wake_generation &&
                                 wake_notification_task_ != nullptr &&
                                 !wake_notification_pending_ &&
-                                !pending_diagnostic_command_ &&
+                                !pending_notification_work_ &&
                                 !wake_notification_active_;
         if (can_notify) {
             pending_wake_callback_ = std::move(callback);

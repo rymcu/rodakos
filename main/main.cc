@@ -385,11 +385,11 @@ extern "C" void app_main(void) {
         },
         // 会话建立要等网络，放到 wake_notify 任务上做，MQTT 线程只排队。
         .queue_immediate = [](uint32_t ticket) {
-            return voice_audio_frontend.QueueDiagnosticCommand(
+            return voice_audio_frontend.SubmitAnnounceWork(
                 [ticket] { announce_admission.RunImmediate(ticket); });
         },
         .queue_deferred = [](uint32_t ticket) {
-            return voice_audio_frontend.QueueDiagnosticCommand(
+            return voice_audio_frontend.SubmitAnnounceWork(
                 [ticket] { announce_admission.RunDeferred(ticket); });
         },
         .arm_timer = [](uint32_t delay_ms) {
