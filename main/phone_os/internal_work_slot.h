@@ -40,11 +40,37 @@ public:
 
     template <typename Callable>
     bool RunWithInternalStack(Callable&& work) {
-        return RunWithInternalStack(&Invoke<std::remove_reference_t<Callable>>, Borrow(work));
+        using Target = std::remove_cvref_t<Callable>;
+        if constexpr (std::is_null_pointer_v<Target>) {
+            return false;
+        } else {
+            // The thunk is never null, so an empty callable must be caught before it is wrapped.
+            // Wrappers are recognised by an operator== they declare: a captureless lambda only
+            // reaches `== nullptr` through its built-in function pointer conversion, which
+            // neither lookup below finds, so plain lambdas keep a check-free forward.
+            if constexpr ((std::is_pointer_v<Target> &&
+                           std::is_function_v<std::remove_pointer_t<Target>>) ||
+                          requires { operator==(work, nullptr); } ||
+                          requires { work.operator==(nullptr); }) {
+                if (work == nullptr) return false;
+            }
+            return RunWithInternalStack(&Invoke<std::remove_reference_t<Callable>>, Borrow(work));
+        }
     }
     template <typename Callable>
     bool RunOnTargetTask(Callable&& work) {
-        return RunOnTargetTask(&Invoke<std::remove_reference_t<Callable>>, Borrow(work));
+        using Target = std::remove_cvref_t<Callable>;
+        if constexpr (std::is_null_pointer_v<Target>) {
+            return false;
+        } else {
+            if constexpr ((std::is_pointer_v<Target> &&
+                           std::is_function_v<std::remove_pointer_t<Target>>) ||
+                          requires { operator==(work, nullptr); } ||
+                          requires { work.operator==(nullptr); }) {
+                if (work == nullptr) return false;
+            }
+            return RunOnTargetTask(&Invoke<std::remove_reference_t<Callable>>, Borrow(work));
+        }
     }
 
     // Call only on the bound target. Runs at most one pending submission; returns whether it ran.

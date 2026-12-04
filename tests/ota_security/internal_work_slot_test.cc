@@ -317,6 +317,107 @@ RODAK_TEST("InternalWorkSlot rejects null work on every entry without posting it
     ota_report_host::DestroyTask(target);
 }
 
+namespace {
+
+std::atomic<int> g_plain_function_runs{0};
+void CountPlainFunctionRun() { g_plain_function_runs.fetch_add(1); }
+
+// Calls both single-argument entries with every empty callable form from `task`. The empty
+// forms are nullptr, a null function pointer and an empty std::function (as lvalue, const
+// lvalue and rvalue). Fills `results` and reports whether the caller came back by itself: an
+// empty callable that was posted would park the caller in the slot's wait instead.
+bool RunEmptyCallables(InternalWorkSlot& slot, TaskHandle_t task, std::vector<bool>& results) {
+    std::atomic<bool> done{false};
+    std::thread caller([&]() {
+        ota_report_host::SetCurrentTask(task);
+        void (*null_fn)() = nullptr;
+        std::function<void()> empty;
+        const std::function<void()> const_empty;
+        results.push_back(slot.RunWithInternalStack(nullptr));
+        results.push_back(slot.RunOnTargetTask(nullptr));
+        results.push_back(slot.RunWithInternalStack(null_fn));
+        results.push_back(slot.RunOnTargetTask(null_fn));
+        results.push_back(slot.RunWithInternalStack(static_cast<void (*)()>(nullptr)));
+        results.push_back(slot.RunOnTargetTask(static_cast<void (*)()>(nullptr)));
+        results.push_back(slot.RunWithInternalStack(empty));
+        results.push_back(slot.RunOnTargetTask(empty));
+        results.push_back(slot.RunWithInternalStack(const_empty));
+        results.push_back(slot.RunOnTargetTask(const_empty));
+        results.push_back(slot.RunWithInternalStack(std::function<void()>()));
+        results.push_back(slot.RunOnTargetTask(std::function<void()>()));
+        ota_report_host::SetCurrentTask(nullptr);
+        done.store(true);
+    });
+    const bool returned = WaitFor([&]() { return done.load(); });
+    caller.join();
+    return returned;
+}
+
+}  // namespace
+
+RODAK_TEST("InternalWorkSlot single-argument entries reject empty callables without posting them") {
+    constexpr size_t kForms = 12;
+    for (const bool bound : {false, true}) {
+        InternalWorkSlot slot;
+        TaskHandle_t target = ota_report_host::CreateTask("app_main", true);
+        if (bound) slot.Bind(target);
+        TaskHandle_t internal = ota_report_host::CreateTask("ota_report", true);
+        TaskHandle_t psram = ota_report_host::CreateTask("ota_download", false);
+        std::vector<TaskHandle_t> callers{internal, psram};
+        if (bound) callers.push_back(target);
+        for (TaskHandle_t task : callers) {
+            std::vector<bool> results;
+            RODAK_CHECK(RunEmptyCallables(slot, task, results));
+            RODAK_CHECK_EQ(results.size(), kForms);
+            for (bool result : results) RODAK_CHECK_FALSE(result);
+            RODAK_CHECK_EQ(ota_report_host::PendingNotifications(target), 0U);
+            RODAK_CHECK_EQ(ota_report_host::PendingNotifications(task), 0U);
+        }
+        ota_report_host::SetCurrentTask(target);
+        RODAK_CHECK_FALSE(slot.Pump());
+        ota_report_host::SetCurrentTask(nullptr);
+        RODAK_CHECK_EQ(slot.target(), bound ? target : nullptr);
+        ota_report_host::DestroyTask(psram);
+        ota_report_host::DestroyTask(internal);
+        ota_report_host::DestroyTask(target);
+    }
+}
+
+RODAK_TEST("InternalWorkSlot single-argument entries still run non-empty pointers and wrappers") {
+    InternalWorkSlot slot;
+    TargetPump pump(slot);
+    TaskHandle_t internal = ota_report_host::CreateTask("ota_report", true);
+    TaskHandle_t psram = ota_report_host::CreateTask("ota_download", false);
+    std::vector<TaskHandle_t> ran_on;
+    bool all_ok = true;
+    g_plain_function_runs.store(0);
+    std::thread caller([&]() {
+        void (*fn)() = &CountPlainFunctionRun;
+        const std::function<void()> wrapped = [&]() { ran_on.push_back(xTaskGetCurrentTaskHandle()); };
+        for (TaskHandle_t task : {internal, psram}) {
+            ota_report_host::SetCurrentTask(task);
+            all_ok = slot.RunWithInternalStack(fn) && all_ok;
+            all_ok = slot.RunOnTargetTask(fn) && all_ok;
+            all_ok = slot.RunWithInternalStack(wrapped) && all_ok;
+            all_ok = slot.RunOnTargetTask(wrapped) && all_ok;
+            all_ok = slot.RunOnTargetTask(std::function<void()>(&CountPlainFunctionRun)) && all_ok;
+        }
+        ota_report_host::SetCurrentTask(nullptr);
+    });
+    caller.join();
+    RODAK_CHECK(all_ok);
+    RODAK_CHECK_EQ(g_plain_function_runs.load(), 6);
+    RODAK_CHECK_EQ(ran_on.size(), 4U);
+    if (ran_on.size() == 4U) {
+        RODAK_CHECK_EQ(ran_on[0], internal);
+        RODAK_CHECK_EQ(ran_on[1], pump.task());
+        RODAK_CHECK_EQ(ran_on[2], pump.task());
+        RODAK_CHECK_EQ(ran_on[3], pump.task());
+    }
+    ota_report_host::DestroyTask(psram);
+    ota_report_host::DestroyTask(internal);
+}
+
 RODAK_TEST("InternalWorkSlot waiter ignores unrelated notifications while its work is running") {
     InternalWorkSlot slot;
     TaskHandle_t target = ota_report_host::CreateTask("app_main", true);
