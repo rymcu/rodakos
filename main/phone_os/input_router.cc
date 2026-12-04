@@ -382,7 +382,6 @@ lv_indev_t* InputRouter::InitTouchInput(lv_display_t* disp) {
         return nullptr;
     }
 
-    ESP_LOGI(TAG, "Touch input registered with cached polling");
     return indev;
 }
 

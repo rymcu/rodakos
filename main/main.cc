@@ -264,7 +264,9 @@ extern "C" void app_main(void) {
     }
 
     static rodakos::InputRouter input_router;
-    (void)input_router.InitTouchInput(disp);
+    if (input_router.InitTouchInput(disp) != nullptr) {
+        ESP_LOGI(TAG, "Touch input registered with cached polling");
+    }
     input_router.BindUi(ui);
 
     ESP_LOGI(TAG, "LVGL port initialized");
