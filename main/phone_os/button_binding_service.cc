@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <utility>
 
 #include <esp_log.h>
@@ -502,6 +503,72 @@ void ButtonBindingService::ExecuteDeferredSingleClick(std::string_view button_id
     QueueButtonEvent(button_id, ButtonEvent::kSingleClick, generation, true);
 }
 
+bool ButtonBindingService::ArmHoldConfirmation(std::string_view button_id,
+                                               std::function<void()> on_confirmed) {
+    const auto* button = FindRegistered(button_id);
+    if (button == nullptr || !on_confirmed) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(capture_mutex_);
+    if (!capture_button_id_.empty()) {
+        return false;
+    }
+    capture_button_id_ = button->button_id;
+    capture_callback_ = std::move(on_confirmed);
+    ESP_LOGI(TAG, "Hold confirmation armed on '%s'", capture_button_id_.c_str());
+    return true;
+}
+
+void ButtonBindingService::DisarmHoldConfirmation() {
+    std::lock_guard<std::mutex> lock(capture_mutex_);
+    if (!capture_button_id_.empty()) {
+        ESP_LOGI(TAG, "Hold confirmation disarmed on '%s'", capture_button_id_.c_str());
+    }
+    capture_button_id_.clear();
+    capture_callback_ = nullptr;
+}
+
+bool ButtonBindingService::ConsumeCapturedEvent(const RegisteredButton& button,
+                                                ButtonEvent event) {
+    std::function<void()> confirmed;
+    {
+        std::lock_guard<std::mutex> lock(capture_mutex_);
+        if (capture_button_id_.empty() || capture_button_id_ != button.button_id) {
+            return false;
+        }
+        if (event != ButtonEvent::kLongPressStart) {
+            return true;
+        }
+        confirmed = std::move(capture_callback_);
+        capture_button_id_.clear();
+        capture_callback_ = nullptr;
+    }
+    ESP_LOGW(TAG, "Hold confirmation accepted on '%s'", button.button_id.c_str());
+    auto* pending = new (std::nothrow) std::function<void()>(std::move(confirmed));
+    if (pending == nullptr) {
+        ESP_LOGE(TAG, "Cannot allocate hold confirmation");
+        return true;
+    }
+    bool queued = false;
+    if (lvgl_port_lock(1000)) {
+        queued = lv_async_call(RunHoldConfirmation, pending) == LV_RESULT_OK;
+        lvgl_port_unlock();
+    }
+    if (!queued) {
+        ESP_LOGE(TAG, "Failed to queue hold confirmation");
+        delete pending;
+    }
+    return true;
+}
+
+void ButtonBindingService::RunHoldConfirmation(void* user_data) {
+    auto* confirmed = static_cast<std::function<void()>*>(user_data);
+    if (confirmed != nullptr && *confirmed) {
+        (*confirmed)();
+    }
+    delete confirmed;
+}
+
 bool ButtonBindingService::QueueButtonEvent(std::string_view button_id,
                                             ButtonEvent event,
                                             uint32_t generation,
@@ -548,6 +615,10 @@ void ButtonBindingService::ProcessQueuedEvent(const QueuedButtonEvent& event) {
         }
     }
 
+    // Checked on the worker so a click queued just before arming is dropped as well.
+    if (ConsumeCapturedEvent(*button, event.event)) {
+        return;
+    }
     ExecuteBinding(*button, event.event);
 }
 
