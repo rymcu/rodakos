@@ -25,6 +25,7 @@ public:
     bool WantsBottomAreaClear() const override;
     void UpdateClock();
     void UpdateInboxEntry();
+    void OnHeaderTimerTick();
 
 private:
     struct DeferredEditPayload;
@@ -197,8 +198,9 @@ private:
     lv_obj_t* inbox_button_ = nullptr;
     lv_obj_t* inbox_dot_ = nullptr;
     uint32_t inbox_revision_shown_ = UINT32_MAX;
-    lv_timer_t* clock_timer_ = nullptr;
-    lv_timer_t* inbox_timer_ = nullptr;
+    lv_timer_t* header_timer_ = nullptr;
+    bool header_timer_fast_ = false;
+    uint8_t header_tick_phase_ = 0;
     DeferredEditPayload* pending_edit_ = nullptr;
     DeferredLaunchPayload* pending_launch_ = nullptr;
     bool edit_action_pending_ = false;

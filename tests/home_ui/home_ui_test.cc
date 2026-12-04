@@ -536,17 +536,19 @@ RODAK_TEST("status bar shows a fixed message center entry between clock and stat
     ResetScreen();
     ResetSettings();
     {
-        // Without the Messages app the header stays as before.
+        // Without the Messages app the header stays at the 1 s clock cadence.
         HomeFixture plain(4);
         RODAK_CHECK(plain.home.inbox_button_ == nullptr);
-        RODAK_CHECK(plain.home.inbox_timer_ == nullptr);
+        RODAK_CHECK(plain.home.header_timer_ != nullptr);
+        RODAK_CHECK_FALSE(plain.home.header_timer_fast_);
     }
     FixedInboxProvider inbox;
     inbox.summary.bound = true;
     inbox.summary.revision = 1;
     HomeFixture fixture(4, {}, &inbox);
     RODAK_CHECK(fixture.home.inbox_button_ != nullptr);
-    RODAK_CHECK(fixture.home.inbox_timer_ != nullptr);
+    RODAK_CHECK(fixture.home.header_timer_ != nullptr);
+    RODAK_CHECK(fixture.home.header_timer_fast_);
     // No unread: nothing shows in the header.
     RODAK_CHECK(lv_obj_has_flag(fixture.home.inbox_button_, LV_OBJ_FLAG_HIDDEN));
 
@@ -596,10 +598,50 @@ RODAK_TEST("tapping the message center entry queues a deferred launch") {
     RODAK_CHECK_EQ(fixture.navigation.launches.size(), 1U);
     RODAK_CHECK_EQ(fixture.navigation.launches.front(), std::string("messages"));
     fixture.home.DestroyUi();
-    RODAK_CHECK(fixture.home.inbox_timer_ == nullptr);
+    RODAK_CHECK(fixture.home.header_timer_ == nullptr);
     RODAK_CHECK(fixture.home.inbox_button_ == nullptr);
     RODAK_CHECK(fixture.home.OnThemeChanged(fixture.context));
     RODAK_CHECK(fixture.home.inbox_button_ != nullptr);
+    RODAK_CHECK(fixture.home.header_timer_ != nullptr);
+    RODAK_CHECK(fixture.home.header_timer_fast_);
+}
+
+RODAK_TEST("merged 500ms header timer preserves 30s battery refresh cadence") {
+    ResetScreen();
+    ResetSettings();
+    struct CountingBatteryProvider final : rodakos::BatteryStateProvider {
+        int reads = 0;
+        rodakos::BatterySnapshot Read() override {
+            ++reads;
+            return rodakos::BatterySnapshot{
+                .level_percent = 80,
+                .voltage_mv = 4050,
+                .charging = false,
+                .charging_valid = true,
+            };
+        }
+    } battery;
+    FixedInboxProvider inbox;
+    inbox.summary.bound = true;
+    inbox.summary.revision = 1;
+    HomeFixture fixture(4, {}, &inbox);
+    fixture.services.SetBattery(&battery);
+    // Start counting from a clean cycle.
+    fixture.home.battery_refresh_ticks_ = 1;
+    fixture.home.header_tick_phase_ = 0;
+    battery.reads = 0;
+
+    // 58 half-second ticks = 29 full seconds -> battery not sampled yet (ticks 1..29).
+    for (int tick = 0; tick < 58; ++tick) {
+        fixture.home.OnHeaderTimerTick();
+    }
+    RODAK_CHECK_EQ(battery.reads, 0);
+    // Tick 59 is phase 1 (29.5s): updates inbox only, still no battery read.
+    fixture.home.OnHeaderTimerTick();
+    RODAK_CHECK_EQ(battery.reads, 0);
+    // Tick 60 is phase 2 (30.0s): runs UpdateClock at battery_refresh_ticks_ == 0 -> samples battery.
+    fixture.home.OnHeaderTimerTick();
+    RODAK_CHECK_EQ(battery.reads, 1);
 }
 
 RODAK_TEST("Home asks the voice overlay to yield while editing or in a folder") {

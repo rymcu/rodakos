@@ -156,17 +156,10 @@ void SetIconGradientStyle(lv_obj_t* object, const IconGradientColors& colors) {
     lv_obj_set_style_bg_grad_dir(object, LV_GRAD_DIR_VER, 0);
 }
 
-void ClockTimerCallback(lv_timer_t* timer) {
+void HeaderTimerCallback(lv_timer_t* timer) {
     auto* self = static_cast<HomeApp*>(lv_timer_get_user_data(timer));
     if (self != nullptr) {
-        self->UpdateClock();
-    }
-}
-
-void InboxTimerCallback(lv_timer_t* timer) {
-    auto* self = static_cast<HomeApp*>(lv_timer_get_user_data(timer));
-    if (self != nullptr) {
-        self->UpdateInboxEntry();
+        self->OnHeaderTimerTick();
     }
 }
 
@@ -719,13 +712,13 @@ bool HomeApp::CreateUi(PhoneAppContext& context) {
     UpdatePageIndicator();
 
     UpdateClock();
-    clock_timer_ = lv_timer_create(ClockTimerCallback, 1000, this);
-    LogHomeResources("footer-timer");
     if (inbox_button_ != nullptr) {
-        // Reads only a revision counter when nothing changed.
-        inbox_timer_ = lv_timer_create(InboxTimerCallback, 500, this);
         UpdateInboxEntry();
     }
+    header_timer_fast_ = inbox_button_ != nullptr;
+    header_tick_phase_ = 0;
+    header_timer_ = lv_timer_create(HeaderTimerCallback, header_timer_fast_ ? 500 : 1000, this);
+    LogHomeResources("footer-timer");
 
     if (collection_state_.kind == CollectionKind::kFolder) {
         OpenFolder(collection_state_.folder_id);
@@ -2412,13 +2405,9 @@ void HomeApp::DestroyUi() {
     if (folder_name_dialog_ != nullptr || soft_keyboard_.IsVisible()) {
         CloseFolderNameDialog();
     }
-    if (clock_timer_ != nullptr) {
-        lv_timer_delete(clock_timer_);
-        clock_timer_ = nullptr;
-    }
-    if (inbox_timer_ != nullptr) {
-        lv_timer_delete(inbox_timer_);
-        inbox_timer_ = nullptr;
+    if (header_timer_ != nullptr) {
+        lv_timer_delete(header_timer_);
+        header_timer_ = nullptr;
     }
     if (root_ != nullptr && lv_obj_is_valid(root_)) {
         lv_obj_delete(root_);
@@ -2442,11 +2431,27 @@ void HomeApp::ResetUiPointers() {
     inbox_button_ = nullptr;
     inbox_dot_ = nullptr;
     inbox_revision_shown_ = UINT32_MAX;
+    header_timer_fast_ = false;
+    header_tick_phase_ = 0;
     battery_refresh_ticks_ = 0;
     page_tiles_.clear();
     page_populated_.clear();
     page_window_refresh_pending_ = false;
     pending_page_window_ = 0;
+}
+
+void HomeApp::OnHeaderTimerTick() {
+    if (inbox_button_ != nullptr) {
+        UpdateInboxEntry();
+    }
+    if (!header_timer_fast_) {
+        UpdateClock();
+        return;
+    }
+    if (++header_tick_phase_ >= 2) {
+        header_tick_phase_ = 0;
+        UpdateClock();
+    }
 }
 
 void HomeApp::UpdateClock() {
