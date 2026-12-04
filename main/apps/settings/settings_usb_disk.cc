@@ -9,14 +9,17 @@
 #include "rodakos_adapters/file_service.h"
 #include "usb_msc_mode.h"
 
+#include <esp_attr.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
-#include <esp_lvgl_port.h>
 #include <esp_system.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 
 #include <memory>
 #include <new>
+#include <utility>
 
 namespace {
 constexpr const char* TAG = "SettingsUsbDisk";
@@ -26,28 +29,137 @@ constexpr uint32_t kRestartDelayMs = 1500;
 constexpr int kUploadDrainPolls = 50;
 
 // The card mounts on demand, so the dialog mounts it on a worker (card I/O) and reports back.
-struct UsbSdProbeArgs {
-    std::shared_ptr<SettingsCloudRefreshGuard> guard;
-    rodakos::FileService* files = nullptr;
-    bool ready = false;
+// The worker outlives any one Settings instance: leaving and reopening Settings must not start a
+// second 4 KiB internal-stack probe, and a late result may only reach the dialog that waits for
+// it. Generations are global, so a new SettingsApp at a reused address never matches an old one.
+struct UsbSdProbeSlot {
+    SemaphoreHandle_t mutex;
+    bool worker_running;
+    uint32_t last_generation;
+    // Generation of the open dialog still waiting for a sample; 0 when no dialog waits.
+    uint32_t wanted;
+    rodakos::FileService* files;
+    PhoneUi* ui;
+    std::shared_ptr<SettingsCloudRefreshGuard> owner;
+    uint32_t result_generation;
+    bool result_ready;
 };
 
-void UsbSdProbeDelivered(void* user_data) {
-    auto* args = static_cast<UsbSdProbeArgs*>(user_data);
-    SettingsApp* app = args->guard ? args->guard->app.load() : nullptr;
-    if (app != nullptr) app->OnUsbDiskSdProbed(args->ready);
-    delete args;
+EXT_RAM_BSS_ATTR UsbSdProbeSlot g_usb_probe;
+
+class UsbSdProbeLock {
+public:
+    UsbSdProbeLock() { xSemaphoreTake(g_usb_probe.mutex, portMAX_DELAY); }
+    ~UsbSdProbeLock() { xSemaphoreGive(g_usb_probe.mutex); }
+    UsbSdProbeLock(const UsbSdProbeLock&) = delete;
+    UsbSdProbeLock& operator=(const UsbSdProbeLock&) = delete;
+};
+
+struct UsbSdProbeStart {
+    uint32_t generation = 0;
+    bool spawn_worker = false;
+};
+
+// LVGL thread only, so the lazily created mutex exists before any worker can read it. Only tasks
+// take it, never an ISR or cache-disabled code, so it lives in PSRAM like the slot.
+bool BeginUsbSdProbe(std::shared_ptr<SettingsCloudRefreshGuard> owner, rodakos::FileService* files,
+                     PhoneUi* ui, UsbSdProbeStart& start) {
+    if (g_usb_probe.mutex == nullptr) {
+        g_usb_probe.mutex = xSemaphoreCreateMutexWithCaps(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (g_usb_probe.mutex == nullptr) return false;
+    UsbSdProbeLock lock;
+    uint32_t generation = g_usb_probe.last_generation + 1;
+    if (generation == 0) generation = 1;
+    g_usb_probe.last_generation = generation;
+    g_usb_probe.wanted = generation;
+    g_usb_probe.files = files;
+    g_usb_probe.ui = ui;
+    // The previous owner is released by the caller's copy after the lock is dropped.
+    std::swap(g_usb_probe.owner, owner);
+    start.generation = generation;
+    start.spawn_worker = !g_usb_probe.worker_running;
+    g_usb_probe.worker_running = true;
+    return true;
 }
 
-void UsbSdProbeTask(void* arg) {
-    auto* args = static_cast<UsbSdProbeArgs*>(arg);
-    args->ready = args->files != nullptr && (args->files->IsMounted() || args->files->Init());
-    bool queued = false;
-    if (lvgl_port_lock(1000)) {
-        queued = lv_async_call(UsbSdProbeDelivered, args) == LV_RESULT_OK;
-        lvgl_port_unlock();
+void CancelUsbSdProbe(uint32_t generation, bool worker_not_started) {
+    if (g_usb_probe.mutex == nullptr || generation == 0) return;
+    std::shared_ptr<SettingsCloudRefreshGuard> released;
+    UsbSdProbeLock lock;
+    if (worker_not_started) g_usb_probe.worker_running = false;
+    if (g_usb_probe.wanted != generation) return;
+    g_usb_probe.wanted = 0;
+    std::swap(g_usb_probe.owner, released);
+}
+
+bool TakeUsbSdProbe(uint32_t& generation, rodakos::FileService*& files, PhoneUi*& ui) {
+    UsbSdProbeLock lock;
+    if (g_usb_probe.wanted == 0) {
+        g_usb_probe.worker_running = false;
+        return false;
     }
-    if (!queued) delete args;
+    generation = g_usb_probe.wanted;
+    files = g_usb_probe.files;
+    ui = g_usb_probe.ui;
+    return true;
+}
+
+// False when the dialog that asked was cancelled or replaced while the card was being probed.
+bool PublishUsbSdProbe(uint32_t generation, bool ready) {
+    UsbSdProbeLock lock;
+    if (g_usb_probe.wanted != generation) return false;
+    g_usb_probe.wanted = 0;
+    g_usb_probe.result_generation = generation;
+    g_usb_probe.result_ready = ready;
+    return true;
+}
+
+void ReleaseUndeliveredUsbSdProbe() {
+    std::shared_ptr<SettingsCloudRefreshGuard> released;
+    UsbSdProbeLock lock;
+    if (g_usb_probe.wanted == 0) std::swap(g_usb_probe.owner, released);
+}
+
+void UsbSdProbeDelivered(void*) {
+    std::shared_ptr<SettingsCloudRefreshGuard> owner;
+    uint32_t generation = 0;
+    bool ready = false;
+    {
+        UsbSdProbeLock lock;
+        // A dialog opened after this result was published keeps the slot's owner for its own probe.
+        if (g_usb_probe.wanted == 0) std::swap(g_usb_probe.owner, owner);
+        else owner = g_usb_probe.owner;
+        generation = g_usb_probe.result_generation;
+        ready = g_usb_probe.result_ready;
+    }
+    SettingsApp* app = owner ? owner->app.load() : nullptr;
+    if (app != nullptr) app->OnUsbDiskSdProbed(generation, ready);
+}
+
+void RunUsbSdProbes() {
+    uint32_t generation = 0;
+    rodakos::FileService* files = nullptr;
+    PhoneUi* ui = nullptr;
+    while (TakeUsbSdProbe(generation, files, ui)) {
+        const bool ready = files != nullptr && (files->IsMounted() || files->Init());
+        // A stale sample is dropped and the loop samples again for the newest waiting dialog.
+        if (!PublishUsbSdProbe(generation, ready)) continue;
+        bool queued = false;
+        if (ui != nullptr) {
+            PhoneUiLock lock(*ui);
+            queued = lock.locked() && lv_async_call(UsbSdProbeDelivered, nullptr) == LV_RESULT_OK;
+        }
+        // As before, a lost result leaves that dialog checking; cancelling and reopening retries.
+        if (!queued) {
+            ESP_LOGW(TAG, "SD probe result was not delivered");
+            ReleaseUndeliveredUsbSdProbe();
+        }
+    }
+}
+
+void UsbSdProbeTask(void*) {
+    RunUsbSdProbes();
     vTaskDelete(nullptr);
 }
 
@@ -110,15 +222,22 @@ void SettingsApp::ShowUsbDiskDialog() {
     lv_obj_add_state(enter_btn, LV_STATE_DISABLED);
     usb_disk_enter_button_ = enter_btn;
 
-    auto* probe = new (std::nothrow) UsbSdProbeArgs{cloud_refresh_guard_, files, false};
-    if (probe == nullptr || !cloud_refresh_guard_ ||
-        xTaskCreate(UsbSdProbeTask, "usb_sd_probe", 4096, probe, 3, nullptr) != pdPASS) {
-        delete probe;
-        OnUsbDiskSdProbed(false);
+    UsbSdProbeStart start;
+    if (cloud_refresh_guard_ && BeginUsbSdProbe(cloud_refresh_guard_, files, ui_, start)) {
+        usb_disk_probe_generation_ = start.generation;
+        if (!start.spawn_worker ||
+            xTaskCreate(UsbSdProbeTask, "usb_sd_probe", 4096, nullptr, 3, nullptr) == pdPASS) {
+            return;
+        }
+        CancelUsbSdProbe(start.generation, true);
     }
+    usb_disk_probe_generation_ = 0;
+    ShowUsbDiskSdState(false);
 }
 
 void SettingsApp::CloseUsbDiskDialog() {
+    CancelUsbSdProbe(usb_disk_probe_generation_, false);
+    usb_disk_probe_generation_ = 0;
     if (usb_disk_dialog_ != nullptr && lv_obj_is_valid(usb_disk_dialog_)) {
         lv_obj_delete(usb_disk_dialog_);
     }
@@ -127,7 +246,15 @@ void SettingsApp::CloseUsbDiskDialog() {
     usb_disk_enter_button_ = nullptr;
 }
 
-void SettingsApp::OnUsbDiskSdProbed(bool ready) {
+void SettingsApp::OnUsbDiskSdProbed(uint32_t generation, bool ready) {
+    if (generation == 0 || generation != usb_disk_probe_generation_ || usb_disk_dialog_ == nullptr) {
+        return;
+    }
+    usb_disk_probe_generation_ = 0;
+    ShowUsbDiskSdState(ready);
+}
+
+void SettingsApp::ShowUsbDiskSdState(bool ready) {
     usb_disk_sd_ready_ = ready;
     if (usb_disk_sd_label_ == nullptr) return;
     lv_label_set_text(usb_disk_sd_label_, ready ? "SD 卡：已插入" : "未检测到 SD 卡，无法进入");

@@ -1,7 +1,8 @@
 # Assistant / Device Cloud LVGL host regression
 
-This target runs production `AssistantApp`, the Settings lifecycle, the Device Cloud page,
-shared UI components and the soft keyboard against real LVGL at 320 × 240 with the production
+This target runs production `AssistantApp`, the Settings lifecycle, the Settings main page, the
+USB disk dialog, the Device Cloud page, shared UI components and the soft keyboard against real
+LVGL at 320 × 240 with the production
 fonts (Montserrat → Ionicons → PuHui). Cloud service, WiFi, wake, the voice status light and
 the assistant runtime are controlled host dependencies; Device Cloud uses its production
 class/DTO declarations. Unrelated Settings pages are link stubs. Both test sources use
@@ -26,6 +27,25 @@ returns to the caller, a normal launch still returns to the Settings list, and d
 cancels the deferred return. A host-only linker wrapper rejects one `lv_async_call` without
 changing the production LVGL implementation. The suite writes `assistant-*.ppm` screenshots.
 
+The 7 Settings main page and USB disk cases cover the 连接服务 row summary and the SD card probe.
+For the summary, they check four things:
+- The worker frees its `DeviceCloudConfig` before the task deletes itself.
+- A redraw of the cached value never ends the read in flight.
+- After a failed task start, payload or config allocation, lost UI lock or rejected
+  `lv_async_call`, the row can refresh again.
+- A late result from a destroyed Settings neither paints nor ends the next session's read.
+
+For the SD card probe, the cases hold `FileService::Init()` open on a real thread. They check four
+things:
+- Cancel A then open B, and leaving and re-entering Settings, both reuse the one worker. Only one
+  mount runs at a time, and the worker samples again for the newest dialog.
+- A result for a closed dialog or an old generation is dropped.
+- After a failed task start, rejected delivery or lost UI lock, the enter button stays disabled
+  and the next dialog can retry.
+
+The host `vTaskDelete(nullptr)` leaves through `longjmp` without unwinding, so an object left in a
+task function's frame leaks under LSan as it would on the device.
+
 ```sh
 cmake -S tests/assistant_ui -B ~/.cache/rodakos-assistant-ui -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build ~/.cache/rodakos-assistant-ui -j2
@@ -35,7 +55,8 @@ ctest --test-dir ~/.cache/rodakos-assistant-ui --output-on-failure
 For sanitizers, configure a separate directory with
 `-DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"` and
 `-DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"`, then run CTest with
-`ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1`.
+`ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1`. For ThreadSanitizer use
+`-fsanitize=thread -fno-omit-frame-pointer` and run CTest under `setarch $(uname -m) -R`.
 
 `tools/run_release_host_checks.sh` includes this target. Actual NVS/network preparation is
 covered by `tests/server_trust`; voice task/queue/Stop behavior by `tests/voice_volume_service`.
