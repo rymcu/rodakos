@@ -34,6 +34,37 @@ for rodak_suite in app_model home_ui assistant_ui navigation_ui ota_security cod
     cmake --build "$rodak_target" -j 6 >>"$rodak_checks/$rodak_suite.log" 2>&1
     ASAN_OPTIONS=detect_leaks=1 ctest --test-dir "$rodak_target" --output-on-failure
 done
+# Each run gets fresh output directories because both control scripts refuse to reuse one.
+# RODAKOS_VOICE_BASELINE_ROOT adds the frozen self-delete baseline on top of the default 11 variants.
+mkdir -p "$rodak_checks/voice-negative-controls"
+rodak_voice_run="$(mktemp -d "$rodak_checks/voice-negative-controls/run.XXXXXX")"
+rodak_retirement_options=()
+if [[ -n "${RODAKOS_VOICE_BASELINE_ROOT:-}" ]]; then
+    rodak_retirement_options+=(--baseline-root "$RODAKOS_VOICE_BASELINE_ROOT")
+fi
+python3 "$rodak_root/tests/voice_volume_service/run_retirement_controls.py" \
+    --idf-path "$rodak_idf_source" --output "$rodak_voice_run/retirement" \
+    "${rodak_retirement_options[@]}" 2>&1 | tee "$rodak_voice_run/retirement.log"
+python3 "$rodak_root/tests/voice_volume_service/run_capture_controls.py" \
+    --idf-path "$rodak_idf_source" --output "$rodak_voice_run/capture" \
+    2>&1 | tee "$rodak_voice_run/capture.log"
+python3 - "$rodak_voice_run" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+run = Path(sys.argv[1])
+retirement = {item['name'] for item in json.loads((run / 'retirement/negative-results.json').read_text())['records']
+              if item['detected'] and item['kind'] == 'complete-TU-mutation'}
+capture = {item['name'] for item in json.loads((run / 'capture/results.json').read_text()) if item['detected']}
+expected_retirement = {'missing-exact-join', 'lost-previous-ticket', 'cleanup-follows-replacement',
+                       'deinit-follows-replacement', 'destructor-admission-open', 'stopping-joins-latest'}
+expected_capture = {'full-snapshot-getter', 'missing-terminal-failure', 'missing-transport-guard',
+                    'wake-full-snapshot', 'wake-missing-generation-recheck'}
+if retirement != expected_retirement or capture != expected_capture:
+    sys.exit(f'Voice negative controls incomplete: retirement={sorted(retirement)} capture={sorted(capture)}')
+print(f'Voice negative controls detected {len(retirement)} retirement + {len(capture)} capture variants')
+PY
 python3 "$rodak_root/tools/check_ui_glyphs.py"
 python3 -m unittest discover -s "$rodak_root/tests/ota_security" -p 'test_*.py'
 python3 -m unittest discover -s "$rodak_root/tests/codec_volume" -p 'test_*.py'

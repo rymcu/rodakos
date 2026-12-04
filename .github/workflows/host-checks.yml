@@ -152,6 +152,16 @@ jobs:
             host-check-results/**/production-sources.json
             host-check-results/jpeg-negative/*.json
             host-check-results/jpeg-negative/*.log
+            host-check-results/voice-negative-controls/*/*.log
+            host-check-results/voice-negative-controls/*/retirement/negative-results.json
+            host-check-results/voice-negative-controls/*/retirement/*/voice_assistant_service.cc
+            host-check-results/voice-negative-controls/*/retirement/*/build-*.log
+            host-check-results/voice-negative-controls/*/retirement/*/result.log
+            host-check-results/voice-negative-controls/*/capture/results.json
+            host-check-results/voice-negative-controls/*/capture/*/voice_assistant_service.cc
+            host-check-results/voice-negative-controls/*/capture/*/voice_wake_service.cc
+            host-check-results/voice-negative-controls/*/capture/*/build-*.log
+            host-check-results/voice-negative-controls/*/capture/*/result.log
             host-check-results/asan-display_control_ack_service/negative-controls/negative-results.json
             host-check-results/asan-display_control_ack_service/negative-controls/*/result.log
             host-check-results/asan-display_control_ack_service/negative-controls/*/webrtc_display_service.cc

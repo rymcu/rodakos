@@ -2,8 +2,16 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
+
+
+def failed_exactly(output, scenario, assertion):
+    lines = output.splitlines()
+    checks = [line for line in lines if 'check failed: ' in line]
+    return ('1 tests, 1 failures' in lines and len(checks) == 1 and
+            checks[0].startswith('[FAIL] ' + scenario) and
+            checks[0].endswith(': check failed: ' + assertion))
 
 
 def main():
@@ -33,8 +41,10 @@ def main():
          'delayed capture failure endpoint rejects an old transport',
          'state.phase == rodakos::VoiceAssistantPhase::kListening'),
         ('wake-full-snapshot', wake,
-         'const VoiceAssistantPhase assistant_phase = assistant_.GetPhaseSnapshot();',
-         'const VoiceAssistantPhase assistant_phase = assistant_.GetState().phase;',
+         ('    const VoiceAssistantPhase assistant_phase =\n'
+          '        announcing ? VoiceAssistantPhase::kIdle : assistant_.GetPhaseSnapshot();\n'),
+         ('    const VoiceAssistantPhase assistant_phase =\n'
+          '        announcing ? VoiceAssistantPhase::kIdle : assistant_.GetState().phase;\n'),
          'wake callback reads phase without copying the full assistant snapshot', 'full_reads == 0u'),
         ('wake-missing-generation-recheck', wake,
          'const bool interrupted = can_interrupt && assistant_.InterruptSpeaking();',
@@ -60,18 +70,18 @@ def main():
              '-DRODAK_WAKE_NEGATIVE_CHILD=ON', '-D' + option + '=' + str(candidate)],
             ['cmake', '--build', str(build), '-j', '2']]
         for index, command in enumerate(commands):
-            result = subprocess.run(command, capture_output=True, timeout=180)
+            result = subprocess.run(command, capture_output=True, timeout=180, check=False)
             (folder / f'build-{index}.log').write_bytes(result.stdout + result.stderr)
             if result.returncode:
                 raise RuntimeError(name + ': build failure is not detection')
         command = [str(build / ('rodakos_' + suite + '_tests'))]
         command += ['--filter', scenario] if source == assistant else [scenario]
-        result = subprocess.run(command, capture_output=True, timeout=20)
+        result = subprocess.run(command, capture_output=True, timeout=20, check=False)
         output = result.stdout + result.stderr
         (folder / 'result.log').write_bytes(output)
         decoded = output.decode(errors='replace')
         expected = ['1 tests, 1 failures', 'check failed: ' + assertion]
-        if result.returncode != 1 or not all(value in decoded for value in expected):
+        if result.returncode != 1 or not failed_exactly(decoded, scenario, assertion):
             raise RuntimeError(name + ': intended assertion missing\n' + decoded)
         if any(value in decoded for value in ('AddressSanitizer', 'LeakSanitizer', 'runtime error:')):
             raise RuntimeError(name + ': sanitizer errors are not detection')
