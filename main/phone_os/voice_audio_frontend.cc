@@ -616,7 +616,7 @@ bool VoiceAudioFrontend::ReadAecDiagnosticCaptureChunk(uint8_t channel, size_t o
 void VoiceAudioFrontend::ClearDiagnosticAudio() {
     if (mutex_ == nullptr) return;
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    if (wake_evaluation_active_) FinishWakeEvaluationLocked("cancelled");
+    if (wake_evaluator_.active()) FinishWakeEvaluationLocked("cancelled");
     diagnostic_audio_.Clear();
     xSemaphoreGive(mutex_);
 }
@@ -627,7 +627,7 @@ bool VoiceAudioFrontend::ArmDiagnosticAudio() {
     const auto capture_state = aec_diagnostic_capture_.GetStatus().state;
     const bool ready = capture_state != VoiceAecDiagnosticCapture::State::kArmed &&
                        capture_state != VoiceAecDiagnosticCapture::State::kCapturing &&
-                       mode_ == Mode::kWakeOnly && !wake_evaluation_active_ &&
+                       mode_ == Mode::kWakeOnly && !wake_evaluator_.active() &&
                        diagnostic_audio_.IsComplete();
     if (ready) {
         diagnostic_audio_.ArmPlayback();
@@ -639,100 +639,51 @@ bool VoiceAudioFrontend::ArmDiagnosticAudio() {
 
 bool VoiceAudioFrontend::StartWakeEvaluation(const std::string& raw_arguments) {
     if (mutex_ == nullptr || lifecycle_mutex_ == nullptr) return false;
-    // A leading '+' routes the clip through the wake AEC/AGC frontend instead of straight
-    // to MultiNet, so the same clips measure both paths. A following `~<db>~` adds the live
-    // microphone to the injected clip at that gain, so the real speaker echo picked up while
-    // `wake_echo` plays reaches both paths.
-    std::string arguments = raw_arguments;
-    const bool through_frontend = !arguments.empty() && arguments.front() == '+';
-    if (through_frontend) arguments.erase(0, 1);
-    bool mix_echo = false;
-    int echo_gain_db = 0;
-    if (!arguments.empty() && arguments.front() == '~') {
-        const size_t close = arguments.find('~', 1);
-        const std::string gain = close == std::string::npos ? std::string() : arguments.substr(1, close - 1);
-        const bool negative = !gain.empty() && gain.front() == '-';
-        size_t magnitude = 0;
-        if (close == std::string::npos ||
-            !VoiceDiagnosticAudioBuffer::ParseCount(negative ? gain.substr(1) : gain, magnitude) ||
-            magnitude > 30) {
-            ESP_LOGW(TAG, "Wake evaluation rejected: invalid echo gain");
-            return false;
-        }
-        mix_echo = true;
-        echo_gain_db = negative ? -static_cast<int>(magnitude) : static_cast<int>(magnitude);
-        // Above +24 dB the Q12 factor exceeds what the int16 echo mix was sized for.
-        if (echo_gain_db > 24) {
-            ESP_LOGW(TAG, "Wake evaluation rejected: echo gain above 24 dB");
-            return false;
-        }
-        arguments.erase(0, close + 1);
-    }
-    const size_t first = arguments.find(' ');
-    const size_t second = first == std::string::npos ? first : arguments.find(' ', first + 1);
-    size_t threshold_permille = 0;
-    size_t lead_ms = 0;
-    if (first == std::string::npos ||
-        !VoiceDiagnosticAudioBuffer::ParseCount(arguments.substr(0, first), threshold_permille) ||
-        !VoiceDiagnosticAudioBuffer::ParseCount(
-            arguments.substr(first + 1, second == std::string::npos
-                                            ? std::string::npos
-                                            : second - first - 1),
-            lead_ms) ||
-        threshold_permille == 0 || threshold_permille > 999 ||
-        lead_ms > static_cast<size_t>(kDetectionDurationMs)) {
-        ESP_LOGW(TAG, "Wake evaluation rejected: invalid arguments");
-        return false;
-    }
-    const std::string command =
-        second == std::string::npos ? std::string() : arguments.substr(second + 1);
-    if (command.size() > 128) {
-        ESP_LOGW(TAG, "Wake evaluation rejected: command too long");
+    VoiceWakeEvaluator::Config config;
+    const char* reject_reason = nullptr;
+    if (!VoiceWakeEvaluator::ParseArguments(raw_arguments,
+                                            static_cast<size_t>(kDetectionDurationMs),
+                                            config, reject_reason)) {
+        ESP_LOGW(TAG, "Wake evaluation rejected: %s",
+                 reject_reason != nullptr ? reject_reason : "invalid arguments");
         return false;
     }
     LifecycleLock lifecycle(lifecycle_mutex_);
     xSemaphoreTake(mutex_, portMAX_DELAY);
     const bool ready = initialized_ && !deinitializing_ && mode_ == Mode::kWakeOnly &&
                        wake_model_ready_ && multinet_ != nullptr && multinet_data_ != nullptr &&
-                       !wake_evaluation_active_ && !diagnostic_audio_.active() &&
+                       !wake_evaluator_.active() && !diagnostic_audio_.active() &&
                        !wake_notification_pending_ && diagnostic_audio_.HasLoadedClip();
-    if (!ready || (through_frontend && !wake_frontend_.IsActive())) {
+    if (!ready || (config.through_frontend && !wake_frontend_.IsActive())) {
         xSemaphoreGive(mutex_);
         ESP_LOGW(TAG, "Wake evaluation rejected: not listening, incomplete audio or no frontend");
         return false;
     }
-    const bool override_command = !command.empty() && command != wake_identity_.wake_command;
-    wake_evaluation_active_ = true;
-    ++wake_evaluation_epoch_;
-    wake_evaluation_frontend_ = through_frontend;
-    wake_evaluation_echo_q12_ =
-        mix_echo ? static_cast<int32_t>(std::lround(4096.0 * std::pow(10.0, echo_gain_db / 20.0))) : 0;
+    const bool override_command = !config.command.empty() &&
+                                  config.command != wake_identity_.wake_command;
+    wake_evaluator_.Begin(config, override_command, kSampleRate);
     // Recreate both stages so the AGC gain and AEC filter do not carry over from earlier
     // clips or the room; each trial then starts from the same state.
-    if (through_frontend) wake_frontend_.Start(wake_frontend_.aec_active(), wake_frontend_.agc_active());
+    if (config.through_frontend) {
+        wake_frontend_.Start(wake_frontend_.aec_active(), wake_frontend_.agc_active());
+    }
     wake_chunk_buffer_.clear();
-    wake_evaluation_command_override_ = override_command;
-    wake_evaluation_threshold_permille_ = static_cast<unsigned>(threshold_permille);
-    wake_evaluation_lead_samples_ = lead_ms * (kSampleRate / 1000);
-    wake_evaluation_fed_samples_ = 0;
-    wake_evaluation_detections_ = 0;
-    wake_evaluation_timeouts_ = 0;
-    wake_evaluation_dither_ = 0x2545F491U;
-    if (override_command && !ApplyWakeCommandLocked(command)) {
+    if (override_command && !ApplyWakeCommandLocked(config.command)) {
         FinishWakeEvaluationLocked("rejected_command");
         xSemaphoreGive(mutex_);
         return false;
     }
-    multinet_->set_det_threshold(multinet_data_, static_cast<float>(threshold_permille) / 1000.0F);
+    multinet_->set_det_threshold(multinet_data_,
+                                 static_cast<float>(config.threshold_permille) / 1000.0F);
     CleanWakeWindowLocked();
     wake_noise_energy_q8_ = 0;
     wake_realignments_ = 0;
     diagnostic_audio_.StartPlayback();
     ESP_LOGI(TAG, "Wake evaluation started: threshold_permille=%u lead_ms=%u audio_ms=%u frontend=%d echo_db=%s%d command=%s",
-             static_cast<unsigned>(threshold_permille), static_cast<unsigned>(lead_ms),
+             config.threshold_permille, static_cast<unsigned>(config.lead_ms),
              static_cast<unsigned>(diagnostic_audio_.sample_count() / (kSampleRate / 1000)),
-             through_frontend ? 1 : 0, mix_echo ? "" : "off/", echo_gain_db,
-             override_command ? command.c_str() : wake_identity_.wake_command.c_str());
+             config.through_frontend ? 1 : 0, config.mix_echo ? "" : "off/", config.echo_gain_db,
+             override_command ? config.command.c_str() : wake_identity_.wake_command.c_str());
     xSemaphoreGive(mutex_);
     return true;
 }
@@ -778,27 +729,11 @@ bool VoiceAudioFrontend::ApplyWakeCommandLocked(const std::string& command) {
            esp_mn_commands_update() == nullptr;
 }
 
-void VoiceAudioFrontend::ReplaceWithEvaluationAudioLocked(std::vector<int16_t>& samples) {
-    const size_t lead = wake_evaluation_lead_samples_;
-    const int16_t* const clip = diagnostic_audio_.data();
-    const size_t clip_samples = diagnostic_audio_.sample_count();
-    for (auto& sample : samples) {
-        const size_t position = wake_evaluation_fed_samples_++;
-        if (position >= lead && position - lead < clip_samples) {
-            sample = clip[position - lead];
-        } else {
-            // Digital silence is not a microphone signal; keep a few LSBs of noise.
-            wake_evaluation_dither_ = wake_evaluation_dither_ * 1664525U + 1013904223U;
-            sample = static_cast<int16_t>(static_cast<int32_t>(wake_evaluation_dither_ >> 28) - 8);
-        }
-    }
-}
-
 void VoiceAudioFrontend::RecordWakeEvaluationLocked(esp_mn_state_t state) {
     const unsigned at_ms =
-        static_cast<unsigned>(wake_evaluation_fed_samples_ / (kSampleRate / 1000));
+        static_cast<unsigned>(wake_evaluator_.fed_samples() / (kSampleRate / 1000));
     if (state == ESP_MN_STATE_TIMEOUT) {
-        ++wake_evaluation_timeouts_;
+        wake_evaluator_.RecordTimeout();
         ESP_LOGI(TAG, "Wake evaluation timeout: at_ms=%u", at_ms);
         return;
     }
@@ -814,18 +749,15 @@ void VoiceAudioFrontend::RecordWakeEvaluationLocked(esp_mn_state_t state) {
             }
         }
     }
-    if (matched) ++wake_evaluation_detections_;
+    wake_evaluator_.RecordDetection(matched);
     ESP_LOGI(TAG, "Wake evaluation detected: at_ms=%u matched=%d prob=%.3f text=%s", at_ms,
              matched ? 1 : 0, static_cast<double>(probability),
              results != nullptr ? results->string : "");
 }
 
 void VoiceAudioFrontend::FinishWakeEvaluationLocked(const char* reason) {
-    if (!wake_evaluation_active_) return;
-    wake_evaluation_active_ = false;
-    ++wake_evaluation_epoch_;
-    wake_evaluation_frontend_ = false;
-    wake_evaluation_echo_q12_ = 0;
+    if (!wake_evaluator_.active()) return;
+    const auto summary = wake_evaluator_.End();
     diagnostic_audio_.StopPlayback();
     bool restored = true;
     // The evaluation's dither and clips do not describe the room; relearn the floor.
@@ -833,11 +765,10 @@ void VoiceAudioFrontend::FinishWakeEvaluationLocked(const char* reason) {
     if (multinet_ != nullptr && multinet_data_ != nullptr) {
         multinet_->set_det_threshold(multinet_data_, kDetectionThreshold);
         CleanWakeWindowLocked();
-        if (wake_evaluation_command_override_) {
+        if (summary.command_override) {
             restored = ApplyWakeCommandLocked(wake_identity_.wake_command);
         }
     }
-    wake_evaluation_command_override_ = false;
     const auto frontend_stats = wake_frontend_.stats();
     const double erle_db = frontend_stats.aec_out_energy > 0
         ? 10.0 * std::log10(static_cast<double>(frontend_stats.aec_in_energy) /
@@ -849,10 +780,10 @@ void VoiceAudioFrontend::FinishWakeEvaluationLocked(const char* reason) {
               (static_cast<double>(frontend_stats.processed_samples) * 1e6 / kSampleRate)
         : 0.0;
     ESP_LOGI(TAG, "Wake evaluation finished: reason=%s threshold_permille=%u fed_ms=%u detections=%u timeouts=%u realignments=%u aec_frames=%u aec_bypassed=%u aec_in_out_db=%.1f frontend_cpu_pct=%.1f restored=%d",
-             reason, wake_evaluation_threshold_permille_,
-             static_cast<unsigned>(wake_evaluation_fed_samples_ / (kSampleRate / 1000)),
-             static_cast<unsigned>(wake_evaluation_detections_),
-             static_cast<unsigned>(wake_evaluation_timeouts_),
+             reason, summary.threshold_permille,
+             static_cast<unsigned>(summary.fed_samples / (kSampleRate / 1000)),
+             static_cast<unsigned>(summary.detections),
+             static_cast<unsigned>(summary.timeouts),
              static_cast<unsigned>(wake_realignments_),
              static_cast<unsigned>(frontend_stats.aec_frames),
              static_cast<unsigned>(frontend_stats.bypassed_frames), erle_db, frontend_cpu_pct,
@@ -1913,26 +1844,22 @@ void VoiceAudioFrontend::FeedWakeSamples(const std::vector<int16_t>& tdm,
     SelectMainMicrophone(tdm, selected);
     // Blocks carry the evaluation epoch they were produced in, so a chunk built before an
     // evaluation starts or stops is dropped instead of reaching the fresh MultiNet window.
-    const uint32_t epoch = wake_evaluation_epoch_;
+    const uint32_t epoch = wake_evaluator_.epoch();
     const size_t chunk = wake_chunk_samples_;
     const bool has_reference = tdm.size() >= selected.size() * kInputChannels;
     const bool filtered = wake_frontend_.IsActive() &&
-                          (!wake_evaluation_active_ || wake_evaluation_frontend_) &&
+                          (!wake_evaluator_.active() || wake_evaluator_.through_frontend()) &&
                           generation == wake_generation_ && chunk > 0 && has_reference;
-    const bool inject = wake_evaluation_active_ && generation == wake_generation_ &&
-                        wake_model_ready_ && (filtered || wake_evaluation_echo_q12_ != 0);
+    const bool inject = wake_evaluator_.active() && generation == wake_generation_ &&
+                        wake_model_ready_ && (filtered || wake_evaluator_.echo_q12() != 0);
     if (inject) {
         // Injected audio replaces the microphone before AEC/AGC. With `wake_echo` playing,
         // the live microphone, which carries the real speaker echo, is added back so both
         // paths face the same acoustic echo the AEC adapts to.
         const std::vector<int16_t> live =
-            wake_evaluation_echo_q12_ != 0 ? selected : std::vector<int16_t>();
-        ReplaceWithEvaluationAudioLocked(selected);
-        for (size_t i = 0; i < live.size(); ++i) {
-            const int64_t echo = (static_cast<int64_t>(live[i]) * wake_evaluation_echo_q12_) >> 12;
-            selected[i] = static_cast<int16_t>(
-                std::clamp<int64_t>(selected[i] + echo, INT16_MIN, INT16_MAX));
-        }
+            wake_evaluator_.echo_q12() != 0 ? selected : std::vector<int16_t>();
+        wake_evaluator_.FillSamples(diagnostic_audio_, selected);
+        wake_evaluator_.MixEcho(selected, live);
     }
     if (filtered) {
         // TDM slot 1 is the ES8311 loopback (MIC3), the AEC reference.
@@ -1963,7 +1890,7 @@ void VoiceAudioFrontend::FeedWakeSamples(const std::vector<int16_t>& tdm,
 
 void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint32_t generation) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const uint32_t epoch = wake_evaluation_epoch_;
+    const uint32_t epoch = wake_evaluator_.epoch();
     xSemaphoreGive(mutex_);
     ProcessWakeSamples(samples, generation, epoch, false);
 }
@@ -1972,18 +1899,18 @@ void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint3
                                             uint32_t epoch, bool injected) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
     if (mode_ != Mode::kWakeOnly || generation != wake_generation_ ||
-        epoch != wake_evaluation_epoch_ ||
+        epoch != wake_evaluator_.epoch() ||
         !wake_model_ready_ || multinet_ == nullptr || multinet_data_ == nullptr) {
         xSemaphoreGive(mutex_);
         return;
     }
-    if (wake_evaluation_active_) {
-        if (!injected) ReplaceWithEvaluationAudioLocked(samples);
+    if (wake_evaluator_.active()) {
+        if (!injected) wake_evaluator_.FillSamples(diagnostic_audio_, samples);
         const esp_mn_state_t evaluation_state = multinet_->detect(multinet_data_, samples.data());
         RecordWakeEvaluationLocked(evaluation_state);
         TrackWakeWindowLocked(samples, evaluation_state);
-        if (wake_evaluation_fed_samples_ >= wake_evaluation_lead_samples_ +
-                diagnostic_audio_.sample_count() + kWakeEvaluationTailMs * (kSampleRate / 1000)) {
+        if (wake_evaluator_.IsComplete(diagnostic_audio_.sample_count(),
+                                       kWakeEvaluationTailMs * (kSampleRate / 1000))) {
             FinishWakeEvaluationLocked("complete");
         }
         xSemaphoreGive(mutex_);

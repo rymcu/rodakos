@@ -57,6 +57,7 @@ set(SOURCES
     "phone_os/lunar_calendar.cc"
     "phone_os/voice_audio_frontend.cc"
     "phone_os/voice_diagnostic_audio_buffer.cc"
+    "phone_os/voice_wake_evaluator.cc"
     "phone_os/voice_wake_frontend.cc"
     "phone_os/voice_wake_echo_diagnostic.cc"
     "phone_os/voice_serial_diagnostics.cc"

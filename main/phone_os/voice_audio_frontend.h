@@ -4,6 +4,7 @@
 #include "phone_os/voice_pcm_assembler.h"
 #include "phone_os/voice_aec_diagnostic_capture.h"
 #include "phone_os/voice_diagnostic_audio_buffer.h"
+#include "phone_os/voice_wake_evaluator.h"
 #include "phone_os/voice_wake_service.h"
 #include "phone_os/task-retirement.h"
 #include "phone_os/voice_afe_observation.h"
@@ -113,7 +114,6 @@ private:
     void CleanWakeWindowLocked();
     void TrackWakeWindowLocked(const std::vector<int16_t>& samples, esp_mn_state_t state);
     bool ApplyWakeCommandLocked(const std::string& command);
-    void ReplaceWithEvaluationAudioLocked(std::vector<int16_t>& samples);
     void RecordWakeEvaluationLocked(esp_mn_state_t state);
     void FinishWakeEvaluationLocked(const char* reason);
     void ProcessConversationSamples(const int16_t* samples, size_t count, uint32_t generation,
@@ -139,20 +139,7 @@ private:
     std::function<void()> pending_notification_work_;
     NotificationWorkKind pending_notification_work_kind_ = NotificationWorkKind::kNone;
     VoiceDiagnosticAudioBuffer diagnostic_audio_;
-    bool wake_evaluation_active_ = false;
-    bool wake_evaluation_command_override_ = false;
-    // Set when the evaluation feeds the clip through the wake AEC/AGC frontend.
-    bool wake_evaluation_frontend_ = false;
-    // Gain of the live microphone added to the injected clip, Q12; 0 disables the echo mix.
-    int32_t wake_evaluation_echo_q12_ = 0;
-    // Advances whenever an evaluation starts or finishes.
-    uint32_t wake_evaluation_epoch_ = 0;
-    unsigned wake_evaluation_threshold_permille_ = 0;
-    size_t wake_evaluation_lead_samples_ = 0;
-    size_t wake_evaluation_fed_samples_ = 0;
-    uint32_t wake_evaluation_dither_ = 0;
-    size_t wake_evaluation_detections_ = 0;
-    size_t wake_evaluation_timeouts_ = 0;
+    VoiceWakeEvaluator wake_evaluator_;
     std::string pending_wake_word_;
     uint32_t pending_wake_generation_ = 0;
     bool initialized_ = false;
