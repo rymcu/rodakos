@@ -309,9 +309,24 @@ gates. The host suite validates Home behavior and object lifetime but cannot rep
 `SystemWorkQueue` (`main/phone_os/system_work_queue.{h,cc}`) is a fixed-capacity background
 queue. It has an internal lane with an internal-SRAM stack for work that touches NVS, flash or
 LwIP. It can also have an ordinary lane with a PSRAM stack for work that touches none of them.
-It holds 16 pending items and allocates nothing after `Start()`. Its lane tasks are WithCaps
-tasks that `task-retirement` retires. After an accepted `Post`, the queue calls exactly one of
-`run` or `discard` for the item. `Stop` drains or cancels the items and cannot be restarted.
+It holds 16 pending items. The queue itself allocates nothing after `Start()`. Its lane tasks
+are WithCaps tasks that `task-retirement` retires.
+
+`Start()` creates the lane tasks only and does not prepare LwIP. A lane's first netconn or socket
+call allocates its LwIP per-thread semaphore from internal RAM, and that call can fail on OOM.
+The pinned ESP-IDF 6.0.2 `sys_thread_sem_init()` ignores a `pthread_setspecific()` failure, so
+the semaphore can stay unregistered and LwIP leaks it. The queue does not fix that SDK behavior.
+When a lane exits, it frees its registered semaphore on its own task with
+`LWIP_NETCONN_THREAD_SEM_FREE()`, which does not allocate.
+
+The queue never owns `WorkItem::context`. A rejected `Post` calls neither `run` nor `discard`,
+so the caller keeps the context. After an accepted `Post`, the queue calls exactly one of `run`
+or `discard` for the item. `Stop(kDrain)` runs the pending items that are due and discards the
+delayed items that are not yet due. `Stop(kCancel)` discards every pending item. After `Stop`,
+the queue cannot be restarted. A `Stop` that returns true fences the lanes and the `run` and
+`discard` callbacks only. It does not fence calls that other tasks still have in progress.
+Before the destructor runs, the owner must stop new calls from every task and wait until every
+call in progress has returned.
 
 The firmware compiles this unit, but no production service posts work to it yet. `main.cc`
 creates no queue instance and starts no lane. Moving an existing service onto a lane is a
@@ -374,7 +389,8 @@ the announce path has been recorded.
 `UnifiedMqttService` remains the MQTT transport and authority owner. It owns the ESP-MQTT
 client, the client generation, the connection epoch, the effect authority, the command ledger,
 the binding-scoped replay table, topic selection and publication. Fragment reassembly and the
-eight-item worker queue are unchanged. The domain logic now lives in four handlers:
+eight-item worker queue are unchanged. The domain logic now lives in a dispatch table and three
+handlers:
 
 - `MqttDispatchTable` (`mqtt_dispatch_handler.{h,cc}`) holds up to two topic routes, four
   command routes and two connected hooks. Registration fails after the first `Start()`, so the
@@ -388,14 +404,39 @@ eight-item worker queue are unchanged. The domain logic now lives in four handle
 - `MqttStreamHandler` holds the Camera and Display stream leases, the `*.stream.*` commands,
   peer signaling, the display remote-control gate and the PC status sideband.
 
-The handlers borrow the service's existing `mqtt_mutex_`. The split adds no lock, task or
-outbox, and it does not change the lock order, task stacks or boot order. Routes run after
-ledger admission and after the generation, epoch and effect authority checks. Stream commands
-are matched before any route, so a route cannot shadow them. `mqtt_stream_handler.h` documents
-the lock-order edges. `tests/mqtt_dispatch/` links the complete service and all four handlers
-against the shared MQTT host fakes. See its [README](../tests/mqtt_dispatch/README.md). The
-split is a host-verified refactor. It is not new device evidence for MQTT, OTA, streams or
-effects.
+Each entry path has its own gates:
+
+- A topic route runs on the worker after the message matches the current client generation and
+  connection epoch. It does not enter the command ledger, and the effect authority does not gate
+  it. The built-in OTA and PC status topics use the same gate.
+- A connected hook runs in `OnConnected()` after the client generation check and the topic
+  subscription. It does not enter the command ledger or check the effect authority.
+- Only command routes and stream commands pass the command context check (client generation and
+  connection epoch), the effect authority check and command ledger admission before they run.
+  Stream commands are matched before any route, so a route cannot shadow them.
+
+The desired shadow is also checked against the generation, epoch and effect authority. It uses
+the volume and light effect ledgers, not the command ledger.
+
+Each module has its own lock boundary:
+
+- `MqttDispatchTable` has no lock. Registration runs under the service's `lifecycle_mutex_`,
+  and the first `Start()` seals the table. After that, the worker and the SDK callbacks read it
+  without a lock.
+- `MqttOtaAppearanceHandler` borrows `mqtt_mutex_` only for the deferred OTA slot. Its shadow
+  report flag is an atomic, and the Appearance pointer is set before `Start()`.
+- `MqttShadowEffectsHandler` holds no mutex reference. Desired parsing, the desired domains, the
+  shadow report and telemetry run on the worker without a lock. The service holds `mqtt_mutex_`
+  while it calls the effect apply and the effect authority reset.
+- `MqttStreamHandler` borrows `mqtt_mutex_` as its state lock for the leases and the control
+  gate samples. It also owns `stream_operation_mutex_`, which moved from `UnifiedMqttService`.
+
+The split therefore adds no lock, task or outbox, and it does not change the lock order, task
+stacks or boot order. `mqtt_stream_handler.h` documents the lock-order edges.
+`tests/mqtt_dispatch/` links the complete service, the dispatch table and the three handlers
+against the shared MQTT host fakes. Its [README](../tests/mqtt_dispatch/README.md) states which
+modules it tests directly and which suites cover the others. The split is a host-verified
+refactor. It is not new device evidence for MQTT, OTA, streams or effects.
 
 ### Video and voice task retirement
 
