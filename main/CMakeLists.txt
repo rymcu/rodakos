@@ -110,6 +110,7 @@ set(SOURCES
     "phone_os/inbox_service.cc"
     "phone_os/unified_mqtt_service.cc"
     "phone_os/mqtt_dispatch_handler.cc"
+    "phone_os/mqtt_ota_appearance_handler.cc"
     "phone_os/realtime_voice_transport.cc"
     "phone_os/realtime_voice_contract.cc"
     "phone_os/realtime_voice_reconnect_policy.cc"
