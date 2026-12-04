@@ -1,4 +1,5 @@
 #include "phone_os/device_cloud_config.h"
+#include "phone_os/device_cloud_json.h"
 #include "phone_os/device_pairing_policy.h"
 #include "phone_os/resource_failure_injection.h"
 #include "phone_os/device_pairing_protocol.h"
@@ -127,83 +128,6 @@ constexpr const char* kAiotBindingStatusPrefix =
     "/api/v1/aiot/devices/binding/requests/";
 constexpr const char* kAiotUnbindPath = "/api/v1/aiot/devices/binding/unbind";
 
-struct HttpResponse {
-    int status_code = 0;
-    std::string body;
-    CloudDiagnosticCode failure = CloudDiagnosticCode::kNetworkUnavailable;
-};
-
-// Non-owning hook for the token request. It sees each HTTP status and each decoded numeric
-// business code as soon as it is known, before any further fallible work on that response.
-struct ResponseCodeObserver {
-    void (*observe)(void* context, int code);
-    void* context;
-};
-
-using JsonTree = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
-
-bool IsJsonWhitespace(char ch) {
-    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
-}
-
-// Decodes a token response into the same tree cJSON_Parse(body.c_str()) built, and reports
-// whether that value spans the whole body apart from trailing JSON whitespace. Only a complete
-// body may be classified as a rejection; the tree keeps its previous acceptance for the rest
-// of the response flow. cJSON skips every byte up to 0x20 as whitespace, so a complete body
-// also carries no raw control byte other than JSON whitespace.
-JsonTree ParseTokenBody(const std::string& body, bool& complete) {
-    complete = false;
-    const char* parse_end = nullptr;
-    JsonTree root(cJSON_ParseWithLengthOpts(body.data(), body.size(), &parse_end, 0),
-                  &cJSON_Delete);
-    if (!root) return root;
-    const char* const begin = body.data();
-    const char* const end = begin + body.size();
-    if (parse_end == nullptr || parse_end < begin || parse_end > end) {
-        root.reset();
-        return root;
-    }
-    const size_t nul = body.find('\0');
-    if (nul != std::string::npos) {
-        // cJSON_Parse stopped at the first NUL, so a value reaching past it never decoded.
-        if (parse_end > begin + nul) root.reset();
-        return root;
-    }
-    complete = std::all_of(parse_end, end, IsJsonWhitespace) &&
-               std::none_of(begin, end, [](char ch) {
-                   return static_cast<unsigned char>(ch) < 0x20 && !IsJsonWhitespace(ch);
-               });
-    return root;
-}
-
-// Tells the token observer about a business code only when the complete body carries exactly
-// one of the rejection codes; a fractional, saturated or otherwise unclassified number does not.
-void ObserveTokenRejection(const cJSON* root, bool complete,
-                           const ResponseCodeObserver* code_observer) {
-    if (code_observer == nullptr || !complete || !cJSON_IsObject(root)) return;
-    const cJSON* code = cJSON_GetObjectItemCaseSensitive(root, "code");
-    if (!cJSON_IsNumber(code)) return;
-    for (const int rejection : {401, 403, 404}) {
-        if (code->valuedouble == static_cast<double>(rejection)) {
-            code_observer->observe(code_observer->context, rejection);
-            return;
-        }
-    }
-}
-
-int ResponseBusinessCode(const HttpResponse& response,
-                         const ResponseCodeObserver* code_observer = nullptr) {
-    bool complete = false;
-    const JsonTree root = code_observer != nullptr
-        ? ParseTokenBody(response.body, complete)
-        : JsonTree(cJSON_Parse(response.body.c_str()), &cJSON_Delete);
-    if (!cJSON_IsObject(root.get())) return 0;
-    const cJSON* code = cJSON_GetObjectItemCaseSensitive(root.get(), "code");
-    const int value = cJSON_IsNumber(code) ? code->valueint : 0;
-    ObserveTokenRejection(root.get(), complete, code_observer);
-    return value;
-}
-
 std::string MacAddress() {
     uint8_t mac[6] = {};
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
@@ -329,11 +253,11 @@ bool PerformHttpRequest(const DeviceCloudConfig& cloud, const std::string& url,
                        const std::string& body,
                        const std::string& bearer_token,
                        size_t max_response_bytes,
-                       HttpResponse& output,
+                       CloudHttpResponse& output,
                        std::string& error,
                        const std::function<bool()>& can_continue = {},
                        int64_t deadline_ms = 0,
-                       const ResponseCodeObserver* status_observer = nullptr) {
+                       const CloudResponseCodeObserver* status_observer = nullptr) {
     if (can_continue && !can_continue()) {
         output.failure = CloudDiagnosticCode::kCancelled;
         error = "AIoT HTTP request cancelled";
@@ -487,102 +411,6 @@ bool PerformHttpRequest(const DeviceCloudConfig& cloud, const std::string& url,
     return true;
 }
 
-cJSON* ResponseData(cJSON* root, std::string& error) {
-    if (!cJSON_IsObject(root)) {
-        error = "AIoT response is not an object";
-        return nullptr;
-    }
-    const cJSON* code = cJSON_GetObjectItemCaseSensitive(root, "code");
-    if (cJSON_IsNumber(code) && code->valueint != 200) {
-        error = "AIoT server rejected the request";
-        return nullptr;
-    }
-    cJSON* data = cJSON_GetObjectItemCaseSensitive(root, "data");
-    return data != nullptr ? data : root;
-}
-
-bool ParseResponse(const HttpResponse& response, cJSON*& root, cJSON*& data,
-                   std::string& error, const ResponseCodeObserver* code_observer = nullptr) {
-    if (response.status_code < 200 || response.status_code >= 300) {
-        error = "AIoT HTTP status " + std::to_string(response.status_code);
-        return false;
-    }
-    bool complete = false;
-    root = code_observer != nullptr ? ParseTokenBody(response.body, complete).release()
-                                    : cJSON_Parse(response.body.c_str());
-    if (root == nullptr) {
-        error = "AIoT response is not JSON";
-        return false;
-    }
-    // This may be the first successful decode when an earlier one ran out of memory.
-    ObserveTokenRejection(root, complete, code_observer);
-    data = ResponseData(root, error);
-    if (data == nullptr) {
-        cJSON_Delete(root);
-        root = nullptr;
-        return false;
-    }
-    return true;
-}
-
-void AddStringAlias(cJSON* object, const char* key, std::string& output) {
-    if (!cJSON_IsObject(object)) {
-        return;
-    }
-    const cJSON* value = cJSON_GetObjectItemCaseSensitive(object, key);
-    if (cJSON_IsString(value) && value->valuestring != nullptr && output.empty()) {
-        output = value->valuestring;
-    }
-}
-
-void AddIntAlias(cJSON* object, const char* key, int& output) {
-    if (!cJSON_IsObject(object)) {
-        return;
-    }
-    const cJSON* value = cJSON_GetObjectItemCaseSensitive(object, key);
-    if (cJSON_IsNumber(value) && value->valueint > 0) {
-        output = value->valueint;
-    }
-}
-
-std::string JsonToString(cJSON* root) {
-    char* json = cJSON_PrintUnformatted(root);
-    if (json == nullptr) {
-        return "{}";
-    }
-    std::string result(json);
-    cJSON_free(json);
-    return result;
-}
-
-std::string SerializeStringArray(const std::vector<std::string>& values) {
-    cJSON* root = cJSON_CreateArray();
-    if (root == nullptr) return "[]";
-    for (const std::string& value : values) {
-        cJSON_AddItemToArray(root, cJSON_CreateString(value.c_str()));
-    }
-    const std::string result = JsonToString(root);
-    cJSON_Delete(root);
-    return result;
-}
-
-std::vector<std::string> ParseStringArray(const std::string& encoded) {
-    std::vector<std::string> values;
-    cJSON* root = cJSON_Parse(encoded.c_str());
-    if (!cJSON_IsArray(root)) {
-        cJSON_Delete(root);
-        return values;
-    }
-    cJSON* item = nullptr;
-    cJSON_ArrayForEach(item, root) {
-        if (cJSON_IsString(item) && item->valuestring != nullptr) {
-            values.emplace_back(item->valuestring);
-        }
-    }
-    cJSON_Delete(root);
-    return values;
-}
-
 void ResetMqttConfig(DeviceCloudConfig& config) {
     config.mqtt_protocol_version = 1;
     config.mqtt_broker_address.clear();
@@ -667,7 +495,7 @@ bool PersistRealtimeVoiceConfig(const DeviceCloudConfig& config) {
     written = written && settings.SetInt(kRealtimeVoiceMaxControlKey,
                         static_cast<int32_t>(config.realtime_voice_max_control_bytes));
     written = written && settings.SetString(kRealtimeVoiceVadStrategiesKey,
-                           SerializeStringArray(config.realtime_voice_vad_strategies));
+                           SerializeCloudStringArray(config.realtime_voice_vad_strategies));
     written = written && settings.SetString(kRealtimeVoicePreferredVadStrategyKey,
                            config.realtime_voice_preferred_vad_strategy);
     written = written && settings.SetBool(kRealtimeVoiceCaptionKey, config.realtime_voice_caption);
@@ -868,7 +696,7 @@ bool DeviceCloudConfigService::Load(DeviceCloudConfig& config) {
     config.realtime_voice_max_control_bytes = static_cast<size_t>(
         std::clamp<int32_t>(realtime_voice_settings.GetInt(kRealtimeVoiceMaxControlKey, 64 * 1024),
                             1, 256 * 1024));
-    config.realtime_voice_vad_strategies = ParseStringArray(
+    config.realtime_voice_vad_strategies = ParseCloudStringArray(
         realtime_voice_settings.GetString(kRealtimeVoiceVadStrategiesKey, "[]"));
     config.realtime_voice_preferred_vad_strategy = realtime_voice_settings.GetString(
         kRealtimeVoicePreferredVadStrategyKey, kRealtimeVoiceVadServerAuthoritative);
@@ -1078,7 +906,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
     const auto request_allowed = [&context]() { return context.Allowed(); };
     const auto& bootstrap_url = context.bootstrap_url;
     auto* credentials_rejected = context.credentials_rejected;
-    HttpResponse bootstrap_response;
+    CloudHttpResponse bootstrap_response;
     if (!PerformHttpRequest(config, bootstrap_url, HTTP_METHOD_GET, {}, {},
                             kMaxAiotResponseBytes, bootstrap_response, error,
                             request_allowed, deadline_ms)) {
@@ -1086,7 +914,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
         return false;
     }
 
-    if (!ParseResponse(bootstrap_response, bootstrap_root, bootstrap_data, error)) {
+    if (!ParseCloudResponse(bootstrap_response, bootstrap_root, bootstrap_data, error)) {
         context.Fail(error);
         return false;
     }
@@ -1120,8 +948,8 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
     }
 
     int protocol_version = 0;
-    AddIntAlias(bootstrap_data, "protocolVersion", protocol_version);
-    AddIntAlias(bootstrap_data, "protocol_version", protocol_version);
+    AddCloudIntAlias(bootstrap_data, "protocolVersion", protocol_version);
+    AddCloudIntAlias(bootstrap_data, "protocol_version", protocol_version);
     if (protocol_version <= 0) {
         protocol_version = kRodakAiotProtocolVersion;
     }
@@ -1148,7 +976,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
         cJSON_AddStringToObject(token_body, "deviceKey", device_key.c_str());
         cJSON_AddStringToObject(token_body, "credentialSecret",
                                 config.aiot_device_secret.c_str());
-        const std::string token_json = JsonToString(token_body);
+        const std::string token_json = CloudJsonToString(token_body);
         cJSON_Delete(token_body);
 
         // The eligibility decision runs inside the request, the moment a rejection code is
@@ -1162,7 +990,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
             bool rejected;
             bool current;
         } rejection{this, context.config_generation, context.binding_revision, false, false};
-        const ResponseCodeObserver rejection_observer{
+        const CloudResponseCodeObserver rejection_observer{
             +[](void* state, int code) {
                 auto& seen = *static_cast<TokenRejection*>(state);
                 if (seen.rejected || (code != 401 && code != 403 && code != 404)) return;
@@ -1171,7 +999,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
                                                                    seen.binding_revision);
             },
             &rejection};
-        HttpResponse token_response;
+        CloudHttpResponse token_response;
         if (!PerformHttpRequest(config, origin + kAiotTokenPath, HTTP_METHOD_POST, token_json, {},
                                 kMaxAiotResponseBytes, token_response, error,
                                 request_allowed, deadline_ms, &rejection_observer)) {
@@ -1179,7 +1007,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
             context.ClearBootstrap();
             return false;
         }
-        if (!rejection.rejected) (void)ResponseBusinessCode(token_response, &rejection_observer);
+        if (!rejection.rejected) (void)CloudResponseBusinessCode(token_response, &rejection_observer);
         if (rejection.rejected) {
             if (!rejection.current) {
                 // A response for a superseded configuration or binding says nothing about the
@@ -1199,8 +1027,8 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
             // remote unbind). Fail closed and fall through to a new challenge.
             ResetAiotCredentials(config);
             ResetMqttConfig(config);
-        } else if (!ParseResponse(token_response, token_root, token_data, error,
-                                  &rejection_observer)) {
+        } else if (!ParseCloudResponse(token_response, token_root, token_data, error,
+                                       &rejection_observer)) {
             context.Fail("AIoT token refresh failed: " + error);
             context.ClearBootstrap();
             return false;
@@ -1269,10 +1097,10 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
         cJSON_AddStringToObject(board, "type", "rymcu_bigsmart");
         cJSON_AddStringToObject(board, "productKey", kRodakBigSmartProductKey);
         cJSON_AddItemToObject(request_body, "board", board);
-        const std::string request_json = JsonToString(request_body);
+        const std::string request_json = CloudJsonToString(request_body);
         cJSON_Delete(request_body);
         const std::string pairing_url = origin + kAiotBindingRequestPath;
-        HttpResponse response;
+        CloudHttpResponse response;
         if (!PerformHttpRequest(config, pairing_url, HTTP_METHOD_POST, request_json, {},
                                 kMaxAiotResponseBytes, response, error, request_allowed, deadline_ms)) {
             context.Fail(error, response.failure);
@@ -1301,14 +1129,14 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
     } else {
         const std::string status_url = origin + kAiotBindingStatusPrefix +
                                        config.pairing_request_id + "/status";
-        HttpResponse response;
+        CloudHttpResponse response;
         if (!PerformHttpRequest(config, status_url, HTTP_METHOD_GET, {}, config.pairing_request_token,
                                 kMaxAiotResponseBytes, response, error, request_allowed, deadline_ms)) {
             context.Fail(error, response.failure);
             context.ClearBootstrap();
             return false;
         }
-        const int business_code = ResponseBusinessCode(response);
+        const int business_code = CloudResponseBusinessCode(response);
         if (response.status_code == 401 || response.status_code == 404 ||
             response.status_code == 410 || business_code == 401 ||
             business_code == 404 || business_code == 410) {
@@ -1343,7 +1171,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
         }
         cJSON* root = nullptr;
         cJSON* data = nullptr;
-        if (!ParseResponse(response, root, data, error)) {
+        if (!ParseCloudResponse(response, root, data, error)) {
             context.Fail("AIoT pairing status failed: " + error);
             context.ClearBootstrap();
             return false;
@@ -1408,271 +1236,24 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
 [[gnu::noinline]] bool DeviceCloudConfigService::ParseAiotCredentials(
     AiotRefreshContext& context) {
     auto& config = context.config;
-    const auto& origin = context.origin;
-    auto*& bootstrap_data = context.bootstrap_data;
-    auto*& token_data = context.token_data;
-    int mqtt_port = 0;
-    std::string mqtt_host;
-    int mqtt_protocol = 0;
-    std::string mqtt_http_base_url;
-    std::string mqtt_username;
-    std::string mqtt_password;
-    std::string mqtt_device_key;
-    std::string telemetry_topic;
-    std::string shadow_report_topic;
-    std::string shadow_desired_topic;
-    std::string ota_notify_topic;
-    std::string ota_progress_topic;
-    std::string commands_topic;
-    std::string pc_status_topic;
-    std::string inbox_changed_topic;
-    std::string home_prefix_topic;
-    int mqtt_keepalive = 0;
-    bool mqtt_home_enabled = false;
-    std::string activation_code;
-    std::string activation_message;
-
-    AddIntAlias(bootstrap_data, "mqttPort", mqtt_port);
-    AddIntAlias(bootstrap_data, "mqtt_port", mqtt_port);
-    AddStringAlias(bootstrap_data, "mqttHost", mqtt_host);
-    AddStringAlias(bootstrap_data, "mqtt_host", mqtt_host);
-    if (mqtt_port <= 0 || mqtt_port > 65535) mqtt_port = kDefaultMqttBrokerPort;
     if (config.aiot_device_secret.empty()) {
         config.aiot_device_secret = GenerateDeviceSecret();
     }
-    // Candidate parsing is read-only; the guarded persistence transaction
-    // below marks credentials pending before writing any cache.
-    // Never let a cached token win over the candidate returned by this exchange.
-    config.aiot_access_token.clear();
-    config.aiot_registered = false;
-    config.aiot_activated = false;
-    if (token_data == nullptr) {
-        context.Fail("AIoT pairing confirmation did not include credentials");
-        context.ClearToken();
-        context.ClearBootstrap();
-        return false;
-    }
-    AddStringAlias(token_data, "deviceToken", config.aiot_access_token);
-    AddStringAlias(token_data, "accessToken", config.aiot_access_token);
-    AddStringAlias(token_data, "token", config.aiot_access_token);
-    AddStringAlias(token_data, "mqttToken", config.aiot_access_token);
-
-    const cJSON* mqtt_info = cJSON_GetObjectItemCaseSensitive(token_data, "unifiedMqtt");
-    if (!cJSON_IsObject(mqtt_info)) {
-        mqtt_info = cJSON_GetObjectItemCaseSensitive(token_data, "unified_mqtt");
-    }
-    if (!cJSON_IsObject(mqtt_info)) {
-        mqtt_info = cJSON_GetObjectItemCaseSensitive(token_data, "mqttConnectInfo");
-    }
-    if (!cJSON_IsObject(mqtt_info)) {
-        mqtt_info = cJSON_GetObjectItemCaseSensitive(token_data, "mqtt_connect_info");
-    }
-    if (!cJSON_IsObject(mqtt_info)) {
-        mqtt_info = cJSON_GetObjectItemCaseSensitive(token_data, "mqtt");
-    }
-    if (!cJSON_IsObject(mqtt_info)) {
-        mqtt_info = bootstrap_data;
-    }
-    cJSON* mqtt_object = const_cast<cJSON*>(mqtt_info);
-    // A secure token descriptor must carry its own transport rather than
-    // inheriting an old bootstrap default or a previously cached host.
-    if (!config.server_trust.empty()) {
-        mqtt_host.clear();
-        mqtt_port = 0;
-        const auto* transport = cJSON_GetObjectItemCaseSensitive(mqtt_object, "transport");
-        if (!cJSON_IsString(transport) || transport->valuestring == nullptr ||
-            std::strcmp(transport->valuestring, "mqtts") != 0) {
-            context.Fail("Pinned server did not provide an MQTT TLS descriptor");
-            context.ClearToken();
-            context.ClearBootstrap();
-            return false;
-        }
-    }
-    AddStringAlias(mqtt_object, "brokerAddress", mqtt_host);
-    AddStringAlias(mqtt_object, "broker_address", mqtt_host);
-    AddStringAlias(mqtt_object, "host", mqtt_host);
-    AddStringAlias(mqtt_object, "address", mqtt_host);
-    AddIntAlias(mqtt_object, "protocolVersion", mqtt_protocol);
-    AddIntAlias(mqtt_object, "protocol_version", mqtt_protocol);
-    AddIntAlias(mqtt_object, "brokerPort", mqtt_port);
-    AddIntAlias(mqtt_object, "broker_port", mqtt_port);
-    AddIntAlias(mqtt_object, "port", mqtt_port);
-    AddStringAlias(mqtt_object, "username", mqtt_username);
-    AddStringAlias(mqtt_object, "password", mqtt_password);
-    AddStringAlias(mqtt_object, "httpBearerToken", mqtt_password);
-    AddStringAlias(mqtt_object, "http_bearer_token", mqtt_password);
-    AddStringAlias(mqtt_object, "deviceKey", mqtt_device_key);
-    AddStringAlias(mqtt_object, "device_key", mqtt_device_key);
-    AddStringAlias(mqtt_object, "httpBaseUrl", mqtt_http_base_url);
-    AddStringAlias(mqtt_object, "http_base_url", mqtt_http_base_url);
-    AddStringAlias(mqtt_object, "baseUrl", mqtt_http_base_url);
-    AddIntAlias(mqtt_object, "keepalive", mqtt_keepalive);
-    cJSON* home_enabled = cJSON_GetObjectItemCaseSensitive(mqtt_object, "homeEnabled");
-    if (!cJSON_IsNumber(home_enabled)) {
-        home_enabled = cJSON_GetObjectItemCaseSensitive(mqtt_object, "home_enabled");
-    }
-    if (cJSON_IsNumber(home_enabled)) {
-        mqtt_home_enabled = home_enabled->valueint != 0;
-    }
-    const cJSON* broker = cJSON_GetObjectItemCaseSensitive(mqtt_object, "broker");
-    if (cJSON_IsObject(broker)) {
-        AddStringAlias(const_cast<cJSON*>(broker), "address", mqtt_host);
-        AddStringAlias(const_cast<cJSON*>(broker), "host", mqtt_host);
-        AddStringAlias(const_cast<cJSON*>(broker), "brokerAddress", mqtt_host);
-        AddIntAlias(const_cast<cJSON*>(broker), "port", mqtt_port);
-        AddIntAlias(const_cast<cJSON*>(broker), "brokerPort", mqtt_port);
-    }
-    const cJSON* topics = cJSON_GetObjectItemCaseSensitive(mqtt_object, "topics");
-    if (!cJSON_IsObject(topics)) {
-        topics = cJSON_GetObjectItemCaseSensitive(bootstrap_data, "topics");
-    }
-    cJSON* topic_object = const_cast<cJSON*>(topics);
-    AddStringAlias(topic_object, "telemetry", telemetry_topic);
-    AddStringAlias(topic_object, "shadowReport", shadow_report_topic);
-    AddStringAlias(topic_object, "shadow_report", shadow_report_topic);
-    AddStringAlias(topic_object, "shadowDesired", shadow_desired_topic);
-    AddStringAlias(topic_object, "shadow_desired", shadow_desired_topic);
-    AddStringAlias(topic_object, "otaNotify", ota_notify_topic);
-    AddStringAlias(topic_object, "ota_notify", ota_notify_topic);
-    AddStringAlias(topic_object, "otaProgress", ota_progress_topic);
-    AddStringAlias(topic_object, "ota_progress", ota_progress_topic);
-    AddStringAlias(topic_object, "commands", commands_topic);
-    AddStringAlias(topic_object, "pcStatus", pc_status_topic);
-    AddStringAlias(topic_object, "pc_status", pc_status_topic);
-    AddStringAlias(topic_object, "inboxChanged", inbox_changed_topic);
-    AddStringAlias(topic_object, "inbox_changed", inbox_changed_topic);
-    AddStringAlias(topic_object, "homePrefix", home_prefix_topic);
-    AddStringAlias(topic_object, "home_prefix", home_prefix_topic);
-    AddStringAlias(token_data, "activationCode", activation_code);
-    AddStringAlias(token_data, "activation_code", activation_code);
-    AddStringAlias(token_data, "activationMessage", activation_message);
-    AddStringAlias(token_data, "activation_message", activation_message);
-
-    // A missing descriptor revokes the cached voice capability on a successful
-    // token refresh, even when an older response advertised it.
-    config.realtime_voice_url.clear();
-    config.realtime_voice_protocol_version = kRodakRealtimeVoiceProtocolVersion;
-    config.realtime_voice_downlink_sample_rate_hz = 24000;
-    config.realtime_voice_downlink_frame_duration_ms = 60;
-    config.realtime_voice_max_audio_frame_bytes = 8192;
-    config.realtime_voice_max_control_bytes = 64 * 1024;
-    config.realtime_voice_vad_strategies.clear();
-    config.realtime_voice_preferred_vad_strategy = kRealtimeVoiceVadServerAuthoritative;
-    config.realtime_voice_caption = false;
-    config.has_realtime_voice_config = false;
-
-    // The canonical token response may advertise a realtime voice capability.
-    // It is optional during the rollout so an existing MQTT-only device can
-    // refresh credentials before the voice endpoint is enabled server-side.
-    const cJSON* realtime_voice = cJSON_GetObjectItemCaseSensitive(token_data, "realtimeVoice");
-    if (!cJSON_IsObject(realtime_voice)) {
-        realtime_voice = cJSON_GetObjectItemCaseSensitive(token_data, "realtime_voice");
-    }
-    if (!cJSON_IsObject(realtime_voice)) {
-        realtime_voice = cJSON_GetObjectItemCaseSensitive(bootstrap_data, "realtimeVoice");
-    }
-    if (!cJSON_IsObject(realtime_voice)) {
-        realtime_voice = cJSON_GetObjectItemCaseSensitive(bootstrap_data, "realtime_voice");
-    }
-    if (cJSON_IsObject(realtime_voice)) {
-        RealtimeVoiceDescriptor voice_descriptor;
-        std::string voice_error;
-        if (!ParseRealtimeVoiceDescriptor(realtime_voice, voice_descriptor, voice_error)) {
-            context.Fail("Realtime voice descriptor is invalid", CloudDiagnosticCode::kVoiceUnavailable);
-            context.ClearToken();
-            context.ClearBootstrap();
-            return false;
-        }
-        if (!config.server_trust.empty() &&
-            !IsServerTrustVoiceDestination(config.server_trust, config.provisioning_url,
-                                            voice_descriptor.endpoint)) {
-            context.Fail("Realtime voice endpoint does not match the pinned server", CloudDiagnosticCode::kTrustUnavailable);
-            context.ClearToken();
-            context.ClearBootstrap();
-            return false;
-        }
-        config.realtime_voice_url = voice_descriptor.endpoint;
-        config.realtime_voice_protocol_version = voice_descriptor.protocol_version;
-        config.realtime_voice_downlink_sample_rate_hz =
-            voice_descriptor.downlink_sample_rate_hz;
-        config.realtime_voice_downlink_frame_duration_ms =
-            voice_descriptor.downlink_frame_duration_ms;
-        config.realtime_voice_max_audio_frame_bytes =
-            voice_descriptor.max_audio_frame_bytes;
-        config.realtime_voice_max_control_bytes = voice_descriptor.max_control_bytes;
-        config.realtime_voice_vad_strategies = voice_descriptor.vad_strategies;
-        config.realtime_voice_preferred_vad_strategy =
-            voice_descriptor.preferred_vad_strategy;
-        config.realtime_voice_caption =
-            RealtimeVoiceDescriptorOffersCaption(voice_descriptor.features);
-        config.has_realtime_voice_config = true;
-    }
-    auto& token_lifetime_seconds = context.token_lifetime_seconds;
-    const cJSON* token_lifetime = cJSON_GetObjectItemCaseSensitive(token_data, "expiresIn");
-    if (cJSON_IsNumber(token_lifetime) && token_lifetime->valuedouble > 0 &&
-        token_lifetime->valuedouble <= INT32_MAX &&
-        token_lifetime->valuedouble == token_lifetime->valueint) {
-        token_lifetime_seconds = token_lifetime->valueint;
-    }
+    std::string decode_error;
+    CloudDiagnosticCode diagnostic = CloudDiagnosticCode::kRefreshFailed;
+    const bool decoded = DecodeCloudAiotCredentialsPayload(
+        context.bootstrap_data, context.token_data, context.origin,
+        UrlHost(context.origin), context.device_key, config,
+        context.token_lifetime_seconds, decode_error, diagnostic);
     context.ClearToken();
-
-    if (config.aiot_access_token.empty()) {
-        context.Fail("AIoT token response did not contain an access token");
+    if (!decoded) {
+        context.Fail(decode_error, diagnostic);
         context.ClearBootstrap();
         return false;
     }
-    if (mqtt_host.empty()) {
-        // The descriptor may omit the broker host when HTTP and MQTT share an
-        // authority. Deriving it here keeps the device usable with a custom
-        // HTTP port while the MQTT port remains separately advertised.
-        mqtt_host = UrlHost(origin);
-    }
-    if (mqtt_device_key.empty()) {
-        mqtt_device_key = context.device_key;
-    }
-    if (mqtt_username.empty()) {
-        mqtt_username = mqtt_device_key;
-    }
-    if (mqtt_password.empty()) {
-        mqtt_password = config.aiot_access_token;
-    }
-    if (mqtt_http_base_url.empty()) {
-        mqtt_http_base_url = origin;
-    }
-    if (!config.server_trust.empty() &&
-        (mqtt_host != config.server_trust.tls_name || mqtt_port <= 0 || mqtt_port > 65535 ||
-         ServerTrustUrlOrigin(mqtt_http_base_url) != origin)) {
-        context.Fail("MQTT descriptor does not match the pinned server", CloudDiagnosticCode::kTrustUnavailable);
-        context.ClearBootstrap();
-        return false;
-    }
-    config.mqtt_protocol_version = mqtt_protocol > 0 ? mqtt_protocol : 2;
-    config.mqtt_broker_address = mqtt_host;
-    config.mqtt_broker_port = mqtt_port;
-    config.mqtt_username = mqtt_username;
-    config.mqtt_password = mqtt_password;
-    config.mqtt_keepalive = mqtt_keepalive > 0 ? mqtt_keepalive : 240;
-    config.mqtt_device_key = mqtt_device_key;
-    config.mqtt_home_enabled = mqtt_home_enabled;
-    config.mqtt_http_base_url = mqtt_http_base_url;
-    config.mqtt_topic_telemetry = telemetry_topic;
-    config.mqtt_topic_shadow_report = shadow_report_topic;
-    config.mqtt_topic_shadow_desired = shadow_desired_topic;
-    config.mqtt_topic_ota_notify = ota_notify_topic;
-    config.mqtt_topic_ota_progress = ota_progress_topic;
-    config.mqtt_topic_commands = commands_topic;
-    config.mqtt_topic_pc_status = pc_status_topic;
-    config.mqtt_topic_inbox_changed = inbox_changed_topic;
-    config.mqtt_topic_home_prefix = home_prefix_topic;
-    config.activation_code = activation_code;
-    config.activation_message = activation_message;
-    config.has_activation_code = !activation_code.empty();
-    config.aiot_registered = true;
-    config.aiot_activated = true;
     ResetPairingRequest(config);
     FinalizeMqttConfig(config);
     config.has_aiot_config = HasCompleteAiotConfig(config);
-
     return true;
 }
 
@@ -2565,7 +2146,7 @@ bool DeviceCloudConfigService::Unbind(DeviceCloudConfig& config,
             return false;
         }
         if (initial_action == DeviceUnbindRecoveryAction::kRequestServer) {
-            HttpResponse response;
+            CloudHttpResponse response;
             std::string error;
             const bool request_ok = PerformHttpRequest(config, origin + kAiotUnbindPath, HTTP_METHOD_POST,
                                                        "{}", config.aiot_access_token,
@@ -2581,7 +2162,7 @@ bool DeviceCloudConfigService::Unbind(DeviceCloudConfig& config,
             }
             cJSON* root = nullptr;
             cJSON* data = nullptr;
-            if (response.body.empty() || !ParseResponse(response, root, data, error)) {
+            if (response.body.empty() || !ParseCloudResponse(response, root, data, error)) {
                 SetError("设备解绑失败：" +
                          (error.empty() ? std::string("响应无效") : error));
                 cJSON_Delete(root);

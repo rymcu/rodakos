@@ -25,6 +25,7 @@ add_executable(mqtt_cloud_integration_tests
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_shadow_effects_handler.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_stream_handler.cc"
     "${RODAK_CLOUD_SOURCE}"
+    "${MAIN}/phone_os/device_cloud_json.cc"
     "${MAIN}/phone_os/server_trust.cc"
     "${MAIN}/phone_os/server_trust_route.cc"
     "${MAIN}/phone_os/server_trust_transport.cc"
@@ -69,7 +70,8 @@ foreach(source IN ITEMS "${RODAK_MQTT_SOURCE_ROOT}/phone_os/unified_mqtt_service
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_stream_handler.h"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_credential_refresh_policy.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_credential_refresh_policy.h"
-    "${RODAK_CLOUD_SOURCE}" "${MAIN}/phone_os/device_cloud_config.h")
+    "${RODAK_CLOUD_SOURCE}"
+    "${MAIN}/phone_os/device_cloud_json.cc" "${MAIN}/phone_os/device_cloud_config.h")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
     file(SHA256 "${source}" source_sha)
     get_filename_component(source_name "${source}" NAME)
