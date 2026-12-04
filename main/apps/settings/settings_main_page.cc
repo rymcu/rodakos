@@ -253,7 +253,7 @@ void SettingsApp::CreateMainPage() {
 
     // ===== 关于本机 =====
     y += kGroupGap;
-    auto* about = CreateGroup(main_body_, nullptr, y, 1);
+    auto* about = CreateGroup(main_body_, nullptr, y, 2);
     lv_obj_t* version_value = nullptr;
     auto* about_row = CreateRow(about, 0, ICON_INFO, "关于本机", true, &version_value);
     const esp_app_desc_t* app_desc = esp_app_get_description();
@@ -262,6 +262,10 @@ void SettingsApp::CreateMainPage() {
         auto* self = static_cast<SettingsApp*>(lv_event_get_user_data(e));
         RememberScroll(self->main_body_);
         lv_async_call(OpenSystemInfo, self->context_);
+    }, LV_EVENT_CLICKED, this);
+    auto* reset_row = CreateRow(about, 1, ICON_TRASH, "恢复出厂设置", true, nullptr);
+    lv_obj_add_event_cb(reset_row, [](lv_event_t* e) {
+        static_cast<SettingsApp*>(lv_event_get_user_data(e))->ShowFactoryResetDialog();
     }, LV_EVENT_CLICKED, this);
 
     if (g_restore_scroll_y > 0) {

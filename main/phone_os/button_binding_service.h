@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -81,6 +82,14 @@ public:
     static ButtonAction DecodeAction(std::string_view encoded);
     static std::string ActionLabel(const ButtonAction& action);
 
+    // A one-shot hold confirmation for actions that must come from the physical device. While
+    // armed, every event of `button_id` is swallowed instead of running its binding, and the
+    // first long press runs `on_confirmed` once on the LVGL thread. Remote input injects
+    // pointer and text events only, so it cannot satisfy this. Returns false if the button is
+    // not present or another capture is armed.
+    bool ArmHoldConfirmation(std::string_view button_id, std::function<void()> on_confirmed);
+    void DisarmHoldConfirmation();
+
 private:
     struct RegisteredButton {
         std::string button_id;
@@ -141,7 +150,11 @@ private:
     static void SingleClickTimerCallback(TimerHandle_t timer);
     static void WorkerTask(void* user_data);
     static void RunPendingAction(void* user_data);
+    static void RunHoldConfirmation(void* user_data);
     static std::string MakeTitle(std::string_view id);
+
+    // Returns true when the event belongs to an armed capture and must not reach bindings.
+    bool ConsumeCapturedEvent(const RegisteredButton& button, ButtonEvent event);
 
     PhoneNavigation* navigation_ = nullptr;
     PhoneUi* ui_ = nullptr;
@@ -157,6 +170,9 @@ private:
     // Init loads every registered binding here; SetBinding/ResetBinding keep it in step.
     mutable std::mutex binding_cache_mutex_;
     std::vector<CachedBinding> binding_cache_;
+    std::mutex capture_mutex_;
+    std::string capture_button_id_;
+    std::function<void()> capture_callback_;
 };
 
 }  // namespace rodakos

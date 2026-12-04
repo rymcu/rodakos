@@ -12,6 +12,8 @@ void SettingsApp::CreateButtonBindingsPage() {}
 void SettingsApp::UpdateButtonBindingsPage() {}
 void SettingsApp::CloseButtonActionDialog() {}
 void SettingsApp::CloseUsbDiskDialog() {}
+void SettingsApp::CloseFactoryResetDialog() {}
+void SettingsApp::CloseFactoryResetHoldPage() {}
 void SettingsApp::CloseNtpServerDialog() {}
 void SettingsApp::UpdateMainPageStatus() {}
 void SettingsApp::ClosePasswordDialog() {}

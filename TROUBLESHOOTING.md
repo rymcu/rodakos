@@ -221,6 +221,7 @@ Expected order in `main.cc`:
 
 ```text
 NVS
+Pending factory reset (erases and re-initialises NVS)
 USB MSC boot gate
 Board Manager
 Theme and PhoneUi
@@ -446,6 +447,23 @@ evidence. Package 009 also recovered from a 45-second known-hotspot outage witho
 or a reboot. New-server-IP roaming, wider candidate/AP failures and physical power-cut gates remain open.
 Preserve NVS and use a reader supporting the stored authority version: 006 cannot read v2,
 and 007/008 cannot read compact v3. The outage evidence below predates pinning.
+
+### Device pinned to a server that no longer exists
+
+Serial logs repeat `couldn't get hostname for :rodak-<16 hex>.local` and
+`ServerDiscovery: Found 0 candidate route(s)`. Rodak itself is reachable, but it presents a
+different server identity. Compare the pinned name in the log with the certificate name of the
+running Rodak. A common cause is a device that was USB-provisioned by a temporary Rodak instance
+with its own data directory. USB provisioning cannot replace a pinned trust, and unbinding keeps it.
+
+If the original server's data still exists, start that instance again, and the device reconnects.
+Otherwise use **Settings → 恢复出厂设置** and confirm by holding the IO10 key for about 2 seconds.
+This erases the whole default `nvs` partition at the next boot: WiFi, server trust and binding,
+device identity, Home layout and all preferences. The firmware, Recovery, the `ota_state` journal
+and the SD card are kept. If the server is reachable, the device asks it to unbind first.
+Otherwise remove the stale device record on the server. Then provision the device again over
+USB. This is the supported way for a pinned device to change servers. It is a deliberate,
+physically confirmed user action, not an automatic recovery for the cases above.
 
 As of 2026-09-28, TCP transport failures are counted independently from authentication rejection. After three consecutive TCP failures, the MQTT worker may refresh bootstrap configuration, with at least 60 seconds between TCP recovery attempts. Successful MQTT connection clears the failure count. Authentication rejection retains priority over TCP recovery.
 
