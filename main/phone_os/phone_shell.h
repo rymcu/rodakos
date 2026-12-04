@@ -41,6 +41,8 @@ public:
     void RefreshTheme();
     // LVGL task: drop the voice bar at once because a display share starts capturing.
     void HidePrivateContentNow();
+    // LVGL task: show or hide the top-layer remote control indicator owned by PhoneShell.
+    void SetRemoteControlIndicatorVisible(bool visible);
 
 private:
     static void IndevEventCallback(lv_event_t* event);
@@ -68,6 +70,7 @@ private:
     void CreateVoiceOverlay();
     void DestroyVoiceOverlay();
     void StyleVoiceOverlay();
+    void CreateRemoteControlIndicator();
     rodakos::VoiceOverlayContext CollectVoiceContext();
     void UpdateLockNoticeHint();
 
@@ -88,6 +91,7 @@ private:
     // It lives below the Lock Screen and Control Center objects, which are moved to the front.
     lv_obj_t* voice_overlay_ = nullptr;
     lv_obj_t* voice_label_ = nullptr;
+    lv_obj_t* remote_indicator_ = nullptr;
     lv_timer_t* voice_timer_ = nullptr;
     rodakos::VoiceOverlayModel voice_model_;
     rodakos::VoiceOverlayFrame voice_frame_;

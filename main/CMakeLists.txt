@@ -37,6 +37,7 @@ set(SOURCES
     "phone_os/system_work_queue.cc"
     "phone_os/phone_system.cc"
     "phone_os/phone_shell.cc"
+    "phone_os/input_router.cc"
     "phone_os/audio_focus_service.cc"
     "phone_os/audio_output_service.cc"
     "phone_os/audio_service.cc"
