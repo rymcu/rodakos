@@ -65,15 +65,16 @@ Do not duplicate content from those files here. Keep this file focused on agent 
 `main.cc` must follow this sequence:
 
 1. NVS
-2. USB MSC boot gate
-3. `esp_board_manager_init()`
-4. Theme + `PhoneUi`
-5. LVGL port + display
-6. Cached touch polling bridge
-7. Fonts
-8. Backlight
-9. Services (registered into `PhoneServices`)
-10. `PhoneSystem::Start()`
+2. Pending factory reset (`RunPendingFactoryReset`, before any other NVS reader)
+3. USB MSC boot gate
+4. `esp_board_manager_init()`
+5. Theme + `PhoneUi`
+6. LVGL port + display
+7. Cached touch polling bridge
+8. Fonts
+9. Backlight
+10. Services (registered into `PhoneServices`)
+11. `PhoneSystem::Start()`
 
 If you change this order, expect LVGL lock failures, blank screen, or touch hangs. Verify against `TROUBLESHOOTING.md`.
 

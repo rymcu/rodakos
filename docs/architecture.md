@@ -5,6 +5,7 @@ RodakOS is split into three practical layers: board/HAL integration, Phone OS se
 ```mermaid
 flowchart TD
   "app_main" --> "NVS"
+  "app_main" --> "Factory reset gate"
   "app_main" --> "USB MSC boot gate"
   "app_main" --> "esp_board_manager"
   "esp_board_manager" --> "display_lcd"
@@ -160,8 +161,10 @@ gates. The host suite validates Home behavior and object lifetime but cannot rep
 `main/apps/built_in_apps.cc` registers the built-in apps:
 
 - Home: phone desktop, status area, paged app grid, folders and page indicators.
-- Settings: WiFi, brightness, USB disk mode, web/cloud file tools, time sync, and an entry row
-  that opens Themes.
+- Settings: WiFi, brightness, USB disk mode, web/cloud file tools, time sync, factory reset, and
+  an entry row that opens Themes. Factory reset needs an IO10 long press, which remote input cannot
+  inject. It tries a server unbind, then erases the default `nvs` partition at the next boot,
+  before any service opens it. `ota_state`, the app images and the SD card are kept.
 - Themes (`themes`): appearance preview, local color presets, appearance package status and the
   physical-touch publisher trust page. See [theme store design](theme-store-design.md#phase-1-themes-app).
 - Photos: scans `/photos`, `/DCIM`, and fallback roots for images, with separate storage/read

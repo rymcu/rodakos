@@ -29,7 +29,9 @@ endpoint after WiFi connects.
 
 The existing Settings pages remain supported for legacy configuration and pairing status.
 After server trust is installed, an unverified manual URL edit cannot replace that authority;
-use the trusted USB flow or authenticated discovery.
+use the trusted USB flow or authenticated discovery. A USB request carrying a different server
+trust is rejected. To move a pinned device to another server, first run **Settings → 恢复出厂设置**
+(confirmed by holding the IO10 key), which erases the default NVS partition at the next boot.
 
 ### NVS namespace ownership
 
