@@ -88,6 +88,7 @@ set(SOURCES
     "phone_os/wake_on_lan_service.cc"
     "phone_os/cloud_binding_coordinator.cc"
     "phone_os/device_cloud_config.cc"
+    "phone_os/device_cloud_http.cc"
     "phone_os/device_cloud_json.cc"
     "phone_os/server_trust.cc"
     "phone_os/server_trust_route.cc"
