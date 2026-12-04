@@ -206,8 +206,8 @@ lv_obj_t* HomeButton(HomeApp& home, uint32_t index = 0) {
 }
 
 lv_obj_t* CancelButton(HomeApp& home) {
-    RODAK_CHECK(home.layout_editor_ != nullptr);
-    lv_obj_t* toolbar = lv_obj_get_child(home.layout_editor_, 0);
+    RODAK_CHECK(home.arrange_.editor() != nullptr);
+    lv_obj_t* toolbar = lv_obj_get_child(home.arrange_.editor(), 0);
     RODAK_CHECK(toolbar != nullptr);
     return lv_obj_get_child(toolbar, 0);
 }
@@ -329,8 +329,8 @@ public:
 void EnterArrange(HomeFixture& fixture) {
     LongPress(HomeButton(fixture.home));
     RODAK_CHECK(fixture.home.HasEditingTarget());
-    RODAK_CHECK(fixture.home.layout_editor_ != nullptr);
-    RODAK_CHECK(FindLabel(fixture.home.layout_editor_, "Arrange") != nullptr);
+    RODAK_CHECK(fixture.home.arrange_.editor() != nullptr);
+    RODAK_CHECK(FindLabel(fixture.home.arrange_.editor(), "Arrange") != nullptr);
     RODAK_CHECK(fixture.navigation.launches.empty());
 }
 
@@ -687,7 +687,7 @@ RODAK_TEST("dragging after long press neither launches nor opens Arrange") {
     LongPressThenDrag(HomeButton(fixture.home, 2), 20);
     RODAK_CHECK(fixture.navigation.launches.empty());
     RODAK_CHECK_FALSE(fixture.home.HasEditingTarget());
-    RODAK_CHECK(fixture.home.layout_editor_ == nullptr);
+    RODAK_CHECK(fixture.home.arrange_.editor() == nullptr);
 }
 
 RODAK_TEST("cumulative and returned drags stay suppressed") {
@@ -968,8 +968,8 @@ RODAK_TEST("Cancel discards a moved draft without writing Settings") {
     const auto original = fixture.home.layout_;
 
     EnterArrange(fixture);
-    Click(fixture.home.editor_next_button_);
-    RODAK_CHECK_NE(fixture.home.draft_layout_, original);
+    Click(fixture.home.arrange_.next_button());
+    RODAK_CHECK_NE(fixture.home.arrange_.draft_layout(), original);
     Click(CancelButton(fixture.home));
 
     RODAK_CHECK_FALSE(fixture.home.HasEditingTarget());
@@ -986,9 +986,9 @@ RODAK_TEST("Done persists one changed draft with one guarded commit") {
     const auto original = fixture.home.layout_;
 
     EnterArrange(fixture);
-    Click(fixture.home.editor_next_button_);
-    RODAK_CHECK_NE(fixture.home.draft_layout_, original);
-    Click(fixture.home.editor_done_button_);
+    Click(fixture.home.arrange_.next_button());
+    RODAK_CHECK_NE(fixture.home.arrange_.draft_layout(), original);
+    Click(fixture.home.arrange_.done_button());
 
     RODAK_CHECK_FALSE(fixture.home.HasEditingTarget());
     RODAK_CHECK_NE(fixture.home.layout_, original);
@@ -1006,8 +1006,8 @@ RODAK_TEST("repeated Home closes Arrange and drops its draft") {
     const auto original = fixture.home.layout_;
 
     EnterArrange(fixture);
-    Click(fixture.home.editor_next_button_);
-    RODAK_CHECK_NE(fixture.home.draft_layout_, original);
+    Click(fixture.home.arrange_.next_button());
+    RODAK_CHECK_NE(fixture.home.arrange_.draft_layout(), original);
     RODAK_CHECK(fixture.home.OnHomeRequested());
 
     RODAK_CHECK_FALSE(fixture.home.HasEditingTarget());
@@ -1022,8 +1022,8 @@ RODAK_TEST("theme rebuild retains the unsaved Arrange session") {
     HomeFixture fixture(4);
 
     EnterArrange(fixture);
-    Click(fixture.home.editor_next_button_);
-    const auto draft = fixture.home.draft_layout_;
+    Click(fixture.home.arrange_.next_button());
+    const auto draft = fixture.home.arrange_.draft_layout();
     rodakos_home_ui_test::SetCommittedSetting("display", "theme", "light");
     fixture.ui.SetThemeName("light");
     RODAK_CHECK_EQ(
@@ -1036,8 +1036,8 @@ RODAK_TEST("theme rebuild retains the unsaved Arrange session") {
 
     RODAK_CHECK_FALSE(fixture.home.page_window_refresh_pending_);
     RODAK_CHECK(fixture.home.HasEditingTarget());
-    RODAK_CHECK_EQ(fixture.home.draft_layout_, draft);
-    RODAK_CHECK(FindLabel(fixture.home.layout_editor_, "Arrange") != nullptr);
+    RODAK_CHECK_EQ(fixture.home.arrange_.draft_layout(), draft);
+    RODAK_CHECK(FindLabel(fixture.home.arrange_.editor(), "Arrange") != nullptr);
     RODAK_CHECK_EQ(rodakos_theme_get()->bg_primary, 0xFFFFFFU);
     RODAK_CHECK_EQ(SettingsState().write_calls, 0);
     RODAK_CHECK_EQ(SettingsState().commit_calls, 0);
@@ -1464,7 +1464,7 @@ RODAK_TEST("folder previews, collection rows and Arrange header use slot colors"
 
     LongPress(music_row);
     RODAK_CHECK(fixture.home.HasEditingTarget());
-    lv_obj_t* header_icon = lv_obj_get_child(fixture.home.layout_editor_, 1);
+    lv_obj_t* header_icon = lv_obj_get_child(fixture.home.arrange_.editor(), 1);
     RODAK_CHECK_EQ(lv_obj_get_width(header_icon), 40);
     RODAK_CHECK_EQ(lv_obj_get_style_radius(header_icon, 0), 12);
     RODAK_CHECK(lv_color_eq(lv_obj_get_style_bg_color(header_icon, 0), media));
@@ -1482,10 +1482,10 @@ RODAK_TEST("folder previews of unregistered apps fall back to the neutral slot")
     // draft, which can still reference an app that is no longer registered.
     LongPress(HomeButton(fixture.home, 0));
     RODAK_CHECK(fixture.home.HasEditingTarget());
-    fixture.home.draft_layout_.items.front().apps.push_back("removed_app");
+    fixture.home.arrange_.mutable_draft_layout().items.front().apps.push_back("removed_app");
     fixture.home.CreateLayoutEditorUi();
     Pump();
-    lv_obj_t* header_icon = lv_obj_get_child(fixture.home.layout_editor_, 1);
+    lv_obj_t* header_icon = lv_obj_get_child(fixture.home.arrange_.editor(), 1);
     RODAK_CHECK_EQ(lv_obj_get_child_count(header_icon), 3U);
     RODAK_CHECK_EQ(lv_obj_get_style_radius(lv_obj_get_child(header_icon, 0), 0), 3);
     RODAK_CHECK(lv_color_eq(lv_obj_get_style_bg_color(lv_obj_get_child(header_icon, 2), 0),

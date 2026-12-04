@@ -1,10 +1,10 @@
 #pragma once
 
+#include "apps/home/home_arrange_controller.h"
 #include "apps/home/home_collection_modal.h"
 #include "apps/home/home_layout_model.h"
 #include "apps/home/home_layout_store.h"
 #include "phone_os/phone_app.h"
-#include "phone_ui/soft_keyboard.h"
 
 #include <lvgl.h>
 
@@ -33,35 +33,14 @@ public:
     void OnHeaderTimerTick();
 
 private:
+    using LayoutEditTargetKind = rodakos::HomeLayoutEditTargetKind;
+    using LayoutEditTarget = rodakos::HomeLayoutEditTarget;
+
     struct DeferredEditPayload;
     struct DeferredLaunchPayload;
     struct TilePayload;
 
     static void InboxButtonEvent(lv_event_t* event);
-
-    enum class LayoutEditTargetKind {
-        kRootItem,
-        kFolderApp,
-    };
-
-    struct LayoutEditTarget {
-        LayoutEditTargetKind kind = LayoutEditTargetKind::kRootItem;
-        rodakos::HomeRootItemKey root_item;
-        std::string folder_id;
-        std::string app_id;
-    };
-
-    enum class HomeEditorPage {
-        kOverview,
-        kDestination,
-        kDissolveConfirm,
-    };
-
-    enum class FolderNameMode {
-        kNone,
-        kCreate,
-        kRename,
-    };
 
     enum class DeferredEditAction {
         kOpen,
@@ -108,6 +87,7 @@ private:
     static void RunDeferredEdit(void* data);
     static void RunDeferredLaunch(void* data);
     static void RunDeferredPageWindow(void* data);
+    static TileAction ToTileAction(rodakos::HomeArrangeAction action);
 
     bool CreateUi(PhoneAppContext& context);
     bool LoadLayout(PhoneAppContext& context);
@@ -135,28 +115,12 @@ private:
         std::optional<LayoutEditTarget> editable_target = std::nullopt);
     void ActivateTile(TileAction action, const std::string& id);
     rodakos::HomeCollectionModal::Host MakeCollectionHost();
+    rodakos::HomeArrangeController::Host MakeArrangeHost();
     void OpenFolder(const std::string& folder_id);
     void OpenAllApps();
     void CloseCollection();
-    void OpenLayoutEditor(const LayoutEditTarget& target);
+    bool HasEditingTarget() const { return arrange_.HasTarget(); }
     void CreateLayoutEditorUi();
-    void CreateLayoutEditorOverviewUi();
-    void CreateLayoutDestinationUi();
-    void CreateLayoutDissolveUi();
-    void CloseLayoutEditor();
-    void ResetLayoutEditorPointers();
-    bool HasEditingTarget() const;
-    void MoveLayoutDraft(rodakos::HomeMoveDirection direction);
-    void MoveLayoutDraftToFolder(const std::string& folder_id);
-    void MoveLayoutDraftOut();
-    void DissolveLayoutDraftFolder();
-    void OpenFolderNameDialog(FolderNameMode mode);
-    void CloseFolderNameDialog();
-    void ApplyFolderName(std::string name);
-    void SetEditorActionError(std::string message);
-    void SaveLayoutDraft();
-    void UpdateLayoutEditor();
-    void ShowLayoutSaveFailure(rodakos::HomeLayoutSaveStatus status);
     bool RebuildUi();
 
     PhoneAppContext* context_ = nullptr;
@@ -167,17 +131,7 @@ private:
     lv_obj_t* footer_ = nullptr;
     lv_obj_t* tileview_ = nullptr;
     rodakos::HomeCollectionModal collection_modal_;
-    lv_obj_t* layout_editor_ = nullptr;
-    lv_obj_t* editor_position_label_ = nullptr;
-    lv_obj_t* editor_error_label_ = nullptr;
-    lv_obj_t* editor_previous_button_ = nullptr;
-    lv_obj_t* editor_next_button_ = nullptr;
-    lv_obj_t* editor_done_button_ = nullptr;
-    lv_obj_t* editor_primary_action_ = nullptr;
-    lv_obj_t* editor_secondary_action_ = nullptr;
-    lv_obj_t* folder_name_dialog_ = nullptr;
-    lv_obj_t* folder_name_textarea_ = nullptr;
-    lv_obj_t* folder_name_error_label_ = nullptr;
+    rodakos::HomeArrangeController arrange_;
     lv_obj_t* page_indicator_ = nullptr;
     lv_obj_t* clock_label_ = nullptr;
     lv_obj_t* status_cluster_ = nullptr;
@@ -198,15 +152,7 @@ private:
     bool launch_pending_ = false;
     bool page_window_refresh_pending_ = false;
     size_t pending_page_window_ = 0;
-    bool editor_locked_ = false;
     int battery_refresh_ticks_ = 0;
-    std::optional<LayoutEditTarget> editing_target_;
-    std::optional<rodakos::HomeRootItemKey> editor_focus_item_;
-    std::optional<rodakos::HomeLayoutSaveStatus> editor_error_status_;
-    std::string editor_action_error_;
-    HomeEditorPage editor_page_ = HomeEditorPage::kOverview;
-    FolderNameMode folder_name_mode_ = FolderNameMode::kNone;
-    rodakos::HomeLayout draft_layout_;
     std::vector<lv_obj_t*> page_tiles_;
     std::vector<bool> page_populated_;
     rodakos::HomeLayoutStore layout_store_;
@@ -214,7 +160,6 @@ private:
     rodakos::HomeLayoutProjection projection_;
     std::shared_ptr<rodakos::HomePageSession> page_session_;
     bool layout_write_allowed_ = false;
-    SoftKeyboard soft_keyboard_;
 };
 
 void RegisterHomeApp(PhoneAppRegistry& registry);

@@ -18,7 +18,6 @@
 
 #include <esp_log.h>
 #include <esp_heap_caps.h>
-#include <esp_random.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -67,39 +66,6 @@ void LogHomeResources(const char* phase) {
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)),
              static_cast<unsigned>(
                  heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)));
-}
-
-const char* LayoutSaveFailureText(rodakos::HomeLayoutSaveStatus status) {
-    switch (status) {
-        case rodakos::HomeLayoutSaveStatus::kConflict:
-        case rodakos::HomeLayoutSaveStatus::kStaleRevision:
-            return "Layout changed. Reopen Home.";
-        case rodakos::HomeLayoutSaveStatus::kCompareError:
-            return "Cannot verify saved layout. Editing locked.";
-        case rodakos::HomeLayoutSaveStatus::kWriteUncertain:
-        case rodakos::HomeLayoutSaveStatus::kCommitError:
-            return "Save result uncertain. Editing locked.";
-        case rodakos::HomeLayoutSaveStatus::kReadOnly:
-        case rodakos::HomeLayoutSaveStatus::kRevisionOverflow:
-            return "Layout is read-only.";
-        case rodakos::HomeLayoutSaveStatus::kTooLarge:
-            return "Layout is too large.";
-        default:
-            return "Layout not saved.";
-    }
-}
-
-void SetButtonEnabled(lv_obj_t* button, bool enabled) {
-    if (button == nullptr) {
-        return;
-    }
-    if (enabled) {
-        lv_obj_remove_state(button, LV_STATE_DISABLED);
-        lv_obj_set_style_opa(button, LV_OPA_COVER, 0);
-    } else {
-        lv_obj_add_state(button, LV_STATE_DISABLED);
-        lv_obj_set_style_opa(button, static_cast<lv_opa_t>(96), 0);
-    }
 }
 
 void HeaderTimerCallback(lv_timer_t* timer) {
@@ -376,50 +342,52 @@ void HomeApp::RunDeferredEdit(void* data) {
     switch (payload->action) {
         case DeferredEditAction::kOpen:
             if (payload->target.has_value()) {
-                owner->OpenLayoutEditor(*payload->target);
+                owner->arrange_.Open(owner->MakeArrangeHost(), *payload->target);
             }
             break;
         case DeferredEditAction::kCloseCollection:
             owner->CloseCollection();
             break;
         case DeferredEditAction::kCancel:
-            owner->CloseLayoutEditor();
+            owner->arrange_.Close(owner->MakeArrangeHost());
             break;
         case DeferredEditAction::kSave:
-            owner->SaveLayoutDraft();
+            owner->arrange_.SaveDraft(owner->MakeArrangeHost());
             break;
         case DeferredEditAction::kOpenDestination:
-            owner->editor_page_ = HomeEditorPage::kDestination;
-            owner->CreateLayoutEditorUi();
+            owner->arrange_.OpenPage(owner->MakeArrangeHost(),
+                                     rodakos::HomeArrangePage::kDestination);
             break;
         case DeferredEditAction::kCloseEditorSubview:
-            owner->editor_page_ = HomeEditorPage::kOverview;
-            owner->CreateLayoutEditorUi();
+            owner->arrange_.OpenPage(owner->MakeArrangeHost(),
+                                     rodakos::HomeArrangePage::kOverview);
             break;
         case DeferredEditAction::kOpenCreateName:
-            owner->OpenFolderNameDialog(FolderNameMode::kCreate);
+            owner->arrange_.OpenFolderNameDialog(owner->MakeArrangeHost(),
+                                                 rodakos::HomeFolderNameMode::kCreate);
             break;
         case DeferredEditAction::kOpenRenameName:
-            owner->OpenFolderNameDialog(FolderNameMode::kRename);
+            owner->arrange_.OpenFolderNameDialog(owner->MakeArrangeHost(),
+                                                 rodakos::HomeFolderNameMode::kRename);
             break;
         case DeferredEditAction::kCloseFolderName:
-            owner->CloseFolderNameDialog();
+            owner->arrange_.CloseFolderNameDialog();
             break;
         case DeferredEditAction::kApplyFolderName:
-            owner->ApplyFolderName(std::move(payload->value));
+            owner->arrange_.ApplyFolderName(owner->MakeArrangeHost(), std::move(payload->value));
             break;
         case DeferredEditAction::kMoveToFolder:
-            owner->MoveLayoutDraftToFolder(payload->value);
+            owner->arrange_.MoveDraftToFolder(owner->MakeArrangeHost(), payload->value);
             break;
         case DeferredEditAction::kMoveOut:
-            owner->MoveLayoutDraftOut();
+            owner->arrange_.MoveDraftOut(owner->MakeArrangeHost());
             break;
         case DeferredEditAction::kOpenDissolveConfirm:
-            owner->editor_page_ = HomeEditorPage::kDissolveConfirm;
-            owner->CreateLayoutEditorUi();
+            owner->arrange_.OpenPage(owner->MakeArrangeHost(),
+                                     rodakos::HomeArrangePage::kDissolveConfirm);
             break;
         case DeferredEditAction::kDissolve:
-            owner->DissolveLayoutDraftFolder();
+            owner->arrange_.DissolveDraftFolder(owner->MakeArrangeHost());
             break;
     }
 }
@@ -671,12 +639,7 @@ bool HomeApp::CreateUi(PhoneAppContext& context) {
     LogHomeResources("footer-timer");
 
     collection_modal_.RestoreIfOpen(MakeCollectionHost(), layout_, projection_);
-
-    if (HasEditingTarget() &&
-        rodakos::ValidateHomeLayout(draft_layout_) ==
-            rodakos::HomeLayoutValidationStatus::kOk) {
-        CreateLayoutEditorUi();
-    }
+    arrange_.RestoreIfOpen(MakeArrangeHost());
 
     const size_t ready_free_internal = heap_caps_get_free_size(
         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -955,15 +918,8 @@ void HomeApp::OnDestroy() {
             DestroyUi();
         }
     }
-    editing_target_.reset();
-    editor_focus_item_.reset();
-    editor_error_status_.reset();
-    editor_action_error_.clear();
+    arrange_.ResetAll();
     collection_modal_.ClearState();
-    editor_page_ = HomeEditorPage::kOverview;
-    folder_name_mode_ = FolderNameMode::kNone;
-    draft_layout_ = {};
-    editor_locked_ = false;
     context_ = nullptr;
     ui_ = nullptr;
 }
@@ -991,9 +947,9 @@ bool HomeApp::OnHomeRequested() {
     }
     CancelPendingEditAction();
     CancelPendingLaunch();
-    CloseFolderNameDialog();
-    if (HasEditingTarget() || layout_editor_ != nullptr) {
-        CloseLayoutEditor();
+    arrange_.CloseFolderNameDialog();
+    if (arrange_.HasTarget() || arrange_.HasEditorUi()) {
+        arrange_.Close(MakeArrangeHost());
     }
     CloseCollection();
     return true;
@@ -1056,10 +1012,10 @@ void HomeApp::ActivateTile(TileAction action, const std::string& id) {
             QueueEditAction(DeferredEditAction::kCloseCollection);
             break;
         case TileAction::kMovePrevious:
-            MoveLayoutDraft(rodakos::HomeMoveDirection::kPrevious);
+            arrange_.MoveDraft(MakeArrangeHost(), rodakos::HomeMoveDirection::kPrevious);
             break;
         case TileAction::kMoveNext:
-            MoveLayoutDraft(rodakos::HomeMoveDirection::kNext);
+            arrange_.MoveDraft(MakeArrangeHost(), rodakos::HomeMoveDirection::kNext);
             break;
         case TileAction::kOpenDestination:
             QueueEditAction(DeferredEditAction::kOpenDestination);
@@ -1086,11 +1042,8 @@ void HomeApp::ActivateTile(TileAction action, const std::string& id) {
             QueueEditAction(DeferredEditAction::kCloseEditorSubview);
             break;
         case TileAction::kApplyFolderName:
-            QueueEditAction(
-                DeferredEditAction::kApplyFolderName, std::nullopt,
-                folder_name_textarea_ != nullptr
-                    ? std::string(lv_textarea_get_text(folder_name_textarea_))
-                    : std::string());
+            QueueEditAction(DeferredEditAction::kApplyFolderName, std::nullopt,
+                            arrange_.CurrentFolderNameText());
             break;
         case TileAction::kCancelFolderName:
             QueueEditAction(DeferredEditAction::kCloseFolderName);
@@ -1146,928 +1099,91 @@ void HomeApp::CloseCollection() {
     collection_modal_.Close(tileview_, page_indicator_);
 }
 
-void HomeApp::OpenLayoutEditor(const LayoutEditTarget& target) {
-    if (!layout_write_allowed_ || !layout_store_.write_allowed()) {
-        if (ui_ != nullptr) {
-            ui_->ShowToastUnlocked("Home layout is read-only.");
-        }
-        return;
+HomeApp::TileAction HomeApp::ToTileAction(rodakos::HomeArrangeAction action) {
+    switch (action) {
+        case rodakos::HomeArrangeAction::kMovePrevious:
+            return TileAction::kMovePrevious;
+        case rodakos::HomeArrangeAction::kMoveNext:
+            return TileAction::kMoveNext;
+        case rodakos::HomeArrangeAction::kOpenDestination:
+            return TileAction::kOpenDestination;
+        case rodakos::HomeArrangeAction::kSelectDestination:
+            return TileAction::kSelectDestination;
+        case rodakos::HomeArrangeAction::kCreateFolder:
+            return TileAction::kCreateFolder;
+        case rodakos::HomeArrangeAction::kRenameFolder:
+            return TileAction::kRenameFolder;
+        case rodakos::HomeArrangeAction::kMoveOut:
+            return TileAction::kMoveOut;
+        case rodakos::HomeArrangeAction::kOpenDissolveConfirm:
+            return TileAction::kOpenDissolveConfirm;
+        case rodakos::HomeArrangeAction::kConfirmDissolve:
+            return TileAction::kConfirmDissolve;
+        case rodakos::HomeArrangeAction::kCloseEditorSubview:
+            return TileAction::kCloseEditorSubview;
+        case rodakos::HomeArrangeAction::kApplyFolderName:
+            return TileAction::kApplyFolderName;
+        case rodakos::HomeArrangeAction::kCancelFolderName:
+            return TileAction::kCancelFolderName;
+        case rodakos::HomeArrangeAction::kCancelEditing:
+            return TileAction::kCancelEditing;
+        case rodakos::HomeArrangeAction::kSaveEditing:
+            return TileAction::kSaveEditing;
     }
+    return TileAction::kCancelEditing;
+}
 
-    std::optional<rodakos::HomeRootItemKey> focus;
-    if (target.kind == LayoutEditTargetKind::kRootItem) {
-        if (!rodakos::FindHomeManagedRootItem(projection_, target.root_item).has_value()) {
-            ESP_LOGW(TAG, "Cannot edit unmanaged Home item: %s",
-                     target.root_item.id.c_str());
-            return;
-        }
-        focus = target.root_item;
-    } else {
-        const rodakos::HomeRootItemKey folder{
-            rodakos::HomeLayoutItemType::kFolder, target.folder_id};
-        const auto folder_index = rodakos::FindHomeManagedRootItem(projection_, folder);
-        if (!folder_index.has_value()) {
-            ESP_LOGW(TAG, "Cannot edit a member of unmanaged Home folder: %s",
-                     target.folder_id.c_str());
-            return;
-        }
-        const auto& folder_item = projection_.managed_items[*folder_index];
-        if (std::find(folder_item.apps.begin(), folder_item.apps.end(), target.app_id) ==
-            folder_item.apps.end()) {
-            ESP_LOGW(TAG, "Cannot edit missing Home folder member: %s",
-                     target.app_id.c_str());
-            return;
-        }
-        focus = folder;
-    }
-
-    editing_target_ = target;
-    editor_focus_item_ = std::move(focus);
-    draft_layout_ = layout_;
-    editor_page_ = HomeEditorPage::kOverview;
-    editor_error_status_.reset();
-    editor_action_error_.clear();
-    editor_locked_ = false;
-    CreateLayoutEditorUi();
+rodakos::HomeArrangeController::Host HomeApp::MakeArrangeHost() {
+    return rodakos::HomeArrangeController::Host{
+        .context = this,
+        .body = body_,
+        .tileview = tileview_,
+        .page_indicator = page_indicator_,
+        .ui = ui_,
+        .registry = context_ != nullptr ? &context_->registry() : nullptr,
+        .collection_modal = &collection_modal_,
+        .live_layout = &layout_,
+        .live_projection = &projection_,
+        .write_allowed = layout_write_allowed_,
+        .store_write_allowed = layout_store_.write_allowed(),
+        .action_pending = edit_action_pending_,
+        .bind_action = [](void* ctx, lv_obj_t* object, rodakos::HomeArrangeAction action,
+                          std::string id) {
+            static_cast<HomeApp*>(ctx)->BindTileAction(object, ToTileAction(action), std::move(id));
+        },
+        .save_layout = [](void* ctx, const rodakos::HomeLayout& draft,
+                          bool* store_write_allowed_out) {
+            auto* self = static_cast<HomeApp*>(ctx);
+            rodakos::HomeLayoutSaveResult saved = self->layout_store_.Save(draft);
+            const bool store_allowed = self->layout_store_.write_allowed();
+            self->layout_write_allowed_ = store_allowed;
+            if (store_write_allowed_out != nullptr) {
+                *store_write_allowed_out = store_allowed;
+            }
+            return saved;
+        },
+        .apply_saved_layout = [](void* ctx, rodakos::HomeLayout saved_layout,
+                                 const std::optional<rodakos::HomeRootItemKey>& focus_item) {
+            auto* self = static_cast<HomeApp*>(ctx);
+            self->layout_ = std::move(saved_layout);
+            self->projection_ = rodakos::ProjectHomeLayout(self->layout_);
+            if (focus_item.has_value()) {
+                self->page_session_->Focus(self->projection_, *focus_item);
+            }
+            self->collection_modal_.ClearState();
+            if (!self->RebuildUi()) {
+                ESP_LOGE(TAG, "Failed to rebuild Home after saving the layout");
+            }
+        },
+        .update_write_allowed = [](void* ctx, bool lock_session) {
+            auto* self = static_cast<HomeApp*>(ctx);
+            self->layout_write_allowed_ = self->layout_store_.write_allowed() && !lock_session;
+        },
+    };
 }
 
 void HomeApp::CreateLayoutEditorUi() {
-    if (body_ == nullptr || tileview_ == nullptr || !HasEditingTarget()) {
-        return;
-    }
-    bool target_exists = false;
-    if (editing_target_->kind == LayoutEditTargetKind::kRootItem) {
-        target_exists = rodakos::FindHomeRootItem(
-                            draft_layout_, editing_target_->root_item).has_value();
-    } else {
-        const rodakos::HomeRootItemKey folder{
-            rodakos::HomeLayoutItemType::kFolder, editing_target_->folder_id};
-        const auto folder_index = rodakos::FindHomeRootItem(draft_layout_, folder);
-        if (folder_index.has_value()) {
-            const auto& members = draft_layout_.items[*folder_index].apps;
-            target_exists = std::find(
-                                members.begin(), members.end(),
-                                editing_target_->app_id) != members.end();
-        }
-    }
-    if (!target_exists) {
-        ESP_LOGE(TAG, "Home edit target disappeared");
-        if (ui_ != nullptr) {
-            ui_->ShowToastUnlocked("Home item is no longer available.");
-        }
-        CloseLayoutEditor();
-        return;
-    }
-    if (layout_editor_ != nullptr && lv_obj_is_valid(layout_editor_)) {
-        lv_obj_delete(layout_editor_);
-    }
-    ResetLayoutEditorPointers();
-
-    layout_editor_ = lv_obj_create(body_);
-    lv_obj_remove_style_all(layout_editor_);
-    lv_obj_set_size(layout_editor_, LV_PCT(100), LV_PCT(100));
-    lv_obj_align(layout_editor_, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_set_style_bg_color(layout_editor_, rodakos_theme_bg_primary(), 0);
-    lv_obj_set_style_bg_opa(layout_editor_, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(layout_editor_, LV_OBJ_FLAG_SCROLLABLE);
-
-    switch (editor_page_) {
-        case HomeEditorPage::kOverview:
-            CreateLayoutEditorOverviewUi();
-            break;
-        case HomeEditorPage::kDestination:
-            CreateLayoutDestinationUi();
-            break;
-        case HomeEditorPage::kDissolveConfirm:
-            CreateLayoutDissolveUi();
-            break;
-    }
-
-    lv_obj_add_flag(tileview_, LV_OBJ_FLAG_HIDDEN);
-    collection_modal_.Hide();
-    if (page_indicator_ != nullptr) {
-        lv_obj_add_flag(page_indicator_, LV_OBJ_FLAG_HIDDEN);
-    }
-    lv_obj_move_foreground(layout_editor_);
-    UpdateLayoutEditor();
-}
-
-void HomeApp::CreateLayoutEditorOverviewUi() {
-    if (!HasEditingTarget() || layout_editor_ == nullptr) {
-        return;
-    }
-
-    const rodakos::HomeLayoutItem* item = nullptr;
-    rodakos::HomeLayoutItem member_item;
-    if (editing_target_->kind == LayoutEditTargetKind::kRootItem) {
-        const auto index = rodakos::FindHomeRootItem(
-            draft_layout_, editing_target_->root_item);
-        if (index.has_value()) {
-            item = &draft_layout_.items[*index];
-        }
-    } else {
-        const rodakos::HomeRootItemKey folder{
-            rodakos::HomeLayoutItemType::kFolder, editing_target_->folder_id};
-        const auto folder_index = rodakos::FindHomeRootItem(draft_layout_, folder);
-        if (folder_index.has_value()) {
-            const auto& members = draft_layout_.items[*folder_index].apps;
-            if (std::find(members.begin(), members.end(), editing_target_->app_id) !=
-                members.end()) {
-                member_item = rodakos::HomeLayoutItem::App(editing_target_->app_id);
-                item = &member_item;
-            }
-        }
-    }
-    if (item == nullptr) {
-        return;
-    }
-
-    auto* toolbar = lv_obj_create(layout_editor_);
-    lv_obj_remove_style_all(toolbar);
-    lv_obj_set_size(toolbar, LV_PCT(100), 40);
-    lv_obj_align(toolbar, LV_ALIGN_TOP_MID, 0, 0);
-    lv_obj_clear_flag(toolbar, LV_OBJ_FLAG_SCROLLABLE);
-
-    auto* cancel = RodakosCreateHeaderIconButton(toolbar, ICON_CLOSE);
-    lv_obj_set_size(cancel, 44, 40);
-    lv_obj_align(cancel, LV_ALIGN_LEFT_MID, 4, 0);
-    BindTileAction(cancel, TileAction::kCancelEditing);
-
-    auto* mode_title = lv_label_create(toolbar);
-    lv_label_set_text(mode_title, "Arrange");
-    lv_obj_set_style_text_color(mode_title, rodakos_theme_text_primary(), 0);
-    lv_obj_set_style_text_font(mode_title, &phone_font_14, 0);
-    lv_obj_center(mode_title);
-
-    editor_done_button_ = RodakosCreateHeaderIconButton(toolbar, ICON_CHECK);
-    lv_obj_set_size(editor_done_button_, 44, 40);
-    lv_obj_align(editor_done_button_, LV_ALIGN_RIGHT_MID, -4, 0);
-    BindTileAction(editor_done_button_, TileAction::kSaveEditing);
-
-    auto* icon_bg = lv_obj_create(layout_editor_);
-    lv_obj_remove_style_all(icon_bg);
-    lv_obj_set_pos(icon_bg, 16, 42);
-    lv_obj_set_size(icon_bg, 40, 40);
-    lv_obj_set_style_radius(icon_bg, 12, 0);
-    if (item->type == rodakos::HomeLayoutItemType::kApp) {
-        const PhoneAppDescriptor* descriptor =
-            context_ != nullptr ? context_->registry().FindById(item->id) : nullptr;
-        rodakos::SetHomeIconGradientStyle(
-            icon_bg, rodakos::HomeIconGradient(
-                         rodakos_theme_icon_color(rodakos::HomeIconSlot(descriptor))));
-    } else {
-        lv_obj_set_style_bg_color(icon_bg, rodakos_theme_bg_tertiary(), 0);
-    }
-    lv_obj_set_style_bg_opa(icon_bg, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(icon_bg, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(icon_bg, LV_OBJ_FLAG_SCROLLABLE);
-
-    std::string item_title = item->type == rodakos::HomeLayoutItemType::kApp
-                                 ? item->id
-                                 : item->name;
-    std::string item_type = item->type == rodakos::HomeLayoutItemType::kFolder
-                                ? "Folder"
-                            : editing_target_->kind == LayoutEditTargetKind::kFolderApp
-                                ? "Folder App"
-                                : "App";
-    if (item->type == rodakos::HomeLayoutItemType::kApp && context_ != nullptr) {
-        const auto apps = context_->registry().ListHomeApps();
-        const auto descriptor = std::find_if(
-            apps.begin(), apps.end(), [&](const PhoneAppDescriptor* app) {
-                return app != nullptr && app->id == item->id;
-            });
-        if (descriptor != apps.end()) {
-            item_title = (*descriptor)->title;
-            auto* icon = lv_label_create(icon_bg);
-            lv_label_set_text(icon, (*descriptor)->icon.c_str());
-            lv_obj_set_style_text_color(icon, lv_color_white(), 0);
-            lv_obj_set_style_text_font(icon, PhoneIconFont(), 0);
-            lv_obj_center(icon);
-        }
-    } else {
-        const size_t preview_count = std::min<size_t>(item->apps.size(), 4);
-        for (size_t preview_index = 0; preview_index < preview_count; ++preview_index) {
-            auto* preview = lv_obj_create(icon_bg);
-            lv_obj_remove_style_all(preview);
-            lv_obj_set_size(preview, 12, 12);
-            const lv_coord_t x = preview_index % 2 == 0 ? -7 : 7;
-            const lv_coord_t y = preview_index < 2 ? -7 : 7;
-            lv_obj_align(preview, LV_ALIGN_CENTER, x, y);
-            lv_obj_set_style_radius(preview, 3, 0);
-            const PhoneAppDescriptor* descriptor =
-                context_ != nullptr ? context_->registry().FindById(item->apps[preview_index])
-                                    : nullptr;
-            lv_obj_set_style_bg_color(
-                preview, rodakos_theme_icon_color(rodakos::HomeIconSlot(descriptor)), 0);
-            lv_obj_set_style_bg_opa(preview, LV_OPA_COVER, 0);
-            lv_obj_clear_flag(preview, LV_OBJ_FLAG_CLICKABLE);
-            lv_obj_clear_flag(preview, LV_OBJ_FLAG_SCROLLABLE);
-        }
-    }
-
-    auto* item_label = lv_label_create(layout_editor_);
-    lv_label_set_text(item_label, item_title.c_str());
-    lv_obj_set_pos(item_label, 68, 43);
-    lv_obj_set_width(item_label, 226);
-    lv_label_set_long_mode(item_label, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_color(item_label, rodakos_theme_text_primary(), 0);
-    lv_obj_set_style_text_font(item_label, &phone_font_14, 0);
-
-    auto* type_label = lv_label_create(layout_editor_);
-    lv_label_set_text(type_label, item_type.c_str());
-    lv_obj_set_pos(type_label, 68, 65);
-    lv_obj_set_style_text_color(type_label, rodakos_theme_text_tertiary(), 0);
-    lv_obj_set_style_text_font(type_label, &phone_font_12, 0);
-
-    editor_position_label_ = lv_label_create(layout_editor_);
-    lv_obj_set_width(editor_position_label_, 86);
-    lv_obj_set_pos(editor_position_label_, 208, 65);
-    lv_obj_set_style_text_align(editor_position_label_, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_style_text_color(editor_position_label_, rodakos_theme_text_secondary(), 0);
-    lv_obj_set_style_text_font(editor_position_label_, &phone_font_12, 0);
-
-    auto create_button = [&](lv_coord_t x, lv_coord_t y, lv_coord_t width,
-                             lv_coord_t height, const char* text,
-                             TileAction action, bool destructive = false) {
-        auto* button = lv_btn_create(layout_editor_);
-        lv_obj_remove_style_all(button);
-        lv_obj_set_pos(button, x, y);
-        lv_obj_set_size(button, width, height);
-        lv_obj_set_style_radius(button, 6, 0);
-        lv_obj_set_style_bg_color(
-            button, destructive ? rodakos_theme_error() : rodakos_theme_bg_secondary(), 0);
-        lv_obj_set_style_bg_color(button, rodakos_theme_secondary(), LV_STATE_PRESSED);
-        lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
-        lv_obj_clear_flag(button, LV_OBJ_FLAG_SCROLLABLE);
-        BindTileAction(button, action);
-        auto* label = lv_label_create(button);
-        lv_label_set_text(label, text);
-        lv_obj_set_style_text_color(
-            label, destructive ? lv_color_white() : rodakos_theme_text_primary(), 0);
-        lv_obj_set_style_text_font(
-            label,
-            action == TileAction::kMovePrevious || action == TileAction::kMoveNext
-                ? PhoneIconFont()
-                : &phone_font_12,
-            0);
-        lv_obj_center(label);
-        return button;
-    };
-
-    editor_previous_button_ = create_button(
-        16, 86, 136, 42, ICON_ARROW_LEFT, TileAction::kMovePrevious);
-    editor_next_button_ = create_button(
-        168, 86, 136, 42, ICON_ARROW_RIGHT, TileAction::kMoveNext);
-
-    if (editing_target_->kind == LayoutEditTargetKind::kFolderApp) {
-        editor_primary_action_ = create_button(
-            16, 132, 136, 40, "Folder...", TileAction::kOpenDestination);
-        editor_secondary_action_ = create_button(
-            168, 132, 136, 40, "Move out", TileAction::kMoveOut);
-    } else if (item->type == rodakos::HomeLayoutItemType::kFolder) {
-        editor_primary_action_ = create_button(
-            16, 132, 136, 40, "Rename", TileAction::kRenameFolder);
-        editor_secondary_action_ = create_button(
-            168, 132, 136, 40, "Dissolve", TileAction::kOpenDissolveConfirm, true);
-    } else {
-        editor_primary_action_ = create_button(
-            16, 132, 288, 40, "Folder...", TileAction::kOpenDestination);
-    }
-
-    editor_error_label_ = lv_label_create(layout_editor_);
-    lv_label_set_text(editor_error_label_, "");
-    lv_obj_set_size(editor_error_label_, 296, 16);
-    lv_obj_align(editor_error_label_, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_label_set_long_mode(editor_error_label_, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_align(editor_error_label_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(editor_error_label_, rodakos_theme_error(), 0);
-    lv_obj_set_style_text_font(editor_error_label_, &phone_font_12, 0);
-}
-
-void HomeApp::CreateLayoutDestinationUi() {
-    if (!HasEditingTarget() || layout_editor_ == nullptr) {
-        return;
-    }
-    auto* toolbar = lv_obj_create(layout_editor_);
-    lv_obj_remove_style_all(toolbar);
-    lv_obj_set_size(toolbar, LV_PCT(100), 40);
-    lv_obj_align(toolbar, LV_ALIGN_TOP_MID, 0, 0);
-    lv_obj_clear_flag(toolbar, LV_OBJ_FLAG_SCROLLABLE);
-
-    auto* back = RodakosCreateHeaderIconButton(toolbar, ICON_ARROW_LEFT);
-    lv_obj_set_size(back, 44, 40);
-    lv_obj_align(back, LV_ALIGN_LEFT_MID, 4, 0);
-    BindTileAction(back, TileAction::kCloseEditorSubview);
-
-    auto* title = lv_label_create(toolbar);
-    lv_label_set_text(title, "Choose Folder");
-    lv_obj_set_style_text_color(title, rodakos_theme_text_primary(), 0);
-    lv_obj_set_style_text_font(title, &phone_font_14, 0);
-    lv_obj_center(title);
-
-    auto* list = lv_obj_create(layout_editor_);
-    lv_obj_remove_style_all(list);
-    lv_obj_set_size(list, LV_PCT(100), 152);
-    lv_obj_align(list, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_set_layout(list, LV_LAYOUT_FLEX);
-    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
-                          LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_top(list, 4, 0);
-    lv_obj_set_style_pad_bottom(list, 4, 0);
-    lv_obj_set_style_pad_row(list, 4, 0);
-    lv_obj_set_scroll_dir(list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
-
-    auto add_row = [&](const std::string& id, const std::string& label,
-                       const std::string& detail, TileAction action) {
-        auto* row = lv_btn_create(list);
-        lv_obj_remove_style_all(row);
-        lv_obj_set_size(row, 300, 44);
-        lv_obj_set_style_radius(row, 6, 0);
-        lv_obj_set_style_bg_color(row, rodakos_theme_bg_secondary(), 0);
-        lv_obj_set_style_bg_color(row, rodakos_theme_secondary(), LV_STATE_PRESSED);
-        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-        BindTileAction(row, action, id);
-        auto* name = lv_label_create(row);
-        lv_label_set_text(name, label.c_str());
-        lv_obj_set_width(name, 214);
-        lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
-        lv_obj_set_style_text_color(name, rodakos_theme_text_primary(), 0);
-        lv_obj_set_style_text_font(name, &phone_font_14, 0);
-        lv_obj_align(name, LV_ALIGN_LEFT_MID, 12, 0);
-        auto* count = lv_label_create(row);
-        lv_label_set_text(count, detail.c_str());
-        lv_obj_set_style_text_color(count, rodakos_theme_text_tertiary(), 0);
-        lv_obj_set_style_text_font(count, &phone_font_12, 0);
-        lv_obj_align(count, LV_ALIGN_RIGHT_MID, -12, 0);
-    };
-
-    size_t option_count = 0;
-    if (editing_target_->kind == LayoutEditTargetKind::kRootItem &&
-        editing_target_->root_item.type == rodakos::HomeLayoutItemType::kApp) {
-        add_row({}, "New Folder", "+", TileAction::kCreateFolder);
-        ++option_count;
-    }
-    const auto projection = rodakos::ProjectHomeLayout(draft_layout_);
-    for (const auto& item : projection.managed_items) {
-        if (item.type != rodakos::HomeLayoutItemType::kFolder ||
-            item.apps.size() >= rodakos::kHomeFolderMaxApps ||
-            (editing_target_->kind == LayoutEditTargetKind::kFolderApp &&
-             item.id == editing_target_->folder_id)) {
-            continue;
-        }
-        add_row(item.id, item.name, std::to_string(item.apps.size()) + "/12",
-                TileAction::kSelectDestination);
-        ++option_count;
-    }
-    if (option_count == 0) {
-        auto* empty = lv_label_create(list);
-        lv_label_set_text(empty, "No available folders");
-        lv_obj_set_width(empty, 300);
-        lv_obj_set_style_text_align(empty, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_text_color(empty, rodakos_theme_text_tertiary(), 0);
-        lv_obj_set_style_text_font(empty, &phone_font_12, 0);
-    }
-}
-
-void HomeApp::CreateLayoutDissolveUi() {
-    if (!HasEditingTarget() || layout_editor_ == nullptr ||
-        editing_target_->kind != LayoutEditTargetKind::kRootItem ||
-        editing_target_->root_item.type != rodakos::HomeLayoutItemType::kFolder) {
-        editor_page_ = HomeEditorPage::kOverview;
-        return;
-    }
-    const auto folder_index = rodakos::FindHomeRootItem(
-        draft_layout_, editing_target_->root_item);
-    if (!folder_index.has_value()) {
-        return;
-    }
-
-    auto* toolbar = lv_obj_create(layout_editor_);
-    lv_obj_remove_style_all(toolbar);
-    lv_obj_set_size(toolbar, LV_PCT(100), 40);
-    lv_obj_align(toolbar, LV_ALIGN_TOP_MID, 0, 0);
-    auto* back = RodakosCreateHeaderIconButton(toolbar, ICON_ARROW_LEFT);
-    lv_obj_set_size(back, 44, 40);
-    lv_obj_align(back, LV_ALIGN_LEFT_MID, 4, 0);
-    BindTileAction(back, TileAction::kCloseEditorSubview);
-    auto* title = lv_label_create(toolbar);
-    lv_label_set_text(title, "Dissolve Folder");
-    lv_obj_set_style_text_color(title, rodakos_theme_text_primary(), 0);
-    lv_obj_set_style_text_font(title, &phone_font_14, 0);
-    lv_obj_center(title);
-
-    auto* message = lv_label_create(layout_editor_);
-    const std::string text = "Move " +
-                             std::to_string(draft_layout_.items[*folder_index].apps.size()) +
-                             " apps to Home?";
-    lv_label_set_text(message, text.c_str());
-    lv_obj_set_width(message, 288);
-    lv_obj_set_style_text_align(message, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(message, rodakos_theme_text_primary(), 0);
-    lv_obj_set_style_text_font(message, &phone_font_14, 0);
-    lv_obj_align(message, LV_ALIGN_TOP_MID, 0, 58);
-
-    auto create_button = [&](lv_coord_t x, const char* label, TileAction action,
-                             lv_color_t color) {
-        auto* button = lv_btn_create(layout_editor_);
-        lv_obj_remove_style_all(button);
-        lv_obj_set_pos(button, x, 108);
-        lv_obj_set_size(button, 136, 44);
-        lv_obj_set_style_radius(button, 6, 0);
-        lv_obj_set_style_bg_color(button, color, 0);
-        lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
-        lv_obj_clear_flag(button, LV_OBJ_FLAG_SCROLLABLE);
-        BindTileAction(button, action);
-        auto* text_label = lv_label_create(button);
-        lv_label_set_text(text_label, label);
-        lv_obj_set_style_text_color(
-            text_label,
-            action == TileAction::kConfirmDissolve
-                ? lv_color_white()
-                : rodakos_theme_text_primary(),
-            0);
-        lv_obj_set_style_text_font(text_label, &phone_font_12, 0);
-        lv_obj_center(text_label);
-    };
-    create_button(16, "Back", TileAction::kCloseEditorSubview,
-                  rodakos_theme_bg_secondary());
-    create_button(168, "Dissolve", TileAction::kConfirmDissolve,
-                  rodakos_theme_error());
-}
-
-void HomeApp::CloseLayoutEditor() {
-    CloseFolderNameDialog();
-    if (layout_editor_ != nullptr && lv_obj_is_valid(layout_editor_)) {
-        lv_obj_delete(layout_editor_);
-    }
-    ResetLayoutEditorPointers();
-    if (collection_modal_.ShowIfValid()) {
-        if (tileview_ != nullptr) {
-            lv_obj_add_flag(tileview_, LV_OBJ_FLAG_HIDDEN);
-        }
-        if (page_indicator_ != nullptr) {
-            lv_obj_add_flag(page_indicator_, LV_OBJ_FLAG_HIDDEN);
-        }
-    } else {
-        if (tileview_ != nullptr) {
-            lv_obj_remove_flag(tileview_, LV_OBJ_FLAG_HIDDEN);
-        }
-        if (page_indicator_ != nullptr) {
-            lv_obj_remove_flag(page_indicator_, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-    editing_target_.reset();
-    editor_focus_item_.reset();
-    editor_error_status_.reset();
-    editor_action_error_.clear();
-    editor_page_ = HomeEditorPage::kOverview;
-    draft_layout_ = {};
-    editor_locked_ = false;
-}
-
-void HomeApp::ResetLayoutEditorPointers() {
-    layout_editor_ = nullptr;
-    editor_position_label_ = nullptr;
-    editor_error_label_ = nullptr;
-    editor_previous_button_ = nullptr;
-    editor_next_button_ = nullptr;
-    editor_done_button_ = nullptr;
-    editor_primary_action_ = nullptr;
-    editor_secondary_action_ = nullptr;
-}
-
-bool HomeApp::HasEditingTarget() const {
-    return editing_target_.has_value();
-}
-
-void HomeApp::MoveLayoutDraft(rodakos::HomeMoveDirection direction) {
-    if (!HasEditingTarget() || edit_action_pending_ || editor_locked_ ||
-        !layout_write_allowed_) {
-        return;
-    }
-
-    rodakos::HomeLayoutEditResult moved;
-    if (editing_target_->kind == LayoutEditTargetKind::kRootItem) {
-        moved = rodakos::MoveHomeManagedRootItem(
-            draft_layout_, editing_target_->root_item, direction);
-    } else {
-        moved = rodakos::MoveHomeFolderApp(
-            draft_layout_,
-            {rodakos::HomeLayoutItemType::kFolder, editing_target_->folder_id},
-            editing_target_->app_id, direction);
-    }
-    if (moved.status != rodakos::HomeLayoutEditStatus::kApplied ||
-        !moved.candidate.has_value()) {
-        return;
-    }
-    draft_layout_ = std::move(*moved.candidate);
-    editor_error_status_.reset();
-    editor_action_error_.clear();
-    UpdateLayoutEditor();
-}
-
-void HomeApp::MoveLayoutDraftToFolder(const std::string& folder_id) {
-    if (!HasEditingTarget() || editor_locked_ || !layout_write_allowed_) {
-        return;
-    }
-    const rodakos::HomeRootItemKey destination{
-        rodakos::HomeLayoutItemType::kFolder, folder_id};
-    if (!rodakos::FindHomeManagedRootItem(
-            rodakos::ProjectHomeLayout(draft_layout_), destination).has_value()) {
-        SetEditorActionError("Folder is no longer available.");
-        return;
-    }
-
-    rodakos::HomeLayoutEditResult moved;
-    std::string app_id;
-    if (editing_target_->kind == LayoutEditTargetKind::kRootItem &&
-        editing_target_->root_item.type == rodakos::HomeLayoutItemType::kApp) {
-        app_id = editing_target_->root_item.id;
-        moved = rodakos::MoveHomeRootAppIntoFolder(
-            draft_layout_, editing_target_->root_item, destination);
-    } else if (editing_target_->kind == LayoutEditTargetKind::kFolderApp) {
-        app_id = editing_target_->app_id;
-        moved = rodakos::MoveHomeFolderAppIntoFolder(
-            draft_layout_,
-            {rodakos::HomeLayoutItemType::kFolder, editing_target_->folder_id},
-            app_id, destination);
-    } else {
-        SetEditorActionError("Action unavailable.");
-        return;
-    }
-    if (moved.status == rodakos::HomeLayoutEditStatus::kFolderFull) {
-        SetEditorActionError("Folder is full.");
-        return;
-    }
-    if (moved.status != rodakos::HomeLayoutEditStatus::kApplied ||
-        !moved.candidate.has_value()) {
-        SetEditorActionError("Could not move app.");
-        return;
-    }
-
-    draft_layout_ = std::move(*moved.candidate);
-    editing_target_ = LayoutEditTarget{
-        .kind = LayoutEditTargetKind::kFolderApp,
-        .root_item = {},
-        .folder_id = folder_id,
-        .app_id = std::move(app_id),
-    };
-    editor_focus_item_ = destination;
-    editor_page_ = HomeEditorPage::kOverview;
-    editor_error_status_.reset();
-    editor_action_error_.clear();
-    CreateLayoutEditorUi();
-}
-
-void HomeApp::MoveLayoutDraftOut() {
-    if (!HasEditingTarget() || editing_target_->kind != LayoutEditTargetKind::kFolderApp ||
-        editor_locked_ || !layout_write_allowed_) {
-        return;
-    }
-    const std::string app_id = editing_target_->app_id;
-    const auto moved = rodakos::MoveHomeFolderAppToRoot(
-        draft_layout_,
-        {rodakos::HomeLayoutItemType::kFolder, editing_target_->folder_id}, app_id);
-    if (moved.status != rodakos::HomeLayoutEditStatus::kApplied ||
-        !moved.candidate.has_value()) {
-        SetEditorActionError("Could not move app to Home.");
-        return;
-    }
-    draft_layout_ = std::move(*moved.candidate);
-    const rodakos::HomeRootItemKey app{
-        rodakos::HomeLayoutItemType::kApp, app_id};
-    editing_target_ = LayoutEditTarget{
-        .kind = LayoutEditTargetKind::kRootItem,
-        .root_item = app,
-        .folder_id = {},
-        .app_id = {},
-    };
-    editor_focus_item_ = app;
-    editor_page_ = HomeEditorPage::kOverview;
-    editor_error_status_.reset();
-    editor_action_error_.clear();
-    CreateLayoutEditorUi();
-}
-
-void HomeApp::DissolveLayoutDraftFolder() {
-    if (!HasEditingTarget() || editing_target_->kind != LayoutEditTargetKind::kRootItem ||
-        editing_target_->root_item.type != rodakos::HomeLayoutItemType::kFolder ||
-        editor_locked_ || !layout_write_allowed_) {
-        return;
-    }
-    const auto folder_index = rodakos::FindHomeRootItem(
-        draft_layout_, editing_target_->root_item);
-    if (!folder_index.has_value() || draft_layout_.items[*folder_index].apps.empty()) {
-        SetEditorActionError("Folder is no longer available.");
-        return;
-    }
-    const std::string first_app = draft_layout_.items[*folder_index].apps.front();
-    const auto dissolved = rodakos::DissolveHomeFolder(
-        draft_layout_, editing_target_->root_item);
-    if (dissolved.status != rodakos::HomeLayoutEditStatus::kApplied ||
-        !dissolved.candidate.has_value()) {
-        SetEditorActionError("Could not dissolve folder.");
-        return;
-    }
-    draft_layout_ = std::move(*dissolved.candidate);
-    const rodakos::HomeRootItemKey app{
-        rodakos::HomeLayoutItemType::kApp, first_app};
-    editing_target_ = LayoutEditTarget{
-        .kind = LayoutEditTargetKind::kRootItem,
-        .root_item = app,
-        .folder_id = {},
-        .app_id = {},
-    };
-    editor_focus_item_ = app;
-    editor_page_ = HomeEditorPage::kOverview;
-    editor_error_status_.reset();
-    editor_action_error_.clear();
-    CreateLayoutEditorUi();
-}
-
-void HomeApp::OpenFolderNameDialog(FolderNameMode mode) {
-    if (!HasEditingTarget() || ui_ == nullptr || folder_name_dialog_ != nullptr) {
-        return;
-    }
-    std::string initial_name = "Folder";
-    if (mode == FolderNameMode::kRename) {
-        if (editing_target_->kind != LayoutEditTargetKind::kRootItem ||
-            editing_target_->root_item.type != rodakos::HomeLayoutItemType::kFolder) {
-            return;
-        }
-        const auto folder_index = rodakos::FindHomeRootItem(
-            draft_layout_, editing_target_->root_item);
-        if (!folder_index.has_value()) {
-            return;
-        }
-        initial_name = draft_layout_.items[*folder_index].name;
-    } else if (mode != FolderNameMode::kCreate ||
-               editing_target_->kind != LayoutEditTargetKind::kRootItem ||
-               editing_target_->root_item.type != rodakos::HomeLayoutItemType::kApp) {
-        return;
-    }
-
-    folder_name_mode_ = mode;
-    folder_name_dialog_ = lv_obj_create(ui_->screen());
-    lv_obj_remove_style_all(folder_name_dialog_);
-    lv_obj_set_size(folder_name_dialog_, LV_PCT(100), LV_PCT(100));
-    lv_obj_set_style_bg_color(folder_name_dialog_, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(folder_name_dialog_, LV_OPA_70, 0);
-    lv_obj_clear_flag(folder_name_dialog_, LV_OBJ_FLAG_SCROLLABLE);
-
-    auto* box = lv_obj_create(folder_name_dialog_);
-    lv_obj_remove_style_all(box);
-    lv_obj_set_size(box, 304, 112);
-    lv_obj_align(box, LV_ALIGN_TOP_MID, 0, 4);
-    lv_obj_set_style_bg_color(box, rodakos_theme_bg_secondary(), 0);
-    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(box, 6, 0);
-    lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
-
-    auto* cancel = RodakosCreateHeaderIconButton(box, ICON_CLOSE);
-    lv_obj_set_size(cancel, 40, 40);
-    lv_obj_align(cancel, LV_ALIGN_TOP_LEFT, 2, 0);
-    BindTileAction(cancel, TileAction::kCancelFolderName);
-    auto* title = lv_label_create(box);
-    lv_label_set_text(title, mode == FolderNameMode::kCreate ? "New Folder" : "Rename Folder");
-    lv_obj_set_style_text_color(title, rodakos_theme_text_primary(), 0);
-    lv_obj_set_style_text_font(title, &phone_font_14, 0);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 12);
-    auto* apply = RodakosCreateHeaderIconButton(box, ICON_CHECK);
-    lv_obj_set_size(apply, 40, 40);
-    lv_obj_align(apply, LV_ALIGN_TOP_RIGHT, -2, 0);
-    BindTileAction(apply, TileAction::kApplyFolderName);
-
-    folder_name_textarea_ = lv_textarea_create(box);
-    lv_obj_set_size(folder_name_textarea_, 288, 40);
-    lv_obj_align(folder_name_textarea_, LV_ALIGN_TOP_MID, 0, 42);
-    lv_textarea_set_one_line(folder_name_textarea_, true);
-    lv_textarea_set_max_length(folder_name_textarea_, rodakos::kHomeFolderNameMaxBytes);
-    lv_textarea_set_text(folder_name_textarea_, initial_name.c_str());
-    lv_obj_set_style_bg_color(folder_name_textarea_, rodakos_theme_bg_tertiary(), 0);
-    lv_obj_set_style_text_color(folder_name_textarea_, rodakos_theme_text_primary(), 0);
-    lv_obj_set_style_text_font(folder_name_textarea_, &phone_font_14, 0);
-    lv_obj_set_style_border_width(folder_name_textarea_, 0, 0);
-    lv_obj_set_style_radius(folder_name_textarea_, 6, 0);
-
-    folder_name_error_label_ = lv_label_create(box);
-    lv_label_set_text(folder_name_error_label_, "");
-    lv_obj_set_size(folder_name_error_label_, 288, 22);
-    lv_obj_align(folder_name_error_label_, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_label_set_long_mode(folder_name_error_label_, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_align(folder_name_error_label_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(folder_name_error_label_, rodakos_theme_error(), 0);
-    lv_obj_set_style_text_font(folder_name_error_label_, &phone_font_12, 0);
-    lv_obj_add_flag(folder_name_error_label_, LV_OBJ_FLAG_HIDDEN);
-
-    lv_obj_move_foreground(folder_name_dialog_);
-    soft_keyboard_.Show(folder_name_textarea_);
-}
-
-void HomeApp::CloseFolderNameDialog() {
-    soft_keyboard_.Hide();
-    if (folder_name_dialog_ != nullptr && lv_obj_is_valid(folder_name_dialog_)) {
-        lv_obj_delete(folder_name_dialog_);
-    }
-    folder_name_dialog_ = nullptr;
-    folder_name_textarea_ = nullptr;
-    folder_name_error_label_ = nullptr;
-    folder_name_mode_ = FolderNameMode::kNone;
-}
-
-void HomeApp::ApplyFolderName(std::string name) {
-    if (!HasEditingTarget() || folder_name_mode_ == FolderNameMode::kNone) {
-        return;
-    }
-    if (!rodakos::IsValidHomeFolderName(name)) {
-        if (folder_name_error_label_ != nullptr) {
-            lv_label_set_text(folder_name_error_label_, "Use at most 24 UTF-8 bytes.");
-            lv_obj_remove_flag(folder_name_error_label_, LV_OBJ_FLAG_HIDDEN);
-        }
-        return;
-    }
-
-    rodakos::HomeLayoutEditResult edited;
-    std::optional<rodakos::HomeRootItemKey> next_focus;
-    if (folder_name_mode_ == FolderNameMode::kCreate) {
-        const auto folder_id = rodakos::GenerateUniqueHomeFolderId(
-            draft_layout_, []() { return esp_random(); });
-        if (!folder_id.has_value()) {
-            if (folder_name_error_label_ != nullptr) {
-                lv_label_set_text(folder_name_error_label_, "Could not allocate a folder ID.");
-                lv_obj_remove_flag(folder_name_error_label_, LV_OBJ_FLAG_HIDDEN);
-            }
-            return;
-        }
-        edited = rodakos::CreateHomeFolder(
-            draft_layout_, *folder_id, std::move(name),
-            {editing_target_->root_item});
-        next_focus = rodakos::HomeRootItemKey{
-            rodakos::HomeLayoutItemType::kFolder, *folder_id};
-    } else {
-        edited = rodakos::RenameHomeFolder(
-            draft_layout_, editing_target_->root_item, std::move(name));
-        next_focus = editing_target_->root_item;
-    }
-
-    if (edited.status == rodakos::HomeLayoutEditStatus::kNoChange) {
-        CloseFolderNameDialog();
-        editor_page_ = HomeEditorPage::kOverview;
-        CreateLayoutEditorUi();
-        return;
-    }
-    if (edited.status != rodakos::HomeLayoutEditStatus::kApplied ||
-        !edited.candidate.has_value() || !next_focus.has_value()) {
-        if (folder_name_error_label_ != nullptr) {
-            lv_label_set_text(folder_name_error_label_, "Folder name was not applied.");
-            lv_obj_remove_flag(folder_name_error_label_, LV_OBJ_FLAG_HIDDEN);
-        }
-        return;
-    }
-
-    draft_layout_ = std::move(*edited.candidate);
-    editing_target_ = LayoutEditTarget{
-        .kind = LayoutEditTargetKind::kRootItem,
-        .root_item = *next_focus,
-        .folder_id = {},
-        .app_id = {},
-    };
-    editor_focus_item_ = next_focus;
-    editor_error_status_.reset();
-    editor_action_error_.clear();
-    editor_page_ = HomeEditorPage::kOverview;
-    CloseFolderNameDialog();
-    CreateLayoutEditorUi();
-}
-
-void HomeApp::SetEditorActionError(std::string message) {
-    editor_action_error_ = std::move(message);
-    editor_error_status_.reset();
-    if (editor_page_ != HomeEditorPage::kOverview) {
-        editor_page_ = HomeEditorPage::kOverview;
-        CreateLayoutEditorUi();
-    } else {
-        UpdateLayoutEditor();
-    }
-}
-
-void HomeApp::SaveLayoutDraft() {
-    if (!HasEditingTarget()) {
-        return;
-    }
-    if (draft_layout_ == layout_) {
-        CloseLayoutEditor();
-        return;
-    }
-    if (editor_locked_ || !layout_write_allowed_ || !layout_store_.write_allowed()) {
-        ShowLayoutSaveFailure(rodakos::HomeLayoutSaveStatus::kReadOnly);
-        return;
-    }
-
-    rodakos::HomeLayoutSaveResult saved = layout_store_.Save(draft_layout_);
-    layout_write_allowed_ = layout_store_.write_allowed();
-    if (saved.status != rodakos::HomeLayoutSaveStatus::kSaved ||
-        !saved.layout.has_value()) {
-        ShowLayoutSaveFailure(saved.status);
-        return;
-    }
-
-    const auto focused_item = editor_focus_item_;
-    layout_ = std::move(*saved.layout);
-    projection_ = rodakos::ProjectHomeLayout(layout_);
-    if (focused_item.has_value()) {
-        page_session_->Focus(projection_, *focused_item);
-    }
-    collection_modal_.ClearState();
-    editing_target_.reset();
-    editor_focus_item_.reset();
-    editor_error_status_.reset();
-    editor_action_error_.clear();
-    editor_page_ = HomeEditorPage::kOverview;
-    draft_layout_ = {};
-    editor_locked_ = false;
-    if (!RebuildUi()) {
-        ESP_LOGE(TAG, "Failed to rebuild Home after saving the layout");
-    }
-}
-
-void HomeApp::UpdateLayoutEditor() {
-    if (!HasEditingTarget() || layout_editor_ == nullptr ||
-        editor_page_ != HomeEditorPage::kOverview) {
-        return;
-    }
-    rodakos::HomeLayoutEditorState state;
-    if (editing_target_->kind == LayoutEditTargetKind::kRootItem) {
-        state = rodakos::ResolveHomeRootEditorState(
-            draft_layout_, editing_target_->root_item);
-    } else {
-        const rodakos::HomeRootItemKey folder{
-            rodakos::HomeLayoutItemType::kFolder, editing_target_->folder_id};
-        state = rodakos::ResolveHomeFolderAppEditorState(
-            draft_layout_, folder, editing_target_->app_id);
-    }
-
-    if (!state.position.has_value()) {
-        SetButtonEnabled(editor_previous_button_, false);
-        SetButtonEnabled(editor_next_button_, false);
-        SetButtonEnabled(editor_done_button_, false);
-        SetButtonEnabled(editor_primary_action_, false);
-        SetButtonEnabled(editor_secondary_action_, false);
-        return;
-    }
-    const std::string position_text = std::to_string(*state.position + 1) + " / " +
-                                      std::to_string(state.position_count);
-    if (editor_position_label_ != nullptr) {
-        lv_label_set_text(editor_position_label_, position_text.c_str());
-    }
-
-    const bool editing_enabled =
-        layout_write_allowed_ && layout_store_.write_allowed() &&
-        !editor_locked_ && !edit_action_pending_;
-    SetButtonEnabled(editor_previous_button_, editing_enabled && state.can_previous);
-    SetButtonEnabled(editor_next_button_, editing_enabled && state.can_next);
-    SetButtonEnabled(editor_done_button_, editing_enabled);
-    if (editing_target_->kind == LayoutEditTargetKind::kFolderApp ||
-        editing_target_->root_item.type == rodakos::HomeLayoutItemType::kApp) {
-        SetButtonEnabled(editor_primary_action_,
-                         editing_enabled && state.can_open_destination);
-    } else {
-        SetButtonEnabled(editor_primary_action_, editing_enabled);
-    }
-    SetButtonEnabled(editor_secondary_action_, editing_enabled);
-
-    if (editor_error_label_ != nullptr) {
-        const char* message = nullptr;
-        if (!editor_action_error_.empty()) {
-            message = editor_action_error_.c_str();
-        } else if (editor_error_status_.has_value()) {
-            message = LayoutSaveFailureText(*editor_error_status_);
-        }
-        if (message != nullptr) {
-            lv_label_set_text(editor_error_label_, message);
-            lv_obj_remove_flag(editor_error_label_, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_label_set_text(editor_error_label_, "");
-            lv_obj_add_flag(editor_error_label_, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-}
-
-void HomeApp::ShowLayoutSaveFailure(rodakos::HomeLayoutSaveStatus status) {
-    editor_error_status_ = status;
-    editor_action_error_.clear();
-    const bool lock_session = rodakos::HomeLayoutSaveLocksEditing(status);
-    editor_locked_ = editor_locked_ || lock_session || !layout_store_.write_allowed();
-    layout_write_allowed_ = layout_store_.write_allowed() && !lock_session;
-    editor_page_ = HomeEditorPage::kOverview;
-    if (layout_editor_ == nullptr || !lv_obj_is_valid(layout_editor_)) {
-        CreateLayoutEditorUi();
-    } else {
-        UpdateLayoutEditor();
-    }
+    arrange_.CreateUi(MakeArrangeHost());
 }
 
 bool HomeApp::RebuildUi() {
@@ -2093,24 +1209,15 @@ void HomeApp::QueueEditAction(
     };
     pending_edit_ = payload;
     edit_action_pending_ = true;
-    if (layout_editor_ != nullptr) {
-        UpdateLayoutEditor();
+    if (arrange_.HasEditorUi()) {
+        arrange_.UpdateUi(MakeArrangeHost());
     }
     if (lv_async_call(RunDeferredEdit, payload) != LV_RESULT_OK) {
         pending_edit_ = nullptr;
         edit_action_pending_ = false;
         delete payload;
-        if (layout_editor_ != nullptr) {
-            editor_error_status_.reset();
-            UpdateLayoutEditor();
-            if (editor_error_label_ != nullptr) {
-                lv_label_set_text(
-                    editor_error_label_,
-                    action == DeferredEditAction::kCancel
-                        ? "Could not close editor."
-                        : "Action unavailable.");
-                lv_obj_remove_flag(editor_error_label_, LV_OBJ_FLAG_HIDDEN);
-            }
+        if (arrange_.HasEditorUi()) {
+            arrange_.ShowQueueFailure(MakeArrangeHost(), action == DeferredEditAction::kCancel);
         } else if (ui_ != nullptr) {
             ui_->ShowToastUnlocked("Arrange unavailable.");
         }
@@ -2195,8 +1302,8 @@ void HomeApp::DestroyUi() {
     CancelPendingPageWindowRefresh();
     CancelPendingEditAction();
     CancelPendingLaunch();
-    if (folder_name_dialog_ != nullptr || soft_keyboard_.IsVisible()) {
-        CloseFolderNameDialog();
+    if (arrange_.HasFolderNameUi()) {
+        arrange_.CloseFolderNameDialog();
     }
     if (header_timer_ != nullptr) {
         lv_timer_delete(header_timer_);
@@ -2214,7 +1321,7 @@ void HomeApp::ResetUiPointers() {
     footer_ = nullptr;
     tileview_ = nullptr;
     collection_modal_.ResetViewPointer();
-    ResetLayoutEditorPointers();
+    arrange_.ResetUiPointers();
     page_indicator_ = nullptr;
     clock_label_ = nullptr;
     status_cluster_ = nullptr;
@@ -2308,8 +1415,7 @@ void HomeApp::InboxButtonEvent(lv_event_t* event) {
 }
 
 bool HomeApp::WantsBottomAreaClear() const {
-    return HasEditingTarget() || layout_editor_ != nullptr ||
-           collection_modal_.is_open() || soft_keyboard_.IsVisible();
+    return arrange_.WantsBottomAreaClear() || collection_modal_.is_open();
 }
 
 void HomeApp::UpdateBatteryStatus() {
