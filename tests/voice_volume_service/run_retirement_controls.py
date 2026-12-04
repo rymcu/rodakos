@@ -9,7 +9,10 @@ import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SHA = lambda raw: hashlib.sha256(raw).hexdigest()
+
+
+def sha256_hex(raw):
+    return hashlib.sha256(raw).hexdigest()
 
 
 def failed_exactly(output, test_filter, assertion):
@@ -66,7 +69,7 @@ def main():
             raise RuntimeError(name + ': intended failure not identified\n' + output)
         records.append({'name': name, 'kind': 'complete-unchanged-baseline-IDF-abort' if baseline else 'complete-TU-mutation',
                         'detected': True, 'command': command, 'expected': expected, 'exitCode': result.returncode,
-                        'sourceSha256': SHA(candidate.read_bytes()), 'resultSha256': SHA(raw)})
+                        'sourceSha256': sha256_hex(candidate.read_bytes()), 'resultSha256': sha256_hex(raw)})
         print('Detected ' + name, flush=True)
 
     variants = [
@@ -113,18 +116,18 @@ def main():
         manifest = json.loads((baseline / 'manifest.json').read_bytes())
         for relative, item in manifest['files'].items():
             raw = (baseline / relative.replace('\\', '/')).read_bytes()
-            if SHA(raw) != item['sha256'] or len(raw) != item['bytes']:
+            if sha256_hex(raw) != item['sha256'] or len(raw) != item['bytes']:
                 raise RuntimeError('Baseline drifted: ' + relative)
         run('original-self-delete', baseline / 'phone_os/voice_assistant_service.cc', baseline,
             'retirement assistant exits without allocating', baseline=True)
         records[-1]['baselineCommit'] = manifest['sourceCommit']
-        records[-1]['headerSha256'] = SHA((baseline / 'phone_os/voice_assistant_service.h').read_bytes())
+        records[-1]['headerSha256'] = sha256_hex((baseline / 'phone_os/voice_assistant_service.h').read_bytes())
     if source_path.read_bytes() != original or header_path.read_bytes() != header:
         raise RuntimeError('Production source changed during controls')
     if not records:
         raise RuntimeError('No negative control selected')
-    (args.output / 'negative-results.json').write_text(json.dumps({'sourceSha256': SHA(original),
-        'headerSha256': SHA(header), 'records': records}, indent=2) + '\n', encoding='utf-8', newline='\n')
+    (args.output / 'negative-results.json').write_text(json.dumps({'sourceSha256': sha256_hex(original),
+        'headerSha256': sha256_hex(header), 'records': records}, indent=2) + '\n', encoding='utf-8', newline='\n')
 
 
 if __name__ == '__main__':
