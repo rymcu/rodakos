@@ -242,7 +242,7 @@ RODAK_TEST("MQTT cleanup cannot publish closed proof before native Stop returns 
         RODAK_CHECK(stop.Wait());
         {
             std::lock_guard<std::mutex> lock(streams.mqtt.service.mqtt_mutex_);
-            RODAK_CHECK((display ? streams.mqtt.service.display_closed_lease_ : streams.mqtt.service.camera_closed_lease_) == nullptr);
+            RODAK_CHECK((display ? streams.mqtt.service.stream_.display_closed_lease_ : streams.mqtt.service.stream_.camera_closed_lease_) == nullptr);
         }
         Message(Topic("held-proof-stop"), ExactStop(display, "held-proof-session", "held-proof-start"), true);
         RODAK_CHECK(Wire("held-proof-stop").empty());
@@ -707,19 +707,19 @@ RODAK_TEST("MQTT control gate snapshots real lock delay while preserving current
         RODAK_CHECK(answered);
         RODAK_CHECK_EQ(accepted, !stale);
         RODAK_CHECK_EQ(nonempty_calls, stale ? 1u : 2u);
-        RODAK_CHECK(service.control_gate_timing_pending_);
-        const auto sample = service.control_gate_timing_;
+        RODAK_CHECK(service.stream_.control_gate_timing_pending_);
+        const auto sample = service.stream_.control_gate_timing_;
         RODAK_CHECK(sample.callback_no != 0);
         RODAK_CHECK_EQ(sample.instance_nonce, original->instance_nonce);
         RODAK_CHECK_EQ(sample.current, !stale);
         RODAK_CHECK(sample.acquired_us - sample.started_us >= 100000);
         RODAK_CHECK(sample.checked_us >= sample.acquired_us);
-        RODAK_CHECK_EQ(service.control_gate_next_log_us_, sample.checked_us + 5000000);
+        RODAK_CHECK_EQ(service.stream_.control_gate_next_log_us_, sample.checked_us + 5000000);
         PauseDequeue(false);
         streams.mqtt.Barrier();
         RODAK_CHECK(WaitUntil([&] {
             std::lock_guard<std::mutex> lock(service.mqtt_mutex_);
-            return !service.control_gate_timing_pending_;
+            return !service.stream_.control_gate_timing_pending_;
         }));
         streams.mqtt.service.SetWebRtcDisplayControlCallback({});
     }
@@ -764,7 +764,7 @@ RODAK_TEST("MQTT display Start passes the exact control lease and never reuses i
     RODAK_CHECK(original->IsActive());
     {
         std::lock_guard<std::mutex> lock(streams.mqtt.service.mqtt_mutex_);
-        RODAK_CHECK(original == streams.mqtt.service.display_lease_);
+        RODAK_CHECK(original == streams.mqtt.service.stream_.display_lease_);
         RODAK_CHECK_EQ(original->client_generation, streams.mqtt.service.client_generation_);
         RODAK_CHECK_EQ(original->connection_epoch, streams.mqtt.service.connection_epoch_);
     }
@@ -787,7 +787,7 @@ RODAK_TEST("MQTT disconnect revokes the passed video lease before deferred clean
     const auto lease = streams.display.SavedLease();
     RODAK_CHECK(lease != nullptr);
     const unsigned stops = streams.display.stop_calls.load();
-    std::unique_lock<std::mutex> operation_lock(streams.mqtt.service.stream_operation_mutex_);
+    std::unique_lock<std::mutex> operation_lock(streams.mqtt.service.stream_.stream_operation_mutex_);
     Disconnect();
     const bool revoked = !lease->IsActive();
     const bool still_running = streams.display.running;
@@ -828,4 +828,98 @@ RODAK_TEST("MQTT Stop revokes the passed video lease while native Start is still
     RODAK_CHECK_FALSE(streams.display.running);
     RODAK_CHECK_EQ(streams.display.maximum_overlapping_operations.load(), 1u);
     RODAK_CHECK(Wire("video-start-in-flight").empty());
+}
+
+RODAK_TEST("MQTT voice preemption stops only the Camera peer and a later Camera Start is admitted") {
+    {
+        Streams streams;
+        streams.Start(false, "preempt-camera", "preempt-session");
+        const auto camera_starts = streams.camera.start_calls.load();
+        streams.mqtt.service.StopWebRtcCameraStream();
+        RODAK_CHECK_FALSE(streams.camera.running);
+        RODAK_CHECK_EQ(streams.camera.stop_calls.load(), 1u);
+        RODAK_CHECK_EQ(streams.display.stop_calls.load(), 0u);
+        Process("preempt-signal", Request(false, "signal", "preempt-session"));
+        CheckNotFound(false, "preempt-signal");
+        RODAK_CHECK_EQ(streams.camera.remote_calls.load(), 0u);
+        streams.Start(false, "preempt-camera-again", "preempt-session");
+        RODAK_CHECK_EQ(streams.camera.start_calls.load(), camera_starts + 1);
+    }
+    {
+        Streams streams;
+        streams.Start(true, "preempt-display", "preempt-display-session");
+        const auto lease = streams.display.SavedLease();
+        streams.mqtt.service.StopWebRtcCameraStream();
+        RODAK_CHECK(streams.display.running);
+        RODAK_CHECK(lease->IsActive());
+        RODAK_CHECK_EQ(streams.display.stop_calls.load(), 0u);
+        RODAK_CHECK_EQ(streams.camera.stop_calls.load(), 0u);
+    }
+    {
+        Streams streams;
+        streams.mqtt.service.StopWebRtcCameraStream();
+        streams.mqtt.service.StopWebRtcDisplayStream();
+        RODAK_CHECK_EQ(streams.camera.stop_calls.load(), 0u);
+        RODAK_CHECK_EQ(streams.display.stop_calls.load(), 0u);
+    }
+}
+
+RODAK_TEST("MQTT unbind display Stop revokes the remote-input lease before teardown and rejects later input") {
+    Streams streams;
+    unsigned nonempty = 0;
+    streams.mqtt.service.SetWebRtcDisplayControlCallback(
+        [&](const rodakos::StreamLeasePtr&, const std::string& payload,
+            rodakos::UnifiedMqttService::DisplayControlReply reply) {
+            if (!payload.empty()) ++nonempty;
+            if (reply) reply(true, nullptr);
+        });
+    streams.Start(true, "unbind-display", "unbind-session");
+    const auto lease = streams.display.SavedLease();
+    const auto control = streams.display.SavedControl();
+    control("before-unbind", {});
+    RODAK_CHECK_EQ(nonempty, 1u);
+    BlockPoint stop;
+    bool revoked_before_native_stop = false;
+    bool admitted_during_stop = true;
+    streams.display.before_stop_return = [&]() {
+        revoked_before_native_stop = !lease->IsActive();
+        admitted_during_stop = lease->TryApply([]() {});
+        stop.Enter();
+    };
+    std::thread stopper([&]() { streams.mqtt.service.StopWebRtcDisplayStream(); });
+    RODAK_CHECK(stop.Wait());
+    bool answered = false;
+    bool accepted = true;
+    const char* reason = nullptr;
+    control("during-unbind", [&](bool ok, const char* why) { answered = true; accepted = ok; reason = why; });
+    stop.Release();
+    stopper.join();
+    streams.display.before_stop_return = {};
+    RODAK_CHECK(revoked_before_native_stop);
+    RODAK_CHECK_FALSE(admitted_during_stop);
+    RODAK_CHECK(answered);
+    RODAK_CHECK_FALSE(accepted);
+    RODAK_CHECK(reason != nullptr && std::string(reason) == "stream_lease_expired");
+    RODAK_CHECK_EQ(nonempty, 1u);
+    RODAK_CHECK_FALSE(streams.display.running);
+    RODAK_CHECK_EQ(streams.display.stop_calls.load(), 1u);
+    Process("unbind-exact-stop", ExactStop(true, "unbind-session", "unbind-display"));
+    CheckStop("unbind-exact-stop", "unbind-session", "unbind-display", "already_stopped");
+    streams.mqtt.service.SetWebRtcDisplayControlCallback({});
+}
+
+RODAK_TEST("MQTT PC status sideband never acknowledges, starts a peer or blocks later commands") {
+    Streams streams;
+    for (const char* payload : {"{\"host\":{\"name\":\"pc\"},\"cpu\":{\"usagePercent\":12.5},"
+                                "\"memory\":{\"usagePercent\":40}}",
+                                "not json", "[1,2]", "{\"host\":\"flat\",\"cpu\":3}"}) {
+        Message("devices/test-device/pc_status", payload, true);
+        RODAK_CHECK(WaitWorkerProcessed(LastQueuedMessage()));
+    }
+    Drain();
+    for (const auto& item : WirePublications())
+        RODAK_CHECK(item.topic.find("pc_status") == std::string::npos);
+    RODAK_CHECK_EQ(streams.camera.start_calls.load(), 0u);
+    RODAK_CHECK_EQ(streams.display.start_calls.load(), 0u);
+    streams.Start(false, "after-pc-status", "pc-status-session");
 }

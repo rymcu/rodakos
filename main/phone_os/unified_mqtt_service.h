@@ -8,6 +8,7 @@
 #include "phone_os/mqtt_dispatch_handler.h"
 #include "phone_os/mqtt_ota_appearance_handler.h"
 #include "phone_os/mqtt_shadow_effects_handler.h"
+#include "phone_os/mqtt_stream_handler.h"
 #include "phone_os/stream_lease.h"
 
 #include <array>
@@ -38,11 +39,10 @@ class WebRtcCameraService;
 class WebRtcDisplayService;
 class AppearanceService;
 
-class UnifiedMqttService {
+class UnifiedMqttService : private MqttStreamTransport {
 public:
-    using DisplayControlReply = std::function<void(bool accepted, const char* reason)>;
-    using DisplayControlCallback = std::function<void(const StreamLeasePtr& lease,
-        const std::string& payload, DisplayControlReply reply)>;
+    using DisplayControlReply = MqttStreamHandler::DisplayControlReply;
+    using DisplayControlCallback = MqttStreamHandler::DisplayControlCallback;
     // 服务端发起播报（voice.announce）：接受时返回空串，否则返回 ACK 的 errorCode（如 busy）。
     // 只做判断与排队，不在 MQTT 线程上建立语音会话。binding_epoch 是收到该命令的 MQTT
     // 客户端接入时所用配置的 DeviceCloudConfig::binding_epoch；0 表示没有当前绑定。重放的
@@ -70,15 +70,13 @@ public:
     // The camera peer is injected after the camera hardware service has been
     // constructed. MQTT remains the control plane; JPEG payloads never pass
     // through MQTT.
-    void SetWebRtcCameraService(WebRtcCameraService* camera_peer) {
-        web_rtc_camera_service_ = camera_peer;
-    }
-    void StopWebRtcCameraStream();
-    void SetWebRtcDisplayService(WebRtcDisplayService* display_peer) { web_rtc_display_service_ = display_peer; }
+    void SetWebRtcCameraService(WebRtcCameraService* camera_peer) { stream_.SetCameraPeer(camera_peer); }
+    void StopWebRtcCameraStream() { stream_.StopStream(false); }
+    void SetWebRtcDisplayService(WebRtcDisplayService* display_peer) { stream_.SetDisplayPeer(display_peer); }
     void SetWebRtcDisplayControlCallback(DisplayControlCallback callback) {
-        display_control_callback_ = std::move(callback);
+        stream_.SetDisplayControlCallback(std::move(callback));
     }
-    void StopWebRtcDisplayStream();
+    void StopWebRtcDisplayStream() { stream_.StopStream(true); }
     void SetVoiceAnnounceHandler(VoiceAnnounceHandler handler) {
         voice_announce_command_.SetHandler(std::move(handler));
     }
@@ -102,14 +100,6 @@ private:
         std::string client_id;
     };
 
-    struct ControlGateTiming {
-        uint64_t callback_no = 0;
-        uint64_t instance_nonce = 0;
-        int64_t started_us = 0;
-        int64_t acquired_us = 0;
-        int64_t checked_us = 0;
-        bool current = false;
-    };
     struct PublishedEvent {
         uint32_t client_generation = 0;
         uint64_t sequence = 0;
@@ -124,11 +114,7 @@ private:
         std::string payload;
     };
 
-    struct CommandPublishContext {
-        uint32_t client_generation = 0;
-        uint64_t connection_epoch = 0;
-        std::string ack_topic;
-    };
+    using CommandPublishContext = MqttCommandContext;
 
     struct PendingCommandPublication {
         CommandPublishContext context;
@@ -176,16 +162,16 @@ private:
                                  bool terminal_stream_event = false,
                                  bool display_stream = false);
     void DrainCommandPublications(esp_mqtt_client_handle_t event_client);
-    bool IsCommandContextCurrentLocked(const CommandPublishContext& context) const;
     bool IsBindingReplayCurrentLocked(MqttCommandLedger::Ticket ticket,
                                       uint32_t binding_epoch) const;
-    bool IsStreamPublicationCurrentLocked(const StreamLeasePtr& lease,
-                                         bool terminal, bool display) const;
-    void RevokeStreamLease(const StreamLeasePtr& lease);
-    StreamLeasePtr FindClosedStreamLocked(bool display, const std::string& session_id,
-                                          const std::string& start_command_no) const;
-    void CleanupRevokedStreams();
-    void CleanupRevokedStreamsLocked();
+    bool IsCommandContextCurrentLocked(const MqttCommandContext& context) const override;
+    bool IsEffectAuthorityActiveLocked() const override { return effect_authority_active_; }
+    bool IsStreamScopeCurrentLocked(uint32_t client_generation,
+                                    uint64_t connection_epoch) const override;
+    bool QueueStreamPublication(const MqttCommandContext& context, const std::string& payload,
+                                const StreamLeasePtr& lease, bool terminal, bool display) override {
+        return QueueCommandPublication(context, payload, lease, terminal, display);
+    }
     std::string CopyTopic(const std::string DeviceCloudConfig::*member) const;
     void HandleMqttEvent(esp_mqtt_event_handle_t event, uint32_t generation);
     void HandleMessage(const std::string& topic, const std::string& payload,
@@ -197,7 +183,6 @@ private:
     void PublishChangedVoiceIdentity();
     void ApplyDesiredShadow(const std::string& payload, uint32_t generation,
                             uint64_t connection_epoch);
-    void HandlePcStatus(const std::string& payload);
     void HandleCommand(const std::string& command_no, const std::string& payload,
                        const CommandPublishContext& context);
 
@@ -216,9 +201,6 @@ private:
     size_t next_binding_replay_scope_ = 0;
     MqttDispatchTable dispatch_;
     MqttVoiceAnnounceCommand voice_announce_command_;
-    WebRtcCameraService* web_rtc_camera_service_ = nullptr;
-    WebRtcDisplayService* web_rtc_display_service_ = nullptr;
-    DisplayControlCallback display_control_callback_;
     DeviceCloudConfig config_;
     uint32_t mqtt_sdk_stack_min_free_ = UINT32_MAX;
     esp_mqtt_client_handle_t client_ = nullptr;
@@ -234,22 +216,10 @@ private:
     std::mutex reliable_publish_mutex_;
     std::recursive_mutex lifecycle_mutex_;
     std::mutex client_api_mutex_;
-    // Only command/worker callers enter this lock. SDK and peer callbacks
-    // revoke leases under mqtt_mutex_ without waiting for resource teardown.
-    std::mutex stream_operation_mutex_;
-    StreamLeasePtr camera_lease_;
-    StreamLeasePtr display_lease_;
-    StreamLeasePtr camera_closed_lease_;
-    StreamLeasePtr display_closed_lease_;
-    uint64_t next_stream_instance_nonce_ = 0;
-    uint64_t camera_latest_nonce_ = 0;
-    uint64_t display_latest_nonce_ = 0;
-    bool stream_cleanup_pending_ = false;
     mutable std::mutex mqtt_mutex_;
     MqttOtaAppearanceHandler ota_appearance_;
-    ControlGateTiming control_gate_timing_{};
-    bool control_gate_timing_pending_ = false;
-    int64_t control_gate_next_log_us_ = 0;
+    // Its leases and control gate sample are guarded by mqtt_mutex_.
+    MqttStreamHandler stream_;
     uint32_t client_generation_ = 0;
     uint64_t connection_epoch_ = 0;
     bool effect_authority_active_ = false;
