@@ -69,10 +69,24 @@ RODAK_TEST("OTA report deduplicates HTTP ACK when kReportAcknowledged commit fai
     RODAK_CHECK(ota_report_host::WaitForNoActiveTasks());
     ota_report_host::DrainAllTasks();
 
+    // First attempt exited after arming the backoff timer; no 6 KiB task sleeps in backoff.
+    auto mid = ota_report_host::GetSnapshot();
+    RODAK_CHECK(mid.timer_armed);
+    RODAK_CHECK_EQ(mid.timer_period_ms, 2000U);
+    RODAK_CHECK_EQ(mid.active_internal_tasks, 0);
+    RODAK_CHECK_EQ(mid.http_post_count, 1);
+
+    // Second attempt runs inline on ota_state_retry, skips duplicate HTTP POST, and clears journal.
+    RODAK_CHECK(ota_report_host::FireRetryTimer());
+    RODAK_CHECK(ota_report_host::WaitForNoActiveTasks());
+    ota_report_host::DrainAllTasks();
+
     rodakos::OtaUpdateRecord after;
     RODAK_CHECK_EQ(rodakos::LoadOtaUpdateRecordStatus(after), rodakos::OtaUpdateLoadResult::kEmpty);
-    RODAK_CHECK_EQ(ota_report_host::GetSnapshot().http_post_count, 1);
+    auto done = ota_report_host::GetSnapshot();
+    RODAK_CHECK_EQ(done.http_post_count, 1);
     RODAK_CHECK_EQ(published.size(), 1U);
+    RODAK_CHECK_FALSE(done.timer_armed);
 }
 
 RODAK_TEST("OTA report treats terminal 400 rejection as finished and clears local journal") {
@@ -142,4 +156,88 @@ RODAK_TEST("OTA report cleans up kReportAcknowledged journal on network ready af
     rodakos::OtaUpdateRecord after;
     RODAK_CHECK_EQ(rodakos::LoadOtaUpdateRecordStatus(after), rodakos::OtaUpdateLoadResult::kEmpty);
     RODAK_CHECK_EQ(ota_report_host::GetSnapshot().http_post_count, 0);
+}
+
+RODAK_TEST("OTA report releases 6 KiB internal stack between exponential timer-driven backoff retries") {
+    ota_report_host::Reset();
+    rodakos::DeviceCloudConfigService cloud;
+    rodakos::OtaUpdateService service(cloud, nullptr);
+
+    RODAK_CHECK(rodakos::SaveOtaUpdateRecord(MakeConfirmedRecord("task-backoff-1")));
+    for (int i = 0; i < 6; ++i) {
+        ota_report_host::EnqueueHttpResponse({503, R"({"code":503})", ESP_OK});
+    }
+    ota_report_host::EnqueueHttpResponse({200, R"({"code":200})", ESP_OK});
+
+    // Attempt 1 on ota_report -> fails 503, exits immediately, arms 2000ms timer.
+    service.OnNetworkReady();
+    RODAK_CHECK(ota_report_host::WaitForNoActiveTasks());
+    ota_report_host::DrainAllTasks();
+
+    const std::vector<uint32_t> expected_periods = {2000, 4000, 8000, 16000, 30000, 30000};
+    for (size_t i = 0; i < expected_periods.size(); ++i) {
+        auto snap = ota_report_host::GetSnapshot();
+        RODAK_CHECK_EQ(snap.active_internal_tasks, 0);
+        RODAK_CHECK(snap.timer_armed);
+        RODAK_CHECK_EQ(snap.timer_period_ms, expected_periods[i]);
+        RODAK_CHECK(ota_report_host::FireRetryTimer());
+        RODAK_CHECK(ota_report_host::WaitForNoActiveTasks());
+        ota_report_host::DrainAllTasks();
+    }
+
+    auto final_snap = ota_report_host::GetSnapshot();
+    RODAK_CHECK_FALSE(final_snap.timer_armed);
+    RODAK_CHECK_EQ(final_snap.http_post_count, 7);
+    RODAK_CHECK_EQ(final_snap.timer_periods_ms.size(), expected_periods.size());
+    for (size_t i = 0; i < expected_periods.size(); ++i) {
+        RODAK_CHECK_EQ(final_snap.timer_periods_ms[i], expected_periods[i]);
+    }
+    // Neither ota_report nor ota_state_retry ever slept with vTaskDelay, and retries never nested ota_report.
+    RODAK_CHECK_EQ(final_snap.delay_calls_by_task["ota_report"], 0);
+    RODAK_CHECK_EQ(final_snap.delay_calls_by_task["ota_state_retry"], 0);
+    RODAK_CHECK_EQ(final_snap.tasks_created.size(), 7U);
+    RODAK_CHECK_EQ(final_snap.tasks_created[0], std::string("ota_report"));
+    for (size_t i = 1; i < final_snap.tasks_created.size(); ++i) {
+        RODAK_CHECK_EQ(final_snap.tasks_created[i], std::string("ota_state_retry"));
+    }
+
+    // Backoff resets to 2000ms after completion.
+    RODAK_CHECK(rodakos::SaveOtaUpdateRecord(MakeConfirmedRecord("task-backoff-2")));
+    ota_report_host::EnqueueHttpResponse({503, R"({"code":503})", ESP_OK});
+    service.OnNetworkReady();
+    RODAK_CHECK(ota_report_host::WaitForNoActiveTasks());
+    ota_report_host::DrainAllTasks();
+    auto reset_snap = ota_report_host::GetSnapshot();
+    RODAK_CHECK(reset_snap.timer_armed);
+    RODAK_CHECK_EQ(reset_snap.timer_period_ms, 2000U);
+}
+
+RODAK_TEST("OTA report routes RefreshCloudConfig to registered app_main internal stack on HTTP 401") {
+    ota_report_host::Reset();
+    rodakos::DeviceCloudConfigService cloud;
+    rodakos::OtaUpdateService service(cloud, nullptr);
+    TaskHandle_t app_main_handle = ota_report_host::StartAppMainPump(service);
+
+    RODAK_CHECK(rodakos::SaveOtaUpdateRecord(MakeConfirmedRecord("task-401-refresh")));
+    ota_report_host::EnqueueHttpResponse({401, R"({"code":401})", ESP_OK});
+    ota_report_host::EnqueueHttpResponse({200, R"({"code":200})", ESP_OK});
+
+    service.OnNetworkReady();
+    RODAK_CHECK(ota_report_host::WaitForNoActiveTasks());
+    ota_report_host::DrainAllTasks();
+
+    auto after_401 = ota_report_host::GetSnapshot();
+    RODAK_CHECK_EQ(after_401.cloud_refresh_count, 1);
+    RODAK_CHECK_EQ(after_401.cloud_refresh_tasks.size(), 1U);
+    RODAK_CHECK_EQ(after_401.cloud_refresh_tasks[0], app_main_handle);
+    RODAK_CHECK(after_401.timer_armed);
+    RODAK_CHECK_EQ(after_401.timer_period_ms, 2000U);
+
+    RODAK_CHECK(ota_report_host::FireRetryTimer());
+    RODAK_CHECK(ota_report_host::WaitForNoActiveTasks());
+    ota_report_host::DrainAllTasks();
+    ota_report_host::StopAppMainPump();
+
+    rodakos::OtaUpdateRecord loaded;
+    RODAK_CHECK_EQ(rodakos::LoadOtaUpdateRecordStatus(loaded), rodakos::OtaUpdateLoadResult::kEmpty);
 }

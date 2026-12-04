@@ -33,7 +33,7 @@ public:
     // Call only from a permanent task whose stack is in internal RAM (app_main). It runs the
     // flash and NVS steps that the PSRAM-stack download task hands over. Register the task
     // first, so a hand-over wakes it at once instead of at its next scheduled pass.
-    void SetInternalWorkTask(TaskHandle_t task) { internal_work_task_ = task; }
+    void SetInternalWorkTask(TaskHandle_t task) { internal_work_task_.store(task); }
     void PumpInternalStackWork();
 
 private:
@@ -72,6 +72,9 @@ private:
     // Flash and NVS access disables the cache, so the stack of the caller must be in internal
     // RAM. Runs `work` at once on an internal stack, else waits for PumpInternalStackWork.
     void RunWithInternalStack(const std::function<void()>& work);
+    // Routes deep-stack work (such as TLS credential refresh) to the registered app_main
+    // internal stack even when called from a 6 KiB internal worker task.
+    void RunOnInternalWorkTask(const std::function<void()>& work);
     OtaUpdateLoadResult LoadRecord(OtaUpdateRecord& record);
     bool SaveRecord(const OtaUpdateRecord& record);
     void FaultPoint(const char* phase);
@@ -89,6 +92,8 @@ private:
     static void ReportRetryTimerCallback(TimerHandle_t timer);
     ConfirmationResult ConfirmRunningImageImpl();
     bool ScheduleStateRetry(const char* reason);
+    bool ScheduleStateRetryAfter(int delay_ms, const char* reason);
+    void RunSingleReportAttempt();
     void RunDownload(const std::string& notification_payload);
     bool CompleteStagedHandoff();
     bool SelectRecoveryAndRestart(const std::string& task_no);
@@ -124,10 +129,11 @@ private:
     TaskRetirementOwner download_retirement_owner_;
     TaskRetirementTicket download_retirement_;
     std::string download_payload_;
+    std::mutex internal_work_call_mutex_;
     std::mutex internal_work_mutex_;
     const std::function<void()>* internal_work_ = nullptr;
     TaskHandle_t internal_work_waiter_ = nullptr;
-    TaskHandle_t internal_work_task_ = nullptr;
+    std::atomic<TaskHandle_t> internal_work_task_{nullptr};
     std::atomic<bool> staged_handoff_running_{false};
     std::atomic<bool> reporting_{false};
     std::atomic<bool> local_health_confirmed_{false};
@@ -138,6 +144,7 @@ private:
     TimerHandle_t report_retry_timer_ = nullptr;
     std::mutex report_mutex_;
     std::string acknowledged_task_no_;
+    int report_backoff_ms_ = 2000;
 };
 
 }  // namespace rodakos
