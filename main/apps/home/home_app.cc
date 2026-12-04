@@ -56,7 +56,6 @@ constexpr lv_coord_t kInboxEntryWidth = 20;
 constexpr lv_coord_t kInboxDotSize = 8;
 
 const std::vector<rodakos::HomeAppIdMigration> kHomeAppIdMigrations;
-rodakos::HomePageSession g_home_page_session;
 
 void LogHomeResources(const char* phase) {
     ESP_LOGI(TAG,
@@ -212,6 +211,10 @@ struct HomeApp::TilePayload {
     const char* icon = nullptr;
     int icon_slot = RODAKOS_ICON_SLOT_NEUTRAL;
 };
+
+HomeApp::HomeApp(std::shared_ptr<rodakos::HomePageSession> page_session)
+    : page_session_(page_session ? std::move(page_session)
+                                 : std::make_shared<rodakos::HomePageSession>()) {}
 
 HomeApp::TilePayload* HomeApp::AllocateTilePayload() {
     void* storage = heap_caps_calloc(
@@ -633,7 +636,7 @@ bool HomeApp::CreateUi(PhoneAppContext& context) {
     const auto apps = context.registry().ListHomeApps();
     const size_t root_item_count = projection_.root_slot_count();
     const size_t page_count = rodakos::HomeLayoutPageCount(root_item_count);
-    const size_t initial_page = g_home_page_session.Restore(projection_);
+    const size_t initial_page = page_session_->Restore(projection_);
     lv_obj_t* initial_tile = nullptr;
     page_populated_.assign(page_count, false);
 
@@ -2186,7 +2189,7 @@ void HomeApp::SaveLayoutDraft() {
     layout_ = std::move(*saved.layout);
     projection_ = rodakos::ProjectHomeLayout(layout_);
     if (focused_item.has_value()) {
-        g_home_page_session.Focus(projection_, *focused_item);
+        page_session_->Focus(projection_, *focused_item);
     }
     collection_state_ = {};
     editing_target_.reset();
@@ -2383,7 +2386,7 @@ void HomeApp::UpdatePageIndicator() {
     }
 
     const size_t active_page = ActivePageIndex();
-    g_home_page_session.Capture(projection_, active_page);
+    page_session_->Capture(projection_, active_page);
 
     const uint32_t dot_count = lv_obj_get_child_count(page_indicator_);
     for (uint32_t page_index = 0; page_index < dot_count; ++page_index) {
@@ -2555,6 +2558,7 @@ void HomeApp::UpdateBatteryStatus() {
 }
 
 void RegisterHomeApp(PhoneAppRegistry& registry) {
+    auto page_session = std::make_shared<rodakos::HomePageSession>();
     registry.Register(PhoneAppDescriptor{
         .id = "home",
         .title = "Home",
@@ -2564,6 +2568,6 @@ void RegisterHomeApp(PhoneAppRegistry& registry) {
         .capabilities = PhoneCapability::kNone,
         .show_on_home = false,
         .aliases = {"desktop", "launcher"},
-        .create = []() { return std::make_unique<HomeApp>(); },
+        .create = [page_session]() { return std::make_unique<HomeApp>(page_session); },
     });
 }

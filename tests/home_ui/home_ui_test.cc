@@ -219,8 +219,11 @@ size_t ResidentPageCount(const HomeApp& home) {
 
 struct HomeFixture {
     explicit HomeFixture(size_t app_count, std::shared_ptr<uint8_t> wallpaper = {},
-                         rodakos::InboxSummaryProvider* inbox = nullptr)
-        : ui(320, 240), context(ui, navigation, registry, services, settings) {
+                         rodakos::InboxSummaryProvider* inbox = nullptr,
+                         std::shared_ptr<rodakos::HomePageSession> page_session = nullptr)
+        : ui(320, 240),
+          context(ui, navigation, registry, services, settings),
+          home(std::move(page_session)) {
         if (wallpaper) ui.SetWallpaper(std::move(wallpaper), 320, 240);
         if (inbox != nullptr) {
             services.SetInboxSummary(inbox);
@@ -859,8 +862,9 @@ RODAK_TEST("recreated Home resolves the restored tile offset before paging") {
     ResetScreen();
     ResetSettings();
 
+    auto shared_session = std::make_shared<rodakos::HomePageSession>();
     {
-        HomeFixture fixture(13);
+        HomeFixture fixture(13, {}, nullptr, shared_session);
         lv_obj_update_layout(fixture.home.tileview_);
         lv_tileview_set_tile(
             fixture.home.tileview_, fixture.home.page_tiles_[0], LV_ANIM_OFF);
@@ -875,10 +879,10 @@ RODAK_TEST("recreated Home resolves the restored tile offset before paging") {
         RODAK_CHECK_EQ(fixture.home.ActivePageIndex(), 1U);
     }
 
-    // 模块级 HomePageSession 现在恢复到第二页。仅恢复 tile 索引还不够，
+    // 共享的 HomePageSession 恢复到第二页。仅恢复 tile 索引还不够，
     // viewport 也必须定位到百分比坐标解析后的 x，否则下一次滑动会把方向
     // 应用到第一页的旧偏移量。
-    HomeFixture recreated(13);
+    HomeFixture recreated(13, {}, nullptr, shared_session);
     const int32_t page_width = lv_obj_get_content_width(recreated.home.tileview_);
     RODAK_CHECK_EQ(recreated.home.ActivePageIndex(), 1U);
     RODAK_CHECK(lv_obj_get_scroll_x(recreated.home.tileview_) >= page_width - 2);
@@ -887,6 +891,64 @@ RODAK_TEST("recreated Home resolves the restored tile offset before paging") {
     Swipe(HomeButton(recreated.home), 160);
     Pump(1200);
     RODAK_CHECK_EQ(recreated.home.ActivePageIndex(), 0U);
+}
+
+RODAK_TEST("RegisterHomeApp factory shares HomePageSession across Home recreations without global state") {
+    ResetScreen();
+    ResetSettings();
+
+    PhoneUi ui(320, 240);
+    PhoneNavigation navigation;
+    PhoneAppRegistry registry;
+    PhoneServices services;
+    Settings settings;
+    PhoneAppContext context(ui, navigation, registry, services, settings);
+    RegisterHomeApp(registry);
+    for (size_t index = 0; index < 13; ++index) {
+        char id[16];
+        char title[24];
+        std::snprintf(id, sizeof(id), "app%03u", static_cast<unsigned>(index));
+        std::snprintf(title, sizeof(title), "App %03u", static_cast<unsigned>(index));
+        PhoneAppDescriptor descriptor;
+        descriptor.id = id;
+        descriptor.title = title;
+        descriptor.icon = "*";
+        descriptor.create = []() { return nullptr; };
+        registry.Register(std::move(descriptor));
+    }
+    RODAK_CHECK(registry.Finalize());
+    const PhoneAppDescriptor* desc = registry.FindHome();
+    RODAK_CHECK(desc != nullptr);
+
+    {
+        auto first = desc->create();
+        auto* home = static_cast<HomeApp*>(first.get());
+        RODAK_CHECK(home->OnCreate(context));
+        Pump();
+        Swipe(HomeButton(*home), -160);
+        Pump(1200);
+        RODAK_CHECK_EQ(home->ActivePageIndex(), 1U);
+        home->OnDestroy();
+        Pump();
+        lv_obj_clean(lv_screen_active());
+        Pump();
+    }
+
+    {
+        auto second = desc->create();
+        auto* home = static_cast<HomeApp*>(second.get());
+        RODAK_CHECK(home->OnCreate(context));
+        Pump();
+        RODAK_CHECK_EQ(home->ActivePageIndex(), 1U);
+        home->OnDestroy();
+        Pump();
+        lv_obj_clean(lv_screen_active());
+        Pump();
+    }
+
+    // An independent HomeFixture owns an isolated session and starts on page 0.
+    HomeFixture isolated(13);
+    RODAK_CHECK_EQ(isolated.home.ActivePageIndex(), 0U);
 }
 
 RODAK_TEST("a vertical quick swipe on one page is not an app tap") {

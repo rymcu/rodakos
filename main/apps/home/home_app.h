@@ -1,11 +1,13 @@
 #pragma once
 
+#include "apps/home/home_layout_model.h"
 #include "apps/home/home_layout_store.h"
 #include "phone_os/phone_app.h"
 #include "phone_ui/soft_keyboard.h"
 
 #include <lvgl.h>
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -16,6 +18,8 @@ class PhoneUi;
 
 class HomeApp final : public PhoneApp {
 public:
+    explicit HomeApp(std::shared_ptr<rodakos::HomePageSession> page_session = nullptr);
+
     bool OnCreate(PhoneAppContext& context) override;
     void OnResume() override {}
     void OnPause() override {}
@@ -222,6 +226,7 @@ private:
     rodakos::HomeLayoutStore layout_store_;
     rodakos::HomeLayout layout_;
     rodakos::HomeLayoutProjection projection_;
+    std::shared_ptr<rodakos::HomePageSession> page_session_;
     bool layout_write_allowed_ = false;
     SoftKeyboard soft_keyboard_;
 };
