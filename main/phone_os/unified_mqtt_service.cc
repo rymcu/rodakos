@@ -47,17 +47,6 @@ constexpr size_t kMaxCommandPublicationPayloadBytes = 64 * 1024;
 constexpr size_t kMaxCommandPublicationBytes = 128 * 1024;
 constexpr size_t kMaxCommandPublicationTopicBytes = 512;
 
-bool HasUniqueJsonKeys(const cJSON* object) {
-    if (!cJSON_IsObject(object)) return false;
-    size_t count = 0;
-    for (const cJSON* item = object->child; item != nullptr; item = item->next)
-        if (++count > 256 || item->string == nullptr) return false;
-    for (const cJSON* item = object->child; item != nullptr; item = item->next)
-        for (const cJSON* next = item->next; next != nullptr; next = next->next)
-            if (std::strcmp(item->string, next->string) == 0) return false;
-    return true;
-}
-
 bool HasCommandJsonNul(const std::string& json) {
     for (size_t i = 0; i < json.size(); ++i) {
         if (json[i] == '\0') return true;
@@ -87,84 +76,6 @@ std::string EncodeJson(cJSON* root) {
     std::string result(text);
     cJSON_free(text);
     return result;
-}
-
-bool ParseVoiceIdentityDesired(const cJSON* source, VoiceIdentityConfig& config,
-                                std::string& error) {
-    if (!HasUniqueJsonKeys(source)) {
-        error = "voice identity must be an object with unique fields";
-        return false;
-    }
-    config = DefaultVoiceIdentityConfig();
-    for (const auto& field : {std::pair<const char*, std::string*>{"name", &config.name},
-            {"wakeWord", &config.wake_word}, {"wakeCommand", &config.wake_command}}) {
-        const auto* value = cJSON_GetObjectItemCaseSensitive(source, field.first);
-        if (value == nullptr) continue;
-        if (!cJSON_IsString(value)) {
-            error = "voice identity text fields must be strings";
-            return false;
-        }
-        *field.second = value->valuestring;
-    }
-    const auto* mode = cJSON_GetObjectItemCaseSensitive(source, "mode");
-    if (mode != nullptr) {
-        if (!cJSON_IsString(mode) || (std::strcmp(mode->valuestring, "persistent") != 0 &&
-                                      std::strcmp(mode->valuestring, "temporary") != 0)) {
-            error = "voice identity mode is invalid";
-            return false;
-        }
-        if (std::strcmp(mode->valuestring, "temporary") == 0)
-            config.mode = VoiceIdentityApplyMode::kTemporary;
-    }
-    const auto* revision = cJSON_GetObjectItemCaseSensitive(source, "revision");
-    if (revision != nullptr) {
-        if (!cJSON_IsNumber(revision) || !std::isfinite(revision->valuedouble) ||
-            revision->valuedouble < 1 || revision->valuedouble > 4294967295.0 ||
-            std::floor(revision->valuedouble) != revision->valuedouble) {
-            error = "voice identity revision must be a positive uint32 integer";
-            return false;
-        }
-        config.revision = static_cast<uint32_t>(revision->valuedouble);
-    }
-    const auto* expiry = cJSON_GetObjectItemCaseSensitive(source, "expiresAtMs");
-    if (expiry != nullptr) {
-        if (!cJSON_IsNumber(expiry) || !std::isfinite(expiry->valuedouble) ||
-            expiry->valuedouble < 0 || expiry->valuedouble > 9007199254740991.0 ||
-            std::floor(expiry->valuedouble) != expiry->valuedouble) {
-            error = "voice identity expiry must be a safe Unix millisecond integer";
-            return false;
-        }
-        config.expires_at_ms = static_cast<int64_t>(expiry->valuedouble);
-    }
-    VoiceIdentityConfig normalized;
-    if (!NormalizeVoiceIdentityConfig(config, normalized, error)) return false;
-    config = std::move(normalized);
-    return true;
-}
-
-cJSON* BuildVoiceIdentityReport(const VoiceWakeState& state) {
-    const auto& identity = state.voice_identity;
-    cJSON* report = cJSON_CreateObject();
-    cJSON_AddStringToObject(report, "name", identity.name.c_str());
-    cJSON_AddStringToObject(report, "wakeWord", identity.wake_word.c_str());
-    cJSON_AddStringToObject(report, "wakeCommand", identity.wake_command.c_str());
-    cJSON_AddStringToObject(report, "mode",
-        identity.mode == VoiceIdentityApplyMode::kTemporary ? "temporary" : "persistent");
-    cJSON_AddNumberToObject(report, "revision", identity.revision);
-    if (identity.expires_at_ms > 0)
-        cJSON_AddNumberToObject(report, "expiresAtMs", identity.expires_at_ms);
-    cJSON_AddNumberToObject(report, "revisionWatermark", state.voice_identity_revision_watermark);
-    cJSON_AddBoolToObject(report, "activeConfirmed", state.voice_identity_active_confirmed);
-    cJSON_AddStringToObject(report, "status", state.voice_identity_status.c_str());
-    cJSON_AddStringToObject(report, "runtime", state.runtime_name.c_str());
-#if CONFIG_SR_MN_CN_MULTINET7_QUANT
-    cJSON_AddStringToObject(report, "model", "multinet7_cn");
-#else
-    cJSON_AddStringToObject(report, "model", "multinet5q8_cn");
-#endif
-    if (!state.voice_identity_error.empty())
-        cJSON_AddStringToObject(report, "error", state.voice_identity_error.c_str());
-    return report;
 }
 
 std::string BuildClientId(const std::string& device_key) {
@@ -398,11 +309,7 @@ UnifiedMqttService::UnifiedMqttService(DeviceCloudConfigService& config_service,
                                        BatteryStateProvider* battery_provider,
                                        LightService* light_service)
     : config_service_(config_service),
-      audio_output_(audio_output),
-      volume_effect_(audio_output),
-      light_effect_(light_service),
-      battery_provider_(battery_provider),
-      light_service_(light_service),
+      shadow_effects_(audio_output, battery_provider, light_service),
       ota_appearance_(ota_update, mqtt_mutex_) {
     publish_ack_semaphore_ = xSemaphoreCreateBinaryStatic(&publish_ack_semaphore_storage_);
     dispatch_.AddCommand(PingCommandRoute());
@@ -527,7 +434,7 @@ void UnifiedMqttService::Stop() {
     connecting_.store(false);
     reset_scheduled_.store(false);
     telemetry_pending_.store(false);
-    last_voice_identity_report_.clear();
+    shadow_effects_.ForgetIdentityReport();
     connected_pending_ = false;
     pending_credential_config_.reset();
     client_replacement_retry_at_ms_ = 0;
@@ -986,8 +893,9 @@ void UnifiedMqttService::RetryClientReplacement() {
 }
 
 bool UnifiedMqttService::ShouldDeferCredentialRefresh() {
-    const bool voice_active = voice_wake_ != nullptr &&
-                              voice_wake_->GetState().status ==
+    VoiceWakeService* const voice_wake = shadow_effects_.voice_wake();
+    const bool voice_active = voice_wake != nullptr &&
+                              voice_wake->GetState().status ==
                                   VoiceWakeStatus::kAssistantActive;
     if (voice_active && !credential_refresh_deferred_for_voice_) {
         ESP_LOGI(TAG, "MQTT recovery deferred until the active voice session finishes");
@@ -1216,8 +1124,7 @@ void UnifiedMqttService::AdvanceConnectionEpochLocked() {
 }
 
 void UnifiedMqttService::ResetEffectAuthorityLocked() {
-    volume_effect_.ResetAuthority();
-    light_effect_.ResetAuthority();
+    shadow_effects_.ResetAuthorityLocked();
     command_ledger_.ResetAuthority();
     camera_closed_lease_.reset();
     display_closed_lease_.reset();
@@ -1725,81 +1632,19 @@ void UnifiedMqttService::HandleMessage(const std::string& topic,
 
 void UnifiedMqttService::ApplyDesiredShadow(const std::string& payload,
                                            uint32_t generation, uint64_t connection_epoch) {
-    if (payload.size() > 256 * 1024 || !IsBoundedRealtimeVoiceControlJson(payload, 16)) return;
-    cJSON* root = cJSON_ParseWithLengthOpts(payload.c_str(), payload.size() + 1, nullptr, true);
-    if (!HasUniqueJsonKeys(root)) {
-        cJSON_Delete(root);
-        return;
-    }
-    const cJSON* meta = cJSON_GetObjectItemCaseSensitive(root, "_meta");
-    if (meta != nullptr && !HasUniqueJsonKeys(meta)) {
-        cJSON_Delete(root);
-        return;
-    }
-    const cJSON* correlation = cJSON_GetObjectItemCaseSensitive(meta, "rodak/deviceEffect");
-    const cJSON* schema = cJSON_GetObjectItemCaseSensitive(correlation, "schema");
-    const bool correlated = correlation != nullptr || (meta != nullptr && !cJSON_IsObject(meta));
+    MqttShadowEffectsHandler::DesiredFrame frame;
+    if (!MqttShadowEffectsHandler::ParseDesired(payload, frame)) return;
     std::string receipt;
-    bool volume_handled = false;
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
         if (!started_.load() || !connected_.load() || !effect_authority_active_ || client_ == nullptr ||
             client_generation_ != generation || connection_epoch_ != connection_epoch) {
-            cJSON_Delete(root);
             return;
         }
-        // A correlated frame grants only its named effect; old desired fields cannot
-        // fall through into another domain, even when the metadata is malformed.
-        if (!correlated) {
-            volume_effect_.Handle(payload, config_.mqtt_device_key, volume_handled);
-            light_effect_.Handle(payload, config_.mqtt_device_key);
-        } else if (cJSON_IsString(schema) && schema->valuestring != nullptr) {
-            if (std::strcmp(schema->valuestring, "rodak.mqtt-volume-effect.v1") == 0)
-                receipt = volume_effect_.Handle(payload, config_.mqtt_device_key, volume_handled);
-            else if (std::strcmp(schema->valuestring, "rodak.mqtt-light-effect.v1") == 0)
-                receipt = light_effect_.Handle(payload, config_.mqtt_device_key);
-        }
+        receipt = shadow_effects_.ApplyEffectsLocked(frame, payload, config_.mqtt_device_key);
     }
     if (!receipt.empty()) QueueEffectReceipt(receipt, generation, connection_epoch);
-    if (correlated) {
-        PublishShadowReport();
-        cJSON_Delete(root);
-        return;
-    }
-    cJSON* desired = cJSON_GetObjectItemCaseSensitive(root, "desired");
-    if (!cJSON_IsObject(desired)) {
-        cJSON* state = cJSON_GetObjectItemCaseSensitive(root, "state");
-        desired = cJSON_IsObject(state)
-                      ? cJSON_GetObjectItemCaseSensitive(state, "desired")
-                      : nullptr;
-    }
-    cJSON* volume = cJSON_IsObject(desired)
-                        ? cJSON_GetObjectItemCaseSensitive(desired, "volume")
-                        : nullptr;
-    const bool appearance = ota_appearance_.ApplyDesired(desired);
-    cJSON* light = cJSON_IsObject(desired)
-                       ? cJSON_GetObjectItemCaseSensitive(desired, "light")
-                       : nullptr;
-    cJSON* voice_identity = cJSON_IsObject(desired)
-                                ? cJSON_GetObjectItemCaseSensitive(desired, "voice_identity")
-                                : nullptr;
-    bool voice_identity_changed = false;
-    if (voice_identity != nullptr && voice_wake_ != nullptr) {
-        VoiceIdentityConfig config;
-        std::string error;
-        if (!ParseVoiceIdentityDesired(voice_identity, config, error)) {
-            voice_wake_->RejectVoiceIdentity(error);
-        } else {
-            voice_identity_changed = voice_wake_->ApplyVoiceIdentity(config, error);
-        }
-        if (!voice_identity_changed) {
-            ESP_LOGW(TAG, "Rejected desired voice identity: %s", error.c_str());
-        }
-    }
-    if (cJSON_IsNumber(volume) || cJSON_IsObject(light) || voice_identity != nullptr || appearance) {
-        PublishShadowReport();
-    }
-    cJSON_Delete(root);
+    if (shadow_effects_.ApplyDesiredDomains(frame, ota_appearance_)) PublishShadowReport();
 }
 
 void UnifiedMqttService::ReconnectAfterCredentialChange() {
@@ -1978,7 +1823,7 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
             error_code = prefix + "_stream_unavailable";
         } else if (!cJSON_IsObject(request)) {
             error_code = "invalid_payload";
-        } else if (!HasUniqueJsonKeys(request) || HasCommandJsonNul(payload)) {
+        } else if (!HasUniqueMqttJsonKeys(request) || HasCommandJsonNul(payload)) {
             error_code = "invalid_payload";
         } else if (session_id.empty()) {
             error_code = "missing_session_id";
@@ -2246,18 +2091,7 @@ void UnifiedMqttService::PublishTelemetry() {
     if (has_wifi) {
         cJSON_AddNumberToObject(root, "wifi_rssi", access_point.rssi);
     }
-    if (audio_output_ != nullptr) {
-        cJSON_AddNumberToObject(root, "volume", audio_output_->volume());
-    }
-    const BatterySnapshot battery = battery_provider_ != nullptr
-                                        ? battery_provider_->Read()
-                                        : fallback_battery_monitor_.Read();
-    if (battery.level_percent >= 0) {
-        cJSON_AddNumberToObject(root, "battery", battery.level_percent);
-    }
-    if (battery.charging_valid) {
-        cJSON_AddBoolToObject(root, "charging", battery.charging);
-    }
+    shadow_effects_.AddTelemetry(root);
     cJSON_AddNumberToObject(root, "free_heap", esp_get_free_heap_size());
     cJSON_AddNumberToObject(root, "minimum_free_heap_size", esp_get_minimum_free_heap_size());
     cJSON_AddNumberToObject(root, "uptime_ms",
@@ -2280,62 +2114,17 @@ void UnifiedMqttService::PublishTelemetry() {
 }
 
 void UnifiedMqttService::PublishChangedVoiceIdentity() {
-    if (!started_.load() || !connected_.load() || voice_wake_ == nullptr) return;
-    const auto state = voice_wake_->GetState();
-    cJSON* report = BuildVoiceIdentityReport(state);
-    const std::string encoded = EncodeJson(report);
-    cJSON_Delete(report);
-    if (encoded != last_voice_identity_report_) PublishShadowReport(&state);
+    if (!started_.load() || !connected_.load()) return;
+    VoiceWakeState state;
+    if (shadow_effects_.ReadChangedIdentity(state)) PublishShadowReport(&state);
 }
 
 void UnifiedMqttService::PublishShadowReport(const VoiceWakeState* voice_state) {
-    const esp_app_desc_t* app = esp_app_get_description();
-    cJSON* root = cJSON_CreateObject();
-    cJSON_AddStringToObject(root, "firmware", app != nullptr ? app->version : "unknown");
-    ota_appearance_.AddReported(root);
-    if (audio_output_ != nullptr) {
-        cJSON_AddNumberToObject(root, "volume", audio_output_->volume());
-    }
-    if (light_service_ != nullptr) {
-        LightState light;
-        if (light_service_->GetLight(0, light)) {
-            cJSON* light_json = cJSON_CreateObject();
-            cJSON_AddStringToObject(light_json, "id", light.id.c_str());
-            cJSON_AddBoolToObject(light_json, "available", light.available);
-            cJSON_AddNumberToObject(light_json, "last_error", light.last_error);
-            cJSON_AddNumberToObject(light_json, "configurationRevision", light.configuration_revision);
-            cJSON_AddStringToObject(light_json, "application",
-                light.application == LightApplication::kDriverApplied ? "driver-applied" : "unverified");
-            cJSON_AddBoolToObject(light_json, "enabled", light.enabled);
-            cJSON_AddNumberToObject(light_json, "brightness", light.brightness_percent);
-            cJSON* color = cJSON_CreateObject();
-            cJSON_AddNumberToObject(color, "r", light.color.red);
-            cJSON_AddNumberToObject(color, "g", light.color.green);
-            cJSON_AddNumberToObject(color, "b", light.color.blue);
-            cJSON_AddItemToObject(light_json, "color", color);
-            cJSON_AddItemToObject(root, "light", light_json);
-        }
-    }
-    const BatterySnapshot battery = battery_provider_ != nullptr
-                                        ? battery_provider_->Read()
-                                        : fallback_battery_monitor_.Read();
-    if (battery.level_percent >= 0) {
-        cJSON_AddNumberToObject(root, "battery", battery.level_percent);
-    }
-    if (battery.charging_valid) {
-        cJSON_AddBoolToObject(root, "charging", battery.charging);
-    }
     std::string identity_report;
-    if (voice_wake_ != nullptr) {
-        const VoiceWakeState state = voice_state != nullptr ? *voice_state : voice_wake_->GetState();
-        cJSON* identity_json = BuildVoiceIdentityReport(state);
-        identity_report = EncodeJson(identity_json);
-        cJSON_AddItemToObject(root, "voice_identity", identity_json);
-    }
-    const std::string payload = EncodeJson(root);
-    cJSON_Delete(root);
+    const std::string payload =
+        shadow_effects_.BuildShadowReport(ota_appearance_, voice_state, identity_report);
     if (Publish(CopyTopic(&DeviceCloudConfig::mqtt_topic_shadow_report), payload))
-        last_voice_identity_report_ = std::move(identity_report);
+        shadow_effects_.RecordIdentityReport(std::move(identity_report));
 }
 
 void UnifiedMqttService::SetAppearanceService(AppearanceService* appearance) {

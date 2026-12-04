@@ -19,6 +19,7 @@ add_executable(rodakos_mqtt_dispatch_tests
     "${MAIN}/phone_os/unified_mqtt_service.cc"
     "${MAIN}/phone_os/mqtt_dispatch_handler.cc"
     "${MAIN}/phone_os/mqtt_ota_appearance_handler.cc"
+    "${MAIN}/phone_os/mqtt_shadow_effects_handler.cc"
     "${MAIN}/phone_os/server_trust_route.cc"
     "${MAIN}/phone_os/mqtt_command_ledger.cc"
     "${MAIN}/phone_os/mqtt_volume_effect.cc"

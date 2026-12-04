@@ -4,11 +4,10 @@
 #include "phone_os/battery_monitor.h"
 #include "phone_os/light_service.h"
 #include "phone_os/mqtt_credential_refresh_policy.h"
-#include "phone_os/mqtt_volume_effect.h"
-#include "phone_os/mqtt_light_effect.h"
 #include "phone_os/mqtt_command_ledger.h"
 #include "phone_os/mqtt_dispatch_handler.h"
 #include "phone_os/mqtt_ota_appearance_handler.h"
+#include "phone_os/mqtt_shadow_effects_handler.h"
 #include "phone_os/stream_lease.h"
 
 #include <array>
@@ -67,7 +66,7 @@ public:
     // while every other session (Camera, WebRTC, voice) keeps running.
     bool DropTransportForTest();
 #endif
-    void SetVoiceWakeService(VoiceWakeService* voice_wake) { voice_wake_ = voice_wake; }
+    void SetVoiceWakeService(VoiceWakeService* voice_wake) { shadow_effects_.SetVoiceWake(voice_wake); }
     // The camera peer is injected after the camera hardware service has been
     // constructed. MQTT remains the control plane; JPEG payloads never pass
     // through MQTT.
@@ -203,9 +202,8 @@ private:
                        const CommandPublishContext& context);
 
     DeviceCloudConfigService& config_service_;
-    AudioOutputService* audio_output_ = nullptr;
-    MqttVolumeEffect volume_effect_;
-    MqttLightEffect light_effect_;
+    // Its effect ledgers are guarded by mqtt_mutex_, like the command ledger.
+    MqttShadowEffectsHandler shadow_effects_;
     MqttCommandLedger command_ledger_;
     // Binding stamp each completed binding-scoped command was admitted under, keyed by its
     // ledger ticket. Fixed at the ledger's capacity and guarded by mqtt_mutex_; a replay whose
@@ -218,14 +216,9 @@ private:
     size_t next_binding_replay_scope_ = 0;
     MqttDispatchTable dispatch_;
     MqttVoiceAnnounceCommand voice_announce_command_;
-    BatteryStateProvider* battery_provider_ = nullptr;
-    LightService* light_service_ = nullptr;
-    VoiceWakeService* voice_wake_ = nullptr;
-    std::string last_voice_identity_report_;
     WebRtcCameraService* web_rtc_camera_service_ = nullptr;
     WebRtcDisplayService* web_rtc_display_service_ = nullptr;
     DisplayControlCallback display_control_callback_;
-    BatteryMonitor fallback_battery_monitor_;
     DeviceCloudConfig config_;
     uint32_t mqtt_sdk_stack_min_free_ = UINT32_MAX;
     esp_mqtt_client_handle_t client_ = nullptr;

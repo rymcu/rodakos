@@ -18,6 +18,7 @@ add_library(voice_identity_integration_host STATIC
     "${MAIN}/phone_os/unified_mqtt_service.cc"
     "${MAIN}/phone_os/mqtt_dispatch_handler.cc"
     "${MAIN}/phone_os/mqtt_ota_appearance_handler.cc"
+    "${MAIN}/phone_os/mqtt_shadow_effects_handler.cc"
     "${MAIN}/phone_os/server_trust_route.cc"
     "${MAIN}/phone_os/voice_wake_service.cc"
     "${MAIN}/phone_os/voice_wake_settings.cc"
