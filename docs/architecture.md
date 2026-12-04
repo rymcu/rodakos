@@ -346,8 +346,9 @@ one-way yield policy. Appearance yields to OTA, the voice session (focus, transp
 recorder), the remote Display stream and the remote Camera stream. Inbox yields to the same
 owners and also to an Appearance update. Appearance never yields to Inbox.
 
-The `BUSY_GATE_OBSERVATION` block in `main.cc` builds the two gates. Each gate polls the owners
-on the consumer's own worker. It reads `OtaUpdateService::IsBusy()`,
+The shared `main/phone_os/busy_gate_policy.h` header builds the two gates, and `main.cc` wires
+them directly into `AppearanceService` and `InboxService`. Each gate polls the owners on the
+consumer's own worker. It reads `OtaUpdateService::IsBusy()`,
 `VoiceAssistantService::ObserveResources()`, and `ObserveLifecycle()` from the WebRTC Display
 and Camera services. The Inbox gate also reads `AppearanceService::IsBusy()`. The Voice, Camera
 and Display snapshots are lock-free atomic loads, so a poll never waits on a lock that an owner
@@ -358,10 +359,8 @@ These snapshots are observations only. Owners are sampled one after another, so 
 not an atomic view across owners. A clear result reserves nothing, proves no task retirement or
 SRAM recovery, and does not let any caller start a voice transport or a stream. Only the
 Appearance and Inbox gates read the snapshots. No other operation is arbitrated through them.
-The `ResourceArbiter` probe registry is compiled and host-tested, but `main.cc` registers no
-probes. The production gates use the observation block directly.
-`tests/resource_arbiter/` covers the policy and compiles the shipped `main.cc` block against fake
-owners. See its [README](../tests/resource_arbiter/README.md).
+`tests/resource_arbiter/` co-compiles `resource_arbiter.h` and `busy_gate_policy.h` against fake
+owners and checks `main.cc`'s wiring. See its [README](../tests/resource_arbiter/README.md).
 
 ### Server-initiated announce admission
 
