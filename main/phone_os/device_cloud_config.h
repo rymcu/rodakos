@@ -38,6 +38,18 @@ struct DeviceCloudConfig {
     // Monotonic freshness is deliberately never persisted across a reboot.
     int64_t aiot_token_expires_at_ms = 0;
     uint32_t cloud_generation = 0;
+    // Stamp of the binding this snapshot was loaded under. Load sets it in the same critical
+    // section that reads the persisted identity: nonzero only for a registered, activated,
+    // settled identity outside an unbind, and 0 never matches a current binding. It advances
+    // only on a binding or trust transition (unbind, pairing, explicit provisioning of a new
+    // binding, server rejection or uncertain persistence); route moves, promotion, token
+    // rotation and same-endpoint transport refreshes keep it. Not persisted; it only fences
+    // in-memory work against a rebind.
+    uint32_t binding_epoch = 0;
+    // Proven binding transitions seen by the service when this snapshot was loaded. A
+    // credential request carries it so a later rejection can be matched to its binding
+    // without allocating or rereading NVS. Not persisted.
+    uint32_t binding_revision = 0;
     bool aiot_registered = false;
     bool aiot_activated = false;
     bool aiot_pending = false;
@@ -122,6 +134,15 @@ public:
     // 内、且拿得到刷新锁时才发请求；返回是否发起了续期。
     bool RenewAccessTokenIfDue();
     bool IsVoiceConfigCurrent(const DeviceCloudConfig& config) const;
+    // Current binding stamp, 0 while an unbind is in progress. Takes the configuration lock;
+    // safe to call from a voice open guard, which may already hold it.
+    uint32_t BindingEpoch() const;
+    // Announce commit fence: runs commit(context) synchronously under the configuration lock
+    // only while binding_epoch is the live, eligible stamp, and returns whether it ran. Every
+    // binding invalidation takes the same lock, so it lands wholly before or after the commit.
+    // commit must be bounded local state only: it may try (never wait for) a lock ordered after
+    // this one, and must not allocate, log, do I/O, join or call back into this service.
+    bool RunIfBindingCurrent(uint32_t binding_epoch, void (*commit)(void*), void* context) const;
     // The callback is the MQTT admission linearization point. It may only
     // attach prepared state; no SDK calls, joins, HTTP or resource cleanup.
     bool ApplyIfMqttConfigCurrent(const DeviceCloudConfig& snapshot,
@@ -170,10 +191,32 @@ private:
                   CloudDiagnosticCode diagnostic = CloudDiagnosticCode::kRefreshFailed);
     void ObserveDiagnosticConfig(const DeviceCloudConfig& config);
     void PublishDiagnostic(CloudDiagnosticCode diagnostic) const;
+    // All three require config_mutex_. SupersedeBindingLocked records a committed explicit
+    // rebind or identity reset, next to its epoch advance. Uncertain persistence, a rejection
+    // and a pending pairing are not proof of a successor binding and never call it.
+    void AdvanceBindingEpochLocked();
+    void SupersedeBindingLocked();
+    uint32_t BindingStampLocked(const DeviceCloudConfig& config) const;
+    // Serializes a definitive server rejection without allocating or reading NVS. Announce
+    // eligibility is retired unless a proven later binding replaced the request's binding.
+    // Returns whether the request still belongs to the current configuration, i.e. whether
+    // the caller may report rejected credentials and start pairing.
+    bool RetireRejectedBinding(uint32_t request_generation, uint32_t request_binding_revision);
 
     mutable std::recursive_mutex config_mutex_;
     std::mutex refresh_mutex_;
     uint32_t config_generation_ = 0;
+    // Starts nonzero: a zero stamp means "no current binding".
+    uint32_t binding_epoch_ = 1;
+    bool binding_transition_ = false;
+    // Set by a server rejection of the current identity for the rest of this boot. Every stamp
+    // is 0 until a later credential transaction completes and persists (never persisted).
+    bool binding_rejected_ = false;
+    // Counts committed explicit rebinds and identity resets (SupersedeBindingLocked) only:
+    // never a rejection, a route or transport refresh, a token rotation or uncertain
+    // persistence. Load copies it beside the identity it reads, so a rejected request is
+    // matched to its binding without a reread or an allocation.
+    uint32_t binding_revision_ = 0;
     std::string last_error_;
     mutable CloudDiagnosticCode diagnostic_ = CloudDiagnosticCode::kUnconfigured;
     mutable uint32_t diagnostic_generation_ = 0;

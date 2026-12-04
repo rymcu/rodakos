@@ -34,9 +34,11 @@
 #include "phone_os/display_service.h"
 #include "phone_os/jpeg_encode_gate.h"
 #include "phone_os/webrtc_display_service.h"
+#include "phone_os/resource_arbiter.h"
 #include "phone_os/voice_audio_frontend.h"
 #include "phone_os/voice_wake_echo_diagnostic.h"
 #include "phone_os/voice_aec_diagnostic_console.h"
+#include "phone_os/voice_announce_admission.h"
 #include "phone_os/voice_assistant_service.h"
 #include "phone_os/voice_assistant_transport.h"
 #include "phone_os/voice_wake_service.h"
@@ -119,6 +121,81 @@ struct TouchInputBridge {
 
 TouchInputBridge g_touch_input;
 PhoneNavigation* g_remote_navigation = nullptr;
+
+// BUSY_GATE_OBSERVATION_BEGIN (tests/resource_arbiter compiles this block on the host)
+// The background busy gates read only lock-free owner observations, so a poll can never wait
+// on a lock an owner holds across its start, stop or cleanup. Each owner is sampled once and
+// its resource and transition bits come from that one sample. Owners are sampled one after
+// another, so the result is no atomic view across owners, and a clear result reserves and
+// retires nothing.
+struct ObservedBusyOwners {
+    rodakos::ResourceMask active = 0;
+    // An owner in transition, or one reporting a value this code does not know. It defers like
+    // an active owner but claims no resource bit: the observation does not say which it holds.
+    bool unsettled = false;
+};
+
+template <typename VoiceObservation>
+void AddVoiceObservation(ObservedBusyOwners& owners, VoiceObservation voice) {
+    constexpr uint32_t kKnown = VoiceObservation::kFocus | VoiceObservation::kTransport |
+                                VoiceObservation::kRecorder | VoiceObservation::kUnsettled;
+    owners.active |= rodakos::VoiceSessionMask(voice.focus_active(), voice.transport_active(),
+                                               voice.recorder_active());
+    if (voice.unsettled() || (voice.bits & ~kKnown) != 0) owners.unsettled = true;
+}
+
+template <typename LifecycleObservation>
+void AddStreamObservation(ObservedBusyOwners& owners, LifecycleObservation lifecycle,
+                          rodakos::ArbitratedResource resource) {
+    switch (lifecycle) {
+        case LifecycleObservation::kIdle:
+            return;
+        case LifecycleObservation::kRunning:
+            owners.active |= rodakos::ResourceBit(resource);
+            return;
+        case LifecycleObservation::kUnsettled:
+            break;
+    }
+    owners.unsettled = true;
+}
+
+template <typename Ota, typename Voice, typename Display, typename Camera>
+ObservedBusyOwners ObserveForegroundOwners(const Ota& ota, const Voice& voice,
+                                           const Display& display, const Camera& camera) {
+    ObservedBusyOwners owners;
+    if (ota.IsBusy()) {
+        owners.active |= rodakos::ResourceBit(rodakos::ArbitratedResource::kOtaUpdate);
+    }
+    AddVoiceObservation(owners, voice.ObserveResources());
+    AddStreamObservation(owners, display.ObserveLifecycle(),
+                         rodakos::ArbitratedResource::kRemoteDisplayStream);
+    AddStreamObservation(owners, camera.ObserveLifecycle(),
+                         rodakos::ArbitratedResource::kRemoteCameraStream);
+    return owners;
+}
+
+bool ShouldDeferObserved(rodakos::ResourceConsumer consumer, const ObservedBusyOwners& owners) {
+    return owners.unsettled || rodakos::ShouldDefer(consumer, owners.active);
+}
+
+// Takes no Appearance owner: its gate runs inside its own worker, which already reports busy.
+template <typename Ota, typename Voice, typename Display, typename Camera>
+bool AppearanceBusyGate(const Ota& ota, const Voice& voice, const Display& display,
+                        const Camera& camera) {
+    return ShouldDeferObserved(rodakos::ResourceConsumer::kAppearanceUpdate,
+                               ObserveForegroundOwners(ota, voice, display, camera));
+}
+
+template <typename Ota, typename Voice, typename Display, typename Camera, typename Appearance>
+bool InboxBusyGate(const Ota& ota, const Voice& voice, const Display& display,
+                   const Camera& camera, const Appearance& appearance) {
+    ObservedBusyOwners owners = ObserveForegroundOwners(ota, voice, display, camera);
+    if (appearance.IsBusy()) {
+        owners.active |= rodakos::ResourceBit(rodakos::ArbitratedResource::kAppearanceUpdate);
+    }
+    return ShouldDeferObserved(rodakos::ResourceConsumer::kInboxSync, owners);
+}
+// BUSY_GATE_OBSERVATION_END
 
 void WakeRemoteInput() {
     lv_indev_t* indev = nullptr;
@@ -688,68 +765,53 @@ extern "C" void app_main(void) {
                audio_output_service.IsOpenForOwner("audio-playback");
     });
     audio_service.SetBeforeOutputOpen([] { voice_wake_service.ReleaseInputForMedia(); });
-    // 交互收尾回调在服务锁内：只启动一次性定时器，真正排队放到 esp_timer 任务里，
-    // 唤醒通知任务暂时占用时重试，服务端登记 30 s 后过期。
-    static std::atomic<uint32_t> deferred_announce_seq{0};
-    static std::atomic<int> deferred_announce_attempts{0};
+    // 交互收尾后（已释放服务锁）只登记整条记录并启动一次性定时器，真正排队放到 esp_timer
+    // 任务里，唤醒通知任务暂时占用时重试。每次排队只带一个票号：被唤醒任务丢弃或已被新记录
+    // 替换的调用什么都不运行。记录自带本地准入时刻（30 s 后在占用会话前丢弃）与准入时的设备
+    // 绑定，换绑后的旧记录不会拿新凭据建连。
+    using AnnounceAdmission = rodakos::VoiceAnnounceAdmission<rodakos::VoiceAssistantService>;
+    EXT_RAM_BSS_ATTR static AnnounceAdmission announce_admission(voice_assistant_service);
     static esp_timer_handle_t deferred_announce_timer = nullptr;
     const esp_timer_create_args_t deferred_announce_timer_args = {
-        .callback = [](void*) {
-            const uint32_t seq = deferred_announce_seq.load();
-            if (seq == 0) return;
-            const bool queued = voice_audio_frontend.QueueDiagnosticCommand([seq]() {
-                ESP_LOGI(TAG, "Deferred announce dequeued: seq=%" PRIu32, seq);
-                if (!voice_assistant_service.StartAnnounce(seq)) {
-                    ESP_LOGW(TAG, "Deferred announce did not start: seq=%" PRIu32, seq);
-                }
-            });
-            if (queued || ++deferred_announce_attempts >= 40) {
-                if (!queued) ESP_LOGW(TAG, "Deferred announce dropped: seq=%" PRIu32, seq);
-                deferred_announce_seq.store(0);
-                return;
-            }
-            esp_timer_start_once(deferred_announce_timer, 250 * 1000);
-        },
+        .callback = [](void*) { announce_admission.OnTimer(); },
         .arg = nullptr,
         .dispatch_method = ESP_TIMER_TASK,
         .name = "announce_defer",
         .skip_unhandled_events = true,
     };
     ESP_ERROR_CHECK(esp_timer_create(&deferred_announce_timer_args, &deferred_announce_timer));
-    voice_assistant_service.SetDeferredAnnounceCallback([](uint32_t seq) {
-        deferred_announce_seq.store(seq);
-        deferred_announce_attempts.store(0);
-        esp_timer_stop(deferred_announce_timer);
-        esp_timer_start_once(deferred_announce_timer, 100 * 1000);
+    announce_admission.SetHooks({
+        .now_us = [] { return esp_timer_get_time(); },
+        .music_playing = [] {
+            return music_player_service.GetState().audio.status ==
+                   rodakos::AudioPlaybackStatus::kPlaying;
+        },
+        .binding_epoch = [] { return device_cloud_config_service.BindingEpoch(); },
+        .commit_if_binding = [](uint32_t epoch, void (*commit)(void*), void* context) {
+            return device_cloud_config_service.RunIfBindingCurrent(epoch, commit, context);
+        },
+        // 会话建立要等网络，放到 wake_notify 任务上做，MQTT 线程只排队。
+        .queue_immediate = [](uint32_t ticket) {
+            return voice_audio_frontend.QueueDiagnosticCommand(
+                [ticket] { announce_admission.RunImmediate(ticket); });
+        },
+        .queue_deferred = [](uint32_t ticket) {
+            return voice_audio_frontend.QueueDiagnosticCommand(
+                [ticket] { announce_admission.RunDeferred(ticket); });
+        },
+        .arm_timer = [](uint32_t delay_ms) {
+            esp_timer_stop(deferred_announce_timer);
+            esp_timer_start_once(deferred_announce_timer, static_cast<uint64_t>(delay_ms) * 1000);
+        },
+    });
+    voice_assistant_service.SetDeferredAnnounceCallback([](const rodakos::VoiceAnnounceRecord& record) {
+        announce_admission.OnAssistantIdle(record);
     });
     // 服务端发起播报：不打断正在进行的交互；放音乐时只有 urgent 才插播（焦点会暂停并恢复音乐）。
-    // 会话建立要等网络，放到 wake_notify 任务上做，MQTT 线程只排队。
-    unified_mqtt_service.SetVoiceAnnounceHandler([](uint32_t announce_seq, bool urgent) -> std::string {
-        ESP_LOGI(TAG, "voice.announce accepted by MQTT handler: seq=%" PRIu32 " urgent=%d",
-                 announce_seq, urgent ? 1 : 0);
-        if (!urgent &&
-            music_player_service.GetState().audio.status == rodakos::AudioPlaybackStatus::kPlaying) {
-            ESP_LOGW(TAG, "voice.announce rejected: music is playing seq=%" PRIu32, announce_seq);
-            return "busy";
-        }
-        if (!voice_assistant_service.IsIdleForAnnounce()) {
-            // 语音点歌时对话还没结束：留到这轮交互收尾后再开播报，不能直接拒绝，否则推送必然失败。
-            if (!voice_assistant_service.DeferAnnounceUntilIdle(announce_seq)) {
-                ESP_LOGW(TAG, "voice.announce rejected: assistant is busy seq=%" PRIu32, announce_seq);
-                return "busy";
-            }
-            return std::string();
-        }
-        const bool queued = voice_audio_frontend.QueueDiagnosticCommand([announce_seq]() {
-            ESP_LOGI(TAG, "voice.announce command dequeued: seq=%" PRIu32, announce_seq);
-            if (!voice_assistant_service.StartAnnounce(announce_seq)) {
-                ESP_LOGW(TAG, "Announce session did not start: seq=%" PRIu32, announce_seq);
-            }
+    unified_mqtt_service.SetVoiceAnnounceHandler(
+        [](uint32_t announce_seq, bool urgent, uint32_t binding_epoch) -> std::string {
+            return announce_admission.Admit(announce_seq, urgent, binding_epoch);
         });
-        ESP_LOGI(TAG, "voice.announce queue result: seq=%" PRIu32 " queued=%d",
-                 announce_seq, queued ? 1 : 0);
-        return queued ? std::string() : std::string("busy");
-    });
     EXT_RAM_BSS_ATTR static rodakos::LanOnboardingService lan_onboarding_service(device_cloud_config_service);
     static rodakos::SerialProvisioningService serial_provisioning_service(
         wifi, device_cloud_config_service,
@@ -841,23 +903,29 @@ extern "C" void app_main(void) {
     EXT_RAM_BSS_ATTR static rodakos::WebRtcDisplayService web_rtc_display_service(&display_service);
     unified_mqtt_service.SetWebRtcDisplayService(&web_rtc_display_service);
     appearance_service.SetBusyGate([]() {
-        const auto voice = voice_assistant_service.GetState();
-        return ota_update_service.IsBusy() || voice.focus_active || voice.transport_active ||
-               voice.recorder_active || web_rtc_display_service.IsRunning() ||
-               web_rtc_camera_service.IsRunning();
+        return AppearanceBusyGate(ota_update_service, voice_assistant_service,
+                                  web_rtc_display_service, web_rtc_camera_service);
     });
     // 消息中心同步只要很小的 TLS 连接，但同样让出内部 SRAM 和 DMA 给语音、视频流和 OTA。
     EXT_RAM_BSS_ATTR static rodakos::InboxService inbox_service(device_cloud_config_service);
     inbox_service.SetBusyGate([]() {
-        const auto voice = voice_assistant_service.GetState();
-        return ota_update_service.IsBusy() || voice.focus_active || voice.transport_active ||
-               voice.recorder_active || web_rtc_display_service.IsRunning() ||
-               web_rtc_camera_service.IsRunning() || appearance_service.IsBusy();
+        return InboxBusyGate(ota_update_service, voice_assistant_service,
+                             web_rtc_display_service, web_rtc_camera_service, appearance_service);
     });
-    unified_mqtt_service.SetInboxChangedHandler([](const std::string& payload) {
-        inbox_service.OnChangedSignal(payload);
-    });
-    unified_mqtt_service.SetConnectedHandler([]() { inbox_service.RequestSync(); });
+    // devices/<key>/inbox/changed (AIoT contract section 7.6) and each successful connect only
+    // wake the inbox task, so they run on the MQTT worker without network or storage work.
+    if (!unified_mqtt_service.RegisterTopicRoute({
+            .topic = &rodakos::DeviceCloudConfig::mqtt_topic_inbox_changed,
+            .device_suffix = "/inbox/changed",
+            .handle = [](void*, const std::string& payload) { inbox_service.OnChangedSignal(payload); },
+        })) {
+        ESP_LOGE(TAG, "Inbox changed MQTT route was not registered");
+    }
+    if (!unified_mqtt_service.RegisterConnectedHook({
+            .handle = [](void*) { inbox_service.RequestSync(); },
+        })) {
+        ESP_LOGE(TAG, "Inbox MQTT connect hook was not registered");
+    }
     ESP_LOGI(TAG, "WebRTC display service ready - starts on MQTT display.stream.start");
 
 #ifdef RODAKOS_RELEASE_TESTS

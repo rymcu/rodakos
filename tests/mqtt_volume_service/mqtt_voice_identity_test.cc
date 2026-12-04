@@ -148,3 +148,24 @@ RODAK_TEST("MQTT reconnect publishes the current identity even when its snapshot
     RODAK_CHECK_EQ(LastStatus(), "applied");
     RODAK_CHECK_EQ(f.wake.identity_calls, 0u);
 }
+
+RODAK_TEST("MQTT desired identity report is remembered so the worker does not publish it again") {
+    IdentityFixture f;
+    const auto before = IdentityReports().size();
+    f.SendIdentity(R"({"revision":3,"name":"Example"})");
+    RODAK_CHECK(WaitUntil([&] { return IdentityReports().size() > before; }));
+    const auto after = IdentityReports().size();
+    auto report = Parse(IdentityReports().back());
+    RODAK_CHECK_EQ(Get(Get(report.get(), "voice_identity"), "revisionWatermark")->valueint, 3);
+    f.mqtt.Barrier();
+    f.mqtt.Barrier();
+    RODAK_CHECK_EQ(IdentityReports().size(), after);
+    f.SendIdentity(R"({"revision":"4"})");
+    RODAK_CHECK(WaitUntil([&] { return LastStatus() == "rejected"; }));
+    const auto rejected = IdentityReports().size();
+    f.mqtt.Barrier();
+    f.mqtt.Barrier();
+    RODAK_CHECK_EQ(IdentityReports().size(), rejected);
+    RODAK_CHECK_EQ(f.wake.identity_calls, 1u);
+    RODAK_CHECK_EQ(f.wake.rejected_identity_calls, 1u);
+}

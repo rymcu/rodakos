@@ -28,6 +28,10 @@ add_library(mqtt_volume_host STATIC
     ../light_service/host_driver.cc
     "${APP_MODEL}/third_party/cjson/cJSON.c"
     "${RODAK_MQTT_SERVICE_SOURCE}"
+    "${MAIN}/phone_os/mqtt_dispatch_handler.cc"
+    "${MAIN}/phone_os/mqtt_ota_appearance_handler.cc"
+    "${MAIN}/phone_os/mqtt_shadow_effects_handler.cc"
+    "${MAIN}/phone_os/mqtt_stream_handler.cc"
     "${MAIN}/phone_os/server_trust_route.cc"
     "${MAIN}/phone_os/mqtt_command_ledger.cc"
     "${MAIN}/phone_os/mqtt_volume_effect.cc"

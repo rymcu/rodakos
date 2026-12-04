@@ -3,12 +3,7 @@
 
 #include "phone_os/audio_output_service.h"
 #include "phone_os/realtime_voice_contract.h"
-#include "phone_os/ota_update_service.h"
 #include "phone_os/voice_wake_service.h"
-#include "phone_os/webrtc_camera_service.h"
-#include "phone_os/webrtc_display_service.h"
-#include "phone_os/appearance_service.h"
-#include "rodak_appearance_policy.h"
 
 #include <cJSON.h>
 #include <esp_app_desc.h>
@@ -21,7 +16,6 @@
 #include <esp_wifi.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
-#include <mbedtls/base64.h>
 
 #include <algorithm>
 #include <cctype>
@@ -38,14 +32,6 @@
 namespace rodakos {
 namespace {
 constexpr const char* TAG = "UnifiedMqtt";
-// Subscribed only when the server lists the topic: a broker whose ACL lacks it may drop the
-// whole connection on an unauthorized SUBSCRIBE. The device key must match, as for other topics.
-std::string InboxChangedTopic(const DeviceCloudConfig& config) {
-    const std::string expected = "devices/" + config.mqtt_device_key + "/inbox/changed";
-    return !config.mqtt_device_key.empty() && config.mqtt_topic_inbox_changed == expected
-               ? expected
-               : std::string();
-}
 constexpr int kTelemetryIntervalMs = 30 * 1000;
 constexpr int kConnectionRetryInitialMs = 2 * 1000;
 constexpr int kConnectionRetryMaxMs = 60 * 1000;
@@ -57,28 +43,6 @@ constexpr size_t kMaxCommandPublications = 8;
 constexpr size_t kMaxCommandPublicationPayloadBytes = 64 * 1024;
 constexpr size_t kMaxCommandPublicationBytes = 128 * 1024;
 constexpr size_t kMaxCommandPublicationTopicBytes = 512;
-
-bool HasUniqueJsonKeys(const cJSON* object) {
-    if (!cJSON_IsObject(object)) return false;
-    size_t count = 0;
-    for (const cJSON* item = object->child; item != nullptr; item = item->next)
-        if (++count > 256 || item->string == nullptr) return false;
-    for (const cJSON* item = object->child; item != nullptr; item = item->next)
-        for (const cJSON* next = item->next; next != nullptr; next = next->next)
-            if (std::strcmp(item->string, next->string) == 0) return false;
-    return true;
-}
-
-bool HasCommandJsonNul(const std::string& json) {
-    for (size_t i = 0; i < json.size(); ++i) {
-        if (json[i] == '\0') return true;
-        if (json[i] == '\\') {
-            if (json.compare(i, 6, "\\u0000") == 0) return true;
-            ++i;
-        }
-    }
-    return false;
-}
 
 cJSON* ParseCommandJson(const std::string& payload) {
     const char* end = nullptr;
@@ -98,84 +62,6 @@ std::string EncodeJson(cJSON* root) {
     std::string result(text);
     cJSON_free(text);
     return result;
-}
-
-bool ParseVoiceIdentityDesired(const cJSON* source, VoiceIdentityConfig& config,
-                                std::string& error) {
-    if (!HasUniqueJsonKeys(source)) {
-        error = "voice identity must be an object with unique fields";
-        return false;
-    }
-    config = DefaultVoiceIdentityConfig();
-    for (const auto& field : {std::pair<const char*, std::string*>{"name", &config.name},
-            {"wakeWord", &config.wake_word}, {"wakeCommand", &config.wake_command}}) {
-        const auto* value = cJSON_GetObjectItemCaseSensitive(source, field.first);
-        if (value == nullptr) continue;
-        if (!cJSON_IsString(value)) {
-            error = "voice identity text fields must be strings";
-            return false;
-        }
-        *field.second = value->valuestring;
-    }
-    const auto* mode = cJSON_GetObjectItemCaseSensitive(source, "mode");
-    if (mode != nullptr) {
-        if (!cJSON_IsString(mode) || (std::strcmp(mode->valuestring, "persistent") != 0 &&
-                                      std::strcmp(mode->valuestring, "temporary") != 0)) {
-            error = "voice identity mode is invalid";
-            return false;
-        }
-        if (std::strcmp(mode->valuestring, "temporary") == 0)
-            config.mode = VoiceIdentityApplyMode::kTemporary;
-    }
-    const auto* revision = cJSON_GetObjectItemCaseSensitive(source, "revision");
-    if (revision != nullptr) {
-        if (!cJSON_IsNumber(revision) || !std::isfinite(revision->valuedouble) ||
-            revision->valuedouble < 1 || revision->valuedouble > 4294967295.0 ||
-            std::floor(revision->valuedouble) != revision->valuedouble) {
-            error = "voice identity revision must be a positive uint32 integer";
-            return false;
-        }
-        config.revision = static_cast<uint32_t>(revision->valuedouble);
-    }
-    const auto* expiry = cJSON_GetObjectItemCaseSensitive(source, "expiresAtMs");
-    if (expiry != nullptr) {
-        if (!cJSON_IsNumber(expiry) || !std::isfinite(expiry->valuedouble) ||
-            expiry->valuedouble < 0 || expiry->valuedouble > 9007199254740991.0 ||
-            std::floor(expiry->valuedouble) != expiry->valuedouble) {
-            error = "voice identity expiry must be a safe Unix millisecond integer";
-            return false;
-        }
-        config.expires_at_ms = static_cast<int64_t>(expiry->valuedouble);
-    }
-    VoiceIdentityConfig normalized;
-    if (!NormalizeVoiceIdentityConfig(config, normalized, error)) return false;
-    config = std::move(normalized);
-    return true;
-}
-
-cJSON* BuildVoiceIdentityReport(const VoiceWakeState& state) {
-    const auto& identity = state.voice_identity;
-    cJSON* report = cJSON_CreateObject();
-    cJSON_AddStringToObject(report, "name", identity.name.c_str());
-    cJSON_AddStringToObject(report, "wakeWord", identity.wake_word.c_str());
-    cJSON_AddStringToObject(report, "wakeCommand", identity.wake_command.c_str());
-    cJSON_AddStringToObject(report, "mode",
-        identity.mode == VoiceIdentityApplyMode::kTemporary ? "temporary" : "persistent");
-    cJSON_AddNumberToObject(report, "revision", identity.revision);
-    if (identity.expires_at_ms > 0)
-        cJSON_AddNumberToObject(report, "expiresAtMs", identity.expires_at_ms);
-    cJSON_AddNumberToObject(report, "revisionWatermark", state.voice_identity_revision_watermark);
-    cJSON_AddBoolToObject(report, "activeConfirmed", state.voice_identity_active_confirmed);
-    cJSON_AddStringToObject(report, "status", state.voice_identity_status.c_str());
-    cJSON_AddStringToObject(report, "runtime", state.runtime_name.c_str());
-#if CONFIG_SR_MN_CN_MULTINET7_QUANT
-    cJSON_AddStringToObject(report, "model", "multinet7_cn");
-#else
-    cJSON_AddStringToObject(report, "model", "multinet5q8_cn");
-#endif
-    if (!state.voice_identity_error.empty())
-        cJSON_AddStringToObject(report, "error", state.voice_identity_error.c_str());
-    return report;
 }
 
 std::string BuildClientId(const std::string& device_key) {
@@ -311,102 +197,6 @@ bool HasUsableMqttConfig(const DeviceCloudConfig& config) {
             config.mqtt_broker_address == config.server_trust.tls_name);
 }
 
-bool ProjectAppearanceDesired(const cJSON* appearance, char* buffer, size_t capacity) {
-    const auto text = [&](const char* name) -> const char* {
-        const cJSON* item = cJSON_GetObjectItemCaseSensitive(appearance, name);
-        return cJSON_IsString(item) && item->valuestring != nullptr ? item->valuestring : nullptr;
-    };
-    const auto identifier = [](const char* value, bool allow_empty) {
-        if (value == nullptr) return false;
-        const size_t length = std::strlen(value);
-        if (length > 64 || (!allow_empty && length == 0)) return false;
-        for (size_t i = 0; i < length; ++i) {
-            const unsigned char ch = value[i];
-            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                  (ch >= '0' && ch <= '9') || ch == '_' || ch == '-')) return false;
-        }
-        return true;
-    };
-    const char* deployment = text("deploymentId");
-    const char* release = text("releaseId");
-    const char* key = text("keyId");
-    const char* mode = text("mode");
-    const cJSON* revision = cJSON_GetObjectItemCaseSensitive(appearance, "revision");
-    if (!identifier(deployment, false) || !identifier(release, true) || !identifier(key, false) ||
-        mode == nullptr || (std::strcmp(mode, "custom") != 0 && std::strcmp(mode, "builtin") != 0) ||
-        !cJSON_IsNumber(revision) || !std::isfinite(revision->valuedouble) ||
-        std::floor(revision->valuedouble) != revision->valuedouble ||
-        revision->valuedouble < 1 || revision->valuedouble > 0xffffffffu) return false;
-    const int length = std::snprintf(buffer, capacity,
-        "{\"deploymentId\":\"%s\",\"releaseId\":\"%s\",\"keyId\":\"%s\",\"mode\":\"%s\",\"revision\":%u}",
-        deployment, release, key, mode, static_cast<unsigned>(revision->valuedouble));
-    return length > 0 && static_cast<size_t>(length) < capacity;
-}
-
-const char* PeerMessageTypeName(esp_peer_msg_type_t type) {
-    switch (type) {
-        case ESP_PEER_MSG_TYPE_SDP:
-            return "sdp";
-        case ESP_PEER_MSG_TYPE_CANDIDATE:
-            return "candidate";
-        default:
-            return "unknown";
-    }
-}
-
-const char* PeerStateName(esp_peer_state_t state) {
-    switch (state) {
-        case ESP_PEER_STATE_NEW_CONNECTION:
-            return "new";
-        case ESP_PEER_STATE_CONNECTING:
-            return "connecting";
-        case ESP_PEER_STATE_CONNECTED:
-            return "connected";
-        case ESP_PEER_STATE_DATA_CHANNEL_CONNECTED:
-            return "data-channel-connected";
-        case ESP_PEER_STATE_DISCONNECTED:
-        case ESP_PEER_STATE_DATA_CHANNEL_DISCONNECTED:
-            return "disconnected";
-        case ESP_PEER_STATE_CONNECT_FAILED:
-            return "failed";
-        case ESP_PEER_STATE_CLOSED:
-        case ESP_PEER_STATE_DATA_CHANNEL_CLOSED:
-            return "closed";
-        default:
-            return "unknown";
-    }
-}
-
-std::string EncodeBase64(const uint8_t* data, size_t size) {
-    if (data == nullptr || size == 0) {
-        return {};
-    }
-    // Mbed TLS includes the trailing NUL in the required destination capacity.
-    std::string encoded(((size + 2) / 3) * 4 + 1, '\0');
-    size_t output_size = 0;
-    if (mbedtls_base64_encode(reinterpret_cast<unsigned char*>(encoded.data()), encoded.size(),
-                              &output_size, data, size) != 0) {
-        return {};
-    }
-    encoded.resize(output_size);
-    return encoded;
-}
-
-std::vector<uint8_t> DecodeBase64(const char* data) {
-    if (data == nullptr || *data == '\0') {
-        return {};
-    }
-    const size_t input_size = std::strlen(data);
-    std::vector<uint8_t> decoded((input_size / 4) * 3 + 3);
-    size_t output_size = 0;
-    if (mbedtls_base64_decode(decoded.data(), decoded.size(), &output_size,
-                              reinterpret_cast<const unsigned char*>(data), input_size) != 0) {
-        return {};
-    }
-    decoded.resize(output_size);
-    return decoded;
-}
-
 void DelayWhileStarted(const std::atomic<bool>& started, int delay_ms) {
     int remaining_ms = delay_ms;
     while (started.load() && remaining_ms > 0) {
@@ -441,17 +231,31 @@ UnifiedMqttService::UnifiedMqttService(DeviceCloudConfigService& config_service,
                                        BatteryStateProvider* battery_provider,
                                        LightService* light_service)
     : config_service_(config_service),
-      ota_update_(ota_update),
-      audio_output_(audio_output),
-      volume_effect_(audio_output),
-      light_effect_(light_service),
-      battery_provider_(battery_provider),
-      light_service_(light_service) {
+      shadow_effects_(audio_output, battery_provider, light_service),
+      ota_appearance_(ota_update, mqtt_mutex_),
+      stream_(*this, mqtt_mutex_) {
     publish_ack_semaphore_ = xSemaphoreCreateBinaryStatic(&publish_ack_semaphore_storage_);
+    dispatch_.AddCommand(PingCommandRoute());
+    dispatch_.AddCommand(voice_announce_command_.Route());
+}
+
+bool UnifiedMqttService::RegisterTopicRoute(const MqttTopicRoute& route) {
+    std::lock_guard<std::recursive_mutex> lifecycle_lock(lifecycle_mutex_);
+    return dispatch_.AddTopic(route);
+}
+
+bool UnifiedMqttService::RegisterCommandRoute(const MqttCommandRoute& route) {
+    std::lock_guard<std::recursive_mutex> lifecycle_lock(lifecycle_mutex_);
+    return dispatch_.AddCommand(route);
+}
+
+bool UnifiedMqttService::RegisterConnectedHook(const MqttConnectedHook& hook) {
+    std::lock_guard<std::recursive_mutex> lifecycle_lock(lifecycle_mutex_);
+    return dispatch_.AddConnected(hook);
 }
 
 void UnifiedMqttService::BindOtaProgressPublisher() {
-    ota_update_.SetProgressPublisher([this](const std::string& payload, bool wait_for_ack) {
+    ota_appearance_.BindProgressPublisher([this](const std::string& payload, bool wait_for_ack) {
         const std::string topic = CopyTopic(&DeviceCloudConfig::mqtt_topic_ota_progress);
         return wait_for_ack ? PublishWithAck(topic, payload) : Publish(topic, payload);
     });
@@ -468,6 +272,8 @@ bool UnifiedMqttService::Start() {
     if (!started_.compare_exchange_strong(expected, true)) {
         return true;
     }
+    // The worker and SDK callbacks read the table without a lock from here on.
+    dispatch_.Seal();
     message_queue_ = xQueueCreate(8, sizeof(PendingMessage*));
     worker_running_.store(true);
     if (message_queue_ == nullptr ||
@@ -528,8 +334,8 @@ void UnifiedMqttService::Stop() {
     }
     // Revoke command and input admission before waiting for a Start/Stop that
     // may already own the resource operation lock.
-    CleanupRevokedStreams();
-    ota_update_.SetProgressPublisher({});
+    stream_.CleanupRevokedStreams();
+    ota_appearance_.UnbindProgressPublisher();
     if (telemetry_timer != nullptr) {
         DeleteTimerAndWait(telemetry_timer);
     }
@@ -551,7 +357,7 @@ void UnifiedMqttService::Stop() {
     connecting_.store(false);
     reset_scheduled_.store(false);
     telemetry_pending_.store(false);
-    last_voice_identity_report_.clear();
+    shadow_effects_.ForgetIdentityReport();
     connected_pending_ = false;
     pending_credential_config_.reset();
     client_replacement_retry_at_ms_ = 0;
@@ -673,7 +479,7 @@ void UnifiedMqttService::WorkerLoop() {
             vTaskDelay(pdMS_TO_TICKS(kBackgroundTaskPollMs));
             continue;
         }
-        CleanupRevokedStreams();
+        stream_.CleanupRevokedStreams();
         MaybeScheduleTransportRecovery();
         if (reset_scheduled_.load() && !ShouldDeferCredentialRefresh()) {
             RefreshCredentials();
@@ -689,16 +495,14 @@ void UnifiedMqttService::WorkerLoop() {
         }
         uint32_t generation = 0;
         bool connected_work = false;
-        ControlGateTiming control_timing;
+        MqttStreamHandler::ControlGateTiming control_timing;
         bool log_control_timing = false;
         {
             std::lock_guard<std::mutex> lock(mqtt_mutex_);
             connected_work = connected_pending_;
             generation = connected_pending_generation_;
             connected_pending_ = false;
-            log_control_timing = control_gate_timing_pending_;
-            control_timing = control_gate_timing_;
-            control_gate_timing_pending_ = false;
+            log_control_timing = stream_.TakeControlGateTimingLocked(control_timing);
         }
         if (log_control_timing) {
             ESP_LOGW(TAG, "control gate slow: callback=%" PRIu64 " lease=%" PRIu64
@@ -715,15 +519,11 @@ void UnifiedMqttService::WorkerLoop() {
         }
         if (telemetry_pending_.exchange(false) && started_.load()) {
             PublishTelemetry();
-            if (appearance_ != nullptr) appearance_->OnNetworkReady();
+            ota_appearance_.OnTelemetryPublished();
         }
-        if (appearance_report_pending_.exchange(false) && connected_.load()) PublishShadowReport();
+        if (ota_appearance_.TakeReportPending() && connected_.load()) PublishShadowReport();
         PublishChangedVoiceIdentity();
-        if (appearance_ == nullptr || !appearance_->IsBusy()) {
-            std::string deferred;
-            { std::lock_guard<std::mutex> lock(mqtt_mutex_); deferred.swap(deferred_ota_payload_); }
-            if (!deferred.empty()) ota_update_.HandleNotification(deferred);
-        }
+        ota_appearance_.RunDeferredOta();
         PendingMessage* raw = nullptr;
         if (xQueueReceive(message_queue_, &raw, pdMS_TO_TICKS(kBackgroundTaskPollMs)) == pdTRUE) {
             std::unique_ptr<PendingMessage> message(raw);
@@ -953,7 +753,7 @@ bool UnifiedMqttService::RetireClientForRefresh() {
              static_cast<unsigned>(retired->generation));
     // External Stop also joins stream peers before taking client_api_mutex_.
     // Holding that lock here would deadlock its teardown against a peer callback.
-    CleanupRevokedStreams();
+    stream_.CleanupRevokedStreams();
     return DestroyClient(std::move(retired));
 }
 
@@ -1014,8 +814,9 @@ void UnifiedMqttService::RetryClientReplacement() {
 }
 
 bool UnifiedMqttService::ShouldDeferCredentialRefresh() {
-    const bool voice_active = voice_wake_ != nullptr &&
-                              voice_wake_->GetState().status ==
+    VoiceWakeService* const voice_wake = shadow_effects_.voice_wake();
+    const bool voice_active = voice_wake != nullptr &&
+                              voice_wake->GetState().status ==
                                   VoiceWakeStatus::kAssistantActive;
     if (voice_active && !credential_refresh_deferred_for_voice_) {
         ESP_LOGI(TAG, "MQTT recovery deferred until the active voice session finishes");
@@ -1236,19 +1037,13 @@ void UnifiedMqttService::AdvanceConnectionEpochLocked() {
     effect_receipts_.clear();
     command_publications_.clear();
     command_publication_bytes_ = 0;
-    camera_closed_lease_.reset();
-    display_closed_lease_.reset();
-    if (camera_lease_ != nullptr) camera_lease_->Revoke();
-    if (display_lease_ != nullptr) display_lease_->Revoke();
-    stream_cleanup_pending_ = camera_lease_ != nullptr || display_lease_ != nullptr;
+    stream_.OnConnectionEpochAdvancedLocked();
 }
 
 void UnifiedMqttService::ResetEffectAuthorityLocked() {
-    volume_effect_.ResetAuthority();
-    light_effect_.ResetAuthority();
+    shadow_effects_.ResetAuthorityLocked();
     command_ledger_.ResetAuthority();
-    camera_closed_lease_.reset();
-    display_closed_lease_.reset();
+    stream_.ForgetClosedStreamsLocked();
 }
 
 bool UnifiedMqttService::IsCommandContextCurrentLocked(
@@ -1258,84 +1053,23 @@ bool UnifiedMqttService::IsCommandContextCurrentLocked(
            connection_epoch_ == context.connection_epoch;
 }
 
-bool UnifiedMqttService::IsStreamPublicationCurrentLocked(
-    const StreamLeasePtr& lease, bool terminal, bool display) const {
-    if (lease == nullptr) return true;
-    if (!started_.load() || !connected_.load() || !effect_authority_active_ ||
-        client_ == nullptr || lease->client_generation != client_generation_ ||
-        lease->connection_epoch != connection_epoch_) return false;
-    if (terminal) {
-        return lease->instance_nonce == (display ? display_latest_nonce_ : camera_latest_nonce_);
-    }
-    return lease->IsActive() && lease == (display ? display_lease_ : camera_lease_);
-}
-
-void UnifiedMqttService::RevokeStreamLease(const StreamLeasePtr& lease) {
-    if (lease == nullptr) return;
-    lease->Revoke();
-    std::lock_guard<std::mutex> lock(mqtt_mutex_);
-    if (lease == camera_lease_ || lease == display_lease_) stream_cleanup_pending_ = true;
-}
-
-StreamLeasePtr UnifiedMqttService::FindClosedStreamLocked(
-    bool display, const std::string& session_id, const std::string& start_command_no) const {
-    const auto& closed = display ? display_closed_lease_ : camera_closed_lease_;
-    if (!started_.load() || !connected_.load() || !effect_authority_active_ || client_ == nullptr ||
-        closed == nullptr || (display ? display_lease_ : camera_lease_) != nullptr ||
-        !closed->WasStartAccepted() || closed->IsActive() || start_command_no.empty() ||
-        closed->session_id != session_id || closed->start_command_no != start_command_no ||
-        closed->client_generation != client_generation_ || closed->connection_epoch != connection_epoch_ ||
-        closed->instance_nonce != (display ? display_latest_nonce_ : camera_latest_nonce_)) return {};
-    return closed;
-}
-
-void UnifiedMqttService::CleanupRevokedStreams() {
-    {
-        std::lock_guard<std::mutex> lock(mqtt_mutex_);
-        if (!stream_cleanup_pending_) return;
-    }
-    std::lock_guard<std::mutex> operation_lock(stream_operation_mutex_);
-    CleanupRevokedStreamsLocked();
-}
-
-void UnifiedMqttService::CleanupRevokedStreamsLocked() {
-    // The operation lock keeps an old instance's Stop from reaching a newly
-    // started peer. Never hold mqtt_mutex_ while Stop joins peer callbacks.
-    for (const bool display : {false, true}) {
-        StreamLeasePtr lease;
-        {
-            std::lock_guard<std::mutex> lock(mqtt_mutex_);
-            const auto& current = display ? display_lease_ : camera_lease_;
-            if (current != nullptr && !current->IsActive()) lease = current;
-        }
-        if (lease == nullptr) continue;
-        bool stop_completed = false;
-        if (display) {
-            if (web_rtc_display_service_ != nullptr) {
-                web_rtc_display_service_->Stop();
-                stop_completed = true;
-            }
-        } else if (web_rtc_camera_service_ != nullptr) {
-            web_rtc_camera_service_->Stop();
-            stop_completed = true;
-        }
-        std::lock_guard<std::mutex> lock(mqtt_mutex_);
-        auto& current = display ? display_lease_ : camera_lease_;
-        if (current == lease) {
-            // Only the completed native join is evidence; revocation/terminal
-            // callbacks alone cannot make a delayed Stop successful.
-            if (stop_completed && lease->WasStartAccepted() && started_.load() && connected_.load() &&
-                effect_authority_active_ && client_ != nullptr && lease->client_generation == client_generation_ &&
-                lease->connection_epoch == connection_epoch_ &&
-                lease->instance_nonce == (display ? display_latest_nonce_ : camera_latest_nonce_)) {
-                (display ? display_closed_lease_ : camera_closed_lease_) = lease;
-            }
-            current.reset();
+bool UnifiedMqttService::IsBindingReplayCurrentLocked(MqttCommandLedger::Ticket ticket,
+                                                      uint32_t binding_epoch) const {
+    // The ledger holds at most kCapacity entries, so every binding-scoped result it can still
+    // replay is among the last kCapacity such completions recorded here.
+    for (const auto& scope : binding_replay_scopes_) {
+        if (scope.ticket.authority == ticket.authority && scope.ticket.sequence == ticket.sequence) {
+            return binding_epoch != 0 && scope.binding_epoch == binding_epoch;
         }
     }
-    std::lock_guard<std::mutex> lock(mqtt_mutex_);
-    stream_cleanup_pending_ = (camera_lease_ != nullptr && !camera_lease_->IsActive()) ||
-                              (display_lease_ != nullptr && !display_lease_->IsActive());
+    return false;
+}
+
+bool UnifiedMqttService::IsStreamScopeCurrentLocked(uint32_t client_generation,
+                                                    uint64_t connection_epoch) const {
+    return started_.load() && connected_.load() && effect_authority_active_ &&
+           client_ != nullptr && client_generation == client_generation_ &&
+           connection_epoch == connection_epoch_;
 }
 
 bool UnifiedMqttService::SchedulePublicationEventLocked() {
@@ -1383,7 +1117,7 @@ bool UnifiedMqttService::QueueCommandPublication(const CommandPublishContext& co
     std::lock_guard<std::mutex> api_lock(client_api_mutex_);
     std::lock_guard<std::mutex> lock(mqtt_mutex_);
     if (!IsCommandContextCurrentLocked(context) ||
-        !IsStreamPublicationCurrentLocked(stream_lease, terminal_stream_event, display_stream)) {
+        !stream_.IsStreamPublicationCurrentLocked(stream_lease, terminal_stream_event, display_stream)) {
         ESP_LOGW(TAG, "Dropping command output: original MQTT connection is no longer current");
         return false;
     }
@@ -1425,7 +1159,7 @@ void UnifiedMqttService::DrainCommandPublications(esp_mqtt_client_handle_t event
             command_publication_bytes_ -= publication.payload.size();
             if (publication.context.client_generation != client_generation_ ||
                 publication.context.connection_epoch != connection_epoch_ ||
-                !IsStreamPublicationCurrentLocked(publication.stream_lease,
+                !stream_.IsStreamPublicationCurrentLocked(publication.stream_lease,
                     publication.terminal_stream_event, publication.display_stream)) continue;
         }
         // This admission may finish on the original client after Stop revokes
@@ -1659,10 +1393,9 @@ void UnifiedMqttService::OnConnected(uint32_t generation) {
     auto* service = this;
     if (service != nullptr && service->IsCurrentClientGeneration(generation)) {
         service->SubscribeTopics();
-        if (service->connected_handler_) service->connected_handler_();
+        for (const auto& hook : service->dispatch_.connected_hooks()) hook.handle(hook.context);
         if (service->IsCurrentClientGeneration(generation)) {
-            service->ota_update_.OnNetworkReady();
-            if (service->appearance_ != nullptr) service->appearance_->OnNetworkReady();
+            service->ota_appearance_.OnConnected();
             service->PublishTelemetry();
             service->PublishShadowReport();
         }
@@ -1684,20 +1417,21 @@ void UnifiedMqttService::OnConnected(uint32_t generation) {
 void UnifiedMqttService::SubscribeTopics() {
     std::lock_guard<std::mutex> api_lock(client_api_mutex_);
     esp_mqtt_client_handle_t client = nullptr;
-    std::array<std::string, 5> topics;
+    std::array<std::string, 4 + MqttDispatchTable::kMaxTopicRoutes> topics;
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
         if (!started_.load() || client_ == nullptr) {
             return;
         }
         client = client_;
-        topics = {
-            config_.mqtt_topic_shadow_desired,
-            config_.mqtt_topic_ota_notify,
-            config_.mqtt_topic_commands,
-            config_.mqtt_topic_pc_status,
-            inbox_changed_handler_ ? InboxChangedTopic(config_) : std::string(),
-        };
+        topics[0] = config_.mqtt_topic_shadow_desired;
+        topics[1] = config_.mqtt_topic_ota_notify;
+        topics[2] = config_.mqtt_topic_commands;
+        topics[3] = config_.mqtt_topic_pc_status;
+        size_t next = 4;
+        for (const auto& route : dispatch_.topic_routes()) {
+            topics[next++] = MqttDispatchTable::SubscriptionTopic(config_, route);
+        }
     }
     for (const std::string& topic : topics) {
         if (!topic.empty() && esp_mqtt_client_subscribe(client, topic.c_str(), 0) < 0) {
@@ -1713,18 +1447,15 @@ void UnifiedMqttService::HandleMessage(const std::string& topic,
     const std::string shadow_topic = CopyTopic(&DeviceCloudConfig::mqtt_topic_shadow_desired);
     const std::string commands_topic = CopyTopic(&DeviceCloudConfig::mqtt_topic_commands);
     const std::string pc_status_topic = CopyTopic(&DeviceCloudConfig::mqtt_topic_pc_status);
-    const std::string inbox_topic = CopyTopic(&DeviceCloudConfig::mqtt_topic_inbox_changed);
-    if (inbox_changed_handler_ && !inbox_topic.empty() && topic == inbox_topic) {
-        inbox_changed_handler_(payload);
-        return;
-    }
-    if (topic == ota_topic) {
-        if (appearance_ != nullptr && appearance_->IsBusy()) {
-            std::lock_guard<std::mutex> lock(mqtt_mutex_);
-            deferred_ota_payload_ = payload;
+    for (const auto& route : dispatch_.topic_routes()) {
+        const std::string route_topic = CopyTopic(route.topic);
+        if (!route_topic.empty() && topic == route_topic) {
+            route.handle(route.context, payload);
             return;
         }
-        ota_update_.HandleNotification(payload);
+    }
+    if (topic == ota_topic) {
+        ota_appearance_.HandleOtaNotification(payload);
         return;
     }
     if (topic == shadow_topic) {
@@ -1732,7 +1463,7 @@ void UnifiedMqttService::HandleMessage(const std::string& topic,
         return;
     }
     if (topic == pc_status_topic) {
-        HandlePcStatus(payload);
+        MqttStreamHandler::HandlePcStatus(payload);
         return;
     }
     std::string command_no;
@@ -1744,88 +1475,19 @@ void UnifiedMqttService::HandleMessage(const std::string& topic,
 
 void UnifiedMqttService::ApplyDesiredShadow(const std::string& payload,
                                            uint32_t generation, uint64_t connection_epoch) {
-    if (payload.size() > 256 * 1024 || !IsBoundedRealtimeVoiceControlJson(payload, 16)) return;
-    cJSON* root = cJSON_ParseWithLengthOpts(payload.c_str(), payload.size() + 1, nullptr, true);
-    if (!HasUniqueJsonKeys(root)) {
-        cJSON_Delete(root);
-        return;
-    }
-    const cJSON* meta = cJSON_GetObjectItemCaseSensitive(root, "_meta");
-    if (meta != nullptr && !HasUniqueJsonKeys(meta)) {
-        cJSON_Delete(root);
-        return;
-    }
-    const cJSON* correlation = cJSON_GetObjectItemCaseSensitive(meta, "rodak/deviceEffect");
-    const cJSON* schema = cJSON_GetObjectItemCaseSensitive(correlation, "schema");
-    const bool correlated = correlation != nullptr || (meta != nullptr && !cJSON_IsObject(meta));
+    MqttShadowEffectsHandler::DesiredFrame frame;
+    if (!MqttShadowEffectsHandler::ParseDesired(payload, frame)) return;
     std::string receipt;
-    bool volume_handled = false;
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
         if (!started_.load() || !connected_.load() || !effect_authority_active_ || client_ == nullptr ||
             client_generation_ != generation || connection_epoch_ != connection_epoch) {
-            cJSON_Delete(root);
             return;
         }
-        // A correlated frame grants only its named effect; old desired fields cannot
-        // fall through into another domain, even when the metadata is malformed.
-        if (!correlated) {
-            volume_effect_.Handle(payload, config_.mqtt_device_key, volume_handled);
-            light_effect_.Handle(payload, config_.mqtt_device_key);
-        } else if (cJSON_IsString(schema) && schema->valuestring != nullptr) {
-            if (std::strcmp(schema->valuestring, "rodak.mqtt-volume-effect.v1") == 0)
-                receipt = volume_effect_.Handle(payload, config_.mqtt_device_key, volume_handled);
-            else if (std::strcmp(schema->valuestring, "rodak.mqtt-light-effect.v1") == 0)
-                receipt = light_effect_.Handle(payload, config_.mqtt_device_key);
-        }
+        receipt = shadow_effects_.ApplyEffectsLocked(frame, payload, config_.mqtt_device_key);
     }
     if (!receipt.empty()) QueueEffectReceipt(receipt, generation, connection_epoch);
-    if (correlated) {
-        PublishShadowReport();
-        cJSON_Delete(root);
-        return;
-    }
-    cJSON* desired = cJSON_GetObjectItemCaseSensitive(root, "desired");
-    if (!cJSON_IsObject(desired)) {
-        cJSON* state = cJSON_GetObjectItemCaseSensitive(root, "state");
-        desired = cJSON_IsObject(state)
-                      ? cJSON_GetObjectItemCaseSensitive(state, "desired")
-                      : nullptr;
-    }
-    cJSON* volume = cJSON_IsObject(desired)
-                        ? cJSON_GetObjectItemCaseSensitive(desired, "volume")
-                        : nullptr;
-    cJSON* appearance = cJSON_IsObject(desired)
-                            ? cJSON_GetObjectItemCaseSensitive(desired, "appearance") : nullptr;
-    if (cJSON_IsObject(appearance) && appearance_ != nullptr) {
-        char encoded_appearance[384] = {};
-        if (ProjectAppearanceDesired(appearance, encoded_appearance, sizeof(encoded_appearance))) {
-            appearance_->ApplyDesiredJson(encoded_appearance);
-        }
-    }
-    cJSON* light = cJSON_IsObject(desired)
-                       ? cJSON_GetObjectItemCaseSensitive(desired, "light")
-                       : nullptr;
-    cJSON* voice_identity = cJSON_IsObject(desired)
-                                ? cJSON_GetObjectItemCaseSensitive(desired, "voice_identity")
-                                : nullptr;
-    bool voice_identity_changed = false;
-    if (voice_identity != nullptr && voice_wake_ != nullptr) {
-        VoiceIdentityConfig config;
-        std::string error;
-        if (!ParseVoiceIdentityDesired(voice_identity, config, error)) {
-            voice_wake_->RejectVoiceIdentity(error);
-        } else {
-            voice_identity_changed = voice_wake_->ApplyVoiceIdentity(config, error);
-        }
-        if (!voice_identity_changed) {
-            ESP_LOGW(TAG, "Rejected desired voice identity: %s", error.c_str());
-        }
-    }
-    if (cJSON_IsNumber(volume) || cJSON_IsObject(light) || voice_identity != nullptr || cJSON_IsObject(appearance)) {
-        PublishShadowReport();
-    }
-    cJSON_Delete(root);
+    if (shadow_effects_.ApplyDesiredDomains(frame, ota_appearance_)) PublishShadowReport();
 }
 
 void UnifiedMqttService::ReconnectAfterCredentialChange() {
@@ -1836,66 +1498,6 @@ void UnifiedMqttService::ReconnectAfterCredentialChange() {
         return;
     }
     StartConnectionAsync();
-}
-
-void UnifiedMqttService::HandlePcStatus(const std::string& payload) {
-    cJSON* root = cJSON_Parse(payload.c_str());
-    if (!cJSON_IsObject(root)) {
-        ESP_LOGW(TAG, "Ignoring invalid PC status payload");
-        cJSON_Delete(root);
-        return;
-    }
-    const cJSON* host = cJSON_GetObjectItemCaseSensitive(root, "host");
-    const cJSON* cpu = cJSON_GetObjectItemCaseSensitive(root, "cpu");
-    const cJSON* memory = cJSON_GetObjectItemCaseSensitive(root, "memory");
-    const cJSON* host_name = cJSON_IsObject(host)
-                                 ? cJSON_GetObjectItemCaseSensitive(host, "name")
-                                 : nullptr;
-    const cJSON* cpu_usage = cJSON_IsObject(cpu)
-                                 ? cJSON_GetObjectItemCaseSensitive(cpu, "usagePercent")
-                                 : nullptr;
-    const cJSON* memory_usage = cJSON_IsObject(memory)
-                                    ? cJSON_GetObjectItemCaseSensitive(memory, "usagePercent")
-                                    : nullptr;
-    ESP_LOGI(TAG, "PC status received: host=%s cpu=%.1f%% memory=%.1f%%",
-             cJSON_IsString(host_name) && host_name->valuestring != nullptr
-                 ? host_name->valuestring
-                 : "unknown",
-             cJSON_IsNumber(cpu_usage) ? cpu_usage->valuedouble : -1.0,
-             cJSON_IsNumber(memory_usage) ? memory_usage->valuedouble : -1.0);
-    cJSON_Delete(root);
-}
-
-void UnifiedMqttService::StopWebRtcCameraStream() {
-    {
-        std::lock_guard<std::mutex> lock(mqtt_mutex_);
-        if (camera_lease_ != nullptr) {
-            camera_lease_->Revoke();
-            stream_cleanup_pending_ = true;
-        }
-    }
-    std::lock_guard<std::mutex> operation_lock(stream_operation_mutex_);
-    {
-        std::lock_guard<std::mutex> lock(mqtt_mutex_);
-        if (camera_lease_ != nullptr) camera_lease_->Revoke();
-    }
-    CleanupRevokedStreamsLocked();
-}
-
-void UnifiedMqttService::StopWebRtcDisplayStream() {
-    {
-        std::lock_guard<std::mutex> lock(mqtt_mutex_);
-        if (display_lease_ != nullptr) {
-            display_lease_->Revoke();
-            stream_cleanup_pending_ = true;
-        }
-    }
-    std::lock_guard<std::mutex> operation_lock(stream_operation_mutex_);
-    {
-        std::lock_guard<std::mutex> lock(mqtt_mutex_);
-        if (display_lease_ != nullptr) display_lease_->Revoke();
-    }
-    CleanupRevokedStreamsLocked();
 }
 
 void UnifiedMqttService::HandleCommand(const std::string& command_no,
@@ -1915,51 +1517,35 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
         command = "ping";
     }
 
-    const bool camera_command = command == "camera.stream.start" ||
-        command == "camera.stream.stop" || command == "camera.stream.signal";
-    const bool display_command = command == "display.stream.start" ||
-        command == "display.stream.stop" || command == "display.stream.signal";
-    const bool stream_stop = command == "camera.stream.stop" || command == "display.stream.stop";
-    const cJSON* start_command_json = cJSON_GetObjectItemCaseSensitive(request, "startCommandNo");
-    const bool exact_stop = stream_stop && start_command_json != nullptr;
-    const std::string stop_start_command = cJSON_IsString(start_command_json) && start_command_json->valuestring != nullptr
-        ? start_command_json->valuestring : std::string();
-    const cJSON* session_json = cJSON_GetObjectItemCaseSensitive(request, "sessionId");
-    const std::string session_id = cJSON_IsString(session_json) && session_json->valuestring != nullptr
-        ? session_json->valuestring : std::string();
-    std::unique_lock<std::mutex> operation_lock(stream_operation_mutex_, std::defer_lock);
-    if (camera_command || display_command) {
-        operation_lock.lock();
-        CleanupRevokedStreamsLocked();
-    }
+    const MqttStreamHandler::Request stream_request = MqttStreamHandler::ParseRequest(command, request);
+    const MqttCommandRoute* route = stream_request.stream ? nullptr : dispatch_.FindCommand(command);
+    std::unique_lock<std::mutex> operation_lock = stream_.BeginCommand(stream_request);
     MqttCommandLedger::Admission admission;
+    uint32_t binding_epoch = 0;
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
         if (!IsCommandContextCurrentLocked(context) || !effect_authority_active_) {
             cJSON_Delete(request);
             return;
         }
+        // config_ is replaced only when a client attaches, which also advances the epoch the
+        // context was just matched against. Its stamp was derived with the identity it attached,
+        // so this is the binding that authenticated the command.
+        binding_epoch = config_.binding_epoch;
         admission = command_ledger_.Begin(command_no, payload);
+        // The ledger survives a same-identity rebind; an announce result replays only to the
+        // binding that admitted it. Byte collisions keep the ledger's own result.
+        if (route != nullptr && route->binding_scoped_replay &&
+            admission.disposition == MqttCommandLedger::Disposition::kReplay &&
+            !IsBindingReplayCurrentLocked(admission.ticket, binding_epoch)) {
+            admission.acknowledgement =
+                "{\"status\":\"error\",\"errorCode\":\"command_result_unavailable\"}";
+        }
     }
     if (admission.disposition != MqttCommandLedger::Disposition::kExecute) {
-        if (exact_stop && admission.disposition == MqttCommandLedger::Disposition::kReplay) {
-            cJSON* cached = cJSON_Parse(admission.acknowledgement.c_str());
-            const cJSON* status = cJSON_GetObjectItemCaseSensitive(cached, "status");
-            if (cJSON_IsString(status) && std::strcmp(status->valuestring, "ok") == 0) {
-                std::lock_guard<std::mutex> lock(mqtt_mutex_);
-                const auto closed = FindClosedStreamLocked(display_command, session_id, stop_start_command);
-                const auto& scope = admission.completion_scope;
-                if (!IsCommandContextCurrentLocked(context) || closed == nullptr ||
-                    scope.client_generation != context.client_generation ||
-                    scope.connection_epoch != context.connection_epoch ||
-                    scope.stream_instance_nonce != closed->instance_nonce) {
-                    // Keep the frozen ledger result; an old success cannot be
-                    // reissued as current-scope completion of another instance.
-                    admission.acknowledgement = std::string("{\"status\":\"error\",\"errorCode\":\"") +
-                        (display_command ? "display" : "camera") + "_stream_not_found\"}";
-                }
-            }
-            cJSON_Delete(cached);
+        if (stream_request.exact_stop && admission.disposition == MqttCommandLedger::Disposition::kReplay) {
+            stream_.ScopeExactStopReplay(stream_request, context, admission.completion_scope,
+                                         admission.acknowledgement);
         }
         cJSON_Delete(request);
         if (operation_lock.owns_lock()) operation_lock.unlock();
@@ -1974,252 +1560,18 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
     MqttCommandLedger::CompletionScope completion_scope;
     std::string error_code;
     cJSON* result = cJSON_CreateObject();
-    if (camera_command || display_command) {
+    if (stream_request.stream) {
         handled = true;
-        const bool display = display_command;
-        const std::string prefix = display ? "display" : "camera";
-        bool admitted = false;
-        {
-            std::lock_guard<std::mutex> lock(mqtt_mutex_);
-            admitted = IsCommandContextCurrentLocked(context) && effect_authority_active_;
-        }
-        if (!admitted) {
-            error_code = "command_scope_expired";
-        } else if (display ? web_rtc_display_service_ == nullptr : web_rtc_camera_service_ == nullptr) {
-            error_code = prefix + "_stream_unavailable";
-        } else if (!cJSON_IsObject(request)) {
-            error_code = "invalid_payload";
-        } else if (!HasUniqueJsonKeys(request) || HasCommandJsonNul(payload)) {
-            error_code = "invalid_payload";
-        } else if (session_id.empty()) {
-            error_code = "missing_session_id";
-        } else if (exact_stop && (stop_start_command.empty() ||
-                   stop_start_command.size() > MqttCommandLedger::kMaxCommandNoBytes)) {
-            error_code = "invalid_start_command_no";
-        } else if (command == prefix + ".stream.start") {
-            StreamLeasePtr lease;
-            {
-                std::lock_guard<std::mutex> lock(mqtt_mutex_);
-                if (!IsCommandContextCurrentLocked(context) || !effect_authority_active_) {
-                    error_code = "command_scope_expired";
-                } else if (camera_lease_ != nullptr || display_lease_ != nullptr) {
-                    error_code = prefix + "_stream_busy";
-                } else if (next_stream_instance_nonce_ == std::numeric_limits<uint64_t>::max()) {
-                    error_code = "stream_instance_capacity_exceeded";
-                } else {
-                    ++next_stream_instance_nonce_;
-                    lease = std::make_shared<StreamLease>(context.client_generation,
-                        context.connection_epoch, next_stream_instance_nonce_, session_id, command_no);
-                    (display ? display_lease_ : camera_lease_) = lease;
-                    (display ? display_latest_nonce_ : camera_latest_nonce_) = lease->instance_nonce;
-                    (display ? display_closed_lease_ : camera_closed_lease_).reset();
-                }
-            }
-            if (lease != nullptr) {
-                auto publish_signal = [this, context, lease, display](const char* event,
-                    const char* type, const uint8_t* data, size_t size, bool terminal = false) {
-                    cJSON* signal = cJSON_CreateObject();
-                    cJSON_AddStringToObject(signal, "status", "ok");
-                    cJSON* result = cJSON_CreateObject();
-                    cJSON* stream = cJSON_CreateObject();
-                    cJSON_AddStringToObject(stream, "sessionId", lease->session_id.c_str());
-                    cJSON_AddStringToObject(stream, "event", event);
-                    if (type != nullptr) cJSON_AddStringToObject(stream, "type", type);
-                    if (data != nullptr && size > 0) {
-                        const std::string encoded = EncodeBase64(data, size);
-                        if (!encoded.empty()) cJSON_AddStringToObject(stream, "data", encoded.c_str());
-                    }
-                    cJSON_AddItemToObject(result, display ? "displayStream" : "cameraStream", stream);
-                    cJSON_AddItemToObject(signal, "result", result);
-                    const std::string encoded = EncodeJson(signal);
-                    cJSON_Delete(signal);
-                    QueueCommandPublication(context, encoded, lease, terminal, display);
-                };
-                auto on_signaling = [publish_signal](esp_peer_msg_type_t type,
-                                                     std::vector<uint8_t>&& data) {
-                    while (!data.empty() && data.back() == 0) data.pop_back();
-                    publish_signal("signal", PeerMessageTypeName(type), data.data(), data.size());
-                };
-                auto on_state = [this, publish_signal, lease](esp_peer_state_t state) {
-                    const bool terminal = state == ESP_PEER_STATE_CLOSED ||
-                        state == ESP_PEER_STATE_CONNECT_FAILED || state == ESP_PEER_STATE_DISCONNECTED ||
-                        state == ESP_PEER_STATE_DATA_CHANNEL_CLOSED ||
-                        state == ESP_PEER_STATE_DATA_CHANNEL_DISCONNECTED;
-                    if (terminal) RevokeStreamLease(lease);
-                    publish_signal("state", PeerStateName(state), nullptr, 0, terminal);
-                };
-                const auto configure = [request](auto& config, int max_chunk_size) {
-                    const cJSON* width = cJSON_GetObjectItemCaseSensitive(request, "width");
-                    const cJSON* height = cJSON_GetObjectItemCaseSensitive(request, "height");
-                    const cJSON* fps = cJSON_GetObjectItemCaseSensitive(request, "fps");
-                    const cJSON* chunk_size = cJSON_GetObjectItemCaseSensitive(request, "chunkSize");
-                    if (cJSON_IsNumber(width)) config.width = std::clamp(width->valueint, 160, 1280);
-                    if (cJSON_IsNumber(height)) config.height = std::clamp(height->valueint, 120, 960);
-                    if (cJSON_IsNumber(fps)) config.fps =
-                        static_cast<uint8_t>(std::clamp(fps->valueint, 1, 15));
-                    if (cJSON_IsNumber(chunk_size)) config.chunk_size =
-                        static_cast<uint16_t>(std::clamp(chunk_size->valueint, 1024, max_chunk_size));
-                };
-                bool peer_started = false;
-                if (display) {
-                    WebRtcDisplayService::Config config;
-                    configure(config, 20000);
-                    config.stream_lease = lease;
-                    auto on_control = [this, lease](const std::string& data, DisplayControlReply reply) {
-                        static std::atomic<uint64_t> next_callback{0};
-                        const uint64_t callback_no = next_callback.fetch_add(1, std::memory_order_relaxed) + 1;
-                        const int64_t started_us = esp_timer_get_time();
-                        bool current = false;
-                        {
-                            std::lock_guard<std::mutex> lock(mqtt_mutex_);
-                            const int64_t acquired_us = esp_timer_get_time();
-                            current = IsStreamPublicationCurrentLocked(lease, false, true);
-                            const int64_t checked_us = esp_timer_get_time();
-                            if (!data.empty() && checked_us - started_us >= 100000 &&
-                                !control_gate_timing_pending_ && checked_us >= control_gate_next_log_us_) {
-                                // Peer callbacks retain the SDK API lock. Only snapshot here;
-                                // the existing MQTT worker emits the bounded sample outside locks.
-                                control_gate_timing_ = {
-                                    callback_no, lease->instance_nonce, started_us, acquired_us,
-                                    checked_us, current};
-                                control_gate_timing_pending_ = true;
-                                control_gate_next_log_us_ = checked_us + 5000000;
-                            }
-                        }
-                        // Teardown belongs to its captured owner even after revocation.
-                        // The UI compares that lease before clearing control state.
-                        if (display_control_callback_ && (data.empty() || current)) {
-                            display_control_callback_(lease, data, std::move(reply));
-                        } else if (reply) {
-                            reply(false, "stream_lease_expired");
-                        }
-                    };
-                    peer_started = web_rtc_display_service_->Start(config, std::move(on_signaling),
-                        std::move(on_state), std::move(on_control));
-                } else {
-                    WebRtcCameraService::Config config;
-                    configure(config, 10000);
-                    peer_started = web_rtc_camera_service_->Start(
-                        config, std::move(on_signaling), std::move(on_state));
-                }
-                {
-                    std::lock_guard<std::mutex> lock(mqtt_mutex_);
-                    success = peer_started && IsStreamPublicationCurrentLocked(lease, false, display);
-                    if (success) {
-                        lease->MarkStartAccepted();
-                    } else {
-                        lease->Revoke();
-                        stream_cleanup_pending_ = true;
-                        error_code = peer_started ? "command_scope_expired" : prefix + "_stream_start_failed";
-                    }
-                }
-                if (success) {
-                    cJSON_AddStringToObject(result, "sessionId", session_id.c_str());
-                    cJSON_AddStringToObject(result, "startCommandNo", lease->start_command_no.c_str());
-                    cJSON_AddStringToObject(result, "transport", "webrtc-datachannel");
-                }
-            }
-        } else if (command == prefix + ".stream.stop") {
-            StreamLeasePtr lease;
-            StreamLeasePtr closed;
-            {
-                std::lock_guard<std::mutex> lock(mqtt_mutex_);
-                const auto& current = display ? display_lease_ : camera_lease_;
-                if (!IsCommandContextCurrentLocked(context) || !effect_authority_active_) {
-                    error_code = "command_scope_expired";
-                } else if (current != nullptr && current->session_id == session_id &&
-                           (!exact_stop || current->start_command_no == stop_start_command) &&
-                           IsStreamPublicationCurrentLocked(current, false, display)) {
-                    lease = current;
-                    lease->Revoke();
-                    stream_cleanup_pending_ = true;
-                } else if (exact_stop && (closed = FindClosedStreamLocked(display, session_id, stop_start_command))) {
-                    success = true;
-                } else {
-                    error_code = prefix + "_stream_not_found";
-                }
-            }
-            if (lease != nullptr) {
-                CleanupRevokedStreamsLocked();
-                std::lock_guard<std::mutex> lock(mqtt_mutex_);
-                closed = FindClosedStreamLocked(display, session_id, lease->start_command_no);
-                success = IsCommandContextCurrentLocked(context) && closed == lease;
-                if (!success) error_code = "command_scope_expired";
-            }
-            if (success) {
-                cJSON_AddStringToObject(result, "sessionId", session_id.c_str());
-                cJSON_AddStringToObject(result, "startCommandNo", closed->start_command_no.c_str());
-                cJSON_AddStringToObject(result, "stopOutcome", lease != nullptr ? "stopped" : "already_stopped");
-                if (exact_stop) completion_scope = {
-                    context.client_generation, context.connection_epoch, closed->instance_nonce};
-            }
-        } else {
-            const cJSON* type_json = cJSON_GetObjectItemCaseSensitive(request, "type");
-            const cJSON* data_json = cJSON_GetObjectItemCaseSensitive(request, "data");
-            esp_peer_msg_type_t message_type = ESP_PEER_MSG_TYPE_NONE;
-            if (cJSON_IsString(type_json) && type_json->valuestring != nullptr) {
-                if (std::strcmp(type_json->valuestring, "sdp") == 0) message_type = ESP_PEER_MSG_TYPE_SDP;
-                else if (std::strcmp(type_json->valuestring, "candidate") == 0) {
-                    message_type = ESP_PEER_MSG_TYPE_CANDIDATE;
-                }
-            }
-            if (!cJSON_IsString(data_json) || data_json->valuestring == nullptr ||
-                message_type == ESP_PEER_MSG_TYPE_NONE) {
-                error_code = "invalid_signal";
-            } else {
-                std::vector<uint8_t> decoded = DecodeBase64(data_json->valuestring);
-                if (decoded.empty()) {
-                    error_code = "invalid_signal_encoding";
-                } else {
-                    StreamLeasePtr lease;
-                    {
-                        std::lock_guard<std::mutex> lock(mqtt_mutex_);
-                        const auto& current = display ? display_lease_ : camera_lease_;
-                        if (!IsCommandContextCurrentLocked(context) || !effect_authority_active_) {
-                            error_code = "command_scope_expired";
-                        } else if (current != nullptr && current->session_id == session_id &&
-                                   IsStreamPublicationCurrentLocked(current, false, display)) {
-                            lease = current;
-                        } else {
-                            error_code = prefix + "_stream_not_found";
-                        }
-                    }
-                    if (lease != nullptr) {
-                        success = display ? web_rtc_display_service_->HandleRemoteMessage(message_type, decoded)
-                                          : web_rtc_camera_service_->HandleRemoteMessage(message_type, decoded);
-                        if (success) cJSON_AddStringToObject(result, "sessionId", session_id.c_str());
-                        else error_code = prefix + "_signal_rejected";
-                    }
-                }
-            }
-        }
-        // A disconnect or terminal callback may have invalidated an admitted
-        // operation. Finish its own peer before the next command can start one.
-        CleanupRevokedStreamsLocked();
+        success = stream_.Execute(stream_request, command, command_no, payload, request, context,
+                                  result, error_code, completion_scope);
         operation_lock.unlock();
-    } else if (command == "voice.announce") {
-        // realtime voice §8.2：命令只带序号，正文经随后建立的语音会话下发。
-        handled = true;
-        const cJSON* seq_json = cJSON_GetObjectItemCaseSensitive(request, "announceSeq");
-        const cJSON* priority_json = cJSON_GetObjectItemCaseSensitive(request, "priority");
-        const bool urgent = cJSON_IsString(priority_json) && priority_json->valuestring != nullptr &&
-                            std::strcmp(priority_json->valuestring, "urgent") == 0;
-        if (!cJSON_IsNumber(seq_json) || seq_json->valuedouble < 1 ||
-            seq_json->valuedouble > 4294967295.0 ||
-            seq_json->valuedouble != static_cast<double>(static_cast<uint32_t>(seq_json->valuedouble))) {
-            error_code = "invalid_payload";
-        } else if (!voice_announce_handler_) {
-            error_code = "voice_unavailable";
-        } else {
-            error_code = voice_announce_handler_(static_cast<uint32_t>(seq_json->valuedouble), urgent);
-            success = error_code.empty();
+    } else {
+        // A bare JSON string "ping" has no command field but keeps its old ping reply.
+        if (route == nullptr && IsPingCommand(payload)) route = dispatch_.FindCommand("ping");
+        if (route != nullptr) {
+            handled = true;
+            success = route->handle(route->context, {request, binding_epoch}, result, error_code);
         }
-    } else if (command == "ping" || IsPingCommand(payload)) {
-        handled = true;
-        success = true;
-        cJSON_AddBoolToObject(result, "pong", true);
-        const esp_app_desc_t* app = esp_app_get_description();
-        cJSON_AddStringToObject(result, "firmware", app != nullptr ? app->version : "unknown");
     }
 
     cJSON* root = cJSON_CreateObject();
@@ -2239,7 +1591,12 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
         // A completed operation remains replayable after a transport epoch
         // changes. The ledger ticket rejects completion after authority reset.
-        command_ledger_.Complete(admission.ticket, ack_payload, completion_scope);
+        if (command_ledger_.Complete(admission.ticket, ack_payload, completion_scope) &&
+            route != nullptr && route->binding_scoped_replay) {
+            binding_replay_scopes_[next_binding_replay_scope_] = {admission.ticket, binding_epoch};
+            next_binding_replay_scope_ =
+                (next_binding_replay_scope_ + 1) % binding_replay_scopes_.size();
+        }
     }
 
     if (QueueCommandPublication(context, ack_payload)) {
@@ -2268,18 +1625,7 @@ void UnifiedMqttService::PublishTelemetry() {
     if (has_wifi) {
         cJSON_AddNumberToObject(root, "wifi_rssi", access_point.rssi);
     }
-    if (audio_output_ != nullptr) {
-        cJSON_AddNumberToObject(root, "volume", audio_output_->volume());
-    }
-    const BatterySnapshot battery = battery_provider_ != nullptr
-                                        ? battery_provider_->Read()
-                                        : fallback_battery_monitor_.Read();
-    if (battery.level_percent >= 0) {
-        cJSON_AddNumberToObject(root, "battery", battery.level_percent);
-    }
-    if (battery.charging_valid) {
-        cJSON_AddBoolToObject(root, "charging", battery.charging);
-    }
+    shadow_effects_.AddTelemetry(root);
     cJSON_AddNumberToObject(root, "free_heap", esp_get_free_heap_size());
     cJSON_AddNumberToObject(root, "minimum_free_heap_size", esp_get_minimum_free_heap_size());
     cJSON_AddNumberToObject(root, "uptime_ms",
@@ -2302,72 +1648,21 @@ void UnifiedMqttService::PublishTelemetry() {
 }
 
 void UnifiedMqttService::PublishChangedVoiceIdentity() {
-    if (!started_.load() || !connected_.load() || voice_wake_ == nullptr) return;
-    const auto state = voice_wake_->GetState();
-    cJSON* report = BuildVoiceIdentityReport(state);
-    const std::string encoded = EncodeJson(report);
-    cJSON_Delete(report);
-    if (encoded != last_voice_identity_report_) PublishShadowReport(&state);
+    if (!started_.load() || !connected_.load()) return;
+    VoiceWakeState state;
+    if (shadow_effects_.ReadChangedIdentity(state)) PublishShadowReport(&state);
 }
 
 void UnifiedMqttService::PublishShadowReport(const VoiceWakeState* voice_state) {
-    const esp_app_desc_t* app = esp_app_get_description();
-    cJSON* root = cJSON_CreateObject();
-    cJSON_AddStringToObject(root, "firmware", app != nullptr ? app->version : "unknown");
-    if (appearance_ != nullptr) {
-        cJSON* appearance = cJSON_Parse(appearance_->ReportedJson().c_str());
-        if (cJSON_IsObject(appearance)) cJSON_AddItemToObject(root, "appearance", appearance);
-        else cJSON_Delete(appearance);
-    }
-    if (audio_output_ != nullptr) {
-        cJSON_AddNumberToObject(root, "volume", audio_output_->volume());
-    }
-    if (light_service_ != nullptr) {
-        LightState light;
-        if (light_service_->GetLight(0, light)) {
-            cJSON* light_json = cJSON_CreateObject();
-            cJSON_AddStringToObject(light_json, "id", light.id.c_str());
-            cJSON_AddBoolToObject(light_json, "available", light.available);
-            cJSON_AddNumberToObject(light_json, "last_error", light.last_error);
-            cJSON_AddNumberToObject(light_json, "configurationRevision", light.configuration_revision);
-            cJSON_AddStringToObject(light_json, "application",
-                light.application == LightApplication::kDriverApplied ? "driver-applied" : "unverified");
-            cJSON_AddBoolToObject(light_json, "enabled", light.enabled);
-            cJSON_AddNumberToObject(light_json, "brightness", light.brightness_percent);
-            cJSON* color = cJSON_CreateObject();
-            cJSON_AddNumberToObject(color, "r", light.color.red);
-            cJSON_AddNumberToObject(color, "g", light.color.green);
-            cJSON_AddNumberToObject(color, "b", light.color.blue);
-            cJSON_AddItemToObject(light_json, "color", color);
-            cJSON_AddItemToObject(root, "light", light_json);
-        }
-    }
-    const BatterySnapshot battery = battery_provider_ != nullptr
-                                        ? battery_provider_->Read()
-                                        : fallback_battery_monitor_.Read();
-    if (battery.level_percent >= 0) {
-        cJSON_AddNumberToObject(root, "battery", battery.level_percent);
-    }
-    if (battery.charging_valid) {
-        cJSON_AddBoolToObject(root, "charging", battery.charging);
-    }
     std::string identity_report;
-    if (voice_wake_ != nullptr) {
-        const VoiceWakeState state = voice_state != nullptr ? *voice_state : voice_wake_->GetState();
-        cJSON* identity_json = BuildVoiceIdentityReport(state);
-        identity_report = EncodeJson(identity_json);
-        cJSON_AddItemToObject(root, "voice_identity", identity_json);
-    }
-    const std::string payload = EncodeJson(root);
-    cJSON_Delete(root);
+    const std::string payload =
+        shadow_effects_.BuildShadowReport(ota_appearance_, voice_state, identity_report);
     if (Publish(CopyTopic(&DeviceCloudConfig::mqtt_topic_shadow_report), payload))
-        last_voice_identity_report_ = std::move(identity_report);
+        shadow_effects_.RecordIdentityReport(std::move(identity_report));
 }
 
 void UnifiedMqttService::SetAppearanceService(AppearanceService* appearance) {
-    if (appearance_ != nullptr) appearance_->SetStatePublisher({});
-    appearance_ = appearance;
-    if (appearance_ != nullptr) appearance_->SetStatePublisher([this]() { appearance_report_pending_.store(true); });
+    ota_appearance_.SetAppearance(appearance);
 }
 
 bool UnifiedMqttService::Publish(const std::string& topic, const std::string& payload) {

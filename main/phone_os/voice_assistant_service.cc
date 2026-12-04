@@ -234,10 +234,12 @@ bool VoiceAssistantService::Init() {
         return false;
     }
     if (!initialized_) {
+        PublishObservationLocked(true);
         recorder_.Init();
         initialized_ = true;
         phase_ = VoiceAssistantPhase::kIdle;
         message_ = "Ready";
+        PublishObservationLocked();
     }
     xSemaphoreGive(mutex_);
     return true;
@@ -265,6 +267,7 @@ void VoiceAssistantService::Deinit() {
     }
     deinitializing_ = true;
     deinitialization_generation_ = NextRealtimeVoiceGeneration(deinitialization_generation_);
+    PublishObservationLocked();
     xSemaphoreGive(mutex_);
 
     StopInteraction();
@@ -276,6 +279,7 @@ void VoiceAssistantService::Deinit() {
     recorder_.Deinit();
     xSemaphoreTake(mutex_, portMAX_DELAY);
     deinitializing_ = false;
+    PublishObservationLocked();
     xSemaphoreGive(mutex_);
 }
 
@@ -301,10 +305,12 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
         return false;
     }
     if (!deinitializing_ && !initialized_) {
+        PublishObservationLocked(true);
         recorder_.Init();
         initialized_ = true;
         phase_ = VoiceAssistantPhase::kIdle;
         message_ = "Ready";
+        PublishObservationLocked();
     }
     if (trigger != VoiceAssistantTrigger::kWakeWord) {
         if (!stopping_ && phase_ == VoiceAssistantPhase::kIdle) {
@@ -323,6 +329,7 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
         start_in_progress_ = true;
         start_task_ = start_task;
         interaction_generation = interaction_generation_;
+        PublishObservationLocked();
     }
     if (!interaction_busy && already_active) {
         trigger_ = trigger;
@@ -389,6 +396,7 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
     ++status_light_starts_;
     SetPhaseLocked(VoiceAssistantPhase::kConnecting, "Connecting");
     diagnostic_ = CloudDiagnosticCode::kRefreshing;
+    PublishObservationLocked();
     xSemaphoreGive(mutex_);
 
     if (can_start && !can_start()) {
@@ -453,6 +461,7 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
         focus_active_ = true;
         focus_token_ = token;
         focus_accepted = true;
+        PublishObservationLocked();
     }
     xSemaphoreGive(mutex_);
     if (!focus_accepted) {
@@ -491,6 +500,7 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
             transport_active_ = true;
             reconnect_pending_ = false;
             transport_committed = true;
+            PublishObservationLocked();
         }
         xSemaphoreGive(mutex_);
     }
@@ -545,24 +555,94 @@ bool VoiceAssistantService::IsAnnouncing() {
     return announcing;
 }
 
-bool VoiceAssistantService::DeferAnnounceUntilIdle(uint32_t announce_seq) {
+VoiceAnnounceDeferResult VoiceAssistantService::DeferAnnounceUnlessIdle(
+    const VoiceAnnounceRecord& record) {
+    if (mutex_ == nullptr || record.seq == 0) {
+        return VoiceAnnounceDeferResult::kUnavailable;
+    }
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    // IsIdleForAnnounce's snapshot, taken in the same critical section as the store: an
+    // interaction ending between a separate check and the store could never hand it over.
+    const bool idle = !deinitializing_ && !stopping_ && !start_in_progress_ &&
+                      !focus_active_ && !transport_active_ && io_task_ == nullptr &&
+                      playback_task_ == nullptr &&
+                      (phase_ == VoiceAssistantPhase::kIdle || phase_ == VoiceAssistantPhase::kError);
+    auto result = VoiceAnnounceDeferResult::kIdle;
+    if (!idle) {
+        result = initialized_ && !deinitializing_ ? VoiceAnnounceDeferResult::kDeferred
+                                                  : VoiceAnnounceDeferResult::kUnavailable;
+        if (result == VoiceAnnounceDeferResult::kDeferred) {
+            deferred_announce_ = record;
+        }
+    }
+    xSemaphoreGive(mutex_);
+    if (result == VoiceAnnounceDeferResult::kDeferred) {
+        ESP_LOGI(TAG, "Announce deferred until interaction ends: seq=%" PRIu32, record.seq);
+    }
+    return result;
+}
+
+struct VoiceAssistantService::AnnounceCommit {
+    VoiceAssistantService* service = nullptr;
+    int64_t claim_deadline_us = 0;
+    uint32_t interaction_generation = 0;
+    uint32_t transport_generation = 0;
+    // Without a fence no other lock is held, so the commit may wait for mutex_ as before.
+    bool wait = false;
+    bool contended = false;
+    bool expired = false;
+    bool committed = false;
+};
+
+void VoiceAssistantService::TryCommitAnnounce(void* context) {
+    // Runs under the caller's binding lock: bounded local state only. No allocation, logging,
+    // I/O, join, callback or wait; mutex_ is only tried, so the Cloud -> Assistant order never
+    // blocks while Cloud is held.
+    auto& attempt = *static_cast<AnnounceCommit*>(context);
+    auto& service = *attempt.service;
+    if (xSemaphoreTake(service.mutex_, attempt.wait ? portMAX_DELAY : 0) != pdTRUE) {
+        attempt.contended = true;
+        return;
+    }
+    // Sampled with both locks held: a claim that crosses its deadline while either lock is
+    // contended never commits.
+    const int64_t now_us = esp_timer_get_time();
+    attempt.expired = attempt.claim_deadline_us != 0 && now_us >= attempt.claim_deadline_us;
+    if (!attempt.expired && service.interaction_generation_ == attempt.interaction_generation &&
+        !service.stopping_ && service.focus_active_ &&
+        service.transport_generation_ == attempt.transport_generation) {
+        // 直接进入 Speaking：服务端紧接着下发 output.start；唤醒词据此打断播报。
+        service.SetPhaseLocked(VoiceAssistantPhase::kSpeaking, "Announcing");
+        // Speaking 阶段唤醒看门狗不计时：先挂上回复停滞计时，服务端迟迟不说也会结束会话。
+        service.conversation_policy_.OnSpeakingStarted(now_us / 1000);
+        service.transport_active_ = true;
+        attempt.committed = true;
+        service.PublishObservationLocked();
+    }
+    xSemaphoreGive(service.mutex_);
+}
+
+bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq, int64_t claim_deadline_us,
+                                          std::function<bool()> can_open,
+                                          VoiceAnnounceCommitFence commit_fence) {
     if (mutex_ == nullptr || announce_seq == 0) {
         return false;
     }
-    xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool accepted = initialized_ && !deinitializing_;
-    if (accepted) {
-        deferred_announce_seq_ = announce_seq;
+    // The local 30 s window bounds the claim, not playback: every step before the commit
+    // rechecks it with the binding, and nothing after the commit looks at either again.
+    const auto claim_open = [claim_deadline_us]() {
+        return claim_deadline_us == 0 || esp_timer_get_time() < claim_deadline_us;
+    };
+    // Evaluated without mutex_: the guard may take the cloud lock.
+    const auto still_admitted = [&claim_open, &can_open]() {
+        return claim_open() && (!can_open || can_open());
+    };
+    if (!claim_open()) {
+        ESP_LOGW(TAG, "Announce session failed: seq=%" PRIu32 " stage=expired", announce_seq);
+        return false;
     }
-    xSemaphoreGive(mutex_);
-    if (accepted) {
-        ESP_LOGI(TAG, "Announce deferred until interaction ends: seq=%" PRIu32, announce_seq);
-    }
-    return accepted;
-}
-
-bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq) {
-    if (mutex_ == nullptr || announce_seq == 0) {
+    if (can_open && !can_open()) {
+        ESP_LOGW(TAG, "Announce session failed: seq=%" PRIu32 " stage=binding", announce_seq);
         return false;
     }
     const auto log_announce_failure = [announce_seq](const char* stage,
@@ -576,13 +656,16 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
     // 和 StartInteraction 一样按需初始化：开机后还没唤醒过也能播报。
     if (!deinitializing_ && !initialized_ && !io_retirement_owner_.IsClosed()) {
+        PublishObservationLocked(true);
         recorder_.Init();
         initialized_ = true;
         phase_ = VoiceAssistantPhase::kIdle;
         message_ = "Ready";
+        PublishObservationLocked();
     }
-    const bool idle = !io_retirement_owner_.IsClosed() && initialized_ && !deinitializing_ &&
-                      !stopping_ && !start_in_progress_ && !focus_active_ &&
+    const bool expired = !claim_open();
+    const bool idle = !expired && !io_retirement_owner_.IsClosed() && initialized_ &&
+                      !deinitializing_ && !stopping_ && !start_in_progress_ && !focus_active_ &&
                       !transport_active_ && io_task_ == nullptr && playback_task_ == nullptr &&
                       (phase_ == VoiceAssistantPhase::kIdle || phase_ == VoiceAssistantPhase::kError);
     if (idle) {
@@ -612,9 +695,13 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq) {
         interaction_generation_ = interaction_generation;
         SetPhaseLocked(VoiceAssistantPhase::kConnecting, "Connecting");
         diagnostic_ = CloudDiagnosticCode::kRefreshing;
+        PublishObservationLocked();
     }
     xSemaphoreGive(mutex_);
     if (!idle) {
+        if (expired) {
+            ESP_LOGW(TAG, "Announce session failed: seq=%" PRIu32 " stage=expired", announce_seq);
+        }
         return false;
     }
     ScopeExit complete_start([this, start_task]() {
@@ -627,8 +714,9 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq) {
             return false;
         }
     }
-    if (!transport_.PrepareInteraction([this, interaction_generation]() {
-            return IsInteractionCurrent(interaction_generation);
+    // Credential preparation also calls this guard under the cloud lock after its load.
+    if (!transport_.PrepareInteraction([this, interaction_generation, &still_admitted]() {
+            return IsInteractionCurrent(interaction_generation) && still_admitted();
         })) {
         const auto failure = transport_.last_failure();
         log_announce_failure("prepare", failure);
@@ -636,6 +724,17 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq) {
         return false;
     }
     if (!IsInteractionCurrent(interaction_generation)) {
+        return false;
+    }
+    // Rolls back through the ordinary cleanup; an announce that never opened ends Ready.
+    const auto abandon_unless_admitted = [&](const char* stage) {
+        if (still_admitted()) return false;
+        ESP_LOGW(TAG, "Announce session failed: seq=%" PRIu32 " stage=%s",
+                 announce_seq, claim_open() ? stage : "expired");
+        FinishInteraction(VoiceAssistantPhase::kIdle, "Ready", interaction_generation);
+        return true;
+    };
+    if (abandon_unless_admitted("binding")) {
         return false;
     }
     if (!StartIoTask() || !StartPlaybackTask()) {
@@ -664,6 +763,7 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq) {
         focus_active_ = true;
         focus_token_ = token;
         focus_accepted = true;
+        PublishObservationLocked();
     }
     xSemaphoreGive(mutex_);
     if (!focus_accepted) {
@@ -671,12 +771,17 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq) {
         audio_focus_.ReleaseFocus(token);
         return false;
     }
+    // An expired or rebound record never opens the session.
+    if (abandon_unless_admitted("binding")) {
+        return false;
+    }
 
     // 序号只用于这一次 session.open：打开后立刻清掉，之后的普通会话不会带上。
     transport_.SetSessionAnnounce(announce_seq);
     uint32_t opened_transport_generation = 0;
     const bool opened = OpenTransportForInteraction(
-        VoiceAssistantTrigger::kRemote, "", interaction_generation, opened_transport_generation);
+        VoiceAssistantTrigger::kRemote, "", interaction_generation, opened_transport_generation,
+        still_admitted);
     transport_.SetSessionAnnounce(0);
     if (!opened) {
         const auto failure = transport_.last_failure();
@@ -684,21 +789,37 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq) {
         FinishTransportFailure(failure, interaction_generation);
         return false;
     }
-
-    bool committed = false;
-    xSemaphoreTake(mutex_, portMAX_DELAY);
-    if (interaction_generation_ == interaction_generation && !stopping_ && focus_active_ &&
-        transport_generation_ == opened_transport_generation) {
-        // 直接进入 Speaking：服务端紧接着下发 output.start；唤醒词据此打断播报。
-        SetPhaseLocked(VoiceAssistantPhase::kSpeaking, "Announcing");
-        // Speaking 阶段唤醒看门狗不计时：先挂上回复停滞计时，服务端迟迟不说也会结束会话。
-        conversation_policy_.OnSpeakingStarted(esp_timer_get_time() / 1000);
-        transport_active_ = true;
-        committed = true;
+    // Final local claim. The fence holds the binding lock (ordered before mutex_) and runs the
+    // commit only while this announce's binding is live, so a binding invalidation lands either
+    // wholly before the commit or after Speaking is published. While the binding lock is held
+    // mutex_ is only tried: on contention both are released and this task retries until the
+    // original claim deadline; a short contention is never reported as a failure.
+    AnnounceCommit attempt;
+    attempt.service = this;
+    attempt.claim_deadline_us = claim_deadline_us;
+    attempt.interaction_generation = interaction_generation;
+    attempt.transport_generation = opened_transport_generation;
+    attempt.wait = !commit_fence;
+    bool binding_current = true;
+    for (;;) {
+        attempt.contended = false;
+        if (commit_fence) {
+            binding_current = commit_fence(&VoiceAssistantService::TryCommitAnnounce, &attempt);
+        } else {
+            binding_current = !can_open || can_open();
+            if (binding_current) TryCommitAnnounce(&attempt);
+        }
+        if (!binding_current || !attempt.contended) break;
+        if (!claim_open()) {
+            attempt.expired = true;
+            break;
+        }
+        vTaskDelay(1);
     }
-    xSemaphoreGive(mutex_);
+    const bool committed = binding_current && attempt.committed;
     if (!committed) {
-        ESP_LOGW(TAG, "Announce session failed: seq=%" PRIu32 " stage=commit", announce_seq);
+        ESP_LOGW(TAG, "Announce session failed: seq=%" PRIu32 " stage=%s", announce_seq,
+                 attempt.expired ? "expired" : (binding_current ? "commit" : "binding"));
         FinishInteraction(VoiceAssistantPhase::kIdle, "Ready", interaction_generation);
         return false;
     }
@@ -978,6 +1099,39 @@ uint32_t VoiceAssistantService::GetVoiceDisplayRevision() {
     return revision;
 }
 
+// The S3 build keeps IDF's PSRAM workaround (-mdisable-hardware-atomics), so the type-wide
+// std::atomic<uint32_t>::is_always_lock_free is false there and is not the contract. The
+// contract is narrower: observation_ is one naturally aligned 32-bit word that only ever sees
+// an acquire load here and release stores in PublishObservationLocked, never a
+// read-modify-write. These asserts pin the width and alignment; that the S3 lowering of those
+// two operations is a fenced plain load or store with no lock, helper call or retry is checked
+// on the production object, not here.
+#ifndef ESP_PLATFORM
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+#endif
+
+VoiceAssistantService::ResourceObservation VoiceAssistantService::ObserveResources() const {
+    static_assert(sizeof(observation_) == sizeof(uint32_t));
+    static_assert(alignof(decltype(observation_)) == sizeof(uint32_t));
+    static_assert(alignof(VoiceAssistantService) >= alignof(decltype(observation_)));
+    ResourceObservation observation;
+    observation.bits = observation_.load(std::memory_order_acquire);
+    return observation;
+}
+
+void VoiceAssistantService::PublishObservationLocked(bool transition) {
+    // Recomputed from the locked flags on every store, so a late section of an older
+    // generation can only republish what it finds, never what it captured earlier.
+    uint32_t bits = 0;
+    if (focus_active_) bits |= ResourceObservation::kFocus;
+    if (transport_active_) bits |= ResourceObservation::kTransport;
+    if (recorder_active_) bits |= ResourceObservation::kRecorder;
+    if (transition || deinitializing_ || stopping_ || start_in_progress_ || reconnect_pending_) {
+        bits |= ResourceObservation::kUnsettled;
+    }
+    observation_.store(bits, std::memory_order_release);
+}
+
 void VoiceAssistantService::SetPhaseLocked(VoiceAssistantPhase phase, const char* message) {
     if (phase_ != phase) {
         if (phase != VoiceAssistantPhase::kSpeaking) caption_timeline_.Reset();
@@ -1106,6 +1260,7 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     follow_up_rearm_not_before_us_ = 0;
     conversation_policy_.Reset();
     message_ = "Stopping";
+    PublishObservationLocked();
     xSemaphoreGive(mutex_);
 
     // Release capture first. Network shutdown may wait for the websocket task, but
@@ -1131,6 +1286,7 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     ReleaseFocusIfNeeded(token, should_release);
 
     xSemaphoreTake(mutex_, portMAX_DELAY);
+    VoiceAnnounceRecord deferred{};
     if (stopping_ && cleanup_generation_ == cleanup_generation) {
         focus_active_ = false;
         transport_active_ = false;
@@ -1138,19 +1294,23 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
         focus_token_ = 0;
         playback_deadline_us_ = 0;
         cleanup_resources_released_ = true;
-        CompleteInteractionCleanupLocked(cleanup_generation);
+        // One store inside the generation check: readers never see one flag dropped without
+        // the others, and a stale cleanup publishes nothing.
+        PublishObservationLocked();
+        deferred = CompleteInteractionCleanupLocked(cleanup_generation);
     }
     xSemaphoreGive(mutex_);
+    HandOffDeferredAnnounce(deferred);
     if (!called_from_io_task && !called_from_start_task) {
         WaitForCleanupComplete(cleanup_generation);
     }
 }
 
-void VoiceAssistantService::CompleteInteractionCleanupLocked(uint32_t generation) {
+VoiceAnnounceRecord VoiceAssistantService::CompleteInteractionCleanupLocked(uint32_t generation) {
     if (!stopping_ || start_in_progress_ || !cleanup_resources_released_ ||
         io_task_ != nullptr || playback_task_ != nullptr ||
         cleanup_generation_ != generation) {
-        return;
+        return {};
     }
 
     SetPhaseLocked(cleanup_final_phase_, cleanup_message_.c_str());
@@ -1159,12 +1319,18 @@ void VoiceAssistantService::CompleteInteractionCleanupLocked(uint32_t generation
     cleanup_resources_released_ = false;
     cleanup_generation_ = 0;
     cleanup_task_ = nullptr;
+    PublishObservationLocked();
     LogVoiceMemorySnapshot("Interaction memory end", generation);
-    // 回调只排队，不在锁内建立会话；服务端登记有 TTL，过期序号由会话握手拒绝。
-    const uint32_t deferred = deferred_announce_seq_;
-    deferred_announce_seq_ = 0;
-    if (deferred != 0 && deferred_announce_callback_ && !deinitializing_) {
-        deferred_announce_callback_(deferred);
+    // 只在锁内转移所有权；回调由调用方在释放服务锁后执行，不在锁内建立会话或登记。
+    const VoiceAnnounceRecord deferred = deferred_announce_;
+    deferred_announce_ = {};
+    return deferred.seq != 0 && !deinitializing_ ? deferred : VoiceAnnounceRecord{};
+}
+
+void VoiceAssistantService::HandOffDeferredAnnounce(const VoiceAnnounceRecord& record) {
+    // The callback is set once before Init, so reading it here without mutex_ is safe.
+    if (record.seq != 0 && deferred_announce_callback_) {
+        deferred_announce_callback_(record);
     }
 }
 
@@ -1173,14 +1339,17 @@ void VoiceAssistantService::CompleteStartAttempt(TaskHandle_t task) {
         return;
     }
     xSemaphoreTake(mutex_, portMAX_DELAY);
+    VoiceAnnounceRecord deferred{};
     if (start_in_progress_ && start_task_ == task) {
         start_in_progress_ = false;
         start_task_ = nullptr;
+        PublishObservationLocked();
         if (stopping_ && cleanup_resources_released_) {
-            CompleteInteractionCleanupLocked(cleanup_generation_);
+            deferred = CompleteInteractionCleanupLocked(cleanup_generation_);
         }
     }
     xSemaphoreGive(mutex_);
+    HandOffDeferredAnnounce(deferred);
 }
 
 void VoiceAssistantService::WaitForCleanupComplete(uint32_t generation) {
@@ -1208,13 +1377,14 @@ void VoiceAssistantService::ReleaseFocusIfNeeded(uint32_t token, bool should_rel
 bool VoiceAssistantService::OpenTransportForInteraction(VoiceAssistantTrigger trigger,
                                                         const std::string& wake_word,
                                                         uint32_t generation,
-                                                        uint32_t& transport_generation) {
+                                                        uint32_t& transport_generation,
+                                                        const std::function<bool()>& can_open) {
     transport_generation = 0;
     if (!transport_.Start()) {
         return false;
     }
-    if (!transport_.OpenAudioChannel([this, generation]() {
-            return IsInteractionCurrent(generation);
+    if (!transport_.OpenAudioChannel([this, generation, &can_open]() {
+            return IsInteractionCurrent(generation) && (!can_open || can_open());
         })) {
         return false;
     }
@@ -1264,6 +1434,7 @@ bool VoiceAssistantService::StartRecorderForInteraction(uint32_t generation) {
                   phase_ == VoiceAssistantPhase::kConnecting;
         if (current) {
             recorder_active_ = true;
+            PublishObservationLocked();
         }
         xSemaphoreGive(mutex_);
     }
@@ -1511,10 +1682,12 @@ void VoiceAssistantService::PlaybackTask() {
     xSemaphoreTake(mutex_, portMAX_DELAY);
     playback_writing_ = false;
     playback_task_ = nullptr;
+    VoiceAnnounceRecord deferred{};
     if (stopping_ && cleanup_resources_released_) {
-        CompleteInteractionCleanupLocked(cleanup_generation_);
+        deferred = CompleteInteractionCleanupLocked(cleanup_generation_);
     }
     xSemaphoreGive(mutex_);
+    HandOffDeferredAnnounce(deferred);
 }
 
 void VoiceAssistantService::ClearPlaybackLocked() {
@@ -1583,7 +1756,7 @@ void VoiceAssistantService::IoTask() {
                                      follow_up_rearm_pending_ &&
                                      esp_timer_get_time() >= follow_up_rearm_not_before_us_;
             // 点歌等待推送：本轮回复说完就收尾，不再等追问，让音乐尽快接上。
-            end_for_announce = deferred_announce_seq_ != 0 && !announce_ &&
+            end_for_announce = deferred_announce_.seq != 0 && !announce_ &&
                                (should_rearm_follow_up ||
                                 conversation_policy_.waiting_for_follow_up());
         } else if (running && !transport_active_ && reconnect_pending_) {
@@ -1668,10 +1841,12 @@ void VoiceAssistantService::IoTask() {
              stack_min_free);
     xSemaphoreTake(mutex_, portMAX_DELAY);
     io_task_ = nullptr;
+    VoiceAnnounceRecord deferred{};
     if (stopping_ && cleanup_resources_released_) {
-        CompleteInteractionCleanupLocked(cleanup_generation_);
+        deferred = CompleteInteractionCleanupLocked(cleanup_generation_);
     }
     xSemaphoreGive(mutex_);
+    HandOffDeferredAnnounce(deferred);
 }
 
 void VoiceAssistantService::HandleInbound(VoiceInboundEvent&& event) {
@@ -2019,6 +2194,7 @@ void VoiceAssistantService::HandleTransportFailure(VoiceTransportFailure failure
             conversation_policy_.Reset();
             SetPhaseLocked(VoiceAssistantPhase::kConnecting, "Reconnecting");
             ClearPlaybackLocked();
+            PublishObservationLocked();
             accepted = true;
         }
         xSemaphoreGive(mutex_);
@@ -2104,6 +2280,7 @@ void VoiceAssistantService::ProcessReconnect(uint32_t interaction_generation) {
             transport_active_ = true;
             reconnect_pending_ = false;
             SetPhaseLocked(VoiceAssistantPhase::kListening, "Reconnected");
+            PublishObservationLocked();
             committed = true;
         }
         xSemaphoreGive(mutex_);
@@ -2232,6 +2409,7 @@ bool VoiceAssistantService::BeginFollowUpTurn() {
                         !HasTerminalInboundEventLocked();
     if (recorder_accepted) {
         recorder_active_ = true;
+        PublishObservationLocked();
     }
     xSemaphoreGive(mutex_);
     if (!recorder_accepted) {

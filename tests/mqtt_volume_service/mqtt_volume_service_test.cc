@@ -348,3 +348,68 @@ RODAK_TEST("MQTT service bounds unsafe JSON before the legacy desired parser") {
     RODAK_CHECK_EQ(f.output.volume(), 60);
     RODAK_CHECK_EQ(ReceiptCount(), 0u);
 }
+
+namespace {
+size_t ShadowReportCount() {
+    size_t count = 0;
+    for (const auto& item : Publications())
+        if (item.topic == Config().mqtt_topic_shadow_report) ++count;
+    return count;
+}
+}  // namespace
+
+RODAK_TEST("MQTT desired shadow reports only for a recognised domain or a correlated frame") {
+    Fixture f;
+    f.Start();
+    f.Barrier();
+    size_t reports = ShadowReportCount();
+    // No volume, light, voice identity or appearance object: nothing to report.
+    for (const char* frame : {R"({"desired":{"unrelated":1}})", R"({"desired":{"volume":"30"}})",
+                              R"({"desired":{"light":[]}})", R"({"state":{"desired":{}}})", "{}"}) {
+        f.Send(frame);
+    }
+    f.Barrier();
+    f.Barrier();
+    RODAK_CHECK_EQ(ShadowReportCount(), reports);
+    RODAK_CHECK_EQ(f.output.volume(), 60);
+    // A malformed frame is dropped before any domain and asks for no report.
+    f.Send(R"({"desired":{"volume":20},"desired":{"volume":21}})");
+    f.Send("[1]");
+    f.Barrier();
+    f.Barrier();
+    RODAK_CHECK_EQ(ShadowReportCount(), reports);
+    RODAK_CHECK_EQ(f.output.volume(), 60);
+    // A legacy volume is applied and reported with the applied value.
+    f.Send(R"({"state":{"desired":{"volume":45}}})");
+    RODAK_CHECK(WaitUntil([&]() { return ShadowReportCount() > reports; }));
+    RODAK_CHECK_EQ(f.output.volume(), 45);
+    Json report(nullptr, cJSON_Delete);
+    for (const auto& item : Publications())
+        if (item.topic == Config().mqtt_topic_shadow_report) report = Parse(item.payload);
+    RODAK_CHECK_EQ(Get(report.get(), "volume")->valueint, 45);
+    RODAK_CHECK(Get(report.get(), "voice_identity") == nullptr);
+    // A correlated frame always reports, even when its schema names no known effect.
+    reports = ShadowReportCount();
+    f.Send(R"({"desired":{"volume":10},"_meta":{"rodak/deviceEffect":{"schema":"rodak.unknown.v1"}}})");
+    RODAK_CHECK(WaitUntil([&]() { return ShadowReportCount() > reports; }));
+    f.Barrier();
+    RODAK_CHECK_EQ(f.output.volume(), 45);
+    RODAK_CHECK_EQ(ReceiptCount(), 0u);
+}
+
+RODAK_TEST("MQTT telemetry and shadow report share one device volume and omit unread battery") {
+    Fixture f;
+    f.Start();
+    f.Send(R"({"desired":{"volume":35}})");
+    f.Barrier();
+    for (const auto& item : Publications()) {
+        if (item.topic != Config().mqtt_topic_telemetry && item.topic != Config().mqtt_topic_shadow_report) continue;
+        auto body = Parse(item.payload);
+        RODAK_CHECK(cJSON_IsNumber(Get(body.get(), "volume")));
+        RODAK_CHECK(Get(body.get(), "battery") == nullptr);
+        RODAK_CHECK(Get(body.get(), "charging") == nullptr);
+    }
+    bool telemetry = false;
+    for (const auto& item : Publications()) telemetry = telemetry || item.topic == Config().mqtt_topic_telemetry;
+    RODAK_CHECK(telemetry);
+}

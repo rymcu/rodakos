@@ -6,7 +6,9 @@
 
 using SemaphoreHandle_t = std::mutex*;
 inline SemaphoreHandle_t xSemaphoreCreateMutex() { return new std::mutex; }
-inline BaseType_t xSemaphoreTake(SemaphoreHandle_t semaphore, TickType_t) {
+inline BaseType_t xSemaphoreTake(SemaphoreHandle_t semaphore, TickType_t ticks) {
+    // A zero timeout is a non-waiting try, as on FreeRTOS; every other timeout blocks.
+    if (ticks == 0) return semaphore->try_lock() ? pdTRUE : pdFALSE;
     semaphore->lock();
     return pdTRUE;
 }

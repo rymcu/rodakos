@@ -12,12 +12,14 @@
 #include "phone_os/voice_playback_queue.h"
 #include "phone_os/voice_recorder_service.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <string>
+#include <type_traits>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -27,6 +29,33 @@ namespace rodakos {
 
 class AudioOutputService;
 class VoiceAssistantAudioCodec;
+
+// One admitted voice.announce (realtime voice §8.2). Stamped once at local admission and copied
+// whole through the immediate, deferred and retry paths, so no hop re-stamps its age, its order
+// or the binding it was accepted under. VoiceAnnounceAdmission owns the admission policy.
+struct VoiceAnnounceRecord {
+    uint32_t seq = 0;
+    // DeviceCloudConfig::binding_epoch of the attached MQTT configuration whose client
+    // authenticated the command; 0 never matches a current binding.
+    uint32_t binding_epoch = 0;
+    // Local admission order; a later accepted announce supersedes an earlier one not yet started.
+    uint32_t admission = 0;
+    // Device monotonic clock. Only a local discard gate; it is never sent as a server deadline.
+    int64_t admitted_us = 0;
+};
+static_assert(std::is_trivially_copyable_v<VoiceAnnounceRecord>);
+
+// Announce commit fence. Calls commit(context) at most once, synchronously, while holding the
+// lock that serializes binding invalidation, and only while the announce's binding is still the
+// live eligible one; returns whether it ran. That lock is ordered before the Assistant lock.
+using VoiceAnnounceCommitFence = std::function<bool(void (*commit)(void*), void* context)>;
+
+enum class VoiceAnnounceDeferResult {
+    kUnavailable,
+    kDeferred,
+    // Idle now: nothing was stored and the caller queues the record itself.
+    kIdle,
+};
 
 class VoiceAssistantService final : public VoiceTurnProgressProvider {
 public:
@@ -52,16 +81,23 @@ public:
     void StopInteractionIfCurrent(uint32_t generation);
     // 服务端发起播报（rodak-realtime-voice §8.2）：只放音会话，不开麦、不发 input.start，
     // 服务端说完发 session.end 即结束。空闲才接受；会阻塞到会话建立，勿在 MQTT 线程调用。
-    bool StartAnnounce(uint32_t announce_seq);
+    // claim_deadline_us（设备单调时钟）在占用、提交时复核；can_open 在占用前、凭据准备内外、
+    // 申请音频焦点与建连前复核（不在服务锁内调用）。最终提交在 commit_fence 持有的绑定锁内只
+    // 尝试本服务锁、不等待；争用时放开两把锁在本任务上重试，直到原截止时间。提交之后都不再检查。
+    // 没有 commit_fence 时以 can_open 代替（不与绑定失效原子）。
+    bool StartAnnounce(uint32_t announce_seq, int64_t claim_deadline_us = 0,
+                       std::function<bool()> can_open = {},
+                       VoiceAnnounceCommitFence commit_fence = {});
     // 空闲、可以马上开一个播报会话（只是快照，StartAnnounce 仍会复核）。
     bool IsIdleForAnnounce();
     // 当前交互是服务端发起的只放音播报（快照）。唤醒回调只读这一位，不复制完整状态。
     bool IsAnnouncing();
-    // 正在对话（例如语音点歌后还在播"正在播放"）时，把播报留到这轮交互结束再开；
-    // 同一时间只留最新一条。返回 false 表示服务不可用。
-    bool DeferAnnounceUntilIdle(uint32_t announce_seq);
-    // 交互清理完成后调用；不在服务锁内执行，由调用方放到能阻塞的任务上。
-    void SetDeferredAnnounceCallback(std::function<void(uint32_t)> callback) {
+    // 一次加锁内判断：空闲则返回 kIdle、不保存；正在对话（例如语音点歌后还在播"正在播放"）
+    // 则把整条记录留到这轮交互结束再交出，同一时间只留最新一条。
+    VoiceAnnounceDeferResult DeferAnnounceUnlessIdle(const VoiceAnnounceRecord& record);
+    // 交互清理完成后、在释放服务锁之后由完成清理的任务调用：只能登记与唤醒，不得联网、
+    // 阻塞或回调本服务。Init 之前设置一次，之后不再修改。
+    void SetDeferredAnnounceCallback(std::function<void(const VoiceAnnounceRecord&)> callback) {
         deferred_announce_callback_ = std::move(callback);
     }
 
@@ -83,8 +119,31 @@ public:
     VoiceTurnProgressSnapshot GetTurnProgressSnapshot() override;
     uint32_t GetVoiceDisplayRevision() override;
 
+    // Without kUnsettled, the resource bits equal GetState's focus_active, transport_active and
+    // recorder_active and stopping is false. kUnsettled covers recorder Init, Deinit, an
+    // admitted wake or announce start, a pending reconnect and cleanup until its final phase;
+    // the resource bits then show only the flags committed so far. An observation is a
+    // snapshot only: it proves no assistant task retirement, reserves nothing against a later
+    // start, and the transport bit is the service's committed listen state, not WebSocket
+    // ownership.
+    struct ResourceObservation {
+        static constexpr uint32_t kFocus = 1U << 0;
+        static constexpr uint32_t kTransport = 1U << 1;
+        static constexpr uint32_t kRecorder = 1U << 2;
+        static constexpr uint32_t kUnsettled = 1U << 3;
+        uint32_t bits = 0;
+        bool focus_active() const { return (bits & kFocus) != 0; }
+        bool transport_active() const { return (bits & kTransport) != 0; }
+        bool recorder_active() const { return (bits & kRecorder) != 0; }
+        bool unsettled() const { return (bits & kUnsettled) != 0; }
+    };
+    // Takes no lock, so it answers while Init, a start, reconnect or cleanup holds the mutex.
+    ResourceObservation ObserveResources() const;
+
 private:
     void SetPhaseLocked(VoiceAssistantPhase phase, const char* message);
+    // Called with mutex_ held after any change to the flags ObserveResources reports.
+    void PublishObservationLocked(bool transition = false);
     bool IsInteractionCurrent(uint32_t generation);
     void FinishInteraction(VoiceAssistantPhase final_phase,
                            const std::string& message,
@@ -92,14 +151,21 @@ private:
                            CloudDiagnosticCode diagnostic = CloudDiagnosticCode::kVoiceUnavailable,
                            uint32_t expected_recording_transport_generation = 0);
     void FinishTransportFailure(const VoiceTransportFailure& failure, uint32_t expected_generation);
-    void CompleteInteractionCleanupLocked(uint32_t generation);
+    // Returns the deferred announce whose ownership the completed cleanup transfers; the
+    // caller passes it to HandOffDeferredAnnounce after releasing mutex_.
+    VoiceAnnounceRecord CompleteInteractionCleanupLocked(uint32_t generation);
+    void HandOffDeferredAnnounce(const VoiceAnnounceRecord& record);
+    struct AnnounceCommit;
+    // Runs inside the announce commit fence; see StartAnnounce.
+    static void TryCommitAnnounce(void* attempt);
     void CompleteStartAttempt(TaskHandle_t task);
     void WaitForCleanupComplete(uint32_t generation);
     void ReleaseFocusIfNeeded(uint32_t token, bool should_release);
     bool OpenTransportForInteraction(VoiceAssistantTrigger trigger,
                                      const std::string& wake_word,
                                      uint32_t generation,
-                                     uint32_t& transport_generation);
+                                     uint32_t& transport_generation,
+                                     const std::function<bool()>& can_open = {});
     bool StartRecorderForInteraction(uint32_t generation);
     void StopRecorderIfNeeded(bool should_stop);
     static void IoTaskEntry(void* arg);
@@ -165,11 +231,14 @@ private:
     bool stopping_ = false;
     // 当前交互是服务端发起的只放音播报：不录音、不续轮、断线不重连。
     bool announce_ = false;
-    uint32_t deferred_announce_seq_ = 0;
-    std::function<void(uint32_t)> deferred_announce_callback_;
+    VoiceAnnounceRecord deferred_announce_{};
+    std::function<void(const VoiceAnnounceRecord&)> deferred_announce_callback_;
     bool start_in_progress_ = false;
     bool cleanup_resources_released_ = false;
     bool reconnect_pending_ = false;
+    // Written only under mutex_ by release stores; read by ObserveResources' acquire load
+    // without it. No other atomic operation may touch it; see the asserts in ObserveResources.
+    std::atomic<uint32_t> observation_{0};
     uint32_t focus_token_ = 0;
     uint32_t transport_generation_ = 0;
     uint32_t vad_sequence_ = 0;

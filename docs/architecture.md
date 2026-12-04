@@ -280,9 +280,10 @@ gates. The host suite validates Home behavior and object lifetime but cannot rep
   codec. The I/O task thus never blocks on the speaker, and uplink frames stay fresh for barge-in.
   Wake monitoring runs a synchronous ESP-SR AEC and AGC in front of MultiNet and plays a short
   chime after a match. See [wake word evaluation](voice-wake-evaluation.md).
-- The MQTT command `voice.announce` asks for a playback-only voice session. The MQTT thread only
-  queues the request on the voice frontend's command task and sends the ACK. That task opens the
-  session. The firmware registers no MCP tools. See
+- The MQTT command `voice.announce` asks for a playback-only voice session. Local admission and
+  the session start are described in
+  [server-initiated announce admission](#server-initiated-announce-admission). The firmware
+  registers no MCP tools. See
   [realtime voice §8](rodak-realtime-voice-contract-v1.md#8-server-initiated-announce).
 - `WiFiConfig` stores WiFi credentials in NVS. Auto-connect starts after PhoneSystem is up, so it does not block UI boot.
 - MotionService exposes a stable app-facing motion API. The BigSmart QMI8658 adapter samples over the shared Board Manager I2C peripheral in a background task. Thus apps never perform I2C work in the LVGL thread.
@@ -305,6 +306,140 @@ gates. The host suite validates Home behavior and object lifetime but cannot rep
 - ButtonBindingService encodes Lock and Control Center as stable actions. Persisted `btnbind` values override compiled defaults.
 - WakeOnLanService creates a UDP socket only for a user-requested wake, requires active WiFi, and
   leaves device-list persistence to the Wake app's versioned `wol/devices` NVS document.
+
+### System work queue foundation
+
+`SystemWorkQueue` (`main/phone_os/system_work_queue.{h,cc}`) is a fixed-capacity background
+queue. It has an internal lane with an internal-SRAM stack for work that touches NVS, flash or
+LwIP. It can also have an ordinary lane with a PSRAM stack for work that touches none of them.
+It holds 16 pending items. The queue itself allocates nothing after `Start()`. Its lane tasks
+are WithCaps tasks that `task-retirement` retires.
+
+`Start()` creates the lane tasks only and does not prepare LwIP. A lane's first netconn or socket
+call allocates its LwIP per-thread semaphore from internal RAM, and that call can fail on OOM.
+The pinned ESP-IDF 6.0.2 `sys_thread_sem_init()` ignores a `pthread_setspecific()` failure, so
+the semaphore can stay unregistered and LwIP leaks it. The queue does not fix that SDK behavior.
+When a lane exits, it frees its registered semaphore on its own task with
+`LWIP_NETCONN_THREAD_SEM_FREE()`, which does not allocate.
+
+The queue never owns `WorkItem::context`. A rejected `Post` calls neither `run` nor `discard`,
+so the caller keeps the context. After an accepted `Post`, the queue calls exactly one of `run`
+or `discard` for the item. `Stop(kDrain)` runs the pending items that are due and discards the
+delayed items that are not yet due. `Stop(kCancel)` discards every pending item. After `Stop`,
+the queue cannot be restarted. A `Stop` that returns true fences the lanes and the `run` and
+`discard` callbacks only. It does not fence calls that other tasks still have in progress.
+Before the destructor runs, the owner must stop new calls from every task and wait until every
+call in progress has returned.
+
+The firmware compiles this unit, but no production service posts work to it yet. `main.cc`
+creates no queue instance and starts no lane. Moving an existing service onto a lane is a
+separate, unapproved migration. Such a migration needs its own task stack, internal SRAM and
+device evidence. `tests/system_work_queue/` covers the queue on the host. See its
+[README](../tests/system_work_queue/README.md) for the scenarios, the negative controls and the
+limits of the host model.
+
+### Background busy gates
+
+Appearance downloads and Inbox sync are background cloud work. They yield to the owners of
+internal DMA SRAM and exclusive hardware. `resource_arbiter.h` defines these owners and the
+one-way yield policy. Appearance yields to OTA, the voice session (focus, transport and
+recorder), the remote Display stream and the remote Camera stream. Inbox yields to the same
+owners and also to an Appearance update. Appearance never yields to Inbox.
+
+The `BUSY_GATE_OBSERVATION` block in `main.cc` builds the two gates. Each gate polls the owners
+on the consumer's own worker. It reads `OtaUpdateService::IsBusy()`,
+`VoiceAssistantService::ObserveResources()`, and `ObserveLifecycle()` from the WebRTC Display
+and Camera services. The Inbox gate also reads `AppearanceService::IsBusy()`. The Voice, Camera
+and Display snapshots are lock-free atomic loads, so a poll never waits on a lock that an owner
+holds during its start, stop or cleanup. An owner in transition, or an owner that reports an
+unknown value, defers the consumer like an active owner.
+
+These snapshots are observations only. Owners are sampled one after another, so the result is
+not an atomic view across owners. A clear result reserves nothing, proves no task retirement or
+SRAM recovery, and does not let any caller start a voice transport or a stream. Only the
+Appearance and Inbox gates read the snapshots. No other operation is arbitrated through them.
+The `ResourceArbiter` probe registry is compiled and host-tested, but `main.cc` registers no
+probes. The production gates use the observation block directly.
+`tests/resource_arbiter/` covers the policy and compiles the shipped `main.cc` block against fake
+owners. See its [README](../tests/resource_arbiter/README.md).
+
+### Server-initiated announce admission
+
+`voice.announce` uses local admission. The MQTT worker calls `VoiceAnnounceAdmission::Admit`.
+It does not wait for credentials, TLS, the codec or the session. The command gets one ACK. The
+ACK is `ok` when the `wake_notify` task accepts the record, or when the single latest-wins
+deferred slot stores it while voice is busy. Otherwise the ACK reports `busy`. The existing
+music rule, the urgent priority, `invalid_payload` and `voice_unavailable` are unchanged.
+
+Admission stamps each record once with its announce sequence, its device monotonic time and the
+binding epoch of the MQTT client that authenticated the command. The immediate, deferred and
+retry paths carry that record unchanged. The record is discarded 30 s after admission if no
+session has claimed it. The session start runs on `wake_notify`. It rechecks the 30 s claim
+window and the binding at claim, during and after preparation, and before the open. The final
+commit runs inside the cloud configuration lock, and only while the record's binding is still the
+live, eligible binding. A rebind, an unbind or a token rejection of the current identity
+therefore prevents a stale record from opening a session. Committed playback is not stopped
+later because time passes.
+
+A replayed `voice.announce` ACK goes only to the binding that admitted it. A replay across a
+rebind fails closed with `command_result_unavailable`. Host tests in
+`tests/voice_volume_service/` drive this admission against the real `VoiceAssistantService`.
+The service state machine, admission and binding fence are host-verified. No device run of
+the announce path has been recorded.
+
+### MQTT dispatch and handlers
+
+`UnifiedMqttService` remains the MQTT transport and authority owner. It owns the ESP-MQTT
+client, the client generation, the connection epoch, the effect authority, the command ledger,
+the binding-scoped replay table, topic selection and publication. Fragment reassembly and the
+eight-item worker queue are unchanged. The domain logic now lives in a dispatch table and three
+handlers:
+
+- `MqttDispatchTable` (`mqtt_dispatch_handler.{h,cc}`) holds up to two topic routes, four
+  command routes and two connected hooks. Registration fails after the first `Start()`, so the
+  worker reads the table without a lock. `ping` and `voice.announce` are built-in command routes
+  that keep their literal request parsing. `main.cc` registers the Inbox `inbox/changed` topic
+  route and a connected hook that requests an Inbox sync.
+- `MqttOtaAppearanceHandler` holds the deferred OTA notification slot, the OTA progress binding
+  and the Appearance desired and reported state.
+- `MqttShadowEffectsHandler` holds the desired shadow domains (volume, light and voice
+  identity), the volume and light effect ledgers, and the reported shadow and telemetry fields.
+- `MqttStreamHandler` holds the Camera and Display stream leases, the `*.stream.*` commands,
+  peer signaling, the display remote-control gate and the PC status sideband.
+
+Each entry path has its own gates:
+
+- A topic route runs on the worker after the message matches the current client generation and
+  connection epoch. It does not enter the command ledger, and the effect authority does not gate
+  it. The built-in OTA and PC status topics use the same gate.
+- A connected hook runs in `OnConnected()` after the client generation check and the topic
+  subscription. It does not enter the command ledger or check the effect authority.
+- Only command routes and stream commands pass the command context check (client generation and
+  connection epoch), the effect authority check and command ledger admission before they run.
+  Stream commands are matched before any route, so a route cannot shadow them.
+
+The desired shadow is also checked against the generation, epoch and effect authority. It uses
+the volume and light effect ledgers, not the command ledger.
+
+Each module has its own lock boundary:
+
+- `MqttDispatchTable` has no lock. Registration runs under the service's `lifecycle_mutex_`,
+  and the first `Start()` seals the table. After that, the worker and the SDK callbacks read it
+  without a lock.
+- `MqttOtaAppearanceHandler` borrows `mqtt_mutex_` only for the deferred OTA slot. Its shadow
+  report flag is an atomic, and the Appearance pointer is set before `Start()`.
+- `MqttShadowEffectsHandler` holds no mutex reference. Desired parsing, the desired domains, the
+  shadow report and telemetry run on the worker without a lock. The service holds `mqtt_mutex_`
+  while it calls the effect apply and the effect authority reset.
+- `MqttStreamHandler` borrows `mqtt_mutex_` as its state lock for the leases and the control
+  gate samples. It also owns `stream_operation_mutex_`, which moved from `UnifiedMqttService`.
+
+The split therefore adds no lock, task or outbox, and it does not change the lock order, task
+stacks or boot order. `mqtt_stream_handler.h` documents the lock-order edges.
+`tests/mqtt_dispatch/` links the complete service, the dispatch table and the three handlers
+against the shared MQTT host fakes. Its [README](../tests/mqtt_dispatch/README.md) states which
+modules it tests directly and which suites cover the others. The split is a host-verified
+refactor. It is not new device evidence for MQTT, OTA, streams or effects.
 
 ### Video and voice task retirement
 
