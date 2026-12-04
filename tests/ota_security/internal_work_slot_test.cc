@@ -148,7 +148,7 @@ RODAK_TEST("InternalWorkSlot runs re-entrant work directly on the target instead
     ota_report_host::DestroyTask(psram);
 }
 
-RODAK_TEST("InternalWorkSlot waiter ignores unrelated and stale notifications until its ticket completes") {
+RODAK_TEST("InternalWorkSlot waiter ignores unrelated and stale notifications while its request is pending") {
     InternalWorkSlot slot;
     TaskHandle_t target = ota_report_host::CreateTask("app_main", true);
     slot.Bind(target);
@@ -284,6 +284,124 @@ RODAK_TEST("InternalWorkSlot publishes completion and wakes the waiter in one lo
     RODAK_CHECK(ok);
     RODAK_CHECK(early_wake_sent.load());
     RODAK_CHECK_FALSE(waiter_returned_inside_notify.load());
+    ota_report_host::DestroyTask(target);
+}
+
+RODAK_TEST("InternalWorkSlot rejects null work on every entry without posting it") {
+    InternalWorkSlot slot;
+    TaskHandle_t target = ota_report_host::CreateTask("app_main", true);
+    slot.Bind(target);
+    TaskHandle_t internal = ota_report_host::CreateTask("ota_report", true);
+    TaskHandle_t psram = ota_report_host::CreateTask("ota_download", false);
+    int context = 0;
+    bool results[5] = {true, true, true, true, true};
+    std::thread caller([&]() {
+        ota_report_host::SetCurrentTask(internal);
+        results[0] = slot.RunWithInternalStack(nullptr, &context);
+        results[1] = slot.RunOnTargetTask(nullptr, &context);
+        ota_report_host::SetCurrentTask(psram);
+        results[2] = slot.RunWithInternalStack(nullptr, &context);
+        results[3] = slot.RunOnTargetTask(nullptr, &context);
+        ota_report_host::SetCurrentTask(target);
+        results[4] = slot.RunOnTargetTask(nullptr, &context);
+        ota_report_host::SetCurrentTask(nullptr);
+    });
+    caller.join();
+    for (bool result : results) RODAK_CHECK_FALSE(result);
+    RODAK_CHECK_EQ(ota_report_host::PendingNotifications(target), 0U);
+    ota_report_host::SetCurrentTask(target);
+    RODAK_CHECK_FALSE(slot.Pump());
+    ota_report_host::SetCurrentTask(nullptr);
+    ota_report_host::DestroyTask(psram);
+    ota_report_host::DestroyTask(internal);
+    ota_report_host::DestroyTask(target);
+}
+
+RODAK_TEST("InternalWorkSlot waiter ignores unrelated notifications while its work is running") {
+    InternalWorkSlot slot;
+    TaskHandle_t target = ota_report_host::CreateTask("app_main", true);
+    slot.Bind(target);
+    TaskHandle_t waiter = ota_report_host::CreateTask("ota_report", true);
+    std::atomic<bool> returned{false};
+    bool returned_while_running = true;
+    bool ok = false;
+    std::thread caller([&]() {
+        ota_report_host::SetCurrentTask(waiter);
+        ok = slot.RunOnTargetTask([&]() {
+            // The request is claimed and the waiter is still registered: this is the Running
+            // state. Unrelated wake-ups here must not end the wait.
+            for (int i = 0; i < 5; ++i) {
+                ota_report_host::RawNotify(waiter);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            returned_while_running = returned.load();
+        });
+        returned.store(true);
+        ota_report_host::SetCurrentTask(nullptr);
+    });
+    RODAK_CHECK(WaitFor([&]() { return ota_report_host::PendingNotifications(target) > 0; }));
+    ota_report_host::SetCurrentTask(target);
+    RODAK_CHECK(slot.Pump());
+    RODAK_CHECK_FALSE(slot.Pump());
+    ota_report_host::SetCurrentTask(nullptr);
+    caller.join();
+    RODAK_CHECK(ok);
+    RODAK_CHECK_FALSE(returned_while_running);
+    RODAK_CHECK(returned.load());
+    ota_report_host::DestroyTask(waiter);
+    ota_report_host::DestroyTask(target);
+}
+
+RODAK_TEST("InternalWorkSlot keeps a second submitter out until the first sees completion") {
+    InternalWorkSlot slot;
+    TaskHandle_t target = ota_report_host::CreateTask("app_main", true);
+    slot.Bind(target);
+    TaskHandle_t first_task = ota_report_host::CreateTask("ota_download", false);
+    TaskHandle_t second_task = ota_report_host::CreateTask("ota_report", true);
+    std::atomic<int> first_runs{0};
+    std::atomic<int> second_runs{0};
+    std::atomic<bool> first_returned{false};
+    std::atomic<bool> second_returned{false};
+    bool first_ok = false;
+    bool second_ok = false;
+    std::thread first([&]() {
+        ota_report_host::SetCurrentTask(first_task);
+        first_ok = slot.RunWithInternalStack([&]() { first_runs.fetch_add(1); });
+        first_returned.store(true);
+        ota_report_host::SetCurrentTask(nullptr);
+    });
+    RODAK_CHECK(WaitFor([&]() { return ota_report_host::PendingNotifications(target) > 0; }));
+    std::thread second([&]() {
+        ota_report_host::SetCurrentTask(second_task);
+        second_ok = slot.RunOnTargetTask([&]() { second_runs.fetch_add(1); });
+        second_returned.store(true);
+        ota_report_host::SetCurrentTask(nullptr);
+    });
+    // Give the second submitter time to overwrite the pending request if it could.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    RODAK_CHECK_EQ(ota_report_host::PendingNotifications(target), 1U);
+
+    ota_report_host::SetCurrentTask(target);
+    RODAK_CHECK(slot.Pump());
+    ota_report_host::SetCurrentTask(nullptr);
+    first.join();
+    RODAK_CHECK(first_ok);
+    RODAK_CHECK_EQ(first_runs.load(), 1);
+    RODAK_CHECK_EQ(second_runs.load(), 0);
+    RODAK_CHECK_FALSE(second_returned.load());
+
+    RODAK_CHECK(WaitFor([&]() { return ota_report_host::PendingNotifications(target) > 1; }));
+    ota_report_host::SetCurrentTask(target);
+    RODAK_CHECK(slot.Pump());
+    RODAK_CHECK_FALSE(slot.Pump());
+    ota_report_host::SetCurrentTask(nullptr);
+    second.join();
+    RODAK_CHECK(second_ok);
+    RODAK_CHECK_EQ(first_runs.load(), 1);
+    RODAK_CHECK_EQ(second_runs.load(), 1);
+    ota_report_host::DestroyTask(second_task);
+    ota_report_host::DestroyTask(first_task);
     ota_report_host::DestroyTask(target);
 }
 

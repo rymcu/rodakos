@@ -14,7 +14,7 @@ namespace rodakos {
 // Flash and NVS access disables the cache, so a task whose stack is in PSRAM must not run it.
 // One slot per service hands such work, or deep-stack work such as a TLS credential refresh,
 // to one permanent internal-stack target task (app_main). A submission borrows the caller's
-// function pointer and context and allocates nothing.
+// function pointer and context, keeps its request on the caller's stack and allocates nothing.
 //
 // Bind the target once, before any task that can submit is reachable. The owner must stop
 // all submitters and the target's Pump calls before it destroys the slot.
@@ -30,10 +30,12 @@ public:
     TaskHandle_t target() const { return target_.load(); }
 
     // Runs `work` at once when the current stack is in internal RAM. Otherwise hands it to
-    // the bound target and waits. Returns false without running it when no target is bound.
+    // the bound target and waits. Returns false without running anything when `work` is null
+    // or, for a hand-over, when no target is bound.
     bool RunWithInternalStack(Work work, void* context);
     // Runs `work` on the bound target: at once when the caller is the target, otherwise by
-    // hand-over. Returns false without running it when no target is bound.
+    // hand-over. Returns false without running anything when `work` is null or no target is
+    // bound.
     bool RunOnTargetTask(Work work, void* context);
 
     template <typename Callable>
@@ -49,7 +51,11 @@ public:
     bool Pump();
 
 private:
-    enum class State : uint8_t { kIdle, kPending, kRunning };
+    // Lives on the submitter's stack until its Submit call returns.
+    struct Request {
+        Work work;
+        void* context;
+    };
 
     template <typename Callable>
     static void Invoke(void* context) {
@@ -63,18 +69,27 @@ private:
     bool Submit(Work work, void* context);
 
     std::atomic<TaskHandle_t> target_{nullptr};
-    // Held by one submitter from posting until it has confirmed its own ticket, so a second
-    // submitter can neither overwrite an unclaimed slot nor reuse it before that wake-up.
+    // Held by one submitter from posting until it has seen its own request complete, so a
+    // second submitter can neither overwrite an unclaimed request nor reuse the slot before
+    // that wake-up. This is what makes "both pointers null" mean "my request completed".
     std::mutex submit_mutex_;
+    // Guards request_ and waiter_. Pending: both set. Running: only waiter_ set. Completed:
+    // both null again.
     std::mutex slot_mutex_;
-    State state_ = State::kIdle;
-    Work work_ = nullptr;
-    void* context_ = nullptr;
+    Request* request_ = nullptr;
     TaskHandle_t waiter_ = nullptr;
-    uint32_t next_ticket_ = 0;
-    uint32_t pending_ticket_ = 0;
-    uint32_t completed_ticket_ = 0;
 };
+
+// The OTA, LAN and QR services each embed a slot in internal .bss. It must stay at the size of
+// the inline hand-over state it replaced (two mutexes, the request and waiter pointers and the
+// target), with no state, ticket or padding added.
+static_assert(sizeof(InternalWorkSlot) ==
+                  sizeof(std::atomic<TaskHandle_t>) + 2 * sizeof(std::mutex) + 2 * sizeof(void*),
+              "InternalWorkSlot must not grow resident internal SRAM");
+#if UINTPTR_MAX == UINT32_MAX
+static_assert(sizeof(InternalWorkSlot) == 5 * sizeof(void*),
+              "InternalWorkSlot must stay 20 bytes on the 32-bit target");
+#endif
 
 // Ticks left in a wait of `period` that began at `started`. Samples `now` once, so a
 // preemption across the deadline yields 0 instead of an unsigned underflow.
