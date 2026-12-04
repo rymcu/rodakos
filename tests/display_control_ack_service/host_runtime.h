@@ -63,6 +63,9 @@ void SetDefaultImplAvailable(bool available);
 void SetConnectionResult(int result);
 void SetTaskCreationAllowed(bool allowed);
 void AdvanceTimeUs(int64_t delta);
+// Drops the real-time component of esp_timer_get_time, so only AdvanceTimeUs and SDK cost
+// injection move it until Reset. Deadline edges can then be reached exactly.
+void FreezeClock();
 void RunPeerTasks();
 bool WaitForMainLoops(size_t minimum);
 size_t ClockReads();

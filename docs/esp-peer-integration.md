@@ -122,6 +122,21 @@ came. Without the deadline, the session held the peer and the camera with no lim
 The deadline is longer than the 15-second first-frame timeout in the Rodak renderer. Thus the
 device does not stop a session that the user interface still waits for.
 
+## Display session deadline
+
+`WebRtcDisplayService::Config::connect_timeout_ms` applies the same rule to a display share. The
+default value is 20,000 ms, and `Start` rejects the value 0.
+
+1. Each `Start` sets its own deadline before it calls `esp_peer_new_connection`.
+2. Only the `screen-jpeg` channel of that `Start` stops the deadline. A `screen-control` channel
+   that opens alone does not stop it.
+3. The channel open and the peer task's expiry check use the same service lock. The first one
+   decides. After the peer task claims the stop, a late `screen-jpeg` open has no effect.
+4. On expiry the peer task only requests the stop and leaves its loop. It does not call `Stop` or
+   wait for itself. The usual `FinishStop` path closes the peer, stops the capture and the JPEG
+   stream, and returns the pending JPEG buffer. The task retirement pump then reclaims the task.
+   When the capture stops, the screen-share privacy cover goes away.
+
 ## Known defects
 
 ### DTLS CTR_DRBG mutex leak
@@ -252,6 +267,7 @@ earlier version of this document kept that evidence here. Git history keeps that
 | 018: ACK retry, cancel, and device limits | [Media browsing](media-browsing.md#018-camera-分配保护ack-与阶段诊断) |
 | 019: remote gesture cancel | [Media browsing](media-browsing.md#019-取消远程手势的修正与制品) |
 | 084: Camera connection deadline | [OTA release readiness](ota-release-readiness.md) |
+| Wave 3 3C1: Display `screen-jpeg` connection deadline (host only) | This document |
 | 087: DTLS CTR_DRBG mutex leak | [OTA release readiness](ota-release-readiness.md) |
 | 091: GPIO ISR table installed at boot | [OTA release readiness](ota-release-readiness.md) |
 | 094: interrupt vector descriptors made at boot | [OTA release readiness](ota-release-readiness.md) |

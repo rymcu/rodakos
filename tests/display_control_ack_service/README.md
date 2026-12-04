@@ -44,7 +44,19 @@ callback 与重启、SDP 内候选及 34 次含重复 trickle 调用保持字节
 偏移，测试使用 10 秒截止时间与秒级推进以留出运行余量。移除截止判断的源码负对照使到期用例
 在回收断言处失败。
 
-除原 5 个显示源码负变体外，`run_peer_config_negative.py` 为两个真实 TU 分别移除显式容量、
+3C1 为 Display peer 增加 `screen-jpeg` 建连截止时间回归（display_control_ack_service_test.cc，
+新增 6 项，共 74 项）。`FreezeClock()` 冻结宿主时钟的实时分量，之后只有 `AdvanceTimeUs` 推进，
+因此可以精确命中默认 20000 ms 边沿：无任何通道时第 19999999 µs 仍运行、第 20000000 µs 以
+`CONNECT_FAILED` 结束；仅 `screen-control` 打开不清除截止时间；最后 1 µs 打开 `screen-jpeg`
+后再推进 60 秒仍运行，且下一次 Start 重新受限；有序 Stop/重启后，旧 Start 的期限不作用于新 Start；
+超时认领后持有 peer API 锁，让 `FinishStop` 停在 close 之前，此时晚到的 `screen-jpeg` 打开和
+JPEG 不能复活旧代，终态回调内的快速重启被拒绝，替换会话只向新 peer 发送。每个超时用例都核对
+peer 关闭、采集与 JPEG 停止（隐私遮蔽随采集停止解除）、lease 撤销、`pending_jpeg_` 容量归零、
+无 cleanup 任务且仅由常驻回收泵回收 peer task。`run_negative.py` 在原 5 个变体后追加 4 个截止
+变体（移除到期判断、边沿改为 `>`、control 打开清除期限、video 打开不清除期限），共 9 个，
+每个必须在指定断言失败。
+
+除原 5 个显示源码负变体（3C1 后为 9 个）外，`run_peer_config_negative.py` 为两个真实 TU 分别移除显式容量、
 移除信令采样，共 4 个负变体；每个必须完整编译并在指定断言失败。构建失败、超时、崩溃及
 sanitizer 报错均不算检出。每种构建的 3 CTest 分开记录 55 个正向、5 个既有负控、4 个新负控。
 

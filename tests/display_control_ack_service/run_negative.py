@@ -38,6 +38,21 @@ def main():
         ("early-ack-lease", "current && lease && lease->TryApply([&] {\n        result = esp_peer_send_data(peer, &response);\n    })",
          "current && rodak_early_lease_admission && ([&] { result = esp_peer_send_data(peer, &response); return true; })()",
          "display ACK revocation during successful JSON encoding", "check failed: host::SentFrames().empty()"),
+        ("missing-connect-deadline",
+         "if (connect_deadline_us_ != 0 && esp_timer_get_time() >= connect_deadline_us_) {",
+         "if (connect_deadline_us_ != 0 && esp_timer_get_time() < 0) {",
+         "display deadline without any channel", "check failed: reclaimed"),
+        ("deadline-edge-exclusive", "esp_timer_get_time() >= connect_deadline_us_",
+         "esp_timer_get_time() > connect_deadline_us_",
+         "display deadline without any channel", "check failed: reclaimed"),
+        ("control-open-clears-deadline", "service->control_channel_open_ = true;",
+         "service->control_channel_open_ = true;\n                service->connect_deadline_us_ = 0;",
+         "display deadline with only screen-control",
+         "check failed: ConnectDeadline(fixture.service) == deadline_us"),
+        ("video-open-keeps-deadline",
+         "service->channel_open_ = true;\n                service->connect_deadline_us_ = 0;",
+         "service->channel_open_ = true;",
+         "display deadline screen-jpeg open at the last microsecond", "check failed: survived"),
     ]
     args.output.mkdir(parents=True, exist_ok=True)
     report = {"production_sha256": hashlib.sha256(before).hexdigest(), "negative_controls": []}

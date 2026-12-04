@@ -34,6 +34,12 @@ bool cleanup_entered = false;
 std::atomic<int> send_result{ESP_PEER_ERR_NONE};
 std::function<void()> next_send_return;
 std::atomic<int64_t> clock_offset_us{0};
+std::atomic<bool> clock_frozen{false};
+std::atomic<int64_t> frozen_clock_us{0};
+int64_t SteadyNowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 size_t main_loop_count = 0;
 size_t clock_reads = 0;
 std::atomic<int64_t> main_loop_cost_us{0};
@@ -88,6 +94,7 @@ void Reset() {
     send_result = open_result = ESP_PEER_ERR_NONE;
     next_send_return = {};
     clock_offset_us = 0;
+    clock_frozen = false;
     main_loop_count = 0;
     main_loop_result = ESP_PEER_ERR_NONE;
     clock_reads = 0;
@@ -204,6 +211,10 @@ void SetDefaultImplAvailable(bool available) { default_impl_available = availabl
 void SetConnectionResult(int result) { connection_result = result; }
 void SetTaskCreationAllowed(bool allowed) { retirement_host::SetCreationAllowed(allowed); }
 void AdvanceTimeUs(int64_t delta) { clock_offset_us.fetch_add(delta); }
+void FreezeClock() {
+    frozen_clock_us = SteadyNowUs();
+    clock_frozen = true;
+}
 void RunPeerTasks() {
     retirement_host::RunTasks();
 }
@@ -264,8 +275,8 @@ size_t heap_caps_get_largest_free_block(unsigned caps) {
 }
 
 int64_t esp_timer_get_time() {
-    const int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count() + clock_offset_us.load();
+    const int64_t now = (clock_frozen.load() ? frozen_clock_us.load() : SteadyNowUs()) +
+        clock_offset_us.load();
     std::lock_guard<std::mutex> lock(host_mutex);
     ++clock_reads;
     host_condition.notify_all();

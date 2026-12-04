@@ -112,7 +112,7 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
                                 StateCallback on_state, ControlCallback on_control) {
     if (display_service_ == nullptr || !on_signaling || config.width <= 0 || config.height <= 0 ||
         config.fps == 0 || config.fps > 30 || config.chunk_size == 0 ||
-        !config.stream_lease || !config.stream_lease->IsActive()) {
+        config.connect_timeout_ms == 0 || !config.stream_lease || !config.stream_lease->IsActive()) {
         return false;
     }
 
@@ -129,6 +129,7 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
     control_callback_ = std::move(on_control);
     stop_requested_ = false;
     terminal_state_ = ESP_PEER_STATE_CLOSED;
+    connect_deadline_us_ = 0;
     channel_open_ = false;
     channel_requested_ = false;
     control_channel_requested_ = false;
@@ -231,10 +232,13 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
     }
 
     running_ = true;
+    connect_deadline_us_ = esp_timer_get_time() +
+        static_cast<int64_t>(normalized.connect_timeout_ms) * 1000;
     const int connection_ret = esp_peer_new_connection(peer_);
     if (connection_ret != ESP_PEER_ERR_NONE) {
         ESP_LOGE(TAG, "esp_peer_new_connection failed: %d", connection_ret);
         running_ = false;
+        connect_deadline_us_ = 0;
         esp_peer_close(peer_);
         peer_ = nullptr;
         display_service_->StopCapture();
@@ -261,6 +265,7 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
     if (task_ret != pdPASS) {
         if (peer_retirement_) CancelTaskRetirement(peer_retirement_);
         peer_retirement_ = std::move(previous_retirement);
+        connect_deadline_us_ = 0;
         ESP_LOGE(TAG, "Failed to create peer task: internal_free=%u internal_largest=%u psram_free=%u psram_largest=%u",
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
@@ -351,6 +356,7 @@ void WebRtcDisplayService::FinishStop() {
             std::lock_guard<std::recursive_mutex> lock(mutex_);
             peer = peer_;
             peer_ = nullptr;
+            connect_deadline_us_ = 0;
             channel_open_ = false;
             channel_requested_ = false;
             control_channel_requested_ = false;
@@ -674,10 +680,11 @@ int WebRtcDisplayService::OnChannelOpen(esp_peer_data_channel_info_t* channel, v
     }
     {
         std::lock_guard<std::recursive_mutex> lock(service->mutex_);
-        if (!service->stop_requested_ && channel->label != nullptr) {
+        if (service->running_ && !service->stop_requested_ && channel->label != nullptr) {
             if (std::strcmp(channel->label, kChannelLabel) == 0) {
                 service->video_stream_id_ = channel->stream_id;
                 service->channel_open_ = true;
+                service->connect_deadline_us_ = 0;
             } else if (std::strcmp(channel->label, "screen-control") == 0) {
                 service->control_stream_id_ = channel->stream_id;
                 service->control_channel_open_ = true;
@@ -723,14 +730,28 @@ void WebRtcDisplayService::PeerTask() {
         const int64_t loop_us = esp_timer_get_time();
         esp_peer_handle_t peer = nullptr;
         uint64_t timing_generation = 0;
+        uint32_t expired_timeout_ms = 0;
         {
             std::lock_guard<std::recursive_mutex> lock(mutex_);
             loop_diagnostics_.service_wait.Observe(loop_us, esp_timer_get_time());
             if (stop_requested_ || peer_ == nullptr) {
                 break;
             }
+            // esp_peer does not report every handshake failure, so bound setup here. Claim
+            // the stop under the lock OnChannelOpen takes, so a later open cannot revive it.
+            if (connect_deadline_us_ != 0 && esp_timer_get_time() >= connect_deadline_us_) {
+                expired_timeout_ms = config_.connect_timeout_ms;
+                peer_resources_.Log(TAG, "connect-timeout", ESP_PEER_ERR_FAIL);
+                RequestStop(ESP_PEER_STATE_CONNECT_FAILED);
+                connect_deadline_us_ = 0;
+            }
             peer = peer_;
             timing_generation = timing_generation_;
+        }
+        if (expired_timeout_ms != 0) {
+            ESP_LOGW(TAG, "Display channel did not open within %u ms; closing session",
+                     static_cast<unsigned>(expired_timeout_ms));
+            break;
         }
         if (previous_loop_us >= 0)
             RecordDuration(&LoopDiagnostics::gap, previous_loop_us, loop_us, timing_generation);

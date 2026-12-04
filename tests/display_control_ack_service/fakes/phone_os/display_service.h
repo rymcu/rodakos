@@ -1,7 +1,9 @@
 #pragma once
 #include "host_runtime.h"
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -19,24 +21,39 @@ public:
     bool StartJpegStream(uint8_t, JpegFrameCallback callback) {
         std::lock_guard<std::mutex> lock(callback_mutex_);
         jpeg_running = jpeg_allowed;
-        if (jpeg_running) jpeg_callback_ = std::move(callback);
+        if (jpeg_running) jpeg_callback_ = std::make_shared<JpegFrameCallback>(std::move(callback));
         return jpeg_allowed;
     }
+    // Like the production worker, the callback runs outside this service's lock; Stop returns
+    // only after every admitted callback has returned, matching its worker retirement join.
     void StopJpegStream() {
         rodakos_test::display_host::NotifyCleanupEntry();
-        std::lock_guard<std::mutex> lock(callback_mutex_);
+        std::shared_ptr<JpegFrameCallback> released;
+        std::unique_lock<std::mutex> lock(callback_mutex_);
         jpeg_running = false;
-        jpeg_callback_ = {};
+        released = std::move(jpeg_callback_);
+        callbacks_idle_.wait(lock, [this] { return callbacks_in_flight_ == 0; });
+        lock.unlock();
     }
     bool EmitJpeg(std::vector<uint8_t>&& jpeg, uint32_t sequence, int64_t timestamp_us) {
+        std::shared_ptr<JpegFrameCallback> callback;
+        {
+            std::lock_guard<std::mutex> lock(callback_mutex_);
+            if (!jpeg_running || !jpeg_callback_) return false;
+            callback = jpeg_callback_;
+            ++callbacks_in_flight_;
+        }
+        (*callback)(std::move(jpeg), sequence, timestamp_us);
+        callback.reset();
         std::lock_guard<std::mutex> lock(callback_mutex_);
-        if (!jpeg_running || !jpeg_callback_) return false;
-        jpeg_callback_(std::move(jpeg), sequence, timestamp_us);
+        if (--callbacks_in_flight_ == 0) callbacks_idle_.notify_all();
         return true;
     }
     std::string last_error() const { return "host display rejected"; }
 private:
     std::mutex callback_mutex_;
-    JpegFrameCallback jpeg_callback_;
+    std::condition_variable callbacks_idle_;
+    size_t callbacks_in_flight_ = 0;
+    std::shared_ptr<JpegFrameCallback> jpeg_callback_;
 };
 }
