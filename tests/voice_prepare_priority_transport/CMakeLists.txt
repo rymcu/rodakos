@@ -19,6 +19,7 @@ add_library(prepare_cloud_host STATIC
     "${MAIN}/phone_os/device_cloud_config.cc"
     "${MAIN}/phone_os/device_cloud_http.cc"
     "${MAIN}/phone_os/device_cloud_json.cc"
+    "${MAIN}/phone_os/device_cloud_nvs.cc"
     "${MAIN}/phone_os/server_trust.cc"
     "${MAIN}/phone_os/server_trust_route.cc"
     "${MAIN}/phone_os/server_trust_transport.cc"

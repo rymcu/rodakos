@@ -1,6 +1,7 @@
 #include "phone_os/device_cloud_config.h"
 #include "phone_os/device_cloud_http.h"
 #include "phone_os/device_cloud_json.h"
+#include "phone_os/device_cloud_nvs.h"
 #include "phone_os/device_pairing_policy.h"
 #include "phone_os/resource_failure_injection.h"
 #include "phone_os/device_pairing_protocol.h"
@@ -44,81 +45,6 @@
 namespace rodakos {
 namespace {
 constexpr const char* TAG = "DeviceCloud";
-constexpr const char* kCloudNamespace = "device_cloud";
-constexpr const char* kRealtimeVoiceNamespace = "realtime_voice";
-constexpr const char* kMqttNamespace = "unified_mqtt";
-constexpr const char* kBoardNamespace = "board";
-constexpr const char* kProvisioningUrlKey = "prov_url";
-constexpr const char* kServerAuthorityKey = "server_auth";
-constexpr const char* kServerPinnedKey = "server_pinned";
-constexpr const char* kCachedAuthorityKey = "server_key";
-constexpr char kRealtimeVoiceEndpointKey[] = "endpoint";
-constexpr char kRealtimeVoiceProtocolVersionKey[] = "protocol_ver";
-constexpr char kRealtimeVoiceDownlinkSampleRateKey[] = "downlink_hz";
-constexpr char kRealtimeVoiceDownlinkFrameDurationKey[] = "downlink_ms";
-constexpr char kRealtimeVoiceMaxAudioFrameKey[] = "max_audio_bytes";
-constexpr char kRealtimeVoiceMaxControlKey[] = "max_ctrl_bytes";
-constexpr char kRealtimeVoiceVadStrategiesKey[] = "vad_strategies";
-constexpr char kRealtimeVoicePreferredVadStrategyKey[] = "preferred_vad";
-constexpr char kRealtimeVoiceCaptionKey[] = "caption";
-static_assert(sizeof(kRealtimeVoiceEndpointKey) <= NVS_KEY_NAME_MAX_SIZE &&
-              sizeof(kRealtimeVoiceProtocolVersionKey) <= NVS_KEY_NAME_MAX_SIZE &&
-              sizeof(kRealtimeVoiceDownlinkSampleRateKey) <= NVS_KEY_NAME_MAX_SIZE &&
-              sizeof(kRealtimeVoiceDownlinkFrameDurationKey) <= NVS_KEY_NAME_MAX_SIZE &&
-              sizeof(kRealtimeVoiceMaxAudioFrameKey) <= NVS_KEY_NAME_MAX_SIZE &&
-              sizeof(kRealtimeVoiceMaxControlKey) <= NVS_KEY_NAME_MAX_SIZE &&
-              sizeof(kRealtimeVoiceVadStrategiesKey) <= NVS_KEY_NAME_MAX_SIZE &&
-              sizeof(kRealtimeVoicePreferredVadStrategyKey) <= NVS_KEY_NAME_MAX_SIZE &&
-              sizeof(kRealtimeVoiceCaptionKey) <= NVS_KEY_NAME_MAX_SIZE,
-              "Realtime voice NVS keys exceed the NVS name limit");
-constexpr const char* kUuidKey = "uuid";
-constexpr const char* kAiotSecretKey = "device_secret";
-constexpr const char* kAiotTokenKey = "access_token";
-constexpr const char* kAiotRegisteredKey = "registered";
-constexpr const char* kAiotActivatedKey = "activated";
-constexpr const char* kAiotPendingKey = "pending";
-constexpr const char* kUnbindPendingKey = "unbind_pending";
-constexpr const char* kUnbindAckKey = "unbind_ack";
-constexpr const char* kPairingRequestIdKey = "pair_req_id";
-constexpr const char* kPairingRequestTokenKey = "pair_req_token";
-constexpr const char* kPairingCodeKey = "pair_code";
-constexpr const char* kPairingExpiresAtKey = "pair_expires";
-constexpr const char* kPairingStatusKey = "pair_status";
-constexpr const char* kMqttProtocolVersionKey = "protocol_ver";
-constexpr const char* kMqttBrokerAddressKey = "broker_address";
-constexpr const char* kMqttBrokerPortKey = "broker_port";
-constexpr const char* kMqttUsernameKey = "username";
-constexpr const char* kMqttPasswordKey = "password";
-constexpr const char* kMqttKeepaliveKey = "keepalive";
-constexpr const char* kMqttDeviceKey = "device_key";
-constexpr const char* kMqttHomeEnabledKey = "home_enabled";
-constexpr const char* kMqttHttpBaseUrlKey = "http_base_url";
-constexpr const char* kMqttTelemetryTopicKey = "telemetry";
-constexpr const char* kMqttShadowReportTopicKey = "shadow_report";
-constexpr const char* kMqttShadowDesiredTopicKey = "shadow_desired";
-constexpr const char* kMqttOtaNotifyTopicKey = "ota_notify";
-constexpr const char* kMqttOtaProgressTopicKey = "ota_progress";
-constexpr const char* kMqttCommandsTopicKey = "commands";
-constexpr const char* kMqttPcStatusTopicKey = "pc_status";
-constexpr const char* kMqttInboxChangedTopicKey = "inbox_changed";
-constexpr const char* kMqttHomePrefixTopicKey = "home_prefix";
-// Deployments should provision an explicit Rodak server URL. This reserved
-// canonical placeholder deliberately does not point at a legacy service.
-constexpr const char* kDefaultProvisioningUrl =
-    "https://api.rodak.local/api/v1/aiot/devices/bootstrap";
-constexpr int kDefaultMqttBrokerPort = 1883;
-
-int NormalizeRealtimeVoiceSampleRate(int value) {
-    return (value == 8000 || value == 12000 || value == 16000 || value == 24000 ||
-            value == 48000)
-               ? value
-               : 24000;
-}
-
-int NormalizeRealtimeVoiceFrameDuration(int value) {
-    return IsSupportedRealtimeVoiceFrameDuration(value) ? value : 60;
-}
-constexpr int kDefaultMqttKeepalive = 240;
 constexpr size_t kMaxAiotResponseBytes = 16384;
 
 constexpr const char* kAiotTokenPath = "/api/v1/aiot/devices/auth/token";
@@ -171,367 +97,15 @@ std::string Lowercase(std::string value) {
     return value;
 }
 
-void ResetMqttConfig(DeviceCloudConfig& config) {
-    config.mqtt_protocol_version = 1;
-    config.mqtt_broker_address.clear();
-    config.mqtt_broker_port = kDefaultMqttBrokerPort;
-    config.mqtt_username.clear();
-    config.mqtt_password.clear();
-    config.mqtt_keepalive = kDefaultMqttKeepalive;
-    config.mqtt_device_key.clear();
-    config.mqtt_home_enabled = false;
-    config.mqtt_http_base_url.clear();
-    config.mqtt_topic_telemetry.clear();
-    config.mqtt_topic_shadow_report.clear();
-    config.mqtt_topic_shadow_desired.clear();
-    config.mqtt_topic_ota_notify.clear();
-    config.mqtt_topic_ota_progress.clear();
-    config.mqtt_topic_commands.clear();
-    config.mqtt_topic_pc_status.clear();
-    config.mqtt_topic_inbox_changed.clear();
-    config.mqtt_topic_home_prefix.clear();
-    config.has_mqtt_config = false;
-    config.has_aiot_config = false;
-}
-
-void ResetAiotCredentials(DeviceCloudConfig& config) {
-    config.aiot_access_token.clear();
-    config.aiot_registered = false;
-    config.aiot_activated = false;
-    config.aiot_pending = false;
-    config.has_aiot_config = false;
-}
-
-void ResetPairingRequest(DeviceCloudConfig& config) {
-    config.pairing_request_id.clear();
-    config.pairing_request_token.clear();
-    config.pairing_code.clear();
-    config.pairing_expires_at.clear();
-    config.pairing_status.clear();
-    config.has_pairing_request = false;
-}
-
-bool HasCompleteAiotConfig(const DeviceCloudConfig& config) {
-    return !config.aiot_device_secret.empty() &&
-           !config.aiot_access_token.empty() &&
-           config.aiot_registered && config.aiot_activated &&
-           !config.aiot_pending && config.has_mqtt_config;
-}
-
-bool PersistAiotIdentity(const DeviceCloudConfig& config) {
-    Settings settings(kCloudNamespace, true);
-    // Separate full expressions let temporary NVS keys release their stack slots.
-    bool written = settings.SetString(kAiotSecretKey, config.aiot_device_secret);
-    written = written && settings.SetString(kAiotTokenKey, config.aiot_access_token);
-    written = written && settings.SetBool(kAiotRegisteredKey, config.aiot_registered);
-    written = written && settings.SetBool(kAiotActivatedKey, config.aiot_activated);
-    written = written && settings.SetBool(kAiotPendingKey, config.aiot_pending);
-    written = written && settings.SetBool(kUnbindPendingKey, config.unbind_pending);
-    written = written && settings.SetBool(kUnbindAckKey, config.unbind_server_acknowledged);
-    written = written && settings.SetString(kPairingRequestIdKey, config.pairing_request_id);
-    written = written && settings.SetString(kPairingRequestTokenKey, config.pairing_request_token);
-    written = written && settings.SetString(kPairingCodeKey, config.pairing_code);
-    written = written && settings.SetString(kPairingExpiresAtKey, config.pairing_expires_at);
-    written = written && settings.SetString(kPairingStatusKey, config.pairing_status);
-    if (!written || !settings.Commit()) {
-        (void)settings.Commit();
-        return false;
-    }
-    return true;
-}
-
-bool PersistRealtimeVoiceConfig(const DeviceCloudConfig& config) {
-    Settings settings(kRealtimeVoiceNamespace, true);
-    // Separate full expressions let temporary NVS keys release their stack slots.
-    bool written = settings.SetString(kRealtimeVoiceEndpointKey, config.realtime_voice_url);
-    written = written && settings.SetInt(kRealtimeVoiceProtocolVersionKey,
-                        config.realtime_voice_protocol_version);
-    written = written && settings.SetInt(kRealtimeVoiceDownlinkSampleRateKey,
-                        config.realtime_voice_downlink_sample_rate_hz);
-    written = written && settings.SetInt(kRealtimeVoiceDownlinkFrameDurationKey,
-                        config.realtime_voice_downlink_frame_duration_ms);
-    written = written && settings.SetInt(kRealtimeVoiceMaxAudioFrameKey,
-                        static_cast<int32_t>(config.realtime_voice_max_audio_frame_bytes));
-    written = written && settings.SetInt(kRealtimeVoiceMaxControlKey,
-                        static_cast<int32_t>(config.realtime_voice_max_control_bytes));
-    written = written && settings.SetString(kRealtimeVoiceVadStrategiesKey,
-                           SerializeCloudStringArray(config.realtime_voice_vad_strategies));
-    written = written && settings.SetString(kRealtimeVoicePreferredVadStrategyKey,
-                           config.realtime_voice_preferred_vad_strategy);
-    written = written && settings.SetBool(kRealtimeVoiceCaptionKey, config.realtime_voice_caption);
-    if (!written || !settings.Commit()) {
-        // NVSHandleSimple may have applied an earlier field before reporting
-        // an error. Mark the handle settled before the destructor and let the
-        // caller restore its snapshot through a fresh handle.
-        (void)settings.Commit();
-        return false;
-    }
-    return true;
-}
-
-bool PersistMqttConfig(const DeviceCloudConfig& config) {
-    Settings settings(kMqttNamespace, true);
-    // Separate full expressions let temporary NVS keys release their stack slots.
-    bool written = settings.SetString(kCachedAuthorityKey,
-                          ServerAuthorityKey({config.provisioning_url, config.server_trust,
-                                              false, config.server_connect_address}));
-    written = written && settings.SetInt(kMqttProtocolVersionKey, config.mqtt_protocol_version);
-    written = written && settings.SetString(kMqttBrokerAddressKey, config.mqtt_broker_address);
-    written = written && settings.SetInt(kMqttBrokerPortKey, config.mqtt_broker_port);
-    written = written && settings.SetString(kMqttUsernameKey, config.mqtt_username);
-    written = written && settings.SetString(kMqttPasswordKey, config.mqtt_password);
-    written = written && settings.SetInt(kMqttKeepaliveKey, config.mqtt_keepalive);
-    written = written && settings.SetString(kMqttDeviceKey, config.mqtt_device_key);
-    written = written && settings.SetBool(kMqttHomeEnabledKey, config.mqtt_home_enabled);
-    written = written && settings.SetString(kMqttHttpBaseUrlKey, config.mqtt_http_base_url);
-    written = written && settings.SetString(kMqttTelemetryTopicKey, config.mqtt_topic_telemetry);
-    written = written && settings.SetString(kMqttShadowReportTopicKey, config.mqtt_topic_shadow_report);
-    written = written && settings.SetString(kMqttShadowDesiredTopicKey, config.mqtt_topic_shadow_desired);
-    written = written && settings.SetString(kMqttOtaNotifyTopicKey, config.mqtt_topic_ota_notify);
-    written = written && settings.SetString(kMqttOtaProgressTopicKey, config.mqtt_topic_ota_progress);
-    written = written && settings.SetString(kMqttCommandsTopicKey, config.mqtt_topic_commands);
-    written = written && settings.SetString(kMqttPcStatusTopicKey, config.mqtt_topic_pc_status);
-    written = written && settings.SetString(kMqttInboxChangedTopicKey, config.mqtt_topic_inbox_changed);
-    written = written && settings.SetString(kMqttHomePrefixTopicKey, config.mqtt_topic_home_prefix);
-    // Release test: the MQTT keys are already on flash, but the save reports failure, so the
-    // caller must restore its whole snapshot (ESP-IDF 6 NVS writes on nvs_set_*).
-    if (written && FailResource(ResourceFailure::kCloudPersist)) {
-        written = false;
-    }
-    if (!written || !settings.Commit()) {
-        (void)settings.Commit();
-        return false;
-    }
-    return true;
-}
-
-void FillMqttTopicFallbacks(DeviceCloudConfig& config) {
-    if (config.mqtt_device_key.empty()) {
-        return;
-    }
-    const std::string prefix = "devices/" + config.mqtt_device_key;
-    if (config.mqtt_topic_telemetry.empty()) {
-        config.mqtt_topic_telemetry = prefix + "/telemetry";
-    }
-    if (config.mqtt_topic_shadow_report.empty()) {
-        config.mqtt_topic_shadow_report = prefix + "/shadow/report";
-    }
-    if (config.mqtt_topic_shadow_desired.empty()) {
-        config.mqtt_topic_shadow_desired = prefix + "/shadow/desired";
-    }
-    if (config.mqtt_topic_ota_notify.empty()) {
-        config.mqtt_topic_ota_notify = prefix + "/ota/notify";
-    }
-    if (config.mqtt_topic_ota_progress.empty()) {
-        config.mqtt_topic_ota_progress = prefix + "/ota/progress";
-    }
-    if (config.mqtt_topic_commands.empty()) {
-        config.mqtt_topic_commands = prefix + "/commands/+";
-    }
-    if (config.mqtt_topic_pc_status.empty()) {
-        config.mqtt_topic_pc_status = prefix + "/pc_status";
-    }
-}
-
-void FinalizeMqttConfig(DeviceCloudConfig& config) {
-    if (config.mqtt_protocol_version <= 0) {
-        config.mqtt_protocol_version = 1;
-    }
-    if (config.mqtt_broker_port <= 0 || config.mqtt_broker_port > 65535) {
-        config.mqtt_broker_port = kDefaultMqttBrokerPort;
-    }
-    if (config.mqtt_keepalive <= 0) {
-        config.mqtt_keepalive = kDefaultMqttKeepalive;
-    }
-    FillMqttTopicFallbacks(config);
-    config.has_mqtt_config = !config.mqtt_broker_address.empty() &&
-                             !config.mqtt_username.empty() &&
-                             !config.mqtt_password.empty() &&
-                             !config.mqtt_device_key.empty();
-}
-
 }  // namespace
 
 const char* DeviceCloudConfigService::DefaultProvisioningUrl() {
-    return kDefaultProvisioningUrl;
+    return kDefaultCloudProvisioningUrl;
 }
 
 bool DeviceCloudConfigService::Load(DeviceCloudConfig& config) {
     std::lock_guard<std::recursive_mutex> lock(config_mutex_);
-    Settings cloud_settings(kCloudNamespace, false);
-    config.aiot_device_secret = cloud_settings.GetString(kAiotSecretKey, "");
-    config.aiot_access_token = cloud_settings.GetString(kAiotTokenKey, "");
-    config.aiot_registered = cloud_settings.GetBool(kAiotRegisteredKey, false);
-    config.aiot_activated = cloud_settings.GetBool(kAiotActivatedKey, false);
-    config.aiot_pending = cloud_settings.GetBool(kAiotPendingKey, false);
-    config.unbind_pending = cloud_settings.GetBool(kUnbindPendingKey, false);
-    config.unbind_server_acknowledged = cloud_settings.GetBool(kUnbindAckKey, false);
-    config.pairing_request_id = cloud_settings.GetString(kPairingRequestIdKey, "");
-    config.pairing_request_token = cloud_settings.GetString(kPairingRequestTokenKey, "");
-    config.pairing_code = cloud_settings.GetString(kPairingCodeKey, "");
-    config.pairing_expires_at = cloud_settings.GetString(kPairingExpiresAtKey, "");
-    config.pairing_status = cloud_settings.GetString(kPairingStatusKey, "");
-    config.has_pairing_request = !config.pairing_request_id.empty() &&
-                                 !config.pairing_request_token.empty() &&
-                                 !config.pairing_code.empty();
-    config.provisioning_url = cloud_settings.GetString(kProvisioningUrlKey, "");
-    if (config.provisioning_url.empty()) {
-        config.provisioning_url = kDefaultProvisioningUrl;
-    }
-
-    config.server_trust = {};
-    config.server_connect_address.clear();
-    config.server_trust_error = false;
-    config.server_trust_pending = false;
-    config.server_requires_bound_identity = false;
-    config.server_authority_record.clear();
-    const auto authority_status = cloud_settings.ReadString(
-        kServerAuthorityKey, config.server_authority_record, kServerAuthorityMaxRecordBytes);
-    bool pin_required = false;
-    const auto pin_status = cloud_settings.ReadBool(kServerPinnedKey, pin_required);
-    if (pin_status != SettingsBoolReadStatus::kOk &&
-        pin_status != SettingsBoolReadStatus::kNotFound) config.server_trust_error = true;
-    if (pin_required && authority_status == SettingsStringReadStatus::kNotFound) {
-        config.server_trust_error = true;
-    }
-    if (authority_status != SettingsStringReadStatus::kNotFound) {
-        ServerAuthority authority;
-        std::string error;
-        config.server_trust_error = config.server_trust_error ||
-            authority_status != SettingsStringReadStatus::kOk ||
-            !DecodeServerAuthority(config.server_authority_record, authority, error);
-        if (!config.server_trust_error) {
-            config.server_trust_pending = !authority.pending.trust.empty();
-            const auto& endpoint = config.server_trust_pending ? authority.pending : authority.active;
-            config.server_trust = endpoint.trust;
-            config.server_connect_address = endpoint.connect_address;
-            config.provisioning_url = endpoint.bootstrap_url;
-            config.server_requires_bound_identity = endpoint.requires_bound_identity;
-            const auto secret_status = cloud_settings.ReadString(
-                kAiotSecretKey, config.aiot_device_secret, 512);
-            const auto registered_status = cloud_settings.ReadBool(kAiotRegisteredKey,
-                                                                   config.aiot_registered);
-            const auto activated_status = cloud_settings.ReadBool(kAiotActivatedKey,
-                                                                  config.aiot_activated);
-            const auto readable_string = secret_status == SettingsStringReadStatus::kOk ||
-                (!endpoint.requires_bound_identity && secret_status == SettingsStringReadStatus::kNotFound);
-            const auto readable_bool = [&](SettingsBoolReadStatus status) {
-                return status == SettingsBoolReadStatus::kOk ||
-                    (!endpoint.requires_bound_identity && status == SettingsBoolReadStatus::kNotFound);
-            };
-            config.server_trust_error = !readable_string || !readable_bool(registered_status) ||
-                !readable_bool(activated_status) ||
-                (endpoint.requires_bound_identity && (config.aiot_device_secret.empty() ||
-                 !config.aiot_registered || !config.aiot_activated));
-            const auto read_transaction_flag = [&](const char* key, bool& value) {
-                const auto status = cloud_settings.ReadBool(key, value);
-                if (status != SettingsBoolReadStatus::kOk &&
-                    !(authority.active.trust.empty() &&
-                      status == SettingsBoolReadStatus::kNotFound)) {
-                    config.server_trust_error = true;
-                }
-            };
-            read_transaction_flag(kAiotPendingKey, config.aiot_pending);
-            read_transaction_flag(kUnbindPendingKey, config.unbind_pending);
-            read_transaction_flag(kUnbindAckKey, config.unbind_server_acknowledged);
-        }
-    }
-
-    Settings realtime_voice_settings(kRealtimeVoiceNamespace, false);
-    config.realtime_voice_url =
-        realtime_voice_settings.GetString(kRealtimeVoiceEndpointKey, "");
-    config.realtime_voice_protocol_version = realtime_voice_settings.GetInt(
-        kRealtimeVoiceProtocolVersionKey, kRodakRealtimeVoiceProtocolVersion);
-    config.realtime_voice_downlink_sample_rate_hz = realtime_voice_settings.GetInt(
-        kRealtimeVoiceDownlinkSampleRateKey, 24000);
-    config.realtime_voice_downlink_frame_duration_ms = realtime_voice_settings.GetInt(
-        kRealtimeVoiceDownlinkFrameDurationKey, 60);
-    config.realtime_voice_downlink_sample_rate_hz = NormalizeRealtimeVoiceSampleRate(
-        config.realtime_voice_downlink_sample_rate_hz);
-    config.realtime_voice_downlink_frame_duration_ms = NormalizeRealtimeVoiceFrameDuration(
-        config.realtime_voice_downlink_frame_duration_ms);
-    config.realtime_voice_max_audio_frame_bytes = static_cast<size_t>(
-        std::clamp<int32_t>(realtime_voice_settings.GetInt(kRealtimeVoiceMaxAudioFrameKey, 8192),
-                            1, 64 * 1024));
-    config.realtime_voice_max_control_bytes = static_cast<size_t>(
-        std::clamp<int32_t>(realtime_voice_settings.GetInt(kRealtimeVoiceMaxControlKey, 64 * 1024),
-                            1, 256 * 1024));
-    config.realtime_voice_vad_strategies = ParseCloudStringArray(
-        realtime_voice_settings.GetString(kRealtimeVoiceVadStrategiesKey, "[]"));
-    config.realtime_voice_preferred_vad_strategy = realtime_voice_settings.GetString(
-        kRealtimeVoicePreferredVadStrategyKey, kRealtimeVoiceVadServerAuthoritative);
-    config.realtime_voice_caption = realtime_voice_settings.GetBool(kRealtimeVoiceCaptionKey, false);
-    if (!IsRealtimeVoiceVadStrategy(config.realtime_voice_preferred_vad_strategy)) {
-        config.realtime_voice_preferred_vad_strategy = kRealtimeVoiceVadServerAuthoritative;
-    }
-    config.realtime_voice_vad_strategies.erase(
-        std::remove_if(config.realtime_voice_vad_strategies.begin(),
-                       config.realtime_voice_vad_strategies.end(),
-                       [](const std::string& value) {
-                           return !IsRealtimeVoiceVadStrategy(value);
-                       }),
-        config.realtime_voice_vad_strategies.end());
-    if (config.realtime_voice_vad_strategies.empty() ||
-        std::find(config.realtime_voice_vad_strategies.begin(),
-                  config.realtime_voice_vad_strategies.end(),
-                  config.realtime_voice_preferred_vad_strategy) ==
-            config.realtime_voice_vad_strategies.end()) {
-        config.realtime_voice_vad_strategies.clear();
-        config.realtime_voice_preferred_vad_strategy = kRealtimeVoiceVadServerAuthoritative;
-    }
-    if (config.realtime_voice_protocol_version <= 0) {
-        config.realtime_voice_protocol_version = kRodakRealtimeVoiceProtocolVersion;
-    }
-
-    ResetMqttConfig(config);
-    Settings mqtt_settings(kMqttNamespace, false);
-    config.mqtt_protocol_version = mqtt_settings.GetInt(kMqttProtocolVersionKey, 1);
-    config.mqtt_broker_address = mqtt_settings.GetString(kMqttBrokerAddressKey, "");
-    config.mqtt_broker_port = mqtt_settings.GetInt(kMqttBrokerPortKey, kDefaultMqttBrokerPort);
-    config.mqtt_username = mqtt_settings.GetString(kMqttUsernameKey, "");
-    config.mqtt_password = mqtt_settings.GetString(kMqttPasswordKey, "");
-    config.mqtt_keepalive = mqtt_settings.GetInt(kMqttKeepaliveKey, kDefaultMqttKeepalive);
-    config.mqtt_device_key = mqtt_settings.GetString(kMqttDeviceKey, "");
-    config.mqtt_home_enabled = mqtt_settings.GetBool(kMqttHomeEnabledKey, false);
-    config.mqtt_http_base_url = mqtt_settings.GetString(kMqttHttpBaseUrlKey, "");
-    config.mqtt_topic_telemetry = mqtt_settings.GetString(kMqttTelemetryTopicKey, "");
-    config.mqtt_topic_shadow_report = mqtt_settings.GetString(kMqttShadowReportTopicKey, "");
-    config.mqtt_topic_shadow_desired = mqtt_settings.GetString(kMqttShadowDesiredTopicKey, "");
-    config.mqtt_topic_ota_notify = mqtt_settings.GetString(kMqttOtaNotifyTopicKey, "");
-    config.mqtt_topic_ota_progress = mqtt_settings.GetString(kMqttOtaProgressTopicKey, "");
-    config.mqtt_topic_commands = mqtt_settings.GetString(kMqttCommandsTopicKey, "");
-    config.mqtt_topic_pc_status = mqtt_settings.GetString(kMqttPcStatusTopicKey, "");
-    config.mqtt_topic_inbox_changed = mqtt_settings.GetString(kMqttInboxChangedTopicKey, "");
-    config.mqtt_topic_home_prefix = mqtt_settings.GetString(kMqttHomePrefixTopicKey, "");
-    FinalizeMqttConfig(config);
-    // A pending AIoT transaction may have written a new MQTT namespace before
-    // power was lost. Do not let a boot-time service consume that candidate;
-    // the next refresh must establish a complete pair again.
-    if (config.aiot_pending) {
-        config.has_mqtt_config = false;
-        // A partially committed pairing or unbind transaction must fail
-        // closed across every cloud transport.
-    }
-    if (!config.server_trust.empty()) {
-        std::string cached_authority;
-        const auto cache_status = mqtt_settings.ReadString(kCachedAuthorityKey, cached_authority, 512);
-        const bool matching_cache = cache_status == SettingsStringReadStatus::kOk &&
-            cached_authority == ServerAuthorityKey({config.provisioning_url, config.server_trust,
-                                                    false, config.server_connect_address});
-        if (!matching_cache || config.server_trust_pending ||
-            config.mqtt_broker_address != config.server_trust.tls_name ||
-            ServerTrustUrlOrigin(config.mqtt_http_base_url) !=
-                ServerTrustUrlOrigin(config.provisioning_url)) config.has_mqtt_config = false;
-        if (!config.realtime_voice_url.empty() &&
-            !IsServerTrustVoiceDestination(config.server_trust, config.provisioning_url,
-                                            config.realtime_voice_url)) {
-            config.realtime_voice_url.clear();
-        }
-    }
-    if (config.server_trust_error) config.has_mqtt_config = false;
-    config.has_aiot_config = HasCompleteAiotConfig(config);
-    config.has_realtime_voice_config = config.has_aiot_config &&
-                                       !config.realtime_voice_url.empty();
+    LoadCloudPersistedConfig(config);
     config.aiot_token_expires_at_ms = config.aiot_access_token == fresh_access_token_
         ? credential_freshness_.expires_at_ms() : 0;
     config.cloud_generation = config_generation_;
@@ -785,8 +359,8 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
             }
             // The server no longer accepts this identity (for example after a
             // remote unbind). Fail closed and fall through to a new challenge.
-            ResetAiotCredentials(config);
-            ResetMqttConfig(config);
+            ResetCloudAiotCredentials(config);
+            ResetCloudMqttConfig(config);
         } else if (!ParseCloudResponse(token_response, token_root, token_data, error,
                                        &rejection_observer)) {
             context.Fail("AIoT token refresh failed: " + error);
@@ -827,7 +401,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
         // A pending identity has no binding stamp. Completion advances the epoch when the
         // previous identity was not settled (see PersistAiotCredentials).
         std::lock_guard<std::recursive_mutex> lock(config_mutex_);
-        if (!PersistAiotIdentity(config)) {
+        if (!PersistCloudAiotIdentity(config)) {
             context.Fail("Failed to persist AIoT device secret");
             context.ClearBootstrap();
             return false;
@@ -900,11 +474,11 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
         if (response.status_code == 401 || response.status_code == 404 ||
             response.status_code == 410 || business_code == 401 ||
             business_code == 404 || business_code == 410) {
-            ResetPairingRequest(config);
+            ResetCloudPairingRequest(config);
             bool cleared = false;
             {
                 std::lock_guard<std::recursive_mutex> lock(config_mutex_);
-                cleared = PersistAiotIdentity(config);
+                cleared = PersistCloudAiotIdentity(config);
             }
             context.Fail(cleared ? "配对申请已失效，请重新发起绑定"
                              : "配对申请已失效，但本地状态清理失败");
@@ -941,7 +515,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
     }
     if (config.pairing_request_id.empty() || config.pairing_request_token.empty() ||
         config.pairing_code.empty()) {
-        ResetPairingRequest(config);
+        ResetCloudPairingRequest(config);
         context.Fail("AIoT pairing response is incomplete");
         context.ClearToken();
         context.ClearBootstrap();
@@ -955,7 +529,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
                                      !config.pairing_request_token.empty() &&
                                      !config.pairing_code.empty();
         if (config.has_pairing_request) {
-            pairing_persisted = PersistAiotIdentity(config);
+            pairing_persisted = PersistCloudAiotIdentity(config);
         }
     }
     if (!pairing_persisted) {
@@ -968,11 +542,11 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
         ClassifyDevicePairingStatus(config.pairing_status);
     if (!MayEnableDeviceCloud(classified_status)) {
         if (ShouldResetDevicePairingRequest(classified_status)) {
-            ResetPairingRequest(config);
+            ResetCloudPairingRequest(config);
             bool cleared = false;
             {
                 std::lock_guard<std::recursive_mutex> lock(config_mutex_);
-                cleared = PersistAiotIdentity(config);
+                cleared = PersistCloudAiotIdentity(config);
             }
             context.Fail(!cleared ? "配对终态清理失败，请重试"
                               : (classified_status == DevicePairingStatus::kRejected
@@ -1011,9 +585,9 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
         context.ClearBootstrap();
         return false;
     }
-    ResetPairingRequest(config);
-    FinalizeMqttConfig(config);
-    config.has_aiot_config = HasCompleteAiotConfig(config);
+    ResetCloudPairingRequest(config);
+    FinalizeCloudMqttConfig(config);
+    config.has_aiot_config = HasCompleteCloudAiotConfig(config);
     return true;
 }
 
@@ -1064,21 +638,18 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
                 // committed and the pending marker is cleared below. A reset
                 // between these writes is therefore rejected by Load().
                 config.aiot_pending = true;
-                const bool aiot_saved = authority_ready && PersistAiotIdentity(config);
-                const bool mqtt_saved = aiot_saved && PersistMqttConfig(config);
+                const bool aiot_saved = authority_ready && PersistCloudAiotIdentity(config);
+                const bool mqtt_saved = aiot_saved && PersistCloudMqttConfig(config);
                 bool realtime_voice_saved = false;
                 if (aiot_saved && mqtt_saved) {
                     config.aiot_pending = false;
-                    realtime_voice_saved = PersistRealtimeVoiceConfig(config);
+                    realtime_voice_saved = PersistCloudRealtimeVoiceConfig(config);
                     if (realtime_voice_saved) {
                         bool authority_saved = true;
                         if (!config.server_trust.empty()) {
-                            Settings authority_settings(kCloudNamespace, true);
-                            authority_saved = authority_settings.SetString(
-                                kServerAuthorityKey, promoted_authority) && authority_settings.Commit();
-                            if (!authority_saved) (void)authority_settings.Commit();
+                            authority_saved = WriteCloudServerAuthorityRecord(promoted_authority);
                         }
-                        credentials_persisted = authority_saved && PersistAiotIdentity(config);
+                        credentials_persisted = authority_saved && PersistCloudAiotIdentity(config);
                         // A token rotation, route move or transport refresh of a settled identity
                         // keeps its binding; a newly confirmed or different identity is a new
                         // binding. A transport refresh clears the cached MQTT namespace, so an
@@ -1105,7 +676,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
                         // The same lock covers the commit above, so this is the stamp a Load
                         // of exactly these persisted fields would derive.
                         if (credentials_persisted) config.binding_epoch = BindingStampLocked(config);
-                        config.has_aiot_config = HasCompleteAiotConfig(config);
+                        config.has_aiot_config = HasCompleteCloudAiotConfig(config);
                         if (credentials_persisted) {
                             fresh_access_token_ = config.aiot_access_token;
                             credential_freshness_.ObserveRefresh(
@@ -1121,16 +692,13 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
                 if (!credentials_persisted) {
                     bool authority_restored = true;
                     if (!previous_config->server_authority_record.empty()) {
-                        Settings authority_settings(kCloudNamespace, true);
-                        authority_restored = authority_settings.SetString(
-                            kServerAuthorityKey, previous_config->server_authority_record) &&
-                            authority_settings.Commit();
-                        if (!authority_restored) (void)authority_settings.Commit();
+                        authority_restored = WriteCloudServerAuthorityRecord(
+                            previous_config->server_authority_record);
                     }
                     const bool realtime_voice_restored =
-                        PersistRealtimeVoiceConfig(*previous_config);
-                    const bool aiot_restored = PersistAiotIdentity(*previous_config);
-                    const bool mqtt_restored = PersistMqttConfig(*previous_config);
+                        PersistCloudRealtimeVoiceConfig(*previous_config);
+                    const bool aiot_restored = PersistCloudAiotIdentity(*previous_config);
+                    const bool mqtt_restored = PersistCloudMqttConfig(*previous_config);
                     rollback_ok = authority_restored && realtime_voice_restored && aiot_restored && mqtt_restored;
                     if (!rollback_ok) {
                         ESP_LOGE(TAG, "Failed to restore cloud credentials after AIoT transaction failure");
@@ -1173,7 +741,7 @@ bool DeviceCloudConfigService::Refresh(DeviceCloudConfig& config,
             PublishDiagnostic(CloudDiagnosticCode::kRefreshing);
         }
         if (config.provisioning_url.empty()) {
-            config.provisioning_url = kDefaultProvisioningUrl;
+            config.provisioning_url = kDefaultCloudProvisioningUrl;
         }
         if (!IsValidSerialProvisioningBootstrapUrl(config.provisioning_url) ||
             IsForbiddenLegacyProvisioningHost(config.provisioning_url)) {
@@ -1536,13 +1104,7 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveSerialProvisioning(
         SetError("Server trust record cannot be read; provisioning was not changed");
         return ProvisioningUrlSaveResult::kFailedRolledBack;
     }
-    Settings identity(kCloudNamespace, false);
-    const auto registered_status = identity.ReadBool(kAiotRegisteredKey, previous->aiot_registered);
-    const auto activated_status = identity.ReadBool(kAiotActivatedKey, previous->aiot_activated);
-    const auto readable = [](SettingsBoolReadStatus status) {
-        return status == SettingsBoolReadStatus::kOk || status == SettingsBoolReadStatus::kNotFound;
-    };
-    if (!readable(registered_status) || !readable(activated_status) ||
+    if (!ReadCloudIdentityMarkers(previous->aiot_registered, previous->aiot_activated) ||
         ((previous->aiot_registered || previous->aiot_activated) &&
          (previous->aiot_device_secret.empty() || !previous->aiot_registered ||
           !previous->aiot_activated))) {
@@ -1579,12 +1141,7 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveSerialProvisioning(
             SetError("Server authority candidate cannot be encoded");
             return ProvisioningUrlSaveResult::kFailedRolledBack;
         }
-        Settings settings(kCloudNamespace, true);
-        // The latch is deliberately committed first: interruption cannot make
-        // a missing/corrupt authority silently fall back to legacy plaintext.
-        if (!settings.SetBool(kServerPinnedKey, true) || !settings.Commit() ||
-            !settings.SetString(kServerAuthorityKey, candidate) || !settings.Commit()) {
-            (void)settings.Commit();
+        if (!WriteCloudPinnedServerAuthorityRecord(candidate)) {
             ++config_generation_;
             AdvanceBindingEpochLocked();
             SetError("Server authority persistence is uncertain; cloud access blocked");
@@ -1634,9 +1191,8 @@ bool DeviceCloudConfigService::PrepareTrustSetupIdentity(std::string& device_sec
         SetError("This device is already bound; unbind it before first setup");
         return false;
     }
-    Settings settings(kCloudNamespace, true);
     std::string secret;
-    const auto status = settings.ReadString(kAiotSecretKey, secret, 512);
+    const auto status = ReadCloudDeviceSecret(secret);
     if (status != SettingsStringReadStatus::kOk && status != SettingsStringReadStatus::kNotFound) {
         SetError("Failed to read device identity");
         return false;
@@ -1650,8 +1206,7 @@ bool DeviceCloudConfigService::PrepareTrustSetupIdentity(std::string& device_sec
             return false;
         }
         secret = GenerateDeviceSecret();
-        if (!settings.SetString(kAiotSecretKey, secret) || !settings.Commit()) {
-            (void)settings.Commit();
+        if (!WriteCloudDeviceSecret(secret)) {
             SetError("Failed to persist device identity");
             return false;
         }
@@ -1712,16 +1267,12 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveTrustSetup(
     previous->pairing_code = kTrustSetupPairingCodePlaceholder;
     previous->pairing_status = "confirmed";
     previous->aiot_pending = true;
-    if (!PersistAiotIdentity(*previous)) {
+    if (!PersistCloudAiotIdentity(*previous)) {
         AdvanceBindingEpochLocked();
         SetError("Failed to persist first setup pairing request");
         return ProvisioningUrlSaveResult::kStateUncertain;
     }
-    Settings settings(kCloudNamespace, true);
-    // 与 USB 路径相同：先置位固定标记，缺失或损坏的 authority 不会回退到明文
-    if (!settings.SetBool(kServerPinnedKey, true) || !settings.Commit() ||
-        !settings.SetString(kServerAuthorityKey, encoded) || !settings.Commit()) {
-        (void)settings.Commit();
+    if (!WriteCloudPinnedServerAuthorityRecord(encoded)) {
         ++config_generation_;
         AdvanceBindingEpochLocked();
         SetError("Server authority persistence is uncertain; cloud access blocked");
@@ -1742,7 +1293,7 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveTrustSetup(
 ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
     const std::string& url, ProvisioningUrlSaveMode mode) {
     std::lock_guard<std::recursive_mutex> lock(config_mutex_);
-    const std::string requested_url = url.empty() ? kDefaultProvisioningUrl : url;
+    const std::string requested_url = url.empty() ? kDefaultCloudProvisioningUrl : url;
     std::string provisioning_url;
     if (!NormalizeSerialProvisioningBootstrapUrl(requested_url, provisioning_url) ||
         IsForbiddenLegacyProvisioningHost(provisioning_url)) {
@@ -1768,9 +1319,7 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
         SetError("Pinned server endpoints can only be changed through authenticated discovery or USB");
         return ProvisioningUrlSaveResult::kFailedRolledBack;
     }
-    Settings identity_settings(kCloudNamespace, false);
-    const auto identity_status = identity_settings.ReadString(
-        kAiotSecretKey, previous_config->aiot_device_secret, 512);
+    const auto identity_status = ReadCloudDeviceSecret(previous_config->aiot_device_secret);
     if (identity_status != SettingsStringReadStatus::kOk &&
         identity_status != SettingsStringReadStatus::kNotFound) {
         SetError("Failed to read device identity; provisioning was not changed");
@@ -1786,9 +1335,9 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
         return ProvisioningUrlSaveResult::kUnchanged;
     }
     empty_config->realtime_voice_protocol_version = 1;
-    ResetMqttConfig(*empty_config);
+    ResetCloudMqttConfig(*empty_config);
     empty_config->aiot_device_secret = previous_config->aiot_device_secret;
-    ResetAiotCredentials(*empty_config);
+    ResetCloudAiotCredentials(*empty_config);
     // A serial provisioning refresh on the same canonical endpoint is a
     // transport refresh, not a new ownership decision. Keep the durable
     // registered/activated markers so the next bootstrap can refresh the
@@ -1803,16 +1352,9 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
     // Invalidate cached cloud credentials even when the URL is unchanged so
     // the next boot must fetch fresh MQTT/realtime voice credentials.
 
-    Settings settings(kCloudNamespace, true);
-    const bool url_saved = settings.SetString(kProvisioningUrlKey, provisioning_url) &&
-                           settings.Commit();
+    const bool url_saved = WriteCloudProvisioningUrl(provisioning_url);
     if (!url_saved) {
-        (void)settings.Commit();
-        Settings rollback_settings(kCloudNamespace, true);
-        const bool url_restored =
-            rollback_settings.SetString(kProvisioningUrlKey,
-                                        previous_config->provisioning_url) &&
-            rollback_settings.Commit();
+        const bool url_restored = WriteCloudProvisioningUrl(previous_config->provisioning_url);
         if (!url_restored) {
             ESP_LOGE(TAG, "Failed to restore provisioning URL after write failure");
             AdvanceBindingEpochLocked();
@@ -1832,18 +1374,14 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
     const bool identity_kept = empty_config->aiot_registered && empty_config->aiot_activated &&
                                !empty_config->aiot_device_secret.empty();
 
-    const bool realtime_voice_cleared = PersistRealtimeVoiceConfig(*empty_config);
-    const bool aiot_cleared = realtime_voice_cleared && PersistAiotIdentity(*empty_config);
-    const bool mqtt_cleared = aiot_cleared && PersistMqttConfig(*empty_config);
+    const bool realtime_voice_cleared = PersistCloudRealtimeVoiceConfig(*empty_config);
+    const bool aiot_cleared = realtime_voice_cleared && PersistCloudAiotIdentity(*empty_config);
+    const bool mqtt_cleared = aiot_cleared && PersistCloudMqttConfig(*empty_config);
     if (!mqtt_cleared) {
-        Settings rollback_settings(kCloudNamespace, true);
-        const bool url_restored =
-            rollback_settings.SetString(kProvisioningUrlKey,
-                                        previous_config->provisioning_url) &&
-            rollback_settings.Commit();
-        const bool realtime_voice_restored = PersistRealtimeVoiceConfig(*previous_config);
-        const bool aiot_restored = PersistAiotIdentity(*previous_config);
-        const bool mqtt_restored = PersistMqttConfig(*previous_config);
+        const bool url_restored = WriteCloudProvisioningUrl(previous_config->provisioning_url);
+        const bool realtime_voice_restored = PersistCloudRealtimeVoiceConfig(*previous_config);
+        const bool aiot_restored = PersistCloudAiotIdentity(*previous_config);
+        const bool mqtt_restored = PersistCloudMqttConfig(*previous_config);
         if (!url_restored || !realtime_voice_restored || !aiot_restored || !mqtt_restored) {
             ESP_LOGE(TAG, "Failed to restore device cloud config after credential invalidation error");
             AdvanceBindingEpochLocked();
@@ -1947,7 +1485,7 @@ bool DeviceCloudConfigService::Unbind(DeviceCloudConfig& config,
             config.unbind_pending = true;
             {
                 std::lock_guard<std::recursive_mutex> lock(config_mutex_);
-                if (!PersistAiotIdentity(config)) {
+                if (!PersistCloudAiotIdentity(config)) {
                     SetError("设备解绑确认状态持久化失败");
                     return false;
                 }
@@ -1961,17 +1499,17 @@ bool DeviceCloudConfigService::Unbind(DeviceCloudConfig& config,
         empty.server_connect_address = config.server_connect_address;
         empty.server_authority_record = config.server_authority_record;
         empty.realtime_voice_protocol_version = 1;
-        ResetMqttConfig(empty);
-        ResetAiotCredentials(empty);
-        ResetPairingRequest(empty);
+        ResetCloudMqttConfig(empty);
+        ResetCloudAiotCredentials(empty);
+        ResetCloudPairingRequest(empty);
         // Make a reset during multi-namespace cleanup fail closed. Load() rejects
         // every cloud credential while this marker remains set.
         empty.aiot_pending = true;
         empty.unbind_pending = true;
         empty.unbind_server_acknowledged = true;
-        const bool aiot_invalidated = PersistAiotIdentity(empty);
-        const bool mqtt_cleared = aiot_invalidated && PersistMqttConfig(empty);
-        const bool realtime_voice_cleared = mqtt_cleared && PersistRealtimeVoiceConfig(empty);
+        const bool aiot_invalidated = PersistCloudAiotIdentity(empty);
+        const bool mqtt_cleared = aiot_invalidated && PersistCloudMqttConfig(empty);
+        const bool realtime_voice_cleared = mqtt_cleared && PersistCloudRealtimeVoiceConfig(empty);
         bool cleanup_committed = false;
         if (realtime_voice_cleared) {
             bool authority_saved = true;
@@ -1982,16 +1520,14 @@ bool DeviceCloudConfigService::Unbind(DeviceCloudConfig& config,
                 std::string record;
                 authority_saved = EncodeServerAuthority(authority, record);
                 if (authority_saved) {
-                    Settings settings(kCloudNamespace, true);
-                    authority_saved = settings.SetString(kServerAuthorityKey, record) && settings.Commit();
-                    if (!authority_saved) (void)settings.Commit();
+                    authority_saved = WriteCloudServerAuthorityRecord(record);
                 }
                 if (authority_saved) empty.server_authority_record = record;
             }
             empty.aiot_pending = false;
             empty.unbind_pending = false;
             empty.unbind_server_acknowledged = false;
-            cleanup_committed = authority_saved && PersistAiotIdentity(empty);
+            cleanup_committed = authority_saved && PersistCloudAiotIdentity(empty);
         }
         if (!cleanup_committed) {
             SetError("设备解绑后清理本地凭据失败");
@@ -2013,13 +1549,7 @@ bool DeviceCloudConfigService::Unbind(DeviceCloudConfig& config,
 
 std::string DeviceCloudConfigService::GetClientId() {
     std::lock_guard<std::recursive_mutex> lock(config_mutex_);
-    Settings settings(kBoardNamespace, true);
-    std::string uuid = settings.GetString(kUuidKey, "");
-    if (uuid.empty()) {
-        uuid = GenerateUuid();
-        settings.SetString(kUuidKey, uuid);
-    }
-    return uuid;
+    return ReadOrCreateCloudBoardUuid(GenerateUuid);
 }
 
 std::string DeviceCloudConfigService::GetDeviceKey() {
@@ -2035,9 +1565,8 @@ bool DeviceCloudConfigService::CreateProvisioningBindingProof(
         return false;
     }
     std::lock_guard<std::recursive_mutex> config_lock(config_mutex_);
-    Settings settings(kCloudNamespace, true);
     std::string secret;
-    const auto status = settings.ReadString(kAiotSecretKey, secret, 512);
+    const auto status = ReadCloudDeviceSecret(secret);
     if (status != SettingsStringReadStatus::kOk &&
         status != SettingsStringReadStatus::kNotFound) {
         SetError("Failed to read serial provisioning identity");
@@ -2052,8 +1581,7 @@ bool DeviceCloudConfigService::CreateProvisioningBindingProof(
             return false;
         }
         secret = GenerateDeviceSecret();
-        if (!settings.SetString(kAiotSecretKey, secret) || !settings.Commit()) {
-            (void)settings.Commit();
+        if (!WriteCloudDeviceSecret(secret)) {
             SetError("Failed to persist serial provisioning identity");
             return false;
         }
