@@ -58,6 +58,7 @@ set(SOURCES
     "phone_os/voice_audio_frontend.cc"
     "phone_os/voice_wake_frontend.cc"
     "phone_os/voice_wake_echo_diagnostic.cc"
+    "phone_os/voice_serial_diagnostics.cc"
     "phone_os/voice_identity.cc"
     "phone_os/voice_identity_record.cc"
     "phone_os/voice_aec_diagnostic_console.cc"
@@ -178,7 +179,8 @@ endif()
 
 set(VOICE_OBSERVER_LDFRAGMENTS)
 if(RODAKOS_RELEASE_TESTS)
-    list(APPEND SOURCES "phone_os/voice_lifecycle_diagnostic.cc" "phone_os/voice_tick_observer.cc"
+    list(APPEND SOURCES "phone_os/release_test_wiring.cc"
+        "phone_os/voice_lifecycle_diagnostic.cc" "phone_os/voice_tick_observer.cc"
         "phone_os/voice_feed_progress_observer.cc" "phone_os/voice_prepare_priority_observer.cc"
         "phone_os/voice_prepare_priority_diagnostic.cc" "phone_os/lvgl_alloc_failure.cc")
     list(APPEND VOICE_OBSERVER_LDFRAGMENTS "voice_feed_progress.lf")

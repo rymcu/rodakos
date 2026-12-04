@@ -36,14 +36,14 @@
 #include "phone_os/busy_gate_policy.h"
 #include "phone_os/voice_audio_frontend.h"
 #include "phone_os/voice_wake_echo_diagnostic.h"
-#include "phone_os/voice_aec_diagnostic_console.h"
+#include "phone_os/voice_serial_diagnostics.h"
 #include "phone_os/voice_announce_admission.h"
 #include "phone_os/voice_assistant_service.h"
 #include "phone_os/voice_assistant_transport.h"
 #include "phone_os/voice_wake_service.h"
 #include "phone_os/voice_status_light_service.h"
 #ifdef RODAKOS_RELEASE_TESTS
-#include "phone_os/voice_lifecycle_diagnostic.h"
+#include "phone_os/release_test_wiring.h"
 #endif
 #include <esp_timer.h>
 #include <atomic>
@@ -410,42 +410,10 @@ extern "C" void app_main(void) {
         wifi, device_cloud_config_service,
         []() { unified_mqtt_service.RequestCredentialRefresh(); },
         [](const std::string& command) {
-            if (command.rfind("aec_", 0) == 0) {
-                return rodakos::HandleVoiceAecDiagnosticCommand(voice_audio_frontend, command);
-            }
-            if (command == "audio_replay") {
-                return voice_audio_frontend.ReplayDiagnosticAudio();
-            }
-            if (command == "audio_live") {
-                voice_audio_frontend.ClearDiagnosticAudio();
-                ESP_LOGI(TAG, "USB diagnostic injection disabled; using physical microphones");
-                return true;
-            }
-            if (command.rfind("wake_eval ", 0) == 0) {
-                // A command override rebuilds the MultiNet graph; keep that off the serial task.
-                return voice_audio_frontend.QueueDiagnosticCommand([arguments = command.substr(10)]() {
-                    voice_audio_frontend.StartWakeEvaluation(arguments);
-                });
-            }
-            if (command.rfind("wake_echo ", 0) == 0) {
-                return rodakos::StartWakeEchoDiagnostic(audio_output_service, command.substr(10));
-            }
-            if (command == "wake") {
-                return voice_audio_frontend.QueueDiagnosticCommand([]() {
-                    if (voice_assistant_service.GetPhaseSnapshot() ==
-                            rodakos::VoiceAssistantPhase::kSpeaking ||
-                        voice_audio_frontend.ArmDiagnosticAudio()) {
-                        voice_wake_service.NotifyWakeWordDetected("USB simulated wake");
-                    }
-                });
-            }
-            if (command == "stop") {
-                return voice_audio_frontend.QueueDiagnosticCommand([]() {
-                    voice_assistant_service.StopInteraction();
-                    voice_audio_frontend.ClearDiagnosticAudio();
-                });
-            }
-            return voice_audio_frontend.LoadDiagnosticAudio(command);
+            return rodakos::HandleVoiceSerialDiagnosticCommand(
+                {voice_audio_frontend, audio_output_service, voice_assistant_service,
+                 voice_wake_service},
+                command);
         });
     static rodakos::WakeOnLanService wake_on_lan_service(wifi);
     if (!rodakos::SerialProvisioningService::RecoverPendingTransaction(
@@ -523,85 +491,20 @@ extern "C" void app_main(void) {
     ESP_LOGI(TAG, "WebRTC display service ready - starts on MQTT display.stream.start");
 
 #ifdef RODAKOS_RELEASE_TESTS
-    static rodakos::VoiceLifecycleDiagnostic voice_lifecycle_diagnostic({
-        .busy_reason = [](void*) -> const char* {
-            if (ota_update_service.IsBusy()) return "ota_busy";
-            if (camera_service.GetState().preview_running || web_rtc_camera_service.IsRunning())
-                return "camera_busy";
-            if (web_rtc_display_service.IsRunning()) return "display_busy";
-            const auto recording = recording_service.GetState().status;
-            if (recording == rodakos::RecordingStatus::kStarting ||
-                recording == rodakos::RecordingStatus::kRecording ||
-                recording == rodakos::RecordingStatus::kStopping) return "recording_busy";
-            if (audio_service.IsBusy()) return "music_busy";
-            const auto focus = audio_focus_service.GetState();
-            if (focus.active && focus.owner != "voice-assistant") return "audio_focus_busy";
-            // An active assistant session is the intended three-task test target.
-            return nullptr;
-        },
-        .snapshot = [](void*) {
-            rodakos::VoiceLifecycleSnapshot snapshot;
-            snapshot.tasks.assistant = xTaskGetHandle("assistant_io") != nullptr;
-            snapshot.tasks.capture = xTaskGetHandle("voice_frontend") != nullptr;
-            snapshot.tasks.supervisor = xTaskGetHandle("voice_wake") != nullptr;
-            const auto assistant = voice_assistant_service.GetState();
-            snapshot.assistant_stopping = assistant.stopping;
-            using DiagnosticPhase = rodakos::VoiceLifecycleAssistantPhase;
-            switch (assistant.phase) {
-                case rodakos::VoiceAssistantPhase::kIdle: snapshot.assistant_phase = DiagnosticPhase::kIdle; break;
-                case rodakos::VoiceAssistantPhase::kConnecting: snapshot.assistant_phase = DiagnosticPhase::kConnecting; break;
-                case rodakos::VoiceAssistantPhase::kListening: snapshot.assistant_phase = DiagnosticPhase::kListening; break;
-                case rodakos::VoiceAssistantPhase::kSpeaking: snapshot.assistant_phase = DiagnosticPhase::kSpeaking; break;
-                case rodakos::VoiceAssistantPhase::kError: snapshot.assistant_phase = DiagnosticPhase::kError; break;
-            }
-            snapshot.uptime_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
-            snapshot.internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-            snapshot.internal_min = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-            snapshot.internal_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-            snapshot.psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            snapshot.psram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            return snapshot;
-        },
-        .wake_state = [](void*) {
-            const auto state = voice_wake_service.GetState();
-            return rodakos::VoiceLifecycleWakeState{state.enabled, state.listening};
-        },
-        .deinit = [](void*) { voice_wake_service.Deinit(); },
-        .restart = [](void*) { return voice_wake_service.Start(); },
-        .emit = rodakos::PrintVoiceLifecycleEvent
+    rodakos::InstallReleaseTestDiagnostics({
+        ota_update_service,
+        camera_service,
+        web_rtc_camera_service,
+        web_rtc_display_service,
+        recording_service,
+        audio_service,
+        audio_focus_service,
+        voice_assistant_service,
+        voice_wake_service,
+        unified_mqtt_service,
+        lan_onboarding_service,
+        serial_provisioning_service,
     });
-    serial_provisioning_service.SetVoiceLifecycleDiagnostic(&voice_lifecycle_diagnostic);
-    serial_provisioning_service.SetMqttDropCallback(
-        []() { return unified_mqtt_service.DropTransportForTest(); });
-    // 硬件验收：discover / connect <index> / manual <ipv4> <port> / cancel / status
-    serial_provisioning_service.SetLanOnboardingTestCallback([](const std::string& command) {
-        if (command == "discover") return lan_onboarding_service.StartDiscovery();
-        if (command == "cancel") {
-            lan_onboarding_service.Cancel();
-            return true;
-        }
-        const auto snapshot = lan_onboarding_service.Snapshot();
-        if (command == "status") {
-            ESP_LOGI(TAG, "LAN onboarding status: phase=%d servers=%u code=%s message=%s",
-                     static_cast<int>(snapshot.phase), static_cast<unsigned>(snapshot.servers.size()),
-                     snapshot.code.c_str(), snapshot.message.c_str());
-            return true;
-        }
-        if (command.rfind("connect ", 0) == 0) {
-            const size_t index = std::strtoul(command.c_str() + 8, nullptr, 10);
-            return index < snapshot.servers.size() &&
-                lan_onboarding_service.Connect(snapshot.servers[index]);
-        }
-        if (command.rfind("manual ", 0) == 0) {
-            char address[48] = {};
-            unsigned port = 0;
-            return std::sscanf(command.c_str() + 7, "%47s %u", address, &port) == 2 &&
-                port > 0 && port < 65536 &&
-                lan_onboarding_service.ConnectManual(address, static_cast<uint16_t>(port));
-        }
-        return false;
-    });
-    ESP_LOGW(TAG, "RODAKOS_RELEASE_TESTS active: USB voice lifecycle diagnostic enabled");
 #endif
 
     static PhoneServices services;
@@ -743,7 +646,7 @@ extern "C" void app_main(void) {
     while (true) {
 #ifdef RODAKOS_RELEASE_TESTS
         // Outside all service/UI/serial locks, on the permanent internal-stack task.
-        voice_lifecycle_diagnostic.Pump();
+        rodakos::PumpReleaseTestDiagnostics();
 #endif
         rodakos::PumpTaskRetirements();
         ota_update_service.PumpInternalStackWork();
