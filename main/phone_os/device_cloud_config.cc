@@ -1815,24 +1815,44 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
 }
 
 bool DeviceCloudConfigService::Refresh(DeviceCloudConfig& config) {
-    std::lock_guard<std::mutex> refresh_lock(refresh_mutex_);
+    return Refresh(config, nullptr);
+}
+
+bool DeviceCloudConfigService::Refresh(DeviceCloudConfig& config,
+                                       CloudBindingTransition* transition) {
+    if (transition != nullptr) *transition = {};
+    uint32_t previous_binding_epoch = 0;
+    bool refreshed = false;
     {
-        std::lock_guard<std::recursive_mutex> config_lock(config_mutex_);
-        Load(config);
-        PublishDiagnostic(CloudDiagnosticCode::kRefreshing);
+        std::lock_guard<std::mutex> refresh_lock(refresh_mutex_);
+        {
+            std::lock_guard<std::recursive_mutex> config_lock(config_mutex_);
+            Load(config);
+            previous_binding_epoch = config.binding_epoch;
+            PublishDiagnostic(CloudDiagnosticCode::kRefreshing);
+        }
+        if (config.provisioning_url.empty()) {
+            config.provisioning_url = kDefaultProvisioningUrl;
+        }
+        if (!IsValidSerialProvisioningBootstrapUrl(config.provisioning_url) ||
+            IsForbiddenLegacyProvisioningHost(config.provisioning_url)) {
+            SetError("请配置有效的 Rodak AIoT 引导地址，不支持旧语音服务地址");
+            return false;
+        }
+        // Canonical Rodak AIoT is the only onboarding path. A missing realtime
+        // voice descriptor is a capability gap, not a reason to discard MQTT
+        // credentials; the next token refresh can fill it in.
+        refreshed = RefreshWithDiscovery(config) && config.has_aiot_config;
     }
-    if (config.provisioning_url.empty()) {
-        config.provisioning_url = kDefaultProvisioningUrl;
+    if (refreshed && transition != nullptr && config.binding_epoch != 0) {
+        const bool new_identity =
+            previous_binding_epoch == 0 || config.binding_epoch != previous_binding_epoch;
+        transition->kind = new_identity ? CloudBindingTransitionKind::kBoundNewIdentity
+                                        : CloudBindingTransitionKind::kBoundSameIdentityRefresh;
+        transition->binding_epoch = config.binding_epoch;
+        transition->binding_revision = config.binding_revision;
     }
-    if (!IsValidSerialProvisioningBootstrapUrl(config.provisioning_url) ||
-        IsForbiddenLegacyProvisioningHost(config.provisioning_url)) {
-        SetError("请配置有效的 Rodak AIoT 引导地址，不支持旧语音服务地址");
-        return false;
-    }
-    // Canonical Rodak AIoT is the only onboarding path. A missing realtime
-    // voice descriptor is a capability gap, not a reason to discard MQTT
-    // credentials; the next token refresh can fill it in.
-    return RefreshWithDiscovery(config) && config.has_aiot_config;
+    return refreshed;
 }
 
 bool DeviceCloudConfigService::RefreshWithDiscovery(DeviceCloudConfig& config) {
@@ -2499,134 +2519,155 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
 }
 
 bool DeviceCloudConfigService::Unbind(DeviceCloudConfig& config) {
-    std::lock_guard<std::mutex> refresh_lock(refresh_mutex_);
-    // No stamp matches while the unbind runs. A failure that changed nothing returns the same
-    // binding; once the server acknowledged or local cleanup began, the old binding is gone.
+    return Unbind(config, nullptr);
+}
+
+bool DeviceCloudConfigService::Unbind(DeviceCloudConfig& config,
+                                      CloudBindingTransition* transition) {
+    if (transition != nullptr) *transition = {};
     bool binding_changed = false;
-    struct TransitionEnd {
-        DeviceCloudConfigService& service;
-        const bool& changed;
-        ~TransitionEnd() {
-            std::lock_guard<std::recursive_mutex> lock(service.config_mutex_);
-            if (changed) {
-                service.AdvanceBindingEpochLocked();
-                service.SupersedeBindingLocked();
+    uint32_t post_epoch = 0;
+    uint32_t post_revision = 0;
+    const bool result = [&]() -> bool {
+        std::lock_guard<std::mutex> refresh_lock(refresh_mutex_);
+        // No stamp matches while the unbind runs. A failure that changed nothing returns the same
+        // binding; once the server acknowledged or local cleanup began, the old binding is gone.
+        struct TransitionEnd {
+            DeviceCloudConfigService& service;
+            const bool& changed;
+            uint32_t& out_epoch;
+            uint32_t& out_revision;
+            ~TransitionEnd() {
+                std::lock_guard<std::recursive_mutex> lock(service.config_mutex_);
+                if (changed) {
+                    service.AdvanceBindingEpochLocked();
+                    service.SupersedeBindingLocked();
+                    out_epoch = service.binding_epoch_;
+                    out_revision = service.binding_revision_;
+                }
+                service.binding_transition_ = false;
             }
-            service.binding_transition_ = false;
-        }
-    } transition_end{*this, binding_changed};
-    {
-        std::lock_guard<std::recursive_mutex> lock(config_mutex_);
-        ++config_generation_;
-        binding_transition_ = true;
-        credential_freshness_.ObserveRefresh(false, 0, 0);
-        credential_renewal_.Clear();
-        Load(config);
-    }
-    const auto initial_action = GetDeviceUnbindRecoveryAction(
-        config.unbind_pending, config.unbind_server_acknowledged,
-        !config.aiot_access_token.empty());
-    const std::string origin = UrlOrigin(config.provisioning_url);
-    if (initial_action == DeviceUnbindRecoveryAction::kAlreadyClean) {
-        SetError("设备尚未完成绑定");
-        return false;
-    }
-    if (initial_action == DeviceUnbindRecoveryAction::kRequestServer) {
-        HttpResponse response;
-        std::string error;
-        const bool request_ok = PerformHttpRequest(config, origin + kAiotUnbindPath, HTTP_METHOD_POST,
-                                                   "{}", config.aiot_access_token,
-                                                   kMaxAiotResponseBytes, response, error);
-        if (!request_ok) {
-            SetError(error);
-            return false;
-        }
-        if (response.status_code < 200 || response.status_code >= 300) {
-            SetError("设备解绑失败：HTTP status " +
-                     std::to_string(response.status_code));
-            return false;
-        }
-        cJSON* root = nullptr;
-        cJSON* data = nullptr;
-        if (response.body.empty() || !ParseResponse(response, root, data, error)) {
-            SetError("设备解绑失败：" +
-                     (error.empty() ? std::string("响应无效") : error));
-            cJSON_Delete(root);
-            return false;
-        }
-        const cJSON* code = cJSON_GetObjectItemCaseSensitive(root, "code");
-        if (!cJSON_IsNumber(code) || code->valueint != 200) {
-            SetError("设备解绑失败：服务端业务响应未成功");
-            cJSON_Delete(root);
-            return false;
-        }
-        const cJSON* status = cJSON_GetObjectItemCaseSensitive(data, "status");
-        if (!cJSON_IsString(status) || status->valuestring == nullptr ||
-            Lowercase(status->valuestring) != "unbound") {
-            SetError("设备解绑失败：服务端未确认 unbound");
-            cJSON_Delete(root);
-            return false;
-        }
-        cJSON_Delete(root);
-        binding_changed = true;
-        config.unbind_server_acknowledged = true;
-        config.unbind_pending = true;
+        } transition_end{*this, binding_changed, post_epoch, post_revision};
         {
             std::lock_guard<std::recursive_mutex> lock(config_mutex_);
-            if (!PersistAiotIdentity(config)) {
-                SetError("设备解绑确认状态持久化失败");
+            ++config_generation_;
+            binding_transition_ = true;
+            credential_freshness_.ObserveRefresh(false, 0, 0);
+            credential_renewal_.Clear();
+            Load(config);
+        }
+        const auto initial_action = GetDeviceUnbindRecoveryAction(
+            config.unbind_pending, config.unbind_server_acknowledged,
+            !config.aiot_access_token.empty());
+        const std::string origin = UrlOrigin(config.provisioning_url);
+        if (initial_action == DeviceUnbindRecoveryAction::kAlreadyClean) {
+            SetError("设备尚未完成绑定");
+            return false;
+        }
+        if (initial_action == DeviceUnbindRecoveryAction::kRequestServer) {
+            HttpResponse response;
+            std::string error;
+            const bool request_ok = PerformHttpRequest(config, origin + kAiotUnbindPath, HTTP_METHOD_POST,
+                                                       "{}", config.aiot_access_token,
+                                                       kMaxAiotResponseBytes, response, error);
+            if (!request_ok) {
+                SetError(error);
                 return false;
             }
-        }
-    }
-
-    DeviceCloudConfig empty;
-    binding_changed = true;
-    empty.provisioning_url = config.provisioning_url;
-    empty.server_trust = config.server_trust;
-    empty.server_connect_address = config.server_connect_address;
-    empty.server_authority_record = config.server_authority_record;
-    empty.realtime_voice_protocol_version = 1;
-    ResetMqttConfig(empty);
-    ResetAiotCredentials(empty);
-    ResetPairingRequest(empty);
-    // Make a reset during multi-namespace cleanup fail closed. Load() rejects
-    // every cloud credential while this marker remains set.
-    empty.aiot_pending = true;
-    empty.unbind_pending = true;
-    empty.unbind_server_acknowledged = true;
-    const bool aiot_invalidated = PersistAiotIdentity(empty);
-    const bool mqtt_cleared = aiot_invalidated && PersistMqttConfig(empty);
-    const bool realtime_voice_cleared = mqtt_cleared && PersistRealtimeVoiceConfig(empty);
-    bool cleanup_committed = false;
-    if (realtime_voice_cleared) {
-        bool authority_saved = true;
-        if (!config.server_trust.empty()) {
-            ServerAuthority authority;
-            authority.active = {config.provisioning_url, config.server_trust, false,
-                                config.server_connect_address};
-            std::string record;
-            authority_saved = EncodeServerAuthority(authority, record);
-            if (authority_saved) {
-                Settings settings(kCloudNamespace, true);
-                authority_saved = settings.SetString(kServerAuthorityKey, record) && settings.Commit();
-                if (!authority_saved) (void)settings.Commit();
+            if (response.status_code < 200 || response.status_code >= 300) {
+                SetError("设备解绑失败：HTTP status " +
+                         std::to_string(response.status_code));
+                return false;
             }
-            if (authority_saved) empty.server_authority_record = record;
+            cJSON* root = nullptr;
+            cJSON* data = nullptr;
+            if (response.body.empty() || !ParseResponse(response, root, data, error)) {
+                SetError("设备解绑失败：" +
+                         (error.empty() ? std::string("响应无效") : error));
+                cJSON_Delete(root);
+                return false;
+            }
+            const cJSON* code = cJSON_GetObjectItemCaseSensitive(root, "code");
+            if (!cJSON_IsNumber(code) || code->valueint != 200) {
+                SetError("设备解绑失败：服务端业务响应未成功");
+                cJSON_Delete(root);
+                return false;
+            }
+            const cJSON* status = cJSON_GetObjectItemCaseSensitive(data, "status");
+            if (!cJSON_IsString(status) || status->valuestring == nullptr ||
+                Lowercase(status->valuestring) != "unbound") {
+                SetError("设备解绑失败：服务端未确认 unbound");
+                cJSON_Delete(root);
+                return false;
+            }
+            cJSON_Delete(root);
+            binding_changed = true;
+            config.unbind_server_acknowledged = true;
+            config.unbind_pending = true;
+            {
+                std::lock_guard<std::recursive_mutex> lock(config_mutex_);
+                if (!PersistAiotIdentity(config)) {
+                    SetError("设备解绑确认状态持久化失败");
+                    return false;
+                }
+            }
         }
-        empty.aiot_pending = false;
-        empty.unbind_pending = false;
-        empty.unbind_server_acknowledged = false;
-        cleanup_committed = authority_saved && PersistAiotIdentity(empty);
-    }
-    if (!cleanup_committed) {
-        SetError("设备解绑后清理本地凭据失败");
+
+        DeviceCloudConfig empty;
+        binding_changed = true;
+        empty.provisioning_url = config.provisioning_url;
+        empty.server_trust = config.server_trust;
+        empty.server_connect_address = config.server_connect_address;
+        empty.server_authority_record = config.server_authority_record;
+        empty.realtime_voice_protocol_version = 1;
+        ResetMqttConfig(empty);
+        ResetAiotCredentials(empty);
+        ResetPairingRequest(empty);
+        // Make a reset during multi-namespace cleanup fail closed. Load() rejects
+        // every cloud credential while this marker remains set.
+        empty.aiot_pending = true;
+        empty.unbind_pending = true;
+        empty.unbind_server_acknowledged = true;
+        const bool aiot_invalidated = PersistAiotIdentity(empty);
+        const bool mqtt_cleared = aiot_invalidated && PersistMqttConfig(empty);
+        const bool realtime_voice_cleared = mqtt_cleared && PersistRealtimeVoiceConfig(empty);
+        bool cleanup_committed = false;
+        if (realtime_voice_cleared) {
+            bool authority_saved = true;
+            if (!config.server_trust.empty()) {
+                ServerAuthority authority;
+                authority.active = {config.provisioning_url, config.server_trust, false,
+                                    config.server_connect_address};
+                std::string record;
+                authority_saved = EncodeServerAuthority(authority, record);
+                if (authority_saved) {
+                    Settings settings(kCloudNamespace, true);
+                    authority_saved = settings.SetString(kServerAuthorityKey, record) && settings.Commit();
+                    if (!authority_saved) (void)settings.Commit();
+                }
+                if (authority_saved) empty.server_authority_record = record;
+            }
+            empty.aiot_pending = false;
+            empty.unbind_pending = false;
+            empty.unbind_server_acknowledged = false;
+            cleanup_committed = authority_saved && PersistAiotIdentity(empty);
+        }
+        if (!cleanup_committed) {
+            SetError("设备解绑后清理本地凭据失败");
+            config = empty;
+            return false;
+        }
         config = empty;
-        return false;
+        last_error_.clear();
+        return true;
+    }();
+    // Report the authoritative transition even if local cleanup failed after server ack.
+    if (binding_changed && transition != nullptr) {
+        transition->kind = CloudBindingTransitionKind::kUnbound;
+        transition->binding_epoch = post_epoch;
+        transition->binding_revision = post_revision;
     }
-    config = empty;
-    last_error_.clear();
-    return true;
+    return result;
 }
 
 std::string DeviceCloudConfigService::GetClientId() {

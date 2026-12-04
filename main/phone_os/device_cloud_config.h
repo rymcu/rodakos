@@ -1,5 +1,6 @@
 #pragma once
 
+#include "phone_os/cloud_binding_coordinator.h"
 #include "phone_os/cloud_credential_freshness.h"
 #include "phone_os/cloud_credential_renewal.h"
 #include "phone_os/cloud_diagnostic.h"
@@ -126,6 +127,7 @@ class DeviceCloudConfigService {
 public:
     bool Load(DeviceCloudConfig& config);
     bool Refresh(DeviceCloudConfig& config);
+    bool Refresh(DeviceCloudConfig& config, CloudBindingTransition* transition);
     bool PrepareVoiceConfig(DeviceCloudConfig& config,
                             const std::function<bool()>& can_continue = {},
                             CloudDiagnosticCode* failure = nullptr);
@@ -148,6 +150,7 @@ public:
     bool ApplyIfMqttConfigCurrent(const DeviceCloudConfig& snapshot,
                                   const std::function<bool()>& apply);
     bool Unbind(DeviceCloudConfig& config);
+    bool Unbind(DeviceCloudConfig& config, CloudBindingTransition* transition);
     ProvisioningUrlSaveResult SaveProvisioningUrl(
         const std::string& url,
         ProvisioningUrlSaveMode mode = ProvisioningUrlSaveMode::kPreserveCredentials);

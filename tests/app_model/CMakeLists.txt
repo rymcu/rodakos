@@ -18,6 +18,7 @@ add_executable(rodakos_app_model_tests
     voice_playback_queue_test.cc
     voice_caption_overlay_test.cc
     inbox_model_test.cc
+    cloud_binding_coordinator_test.cc
     voice_pcm_assembler_test.cc
     pcm_level_meter_test.cc
     voice_aec_diagnostic_capture_test.cc
@@ -63,6 +64,7 @@ add_executable(rodakos_app_model_tests
     ../../main/phone_os/voice_caption_timeline.cc
     ../../main/phone_os/voice_overlay_model.cc
     ../../main/phone_os/inbox_model.cc
+    ../../main/phone_os/cloud_binding_coordinator.cc
     ../../main/phone_os/voice_pcm_assembler.cc
     ../../main/phone_os/voice_aec_diagnostic_capture.cc
     ../../main/phone_os/voice_wake_settings.cc
