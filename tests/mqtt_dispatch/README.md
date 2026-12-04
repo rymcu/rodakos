@@ -26,6 +26,15 @@ wsl -d Debian -- bash -lc '
 '
 ```
 
+`tools/run_release_host_checks.sh` runs this target with ASan/UBSan and leak detection. The
+target needs no ESP-IDF path. It needs the host `mbedcrypto` library.
+
+The target is host evidence for the handler split. The split moved domain code into
+`MqttDispatchTable`, `MqttOtaAppearanceHandler`, `MqttShadowEffectsHandler` and
+`MqttStreamHandler`. `UnifiedMqttService` keeps the client, generation, connection epoch,
+effect authority, command ledger and publication. The fakes do not show device MQTT, TLS,
+stream or OTA behavior.
+
 For ASan/UBSan pass `-fsanitize=address,undefined -fno-omit-frame-pointer` as C, C++ and linker
 flags and run with `ASAN_OPTIONS=detect_leaks=1`. For TSan pass `-fsanitize=thread` and run CTest
 under `setarch $(uname -m) -R` so WSL address randomization does not abort TSan at startup.

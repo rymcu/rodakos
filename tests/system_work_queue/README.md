@@ -15,6 +15,18 @@ cmake --build /tmp/rodakos-swq -j 4
 ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 ctest --test-dir /tmp/rodakos-swq --output-on-failure
 ```
 
+`tools/run_release_host_checks.sh` runs this suite with ASan/UBSan and leak detection. The
+runner passes its pinned `RODAKOS_IDF_PATH` to this suite, because the `task_retirement`
+subdirectory needs the ESP-IDF 6.0.2 source. The CTest run includes the
+`system_work_queue_negative_controls` test.
+
+## Production status
+
+The firmware compiles `system_work_queue.cc`, but `main.cc` creates no queue and starts no
+lane. No production service posts work to the queue yet. This suite therefore verifies the
+foundation only. It provides no evidence about a service migration, device stack use or
+internal SRAM.
+
 ## LwIP 边界
 
 `Start` 成功只表示 lane 任务已创建，不表示网络就绪。队列不预取 LwIP 线程信号量。
