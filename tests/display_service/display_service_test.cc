@@ -37,7 +37,10 @@ struct Fixture {
         service.StopJpegStream();
         host::JoinTasks();
     }
-    void Start() { RODAK_CHECK(service.StartCapture()); }
+    void Start() {
+        RODAK_CHECK(service.StartCapture());
+        host::RunPendingAsync();
+    }
     void Publish(uint16_t rgb565 = 0xf800) {
         for (size_t i = 0; i < pixels.size(); i += 2) {
             pixels[i] = static_cast<uint8_t>(rgb565);
@@ -91,6 +94,9 @@ void CheckCaptureFailureAt(size_t allocation) {
     RODAK_CHECK_FALSE(fixture.service.StartCapture());
     RODAK_CHECK_EQ(host::Snapshot().new_failures, 1u);
     RODAK_CHECK_FALSE(fixture.service.IsRunning());
+#ifdef RODAKOS_DISPLAY_TEST_JPEG_GATE
+    RODAK_CHECK_FALSE(fixture.service.IsCapturePublishing());
+#endif
     rodakos::DisplayFrame frame;
     RODAK_CHECK_FALSE(fixture.service.GetLatestFrame(frame));
     fixture.service.StopCapture();
@@ -113,6 +119,9 @@ RODAK_TEST("initial refresh rejection rolls capture back and later starts cleanl
     host::AllowAsync(false);
     RODAK_CHECK_FALSE(fixture.service.StartCapture());
     RODAK_CHECK_FALSE(fixture.service.IsRunning());
+#ifdef RODAKOS_DISPLAY_TEST_JPEG_GATE
+    RODAK_CHECK_FALSE(fixture.service.IsCapturePublishing());
+#endif
     host::AllowAsync(true);
     fixture.Start();
     fixture.Publish();
@@ -769,25 +778,81 @@ RODAK_TEST("stop during sustained allocation failures is bounded and destruction
     {
         Service service(&display);
         RODAK_CHECK(service.StartCapture());
-        std::array<uint8_t, host::kFrameBytes> pixels{};
-        host::Flush(display, pixels.data(), {0, 0, 319, 239});
-        host::FailHeap(host::kRgbBytes, 100);
-        auto token = std::make_shared<int>(1);
-        const std::weak_ptr<int> weak = token;
-        Service::JpegFrameCallback callback = [token](auto&&, auto, auto) {};
-        token.reset();
-        RODAK_CHECK(service.StartJpegStream(1, std::move(callback)));
-        RODAK_CHECK(Wait([] { return host::Snapshot().heap_failures >= 1; }));
-        const auto started = Clock::now();
-        service.StopJpegStream();
-        const auto elapsed = Clock::now() - started;
-        host::ClearFailures();
-        host::JoinTasks();
-        RODAK_CHECK(elapsed < 300ms);
-        RODAK_CHECK(weak.expired());
-        CheckReleased();
-        RODAK_CHECK(host::PendingAsync() > 0);
+        host::RunPendingAsync();
+    std::array<uint8_t, host::kFrameBytes> pixels{};
+    host::Flush(display, pixels.data(), {0, 0, 319, 239});
+    host::FailHeap(host::kRgbBytes, 100);
+    auto token = std::make_shared<int>(1);
+    const std::weak_ptr<int> weak = token;
+    Service::JpegFrameCallback callback = [token](auto&&, auto, auto) {};
+    token.reset();
+    RODAK_CHECK(service.StartJpegStream(1, std::move(callback)));
+    RODAK_CHECK(Wait([] { return host::Snapshot().heap_failures >= 1; }));
+    const auto started = Clock::now();
+    service.StopJpegStream();
+    const auto elapsed = Clock::now() - started;
+    host::ClearFailures();
+    host::JoinTasks();
+    RODAK_CHECK(elapsed < 300ms);
+    RODAK_CHECK(weak.expired());
+    CheckReleased();
+    service.StopCapture();
+    RODAK_CHECK(service.StartCapture());
+    RODAK_CHECK(host::PendingAsync() > 0);
     }
     RODAK_CHECK_EQ(host::PendingAsync(), 0u);
     RODAK_CHECK_EQ(display.callback, nullptr);
 }
+#ifdef RODAKOS_DISPLAY_TEST_JPEG_GATE
+RODAK_TEST("ordinary flush before initial privacy hook cannot publish a first frame") {
+    Fixture fixture;
+    int hook_calls = 0;
+    fixture.service.SetBeforeFirstFrameHook(
+        [](void* ctx) { ++(*static_cast<int*>(ctx)); }, &hook_calls);
+    RODAK_CHECK(fixture.service.StartCapture());
+    RODAK_CHECK(fixture.service.IsCapturePublishing());
+    RODAK_CHECK_EQ(hook_calls, 0);
+
+    fixture.Publish(0xf800);
+    rodakos::DisplayFrame frame;
+    RODAK_CHECK_FALSE(fixture.service.GetLatestFrame(frame));
+    std::vector<uint8_t> jpeg;
+    RODAK_CHECK_FALSE(fixture.service.CaptureJpeg(jpeg));
+
+    RODAK_CHECK_EQ(host::RunPendingAsync(), 1u);
+    RODAK_CHECK_EQ(hook_calls, 1);
+    fixture.Publish(0x07e0);
+    RODAK_CHECK(fixture.service.GetLatestFrame(frame));
+    RODAK_CHECK_EQ(frame.sequence, 1u);
+    RODAK_CHECK_EQ(frame.rgb565[0], 0xe0);
+    RODAK_CHECK_EQ(frame.rgb565[1], 0x07);
+}
+RODAK_TEST("stale generation refresh callback cannot enable publishing for a restarted capture") {
+    Fixture fixture;
+    int hook_calls = 0;
+    fixture.service.SetBeforeFirstFrameHook(
+        [](void* ctx) { ++(*static_cast<int*>(ctx)); }, &hook_calls);
+    RODAK_CHECK(fixture.service.StartCapture());
+    fixture.service.StopCapture();
+    RODAK_CHECK_FALSE(fixture.service.IsCapturePublishing());
+    RODAK_CHECK(fixture.service.StartCapture());
+    RODAK_CHECK(fixture.service.IsCapturePublishing());
+    RODAK_CHECK_EQ(host::PendingAsync(), 2u);
+
+    // Run only the first generation's stale refresh callback.
+    RODAK_CHECK_EQ(host::RunPendingAsync(1), 1u);
+    RODAK_CHECK_EQ(hook_calls, 0);
+    fixture.Publish(0xf800);
+    rodakos::DisplayFrame frame;
+    RODAK_CHECK_FALSE(fixture.service.GetLatestFrame(frame));
+
+    // Running the current generation's callback invokes the hook and opens frame capture.
+    RODAK_CHECK_EQ(host::RunPendingAsync(1), 1u);
+    RODAK_CHECK_EQ(hook_calls, 1);
+    fixture.Publish(0x001f);
+    RODAK_CHECK(fixture.service.GetLatestFrame(frame));
+    RODAK_CHECK_EQ(frame.sequence, 1u);
+    RODAK_CHECK_EQ(frame.rgb565[0], 0x1f);
+    RODAK_CHECK_EQ(frame.rgb565[1], 0x00);
+}
+#endif

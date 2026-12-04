@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -59,16 +60,21 @@ public:
         before_first_frame_user_data_ = user_data;
     }
     std::string last_error() const;
-    // For the initial-refresh async call only.
-    void RunBeforeFirstFrame();
     lv_display_t* display() const { return display_; }
 
 private:
     struct EncodeMetrics;
+    struct RefreshSlot {
+        DisplayService* service = nullptr;
+        uint32_t generation = 0;
+    };
     enum class EncodeStatus { kEncoded, kFailed, kSkipped };
 
+    static void RefreshDisplayForCapture(void* user_data);
     static void OnDisplayEvent(lv_event_t* event);
     static void JpegStreamTaskEntry(void* arg);
+    void RunBeforeFirstFrame();
+    bool PrepareInitialCaptureRefresh(uint32_t generation);
     void AttachWithLvglLock();
     void DetachWithLvglLock();
     void HandleDisplayEvent(lv_event_t* event);
@@ -94,7 +100,13 @@ private:
     bool jpeg_stream_task_ready_ = false;
     bool closing_ = false;
     bool capture_running_ = false;
+    // Becomes true only on the LVGL task after the current generation's before-first-frame
+    // privacy hook completes; ordinary flushes before that barrier cannot copy or publish pixels.
+    bool first_frame_ready_ = false;
     bool frame_pending_ = false;
+    uint32_t capture_generation_ = 0;
+    std::array<RefreshSlot, 8> refresh_slots_{};
+    size_t next_refresh_slot_ = 0;
     bool jpeg_stream_running_ = false;
     bool jpeg_stream_stop_requested_ = false;
     uint8_t jpeg_stream_fps_ = 0;

@@ -126,3 +126,65 @@ RODAK_TEST("DisplayService keeps untouched pixels across partial flush cycles") 
     lv_display_delete(g_display);
     g_display = nullptr;
 }
+
+RODAK_TEST("DisplayService blocks ordinary flush before first-frame privacy hook hides top overlay") {
+    std::vector<uint8_t> draw_storage;
+    lv_draw_buf_t draw_buf = {};
+    auto* previous_default = lv_display_get_default();
+    g_display = CreatePartialDisplay(draw_storage, draw_buf);
+    lv_display_set_default(g_display);
+
+    auto* screen = lv_display_get_screen_active(g_display);
+    lv_obj_remove_style_all(screen);
+    lv_obj_set_style_bg_color(screen, lv_color_hex(0x104080), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, LV_PART_MAIN);
+
+    auto* private_banner = lv_obj_create(lv_display_get_layer_top(g_display));
+    lv_obj_remove_style_all(private_banner);
+    lv_obj_set_pos(private_banner, 0, 180);
+    lv_obj_set_size(private_banner, 320, 60);
+    lv_obj_set_style_bg_color(private_banner, lv_color_hex(0xf80000), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(private_banner, LV_OPA_COVER, LV_PART_MAIN);
+    lv_refr_now(g_display);
+
+    {
+        rodakos::DisplayService service(g_display);
+        int hidden_calls = 0;
+        struct HookContext {
+            lv_obj_t* banner;
+            int* calls;
+        } hook_ctx{private_banner, &hidden_calls};
+        service.SetBeforeFirstFrameHook(
+            [](void* ctx) {
+                auto* state = static_cast<HookContext*>(ctx);
+                ++(*state->calls);
+                lv_obj_add_flag(state->banner, LV_OBJ_FLAG_HIDDEN);
+            },
+            &hook_ctx);
+
+        RODAK_CHECK(service.StartCapture());
+        RODAK_CHECK(service.IsCapturePublishing());
+
+        // Trigger an ordinary LVGL redraw before the queued async refresh executes.
+        lv_obj_invalidate(private_banner);
+        lv_refr_now(g_display);
+        rodakos::DisplayFrame early_frame;
+        RODAK_CHECK_FALSE(service.GetLatestFrame(early_frame));
+        RODAK_CHECK_EQ(hidden_calls, 0);
+
+        // Execute the queued initial refresh; privacy hook hides the banner before pixels publish.
+        lv_timer_handler();
+        PumpUntilFrame(service);
+        RODAK_CHECK_EQ(hidden_calls, 1);
+        const auto first_frame = ReadFrame(service);
+        const uint16_t bg_pixel = PixelAt(first_frame, 160, 40);
+        const uint16_t banner_area_pixel = PixelAt(first_frame, 160, 210);
+        RODAK_CHECK_EQ(banner_area_pixel, bg_pixel);
+        service.StopCapture();
+        RODAK_CHECK_FALSE(service.IsCapturePublishing());
+    }
+
+    lv_display_set_default(previous_default);
+    lv_display_delete(g_display);
+    g_display = nullptr;
+}

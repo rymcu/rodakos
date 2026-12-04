@@ -178,6 +178,29 @@ size_t PendingAsync() {
     std::lock_guard<std::mutex> lock(host_mutex);
     return std::count_if(async_calls.begin(), async_calls.end(), [](const Async& call) { return call.callback != nullptr; });
 }
+size_t RunPendingAsync(size_t max_calls) {
+    size_t ran = 0;
+    while (ran < max_calls) {
+        Async next{};
+        {
+            std::lock_guard<std::mutex> lock(host_mutex);
+            for (auto& call : async_calls) {
+                if (call.callback != nullptr) {
+                    next = call;
+                    call = {};
+                    break;
+                }
+            }
+        }
+        if (next.callback == nullptr) break;
+        std::lock_guard<std::recursive_timed_mutex> ui_lock(ui_mutex);
+        ++ui_lock_depth;
+        next.callback(next.data);
+        --ui_lock_depth;
+        ++ran;
+    }
+    return ran;
+}
 void Flush(lv_display_t& display, uint8_t* pixels, const lv_area_t& area, bool last) {
     std::lock_guard<std::recursive_timed_mutex> lock(ui_mutex);
     display.draw_buf.data = pixels;

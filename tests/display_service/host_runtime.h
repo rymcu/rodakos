@@ -42,5 +42,6 @@ JpegStats LatestJpegStats();
 std::vector<int64_t> NewFailureTimes();
 std::vector<int64_t> ProcessTimes();
 size_t PendingAsync();
+size_t RunPendingAsync(size_t max_calls = SIZE_MAX);
 void Flush(lv_display_t& display, uint8_t* pixels, const lv_area_t& area, bool last = true);
 }
