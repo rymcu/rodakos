@@ -148,23 +148,6 @@ private:
     SemaphoreHandle_t mutex_;
 };
 
-bool ParseDiagnosticCount(const std::string& text, size_t& value) {
-    if (text.empty()) return false;
-    value = 0;
-    for (char c : text) {
-        if (c < '0' || c > '9' || value > 160000) return false;
-        value = value * 10 + static_cast<size_t>(c - '0');
-    }
-    return value <= 160000;
-}
-
-int DiagnosticHexDigit(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 }  // namespace
 
 VoiceAudioFrontend::VoiceAudioFrontend(AudioCodecInput& input) : input_(input) {
@@ -590,7 +573,7 @@ bool VoiceAudioFrontend::ArmAecDiagnosticCapture(uint32_t duration_ms) {
     if (mutex_ == nullptr || lifecycle_mutex_ == nullptr) return false;
     LifecycleLock lifecycle(lifecycle_mutex_);
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool accepted = initialized_ && !deinitializing_ && !diagnostic_audio_active_ &&
+    const bool accepted = initialized_ && !deinitializing_ && !diagnostic_audio_.active() &&
                           aec_diagnostic_capture_.Arm(duration_ms);
     if (accepted && mode_ == Mode::kConversation)
         aec_diagnostic_capture_.Begin(conversation_generation_);
@@ -634,12 +617,7 @@ void VoiceAudioFrontend::ClearDiagnosticAudio() {
     if (mutex_ == nullptr) return;
     xSemaphoreTake(mutex_, portMAX_DELAY);
     if (wake_evaluation_active_) FinishWakeEvaluationLocked("cancelled");
-    heap_caps_free(diagnostic_audio_);
-    diagnostic_audio_ = nullptr;
-    diagnostic_audio_samples_ = 0;
-    diagnostic_audio_loaded_ = 0;
-    diagnostic_audio_position_ = 0;
-    diagnostic_audio_active_ = false;
+    diagnostic_audio_.Clear();
     xSemaphoreGive(mutex_);
 }
 
@@ -650,10 +628,9 @@ bool VoiceAudioFrontend::ArmDiagnosticAudio() {
     const bool ready = capture_state != VoiceAecDiagnosticCapture::State::kArmed &&
                        capture_state != VoiceAecDiagnosticCapture::State::kCapturing &&
                        mode_ == Mode::kWakeOnly && !wake_evaluation_active_ &&
-                       diagnostic_audio_samples_ == diagnostic_audio_loaded_;
+                       diagnostic_audio_.IsComplete();
     if (ready) {
-        diagnostic_audio_position_ = 0;
-        diagnostic_audio_active_ = diagnostic_audio_ != nullptr;
+        diagnostic_audio_.ArmPlayback();
     }
     xSemaphoreGive(mutex_);
     if (!ready) ESP_LOGW(TAG, "USB simulated wake rejected: not listening or incomplete audio");
@@ -677,7 +654,8 @@ bool VoiceAudioFrontend::StartWakeEvaluation(const std::string& raw_arguments) {
         const bool negative = !gain.empty() && gain.front() == '-';
         size_t magnitude = 0;
         if (close == std::string::npos ||
-            !ParseDiagnosticCount(negative ? gain.substr(1) : gain, magnitude) || magnitude > 30) {
+            !VoiceDiagnosticAudioBuffer::ParseCount(negative ? gain.substr(1) : gain, magnitude) ||
+            magnitude > 30) {
             ESP_LOGW(TAG, "Wake evaluation rejected: invalid echo gain");
             return false;
         }
@@ -695,11 +673,12 @@ bool VoiceAudioFrontend::StartWakeEvaluation(const std::string& raw_arguments) {
     size_t threshold_permille = 0;
     size_t lead_ms = 0;
     if (first == std::string::npos ||
-        !ParseDiagnosticCount(arguments.substr(0, first), threshold_permille) ||
-        !ParseDiagnosticCount(arguments.substr(first + 1, second == std::string::npos
-                                                              ? std::string::npos
-                                                              : second - first - 1),
-                              lead_ms) ||
+        !VoiceDiagnosticAudioBuffer::ParseCount(arguments.substr(0, first), threshold_permille) ||
+        !VoiceDiagnosticAudioBuffer::ParseCount(
+            arguments.substr(first + 1, second == std::string::npos
+                                            ? std::string::npos
+                                            : second - first - 1),
+            lead_ms) ||
         threshold_permille == 0 || threshold_permille > 999 ||
         lead_ms > static_cast<size_t>(kDetectionDurationMs)) {
         ESP_LOGW(TAG, "Wake evaluation rejected: invalid arguments");
@@ -715,10 +694,8 @@ bool VoiceAudioFrontend::StartWakeEvaluation(const std::string& raw_arguments) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
     const bool ready = initialized_ && !deinitializing_ && mode_ == Mode::kWakeOnly &&
                        wake_model_ready_ && multinet_ != nullptr && multinet_data_ != nullptr &&
-                       !wake_evaluation_active_ && !diagnostic_audio_active_ &&
-                       !wake_notification_pending_ &&
-                       diagnostic_audio_ != nullptr && diagnostic_audio_samples_ > 0 &&
-                       diagnostic_audio_samples_ == diagnostic_audio_loaded_;
+                       !wake_evaluation_active_ && !diagnostic_audio_.active() &&
+                       !wake_notification_pending_ && diagnostic_audio_.HasLoadedClip();
     if (!ready || (through_frontend && !wake_frontend_.IsActive())) {
         xSemaphoreGive(mutex_);
         ESP_LOGW(TAG, "Wake evaluation rejected: not listening, incomplete audio or no frontend");
@@ -750,11 +727,10 @@ bool VoiceAudioFrontend::StartWakeEvaluation(const std::string& raw_arguments) {
     CleanWakeWindowLocked();
     wake_noise_energy_q8_ = 0;
     wake_realignments_ = 0;
-    diagnostic_audio_position_ = 0;
-    diagnostic_audio_active_ = true;
+    diagnostic_audio_.StartPlayback();
     ESP_LOGI(TAG, "Wake evaluation started: threshold_permille=%u lead_ms=%u audio_ms=%u frontend=%d echo_db=%s%d command=%s",
              static_cast<unsigned>(threshold_permille), static_cast<unsigned>(lead_ms),
-             static_cast<unsigned>(diagnostic_audio_samples_ / (kSampleRate / 1000)),
+             static_cast<unsigned>(diagnostic_audio_.sample_count() / (kSampleRate / 1000)),
              through_frontend ? 1 : 0, mix_echo ? "" : "off/", echo_gain_db,
              override_command ? command.c_str() : wake_identity_.wake_command.c_str());
     xSemaphoreGive(mutex_);
@@ -804,10 +780,12 @@ bool VoiceAudioFrontend::ApplyWakeCommandLocked(const std::string& command) {
 
 void VoiceAudioFrontend::ReplaceWithEvaluationAudioLocked(std::vector<int16_t>& samples) {
     const size_t lead = wake_evaluation_lead_samples_;
+    const int16_t* const clip = diagnostic_audio_.data();
+    const size_t clip_samples = diagnostic_audio_.sample_count();
     for (auto& sample : samples) {
         const size_t position = wake_evaluation_fed_samples_++;
-        if (position >= lead && position - lead < diagnostic_audio_samples_) {
-            sample = diagnostic_audio_[position - lead];
+        if (position >= lead && position - lead < clip_samples) {
+            sample = clip[position - lead];
         } else {
             // Digital silence is not a microphone signal; keep a few LSBs of noise.
             wake_evaluation_dither_ = wake_evaluation_dither_ * 1664525U + 1013904223U;
@@ -848,8 +826,7 @@ void VoiceAudioFrontend::FinishWakeEvaluationLocked(const char* reason) {
     ++wake_evaluation_epoch_;
     wake_evaluation_frontend_ = false;
     wake_evaluation_echo_q12_ = 0;
-    diagnostic_audio_active_ = false;
-    diagnostic_audio_position_ = 0;
+    diagnostic_audio_.StopPlayback();
     bool restored = true;
     // The evaluation's dither and clips do not describe the room; relearn the floor.
     wake_noise_energy_q8_ = 0;
@@ -904,12 +881,9 @@ bool VoiceAudioFrontend::ReplayDiagnosticAudio() {
                        initialized_ && !deinitializing_ && mode_ == Mode::kConversation &&
                        afe_data_ != nullptr && !afe_fetch_stopping_ &&
                        afe_generation_ == conversation_generation_ &&
-                       diagnostic_audio_ != nullptr && diagnostic_audio_samples_ > 0 &&
-                       diagnostic_audio_samples_ == diagnostic_audio_loaded_ &&
-                       diagnostic_audio_position_ >= diagnostic_audio_samples_;
+                       diagnostic_audio_.CanReplay();
     if (ready) {
-        diagnostic_audio_position_ = 0;
-        diagnostic_audio_active_ = true;
+        diagnostic_audio_.StartPlayback();
     }
     xSemaphoreGive(mutex_);
     if (ready) ESP_LOGI(TAG, "USB diagnostic audio replay started");
@@ -920,56 +894,12 @@ bool VoiceAudioFrontend::LoadDiagnosticAudio(const std::string& command) {
     if (mutex_ == nullptr || lifecycle_mutex_ == nullptr) return false;
     LifecycleLock lifecycle(lifecycle_mutex_);
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    if (!initialized_ || mode_ != Mode::kWakeOnly || diagnostic_audio_active_ ||
+    if (!initialized_ || mode_ != Mode::kWakeOnly || diagnostic_audio_.active() ||
         wake_notification_active_ || wake_notification_pending_ || pending_notification_work_) {
         xSemaphoreGive(mutex_);
         return false;
     }
-    bool accepted = false;
-    if (command == "audio_clear") {
-        heap_caps_free(diagnostic_audio_);
-        diagnostic_audio_ = nullptr;
-        diagnostic_audio_samples_ = diagnostic_audio_loaded_ = diagnostic_audio_position_ = 0;
-        accepted = true;
-    } else if (command.rfind("audio_begin ", 0) == 0) {
-        size_t count = 0;
-        if (ParseDiagnosticCount(command.substr(12), count) && count > 0) {
-            auto* replacement = static_cast<int16_t*>(heap_caps_malloc(
-                count * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-            if (replacement != nullptr) {
-                heap_caps_free(diagnostic_audio_);
-                diagnostic_audio_ = replacement;
-                diagnostic_audio_samples_ = count;
-                diagnostic_audio_loaded_ = diagnostic_audio_position_ = 0;
-                accepted = true;
-            }
-        }
-    } else if (command.rfind("audio_chunk ", 0) == 0) {
-        const size_t separator = command.find(' ', 12);
-        size_t offset = 0;
-        if (separator != std::string::npos &&
-            ParseDiagnosticCount(command.substr(12, separator - 12), offset)) {
-            const size_t hex_length = command.size() - separator - 1;
-            const size_t count = hex_length / 4;
-            bool valid = diagnostic_audio_ != nullptr && offset == diagnostic_audio_loaded_ &&
-                         hex_length > 0 && hex_length <= 1024 && hex_length % 4 == 0 &&
-                         count <= diagnostic_audio_samples_ - diagnostic_audio_loaded_;
-            for (size_t i = separator + 1; valid && i < command.size(); ++i) {
-                valid = DiagnosticHexDigit(command[i]) >= 0;
-            }
-            if (valid) {
-                for (size_t i = 0; i < count; ++i) {
-                    const size_t p = separator + 1 + i * 4;
-                    const uint16_t sample = static_cast<uint16_t>(
-                        (DiagnosticHexDigit(command[p]) << 4) | DiagnosticHexDigit(command[p + 1]) |
-                        (DiagnosticHexDigit(command[p + 2]) << 12) | (DiagnosticHexDigit(command[p + 3]) << 8));
-                    diagnostic_audio_[offset + i] = static_cast<int16_t>(sample);
-                }
-                diagnostic_audio_loaded_ += count;
-                accepted = true;
-            }
-        }
-    }
+    const bool accepted = diagnostic_audio_.LoadCommand(command);
     xSemaphoreGive(mutex_);
     return accepted;
 }
@@ -1444,12 +1374,7 @@ void VoiceAudioFrontend::CaptureTask() {
                 SelectMainMicrophone(samples, selected_samples);
                 aec_diagnostic_capture_.AppendRaw(samples.data(), samples.size() / kInputChannels,
                     generation, raw_observed_us, mic_selector_.selected_slot());
-                if (diagnostic_audio_active_) {
-                    for (auto& sample : selected_samples) {
-                        sample = diagnostic_audio_position_ < diagnostic_audio_samples_
-                                     ? diagnostic_audio_[diagnostic_audio_position_++] : 0;
-                    }
-                }
+                diagnostic_audio_.ReplacePlaybackSamples(selected_samples);
                 RecordConversationInputPowerLocked(selected_samples, raw_observed_us);
             } else if (mode_ == mode && generation == conversation_generation_ &&
                        afe_data_ != nullptr && (afe_resync_pending_ || read_epoch != afe_stream_epoch_)) {
@@ -2058,7 +1983,7 @@ void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint3
         RecordWakeEvaluationLocked(evaluation_state);
         TrackWakeWindowLocked(samples, evaluation_state);
         if (wake_evaluation_fed_samples_ >= wake_evaluation_lead_samples_ +
-                diagnostic_audio_samples_ + kWakeEvaluationTailMs * (kSampleRate / 1000)) {
+                diagnostic_audio_.sample_count() + kWakeEvaluationTailMs * (kSampleRate / 1000)) {
             FinishWakeEvaluationLocked("complete");
         }
         xSemaphoreGive(mutex_);

@@ -65,6 +65,7 @@ add_executable(rodakos_voice_audio_frontend_identity_tests
     "${RODAKOS_ROOT}/main/phone_os/voice_pcm_assembler.cc"
     "${RODAKOS_ROOT}/main/phone_os/voice_mic_selector.cc"
     "${RODAKOS_ROOT}/main/phone_os/voice_aec_diagnostic_capture.cc"
+    "${RODAKOS_ROOT}/main/phone_os/voice_diagnostic_audio_buffer.cc"
     "${RODAKOS_ROOT}/main/phone_os/voice_wake_frontend.cc"
     wake_frontend_runtime.cc)
 if(NOT RODAK_FRONTEND_NEGATIVE_CHILD)
@@ -102,6 +103,7 @@ if(RODAK_FRONTEND_TEST_OBSERVER_INTEGRATION)
         "${RODAKOS_ROOT}/main/phone_os/voice_pcm_assembler.cc"
         "${RODAKOS_ROOT}/main/phone_os/voice_mic_selector.cc"
         "${RODAKOS_ROOT}/main/phone_os/voice_aec_diagnostic_capture.cc"
+        "${RODAKOS_ROOT}/main/phone_os/voice_diagnostic_audio_buffer.cc"
         "${RODAKOS_ROOT}/main/phone_os/voice_wake_frontend.cc"
         wake_frontend_runtime.cc
         $<TARGET_OBJECTS:rodakos_frontend_observer_modules>)

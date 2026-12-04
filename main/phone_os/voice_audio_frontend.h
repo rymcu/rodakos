@@ -3,6 +3,7 @@
 #include "phone_os/voice_recorder_service.h"
 #include "phone_os/voice_pcm_assembler.h"
 #include "phone_os/voice_aec_diagnostic_capture.h"
+#include "phone_os/voice_diagnostic_audio_buffer.h"
 #include "phone_os/voice_wake_service.h"
 #include "phone_os/task-retirement.h"
 #include "phone_os/voice_afe_observation.h"
@@ -137,11 +138,7 @@ private:
     std::function<void(const std::string&)> pending_wake_callback_;
     std::function<void()> pending_notification_work_;
     NotificationWorkKind pending_notification_work_kind_ = NotificationWorkKind::kNone;
-    int16_t* diagnostic_audio_ = nullptr;
-    size_t diagnostic_audio_samples_ = 0;
-    size_t diagnostic_audio_loaded_ = 0;
-    size_t diagnostic_audio_position_ = 0;
-    bool diagnostic_audio_active_ = false;
+    VoiceDiagnosticAudioBuffer diagnostic_audio_;
     bool wake_evaluation_active_ = false;
     bool wake_evaluation_command_override_ = false;
     // Set when the evaluation feeds the clip through the wake AEC/AGC frontend.

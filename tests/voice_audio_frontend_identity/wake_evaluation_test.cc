@@ -141,7 +141,7 @@ RODAK_TEST("Wake evaluation restores threshold and stops after the tail") {
     // One chunk of audio, then 1500 ms of tail at 16 kHz.
     fixture.Feed(1 + (1500 * 16 + kChunk - 1) / kChunk);
     RODAK_CHECK_FALSE(fixture.frontend.wake_evaluation_active_);
-    RODAK_CHECK_FALSE(fixture.frontend.diagnostic_audio_active_);
+    RODAK_CHECK_FALSE(fixture.frontend.diagnostic_audio_.active());
     RODAK_CHECK(fixture.frontend.wake_evaluation_timeouts_ > 0U);
     RODAK_CHECK(CleanCount() > cleans);
     RODAK_CHECK(DetectionThreshold() > 0.139F && DetectionThreshold() < 0.141F);
