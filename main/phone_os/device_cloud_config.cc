@@ -2,6 +2,7 @@
 #include "phone_os/device_cloud_http.h"
 #include "phone_os/device_cloud_json.h"
 #include "phone_os/device_cloud_nvs.h"
+#include "phone_os/device_cloud_transactions.h"
 #include "phone_os/device_pairing_policy.h"
 #include "phone_os/resource_failure_injection.h"
 #include "phone_os/device_pairing_protocol.h"
@@ -625,83 +626,46 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
             } else {
                 Load(*previous_config);
 
-                std::string promoted_authority;
-                bool authority_ready = true;
-                if (!config.server_trust.empty()) {
-                    ServerAuthority authority;
-                    authority.active = {config.provisioning_url, config.server_trust, true,
-                                        config.server_connect_address};
-                    authority_ready = EncodeServerAuthority(authority, promoted_authority);
-                }
-
-                // Mark the candidate incomplete until both namespaces have
-                // committed and the pending marker is cleared below. A reset
-                // between these writes is therefore rejected by Load().
-                config.aiot_pending = true;
-                const bool aiot_saved = authority_ready && PersistCloudAiotIdentity(config);
-                const bool mqtt_saved = aiot_saved && PersistCloudMqttConfig(config);
-                bool realtime_voice_saved = false;
-                if (aiot_saved && mqtt_saved) {
-                    config.aiot_pending = false;
-                    realtime_voice_saved = PersistCloudRealtimeVoiceConfig(config);
-                    if (realtime_voice_saved) {
-                        bool authority_saved = true;
-                        if (!config.server_trust.empty()) {
-                            authority_saved = WriteCloudServerAuthorityRecord(promoted_authority);
-                        }
-                        credentials_persisted = authority_saved && PersistCloudAiotIdentity(config);
-                        // A token rotation, route move or transport refresh of a settled identity
-                        // keeps its binding; a newly confirmed or different identity is a new
-                        // binding. A transport refresh clears the cached MQTT namespace, so an
-                        // empty previous device key is not a different identity. Only this
-                        // completed transaction lifts a server rejection, and it always does so
-                        // with a fresh stamp (a rejected identity loads with stamp 0 above).
-                        if (credentials_persisted &&
-                            (previous_config->binding_epoch == 0 || binding_rejected_ ||
-                             previous_config->aiot_device_secret != config.aiot_device_secret ||
-                             (!previous_config->mqtt_device_key.empty() &&
-                              previous_config->mqtt_device_key != config.mqtt_device_key))) {
-                            AdvanceBindingEpochLocked();
-                        }
-                        if (credentials_persisted) binding_rejected_ = false;
-                        if (credentials_persisted && !config.server_trust.empty()) {
-                            if (config.server_authority_record != promoted_authority) {
-                                ++config_generation_;
-                            }
-                            config.server_authority_record = promoted_authority;
-                            config.server_trust_pending = false;
-                            config.server_requires_bound_identity = true;
-                            config.cloud_generation = config_generation_;
-                        }
-                        // The same lock covers the commit above, so this is the stamp a Load
-                        // of exactly these persisted fields would derive.
-                        if (credentials_persisted) config.binding_epoch = BindingStampLocked(config);
-                        config.has_aiot_config = HasCompleteCloudAiotConfig(config);
-                        if (credentials_persisted) {
-                            fresh_access_token_ = config.aiot_access_token;
-                            credential_freshness_.ObserveRefresh(
-                                true, refresh_started_ms, token_lifetime_seconds);
-                            config.aiot_token_expires_at_ms =
-                                credential_freshness_.expires_at_ms();
-                            credential_renewal_.ObserveToken(
-                                esp_timer_get_time() / 1000, config.aiot_token_expires_at_ms);
-                        }
+                const auto tx = CommitCloudAiotCredentialsTransaction(*previous_config, config);
+                credentials_persisted = tx.persisted;
+                rollback_ok = tx.rollback_ok;
+                if (credentials_persisted) {
+                    // A token rotation, route move or transport refresh of a settled identity
+                    // keeps its binding; a newly confirmed or different identity is a new
+                    // binding. A transport refresh clears the cached MQTT namespace, so an
+                    // empty previous device key is not a different identity. Only this
+                    // completed transaction lifts a server rejection, and it always does so
+                    // with a fresh stamp (a rejected identity loads with stamp 0 above).
+                    if (previous_config->binding_epoch == 0 || binding_rejected_ ||
+                        previous_config->aiot_device_secret != config.aiot_device_secret ||
+                        (!previous_config->mqtt_device_key.empty() &&
+                         previous_config->mqtt_device_key != config.mqtt_device_key)) {
+                        AdvanceBindingEpochLocked();
                     }
-                }
-
-                if (!credentials_persisted) {
-                    bool authority_restored = true;
-                    if (!previous_config->server_authority_record.empty()) {
-                        authority_restored = WriteCloudServerAuthorityRecord(
-                            previous_config->server_authority_record);
+                    binding_rejected_ = false;
+                    if (!config.server_trust.empty()) {
+                        if (config.server_authority_record != tx.promoted_authority) {
+                            ++config_generation_;
+                        }
+                        config.server_authority_record = tx.promoted_authority;
+                        config.server_trust_pending = false;
+                        config.server_requires_bound_identity = true;
+                        config.cloud_generation = config_generation_;
                     }
-                    const bool realtime_voice_restored =
-                        PersistCloudRealtimeVoiceConfig(*previous_config);
-                    const bool aiot_restored = PersistCloudAiotIdentity(*previous_config);
-                    const bool mqtt_restored = PersistCloudMqttConfig(*previous_config);
-                    rollback_ok = authority_restored && realtime_voice_restored && aiot_restored && mqtt_restored;
+                    // The same lock covers the commit above, so this is the stamp a Load
+                    // of exactly these persisted fields would derive.
+                    config.binding_epoch = BindingStampLocked(config);
+                    config.has_aiot_config = HasCompleteCloudAiotConfig(config);
+                    fresh_access_token_ = config.aiot_access_token;
+                    credential_freshness_.ObserveRefresh(
+                        true, refresh_started_ms, token_lifetime_seconds);
+                    config.aiot_token_expires_at_ms =
+                        credential_freshness_.expires_at_ms();
+                    credential_renewal_.ObserveToken(
+                        esp_timer_get_time() / 1000, config.aiot_token_expires_at_ms);
+                } else {
+                    config.has_aiot_config = HasCompleteCloudAiotConfig(config);
                     if (!rollback_ok) {
-                        ESP_LOGE(TAG, "Failed to restore cloud credentials after AIoT transaction failure");
                         AdvanceBindingEpochLocked();
                     }
                 }
@@ -1351,18 +1315,6 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
     // An explicit provisioning request is a credential-rotation boundary.
     // Invalidate cached cloud credentials even when the URL is unchanged so
     // the next boot must fetch fresh MQTT/realtime voice credentials.
-
-    const bool url_saved = WriteCloudProvisioningUrl(provisioning_url);
-    if (!url_saved) {
-        const bool url_restored = WriteCloudProvisioningUrl(previous_config->provisioning_url);
-        if (!url_restored) {
-            ESP_LOGE(TAG, "Failed to restore provisioning URL after write failure");
-            AdvanceBindingEpochLocked();
-        }
-        last_error_ = "Failed to persist provisioning URL";
-        return ClassifyProvisioningUrlSaveFailure(url_restored, true, true);
-    }
-    ++config_generation_;
     // The same-endpoint forced refresh of a stamped binding keeps its stamp. Any other
     // committed save advances the epoch so a later re-binding cannot reuse a stamp taken
     // before this save.
@@ -1374,21 +1326,19 @@ ProvisioningUrlSaveResult DeviceCloudConfigService::SaveProvisioningUrl(
     const bool identity_kept = empty_config->aiot_registered && empty_config->aiot_activated &&
                                !empty_config->aiot_device_secret.empty();
 
-    const bool realtime_voice_cleared = PersistCloudRealtimeVoiceConfig(*empty_config);
-    const bool aiot_cleared = realtime_voice_cleared && PersistCloudAiotIdentity(*empty_config);
-    const bool mqtt_cleared = aiot_cleared && PersistCloudMqttConfig(*empty_config);
-    if (!mqtt_cleared) {
-        const bool url_restored = WriteCloudProvisioningUrl(previous_config->provisioning_url);
-        const bool realtime_voice_restored = PersistCloudRealtimeVoiceConfig(*previous_config);
-        const bool aiot_restored = PersistCloudAiotIdentity(*previous_config);
-        const bool mqtt_restored = PersistCloudMqttConfig(*previous_config);
-        if (!url_restored || !realtime_voice_restored || !aiot_restored || !mqtt_restored) {
-            ESP_LOGE(TAG, "Failed to restore device cloud config after credential invalidation error");
+    const auto tx = CommitCloudProvisioningUrlTransaction(
+        *previous_config, provisioning_url, *empty_config);
+    if (tx.url_committed) {
+        ++config_generation_;
+    }
+    if (tx.save_result != ProvisioningUrlSaveResult::kSaved) {
+        if (tx.rollback_failed) {
             AdvanceBindingEpochLocked();
         }
-        last_error_ = "Failed to invalidate cached device cloud credentials";
-        return ClassifyProvisioningUrlSaveFailure(
-            url_restored, realtime_voice_restored && aiot_restored, mqtt_restored);
+        if (tx.error_message != nullptr) {
+            last_error_ = tx.error_message;
+        }
+        return tx.save_result;
     }
     if (!same_stamp) AdvanceBindingEpochLocked();
     if (!identity_kept) SupersedeBindingLocked();
@@ -1494,41 +1444,7 @@ bool DeviceCloudConfigService::Unbind(DeviceCloudConfig& config,
 
         DeviceCloudConfig empty;
         binding_changed = true;
-        empty.provisioning_url = config.provisioning_url;
-        empty.server_trust = config.server_trust;
-        empty.server_connect_address = config.server_connect_address;
-        empty.server_authority_record = config.server_authority_record;
-        empty.realtime_voice_protocol_version = 1;
-        ResetCloudMqttConfig(empty);
-        ResetCloudAiotCredentials(empty);
-        ResetCloudPairingRequest(empty);
-        // Make a reset during multi-namespace cleanup fail closed. Load() rejects
-        // every cloud credential while this marker remains set.
-        empty.aiot_pending = true;
-        empty.unbind_pending = true;
-        empty.unbind_server_acknowledged = true;
-        const bool aiot_invalidated = PersistCloudAiotIdentity(empty);
-        const bool mqtt_cleared = aiot_invalidated && PersistCloudMqttConfig(empty);
-        const bool realtime_voice_cleared = mqtt_cleared && PersistCloudRealtimeVoiceConfig(empty);
-        bool cleanup_committed = false;
-        if (realtime_voice_cleared) {
-            bool authority_saved = true;
-            if (!config.server_trust.empty()) {
-                ServerAuthority authority;
-                authority.active = {config.provisioning_url, config.server_trust, false,
-                                    config.server_connect_address};
-                std::string record;
-                authority_saved = EncodeServerAuthority(authority, record);
-                if (authority_saved) {
-                    authority_saved = WriteCloudServerAuthorityRecord(record);
-                }
-                if (authority_saved) empty.server_authority_record = record;
-            }
-            empty.aiot_pending = false;
-            empty.unbind_pending = false;
-            empty.unbind_server_acknowledged = false;
-            cleanup_committed = authority_saved && PersistCloudAiotIdentity(empty);
-        }
+        const bool cleanup_committed = CommitCloudUnbindCleanupTransaction(config, empty);
         if (!cleanup_committed) {
             SetError("设备解绑后清理本地凭据失败");
             config = empty;

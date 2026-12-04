@@ -91,6 +91,7 @@ set(SOURCES
     "phone_os/device_cloud_http.cc"
     "phone_os/device_cloud_json.cc"
     "phone_os/device_cloud_nvs.cc"
+    "phone_os/device_cloud_transactions.cc"
     "phone_os/server_trust.cc"
     "phone_os/server_trust_route.cc"
     "phone_os/server_trust_transport.cc"

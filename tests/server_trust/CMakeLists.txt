@@ -17,6 +17,7 @@ add_executable(server_trust_tests
     ../../main/phone_os/device_cloud_http.cc
     ../../main/phone_os/device_cloud_json.cc
     ../../main/phone_os/device_cloud_nvs.cc
+    ../../main/phone_os/device_cloud_transactions.cc
     ../../main/phone_os/device_pairing_protocol.cc
     ../../main/phone_os/realtime_voice_contract.cc
     ../../main/phone_os/serial_provisioning_protocol.cc
