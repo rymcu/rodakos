@@ -139,6 +139,7 @@ set(SOURCES
     "apps/home/home_layout_model.cc"
     "apps/home/home_layout_codec.cc"
     "apps/home/home_layout_store.cc"
+    "apps/home/home_collection_modal.cc"
     "apps/home/home_app.cc"
     "apps/settings/settings_app.cc"
     "apps/settings/settings_app_internal.cc"

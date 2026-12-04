@@ -37,6 +37,7 @@ add_executable(rodakos_home_ui_tests
     "${RODAKOS_ROOT}/components/rodakos_fonts/src/rodakos_icons_20_4.c"
     "${RODAKOS_ROOT}/components/rodakos_fonts/src/rodakos_icons_30_4.c"
     "${RODAKOS_ROOT}/main/apps/home/home_app.cc"
+    "${RODAKOS_ROOT}/main/apps/home/home_collection_modal.cc"
     "${RODAKOS_ROOT}/main/apps/home/home_layout_model.cc"
     "${RODAKOS_ROOT}/main/apps/home/home_layout_codec.cc"
     "${RODAKOS_ROOT}/main/apps/home/home_layout_store.cc"

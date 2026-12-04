@@ -1221,9 +1221,9 @@ RODAK_TEST("97 apps expose All Apps and asynchronously retain only adjacent page
     lv_obj_t* all_apps_label = FindLabel(fixture.home.page_tiles_[7], "All Apps");
     RODAK_CHECK(all_apps_label != nullptr);
     Click(lv_obj_get_parent(all_apps_label));
-    RODAK_CHECK_EQ(fixture.home.collection_state_.kind,
-                   HomeApp::CollectionKind::kAllApps);
-    RODAK_CHECK(FindLabel(fixture.home.collection_view_, "All Apps") != nullptr);
+    RODAK_CHECK_EQ(fixture.home.collection_modal_.state().kind,
+                   rodakos::HomeCollectionModal::Kind::kAllApps);
+    RODAK_CHECK(FindLabel(fixture.home.collection_modal_.view(), "All Apps") != nullptr);
 }
 
 RODAK_TEST("failed neighbor page allocation preserves active page and allows retry") {
@@ -1449,8 +1449,10 @@ RODAK_TEST("folder previews, collection rows and Arrange header use slot colors"
     }
 
     Click(folder_tile);
-    RODAK_CHECK_EQ(fixture.home.collection_state_.kind, HomeApp::CollectionKind::kFolder);
-    lv_obj_t* music_row = lv_obj_get_parent(FindLabel(fixture.home.collection_view_, "music"));
+    RODAK_CHECK_EQ(fixture.home.collection_modal_.state().kind,
+                   rodakos::HomeCollectionModal::Kind::kFolder);
+    lv_obj_t* music_row =
+        lv_obj_get_parent(FindLabel(fixture.home.collection_modal_.view(), "music"));
     RODAK_CHECK(music_row != nullptr);
     lv_obj_t* row_icon = lv_obj_get_child(music_row, 0);
     RODAK_CHECK_EQ(lv_obj_get_width(row_icon), 28);

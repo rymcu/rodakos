@@ -1,6 +1,7 @@
 #include "phone_os/resource_failure_injection.h"
 #include "apps/home/home_app.h"
 
+#include "apps/home/home_icon_style.h"
 #include "apps/home/home_layout_model.h"
 #include "phone_os/phone_app_context.h"
 #include "phone_os/phone_app_registry.h"
@@ -42,8 +43,6 @@ constexpr lv_coord_t kGapY = 6;
 constexpr lv_coord_t kIconSize = 46;
 constexpr lv_coord_t kIconRadius = 14;
 constexpr lv_coord_t kIconPressedInset = 1;
-constexpr lv_opa_t kIconGradientDarken = 31;
-constexpr lv_opa_t kIconPressedDarken = 26;
 constexpr int32_t kTileTapSlop = 10;
 constexpr int32_t kTileTapSlopSquared = kTileTapSlop * kTileTapSlop;
 constexpr int kBatteryRefreshTicks = 30;
@@ -101,58 +100,6 @@ void SetButtonEnabled(lv_obj_t* button, bool enabled) {
         lv_obj_add_state(button, LV_STATE_DISABLED);
         lv_obj_set_style_opa(button, static_cast<lv_opa_t>(96), 0);
     }
-}
-
-struct IconGradientColors {
-    lv_color_t top;
-    lv_color_t bottom;
-};
-
-int IconSlot(const PhoneAppDescriptor* app) {
-    // IDs without a descriptor (for example a removed app in a folder preview) stay neutral.
-    if (app == nullptr) {
-        return RODAKOS_ICON_SLOT_NEUTRAL;
-    }
-    switch (app->icon_tint) {
-        case PhoneAppIconTint::kNeutral:
-            return RODAKOS_ICON_SLOT_NEUTRAL;
-        case PhoneAppIconTint::kWarm:
-            return RODAKOS_ICON_SLOT_WARM;
-        case PhoneAppIconTint::kCool:
-            return RODAKOS_ICON_SLOT_COOL;
-        case PhoneAppIconTint::kAlert:
-            return RODAKOS_ICON_SLOT_ALERT;
-        case PhoneAppIconTint::kDefault:
-            break;
-    }
-    switch (app->category) {
-        case PhoneAppCategory::kSystem:
-            return RODAKOS_ICON_SLOT_SYSTEM;
-        case PhoneAppCategory::kMedia:
-            return RODAKOS_ICON_SLOT_MEDIA;
-        case PhoneAppCategory::kTools:
-            return RODAKOS_ICON_SLOT_TOOLS;
-        case PhoneAppCategory::kGames:
-            return RODAKOS_ICON_SLOT_GAMES;
-    }
-    return RODAKOS_ICON_SLOT_NEUTRAL;
-}
-
-// LVGL 9.3 has no gradient dithering. If RGB565 banding shows on the panel, replace this with
-// a flat top color plus a one-pixel lighter highlight row; callers do not need to change.
-IconGradientColors IconGradient(lv_color_t top, bool pressed = false) {
-    IconGradientColors colors = {top, lv_color_darken(top, kIconGradientDarken)};
-    if (pressed) {
-        colors.top = lv_color_darken(colors.top, kIconPressedDarken);
-        colors.bottom = lv_color_darken(colors.bottom, kIconPressedDarken);
-    }
-    return colors;
-}
-
-void SetIconGradientStyle(lv_obj_t* object, const IconGradientColors& colors) {
-    lv_obj_set_style_bg_color(object, colors.top, 0);
-    lv_obj_set_style_bg_grad_color(object, colors.bottom, 0);
-    lv_obj_set_style_bg_grad_dir(object, LV_GRAD_DIR_VER, 0);
 }
 
 void HeaderTimerCallback(lv_timer_t* timer) {
@@ -284,8 +231,8 @@ void HomeApp::AppButtonEvent(lv_event_t* event) {
             if (pressed) {
                 lv_area_increase(&background_area, -kIconPressedInset, -kIconPressedInset);
             }
-            const IconGradientColors colors =
-                IconGradient(rodakos_theme_icon_color(payload->icon_slot), pressed);
+            const rodakos::HomeIconGradientColors colors =
+                rodakos::HomeIconGradient(rodakos_theme_icon_color(payload->icon_slot), pressed);
             lv_draw_rect_dsc_t background;
             lv_draw_rect_dsc_init(&background);
             background.radius = kIconRadius;
@@ -723,11 +670,7 @@ bool HomeApp::CreateUi(PhoneAppContext& context) {
     header_timer_ = lv_timer_create(HeaderTimerCallback, header_timer_fast_ ? 500 : 1000, this);
     LogHomeResources("footer-timer");
 
-    if (collection_state_.kind == CollectionKind::kFolder) {
-        OpenFolder(collection_state_.folder_id);
-    } else if (collection_state_.kind == CollectionKind::kAllApps) {
-        OpenAllApps();
-    }
+    collection_modal_.RestoreIfOpen(MakeCollectionHost(), layout_, projection_);
 
     if (HasEditingTarget() &&
         rodakos::ValidateHomeLayout(draft_layout_) ==
@@ -814,7 +757,7 @@ bool HomeApp::PopulateHomePage(size_t page_index) {
                 });
             if (payload != nullptr) {
                 payload->icon = app->icon.c_str();
-                payload->icon_slot = IconSlot(app);
+                payload->icon_slot = rodakos::HomeIconSlot(app);
             }
         } else {
             BindTileAction(
@@ -836,7 +779,8 @@ bool HomeApp::PopulateHomePage(size_t page_index) {
             lv_obj_align(icon_bg, LV_ALIGN_TOP_MID, 0, 0);
             lv_obj_set_style_radius(icon_bg, kIconRadius, 0);
             if (all_apps) {
-                SetIconGradientStyle(icon_bg, IconGradient(rodakos_theme_primary()));
+                rodakos::SetHomeIconGradientStyle(
+                    icon_bg, rodakos::HomeIconGradient(rodakos_theme_primary()));
             } else {
                 lv_obj_set_style_bg_color(icon_bg, rodakos_theme_bg_tertiary(), 0);
             }
@@ -871,7 +815,7 @@ bool HomeApp::PopulateHomePage(size_t page_index) {
                     lv_obj_set_style_radius(preview, 5, 0);
                     lv_obj_set_style_bg_color(
                         preview,
-                        rodakos_theme_icon_color(IconSlot(
+                        rodakos_theme_icon_color(rodakos::HomeIconSlot(
                             context_->registry().FindById(item->apps[preview_index]))),
                         0);
                     lv_obj_set_style_bg_opa(preview, LV_OPA_COVER, 0);
@@ -1015,7 +959,7 @@ void HomeApp::OnDestroy() {
     editor_focus_item_.reset();
     editor_error_status_.reset();
     editor_action_error_.clear();
-    collection_state_ = {};
+    collection_modal_.ClearState();
     editor_page_ = HomeEditorPage::kOverview;
     folder_name_mode_ = FolderNameMode::kNone;
     draft_layout_ = {};
@@ -1160,198 +1104,46 @@ void HomeApp::ActivateTile(TileAction action, const std::string& id) {
     }
 }
 
-void HomeApp::OpenFolder(const std::string& folder_id) {
-    const auto folder = std::find_if(layout_.items.begin(), layout_.items.end(),
-                                     [&](const rodakos::HomeLayoutItem& item) {
-        return item.type == rodakos::HomeLayoutItemType::kFolder && item.id == folder_id;
-    });
-    if (folder == layout_.items.end()) {
-        ESP_LOGW(TAG, "Cannot open missing Home folder: %s", folder_id.c_str());
-        collection_state_ = {};
-        return;
-    }
+rodakos::HomeCollectionModal::Host HomeApp::MakeCollectionHost() {
+    return rodakos::HomeCollectionModal::Host{
+        .context = this,
+        .body = body_,
+        .tileview = tileview_,
+        .page_indicator = page_indicator_,
+        .registry = context_ != nullptr ? &context_->registry() : nullptr,
+        .bind_close = [](void* ctx, lv_obj_t* button) {
+            static_cast<HomeApp*>(ctx)->BindTileAction(button, TileAction::kCloseCollection);
+        },
+        .bind_app_row = [](void* ctx, lv_obj_t* row, const std::string& app_id,
+                           const std::string* folder_id_for_edit) {
+            std::optional<LayoutEditTarget> editable_target;
+            if (folder_id_for_edit != nullptr) {
+                editable_target = LayoutEditTarget{
+                    .kind = LayoutEditTargetKind::kFolderApp,
+                    .root_item = {},
+                    .folder_id = *folder_id_for_edit,
+                    .app_id = app_id,
+                };
+            }
+            static_cast<HomeApp*>(ctx)->BindTileAction(
+                row, TileAction::kLaunchApp, app_id, std::move(editable_target));
+        },
+        .bind_folder_row = [](void* ctx, lv_obj_t* row, const std::string& folder_id) {
+            static_cast<HomeApp*>(ctx)->BindTileAction(row, TileAction::kOpenFolder, folder_id);
+        },
+    };
+}
 
-    std::vector<rodakos::HomeLayoutItem> items;
-    items.reserve(folder->apps.size());
-    for (const auto& app_id : folder->apps) {
-        items.push_back(rodakos::HomeLayoutItem::App(app_id));
-    }
-    OpenCollection(folder->name, items,
-                   CollectionState{CollectionKind::kFolder, folder->id});
+void HomeApp::OpenFolder(const std::string& folder_id) {
+    collection_modal_.OpenFolder(MakeCollectionHost(), layout_, folder_id);
 }
 
 void HomeApp::OpenAllApps() {
-    if (projection_.has_all_apps()) {
-        OpenCollection("All Apps", projection_.overflow_items,
-                       CollectionState{CollectionKind::kAllApps, {}});
-    } else {
-        collection_state_ = {};
-    }
-}
-
-void HomeApp::OpenCollection(const std::string& title,
-                             const std::vector<rodakos::HomeLayoutItem>& items,
-                             CollectionState state) {
-    if (body_ == nullptr || tileview_ == nullptr) {
-        return;
-    }
-    if (collection_view_ != nullptr && lv_obj_is_valid(collection_view_)) {
-        lv_obj_delete(collection_view_);
-    }
-    collection_state_ = std::move(state);
-
-    collection_view_ = lv_obj_create(body_);
-    lv_obj_remove_style_all(collection_view_);
-    lv_obj_set_size(collection_view_, LV_PCT(100), LV_PCT(100));
-    lv_obj_align(collection_view_, LV_ALIGN_CENTER, 0, 0);
-    lv_obj_set_style_bg_color(collection_view_, rodakos_theme_bg_primary(), 0);
-    lv_obj_set_style_bg_opa(collection_view_, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(collection_view_, LV_OBJ_FLAG_SCROLLABLE);
-
-    auto* toolbar = lv_obj_create(collection_view_);
-    lv_obj_remove_style_all(toolbar);
-    lv_obj_set_size(toolbar, LV_PCT(100), 40);
-    lv_obj_align(toolbar, LV_ALIGN_TOP_MID, 0, 0);
-    lv_obj_clear_flag(toolbar, LV_OBJ_FLAG_SCROLLABLE);
-
-    auto* back = lv_btn_create(toolbar);
-    lv_obj_remove_style_all(back);
-    lv_obj_set_size(back, 40, 40);
-    lv_obj_align(back, LV_ALIGN_LEFT_MID, 6, 0);
-    lv_obj_set_style_radius(back, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(back, rodakos_theme_bg_tertiary(), 0);
-    lv_obj_set_style_bg_opa(back, LV_OPA_COVER, 0);
-    BindTileAction(back, TileAction::kCloseCollection);
-
-    auto* back_icon = lv_label_create(back);
-    lv_label_set_text(back_icon, ICON_ARROW_LEFT);
-    lv_obj_set_style_text_color(back_icon, rodakos_theme_text_primary(), 0);
-    lv_obj_set_style_text_font(back_icon, PhoneIconFont(), 0);
-    lv_obj_center(back_icon);
-
-    auto* title_label = lv_label_create(toolbar);
-    lv_label_set_text(title_label, title.c_str());
-    lv_obj_set_width(title_label, 210);
-    lv_label_set_long_mode(title_label, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_align(title_label, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(title_label, rodakos_theme_text_primary(), 0);
-    lv_obj_set_style_text_font(title_label, &phone_font_14, 0);
-    lv_obj_center(title_label);
-
-    auto* count_label = lv_label_create(toolbar);
-    const std::string count = std::to_string(items.size());
-    lv_label_set_text(count_label, count.c_str());
-    lv_obj_set_style_text_color(count_label, rodakos_theme_text_tertiary(), 0);
-    lv_obj_set_style_text_font(count_label, &phone_font_12, 0);
-    lv_obj_align(count_label, LV_ALIGN_RIGHT_MID, -10, 0);
-
-    auto* list = lv_obj_create(collection_view_);
-    lv_obj_remove_style_all(list);
-    lv_obj_set_size(list, LV_PCT(100), 152);
-    lv_obj_align(list, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_set_layout(list, LV_LAYOUT_FLEX);
-    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(list, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
-                          LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_top(list, 4, 0);
-    lv_obj_set_style_pad_bottom(list, 4, 0);
-    lv_obj_set_style_pad_row(list, 4, 0);
-    lv_obj_set_scroll_dir(list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_AUTO);
-
-    for (const auto& item : items) {
-        AddCollectionRow(list, item);
-    }
-
-    lv_obj_add_flag(tileview_, LV_OBJ_FLAG_HIDDEN);
-    if (page_indicator_ != nullptr) {
-        lv_obj_add_flag(page_indicator_, LV_OBJ_FLAG_HIDDEN);
-    }
-}
-
-void HomeApp::AddCollectionRow(lv_obj_t* parent, const rodakos::HomeLayoutItem& item) {
-    const PhoneAppDescriptor* app = nullptr;
-    if (item.type == rodakos::HomeLayoutItemType::kApp && context_ != nullptr) {
-        const auto apps = context_->registry().ListHomeApps();
-        const auto match = std::find_if(apps.begin(), apps.end(), [&](const auto* descriptor) {
-            return descriptor != nullptr && descriptor->id == item.id;
-        });
-        if (match == apps.end()) {
-            return;
-        }
-        app = *match;
-    }
-
-    auto* row = lv_btn_create(parent);
-    lv_obj_remove_style_all(row);
-    lv_obj_set_size(row, 300, 44);
-    lv_obj_set_style_radius(row, 6, 0);
-    lv_obj_set_style_bg_color(row, rodakos_theme_bg_secondary(), 0);
-    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
-    lv_obj_set_style_pad_all(row, 0, 0);
-    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-    std::optional<LayoutEditTarget> editable_target;
-    if (app != nullptr && collection_state_.kind == CollectionKind::kFolder) {
-        editable_target = LayoutEditTarget{
-            .kind = LayoutEditTargetKind::kFolderApp,
-            .root_item = {},
-            .folder_id = collection_state_.folder_id,
-            .app_id = app->id,
-        };
-    }
-    BindTileAction(
-        row, app != nullptr ? TileAction::kLaunchApp : TileAction::kOpenFolder,
-        app != nullptr ? app->id : item.id, std::move(editable_target));
-
-    auto* icon_bg = lv_obj_create(row);
-    lv_obj_remove_style_all(icon_bg);
-    lv_obj_set_size(icon_bg, 28, 28);
-    lv_obj_align(icon_bg, LV_ALIGN_LEFT_MID, 6, 0);
-    lv_obj_set_style_radius(icon_bg, 8, 0);
-    if (app != nullptr) {
-        SetIconGradientStyle(icon_bg, IconGradient(rodakos_theme_icon_color(IconSlot(app))));
-    } else {
-        lv_obj_set_style_bg_color(icon_bg, rodakos_theme_bg_tertiary(), 0);
-    }
-    lv_obj_set_style_bg_opa(icon_bg, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(icon_bg, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(icon_bg, LV_OBJ_FLAG_SCROLLABLE);
-
-    if (app != nullptr) {
-        auto* icon = lv_label_create(icon_bg);
-        lv_label_set_text(icon, app->icon.c_str());
-        lv_obj_set_style_text_color(icon, lv_color_white(), 0);
-        lv_obj_set_style_text_font(icon, PhoneIconFont(), 0);
-        lv_obj_center(icon);
-    }
-
-    auto* label = lv_label_create(row);
-    lv_label_set_text(label, app != nullptr ? app->title.c_str() : item.name.c_str());
-    lv_obj_set_width(label, 220);
-    lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
-    lv_obj_set_style_text_color(label, rodakos_theme_text_primary(), 0);
-    lv_obj_set_style_text_font(label, &phone_font_14, 0);
-    lv_obj_align(label, LV_ALIGN_LEFT_MID, 44, 0);
-
-    auto* arrow = lv_label_create(row);
-    lv_label_set_text(arrow, ICON_CHEVRON_RIGHT);
-    lv_obj_set_style_text_color(arrow, rodakos_theme_text_tertiary(), 0);
-    lv_obj_set_style_text_font(arrow, PhoneIconFont(), 0);
-    lv_obj_align(arrow, LV_ALIGN_RIGHT_MID, -8, 0);
+    collection_modal_.OpenAllApps(MakeCollectionHost(), projection_);
 }
 
 void HomeApp::CloseCollection() {
-    if (collection_view_ != nullptr && lv_obj_is_valid(collection_view_)) {
-        lv_obj_delete(collection_view_);
-    }
-    collection_view_ = nullptr;
-    collection_state_ = {};
-    if (tileview_ != nullptr) {
-        lv_obj_remove_flag(tileview_, LV_OBJ_FLAG_HIDDEN);
-    }
-    if (page_indicator_ != nullptr) {
-        lv_obj_remove_flag(page_indicator_, LV_OBJ_FLAG_HIDDEN);
-    }
+    collection_modal_.Close(tileview_, page_indicator_);
 }
 
 void HomeApp::OpenLayoutEditor(const LayoutEditTarget& target) {
@@ -1452,9 +1244,7 @@ void HomeApp::CreateLayoutEditorUi() {
     }
 
     lv_obj_add_flag(tileview_, LV_OBJ_FLAG_HIDDEN);
-    if (collection_view_ != nullptr) {
-        lv_obj_add_flag(collection_view_, LV_OBJ_FLAG_HIDDEN);
-    }
+    collection_modal_.Hide();
     if (page_indicator_ != nullptr) {
         lv_obj_add_flag(page_indicator_, LV_OBJ_FLAG_HIDDEN);
     }
@@ -1522,8 +1312,9 @@ void HomeApp::CreateLayoutEditorOverviewUi() {
     if (item->type == rodakos::HomeLayoutItemType::kApp) {
         const PhoneAppDescriptor* descriptor =
             context_ != nullptr ? context_->registry().FindById(item->id) : nullptr;
-        SetIconGradientStyle(
-            icon_bg, IconGradient(rodakos_theme_icon_color(IconSlot(descriptor))));
+        rodakos::SetHomeIconGradientStyle(
+            icon_bg, rodakos::HomeIconGradient(
+                         rodakos_theme_icon_color(rodakos::HomeIconSlot(descriptor))));
     } else {
         lv_obj_set_style_bg_color(icon_bg, rodakos_theme_bg_tertiary(), 0);
     }
@@ -1567,7 +1358,7 @@ void HomeApp::CreateLayoutEditorOverviewUi() {
                 context_ != nullptr ? context_->registry().FindById(item->apps[preview_index])
                                     : nullptr;
             lv_obj_set_style_bg_color(
-                preview, rodakos_theme_icon_color(IconSlot(descriptor)), 0);
+                preview, rodakos_theme_icon_color(rodakos::HomeIconSlot(descriptor)), 0);
             lv_obj_set_style_bg_opa(preview, LV_OPA_COVER, 0);
             lv_obj_clear_flag(preview, LV_OBJ_FLAG_CLICKABLE);
             lv_obj_clear_flag(preview, LV_OBJ_FLAG_SCROLLABLE);
@@ -1813,8 +1604,7 @@ void HomeApp::CloseLayoutEditor() {
         lv_obj_delete(layout_editor_);
     }
     ResetLayoutEditorPointers();
-    if (collection_view_ != nullptr && lv_obj_is_valid(collection_view_)) {
-        lv_obj_remove_flag(collection_view_, LV_OBJ_FLAG_HIDDEN);
+    if (collection_modal_.ShowIfValid()) {
         if (tileview_ != nullptr) {
             lv_obj_add_flag(tileview_, LV_OBJ_FLAG_HIDDEN);
         }
@@ -2191,7 +1981,7 @@ void HomeApp::SaveLayoutDraft() {
     if (focused_item.has_value()) {
         page_session_->Focus(projection_, *focused_item);
     }
-    collection_state_ = {};
+    collection_modal_.ClearState();
     editing_target_.reset();
     editor_focus_item_.reset();
     editor_error_status_.reset();
@@ -2423,7 +2213,7 @@ void HomeApp::ResetUiPointers() {
     body_ = nullptr;
     footer_ = nullptr;
     tileview_ = nullptr;
-    collection_view_ = nullptr;
+    collection_modal_.ResetViewPointer();
     ResetLayoutEditorPointers();
     page_indicator_ = nullptr;
     clock_label_ = nullptr;
@@ -2519,7 +2309,7 @@ void HomeApp::InboxButtonEvent(lv_event_t* event) {
 
 bool HomeApp::WantsBottomAreaClear() const {
     return HasEditingTarget() || layout_editor_ != nullptr ||
-           collection_state_.kind != CollectionKind::kNone || soft_keyboard_.IsVisible();
+           collection_modal_.is_open() || soft_keyboard_.IsVisible();
 }
 
 void HomeApp::UpdateBatteryStatus() {

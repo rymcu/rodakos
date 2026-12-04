@@ -1,5 +1,6 @@
 #pragma once
 
+#include "apps/home/home_collection_modal.h"
 #include "apps/home/home_layout_model.h"
 #include "apps/home/home_layout_store.h"
 #include "phone_os/phone_app.h"
@@ -37,17 +38,6 @@ private:
     struct TilePayload;
 
     static void InboxButtonEvent(lv_event_t* event);
-
-    enum class CollectionKind {
-        kNone,
-        kFolder,
-        kAllApps,
-    };
-
-    struct CollectionState {
-        CollectionKind kind = CollectionKind::kNone;
-        std::string folder_id;
-    };
 
     enum class LayoutEditTargetKind {
         kRootItem,
@@ -144,12 +134,9 @@ private:
         std::string id = {},
         std::optional<LayoutEditTarget> editable_target = std::nullopt);
     void ActivateTile(TileAction action, const std::string& id);
+    rodakos::HomeCollectionModal::Host MakeCollectionHost();
     void OpenFolder(const std::string& folder_id);
     void OpenAllApps();
-    void OpenCollection(const std::string& title,
-                        const std::vector<rodakos::HomeLayoutItem>& items,
-                        CollectionState state);
-    void AddCollectionRow(lv_obj_t* parent, const rodakos::HomeLayoutItem& item);
     void CloseCollection();
     void OpenLayoutEditor(const LayoutEditTarget& target);
     void CreateLayoutEditorUi();
@@ -179,7 +166,7 @@ private:
     lv_obj_t* body_ = nullptr;
     lv_obj_t* footer_ = nullptr;
     lv_obj_t* tileview_ = nullptr;
-    lv_obj_t* collection_view_ = nullptr;
+    rodakos::HomeCollectionModal collection_modal_;
     lv_obj_t* layout_editor_ = nullptr;
     lv_obj_t* editor_position_label_ = nullptr;
     lv_obj_t* editor_error_label_ = nullptr;
@@ -217,7 +204,6 @@ private:
     std::optional<rodakos::HomeRootItemKey> editor_focus_item_;
     std::optional<rodakos::HomeLayoutSaveStatus> editor_error_status_;
     std::string editor_action_error_;
-    CollectionState collection_state_;
     HomeEditorPage editor_page_ = HomeEditorPage::kOverview;
     FolderNameMode folder_name_mode_ = FolderNameMode::kNone;
     rodakos::HomeLayout draft_layout_;
