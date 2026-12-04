@@ -48,8 +48,10 @@ endforeach()
 add_executable(ota_report_service_tests
     ../app_model/test_main.cc
     ota_report_service_test.cc
+    internal_work_slot_test.cc
     report_fakes/ota_report_host.cc
     ../app_model/third_party/cjson/cJSON.c
+    "${RODAK_MAIN}/phone_os/internal_work_slot.cc"
     "${RODAK_MAIN}/phone_os/ota_update_service.cc"
     "${OTA}/rodak_ota_state.cc"
     "${OTA}/rodak_ota_signature.cc"

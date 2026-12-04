@@ -113,6 +113,7 @@ set(SOURCES
     "phone_os/serial_provisioning_binding.cc"
     "phone_os/serial_provisioning_service.cc"
     "phone_os/mqtt_credential_refresh_policy.cc"
+    "phone_os/internal_work_slot.cc"
     "phone_os/ota_update_service.cc"
     "phone_os/appearance_service.cc"
     "phone_os/inbox_model.cc"

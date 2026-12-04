@@ -24,6 +24,7 @@
 #include "phone_os/device_cloud_config.h"
 #include "phone_os/inbox_service.h"
 #include "phone_os/serial_provisioning_service.h"
+#include "phone_os/internal_work_slot.h"
 #include "phone_os/lan_onboarding_service.h"
 #include "phone_os/setup_qr_scan_service.h"
 #include "phone_os/ota_update_service.h"
@@ -438,6 +439,12 @@ extern "C" void app_main(void) {
     setup_qr_scan_service.SetServerChangedCallback([]() {
         unified_mqtt_service.RequestCredentialRefresh();
     });
+    // Bind before diagnostics, PhoneServices, the UI, serial and MQTT can reach these services:
+    // an unbound OTA hand-over fails rather than run flash, NVS or TLS on a PSRAM stack. The
+    // main loop below pumps the work; a hand-over posted earlier waits until it starts.
+    ota_update_service.SetInternalWorkTask(xTaskGetCurrentTaskHandle());
+    lan_onboarding_service.SetInternalWorkTask(xTaskGetCurrentTaskHandle());
+    setup_qr_scan_service.SetInternalWorkTask(xTaskGetCurrentTaskHandle());
     unified_mqtt_service.SetWebRtcCameraService(&web_rtc_camera_service);
     // While Camera streams, the largest internal block is about 1.6 KB, too small for the
     // voice WebSocket task. Voice takes priority, so a new session stops the remote stream.
@@ -641,10 +648,6 @@ extern "C" void app_main(void) {
 
     uint32_t appearance_retry_ticks = 0;
     uint32_t main_health_ticks = 0;
-    // OTA hands its flash and NVS steps to this internal-RAM stack and wakes it at once.
-    ota_update_service.SetInternalWorkTask(xTaskGetCurrentTaskHandle());
-    lan_onboarding_service.SetInternalWorkTask(xTaskGetCurrentTaskHandle());
-    setup_qr_scan_service.SetInternalWorkTask(xTaskGetCurrentTaskHandle());
     while (true) {
 #ifdef RODAKOS_RELEASE_TESTS
         // Outside all service/UI/serial locks, on the permanent internal-stack task.
@@ -680,9 +683,11 @@ extern "C" void app_main(void) {
         // early, so its flash and NVS steps run at once rather than at the next tick.
         const TickType_t tick_start = xTaskGetTickCount();
         const TickType_t tick_period = pdMS_TO_TICKS(1000);
-        while (xTaskGetTickCount() - tick_start < tick_period) {
-            const TickType_t elapsed = xTaskGetTickCount() - tick_start;
-            if (ulTaskNotifyTake(pdTRUE, tick_period - elapsed) != 0) {
+        while (true) {
+            const TickType_t remaining =
+                rodakos::RemainingWaitTicks(tick_start, xTaskGetTickCount(), tick_period);
+            if (remaining == 0) break;
+            if (ulTaskNotifyTake(pdTRUE, remaining) != 0) {
                 ota_update_service.PumpInternalStackWork();
                 lan_onboarding_service.PumpInternalStackWork();
                 setup_qr_scan_service.PumpInternalStackWork();

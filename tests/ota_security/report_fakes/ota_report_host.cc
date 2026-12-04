@@ -62,6 +62,7 @@ struct HostState {
     int http_post_count = 0;
     int cloud_refresh_count = 0;
     std::vector<TaskHandle_t> cloud_refresh_tasks;
+    std::vector<TaskHandle_t> credential_prepare_tasks;
 
     // Task & Timer state
     bool fail_next_task_create = false;
@@ -91,6 +92,9 @@ HostTaskControlBlock& DefaultMainTcb() {
 }
 
 thread_local HostTaskControlBlock* tls_current_task = nullptr;
+
+std::mutex notify_hook_mutex;
+std::function<void(TaskHandle_t)> notify_hook;
 
 HostTaskControlBlock* CurrentTcb() {
     return tls_current_task != nullptr ? tls_current_task : &DefaultMainTcb();
@@ -332,6 +336,12 @@ TaskHandle_t xTaskGetCurrentTaskHandle() {
 
 BaseType_t xTaskNotifyGive(TaskHandle_t task) {
     if (task == nullptr) return pdFALSE;
+    std::function<void(TaskHandle_t)> hook;
+    {
+        std::lock_guard<std::mutex> lock(notify_hook_mutex);
+        hook = notify_hook;
+    }
+    if (hook) hook(task);
     {
         std::lock_guard<std::mutex> lock(task->notify_mutex);
         ++task->notify_count;
@@ -431,6 +441,10 @@ bool DeviceCloudConfigService::Load(DeviceCloudConfig& config) {
 bool DeviceCloudConfigService::PrepareVoiceConfig(DeviceCloudConfig& config,
                                                   const std::function<bool()>&,
                                                   CloudDiagnosticCode*) {
+    {
+        std::lock_guard<std::mutex> lock(State().mutex);
+        State().credential_prepare_tasks.push_back(xTaskGetCurrentTaskHandle());
+    }
     return Load(config);
 }
 
@@ -515,6 +529,7 @@ void Reset() {
     State().http_post_count = 0;
     State().cloud_refresh_count = 0;
     State().cloud_refresh_tasks.clear();
+    State().credential_prepare_tasks.clear();
     State().fail_next_task_create = false;
     State().active_internal_tasks = 0;
     State().tasks_created.clear();
@@ -634,6 +649,7 @@ Snapshot GetSnapshot() {
     snap.http_post_count = State().http_post_count;
     snap.cloud_refresh_count = State().cloud_refresh_count;
     snap.cloud_refresh_tasks = State().cloud_refresh_tasks;
+    snap.credential_prepare_tasks = State().credential_prepare_tasks;
     snap.tasks_created = State().tasks_created;
     snap.active_internal_tasks = State().active_internal_tasks;
     snap.delay_calls_by_task = State().delay_calls_by_task;
@@ -646,6 +662,40 @@ Snapshot GetSnapshot() {
     snap.restart_count = State().restart_count;
     snap.mark_valid_count = State().mark_valid_count;
     return snap;
+}
+
+TaskHandle_t CreateTask(const char* name, bool internal_stack) {
+    auto* task = new HostTaskControlBlock();
+    task->name = name != nullptr ? name : "unnamed";
+    task->internal_stack = internal_stack;
+    return task;
+}
+
+void DestroyTask(TaskHandle_t task) {
+    if (tls_current_task == task) tls_current_task = nullptr;
+    delete task;
+}
+
+void SetCurrentTask(TaskHandle_t task) {
+    tls_current_task = task;
+}
+
+void SetNotifyHook(std::function<void(TaskHandle_t)> hook) {
+    std::lock_guard<std::mutex> lock(notify_hook_mutex);
+    notify_hook = std::move(hook);
+}
+
+void RawNotify(TaskHandle_t task) {
+    {
+        std::lock_guard<std::mutex> lock(task->notify_mutex);
+        ++task->notify_count;
+    }
+    task->notify_cv.notify_one();
+}
+
+uint32_t PendingNotifications(TaskHandle_t task) {
+    std::lock_guard<std::mutex> lock(task->notify_mutex);
+    return task->notify_count;
 }
 
 }  // namespace ota_report_host
