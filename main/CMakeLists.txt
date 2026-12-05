@@ -34,7 +34,6 @@ set(SOURCES
     "phone_os/phone_navigation.cc"
     "phone_os/deferred_navigation.cc"
     "phone_os/task-retirement.cc"
-    "phone_os/system_work_queue.cc"
     "phone_os/phone_system.cc"
     "phone_os/phone_shell.cc"
     "phone_os/input_router.cc"

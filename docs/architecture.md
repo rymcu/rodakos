@@ -337,10 +337,12 @@ the queue cannot be restarted. A `Stop` that returns true fences the lanes and t
 Before the destructor runs, the owner must stop new calls from every task and wait until every
 call in progress has returned.
 
-The firmware compiles this unit, but no production service posts work to it yet. `main.cc`
-creates no queue instance and starts no lane. Moving an existing service onto a lane is a
-separate, unapproved migration. Such a migration needs its own task stack, internal SRAM and
-device evidence. `tests/system_work_queue/` covers the queue on the host. See its
+The default firmware does not compile this unit: `main/CMakeLists.txt` leaves
+`system_work_queue.cc` out of its sources, no production code includes the header, and `main.cc`
+creates no queue. The queue never started a lane in production, so removing the registration frees
+no task stack and no internal SRAM. Restoring the registration requires a new ESP-IDF build and
+the internal SRAM gate. Moving an existing service onto a lane is a separate, unapproved
+migration. Such a migration needs its own task stack, internal SRAM and device evidence. `tests/system_work_queue/` covers the queue on the host. See its
 [README](../tests/system_work_queue/README.md) for the scenarios, the negative controls and the
 limits of the host model.
 
