@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <algorithm>
 #include <atomic>
 #include <initializer_list>
 #include <memory>
@@ -21,12 +22,28 @@ namespace large_blocks {
 constexpr size_t kThreshold=32*1024;
 std::mutex lock;
 void* slots[16]={};
+// Injected exhaustion: refuse the next block of one exact size, or every block of at least
+// kThreshold bytes.
+std::atomic<size_t> reject_exact{0};
+std::atomic<bool> reject_large{false};
+std::atomic<unsigned> rejected{0};
+// The largest block of at least kThreshold bytes requested since the last reset.
+std::atomic<size_t> largest{0};
 unsigned Live() {
     std::lock_guard<std::mutex> guard(lock); unsigned count=0;
     for(void* slot:slots) count+=slot!=nullptr;
     return count;
 }
 void* Allocate(size_t size) noexcept {
+    if(size>=kThreshold) {
+        size_t seen=largest.load();
+        while(size>seen && !largest.compare_exchange_weak(seen,size)) {}
+    }
+    size_t exact=size;
+    if((size!=0 && reject_exact.compare_exchange_strong(exact,0)) || (reject_large.load() && size>=kThreshold)) {
+        rejected.fetch_add(1);
+        return nullptr;
+    }
     void* value=std::malloc(size==0 ? 1 : size);
     if(value!=nullptr && size>=kThreshold) {
         std::lock_guard<std::mutex> guard(lock);
@@ -397,4 +414,109 @@ RODAK_TEST("Real transport reconnects while another thread streams fragmented me
     peer.join();
     RODAK_CHECK(progressed);
     RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kError),0U);
+}
+
+namespace {
+// Feeds one chunk through the real SDK event callback and reports whether an exception
+// escaped it; on the device that would unwind through the SDK's C frames.
+bool EscapesCallback(void* client,int op_code,bool fin,const uint8_t* data,int len,int payload,int offset) {
+    try {
+        prepare_host::DeliverChunk(client,op_code,fin,data,len,payload,offset);
+        return false;
+    } catch(...) {
+        return true;
+    }
+}
+struct AllocationFailure {
+    AllocationFailure(size_t exact,bool large) {
+        large_blocks::rejected.store(0); large_blocks::largest.store(0);
+        large_blocks::reject_exact.store(exact); large_blocks::reject_large.store(large);
+    }
+    ~AllocationFailure() { large_blocks::reject_exact.store(0); large_blocks::reject_large.store(false); }
+};
+}
+
+RODAK_TEST("Real transport falls back when the 60000-byte reservation of a 4096-byte FIN first chunk fails") {
+    SocketFixture f;
+    RODAK_CHECK(f.Open());
+    void* client=prepare_host::CurrentClient();
+    const std::string accepted=R"({"event":"turn.accepted","sessionId":")"+Session()+R"(","turnId":)";
+    const auto frame=Padded(accepted+"1}",60000);
+    const unsigned baseline=large_blocks::Live();
+    bool escaped=false;
+    {
+        // The next 60000-byte block fails once; the SDK chunk that announced it must not throw.
+        AllocationFailure failure(60000,false);
+        escaped=EscapesCallback(client,kText,true,frame.data(),4096,60000,0);
+        RODAK_CHECK_EQ(large_blocks::rejected.load(),1U);
+        RODAK_CHECK_FALSE(escaped);
+        RODAK_CHECK_EQ(f.recorder.events.size(),0U);
+    }
+    // The 4096 bytes held are only what arrived, not the announced 60000.
+    RODAK_CHECK_EQ(large_blocks::Live(),baseline);
+    for(size_t offset=4096;offset<frame.size();offset+=4096) {
+        const size_t len=std::min<size_t>(4096,frame.size()-offset);
+        if(offset+len==frame.size()) {
+            // Before delivery, which copies the text: growth reached the frame size, never above.
+            RODAK_CHECK_EQ(large_blocks::largest.load(),60000U);
+        }
+        escaped=escaped || EscapesCallback(client,kText,true,frame.data()+offset,static_cast<int>(len),60000,static_cast<int>(offset));
+        if(offset+len<frame.size()) RODAK_CHECK_EQ(f.recorder.events.size(),0U);
+    }
+    RODAK_CHECK_FALSE(escaped);
+    // Bounded growth still completes the message exactly once.
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kTurnAccepted),1U);
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kError),0U);
+    RODAK_CHECK_EQ(large_blocks::Live(),baseline);
+}
+
+RODAK_TEST("Real transport drops a message whose later append cannot allocate and assembles the next one") {
+    SocketFixture f;
+    RODAK_CHECK(f.Open());
+    void* client=prepare_host::CurrentClient();
+    const std::string accepted=R"({"event":"turn.accepted","sessionId":")"+Session()+R"(","turnId":)";
+    const auto frame=Padded(accepted+"1}",60000);
+    const auto head=Padded(accepted+"2}",30000);
+    const std::vector<uint8_t> tail(30000,' ');
+    const auto recovered=Padded(accepted+"4}",60000);
+    const unsigned baseline=large_blocks::Live();
+    bool escaped=false;
+    {
+        // No block of 32 KiB or more: the FIN reservation is refused, the first chunk still
+        // lands, and an append past 32 KiB fails mid-frame.
+        AllocationFailure failure(0,true);
+        escaped=EscapesCallback(client,kText,true,frame.data(),4096,60000,0);
+        RODAK_CHECK_EQ(large_blocks::rejected.load(),1U);
+        for(size_t offset=4096;offset<frame.size();offset+=4096) {
+            const size_t len=std::min<size_t>(4096,frame.size()-offset);
+            escaped=escaped || EscapesCallback(client,kText,true,frame.data()+offset,static_cast<int>(len),60000,static_cast<int>(offset));
+        }
+        RODAK_CHECK(large_blocks::rejected.load()>1U);
+        RODAK_CHECK_EQ(large_blocks::Live(),baseline);
+        // Fragmented message: the continuation's growth past 32 KiB fails the same way.
+        prepare_host::DeliverFrame(client,kText,false,head,4096);
+        const unsigned before=large_blocks::rejected.load();
+        for(size_t offset=0;offset<tail.size();offset+=4096) {
+            const size_t len=std::min<size_t>(4096,tail.size()-offset);
+            escaped=escaped || EscapesCallback(client,kCont,true,tail.data()+offset,static_cast<int>(len),30000,static_cast<int>(offset));
+        }
+        RODAK_CHECK(large_blocks::rejected.load()>before);
+        // A small message assembles normally while large blocks are still unavailable.
+        prepare_host::DeliverFrame(client,kText,true,Text(accepted+"3}"),16);
+    }
+    RODAK_CHECK_FALSE(escaped);
+    // Neither truncated message was delivered, the tails did not splice, and no error was raised.
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kTurnAccepted),1U);
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kError),0U);
+    RODAK_CHECK_EQ(large_blocks::Live(),baseline);
+    // Once memory returns, the full-size message assembles with its single reservation.
+    prepare_host::DeliverChunk(client,kText,true,recovered.data(),4096,60000,0);
+    RODAK_CHECK_EQ(large_blocks::Live(),baseline+1);
+    for(size_t offset=4096;offset<recovered.size();offset+=4096) {
+        const size_t len=std::min<size_t>(4096,recovered.size()-offset);
+        prepare_host::DeliverChunk(client,kText,true,recovered.data()+offset,static_cast<int>(len),60000,static_cast<int>(offset));
+    }
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kTurnAccepted),2U);
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kError),0U);
+    RODAK_CHECK_EQ(large_blocks::Live(),baseline);
 }

@@ -30,7 +30,7 @@ enum class RealtimeVoiceFrameStatus : uint8_t {
     kPending,
     // The whole message moved to the caller.
     kComplete,
-    // Out-of-order data or a size limit. The partial message is discarded.
+    // Out-of-order data, a size limit or no memory. The partial message is discarded.
     kDropped,
 };
 
@@ -58,6 +58,9 @@ public:
     size_t buffer_capacity() const { return buffer_.capacity(); }
 
 private:
+    // Allocation failures return false instead of throwing out of the SDK callback.
+    bool TryReserve(size_t capacity);
+    bool Append(const uint8_t* data, size_t length, size_t capacity_bound);
     size_t LimitFor(RealtimeVoiceMessageType type) const;
     RealtimeVoiceFrameStatus Drop();
 

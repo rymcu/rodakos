@@ -1,6 +1,8 @@
 #include "test_framework.h"
 #include "phone_os/realtime_voice_frame_assembler.h"
 
+#include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -283,4 +285,51 @@ RODAK_TEST("Assembler reset discards a partial message so the next message canno
     RODAK_CHECK_EQ(h.Frame(kText, true, fresh), Status::kComplete);
     RODAK_CHECK(h.message == fresh);
     RODAK_CHECK_EQ(h.Frame(kCont, true, tail), Status::kDropped);
+}
+
+// The allocation injector lives in transport_test.cc, linked into the same executable.
+namespace large_blocks {
+extern std::atomic<bool> reject_large;
+extern std::atomic<unsigned> rejected;
+}
+
+RODAK_TEST("Assembler drops and clears the message at once when an append cannot allocate") {
+    Harness h;
+    const auto frame = Bytes(60000, 15), head = Bytes(30000, 16), tail = Bytes(30000, 17);
+    large_blocks::rejected.store(0);
+    large_blocks::reject_large.store(true);
+    // The announced 60000 B cannot be reserved; the chunk is still taken without throwing.
+    Status status = h.Raw(kText, true, frame.data(), 4096, 60000, 0);
+    RODAK_CHECK_EQ(status, Status::kPending);
+    RODAK_CHECK_EQ(large_blocks::rejected.load(), 1U);
+    RODAK_CHECK_EQ(h.assembler.buffered_bytes(), 4096U);
+    size_t offset = 4096;
+    for (; status == Status::kPending && offset < frame.size(); offset += 4096) {
+        status = h.Raw(kText, true, frame.data() + offset, 4096, 60000, static_cast<int>(offset));
+    }
+    // Growth past 32 KiB fails mid-frame: dropped there, not left for a later chunk to clear.
+    RODAK_CHECK_EQ(status, Status::kDropped);
+    RODAK_CHECK(offset < frame.size());
+    h.ExpectIdle();
+    RODAK_CHECK_EQ(h.assembler.buffer_capacity(), 0U);
+    RODAK_CHECK_EQ(h.type, Type::kNone);
+    // A continuation that outgrows memory drops the whole message, head included.
+    RODAK_CHECK_EQ(h.Frame(kText, false, head, 4096), Status::kPending);
+    status = Status::kPending;
+    for (offset = 0; status == Status::kPending && offset < tail.size(); offset += 4096) {
+        const int len = static_cast<int>(std::min<size_t>(4096, tail.size() - offset));
+        status = h.Raw(kCont, true, tail.data() + offset, len, 30000, static_cast<int>(offset));
+    }
+    RODAK_CHECK_EQ(status, Status::kDropped);
+    h.ExpectIdle();
+    RODAK_CHECK_EQ(h.Raw(kCont, true, tail.data() + offset, 4096, 30000, static_cast<int>(offset)),
+                   Status::kDropped);
+    // Small messages still assemble, and the full frame does once memory returns.
+    RODAK_CHECK_EQ(h.Frame(kText, true, Bytes(100, 18)), Status::kComplete);
+    RODAK_CHECK(h.message == Bytes(100, 18));
+    large_blocks::reject_large.store(false);
+    RODAK_CHECK_EQ(h.Frame(kBinary, true, frame, 4096), Status::kComplete);
+    RODAK_CHECK(h.message == frame);
+    RODAK_CHECK_EQ(h.message.capacity(), 60000U);
+    h.ExpectIdle();
 }

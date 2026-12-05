@@ -18,12 +18,16 @@ open mutex 持有状态：完整四点为 `false/true/true/false`。通过真实
 SDK 分块 offset、多 continuation、控制帧（`op_code >= 0x08`）交错、断续/重复/回退 offset、
 帧中途重启的 continuation、分块声明的帧长不一致、`INT_MAX`/`INT_MIN` 极限 int（原有带符号
 加法在 UBSan 下溢出）、文本与音频各自 64 KiB 边界与多一字节，以及 reset 后不串帧；首个分块
-按 FIN 帧总长一次预留，完成帧 `std::move` 交付，不复制整帧。
+按 FIN 帧总长尝试一次预留，完成帧 `std::move` 交付，不复制整帧。该预留只是可失败的优化：失败时
+回落到以本消息剩余上限为界的分块增长，增长再失败则丢弃整条消息，异常不越过 SDK 回调。
 
 socket 模式把 WSS 哨兵换成单线程同步模型：连接与 `session.ready` 在 transport 自身的事件等待
 里分发，清理任务创建失败而走内联回退。真实 transport 用例覆盖分块与跨 continuation 的
 `session.ready`、64 KiB 控制文本与音频边界、断开/错误/重连清空且释放部分缓冲、被抢占的旧代
-分块不串入新代消息，以及另一线程持续推送分片时反复重连（TSan）。该并发用例仅在测试里串行化
+分块不串入新代消息，以及另一线程持续推送分片时反复重连（TSan）。定点分配失败用例经真实事件回调
+注入：4096/60000 首块的整帧预留失败后仍逐块组装并只交付一次；禁止 32 KiB 以上分配时，FIN 帧与
+continuation 的后续追加失败都丢弃整条消息、不残缺投递、不串接，小消息与内存恢复后的整帧照常组装。
+该并发重连用例仅在测试里串行化
 cJSON 的进程级解析错误静态量；设备上同一 transport 只有一个 WebSocket 任务。
 
 在 WSL 使用 CMake/Ninja 配置本目录并运行本目标的两个 CTest。可使用常规

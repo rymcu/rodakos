@@ -1,5 +1,7 @@
 #include "phone_os/realtime_voice_frame_assembler.h"
 
+#include <algorithm>
+#include <new>
 #include <utility>
 
 namespace rodakos {
@@ -45,9 +47,10 @@ RealtimeVoiceFrameStatus RealtimeVoiceFrameAssembler::Push(const RealtimeVoiceFr
             return Drop();
         }
         // The final frame announces the message's total size on its first chunk. One exact
-        // allocation avoids regrowth copies and the transient peak of geometric growth.
+        // allocation avoids regrowth copies and the transient peak of geometric growth. The
+        // size is only announced, not received, so a failed reservation falls back to growth.
         if (chunk.fin) {
-            buffer_.reserve(buffer_.size() + payload);
+            TryReserve(buffer_.size() + payload);
         }
     }
 
@@ -55,7 +58,12 @@ RealtimeVoiceFrameStatus RealtimeVoiceFrameAssembler::Push(const RealtimeVoiceFr
         return Drop();
     }
 
-    buffer_.insert(buffer_.end(), chunk.data, chunk.data + length);
+    // A final frame ends the message at its announced end; otherwise only the limit bounds it.
+    const size_t capacity_bound =
+        chunk.fin ? buffer_.size() - offset + payload : LimitFor(type_);
+    if (!Append(chunk.data, length, capacity_bound)) {
+        return Drop();
+    }
     frame_offset_ += length;
     if (length < payload - offset) {
         return RealtimeVoiceFrameStatus::kPending;
@@ -78,6 +86,33 @@ void RealtimeVoiceFrameAssembler::Reset() {
     type_ = RealtimeVoiceMessageType::kNone;
     frame_offset_ = 0;
     frame_payload_ = 0;
+}
+
+bool RealtimeVoiceFrameAssembler::TryReserve(size_t capacity) {
+    // Push() runs inside the SDK's C event callback, which an exception must never cross.
+    try {
+        buffer_.reserve(capacity);
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
+
+bool RealtimeVoiceFrameAssembler::Append(const uint8_t* data, size_t length,
+                                         size_t capacity_bound) {
+    const size_t needed = buffer_.size() + length;
+    if (needed > buffer_.capacity()) {
+        // Geometric growth, clamped so that the buffer never exceeds what this message can
+        // still hold. When that block is unavailable, the exact size may still fit.
+        const size_t target =
+            std::min(std::max(needed, buffer_.capacity() * 2), capacity_bound);
+        if (!TryReserve(target) && (target == needed || !TryReserve(needed))) {
+            return false;
+        }
+    }
+    // The capacity now covers the chunk, so insert() cannot reallocate or throw.
+    buffer_.insert(buffer_.end(), data, data + length);
+    return true;
 }
 
 size_t RealtimeVoiceFrameAssembler::LimitFor(RealtimeVoiceMessageType type) const {
