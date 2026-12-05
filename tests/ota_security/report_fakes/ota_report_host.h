@@ -156,6 +156,7 @@ struct Snapshot {
     int http_post_count = 0;
     int cloud_refresh_count = 0;
     std::vector<TaskHandle_t> cloud_refresh_tasks;
+    std::vector<TaskHandle_t> credential_prepare_tasks;
     std::vector<std::string> tasks_created;
     int active_internal_tasks = 0;
     std::map<std::string, int> delay_calls_by_task;
@@ -181,5 +182,16 @@ void DrainAllTasks();
 TaskHandle_t StartAppMainPump(rodakos::OtaUpdateService& service);
 void StopAppMainPump();
 Snapshot GetSnapshot();
+
+// A task identity for a plain std::thread. The handle stays valid until DestroyTask or Reset.
+TaskHandle_t CreateTask(const char* name, bool internal_stack);
+// Frees the identity at once, as vTaskDelete(nullptr) would, so ASan reports a later use.
+void DestroyTask(TaskHandle_t task);
+void SetCurrentTask(TaskHandle_t task);
+uint32_t PendingNotifications(TaskHandle_t task);
+// Called at the start of every xTaskNotifyGive, before the target is touched. The hook can
+// wake the target early with RawNotify, which does not re-enter the hook.
+void SetNotifyHook(std::function<void(TaskHandle_t)> hook);
+void RawNotify(TaskHandle_t task);
 
 }  // namespace ota_report_host

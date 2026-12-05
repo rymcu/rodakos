@@ -10,13 +10,11 @@
 
 #include <cJSON.h>
 #include <esp_app_desc.h>
-#include <esp_cpu.h>
 #include <esp_err.h>
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_image_format.h>
 #include <esp_log.h>
-#include <esp_memory_utils.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #include <esp_system.h>
@@ -235,7 +233,7 @@ bool OtaUpdateService::HandleNotification(const std::string& payload) {
     TaskHandle_t created_task = nullptr;
     // Internal RAM is often fragmented below the 10 KiB that this task needs, and a failed
     // internal allocation lost the notification. The stack is in PSRAM, so each flash or NVS
-    // step goes through RunWithInternalStack.
+    // step goes through internal_work_.
     const BaseType_t created = !download_retirement_ ? pdFAIL
         : xTaskCreateWithCaps(TaskRetirementEntry, "ota_download", 10 * 1024,
                               TaskRetirementContext(download_retirement_), 4, &created_task,
@@ -267,54 +265,15 @@ void OtaUpdateService::DownloadTask(void* arg) {
     service->busy_.store(false);
 }
 
-void OtaUpdateService::RunWithInternalStack(const std::function<void()>& work) {
-    if (esp_ptr_internal(esp_cpu_get_sp())) {
-        work();
-        return;
-    }
-    RunOnInternalWorkTask(work);
-}
-
-void OtaUpdateService::RunOnInternalWorkTask(const std::function<void()>& work) {
-    TaskHandle_t target = internal_work_task_.load();
-    if (target == nullptr || xTaskGetCurrentTaskHandle() == target) {
-        work();
-        return;
-    }
-    std::lock_guard<std::mutex> call_lock(internal_work_call_mutex_);
-    {
-        std::lock_guard<std::mutex> lock(internal_work_mutex_);
-        internal_work_ = &work;
-        internal_work_waiter_ = xTaskGetCurrentTaskHandle();
-    }
-    xTaskNotifyGive(target);
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-}
-
-void OtaUpdateService::PumpInternalStackWork() {
-    const std::function<void()>* work = nullptr;
-    TaskHandle_t waiter = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(internal_work_mutex_);
-        work = internal_work_;
-        waiter = internal_work_waiter_;
-        internal_work_ = nullptr;
-        internal_work_waiter_ = nullptr;
-    }
-    if (work == nullptr) return;
-    (*work)();
-    xTaskNotifyGive(waiter);
-}
-
 OtaUpdateLoadResult OtaUpdateService::LoadRecord(OtaUpdateRecord& record) {
     OtaUpdateLoadResult result = OtaUpdateLoadResult::kError;
-    RunWithInternalStack([&]() { result = LoadOtaUpdateRecordStatus(record); });
+    internal_work_.RunWithInternalStack([&]() { result = LoadOtaUpdateRecordStatus(record); });
     return result;
 }
 
 bool OtaUpdateService::SaveRecord(const OtaUpdateRecord& record) {
     bool saved = false;
-    RunWithInternalStack([&]() { saved = SaveOtaUpdateRecord(record); });
+    internal_work_.RunWithInternalStack([&]() { saved = SaveOtaUpdateRecord(record); });
     // Targets the kPending save in CompleteStagedHandoff; other phases leave the slot armed.
     if (saved && record.phase == OtaUpdatePhase::kPending &&
         FailResource(ResourceFailure::kOtaJournalSave)) {
@@ -326,14 +285,14 @@ bool OtaUpdateService::SaveRecord(const OtaUpdateRecord& record) {
 }
 
 void OtaUpdateService::FaultPoint(const char* phase) {
-    RunWithInternalStack([phase]() { rodakos::OtaFaultPoint(phase); });
+    internal_work_.RunWithInternalStack([phase]() { rodakos::OtaFaultPoint(phase); });
 }
 
 bool OtaUpdateService::PrepareHttpCredentials(DeviceCloudConfig& cloud) {
     // PrepareVoiceConfig renews the token only near expiry. A same-authority renewal keeps the
     // config generation, so the caller's snapshot stays current. Reload to get the new bearer.
     bool prepared = false;
-    RunWithInternalStack([&]() {
+    internal_work_.RunOnTargetTask([&]() {
         DeviceCloudConfig refreshed;
         prepared = config_service_.PrepareVoiceConfig(refreshed);
         if (prepared) config_service_.Load(cloud);
@@ -344,7 +303,7 @@ bool OtaUpdateService::PrepareHttpCredentials(DeviceCloudConfig& cloud) {
 void OtaUpdateService::RefreshCloudConfig() {
     // A refresh runs a TLS bootstrap and persists new credentials to NVS. Hand it off to the
     // 8 KiB app_main internal stack even when called from a 6 KiB ota_report/ota_state_retry task.
-    RunOnInternalWorkTask([this]() {
+    internal_work_.RunOnTargetTask([this]() {
         DeviceCloudConfig current;
         config_service_.Load(current);
         // A 401 means Rodak rejected this token, so the next preparation must not trust it.
@@ -356,7 +315,7 @@ void OtaUpdateService::RefreshCloudConfig() {
 
 bool OtaUpdateService::SelectRecoveryPartition() {
     esp_err_t err = ESP_ERR_NOT_FOUND;
-    RunWithInternalStack([&]() {
+    internal_work_.RunWithInternalStack([&]() {
         const esp_partition_t* recovery = esp_partition_find_first(
             ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr);
         if (recovery != nullptr) err = esp_ota_set_boot_partition(recovery);
@@ -426,7 +385,7 @@ void OtaUpdateService::RunDownload(const std::string& notification_payload) {
     }
 
     DeviceCloudConfig config;
-    RunWithInternalStack([&]() { config_service_.Load(config); });
+    internal_work_.RunWithInternalStack([&]() { config_service_.Load(config); });
     if (!config.has_mqtt_config || config.mqtt_http_base_url.empty() ||
         config.mqtt_password.empty()) {
         FailStaging(task_no, "CONFIG_MISSING", "缺少 Rodak OTA HTTP 配置");
@@ -876,7 +835,7 @@ bool OtaUpdateService::BackupRunningImage(OtaUpdateRecord& record) {
     };
     esp_image_metadata_t metadata = {};
     esp_err_t metadata_err = ESP_FAIL;
-    RunWithInternalStack([&]() { metadata_err = esp_image_get_metadata(&position, &metadata); });
+    internal_work_.RunWithInternalStack([&]() { metadata_err = esp_image_get_metadata(&position, &metadata); });
     if (metadata_err != ESP_OK || metadata.image_len == 0) {
         return false;
     }
@@ -903,7 +862,7 @@ bool OtaUpdateService::BackupRunningImage(OtaUpdateRecord& record) {
         const size_t length = static_cast<size_t>(
             std::min<uint64_t>(kIoBufferSize, metadata.image_len - offset));
         esp_err_t read_err = ESP_FAIL;
-        RunWithInternalStack([&]() {
+        internal_work_.RunWithInternalStack([&]() {
             read_err = esp_partition_read(running, offset, buffer.get(), length);
         });
         ok = read_err == ESP_OK &&
@@ -1033,7 +992,7 @@ OtaUpdateService::ConfirmationResult OtaUpdateService::ConfirmRunningImageImpl()
         record.phase == OtaUpdatePhase::kRollbackReadyToBoot ||
         record.phase == OtaUpdatePhase::kRollbackBooting;
     esp_err_t err = ESP_FAIL;
-    RunWithInternalStack([&]() { err = esp_ota_mark_app_valid_cancel_rollback(); });
+    internal_work_.RunWithInternalStack([&]() { err = esp_ota_mark_app_valid_cancel_rollback(); });
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to confirm running image: %s", esp_err_to_name(err));
         return ConfirmationResult::kRetryableFailure;
@@ -1320,7 +1279,7 @@ bool OtaUpdateService::ClearCompletedRecord(OtaUpdateRecord& record) {
 OtaUpdateService::ReportResultOutcome OtaUpdateService::ReportResultHttp(
     const OtaUpdateRecord& record, bool success) {
     DeviceCloudConfig config;
-    RunWithInternalStack([&]() { config_service_.Load(config); });
+    internal_work_.RunWithInternalStack([&]() { config_service_.Load(config); });
     if (!config.has_mqtt_config || config.mqtt_http_base_url.empty() ||
         config.mqtt_password.empty()) {
         RefreshCloudConfig();

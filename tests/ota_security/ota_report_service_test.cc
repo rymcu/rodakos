@@ -23,6 +23,14 @@ rodakos::OtaUpdateRecord MakeConfirmedRecord(const std::string& task_no) {
     return record;
 }
 
+// Stops the pump before the service it borrows goes out of scope.
+struct AppMainPumpGuard {
+    explicit AppMainPumpGuard(rodakos::OtaUpdateService& service) {
+        ota_report_host::StartAppMainPump(service);
+    }
+    ~AppMainPumpGuard() { ota_report_host::StopAppMainPump(); }
+};
+
 }  // namespace
 
 RODAK_TEST("OTA boot confirmation transitions kReadyToBoot to kConfirmed and is idempotent") {
@@ -47,6 +55,8 @@ RODAK_TEST("OTA report deduplicates HTTP ACK when kReportAcknowledged commit fai
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
     rodakos::OtaUpdateService service(cloud, nullptr);
+    // Credential preparation can renew over TLS and write NVS, so it needs the app_main task.
+    AppMainPumpGuard pump(service);
 
     std::vector<std::string> published;
     service.SetProgressPublisher([&](const std::string& payload, bool) {
@@ -93,6 +103,8 @@ RODAK_TEST("OTA report treats terminal 400 rejection as finished and clears loca
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
     rodakos::OtaUpdateService service(cloud, nullptr);
+    // Credential preparation can renew over TLS and write NVS, so it needs the app_main task.
+    AppMainPumpGuard pump(service);
 
     std::vector<std::string> published;
     service.SetProgressPublisher([&](const std::string& payload, bool) {
@@ -162,6 +174,8 @@ RODAK_TEST("OTA report releases 6 KiB internal stack between exponential timer-d
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
     rodakos::OtaUpdateService service(cloud, nullptr);
+    // Credential preparation can renew over TLS and write NVS, so it needs the app_main task.
+    AppMainPumpGuard pump(service);
 
     RODAK_CHECK(rodakos::SaveOtaUpdateRecord(MakeConfirmedRecord("task-backoff-1")));
     for (int i = 0; i < 6; ++i) {
@@ -240,4 +254,53 @@ RODAK_TEST("OTA report routes RefreshCloudConfig to registered app_main internal
 
     rodakos::OtaUpdateRecord loaded;
     RODAK_CHECK_EQ(rodakos::LoadOtaUpdateRecordStatus(loaded), rodakos::OtaUpdateLoadResult::kEmpty);
+}
+
+RODAK_TEST("OTA report prepares HTTP credentials only on the bound app_main task") {
+    ota_report_host::Reset();
+    rodakos::DeviceCloudConfigService cloud;
+    rodakos::OtaUpdateService service(cloud, nullptr);
+    TaskHandle_t app_main_handle = ota_report_host::StartAppMainPump(service);
+
+    RODAK_CHECK(rodakos::SaveOtaUpdateRecord(MakeConfirmedRecord("task-prepare-target")));
+    ota_report_host::EnqueueHttpResponse({200, R"({"code":200})", ESP_OK});
+
+    // ota_report has a 6 KiB internal stack, so an internal-stack check alone would run the
+    // renewal there. It must go to app_main all the same.
+    service.OnNetworkReady();
+    RODAK_CHECK(ota_report_host::WaitForNoActiveTasks());
+    ota_report_host::DrainAllTasks();
+    ota_report_host::StopAppMainPump();
+
+    auto snap = ota_report_host::GetSnapshot();
+    RODAK_CHECK_EQ(snap.tasks_created.size(), 1U);
+    RODAK_CHECK_EQ(snap.tasks_created[0], std::string("ota_report"));
+    RODAK_CHECK_EQ(snap.credential_prepare_tasks.size(), 1U);
+    RODAK_CHECK_EQ(snap.credential_prepare_tasks[0], app_main_handle);
+    RODAK_CHECK_EQ(snap.http_post_count, 1);
+    rodakos::OtaUpdateRecord loaded;
+    RODAK_CHECK_EQ(rodakos::LoadOtaUpdateRecordStatus(loaded), rodakos::OtaUpdateLoadResult::kEmpty);
+}
+
+RODAK_TEST("OTA report without a bound task fails retryably instead of renewing on ota_report") {
+    ota_report_host::Reset();
+    rodakos::DeviceCloudConfigService cloud;
+    rodakos::OtaUpdateService service(cloud, nullptr);
+
+    RODAK_CHECK(rodakos::SaveOtaUpdateRecord(MakeConfirmedRecord("task-unbound")));
+    ota_report_host::EnqueueHttpResponse({200, R"({"code":200})", ESP_OK});
+
+    service.OnNetworkReady();
+    RODAK_CHECK(ota_report_host::WaitForNoActiveTasks());
+    ota_report_host::DrainAllTasks();
+
+    auto snap = ota_report_host::GetSnapshot();
+    RODAK_CHECK(snap.credential_prepare_tasks.empty());
+    RODAK_CHECK(snap.cloud_refresh_tasks.empty());
+    RODAK_CHECK_EQ(snap.http_post_count, 0);
+    RODAK_CHECK(snap.timer_armed);
+    RODAK_CHECK_EQ(snap.timer_period_ms, 2000U);
+    rodakos::OtaUpdateRecord loaded;
+    RODAK_CHECK_EQ(rodakos::LoadOtaUpdateRecordStatus(loaded), rodakos::OtaUpdateLoadResult::kValid);
+    RODAK_CHECK_EQ(loaded.phase, rodakos::OtaUpdatePhase::kConfirmed);
 }
