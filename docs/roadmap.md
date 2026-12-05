@@ -88,8 +88,8 @@ gates are local tests, local builds, package verification and recorded device wi
   `UnifiedMqttService` keeps the transport and authority boundaries and delegates domain work to
   a fixed dispatch table and three handlers
   ([MQTT dispatch](architecture.md#mqtt-dispatch-and-handlers)). The `SystemWorkQueue`
-  foundation is compiled, but no production service uses it yet
-  ([work queue](architecture.md#system-work-queue-foundation)). Host suites
+  foundation is host-only: the default firmware does not compile it and no production service uses
+  it ([work queue](architecture.md#system-work-queue-foundation)). Host suites
   `system_work_queue`, `resource_arbiter` and `mqtt_dispatch` run in the release host runner.
   These changes add no device evidence.
 - **Wave 2 firmware core modularization & defect fixes** (implemented and host-verified):
