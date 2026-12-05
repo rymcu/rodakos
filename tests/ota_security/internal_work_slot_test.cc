@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <functional>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -563,6 +565,191 @@ RODAK_TEST("InternalWorkSlot single-argument entries still run a non-empty rever
     RODAK_CHECK_EQ(g_reversed_wrapper_runs.load(), 8);
     ota_report_host::DestroyTask(psram);
     ota_report_host::DestroyTask(internal);
+}
+
+namespace {
+
+// Only an explicit conversion turns a scoped enum into bool, so an emptiness check that relies
+// on the contextual conversion of `if (work == nullptr)` fails to instantiate for this result.
+enum class NullState { kPresent = 0, kEmpty = 1 };
+static_assert(!std::is_constructible_v<bool, NullState>);
+
+std::atomic<int> g_scoped_enum_runs{0};
+std::atomic<int> g_scoped_enum_comparisons{0};
+
+// Its `== nullptr` yields NullState instead of bool. Empty when it has no counter.
+struct ScopedEnumNullWrapper {
+    std::atomic<int>* counter = nullptr;
+    std::vector<TaskHandle_t>* ran_on = nullptr;
+    void operator()() const {
+        g_scoped_enum_runs.fetch_add(1);
+        if (counter != nullptr) counter->fetch_add(1);
+        if (ran_on != nullptr) ran_on->push_back(xTaskGetCurrentTaskHandle());
+    }
+    NullState operator==(std::nullptr_t) const {
+        g_scoped_enum_comparisons.fetch_add(1);
+        return counter == nullptr ? NullState::kEmpty : NullState::kPresent;
+    }
+};
+static_assert(requires(const ScopedEnumNullWrapper& wrapper) {
+    static_cast<bool>(wrapper == nullptr);
+});
+
+enum class SlotEntry { kRunWithInternalStack, kRunOnTargetTask };
+
+template <typename Callable>
+bool CallSingleArgumentEntry(InternalWorkSlot& slot, SlotEntry entry, Callable&& work) {
+    return entry == SlotEntry::kRunWithInternalStack
+               ? slot.RunWithInternalStack(std::forward<Callable>(work))
+               : slot.RunOnTargetTask(std::forward<Callable>(work));
+}
+
+// Calls one single-argument entry from `task` with an empty ScopedEnumNullWrapper as lvalue,
+// const lvalue and rvalue. As in CallWithEmptyWrapper, a wrongly posted request is pumped here
+// as the target after a bounded wait, so a regression fails without blocking the join.
+EmptyWrapperCall CallEntryWithScopedEnumEmpty(InternalWorkSlot& slot, SlotEntry entry,
+                                              TaskHandle_t target, TaskHandle_t task) {
+    EmptyWrapperCall call;
+    std::atomic<bool> done{false};
+    std::thread caller([&]() {
+        ota_report_host::SetCurrentTask(task);
+        ScopedEnumNullWrapper empty;
+        const ScopedEnumNullWrapper const_empty;
+        call.results.push_back(CallSingleArgumentEntry(slot, entry, empty));
+        call.results.push_back(CallSingleArgumentEntry(slot, entry, const_empty));
+        call.results.push_back(CallSingleArgumentEntry(slot, entry, ScopedEnumNullWrapper{}));
+        ota_report_host::SetCurrentTask(nullptr);
+        done.store(true);
+    });
+    call.returned = WaitFor([&]() { return done.load(); }, 500);
+    call.target_notifications = ota_report_host::PendingNotifications(target);
+    call.caller_notifications = ota_report_host::PendingNotifications(task);
+    if (!call.returned) {
+        ota_report_host::SetCurrentTask(target);
+        const bool drained = WaitFor([&]() {
+            while (slot.Pump()) {
+            }
+            return done.load();
+        });
+        ota_report_host::SetCurrentTask(nullptr);
+        if (!drained) {
+            std::fprintf(stderr, "scoped-enum empty caller stayed blocked after draining the slot\n");
+            std::abort();
+        }
+    }
+    caller.join();
+    return call;
+}
+
+void CheckScopedEnumEmptyRejected(SlotEntry entry) {
+    constexpr size_t kCalls = 3;
+    // Every identity is exercised and cleaned up before any check can throw.
+    int callers_run = 0;
+    int blocked = 0;
+    int accepted = 0;
+    int missing = 0;
+    int runs = 0;
+    int comparisons = 0;
+    uint32_t notifications = 0;
+    int pumped_after = 0;
+    int wrong_target = 0;
+    for (const bool bound : {false, true}) {
+        InternalWorkSlot slot;
+        TaskHandle_t target = ota_report_host::CreateTask("app_main", true);
+        if (bound) slot.Bind(target);
+        TaskHandle_t internal = ota_report_host::CreateTask("ota_report", true);
+        TaskHandle_t psram = ota_report_host::CreateTask("ota_download", false);
+        std::vector<TaskHandle_t> callers{internal, psram};
+        if (bound) callers.push_back(target);
+        for (TaskHandle_t task : callers) {
+            g_scoped_enum_runs.store(0);
+            g_scoped_enum_comparisons.store(0);
+            const EmptyWrapperCall call = CallEntryWithScopedEnumEmpty(slot, entry, target, task);
+            ++callers_run;
+            if (!call.returned) ++blocked;
+            if (call.results.size() != kCalls) ++missing;
+            for (bool result : call.results) {
+                if (result) ++accepted;
+            }
+            runs += g_scoped_enum_runs.load();
+            comparisons += g_scoped_enum_comparisons.load();
+            notifications += call.target_notifications + call.caller_notifications;
+        }
+        ota_report_host::SetCurrentTask(target);
+        if (slot.Pump()) ++pumped_after;
+        ota_report_host::SetCurrentTask(nullptr);
+        if (slot.target() != (bound ? target : nullptr)) ++wrong_target;
+        ota_report_host::DestroyTask(psram);
+        ota_report_host::DestroyTask(internal);
+        ota_report_host::DestroyTask(target);
+    }
+    RODAK_CHECK_EQ(callers_run, 5);
+    RODAK_CHECK_EQ(blocked, 0);
+    RODAK_CHECK_EQ(missing, 0);
+    RODAK_CHECK_EQ(accepted, 0);
+    RODAK_CHECK_EQ(runs, 0);
+    // One evaluated comparison per call shows that the emptiness check is what refused it.
+    RODAK_CHECK_EQ(comparisons, static_cast<int>(5 * kCalls));
+    RODAK_CHECK_EQ(notifications, 0U);
+    RODAK_CHECK_EQ(pumped_after, 0);
+    RODAK_CHECK_EQ(wrong_target, 0);
+}
+
+void CheckScopedEnumPresentRuns(SlotEntry entry) {
+    InternalWorkSlot slot;
+    TargetPump pump(slot);
+    TaskHandle_t internal = ota_report_host::CreateTask("ota_report", true);
+    TaskHandle_t psram = ota_report_host::CreateTask("ota_download", false);
+    std::atomic<int> runs{0};
+    std::vector<TaskHandle_t> ran_on;
+    bool all_ok = true;
+    g_scoped_enum_runs.store(0);
+    g_scoped_enum_comparisons.store(0);
+    std::thread caller([&]() {
+        ScopedEnumNullWrapper wrapper{&runs, &ran_on};
+        const ScopedEnumNullWrapper const_wrapper{&runs, &ran_on};
+        for (TaskHandle_t task : {internal, psram}) {
+            ota_report_host::SetCurrentTask(task);
+            all_ok = CallSingleArgumentEntry(slot, entry, wrapper) && all_ok;
+            all_ok = CallSingleArgumentEntry(slot, entry, const_wrapper) && all_ok;
+            all_ok = CallSingleArgumentEntry(slot, entry, ScopedEnumNullWrapper{&runs, &ran_on}) &&
+                     all_ok;
+        }
+        ota_report_host::SetCurrentTask(nullptr);
+    });
+    caller.join();
+    const TaskHandle_t internal_runner =
+        entry == SlotEntry::kRunWithInternalStack ? internal : pump.task();
+    const std::vector<TaskHandle_t> expected_ran_on{internal_runner, internal_runner,
+                                                    internal_runner, pump.task(),
+                                                    pump.task(),     pump.task()};
+    const bool ran_where_expected = ran_on == expected_ran_on;
+    ota_report_host::DestroyTask(psram);
+    ota_report_host::DestroyTask(internal);
+    RODAK_CHECK(all_ok);
+    RODAK_CHECK_EQ(runs.load(), 6);
+    RODAK_CHECK_EQ(g_scoped_enum_runs.load(), 6);
+    RODAK_CHECK_EQ(g_scoped_enum_comparisons.load(), 6);
+    RODAK_CHECK_EQ(ran_on.size(), 6U);
+    RODAK_CHECK(ran_where_expected);
+}
+
+}  // namespace
+
+RODAK_TEST("InternalWorkSlot RunWithInternalStack rejects a scoped-enum empty wrapper") {
+    CheckScopedEnumEmptyRejected(SlotEntry::kRunWithInternalStack);
+}
+
+RODAK_TEST("InternalWorkSlot RunOnTargetTask rejects a scoped-enum empty wrapper") {
+    CheckScopedEnumEmptyRejected(SlotEntry::kRunOnTargetTask);
+}
+
+RODAK_TEST("InternalWorkSlot RunWithInternalStack runs a non-empty scoped-enum wrapper") {
+    CheckScopedEnumPresentRuns(SlotEntry::kRunWithInternalStack);
+}
+
+RODAK_TEST("InternalWorkSlot RunOnTargetTask runs a non-empty scoped-enum wrapper") {
+    CheckScopedEnumPresentRuns(SlotEntry::kRunOnTargetTask);
 }
 
 RODAK_TEST("InternalWorkSlot waiter ignores unrelated notifications while its work is running") {

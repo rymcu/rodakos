@@ -59,7 +59,7 @@ public:
                             requires { operator==(nullptr, work); } ||
                             requires { work.operator==(nullptr); }) &&
                            requires { static_cast<bool>(work == nullptr); })) {
-                if (work == nullptr) return false;
+                if (static_cast<bool>(work == nullptr)) return false;
             }
             return RunWithInternalStack(&Invoke<std::remove_reference_t<Callable>>, Borrow(work));
         }
@@ -76,7 +76,7 @@ public:
                             requires { operator==(nullptr, work); } ||
                             requires { work.operator==(nullptr); }) &&
                            requires { static_cast<bool>(work == nullptr); })) {
-                if (work == nullptr) return false;
+                if (static_cast<bool>(work == nullptr)) return false;
             }
             return RunOnTargetTask(&Invoke<std::remove_reference_t<Callable>>, Borrow(work));
         }
