@@ -56,8 +56,12 @@ public:
     WebRtcDisplayService& operator=(const WebRtcDisplayService&) = delete;
 
     // Starts display capture, opens esp_peer, creates the JPEG channel and emits local SDP.
+    // Returns false when a callback inside esp_peer_new_connection requested a stop; that
+    // session has then closed and has published its terminal state before Start returns.
     bool Start(const Config& config, SignalingCallback on_signaling, StateCallback on_state = {},
                ControlCallback on_control = {});
+    // From a callback of the Start in progress, Stop only records the cancel. Any other caller
+    // waits until that Start generation has closed and its terminal callback has returned.
     void Stop();
 
     // Feed the SDP or trickled ICE candidate received from the remote peer.
@@ -155,6 +159,14 @@ private:
     TaskRetirementOwner task_retirement_owner_;
     TaskRetirementTicket peer_retirement_;
     TaskHandle_t peer_task_ = nullptr;
+    // Start generation placeholder: the task that runs Start, from its admission until this
+    // generation publishes peer_task_ and peer_retirement_, or, after a cancel, until its peer has
+    // closed and its terminal callback has returned. Until then peer_retirement_ is empty or names
+    // a predecessor, so Stop must not join it or close the peer the SDK is still using.
+    TaskHandle_t start_owner_ = nullptr;
+    // Counts admitted Starts, so a waiting Stop leaves when its own generation's placeholder
+    // clears, even if the same task admits the next Start at once.
+    uint32_t start_generation_ = 0;
     // xTaskCreateWithCaps may schedule the task before publishing its output
     // handle. Keep the task parked until Start has stored the handle.
     bool peer_task_ready_ = false;
@@ -162,6 +174,10 @@ private:
     bool stop_requested_ = false;
     esp_peer_state_t terminal_state_ = ESP_PEER_STATE_CLOSED;
     bool running_ = false;
+    // Each Start's fixed setup deadline; zero once this generation's screen-jpeg opens with its
+    // lease still active, or the session ends. The open and the peer task's expiry claim both
+    // decide under mutex_, so whichever comes first wins.
+    int64_t connect_deadline_us_ = 0;
     bool channel_open_ = false;
     bool channel_requested_ = false;
     bool control_channel_requested_ = false;

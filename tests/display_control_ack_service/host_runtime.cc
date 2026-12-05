@@ -34,6 +34,12 @@ bool cleanup_entered = false;
 std::atomic<int> send_result{ESP_PEER_ERR_NONE};
 std::function<void()> next_send_return;
 std::atomic<int64_t> clock_offset_us{0};
+std::atomic<bool> clock_frozen{false};
+std::atomic<int64_t> frozen_clock_us{0};
+int64_t SteadyNowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 size_t main_loop_count = 0;
 size_t clock_reads = 0;
 std::atomic<int64_t> main_loop_cost_us{0};
@@ -42,6 +48,9 @@ std::atomic<int64_t> send_cost_us{0};
 int open_result = ESP_PEER_ERR_NONE;
 bool default_impl_available = true;
 int connection_result = ESP_PEER_ERR_NONE;
+bool new_connection_state = false;
+std::atomic<bool> inside_new_connection{false};
+bool closed_inside_new_connection = false;
 std::vector<rodakos_test::display_host::OpenAttempt> open_attempts;
 std::vector<rodakos_test::display_host::SentSignal> sent_signals;
 std::vector<std::string> captured_logs;
@@ -88,11 +97,15 @@ void Reset() {
     send_result = open_result = ESP_PEER_ERR_NONE;
     next_send_return = {};
     clock_offset_us = 0;
+    clock_frozen = false;
     main_loop_count = 0;
     main_loop_result = ESP_PEER_ERR_NONE;
     clock_reads = 0;
     main_loop_cost_us = send_cost_us = 0;
     connection_result = ESP_PEER_ERR_NONE;
+    new_connection_state = false;
+    inside_new_connection = false;
+    closed_inside_new_connection = false;
     default_impl_available = true;
 }
 esp_peer_handle_t LatestPeer() {
@@ -202,8 +215,18 @@ void OnNextSendReturn(std::function<void()> callback) {
 void SetOpenResult(int result) { open_result = result; }
 void SetDefaultImplAvailable(bool available) { default_impl_available = available; }
 void SetConnectionResult(int result) { connection_result = result; }
+void SetNewConnectionState(bool enabled) { new_connection_state = enabled; }
+bool InsideNewConnection() { return inside_new_connection.load(); }
+bool ClosedInsideNewConnection() {
+    std::lock_guard<std::mutex> lock(host_mutex);
+    return closed_inside_new_connection;
+}
 void SetTaskCreationAllowed(bool allowed) { retirement_host::SetCreationAllowed(allowed); }
 void AdvanceTimeUs(int64_t delta) { clock_offset_us.fetch_add(delta); }
+void FreezeClock() {
+    frozen_clock_us = SteadyNowUs();
+    clock_frozen = true;
+}
 void RunPeerTasks() {
     retirement_host::RunTasks();
 }
@@ -264,8 +287,8 @@ size_t heap_caps_get_largest_free_block(unsigned caps) {
 }
 
 int64_t esp_timer_get_time() {
-    const int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count() + clock_offset_us.load();
+    const int64_t now = (clock_frozen.load() ? frozen_clock_us.load() : SteadyNowUs()) +
+        clock_offset_us.load();
     std::lock_guard<std::mutex> lock(host_mutex);
     ++clock_reads;
     host_condition.notify_all();
@@ -295,7 +318,19 @@ int esp_peer_open(esp_peer_cfg_t* config, const esp_peer_ops_t*, esp_peer_handle
     peers.push_back(std::move(peer));
     return ESP_PEER_ERR_NONE;
 }
-int esp_peer_new_connection(esp_peer_handle_t) { return connection_result; }
+int esp_peer_new_connection(esp_peer_handle_t handle) {
+    if (!new_connection_state) return connection_result;
+    auto* peer = static_cast<Peer*>(handle);
+    inside_new_connection = true;
+    peer->config.on_state(ESP_PEER_STATE_NEW_CONNECTION, peer->config.ctx);
+    {
+        // peer_new_connection stores into the peer after its state callback returns.
+        std::lock_guard<std::mutex> lock(host_mutex);
+        closed_inside_new_connection = closed_inside_new_connection || peer->closed;
+    }
+    inside_new_connection = false;
+    return connection_result;
+}
 int esp_peer_main_loop(esp_peer_handle_t) {
     std::lock_guard<std::mutex> lock(host_mutex);
     clock_offset_us.fetch_add(main_loop_cost_us.load());
@@ -345,6 +380,7 @@ int esp_peer_close(esp_peer_handle_t handle) {
     {
         std::lock_guard<std::mutex> lock(host_mutex);
         close_overlap = close_overlap || peer->sending;
+        closed_inside_new_connection = closed_inside_new_connection || inside_new_connection.load();
         peer->closed = true;
     }
     if (close_state_callback) peer->config.on_state(ESP_PEER_STATE_CLOSED, peer->config.ctx);
