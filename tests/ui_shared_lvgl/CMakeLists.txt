@@ -22,3 +22,35 @@ add_subdirectory("${RODAKOS_ROOT}/tests/task_retirement" "${CMAKE_CURRENT_BINARY
 
 add_subdirectory("${RODAKOS_ROOT}/tests/home_ui" "${CMAKE_CURRENT_BINARY_DIR}/home_ui")
 add_subdirectory("${RODAKOS_ROOT}/tests/smart_ui" "${CMAKE_CURRENT_BINARY_DIR}/smart_ui")
+
+# The shared build must not leak one suite's link-time wrappers or private fakes into the other.
+set(home_wrappers -Wl,--wrap=lv_obj_create -Wl,--wrap=lv_image_create -Wl,--wrap=lv_timer_create)
+get_target_property(home_link_options rodakos_home_ui_tests LINK_OPTIONS)
+get_target_property(smart_link_options rodakos_smart_ui_tests LINK_OPTIONS)
+get_target_property(home_definitions rodakos_home_ui_tests COMPILE_DEFINITIONS)
+get_target_property(smart_definitions rodakos_smart_ui_tests COMPILE_DEFINITIONS)
+get_target_property(smart_includes rodakos_smart_ui_tests INCLUDE_DIRECTORIES)
+foreach(wrapper IN LISTS home_wrappers)
+    if(NOT wrapper IN_LIST home_link_options)
+        message(FATAL_ERROR "Shared pilot lost Home OOM wrapper ${wrapper}")
+    endif()
+endforeach()
+if(NOT "RODAKOS_TEST_LVGL_WRAPPERS=1" IN_LIST home_definitions)
+    message(FATAL_ERROR "Shared pilot lost Home BootAnimation OOM tests")
+endif()
+if(smart_link_options MATCHES "--wrap" OR smart_definitions MATCHES "RODAKOS_TEST_LVGL_WRAPPERS|RODAKOS_RELEASE_TESTS"
+        OR smart_includes MATCHES "screen_jpeg_allocator")
+    message(FATAL_ERROR "Home-private wrappers, definitions or fakes leaked into smart_ui")
+endif()
+foreach(target IN ITEMS lvgl rodakos_home_ui_tests rodakos_smart_ui_tests)
+    get_target_property(target_c_standard ${target} C_STANDARD)
+    if(NOT target_c_standard EQUAL 99)
+        message(FATAL_ERROR "${target} is not C99 in the shared pilot")
+    endif()
+endforeach()
+
+# Re-runs Home so a silently compiled-out or non-firing BootAnimation OOM case fails the pilot.
+add_test(NAME ui_shared_lvgl_home_boot_oom COMMAND "${CMAKE_COMMAND}"
+    "-DHOME_UI_TESTS=$<TARGET_FILE:rodakos_home_ui_tests>"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/check_home_boot_oom.cmake")
+set_tests_properties(ui_shared_lvgl_home_boot_oom PROPERTIES TIMEOUT 60)
