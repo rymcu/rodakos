@@ -39,6 +39,18 @@ constexpr int kUploadDrainPolls = 50;
 // parks itself instead. The LVGL-side reaper deletes it only once it is current on no core, which
 // takes vTaskDelete's immediate path (tasks.c:1384-1398, 1459-1462): the stack is free when the
 // call returns. Only then may the next worker start, and the reaper never waits for it.
+//
+// eSuspended alone is not proof that the worker's stack is out of use: _frxt_dispatch runs
+// vTaskSwitchContext on the old SP, so pxCurrentTCBs is updated and the kernel lock released
+// before the hardware SP moves (portasm.S:219-246, 443-458). Another core can see eSuspended in
+// that window. The worker is pinned to the LVGL core, so the reaper running there means that
+// core's switch away from the worker has finished.
+#if CONFIG_SOC_CPU_CORES_NUM > 1
+constexpr BaseType_t kUsbSdProbeCoreId = 1;
+#else
+constexpr BaseType_t kUsbSdProbeCoreId = 0;
+#endif
+
 enum class UsbSdProbeWorker : uint8_t { kIdle, kRunning, kParked };
 
 struct UsbSdProbeSlot {
@@ -190,7 +202,8 @@ void UsbSdProbeTask(void*) {
 
 bool StartUsbSdProbeWorker() {
     TaskHandle_t handle = nullptr;
-    if (xTaskCreate(UsbSdProbeTask, "usb_sd_probe", 4096, nullptr, 3, &handle) != pdPASS) {
+    if (xTaskCreatePinnedToCore(UsbSdProbeTask, "usb_sd_probe", 4096, nullptr, 3, &handle,
+                                kUsbSdProbeCoreId) != pdPASS) {
         return false;
     }
     UsbSdProbeLock lock;
@@ -217,8 +230,9 @@ void ReapUsbSdProbe(lv_timer_t*) {
     }
     if (parked != nullptr) {
         // After kParked the worker blocks nowhere but its own suspension, and a task current on
-        // either core reports eRunning (tasks.c:1636-1639). Otherwise poll again next period.
-        if (eTaskGetState(parked) != eSuspended) return;
+        // either core reports eRunning (tasks.c:1636-1639). Off the worker's core the old SP may
+        // still be live (see above). Otherwise poll again next period.
+        if (xPortGetCoreID() != kUsbSdProbeCoreId || eTaskGetState(parked) != eSuspended) return;
         vTaskDelete(parked);
     }
     uint32_t next = 0;

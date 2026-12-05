@@ -12,10 +12,14 @@
 #include <freertos/task.h>
 #include <esp_lvgl_port.h>
 #include <src/others/test/lv_test.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -192,6 +196,19 @@ size_t TimerCount() {
         ++count;
     }
     return count;
+}
+// True when deleting |task| hits the fake's premature-delete guard. The guard aborts, so the
+// delete runs in a forked child; the caller must have joined every worker thread.
+bool DeleteAborts(TaskHandle_t task) {
+    std::fflush(nullptr);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        vTaskDelete(task);
+        _exit(0);
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid) return false;
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
 }
 constexpr const char* kSdChecking = "正在检查 SD 卡…";
 constexpr const char* kSdReady = "SD 卡：已插入";
@@ -793,7 +810,7 @@ RODAK_TEST("USB probe: a dialog opened before the exited worker's stack is freed
     RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 1U);
     RODAK_CHECK_EQ(cloud_ui_test::MaxLiveStacks("usb_sd_probe"), 1U);
     // Once the old task leaves its core, the reaper frees it and only then starts C's worker.
-    cloud_ui_test::ReleaseParked();
+    cloud_ui_test::SwitchParkedTcbs();
     Pump();
     RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 2U);
     RODAK_CHECK_EQ(cloud_ui_test::MaxLiveStacks("usb_sd_probe"), 1U);
@@ -830,7 +847,7 @@ RODAK_TEST("USB probe: re-entering Settings before the exited worker's stack is 
         RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 1U);
         RODAK_CHECK_EQ(cloud_ui_test::LiveStacks("usb_sd_probe"), 1U);
         RODAK_CHECK_EQ(Text(reopened->usb_disk_sd_label_), kSdChecking);
-        cloud_ui_test::ReleaseParked();
+        cloud_ui_test::SwitchParkedTcbs();
         Pump();
         RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 2U);
         f.files.Unblock();
@@ -858,7 +875,7 @@ RODAK_TEST("USB probe: a worker that cannot start after the old stack is freed r
     worker.Join();
     f.app.ShowUsbDiskDialog(); Pump();
     cloud_ui_test::task_create_ok = false;
-    cloud_ui_test::ReleaseParked();
+    cloud_ui_test::SwitchParkedTcbs();
     Pump();
     RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdMissing);
     RODAK_CHECK(lv_obj_has_state(f.app.usb_disk_enter_button_, LV_STATE_DISABLED));
@@ -871,4 +888,111 @@ RODAK_TEST("USB probe: a worker that cannot start after the old stack is freed r
     f.files.Unblock();
     cloud_ui_test::RunTask("usb_sd_probe"); Pump();
     RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdReady);
+}
+
+RODAK_TEST("USB probe: B's delivery lands after A's queued callback runs between B's sample and delivery") {
+    Fixture f;
+    f.files.Block();
+    f.files.SetReady(false);
+    f.app.ShowUsbDiskDialog(); Pump();
+    const uint32_t a = f.app.usb_disk_probe_generation_;
+    ProbeWorker worker{f.files, cloud_ui_test::StartTask("usb_sd_probe")};
+    RODAK_CHECK(worker.thread.joinable());
+    RODAK_CHECK(f.files.WaitEntered(1));
+    uint32_t b = 0;
+    size_t idle_timers = 0;
+    {
+        PhoneUiLock lock(f.ui);
+        idle_timers = TimerCount();
+        const unsigned requests = cloud_ui_test::ui_lock_requests.load();
+        // A samples no card and queues that once it holds the UI lock; the user moves on to B.
+        f.files.Release(1);
+        RODAK_CHECK(WaitFor([&] { return cloud_ui_test::ui_lock_requests.load() > requests; }));
+        f.app.CloseUsbDiskDialog();
+        f.app.ShowUsbDiskDialog();
+        b = f.app.usb_disk_probe_generation_;
+        RODAK_CHECK(b != 0 && b != a);
+    }
+    RODAK_CHECK(f.files.WaitEntered(2));
+    RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 1U);
+    {
+        PhoneUiLock lock(f.ui);
+        RODAK_CHECK_EQ(TimerCount(), idle_timers + 1);
+        f.files.SetReady(true);
+        const unsigned requests = cloud_ui_test::ui_lock_requests.load();
+        f.files.Release(1);
+        RODAK_CHECK(WaitFor([&] { return cloud_ui_test::ui_lock_requests.load() > requests; }));
+        // A's callback runs while B's worker waits to queue its own. It must neither show A's
+        // missing card nor take the owner B's callback needs.
+        Pump();
+        RODAK_CHECK_EQ(TimerCount(), idle_timers);
+        RODAK_CHECK_EQ(f.app.usb_disk_probe_generation_, b);
+        RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdChecking);
+        RODAK_CHECK(lv_obj_has_state(f.app.usb_disk_enter_button_, LV_STATE_DISABLED));
+    }
+    // B's lv_async_call is accepted this time and its own callback reaches the dialog.
+    worker.Join();
+    LockedPump(f.ui);
+    RODAK_CHECK_EQ(f.files.entered(), 2U);
+    RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdReady);
+    RODAK_CHECK(f.app.usb_disk_sd_ready_);
+    RODAK_CHECK_FALSE(lv_obj_has_state(f.app.usb_disk_enter_button_, LV_STATE_DISABLED));
+    RODAK_CHECK_EQ(f.app.usb_disk_probe_generation_, 0U);
+    RODAK_CHECK_EQ(cloud_ui_test::LiveStacks("usb_sd_probe"), 0U);
+    RODAK_CHECK_EQ(cloud_ui_test::MaxLiveStacks("usb_sd_probe"), 1U);
+}
+
+RODAK_TEST("USB probe: a reaper on another core sees eSuspended while the worker's old SP is live and keeps its stack") {
+    Fixture f;
+    f.files.Block();
+    f.app.ShowUsbDiskDialog(); Pump();
+    // The worker shares the LVGL core, where the reaper runs.
+    RODAK_CHECK_EQ(cloud_ui_test::TaskCore("usb_sd_probe"), cloud_ui_test::kLvglCore);
+    ProbeWorker worker{f.files, cloud_ui_test::StartTask("usb_sd_probe")};
+    RODAK_CHECK(worker.thread.joinable());
+    RODAK_CHECK(f.files.WaitEntered(1));
+    {
+        PhoneUiLock lock(f.ui);
+        f.app.CloseUsbDiskDialog();
+    }
+    cloud_ui_test::hold_parked_on_core = true;
+    f.files.Release(1);
+    worker.Join();
+    f.app.ShowUsbDiskDialog(); Pump();
+    const uint32_t b = f.app.usb_disk_probe_generation_;
+    RODAK_CHECK(b != 0);
+    RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 1U);
+    const TaskHandle_t parked = cloud_ui_test::ParkedTask("usb_sd_probe");
+    RODAK_CHECK(parked != nullptr);
+    // vTaskSwitchContext on the worker's core has replaced its TCB; the hardware SP has not moved.
+    cloud_ui_test::SwitchParkedTcbs();
+    {
+        cloud_ui_test::ScopedCore other(0);
+        RODAK_CHECK_EQ(eTaskGetState(parked), eSuspended);
+        RODAK_CHECK(cloud_ui_test::ParkedSpLive("usb_sd_probe"));
+        // eSuspended is no proof here: deleting now would free the stack under the live SP.
+        RODAK_CHECK(DeleteAborts(parked));
+        // Reaper periods that run off the worker's core leave the stack alone and start nothing.
+        Pump(); Pump();
+        RODAK_CHECK(cloud_ui_test::ParkedSpLive("usb_sd_probe"));
+        RODAK_CHECK_EQ(cloud_ui_test::LiveStacks("usb_sd_probe"), 1U);
+        RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 1U);
+        RODAK_CHECK_EQ(cloud_ui_test::PendingTasks(), 0U);
+        RODAK_CHECK_EQ(f.app.usb_disk_probe_generation_, b);
+        RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdChecking);
+    }
+    // The next period runs on the worker's core, which has therefore switched off the old SP.
+    Pump();
+    RODAK_CHECK_FALSE(cloud_ui_test::ParkedSpLive("usb_sd_probe"));
+    RODAK_CHECK(cloud_ui_test::ParkedTask("usb_sd_probe") == nullptr);
+    RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 2U);
+    RODAK_CHECK_EQ(cloud_ui_test::MaxLiveStacks("usb_sd_probe"), 1U);
+    RODAK_CHECK_EQ(cloud_ui_test::TaskCore("usb_sd_probe"), cloud_ui_test::kLvglCore);
+    f.files.Unblock();
+    cloud_ui_test::RunTask("usb_sd_probe"); Pump();
+    RODAK_CHECK_EQ(f.files.entered(), 2U);
+    RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdReady);
+    RODAK_CHECK_FALSE(lv_obj_has_state(f.app.usb_disk_enter_button_, LV_STATE_DISABLED));
+    RODAK_CHECK_EQ(f.app.usb_disk_probe_generation_, 0U);
+    RODAK_CHECK_EQ(cloud_ui_test::LiveStacks("usb_sd_probe"), 0U);
 }
