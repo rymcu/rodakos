@@ -5,6 +5,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <thread>
 #include <vector>
@@ -414,6 +417,150 @@ RODAK_TEST("InternalWorkSlot single-argument entries still run non-empty pointer
         RODAK_CHECK_EQ(ran_on[2], pump.task());
         RODAK_CHECK_EQ(ran_on[3], pump.task());
     }
+    ota_report_host::DestroyTask(psram);
+    ota_report_host::DestroyTask(internal);
+}
+
+namespace {
+
+std::atomic<int> g_reversed_wrapper_runs{0};
+
+// Declares only the reversed comparison, so `work == nullptr` compiles solely through the C++20
+// rewrite to `nullptr == work`. Empty when it has no counter.
+struct ReversedNullWrapper {
+    std::atomic<int>* counter = nullptr;
+    void operator()() const {
+        g_reversed_wrapper_runs.fetch_add(1);
+        if (counter != nullptr) counter->fetch_add(1);
+    }
+    friend bool operator==(std::nullptr_t, const ReversedNullWrapper& wrapper) {
+        return wrapper.counter == nullptr;
+    }
+};
+static_assert(requires(const ReversedNullWrapper& wrapper) {
+    static_cast<bool>(wrapper == nullptr);
+});
+
+struct EmptyWrapperCall {
+    std::vector<bool> results;
+    uint32_t target_notifications = 0;
+    uint32_t caller_notifications = 0;
+    bool returned = false;
+};
+
+// Calls both single-argument entries from `task` with an empty ReversedNullWrapper as lvalue,
+// const lvalue and rvalue. A regression that posts one would park the caller in the slot's
+// wait with no pump running, so after a bounded wait the posted requests are pumped here as the
+// target until the caller comes back, and the join never waits on a blocked thread.
+EmptyWrapperCall CallWithEmptyWrapper(InternalWorkSlot& slot, TaskHandle_t target,
+                                      TaskHandle_t task) {
+    EmptyWrapperCall call;
+    std::atomic<bool> done{false};
+    std::thread caller([&]() {
+        ota_report_host::SetCurrentTask(task);
+        ReversedNullWrapper empty;
+        const ReversedNullWrapper const_empty;
+        call.results.push_back(slot.RunWithInternalStack(empty));
+        call.results.push_back(slot.RunOnTargetTask(empty));
+        call.results.push_back(slot.RunWithInternalStack(const_empty));
+        call.results.push_back(slot.RunOnTargetTask(const_empty));
+        call.results.push_back(slot.RunWithInternalStack(ReversedNullWrapper{}));
+        call.results.push_back(slot.RunOnTargetTask(ReversedNullWrapper{}));
+        ota_report_host::SetCurrentTask(nullptr);
+        done.store(true);
+    });
+    call.returned = WaitFor([&]() { return done.load(); }, 500);
+    call.target_notifications = ota_report_host::PendingNotifications(target);
+    call.caller_notifications = ota_report_host::PendingNotifications(task);
+    if (!call.returned) {
+        ota_report_host::SetCurrentTask(target);
+        const bool drained = WaitFor([&]() {
+            while (slot.Pump()) {
+            }
+            return done.load();
+        });
+        ota_report_host::SetCurrentTask(nullptr);
+        if (!drained) {
+            std::fprintf(stderr, "empty wrapper caller stayed blocked after draining the slot\n");
+            std::abort();
+        }
+    }
+    caller.join();
+    return call;
+}
+
+}  // namespace
+
+RODAK_TEST("InternalWorkSlot single-argument entries reject a reversed-comparison empty wrapper") {
+    constexpr size_t kCalls = 6;
+    // Every identity is exercised and cleaned up before any check can throw, so one regression
+    // still reaches the bound hand-over cases and leaves no task behind.
+    int blocked = 0;
+    int accepted = 0;
+    int missing = 0;
+    int runs = 0;
+    uint32_t notifications = 0;
+    int pumped_after = 0;
+    int wrong_target = 0;
+    for (const bool bound : {false, true}) {
+        InternalWorkSlot slot;
+        TaskHandle_t target = ota_report_host::CreateTask("app_main", true);
+        if (bound) slot.Bind(target);
+        TaskHandle_t internal = ota_report_host::CreateTask("ota_report", true);
+        TaskHandle_t psram = ota_report_host::CreateTask("ota_download", false);
+        std::vector<TaskHandle_t> callers{internal, psram};
+        if (bound) callers.push_back(target);
+        for (TaskHandle_t task : callers) {
+            g_reversed_wrapper_runs.store(0);
+            const EmptyWrapperCall call = CallWithEmptyWrapper(slot, target, task);
+            if (!call.returned) ++blocked;
+            if (call.results.size() != kCalls) ++missing;
+            for (bool result : call.results) {
+                if (result) ++accepted;
+            }
+            runs += g_reversed_wrapper_runs.load();
+            notifications += call.target_notifications + call.caller_notifications;
+        }
+        ota_report_host::SetCurrentTask(target);
+        if (slot.Pump()) ++pumped_after;
+        ota_report_host::SetCurrentTask(nullptr);
+        if (slot.target() != (bound ? target : nullptr)) ++wrong_target;
+        ota_report_host::DestroyTask(psram);
+        ota_report_host::DestroyTask(internal);
+        ota_report_host::DestroyTask(target);
+    }
+    RODAK_CHECK_EQ(blocked, 0);
+    RODAK_CHECK_EQ(missing, 0);
+    RODAK_CHECK_EQ(accepted, 0);
+    RODAK_CHECK_EQ(runs, 0);
+    RODAK_CHECK_EQ(notifications, 0U);
+    RODAK_CHECK_EQ(pumped_after, 0);
+    RODAK_CHECK_EQ(wrong_target, 0);
+}
+
+RODAK_TEST("InternalWorkSlot single-argument entries still run a non-empty reversed-comparison wrapper") {
+    InternalWorkSlot slot;
+    TargetPump pump(slot);
+    TaskHandle_t internal = ota_report_host::CreateTask("ota_report", true);
+    TaskHandle_t psram = ota_report_host::CreateTask("ota_download", false);
+    std::atomic<int> runs{0};
+    bool all_ok = true;
+    g_reversed_wrapper_runs.store(0);
+    std::thread caller([&]() {
+        const ReversedNullWrapper wrapper{&runs};
+        for (TaskHandle_t task : {internal, psram}) {
+            ota_report_host::SetCurrentTask(task);
+            all_ok = slot.RunWithInternalStack(wrapper) && all_ok;
+            all_ok = slot.RunOnTargetTask(wrapper) && all_ok;
+            all_ok = slot.RunWithInternalStack(ReversedNullWrapper{&runs}) && all_ok;
+            all_ok = slot.RunOnTargetTask(ReversedNullWrapper{&runs}) && all_ok;
+        }
+        ota_report_host::SetCurrentTask(nullptr);
+    });
+    caller.join();
+    RODAK_CHECK(all_ok);
+    RODAK_CHECK_EQ(runs.load(), 8);
+    RODAK_CHECK_EQ(g_reversed_wrapper_runs.load(), 8);
     ota_report_host::DestroyTask(psram);
     ota_report_host::DestroyTask(internal);
 }

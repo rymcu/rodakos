@@ -38,6 +38,9 @@ public:
     // bound.
     bool RunOnTargetTask(Work work, void* context);
 
+    // The single-argument contract intercepts an empty value only for nullptr, function
+    // pointers and wrappers that provide an `== nullptr` emptiness check. The caller guarantees
+    // that any other custom function object is callable.
     template <typename Callable>
     bool RunWithInternalStack(Callable&& work) {
         using Target = std::remove_cvref_t<Callable>;
@@ -45,13 +48,17 @@ public:
             return false;
         } else {
             // The thunk is never null, so an empty callable must be caught before it is wrapped.
-            // Wrappers are recognised by an operator== they declare: a captureless lambda only
-            // reaches `== nullptr` through its built-in function pointer conversion, which
-            // neither lookup below finds, so plain lambdas keep a check-free forward.
+            // Wrappers are recognised by an operator== they declare, in either operand order,
+            // since C++20 rewrites `work == nullptr` to a reversed `nullptr == work` candidate.
+            // A captureless lambda only reaches `== nullptr` through its built-in function
+            // pointer conversion, which no explicit operator== call finds, so plain lambdas
+            // keep a check-free forward.
             if constexpr ((std::is_pointer_v<Target> &&
                            std::is_function_v<std::remove_pointer_t<Target>>) ||
-                          requires { operator==(work, nullptr); } ||
-                          requires { work.operator==(nullptr); }) {
+                          ((requires { operator==(work, nullptr); } ||
+                            requires { operator==(nullptr, work); } ||
+                            requires { work.operator==(nullptr); }) &&
+                           requires { static_cast<bool>(work == nullptr); })) {
                 if (work == nullptr) return false;
             }
             return RunWithInternalStack(&Invoke<std::remove_reference_t<Callable>>, Borrow(work));
@@ -65,8 +72,10 @@ public:
         } else {
             if constexpr ((std::is_pointer_v<Target> &&
                            std::is_function_v<std::remove_pointer_t<Target>>) ||
-                          requires { operator==(work, nullptr); } ||
-                          requires { work.operator==(nullptr); }) {
+                          ((requires { operator==(work, nullptr); } ||
+                            requires { operator==(nullptr, work); } ||
+                            requires { work.operator==(nullptr); }) &&
+                           requires { static_cast<bool>(work == nullptr); })) {
                 if (work == nullptr) return false;
             }
             return RunOnTargetTask(&Invoke<std::remove_reference_t<Callable>>, Borrow(work));
