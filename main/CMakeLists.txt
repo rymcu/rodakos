@@ -123,6 +123,7 @@ set(SOURCES
     "phone_os/mqtt_shadow_effects_handler.cc"
     "phone_os/mqtt_stream_handler.cc"
     "phone_os/realtime_voice_transport.cc"
+    "phone_os/realtime_voice_frame_assembler.cc"
     "phone_os/realtime_voice_contract.cc"
     "phone_os/realtime_voice_reconnect_policy.cc"
     "phone_os/web_file_system_service.cc"

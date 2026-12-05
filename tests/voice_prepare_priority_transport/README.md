@@ -12,6 +12,20 @@ open mutex 持有状态：完整四点为 `false/true/true/false`。通过真实
 阶段、次数与终点；OFF 完整 transport 对象另外检查 observer 符号/引用缺席。
 该 OFF 对象禁用 sanitizer 注册信息，检查字符串前去掉 DWARF，避免测试目录名误判。
 
+## 入站分片帧重组
+
+同一可执行文件还编译生产 `realtime_voice_frame_assembler.cc`。纯单元用例覆盖单帧 FIN、
+SDK 分块 offset、多 continuation、控制帧（`op_code >= 0x08`）交错、断续/重复/回退 offset、
+帧中途重启的 continuation、分块声明的帧长不一致、`INT_MAX`/`INT_MIN` 极限 int（原有带符号
+加法在 UBSan 下溢出）、文本与音频各自 64 KiB 边界与多一字节，以及 reset 后不串帧；首个分块
+按 FIN 帧总长一次预留，完成帧 `std::move` 交付，不复制整帧。
+
+socket 模式把 WSS 哨兵换成单线程同步模型：连接与 `session.ready` 在 transport 自身的事件等待
+里分发，清理任务创建失败而走内联回退。真实 transport 用例覆盖分块与跨 continuation 的
+`session.ready`、64 KiB 控制文本与音频边界、断开/错误/重连清空且释放部分缓冲、被抢占的旧代
+分块不串入新代消息，以及另一线程持续推送分片时反复重连（TSan）。该并发用例仅在测试里串行化
+cJSON 的进程级解析错误静态量；设备上同一 transport 只有一个 WebSocket 任务。
+
 在 WSL 使用 CMake/Ninja 配置本目录并运行本目标的两个 CTest。可使用常规
 `-fsanitize=address,undefined -fno-omit-frame-pointer` 与 leak 检查；不运行旧矩阵。
 

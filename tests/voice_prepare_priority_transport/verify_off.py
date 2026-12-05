@@ -20,4 +20,5 @@ with tempfile.TemporaryDirectory(dir=path.parent) as temporary:
         assert marker not in symbols, 'OFF transport retains an observer symbol or reference: ' + marker
         assert marker.encode() not in stripped.read_bytes(), 'OFF transport retains an observer marker: ' + marker
 assert 'RodakRealtimeVoiceTransport::PrepareInteraction' in symbols
+assert 'RealtimeVoiceFrameAssembler::Push' in symbols, 'OFF transport bypasses the frame assembler'
 print('PASS ordinary full transport object has no priority-observer symbols/references; SHA256=' + hashlib.sha256(path.read_bytes()).hexdigest())
