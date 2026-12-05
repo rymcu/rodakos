@@ -19,7 +19,7 @@ navigation at destruction; the wake row with off versus music-paused text, while
 still outranks it; a missing wake runtime; the status light row saving through its service; the
 info page and back; and cloud/voice revision ordering, including counter rollover.
 
-The 9 Settings cases cover retry and unbind hit regions, failed-refresh recovery without raw
+The 10 Settings cases cover retry and unbind hit regions, failed-refresh recovery without raw
 backend text, late refresh completion after Settings destruction, stale-generation rejection,
 worker allocation failure, a lost completion after the worker cannot take the UI lock or queue
 its LVGL completion, and a page requested by another app: Settings opens on that page, back
@@ -27,7 +27,7 @@ returns to the caller, a normal launch still returns to the Settings list, and d
 cancels the deferred return. A host-only linker wrapper rejects one `lv_async_call` without
 changing the production LVGL implementation. The suite writes `assistant-*.ppm` screenshots.
 
-The 7 Settings main page and USB disk cases cover the 连接服务 row summary and the SD card probe.
+The 11 Settings main page and USB disk cases cover the 连接服务 row summary and the SD card probe.
 For the summary, they check four things:
 - The worker frees its `DeviceCloudConfig` before the task deletes itself.
 - A redraw of the cached value never ends the read in flight.
@@ -35,16 +35,29 @@ For the summary, they check four things:
   `lv_async_call`, the row can refresh again.
 - A late result from a destroyed Settings neither paints nor ends the next session's read.
 
-For the SD card probe, the cases hold `FileService::Init()` open on a real thread. They check four
+For the SD card probe, the cases hold `FileService::Init()` open on a real thread. They check these
 things:
 - Cancel A then open B, and leaving and re-entering Settings, both reuse the one worker. Only one
   mount runs at a time, and the worker samples again for the newest dialog.
 - A result for a closed dialog or an old generation is dropped.
 - After a failed task start, rejected delivery or lost UI lock, the enter button stays disabled
   and the next dialog can retry.
+- A's queued LVGL callback runs after B has sampled but before B's delivery, and B's
+  `lv_async_call` is then rejected. B stays checking with entry disabled: each callback carries
+  its own generation and sample, and only that generation may take the dialog's owner.
+- The worker parks itself instead of self-deleting. While a parked task is still current on a
+  core, a new dialog (cancel/reopen, or leaving and re-entering Settings) waits. Only after the
+  LVGL-side reaper deletes the off-core task does the newest waiting generation get one new
+  worker. No point has two live `usb_sd_probe` stacks, and a failed restart reports no card.
 
-The host `vTaskDelete(nullptr)` leaves through `longjmp` without unwinding, so an object left in a
-task function's frame leaks under LSan as it would on the device.
+The host `vTaskDelete(nullptr)` and `vTaskSuspend(nullptr)` leave through `longjmp` without
+unwinding, so an object left in a task function's frame leaks under LSan as it would on the device.
+The task fake keeps each created stack live until it is reclaimed. A self-deleted task waits for
+`RunIdle()`, as for IDF Idle. A self-suspended task can be held current on its core until
+`ReleaseParked()`. An external `vTaskDelete` of a task that is not suspended off-core aborts,
+because IDF would defer that free to Idle. A joined host thread is not treated as a freed stack.
+The model checks the order of the Settings code only. It does not prove FreeRTOS scheduling or
+a real internal-heap layout.
 
 ```sh
 cmake -S tests/assistant_ui -B ~/.cache/rodakos-assistant-ui -G Ninja -DCMAKE_BUILD_TYPE=Debug

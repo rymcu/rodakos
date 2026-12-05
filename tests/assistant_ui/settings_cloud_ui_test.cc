@@ -175,6 +175,24 @@ struct ProbeWorker {
         if (thread.joinable()) thread.join();
     }
 };
+// Bounded, so an interleaving that never arrives fails its check instead of hanging the suite.
+template <typename Predicate>
+bool WaitFor(Predicate predicate) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() > deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+// lv_async_call queues one timer, so the count shows a callback queued and later run.
+size_t TimerCount() {
+    size_t count = 0;
+    for (lv_timer_t* timer = lv_timer_get_next(nullptr); timer != nullptr; timer = lv_timer_get_next(timer)) {
+        ++count;
+    }
+    return count;
+}
 constexpr const char* kSdChecking = "正在检查 SD 卡…";
 constexpr const char* kSdReady = "SD 卡：已插入";
 constexpr const char* kSdMissing = "未检测到 SD 卡，无法进入";
@@ -679,4 +697,178 @@ RODAK_TEST("USB probe: task creation and delivery failures keep entry disabled a
     cloud_ui_test::RunTask("usb_sd_probe"); Pump();
     RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdReady);
     RODAK_CHECK_FALSE(lv_obj_has_state(f.app.usb_disk_enter_button_, LV_STATE_DISABLED));
+}
+
+RODAK_TEST("USB probe: a queued callback for A cannot deliver B's sample after B's delivery is rejected") {
+    Fixture f;
+    f.files.Block();
+    f.app.ShowUsbDiskDialog(); Pump();
+    const uint32_t a = f.app.usb_disk_probe_generation_;
+    ProbeWorker worker{f.files, cloud_ui_test::StartTask("usb_sd_probe")};
+    RODAK_CHECK(worker.thread.joinable());
+    RODAK_CHECK(f.files.WaitEntered(1));
+    uint32_t b = 0;
+    size_t idle_timers = 0;
+    {
+        // This thread is the LVGL task. A's sample is published and the worker queues A's callback
+        // as soon as it gets the UI lock; meanwhile the user closes A and opens B.
+        PhoneUiLock lock(f.ui);
+        idle_timers = TimerCount();
+        const unsigned requests = cloud_ui_test::ui_lock_requests.load();
+        f.files.Release(1);
+        RODAK_CHECK(WaitFor([&] { return cloud_ui_test::ui_lock_requests.load() > requests; }));
+        f.app.CloseUsbDiskDialog();
+        f.app.ShowUsbDiskDialog();
+        b = f.app.usb_disk_probe_generation_;
+        RODAK_CHECK(b != 0 && b != a);
+    }
+    // A's callback is now queued but not run, and the same worker is mounting for B.
+    RODAK_CHECK(f.files.WaitEntered(2));
+    RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 1U);
+    {
+        PhoneUiLock lock(f.ui);
+        RODAK_CHECK_EQ(TimerCount(), idle_timers + 1);
+        const unsigned requests = cloud_ui_test::ui_lock_requests.load();
+        // B's sample (card present) is published; the worker waits for the UI lock to deliver it.
+        f.files.Release(1);
+        RODAK_CHECK(WaitFor([&] { return cloud_ui_test::ui_lock_requests.load() > requests; }));
+        // A's callback runs first, between B's sample and B's delivery.
+        Pump();
+        RODAK_CHECK_EQ(TimerCount(), idle_timers);
+        RODAK_CHECK_EQ(f.app.usb_disk_probe_generation_, b);
+        RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdChecking);
+        RODAK_CHECK(lv_obj_has_state(f.app.usb_disk_enter_button_, LV_STATE_DISABLED));
+        // Published under the UI lock, which the worker takes before its lv_async_call.
+        cloud_ui_test::reject_next_async_call = true;
+    }
+    worker.Join();
+    LockedPump(f.ui);
+    RODAK_CHECK_FALSE(cloud_ui_test::reject_next_async_call);
+    RODAK_CHECK_EQ(f.files.entered(), 2U);
+    RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdChecking);
+    RODAK_CHECK(lv_obj_has_state(f.app.usb_disk_enter_button_, LV_STATE_DISABLED));
+    RODAK_CHECK_FALSE(f.app.usb_disk_sd_ready_);
+    RODAK_CHECK_EQ(f.app.usb_disk_probe_generation_, b);
+    // The lost result stays retryable: the parked worker is reclaimed and the next dialog probes.
+    RODAK_CHECK_EQ(cloud_ui_test::LiveStacks("usb_sd_probe"), 0U);
+    f.app.CloseUsbDiskDialog();
+    f.app.ShowUsbDiskDialog();
+    RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 2U);
+    f.files.Unblock();
+    cloud_ui_test::RunTask("usb_sd_probe"); Pump();
+    RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdReady);
+    RODAK_CHECK_FALSE(lv_obj_has_state(f.app.usb_disk_enter_button_, LV_STATE_DISABLED));
+    RODAK_CHECK_EQ(cloud_ui_test::MaxLiveStacks("usb_sd_probe"), 1U);
+}
+
+RODAK_TEST("USB probe: a dialog opened before the exited worker's stack is freed waits for it, then probes") {
+    Fixture f;
+    f.files.Block();
+    f.app.ShowUsbDiskDialog(); Pump();
+    ProbeWorker worker{f.files, cloud_ui_test::StartTask("usb_sd_probe")};
+    RODAK_CHECK(worker.thread.joinable());
+    RODAK_CHECK(f.files.WaitEntered(1));
+    {
+        PhoneUiLock lock(f.ui);
+        f.app.CloseUsbDiskDialog();
+    }
+    // The worker drops the stale sample and suspends itself, but stays current on its core, so
+    // its 4 KiB stack is not yet free. The host thread ending says nothing about that stack.
+    cloud_ui_test::hold_parked_on_core = true;
+    f.files.Release(1);
+    worker.Join();
+    RODAK_CHECK_EQ(cloud_ui_test::LiveStacks("usb_sd_probe"), 1U);
+    f.app.ShowUsbDiskDialog(); Pump();
+    const uint32_t b = f.app.usb_disk_probe_generation_;
+    RODAK_CHECK(b != 0);
+    Pump(); Pump();
+    RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 1U);
+    RODAK_CHECK_EQ(cloud_ui_test::PendingTasks(), 0U);
+    RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdChecking);
+    // Cancelling B and opening C in the same window leaves C as the one waiting generation.
+    f.app.CloseUsbDiskDialog();
+    f.app.ShowUsbDiskDialog(); Pump();
+    const uint32_t c = f.app.usb_disk_probe_generation_;
+    RODAK_CHECK(c != 0 && c != b);
+    RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 1U);
+    RODAK_CHECK_EQ(cloud_ui_test::MaxLiveStacks("usb_sd_probe"), 1U);
+    // Once the old task leaves its core, the reaper frees it and only then starts C's worker.
+    cloud_ui_test::ReleaseParked();
+    Pump();
+    RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 2U);
+    RODAK_CHECK_EQ(cloud_ui_test::MaxLiveStacks("usb_sd_probe"), 1U);
+    f.files.Unblock();
+    cloud_ui_test::RunTask("usb_sd_probe"); Pump();
+    RODAK_CHECK_EQ(f.files.entered(), 2U);
+    RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdReady);
+    RODAK_CHECK_FALSE(lv_obj_has_state(f.app.usb_disk_enter_button_, LV_STATE_DISABLED));
+    RODAK_CHECK_EQ(f.app.usb_disk_probe_generation_, 0U);
+    RODAK_CHECK_EQ(cloud_ui_test::LiveStacks("usb_sd_probe"), 0U);
+    RODAK_CHECK_EQ(cloud_ui_test::PendingTasks(), 0U);
+}
+
+RODAK_TEST("USB probe: re-entering Settings before the exited worker's stack is freed probes for the new instance") {
+    Fixture f;
+    f.files.Block();
+    f.app.ShowUsbDiskDialog(); Pump();
+    ProbeWorker worker{f.files, cloud_ui_test::StartTask("usb_sd_probe")};
+    RODAK_CHECK(worker.thread.joinable());
+    RODAK_CHECK(f.files.WaitEntered(1));
+    {
+        PhoneUiLock lock(f.ui);
+        f.app.OnDestroy();
+    }
+    f.destroyed = true;
+    cloud_ui_test::hold_parked_on_core = true;
+    f.files.Release(1);
+    worker.Join();
+    {
+        auto reopened = std::make_unique<SettingsApp>();
+        RODAK_CHECK(reopened->OnCreate(f.context));
+        cloud_ui_test::RunTask("settings_sum");
+        reopened->ShowUsbDiskDialog(); Pump(); Pump();
+        RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 1U);
+        RODAK_CHECK_EQ(cloud_ui_test::LiveStacks("usb_sd_probe"), 1U);
+        RODAK_CHECK_EQ(Text(reopened->usb_disk_sd_label_), kSdChecking);
+        cloud_ui_test::ReleaseParked();
+        Pump();
+        RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 2U);
+        f.files.Unblock();
+        cloud_ui_test::RunTask("usb_sd_probe"); Pump();
+        RODAK_CHECK_EQ(Text(reopened->usb_disk_sd_label_), kSdReady);
+        RODAK_CHECK(reopened->usb_disk_sd_ready_);
+        RODAK_CHECK_EQ(cloud_ui_test::MaxLiveStacks("usb_sd_probe"), 1U);
+        RODAK_CHECK_EQ(cloud_ui_test::LiveStacks("usb_sd_probe"), 0U);
+        reopened->OnDestroy();
+    }
+}
+
+RODAK_TEST("USB probe: a worker that cannot start after the old stack is freed reports no card and stays retryable") {
+    Fixture f;
+    f.files.Block();
+    f.app.ShowUsbDiskDialog(); Pump();
+    ProbeWorker worker{f.files, cloud_ui_test::StartTask("usb_sd_probe")};
+    RODAK_CHECK(f.files.WaitEntered(1));
+    {
+        PhoneUiLock lock(f.ui);
+        f.app.CloseUsbDiskDialog();
+    }
+    cloud_ui_test::hold_parked_on_core = true;
+    f.files.Release(1);
+    worker.Join();
+    f.app.ShowUsbDiskDialog(); Pump();
+    cloud_ui_test::task_create_ok = false;
+    cloud_ui_test::ReleaseParked();
+    Pump();
+    RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdMissing);
+    RODAK_CHECK(lv_obj_has_state(f.app.usb_disk_enter_button_, LV_STATE_DISABLED));
+    RODAK_CHECK_EQ(f.app.usb_disk_probe_generation_, 0U);
+    RODAK_CHECK_EQ(cloud_ui_test::LiveStacks("usb_sd_probe"), 0U);
+    cloud_ui_test::task_create_ok = true;
+    f.app.CloseUsbDiskDialog();
+    f.app.ShowUsbDiskDialog();
+    RODAK_CHECK_EQ(cloud_ui_test::TaskCreates("usb_sd_probe"), 2U);
+    f.files.Unblock();
+    cloud_ui_test::RunTask("usb_sd_probe"); Pump();
+    RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdReady);
 }
