@@ -45,18 +45,26 @@ callback 与重启、SDP 内候选及 34 次含重复 trickle 调用保持字节
 在回收断言处失败。
 
 3C1 为 Display peer 增加 `screen-jpeg` 建连截止时间回归（display_control_ack_service_test.cc，
-新增 6 项，共 74 项）。`FreezeClock()` 冻结宿主时钟的实时分量，之后只有 `AdvanceTimeUs` 推进，
-因此可以精确命中默认 20000 ms 边沿：无任何通道时第 19999999 µs 仍运行、第 20000000 µs 以
-`CONNECT_FAILED` 结束；仅 `screen-control` 打开不清除截止时间；最后 1 µs 打开 `screen-jpeg`
-后再推进 60 秒仍运行，且下一次 Start 重新受限；有序 Stop/重启后，旧 Start 的期限不作用于新 Start；
-超时认领后持有 peer API 锁，让 `FinishStop` 停在 close 之前，此时晚到的 `screen-jpeg` 打开和
-JPEG 不能复活旧代，终态回调内的快速重启被拒绝，替换会话只向新 peer 发送。每个超时用例都核对
-peer 关闭、采集与 JPEG 停止（隐私遮蔽随采集停止解除）、lease 撤销、`pending_jpeg_` 容量归零、
-无 cleanup 任务且仅由常驻回收泵回收 peer task。`run_negative.py` 在原 5 个变体后追加 4 个截止
-变体（移除到期判断、边沿改为 `>`、control 打开清除期限、video 打开不清除期限），共 9 个，
+新增 7 项，共 75 项）。期限是实现常量 20000 ms，`Config` 不暴露该值。`FreezeClock()` 冻结宿主
+时钟的实时分量，之后只有 `AdvanceTimeUs` 推进，因此可以精确命中 20000 ms 边沿：无任何通道时
+第 19999999 µs 仍运行、第 20000000 µs 以 `CONNECT_FAILED` 结束；仅 `screen-control` 打开不清除
+截止时间；最后 1 µs 打开 `screen-jpeg` 后再推进 60 秒仍运行，且下一次 Start 重新受限；有序
+Stop/重启后，旧 Start 的期限不作用于新 Start。晚到用例先让 fake 接纳一帧 JPEG 并在进入
+`HandleJpeg` 前暂停，`FinishStop` 因此停在 `StopJpegStream` 等待处、close 之前；超时认领后
+晚到的 `screen-jpeg` 打开不能复活旧代，放行后该帧实际进入 `HandleJpeg` 并被拒绝（接收与丢弃
+计数各加 1，旧 pending 序号与字节数不变），终态回调内的快速重启被拒绝，替换会话只向新 peer
+发送。终态回调用例在回调内暂停 peer task，另一线程此时完成 `IsRunning`、`HandleRemoteMessage`
+（取 peer API 锁与服务锁）和被拒绝的 `Start`，`ObserveLifecycle` 为 unsettled，并发 `Stop` 直到
+回调返回、旧代退役后才返回。撤销用例先撤销 lease 再进入真实 `OnChannelOpen`，旧会话不设置
+`channel_open_`、stream id，不清期限，而以 `DATA_CHANNEL_CLOSED` 请求停止；随后有效同代的
+替换会话仍能正常开通。每个结束用例都核对 peer 关闭、采集与 JPEG 停止（隐私遮蔽随采集停止
+解除）、lease 撤销、`pending_jpeg_` 容量归零、无 cleanup 任务且仅由常驻回收泵回收 peer task。
+终态回调持有 `DeadlineSession` 的共享所有权，断言抛出后 Fixture 析构触发的回调仍访问有效状态。
+`run_negative.py` 在原 5 个变体后追加 6 个变体（移除到期判断、边沿改为 `>`、control 打开清除
+期限、video 打开不清除期限、video 打开忽略已撤销 lease、终态回调回到服务锁内），共 11 个，
 每个必须在指定断言失败。
 
-除原 5 个显示源码负变体（3C1 后为 9 个）外，`run_peer_config_negative.py` 为两个真实 TU 分别移除显式容量、
+除原 5 个显示源码负变体（3C1 后为 11 个）外，`run_peer_config_negative.py` 为两个真实 TU 分别移除显式容量、
 移除信令采样，共 4 个负变体；每个必须完整编译并在指定断言失败。构建失败、超时、崩溃及
 sanitizer 报错均不算检出。每种构建的 3 CTest 分开记录 55 个正向、5 个既有负控、4 个新负控。
 

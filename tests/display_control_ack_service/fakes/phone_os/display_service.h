@@ -16,6 +16,11 @@ public:
     bool jpeg_allowed = true;
     bool capture_running = false;
     bool jpeg_running = false;
+    // Test seams on the emitting thread, outside this lock, while the callback counts as in
+    // flight; StopJpegStream therefore cannot return across them. Set them only while no
+    // EmitJpeg is running.
+    std::function<void()> before_callback;
+    std::function<void()> after_callback;
     bool StartCapture(int, int) { capture_running = capture_allowed; return capture_allowed; }
     void StopCapture() { capture_running = false; }
     bool StartJpegStream(uint8_t, JpegFrameCallback callback) {
@@ -43,7 +48,9 @@ public:
             callback = jpeg_callback_;
             ++callbacks_in_flight_;
         }
+        if (before_callback) before_callback();
         (*callback)(std::move(jpeg), sequence, timestamp_us);
+        if (after_callback) after_callback();
         callback.reset();
         std::lock_guard<std::mutex> lock(callback_mutex_);
         if (--callbacks_in_flight_ == 0) callbacks_idle_.notify_all();

@@ -326,6 +326,7 @@ void PauseStartBeforeTaskPublication(TaskHandle_t) { start_pause->Enter(); }
 struct PausedAnswers {
     uint32_t lock_free = kNoAnswer;
     bool locked_getter_blocked = false;
+    uint32_t locked_getter = kNoAnswer;
 };
 
 // While the owner is paused holding its service lock, ask both getters from other threads.
@@ -339,7 +340,8 @@ PausedAnswers AskWhilePaused(Fixture& fixture, bool camera_kind, retirement_host
     answers.lock_free = observer.value.load();
     // Give the locked getter the same chance to answer; it must still be waiting.
     std::this_thread::sleep_for(50ms);
-    answers.locked_getter_blocked = legacy.value.load() == kNoAnswer;
+    answers.locked_getter = legacy.value.load();
+    answers.locked_getter_blocked = answers.locked_getter == kNoAnswer;
     pause.Release();
     return answers;
 }
@@ -372,7 +374,7 @@ RODAK_TEST("lifecycle observation answers while Start holds the service lock in 
     }
 }
 
-RODAK_TEST("lifecycle observation answers while the terminal callback holds the service lock") {
+RODAK_TEST("lifecycle observation answers while the terminal callback runs") {
     for (bool camera_kind : {false, true}) {
         Fixture fixture;
         retirement_host::Gate pause;
@@ -390,7 +392,10 @@ RODAK_TEST("lifecycle observation answers while the terminal callback holds the 
         const auto answers = AskWhilePaused(fixture, camera_kind, pause);
         stopping.join();
         RODAK_CHECK(paused);
-        RODAK_CHECK(answers.locked_getter_blocked);
+        // Camera still publishes under its service lock. Display publishes with no lock held, so
+        // its locked getter answers from another thread with the already-cleared legacy flag.
+        if (camera_kind) RODAK_CHECK(answers.locked_getter_blocked);
+        else RODAK_CHECK_EQ(answers.locked_getter, 0u);
         RODAK_CHECK_EQ(answers.lock_free, kUnsettled);
         RODAK_CHECK_FALSE(reentrant_start.load());
         RODAK_CHECK_EQ(after_reentry.load(), kUnsettled);

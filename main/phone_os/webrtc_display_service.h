@@ -47,9 +47,6 @@ public:
         // 通过 SendJpegChunks 对超大 JPEG 自动拆分。
         uint16_t chunk_size = 20000;
         esp_peer_role_t role = ESP_PEER_ROLE_CONTROLLING;
-        // ICE + DTLS + SCTP must open this Start's screen-jpeg channel within this window, or
-        // the session ends as CONNECT_FAILED. An open screen-control channel alone does not count.
-        uint32_t connect_timeout_ms = 20000;
     };
 
     explicit WebRtcDisplayService(DisplayService* display_service);
@@ -165,8 +162,9 @@ private:
     bool stop_requested_ = false;
     esp_peer_state_t terminal_state_ = ESP_PEER_STATE_CLOSED;
     bool running_ = false;
-    // Zero once this generation's screen-jpeg opens or the session ends. The open and the
-    // peer task's expiry claim both decide under mutex_, so whichever comes first wins.
+    // Each Start's fixed setup deadline; zero once this generation's screen-jpeg opens with its
+    // lease still active, or the session ends. The open and the peer task's expiry claim both
+    // decide under mutex_, so whichever comes first wins.
     int64_t connect_deadline_us_ = 0;
     bool channel_open_ = false;
     bool channel_requested_ = false;

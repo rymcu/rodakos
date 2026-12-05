@@ -50,9 +50,19 @@ def main():
          "display deadline with only screen-control",
          "check failed: ConnectDeadline(fixture.service) == deadline_us"),
         ("video-open-keeps-deadline",
-         "service->channel_open_ = true;\n                service->connect_deadline_us_ = 0;",
+         "service->channel_open_ = true;\n                    service->connect_deadline_us_ = 0;",
          "service->channel_open_ = true;",
          "display deadline screen-jpeg open at the last microsecond", "check failed: survived"),
+        ("open-ignores-revoked-lease", "const bool admitted = lease && lease->TryApply([&] {",
+         "const bool admitted = lease && [&](auto&& open) { open(); return true; }([&] {",
+         "display revoked lease refuses a later screen-jpeg open",
+         "check failed: !(fixture.service.channel_open_)"),
+        ("terminal-callback-under-lock",
+         "    if (callback) {\n        callback(terminal_state);\n    }\n    {\n"
+         "        std::lock_guard<std::recursive_mutex> lock(mutex_);\n",
+         "    {\n        std::lock_guard<std::recursive_mutex> lock(mutex_);\n"
+         "        if (callback) callback(terminal_state);\n",
+         "display terminal callback runs outside", "check failed: answered"),
     ]
     args.output.mkdir(parents=True, exist_ok=True)
     report = {"production_sha256": hashlib.sha256(before).hexdigest(), "negative_controls": []}

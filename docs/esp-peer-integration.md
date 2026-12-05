@@ -124,18 +124,25 @@ device does not stop a session that the user interface still waits for.
 
 ## Display session deadline
 
-`WebRtcDisplayService::Config::connect_timeout_ms` applies the same rule to a display share. The
-default value is 20,000 ms, and `Start` rejects the value 0.
+`WebRtcDisplayService` applies the same rule to a display share with a fixed 20,000 ms deadline.
+The deadline is an implementation constant. `Config` has no field for it, and MQTT does not set it.
 
 1. Each `Start` sets its own deadline before it calls `esp_peer_new_connection`.
 2. Only the `screen-jpeg` channel of that `Start` stops the deadline. A `screen-control` channel
    that opens alone does not stop it.
 3. The channel open and the peer task's expiry check use the same service lock. The first one
    decides. After the peer task claims the stop, a late `screen-jpeg` open has no effect.
-4. On expiry the peer task only requests the stop and leaves its loop. It does not call `Stop` or
+4. The `screen-jpeg` open must also hold the current stream lease. A connection epoch change
+   revokes the lease before MQTT stops the stream. If the open comes in this window, it does not
+   open the video channel or stop the deadline. It requests a stop with `DATA_CHANNEL_CLOSED`, as
+   other uses of a revoked lease do.
+5. On expiry the peer task only requests the stop and leaves its loop. It does not call `Stop` or
    wait for itself. The usual `FinishStop` path closes the peer, stops the capture and the JPEG
    stream, and returns the pending JPEG buffer. The task retirement pump then reclaims the task.
    When the capture stops, the screen-share privacy cover goes away.
+6. `FinishStop` sends the terminal state without the service lock or the peer API lock. During
+   the callback the old task stays registered. Thus `Start` refuses a replacement, `Stop` waits
+   for the old task, and other threads can use the public entries.
 
 ## Known defects
 
