@@ -646,6 +646,13 @@ extern "C" void app_main(void) {
 
     ESP_LOGI(TAG, "RodakOS started successfully");
 
+    // The only pump for the three internal work slots, in a fixed OTA -> LAN -> QR order with at
+    // most one hand-over each, so a busy slot cannot starve the others.
+    const auto PumpInternalWork = []() {
+        ota_update_service.PumpInternalStackWork();
+        lan_onboarding_service.PumpInternalStackWork();
+        setup_qr_scan_service.PumpInternalStackWork();
+    };
     uint32_t appearance_retry_ticks = 0;
     uint32_t main_health_ticks = 0;
     while (true) {
@@ -654,9 +661,7 @@ extern "C" void app_main(void) {
         rodakos::PumpReleaseTestDiagnostics();
 #endif
         rodakos::PumpTaskRetirements();
-        ota_update_service.PumpInternalStackWork();
-        lan_onboarding_service.PumpInternalStackWork();
-        setup_qr_scan_service.PumpInternalStackWork();
+        PumpInternalWork();
         if (animation_started && boot_animation.HasCompleted()) {
             appearance_service.RecordAnimationMs(boot_animation.duration_ms());
             appearance_service.ReleaseBootAssets();
@@ -679,19 +684,15 @@ extern "C" void app_main(void) {
                      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
                      static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
         }
-        // Keep the 1 s tick for the work above. An OTA hand-over notification ends each wait
-        // early, so its flash and NVS steps run at once rather than at the next tick.
+        // Keep the 1 s tick for the work above. A hand-over notification from any slot ends each
+        // wait early, so its flash and NVS steps run at once rather than at the next tick.
         const TickType_t tick_start = xTaskGetTickCount();
         const TickType_t tick_period = pdMS_TO_TICKS(1000);
         while (true) {
             const TickType_t remaining =
                 rodakos::RemainingWaitTicks(tick_start, xTaskGetTickCount(), tick_period);
             if (remaining == 0) break;
-            if (ulTaskNotifyTake(pdTRUE, remaining) != 0) {
-                ota_update_service.PumpInternalStackWork();
-                lan_onboarding_service.PumpInternalStackWork();
-                setup_qr_scan_service.PumpInternalStackWork();
-            }
+            if (ulTaskNotifyTake(pdTRUE, remaining) != 0) PumpInternalWork();
         }
     }
 }

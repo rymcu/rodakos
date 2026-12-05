@@ -92,6 +92,12 @@ gates are local tests, local builds, package verification and recorded device wi
   it ([work queue](architecture.md#system-work-queue-foundation)). Host suites
   `system_work_queue`, `resource_arbiter` and `mqtt_dispatch` run in the release host runner.
   These changes add no device evidence.
+- **Internal work slots** (implemented and host-verified): OTA, LAN first setup and setup-QR
+  hand their flash, NVS and deep-TLS work to `app_main` through one slot each. LAN and QR use a
+  single-lock slot, so their constructors allocate no extra internal-RAM mutex. If no task is
+  bound, the hand-over fails visibly and runs nothing on a PSRAM stack. The main loop pumps the
+  slots once each, in the order OTA, LAN, QR
+  ([internal work slots](architecture.md#internal-work-slots)). No hardware run is recorded.
 - **Wave 2 firmware core modularization & defect fixes** (implemented and host-verified):
   `DisplayService` gates the first shared frame behind the LVGL privacy-hide redraw and rolls back
   `capture_publishing_` on OOM; `RecorderApp` enforces atomic single-flight for speaker test tones;
@@ -121,7 +127,7 @@ gates are local tests, local builds, package verification and recorded device wi
 | Voice | Music/Recorder coexistence, repeated-wake suppression, TTS tail, acoustic barge-in with real talkers at different distances and playback volumes, false accept/reject rates and long-duration measurements. | [Voice verification](voice-assistant.md#verification-gates), [AEC integration](voice-aec-integration.md), [wake evaluation](voice-wake-evaluation.md#not-done-yet), [#23](https://github.com/rymcu/rodakos/issues/23), [#63](https://github.com/rymcu/rodakos/issues/63) |
 | Captions and message center | Device: caption-to-speaker offset on hardware for short and long streamed replies, barge-in clearing, no caption in the first frame of a display share, the Home unread dot's press area and pull-down band on GT911, internal SRAM and DMA during an inbox sync, offline and 待核对 recovery. | [Voice contract §6.2](rodak-realtime-voice-contract-v1.md), [AIoT contract §7.6](rodak-aiot-contract-v1.md) |
 | Server-initiated announce | Device runs for playback-only start, no follow-up, no reconnect, wake-word termination, `busy` ACK, the deferred record and its 30 s discard, a rebind during admission, and urgent announce during music | [Voice contract §8](rodak-realtime-voice-contract-v1.md#8-server-initiated-announce), [AIoT contract](rodak-aiot-contract-v1.md) |
-| Background work and MQTT | Device runs for Appearance and Inbox deferral during voice, streams and OTA, and for the MQTT handler split (commands, effects, streams, OTA notification). Any move of a service onto a `SystemWorkQueue` lane needs its own approval, stack and internal SRAM measurements, and device evidence. | [Architecture](architecture.md#system-work-queue-foundation), [#28](https://github.com/rymcu/rodakos/issues/28) |
+| Background work and MQTT | Device runs for Appearance and Inbox deferral during voice, streams and OTA, and for the MQTT handler split (commands, effects, streams, OTA notification). Device runs for LAN first setup and setup-QR saves through the `app_main` internal work slots. Any move of a service onto a `SystemWorkQueue` lane needs its own approval, stack and internal SRAM measurements, and device evidence. | [Architecture](architecture.md#system-work-queue-foundation), [#28](https://github.com/rymcu/rodakos/issues/28) |
 | LAN first setup | Hardware runs for a wrong code, an expired request and a user cancel | [LAN first setup](lan-onboarding-design.md) |
 | Cloud diagnosis | Real credential expiry/revocation, DNS/HTTP cancellation latency, device typography and touch | [Cloud diagnosis](voice-assistant.md#device-cloud-diagnosis-and-recovery), [#24](https://github.com/rymcu/rodakos/issues/24) |
 | Voice identity | NVS power-cut/reboot, clock sync, model recovery under pressure, multi-speaker and two-device isolation | [Identity validation](voice-identity-wake-word.md#validation-gates) |

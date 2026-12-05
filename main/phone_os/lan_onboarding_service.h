@@ -1,6 +1,7 @@
 #pragma once
 
 #include "phone_os/device_cloud_config.h"
+#include "phone_os/internal_work_slot.h"
 #include "phone_os/server_trust.h"
 #include "phone_os/task-retirement.h"
 
@@ -66,9 +67,11 @@ public:
     void SetCompletedCallback(std::function<void()> callback);
 
     // 后台任务栈在 PSRAM：NVS/flash 访问会关闭 cache，必须交给内部 RAM 栈的任务执行。
-    // 与 OtaUpdateService 相同，由 main 循环所在的常驻任务泵出。
-    void SetInternalWorkTask(TaskHandle_t task) { internal_work_task_ = task; }
-    void PumpInternalStackWork();
+    // 与 OtaUpdateService 相同，由 main 循环所在的常驻任务泵出；未绑定时交接失败，不在
+    // PSRAM 栈上原地执行。
+    void SetInternalWorkTask(TaskHandle_t task) { internal_work_.Bind(task); }
+    // 只能在绑定的任务上调用；至多执行一项，返回是否执行。
+    bool PumpInternalStackWork() { return internal_work_.Pump(); }
 
 private:
     enum class Job { kDiscover, kConnect };
@@ -77,9 +80,10 @@ private:
     void RunDiscover();
     void RunConnect(const DiscoveredRodakServer& server);
     void Publish(LanOnboardingPhase phase, std::string message = {});
+    // Caller holds mutex_ and has checked the generation.
+    void PublishLocked(LanOnboardingPhase phase, std::string message);
     void RecordFailure(const std::string& message);
     bool Cancelled() const;
-    void RunWithInternalStack(const std::function<void()>& work);
 
     DeviceCloudConfigService& cloud_;
     mutable std::mutex mutex_;
@@ -93,10 +97,7 @@ private:
     int consecutive_failures_ = 0;
     TaskRetirementOwner retirement_owner_;
     TaskRetirementTicket retirement_;
-    TaskHandle_t internal_work_task_ = nullptr;
-    std::mutex internal_work_mutex_;
-    const std::function<void()>* internal_work_ = nullptr;
-    TaskHandle_t internal_work_waiter_ = nullptr;
+    SingleSubmitterWorkSlot internal_work_;
 };
 
 }  // namespace rodakos
