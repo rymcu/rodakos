@@ -27,7 +27,7 @@ configure step in `CMakeLists.txt` fails if:
 - A shared or wrapped suite no longer resolves `tests/<suite>/fakes` as its first include path.
 - A wrapped suite's `--wrap` set differs from the expected set below (a missing wrapper fails on
   `__real_*`; a leaked one has no `__wrap_*`).
-- Any target, including `lvgl`, is not C99.
+- The `C_STANDARD` of `lvgl` or of any UI test executable target is not 99.
 
 Expected wrappers for the wrapped suites:
 
