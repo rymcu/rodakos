@@ -15,7 +15,6 @@
 #include "settings.h"
 
 #include <esp_app_desc.h>
-#include <esp_lvgl_port.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -87,43 +86,61 @@ std::string TimeZoneLabel(const std::string& tz) {
 struct CloudSummaryPayload {
     std::shared_ptr<SettingsCloudRefreshGuard> guard;
     rodakos::DeviceCloudConfigService* service = nullptr;
+    // Lives for the whole boot, unlike the SettingsApp that started the read.
+    PhoneUi* ui = nullptr;
+    uint32_t request = 0;
     SettingsCloudSummary summary = SettingsCloudSummary::kUnknown;
 };
 
+// Only the request that is actually in flight may end it; anything else is a stale completion.
+bool FinishCloudSummaryRequest(SettingsCloudRefreshGuard& guard, uint32_t request) {
+    return guard.summary_request.compare_exchange_strong(request, 0);
+}
+
+// A frame of its own so the config is destroyed before the task deletes itself:
+// vTaskDelete(nullptr) never returns, so locals of the task function are never destroyed.
+SettingsCloudSummary ReadCloudSummary(rodakos::DeviceCloudConfigService& service) {
+    auto config = std::unique_ptr<rodakos::DeviceCloudConfig>(new (std::nothrow) rodakos::DeviceCloudConfig);
+    if (config == nullptr) return SettingsCloudSummary::kUnknown;
+    service.Load(*config);
+    const bool bound = config->aiot_registered && config->aiot_activated && !config->unbind_pending;
+    const auto diagnostic = service.diagnostic();
+    const bool pairing = config->has_pairing_request &&
+        rodakos::ClassifyDevicePairingStatus(config->pairing_status) ==
+            rodakos::DevicePairingStatus::kPending;
+    if (config->server_trust_error || config->unbind_pending) return SettingsCloudSummary::kAttention;
+    if (bound) {
+        return diagnostic == rodakos::CloudDiagnosticCode::kReady ||
+                       diagnostic == rodakos::CloudDiagnosticCode::kRefreshing
+                   ? SettingsCloudSummary::kBound
+                   : SettingsCloudSummary::kAttention;
+    }
+    return pairing ? SettingsCloudSummary::kPairing : SettingsCloudSummary::kUnbound;
+}
+
 void CloudSummaryDelivered(void* user_data) {
-    auto* payload = static_cast<CloudSummaryPayload*>(user_data);
-    SettingsApp* app = payload->guard ? payload->guard->app.load() : nullptr;
+    std::unique_ptr<CloudSummaryPayload> payload(static_cast<CloudSummaryPayload*>(user_data));
+    if (!FinishCloudSummaryRequest(*payload->guard, payload->request)) return;
+    SettingsApp* app = payload->guard->app.load();
     if (app != nullptr) app->OnCloudSummaryReady(payload->summary);
+}
+
+bool QueueCloudSummary(CloudSummaryPayload* payload) {
+    if (payload->ui == nullptr) return false;
+    PhoneUiLock lock(*payload->ui);
+    return lock.locked() && lv_async_call(CloudSummaryDelivered, payload) == LV_RESULT_OK;
+}
+
+void PostCloudSummary(CloudSummaryPayload* payload) {
+    if (payload->service != nullptr) payload->summary = ReadCloudSummary(*payload->service);
+    if (QueueCloudSummary(payload)) return;
+    // A lost completion must not leave the row refresh blocked for the rest of this Settings session.
+    FinishCloudSummaryRequest(*payload->guard, payload->request);
     delete payload;
 }
 
 void CloudSummaryTask(void* arg) {
-    auto* payload = static_cast<CloudSummaryPayload*>(arg);
-    auto config = std::unique_ptr<rodakos::DeviceCloudConfig>(new (std::nothrow) rodakos::DeviceCloudConfig);
-    if (config != nullptr && payload->service != nullptr) {
-        payload->service->Load(*config);
-        const bool bound = config->aiot_registered && config->aiot_activated && !config->unbind_pending;
-        const auto diagnostic = payload->service->diagnostic();
-        const bool pairing = config->has_pairing_request &&
-            rodakos::ClassifyDevicePairingStatus(config->pairing_status) ==
-                rodakos::DevicePairingStatus::kPending;
-        if (config->server_trust_error || config->unbind_pending) {
-            payload->summary = SettingsCloudSummary::kAttention;
-        } else if (bound) {
-            payload->summary = diagnostic == rodakos::CloudDiagnosticCode::kReady ||
-                                       diagnostic == rodakos::CloudDiagnosticCode::kRefreshing
-                                   ? SettingsCloudSummary::kBound
-                                   : SettingsCloudSummary::kAttention;
-        } else {
-            payload->summary = pairing ? SettingsCloudSummary::kPairing : SettingsCloudSummary::kUnbound;
-        }
-    }
-    bool queued = false;
-    if (lvgl_port_lock(1000)) {
-        queued = lv_async_call(CloudSummaryDelivered, payload) == LV_RESULT_OK;
-        lvgl_port_unlock();
-    }
-    if (!queued) delete payload;
+    PostCloudSummary(static_cast<CloudSummaryPayload*>(arg));
     vTaskDelete(nullptr);
 }
 
@@ -296,22 +313,8 @@ void SettingsApp::UpdateMainPageStatus() {
     if (home_time_zone_value_ != nullptr) {
         lv_label_set_text(home_time_zone_value_, home_time_zone_label_.c_str());
     }
-    OnCloudSummaryReady(home_cloud_summary_);
-
-    // Refresh the NVS-backed values off the LVGL thread; results arrive via lv_async_call.
-    auto* device_cloud = context_->services().device_cloud();
-    if (device_cloud != nullptr && cloud_refresh_guard_ && !home_cloud_summary_pending_) {
-        auto* payload = new (std::nothrow) CloudSummaryPayload;
-        if (payload != nullptr) {
-            payload->guard = cloud_refresh_guard_;
-            payload->service = device_cloud;
-            home_cloud_summary_pending_ = true;
-            if (xTaskCreate(CloudSummaryTask, "settings_sum", 4096, payload, 2, nullptr) != pdPASS) {
-                home_cloud_summary_pending_ = false;
-                delete payload;
-            }
-        }
-    }
+    PaintCloudSummary();
+    StartCloudSummaryRefresh();
     if (home_time_zone_label_.empty()) {
         // One NVS read per Settings session; the Date & Time page refreshes the cache on save.
         home_time_zone_label_ = TimeZoneLabel(TimeServiceLoadTimeZone());
@@ -321,13 +324,40 @@ void SettingsApp::UpdateMainPageStatus() {
     }
 }
 
+// Refreshes the NVS-backed value off the LVGL thread; the result arrives via lv_async_call.
+void SettingsApp::StartCloudSummaryRefresh() {
+    auto* device_cloud = context_ != nullptr ? context_->services().device_cloud() : nullptr;
+    if (device_cloud == nullptr || ui_ == nullptr || !cloud_refresh_guard_ ||
+        cloud_refresh_guard_->summary_request.load() != 0) {
+        return;
+    }
+    auto* payload = new (std::nothrow) CloudSummaryPayload;
+    if (payload == nullptr) return;
+    uint32_t request = cloud_refresh_guard_->summary_last_request.load() + 1;
+    if (request == 0) request = 1;
+    cloud_refresh_guard_->summary_last_request.store(request);
+    payload->guard = cloud_refresh_guard_;
+    payload->service = device_cloud;
+    payload->ui = ui_;
+    payload->request = request;
+    // Only this thread starts a request, and a worker only clears its own, so the slot is idle here.
+    cloud_refresh_guard_->summary_request.store(request);
+    if (xTaskCreate(CloudSummaryTask, "settings_sum", 4096, payload, 2, nullptr) != pdPASS) {
+        FinishCloudSummaryRequest(*cloud_refresh_guard_, request);
+        delete payload;
+    }
+}
+
 void SettingsApp::OnCloudSummaryReady(SettingsCloudSummary summary) {
-    home_cloud_summary_pending_ = false;
     home_cloud_summary_ = summary;
+    PaintCloudSummary();
+}
+
+void SettingsApp::PaintCloudSummary() {
     if (home_cloud_value_ == nullptr) return;
     const char* text = "";
     lv_color_t color = rodakos_theme_text_secondary();
-    switch (summary) {
+    switch (home_cloud_summary_) {
         case SettingsCloudSummary::kUnknown: text = ""; break;
         case SettingsCloudSummary::kUnbound: text = "未连接"; break;
         case SettingsCloudSummary::kPairing: text = "配对中"; color = rodakos_theme_warning(); break;

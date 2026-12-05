@@ -17,6 +17,8 @@ add_executable(assistant_ui_tests
     "${RODAKOS_ROOT}/main/apps/assistant/assistant_app.cc"
     "${RODAKOS_ROOT}/main/apps/settings/settings_app.cc"
     "${RODAKOS_ROOT}/main/apps/settings/settings_app_internal.cc"
+    "${RODAKOS_ROOT}/main/apps/settings/settings_main_page.cc"
+    "${RODAKOS_ROOT}/main/apps/settings/settings_usb_disk.cc"
     "${RODAKOS_ROOT}/main/phone_ui/rodakos_list.cc"
     "${RODAKOS_ROOT}/main/apps/settings/settings_device_cloud_page.cc"
     "${RODAKOS_ROOT}/main/apps/settings/device_cloud_page_model.cc"
