@@ -11,6 +11,7 @@
 #include <esp_mac.h>
 #include <esp_timer.h>
 #include <freertos/idf_additions.h>
+#include <lwip/api.h>
 
 #include <algorithm>
 #include <inttypes.h>
@@ -665,6 +666,17 @@ void RodakRealtimeVoiceTransport::CleanupTaskEntry(void* arg) {
     auto* owner = static_cast<RodakRealtimeVoiceTransport*>(arg);
     if (owner != nullptr) {
         owner->CleanupDetachedClient();
+#if LWIP_NETCONN_SEM_PER_THREAD
+#ifndef LWIP_NETCONN_THREAD_SEM_FREE
+#error "LWIP_NETCONN_THREAD_SEM_FREE is required to release the cleanup worker's LwIP semaphore"
+#endif
+        // Closing the socket registered a per-thread semaphore in this task's TLS. The suspended
+        // task holds it until a waiter deletes it, so free it here, before finished is
+        // published. On ESP-IDF 6.0.2 the macro is sys_thread_sem_deinit(): it frees only a
+        // registered semaphore and allocates nothing. Only this task may call it; the inline
+        // fallback in WaitForAudioChannelClosed() runs on a caller whose semaphore stays in use.
+        LWIP_NETCONN_THREAD_SEM_FREE();
+#endif
         ESP_LOGI(TAG, "Websocket cleanup stack minimum free: %u bytes",
                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
         if (owner->mutex_ != nullptr) {
@@ -748,6 +760,12 @@ void RodakRealtimeVoiceTransport::WaitForAudioChannelClosed() {
             }
 
             xSemaphoreTake(mutex_, portMAX_DELAY);
+            if (cleanup_task_ != nullptr && cleanup_task_ == xTaskGetCurrentTaskHandle()) {
+                // The worker cannot wait for its own suspension or delete itself.
+                xSemaphoreGive(mutex_);
+                ESP_LOGW(TAG, "Voice websocket cleanup worker cannot wait for itself");
+                return;
+            }
             if (cleanup_inline_required_) {
                 cleanup_inline_required_ = false;
                 cleanup_inline = true;

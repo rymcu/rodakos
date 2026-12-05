@@ -10,6 +10,7 @@
 #include <new>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -519,4 +520,257 @@ RODAK_TEST("Real transport drops a message whose later append cannot allocate an
     RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kTurnAccepted),2U);
     RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kError),0U);
     RODAK_CHECK_EQ(large_blocks::Live(),baseline);
+}
+
+namespace {
+using prepare_host::GcEvent;
+using prepare_host::Worker;
+prepare_host::SocketOptions ThreadWorker(bool gated=false,bool finishes_first=false,bool lwip=true) {
+    prepare_host::SocketOptions options;
+    options.worker=Worker::kThread; options.worker_gated=gated;
+    options.worker_finishes_first=finishes_first; options.cleanup_uses_lwip=lwip;
+    return options;
+}
+// The single worker that has suspended so far.
+void* SuspendedWorker() {
+    void* worker=nullptr; unsigned count=0;
+    for(const auto& event:prepare_host::GcTrace()) {
+        if(event.kind==GcEvent::kSuspend) { worker=event.task; ++count; }
+    }
+    RODAK_CHECK_EQ(count,1U);
+    RODAK_CHECK(worker!=nullptr && worker!=prepare_host::MainTask());
+    return worker;
+}
+size_t CountKind(GcEvent::Kind kind) {
+    size_t count=0;
+    for(const auto& event:prepare_host::GcTrace()) count+=event.kind==kind;
+    return count;
+}
+// The worker reads the detached client, registers LwIP while stopping it, publishes the cleared
+// client, frees its own semaphore, and only then publishes finished and suspends.
+std::vector<GcEvent> WithoutMutexTakes(std::vector<GcEvent> trace) {
+    trace.erase(std::remove_if(trace.begin(),trace.end(),
+        [](const GcEvent& event) { return event.kind==GcEvent::kMutexTake; }),trace.end());
+    return trace;
+}
+void CheckWorkerOrder(void* worker,bool deleted) {
+    std::vector<GcEvent> expected={{GcEvent::kMutexTake,worker},{GcEvent::kSemInit,worker},
+        {GcEvent::kMutexTake,worker},{GcEvent::kSemFree,worker},{GcEvent::kMutexTake,worker},
+        {GcEvent::kSuspend,worker}};
+    if(deleted) expected.push_back({GcEvent::kDelete,worker});
+    RODAK_CHECK(prepare_host::GcTraceOf(worker)==expected);
+}
+template<typename Predicate> bool Eventually(Predicate predicate) {
+    for(int spin=0;spin<200000;++spin) {
+        if(predicate()) return true;
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    return predicate();
+}
+void CheckClean(SocketFixture& f) {
+    RODAK_CHECK_EQ(prepare_host::LiveWorkers(),0U);
+    RODAK_CHECK_EQ(prepare_host::LiveClients(),0U);
+    RODAK_CHECK_FALSE(f.transport->IsAudioChannelOpen());
+}
+}
+
+RODAK_TEST("GC worker frees its own LwIP semaphore before finished and suspend, then a waiter deletes it") {
+    SocketFixture f(ThreadWorker(false,true));
+    RODAK_CHECK(f.Open());
+    f.transport->CloseAudioChannel();
+    // The worker has already completed and suspended; nothing has deleted it yet.
+    void* worker=SuspendedWorker();
+    RODAK_CHECK_EQ(prepare_host::LiveWorkers(),1U);
+    RODAK_CHECK_FALSE(prepare_host::SemRegistered(worker));
+    CheckWorkerOrder(worker,false);
+    f.transport->WaitForAudioChannelClosed();
+    CheckWorkerOrder(worker,true);
+    const auto gc=prepare_host::Gc();
+    RODAK_CHECK_EQ(gc.created,1U); RODAK_CHECK_EQ(gc.deleted,1U);
+    RODAK_CHECK_EQ(gc.sem_inits,1U); RODAK_CHECK_EQ(gc.sem_frees,1U);
+    RODAK_CHECK_EQ(gc.sem_deinit_calls,1U); RODAK_CHECK_EQ(gc.freed_by_delete,0U);
+    // The business task never touched LwIP TLS.
+    RODAK_CHECK_FALSE(prepare_host::SemRegistered(prepare_host::MainTask()));
+    CheckClean(f);
+    // The channel reopens after the asynchronous cleanup.
+    RODAK_CHECK(f.transport->OpenAudioChannel());
+    RODAK_CHECK(f.transport->IsAudioChannelOpen());
+}
+
+RODAK_TEST("GC worker that registered no LwIP semaphore frees nothing and allocates nothing") {
+    SocketFixture f(ThreadWorker(false,true,false));
+    RODAK_CHECK(f.Open());
+    f.transport->CloseAudioChannel();
+    f.transport->WaitForAudioChannelClosed();
+    const auto gc=prepare_host::Gc();
+    RODAK_CHECK_EQ(gc.created,1U); RODAK_CHECK_EQ(gc.deleted,1U);
+    RODAK_CHECK_EQ(gc.sem_deinit_calls,1U);
+    RODAK_CHECK_EQ(gc.sem_inits,0U); RODAK_CHECK_EQ(gc.sem_frees,0U); RODAK_CHECK_EQ(gc.freed_by_delete,0U);
+    CheckClean(f);
+}
+
+RODAK_TEST("Failed GC worker creation cleans up inline on the waiter without touching its LwIP TLS") {
+    SocketFixture f;
+    RODAK_CHECK(f.Open());
+    void* const waiter=reinterpret_cast<void*>(0x7001);
+    unsigned clients_after_close=0;
+    std::thread business([&] {
+        prepare_host::TaskIdentity identity(waiter);
+        f.transport->CloseAudioChannel();
+        clients_after_close=prepare_host::LiveClients();
+        f.transport->WaitForAudioChannelClosed();
+    });
+    business.join();
+    RODAK_CHECK_EQ(clients_after_close,1U);
+    const auto gc=prepare_host::Gc();
+    RODAK_CHECK_EQ(gc.created,0U); RODAK_CHECK_EQ(gc.deleted,0U);
+    // The waiter's stop registered its semaphore, and it stays registered for the waiter's own use.
+    RODAK_CHECK_EQ(gc.sem_inits,1U); RODAK_CHECK(prepare_host::SemRegistered(waiter));
+    RODAK_CHECK_EQ(gc.sem_deinit_calls,0U); RODAK_CHECK_EQ(gc.sem_frees,0U);
+    RODAK_CHECK_EQ(CountKind(GcEvent::kSuspend),0U);
+    CheckClean(f);
+    RODAK_CHECK(f.transport->OpenAudioChannel());
+}
+
+RODAK_TEST("Two waiters on a running GC worker delete it exactly once") {
+    SocketFixture f(ThreadWorker(true));
+    RODAK_CHECK(f.Open());
+    f.transport->CloseAudioChannel();
+    RODAK_CHECK_EQ(prepare_host::LiveWorkers(),1U);
+    std::atomic<unsigned> returned{0};
+    std::vector<std::thread> waiters;
+    for(uintptr_t id:{0x7101,0x7102}) {
+        waiters.emplace_back([&,id] {
+            prepare_host::TaskIdentity identity(reinterpret_cast<void*>(id));
+            f.transport->WaitForAudioChannelClosed();
+            returned.fetch_add(1);
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    RODAK_CHECK_EQ(returned.load(),0U);
+    prepare_host::ReleaseWorkers();
+    for(auto& waiter:waiters) waiter.join();
+    RODAK_CHECK_EQ(returned.load(),2U);
+    void* worker=SuspendedWorker();
+    CheckWorkerOrder(worker,true);
+    const auto gc=prepare_host::Gc();
+    RODAK_CHECK_EQ(gc.created,1U); RODAK_CHECK_EQ(gc.deleted,1U);
+    RODAK_CHECK_EQ(gc.sem_frees,1U); RODAK_CHECK_EQ(gc.freed_by_delete,0U);
+    RODAK_CHECK_FALSE(prepare_host::SemRegistered(reinterpret_cast<void*>(0x7101)));
+    RODAK_CHECK_FALSE(prepare_host::SemRegistered(reinterpret_cast<void*>(0x7102)));
+    CheckClean(f);
+}
+
+RODAK_TEST("Two waiters after failed GC worker creation run the inline cleanup exactly once") {
+    SocketFixture f;
+    RODAK_CHECK(f.Open());
+    f.transport->CloseAudioChannel();
+    std::vector<std::thread> waiters;
+    for(uintptr_t id:{0x7201,0x7202}) {
+        waiters.emplace_back([&,id] {
+            prepare_host::TaskIdentity identity(reinterpret_cast<void*>(id));
+            f.transport->WaitForAudioChannelClosed();
+        });
+    }
+    for(auto& waiter:waiters) waiter.join();
+    // A second stop/destroy of the detached client would abort in the fake client registry.
+    const auto gc=prepare_host::Gc();
+    RODAK_CHECK_EQ(gc.sem_inits,1U); RODAK_CHECK_EQ(gc.sem_deinit_calls,0U);
+    RODAK_CHECK(prepare_host::SemRegistered(reinterpret_cast<void*>(0x7201)) !=
+                prepare_host::SemRegistered(reinterpret_cast<void*>(0x7202)));
+    CheckClean(f);
+}
+
+RODAK_TEST("Transport destruction waits for a running GC worker and deletes it") {
+    SocketFixture f(ThreadWorker(true));
+    RODAK_CHECK(f.Open());
+    f.transport->CloseAudioChannel();
+    std::atomic<bool> destroyed{false};
+    std::thread owner([&] { f.transport.reset(); destroyed.store(true); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    RODAK_CHECK_FALSE(destroyed.load());
+    RODAK_CHECK_EQ(prepare_host::LiveWorkers(),1U);
+    prepare_host::ReleaseWorkers();
+    owner.join();
+    RODAK_CHECK(destroyed.load());
+    CheckWorkerOrder(SuspendedWorker(),true);
+    const auto gc=prepare_host::Gc();
+    RODAK_CHECK_EQ(gc.created,1U); RODAK_CHECK_EQ(gc.deleted,1U); RODAK_CHECK_EQ(gc.sem_frees,1U);
+    RODAK_CHECK_EQ(prepare_host::LiveWorkers(),0U);
+    RODAK_CHECK_EQ(prepare_host::LiveClients(),0U);
+    RODAK_CHECK_EQ(prepare_host::LiveSemaphores(),0U);
+}
+
+RODAK_TEST("Transport destruction deletes an already suspended GC worker") {
+    SocketFixture f(ThreadWorker(false,true));
+    RODAK_CHECK(f.Open());
+    f.transport->CloseAudioChannel();
+    RODAK_CHECK_EQ(prepare_host::LiveWorkers(),1U);
+    f.transport.reset();
+    CheckWorkerOrder(SuspendedWorker(),true);
+    RODAK_CHECK_EQ(prepare_host::Gc().deleted,1U);
+    RODAK_CHECK_EQ(prepare_host::LiveWorkers(),0U);
+    RODAK_CHECK_EQ(prepare_host::LiveSemaphores(),0U);
+}
+
+RODAK_TEST("A GC worker that waits on its own transport returns instead of waiting for itself") {
+    SocketFixture f(ThreadWorker(true));
+    RODAK_CHECK(f.Open());
+    std::atomic<bool> self_returned{false};
+    prepare_host::during_worker_stop=[&] {
+        f.transport->WaitForAudioChannelClosed();
+        self_returned.store(true);
+    };
+    f.transport->CloseAudioChannel();
+    prepare_host::ReleaseWorkers();
+    RODAK_CHECK(Eventually([] { return CountKind(GcEvent::kSuspend)==1; }));
+    RODAK_CHECK(self_returned.load());
+    // The self-call neither deleted the worker nor freed anything on its behalf.
+    void* worker=SuspendedWorker();
+    RODAK_CHECK_EQ(prepare_host::Gc().deleted,0U);
+    f.transport->WaitForAudioChannelClosed();
+    const std::vector<GcEvent> expected={{GcEvent::kSemInit,worker},{GcEvent::kSemFree,worker},
+        {GcEvent::kSuspend,worker},{GcEvent::kDelete,worker}};
+    RODAK_CHECK(WithoutMutexTakes(prepare_host::GcTraceOf(worker))==expected);
+    RODAK_CHECK_EQ(prepare_host::Gc().sem_frees,1U);
+    CheckClean(f);
+}
+
+RODAK_TEST("GC worker LwIP release precedes the finished state any waiter can observe") {
+    SocketFixture f(ThreadWorker(true));
+    RODAK_CHECK(f.Open());
+    std::atomic<bool> pending_at_free{false};
+    void* worker=nullptr;
+    prepare_host::before_sem_free=[&] {
+        worker=prepare_host::CurrentTask();
+        // Freeing runs on the worker while the cleanup is still unfinished for every waiter.
+        pending_at_free.store(prepare_host::LiveWorkers()==1 && CountKind(GcEvent::kSuspend)==0 &&
+                              prepare_host::SemRegistered(worker));
+    };
+    f.transport->CloseAudioChannel();
+    prepare_host::ReleaseWorkers();
+    f.transport->WaitForAudioChannelClosed();
+    RODAK_CHECK(pending_at_free.load());
+    RODAK_CHECK(worker==SuspendedWorker());
+    CheckClean(f);
+}
+
+RODAK_TEST("Repeated open and close with concurrent GC workers releases every worker and semaphore") {
+    SocketFixture f(ThreadWorker());
+    RODAK_CHECK(f.transport->PrepareInteraction());
+    constexpr unsigned kRounds=16;
+    for(unsigned round=0;round<kRounds;++round) {
+        RODAK_CHECK(f.transport->OpenAudioChannel());
+        f.transport->CloseAudioChannel();
+    }
+    f.transport->WaitForAudioChannelClosed();
+    const auto gc=prepare_host::Gc();
+    RODAK_CHECK_EQ(gc.created,kRounds); RODAK_CHECK_EQ(gc.deleted,kRounds);
+    RODAK_CHECK_EQ(gc.sem_inits,kRounds); RODAK_CHECK_EQ(gc.sem_frees,kRounds);
+    RODAK_CHECK_EQ(gc.freed_by_delete,0U);
+    RODAK_CHECK_FALSE(prepare_host::SemRegistered(prepare_host::MainTask()));
+    for(const auto& event:prepare_host::GcTrace()) {
+        RODAK_CHECK(event.task!=prepare_host::MainTask());
+    }
+    CheckClean(f);
 }
