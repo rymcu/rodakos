@@ -27,7 +27,7 @@ returns to the caller, a normal launch still returns to the Settings list, and d
 cancels the deferred return. A host-only linker wrapper rejects one `lv_async_call` without
 changing the production LVGL implementation. The suite writes `assistant-*.ppm` screenshots.
 
-The 13 Settings main page and USB disk cases cover the 连接服务 row summary and the SD card probe.
+The 14 Settings main page and USB disk cases cover the 连接服务 row summary and the SD card probe.
 For the summary, they check four things:
 - The worker frees its `DeviceCloudConfig` before the task deletes itself.
 - A redraw of the cached value never ends the read in flight.
@@ -55,6 +55,9 @@ things:
   old SP is still live, a reaper period off that core reads `eSuspended`, yet deletes nothing and
   starts no second 4 KiB stack; a delete in that window hits the fake's guard. The next period on
   the worker's core proves the old SP is gone, deletes the task and starts the newest waiter.
+- The slot holds the dialog's owner in place, so it has no destructor and no exit registration.
+  When the slot gives up its owner after a cancel, a delivery or a rejected `lv_async_call`, that
+  last reference drops while the slot lock is free. Afterwards the slot keeps no owner.
 
 The host `vTaskDelete(nullptr)` and `vTaskSuspend(nullptr)` leave through `longjmp` without
 unwinding, so an object left in a task function's frame leaks under LSan as it would on the device.

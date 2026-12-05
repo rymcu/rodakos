@@ -26,7 +26,15 @@ using TaskFunction_t = void (*)(void*);
 #endif
 
 // ESP-IDF declares the *WithCaps creators through FreeRTOS.h; the shared host fake has no caps.
-inline SemaphoreHandle_t xSemaphoreCreateMutexWithCaps(unsigned) { return xSemaphoreCreateMutex(); }
+// Only the USB probe slot creates one here, so tests can see whether its lock is held.
+namespace cloud_ui_test {
+inline std::atomic<SemaphoreHandle_t> caps_mutex{nullptr};
+}
+inline SemaphoreHandle_t xSemaphoreCreateMutexWithCaps(unsigned) {
+    const SemaphoreHandle_t mutex = xSemaphoreCreateMutex();
+    cloud_ui_test::caps_mutex = mutex;
+    return mutex;
+}
 
 namespace cloud_ui_test {
 // The test thread is the LVGL task, which production pins to CPU1.

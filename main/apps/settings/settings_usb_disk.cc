@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -53,6 +54,43 @@ constexpr BaseType_t kUsbSdProbeCoreId = 0;
 
 enum class UsbSdProbeWorker : uint8_t { kIdle, kRunning, kParked };
 
+using UsbSdProbeOwner = std::shared_ptr<SettingsCloudRefreshGuard>;
+
+// Holds at most one owner in place. A std::shared_ptr member would give the slot a destructor,
+// which the compiler registers through __cxa_atexit into the fixed internal-RAM exit table. The
+// owner is built on Put and destroyed on Take, so the cell never needs teardown. Slot lock held for
+// both; Take only moves the owner out, and the caller drops it after unlocking.
+class UsbSdProbeOwnerCell {
+public:
+    constexpr UsbSdProbeOwnerCell() = default;
+    UsbSdProbeOwnerCell(const UsbSdProbeOwnerCell&) = delete;
+    UsbSdProbeOwnerCell& operator=(const UsbSdProbeOwnerCell&) = delete;
+
+    // Returns the previous owner, if any, for the caller to release after unlocking.
+    UsbSdProbeOwner Put(UsbSdProbeOwner next) {
+        UsbSdProbeOwner previous = Take();
+        if (next) {
+            ::new (static_cast<void*>(storage_)) UsbSdProbeOwner(std::move(next));
+            engaged_ = true;
+        }
+        return previous;
+    }
+
+    UsbSdProbeOwner Take() {
+        if (!engaged_) return {};
+        UsbSdProbeOwner* held = std::launder(reinterpret_cast<UsbSdProbeOwner*>(storage_));
+        UsbSdProbeOwner taken = std::move(*held);
+        // Empty after the move, so this releases nothing.
+        held->~UsbSdProbeOwner();
+        engaged_ = false;
+        return taken;
+    }
+
+private:
+    alignas(UsbSdProbeOwner) unsigned char storage_[sizeof(UsbSdProbeOwner)]{};
+    bool engaged_ = false;
+};
+
 struct UsbSdProbeSlot {
     SemaphoreHandle_t mutex;
     UsbSdProbeWorker worker;
@@ -66,10 +104,12 @@ struct UsbSdProbeSlot {
     PhoneUi* ui;
     // Only a delivery for this generation may take |owner|.
     uint32_t owner_generation;
-    std::shared_ptr<SettingsCloudRefreshGuard> owner;
+    UsbSdProbeOwnerCell owner;
 };
 
-EXT_RAM_BSS_ATTR UsbSdProbeSlot g_usb_probe;
+// Constant-initialized and never torn down: no startup constructor and no exit registration.
+static_assert(std::is_trivially_destructible_v<UsbSdProbeSlot>);
+constinit EXT_RAM_BSS_ATTR UsbSdProbeSlot g_usb_probe{};
 
 // Each queued delivery carries its own generation and sample, so a late callback never reads or
 // consumes a newer dialog's result. The low bit holds the sample.
@@ -95,7 +135,7 @@ struct UsbSdProbeStart {
 
 // LVGL thread only, so the lazily created mutex exists before any worker can read it. Only tasks
 // take it, never an ISR or cache-disabled code, so it lives in PSRAM like the slot.
-bool BeginUsbSdProbe(std::shared_ptr<SettingsCloudRefreshGuard> owner, rodakos::FileService* files,
+bool BeginUsbSdProbe(UsbSdProbeOwner owner, rodakos::FileService* files,
                      PhoneUi* ui, UsbSdProbeStart& start) {
     if (g_usb_probe.mutex == nullptr) {
         g_usb_probe.mutex = xSemaphoreCreateMutexWithCaps(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -109,7 +149,7 @@ bool BeginUsbSdProbe(std::shared_ptr<SettingsCloudRefreshGuard> owner, rodakos::
     g_usb_probe.files = files;
     g_usb_probe.ui = ui;
     // The previous owner is released by the caller's copy after the lock is dropped.
-    std::swap(g_usb_probe.owner, owner);
+    owner = g_usb_probe.owner.Put(std::move(owner));
     g_usb_probe.owner_generation = generation;
     start.generation = generation;
     // A parked worker still holds its stack; the reaper starts the next one after freeing it.
@@ -120,13 +160,13 @@ bool BeginUsbSdProbe(std::shared_ptr<SettingsCloudRefreshGuard> owner, rodakos::
 
 void CancelUsbSdProbe(uint32_t generation, bool worker_not_started) {
     if (g_usb_probe.mutex == nullptr || generation == 0) return;
-    std::shared_ptr<SettingsCloudRefreshGuard> released;
+    UsbSdProbeOwner released;
     UsbSdProbeLock lock;
     if (worker_not_started) g_usb_probe.worker = UsbSdProbeWorker::kIdle;
     if (g_usb_probe.wanted == generation) g_usb_probe.wanted = 0;
     if (g_usb_probe.owner_generation != generation) return;
     g_usb_probe.owner_generation = 0;
-    std::swap(g_usb_probe.owner, released);
+    released = g_usb_probe.owner.Take();
 }
 
 bool TakeUsbSdProbe(uint32_t& generation, rodakos::FileService*& files, PhoneUi*& ui) {
@@ -149,12 +189,12 @@ bool PublishUsbSdProbe(uint32_t generation) {
     return true;
 }
 
-std::shared_ptr<SettingsCloudRefreshGuard> TakeUsbSdProbeOwner(uint32_t generation) {
-    std::shared_ptr<SettingsCloudRefreshGuard> owner;
+UsbSdProbeOwner TakeUsbSdProbeOwner(uint32_t generation) {
+    UsbSdProbeOwner owner;
     UsbSdProbeLock lock;
     if (generation != 0 && g_usb_probe.owner_generation == generation) {
         g_usb_probe.owner_generation = 0;
-        std::swap(g_usb_probe.owner, owner);
+        owner = g_usb_probe.owner.Take();
     }
     return owner;
 }

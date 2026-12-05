@@ -210,6 +210,34 @@ bool DeleteAborts(TaskHandle_t task) {
     if (pid < 0 || waitpid(pid, &status, 0) != pid) return false;
     return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
 }
+// True when another thread can take the USB probe slot's lock, so nobody holds it. A guard whose
+// last reference drops inside the slot lock sees it held. Callers keep other threads off the slot.
+bool UsbProbeLockFree() {
+    const SemaphoreHandle_t mutex = cloud_ui_test::caps_mutex.load();
+    if (mutex == nullptr) return false;
+    bool unlocked = false;
+    std::thread([&] {
+        if (mutex->mutex.try_lock()) {
+            unlocked = true;
+            mutex->mutex.unlock();
+        }
+    }).join();
+    return unlocked;
+}
+struct GuardReleases {
+    std::atomic<unsigned> released{0};
+    std::atomic<unsigned> under_slot_lock{0};
+};
+std::shared_ptr<SettingsCloudRefreshGuard> TrackedGuard(SettingsApp& app, GuardReleases& releases) {
+    std::shared_ptr<SettingsCloudRefreshGuard> guard(
+        new SettingsCloudRefreshGuard, [&releases](SettingsCloudRefreshGuard* released) {
+            if (!UsbProbeLockFree()) releases.under_slot_lock.fetch_add(1);
+            releases.released.fetch_add(1);
+            delete released;
+        });
+    guard->app.store(&app);
+    return guard;
+}
 constexpr const char* kSdChecking = "正在检查 SD 卡…";
 constexpr const char* kSdReady = "SD 卡：已插入";
 constexpr const char* kSdMissing = "未检测到 SD 卡，无法进入";
@@ -995,4 +1023,69 @@ RODAK_TEST("USB probe: a reaper on another core sees eSuspended while the worker
     RODAK_CHECK_FALSE(lv_obj_has_state(f.app.usb_disk_enter_button_, LV_STATE_DISABLED));
     RODAK_CHECK_EQ(f.app.usb_disk_probe_generation_, 0U);
     RODAK_CHECK_EQ(cloud_ui_test::LiveStacks("usb_sd_probe"), 0U);
+}
+
+RODAK_TEST("USB probe: the slot drops each dialog's owner outside its lock and keeps none afterwards") {
+    Fixture f;
+    const auto app_guard = f.app.cloud_refresh_guard_;
+    GuardReleases releases;
+    // The slot ends up with the only reference, so whatever it does with the owner is its last
+    // release, and the deleter reports whether the slot lock was held then.
+    const auto open = [&] {
+        f.app.cloud_refresh_guard_ = TrackedGuard(f.app, releases);
+        f.app.ShowUsbDiskDialog(); Pump();
+        f.app.cloud_refresh_guard_.reset();
+    };
+
+    // Cancelled before the worker runs.
+    open();
+    RODAK_CHECK_EQ(releases.released.load(), 0U);
+    f.app.CloseUsbDiskDialog();
+    RODAK_CHECK_EQ(releases.released.load(), 1U);
+    cloud_ui_test::RunTask("usb_sd_probe"); Pump();
+    RODAK_CHECK_EQ(cloud_ui_test::LiveStacks("usb_sd_probe"), 0U);
+
+    // Delivered: the queued callback takes the owner and releases it after reaching the dialog.
+    open();
+    cloud_ui_test::RunTask("usb_sd_probe");
+    RODAK_CHECK_EQ(releases.released.load(), 1U);
+    Pump();
+    RODAK_CHECK_EQ(releases.released.load(), 2U);
+    RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdReady);
+    f.app.CloseUsbDiskDialog(); Pump();
+
+    // Delivery rejected: the worker takes the owner back and releases it on its own thread.
+    open();
+    cloud_ui_test::reject_next_async_call = true;
+    cloud_ui_test::RunTask("usb_sd_probe");
+    RODAK_CHECK_EQ(releases.released.load(), 3U);
+    RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdChecking);
+    f.app.CloseUsbDiskDialog(); Pump();
+    RODAK_CHECK_EQ(releases.released.load(), 3U);
+
+    // Replaced: another Settings instance's dialog displaces an owner whose dialog never closed.
+    open();
+    {
+        auto other = std::make_unique<SettingsApp>();
+        RODAK_CHECK(other->OnCreate(f.context));
+        cloud_ui_test::RunTask("settings_sum"); Pump();
+        const auto other_guard = other->cloud_refresh_guard_;
+        other->cloud_refresh_guard_ = TrackedGuard(*other, releases);
+        other->ShowUsbDiskDialog(); Pump();
+        other->cloud_refresh_guard_.reset();
+        RODAK_CHECK_EQ(releases.released.load(), 4U);
+        cloud_ui_test::RunTask("usb_sd_probe"); Pump();
+        RODAK_CHECK_EQ(releases.released.load(), 5U);
+        RODAK_CHECK_EQ(Text(other->usb_disk_sd_label_), kSdReady);
+        RODAK_CHECK_EQ(Text(f.app.usb_disk_sd_label_), kSdChecking);
+        other->cloud_refresh_guard_ = other_guard;
+        other->OnDestroy();
+    }
+    f.app.CloseUsbDiskDialog(); Pump();
+
+    RODAK_CHECK_EQ(releases.released.load(), 5U);
+    RODAK_CHECK_EQ(releases.under_slot_lock.load(), 0U);
+    RODAK_CHECK_EQ(cloud_ui_test::LiveStacks("usb_sd_probe"), 0U);
+    RODAK_CHECK_EQ(cloud_ui_test::MaxLiveStacks("usb_sd_probe"), 1U);
+    f.app.cloud_refresh_guard_ = app_guard;
 }
