@@ -61,6 +61,12 @@ void OnNextSendReturn(std::function<void()> callback);
 void SetOpenResult(int result);
 void SetDefaultImplAvailable(bool available);
 void SetConnectionResult(int result);
+// Like the locked ESP32-S3 libpeer_default.a, esp_peer_new_connection reports NEW_CONNECTION
+// through on_state before it returns, then still writes the native peer.
+void SetNewConnectionState(bool enabled);
+bool InsideNewConnection();
+// True when the peer was closed before esp_peer_new_connection returned to its caller.
+bool ClosedInsideNewConnection();
 void SetTaskCreationAllowed(bool allowed);
 void AdvanceTimeUs(int64_t delta);
 // Drops the real-time component of esp_timer_get_time, so only AdvanceTimeUs and SDK cost

@@ -64,7 +64,22 @@ Stop/重启后，旧 Start 的期限不作用于新 Start。晚到用例先让 f
 期限、video 打开不清除期限、video 打开忽略已撤销 lease、终态回调回到服务锁内），共 11 个，
 每个必须在指定断言失败。
 
-除原 5 个显示源码负变体（3C1 后为 11 个）外，`run_peer_config_negative.py` 为两个真实 TU 分别移除显式容量、
+3C1 收口为启动代占位再加 4 项，共 79 项。锁定的 ESP32-S3 `libpeer_default.a` 在
+`esp_peer_new_connection()` 内同步发出 `NEW_CONNECTION`，回调返回后仍写 native peer。
+`SetNewConnectionState(true)` 让宿主 fake 按同样顺序调用 `on_state`，并记录 SDK 返回前 peer
+是否已被关闭。首次 Start 无票据；第二次 Start 前上一代已经 Stop、删除并回收，`peer_retirement_`
+仍存旧票据。两例都在 `NEW_CONNECTION` 回调内调用 `Stop()`，要求：该 Stop 立即返回、peer 未关闭、
+无终态、观测为 unsettled；Start 返回 false，且 SDK 返回后才关闭 peer 并在锁外发布一次 `CLOSED`。
+终态回调在启动线程内暂停，回调内自身 Stop 正常返回、自身重启被拒；另一线程此时完成
+`IsRunning`、`HandleRemoteMessage` 和被拒绝的替代 `Start`，并发外部 `Stop` 直到回调返回才返回，
+Start 也尚未返回。结束后观测为 idle，未创建 peer task，第二例的已删除计数不变，采集、JPEG、
+lease、期限与 pending 缓冲全部释放，随后普通会话能正常开通和停止。第三例让 SDK 在记录取消后
+返回失败，走同一清理与终态路径。第四例无取消时 `NEW_CONNECTION` 只透传，会话正常运行与停止。
+`run_negative.py` 再追加 7 个变体，共 18 个：重入 Stop 忽略启动占位（首次与第二次各一）、
+SDK 返回后不处理取消、在服务锁内执行延后清理、SDK 失败时丢失取消、外部 Stop 不等待启动代、
+替代 Start 忽略启动占位。
+
+除原 5 个显示源码负变体（3C1 后为 18 个）外，`run_peer_config_negative.py` 为两个真实 TU 分别移除显式容量、
 移除信令采样，共 4 个负变体；每个必须完整编译并在指定断言失败。构建失败、超时、崩溃及
 sanitizer 报错均不算检出。每种构建的 3 CTest 分开记录 55 个正向、5 个既有负控、4 个新负控。
 

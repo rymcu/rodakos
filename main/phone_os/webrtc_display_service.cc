@@ -120,9 +120,11 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
     }
 
     std::unique_lock<std::recursive_mutex> lock(mutex_);
-    if (closing_ || running_ || peer_task_ != nullptr) {
+    if (closing_ || running_ || peer_task_ != nullptr || start_owner_ != nullptr) {
         return false;
     }
+    start_owner_ = xTaskGetCurrentTaskHandle();
+    ++start_generation_;
     MarkLifecycleUnsettled();
 
     Config normalized = config;
@@ -175,6 +177,7 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
         control_callback_ = {};
         control_acks_->Close();
         config_.stream_lease.reset();
+        start_owner_ = nullptr;
         PublishCommittedLifecycle();
         return false;
     }
@@ -209,6 +212,7 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
         control_acks_->Close();
         peer_ = nullptr;
         config_.stream_lease.reset();
+        start_owner_ = nullptr;
         PublishCommittedLifecycle();
         return false;
     }
@@ -230,6 +234,7 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
         peer_ = nullptr;
         config_.stream_lease.reset();
         peer_resources_.Log(TAG, "start-failed-cleanup", open_ret);
+        start_owner_ = nullptr;
         PublishCommittedLifecycle();
         return false;
     }
@@ -237,6 +242,15 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
     running_ = true;
     connect_deadline_us_ = esp_timer_get_time() + static_cast<int64_t>(kConnectTimeoutMs) * 1000;
     const int connection_ret = esp_peer_new_connection(peer_);
+    if (stop_requested_) {
+        // A callback inside esp_peer_new_connection stopped this Start. The SDK has returned, so
+        // the peer may close now. The placeholder still refuses a replacement Start and keeps an
+        // external Stop waiting until the terminal callback, sent with no lock held, returns.
+        ESP_LOGW(TAG, "Start cancelled inside esp_peer_new_connection: %d", connection_ret);
+        lock.unlock();
+        FinishStop();
+        return false;
+    }
     if (connection_ret != ESP_PEER_ERR_NONE) {
         ESP_LOGE(TAG, "esp_peer_new_connection failed: %d", connection_ret);
         running_ = false;
@@ -250,6 +264,7 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
         control_acks_->Close();
         config_.stream_lease.reset();
         peer_resources_.Log(TAG, "start-failed-cleanup", connection_ret);
+        start_owner_ = nullptr;
         PublishCommittedLifecycle();
         return false;
     }
@@ -283,11 +298,13 @@ bool WebRtcDisplayService::Start(const Config& config, SignalingCallback on_sign
         control_acks_->Close();
         config_.stream_lease.reset();
         peer_resources_.Log(TAG, "start-failed-cleanup", ESP_PEER_ERR_NO_MEM);
+        start_owner_ = nullptr;
         PublishCommittedLifecycle();
         return false;
     }
     peer_task_ = created_peer_task;
     peer_task_ready_ = true;
+    start_owner_ = nullptr;
     PublishTaskRetirement(peer_retirement_, created_peer_task);
 
     if (!display_service_->StartJpegStream(
@@ -308,8 +325,7 @@ void WebRtcDisplayService::Stop() {
     TaskRetirementTicket retirement;
     bool needs_cleanup = false;
     {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
-        retirement = peer_retirement_;
+        std::unique_lock<std::recursive_mutex> lock(mutex_);
         needs_cleanup = running_ || peer_ != nullptr;
         if (needs_cleanup && !stop_requested_) {
             terminal_state_ = ESP_PEER_STATE_CLOSED;
@@ -320,6 +336,21 @@ void WebRtcDisplayService::Stop() {
             if (config_.stream_lease) config_.stream_lease->Revoke();
             control_acks_->Close();
         }
+        if (start_owner_ != nullptr) {
+            // peer_retirement_ does not name this generation yet. The Start owner, or a callback
+            // it runs, only records the cancel; Start closes the peer after the SDK returns.
+            if (start_owner_ == xTaskGetCurrentTaskHandle()) return;
+            // Another task can see the placeholder only while Start runs that deferred cleanup
+            // with no lock held. Wait, unlocked, until the terminal callback has returned.
+            const uint32_t generation = start_generation_;
+            while (start_owner_ != nullptr && start_generation_ == generation) {
+                lock.unlock();
+                vTaskDelay(1);
+                lock.lock();
+            }
+            return;
+        }
+        retirement = peer_retirement_;
     }
     if (retirement) {
         // Capture once: callback destruction may replace the logical session
@@ -394,8 +425,9 @@ void WebRtcDisplayService::FinishStop() {
         peer_resources_.Log(TAG, "stopped");
     }
     // Publish only after resources are released, and with neither the service nor the peer API
-    // lock held, so the callback and other threads may enter public entries meanwhile. peer_task_
-    // still names this generation: Start keeps refusing a replacement and Stop keeps joining it.
+    // lock held, so the callback and other threads may enter public entries meanwhile. peer_task_,
+    // or start_owner_ for a Start cancelled inside esp_peer_new_connection, still names this
+    // generation: Start keeps refusing a replacement and Stop keeps waiting for it.
     if (callback) {
         callback(terminal_state);
     }
@@ -403,6 +435,7 @@ void WebRtcDisplayService::FinishStop() {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         peer_task_ = nullptr;
         peer_task_ready_ = false;
+        start_owner_ = nullptr;
         // Settle only after the terminal callback and under the lock Start must take, so a
         // predecessor's cleanup never publishes over its replacement's observation.
         PublishCommittedLifecycle();

@@ -143,6 +143,21 @@ The deadline is an implementation constant. `Config` has no field for it, and MQ
 6. `FinishStop` sends the terminal state without the service lock or the peer API lock. During
    the callback the old task stays registered. Thus `Start` refuses a replacement, `Stop` waits
    for the old task, and other threads can use the public entries.
+7. The ESP32-S3 `esp_peer_new_connection` calls `on_state(NEW_CONNECTION)` before it returns, and
+   it still uses the peer after the callback. A `StateCallback` that calls `Stop` there runs
+   before this Start has a peer task or a retirement ticket. `peer_retirement_` is then empty or
+   names an earlier session that is already reclaimed. So `Start` marks a start generation from
+   its admission until it publishes the peer task:
+   - In the task that runs `Start`, `Stop` only records the cancel: the terminal state, the lease
+     revoke and the closed ACK queue. It does not close the peer or join a ticket.
+   - When the SDK returns, also with an error, `Start` sees the cancel. It releases the service
+     lock and runs `FinishStop`. `FinishStop` closes the peer under the peer API lock and then the
+     service lock, and sends the terminal state with no lock held. `Start` then returns false.
+   - The start generation stays marked until the terminal callback returns. During that time
+     `Start` refuses a replacement. `Stop` from another task waits, without a lock, until this
+     generation clears its mark. A `Stop` from the terminal callback returns at once.
+   - The lock order stays the same: peer API lock, then service lock. The waiting `Stop` holds
+     no lock between checks, and it waits only for the generation it saw.
 
 ## Known defects
 

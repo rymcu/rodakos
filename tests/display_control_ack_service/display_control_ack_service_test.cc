@@ -1689,3 +1689,253 @@ RODAK_TEST("display revoked lease refuses a later screen-jpeg open before its as
     RODAK_CHECK_EQ(next->closed.load(), 1u);
     RODAK_CHECK_EQ(session->terminal.load(), 1u);
 }
+
+namespace {
+// One Start whose own synchronous NEW_CONNECTION callback calls Stop, as a public StateCallback
+// may. Shared with that callback so a failed check never leaves it pointing at a dead frame.
+struct CancelledStart {
+    std::atomic<bool> stop_inside_sdk_returned{false};
+    std::atomic<bool> closed_at_reentrant_stop{true};
+    std::atomic<size_t> terminal_inside_sdk{1};
+    std::atomic<uint32_t> observed_inside_sdk{0};
+    std::atomic<size_t> terminal{0};
+    std::atomic<int> terminal_state{-1};
+    std::atomic<bool> terminal_inside_new_connection{true};
+    std::atomic<bool> self_stop_returned{false};
+    std::atomic<int> self_restart{-1};
+    retirement_host::Gate pause;
+};
+using CancelledStartPtr = std::shared_ptr<CancelledStart>;
+
+struct CancelledStartResult {
+    bool started = true;
+    bool paused = false;
+    bool answered = false;
+    int running = -1;
+    int signaled = -1;
+    int replaced = -1;
+    uint32_t observed_during_terminal = 0;
+    bool start_returned_during_terminal = true;
+    bool stop_returned_early = true;
+    bool stop_returned = false;
+    uint32_t observed_after = 0;
+    size_t tasks_created = 1;
+    esp_peer_handle_t peer = nullptr;
+};
+
+// Starts on its own thread, parks inside the terminal callback, then uses public entries and a
+// concurrent Stop from other threads. The pause is released before any join, so a lock held
+// across the callback fails a check instead of hanging the suite.
+CancelledStartResult RunCancelledStart(Fixture& fixture, const CancelledStartPtr& probe) {
+    CancelledStartResult result;
+    Service& service = fixture.service;
+    Service::Config config;
+    auto candidate = std::make_shared<rodakos::StreamLease>(1, 1, ++fixture.next_lease_nonce, "cancelled-start");
+    fixture.last_candidate = candidate;
+    fixture.lease = candidate;
+    config.stream_lease = candidate;
+    const size_t tasks_before = retirement_host::Snapshot().tasks_created;
+    std::atomic<int> started{-1};
+    std::thread starter([&service, config, probe, &started] {
+        const bool value = service.Start(config, [](auto, auto&&) {}, [&service, probe](esp_peer_state_t state) {
+            if (state == ESP_PEER_STATE_NEW_CONNECTION) {
+                service.Stop();
+                probe->stop_inside_sdk_returned = true;
+                probe->closed_at_reentrant_stop = host::IsClosed(host::LatestPeer());
+                probe->terminal_inside_sdk = probe->terminal.load();
+                probe->observed_inside_sdk = static_cast<uint32_t>(service.ObserveLifecycle());
+                return;
+            }
+            ++probe->terminal;
+            probe->terminal_state = static_cast<int>(state);
+            probe->terminal_inside_new_connection = host::InsideNewConnection();
+            // The Start owner reenters from its own terminal callback: no self wait, no restart.
+            service.Stop();
+            probe->self_stop_returned = true;
+            Service::Config again;
+            again.stream_lease = std::make_shared<rodakos::StreamLease>(1, 1, 700, "self-restart");
+            probe->self_restart = service.Start(again, [](auto, auto&&) {}) ? 1 : 0;
+            probe->pause.Enter();
+        });
+        started = value ? 1 : 0;
+    });
+    result.paused = probe->pause.Wait();
+    std::atomic<int> running{-1};
+    std::atomic<int> signaled{-1};
+    std::atomic<int> replaced{-1};
+    std::atomic<bool> stop_returned{false};
+    std::thread entries([&] {
+        running = service.IsRunning() ? 1 : 0;
+        const uint8_t sdp[] = {'v', '=', '0'};
+        signaled = service.HandleRemoteMessage(ESP_PEER_MSG_TYPE_SDP, sdp, sizeof(sdp)) ? 1 : 0;
+        Service::Config other;
+        other.stream_lease = std::make_shared<rodakos::StreamLease>(1, 1, 701, "replacement");
+        replaced = service.Start(other, [](auto, auto&&) {}) ? 1 : 0;
+    });
+    std::thread stopping([&] { service.Stop(); stop_returned = true; });
+    result.answered = WaitUntil([&] { return replaced.load() != -1; }, std::chrono::milliseconds(1000));
+    result.observed_during_terminal = static_cast<uint32_t>(service.ObserveLifecycle());
+    result.start_returned_during_terminal = started.load() != -1;
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    // An external Stop must wait for this Start generation's cleanup and terminal callback.
+    result.stop_returned_early = stop_returned.load();
+    probe->pause.Release();
+    entries.join();
+    stopping.join();
+    starter.join();
+    result.started = started.load() == 1;
+    result.running = running.load();
+    result.signaled = signaled.load();
+    result.replaced = replaced.load();
+    result.stop_returned = stop_returned.load();
+    result.observed_after = static_cast<uint32_t>(service.ObserveLifecycle());
+    result.tasks_created = retirement_host::Snapshot().tasks_created - tasks_before;
+    result.peer = host::LatestPeer();
+    return result;
+}
+
+void CheckCancelledStart(Fixture& fixture, const CancelledStart& probe, const CancelledStartResult& result) {
+    // Inside esp_peer_new_connection the reentrant Stop only records the cancel.
+    RODAK_CHECK(probe.stop_inside_sdk_returned.load());
+    RODAK_CHECK_FALSE(probe.closed_at_reentrant_stop.load());
+    RODAK_CHECK_FALSE(host::ClosedInsideNewConnection());
+    RODAK_CHECK_EQ(probe.terminal_inside_sdk.load(), 0u);
+    RODAK_CHECK_EQ(probe.observed_inside_sdk.load(), kUnsettledObservation);
+    RODAK_CHECK_FALSE(result.started);
+    RODAK_CHECK_EQ(probe.terminal.load(), 1u);
+    RODAK_CHECK_EQ(probe.terminal_state.load(), static_cast<int>(ESP_PEER_STATE_CLOSED));
+    RODAK_CHECK(result.paused);
+    // The SDK has returned, and the terminal callback runs with no service or peer API lock.
+    RODAK_CHECK_FALSE(probe.terminal_inside_new_connection.load());
+    RODAK_CHECK(probe.self_stop_returned.load());
+    RODAK_CHECK_EQ(probe.self_restart.load(), 0);
+    RODAK_CHECK(result.answered);
+    RODAK_CHECK_EQ(result.running, 0);
+    RODAK_CHECK_EQ(result.signaled, 0);
+    RODAK_CHECK_EQ(result.replaced, 0);
+    RODAK_CHECK_EQ(result.observed_during_terminal, kUnsettledObservation);
+    RODAK_CHECK_FALSE(result.start_returned_during_terminal);
+    RODAK_CHECK_FALSE(result.stop_returned_early);
+    RODAK_CHECK(result.stop_returned);
+    // The cancelled generation never created a peer task; it settles to idle on its own.
+    RODAK_CHECK_EQ(result.tasks_created, 0u);
+    RODAK_CHECK_EQ(result.observed_after, kIdleObservation);
+    RODAK_CHECK(host::IsClosed(result.peer));
+    RODAK_CHECK_FALSE(fixture.service.IsRunning());
+    RODAK_CHECK_FALSE(fixture.service.IsChannelOpen());
+    RODAK_CHECK_FALSE(fixture.display.capture_running);
+    RODAK_CHECK_FALSE(fixture.display.jpeg_running);
+    RODAK_CHECK_FALSE(fixture.lease->IsActive());
+    RODAK_CHECK_EQ(ConnectDeadline(fixture.service), 0);
+    {
+        std::lock_guard<std::recursive_mutex> lock(fixture.service.mutex_);
+        RODAK_CHECK(fixture.service.start_owner_ == nullptr);
+        RODAK_CHECK(fixture.service.peer_task_ == nullptr);
+        RODAK_CHECK(fixture.service.peer_ == nullptr);
+        RODAK_CHECK_FALSE(fixture.service.config_.stream_lease);
+        RODAK_CHECK_EQ(fixture.service.pending_jpeg_.capacity(), 0u);
+    }
+    RODAK_CHECK(host::SentSignals().empty());
+    RODAK_CHECK_EQ(retirement_host::Snapshot().live_tasks, 0u);
+    RODAK_CHECK_EQ(retirement_host::Snapshot().live_task_buffers, 0u);
+}
+
+// After a cancelled Start the service admits and runs an ordinary session again.
+void CheckStartsAfterCancel(Fixture& fixture, esp_peer_handle_t cancelled_peer) {
+    auto next = std::make_shared<DeadlineSession>();
+    RODAK_CHECK(StartDeadlineSession(fixture, next));
+    RODAK_CHECK(fixture.peer != cancelled_peer);
+    RODAK_CHECK(fixture.service.IsRunning());
+    RODAK_CHECK_EQ(static_cast<uint32_t>(fixture.service.ObserveLifecycle()),
+                   static_cast<uint32_t>(Service::LifecycleObservation::kRunning));
+    host::OpenVideoChannel(fixture.peer, 97);
+    RODAK_CHECK(fixture.service.IsChannelOpen());
+    fixture.Stop();
+    // The synchronous NEW_CONNECTION is not terminal; only Stop's CLOSED counts as one.
+    RODAK_CHECK_EQ(next->closed.load(), 1u);
+    RODAK_CHECK_EQ(next->terminal.load(), 2u);
+    RODAK_CHECK_EQ(static_cast<uint32_t>(fixture.service.ObserveLifecycle()), kIdleObservation);
+}
+}  // namespace
+
+RODAK_TEST("display first Start cancelled inside SDK NEW_CONNECTION defers close and terminal past the SDK") {
+    Fixture fixture;
+    host::SetNewConnectionState(true);
+    {
+        std::lock_guard<std::recursive_mutex> lock(fixture.service.mutex_);
+        RODAK_CHECK_FALSE(fixture.service.peer_retirement_);
+    }
+    auto probe = std::make_shared<CancelledStart>();
+    const auto result = RunCancelledStart(fixture, probe);
+    CheckCancelledStart(fixture, *probe, result);
+    CheckStartsAfterCancel(fixture, result.peer);
+    RODAK_CHECK_EQ(probe->terminal.load(), 1u);
+}
+
+RODAK_TEST("display second Start cancelled inside SDK NEW_CONNECTION waits for its own generation, not the reclaimed ticket") {
+    Fixture fixture;
+    host::SetNewConnectionState(true);
+    RODAK_CHECK(fixture.TryStart());
+    const auto first_peer = fixture.peer;
+    fixture.Stop();
+    RODAK_CHECK(host::IsClosed(first_peer));
+    {
+        // The predecessor's ticket stays stored, and its task is already deleted and reclaimed.
+        std::lock_guard<std::recursive_mutex> lock(fixture.service.mutex_);
+        RODAK_CHECK(fixture.service.peer_retirement_);
+        RODAK_CHECK(fixture.service.peer_task_ == nullptr);
+    }
+    RODAK_CHECK_EQ(retirement_host::Snapshot().task_deletes, 1u);
+    RODAK_CHECK_EQ(retirement_host::Snapshot().live_tasks, 0u);
+    auto probe = std::make_shared<CancelledStart>();
+    const auto result = RunCancelledStart(fixture, probe);
+    RODAK_CHECK(result.peer != first_peer);
+    CheckCancelledStart(fixture, *probe, result);
+    RODAK_CHECK_EQ(retirement_host::Snapshot().task_deletes, 1u);
+    CheckStartsAfterCancel(fixture, result.peer);
+    RODAK_CHECK_EQ(retirement_host::Snapshot().task_deletes, 2u);
+}
+
+RODAK_TEST("display Start cancelled inside a failing SDK NEW_CONNECTION still cleans up and publishes CLOSED once") {
+    Fixture fixture;
+    host::SetNewConnectionState(true);
+    host::SetConnectionResult(ESP_PEER_ERR_FAIL);
+    auto probe = std::make_shared<CancelledStart>();
+    const auto result = RunCancelledStart(fixture, probe);
+    CheckCancelledStart(fixture, *probe, result);
+    host::SetConnectionResult(ESP_PEER_ERR_NONE);
+    CheckStartsAfterCancel(fixture, result.peer);
+    RODAK_CHECK_EQ(probe->terminal.load(), 1u);
+}
+
+RODAK_TEST("display Start passes a synchronous SDK NEW_CONNECTION through without a cancel") {
+    Fixture fixture;
+    host::SetNewConnectionState(true);
+    auto states = std::make_shared<std::vector<int>>();
+    auto states_mutex = std::make_shared<std::mutex>();
+    Service::Config config;
+    fixture.lease = std::make_shared<rodakos::StreamLease>(1, 1, ++fixture.next_lease_nonce, "plain");
+    config.stream_lease = fixture.lease;
+    RODAK_CHECK(fixture.service.Start(config, [](auto, auto&&) {}, [states, states_mutex](esp_peer_state_t state) {
+        std::lock_guard<std::mutex> lock(*states_mutex);
+        states->push_back(static_cast<int>(state));
+    }));
+    const auto peer = host::LatestPeer();
+    RODAK_CHECK_FALSE(host::ClosedInsideNewConnection());
+    RODAK_CHECK_FALSE(host::IsClosed(peer));
+    RODAK_CHECK_EQ(static_cast<uint32_t>(fixture.service.ObserveLifecycle()),
+                   static_cast<uint32_t>(Service::LifecycleObservation::kRunning));
+    {
+        std::lock_guard<std::recursive_mutex> lock(fixture.service.mutex_);
+        RODAK_CHECK(fixture.service.start_owner_ == nullptr);
+        RODAK_CHECK(fixture.service.peer_task_ != nullptr);
+    }
+    host::RunPeerTasks();
+    RODAK_CHECK(host::WaitForMainLoops(2));
+    fixture.Stop();
+    RODAK_CHECK(host::IsClosed(peer));
+    std::lock_guard<std::mutex> lock(*states_mutex);
+    RODAK_CHECK_EQ(states->size(), 2u);
+    RODAK_CHECK_EQ((*states)[0], static_cast<int>(ESP_PEER_STATE_NEW_CONNECTION));
+    RODAK_CHECK_EQ((*states)[1], static_cast<int>(ESP_PEER_STATE_CLOSED));
+}
