@@ -115,15 +115,89 @@ private:
     TaskHandle_t waiter_ = nullptr;
 };
 
-// The OTA, LAN and QR services each embed a slot in internal .bss. It must stay at the size of
-// the inline hand-over state it replaced (two mutexes, the request and waiter pointers and the
-// target), with no state, ticket or padding added.
+// OtaUpdateService embeds this slot in internal .bss. It must stay at the size of the inline
+// hand-over state it replaced (two mutexes, the request and waiter pointers and the target),
+// with no state, ticket or padding added.
 static_assert(sizeof(InternalWorkSlot) ==
                   sizeof(std::atomic<TaskHandle_t>) + 2 * sizeof(std::mutex) + 2 * sizeof(void*),
               "InternalWorkSlot must not grow resident internal SRAM");
 #if UINTPTR_MAX == UINT32_MAX
 static_assert(sizeof(InternalWorkSlot) == 5 * sizeof(void*),
               "InternalWorkSlot must stay 20 bytes on the 32-bit target");
+#endif
+
+// The same hand-over for a service whose own single-flight already admits one worker at a time
+// (LAN onboarding and setup QR). Each std::mutex costs a heap-allocated FreeRTOS mutex in
+// internal RAM from the service constructor on, so this slot keeps the single lock the service
+// had before: a submission that finds a hand-over pending or running is refused, not queued.
+// Completion is recorded in the submitter's own stack request, so a request admitted after an
+// earlier one completed, but before that waiter looked, can neither hide nor take its completion.
+//
+// Bind and destruction follow InternalWorkSlot.
+class SingleSubmitterWorkSlot {
+public:
+    using Work = InternalWorkSlot::Work;
+
+    SingleSubmitterWorkSlot() = default;
+    SingleSubmitterWorkSlot(const SingleSubmitterWorkSlot&) = delete;
+    SingleSubmitterWorkSlot& operator=(const SingleSubmitterWorkSlot&) = delete;
+
+    void Bind(TaskHandle_t target) { target_.store(target); }
+    TaskHandle_t target() const { return target_.load(); }
+
+    // Runs `work` at once when the current stack is in internal RAM. Otherwise hands it to the
+    // bound target and waits. Returns false without running anything when `work` is null or, for
+    // a hand-over, when no target is bound or the slot already holds a pending or running one.
+    bool RunWithInternalStack(Work work, void* context);
+
+    // For lambdas. A wrapper that can be empty must go through the Work overload instead.
+    template <typename Callable>
+    bool RunWithInternalStack(Callable&& work) {
+        using Target = std::remove_cvref_t<Callable>;
+        static_assert(std::is_class_v<Target>, "pass a lambda or use the Work overload");
+        static_assert(!(requires { operator==(work, nullptr); } ||
+                        requires { operator==(nullptr, work); } ||
+                        requires { work.operator==(nullptr); }),
+                      "a wrapper that can be empty must use the Work overload");
+        return RunWithInternalStack(&Invoke<std::remove_reference_t<Callable>>,
+                                    const_cast<void*>(static_cast<const void*>(std::addressof(work))));
+    }
+
+    // Call only on the bound target. Runs at most one pending submission; returns whether it ran.
+    bool Pump();
+
+private:
+    // Lives on the submitter's stack until its Submit call returns. `completed` is guarded by
+    // slot_mutex_ and is the only completion this submitter trusts.
+    struct Request {
+        Work work;
+        void* context;
+        bool completed;
+    };
+
+    template <typename Callable>
+    static void Invoke(void* context) {
+        (*static_cast<Callable*>(context))();
+    }
+
+    bool Submit(Work work, void* context);
+
+    std::atomic<TaskHandle_t> target_{nullptr};
+    // Guards request_, waiter_ and the claimed request's `completed`. Pending: both set.
+    // Running: only waiter_ set. Free: both null.
+    std::mutex slot_mutex_;
+    Request* request_ = nullptr;
+    TaskHandle_t waiter_ = nullptr;
+};
+
+// The LAN and QR services held a target, one mutex, a work pointer and a waiter for their
+// hand-over. The slot replaces exactly that.
+static_assert(sizeof(SingleSubmitterWorkSlot) ==
+                  sizeof(std::atomic<TaskHandle_t>) + sizeof(std::mutex) + 2 * sizeof(void*),
+              "SingleSubmitterWorkSlot must hold one mutex and add no state");
+#if UINTPTR_MAX == UINT32_MAX
+static_assert(sizeof(SingleSubmitterWorkSlot) == 4 * sizeof(void*),
+              "SingleSubmitterWorkSlot must stay 16 bytes on the 32-bit target");
 #endif
 
 // Ticks left in a wait of `period` that began at `started`. Samples `now` once, so a

@@ -5,11 +5,9 @@
 
 #include <cJSON.h>
 #include <esp_app_desc.h>
-#include <esp_cpu.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_mac.h>
-#include <esp_memory_utils.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -30,6 +28,8 @@ constexpr int kMaxConsecutiveFailures = 3;
 constexpr int64_t kLockoutMs = 60 * 1000;
 // esp_srp 3072 位运算、TLS 与 cJSON 都在这条栈上；栈放 PSRAM，不占内部堆
 constexpr uint32_t kTaskStackBytes = 12 * 1024;
+// 交接被拒说明内部任务未绑定：没有读写任何存储，可直接重试，不计入连续失败
+constexpr const char* kInternalWorkUnavailable = "设备内部任务未就绪，请稍后重试";
 
 int64_t NowMs() { return esp_timer_get_time() / 1000; }
 
@@ -119,8 +119,9 @@ bool LanOnboardingService::ConnectManual(const std::string& address, uint16_t po
 }
 
 void LanOnboardingService::Cancel() {
-    cancel_generation_.fetch_add(1);
+    // Under mutex_, so RecordFailure decides on one generation for the count and the snapshot.
     std::lock_guard<std::mutex> lock(mutex_);
+    cancel_generation_.fetch_add(1);
     snapshot_.phase = LanOnboardingPhase::kIdle;
     snapshot_.code.clear();
     snapshot_.message.clear();
@@ -178,36 +179,6 @@ void LanOnboardingService::TaskBody(void* arg) {
     service->busy_.store(false);
 }
 
-void LanOnboardingService::RunWithInternalStack(const std::function<void()>& work) {
-    if (esp_ptr_internal(esp_cpu_get_sp()) || internal_work_task_ == nullptr) {
-        work();
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> lock(internal_work_mutex_);
-        // 只有单个首次接入任务会交出工作，槽位此时必然空闲
-        internal_work_ = &work;
-        internal_work_waiter_ = xTaskGetCurrentTaskHandle();
-    }
-    xTaskNotifyGive(internal_work_task_);
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-}
-
-void LanOnboardingService::PumpInternalStackWork() {
-    const std::function<void()>* work = nullptr;
-    TaskHandle_t waiter = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(internal_work_mutex_);
-        work = internal_work_;
-        waiter = internal_work_waiter_;
-        internal_work_ = nullptr;
-        internal_work_waiter_ = nullptr;
-    }
-    if (work == nullptr) return;
-    (*work)();
-    xTaskNotifyGive(waiter);
-}
-
 bool LanOnboardingService::Cancelled() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return cancel_generation_.load() != job_generation_;
@@ -216,6 +187,10 @@ bool LanOnboardingService::Cancelled() const {
 void LanOnboardingService::Publish(LanOnboardingPhase phase, std::string message) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (cancel_generation_.load() != job_generation_) return;
+    PublishLocked(phase, std::move(message));
+}
+
+void LanOnboardingService::PublishLocked(LanOnboardingPhase phase, std::string message) {
     snapshot_.phase = phase;
     snapshot_.message = std::move(message);
     if (phase != LanOnboardingPhase::kShowCode && phase != LanOnboardingPhase::kVerifying) {
@@ -226,14 +201,14 @@ void LanOnboardingService::Publish(LanOnboardingPhase phase, std::string message
 
 void LanOnboardingService::RecordFailure(const std::string& message) {
     ESP_LOGW(TAG, "First setup failed: %s", message.c_str());
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (++consecutive_failures_ >= kMaxConsecutiveFailures) {
-            consecutive_failures_ = 0;
-            snapshot_.locked_until_ms = NowMs() + kLockoutMs;
-        }
+    // A cancelled generation neither counts toward nor arms the lockout of the next attempt.
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (cancel_generation_.load() != job_generation_) return;
+    if (++consecutive_failures_ >= kMaxConsecutiveFailures) {
+        consecutive_failures_ = 0;
+        snapshot_.locked_until_ms = NowMs() + kLockoutMs;
     }
-    Publish(LanOnboardingPhase::kFailed, message);
+    PublishLocked(LanOnboardingPhase::kFailed, message);
 }
 
 void LanOnboardingService::RunDiscover() {
@@ -254,11 +229,18 @@ void LanOnboardingService::RunConnect(const DiscoveredRodakServer& server) {
     std::string client_id;
     bool identity_ready = false;
     std::string identity_error;
-    RunWithInternalStack([&]() {
-        identity_ready = cloud_.PrepareTrustSetupIdentity(device_secret);
-        if (!identity_ready) identity_error = cloud_.last_error();
-        else client_id = cloud_.GetClientId();
-    });
+    // A Cancel while the request waits for app_main must not create a device identity; the
+    // hand-over still completes so the borrowed request outlives its use.
+    if (!internal_work_.RunWithInternalStack([&]() {
+            if (Cancelled()) return;
+            identity_ready = cloud_.PrepareTrustSetupIdentity(device_secret);
+            if (!identity_ready) identity_error = cloud_.last_error();
+            else client_id = cloud_.GetClientId();
+        })) {
+        Publish(LanOnboardingPhase::kFailed, kInternalWorkUnavailable);
+        return;
+    }
+    if (Cancelled()) return;
     if (!identity_ready) {
         Publish(LanOnboardingPhase::kFailed, identity_error);
         return;
@@ -437,11 +419,14 @@ void LanOnboardingService::RunConnect(const DiscoveredRodakServer& server) {
     }
     ProvisioningUrlSaveResult saved = ProvisioningUrlSaveResult::kFailedRolledBack;
     std::string save_error;
-    RunWithInternalStack([&]() {
-        saved = cloud_.SaveTrustSetup(trust, server.port, server.address, request_id,
-                                      rotated_token);
-        if (saved != ProvisioningUrlSaveResult::kSaved) save_error = cloud_.last_error();
-    });
+    if (!internal_work_.RunWithInternalStack([&]() {
+            saved = cloud_.SaveTrustSetup(trust, server.port, server.address, request_id,
+                                          rotated_token);
+            if (saved != ProvisioningUrlSaveResult::kSaved) save_error = cloud_.last_error();
+        })) {
+        Publish(LanOnboardingPhase::kFailed, kInternalWorkUnavailable);
+        return;
+    }
     if (saved != ProvisioningUrlSaveResult::kSaved) {
         RecordFailure(saved == ProvisioningUrlSaveResult::kStateUncertain
                           ? "保存服务器信息失败，请重启设备后重试"

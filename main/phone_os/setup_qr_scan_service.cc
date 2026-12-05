@@ -7,10 +7,8 @@
 #include "phone_os/setup_qr_decoder.h"
 #include "rodakos_adapters/wifi_adapter.h"
 
-#include <esp_cpu.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
-#include <esp_memory_utils.h>
 #include <esp_timer.h>
 
 #include <memory>
@@ -36,6 +34,13 @@ std::string DisplayServer(const std::string& bootstrap_url) {
     const size_t end = bootstrap_url.find('/', scheme.size());
     return bootstrap_url.substr(scheme.size(), end == std::string::npos ? std::string::npos
                                                                        : end - scheme.size());
+}
+
+// Overwrites every byte the password buffer can hold, including what a move leaves behind in a
+// short-string buffer, before the payload is reset.
+void WipePayload(SetupQrPayload& payload) {
+    payload.password.assign(payload.password.capacity(), '\0');
+    payload = {};
 }
 
 }  // namespace
@@ -74,10 +79,10 @@ bool SetupQrScanService::Confirm() {
 }
 
 void SetupQrScanService::Cancel() {
-    cancel_generation_.fetch_add(1);
     // The worker notices the new generation within one poll and releases the camera itself.
     std::lock_guard<std::mutex> lock(mutex_);
-    payload_ = {};
+    cancel_generation_.fetch_add(1);
+    WipePayload(payload_);
     const uint32_t revision = snapshot_.revision + 1;
     snapshot_ = SetupQrScanSnapshot{};
     snapshot_.revision = revision;
@@ -94,14 +99,20 @@ bool SetupQrScanService::StartJob(Job job) {
         return false;
     }
     bool expected = false;
-    if (!busy_.compare_exchange_strong(expected, true)) return false;
+    if (!busy_.compare_exchange_strong(expected, true)) {
+        if (job != Job::kScan || !NoteRescanRefused()) return false;
+        // The cancelled worker may have retired between the exchange and the note.
+        expected = false;
+        if (!busy_.compare_exchange_strong(expected, true)) return false;
+    }
     retirement_.Join();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         job_ = job;
         job_generation_ = cancel_generation_.load();
+        rescan_refused_ = false;
         if (job == Job::kScan) {
-            payload_ = {};
+            WipePayload(payload_);
             const uint32_t revision = snapshot_.revision;
             snapshot_ = SetupQrScanSnapshot{};
             snapshot_.revision = revision;
@@ -142,6 +153,31 @@ void SetupQrScanService::TaskBody(void* arg) {
     if (job == Job::kScan) service->RunScan();
     else service->RunSave();
     service->busy_.store(false);
+    service->PublishRescanRetry();
+}
+
+// The settings overlay calls StartScan once when it opens. Reopened right after a Cancel, it
+// meets the cancelled worker still retiring and would stay on kIdle with no scan behind it.
+bool SetupQrScanService::NoteRescanRefused() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint32_t generation = cancel_generation_.load();
+    if (job_generation_ == generation) return false;
+    rescan_refused_ = true;
+    rescan_generation_ = generation;
+    return true;
+}
+
+// Runs after busy_ is released: either a later StartScan was admitted and cleared the note, or
+// the user gets the generic failure with its "重新扫码" button and nothing else is started.
+void SetupQrScanService::PublishRescanRetry() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!rescan_refused_) return;
+    rescan_refused_ = false;
+    if (rescan_generation_ != cancel_generation_.load()) return;
+    ESP_LOGW(TAG, "Scan refused while a cancelled job retired; offering a retry");
+    snapshot_.phase = SetupQrScanPhase::kFailed;
+    snapshot_.code.clear();
+    ++snapshot_.revision;
 }
 
 bool SetupQrScanService::Cancelled(uint32_t generation) const {
@@ -240,7 +276,10 @@ void SetupQrScanService::RunScan() {
     ReleaseResources();
     decoder.reset();
     frame.reset();
-    if (Cancelled(generation)) return;
+    if (Cancelled(generation)) {
+        text.assign(text.capacity(), '\0');
+        return;
+    }
     if (!found) {
         Publish(generation, SetupQrScanPhase::kFailed, "qr_scan_timeout");
         return;
@@ -248,23 +287,42 @@ void SetupQrScanService::RunScan() {
 
     SetupQrPayload payload;
     const SetupQrError error = ParseSetupQr(text, payload);
-    // Same comparison SaveProvisioningUrl makes: an unchanged canonical URL keeps the binding.
-    bool will_restart = false;
-    if (error == SetupQrError::kNone && payload.kind == SetupQrKind::kRodak) {
-        DeviceCloudConfig current;
-        cloud_.Load(current);
-        std::string current_url;
-        will_restart = !NormalizeSerialProvisioningBootstrapUrl(current.provisioning_url, current_url) ||
-                       current_url != payload.bootstrap_url;
-    }
-    text.assign(text.size(), '\0');
+    text.assign(text.capacity(), '\0');
     if (error != SetupQrError::kNone) {
         ESP_LOGW(TAG, "QR code rejected: %s", SetupQrErrorCode(error));
         Publish(generation, SetupQrScanPhase::kFailed, SetupQrErrorCode(error));
         return;
     }
+    // Same comparison SaveProvisioningUrl makes: an unchanged canonical URL keeps the binding.
+    // Loading reads NVS, so it is handed over like the save; this stack is in PSRAM. A scan
+    // cancelled while the request waits for app_main skips the read; the hand-over itself still
+    // completes, so the borrowed request outlives its use.
+    bool will_restart = false;
+    if (payload.kind == SetupQrKind::kRodak) {
+        DeviceCloudConfig current;
+        const bool handed_over = internal_work_.RunWithInternalStack([&]() {
+            if (Cancelled(generation)) return;
+            cloud_.Load(current);
+        });
+        if (Cancelled(generation)) {
+            WipePayload(payload);
+            return;
+        }
+        if (!handed_over) {
+            WipePayload(payload);
+            Publish(generation, SetupQrScanPhase::kFailed,
+                    SetupQrApplyStatusCode(SetupQrApplyStatus::kStorageFailed));
+            return;
+        }
+        std::string current_url;
+        will_restart = !NormalizeSerialProvisioningBootstrapUrl(current.provisioning_url, current_url) ||
+                       current_url != payload.bootstrap_url;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
-    if (cancel_generation_.load() != generation) return;
+    if (cancel_generation_.load() != generation) {
+        WipePayload(payload);
+        return;
+    }
     snapshot_.kind = payload.kind;
     snapshot_.ssid = payload.ssid;
     snapshot_.open_network = payload.open_network;
@@ -273,7 +331,9 @@ void SetupQrScanService::RunScan() {
     snapshot_.phase = SetupQrScanPhase::kConfirm;
     snapshot_.code.clear();
     ++snapshot_.revision;
+    WipePayload(payload_);
     payload_ = std::move(payload);
+    WipePayload(payload);
     ESP_LOGI(TAG, "QR code accepted: kind=%s", payload_.kind == SetupQrKind::kRodak ? "rodak" : "wifi");
 }
 
@@ -285,13 +345,17 @@ void SetupQrScanService::RunSave() {
         std::lock_guard<std::mutex> lock(mutex_);
         generation = job_generation_;
         payload = std::move(payload_);
-        payload_ = {};
+        WipePayload(payload_);
         server_changed = server_changed_callback_;
     }
-    if (Cancelled(generation)) return;
+    if (Cancelled(generation)) {
+        WipePayload(payload);
+        return;
+    }
 
+    // A refused hand-over writes nothing and keeps kStorageFailed ("configuration unchanged").
     SetupQrApplyStatus status = SetupQrApplyStatus::kStorageFailed;
-    RunWithInternalStack([&]() {
+    (void)internal_work_.RunWithInternalStack([&]() {
         DeviceSetupQrProvisioningStore store(cloud_);
         status = ApplySetupQrProvisioning(payload, store);
     });
@@ -307,8 +371,7 @@ void SetupQrScanService::RunSave() {
         }
         if (!connect_started) ESP_LOGW(TAG, "WiFi reconnect did not start; credentials remain saved");
     }
-    payload.password.assign(payload.password.size(), '\0');
-    payload = {};
+    WipePayload(payload);
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -327,35 +390,6 @@ void SetupQrScanService::RunSave() {
         vTaskDelay(pdMS_TO_TICKS(kRestartNoticeMs));
         server_changed();
     }
-}
-
-void SetupQrScanService::RunWithInternalStack(const std::function<void()>& work) {
-    if (esp_ptr_internal(esp_cpu_get_sp()) || internal_work_task_ == nullptr) {
-        work();
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> lock(internal_work_mutex_);
-        internal_work_ = &work;
-        internal_work_waiter_ = xTaskGetCurrentTaskHandle();
-    }
-    xTaskNotifyGive(internal_work_task_);
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-}
-
-void SetupQrScanService::PumpInternalStackWork() {
-    const std::function<void()>* work = nullptr;
-    TaskHandle_t waiter = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(internal_work_mutex_);
-        work = internal_work_;
-        waiter = internal_work_waiter_;
-        internal_work_ = nullptr;
-        internal_work_waiter_ = nullptr;
-    }
-    if (work == nullptr) return;
-    (*work)();
-    xTaskNotifyGive(waiter);
 }
 
 }  // namespace rodakos
