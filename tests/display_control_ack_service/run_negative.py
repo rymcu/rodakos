@@ -12,10 +12,15 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "main/phone_os/webrtc_display_service.cc"
+TEST_DIRECTORY = ROOT / "tests/display_control_ack_service"
+TEST_SOURCE = "tests/display_control_ack_service/display_control_ack_service_test.cc"
 # These variants restore the 984947e close inside Start's outer service lock. Under TSan that
 # inverts the peer API lock order, so its report is a second, expected symptom of the variant.
 # Each cycle is pinned as two (held, acquired) edges. A lock is named by the statement at the
-# reported line of the mutated source; the chain lists service frames innermost first.
+# reported line of the mutated source; the chain lists service frames innermost first. Every
+# frame line must also fall inside the named method's definition in that mutated source, so a
+# same-named lock taken by another method, or a frame from a stale or mismatched build, is not
+# counted as the variant's target edge.
 TSAN_LOCK_INVERSION = {
     "reentrant-stop-ignores-start-placeholder": frozenset({
         (("mutex_", ("Start",)),
@@ -29,8 +34,10 @@ TSAN_LOCK_INVERSION = {
 }
 TSAN_EXIT_CODE = 66
 FAILURE_COUNT = "1 tests, 1 failures"
-FAIL_LINE = re.compile(r"\[FAIL\] (?P<test>[^:\n]+): (?P<file>\S+/display_control_ack_service_test\.cc)"
-                       r":[1-9][0-9]*: (?P<check>.+)")
+FAIL_LOCATION = re.compile(r"(?P<file>\S+):(?P<line>[1-9][0-9]*): (?P<check>check failed: .+)")
+TEST_NAME = re.compile(r'RODAK_TEST\("([^"\\]*)"\)')
+CHECK_STATEMENT = re.compile(r"\s*RODAK_CHECK(_FALSE|_EQ|_NE)?\((.*)\);")
+METHOD_DEFINITION = re.compile(r"(?:\S.*\s)?WebRtcDisplayService::((?:~?\w+::)*~?\w+)\(")
 SANITIZER_MARKER = re.compile(r"Sanitizer|runtime error:|^SUMMARY: |^==", re.MULTILINE)
 TSAN_SEPARATOR = "=================="
 TSAN_TOTAL = "ThreadSanitizer: reported 1 warnings"
@@ -52,16 +59,66 @@ class EvidenceError(Exception):
     pass
 
 
-def require_functional_failure(lines, test_filter, failure):
+def split_operands(expression):
+    depth = 0
+    for index, character in enumerate(expression):
+        if character in "([{":
+            depth += 1
+        elif character in ")]}":
+            depth -= 1
+        elif character == "," and depth == 0:
+            return expression[:index].strip(), expression[index + 1:].strip()
+    return None
+
+
+def rendered_check(statement):
+    """Return the message test_framework.h reports for a one-line check statement."""
+    match = CHECK_STATEMENT.fullmatch(statement)
+    if not match:
+        return None
+    kind, expression = match[1], match[2].strip()
+    if kind is None:
+        return f"check failed: {expression}"
+    if kind == "_FALSE":
+        return f"check failed: !({expression})"
+    operands = split_operands(expression)
+    if not operands:
+        return None
+    return f"check failed: {operands[0]} {'==' if kind == '_EQ' else '!='} {operands[1]}"
+
+
+def require_functional_failure(lines, test_name, failure, test_lines):
+    # The failure must name the one selected test and point at a real check statement in the
+    # current test source that renders exactly the expected message. A binary built from another
+    # test revision, or a different check with a similar message, then cannot stand in for the
+    # reviewed assertion and hide a production regression.
     failures = [line for line in lines if line.startswith("[FAIL]")]
     if len(failures) != 1:
         raise EvidenceError(f"expected one [FAIL] line, found {len(failures)}")
-    match = FAIL_LINE.fullmatch(failures[0])
-    if not match or test_filter not in match["test"] or match["check"] != failure:
+    prefix = f"[FAIL] {test_name}: "
+    match = FAIL_LOCATION.fullmatch(failures[0][len(prefix):]) if failures[0].startswith(prefix) else None
+    if not match or match["check"] != failure or not match["file"].endswith("/" + TEST_SOURCE):
         raise EvidenceError(f"[FAIL] line is not the exact expected assertion: {failures[0]}")
+    site = int(match["line"])
+    if site > len(test_lines) or rendered_check(test_lines[site - 1]) != failure:
+        raise EvidenceError(f"[FAIL] location is not a check statement for this assertion: {failures[0]}")
     counts = [line for line in lines if re.fullmatch(r"[0-9]+ tests, [0-9]+ failures", line)]
     if counts != [FAILURE_COUNT] or any(line.startswith("[PASS]") for line in lines):
         raise EvidenceError(f"expected exactly one '{FAILURE_COUNT}' line and no pass, found {counts}")
+    return site
+
+
+def method_ranges(source_lines):
+    """Map each WebRtcDisplayService method to the line spans of its definitions."""
+    starts = [(index + 1, match[1]) for index, line in enumerate(source_lines)
+              if (match := METHOD_DEFINITION.match(line))]
+    closes = [index + 1 for index, line in enumerate(source_lines) if line.startswith("}")]
+    ranges = {}
+    for position, (start, method) in enumerate(starts):
+        end = starts[position + 1][0] - 1 if position + 1 < len(starts) else len(source_lines)
+        end = min([end] + [close for close in closes if close > start])
+        ranges.setdefault(method, []).append((start, end))
+    return ranges
 
 
 def parse_tsan_sections(body, name, source_lines):
@@ -77,6 +134,7 @@ def parse_tsan_sections(body, name, source_lines):
         else:
             raise EvidenceError(f"unexpected line in TSan report: {line}")
     resolved = []
+    methods = method_ranges(source_lines)
     for header, frames in sections:
         if header.re is TSAN_CONTEXT:
             continue
@@ -87,11 +145,14 @@ def parse_tsan_sections(body, name, source_lines):
         for frame in service:
             if not frame[2].endswith(f"/{name}/webrtc_display_service.cc"):
                 raise EvidenceError(f"frame is not in this variant's mutated source: {frame.group(0)}")
+            line = int(frame[3])
+            if not any(start <= line <= end for start, end in methods.get(frame[1], ())):
+                raise EvidenceError(f"frame line is outside {frame[1]} in the mutated source: {frame.group(0)}")
         site = int(service[0][3])
         statement = LOCK_STATEMENT.fullmatch(source_lines[site - 1]) if site <= len(source_lines) else None
         if not statement:
             raise EvidenceError(f"innermost service frame is not a service lock statement: {service[0].group(0)}")
-        resolved.append((header, (statement[1], tuple(frame[1] for frame in service))))
+        resolved.append((header, (statement[1], tuple(frame[1] for frame in service)), site))
     return resolved
 
 
@@ -115,7 +176,9 @@ def require_lock_inversion(lines, name, source_lines):
         raise EvidenceError("cycle needs both acquire stacks and both held stacks (second_deadlock_stack=1)")
     kinds = {}
     edges = set()
-    for (acquire_header, acquire_site), (held_header, held_site) in zip(sections[0::2], sections[1::2]):
+    sites = []
+    for (acquire_header, acquire_site, acquire_line), (held_header, held_site, held_line) in zip(
+            sections[0::2], sections[1::2]):
         if (acquire_header.re is not TSAN_ACQUIRED or held_header.re is not TSAN_PREVIOUS
                 or held_header[1] != acquire_header[2]):
             raise EvidenceError("acquire stack is not followed by the stack holding its other mutex")
@@ -123,26 +186,37 @@ def require_lock_inversion(lines, name, source_lines):
             if kinds.setdefault(label, kind) != kind:
                 raise EvidenceError(f"{label} resolves to both {kinds[label]} and {kind}")
         edges.add((held_site, acquire_site))
+        sites.append({"held_line": held_line, "acquired_line": acquire_line})
     if set(kinds) != {cycle[1], cycle[2]} or len(set(kinds.values())) != 2:
         raise EvidenceError(f"cycle mutexes do not resolve to two distinct service locks: {kinds}")
     if edges != TSAN_LOCK_INVERSION[name]:
         raise EvidenceError(f"lock cycle is not this variant's target edges: {sorted(edges)}")
-    return sorted([list(held), list(acquired)] for held, acquired in edges)
+    return sorted([list(held), list(acquired)] for held, acquired in edges), sites
 
 
-def require_detection(result, name, test_filter, failure, observe_inversion, source_lines):
+def require_detection(result, name, test_name, failure, observe_inversion, source_lines, test_lines):
     output = result.stdout + result.stderr
     lines = output.splitlines()
-    require_functional_failure(lines, test_filter, failure)
+    failure_line = require_functional_failure(lines, test_name, failure, test_lines)
     if not observe_inversion:
         if result.returncode != 1:
             raise EvidenceError(f"expected exit 1, got {result.returncode}")
         if SANITIZER_MARKER.search(output):
             raise EvidenceError("unexpected sanitizer diagnostic")
-        return []
+        return failure_line, [], []
     if result.returncode != TSAN_EXIT_CODE:
         raise EvidenceError(f"expected TSan exit {TSAN_EXIT_CODE}, got {result.returncode}")
-    return require_lock_inversion(lines, name, source_lines)
+    return (failure_line, *require_lock_inversion(lines, name, source_lines))
+
+
+def full_test_name(test_filter):
+    # The runner's --filter is a substring match; resolve it to the one registered test it selects.
+    names = [test_name for path in sorted(TEST_DIRECTORY.glob("*.cc"))
+             for test_name in TEST_NAME.findall(path.read_text(encoding="utf-8"))]
+    selected = [test_name for test_name in names if test_filter in test_name]
+    if len(selected) != 1:
+        raise RuntimeError(f"Reviewed test filter does not select exactly one test: {test_filter}")
+    return selected[0]
 
 
 def tsan_continue_environment():
@@ -163,6 +237,8 @@ def main():
     args = parser.parse_args()
     before = SOURCE.read_bytes()
     source = before.decode().replace("\r\n", "\n")
+    test_before = (ROOT / TEST_SOURCE).read_bytes()
+    test_lines = test_before.decode().replace("\r\n", "\n").split("\n")
     variants = [
         ("old-preopen-drop", "if (running_ && !stop_requested_) {",
          "if (running_ && channel_open_ && !stop_requested_) {",
@@ -280,19 +356,23 @@ def main():
             raise RuntimeError(f"{rejected}\ntimed out after {error.timeout}s\n{partial}") from error
         output = result.stdout + result.stderr
         (directory / "result.log").write_text(output, encoding="utf-8")
+        test_name = full_test_name(test_filter)
         try:
-            lock_edges = require_detection(result, name, test_filter, failure, observe_inversion,
-                                           mutated_source.split("\n"))
+            failure_line, lock_edges, lock_sites = require_detection(
+                result, name, test_name, failure, observe_inversion, mutated_source.split("\n"), test_lines)
         except EvidenceError as error:
             raise RuntimeError(f"{rejected}\n{error}\n{output}") from None
         report["negative_controls"].append({"variant": name, "detected": True,
             "source_sha256": hashlib.sha256(mutated.read_bytes()).hexdigest(),
-            "test_filter": test_filter, "expected_failure": failure, "returncode": result.returncode,
+            "test_filter": test_filter, "test_name": test_name, "expected_failure": failure,
+            "failure_line": failure_line, "returncode": result.returncode,
             "tsan_lock_order_inversion": observe_inversion, "tsan_halt_on_error_relaxed": observe_inversion,
-            "tsan_lock_edges": lock_edges})
+            "tsan_lock_edges": lock_edges, "tsan_lock_sites": lock_sites})
         print(f"Detected {name}", flush=True)
     if SOURCE.read_bytes() != before:
         raise RuntimeError("Production source changed during negative controls")
+    if (ROOT / TEST_SOURCE).read_bytes() != test_before:
+        raise RuntimeError("Test source changed during negative controls")
     (args.output / "negative-results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"{len(variants)} negative controls detected; production source unchanged")
 
