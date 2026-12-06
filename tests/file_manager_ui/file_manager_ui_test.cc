@@ -9,11 +9,14 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #define private public
 #include "apps/file_manager/file_manager_app.h"
 #undef private
+#include "apps/sd_probe_slot.h"
 #include "phone_os/phone_app_context.h"
 #include "phone_os/phone_app_host.h"
 #include "phone_os/phone_app_registry.h"
@@ -115,13 +118,39 @@ public:
     std::vector<std::string> deletes;
     std::vector<std::string> reads;
     std::map<std::string, Directory> directories{{"/", {}}};
-    bool Init() override { ++mounts; mounted = mount_succeeds; return mounted; }
+    // Production FileService takes one io_mutex_ in every call, and a probe holds it across
+    // f_getfree. A task waits for it as on the device; the LVGL thread must never find it taken.
+    // Rather than hang the suite there, such a call counts here and fails as if the card were gone.
+    mutable std::recursive_mutex io_mutex;
+    mutable std::atomic<int> lvgl_card_waits{0};
+    bool LockIo(std::unique_lock<std::recursive_mutex>& lock) const {
+        if (sd_probe_test::current_task != 0) {
+            lock = std::unique_lock<std::recursive_mutex>(io_mutex);
+            return true;
+        }
+        lock = std::unique_lock<std::recursive_mutex>(io_mutex, std::try_to_lock);
+        if (lock.owns_lock()) return true;
+        ++lvgl_card_waits;
+        return false;
+    }
+    bool Init() override {
+        std::unique_lock<std::recursive_mutex> lock;
+        if (!LockIo(lock)) return false;
+        ++mounts;
+        mounted = mount_succeeds;
+        return mounted;
+    }
     void Deinit() override { mounted = false; }
-    bool IsMounted() const override { return mounted; }
+    bool IsMounted() const override {
+        std::unique_lock<std::recursive_mutex> lock;
+        return LockIo(lock) && mounted;
+    }
     const char* GetMountPoint() const override { return "/sdcard"; }
     FileSystemType GetFileSystemType() const override { return FileSystemType::FATFS; }
     MediumType GetMediumType() const override { return MediumType::SDCard; }
     bool GetCapacity(Capacity& capacity) override {
+        std::unique_lock<std::recursive_mutex> lock;
+        if (!LockIo(lock)) return false;
         ++capacity_calls;
         gate.Enter();
         if (!capacity_known) return false;
@@ -129,6 +158,8 @@ public:
         return true;
     }
     bool ListDirectory(const std::string& path, std::vector<FileEntry>& entries) override {
+        std::unique_lock<std::recursive_mutex> lock;
+        if (!LockIo(lock)) { errno = EBUSY; return false; }
         reads.push_back(path);
         const auto it = directories.find(path);
         if (it == directories.end()) { errno = ENOENT; return false; }
@@ -139,6 +170,8 @@ public:
     bool ReadFile(const std::string&, std::vector<uint8_t>&) override { return false; }
     bool WriteFile(const std::string&, const std::vector<uint8_t>&, bool) override { ++writes; return false; }
     bool DeleteFile(const std::string& path) override {
+        std::unique_lock<std::recursive_mutex> lock;
+        if (!LockIo(lock)) { errno = EBUSY; return false; }
         ++writes;
         deletes.push_back(path);
         if (!delete_succeeds) { errno = delete_errno; return false; }
@@ -292,22 +325,21 @@ struct PinnedApp {
 };
 }
 
-// Runs first among the cases that probe: the slot creates its lock once, on the first request.
-RODAK_TEST("capacity probe: a slot lock that cannot be created leaves the plain strip and retries") {
+// Runs first among the cases that probe: the slot's lock is set up once, on the first request.
+RODAK_TEST("capacity probe: the slot lock needs no allocation and is ready before the first worker") {
     Fixture f;
-    sd_probe_test::mutex_create_ok = false;
+    // .ext_ram.bss starts zeroed, which is not an unlocked spinlock; the fake faults on using one.
+    RODAK_CHECK_FALSE(rodakos_apps::g_sd_probe_gate.lock_ready);
+    RODAK_CHECK_FALSE(rodakos_apps::SdCardBusy());
     const size_t idle_timers = TimerCount();
     f.Create();
-    RODAK_CHECK_EQ(f.app().capacity_probe_generation_, 0U);
-    RODAK_CHECK_EQ(sd_probe_test::TaskCreates(kProbeTask), 0U);
-    RODAK_CHECK_EQ(TimerCount(), idle_timers);
-    RODAK_CHECK_EQ(StripText(f.app()), std::string(kPlain));
-    sd_probe_test::mutex_create_ok = true;
-    f.app().RefreshDirectory();
-    Pump();
+    RODAK_CHECK(rodakos_apps::g_sd_probe_gate.lock_ready);
+    RODAK_CHECK_EQ(rodakos_apps::g_sd_probe_gate.running, 0U);
     RODAK_CHECK_EQ(StripText(f.app()), std::string(kFree));
     RODAK_CHECK_EQ(sd_probe_test::TaskCreates(kProbeTask), 1U);
     RODAK_CHECK_EQ(sd_probe_test::LiveStacks(kProbeTask), 0U);
+    RODAK_CHECK_EQ(TimerCount(), idle_timers);
+    RODAK_CHECK_EQ(f.files.lvgl_card_waits.load(), 0);
 }
 
 RODAK_TEST("first directory failure is persistent and never shown as an empty folder") {
@@ -768,6 +800,7 @@ RODAK_TEST("capacity probe: a worker that finishes and parks inside task creatio
 RODAK_TEST("capacity probe: leaving and re-entering on a slow card reuses the worker and reaches only the new page") {
     Fixture f;
     sd_probe_test::run_at_create = false;
+    f.files.directories["/"].entries = {Entry("notes.txt", "/sdcard/notes.txt")};
     f.files.gate.Block();
     f.Create();
     sd_probe_test::Worker worker{f.files.gate, sd_probe_test::StartTask(kProbeTask)};
@@ -778,13 +811,20 @@ RODAK_TEST("capacity probe: leaving and re-entering on a slow card reuses the wo
         PhoneUiLock lock(f.ui);
         for (int i = 0; i < 3; ++i) {
             f.host.CloseCurrent();
+            // Returns at once: the worker holds the card lock inside f_getfree.
             RODAK_CHECK(f.host.Launch(f.descriptor, f.context));
+            RODAK_CHECK(f.app().directory_status_ == FileManagerApp::DirectoryStatus::kCardBusy);
+            RODAK_CHECK(f.app().card_wait_timer_ != nullptr);
         }
         // Each page waits for its own sample while the first worker is still in f_getfree.
         RODAK_CHECK(f.app().capacity_probe_generation_ != 0U);
         RODAK_CHECK(f.app().capacity_probe_generation_ != first);
         RODAK_CHECK_EQ(StripText(f.app()), std::string(kPlain));
+        RODAK_CHECK(f.Has("正在读取 SD 卡"));
+        RODAK_CHECK_FALSE(f.Has("notes.txt"));
     }
+    RODAK_CHECK_EQ(f.files.lvgl_card_waits.load(), 0);
+    RODAK_CHECK_EQ(f.files.reads.size(), 1U);
     RODAK_CHECK_EQ(sd_probe_test::TaskCreates(kProbeTask), 1U);
     RODAK_CHECK_EQ(sd_probe_test::PendingTasks(), 0U);
     // The stale sample is dropped and the same worker samples once more for the newest page.
@@ -792,13 +832,21 @@ RODAK_TEST("capacity probe: leaving and re-entering on a slow card reuses the wo
     RODAK_CHECK(f.files.gate.WaitEntered(2));
     LockedPump(f.ui);
     RODAK_CHECK_EQ(StripText(f.app()), std::string(kPlain));
+    RODAK_CHECK(f.app().directory_status_ == FileManagerApp::DirectoryStatus::kCardBusy);
     f.files.gate.Release(1);
     worker.Join();
     Pump();
     RODAK_CHECK_EQ(f.files.gate.entered(), 2U);
     RODAK_CHECK_EQ(f.files.gate.max_active(), 1U);
+    // Once the old worker has parked and been reclaimed, the waiting page reads its first screen.
+    RODAK_CHECK(f.app().directory_status_ == FileManagerApp::DirectoryStatus::kReady);
+    RODAK_CHECK(f.app().card_wait_timer_ == nullptr);
+    RODAK_CHECK(f.Has("notes.txt"));
+    RODAK_CHECK_EQ(std::string(lv_label_get_text(f.app().strip_right_label_)), std::string("1 项"));
     RODAK_CHECK_EQ(StripText(f.app()), std::string(kFree));
     RODAK_CHECK_EQ(f.app().capacity_probe_generation_, 0U);
+    RODAK_CHECK_EQ(f.files.lvgl_card_waits.load(), 0);
+    RODAK_CHECK_EQ(sd_probe_test::TaskCreates(kProbeTask), 1U);
     RODAK_CHECK_EQ(sd_probe_test::MaxLiveStacks(kProbeTask), 1U);
     RODAK_CHECK_EQ(sd_probe_test::LiveStacks(kProbeTask), 0U);
 }
@@ -842,24 +890,32 @@ RODAK_TEST("capacity probe: a new instance at the old address never takes the ol
 RODAK_TEST("capacity probe: the outgoing page's teardown cannot revoke the incoming page's request") {
     Fixture f;
     sd_probe_test::run_at_create = false;
+    f.files.directories["/"].entries = {Entry("notes.txt", "/sdcard/notes.txt")};
     f.files.gate.Block();
     f.Create();
     sd_probe_test::Worker worker{f.files.gate, sd_probe_test::StartTask(kProbeTask)};
     RODAK_CHECK(f.files.gate.WaitEntered(1));
     {
         PhoneUiLock lock(f.ui);
-        // PhoneAppHost creates the new page before it destroys the old one.
+        // PhoneAppHost creates the new page before it destroys the old one; neither waits for the card.
         RODAK_CHECK(f.host.RecreateCurrent(f.descriptor, f.context));
+        RODAK_CHECK(f.app().directory_status_ == FileManagerApp::DirectoryStatus::kCardBusy);
     }
+    RODAK_CHECK_EQ(f.files.lvgl_card_waits.load(), 0);
     const uint32_t current = f.app().capacity_probe_generation_;
     RODAK_CHECK(current != 0U);
+    RODAK_CHECK(rodakos_apps::SdCardBusy());
     f.files.gate.Unblock();
     worker.Join();
     Pump();
+    RODAK_CHECK_FALSE(rodakos_apps::SdCardBusy());
+    RODAK_CHECK(f.Has("notes.txt"));
     RODAK_CHECK_EQ(StripText(f.app()), std::string(kFree));
     RODAK_CHECK_EQ(f.app().capacity_probe_generation_, 0U);
     RODAK_CHECK_EQ(f.files.gate.entered(), 2U);
+    RODAK_CHECK_EQ(f.files.lvgl_card_waits.load(), 0);
     RODAK_CHECK_EQ(sd_probe_test::TaskCreates(kProbeTask), 1U);
+    RODAK_CHECK_EQ(sd_probe_test::LiveStacks(kProbeTask), 0U);
 }
 
 RODAK_TEST("capacity probe: leaving on a slow card without reopening revokes the page before its sample lands") {
@@ -1033,4 +1089,179 @@ RODAK_TEST("capacity probe: reaper timer, task creation and restart failures sta
     RODAK_CHECK_EQ(StripText(f.app()), std::string(kFree));
     RODAK_CHECK_EQ(sd_probe_test::MaxLiveStacks(kProbeTask), 1U);
     RODAK_CHECK_EQ(sd_probe_test::LiveStacks(kProbeTask), 0U);
+}
+
+RODAK_TEST("capacity probe: a slow card blocks neither preview nor delete and both resume once it parks") {
+    Fixture f;
+    sd_probe_test::run_at_create = false;
+    f.files.directories["/"].entries = {Entry("photo.jpg", "/photo.jpg"), Entry("notes.txt", "/sdcard/notes.txt")};
+    f.Create();
+    // The page read its folder before asking; its worker then counts as busy until it parks.
+    RODAK_CHECK(f.app().directory_status_ == FileManagerApp::DirectoryStatus::kReady);
+    RODAK_CHECK(rodakos_apps::SdCardBusy());
+    f.files.gate.Block();
+    sd_probe_test::Worker worker{f.files.gate, sd_probe_test::StartTask(kProbeTask)};
+    RODAK_CHECK(f.files.gate.WaitEntered(1));
+    f.files.gate.Release(1);
+    worker.Join();
+    Pump();
+    RODAK_CHECK(f.Has("photo.jpg"));
+    // A second slow sample is in flight when the user opens the image and asks to delete a file.
+    f.files.gate.Block();
+    f.app().RefreshDirectory();
+    sd_probe_test::Worker second{f.files.gate, sd_probe_test::StartTask(kProbeTask)};
+    RODAK_CHECK(f.files.gate.WaitEntered(2));
+    {
+        PhoneUiLock lock(f.ui);
+        f.app().OpenEntry(0);
+        RODAK_CHECK(f.app().view_mode_ == FileManagerApp::ViewMode::kPreview);
+        RODAK_CHECK(image_requests.empty());
+        RODAK_CHECK(f.Has("SD 卡正忙，稍候自动显示"));
+        f.app().ShowListView();
+        f.app().OpenEntry(1);
+        f.app().AskDelete();
+        f.app().ConfirmDelete();
+        RODAK_CHECK(f.files.deletes.empty());
+        RODAK_CHECK(FindText(lv_screen_active(), "SD 卡正忙，稍后再删") != nullptr);
+        f.app().NavigateBack();
+        f.app().OpenEntry(0);
+        Pump();
+        RODAK_CHECK(image_requests.empty());
+    }
+    RODAK_CHECK_EQ(f.files.lvgl_card_waits.load(), 0);
+    f.files.gate.Unblock();
+    second.Join();
+    Pump();
+    Pump();
+    RODAK_CHECK_EQ(image_requests.size(), 1U);
+    RODAK_CHECK(f.app().current_image_ != nullptr);
+    RODAK_CHECK(f.app().card_wait_timer_ == nullptr);
+    RODAK_CHECK_EQ(f.files.lvgl_card_waits.load(), 0);
+    RODAK_CHECK_EQ(sd_probe_test::LiveStacks(kProbeTask), 0U);
+}
+
+RODAK_TEST("capacity probe: a card-wait timer that cannot be created keeps the retry button") {
+    Fixture f;
+    sd_probe_test::run_at_create = false;
+    f.files.directories["/"].entries = {Entry("notes.txt", "/sdcard/notes.txt")};
+    f.Create();
+    // A worker for the first page has not parked yet when the page is rebuilt. The slot's reaper
+    // already exists, so the incoming page's wait timer is the only timer it creates.
+    reject_next_timer = true;
+    {
+        PhoneUiLock lock(f.ui);
+        RODAK_CHECK(f.host.RecreateCurrent(f.descriptor, f.context));
+    }
+    RODAK_CHECK_FALSE(reject_next_timer);
+    RODAK_CHECK(f.app().directory_status_ == FileManagerApp::DirectoryStatus::kCardBusy);
+    RODAK_CHECK(f.app().card_wait_timer_ == nullptr);
+    RODAK_CHECK(f.app().pending_card_work_ == FileManagerApp::CardWork::kNone);
+    RODAK_CHECK(f.Has("重试"));
+    sd_probe_test::RunTask(kProbeTask);
+    Pump();
+    RODAK_CHECK_FALSE(f.Has("notes.txt"));
+    f.Click("重试");
+    RODAK_CHECK(f.Has("notes.txt"));
+    RODAK_CHECK_EQ(f.files.lvgl_card_waits.load(), 0);
+}
+
+RODAK_TEST("capacity probe: a worker holding the slot's critical section never makes LVGL wait or reach a freed page") {
+    Fixture f;
+    sd_probe_test::run_at_create = false;
+    f.Create();
+    const size_t idle_timers = TimerCount();
+    // The worker stops inside its first critical section (taking the request), with the lock held.
+    sd_probe_test::hold_task_critical = true;
+    sd_probe_test::Worker worker{f.files.gate, sd_probe_test::StartTask(kProbeTask)};
+    RODAK_CHECK(sd_probe_test::WaitFor([] { return sd_probe_test::task_critical_held.load(); }));
+    // Leaving now must still revoke the page at once. The host's teardown spins for the few
+    // instructions the worker needs, never for card I/O; here the test lets it go from a helper.
+    std::thread release([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        sd_probe_test::ReleaseTaskCritical();
+    });
+    {
+        PhoneUiLock lock(f.ui);
+        f.host.CloseCurrent();
+    }
+    release.join();
+    RODAK_CHECK(f.host.current_app() == nullptr);
+    RODAK_CHECK(sd_probe_test::critical_contended.load() >= 1U);
+    worker.Join();
+    Pump();
+    Pump();
+    // The worker had already read the request when the page left: it samples once, the sample is
+    // dropped, nothing reaches the freed page (ASan), and the stack is back.
+    RODAK_CHECK_EQ(f.files.capacity_calls.load(), 1);
+    RODAK_CHECK_EQ(sd_probe_test::LiveStacks(kProbeTask), 0U);
+    RODAK_CHECK_FALSE(rodakos_apps::SdCardBusy());
+    RODAK_CHECK(TimerCount() < idle_timers);
+}
+
+namespace {
+// A second probe kind on the same FileService, standing in for System's storage probe.
+struct OtherObserver {
+    uint32_t delivered = 0;
+};
+struct OtherProbe {
+    struct Request {};
+    struct Sample {
+        bool mounted = false;
+    };
+    using Observer = OtherObserver;
+    static constexpr const char* kTaskName = "other_sd";
+    static Sample Probe(rodakos::FileService& files, const Request&) {
+        Sample sample;
+        sample.mounted = files.IsMounted();
+        rodakos::FileService::Capacity capacity{};
+        files.GetCapacity(capacity);
+        return sample;
+    }
+    static void Deliver(OtherObserver& observer, uint32_t generation, const Sample&) {
+        observer.delivered = generation;
+    }
+};
+constinit rodakos_apps::SdProbeSlot<OtherProbe> g_other_probe{};
+}  // namespace
+
+RODAK_TEST("capacity probe: another app's probe holding the card makes Files wait without blocking, then show its list") {
+    Fixture f;
+    sd_probe_test::run_at_create = false;
+    f.files.directories["/"].entries = {Entry("notes.txt", "/sdcard/notes.txt")};
+    f.files.gate.Block();
+    OtherObserver observer;
+    uint32_t other = 0;
+    {
+        PhoneUiLock lock(f.ui);
+        other = g_other_probe.Begin(observer, f.files, {});
+    }
+    RODAK_CHECK(other != 0U);
+    sd_probe_test::Worker worker{f.files.gate, sd_probe_test::StartTask("other_sd")};
+    RODAK_CHECK(f.files.gate.WaitEntered(1));
+    {
+        PhoneUiLock lock(f.ui);
+        RODAK_CHECK(f.host.Launch(f.descriptor, f.context));
+        RODAK_CHECK(f.app().directory_status_ == FileManagerApp::DirectoryStatus::kCardBusy);
+        Pump();
+        RODAK_CHECK(f.app().directory_status_ == FileManagerApp::DirectoryStatus::kCardBusy);
+    }
+    RODAK_CHECK_EQ(f.files.lvgl_card_waits.load(), 0);
+    RODAK_CHECK(f.files.reads.empty());
+    // Files' own worker exists but has not run: the card stays busy until it parks too.
+    RODAK_CHECK_EQ(sd_probe_test::TaskCreates(kProbeTask), 1U);
+    f.files.gate.Unblock();
+    worker.Join();
+    Pump();
+    RODAK_CHECK_EQ(observer.delivered, other);
+    RODAK_CHECK(f.app().directory_status_ == FileManagerApp::DirectoryStatus::kCardBusy);
+    sd_probe_test::RunTask(kProbeTask);
+    Pump();
+    Pump();
+    RODAK_CHECK(f.app().directory_status_ == FileManagerApp::DirectoryStatus::kReady);
+    RODAK_CHECK(f.Has("notes.txt"));
+    RODAK_CHECK_EQ(StripText(f.app()), std::string(kFree));
+    RODAK_CHECK_EQ(f.files.lvgl_card_waits.load(), 0);
+    RODAK_CHECK_EQ(sd_probe_test::LiveStacks("other_sd"), 0U);
+    RODAK_CHECK_EQ(sd_probe_test::LiveStacks(kProbeTask), 0U);
+    RODAK_CHECK_FALSE(rodakos_apps::SdCardBusy());
 }

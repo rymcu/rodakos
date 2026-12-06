@@ -204,6 +204,18 @@ void LockedPump(PhoneUi& ui) {
 
 }  // namespace
 
+namespace {
+bool reject_next_timer = false;
+}  // namespace
+extern "C" lv_timer_t* __real_lv_timer_create(lv_timer_cb_t, uint32_t, void*);
+extern "C" lv_timer_t* __wrap_lv_timer_create(lv_timer_cb_t callback, uint32_t period, void* data) {
+    if (reject_next_timer) {
+        reject_next_timer = false;
+        return nullptr;
+    }
+    return __real_lv_timer_create(callback, period, data);
+}
+
 RODAK_TEST("main list shows identity, resources, network, power and service states") {
     Fixture f;
     f.Create();
@@ -622,4 +634,125 @@ RODAK_TEST("storage probe: a failed worker start keeps the row reading and the n
     Pump();
     RODAK_CHECK_EQ(Text(f.app.storage_.value), std::string("未插入"));
     RODAK_CHECK_EQ(f.files.mounts, 0);
+}
+
+// The slot deletes its idle reaper after every case, so OnCreate's first request creates it again.
+RODAK_TEST("storage probe: one failed reaper timer keeps the first mount check, which runs once") {
+    Fixture f;
+    f.files.mounted = false;
+    f.files.mount_available = true;
+    reject_next_timer = true;
+    f.Create();
+    RODAK_CHECK_FALSE(reject_next_timer);
+    // The first request failed; the page's first refresh asks again without mount rights of its
+    // own, but still carries the unfinished intent, so the card mounts exactly once.
+    RODAK_CHECK_EQ(f.files.mounts, 1);
+    RODAK_CHECK_FALSE(f.app.storage_mount_wanted_);
+    RODAK_CHECK_EQ(Text(f.app.storage_.value), std::string(kStorageFree));
+    // Settled: a card that later goes away is reported, never mounted again by this page.
+    f.files.mounted = false;
+    f.app.storage_updated_ms_ = 0;
+    f.Refresh();
+    Pump();
+    RODAK_CHECK_EQ(f.files.mounts, 1);
+    RODAK_CHECK_EQ(Text(f.app.storage_.value), std::string("未插入"));
+    RODAK_CHECK_EQ(sd_probe_test::LiveStacks(kProbeTask), 0U);
+}
+
+RODAK_TEST("storage probe: a failed worker start keeps the mount intent and the retry mounts once") {
+    Fixture f;
+    f.files.mounted = false;
+    f.files.mount_available = true;
+    sd_probe_test::task_create_ok = false;
+    f.Create();
+    RODAK_CHECK(f.app.storage_mount_wanted_);
+    RODAK_CHECK_EQ(f.files.mounts, 0);
+    sd_probe_test::task_create_ok = true;
+    f.app.storage_updated_ms_ = 0;
+    f.Refresh();
+    Pump();
+    RODAK_CHECK_EQ(f.files.mounts, 1);
+    RODAK_CHECK_FALSE(f.app.storage_mount_wanted_);
+    RODAK_CHECK_EQ(Text(f.app.storage_.value), std::string(kStorageFree));
+}
+
+RODAK_TEST("storage probe: a restart failure after the old stack is freed keeps the mount intent") {
+    Fixture f;
+    sd_probe_test::run_at_create = false;
+    sd_probe_test::hold_parked_on_core = true;
+    // An earlier page's worker is parked but still current on its core, so this page's request waits.
+    auto earlier = std::make_unique<SystemInfoApp>();
+    {
+        PhoneUiLock lock(f.ui);
+        RODAK_CHECK(earlier->OnCreate(f.context));
+    }
+    sd_probe_test::RunTask(kProbeTask);
+    {
+        PhoneUiLock lock(f.ui);
+        earlier->OnDestroy();
+        earlier.reset();
+    }
+    f.files.mounted = false;
+    f.files.mount_available = true;
+    f.Create();
+    RODAK_CHECK(f.app.storage_probe_generation_ != 0U);
+    RODAK_CHECK_EQ(sd_probe_test::TaskCreates(kProbeTask), 1U);
+    // Once freed, the replacement worker cannot be created: the request is dropped, the intent kept.
+    sd_probe_test::task_create_ok = false;
+    sd_probe_test::SwitchParkedTcbs();
+    Pump();
+    RODAK_CHECK_EQ(sd_probe_test::LiveStacks(kProbeTask), 0U);
+    RODAK_CHECK(f.app.storage_mount_wanted_);
+    RODAK_CHECK_EQ(f.files.mounts, 0);
+    sd_probe_test::task_create_ok = true;
+    sd_probe_test::run_at_create = true;
+    f.app.storage_updated_ms_ = 0;
+    f.Refresh();
+    Pump();
+    RODAK_CHECK_EQ(f.files.mounts, 1);
+    RODAK_CHECK_FALSE(f.app.storage_mount_wanted_);
+    RODAK_CHECK_EQ(Text(f.app.storage_.value), std::string(kStorageFree));
+}
+
+RODAK_TEST("storage probe: an old page's stale sample neither settles nor clears the new page's mount intent") {
+    Fixture f;
+    sd_probe_test::run_at_create = false;
+    f.files.mounted = false;
+    f.files.mount_available = false;
+    f.gate.Block();
+    auto old_page = std::make_unique<SystemInfoApp>();
+    {
+        PhoneUiLock lock(f.ui);
+        RODAK_CHECK(old_page->OnCreate(f.context));
+    }
+    const uint32_t old_generation = old_page->storage_probe_generation_;
+    sd_probe_test::Worker worker{f.gate, sd_probe_test::StartTask(kProbeTask)};
+    RODAK_CHECK(f.gate.WaitEntered(1));
+    {
+        PhoneUiLock lock(f.ui);
+        RODAK_CHECK(f.app.OnCreate(f.context));
+        f.created = true;
+        old_page->OnDestroy();
+        old_page.reset();
+        // A late delivery of the old request never reaches the new page's state.
+        f.app.OnStorageProbed(old_generation, false, {});
+        RODAK_CHECK(f.app.storage_mount_wanted_);
+        RODAK_CHECK_FALSE(f.app.storage_checked_);
+    }
+    // The old sample (no card) is dropped. The card becomes mountable before the new sample.
+    f.gate.Release(1);
+    RODAK_CHECK(f.gate.WaitEntered(2));
+    {
+        PhoneUiLock lock(f.ui);
+        Pump();
+        RODAK_CHECK(f.app.storage_mount_wanted_);
+    }
+    f.files.mount_available = true;
+    f.gate.Release(1);
+    worker.Join();
+    Pump();
+    RODAK_CHECK_EQ(f.files.mounts, 2);
+    RODAK_CHECK_FALSE(f.app.storage_mount_wanted_);
+    RODAK_CHECK_EQ(Text(f.app.storage_.value), std::string(kStorageFree));
+    RODAK_CHECK_EQ(sd_probe_test::LiveStacks(kProbeTask), 0U);
 }

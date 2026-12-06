@@ -99,6 +99,9 @@ private:
     int64_t storage_updated_ms_ = 0;
     // The request this instance still waits for; 0 when none.
     uint32_t storage_probe_generation_ = 0;
+    // The first check of this instance may mount the card. Every request carries it until one
+    // delivers, so a failed or dropped start does not lose it, and a later check never repeats it.
+    bool storage_mount_wanted_ = false;
     rodakos::AudioFocusService* audio_focus_service_ = nullptr;
     rodakos::AudioOutputService* audio_output_service_ = nullptr;
     rodakos::AudioService* audio_service_ = nullptr;

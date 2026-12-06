@@ -2,10 +2,8 @@
 
 #include "rodakos_adapters/file_service.h"
 
-#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <lvgl.h>
 
@@ -54,6 +52,40 @@ inline constexpr uint32_t kSdProbeStackBytes = 4096;
 inline constexpr uint32_t kSdProbePriority = 2;
 inline constexpr uint32_t kSdProbeReapMs = 20;
 
+// State shared by every probe kind. FileService serialises all card I/O on one lock, so while any
+// probe worker runs, a page's own card call on the LVGL thread could wait seconds behind it. A page
+// checks SdCardBusy() first. Workers start only from the LVGL thread, so none can start between a
+// page finding the card free and that page's card call returning.
+//
+// Every slot field is guarded by |lock|, a critical section rather than a semaphore: nothing is
+// allocated, and the holder only copies a few words, so no caller waits longer than that. The
+// critical section's CAS on a PSRAM address takes esp_cpu_compare_and_set's external-RAM path. An
+// unlocked spinlock is not all zeros while .ext_ram.bss starts zeroed, so the first request
+// initialises it on the LVGL thread, before any worker can exist.
+struct SdProbeGate {
+    portMUX_TYPE lock;
+    bool lock_ready;
+    // Workers started and not yet parked, across every probe kind.
+    uint8_t running;
+};
+static_assert(std::is_trivially_destructible_v<SdProbeGate>);
+inline constinit RODAKOS_SD_PROBE_SLOT_ATTR SdProbeGate g_sd_probe_gate{};
+
+class SdProbeCritical {
+public:
+    SdProbeCritical() { portENTER_CRITICAL(&g_sd_probe_gate.lock); }
+    ~SdProbeCritical() { portEXIT_CRITICAL(&g_sd_probe_gate.lock); }
+    SdProbeCritical(const SdProbeCritical&) = delete;
+    SdProbeCritical& operator=(const SdProbeCritical&) = delete;
+};
+
+// LVGL thread. True while a probe worker may still use the card.
+inline bool SdCardBusy() {
+    if (!g_sd_probe_gate.lock_ready) return false;
+    SdProbeCritical critical;
+    return g_sd_probe_gate.running != 0;
+}
+
 // Traits supplies:
 //   Request, Sample: trivially copyable values passed to and from the worker.
 //   Observer: the app type that receives samples.
@@ -76,16 +108,15 @@ public:
     // Holding the LVGL lock, as the reaper does while it runs. Replaces any request still waiting
     // and returns this request's generation, or 0 when no probe can run for it.
     uint32_t Begin(Observer& observer, rodakos::FileService& files, const Request& request) {
-        // Only tasks take this lock, never an ISR or cache-disabled code, so it lives in PSRAM like
-        // the slot. Created here on the LVGL thread, so it exists before any worker can read it.
-        if (mutex_ == nullptr) {
-            mutex_ = xSemaphoreCreateMutexWithCaps(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!g_sd_probe_gate.lock_ready) {
+            portMUX_INITIALIZE(&g_sd_probe_gate.lock);
+            g_sd_probe_gate.lock_ready = true;
         }
-        if (mutex_ == nullptr || !EnsureReaper()) return 0;
+        if (!EnsureReaper()) return 0;
         uint32_t generation = 0;
         bool spawn = false;
         {
-            Lock lock(mutex_);
+            SdProbeCritical critical;
             generation = last_generation_ + 1;
             if (generation == 0) generation = 1;
             last_generation_ = generation;
@@ -96,12 +127,12 @@ public:
             observer_generation_ = generation;
             // A parked worker still holds its stack; the reaper starts the next one after freeing it.
             spawn = worker_ == Worker::kIdle;
-            if (spawn) worker_ = Worker::kRunning;
+            if (spawn) SetWorkerLocked(Worker::kRunning);
         }
         if (!spawn || StartWorker()) return generation;
         {
-            Lock lock(mutex_);
-            worker_ = Worker::kIdle;
+            SdProbeCritical critical;
+            SetWorkerLocked(Worker::kIdle);
             RevokeLocked(generation);
         }
         StopIdleReaper();
@@ -111,16 +142,16 @@ public:
     // Holding the LVGL lock. Leaving the page revokes its request at once; a sample still on the way
     // is dropped, and the reaper cannot be inside Deliver for it meanwhile.
     void Cancel(uint32_t generation) {
-        if (mutex_ == nullptr || generation == 0) return;
-        Lock lock(mutex_);
+        if (!g_sd_probe_gate.lock_ready || generation == 0) return;
+        SdProbeCritical critical;
         RevokeLocked(generation);
     }
 
     // True while |generation| still waits for its sample. A request whose worker could not be
     // restarted stops waiting without a delivery, so the page may ask again.
     bool Waiting(uint32_t generation) {
-        if (mutex_ == nullptr || generation == 0) return false;
-        Lock lock(mutex_);
+        if (!g_sd_probe_gate.lock_ready || generation == 0) return false;
+        SdProbeCritical critical;
         return observer_generation_ == generation;
     }
 
@@ -133,16 +164,11 @@ private:
         Sample sample{};
     };
 
-    class Lock {
-    public:
-        explicit Lock(SemaphoreHandle_t mutex) : mutex_(mutex) { xSemaphoreTake(mutex_, portMAX_DELAY); }
-        ~Lock() { xSemaphoreGive(mutex_); }
-        Lock(const Lock&) = delete;
-        Lock& operator=(const Lock&) = delete;
-
-    private:
-        SemaphoreHandle_t mutex_;
-    };
+    void SetWorkerLocked(Worker next) {
+        if (worker_ == Worker::kRunning && next != Worker::kRunning) --g_sd_probe_gate.running;
+        if (worker_ != Worker::kRunning && next == Worker::kRunning) ++g_sd_probe_gate.running;
+        worker_ = next;
+    }
 
     void RevokeLocked(uint32_t generation) {
         if (wanted_ == generation) wanted_ = 0;
@@ -153,10 +179,11 @@ private:
         }
     }
 
+    // Every probe has returned by now, so the card is free once the worker reads as parked.
     bool TakeRequest(uint32_t& generation, Request& request, rodakos::FileService*& files) {
-        Lock lock(mutex_);
+        SdProbeCritical critical;
         if (wanted_ == 0) {
-            worker_ = Worker::kParked;
+            SetWorkerLocked(Worker::kParked);
             return false;
         }
         generation = wanted_;
@@ -167,7 +194,7 @@ private:
 
     // A sample whose request was cancelled or replaced meanwhile is dropped.
     void Publish(uint32_t generation, const Sample& sample) {
-        Lock lock(mutex_);
+        SdProbeCritical critical;
         if (wanted_ != generation) return;
         wanted_ = 0;
         ready_generation_ = generation;
@@ -198,7 +225,7 @@ private:
                                     kSdProbePriority, &handle, kSdProbeCoreId) != pdPASS) {
             return false;
         }
-        Lock lock(mutex_);
+        SdProbeCritical critical;
         handle_ = handle;
         return true;
     }
@@ -212,7 +239,7 @@ private:
     void StopIdleReaper() {
         if (reaper_ == nullptr) return;
         {
-            Lock lock(mutex_);
+            SdProbeCritical critical;
             if (worker_ != Worker::kIdle || wanted_ != 0 || ready_generation_ != 0) return;
         }
         lv_timer_delete(reaper_);
@@ -221,7 +248,7 @@ private:
 
     Delivery TakeDelivery() {
         Delivery delivery;
-        Lock lock(mutex_);
+        SdProbeCritical critical;
         if (ready_generation_ != 0 && observer_generation_ == ready_generation_) {
             delivery = {observer_, ready_generation_, ready_sample_};
             observer_ = nullptr;
@@ -242,7 +269,7 @@ private:
         }
         TaskHandle_t parked = nullptr;
         {
-            Lock lock(mutex_);
+            SdProbeCritical critical;
             if (worker_ == Worker::kParked) parked = handle_;
         }
         if (parked != nullptr) {
@@ -254,27 +281,26 @@ private:
         }
         uint32_t next = 0;
         {
-            Lock lock(mutex_);
+            SdProbeCritical critical;
             if (parked != nullptr) {
                 handle_ = nullptr;
-                worker_ = Worker::kIdle;
+                SetWorkerLocked(Worker::kIdle);
             }
             if (worker_ == Worker::kIdle && wanted_ != 0) {
-                worker_ = Worker::kRunning;
+                SetWorkerLocked(Worker::kRunning);
                 next = wanted_;
             }
         }
         // The newest request made while the old stack was still held continues here.
         if (next != 0 && !StartWorker()) {
             ESP_LOGW("SdProbe", "Cannot start %s worker", Traits::kTaskName);
-            Lock lock(mutex_);
-            worker_ = Worker::kIdle;
+            SdProbeCritical critical;
+            SetWorkerLocked(Worker::kIdle);
             RevokeLocked(next);
         }
         StopIdleReaper();
     }
 
-    SemaphoreHandle_t mutex_ = nullptr;
     TaskHandle_t handle_ = nullptr;
     // LVGL thread only. Present whenever a worker runs or is parked, or a sample waits.
     lv_timer_t* reaper_ = nullptr;

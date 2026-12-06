@@ -2,7 +2,6 @@
 // FreeRTOS task model for the shared SD card probe slot (main/apps/sd_probe_slot.h). The System
 // suite includes this file too, so both apps are checked against the same model.
 #include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 
 #include <algorithm>
 #include <atomic>
@@ -35,15 +34,87 @@ namespace sd_probe_test {
 constexpr BaseType_t kLvglCore = 1;
 constexpr BaseType_t kUnpinnedTaskCore = 0;
 
-inline std::atomic<bool> mutex_create_ok{true};
+[[noreturn]] inline void TaskFault(const char* message) {
+    std::fprintf(stderr, "FreeRTOS host fake: %s\n", message);
+    std::abort();
+}
+
+// IDF's portMUX_TYPE is a spinlock whose unlocked owner is SPINLOCK_FREE, not zero, so a zeroed one
+// is not usable. Its holder runs with interrupts masked: it must not nest the same lock, block,
+// create or delete a task, or touch the card. The model faults on each of those.
+constexpr uint32_t kSpinlockFree = 0xB33FFFFF;
+inline std::atomic<uint32_t> next_spin_owner{1};
+inline thread_local uint32_t spin_owner = next_spin_owner.fetch_add(1);
+inline thread_local unsigned critical_depth = 0;
+// LVGL-side entries that found the lock held by a worker.
+inline std::atomic<unsigned> critical_contended{0};
+// While set, the next critical section a task enters stays held until ReleaseTaskCritical().
+inline std::atomic<bool> hold_task_critical{false};
+inline std::atomic<bool> task_critical_held{false};
+inline std::atomic<bool> task_critical_release{false};
+
+inline void NotInCritical(const char* what) {
+    if (critical_depth != 0) TaskFault(what);
+}
 }  // namespace sd_probe_test
 
-// ESP-IDF declares the *WithCaps creators through FreeRTOS.h; the shared host fake has no caps.
-inline SemaphoreHandle_t xSemaphoreCreateMutexWithCaps(unsigned) {
-    return sd_probe_test::mutex_create_ok.load() ? xSemaphoreCreateMutex() : nullptr;
+struct portMUX_TYPE {
+    std::atomic<uint32_t> owner;
+    uint32_t count;
+};
+
+inline void portMUX_INITIALIZE(portMUX_TYPE* mux) {
+    mux->owner.store(sd_probe_test::kSpinlockFree);
+    mux->count = 0;
 }
 
 namespace sd_probe_test {
+inline thread_local uintptr_t current_task_for_critical = 0;
+// Bounded, so a lock never released fails the case instead of hanging the suite.
+template <typename Predicate>
+bool SpinFor(Predicate predicate) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() > deadline) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+}  // namespace sd_probe_test
+
+inline void portENTER_CRITICAL(portMUX_TYPE* mux) {
+    using namespace sd_probe_test;
+    const uint32_t seen = mux->owner.load();
+    if (seen == 0) TaskFault("critical section on a spinlock that was never initialised");
+    if (seen == spin_owner) TaskFault("nested critical section on the same spinlock");
+    bool contended = false;
+    const bool acquired = SpinFor([&] {
+        uint32_t expected = kSpinlockFree;
+        if (mux->owner.compare_exchange_weak(expected, spin_owner, std::memory_order_acquire)) return true;
+        contended = true;
+        return false;
+    });
+    if (!acquired) TaskFault("critical section held for too long");
+    if (contended && current_task_for_critical == 0) critical_contended.fetch_add(1);
+    ++critical_depth;
+    if (current_task_for_critical != 0 && hold_task_critical.exchange(false)) {
+        task_critical_held = true;
+        if (!SpinFor([] { return task_critical_release.load(); })) TaskFault("held critical section never released");
+        task_critical_release = false;
+        task_critical_held = false;
+    }
+}
+
+inline void portEXIT_CRITICAL(portMUX_TYPE* mux) {
+    using namespace sd_probe_test;
+    if (critical_depth == 0 || mux->owner.load() != spin_owner) TaskFault("exit of a critical section not held");
+    --critical_depth;
+    mux->owner.store(kSpinlockFree, std::memory_order_release);
+}
+
+namespace sd_probe_test {
+inline void ReleaseTaskCritical() { task_critical_release = true; }
+
 struct PendingTask {
     std::string name;
     TaskFunction_t callback = nullptr;
@@ -117,11 +188,6 @@ private:
     BaseType_t previous_;
 };
 
-[[noreturn]] inline void TaskFault(const char* message) {
-    std::fprintf(stderr, "FreeRTOS host fake: %s\n", message);
-    std::abort();
-}
-
 // FreeRTOS never unwinds the stack of a task that deletes or parks itself. Leaving through longjmp
 // keeps that property, so an object left alive in the task function leaks here as on the device.
 inline void RunTaskBody(const PendingTask& task) {
@@ -138,11 +204,13 @@ inline void RunTaskBody(const PendingTask& task) {
     if (setjmp(exit_point) == 0) {
         task_exit = &exit_point;
         current_task = task.id;
+        current_task_for_critical = task.id;
         task.callback(task.arg);
         TaskFault("a task function returned");
     }
     task_exit = caller_exit;
     current_task = caller_task;
+    current_task_for_critical = caller_task;
     current_core = caller_core;
 }
 
@@ -266,7 +334,9 @@ inline void ResetTaskCounts() {
     run_at_create = true;
     hold_before_suspend = false;
     held_before_suspend = 0;
-    mutex_create_ok = true;
+    critical_contended = 0;
+    hold_task_critical = false;
+    task_critical_release = false;
 }
 
 // Bounded, so an interleaving that never arrives fails its check instead of hanging the suite.
@@ -284,6 +354,7 @@ bool WaitFor(Predicate predicate) {
 class ProbeGate {
 public:
     void Enter() {
+        NotInCritical("card I/O inside a critical section");
         std::unique_lock<std::mutex> lock(mutex_);
         ++entered_;
         ++active_;
@@ -354,6 +425,7 @@ inline BaseType_t xTaskCreatePinnedToCore(TaskFunction_t callback, const char* n
                                           void* arg, uint32_t, TaskHandle_t* created,
                                           BaseType_t core) {
     using namespace sd_probe_test;
+    NotInCritical("task creation inside a critical section");
     if (!task_create_ok.load()) return pdFAIL;
     const BaseType_t runs_on = core == tskNO_AFFINITY ? kUnpinnedTaskCore : core;
     PendingTask task;
@@ -383,6 +455,7 @@ inline BaseType_t xPortGetCoreID() {
 }
 inline void vTaskDelete(TaskHandle_t task) {
     using namespace sd_probe_test;
+    NotInCritical("task delete inside a critical section");
     if (task == nullptr) {
         if (task_exit == nullptr) TaskFault("self-delete outside a task");
         {
@@ -407,6 +480,7 @@ inline void vTaskDelete(TaskHandle_t task) {
 inline void vTaskSuspend(TaskHandle_t task) {
     using namespace sd_probe_test;
     if (task != nullptr || task_exit == nullptr) TaskFault("only a task's own suspension is modelled");
+    NotInCritical("suspension inside a critical section");
     {
         std::unique_lock<std::mutex> lock(task_mutex);
         if (hold_before_suspend.load()) {
@@ -423,6 +497,7 @@ inline void vTaskSuspend(TaskHandle_t task) {
 }
 inline eTaskState eTaskGetState(TaskHandle_t task) {
     using namespace sd_probe_test;
+    NotInCritical("task state query inside a critical section");
     std::lock_guard<std::mutex> lock(task_mutex);
     NoteExecutingLocked(current_core);
     const auto it = task_records.find(reinterpret_cast<uintptr_t>(task));

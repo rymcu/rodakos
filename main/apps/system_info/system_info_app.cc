@@ -214,6 +214,7 @@ bool SystemInfoApp::OnCreate(PhoneAppContext& context) {
     PhoneUiLock lock(*ui_);
     if (!lock.locked()) return false;
     // Before drawing; the card may take a while to mount and report free space.
+    storage_mount_wanted_ = true;
     RequestStorageProbe(true);
     CreateUi();
     Refresh();
@@ -231,6 +232,7 @@ void SystemInfoApp::OnDestroy() {
         storage_probe_generation_ = 0;
         if (lock.locked()) DestroyUi();
     }
+    storage_mount_wanted_ = false;
     context_ = nullptr;
     ui_ = nullptr;
     storage_checked_ = false;
@@ -931,13 +933,16 @@ void SystemInfoApp::RequestStorageProbe(bool allow_mount) {
     }
     // A request still waiting will deliver a fresh sample; a second one would only replace it.
     if (g_storage_probe.Waiting(storage_probe_generation_)) return;
-    storage_probe_generation_ = g_storage_probe.Begin(*this, *file_service_, {allow_mount});
+    const bool mount = allow_mount || storage_mount_wanted_;
+    storage_probe_generation_ = g_storage_probe.Begin(*this, *file_service_, {mount});
 }
 
 void SystemInfoApp::OnStorageProbed(uint32_t generation, bool mounted,
                                     const rodakos::FileService::Capacity& capacity) {
     if (generation == 0 || generation != storage_probe_generation_) return;
     storage_probe_generation_ = 0;
+    // A pending intent rode on this request, so the mount check it asked for has now run.
+    storage_mount_wanted_ = false;
     storage_checked_ = true;
     storage_mounted_ = mounted;
     storage_capacity_ = capacity;

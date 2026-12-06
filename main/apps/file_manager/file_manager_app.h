@@ -40,6 +40,14 @@ private:
         kStorageUnavailable,
         kMissing,
         kReadFailed,
+        kCardBusy,
+    };
+
+    // Card work deferred until no SD probe worker can hold the FileService lock.
+    enum class CardWork {
+        kNone,
+        kDirectory,
+        kPreview,
     };
 
     void CreateUi();
@@ -60,6 +68,8 @@ private:
     void RefreshDirectory();
     void ReleaseCurrentImage();
     void RequestCapacity();
+    void WaitForCard(CardWork work);
+    void ResumeCardWork();
     const char* DirectoryTitle() const;
     const char* DirectoryHint() const;
 
@@ -104,6 +114,9 @@ private:
     rodakos::FileService::Capacity capacity_{};
     // The request this instance still waits for; 0 when none.
     uint32_t capacity_probe_generation_ = 0;
+    // Polls until the card is free, then runs |pending_card_work_| for this page.
+    lv_timer_t* card_wait_timer_ = nullptr;
+    CardWork pending_card_work_ = CardWork::kNone;
     std::vector<rodakos::FileEntry> entries_;
     rodakos::FileEntry preview_entry_{};
     rodakos::FileEntry info_entry_{};
