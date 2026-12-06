@@ -436,6 +436,7 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
             } else {
                 WebRtcCameraService::Config config;
                 configure(config, 10000);
+                config.stream_lease = lease;
                 peer_started = web_rtc_camera_service_->Start(
                     config, std::move(on_signaling), std::move(on_state));
             }
