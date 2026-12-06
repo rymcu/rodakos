@@ -9,13 +9,14 @@
 #include "phone_os/voice_conversation_policy.h"
 #include "phone_os/voice_barge_in_policy.h"
 #include "phone_os/voice_caption_timeline.h"
+#include "phone_os/voice_inbound_event_queue.h"
 #include "phone_os/voice_playback_queue.h"
 #include "phone_os/voice_recorder_service.h"
+#include "phone_os/voice_status_light_tracker.h"
 
 #include <atomic>
 #include <cstdint>
 #include <cstddef>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -185,7 +186,6 @@ private:
     void ProcessInterrupt();
     bool SendNextAudioFrame();
     bool BeginFollowUpTurn();
-    bool HasTerminalInboundEventLocked() const;
     void StopRecorderForPlayback();
     void PlayWakeChime();
     void RecordPlaybackFrameLocked(int frame_duration_ms, int64_t now_us);
@@ -208,16 +208,22 @@ private:
     TaskRetirementOwner playback_retirement_owner_;
     TaskRetirementTicket playback_retirement_;
     TaskHandle_t playback_task_ = nullptr;
-    bool playback_running_ = false;
-    bool playback_writing_ = false;
-    bool playback_end_pending_ = false;
-    bool playback_failed_ = false;
-    uint32_t playback_clear_generation_ = 0;
-    VoicePlaybackQueue playback_queue_;
-    int64_t playback_deadline_us_ = 0;
+    // Speaker hand-off between the I/O and playback tasks. Guarded by mutex_ together with the
+    // interrupt, follow-up and caption state, because a barge-in clears all of them in one
+    // critical section; this is a layout grouping, not a separately locked controller.
+    struct PlaybackState {
+        explicit PlaybackState(size_t max_frames) : queue(max_frames) {}
+        VoicePlaybackQueue queue;
+        int64_t deadline_us = 0;
+        uint32_t clear_generation = 0;
+        bool running = false;
+        bool writing = false;
+        bool end_pending = false;
+        bool failed = false;
+    };
+    PlaybackState playback_;
     int64_t follow_up_rearm_not_before_us_ = 0;
-    std::deque<VoiceInboundEvent> inbound_events_;
-    size_t inbound_event_bytes_ = 0;
+    VoiceInboundEventQueue inbound_events_;
     bool initialized_ = false;
     bool deinitializing_ = false;
     uint32_t deinitialization_generation_ = 0;
@@ -248,10 +254,16 @@ private:
     uint32_t interaction_generation_ = 0;
     uint32_t cleanup_generation_ = 0;
     TaskHandle_t start_task_ = nullptr;
-    TaskHandle_t cleanup_task_ = nullptr;
-    VoiceAssistantPhase cleanup_final_phase_ = VoiceAssistantPhase::kIdle;
-    std::string cleanup_message_ = "Ready";
-    CloudDiagnosticCode cleanup_diagnostic_ = CloudDiagnosticCode::kReady;
+    // The interaction cleanup in progress while stopping_; cleanup_generation_ names it and
+    // cleanup_resources_released_ marks its resource stage. That flag stays outside so it packs
+    // with the other flags instead of padding this struct.
+    struct CleanupState {
+        TaskHandle_t task = nullptr;
+        std::string message = "Ready";
+        VoiceAssistantPhase final_phase = VoiceAssistantPhase::kIdle;
+        CloudDiagnosticCode diagnostic = CloudDiagnosticCode::kReady;
+    };
+    CleanupState cleanup_;
     VoiceConversationPolicy conversation_policy_;
     VoiceBargeInPolicy barge_in_policy_;
     VoiceVadEndPolicy vad_end_policy_;
@@ -259,15 +271,16 @@ private:
     VoiceAssistantReconnectCoordinator reconnect_coordinator_;
     bool playback_vad_started_ = false;
     uint8_t listening_speech_frames_ = 0;
-    uint32_t playback_audio_events_ = 0;
-    uint32_t playback_decoded_frames_ = 0;
-    uint64_t playback_decoded_pcm_bytes_ = 0;
-    uint32_t playback_write_failures_ = 0;
-    PcmLevelMeter playback_level_;
-    // Status light inputs. The level and speech marks expire so a stalled reply or capture
-    // does not leave the light bright.
-    uint32_t status_light_starts_ = 0;
-    uint32_t status_light_barge_ins_ = 0;
+    // Per-reply diagnostics, reset at speaking start and logged at its end.
+    struct PlaybackStats {
+        uint64_t decoded_pcm_bytes = 0;
+        uint32_t audio_events = 0;
+        uint32_t decoded_frames = 0;
+        uint32_t write_failures = 0;
+        PcmLevelMeter level;
+    };
+    PlaybackStats playback_stats_;
+    VoiceStatusLightTracker status_light_;
     // Latest turn.progress of the accepted turn. Readers check conversation_policy_.waiting_for_reply()
     // first, so the values need no clearing when the turn ends.
     VoiceTurnStage turn_stage_ = VoiceTurnStage::kNone;
@@ -276,9 +289,6 @@ private:
     VoiceCaptionTimeline caption_timeline_;
     bool last_reported_awaiting_reply_ = false;
     uint32_t display_revision_ = 0;
-    uint8_t status_light_playback_level_ = 0;
-    int64_t status_light_playback_at_us_ = 0;
-    int64_t status_light_speech_at_us_ = 0;
     VoiceAssistantPhase phase_ = VoiceAssistantPhase::kIdle;
     VoiceAssistantTrigger trigger_ = VoiceAssistantTrigger::kManual;
     std::string message_ = "Ready";

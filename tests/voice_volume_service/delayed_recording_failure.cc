@@ -11,4 +11,27 @@ void SubmitDelayedRecordingFailure(rodakos::VoiceAssistantService& service,
                               "Voice capture stopped unexpectedly", interaction_generation,
                               rodakos::CloudDiagnosticCode::kVoiceUnavailable, transport_generation);
 }
+
+bool TryTakeAssistantLock(rodakos::VoiceAssistantService& service) {
+    if (xSemaphoreTake(service.mutex_, 0) != pdTRUE) return false;
+    xSemaphoreGive(service.mutex_);
+    return true;
+}
+
+void ReleaseLeakedAssistantLock(rodakos::VoiceAssistantService& service) {
+    xSemaphoreGive(service.mutex_);
+}
+
+InboundLedger ReadInboundLedger(rodakos::VoiceAssistantService& service) {
+    InboundLedger ledger;
+    xSemaphoreTake(service.mutex_, portMAX_DELAY);
+    ledger.events = service.inbound_events_.size();
+    ledger.bytes = service.inbound_events_.bytes();
+    service.inbound_events_.Any([&](const rodakos::VoiceInboundEvent& event) {
+        ledger.payload_bytes += rodakos::VoiceInboundEventQueue::EventBytes(event);
+        return false;
+    });
+    xSemaphoreGive(service.mutex_);
+    return ledger;
+}
 }

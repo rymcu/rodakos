@@ -45,6 +45,24 @@ The old no-op self-delete headers have been removed. Other host fakes supply mut
 transport callbacks and response capture, audio focus, Opus and board/codec APIs. Tests can park
 the worker at a fake scheduler delay to place a request in the real queue before Stop.
 
+## Wave 4 inbound queue and status light values
+
+`VoiceInboundEventQueue` and `VoiceStatusLightTracker` are header-only values the service keeps
+under its one `mutex_`; they take no lock, read no clock and start no task. Eight cases drive them
+directly: the byte ledger over every payload field, the 64-event limit evicting the oldest droppable
+event, a queue full of control events refusing audio/MCP and evicting the oldest for a control
+event, the inclusive 128 KiB byte limit, the speech (300 ms) and playback (200 ms) holds
+expiring exactly at their boundary, and one reused snapshot losing its playback level at the
+200 ms boundary and on leaving speaking. The queue is neither copyable nor movable, checked at
+compile time, so a moved-from deque can never keep an old byte ledger. `ArmAllocationFailure` in
+`allocation_probe.cc` makes the next host `operator new` on the calling thread throw, which checks
+that a failed deque block allocation leaves the queue and its ledger unchanged. One service case
+arms that failure in front of the real inbound handler: another thread must then take `mutex_`
+with a zero wait, the ledger must still match the admitted events, and Stop and Deinit must
+finish. `delayed_recording_failure.cc` supplies the zero-wait take and ledger read. The
+service-level cases above still run the same queue through the real I/O loop, reconnect and Stop
+paths.
+
 ## 2026-10-21 MCP removal
 
 The firmware no longer ships MCP tools. One case wraps `initialize` and `tools/call` in canonical
