@@ -121,7 +121,10 @@ jobs:
             2>&1 | tee "$RODAKOS_CHECKS/dependencies.log"
           git diff --exit-code -- dependencies.lock main/idf_component.yml
 
+      # Default container seccomp denies setarch -R; cjson-tsan below runs that stage natively.
       - name: Run release host checks
+        env:
+          RODAKOS_HOST_CHECK_SCOPE: container
         run: |
           bash tools/run_release_host_checks.sh "$RODAKOS_CHECKS" \
             2>&1 | tee "$RODAKOS_CHECKS/release-runner.log"
@@ -185,6 +188,95 @@ jobs:
             host-check-results/asan-mqtt_cloud_integration/header-isolation-negative/inputs/**/*.h
           if-no-files-found: warn
           retention-days: 14
+
+  cjson-tsan:
+    name: Linux native cJSON strict TSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y cmake ninja-build python3-venv
+          python3 -m venv "$RUNNER_TEMP/rodakos-host-python"
+          "$RUNNER_TEMP/rodakos-host-python/bin/python" -m pip install idf-component-manager==3.0.3
+          echo "$RUNNER_TEMP/rodakos-host-python/bin" >> "$GITHUB_PATH"
+          {
+            echo "IDF_COMPONENT_CACHE_PATH=$HOME/.cache/rodakos-components"
+            echo "RODAKOS_CHECKS=$GITHUB_WORKSPACE/host-check-results"
+          } >> "$GITHUB_ENV"
+
+      - name: Restore component source cache
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: ~/.cache/rodakos-components
+          key: rodakos-native-components-v1-${{ hashFiles('dependencies.lock', '.github/workflows/scripts/prepare_host_dependencies.py') }}
+
+      - name: Record source and tool identities
+        run: |
+          mkdir -p "$RODAKOS_CHECKS"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          {
+            git rev-parse HEAD
+            cat /etc/os-release
+            uname -a
+            cmake --version
+            ninja --version
+            c++ --version
+            python3 --version
+            python3 -m pip freeze
+            sha256sum dependencies.lock main/idf_component.yml
+          } | tee "$RODAKOS_CHECKS/identities.log"
+
+      - name: Fetch and verify locked host components
+        run: |
+          python3 .github/workflows/scripts/prepare_host_dependencies.py \
+            2>&1 | tee "$RODAKOS_CHECKS/dependencies.log"
+          git diff --exit-code -- dependencies.lock main/idf_component.yml
+
+      - name: Run cJSON strict TSan with the upstream race negative control
+        env:
+          RODAKOS_HOST_CHECK_SCOPE: cjson-tsan
+        run: |
+          bash tools/run_release_host_checks.sh "$RODAKOS_CHECKS" \
+            2>&1 | tee "$RODAKOS_CHECKS/release-runner.log"
+
+      - name: Upload cJSON TSan evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rodakos-cjson-tsan-${{ github.sha }}
+          path: |
+            host-check-results/*.log
+            host-check-results/**/Testing/Temporary/*.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  # A failed or skipped dependency must not read as success to branch protection.
+  host-gate:
+    name: Host checks gate
+    if: always()
+    needs: [host, cjson-tsan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require container and native host jobs
+        env:
+          HOST_RESULT: ${{ needs.host.result }}
+          CJSON_TSAN_RESULT: ${{ needs.cjson-tsan.result }}
+        run: |
+          echo "host=$HOST_RESULT cjson-tsan=$CJSON_TSAN_RESULT"
+          test "$HOST_RESULT" = success
+          test "$CJSON_TSAN_RESULT" = success
 
   powershell:
     name: PowerShell syntax
