@@ -31,9 +31,10 @@ add_executable(rodakos_file_manager_ui_tests
 target_include_directories(rodakos_file_manager_ui_tests BEFORE PRIVATE
     fakes "${RODAKOS_ROOT}/tests/themes_ui/fakes" "${RODAKOS_ROOT}/tests/home_ui/fakes" "${RODAKOS_ROOT}/tests/home_ui"
     "${RODAKOS_ROOT}/main" "${RODAKOS_ROOT}/components/rodakos_fonts/include")
-target_link_libraries(rodakos_file_manager_ui_tests PRIVATE lvgl m)
+find_package(Threads REQUIRED)
+target_link_libraries(rodakos_file_manager_ui_tests PRIVATE lvgl Threads::Threads m)
 target_compile_definitions(rodakos_file_manager_ui_tests PRIVATE LV_LVGL_H_INCLUDE_SIMPLE)
-target_link_options(rodakos_file_manager_ui_tests PRIVATE -Wl,--wrap=lv_async_call)
+target_link_options(rodakos_file_manager_ui_tests PRIVATE -Wl,--wrap=lv_async_call -Wl,--wrap=lv_timer_create)
 target_compile_options(rodakos_file_manager_ui_tests PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME rodakos_file_manager_ui COMMAND rodakos_file_manager_ui_tests)
 set_tests_properties(rodakos_file_manager_ui PROPERTIES TIMEOUT 60)

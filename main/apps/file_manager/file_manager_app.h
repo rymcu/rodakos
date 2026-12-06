@@ -6,9 +6,8 @@
 
 #include <lvgl.h>
 
-#include <atomic>
+#include <cstdint>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -25,6 +24,8 @@ public:
     bool OnBackRequested() override;
 
     void OpenEntry(size_t index);
+    // LVGL thread: the free-space sample for |generation| from the shared card probe worker.
+    void OnCapacityProbed(uint32_t generation, bool known, const rodakos::FileService::Capacity& capacity);
 
 private:
     enum class ViewMode {
@@ -39,15 +40,6 @@ private:
         kStorageUnavailable,
         kMissing,
         kReadFailed,
-    };
-
-    // Free space is read by a short task (f_getfree can take seconds on a slow card); the list
-    // shows whatever the last probe wrote. The task keeps its own reference after OnDestroy.
-    struct CapacitySnapshot {
-        std::mutex mutex;
-        bool known = false;
-        rodakos::FileService::Capacity capacity{};
-        std::atomic<bool> probing{false};
     };
 
     void CreateUi();
@@ -68,7 +60,6 @@ private:
     void RefreshDirectory();
     void ReleaseCurrentImage();
     void RequestCapacity();
-    void PollCapacity();
     const char* DirectoryTitle() const;
     const char* DirectoryHint() const;
 
@@ -105,10 +96,14 @@ private:
     lv_obj_t* info_time_label_ = nullptr;
     lv_obj_t* info_delete_button_ = nullptr;
     lv_obj_t* delete_layer_ = nullptr;
-    lv_timer_t* capacity_timer_ = nullptr;
 
     std::shared_ptr<rodakos::LvglImage> current_image_;
-    std::shared_ptr<CapacitySnapshot> capacity_;
+    // Free space comes from a worker (f_getfree can take seconds on a slow card); the strip shows
+    // the last sample delivered to this instance.
+    bool capacity_known_ = false;
+    rodakos::FileService::Capacity capacity_{};
+    // The request this instance still waits for; 0 when none.
+    uint32_t capacity_probe_generation_ = 0;
     std::vector<rodakos::FileEntry> entries_;
     rodakos::FileEntry preview_entry_{};
     rodakos::FileEntry info_entry_{};

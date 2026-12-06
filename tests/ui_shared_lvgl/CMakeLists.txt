@@ -73,7 +73,7 @@ endforeach()
 set(camera_ui_target rodakos_camera_ui_tests)
 set(camera_ui_wrappers lv_async_call lv_image_set_src lv_label_set_text lv_obj_invalidate lv_timer_create)
 set(file_manager_ui_target rodakos_file_manager_ui_tests)
-set(file_manager_ui_wrappers lv_async_call)
+set(file_manager_ui_wrappers lv_async_call lv_timer_create)
 set(recorder_ui_target rodakos_recorder_ui_tests)
 set(recorder_ui_wrappers open close fdopen fopen fwrite fread ferror fseek fflush fclose remove time lv_timer_create)
 set(assistant_ui_target assistant_ui_tests)
@@ -153,7 +153,8 @@ set(camera_ui_cases
     "preview start timer allocation failure cleans the already-created result timer"
     "capture completion does not need a worker LVGL lock or async allocation")
 set(file_manager_ui_cases
-    "home requests are deduplicated and async allocation failure is visible")
+    "home requests are deduplicated and async allocation failure is visible"
+    "capacity probe: reaper timer, task creation and restart failures stay visible and retryable")
 set(recorder_ui_cases
     "final WAV header failure is visible in the real Recorder UI"
     "final flush failure is visible in the real Recorder UI"

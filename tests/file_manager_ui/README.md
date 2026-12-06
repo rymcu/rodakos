@@ -4,11 +4,16 @@ This target compiles the production `FileManagerApp`, `PhoneAppHost`, `PhoneUi`,
 theme and components against LVGL 9.3's real 320×240 in-memory display with the
 production fonts (Montserrat → Ionicons → PuHui). FileService uses its production
 interface with controlled mount/list/capacity/delete results; the image loader is a
-fake returning owned LVGL descriptors or explicit failures. `xTaskCreate` runs the
-capacity probe inline unless a test holds it. It does not test the image decoder or
-physical SD card.
+fake returning owned LVGL descriptors or explicit failures. It does not test the image
+decoder or physical SD card.
 
-The 25 cases cover initial read failure versus empty folders, missing service and
+Free space comes from the shared SD probe slot (`main/apps/sd_probe_slot.h`), one 4 KiB
+worker for all File Manager instances. `fakes/freertos/task.h` models it: a created task runs
+at once (it outranks LVGL on its core) unless a case defers it, a parked task keeps its
+stack until an external `vTaskDelete`, and that delete aborts unless the task is suspended
+and its core has switched off the old SP. The System suite includes the same model.
+
+The 36 cases cover initial read failure versus empty folders, missing service and
 card recovery, partial/stale-list rejection, missing child retry at the original
 path and navigation back, errno classification, preview retry and image detachment,
 invalid descriptors, service/card rechecks, repeated teardown/recreation, deferred
@@ -16,7 +21,14 @@ Home cancellation/deduplication and rejected async scheduling, ordinary file inf
 the root free-space strip (drawn before and after a held probe, and when the probe
 fails), subfolder titles, the full-screen preview with tap-to-hide chrome and its info
 page, delete confirmation calling `DeleteFile` directly, a busy (`EBUSY`) file, no
-delete under `/rodakos`, and back closing the dialog first. Image destructors detect
+delete under `/rodakos`, and back closing the dialog first. Eleven capacity probe cases
+cover a slot lock that cannot be created, immediate reclaim of the parked 4 KiB stack on
+the LVGL core, a worker that parks before its creation call returns, leaving and
+re-entering on a slow card (one worker, the stale sample dropped), a new instance at the
+old address, leaving on a slow card without reopening, a published sample
+that must not consume another instance's request, the outgoing page's teardown after the incoming page asked, a worker that has
+published but not yet suspended, a reaper off the worker's core (the forked premature
+delete prints an expected fake abort), and failed reaper timer, task creation and restart. Image destructors detect
 release while still attached to an LVGL object. The suite writes `files-*.ppm`
 screenshots for visual inspection.
 

@@ -1,5 +1,6 @@
 #include "apps/file_manager/file_manager_app.h"
 
+#include "apps/sd_probe_slot.h"
 #include "phone_os/phone_app_context.h"
 #include "phone_os/phone_app_registry.h"
 #include "phone_os/phone_navigation.h"
@@ -10,8 +11,6 @@
 #include "phone_ui/rodakos_theme.h"
 
 #include <esp_log.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -20,6 +19,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -29,7 +29,6 @@ constexpr lv_coord_t kListTop = kRodakosAppHeaderHeight + kStripHeight;
 constexpr lv_coord_t kListHeight = 240 - kListTop;
 constexpr lv_coord_t kRowHeight = 40;
 constexpr lv_coord_t kNameWidth = 222;
-constexpr uint32_t kCapacityPollMs = 300;
 
 // Files under this folder belong to OTA, appearance and voice; the UI never offers to delete them.
 constexpr const char* kSystemFolder = "/rodakos";
@@ -41,11 +40,30 @@ struct EntryPayload {
     size_t index = 0;
 };
 
-struct CapacityProbeArgs {
-    std::shared_ptr<void> keep_alive;
-    void* snapshot = nullptr;
-    rodakos::FileService* files = nullptr;
+struct CapacityProbe {
+    struct Request {};
+    struct Sample {
+        bool known = false;
+        rodakos::FileService::Capacity capacity{};
+    };
+    using Observer = FileManagerApp;
+    static constexpr const char* kTaskName = "files_cap";
+
+    static Sample Probe(rodakos::FileService& files, const Request&) {
+        Sample sample;
+        sample.known = files.IsMounted() && files.GetCapacity(sample.capacity);
+        if (!sample.known) sample.capacity = {};
+        return sample;
+    }
+    static void Deliver(FileManagerApp& app, uint32_t generation, const Sample& sample) {
+        app.OnCapacityProbed(generation, sample.known, sample.capacity);
+    }
 };
+
+// One free-space worker for every File Manager instance (see sd_probe_slot.h).
+using CapacityProbeSlot = rodakos_apps::SdProbeSlot<CapacityProbe>;
+static_assert(std::is_trivially_destructible_v<CapacityProbeSlot>);
+constinit RODAKOS_SD_PROBE_SLOT_ATTR CapacityProbeSlot g_capacity_probe{};
 
 void DeferReturnHome(void* user_data) {
     auto* context = static_cast<PhoneAppContext*>(user_data);
@@ -243,7 +261,6 @@ bool FileManagerApp::OnCreate(PhoneAppContext& context) {
     context_ = &context;
     ui_ = &context.ui();
     file_service_ = context.services().file_service();
-    capacity_ = std::make_shared<CapacitySnapshot>();
 
     LoadDirectory("/");
 
@@ -263,12 +280,12 @@ bool FileManagerApp::OnCreate(PhoneAppContext& context) {
 void FileManagerApp::OnDestroy() {
     if (ui_ != nullptr) {
         PhoneUiLock lock(*ui_, 0);
+        // A request exists only after OnCreate set |ui_|. The reaper delivers under the same lock,
+        // so it is not inside OnCapacityProbed for this instance now, and never will be again.
+        g_capacity_probe.Cancel(capacity_probe_generation_);
+        capacity_probe_generation_ = 0;
         if (lock.locked()) {
             lv_async_call_cancel(DeferReturnHome, context_);
-            if (capacity_timer_ != nullptr) {
-                lv_timer_delete(capacity_timer_);
-                capacity_timer_ = nullptr;
-            }
             ReleaseCurrentImage();
             if (delete_layer_ != nullptr && lv_obj_is_valid(delete_layer_)) {
                 lv_obj_delete(delete_layer_);
@@ -280,7 +297,8 @@ void FileManagerApp::OnDestroy() {
     }
 
     current_image_.reset();
-    capacity_.reset();
+    capacity_known_ = false;
+    capacity_ = {};
     root_ = header_ = title_label_ = refresh_button_ = nullptr;
     strip_ = strip_left_label_ = strip_right_label_ = nullptr;
     list_container_ = status_box_ = nullptr;
@@ -290,7 +308,6 @@ void FileManagerApp::OnDestroy() {
     info_body_ = info_icon_label_ = info_title_label_ = info_path_label_ = nullptr;
     info_type_label_ = info_size_label_ = info_time_label_ = info_delete_button_ = nullptr;
     delete_layer_ = nullptr;
-    capacity_timer_ = nullptr;
     entries_.clear();
     preview_entry_ = {};
     info_entry_ = {};
@@ -377,15 +394,8 @@ void FileManagerApp::UpdateStrip() {
     if (!root) {
         lv_label_set_text(strip_left_label_, current_path_.c_str());
     } else {
-        bool known = false;
-        rodakos::FileService::Capacity capacity{};
-        if (capacity_ != nullptr) {
-            std::lock_guard<std::mutex> lock(capacity_->mutex);
-            known = capacity_->known;
-            capacity = capacity_->capacity;
-        }
-        if (known && capacity.total_bytes > 0) {
-            lv_label_set_text_fmt(strip_left_label_, "SD 卡 · 剩余 %s", FormatSize(capacity.free_bytes).c_str());
+        if (capacity_known_ && capacity_.total_bytes > 0) {
+            lv_label_set_text_fmt(strip_left_label_, "SD 卡 · 剩余 %s", FormatSize(capacity_.free_bytes).c_str());
         } else {
             lv_label_set_text(strip_left_label_, "SD 卡");
         }
@@ -919,44 +929,19 @@ void FileManagerApp::RefreshDirectory() {
 }
 
 void FileManagerApp::RequestCapacity() {
-    if (capacity_ == nullptr || file_service_ == nullptr || directory_status_ != DirectoryStatus::kReady) return;
-    bool expected = false;
-    if (!capacity_->probing.compare_exchange_strong(expected, true)) return;
-    auto* args = new (std::nothrow) CapacityProbeArgs{capacity_, capacity_.get(), file_service_};
-    auto task = [](void* arg) {
-        auto* probe = static_cast<CapacityProbeArgs*>(arg);
-        auto* snapshot = static_cast<CapacitySnapshot*>(probe->snapshot);
-        rodakos::FileService::Capacity capacity{};
-        const bool known = probe->files->IsMounted() && probe->files->GetCapacity(capacity);
-        {
-            std::lock_guard<std::mutex> lock(snapshot->mutex);
-            snapshot->known = known;
-            snapshot->capacity = capacity;
-        }
-        snapshot->probing.store(false);
-        delete probe;
-        vTaskDelete(nullptr);
-    };
-    if (args == nullptr || xTaskCreate(task, "files_cap", 4096, args, 2, nullptr) != pdPASS) {
-        delete args;
-        capacity_->probing.store(false);
-        return;
-    }
-    if (capacity_timer_ == nullptr) {
-        capacity_timer_ = lv_timer_create([](lv_timer_t* timer) {
-            static_cast<FileManagerApp*>(lv_timer_get_user_data(timer))->PollCapacity();
-        }, kCapacityPollMs, this);
-    }
-    PollCapacity();
+    if (file_service_ == nullptr || directory_status_ != DirectoryStatus::kReady) return;
+    // A request still waiting will deliver a fresh sample; a second one would only replace it.
+    if (g_capacity_probe.Waiting(capacity_probe_generation_)) return;
+    capacity_probe_generation_ = g_capacity_probe.Begin(*this, *file_service_, {});
 }
 
-void FileManagerApp::PollCapacity() {
-    if (capacity_ == nullptr) return;
+void FileManagerApp::OnCapacityProbed(uint32_t generation, bool known,
+                                      const rodakos::FileService::Capacity& capacity) {
+    if (generation == 0 || generation != capacity_probe_generation_) return;
+    capacity_probe_generation_ = 0;
+    capacity_known_ = known;
+    capacity_ = capacity;
     if (view_mode_ == ViewMode::kList) UpdateStrip();
-    if (!capacity_->probing.load() && capacity_timer_ != nullptr) {
-        lv_timer_delete(capacity_timer_);
-        capacity_timer_ = nullptr;
-    }
 }
 
 std::string FileManagerApp::ParentPath() const {
