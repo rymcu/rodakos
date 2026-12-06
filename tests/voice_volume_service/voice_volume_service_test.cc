@@ -7,6 +7,8 @@
 #include "phone_os/audio_output_service.h"
 #include "phone_os/realtime_voice_contract.h"
 #include "phone_os/voice_assistant_service.h"
+#include "phone_os/voice_inbound_event_queue.h"
+#include "phone_os/voice_status_light_tracker.h"
 
 #include <cJSON.h>
 #include <esp_codec_dev.h>
@@ -17,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <utility>
@@ -2444,5 +2447,203 @@ RODAK_TEST("announce committed in the fence is not expired or stopped by later t
     RODAK_CHECK(h.Announcing(341));
     RODAK_CHECK_EQ(h.fence_calls.load(), 1u);
     RODAK_CHECK_EQ(h.fence_allocations.load(), size_t{0});
+}
+#endif
+
+#ifndef RODAK_ASSISTANT_LEGACY_BASELINE
+// Pure value collaborators the service keeps under its one mutex_.
+namespace {
+using rodakos::VoiceAssistantPhase;
+using rodakos::VoiceInboundEventQueue;
+using rodakos::VoiceStatusLightSnapshot;
+using rodakos::VoiceStatusLightTracker;
+
+VoiceInboundEvent Sized(VoiceInboundEventType type, size_t bytes, uint32_t tag = 0) {
+    VoiceInboundEvent event;
+    event.type = type;
+    event.audio_sequence = tag;
+    event.payload.assign(bytes, 'x');
+    return event;
+}
+
+size_t SumBytes(VoiceInboundEventQueue copy) {
+    size_t total = 0;
+    VoiceInboundEvent event;
+    while (copy.Pop(event)) total += VoiceInboundEventQueue::EventBytes(event);
+    return total;
+}
+
+std::vector<uint32_t> Tags(VoiceInboundEventQueue copy) {
+    std::vector<uint32_t> tags;
+    VoiceInboundEvent event;
+    while (copy.Pop(event)) tags.push_back(event.audio_sequence);
+    return tags;
+}
+}  // namespace
+
+RODAK_TEST("inbound queue counts every payload field in its byte ledger") {
+    VoiceInboundEvent event;
+    event.type = VoiceInboundEventType::kError;
+    event.audio.payload.assign(3, 1);
+    event.payload = "abcd";
+    event.failure.code = "e1";
+    event.failure.message = "boom!";
+    RODAK_CHECK_EQ(VoiceInboundEventQueue::EventBytes(event), size_t{14});
+    VoiceInboundEventQueue queue;
+    RODAK_CHECK(queue.Admit(std::move(event)));
+    RODAK_CHECK_EQ(queue.bytes(), size_t{14});
+    VoiceInboundEvent popped;
+    RODAK_CHECK(queue.Pop(popped));
+    RODAK_CHECK_EQ(queue.bytes(), size_t{0});
+    RODAK_CHECK(queue.empty());
+    RODAK_CHECK_FALSE(queue.Pop(popped));
+}
+
+RODAK_TEST("inbound queue event limit evicts the oldest droppable event first") {
+    VoiceInboundEventQueue queue;
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kSpeakingStarted, 1, 1000)));
+    for (uint32_t i = 1; i < VoiceInboundEventQueue::kMaxEvents; ++i) {
+        RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kAudio, 1, i)));
+    }
+    RODAK_CHECK_EQ(queue.size(), VoiceInboundEventQueue::kMaxEvents);
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kCaption, 1, 2000)));
+    RODAK_CHECK_EQ(queue.size(), VoiceInboundEventQueue::kMaxEvents);
+    const auto tags = Tags(queue);
+    RODAK_CHECK_EQ(tags.front(), 1000u);
+    RODAK_CHECK_EQ(tags[1], 2u);
+    RODAK_CHECK_EQ(tags.back(), 2000u);
+    RODAK_CHECK_EQ(queue.bytes(), SumBytes(queue));
+}
+
+RODAK_TEST("inbound queue full of control events drops new audio and evicts oldest for control") {
+    VoiceInboundEventQueue queue;
+    for (uint32_t i = 0; i < VoiceInboundEventQueue::kMaxEvents; ++i) {
+        RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kCaption, 2, i)));
+    }
+    RODAK_CHECK_FALSE(queue.Admit(Sized(VoiceInboundEventType::kAudio, 1, 500)));
+    RODAK_CHECK_FALSE(queue.Admit(Sized(VoiceInboundEventType::kMcp, 1, 501)));
+    RODAK_CHECK_EQ(queue.size(), VoiceInboundEventQueue::kMaxEvents);
+    RODAK_CHECK_EQ(Tags(queue).front(), 0u);
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kSessionFinished, 2, 600)));
+    const auto tags = Tags(queue);
+    RODAK_CHECK_EQ(tags.size(), VoiceInboundEventQueue::kMaxEvents);
+    RODAK_CHECK_EQ(tags.front(), 1u);
+    RODAK_CHECK_EQ(tags.back(), 600u);
+    RODAK_CHECK(queue.HasTerminal());
+    RODAK_CHECK_EQ(queue.bytes(), SumBytes(queue));
+}
+
+RODAK_TEST("inbound queue byte limit is inclusive and oversized audio never enters") {
+    constexpr size_t kMax = VoiceInboundEventQueue::kMaxBytes;
+    VoiceInboundEventQueue queue;
+    RODAK_CHECK_FALSE(queue.Admit(Sized(VoiceInboundEventType::kAudio, kMax + 1)));
+    RODAK_CHECK(queue.empty());
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kAudio, kMax - 10, 1)));
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kCaption, 10, 2)));
+    RODAK_CHECK_EQ(queue.bytes(), kMax);
+    RODAK_CHECK_EQ(queue.size(), size_t{2});
+    // One byte over the budget evicts the droppable audio, not the caption.
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kCaption, 1, 3)));
+    RODAK_CHECK_EQ(Tags(queue), (std::vector<uint32_t>{2, 3}));
+    RODAK_CHECK_EQ(queue.bytes(), size_t{11});
+    // An oversized control event is still delivered after evicting everything older.
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kError, kMax + 1, 4)));
+    RODAK_CHECK_EQ(Tags(queue), (std::vector<uint32_t>{4}));
+    RODAK_CHECK_EQ(queue.bytes(), kMax + 1);
+    RODAK_CHECK_EQ(queue.bytes(), SumBytes(queue));
+}
+
+RODAK_TEST("inbound queue allocation failure leaves ledger equal to contents") {
+    VoiceInboundEventQueue queue;
+    // std::deque allocates a new block once its current one fills; probe every insertion.
+    size_t failures = 0;
+    for (uint32_t i = 0; i < VoiceInboundEventQueue::kMaxEvents - 1; ++i) {
+        VoiceInboundEvent event = Sized(VoiceInboundEventType::kCaption, 3, i);
+        const size_t before_size = queue.size();
+        const size_t before_bytes = queue.bytes();
+        bool threw = false;
+        rodakos_test::ArmAllocationFailure();
+        try {
+            queue.Admit(std::move(event));
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        const bool thrown = rodakos_test::DisarmAllocationFailure();
+        RODAK_CHECK_EQ(threw, thrown);
+        if (threw) {
+            ++failures;
+            RODAK_CHECK_EQ(queue.size(), before_size);
+            RODAK_CHECK_EQ(queue.bytes(), before_bytes);
+            RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kCaption, 3, i)));
+        }
+        RODAK_CHECK_EQ(queue.bytes(), SumBytes(queue));
+    }
+    RODAK_CHECK(failures > 0u);
+    RODAK_CHECK_EQ(queue.size(), VoiceInboundEventQueue::kMaxEvents - 1);
+    queue.Clear();
+    RODAK_CHECK(queue.empty());
+    RODAK_CHECK_EQ(queue.bytes(), size_t{0});
+    RODAK_CHECK_FALSE(queue.HasTerminal());
+}
+
+RODAK_TEST("status light tracker expires speech and playback marks at their hold boundary") {
+    VoiceStatusLightTracker tracker;
+    VoiceStatusLightSnapshot snapshot;
+    tracker.Fill(snapshot, VoiceAssistantPhase::kListening, 1'000'000);
+    RODAK_CHECK_FALSE(snapshot.user_speech);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{0});
+
+    constexpr int64_t kAt = 5'000'000;
+    tracker.OnUserSpeech(kAt);
+    tracker.OnPlaybackFrame(200, kAt);
+    snapshot = {};
+    tracker.Fill(snapshot, VoiceAssistantPhase::kListening,
+                 kAt + VoiceStatusLightTracker::kSpeechHoldUs - 1);
+    RODAK_CHECK(snapshot.user_speech);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{0});
+    snapshot = {};
+    tracker.Fill(snapshot, VoiceAssistantPhase::kListening,
+                 kAt + VoiceStatusLightTracker::kSpeechHoldUs);
+    RODAK_CHECK_FALSE(snapshot.user_speech);
+
+    snapshot = {};
+    tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking,
+                 kAt + VoiceStatusLightTracker::kPlaybackHoldUs - 1);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{200});
+    RODAK_CHECK_FALSE(snapshot.user_speech);
+    snapshot = {};
+    tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking,
+                 kAt + VoiceStatusLightTracker::kPlaybackHoldUs);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{0});
+}
+
+RODAK_TEST("status light tracker treats a zero timestamp as no mark and counts monotonically") {
+    VoiceStatusLightTracker tracker;
+    tracker.OnUserSpeech(0);
+    tracker.OnPlaybackFrame(90, 0);
+    VoiceStatusLightSnapshot snapshot;
+    tracker.Fill(snapshot, VoiceAssistantPhase::kListening, 1);
+    RODAK_CHECK_FALSE(snapshot.user_speech);
+    tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking, 1);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{0});
+
+    tracker.OnInteractionStarted();
+    tracker.OnInteractionStarted();
+    tracker.OnBargeIn();
+    snapshot = {};
+    snapshot.phase = VoiceAssistantPhase::kError;
+    snapshot.follow_up_remaining_ms = 77;
+    tracker.Fill(snapshot, VoiceAssistantPhase::kIdle, 10);
+    RODAK_CHECK_EQ(snapshot.interaction_starts, 2u);
+    RODAK_CHECK_EQ(snapshot.barge_ins, 1u);
+    // Fields the service owns are left as the caller set them.
+    RODAK_CHECK_EQ(snapshot.phase, VoiceAssistantPhase::kError);
+    RODAK_CHECK_EQ(snapshot.follow_up_remaining_ms, int64_t{77});
+
+    rodakos_test::BeginAllocationProbe();
+    tracker.OnUserSpeech(20);
+    tracker.OnPlaybackFrame(1, 20);
+    tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking, 21);
+    RODAK_CHECK_EQ(rodakos_test::EndAllocationProbe().count, size_t{0});
 }
 #endif
