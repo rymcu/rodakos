@@ -14,8 +14,135 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "main/phone_os/webrtc_display_service.cc"
 # These variants restore the 984947e close inside Start's outer service lock. Under TSan that
 # inverts the peer API lock order, so its report is a second, expected symptom of the variant.
-TSAN_LOCK_INVERSION = frozenset({"reentrant-stop-ignores-start-placeholder", "cancelled-start-closes-under-lock"})
+# Each cycle is pinned as two (held, acquired) edges. A lock is named by the statement at the
+# reported line of the mutated source; the chain lists service frames innermost first.
+TSAN_LOCK_INVERSION = {
+    "reentrant-stop-ignores-start-placeholder": frozenset({
+        (("mutex_", ("Start",)),
+         ("peer_api_mutex_", ("FinishStop", "Stop", "EmitState", "OnPeerState", "Start"))),
+        (("peer_api_mutex_", ("FinishStop", "Start")), ("mutex_", ("FinishStop", "Start"))),
+    }),
+    "cancelled-start-closes-under-lock": frozenset({
+        (("mutex_", ("Start",)), ("peer_api_mutex_", ("FinishStop", "Start"))),
+        (("peer_api_mutex_", ("HandleRemoteMessage",)), ("mutex_", ("HandleRemoteMessage",))),
+    }),
+}
 TSAN_EXIT_CODE = 66
+FAILURE_COUNT = "1 tests, 1 failures"
+FAIL_LINE = re.compile(r"\[FAIL\] (?P<test>[^:\n]+): (?P<file>\S+/display_control_ack_service_test\.cc)"
+                       r":[1-9][0-9]*: (?P<check>.+)")
+SANITIZER_MARKER = re.compile(r"Sanitizer|runtime error:|^SUMMARY: |^==", re.MULTILINE)
+TSAN_SEPARATOR = "=================="
+TSAN_TOTAL = "ThreadSanitizer: reported 1 warnings"
+TSAN_WARNING = re.compile(r"WARNING: ThreadSanitizer: lock-order-inversion \(potential deadlock\) \(pid=[0-9]+\)")
+TSAN_SUMMARY = re.compile(r"SUMMARY: ThreadSanitizer: lock-order-inversion \(potential deadlock\) \S+:[0-9]+ in \S+")
+TSAN_CYCLE = re.compile(r"  Cycle in lock order graph: (M[0-9]+) \(0x[0-9a-f]+\) => (M[0-9]+) \(0x[0-9a-f]+\) => \1")
+TSAN_ACQUIRED = re.compile(r"  Mutex (M[0-9]+) acquired here while holding mutex (M[0-9]+) in (?:thread T[0-9]+|main thread):")
+TSAN_PREVIOUS = re.compile(r"  Mutex (M[0-9]+) previously acquired by the same thread here:")
+TSAN_CONTEXT = re.compile(r"  (?:Thread T[0-9]+ \(tid=[0-9]+, (?:running|finished)\) created by "
+                          r"(?:main thread|thread T[0-9]+) at|Mutex M[0-9]+ \(0x[0-9a-f]+\) created at):")
+TSAN_FRAME = re.compile(r"    #[0-9]+ .+")
+SERVICE_FRAME = re.compile(r"    #[0-9]+ rodakos::WebRtcDisplayService::(\w+)\(.* "
+                           r"(\S+/webrtc_display_service\.cc):([1-9][0-9]*)(?: \(.*)?")
+LOCK_STATEMENT = re.compile(r"\s*std::(?:lock_guard|unique_lock)<std::recursive_mutex> \w+\("
+                            r"(?:service->)?(mutex_|peer_api_mutex_)\);")
+
+
+class EvidenceError(Exception):
+    pass
+
+
+def require_functional_failure(lines, test_filter, failure):
+    failures = [line for line in lines if line.startswith("[FAIL]")]
+    if len(failures) != 1:
+        raise EvidenceError(f"expected one [FAIL] line, found {len(failures)}")
+    match = FAIL_LINE.fullmatch(failures[0])
+    if not match or test_filter not in match["test"] or match["check"] != failure:
+        raise EvidenceError(f"[FAIL] line is not the exact expected assertion: {failures[0]}")
+    counts = [line for line in lines if re.fullmatch(r"[0-9]+ tests, [0-9]+ failures", line)]
+    if counts != [FAILURE_COUNT] or any(line.startswith("[PASS]") for line in lines):
+        raise EvidenceError(f"expected exactly one '{FAILURE_COUNT}' line and no pass, found {counts}")
+
+
+def parse_tsan_sections(body, name, source_lines):
+    sections = []
+    for line in body:
+        if not line:
+            continue
+        header = TSAN_ACQUIRED.fullmatch(line) or TSAN_PREVIOUS.fullmatch(line) or TSAN_CONTEXT.fullmatch(line)
+        if header:
+            sections.append((header, []))
+        elif sections and TSAN_FRAME.fullmatch(line):
+            sections[-1][1].append(line)
+        else:
+            raise EvidenceError(f"unexpected line in TSan report: {line}")
+    resolved = []
+    for header, frames in sections:
+        if header.re is TSAN_CONTEXT:
+            continue
+        service = [SERVICE_FRAME.fullmatch(frame) for frame in frames]
+        service = [frame for frame in service if frame]
+        if not service:
+            raise EvidenceError(f"no WebRtcDisplayService frame under: {header.group(0)}")
+        for frame in service:
+            if not frame[2].endswith(f"/{name}/webrtc_display_service.cc"):
+                raise EvidenceError(f"frame is not in this variant's mutated source: {frame.group(0)}")
+        site = int(service[0][3])
+        statement = LOCK_STATEMENT.fullmatch(source_lines[site - 1]) if site <= len(source_lines) else None
+        if not statement:
+            raise EvidenceError(f"innermost service frame is not a service lock statement: {service[0].group(0)}")
+        resolved.append((header, (statement[1], tuple(frame[1] for frame in service))))
+    return resolved
+
+
+def require_lock_inversion(lines, name, source_lines):
+    separators = [index for index, line in enumerate(lines) if line == TSAN_SEPARATOR]
+    if len(separators) != 2:
+        raise EvidenceError(f"expected one TSan report block, found {len(separators)} separators")
+    first, last = separators
+    report = lines[first + 1:last]
+    outside = lines[:first] + lines[last + 1:]
+    markers = [line for line in outside if SANITIZER_MARKER.search(line)]
+    if markers != [TSAN_TOTAL]:
+        raise EvidenceError(f"sanitizer lines outside the target report: {markers}")
+    if len(report) < 3 or not TSAN_WARNING.fullmatch(report[0]) or not TSAN_SUMMARY.fullmatch(report[-1]):
+        raise EvidenceError("report is not one complete lock-order-inversion warning and summary")
+    cycle = TSAN_CYCLE.fullmatch(report[1])
+    if not cycle or cycle[1] == cycle[2]:
+        raise EvidenceError("report is not a two-mutex lock order cycle")
+    sections = parse_tsan_sections(report[2:-1], name, source_lines)
+    if len(sections) != 4:
+        raise EvidenceError("cycle needs both acquire stacks and both held stacks (second_deadlock_stack=1)")
+    kinds = {}
+    edges = set()
+    for (acquire_header, acquire_site), (held_header, held_site) in zip(sections[0::2], sections[1::2]):
+        if (acquire_header.re is not TSAN_ACQUIRED or held_header.re is not TSAN_PREVIOUS
+                or held_header[1] != acquire_header[2]):
+            raise EvidenceError("acquire stack is not followed by the stack holding its other mutex")
+        for label, (kind, _) in ((acquire_header[1], acquire_site), (held_header[1], held_site)):
+            if kinds.setdefault(label, kind) != kind:
+                raise EvidenceError(f"{label} resolves to both {kinds[label]} and {kind}")
+        edges.add((held_site, acquire_site))
+    if set(kinds) != {cycle[1], cycle[2]} or len(set(kinds.values())) != 2:
+        raise EvidenceError(f"cycle mutexes do not resolve to two distinct service locks: {kinds}")
+    if edges != TSAN_LOCK_INVERSION[name]:
+        raise EvidenceError(f"lock cycle is not this variant's target edges: {sorted(edges)}")
+    return sorted([list(held), list(acquired)] for held, acquired in edges)
+
+
+def require_detection(result, name, test_filter, failure, observe_inversion, source_lines):
+    output = result.stdout + result.stderr
+    lines = output.splitlines()
+    require_functional_failure(lines, test_filter, failure)
+    if not observe_inversion:
+        if result.returncode != 1:
+            raise EvidenceError(f"expected exit 1, got {result.returncode}")
+        if SANITIZER_MARKER.search(output):
+            raise EvidenceError("unexpected sanitizer diagnostic")
+        return []
+    if result.returncode != TSAN_EXIT_CODE:
+        raise EvidenceError(f"expected TSan exit {TSAN_EXIT_CODE}, got {result.returncode}")
+    return require_lock_inversion(lines, name, source_lines)
 
 
 def tsan_continue_environment():
@@ -141,24 +268,28 @@ def main():
         executable = build / "rodakos_display_control_ack_service_tests"
         tsan_build = "-fsanitize=thread" in args.cxx_flags
         observe_inversion = tsan_build and name in TSAN_LOCK_INVERSION
-        result = subprocess.run([str(executable), "--filter", test_filter],
-                                capture_output=True, text=True, timeout=15,
-                                env=tsan_continue_environment() if observe_inversion else None)
+        rejected = f"Negative control did not fail through its intended assertion: {name}"
+        try:
+            result = subprocess.run([str(executable), "--filter", test_filter],
+                                    capture_output=True, text=True, timeout=15,
+                                    env=tsan_continue_environment() if observe_inversion else None)
+        except subprocess.TimeoutExpired as error:
+            partial = "".join(part.decode(errors="replace") if isinstance(part, bytes) else part or ""
+                              for part in (error.stdout, error.stderr))
+            (directory / "result.log").write_text(partial, encoding="utf-8")
+            raise RuntimeError(f"{rejected}\ntimed out after {error.timeout}s\n{partial}") from error
         output = result.stdout + result.stderr
         (directory / "result.log").write_text(output, encoding="utf-8")
-        tsan_summaries = re.findall(r"SUMMARY: ThreadSanitizer: ([a-z-]+)", output)
-        tsan_expected = (observe_inversion and result.returncode == TSAN_EXIT_CODE and
-                         "lock-order-inversion" in tsan_summaries and
-                         set(tsan_summaries) == {"lock-order-inversion"})
-        if (tsan_summaries and not tsan_expected) or (
-                (result.returncode != 1 and not tsan_expected) or "1 tests, 1 failures" not in output
-                or failure not in output
-                or re.search(r"AddressSanitizer|LeakSanitizer|runtime error:", output)):
-            raise RuntimeError(f"Negative control did not fail through its intended assertion: {name}\n{output}")
+        try:
+            lock_edges = require_detection(result, name, test_filter, failure, observe_inversion,
+                                           mutated_source.split("\n"))
+        except EvidenceError as error:
+            raise RuntimeError(f"{rejected}\n{error}\n{output}") from None
         report["negative_controls"].append({"variant": name, "detected": True,
             "source_sha256": hashlib.sha256(mutated.read_bytes()).hexdigest(),
             "test_filter": test_filter, "expected_failure": failure, "returncode": result.returncode,
-            "tsan_lock_order_inversion": tsan_expected, "tsan_halt_on_error_relaxed": observe_inversion})
+            "tsan_lock_order_inversion": observe_inversion, "tsan_halt_on_error_relaxed": observe_inversion,
+            "tsan_lock_edges": lock_edges})
         print(f"Detected {name}", flush=True)
     if SOURCE.read_bytes() != before:
         raise RuntimeError("Production source changed during negative controls")
