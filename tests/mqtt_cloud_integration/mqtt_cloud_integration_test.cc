@@ -152,7 +152,10 @@ struct Fixture {
     rodakos::OtaUpdateService ota;
     rodakos::AudioOutputService output;
     rodakos::VoiceWakeService voice;
-    rodakos::UnifiedMqttService mqtt{cloud, ota, &output};
+    // Heap-owned for the same per-case lock identity reason as mqtt_host::Fixture.
+    std::unique_ptr<rodakos::UnifiedMqttService> owned_mqtt =
+        std::make_unique<rodakos::UnifiedMqttService>(cloud, ota, &output);
+    rodakos::UnifiedMqttService& mqtt = *owned_mqtt;
 };
 
 void StationRoute(const char* address, const char* gateway, bool notify = true) {
