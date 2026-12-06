@@ -29,6 +29,9 @@ struct SettingsCloudRefreshGuard {
     std::atomic<bool> refresh_in_progress{false};
     std::atomic<SettingsCloudRefreshFailure> refresh_failure{SettingsCloudRefreshFailure::kNone};
     std::atomic<uint32_t> refresh_generation{0};
+    // Id of the 连接服务 row summary read in flight; 0 when idle. Only that request clears it.
+    std::atomic<uint32_t> summary_request{0};
+    std::atomic<uint32_t> summary_last_request{0};
 };
 
 struct SettingsWiFiAsyncGuard {
@@ -71,7 +74,8 @@ public:
                                      uint32_t generation);
     void ReloadUiForTheme();
     void OnCloudSummaryReady(SettingsCloudSummary summary);
-    void OnUsbDiskSdProbed(bool ready);
+    // Ignored unless `generation` is the probe the open USB disk dialog is waiting for.
+    void OnUsbDiskSdProbed(uint32_t generation, bool ready);
     // Runs on the LVGL thread when the IO10 hold confirmation is accepted.
     void StartFactoryReset();
     void OnWiFiScanAsyncComplete(const std::vector<WiFiScanResult>& results);
@@ -89,6 +93,8 @@ private:
     void CreateVoiceStatusLightRows(lv_obj_t* list, rodakos::VoiceStatusLightService& light);
     // Refreshes the row-end values; NVS-backed values are read off the LVGL thread.
     void UpdateMainPageStatus();
+    void PaintCloudSummary();
+    void StartCloudSummaryRefresh();
     void CreateWiFiListPage();
     void CreateWiFiDetailPage();
     void CreateDateTimePage();
@@ -130,6 +136,7 @@ private:
     void RetrySetupQrWifi();
     void ShowUsbDiskDialog();
     void CloseUsbDiskDialog();
+    void ShowUsbDiskSdState(bool ready);
     void EnterUsbDiskMode();
     void ShowUsbDiskEnablePage();
     void ShowFactoryResetDialog();
@@ -184,13 +191,14 @@ private:
     lv_obj_t* home_time_zone_value_ = nullptr;
     lv_obj_t* home_web_files_value_ = nullptr;
     SettingsCloudSummary home_cloud_summary_ = SettingsCloudSummary::kUnknown;
-    bool home_cloud_summary_pending_ = false;
     std::string home_time_zone_label_;
     lv_obj_t* usb_disk_dialog_ = nullptr;
     lv_obj_t* usb_disk_hint_page_ = nullptr;
     lv_obj_t* usb_disk_sd_label_ = nullptr;
     lv_obj_t* usb_disk_enter_button_ = nullptr;
     bool usb_disk_sd_ready_ = false;
+    // Probe generation the open dialog waits for; 0 once answered or when no dialog is open.
+    uint32_t usb_disk_probe_generation_ = 0;
     lv_obj_t* factory_reset_dialog_ = nullptr;
     lv_obj_t* factory_reset_hold_page_ = nullptr;
     lv_timer_t* factory_reset_hold_timer_ = nullptr;

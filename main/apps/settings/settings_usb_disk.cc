@@ -9,14 +9,19 @@
 #include "rodakos_adapters/file_service.h"
 #include "usb_msc_mode.h"
 
+#include <esp_attr.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
-#include <esp_lvgl_port.h>
 #include <esp_system.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 
+#include <cstdint>
 #include <memory>
 #include <new>
+#include <type_traits>
+#include <utility>
 
 namespace {
 constexpr const char* TAG = "SettingsUsbDisk";
@@ -26,29 +31,280 @@ constexpr uint32_t kRestartDelayMs = 1500;
 constexpr int kUploadDrainPolls = 50;
 
 // The card mounts on demand, so the dialog mounts it on a worker (card I/O) and reports back.
-struct UsbSdProbeArgs {
-    std::shared_ptr<SettingsCloudRefreshGuard> guard;
-    rodakos::FileService* files = nullptr;
-    bool ready = false;
+// The worker outlives any one Settings instance: leaving and reopening Settings must not start a
+// second 4 KiB internal-stack probe, and a late result may only reach the dialog that waits for
+// it. Generations are global, so a new SettingsApp at a reused address never matches an old one.
+//
+// A task that deletes itself keeps its stack until Idle frees it later (IDF 6.0.2 tasks.c
+// 1404-1417, 4566-4609), so a worker started after that could be a second 4 KiB stack. The worker
+// parks itself instead. The LVGL-side reaper deletes it only once it is current on no core, which
+// takes vTaskDelete's immediate path (tasks.c:1384-1398, 1459-1462): the stack is free when the
+// call returns. Only then may the next worker start, and the reaper never waits for it.
+//
+// eSuspended alone is not proof that the worker's stack is out of use: _frxt_dispatch runs
+// vTaskSwitchContext on the old SP, so pxCurrentTCBs is updated and the kernel lock released
+// before the hardware SP moves (portasm.S:219-246, 443-458). Another core can see eSuspended in
+// that window. The worker is pinned to the LVGL core, so the reaper running there means that
+// core's switch away from the worker has finished.
+#if CONFIG_SOC_CPU_CORES_NUM > 1
+constexpr BaseType_t kUsbSdProbeCoreId = 1;
+#else
+constexpr BaseType_t kUsbSdProbeCoreId = 0;
+#endif
+
+enum class UsbSdProbeWorker : uint8_t { kIdle, kRunning, kParked };
+
+using UsbSdProbeOwner = std::shared_ptr<SettingsCloudRefreshGuard>;
+
+// Holds at most one owner in place. A std::shared_ptr member would give the slot a destructor,
+// which the compiler registers through __cxa_atexit into the fixed internal-RAM exit table. The
+// owner is built on Put and destroyed on Take, so the cell never needs teardown. Slot lock held for
+// both; Take only moves the owner out, and the caller drops it after unlocking.
+class UsbSdProbeOwnerCell {
+public:
+    constexpr UsbSdProbeOwnerCell() = default;
+    UsbSdProbeOwnerCell(const UsbSdProbeOwnerCell&) = delete;
+    UsbSdProbeOwnerCell& operator=(const UsbSdProbeOwnerCell&) = delete;
+
+    // Returns the previous owner, if any, for the caller to release after unlocking.
+    UsbSdProbeOwner Put(UsbSdProbeOwner next) {
+        UsbSdProbeOwner previous = Take();
+        if (next) {
+            ::new (static_cast<void*>(storage_)) UsbSdProbeOwner(std::move(next));
+            engaged_ = true;
+        }
+        return previous;
+    }
+
+    UsbSdProbeOwner Take() {
+        if (!engaged_) return {};
+        UsbSdProbeOwner* held = std::launder(reinterpret_cast<UsbSdProbeOwner*>(storage_));
+        UsbSdProbeOwner taken = std::move(*held);
+        // Empty after the move, so this releases nothing.
+        held->~UsbSdProbeOwner();
+        engaged_ = false;
+        return taken;
+    }
+
+private:
+    alignas(UsbSdProbeOwner) unsigned char storage_[sizeof(UsbSdProbeOwner)]{};
+    bool engaged_ = false;
 };
 
-void UsbSdProbeDelivered(void* user_data) {
-    auto* args = static_cast<UsbSdProbeArgs*>(user_data);
-    SettingsApp* app = args->guard ? args->guard->app.load() : nullptr;
-    if (app != nullptr) app->OnUsbDiskSdProbed(args->ready);
-    delete args;
+struct UsbSdProbeSlot {
+    SemaphoreHandle_t mutex;
+    UsbSdProbeWorker worker;
+    TaskHandle_t handle;
+    // LVGL thread only. Present whenever a worker is running or parked.
+    lv_timer_t* reaper;
+    uint32_t last_generation;
+    // Generation of the open dialog still waiting for a sample; 0 when no dialog waits.
+    uint32_t wanted;
+    rodakos::FileService* files;
+    PhoneUi* ui;
+    // Only a delivery for this generation may take |owner|.
+    uint32_t owner_generation;
+    UsbSdProbeOwnerCell owner;
+};
+
+// Constant-initialized and never torn down: no startup constructor and no exit registration.
+static_assert(std::is_trivially_destructible_v<UsbSdProbeSlot>);
+constinit EXT_RAM_BSS_ATTR UsbSdProbeSlot g_usb_probe{};
+
+// Each queued delivery carries its own generation and sample, so a late callback never reads or
+// consumes a newer dialog's result. The low bit holds the sample.
+constexpr uint32_t kMaxUsbSdProbeGeneration = 0x7fffffff;
+constexpr uint32_t kUsbSdProbeReapMs = 20;
+
+void* EncodeUsbSdProbe(uint32_t generation, bool ready) {
+    return reinterpret_cast<void*>((static_cast<uintptr_t>(generation) << 1) | (ready ? 1U : 0U));
 }
 
-void UsbSdProbeTask(void* arg) {
-    auto* args = static_cast<UsbSdProbeArgs*>(arg);
-    args->ready = args->files != nullptr && (args->files->IsMounted() || args->files->Init());
-    bool queued = false;
-    if (lvgl_port_lock(1000)) {
-        queued = lv_async_call(UsbSdProbeDelivered, args) == LV_RESULT_OK;
-        lvgl_port_unlock();
+class UsbSdProbeLock {
+public:
+    UsbSdProbeLock() { xSemaphoreTake(g_usb_probe.mutex, portMAX_DELAY); }
+    ~UsbSdProbeLock() { xSemaphoreGive(g_usb_probe.mutex); }
+    UsbSdProbeLock(const UsbSdProbeLock&) = delete;
+    UsbSdProbeLock& operator=(const UsbSdProbeLock&) = delete;
+};
+
+struct UsbSdProbeStart {
+    uint32_t generation = 0;
+    bool spawn_worker = false;
+};
+
+// LVGL thread only, so the lazily created mutex exists before any worker can read it. Only tasks
+// take it, never an ISR or cache-disabled code, so it lives in PSRAM like the slot.
+bool BeginUsbSdProbe(UsbSdProbeOwner owner, rodakos::FileService* files,
+                     PhoneUi* ui, UsbSdProbeStart& start) {
+    if (g_usb_probe.mutex == nullptr) {
+        g_usb_probe.mutex = xSemaphoreCreateMutexWithCaps(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
-    if (!queued) delete args;
-    vTaskDelete(nullptr);
+    if (g_usb_probe.mutex == nullptr) return false;
+    UsbSdProbeLock lock;
+    uint32_t generation = g_usb_probe.last_generation + 1;
+    if (generation > kMaxUsbSdProbeGeneration) generation = 1;
+    g_usb_probe.last_generation = generation;
+    g_usb_probe.wanted = generation;
+    g_usb_probe.files = files;
+    g_usb_probe.ui = ui;
+    // The previous owner is released by the caller's copy after the lock is dropped.
+    owner = g_usb_probe.owner.Put(std::move(owner));
+    g_usb_probe.owner_generation = generation;
+    start.generation = generation;
+    // A parked worker still holds its stack; the reaper starts the next one after freeing it.
+    start.spawn_worker = g_usb_probe.worker == UsbSdProbeWorker::kIdle;
+    if (start.spawn_worker) g_usb_probe.worker = UsbSdProbeWorker::kRunning;
+    return true;
+}
+
+void CancelUsbSdProbe(uint32_t generation, bool worker_not_started) {
+    if (g_usb_probe.mutex == nullptr || generation == 0) return;
+    UsbSdProbeOwner released;
+    UsbSdProbeLock lock;
+    if (worker_not_started) g_usb_probe.worker = UsbSdProbeWorker::kIdle;
+    if (g_usb_probe.wanted == generation) g_usb_probe.wanted = 0;
+    if (g_usb_probe.owner_generation != generation) return;
+    g_usb_probe.owner_generation = 0;
+    released = g_usb_probe.owner.Take();
+}
+
+bool TakeUsbSdProbe(uint32_t& generation, rodakos::FileService*& files, PhoneUi*& ui) {
+    UsbSdProbeLock lock;
+    if (g_usb_probe.wanted == 0) {
+        g_usb_probe.worker = UsbSdProbeWorker::kParked;
+        return false;
+    }
+    generation = g_usb_probe.wanted;
+    files = g_usb_probe.files;
+    ui = g_usb_probe.ui;
+    return true;
+}
+
+// False when the dialog that asked was cancelled or replaced while the card was being probed.
+bool PublishUsbSdProbe(uint32_t generation) {
+    UsbSdProbeLock lock;
+    if (g_usb_probe.wanted != generation) return false;
+    g_usb_probe.wanted = 0;
+    return true;
+}
+
+UsbSdProbeOwner TakeUsbSdProbeOwner(uint32_t generation) {
+    UsbSdProbeOwner owner;
+    UsbSdProbeLock lock;
+    if (generation != 0 && g_usb_probe.owner_generation == generation) {
+        g_usb_probe.owner_generation = 0;
+        owner = g_usb_probe.owner.Take();
+    }
+    return owner;
+}
+
+// LVGL thread only.
+void DeliverUsbSdProbe(uint32_t generation, bool ready) {
+    const auto owner = TakeUsbSdProbeOwner(generation);
+    SettingsApp* app = owner ? owner->app.load() : nullptr;
+    if (app != nullptr) app->OnUsbDiskSdProbed(generation, ready);
+}
+
+void UsbSdProbeDelivered(void* user_data) {
+    const auto packed = reinterpret_cast<uintptr_t>(user_data);
+    DeliverUsbSdProbe(static_cast<uint32_t>(packed >> 1), (packed & 1U) != 0);
+}
+
+void RunUsbSdProbes() {
+    uint32_t generation = 0;
+    rodakos::FileService* files = nullptr;
+    PhoneUi* ui = nullptr;
+    while (TakeUsbSdProbe(generation, files, ui)) {
+        const bool ready = files != nullptr && (files->IsMounted() || files->Init());
+        // A stale sample is dropped and the loop samples again for the newest waiting dialog.
+        if (!PublishUsbSdProbe(generation)) continue;
+        bool queued = false;
+        if (ui != nullptr) {
+            PhoneUiLock lock(*ui);
+            queued = lock.locked() &&
+                lv_async_call(UsbSdProbeDelivered, EncodeUsbSdProbe(generation, ready)) ==
+                    LV_RESULT_OK;
+        }
+        // As before, a lost result leaves that dialog checking; cancelling and reopening retries.
+        if (!queued) {
+            ESP_LOGW(TAG, "SD probe result was not delivered");
+            TakeUsbSdProbeOwner(generation);
+        }
+    }
+}
+
+void UsbSdProbeTask(void*) {
+    RunUsbSdProbes();
+    // No owning local remains in any frame. Nothing resumes this task; the reaper deletes it.
+    for (;;) vTaskSuspend(nullptr);
+}
+
+bool StartUsbSdProbeWorker() {
+    TaskHandle_t handle = nullptr;
+    if (xTaskCreatePinnedToCore(UsbSdProbeTask, "usb_sd_probe", 4096, nullptr, 3, &handle,
+                                kUsbSdProbeCoreId) != pdPASS) {
+        return false;
+    }
+    UsbSdProbeLock lock;
+    g_usb_probe.handle = handle;
+    return true;
+}
+
+// LVGL thread only, like every transition out of kIdle, so an idle worker stays idle here.
+void StopIdleUsbSdProbeReaper() {
+    if (g_usb_probe.reaper == nullptr) return;
+    if (g_usb_probe.mutex != nullptr) {
+        UsbSdProbeLock lock;
+        if (g_usb_probe.worker != UsbSdProbeWorker::kIdle) return;
+    }
+    lv_timer_delete(g_usb_probe.reaper);
+    g_usb_probe.reaper = nullptr;
+}
+
+void ReapUsbSdProbe(lv_timer_t*) {
+    TaskHandle_t parked = nullptr;
+    {
+        UsbSdProbeLock lock;
+        if (g_usb_probe.worker == UsbSdProbeWorker::kParked) parked = g_usb_probe.handle;
+    }
+    if (parked != nullptr) {
+        // After kParked the worker blocks nowhere but its own suspension, and a task current on
+        // either core reports eRunning (tasks.c:1636-1639). Off the worker's core the old SP may
+        // still be live (see above). Otherwise poll again next period.
+        if (xPortGetCoreID() != kUsbSdProbeCoreId || eTaskGetState(parked) != eSuspended) return;
+        vTaskDelete(parked);
+    }
+    uint32_t next = 0;
+    {
+        UsbSdProbeLock lock;
+        if (parked != nullptr) {
+            g_usb_probe.handle = nullptr;
+            g_usb_probe.worker = UsbSdProbeWorker::kIdle;
+        }
+        if (g_usb_probe.worker == UsbSdProbeWorker::kIdle && g_usb_probe.wanted != 0) {
+            g_usb_probe.worker = UsbSdProbeWorker::kRunning;
+            next = g_usb_probe.wanted;
+        }
+    }
+    // The newest dialog opened while the old stack was still held continues here.
+    if (next != 0 && !StartUsbSdProbeWorker()) {
+        ESP_LOGW(TAG, "Cannot start SD probe worker");
+        {
+            UsbSdProbeLock lock;
+            g_usb_probe.worker = UsbSdProbeWorker::kIdle;
+            if (g_usb_probe.wanted == next) g_usb_probe.wanted = 0;
+        }
+        DeliverUsbSdProbe(next, false);
+    }
+    StopIdleUsbSdProbeReaper();
+}
+
+bool EnsureUsbSdProbeReaper() {
+    if (g_usb_probe.reaper == nullptr) {
+        g_usb_probe.reaper = lv_timer_create(ReapUsbSdProbe, kUsbSdProbeReapMs, nullptr);
+    }
+    return g_usb_probe.reaper != nullptr;
 }
 
 struct UsbRestartArgs {
@@ -110,15 +366,21 @@ void SettingsApp::ShowUsbDiskDialog() {
     lv_obj_add_state(enter_btn, LV_STATE_DISABLED);
     usb_disk_enter_button_ = enter_btn;
 
-    auto* probe = new (std::nothrow) UsbSdProbeArgs{cloud_refresh_guard_, files, false};
-    if (probe == nullptr || !cloud_refresh_guard_ ||
-        xTaskCreate(UsbSdProbeTask, "usb_sd_probe", 4096, probe, 3, nullptr) != pdPASS) {
-        delete probe;
-        OnUsbDiskSdProbed(false);
+    UsbSdProbeStart start;
+    if (cloud_refresh_guard_ && EnsureUsbSdProbeReaper() &&
+        BeginUsbSdProbe(cloud_refresh_guard_, files, ui_, start)) {
+        usb_disk_probe_generation_ = start.generation;
+        if (!start.spawn_worker || StartUsbSdProbeWorker()) return;
+        CancelUsbSdProbe(start.generation, true);
     }
+    StopIdleUsbSdProbeReaper();
+    usb_disk_probe_generation_ = 0;
+    ShowUsbDiskSdState(false);
 }
 
 void SettingsApp::CloseUsbDiskDialog() {
+    CancelUsbSdProbe(usb_disk_probe_generation_, false);
+    usb_disk_probe_generation_ = 0;
     if (usb_disk_dialog_ != nullptr && lv_obj_is_valid(usb_disk_dialog_)) {
         lv_obj_delete(usb_disk_dialog_);
     }
@@ -127,7 +389,15 @@ void SettingsApp::CloseUsbDiskDialog() {
     usb_disk_enter_button_ = nullptr;
 }
 
-void SettingsApp::OnUsbDiskSdProbed(bool ready) {
+void SettingsApp::OnUsbDiskSdProbed(uint32_t generation, bool ready) {
+    if (generation == 0 || generation != usb_disk_probe_generation_ || usb_disk_dialog_ == nullptr) {
+        return;
+    }
+    usb_disk_probe_generation_ = 0;
+    ShowUsbDiskSdState(ready);
+}
+
+void SettingsApp::ShowUsbDiskSdState(bool ready) {
     usb_disk_sd_ready_ = ready;
     if (usb_disk_sd_label_ == nullptr) return;
     lv_label_set_text(usb_disk_sd_label_, ready ? "SD 卡：已插入" : "未检测到 SD 卡，无法进入");

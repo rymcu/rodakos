@@ -1,7 +1,11 @@
-// The Settings lifecycle and Device Cloud page are production code. Unrelated
-// pages stay absent so this target does not pretend to validate their hardware.
+// The Settings lifecycle, main page, USB disk dialog and Device Cloud page are production code.
+// Unrelated pages stay absent so this target does not pretend to validate their hardware.
 #include "apps/settings/settings_app.h"
-void SettingsApp::CreateMainPage() {}
+#include "phone_os/time_service.h"
+#include "rodakos_adapters/backlight_adapter.h"
+#include "usb_msc_mode.h"
+#include <cstdlib>
+#include <string>
 void SettingsApp::CreateWiFiListPage() {}
 void SettingsApp::CreateWiFiDetailPage() {}
 void SettingsApp::UpdateWiFiDetailPage() {}
@@ -11,11 +15,10 @@ void SettingsApp::CreateSystemShellPage() {}
 void SettingsApp::CreateButtonBindingsPage() {}
 void SettingsApp::UpdateButtonBindingsPage() {}
 void SettingsApp::CloseButtonActionDialog() {}
-void SettingsApp::CloseUsbDiskDialog() {}
+void SettingsApp::ShowFactoryResetDialog() {}
 void SettingsApp::CloseFactoryResetDialog() {}
 void SettingsApp::CloseFactoryResetHoldPage() {}
 void SettingsApp::CloseNtpServerDialog() {}
-void SettingsApp::UpdateMainPageStatus() {}
 void SettingsApp::ClosePasswordDialog() {}
 void SettingsApp::CloseForgetWiFiDialog() {}
 void SettingsApp::UpdateDateTimePage() {}
@@ -36,3 +39,16 @@ void SettingsApp::ShowLanOnboarding() {}
 bool rodakos::SetupQrScanService::Available() const { return false; }
 #include "phone_os/lan_onboarding_service.h"
 bool rodakos::LanOnboardingService::Available() { return false; }
+
+// The main page reads these; no case enters USB disk mode or touches the backlight hardware.
+namespace {
+const RodakTimeZone kHostTimeZones[] = {{"北京时间", "CST-8"}};
+}
+const RodakTimeZone* TimeServiceTimeZones(size_t* count) {
+    *count = 1;
+    return kHostTimeZones;
+}
+std::string TimeServiceLoadTimeZone() { return "CST-8"; }
+std::string TimeServiceLoadNtpServer() { return "pool.ntp.org"; }
+bool RequestUsbMscModeOnNextBoot() { std::abort(); }
+void BacklightAdapter::SetBrightness(uint8_t brightness, bool) { brightness_ = brightness; }

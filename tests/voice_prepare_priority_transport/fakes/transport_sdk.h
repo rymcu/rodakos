@@ -9,7 +9,15 @@ using TickType_t = unsigned;
 using TaskHandle_t = void*;
 using TaskFunction_t = void (*)(void*);
 #define ESP_LOGD(...) ((void)0)
-constexpr int eSuspended=3;
+// host_sdk.h's inline clock increments a plain counter. A cleanup worker and its waiter read
+// the clock concurrently, so every TU that includes this header reads it atomically instead.
+int64_t prepare_host_clock_us();
+#define esp_timer_get_time prepare_host_clock_us
+// host_sdk.h's vTaskDelay returns at once; waiters poll it, so let it yield and catch a cleanup
+// worker that waits for itself.
+void prepare_host_task_delay(unsigned ticks);
+#define vTaskDelay prepare_host_task_delay
+constexpr int eRunning=0, eSuspended=3;
 int eTaskGetState(TaskHandle_t);
 constexpr int pdFALSE = 0, pdTRUE = 1, pdFAIL = 0, pdPASS = 1;
 constexpr TickType_t portMAX_DELAY = ~TickType_t{0};

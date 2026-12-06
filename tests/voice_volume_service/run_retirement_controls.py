@@ -3,13 +3,24 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import signal
 import subprocess
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SHA = lambda raw: hashlib.sha256(raw).hexdigest()
+
+
+def sha256_hex(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def failed_exactly(output, test_filter, assertion):
+    lines = output.splitlines()
+    checks = [line for line in lines if 'check failed: ' in line]
+    return ('1 tests, 1 failures' in lines and len(checks) == 1 and
+            checks[0].startswith('[FAIL] ' + test_filter) and
+            checks[0].endswith(': check failed: ' + assertion))
 
 
 def main():
@@ -37,12 +48,12 @@ def main():
         configure = ['cmake', '-S', str(ROOT / 'tests/voice_volume_service'), '-B', str(build), '-G', 'Ninja',
                      '-DCMAKE_BUILD_TYPE=Debug', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON', '-DRODAKOS_IDF_PATH=' + args.idf_path, *options]
         for index, command in enumerate([configure, ['cmake', '--build', str(build), '-j', '2']]):
-            result = subprocess.run(command, capture_output=True, timeout=180)
+            result = subprocess.run(command, capture_output=True, timeout=180, check=False)
             (folder / f'build-{index}.log').write_bytes(result.stdout + result.stderr)
             if result.returncode != 0:
                 raise RuntimeError(name + ': build failure is not regression detection')
         command = [str(build / 'rodakos_voice_volume_service_tests'), '--filter', test_filter]
-        result = subprocess.run(command, capture_output=True, timeout=20)
+        result = subprocess.run(command, capture_output=True, timeout=20, check=False)
         raw = result.stdout + result.stderr
         (folder / 'result.log').write_bytes(raw)
         output = raw.decode('utf-8', errors='replace')
@@ -53,17 +64,23 @@ def main():
             detected = result.returncode == -signal.SIGABRT and all(marker in output for marker in expected)
         else:
             expected = ['1 tests, 1 failures', 'check failed: ' + assertion]
-            detected = result.returncode == 1 and all(marker in output for marker in expected)
+            detected = result.returncode == 1 and failed_exactly(output, test_filter, assertion)
         if not detected or re.search(r'AddressSanitizer|LeakSanitizer|runtime error:', output):
             raise RuntimeError(name + ': intended failure not identified\n' + output)
         records.append({'name': name, 'kind': 'complete-unchanged-baseline-IDF-abort' if baseline else 'complete-TU-mutation',
                         'detected': True, 'command': command, 'expected': expected, 'exitCode': result.returncode,
-                        'sourceSha256': SHA(candidate.read_bytes()), 'resultSha256': SHA(raw)})
+                        'sourceSha256': sha256_hex(candidate.read_bytes()), 'resultSha256': sha256_hex(raw)})
         print('Detected ' + name, flush=True)
 
     variants = [
-        ('missing-exact-join', '    retirement.Join();\n    reconnect_coordinator_.Cancel',
-         '    // Negative control: wait only for business cleanup.\n    reconnect_coordinator_.Cancel',
+        # A late idle Stop takes the non-stopping path; the stopping branch's Joins stay intact.
+        ('missing-exact-join',
+         ('    transport_.WaitForAudioChannelClosed();\n    retirement.Join();\n'
+          '    // The speaker must be quiet before its output closes and focus returns to music.\n'
+          '    playback_retirement.Join();\n    reconnect_coordinator_.Cancel(cancelled_interaction_generation);\n'),
+         ('    transport_.WaitForAudioChannelClosed();\n'
+          '    // The speaker must be quiet before its output closes and focus returns to music.\n'
+          '    playback_retirement.Join();\n    reconnect_coordinator_.Cancel(cancelled_interaction_generation);\n'),
          'retirement assistant late idle Stop', '!(returned_early)'),
         ('lost-previous-ticket', '        io_retirement_ = previous_retirement;',
          '        io_retirement_.Reset();',
@@ -74,8 +91,10 @@ def main():
         ('deinit-follows-replacement', 'const bool complete = !deinitializing_ ||\n                                  deinitialization_generation_ != pending_generation;',
          'const bool complete = !deinitializing_;',
          'retirement assistant Deinit waiter', 'old_only'),
-        ('destructor-admission-open', '    io_retirement_owner_.Close();',
-         '    // Negative control: destructor leaves admission open.',
+        # The playback owner also gates admission, so both destructor Close calls must go.
+        ('destructor-admission-open',
+         '    io_retirement_owner_.Close();\n    playback_retirement_owner_.Close();\n',
+         '    // Negative control: destructor leaves admission open.\n',
          'retirement assistant destructor closes', '!(accepted.load())'),
         ('stopping-joins-latest', '            retirement.Join();',
          '            xSemaphoreTake(mutex_, portMAX_DELAY);\n            retirement = io_retirement_;\n            xSemaphoreGive(mutex_);\n            retirement.Join();',
@@ -97,18 +116,18 @@ def main():
         manifest = json.loads((baseline / 'manifest.json').read_bytes())
         for relative, item in manifest['files'].items():
             raw = (baseline / relative.replace('\\', '/')).read_bytes()
-            if SHA(raw) != item['sha256'] or len(raw) != item['bytes']:
+            if sha256_hex(raw) != item['sha256'] or len(raw) != item['bytes']:
                 raise RuntimeError('Baseline drifted: ' + relative)
         run('original-self-delete', baseline / 'phone_os/voice_assistant_service.cc', baseline,
             'retirement assistant exits without allocating', baseline=True)
         records[-1]['baselineCommit'] = manifest['sourceCommit']
-        records[-1]['headerSha256'] = SHA((baseline / 'phone_os/voice_assistant_service.h').read_bytes())
+        records[-1]['headerSha256'] = sha256_hex((baseline / 'phone_os/voice_assistant_service.h').read_bytes())
     if source_path.read_bytes() != original or header_path.read_bytes() != header:
         raise RuntimeError('Production source changed during controls')
     if not records:
         raise RuntimeError('No negative control selected')
-    (args.output / 'negative-results.json').write_text(json.dumps({'sourceSha256': SHA(original),
-        'headerSha256': SHA(header), 'records': records}, indent=2) + '\n', encoding='utf-8', newline='\n')
+    (args.output / 'negative-results.json').write_text(json.dumps({'sourceSha256': sha256_hex(original),
+        'headerSha256': sha256_hex(header), 'records': records}, indent=2) + '\n', encoding='utf-8', newline='\n')
 
 
 if __name__ == '__main__':

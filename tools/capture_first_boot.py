@@ -6,7 +6,10 @@ import threading
 import time
 from pathlib import Path
 
-import serial
+try:
+    import serial
+except ImportError:  # 让离线日志校验测试不依赖 pyserial
+    serial = None
 
 
 REQUIRED_MARKERS = (
@@ -96,6 +99,9 @@ def main() -> int:
     ):
         print("Settle time must be non-negative and shorter than timeout", file=sys.stderr)
         return 2
+    if serial is None:
+        print("pyserial is required to capture a boot log", file=sys.stderr)
+        return 2
 
     args.log.parent.mkdir(parents=True, exist_ok=True)
     captured = bytearray()
@@ -129,7 +135,7 @@ def main() -> int:
                         log.flush()
                         sys.stdout.buffer.write(data)
                         sys.stdout.buffer.flush()
-                except BaseException as error:
+                except BaseException as error:  # noqa: BLE001 - 任何读线程异常都交回主线程报告
                     read_errors.append(error)
                     stop.set()
 
@@ -189,7 +195,7 @@ def main() -> int:
             return result
         except KeyboardInterrupt:
             return 130
-        except BaseException as error:
+        except BaseException as error:  # noqa: BLE001 - 串口异常统一映射为退出码 4
             print(f"Serial capture failed: {error}", file=sys.stderr)
             return 4
         finally:

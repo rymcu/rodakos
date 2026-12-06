@@ -22,9 +22,11 @@ subdirectory needs the ESP-IDF 6.0.2 source. The CTest run includes the
 
 ## Production status
 
-The firmware compiles `system_work_queue.cc`, but `main.cc` creates no queue and starts no
-lane. No production service posts work to the queue yet. This suite therefore verifies the
-foundation only. It provides no evidence about a service migration, device stack use or
+The default firmware does not compile `system_work_queue.cc`. `main/CMakeLists.txt` leaves it
+out of its sources, no production code includes the header, and `main.cc` creates no queue. This
+suite compiles the source on its own. The queue never started a lane in production, so the
+removal frees no task stack. Restoring the production registration requires a new ESP-IDF build
+and the internal SRAM gate. This suite verifies the foundation only. It provides no evidence about a service migration, device stack use or
 internal SRAM.
 
 ## LwIP 边界

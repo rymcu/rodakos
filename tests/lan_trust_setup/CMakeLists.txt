@@ -56,3 +56,49 @@ find_library(MBEDX509_LIBRARY mbedx509 REQUIRED)
 target_link_libraries(lan_trust_setup_tests PRIVATE "${MBEDX509_LIBRARY}" "${MBEDCRYPTO_LIBRARY}")
 add_test(NAME lan_trust_setup COMMAND lan_trust_setup_tests)
 set_tests_properties(lan_trust_setup PROPERTIES TIMEOUT 120)
+
+# LAN onboarding and setup-QR internal work hand-over: the production services, both internal work
+# slots, the QR apply transaction and task-retirement over the pinned ESP-IDF 6.0.2 WithCaps chain.
+# ESP_PLATFORM exposes the firmware DeviceSetupQrProvisioningStore declaration; the fixture
+# defines it with recording fakes.
+find_package(Threads REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(RODAK_TASK_RETIREMENT_BUILD_TESTS OFF)
+add_subdirectory(../task_retirement "${CMAKE_CURRENT_BINARY_DIR}/task-retirement")
+set(work_shims "${CMAKE_CURRENT_BINARY_DIR}/internal_work_shims")
+foreach(shim IN ITEMS esp_app_desc.h esp_cpu.h esp_heap_caps.h esp_log.h esp_mac.h
+        esp_memory_utils.h esp_timer.h freertos/semphr.h)
+    file(WRITE "${work_shims}/${shim}" "#pragma once\n#include \"internal_work_host.h\"\n")
+endforeach()
+set(work_main "${CMAKE_CURRENT_SOURCE_DIR}/../../main")
+add_executable(lan_qr_internal_work_tests
+    internal_work_test.cc
+    internal_work_host.cc
+    "${work_main}/phone_os/internal_work_slot.cc"
+    "${work_main}/phone_os/lan_onboarding_service.cc"
+    "${work_main}/phone_os/setup_qr_scan_service.cc"
+    "${work_main}/phone_os/setup_qr_provisioning.cc"
+    "${work_main}/phone_os/setup_qr_payload.cc"
+    "${work_main}/phone_os/serial_provisioning_protocol.cc"
+    "${work_main}/phone_os/server_trust_route.cc"
+    ../app_model/third_party/cjson/cJSON.c)
+target_include_directories(lan_qr_internal_work_tests BEFORE PRIVATE
+    "${work_shims}" . fakes "${work_main}" ../app_model/third_party/cjson)
+target_compile_definitions(lan_qr_internal_work_tests PRIVATE ESP_PLATFORM
+    RODAK_MAIN_CC="${work_main}/main.cc")
+target_compile_features(lan_qr_internal_work_tests PRIVATE cxx_std_20)
+target_compile_options(lan_qr_internal_work_tests PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-UNDEBUG -Wall -Wextra -Werror>)
+target_link_libraries(lan_qr_internal_work_tests PRIVATE rodakos_task_retirement_host
+    Threads::Threads)
+target_link_options(lan_qr_internal_work_tests PRIVATE
+    "-Wl,--wrap=xTaskCreatePinnedToCoreWithCaps" "-Wl,--wrap=xTaskNotifyGive")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${work_main}/main.cc")
+foreach(scenario lan_unbound qr_unbound lan_bound qr_bound lan_cancel qr_cancel
+        lan_cancel_queued lan_save_cancel_queued qr_preview_cancel_queued qr_save_cancel_queued
+        qr_changed interleave_fair pump_source pump_source_crlf slot_unbound slot_busy
+        slot_spurious slot_waiter_exit slot_next_request)
+    add_test(NAME lan_qr_internal_work_${scenario}
+        COMMAND lan_qr_internal_work_tests ${scenario})
+    set_tests_properties(lan_qr_internal_work_${scenario} PROPERTIES TIMEOUT 60)
+endforeach()

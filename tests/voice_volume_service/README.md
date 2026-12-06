@@ -30,6 +30,15 @@ Compiler failures, timeouts and unrelated crashes are not detection. The explici
 self-delete control uses `RODAK_ASSISTANT_LEGACY_BASELINE=ON` to exclude tests for APIs absent
 from that unchanged old header; current tests and mutation controls keep it OFF.
 
+Both control scripts accept a variant only when the selected test is the sole failure and its one
+`check failed:` line ends with the named assertion. `tools/run_release_host_checks.sh` runs the
+default six retirement and five capture variants under a fresh `voice-negative-controls/run.*`
+directory and fails unless all 11 are detected. Set `RODAKOS_VOICE_BASELINE_ROOT` to add the
+historical self-delete baseline. Mutation anchors include their surrounding lines so the wake
+variant keeps the announce branch and the join variant hits only the non-stopping Stop path. The
+destructor variant removes both owner `Close()` calls because the playback owner alone also keeps
+`StartInteraction` from being admitted.
+
 The task runtime links `tests/task_retirement`: the complete pinned ESP-IDF 6.0.2 WithCaps
 creation/deletion chain and production retirement registry, with host scheduler/allocator/core fakes.
 The old no-op self-delete headers have been removed. Other host fakes supply mutexes, a silent recorder,

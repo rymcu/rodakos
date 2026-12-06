@@ -1,5 +1,6 @@
 #pragma once
 
+#include "phone_os/internal_work_slot.h"
 #include "phone_os/setup_qr_payload.h"
 #include "phone_os/setup_qr_provisioning.h"
 #include "phone_os/task-retirement.h"
@@ -66,17 +67,20 @@ public:
     bool Available() const;
     bool StartScan();
     bool Confirm();
-    // Stops the camera, discards a parsed payload and returns to kIdle.
+    // Stops the camera, discards a parsed payload and returns to kIdle. A save that was already
+    // confirmed still completes; only its result is no longer published.
     void Cancel();
     SetupQrScanSnapshot Snapshot() const;
 
     // Called after kServerChanged, from the worker, to restart the cloud client.
     void SetServerChangedCallback(std::function<void()> callback);
 
-    // The worker stack is in PSRAM; NVS writes disable the cache and must run on an
+    // The worker stack is in PSRAM; NVS access disables the cache and must run on an
     // internal-RAM stack. main.cc pumps this from its permanent task, as for LAN onboarding.
-    void SetInternalWorkTask(TaskHandle_t task) { internal_work_task_ = task; }
-    void PumpInternalStackWork();
+    // Without a bound task the hand-over fails instead of running on the PSRAM stack.
+    void SetInternalWorkTask(TaskHandle_t task) { internal_work_.Bind(task); }
+    // Call only on the bound task. Runs at most one hand-over; returns whether it ran.
+    bool PumpInternalStackWork() { return internal_work_.Pump(); }
 
 private:
     enum class Job { kScan, kSave };
@@ -85,9 +89,10 @@ private:
     void RunScan();
     void RunSave();
     bool Cancelled(uint32_t generation) const;
+    bool NoteRescanRefused();
+    void PublishRescanRetry();
     void Publish(uint32_t generation, SetupQrScanPhase phase, std::string code = {});
     void ReleaseResources();
-    void RunWithInternalStack(const std::function<void()>& work);
 
     CameraService* camera_ = nullptr;
     AudioFocusService* audio_focus_ = nullptr;
@@ -103,15 +108,15 @@ private:
     uint32_t job_generation_ = 0;
     Job job_ = Job::kScan;
     std::atomic<bool> busy_{false};
+    // A StartScan refused while a cancelled job retires; guarded by mutex_.
+    bool rescan_refused_ = false;
+    uint32_t rescan_generation_ = 0;
     uint32_t audio_focus_token_ = 0;
     bool camera_started_ = false;
 
     TaskRetirementOwner retirement_owner_;
     TaskRetirementTicket retirement_;
-    TaskHandle_t internal_work_task_ = nullptr;
-    std::mutex internal_work_mutex_;
-    const std::function<void()>* internal_work_ = nullptr;
-    TaskHandle_t internal_work_waiter_ = nullptr;
+    SingleSubmitterWorkSlot internal_work_;
 };
 
 }  // namespace rodakos

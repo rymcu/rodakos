@@ -3,6 +3,7 @@
 #include "phone_os/voice_assistant_transport.h"
 #include "phone_os/device_cloud_config.h"
 #include "phone_os/realtime_voice_contract.h"
+#include "phone_os/realtime_voice_frame_assembler.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
@@ -68,6 +69,11 @@ private:
     std::string BuildSessionOpenMessage(uint32_t generation) const;
     void CleanupDetachedClient();
     void HandleDataFrame(const esp_websocket_event_data_t& data, uint32_t generation);
+    // Discards any partial message and lets only |generation| (zero: none) feed the assembler,
+    // so a late callback of an older connection cannot splice into or wipe a newer message.
+    void RebindInboundFrame(uint32_t generation);
+    // Rebinds to none only while |generation| still owns the assembler.
+    void UnbindInboundFrame(uint32_t generation);
     void HandleTextFrame(const char* data, int len, uint32_t generation);
     void HandleBinaryFrame(const uint8_t* data, size_t size, uint32_t generation);
     void ParseSessionReady(const std::string& payload, uint32_t generation);
@@ -118,10 +124,9 @@ private:
         .transport_generation = 0,
     };
     VoiceInboundHandler inbound_handler_;
-    std::vector<uint8_t> inbound_frame_;
-    uint8_t inbound_opcode_ = 0;
-    size_t inbound_frame_offset_ = 0;
-    bool inbound_message_active_ = false;
+    // Guarded by frame_mutex_, together with the generation that owns its partial message.
+    RealtimeVoiceFrameAssembler inbound_assembler_;
+    uint32_t inbound_frame_generation_ = 0;
     int server_sample_rate_ = 24000;
     int server_frame_duration_ms_ = 60;
     bool started_ = false;

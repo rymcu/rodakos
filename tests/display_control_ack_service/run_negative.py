@@ -11,6 +11,10 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "main/phone_os/webrtc_display_service.cc"
+# These variants restore the 984947e close inside Start's outer service lock. Under TSan that
+# inverts the peer API lock order, so its report is a second, expected symptom of the variant.
+TSAN_LOCK_INVERSION = frozenset({"reentrant-stop-ignores-start-placeholder", "cancelled-start-closes-under-lock"})
+TSAN_EXIT_CODE = 66
 
 
 def main():
@@ -38,6 +42,63 @@ def main():
         ("early-ack-lease", "current && lease && lease->TryApply([&] {\n        result = esp_peer_send_data(peer, &response);\n    })",
          "current && rodak_early_lease_admission && ([&] { result = esp_peer_send_data(peer, &response); return true; })()",
          "display ACK revocation during successful JSON encoding", "check failed: host::SentFrames().empty()"),
+        ("missing-connect-deadline",
+         "if (connect_deadline_us_ != 0 && esp_timer_get_time() >= connect_deadline_us_) {",
+         "if (connect_deadline_us_ != 0 && esp_timer_get_time() < 0) {",
+         "display deadline without any channel", "check failed: reclaimed"),
+        ("deadline-edge-exclusive", "esp_timer_get_time() >= connect_deadline_us_",
+         "esp_timer_get_time() > connect_deadline_us_",
+         "display deadline without any channel", "check failed: reclaimed"),
+        ("control-open-clears-deadline", "service->control_channel_open_ = true;",
+         "service->control_channel_open_ = true;\n                service->connect_deadline_us_ = 0;",
+         "display deadline with only screen-control",
+         "check failed: ConnectDeadline(fixture.service) == deadline_us"),
+        ("video-open-keeps-deadline",
+         "service->channel_open_ = true;\n                    service->connect_deadline_us_ = 0;",
+         "service->channel_open_ = true;",
+         "display deadline screen-jpeg open at the last microsecond", "check failed: survived"),
+        ("open-ignores-revoked-lease", "const bool admitted = lease && lease->TryApply([&] {",
+         "const bool admitted = lease && [&](auto&& open) { open(); return true; }([&] {",
+         "display revoked lease refuses a later screen-jpeg open",
+         "check failed: !(fixture.service.channel_open_)"),
+        ("terminal-callback-under-lock",
+         "    if (callback) {\n        callback(terminal_state);\n    }\n    {\n"
+         "        std::lock_guard<std::recursive_mutex> lock(mutex_);\n",
+         "    {\n        std::lock_guard<std::recursive_mutex> lock(mutex_);\n"
+         "        if (callback) callback(terminal_state);\n",
+         "display terminal callback runs outside", "check failed: answered"),
+        ("reentrant-stop-ignores-start-placeholder",
+         "        if (start_owner_ != nullptr) {\n            // peer_retirement_",
+         "        if (false) {\n            // peer_retirement_",
+         "display first Start cancelled inside SDK NEW_CONNECTION",
+         "check failed: !(probe.closed_at_reentrant_stop.load())"),
+        ("stop-joins-reclaimed-ticket",
+         "        if (start_owner_ != nullptr) {\n            // peer_retirement_",
+         "        if (false) {\n            // peer_retirement_",
+         "display second Start cancelled inside SDK NEW_CONNECTION",
+         "check failed: !(result.stop_returned_early)"),
+        ("no-deferred-cancel-after-sdk", "    if (stop_requested_) {\n        // A callback inside",
+         "    if (false) {\n        // A callback inside",
+         "display first Start cancelled inside SDK NEW_CONNECTION",
+         "check failed: !(result.started)"),
+        ("cancelled-start-closes-under-lock",
+         "        lock.unlock();\n        FinishStop();\n        return false;",
+         "        FinishStop();\n        return false;",
+         "display first Start cancelled inside SDK NEW_CONNECTION", "check failed: result.answered"),
+        ("failed-sdk-drops-cancel", "    if (stop_requested_) {\n        // A callback inside",
+         "    if (stop_requested_ && connection_ret == ESP_PEER_ERR_NONE) {\n        // A callback inside",
+         "display Start cancelled inside a failing SDK NEW_CONNECTION",
+         "check failed: probe.terminal.load() == 1u"),
+        ("external-stop-skips-start-generation",
+         "while (start_owner_ != nullptr && start_generation_ == generation) {",
+         "while (false && generation != 0) {",
+         "display first Start cancelled inside SDK NEW_CONNECTION",
+         "check failed: !(result.stop_returned_early)"),
+        ("replacement-ignores-start-placeholder",
+         "if (closing_ || running_ || peer_task_ != nullptr || start_owner_ != nullptr) {",
+         "if (closing_ || running_ || peer_task_ != nullptr) {",
+         "display first Start cancelled inside SDK NEW_CONNECTION",
+         "check failed: probe.self_restart.load() == 0"),
     ]
     args.output.mkdir(parents=True, exist_ok=True)
     report = {"production_sha256": hashlib.sha256(before).hexdigest(), "negative_controls": []}
@@ -72,12 +133,17 @@ def main():
                                 capture_output=True, text=True, timeout=15)
         output = result.stdout + result.stderr
         (directory / "result.log").write_text(output, encoding="utf-8")
-        if (result.returncode != 1 or "1 tests, 1 failures" not in output or failure not in output
+        tsan_expected = ("-fsanitize=thread" in args.cxx_flags and name in TSAN_LOCK_INVERSION and
+                         result.returncode == TSAN_EXIT_CODE and
+                         "SUMMARY: ThreadSanitizer: lock-order-inversion" in output)
+        if ((result.returncode != 1 and not tsan_expected) or "1 tests, 1 failures" not in output
+                or failure not in output
                 or re.search(r"AddressSanitizer|LeakSanitizer|runtime error:", output)):
             raise RuntimeError(f"Negative control did not fail through its intended assertion: {name}\n{output}")
         report["negative_controls"].append({"variant": name, "detected": True,
             "source_sha256": hashlib.sha256(mutated.read_bytes()).hexdigest(),
-            "test_filter": test_filter, "expected_failure": failure, "returncode": result.returncode})
+            "test_filter": test_filter, "expected_failure": failure, "returncode": result.returncode,
+            "tsan_lock_order_inversion": tsan_expected})
         print(f"Detected {name}", flush=True)
     if SOURCE.read_bytes() != before:
         raise RuntimeError("Production source changed during negative controls")

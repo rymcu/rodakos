@@ -44,9 +44,10 @@ target_compile_definitions(prepare_transport_test PRIVATE RODAKOS_RELEASE_TESTS=
 # Keep the OFF specimen free of sanitizer file-path registration strings.
 target_compile_options(prepare_transport_off PRIVATE -fno-sanitize=all)
 
-add_executable(voice_prepare_priority_transport_tests transport_test.cc sdk_runtime.cc
+add_executable(voice_prepare_priority_transport_tests transport_test.cc frame_assembler_test.cc sdk_runtime.cc
     "${ROOT}/tests/app_model/test_main.cc"
     "${MAIN}/phone_os/voice_prepare_priority_observer.cc"
+    "${MAIN}/phone_os/realtime_voice_frame_assembler.cc"
     $<TARGET_OBJECTS:prepare_transport_test>)
 target_compile_features(voice_prepare_priority_transport_tests PRIVATE cxx_std_20)
 target_include_directories(voice_prepare_priority_transport_tests PRIVATE ${HOST_INCLUDES})
@@ -54,7 +55,7 @@ target_compile_definitions(voice_prepare_priority_transport_tests PRIVATE RODAKO
 target_compile_options(voice_prepare_priority_transport_tests PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(voice_prepare_priority_transport_tests PRIVATE prepare_cloud_host
     "${MBEDX509_LIBRARY}" "${MBEDCRYPTO_LIBRARY}")
-target_link_options(voice_prepare_priority_transport_tests PRIVATE
+target_link_options(voice_prepare_priority_transport_tests PRIVATE -Wl,--wrap=cJSON_Parse
     -Wl,--wrap=_ZN7rodakos24DeviceCloudConfigService18PrepareVoiceConfigERNS_17DeviceCloudConfigERKSt8functionIFbvEEPNS_19CloudDiagnosticCodeE)
 add_test(NAME voice_prepare_priority_transport COMMAND voice_prepare_priority_transport_tests)
 set_tests_properties(voice_prepare_priority_transport PROPERTIES TIMEOUT 20)

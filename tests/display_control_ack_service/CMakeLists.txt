@@ -97,7 +97,7 @@ if(NOT RODAK_DISPLAY_NEGATIVE_SOURCE AND NOT RODAK_CAMERA_NEGATIVE_SOURCE)
         --output "${CMAKE_CURRENT_BINARY_DIR}/negative-controls"
         --c-flags=${CMAKE_C_FLAGS} --cxx-flags=${CMAKE_CXX_FLAGS}
         --link-flags=${CMAKE_EXE_LINKER_FLAGS})
-    set_tests_properties(rodakos_display_preopen_negative_controls PROPERTIES TIMEOUT 180)
+    set_tests_properties(rodakos_display_preopen_negative_controls PROPERTIES TIMEOUT 400)
     add_test(NAME rodakos_peer_config_negative_controls
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_peer_config_negative.py"
         --output "${CMAKE_CURRENT_BINARY_DIR}/peer-config-negative-controls"

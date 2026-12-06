@@ -11,6 +11,7 @@
 #include <esp_mac.h>
 #include <esp_timer.h>
 #include <freertos/idf_additions.h>
+#include <lwip/api.h>
 
 #include <algorithm>
 #include <inttypes.h>
@@ -109,7 +110,8 @@ const char* ListeningModeName(VoiceListeningMode mode) {
 }  // namespace
 
 RodakRealtimeVoiceTransport::RodakRealtimeVoiceTransport(DeviceCloudConfigService& config_service)
-    : config_service_(config_service) {
+    : config_service_(config_service),
+      inbound_assembler_(kMaxInboundTextMessageSize, kMaxInboundAudioMessageSize) {
     mutex_ = xSemaphoreCreateMutex();
     client_mutex_ = xSemaphoreCreateRecursiveMutex();
     open_mutex_ = xSemaphoreCreateMutex();
@@ -275,6 +277,7 @@ bool RodakRealtimeVoiceTransport::OpenAudioChannel(VoiceOpenGuard can_continue) 
     inbound_audio_sequence_ = 0;
     failure_arbiter_.Reset(generation);
     xSemaphoreGive(mutex_);
+    RebindInboundFrame(generation);
     xEventGroupClearBits(events_, kConnectedBit | kSessionReadyBit | kErrorBit | kCancelBit);
 
     if (!IsConnectionCurrent(generation) || (can_continue && !can_continue())) {
@@ -620,15 +623,7 @@ void RodakRealtimeVoiceTransport::CloseAudioChannel() {
             client_to_cleanup, WEBSOCKET_EVENT_ANY, EventHandler);
     }
 
-    {
-        SemaphoreLock frame_lock(frame_mutex_);
-        if (frame_lock.locked()) {
-            inbound_frame_.clear();
-            inbound_opcode_ = 0;
-            inbound_frame_offset_ = 0;
-            inbound_message_active_ = false;
-        }
-    }
+    RebindInboundFrame(0);
 
     if (cleanup_started) {
         TaskHandle_t cleanup_task = nullptr;
@@ -671,6 +666,17 @@ void RodakRealtimeVoiceTransport::CleanupTaskEntry(void* arg) {
     auto* owner = static_cast<RodakRealtimeVoiceTransport*>(arg);
     if (owner != nullptr) {
         owner->CleanupDetachedClient();
+#if LWIP_NETCONN_SEM_PER_THREAD
+#ifndef LWIP_NETCONN_THREAD_SEM_FREE
+#error "LWIP_NETCONN_THREAD_SEM_FREE is required to release the cleanup worker's LwIP semaphore"
+#endif
+        // Closing the socket registered a per-thread semaphore in this task's TLS. The suspended
+        // task holds it until a waiter deletes it, so free it here, before finished is
+        // published. On ESP-IDF 6.0.2 the macro is sys_thread_sem_deinit(): it frees only a
+        // registered semaphore and allocates nothing. Only this task may call it; the inline
+        // fallback in WaitForAudioChannelClosed() runs on a caller whose semaphore stays in use.
+        LWIP_NETCONN_THREAD_SEM_FREE();
+#endif
         ESP_LOGI(TAG, "Websocket cleanup stack minimum free: %u bytes",
                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
         if (owner->mutex_ != nullptr) {
@@ -754,6 +760,12 @@ void RodakRealtimeVoiceTransport::WaitForAudioChannelClosed() {
             }
 
             xSemaphoreTake(mutex_, portMAX_DELAY);
+            if (cleanup_task_ != nullptr && cleanup_task_ == xTaskGetCurrentTaskHandle()) {
+                // The worker cannot wait for its own suspension or delete itself.
+                xSemaphoreGive(mutex_);
+                ESP_LOGW(TAG, "Voice websocket cleanup worker cannot wait for itself");
+                return;
+            }
             if (cleanup_inline_required_) {
                 cleanup_inline_required_ = false;
                 cleanup_inline = true;
@@ -1122,6 +1134,7 @@ void RodakRealtimeVoiceTransport::EventHandler(void* arg,
                 self->inbound_output_active_ = false;
                 xSemaphoreGive(self->mutex_);
             }
+            self->UnbindInboundFrame(generation);
             if (report_failure) {
                 xEventGroupSetBits(self->events_, kErrorBit);
                 self->EmitInbound(VoiceInboundEvent{
@@ -1160,6 +1173,7 @@ void RodakRealtimeVoiceTransport::EventHandler(void* arg,
                 self->inbound_output_active_ = false;
                 xSemaphoreGive(self->mutex_);
             }
+            self->UnbindInboundFrame(generation);
             if (!report_failure) {
                 break;
             }
@@ -1182,77 +1196,52 @@ void RodakRealtimeVoiceTransport::EventHandler(void* arg,
     }
 }
 
+void RodakRealtimeVoiceTransport::RebindInboundFrame(uint32_t generation) {
+    SemaphoreLock frame_lock(frame_mutex_);
+    if (!frame_lock.locked()) {
+        return;
+    }
+    inbound_assembler_.Reset();
+    inbound_frame_generation_ = generation;
+}
+
+void RodakRealtimeVoiceTransport::UnbindInboundFrame(uint32_t generation) {
+    SemaphoreLock frame_lock(frame_mutex_);
+    if (frame_lock.locked() && generation != 0 && generation == inbound_frame_generation_) {
+        inbound_assembler_.Reset();
+        inbound_frame_generation_ = 0;
+    }
+}
+
 void RodakRealtimeVoiceTransport::HandleDataFrame(
     const esp_websocket_event_data_t& data,
     uint32_t generation) {
-    if (data.data_ptr == nullptr || data.data_len <= 0 || data.payload_len <= 0 ||
-        data.payload_offset < 0 || data.payload_offset + data.data_len > data.payload_len) {
-        return;
-    }
-
-    if (data.op_code >= 0x08) {
-        return;
-    }
-
+    const RealtimeVoiceFrameChunk chunk = {
+        .op_code = static_cast<uint8_t>(data.op_code),
+        .fin = data.fin,
+        .data = reinterpret_cast<const uint8_t*>(data.data_ptr),
+        .data_len = data.data_len,
+        .payload_len = data.payload_len,
+        .payload_offset = data.payload_offset,
+    };
     std::vector<uint8_t> complete_frame;
-    uint8_t complete_opcode = 0;
+    RealtimeVoiceMessageType complete_type = RealtimeVoiceMessageType::kNone;
     {
         SemaphoreLock frame_lock(frame_mutex_);
-        if (!frame_lock.locked()) {
+        if (!frame_lock.locked() || generation == 0 ||
+            generation != inbound_frame_generation_) {
             return;
         }
-
-        if (data.payload_offset == 0) {
-            inbound_frame_offset_ = 0;
-            if (data.op_code == WS_TRANSPORT_OPCODES_TEXT ||
-                data.op_code == WS_TRANSPORT_OPCODES_BINARY) {
-                inbound_frame_.clear();
-                inbound_opcode_ = data.op_code;
-                inbound_message_active_ = true;
-            } else if (data.op_code != WS_TRANSPORT_OPCODES_CONT || !inbound_message_active_) {
-                inbound_frame_.clear();
-                inbound_opcode_ = 0;
-                inbound_message_active_ = false;
-                return;
-            }
-        }
-
-        const size_t message_limit = inbound_opcode_ == WS_TRANSPORT_OPCODES_BINARY
-                                         ? kMaxInboundAudioMessageSize
-                                         : kMaxInboundTextMessageSize;
-        if (!inbound_message_active_ ||
-            static_cast<size_t>(data.payload_offset) != inbound_frame_offset_ ||
-            inbound_frame_.size() + static_cast<size_t>(data.data_len) > message_limit) {
-            inbound_frame_.clear();
-            inbound_opcode_ = 0;
-            inbound_frame_offset_ = 0;
-            inbound_message_active_ = false;
+        if (inbound_assembler_.Push(chunk, complete_type, complete_frame) !=
+            RealtimeVoiceFrameStatus::kComplete) {
             return;
         }
-
-        const auto* chunk_begin = reinterpret_cast<const uint8_t*>(data.data_ptr);
-        inbound_frame_.insert(inbound_frame_.end(),
-                              chunk_begin,
-                              chunk_begin + static_cast<size_t>(data.data_len));
-        inbound_frame_offset_ += static_cast<size_t>(data.data_len);
-        if (data.payload_offset + data.data_len < data.payload_len) {
-            return;
-        }
-        inbound_frame_offset_ = 0;
-        if (!data.fin) {
-            return;
-        }
-
-        complete_opcode = inbound_opcode_;
-        complete_frame = std::move(inbound_frame_);
-        inbound_opcode_ = 0;
-        inbound_message_active_ = false;
     }
 
-    if (complete_opcode == WS_TRANSPORT_OPCODES_TEXT) {
+    if (complete_type == RealtimeVoiceMessageType::kText) {
         HandleTextFrame(reinterpret_cast<const char*>(complete_frame.data()),
                         static_cast<int>(complete_frame.size()), generation);
-    } else if (complete_opcode == WS_TRANSPORT_OPCODES_BINARY) {
+    } else if (complete_type == RealtimeVoiceMessageType::kBinary) {
         HandleBinaryFrame(complete_frame.data(), complete_frame.size(), generation);
     }
 }

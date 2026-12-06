@@ -337,10 +337,12 @@ the queue cannot be restarted. A `Stop` that returns true fences the lanes and t
 Before the destructor runs, the owner must stop new calls from every task and wait until every
 call in progress has returned.
 
-The firmware compiles this unit, but no production service posts work to it yet. `main.cc`
-creates no queue instance and starts no lane. Moving an existing service onto a lane is a
-separate, unapproved migration. Such a migration needs its own task stack, internal SRAM and
-device evidence. `tests/system_work_queue/` covers the queue on the host. See its
+The default firmware does not compile this unit: `main/CMakeLists.txt` leaves
+`system_work_queue.cc` out of its sources, no production code includes the header, and `main.cc`
+creates no queue. The queue never started a lane in production, so removing the registration frees
+no task stack and no internal SRAM. Restoring the registration requires a new ESP-IDF build and
+the internal SRAM gate. Moving an existing service onto a lane is a separate, unapproved
+migration. Such a migration needs its own task stack, internal SRAM and device evidence. `tests/system_work_queue/` covers the queue on the host. See its
 [README](../tests/system_work_queue/README.md) for the scenarios, the negative controls and the
 limits of the host model.
 
@@ -504,6 +506,59 @@ Existing admission and wake-generation checks remain authoritative. See
 `VoiceAudioFrontend` exposes a named `SubmitAnnounceWork` API for production `voice.announce` tickets on its single `wake_notify` internal-stack worker, while on-demand PSRAM diagnostic clip storage (`VoiceDiagnosticAudioBuffer`) and wake-evaluation sampling/stats (`VoiceWakeEvaluator`) stay in dedicated collaborators.
 
 `OtaUpdateService` runs one report attempt per task and exits immediately, driving 2 s–30 s exponential backoff through its existing static FreeRTOS timer (`ota_state_retry` executes retries inline without spawning a nested `ota_report` task) so no 6 KiB internal stack is held across weak-network sleeps. Deep TLS `RefreshCloudConfig()` calls route through `RunOnInternalWorkTask()` to the 8 KiB `app_main` stack.
+
+### Internal work slots
+
+Flash and NVS access disables the cache, so a task with a PSRAM stack must not run it.
+`main/phone_os/internal_work_slot.{h,cc}` hands such work to `app_main` through one slot per
+service. `app_main` binds all three slots before the UI, serial or MQTT can reach these
+services. A submission borrows the caller's function and context and allocates nothing. The
+caller waits until `app_main` has run the work. If a PSRAM-stack caller finds no bound task,
+the hand-over returns false and runs nothing. The work never runs on the PSRAM stack.
+
+- `OtaUpdateService` owns an `InternalWorkSlot`. Several OTA tasks can submit, so the slot
+  has a submit lock and a slot lock and stays 20 bytes.
+- `LanOnboardingService` and `SetupQrScanService` each own a `SingleSubmitterWorkSlot`. Their
+  `busy_` single-flight already admits one worker, so the slot keeps the one hand-over mutex
+  the service had before. Every `std::mutex` is a FreeRTOS mutex that the constructor
+  allocates in internal RAM. The slot is 16 bytes. A submission that finds a hand-over
+  pending or running is refused: it runs nothing, changes nothing and sends no notification.
+  The target marks completion in the submitter's stack request and notifies under the same
+  lock. The waiter accepts only that mark, so a stray wake-up is ignored. A later request in
+  the free slot cannot hide or take an earlier completion.
+
+- The LAN first-setup worker hands over its identity preparation and its trust save. A refused
+  hand-over shows "设备内部任务未就绪，请稍后重试". It does not count toward the entry lockout.
+- The setup-QR worker hands over the configuration read that sets `will_restart` and the save
+  transaction. A refused hand-over writes nothing and reports `qr_storage_failed`.
+- `busy_` single-flight and the cancel generation are unchanged. A cancelled job still finishes
+  a hand-over that has started, but it publishes nothing to the snapshot.
+- A hand-over that is posted but not yet pumped when its job is cancelled still completes, so
+  the borrowed request lives until the same ticket confirms it. The work checks the generation
+  first: a cancelled LAN job prepares no identity and does not probe the server, and a
+  cancelled QR preview skips the configuration read. LAN failure counting, `locked_until_ms`
+  and the failure snapshot are decided under the service lock in one generation check, and
+  `Cancel()` advances the generation under the same lock, so a cancelled attempt never counts
+  toward the lockout of the next one.
+- A confirmed QR save and a LAN trust save after Rodak accepted `/trust` still complete when
+  cancelled before they are pumped. Cancel only suppresses the old result; a storage
+  transaction that has started is never partly undone, and a changed bootstrap URL still
+  restarts once.
+- The settings overlay starts a scan once when it opens. If that start is refused because a
+  cancelled scan is still retiring, the service publishes the generic `kFailed` state with
+  its "重新扫码" button after the old job exits, unless another scan or Cancel came first.
+  The raw QR text is wiped right after parsing; a discarded password is wiped explicitly.
+- The main loop has one `PumpInternalWork()`. It runs at most one hand-over per slot, in the
+  fixed order OTA, LAN, QR. It runs once per 1 s tick and again on each notification that ends
+  the tick wait early. Idle waiting and local OTA confirmation are unchanged.
+
+`tests/ota_security` covers `InternalWorkSlot`. `tests/lan_trust_setup` covers
+`SingleSubmitterWorkSlot`: refusal while unbound, pending or running, stray wake-ups, a waiter
+deleted as soon as it returns, and a new request admitted before an earlier waiter has seen its
+completion. It also runs the real LAN and QR services over WithCaps PSRAM-stack tasks. These
+tests cover an unbound slot, a cancel during a hand-over, and a cancel after the hand-over is
+posted but before it is pumped. They also cover three slots posting together and the pump order
+in `main.cc` for LF and CRLF checkouts. These are host results only.
 
 ### Deferred serial and Camera navigation
 

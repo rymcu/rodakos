@@ -44,7 +44,42 @@ callback 与重启、SDP 内候选及 34 次含重复 trickle 调用保持字节
 偏移，测试使用 10 秒截止时间与秒级推进以留出运行余量。移除截止判断的源码负对照使到期用例
 在回收断言处失败。
 
-除原 5 个显示源码负变体外，`run_peer_config_negative.py` 为两个真实 TU 分别移除显式容量、
+3C1 为 Display peer 增加 `screen-jpeg` 建连截止时间回归（display_control_ack_service_test.cc，
+新增 7 项，共 75 项）。期限是实现常量 20000 ms，`Config` 不暴露该值。`FreezeClock()` 冻结宿主
+时钟的实时分量，之后只有 `AdvanceTimeUs` 推进，因此可以精确命中 20000 ms 边沿：无任何通道时
+第 19999999 µs 仍运行、第 20000000 µs 以 `CONNECT_FAILED` 结束；仅 `screen-control` 打开不清除
+截止时间；最后 1 µs 打开 `screen-jpeg` 后再推进 60 秒仍运行，且下一次 Start 重新受限；有序
+Stop/重启后，旧 Start 的期限不作用于新 Start。晚到用例先让 fake 接纳一帧 JPEG 并在进入
+`HandleJpeg` 前暂停，`FinishStop` 因此停在 `StopJpegStream` 等待处、close 之前；超时认领后
+晚到的 `screen-jpeg` 打开不能复活旧代，放行后该帧实际进入 `HandleJpeg` 并被拒绝（接收与丢弃
+计数各加 1，旧 pending 序号与字节数不变），终态回调内的快速重启被拒绝，替换会话只向新 peer
+发送。终态回调用例在回调内暂停 peer task，另一线程此时完成 `IsRunning`、`HandleRemoteMessage`
+（取 peer API 锁与服务锁）和被拒绝的 `Start`，`ObserveLifecycle` 为 unsettled，并发 `Stop` 直到
+回调返回、旧代退役后才返回。撤销用例先撤销 lease 再进入真实 `OnChannelOpen`，旧会话不设置
+`channel_open_`、stream id，不清期限，而以 `DATA_CHANNEL_CLOSED` 请求停止；随后有效同代的
+替换会话仍能正常开通。每个结束用例都核对 peer 关闭、采集与 JPEG 停止（隐私遮蔽随采集停止
+解除）、lease 撤销、`pending_jpeg_` 容量归零、无 cleanup 任务且仅由常驻回收泵回收 peer task。
+终态回调持有 `DeadlineSession` 的共享所有权，断言抛出后 Fixture 析构触发的回调仍访问有效状态。
+`run_negative.py` 在原 5 个变体后追加 6 个变体（移除到期判断、边沿改为 `>`、control 打开清除
+期限、video 打开不清除期限、video 打开忽略已撤销 lease、终态回调回到服务锁内），共 11 个，
+每个必须在指定断言失败。
+
+3C1 收口为启动代占位再加 4 项，共 79 项。锁定的 ESP32-S3 `libpeer_default.a` 在
+`esp_peer_new_connection()` 内同步发出 `NEW_CONNECTION`，回调返回后仍写 native peer。
+`SetNewConnectionState(true)` 让宿主 fake 按同样顺序调用 `on_state`，并记录 SDK 返回前 peer
+是否已被关闭。首次 Start 无票据；第二次 Start 前上一代已经 Stop、删除并回收，`peer_retirement_`
+仍存旧票据。两例都在 `NEW_CONNECTION` 回调内调用 `Stop()`，要求：该 Stop 立即返回、peer 未关闭、
+无终态、观测为 unsettled；Start 返回 false，且 SDK 返回后才关闭 peer 并在锁外发布一次 `CLOSED`。
+终态回调在启动线程内暂停，回调内自身 Stop 正常返回、自身重启被拒；另一线程此时完成
+`IsRunning`、`HandleRemoteMessage` 和被拒绝的替代 `Start`，并发外部 `Stop` 直到回调返回才返回，
+Start 也尚未返回。结束后观测为 idle，未创建 peer task，第二例的已删除计数不变，采集、JPEG、
+lease、期限与 pending 缓冲全部释放，随后普通会话能正常开通和停止。第三例让 SDK 在记录取消后
+返回失败，走同一清理与终态路径。第四例无取消时 `NEW_CONNECTION` 只透传，会话正常运行与停止。
+`run_negative.py` 再追加 7 个变体，共 18 个：重入 Stop 忽略启动占位（首次与第二次各一）、
+SDK 返回后不处理取消、在服务锁内执行延后清理、SDK 失败时丢失取消、外部 Stop 不等待启动代、
+替代 Start 忽略启动占位。
+
+除原 5 个显示源码负变体（3C1 后为 18 个）外，`run_peer_config_negative.py` 为两个真实 TU 分别移除显式容量、
 移除信令采样，共 4 个负变体；每个必须完整编译并在指定断言失败。构建失败、超时、崩溃及
 sanitizer 报错均不算检出。每种构建的 3 CTest 分开记录 55 个正向、5 个既有负控、4 个新负控。
 
