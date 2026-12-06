@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -15,6 +16,15 @@ SOURCE = ROOT / "main/phone_os/webrtc_display_service.cc"
 # inverts the peer API lock order, so its report is a second, expected symptom of the variant.
 TSAN_LOCK_INVERSION = frozenset({"reentrant-stop-ignores-start-placeholder", "cancelled-start-closes-under-lock"})
 TSAN_EXIT_CODE = 66
+
+
+def tsan_continue_environment():
+    # Only the listed lock-inversion variants continue past their first report, because detection
+    # requires the inversion and the variant's own functional assertion. TSan still exits 66 for it.
+    environment = dict(os.environ)
+    options = environment.get("TSAN_OPTIONS", "")
+    environment["TSAN_OPTIONS"] = (options + ":" if options else "") + "halt_on_error=0"
+    return environment
 
 
 def main():
@@ -129,21 +139,26 @@ def main():
             if result.returncode != 0:
                 raise RuntimeError(f"Negative build failed, not a detected regression: {name}")
         executable = build / "rodakos_display_control_ack_service_tests"
+        tsan_build = "-fsanitize=thread" in args.cxx_flags
+        observe_inversion = tsan_build and name in TSAN_LOCK_INVERSION
         result = subprocess.run([str(executable), "--filter", test_filter],
-                                capture_output=True, text=True, timeout=15)
+                                capture_output=True, text=True, timeout=15,
+                                env=tsan_continue_environment() if observe_inversion else None)
         output = result.stdout + result.stderr
         (directory / "result.log").write_text(output, encoding="utf-8")
-        tsan_expected = ("-fsanitize=thread" in args.cxx_flags and name in TSAN_LOCK_INVERSION and
-                         result.returncode == TSAN_EXIT_CODE and
-                         "SUMMARY: ThreadSanitizer: lock-order-inversion" in output)
-        if ((result.returncode != 1 and not tsan_expected) or "1 tests, 1 failures" not in output
+        tsan_summaries = re.findall(r"SUMMARY: ThreadSanitizer: ([a-z-]+)", output)
+        tsan_expected = (observe_inversion and result.returncode == TSAN_EXIT_CODE and
+                         "lock-order-inversion" in tsan_summaries and
+                         set(tsan_summaries) == {"lock-order-inversion"})
+        if (tsan_summaries and not tsan_expected) or (
+                (result.returncode != 1 and not tsan_expected) or "1 tests, 1 failures" not in output
                 or failure not in output
                 or re.search(r"AddressSanitizer|LeakSanitizer|runtime error:", output)):
             raise RuntimeError(f"Negative control did not fail through its intended assertion: {name}\n{output}")
         report["negative_controls"].append({"variant": name, "detected": True,
             "source_sha256": hashlib.sha256(mutated.read_bytes()).hexdigest(),
             "test_filter": test_filter, "expected_failure": failure, "returncode": result.returncode,
-            "tsan_lock_order_inversion": tsan_expected})
+            "tsan_lock_order_inversion": tsan_expected, "tsan_halt_on_error_relaxed": observe_inversion})
         print(f"Detected {name}", flush=True)
     if SOURCE.read_bytes() != before:
         raise RuntimeError("Production source changed during negative controls")
