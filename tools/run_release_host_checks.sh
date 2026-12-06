@@ -25,13 +25,50 @@ rodak_run_cjson_tsan() {
         '-DCMAKE_CXX_FLAGS=-fsanitize=thread -fno-omit-frame-pointer -g' \
         '-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread' >"$rodak_checks/tsan-cjson_patch.log" 2>&1
     cmake --build "$rodak_target" -j 6 >>"$rodak_checks/tsan-cjson_patch.log" 2>&1
-    # The upstream negative control is registered only for a TSan build; never let it vanish silently.
-    if [[ "$(ctest --test-dir "$rodak_target" -N -R '^rodakos_cjson_upstream_race_negative$')" != *'Total Tests: 1'* ]]; then
-        echo 'cJSON TSan build is missing rodakos_cjson_upstream_race_negative.' >&2
-        exit 1
+    # Either test can vanish from registration (the negative control only registers for a TSan
+    # build) and a one-test run still exits 0, so both exact names must be registered once and
+    # must report a passing run.
+    local rodak_enumeration="$rodak_checks/tsan-cjson_patch-enumeration.log"
+    if ! ctest --test-dir "$rodak_target" --show-only=json-v1 >"$rodak_enumeration" \
+        2>"$rodak_checks/tsan-cjson_patch-enumeration-stderr.log"; then
+        echo "cJSON TSan CTest enumeration failed; see $rodak_checks/tsan-cjson_patch-enumeration-stderr.log." >&2
+        exit 3
     fi
+    python3 -I - "$rodak_enumeration" <<'PY'
+import json
+import sys
+
+expected = ['rodakos_cjson_patch', 'rodakos_cjson_upstream_race_negative']
+try:
+    with open(sys.argv[1], encoding='utf-8') as enumeration:
+        names = [test['name'] for test in json.load(enumeration)['tests']]
+except (OSError, ValueError, KeyError, TypeError) as error:
+    print(f'cJSON TSan CTest enumeration is unreadable: {error!r}', file=sys.stderr)
+    sys.exit(3)
+if sorted(names) != expected:
+    print(f'cJSON TSan build must register exactly {expected} once each; registered {names}', file=sys.stderr)
+    sys.exit(4)
+PY
+    # A relative --output-junit path resolves against the test directory, not the caller's cwd.
+    rm -f "$rodak_target/cjson-tsan-junit.xml"
     TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 setarch "$(uname -m)" -R \
-        ctest --test-dir "$rodak_target" --output-on-failure
+        ctest --test-dir "$rodak_target" --output-on-failure --no-tests=error --output-junit cjson-tsan-junit.xml
+    python3 -I - "$rodak_target/cjson-tsan-junit.xml" <<'PY'
+import sys
+import xml.etree.ElementTree as ElementTree
+
+expected = ['rodakos_cjson_patch', 'rodakos_cjson_upstream_race_negative']
+try:
+    cases = list(ElementTree.parse(sys.argv[1]).getroot().iter('testcase'))
+except (OSError, ElementTree.ParseError) as error:
+    print(f'cJSON TSan CTest results are unreadable: {error!r}', file=sys.stderr)
+    sys.exit(3)
+passed = [case.get('name') for case in cases if case.get('status') == 'run' and len(case.findall('failure')) == 0]
+if len(cases) != len(expected) or sorted(passed) != expected:
+    print(f'cJSON TSan run must pass {expected} once each; passed {sorted(passed)} of {len(cases)}', file=sys.stderr)
+    sys.exit(4)
+print(f'cJSON TSan registered, ran and passed {", ".join(expected)}')
+PY
 }
 if [[ "$rodak_scope" == cjson-tsan ]]; then
     rodak_run_cjson_tsan
