@@ -14,7 +14,7 @@ mkdir -p "$rodak_checks"
 # gyro_ui, music_ui, navigation_ui, system_info_ui, themes_ui, wol_ui, camera_ui, file_manager_ui, recorder_ui,
 # assistant_ui and remote_input) against one LVGL archive; every suite stays standalone-buildable. photos_ui and
 # lodepng_decode keep their own lv_conf.h and separate builds.
-for rodak_suite in app_model ui_shared_lvgl ota_security codec_volume mqtt_event_patch mqtt_volume_service mqtt_cloud_integration mqtt_dispatch websocket_redirect_patch \
+for rodak_suite in app_model ui_shared_lvgl ota_security codec_volume cjson_patch mqtt_event_patch mqtt_volume_service mqtt_cloud_integration mqtt_dispatch websocket_redirect_patch \
     serial_provisioning setup_qr_decoder camera_calibration server_trust server_trust_nvs_storage lan_trust_setup wifi_adapter \
     voice_wake_service voice_volume_service voice_audio_frontend_identity voice_identity_integration \
     voice_lifecycle_diagnostic voice_tick_observer \
@@ -36,8 +36,18 @@ for rodak_suite in app_model ui_shared_lvgl ota_security codec_volume mqtt_event
         "${rodak_suite_options[@]}" \
         >"$rodak_checks/$rodak_suite.log" 2>&1
     cmake --build "$rodak_target" -j 6 >>"$rodak_checks/$rodak_suite.log" 2>&1
-    ASAN_OPTIONS=detect_leaks=1 ctest --test-dir "$rodak_target" --output-on-failure
+    ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 ctest --test-dir "$rodak_target" --output-on-failure
 done
+# Only TSan observes the cJSON global_error race; this build also runs the unmodified-upstream
+# negative control, which must report that race.
+rodak_target="$rodak_checks/tsan-cjson_patch"
+cmake -S "$rodak_root/tests/cjson_patch" -B "$rodak_target" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+    '-DCMAKE_C_FLAGS=-fsanitize=thread -fno-omit-frame-pointer -g' \
+    '-DCMAKE_CXX_FLAGS=-fsanitize=thread -fno-omit-frame-pointer -g' \
+    '-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread' >"$rodak_checks/tsan-cjson_patch.log" 2>&1
+cmake --build "$rodak_target" -j 6 >>"$rodak_checks/tsan-cjson_patch.log" 2>&1
+TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 setarch "$(uname -m)" -R \
+    ctest --test-dir "$rodak_target" --output-on-failure
 # Each run gets fresh output directories because both control scripts refuse to reuse one.
 # RODAKOS_VOICE_BASELINE_ROOT adds the frozen self-delete baseline on top of the default 11 variants.
 mkdir -p "$rodak_checks/voice-negative-controls"
@@ -72,6 +82,7 @@ PY
 python3 "$rodak_root/tools/check_ui_glyphs.py"
 python3 -m unittest discover -s "$rodak_root/tests/ota_security" -p 'test_*.py'
 python3 -m unittest discover -s "$rodak_root/tests/codec_volume" -p 'test_*.py'
+python3 -m unittest discover -s "$rodak_root/tests/cjson_patch" -p 'test_*.py'
 python3 -m unittest discover -s "$rodak_root/tests/mqtt_event_patch" -p 'test_*.py'
 python3 -m unittest discover -s "$rodak_root/tests/websocket_redirect_patch" -p 'test_*.py'
 python3 -m unittest discover -s "$rodak_root/tests/camera_deinit_lifecycle" -p 'test_*.py'
