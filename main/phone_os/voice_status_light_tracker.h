@@ -23,14 +23,14 @@ public:
     }
     void OnUserSpeech(int64_t now_us) { speech_at_us_ = now_us; }
 
-    // Fills the fields this tracker owns; a mark counts while now_us is strictly inside its hold.
+    // Writes every field this tracker owns, so a reused snapshot never keeps a stale level; a
+    // mark counts while now_us is strictly inside its hold.
     void Fill(VoiceStatusLightSnapshot& snapshot, VoiceAssistantPhase phase, int64_t now_us) const {
         snapshot.user_speech = phase == VoiceAssistantPhase::kListening && speech_at_us_ != 0 &&
                                now_us - speech_at_us_ < kSpeechHoldUs;
-        if (phase == VoiceAssistantPhase::kSpeaking && playback_at_us_ != 0 &&
-            now_us - playback_at_us_ < kPlaybackHoldUs) {
-            snapshot.playback_level = playback_level_;
-        }
+        const bool playing = phase == VoiceAssistantPhase::kSpeaking && playback_at_us_ != 0 &&
+                             now_us - playback_at_us_ < kPlaybackHoldUs;
+        snapshot.playback_level = playing ? playback_level_ : 0;
         snapshot.interaction_starts = interaction_starts_;
         snapshot.barge_ins = barge_ins_;
     }

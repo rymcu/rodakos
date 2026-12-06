@@ -147,6 +147,20 @@ private:
     std::function<void()> callback_;
 };
 
+// Holds only the handle, so releasing on unwind allocates nothing.
+class SemaphoreLock {
+public:
+    explicit SemaphoreLock(SemaphoreHandle_t mutex) : mutex_(mutex) {
+        xSemaphoreTake(mutex_, portMAX_DELAY);
+    }
+    ~SemaphoreLock() { xSemaphoreGive(mutex_); }
+    SemaphoreLock(const SemaphoreLock&) = delete;
+    SemaphoreLock& operator=(const SemaphoreLock&) = delete;
+
+private:
+    SemaphoreHandle_t mutex_;
+};
+
 const char* TriggerName(VoiceAssistantTrigger trigger) {
     switch (trigger) {
         case VoiceAssistantTrigger::kWakeWord:
@@ -1825,13 +1839,13 @@ void VoiceAssistantService::HandleInbound(VoiceInboundEvent&& event) {
     if (mutex_ == nullptr) {
         return;
     }
-    xSemaphoreTake(mutex_, portMAX_DELAY);
+    // A failed deque block allocation throws out of Admit; the guard still gives the lock back.
+    SemaphoreLock lock(mutex_);
     const bool active = io_running_ && transport_generation_ != 0 &&
                         event.transport_generation == transport_generation_;
     if (active) {
         inbound_events_.Admit(std::move(event));
     }
-    xSemaphoreGive(mutex_);
 }
 
 void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {

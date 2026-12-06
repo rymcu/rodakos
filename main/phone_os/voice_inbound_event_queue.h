@@ -29,9 +29,16 @@ public:
                event.type == VoiceInboundEventType::kMcp;
     }
 
+    // The owner keeps one queue in place for its lifetime; a moved-from deque would leave its
+    // bytes_ behind, so neither copies nor moves are offered.
+    VoiceInboundEventQueue() = default;
+    VoiceInboundEventQueue(const VoiceInboundEventQueue&) = delete;
+    VoiceInboundEventQueue& operator=(const VoiceInboundEventQueue&) = delete;
+
     // Makes room by evicting the oldest droppable event, or the oldest event when none is
     // droppable and the new one is a control event. Returns false when the new event is
-    // dropped instead; the queue is then unchanged.
+    // dropped instead; droppable events evicted before that decision stay evicted. If the
+    // deque cannot grow, std::bad_alloc propagates after any eviction and the event is lost.
     bool Admit(VoiceInboundEvent&& event) {
         const size_t event_bytes = EventBytes(event);
         if (event_bytes > kMaxBytes && IsDroppable(event)) {

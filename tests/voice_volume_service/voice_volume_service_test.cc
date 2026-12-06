@@ -303,6 +303,11 @@ public:
         std::lock_guard<std::mutex> lock(mutex);
         return wire_responses.at(index);
     }
+    // The service's registered handler, copied out so a test can arm a fault right before it.
+    rodakos::VoiceInboundHandler Handler() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return handler;
+    }
 
     std::function<void()> on_open;
     std::function<void()> after_open;
@@ -2466,19 +2471,30 @@ VoiceInboundEvent Sized(VoiceInboundEventType type, size_t bytes, uint32_t tag =
     return event;
 }
 
-size_t SumBytes(VoiceInboundEventQueue copy) {
+size_t SumBytes(const VoiceInboundEventQueue& queue) {
     size_t total = 0;
-    VoiceInboundEvent event;
-    while (copy.Pop(event)) total += VoiceInboundEventQueue::EventBytes(event);
+    queue.Any([&](const VoiceInboundEvent& event) {
+        total += VoiceInboundEventQueue::EventBytes(event);
+        return false;
+    });
     return total;
 }
 
-std::vector<uint32_t> Tags(VoiceInboundEventQueue copy) {
+std::vector<uint32_t> Tags(const VoiceInboundEventQueue& queue) {
     std::vector<uint32_t> tags;
-    VoiceInboundEvent event;
-    while (copy.Pop(event)) tags.push_back(event.audio_sequence);
+    queue.Any([&](const VoiceInboundEvent& event) {
+        tags.push_back(event.audio_sequence);
+        return false;
+    });
     return tags;
 }
+
+// The service owns one queue in place; a moved-from deque would keep the old byte ledger.
+static_assert(std::is_default_constructible_v<VoiceInboundEventQueue>);
+static_assert(!std::is_copy_constructible_v<VoiceInboundEventQueue>);
+static_assert(!std::is_copy_assignable_v<VoiceInboundEventQueue>);
+static_assert(!std::is_move_constructible_v<VoiceInboundEventQueue>);
+static_assert(!std::is_move_assignable_v<VoiceInboundEventQueue>);
 }  // namespace
 
 RODAK_TEST("inbound queue counts every payload field in its byte ledger") {
@@ -2645,5 +2661,102 @@ RODAK_TEST("status light tracker treats a zero timestamp as no mark and counts m
     tracker.OnPlaybackFrame(1, 20);
     tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking, 21);
     RODAK_CHECK_EQ(rodakos_test::EndAllocationProbe().count, size_t{0});
+}
+
+RODAK_TEST("status light tracker clears playback level in a reused snapshot") {
+    constexpr int64_t kAt = 7'000'000;
+    constexpr int64_t kHold = VoiceStatusLightTracker::kPlaybackHoldUs;
+    VoiceStatusLightTracker tracker;
+    tracker.OnInteractionStarted();
+    tracker.OnBargeIn();
+    tracker.OnPlaybackFrame(70, kAt);
+    VoiceStatusLightSnapshot snapshot;
+    snapshot.phase = VoiceAssistantPhase::kSpeaking;
+    snapshot.reconnecting = true;
+    snapshot.awaiting_reply = true;
+    snapshot.follow_up_remaining_ms = 33;
+    const auto owned_by_caller_unchanged = [&]() {
+        return snapshot.phase == VoiceAssistantPhase::kSpeaking && snapshot.reconnecting &&
+               snapshot.awaiting_reply && snapshot.follow_up_remaining_ms == 33 &&
+               !snapshot.user_speech && snapshot.interaction_starts == 1u &&
+               snapshot.barge_ins == 1u;
+    };
+
+    tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking, kAt + kHold - 1);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{70});
+    tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking, kAt + kHold);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{0});
+    RODAK_CHECK(owned_by_caller_unchanged());
+
+    // Inside the hold, but the reply has just stopped speaking.
+    tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking, kAt + 1);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{70});
+    tracker.Fill(snapshot, VoiceAssistantPhase::kListening, kAt + 1);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{0});
+    RODAK_CHECK(owned_by_caller_unchanged());
+}
+
+RODAK_TEST("inbound handler allocation failure releases the assistant lock for Stop") {
+    Fixture f;
+    f.StartInitialized();
+    // The I/O task parks idle at its delay, so the queue holds what the handler admits.
+    RODAK_CHECK(rodakos_test::PauseWorkers());
+    const auto handler = f.transport.Handler();
+    RODAK_CHECK(static_cast<bool>(handler));
+    const uint32_t generation = f.transport.connection_generation();
+    const auto progress = [&](uint32_t scope) {
+        VoiceInboundEvent event;
+        event.type = VoiceInboundEventType::kTurnProgress;
+        event.transport_generation = scope;
+        event.turn_stage = rodakos::VoiceTurnStage::kThinking;
+        event.payload.assign(5, 'p');
+        return event;
+    };
+
+    // The guard holds only the handle: a stale event takes and gives the lock allocation-free.
+    VoiceInboundEvent stale = progress(generation + 100);
+    rodakos_test::BeginAllocationProbe();
+    handler(std::move(stale));
+    RODAK_CHECK_EQ(rodakos_test::EndAllocationProbe().count, size_t{0});
+
+    // std::deque grows a block every few events; arm each delivery until one block fails.
+    bool threw = false;
+    size_t admitted = 0;
+    for (size_t i = 0; i < 16 && !threw; ++i) {
+        VoiceInboundEvent event = progress(generation);
+        rodakos_test::ArmAllocationFailure();
+        try {
+            handler(std::move(event));
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        const bool fired = rodakos_test::DisarmAllocationFailure();
+        RODAK_CHECK_EQ(threw, fired);
+        if (!threw) ++admitted;
+    }
+    RODAK_CHECK(threw);
+
+    bool other_thread_took_lock = false;
+    std::thread other([&] {
+        other_thread_took_lock = rodakos_test::TryTakeAssistantLock(f.service);
+    });
+    other.join();
+    // A leaked lock is still owned here; give it back so the failure reports instead of hanging.
+    if (!other_thread_took_lock) rodakos_test::ReleaseLeakedAssistantLock(f.service);
+    RODAK_CHECK(other_thread_took_lock);
+
+    const auto ledger = rodakos_test::ReadInboundLedger(f.service);
+    RODAK_CHECK_EQ(ledger.events, admitted);
+    RODAK_CHECK_EQ(ledger.bytes, ledger.payload_bytes);
+    RODAK_CHECK_EQ(ledger.bytes, admitted * size_t{5});
+
+    rodakos_test::ResumeWorkers();
+    f.service.StopInteraction();
+    const auto state = f.service.GetState();
+    RODAK_CHECK_EQ(state.phase, rodakos::VoiceAssistantPhase::kIdle);
+    RODAK_CHECK_FALSE(state.stopping || state.transport_active || state.focus_active);
+    RODAK_CHECK_EQ(rodakos_test::ReadInboundLedger(f.service).events, size_t{0});
+    f.service.Deinit();
+    RODAK_CHECK_FALSE(f.service.GetState().initialized);
 }
 #endif
