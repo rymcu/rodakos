@@ -35,10 +35,9 @@ TSAN_LOCK_INVERSION = frozenset({
 
 VARIANTS = [
     ("terminal-callback-under-lock",
-     "    if (callback) {\n        callback(terminal_state);\n    }\n    {\n"
-     "        std::lock_guard<std::recursive_mutex> lock(mutex_);\n",
+     "    if (callback) {\n        callback(terminal_state);\n    }\n",
      "    {\n        std::lock_guard<std::recursive_mutex> lock(mutex_);\n"
-     "        if (callback) callback(terminal_state);\n",
+     "        if (callback) callback(terminal_state);\n    }\n",
      "camera terminal callback runs outside", "check failed: answered"),
     ("finish-stop-destroys-signaling-under-lock",
      "            signaling = std::move(signaling_callback_);\n            signaling_callback_ = {};\n",
@@ -81,8 +80,8 @@ VARIANTS = [
      "camera revoked lease refuses a later camera-jpeg open",
      "check failed: !(fixture.service.channel_open_)"),
     ("failed-start-destroys-state-under-lock",
-     "        released_state = std::move(state_callback_);\n        state_callback_ = {};\n",
-     "        state_callback_ = {};\n",
+     "        StateCallback state = std::move(state_callback_);\n        state_callback_ = {};\n",
+     "        StateCallback state;\n        state_callback_ = {};\n",
      "camera startup failures release callbacks",
      "check failed: state_probe->service_free.load() == 1"),
     ("open-no-mem-keeps-lease",
@@ -95,6 +94,23 @@ VARIANTS = [
      '        peer_resources_.Log(TAG, "start-failed-cleanup", ESP_PEER_ERR_NO_MEM);\n        release_start();\n'
      "        start_owner_ = xTaskGetCurrentTaskHandle();\n",
      "camera startup failures release callbacks", "check failed: retried"),
+    # A cancelled generation settles before its callback targets and lease are destroyed.
+    ("cancel-settles-before-target-destruction",
+     "    if (start_generation) {\n", "    if (false) {\n",
+     "camera cancelled Start keeps its generation until its callback targets",
+     "check failed: !(probe.stopped_while_destroying)"),
+    # A failed Start clears its placeholder before its callback targets and lease are destroyed.
+    ("failed-start-clears-placeholder-before-release",
+     "        stream_lease_.reset();\n        lock.unlock();\n",
+     "        stream_lease_.reset();\n        start_owner_ = nullptr;\n        lock.unlock();\n",
+     "camera failed preview keeps its generation until its callback targets",
+     "check failed: probe.replaced == 0"),
+    # A JPEG startup failure stops whichever session is current instead of its own generation.
+    ("jpeg-failure-stops-current-session",
+     "        own_generation.Join();\n        return false;\n",
+     "        Stop();\n        return false;\n",
+     "camera JPEG startup failure settles only its own generation",
+     "check failed: !(replacement_was_closed)"),
 ]
 
 

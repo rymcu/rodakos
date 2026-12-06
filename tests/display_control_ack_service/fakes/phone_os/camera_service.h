@@ -32,7 +32,12 @@ public:
         jpeg_running = false;
         jpeg_callback_ = {};
     }
-    std::string last_error() const { return "host camera rejected"; }
+    // Set before the Start that calls last_error; runs on that Start's thread.
+    std::function<void()> before_last_error;
+    std::string last_error() const {
+        if (before_last_error) before_last_error();
+        return "host camera rejected";
+    }
     // Delivers one frame through the registered callback, outside this fake's lock.
     bool EmitJpeg(std::vector<uint8_t> jpeg) {
         JpegFrameCallback callback;

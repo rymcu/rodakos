@@ -51,12 +51,13 @@ public:
     ~WebRtcCameraService() {
         if (running.exchange(false)) --fake_stream::live_peers;
     }
-    bool Start(const Config&, SignalingCallback signal, StateCallback state) {
+    bool Start(const Config& config, SignalingCallback signal, StateCallback state) {
         Operation operation(*this);
         Callbacks callbacks{std::move(signal), std::move(state)};
         {
             std::lock_guard<std::mutex> lock(callback_mutex_);
             callbacks_.push_back(callbacks);
+            leases_.push_back(config.stream_lease);
         }
         const unsigned instance = ++start_calls;
         if (synchronous_signal) callbacks.signal(ESP_PEER_MSG_TYPE_SDP, {'v', '=', '0', '\r', '\n'});
@@ -100,6 +101,11 @@ public:
         std::lock_guard<std::mutex> lock(callback_mutex_);
         return callbacks_.at(index);
     }
+    // The stream lease each Start received, in Start order.
+    StreamLeasePtr SavedLease(size_t index = 0) {
+        std::lock_guard<std::mutex> lock(callback_mutex_);
+        return leases_.at(index);
+    }
 private:
     struct Operation {
         WebRtcCameraService& peer;
@@ -110,5 +116,6 @@ private:
     };
     std::mutex callback_mutex_;
     std::vector<Callbacks> callbacks_;
+    std::vector<StreamLeasePtr> leases_;
 };
 }

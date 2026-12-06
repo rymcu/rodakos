@@ -167,7 +167,12 @@ CancelledStartResult RunCancelledStart(Fixture& fixture, const CancelledStartPtr
         running = service.IsRunning() ? 1 : 0;
         const uint8_t sdp[] = {'v', '=', '0'};
         signaled = service.HandleRemoteMessage(ESP_PEER_MSG_TYPE_SDP, sdp, sizeof(sdp)) ? 1 : 0;
-        replaced = service.Start({}, [](auto, auto&&) {}) ? 1 : 0;
+        const bool admitted = service.Start({}, [](auto, auto&&) {});
+        // A wrongly admitted replacement is stopped before the pause can be released. Otherwise
+        // the cancelled generation's settlement would clear the replacement's peer task handle
+        // and leave its task parked, turning a functional failure into a hang.
+        if (admitted) service.Stop();
+        replaced = admitted ? 1 : 0;
     });
     std::thread stopping([&] { service.Stop(); stop_returned = true; });
     result.answered = WaitUntil([&] { return replaced.load() != -1; });
@@ -536,4 +541,162 @@ RODAK_TEST("camera revoked lease refuses a later camera-jpeg open before its asy
     RODAK_CHECK_EQ(frames.size(), 1u);
     RODAK_CHECK(frames[0].peer == next_peer);
     RODAK_CHECK_EQ(terminal.load(), 1u);
+}
+
+namespace {
+// A shared_ptr whose deleter parks in `gate`, standing in for a captured callback target whose
+// destructor is slow.
+std::shared_ptr<int> GatedToken(retirement_host::Gate& gate) {
+    return std::shared_ptr<int>(new int(0), [&gate](int* value) {
+        delete value;
+        gate.Enter();
+    });
+}
+
+// Runs on other threads while a Start generation is parked in a captured target's destructor:
+// an external Stop, a replacement Start and a lifecycle observation. A wrongly admitted
+// replacement is stopped at once, and every pause is released before any join, so a missing
+// boundary fails a check instead of hanging the suite.
+struct DestructionProbe {
+    bool stopped_while_destroying = true;
+    int replaced = -1;
+    uint32_t observed = 0;
+    bool stop_returned = false;
+};
+
+DestructionProbe ProbeWhileDestroying(Fixture& fixture, retirement_host::Gate& destruction,
+                                      std::thread& owner) {
+    DestructionProbe result;
+    Service& service = fixture.service;
+    std::atomic<bool> stop_returned{false};
+    std::thread stopper([&] { service.Stop(); stop_returned = true; });
+    result.stopped_while_destroying = WaitUntil([&] { return stop_returned.load(); }, 100ms);
+    std::atomic<int> replaced{-1};
+    std::thread replacement([&] {
+        const bool admitted = service.Start({}, [](auto, auto&&) {});
+        if (admitted) service.Stop();
+        replaced = admitted ? 1 : 0;
+    });
+    WaitUntil([&] { return replaced.load() != -1; });
+    result.observed = fixture.Observe();
+    destruction.Release();
+    replacement.join();
+    owner.join();
+    stopper.join();
+    result.replaced = replaced.load();
+    result.stop_returned = stop_returned.load();
+    return result;
+}
+}  // namespace
+
+RODAK_TEST("camera cancelled Start keeps its generation until its callback targets are destroyed") {
+    Fixture fixture;
+    Service& service = fixture.service;
+    host::SetNewConnectionState(true);
+    retirement_host::Gate destruction;
+    const Service::Config config = fixture.NewConfig("cancelled-destroying");
+    std::atomic<int> started{-1};
+    std::thread starter([&, target = GatedToken(destruction)]() mutable {
+        Service::SignalingCallback signal = [target = std::move(target)](auto, auto&&) {};
+        started = service.Start(config, std::move(signal), [&](esp_peer_state_t state) {
+            if (state == ESP_PEER_STATE_NEW_CONNECTION) service.Stop();
+        }) ? 1 : 0;
+    });
+    const bool paused = destruction.Wait();
+    const auto peer = host::LatestPeer();
+    const auto probe = ProbeWhileDestroying(fixture, destruction, starter);
+    RODAK_CHECK(paused);
+    // The cancelled generation has closed and returned its terminal callback, but it settles only
+    // after its captured targets are gone: an external Stop waits and a replacement is refused.
+    RODAK_CHECK_FALSE(probe.stopped_while_destroying);
+    RODAK_CHECK_EQ(probe.replaced, 0);
+    RODAK_CHECK_EQ(probe.observed, kUnsettled);
+    RODAK_CHECK(probe.stop_returned);
+    RODAK_CHECK_EQ(started.load(), 0);
+    RODAK_CHECK(host::IsClosed(peer));
+    RODAK_CHECK_EQ(fixture.Observe(), kIdle);
+    // Only the fixture and this test's config still own the lease.
+    RODAK_CHECK_EQ(fixture.lease.use_count(), 2);
+    CheckStartsAfterCancel(fixture, peer);
+}
+
+RODAK_TEST("camera failed preview keeps its generation until its callback targets are destroyed") {
+    Fixture fixture;
+    Service& service = fixture.service;
+    fixture.camera.preview_allowed = false;
+    retirement_host::Gate destruction;
+    const Service::Config config = fixture.NewConfig("preview-destroying");
+    std::atomic<int> started{-1};
+    std::thread starter([&, target = GatedToken(destruction)]() mutable {
+        Service::SignalingCallback signal = [target = std::move(target)](auto, auto&&) {};
+        started = service.Start(config, std::move(signal)) ? 1 : 0;
+    });
+    const bool paused = destruction.Wait();
+    fixture.camera.preview_allowed = true;
+    const auto probe = ProbeWhileDestroying(fixture, destruction, starter);
+    RODAK_CHECK(paused);
+    RODAK_CHECK_EQ(probe.replaced, 0);
+    RODAK_CHECK_FALSE(probe.stopped_while_destroying);
+    RODAK_CHECK_EQ(probe.observed, kUnsettled);
+    RODAK_CHECK(probe.stop_returned);
+    RODAK_CHECK_EQ(started.load(), 0);
+    RODAK_CHECK(host::OpenAttempts().empty());
+    RODAK_CHECK_EQ(fixture.Observe(), kIdle);
+    RODAK_CHECK_EQ(fixture.lease.use_count(), 2);
+    RODAK_CHECK(service.Start(fixture.NewConfig("after-preview"), [](auto, auto&&) {}));
+    RODAK_CHECK_EQ(fixture.Observe(), kRunning);
+    service.Stop();
+    RODAK_CHECK_EQ(fixture.Observe(), kIdle);
+}
+
+RODAK_TEST("camera JPEG startup failure settles only its own generation, never a newer peer") {
+    Fixture fixture;
+    Service& service = fixture.service;
+    fixture.camera.jpeg_allowed = false;
+    retirement_host::Gate old_failure;
+    fixture.camera.before_last_error = [&] { old_failure.Enter(); };
+    std::atomic<size_t> old_terminal{0};
+    std::atomic<int> old_terminal_state{-1};
+    std::atomic<int> old_started{-1};
+    const Service::Config old_config = fixture.NewConfig("jpeg-old");
+    std::thread starter([&] {
+        old_started = service.Start(old_config, [](auto, auto&&) {}, [&](esp_peer_state_t state) {
+            ++old_terminal;
+            old_terminal_state = static_cast<int>(state);
+        }) ? 1 : 0;
+    });
+    // The failed Start is parked after it released the service lock and before it settles.
+    const bool paused = old_failure.Wait();
+    const auto old_peer = host::LatestPeer();
+    // The old generation's peer reports its own end and its task retires.
+    if (paused) host::EmitState(old_peer, ESP_PEER_STATE_DISCONNECTED);
+    host::RunPeerTasks();
+    const bool old_reclaimed = paused && WaitForReclaim(1);
+    fixture.camera.jpeg_allowed = true;
+    std::atomic<size_t> replacement_terminal{0};
+    const bool replacement = old_reclaimed &&
+        service.Start(fixture.NewConfig("jpeg-replacement"), [](auto, auto&&) {},
+                      [&](esp_peer_state_t) { ++replacement_terminal; });
+    const auto replacement_peer = host::LatestPeer();
+    old_failure.Release();
+    starter.join();
+    const bool replacement_was_closed = replacement && host::IsClosed(replacement_peer);
+    const uint32_t observed_after_old = fixture.Observe();
+    const bool replacement_running = service.IsRunning();
+    if (replacement) service.Stop();
+    RODAK_CHECK(paused);
+    RODAK_CHECK(old_reclaimed);
+    RODAK_CHECK(replacement);
+    RODAK_CHECK(replacement_peer != old_peer);
+    RODAK_CHECK_FALSE(replacement_was_closed);
+    RODAK_CHECK(replacement_running);
+    RODAK_CHECK_EQ(observed_after_old, kRunning);
+    RODAK_CHECK_EQ(old_started.load(), 0);
+    RODAK_CHECK(host::IsClosed(old_peer));
+    // The JPEG failure recorded its own cancel first, so its one terminal state is CLOSED.
+    RODAK_CHECK_EQ(old_terminal.load(), 1u);
+    RODAK_CHECK_EQ(old_terminal_state.load(), static_cast<int>(ESP_PEER_STATE_CLOSED));
+    RODAK_CHECK_EQ(replacement_terminal.load(), 1u);
+    RODAK_CHECK(host::IsClosed(replacement_peer));
+    RODAK_CHECK_EQ(fixture.Observe(), kIdle);
 }

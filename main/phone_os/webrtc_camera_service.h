@@ -52,7 +52,8 @@ public:
     // Starts preview, opens esp_peer, creates the JPEG channel and emits local SDP.
     bool Start(const Config& config, SignalingCallback on_signaling, StateCallback on_state = {});
     // From a callback of the Start in progress, Stop only records the cancel. Any other caller
-    // waits until that Start generation has closed and its terminal callback has returned.
+    // waits until that Start generation has closed, its terminal callback has returned and its
+    // callback targets and stream lease have been destroyed.
     void Stop();
 
     // Feed the SDP or trickled ICE candidate received from the remote peer.
@@ -113,9 +114,10 @@ private:
     TaskRetirementTicket peer_retirement_;
     TaskHandle_t peer_task_ = nullptr;
     // Start generation placeholder: the task that runs Start, from its admission until this
-    // generation publishes peer_task_ and peer_retirement_, or, after a cancel, until its peer has
-    // closed and its terminal callback has returned. Until then peer_retirement_ is empty or names
-    // a predecessor, so Stop must not join it or close the peer the SDK is still using.
+    // generation publishes peer_task_ and peer_retirement_, or, after a cancel or a startup
+    // failure, until its peer has closed, its terminal callback has returned and its callback
+    // targets and lease have been destroyed. Until then peer_retirement_ is empty or names a
+    // predecessor, so Stop must not join it or close the peer the SDK is still using.
     TaskHandle_t start_owner_ = nullptr;
     // Counts admitted Starts, so a waiting Stop leaves when its own generation's placeholder
     // clears, even if the same task admits the next Start at once.

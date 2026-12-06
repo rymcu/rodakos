@@ -47,11 +47,6 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
         return false;
     }
 
-    // A failed Start moves its callbacks and lease here, so captured targets are destroyed only
-    // after the service lock below has been released.
-    SignalingCallback released_signaling;
-    StateCallback released_state;
-    StreamLeasePtr released_lease;
     std::unique_lock<std::recursive_mutex> lock(mutex_);
     if (closing_ || running_ || peer_task_ != nullptr || start_owner_ != nullptr) {
         return false;
@@ -71,13 +66,21 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
     channel_open_ = false;
     channel_requested_ = false;
     peer_task_ready_ = false;
+    // A failed Start destroys its callbacks and lease with no lock held, and keeps its placeholder
+    // until they are gone: a replacement Start is refused, and an external Stop waits for this
+    // generation's settlement only, as after a cancel.
     const auto release_start = [&] {
-        released_signaling = std::move(signaling_callback_);
+        SignalingCallback signaling = std::move(signaling_callback_);
         signaling_callback_ = {};
-        released_state = std::move(state_callback_);
+        StateCallback state = std::move(state_callback_);
         state_callback_ = {};
-        released_lease = std::move(stream_lease_);
+        StreamLeasePtr lease = std::move(stream_lease_);
         stream_lease_.reset();
+        lock.unlock();
+        signaling = {};
+        state = {};
+        lease.reset();
+        lock.lock();
         start_owner_ = nullptr;
     };
 
@@ -198,9 +201,18 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
             [this](std::vector<uint8_t>&& jpeg, uint32_t sequence, int64_t timestamp_us) {
                 HandleJpeg(std::move(jpeg), sequence, timestamp_us);
             })) {
+        // Cancel this generation only. Once the lock is released its peer task may settle and a
+        // replacement Start may be admitted, so join this generation's own ticket rather than
+        // stopping whichever session is current by then.
+        if (!stop_requested_) {
+            terminal_state_ = ESP_PEER_STATE_CLOSED;
+            stop_requested_ = true;
+        }
+        MarkLifecycleUnsettled();
+        const TaskRetirementTicket own_generation = peer_retirement_;
         lock.unlock();
         ESP_LOGE(TAG, "Failed to start JPEG stream: %s", camera_service_->last_error().c_str());
-        Stop();
+        own_generation.Join();
         return false;
     }
     PublishCommittedLifecycle();
@@ -222,8 +234,9 @@ void WebRtcCameraService::Stop() {
             // peer_retirement_ does not name this generation yet. The Start owner, or a callback
             // it runs, only records the cancel; Start closes the peer after the SDK returns.
             if (start_owner_ == xTaskGetCurrentTaskHandle()) return;
-            // Another task can see the placeholder only while Start runs that deferred cleanup
-            // with no lock held. Wait, unlocked, until the terminal callback has returned.
+            // Another task can see the placeholder only while Start runs that deferred cleanup,
+            // or a failed Start releases its callbacks, with no lock held. Wait, unlocked, until
+            // that generation's callbacks have returned and their targets are destroyed.
             const uint32_t generation = start_generation_;
             while (start_owner_ != nullptr && start_generation_ == generation) {
                 lock.unlock();
@@ -259,8 +272,7 @@ void WebRtcCameraService::RequestStop(esp_peer_state_t state) {
 void WebRtcCameraService::FinishStop() {
     camera_service_->StopJpegStream();
     esp_peer_handle_t peer = nullptr;
-    // Captured targets leave the members under the locks and are destroyed when this frame
-    // returns, after the last lock below has been released.
+    // Captured targets leave the members under the locks and are destroyed with no lock held.
     StreamLeasePtr lease;
     SignalingCallback signaling;
     StateCallback callback;
@@ -299,6 +311,19 @@ void WebRtcCameraService::FinishStop() {
     // generation: Start keeps refusing a replacement and Stop keeps waiting for it.
     if (callback) {
         callback(terminal_state);
+    }
+    bool start_generation = false;
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        start_generation = start_owner_ != nullptr;
+    }
+    if (start_generation) {
+        // A Start cancelled before it published its task has no ticket for Stop to join. Destroy
+        // its targets before it settles, so no replacement Start or external Stop observes it
+        // while they are still being released. A published task's ticket already covers them.
+        callback = {};
+        signaling = {};
+        lease.reset();
     }
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
