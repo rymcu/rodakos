@@ -22,6 +22,7 @@ namespace fake_light {
 std::atomic<unsigned> pixel_calls{0}, refresh_calls{0}, clear_calls{0}, fail_pixel_call{0};
 std::atomic<bool> fail_refresh{false}, fail_clear{false}, unavailable{false};
 std::function<void()> before_refresh;
+std::function<void()> before_clear;
 void Reset() {
     SetPrimaryId("board_rgb");
     pixel_calls = 0;
@@ -32,6 +33,7 @@ void Reset() {
     fail_clear = false;
     unavailable = false;
     before_refresh = {};
+    before_clear = {};
     std::lock_guard<std::mutex> lock(pixels_mutex);
     pixels = {};
 }
@@ -60,6 +62,7 @@ esp_err_t fake_light::DeviceHandle(const char* name, void** value) {
 }
 esp_err_t led_strip_clear(led_strip_handle_t) {
     ++fake_light::clear_calls;
+    if (fake_light::before_clear) fake_light::before_clear();
     if (fake_light::fail_clear) return ESP_FAIL;
     std::lock_guard<std::mutex> lock(pixels_mutex);
     pixels = {};

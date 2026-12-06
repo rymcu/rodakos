@@ -15,6 +15,7 @@ extern std::atomic<bool> fail_refresh;
 extern std::atomic<bool> fail_clear;
 extern std::atomic<bool> unavailable;
 extern std::function<void()> before_refresh;
+extern std::function<void()> before_clear;
 void Reset();
 void SetPrimaryId(const std::string& id);
 std::array<Pixel, 4> Pixels();
