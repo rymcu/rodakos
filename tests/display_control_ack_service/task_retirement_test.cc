@@ -99,6 +99,13 @@ RODAK_TEST("retirement display peer exits without allocating an IDF cleanup task
     CheckNoCleanupAllocation(false);
 }
 
+namespace {
+retirement_host::Gate* delete_gate = nullptr;
+void ParkBeforeDelete(TaskHandle_t) {
+    if (delete_gate != nullptr) delete_gate->Enter();
+}
+}  // namespace
+
 RODAK_TEST("retirement peer late Stop waits for callback destruction and allows self Stop") {
     for (bool camera_kind : {false, true}) {
         Fixture fixture;
@@ -119,8 +126,12 @@ RODAK_TEST("retirement peer late Stop waits for callback destruction and allows 
         const uint32_t requested = fixture.Observe(camera_kind);
         host::RunPeerTasks();
         const bool entered = destructor.Wait();
-        // Native cleanup has published idle, but the old generation's stack is still live.
+        // Display publishes idle after native cleanup while the old stack is still live. Camera
+        // settles only after its captured targets are destroyed, so it is unsettled here.
         const uint32_t native_cleanup_done = fixture.Observe(camera_kind);
+        // Camera refuses a replacement while the old generation destroys its targets.
+        const bool admitted_during_cleanup = camera_kind && fixture.Start(camera_kind);
+        if (admitted_during_cleanup) fixture.Stop(camera_kind);
         std::atomic<bool> returned{false};
         std::thread stopping([&] { fixture.Stop(camera_kind); returned = true; });
         std::this_thread::sleep_for(30ms);
@@ -130,14 +141,28 @@ RODAK_TEST("retirement peer late Stop waits for callback destruction and allows 
         destructor.Release();
         stopping.join();
         host::JoinTasks();
+        const uint32_t settled = fixture.Observe(camera_kind);
+        const size_t deleted_after = retirement_host::Snapshot().task_deletes;
+        const bool replacement_after = camera_kind && fixture.Start(camera_kind);
+        if (replacement_after) fixture.Stop(camera_kind);
+        // A Stop that did not join leaves the replacement's task parked; release it so a missed
+        // join fails its assertion below instead of aborting the fixture.
+        host::RunPeerTasks();
+        host::JoinTasks();
         RODAK_CHECK(entered);
         RODAK_CHECK_EQ(callbacks.load(), 1u);
         RODAK_CHECK(legacy_running_after_request);
         RODAK_CHECK_EQ(requested, kUnsettled);
-        RODAK_CHECK_EQ(native_cleanup_done, kIdle);
+        RODAK_CHECK_EQ(native_cleanup_done, camera_kind ? kUnsettled : kIdle);
+        RODAK_CHECK_FALSE(admitted_during_cleanup);
         RODAK_CHECK_FALSE(returned_early);
         RODAK_CHECK_EQ(deleted_early, 0u);
-        RODAK_CHECK_EQ(retirement_host::Snapshot().task_deletes, 1u);
+        RODAK_CHECK_EQ(settled, kIdle);
+        RODAK_CHECK_EQ(deleted_after, 1u);
+        if (camera_kind) {
+            RODAK_CHECK(replacement_after);
+            RODAK_CHECK_EQ(retirement_host::Snapshot().task_deletes, 2u);
+        }
         RODAK_CHECK_EQ(retirement_host::Snapshot().live_task_buffers, 0u);
     }
 }
@@ -157,11 +182,28 @@ RODAK_TEST("retirement peer Stop joins old generation while callback destructor 
         RODAK_CHECK(fixture.Start(camera_kind, std::move(callback)));
         const auto old_peer = host::LatestPeer();
         std::atomic<bool> old_joined{false};
+        retirement_host::Gate delete_park;
+        if (camera_kind) {
+            delete_gate = &delete_park;
+            retirement_host::SetBeforeDeleteHook(ParkBeforeDelete);
+        }
         std::thread stopping([&] { fixture.Stop(camera_kind); old_joined = true; });
         const bool entered = destructor.Wait();
         const bool replacement_running = fixture.Running(camera_kind);
         const bool returned_early = old_joined.load();
         destructor.Release();
+        // Camera refused the destructor's Start. Its old generation settles, returns, and parks
+        // before its task delete, with the external Stop still joining the old ticket: the
+        // replacement is admitted only now, and the old Stop must not join it.
+        bool parked_before_delete = true;
+        uint32_t settled_before_replacement = kNoAnswer;
+        bool replacement_after = false;
+        if (camera_kind) {
+            parked_before_delete = delete_park.Wait();
+            settled_before_replacement = fixture.Observe(camera_kind);
+            replacement_after = fixture.Start(camera_kind);
+            delete_park.Release();
+        }
         const bool joined_old_only = Wait([&] { return old_joined.load(); }, 500ms);
         // The predecessor's cleanup has fully returned and must not have overwritten this.
         const uint32_t replacement_observed = fixture.Observe(camera_kind);
@@ -170,9 +212,19 @@ RODAK_TEST("retirement peer Stop joins old generation while callback destructor 
         fixture.Stop(camera_kind);
         stopping.join();
         host::JoinTasks();
+        retirement_host::SetBeforeDeleteHook(nullptr);
+        delete_gate = nullptr;
         RODAK_CHECK(entered);
-        RODAK_CHECK(replacement_started.load());
-        RODAK_CHECK(replacement_running);
+        if (camera_kind) {
+            RODAK_CHECK_FALSE(replacement_started.load());
+            RODAK_CHECK_FALSE(replacement_running);
+            RODAK_CHECK(parked_before_delete);
+            RODAK_CHECK_EQ(settled_before_replacement, kIdle);
+            RODAK_CHECK(replacement_after);
+        } else {
+            RODAK_CHECK(replacement_started.load());
+            RODAK_CHECK(replacement_running);
+        }
         RODAK_CHECK_FALSE(returned_early);
         RODAK_CHECK(joined_old_only);
         RODAK_CHECK_EQ(replacement_observed, kRunning);

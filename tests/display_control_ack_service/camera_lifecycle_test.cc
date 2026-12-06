@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -698,5 +699,109 @@ RODAK_TEST("camera JPEG startup failure settles only its own generation, never a
     RODAK_CHECK_EQ(old_terminal_state.load(), static_cast<int>(ESP_PEER_STATE_CLOSED));
     RODAK_CHECK_EQ(replacement_terminal.load(), 1u);
     RODAK_CHECK(host::IsClosed(replacement_peer));
+    RODAK_CHECK_EQ(fixture.Observe(), kIdle);
+}
+
+RODAK_TEST("camera terminal callback exception still unbinds targets and clears the Start placeholder") {
+    Fixture fixture;
+    Service& service = fixture.service;
+    host::SetNewConnectionState(true);
+    auto state_probe = std::make_shared<LockProbe>();
+    auto signal_probe = std::make_shared<LockProbe>();
+    auto state_token = ProbedToken(service, state_probe);
+    auto signal_token = ProbedToken(service, signal_probe);
+    auto terminal = std::make_shared<std::atomic<size_t>>(0);
+    const Service::Config config = fixture.NewConfig("throwing-terminal");
+    bool thrown = false;
+    {
+        Service::SignalingCallback on_signal = [signal_token](auto, auto&&) {};
+        // The cancel is recorded inside the SDK; the terminal callback then throws.
+        Service::StateCallback on_state = [&service, state_token, terminal](esp_peer_state_t state) {
+            if (state == ESP_PEER_STATE_NEW_CONNECTION) {
+                service.Stop();
+                return;
+            }
+            ++*terminal;
+            throw std::runtime_error("terminal callback failed");
+        };
+        state_token.reset();
+        signal_token.reset();
+        try {
+            service.Start(config, std::move(on_signal), std::move(on_state));
+        } catch (const std::runtime_error&) {
+            thrown = true;
+        }
+    }
+    // The exception still reaches the caller of Start, as before.
+    RODAK_CHECK(thrown);
+    {
+        std::lock_guard<std::recursive_mutex> lock(service.mutex_);
+        RODAK_CHECK(service.start_owner_ == nullptr);
+        RODAK_CHECK(service.peer_task_ == nullptr);
+        RODAK_CHECK_FALSE(service.peer_task_ready_);
+        RODAK_CHECK_FALSE(service.stream_lease_);
+        RODAK_CHECK_FALSE(service.state_callback_);
+        RODAK_CHECK_FALSE(service.signaling_callback_);
+    }
+    RODAK_CHECK_EQ(terminal->load(), 1u);
+    RODAK_CHECK_EQ(state_probe->destroyed.load(), 1u);
+    RODAK_CHECK_EQ(state_probe->service_free.load(), 1);
+    RODAK_CHECK_EQ(state_probe->api_free.load(), 1);
+    RODAK_CHECK_EQ(signal_probe->destroyed.load(), 1u);
+    RODAK_CHECK_EQ(signal_probe->service_free.load(), 1);
+    RODAK_CHECK_EQ(signal_probe->api_free.load(), 1);
+    RODAK_CHECK_EQ(fixture.lease.use_count(), 2);
+    RODAK_CHECK(host::IsClosed(host::LatestPeer()));
+    RODAK_CHECK_FALSE(service.IsRunning());
+    RODAK_CHECK_FALSE(fixture.camera.preview_running);
+    RODAK_CHECK_FALSE(fixture.camera.jpeg_running);
+    RODAK_CHECK_EQ(fixture.Observe(), kIdle);
+    // The placeholder is gone: an ordinary session is admitted and stops normally.
+    RODAK_CHECK(service.Start(fixture.NewConfig("after-throw"), [](auto, auto&&) {}));
+    RODAK_CHECK_EQ(fixture.Observe(), kRunning);
+    service.Stop();
+    host::JoinTasks();
+    RODAK_CHECK_EQ(fixture.Observe(), kIdle);
+}
+
+RODAK_TEST("camera published task JPEG failure keeps its generation until its callback targets are destroyed") {
+    Fixture fixture;
+    Service& service = fixture.service;
+    fixture.camera.jpeg_allowed = false;
+    retirement_host::Gate failure_point;
+    retirement_host::Gate destruction;
+    fixture.camera.before_last_error = [&] { failure_point.Enter(); };
+    const Service::Config config = fixture.NewConfig("published-destroying");
+    std::atomic<int> started{-1};
+    std::thread starter([&, target = GatedToken(destruction)]() mutable {
+        Service::SignalingCallback signal = [target = std::move(target)](auto, auto&&) {};
+        started = service.Start(config, std::move(signal)) ? 1 : 0;
+    });
+    // The failed Start published its task and cancelled it. Release that task so its FinishStop
+    // runs and parks inside the signaling target's destructor.
+    const bool failed = failure_point.Wait();
+    const auto peer = host::LatestPeer();
+    if (failed) host::RunPeerTasks();
+    failure_point.Release();
+    const bool paused = failed && destruction.Wait();
+    fixture.camera.before_last_error = {};
+    fixture.camera.jpeg_allowed = true;
+    const auto probe = ProbeWhileDestroying(fixture, destruction, starter);
+    RODAK_CHECK(failed);
+    RODAK_CHECK(paused);
+    // The old peer task is still releasing its targets: a replacement is refused and an external
+    // Stop keeps waiting on the ticket, although the generation has a published task.
+    RODAK_CHECK_EQ(probe.replaced, 0);
+    RODAK_CHECK_FALSE(probe.stopped_while_destroying);
+    RODAK_CHECK_EQ(probe.observed, kUnsettled);
+    RODAK_CHECK(probe.stop_returned);
+    RODAK_CHECK_EQ(started.load(), 0);
+    RODAK_CHECK(host::IsClosed(peer));
+    RODAK_CHECK_EQ(fixture.Observe(), kIdle);
+    RODAK_CHECK_EQ(fixture.lease.use_count(), 2);
+    RODAK_CHECK(service.Start(fixture.NewConfig("after-published"), [](auto, auto&&) {}));
+    RODAK_CHECK_EQ(fixture.Observe(), kRunning);
+    service.Stop();
+    host::JoinTasks();
     RODAK_CHECK_EQ(fixture.Observe(), kIdle);
 }

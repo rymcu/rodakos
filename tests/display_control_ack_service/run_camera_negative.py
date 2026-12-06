@@ -96,9 +96,20 @@ VARIANTS = [
      "camera startup failures release callbacks", "check failed: retried"),
     # A cancelled generation settles before its callback targets and lease are destroyed.
     ("cancel-settles-before-target-destruction",
-     "    if (start_generation) {\n", "    if (false) {\n",
+     "            callback = {};\n            signaling = {};\n            lease.reset();\n", "",
      "camera cancelled Start keeps its generation until its callback targets",
      "check failed: !(probe.stopped_while_destroying)"),
+    # A published task's generation settles before its callback targets and lease are destroyed.
+    ("published-task-settles-before-target-destruction",
+     "            callback = {};\n            signaling = {};\n            lease.reset();\n", "",
+     "camera published task JPEG failure keeps its generation",
+     "check failed: probe.replaced == 0"),
+    # Settlement is skipped while a throwing terminal callback unwinds FinishStop.
+    ("settle-skipped-when-terminal-callback-throws",
+     "        ~SettleGuard() {\n",
+     "        ~SettleGuard() {\n            if (std::uncaught_exceptions() != 0) return;\n",
+     "camera terminal callback exception still unbinds",
+     "check failed: service.start_owner_ == nullptr"),
     # A failed Start clears its placeholder before its callback targets and lease are destroyed.
     ("failed-start-clears-placeholder-before-release",
      "        stream_lease_.reset();\n        lock.unlock();\n",

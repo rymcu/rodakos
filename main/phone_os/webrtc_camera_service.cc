@@ -308,31 +308,29 @@ void WebRtcCameraService::FinishStop() {
     // Publish only after resources are released, and with neither the service nor the peer API
     // lock held, so the callback and other threads may enter public entries meanwhile. peer_task_,
     // or start_owner_ for a Start cancelled inside esp_peer_new_connection, still names this
-    // generation: Start keeps refusing a replacement and Stop keeps waiting for it.
+    // generation: Start keeps refusing a replacement and Stop keeps waiting for it. The guard
+    // destroys the targets with no lock held, then settles, also when the callback throws. It owns
+    // no storage, so it adds no allocation and no lock.
+    struct SettleGuard {
+        WebRtcCameraService& service;
+        StateCallback& callback;
+        SignalingCallback& signaling;
+        StreamLeasePtr& lease;
+        ~SettleGuard() {
+            callback = {};
+            signaling = {};
+            lease.reset();
+            std::lock_guard<std::recursive_mutex> lock(service.mutex_);
+            service.peer_task_ = nullptr;
+            service.peer_task_ready_ = false;
+            service.start_owner_ = nullptr;
+            // Settle under the lock Start must take, so a predecessor's cleanup never publishes
+            // over its replacement's observation.
+            service.PublishCommittedLifecycle();
+        }
+    } settle{*this, callback, signaling, lease};
     if (callback) {
         callback(terminal_state);
-    }
-    bool start_generation = false;
-    {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
-        start_generation = start_owner_ != nullptr;
-    }
-    if (start_generation) {
-        // A Start cancelled before it published its task has no ticket for Stop to join. Destroy
-        // its targets before it settles, so no replacement Start or external Stop observes it
-        // while they are still being released. A published task's ticket already covers them.
-        callback = {};
-        signaling = {};
-        lease.reset();
-    }
-    {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
-        peer_task_ = nullptr;
-        peer_task_ready_ = false;
-        start_owner_ = nullptr;
-        // Settle only after the terminal callback and under the lock Start must take, so a
-        // predecessor's cleanup never publishes over its replacement's observation.
-        PublishCommittedLifecycle();
     }
 }
 
