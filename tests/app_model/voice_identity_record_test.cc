@@ -104,6 +104,57 @@ RODAK_TEST("Voice identity record rejects corrupt future duplicate and numeric J
     RODAK_CHECK_FALSE(rodakos::DecodeVoiceIdentityRecord(json, output, error));
 }
 
+RODAK_TEST("Voice identity record decodes valid escapes scientific integers and rejects malformed JSON") {
+    auto expected = TemporaryRecord();
+    expected.active.name = "临时\"身份\\/";
+    expected.last_accepted.name = expected.active.name;
+    const std::string encoded = Encode(expected);
+    VoiceIdentityRecord decoded;
+    std::string error;
+    RODAK_CHECK(rodakos::DecodeVoiceIdentityRecord("\xEF\xBB\xBF " + encoded + " \n\t", decoded, error));
+    RODAK_CHECK(rodakos::VoiceIdentityConfigEquals(decoded.active, expected.active));
+
+    // Escaped Unicode BMP (临时 -> \u4e34\u65f6) and scientific integer representation.
+    std::string escaped = encoded;
+    for (size_t pos = escaped.find("临时"); pos != std::string::npos; pos = escaped.find("临时")) {
+        escaped.replace(pos, std::string("临时").size(), "\\u4e34\\u65f6");
+    }
+    for (size_t pos = escaped.find("1800000000000"); pos != std::string::npos;
+         pos = escaped.find("1800000000000")) {
+        escaped.replace(pos, std::string("1800000000000").size(), "1.8e12");
+    }
+    RODAK_CHECK(rodakos::DecodeVoiceIdentityRecord(escaped, decoded, error));
+    RODAK_CHECK(rodakos::VoiceIdentityConfigEquals(decoded.active, expected.active));
+    RODAK_CHECK_EQ(decoded.active.expires_at_ms, 1'800'000'000'000LL);
+
+    // Reject malformed escapes, unpaired surrogates, leading zeros, underflow, and trailing commas.
+    const std::string base = Encode(TemporaryRecord());
+    const auto replace_first = [&](const std::string& from, const std::string& to) {
+        std::string mutated = base;
+        const size_t pos = mutated.find(from);
+        RODAK_CHECK(pos != std::string::npos);
+        mutated.replace(pos, from.size(), to);
+        return mutated;
+    };
+    for (const std::string& bad : {
+             replace_first("临时身份", "\\x41"),
+             replace_first("临时身份", "\\uD83D"),
+             replace_first("临时身份", "\\uDC00"),
+             replace_first("临时身份", "\\uD83D\\u0041"),
+             replace_first("临时身份", "bad\nline"),
+             replace_first("\"revision\":8", "\"revision\":08"),
+             replace_first("\"revision\":8", "\"revision\":+8"),
+             replace_first("\"expiresAtMs\":0", "\"expiresAtMs\":1e-400"),
+             replace_first("}}", ",}}"),
+             replace_first("\"schema\":1", "\"schema\":1,\"extra\":1"),
+             replace_first("\"name\":\"临时身份\"", "\"name\":\"临时身份\",\"name\":\"临时身份\""),
+         }) {
+        VoiceIdentityRecord unchanged;
+        RODAK_CHECK_FALSE(rodakos::DecodeVoiceIdentityRecord(bad, unchanged, error));
+        RODAK_CHECK_FALSE(error.empty());
+    }
+}
+
 RODAK_TEST("Voice identity creates one authoritative key while leaving enabled independent") {
     rodakos_test::ResetSettingsState();
     rodakos_test::SetCommittedBool("voice_wake", "enabled", false);

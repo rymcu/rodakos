@@ -1172,7 +1172,7 @@ RODAK_TEST("speaker writes run off the I/O task so the uplink keeps flowing whil
     f.StartInitialized();
     retirement_host::Gate write_gate;
     std::atomic<bool> hold{true};
-    fake_codec::on_write = [&] { if (hold.exchange(false)) write_gate.Enter(); };
+    fake_codec::SetOnWrite([&] { if (hold.exchange(false)) write_gate.Enter(); });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted);
     f.transport.SpeakingAudio(7);
     const bool writing = write_gate.Wait();
@@ -1182,7 +1182,7 @@ RODAK_TEST("speaker writes run off the I/O task so the uplink keeps flowing whil
     for (int i = 0; i < 5; ++i) f.recorder.PushFrame(SpeechFrame(NowMs()));
     const bool uplink = WaitUntil([&] { return f.recorder.popped.load() >= popped_before + 5; });
     write_gate.Release();
-    fake_codec::on_write = {};
+    fake_codec::SetOnWrite({});
     RODAK_CHECK(writing);
     RODAK_CHECK(uplink);
     RODAK_CHECK_EQ(f.service.GetPhaseSnapshot(), rodakos::VoiceAssistantPhase::kSpeaking);
@@ -1200,10 +1200,15 @@ RODAK_TEST("TTS frames reach the codec in order on the playback task") {
     RODAK_CHECK_EQ(CountMarker(2), size_t{960 * 4});
     RODAK_CHECK_EQ(CountMarker(3), size_t{960 * 4});
     // Order: every sample of frame 1 precedes frame 2, and so on.
-    size_t last_one = 0, first_four = fake_codec::written.size();
-    for (size_t i = 0; i < fake_codec::written.size(); ++i) {
-        if (fake_codec::written[i] == 1) last_one = i;
-        if (fake_codec::written[i] == 4 && i < first_four) first_four = i;
+    size_t last_one = 0;
+    size_t first_four = 0;
+    {
+        std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+        first_four = fake_codec::written.size();
+        for (size_t i = 0; i < fake_codec::written.size(); ++i) {
+            if (fake_codec::written[i] == 1) last_one = i;
+            if (fake_codec::written[i] == 4 && i < first_four) first_four = i;
+        }
     }
     RODAK_CHECK(last_one < first_four);
 }
@@ -1216,7 +1221,7 @@ RODAK_TEST("device barge-in during playback aborts the reply and drops queued au
     // 960-sample frame as two codec chunks, so frame 2 starts at codec write #2.
     retirement_host::Gate write_gate;
     std::atomic<int> writes{0};
-    fake_codec::on_write = [&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); };
+    fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted);
     for (uint8_t marker = 1; marker <= 6; ++marker) f.transport.SpeakingAudio(marker);
     const bool writing = write_gate.Wait();
@@ -1243,7 +1248,7 @@ RODAK_TEST("device barge-in during playback aborts the reply and drops queued au
     const bool listening = WaitUntil([&] {
         return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
     });
-    fake_codec::on_write = {};
+    fake_codec::SetOnWrite({});
     RODAK_CHECK(writing);
     RODAK_CHECK(aborted);
     RODAK_CHECK(listening);
@@ -1372,7 +1377,7 @@ RODAK_TEST("Stop while the speaker write is blocked waits for it before closing 
     retirement_host::Gate write_gate;
     std::atomic<bool> hold{true};
     std::atomic<bool> closed_during_write{false};
-    fake_codec::on_write = [&] { if (hold.exchange(false)) write_gate.Enter(); };
+    fake_codec::SetOnWrite([&] { if (hold.exchange(false)) write_gate.Enter(); });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted);
     f.transport.SpeakingAudio(1);
     f.transport.SpeakingAudio(2);
@@ -1384,7 +1389,7 @@ RODAK_TEST("Stop while the speaker write is blocked waits for it before closing 
     const bool returned_early = stopped.load();
     write_gate.Release();
     stopper.join();
-    fake_codec::on_write = {};
+    fake_codec::SetOnWrite({});
     RODAK_CHECK(writing);
     RODAK_CHECK_FALSE(returned_early);
     RODAK_CHECK_FALSE(closed_during_write.load());
@@ -1421,7 +1426,7 @@ RODAK_TEST("reply captions switch when their frame reaches the speaker and clear
     retirement_host::Gate write_gate;
     std::atomic<int> writes{0};
     // A 960-sample frame is two codec writes, so write #2 starts frame 2 after frame 1 counted.
-    fake_codec::on_write = [&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); };
+    fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 5);
     // Both cues arrive before any audio is written, as they do on the wire.
     f.transport.Caption(5, 1, 2, "第一句");
@@ -1446,7 +1451,7 @@ RODAK_TEST("reply captions switch when their frame reaches the speaker and clear
     const bool cleared = WaitUntil([&] {
         return f.service.GetTurnProgressSnapshot().caption.empty() && !fake_codec::open;
     });
-    fake_codec::on_write = {};
+    fake_codec::SetOnWrite({});
     RODAK_CHECK(cleared);
 }
 
@@ -1456,7 +1461,7 @@ RODAK_TEST("output.start text captions a short reply and an interrupt clears it 
     retirement_host::Gate write_gate;
     std::atomic<int> writes{0};
     // Park at frame 2 (codec write #2), after frame 1 reached the speaker and was counted.
-    fake_codec::on_write = [&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); };
+    fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 6, "好的，马上打开。");
     const bool empty_before_audio = f.service.GetTurnProgressSnapshot().caption.empty();
     for (uint8_t marker = 1; marker <= 3; ++marker) f.transport.SpeakingAudio(marker, 6, 16000, marker);
@@ -1466,7 +1471,7 @@ RODAK_TEST("output.start text captions a short reply and an interrupt clears it 
     // Checks run after the release so a failure cannot leave the speaker write parked.
     write_gate.Release();
     const bool cleared = WaitUntil([&] { return f.service.GetTurnProgressSnapshot().caption.empty(); });
-    fake_codec::on_write = {};
+    fake_codec::SetOnWrite({});
     RODAK_CHECK(empty_before_audio);
     RODAK_CHECK(writing);
     RODAK_CHECK_EQ(shown, std::string("好的，马上打开。"));
@@ -1494,7 +1499,7 @@ RODAK_TEST("barge-in during queued TTS tail after output.stop cuts speaker and s
     const unsigned initial_listens = f.transport.listen_starts.load();
     retirement_host::Gate write_gate;
     std::atomic<int> writes{0};
-    fake_codec::on_write = [&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); };
+    fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 2);
     for (uint8_t marker = 1; marker <= 6; ++marker) f.transport.SpeakingAudio(marker, 2);
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStopped, 2);
@@ -1521,7 +1526,7 @@ RODAK_TEST("barge-in during queued TTS tail after output.stop cuts speaker and s
         return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening &&
                f.transport.listen_starts.load() > initial_listens;
     });
-    fake_codec::on_write = {};
+    fake_codec::SetOnWrite({});
     RODAK_CHECK(writing);
     RODAK_CHECK(aborted);
     RODAK_CHECK(listening);
@@ -1537,7 +1542,7 @@ RODAK_TEST("barge-in confirming on the same cycle as queued output.stop still re
     const unsigned initial_listens = f.transport.listen_starts.load();
     retirement_host::Gate write_gate;
     std::atomic<int> writes{0};
-    fake_codec::on_write = [&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); };
+    fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 4);
     for (uint8_t marker = 1; marker <= 4; ++marker) f.transport.SpeakingAudio(marker, 4);
     RODAK_CHECK(write_gate.Wait());
@@ -1568,7 +1573,7 @@ RODAK_TEST("barge-in confirming on the same cycle as queued output.stop still re
         return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening &&
                f.transport.listen_starts.load() > initial_listens;
     }));
-    fake_codec::on_write = {};
+    fake_codec::SetOnWrite({});
     RODAK_CHECK_EQ(f.transport.vad_ends.load(), 0u);
 }
 
@@ -1579,7 +1584,7 @@ RODAK_TEST("server-authoritative VAD suppresses vad events without blocking next
     for (uint32_t epoch : {1U, 2U}) {
         retirement_host::Gate write_gate;
         std::atomic<int> writes{0};
-        fake_codec::on_write = [&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); };
+        fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
         f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, epoch);
         for (uint8_t marker = 1; marker <= 5; ++marker) f.transport.SpeakingAudio(marker, epoch);
         RODAK_CHECK(write_gate.Wait());
@@ -1607,7 +1612,7 @@ RODAK_TEST("server-authoritative VAD suppresses vad events without blocking next
         RODAK_CHECK(WaitUntil([&] {
             return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
         }));
-        fake_codec::on_write = {};
+        fake_codec::SetOnWrite({});
         // Note: no 600 ms silence between epoch 1 and epoch 2; epoch 2 barge-in still succeeds!
     }
     RODAK_CHECK_EQ(f.transport.vad_starts.load(), 0u);
