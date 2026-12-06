@@ -45,6 +45,10 @@ target_include_directories(voice_identity_integration_host BEFORE PUBLIC
 target_compile_features(voice_identity_integration_host PUBLIC cxx_std_20)
 target_compile_definitions(voice_identity_integration_host PUBLIC RODAK_IDENTITY_WITH_RETIREMENT=1 CONFIG_SOC_CPU_CORES_NUM=2)
 target_link_libraries(voice_identity_integration_host PUBLIC Threads::Threads ${MBEDCRYPTO_LIBRARY} rodakos_task_retirement_host)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+include("${ROOT}/cmake/cjson_patch.cmake")
+rodak_apply_cjson_patch(voice_identity_integration_host "${ROOT}/managed_components/espressif__cjson"
+    "${ROOT}" "${Python3_EXECUTABLE}")
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(voice_identity_integration_host PRIVATE -Wall -Wextra -Wpedantic)
 endif()
