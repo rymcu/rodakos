@@ -47,26 +47,43 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
         return false;
     }
 
+    // A failed Start moves its callbacks and lease here, so captured targets are destroyed only
+    // after the service lock below has been released.
+    SignalingCallback released_signaling;
+    StateCallback released_state;
+    StreamLeasePtr released_lease;
     std::unique_lock<std::recursive_mutex> lock(mutex_);
-    if (closing_ || running_ || peer_task_ != nullptr) {
+    if (closing_ || running_ || peer_task_ != nullptr || start_owner_ != nullptr) {
         return false;
     }
+    start_owner_ = xTaskGetCurrentTaskHandle();
+    ++start_generation_;
     MarkLifecycleUnsettled();
 
-    Config normalized = config;
-    config_ = normalized;
+    connect_timeout_ms_ = config.connect_timeout_ms;
+    chunk_size_ = config.chunk_size;
+    stream_lease_ = config.stream_lease;
     signaling_callback_ = std::move(on_signaling);
     state_callback_ = std::move(on_state);
     stop_requested_ = false;
     terminal_state_ = ESP_PEER_STATE_CLOSED;
+    connect_deadline_us_ = 0;
     channel_open_ = false;
     channel_requested_ = false;
     peer_task_ready_ = false;
+    const auto release_start = [&] {
+        released_signaling = std::move(signaling_callback_);
+        signaling_callback_ = {};
+        released_state = std::move(state_callback_);
+        state_callback_ = {};
+        released_lease = std::move(stream_lease_);
+        stream_lease_.reset();
+        start_owner_ = nullptr;
+    };
 
     if (!camera_service_->StartPreview(CameraService::PreviewOwner::kRemote,
-                                       normalized.width, normalized.height)) {
-        signaling_callback_ = {};
-        state_callback_ = {};
+                                       config.width, config.height)) {
+        release_start();
         PublishCommittedLifecycle();
         return false;
     }
@@ -74,11 +91,11 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
     auto default_cfg = MakeWebRtcPeerDefaultConfig();
 
     esp_peer_cfg_t peer_cfg{};
-    peer_cfg.role = normalized.role;
+    peer_cfg.role = config.role;
     peer_cfg.video_info.codec = ESP_PEER_VIDEO_CODEC_MJPEG;
-    peer_cfg.video_info.width = normalized.width;
-    peer_cfg.video_info.height = normalized.height;
-    peer_cfg.video_info.fps = normalized.fps;
+    peer_cfg.video_info.width = config.width;
+    peer_cfg.video_info.height = config.height;
+    peer_cfg.video_info.fps = config.fps;
     peer_cfg.enable_data_channel = true;
     peer_cfg.manual_ch_create = true;
     peer_cfg.no_auto_reconnect = true;
@@ -94,9 +111,8 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
     if (ops == nullptr) {
         ESP_LOGE(TAG, "Cannot start: esp_peer implementation is unavailable");
         camera_service_->StopPreview(CameraService::PreviewOwner::kRemote);
-        signaling_callback_ = {};
-        state_callback_ = {};
         peer_ = nullptr;
+        release_start();
         PublishCommittedLifecycle();
         return false;
     }
@@ -111,27 +127,35 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
         camera_service_->StopPreview(CameraService::PreviewOwner::kRemote);
-        signaling_callback_ = {};
-        state_callback_ = {};
         peer_ = nullptr;
         peer_resources_.Log(TAG, "start-failed-cleanup", open_ret);
+        release_start();
         PublishCommittedLifecycle();
         return false;
     }
 
     running_ = true;
     connect_deadline_us_ = esp_timer_get_time() +
-        static_cast<int64_t>(normalized.connect_timeout_ms) * 1000;
+        static_cast<int64_t>(config.connect_timeout_ms) * 1000;
     const int connection_ret = esp_peer_new_connection(peer_);
+    if (stop_requested_) {
+        // A callback inside esp_peer_new_connection stopped this Start. The SDK has returned, so
+        // the peer may close now. The placeholder still refuses a replacement Start and keeps an
+        // external Stop waiting until the terminal callback, sent with no lock held, returns.
+        ESP_LOGW(TAG, "Start cancelled inside esp_peer_new_connection: %d", connection_ret);
+        lock.unlock();
+        FinishStop();
+        return false;
+    }
     if (connection_ret != ESP_PEER_ERR_NONE) {
         ESP_LOGE(TAG, "esp_peer_new_connection failed: %d", connection_ret);
         running_ = false;
+        connect_deadline_us_ = 0;
         esp_peer_close(peer_);
         peer_ = nullptr;
         camera_service_->StopPreview(CameraService::PreviewOwner::kRemote);
-        signaling_callback_ = {};
-        state_callback_ = {};
         peer_resources_.Log(TAG, "start-failed-cleanup", connection_ret);
+        release_start();
         PublishCommittedLifecycle();
         return false;
     }
@@ -155,21 +179,22 @@ bool WebRtcCameraService::Start(const Config& config, SignalingCallback on_signa
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
                  static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
         running_ = false;
+        connect_deadline_us_ = 0;
         esp_peer_close(peer_);
         peer_ = nullptr;
         camera_service_->StopPreview(CameraService::PreviewOwner::kRemote);
-        signaling_callback_ = {};
-        state_callback_ = {};
         peer_resources_.Log(TAG, "start-failed-cleanup", ESP_PEER_ERR_NO_MEM);
+        release_start();
         PublishCommittedLifecycle();
         return false;
     }
     peer_task_ = created_peer_task;
     peer_task_ready_ = true;
+    start_owner_ = nullptr;
     PublishTaskRetirement(peer_retirement_, created_peer_task);
 
     if (!camera_service_->StartJpegStream(
-            normalized.fps,
+            config.fps,
             [this](std::vector<uint8_t>&& jpeg, uint32_t sequence, int64_t timestamp_us) {
                 HandleJpeg(std::move(jpeg), sequence, timestamp_us);
             })) {
@@ -186,14 +211,28 @@ void WebRtcCameraService::Stop() {
     TaskRetirementTicket retirement;
     bool needs_cleanup = false;
     {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
-        retirement = peer_retirement_;
+        std::unique_lock<std::recursive_mutex> lock(mutex_);
         needs_cleanup = running_ || peer_ != nullptr;
         if (needs_cleanup && !stop_requested_) {
             terminal_state_ = ESP_PEER_STATE_CLOSED;
             stop_requested_ = true;
         }
         if (needs_cleanup) MarkLifecycleUnsettled();
+        if (start_owner_ != nullptr) {
+            // peer_retirement_ does not name this generation yet. The Start owner, or a callback
+            // it runs, only records the cancel; Start closes the peer after the SDK returns.
+            if (start_owner_ == xTaskGetCurrentTaskHandle()) return;
+            // Another task can see the placeholder only while Start runs that deferred cleanup
+            // with no lock held. Wait, unlocked, until the terminal callback has returned.
+            const uint32_t generation = start_generation_;
+            while (start_owner_ != nullptr && start_generation_ == generation) {
+                lock.unlock();
+                vTaskDelay(1);
+                lock.lock();
+            }
+            return;
+        }
+        retirement = peer_retirement_;
     }
     if (retirement) {
         // The native cleanup flag precedes callback destruction. Wait for the
@@ -220,6 +259,10 @@ void WebRtcCameraService::RequestStop(esp_peer_state_t state) {
 void WebRtcCameraService::FinishStop() {
     camera_service_->StopJpegStream();
     esp_peer_handle_t peer = nullptr;
+    // Captured targets leave the members under the locks and are destroyed when this frame
+    // returns, after the last lock below has been released.
+    StreamLeasePtr lease;
+    SignalingCallback signaling;
     StateCallback callback;
     esp_peer_state_t terminal_state = ESP_PEER_STATE_CLOSED;
     {
@@ -228,8 +271,10 @@ void WebRtcCameraService::FinishStop() {
             std::lock_guard<std::recursive_mutex> lock(mutex_);
             peer = peer_;
             peer_ = nullptr;
+            connect_deadline_us_ = 0;
             channel_open_ = false;
             channel_requested_ = false;
+            signaling = std::move(signaling_callback_);
             signaling_callback_ = {};
             callback = std::move(state_callback_);
             state_callback_ = {};
@@ -243,15 +288,23 @@ void WebRtcCameraService::FinishStop() {
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         running_ = false;
+        lease = std::move(stream_lease_);
+        stream_lease_.reset();
         // The retirement trampoline has not joined yet; this is native cleanup only.
         peer_resources_.Log(TAG, "stopped");
-        // Publish only after resources are released. Keeping the service lock
-        // prevents a new Start from racing its predecessor's terminal callback.
-        if (callback) {
-            callback(terminal_state);
-        }
+    }
+    // Publish only after resources are released, and with neither the service nor the peer API
+    // lock held, so the callback and other threads may enter public entries meanwhile. peer_task_,
+    // or start_owner_ for a Start cancelled inside esp_peer_new_connection, still names this
+    // generation: Start keeps refusing a replacement and Stop keeps waiting for it.
+    if (callback) {
+        callback(terminal_state);
+    }
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
         peer_task_ = nullptr;
         peer_task_ready_ = false;
+        start_owner_ = nullptr;
         // Settle only after the terminal callback and under the lock Start must take, so a
         // predecessor's cleanup never publishes over its replacement's observation.
         PublishCommittedLifecycle();
@@ -310,6 +363,10 @@ bool WebRtcCameraService::IsChannelOpen() const {
 // store with no lock, helper call or retry is checked on the production object, not here.
 #ifndef ESP_PLATFORM
 static_assert(std::atomic<uint32_t>::is_always_lock_free);
+#else
+// main.cc places this service in internal .bss; the Start placeholder and stream lease must not
+// grow it past the size it had before they were added.
+static_assert(sizeof(WebRtcCameraService) <= 144);
 #endif
 
 WebRtcCameraService::LifecycleObservation WebRtcCameraService::ObserveLifecycle() const {
@@ -388,9 +445,23 @@ int WebRtcCameraService::OnChannelOpen(esp_peer_data_channel_info_t* channel, vo
     }
     {
         std::lock_guard<std::recursive_mutex> lock(service->mutex_);
-        service->channel_open_ = !service->stop_requested_ && channel->label != nullptr &&
-                                 std::strcmp(channel->label, kChannelLabel) == 0;
-        if (service->channel_open_) service->connect_deadline_us_ = 0;
+        service->channel_open_ = false;
+        if (!service->stop_requested_ && channel->label != nullptr &&
+            std::strcmp(channel->label, kChannelLabel) == 0) {
+            // A connection epoch change revokes the lease before its asynchronous Stop. Admit the
+            // open with the lease under this lock, so a revoked stream cannot clear the deadline
+            // or start JPEG; stop it as a closed channel instead.
+            const auto& lease = service->stream_lease_;
+            const auto open = [service] {
+                service->channel_open_ = true;
+                service->connect_deadline_us_ = 0;
+            };
+            if (!lease) {
+                open();
+            } else if (!lease->TryApply(open)) {
+                service->RequestStop(ESP_PEER_STATE_DATA_CHANNEL_CLOSED);
+            }
+        }
     }
     return ESP_PEER_ERR_NONE;
 }
@@ -442,7 +513,7 @@ void WebRtcCameraService::PeerTask() {
         }
         if (connect_expired) {
             ESP_LOGW(TAG, "Camera channel did not open within %u ms; closing session",
-                     static_cast<unsigned>(config_.connect_timeout_ms));
+                     static_cast<unsigned>(connect_timeout_ms_));
             RequestStop(ESP_PEER_STATE_CONNECT_FAILED);
             break;
         }
@@ -490,9 +561,9 @@ bool WebRtcCameraService::SendJpegChunks(const std::vector<uint8_t>& jpeg) {
             return false;
         }
         peer = peer_;
-        chunk_size = config_.chunk_size == 0
+        chunk_size = chunk_size_ == 0
                          ? kDefaultChunkSize
-                         : std::min<size_t>(config_.chunk_size, kMaxChunkSize);
+                         : std::min<size_t>(chunk_size_, kMaxChunkSize);
     }
     if (peer == nullptr || jpeg.size() == 0) {
         return false;

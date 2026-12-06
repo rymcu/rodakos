@@ -392,10 +392,9 @@ RODAK_TEST("lifecycle observation answers while the terminal callback runs") {
         const auto answers = AskWhilePaused(fixture, camera_kind, pause);
         stopping.join();
         RODAK_CHECK(paused);
-        // Camera still publishes under its service lock. Display publishes with no lock held, so
-        // its locked getter answers from another thread with the already-cleared legacy flag.
-        if (camera_kind) RODAK_CHECK(answers.locked_getter_blocked);
-        else RODAK_CHECK_EQ(answers.locked_getter, 0u);
+        // Both peers publish with no lock held, so the locked getter answers from another thread
+        // with the already-cleared legacy flag.
+        RODAK_CHECK_EQ(answers.locked_getter, 0u);
         RODAK_CHECK_EQ(answers.lock_free, kUnsettled);
         RODAK_CHECK_FALSE(reentrant_start.load());
         RODAK_CHECK_EQ(after_reentry.load(), kUnsettled);

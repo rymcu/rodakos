@@ -11,6 +11,7 @@
 #include <freertos/task.h>
 
 #include "esp_peer.h"
+#include "phone_os/stream_lease.h"
 #include "phone_os/task-retirement.h"
 #include "phone_os/webrtc-peer-resources.h"
 
@@ -38,6 +39,8 @@ public:
         // ICE + DTLS + SCTP must open the JPEG channel within this window, or the
         // session ends as CONNECT_FAILED and releases the peer and camera.
         uint32_t connect_timeout_ms = 20000;
+        // Optional revocable stream. When set, the JPEG channel opens only while it is active.
+        StreamLeasePtr stream_lease;
     };
 
     explicit WebRtcCameraService(CameraService* camera_service);
@@ -48,6 +51,8 @@ public:
 
     // Starts preview, opens esp_peer, creates the JPEG channel and emits local SDP.
     bool Start(const Config& config, SignalingCallback on_signaling, StateCallback on_state = {});
+    // From a callback of the Start in progress, Stop only records the cancel. Any other caller
+    // waits until that Start generation has closed and its terminal callback has returned.
     void Stop();
 
     // Feed the SDP or trickled ICE candidate received from the remote peer.
@@ -85,6 +90,8 @@ private:
     void MarkLifecycleUnsettled();
     void PublishCommittedLifecycle();
 
+    // main.cc keeps this object in internal .bss. Members are ordered so the ESP32-S3 layout has
+    // no padding and stays within the size asserted in webrtc_camera_service.cc.
     CameraService* camera_service_ = nullptr;
     // esp_peer_new_connection may synchronously emit the local SDP callback.
     mutable std::recursive_mutex mutex_;
@@ -94,7 +101,10 @@ private:
     // Recursive ownership is required because callbacks run inline from
     // main_loop and may create a data channel.
     std::recursive_mutex peer_api_mutex_;
-    Config config_{};
+    uint32_t connect_timeout_ms_ = 0;
+    // esp_timer time at which an unopened channel ends the session; 0 once open.
+    int64_t connect_deadline_us_ = 0;
+    StreamLeasePtr stream_lease_;
     WebRtcPeerResources peer_resources_{};
     SignalingCallback signaling_callback_;
     StateCallback state_callback_;
@@ -102,20 +112,27 @@ private:
     TaskRetirementOwner task_retirement_owner_;
     TaskRetirementTicket peer_retirement_;
     TaskHandle_t peer_task_ = nullptr;
+    // Start generation placeholder: the task that runs Start, from its admission until this
+    // generation publishes peer_task_ and peer_retirement_, or, after a cancel, until its peer has
+    // closed and its terminal callback has returned. Until then peer_retirement_ is empty or names
+    // a predecessor, so Stop must not join it or close the peer the SDK is still using.
+    TaskHandle_t start_owner_ = nullptr;
+    // Counts admitted Starts, so a waiting Stop leaves when its own generation's placeholder
+    // clears, even if the same task admits the next Start at once.
+    uint32_t start_generation_ = 0;
+    esp_peer_state_t terminal_state_ = ESP_PEER_STATE_CLOSED;
+    // Written only under mutex_ by release stores; read by ObserveLifecycle's acquire load
+    // without it. No other atomic operation may touch it; see the asserts in ObserveLifecycle.
+    std::atomic<uint32_t> lifecycle_{static_cast<uint32_t>(LifecycleObservation::kIdle)};
+    uint16_t chunk_size_ = 0;
     // xTaskCreateWithCaps may schedule the task before publishing its output
     // handle. Keep the task parked until Start has stored the handle.
     bool peer_task_ready_ = false;
     bool closing_ = false;
     bool stop_requested_ = false;
-    esp_peer_state_t terminal_state_ = ESP_PEER_STATE_CLOSED;
-    // esp_timer time at which an unopened channel ends the session; 0 once open.
-    int64_t connect_deadline_us_ = 0;
     bool running_ = false;
     bool channel_open_ = false;
     bool channel_requested_ = false;
-    // Written only under mutex_ by release stores; read by ObserveLifecycle's acquire load
-    // without it. No other atomic operation may touch it; see the asserts in ObserveLifecycle.
-    std::atomic<uint32_t> lifecycle_{static_cast<uint32_t>(LifecycleObservation::kIdle)};
 };
 
 }  // namespace rodakos
