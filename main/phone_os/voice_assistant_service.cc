@@ -3,6 +3,7 @@
 
 #include "phone_os/audio_output_service.h"
 #include "phone_os/realtime_voice_contract.h"
+#include "phone_os/voice_assistant_audio_codec.h"
 #include "phone_os/voice_status_light_model.h"
 
 #include <algorithm>
@@ -15,81 +16,8 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/idf_additions.h>
-#include <opus_decoder.h>
-#include <opus_encoder.h>
 
 namespace rodakos {
-
-class VoiceAssistantAudioCodec {
-public:
-    bool Encode(VoicePcmFrame&& frame, VoiceAudioPacket& packet) {
-        const auto& config = frame.config;
-        if (encoder_ == nullptr ||
-            encoder_sample_rate_ != config.sample_rate ||
-            encoder_channels_ != config.channels ||
-            encoder_frame_duration_ms_ != config.frame_duration_ms) {
-            encoder_ = std::make_unique<OpusEncoderWrapper>(
-                config.sample_rate, config.channels, config.frame_duration_ms);
-            encoder_->SetComplexity(0);
-            encoder_sample_rate_ = config.sample_rate;
-            encoder_channels_ = config.channels;
-            encoder_frame_duration_ms_ = config.frame_duration_ms;
-        }
-
-        packet.sample_rate = config.sample_rate;
-        packet.frame_duration_ms = config.frame_duration_ms;
-        packet.timestamp_ms = frame.timestamp_ms;
-        bool encoded = false;
-        encoder_->Encode(std::move(frame.samples), [&](std::vector<uint8_t>&& payload) {
-            packet.payload = std::move(payload);
-            encoded = !packet.payload.empty();
-        });
-        return encoded;
-    }
-
-    static constexpr int kPlaybackSampleRate = 16000;
-
-    bool Decode(VoiceAudioPacket&& packet, std::vector<int16_t>& pcm) {
-        if (packet.sample_rate <= 0 || packet.frame_duration_ms <= 0) {
-            return false;
-        }
-        const int buffer_duration_ms = std::max(packet.frame_duration_ms, 60);
-        if (decoder_ == nullptr ||
-            decoder_sample_rate_ != kPlaybackSampleRate ||
-            decoder_frame_duration_ms_ < buffer_duration_ms) {
-            // ES7210 capture holds shared I2S0 at 16 kHz during TTS and wake-enabled announce;
-            // libopus decodes any negotiated 8-48 kHz stream directly to 16 kHz PCM.
-            decoder_ = std::make_unique<OpusDecoderWrapper>(
-                kPlaybackSampleRate, 1, buffer_duration_ms);
-            decoder_sample_rate_ = kPlaybackSampleRate;
-            decoder_frame_duration_ms_ = buffer_duration_ms;
-        }
-        return decoder_->Decode(std::move(packet.payload), pcm);
-    }
-
-    void Reset() {
-        encoder_.reset();
-        encoder_sample_rate_ = 0;
-        encoder_channels_ = 0;
-        encoder_frame_duration_ms_ = 0;
-        ResetDecoder();
-    }
-
-    void ResetDecoder() {
-        decoder_.reset();
-        decoder_sample_rate_ = 0;
-        decoder_frame_duration_ms_ = 0;
-    }
-
-private:
-    std::unique_ptr<OpusEncoderWrapper> encoder_;
-    std::unique_ptr<OpusDecoderWrapper> decoder_;
-    int encoder_sample_rate_ = 0;
-    int encoder_channels_ = 0;
-    int encoder_frame_duration_ms_ = 0;
-    int decoder_sample_rate_ = 0;
-    int decoder_frame_duration_ms_ = 0;
-};
 
 namespace {
 constexpr const char* TAG = "VoiceAssistantService";
@@ -105,8 +33,6 @@ constexpr UBaseType_t kPlaybackTaskPriority = 5;
 constexpr size_t kMaxQueuedPlaybackFrames = 50;
 // 100 Hz 下 5 ms 会折算为 0 tick，导致空转并饿死 IDLE1。
 constexpr TickType_t kIoIdleDelay = 1;
-constexpr int64_t kPlaybackDrainMarginUs = 20 * 1000;
-constexpr int64_t kMaxPlaybackDrainUs = 2 * 1000 * 1000;
 constexpr int64_t kFollowUpControlGraceUs = 100 * 1000;
 constexpr uint32_t kChimeSampleRate = 16000;
 
@@ -374,8 +300,8 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
     trigger_ = trigger;
     last_wake_word_ = wake_word;
     announce_ = false;
-    playback_.deadline_us = 0;
-    playback_.failed = false;
+    playback_.ClearDeadline();
+    playback_.ClearFailure();
     ClearPlaybackLocked();
     follow_up_rearm_pending_ = false;
     speaking_interrupted_ = false;
@@ -674,8 +600,8 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq, int64_t claim_d
         trigger_ = VoiceAssistantTrigger::kRemote;
         last_wake_word_.clear();
         announce_ = true;
-        playback_.deadline_us = 0;
-        playback_.failed = false;
+        playback_.ClearDeadline();
+        playback_.ClearFailure();
         ClearPlaybackLocked();
         follow_up_rearm_pending_ = false;
         speaking_interrupted_ = false;
@@ -868,7 +794,7 @@ void VoiceAssistantService::ProcessInterrupt() {
     playback_epoch = playback_epoch_policy_.current_epoch();
     manual = interrupt_manual_;
     was_draining_tail =
-        playback_.end_pending || follow_up_rearm_pending_ || has_queued_speaking_stop_locked();
+        playback_.end_pending() || follow_up_rearm_pending_ || has_queued_speaking_stop_locked();
     const bool announce = announce_;
     xSemaphoreGive(mutex_);
     if (!active) {
@@ -910,7 +836,7 @@ void VoiceAssistantService::ProcessInterrupt() {
     const bool rearm_follow_up = !device_vad || was_draining_tail;
     xSemaphoreTake(mutex_, portMAX_DELAY);
     if (!stopping_ && transport_generation_ == generation) {
-        playback_.deadline_us = 0;
+        playback_.ClearDeadline();
         barge_in_policy_.StopPlayback();
         playback_vad_started_ = false;
         listening_speech_frames_ = 0;
@@ -1023,10 +949,7 @@ VoiceAssistantState VoiceAssistantService::GetState() {
     state.recorder_active = recorder_active_;
     state.announce = announce_;
     state.awaiting_reply = conversation_policy_.waiting_for_reply();
-    if (state.awaiting_reply) {
-        state.turn_stage = turn_stage_;
-        state.turn_label = turn_label_;
-    }
+    display_.FillTurn(state, state.awaiting_reply);
     state.focus_token = focus_token_;
     state.message = message_;
     state.last_wake_word = last_wake_word_;
@@ -1061,15 +984,8 @@ VoiceTurnProgressSnapshot VoiceAssistantService::GetTurnProgressSnapshot() {
         return snapshot;
     }
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    snapshot.awaiting_reply = conversation_policy_.waiting_for_reply();
-    if (snapshot.awaiting_reply) {
-        snapshot.stage = turn_stage_;
-        snapshot.label = turn_label_;
-    }
-    if (phase_ == VoiceAssistantPhase::kSpeaking && !speaking_interrupted_ && !stopping_) {
-        snapshot.caption = caption_timeline_.current_text();
-    }
-    snapshot.revision = display_revision_;
+    display_.Fill(snapshot, conversation_policy_.waiting_for_reply(),
+                  phase_ == VoiceAssistantPhase::kSpeaking && !speaking_interrupted_ && !stopping_);
     xSemaphoreGive(mutex_);
     return snapshot;
 }
@@ -1079,13 +995,7 @@ uint32_t VoiceAssistantService::GetVoiceDisplayRevision() {
         return 0;
     }
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    // The reply deadline can end inside the conversation policy without an event of its own.
-    const bool awaiting = conversation_policy_.waiting_for_reply();
-    if (awaiting != last_reported_awaiting_reply_) {
-        last_reported_awaiting_reply_ = awaiting;
-        BumpDisplayRevisionLocked();
-    }
-    const uint32_t revision = display_revision_;
+    const uint32_t revision = display_.PollRevision(conversation_policy_.waiting_for_reply());
     xSemaphoreGive(mutex_);
     return revision;
 }
@@ -1124,10 +1034,7 @@ void VoiceAssistantService::PublishObservationLocked(bool transition) {
 }
 
 void VoiceAssistantService::SetPhaseLocked(VoiceAssistantPhase phase, const char* message) {
-    if (phase_ != phase) {
-        if (phase != VoiceAssistantPhase::kSpeaking) caption_timeline_.Reset();
-        BumpDisplayRevisionLocked();
-    }
+    if (phase_ != phase) display_.OnPhaseChanged(phase);
     phase_ = phase;
     if (phase != VoiceAssistantPhase::kError) diagnostic_ = CloudDiagnosticCode::kReady;
     if (message != nullptr) {
@@ -1230,7 +1137,7 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     called_from_io_task = io_task_ != nullptr && io_task_ == current_task;
     called_from_start_task = start_in_progress_ && start_task_ == current_task;
     io_running_ = false;
-    playback_.running = false;
+    playback_.set_running(false);
     ClearPlaybackLocked();
     if (playback_task_ != nullptr) xTaskNotifyGive(playback_task_);
     inbound_events_.Clear();
@@ -1282,7 +1189,7 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
         transport_active_ = false;
         recorder_active_ = false;
         focus_token_ = 0;
-        playback_.deadline_us = 0;
+        playback_.ClearDeadline();
         cleanup_resources_released_ = true;
         // One store inside the generation check: readers never see one flag dropped without
         // the others, and a stale cleanup publishes nothing.
@@ -1521,7 +1428,7 @@ bool VoiceAssistantService::StartPlaybackTask() {
         xSemaphoreGive(mutex_);
         return false;
     }
-    playback_.running = true;
+    playback_.set_running(true);
     if (playback_task_ != nullptr) {
         xSemaphoreGive(mutex_);
         return true;
@@ -1549,7 +1456,7 @@ bool VoiceAssistantService::StartPlaybackTask() {
     if (created != pdPASS) {
         CancelTaskRetirement(playback_retirement_);
         playback_retirement_ = previous_retirement;
-        playback_.running = false;
+        playback_.set_running(false);
         playback_task_ = nullptr;
         xSemaphoreGive(mutex_);
         ESP_LOGE(TAG, "Failed to create assistant playback task in PSRAM: stack=%u",
@@ -1565,29 +1472,17 @@ bool VoiceAssistantService::StartPlaybackTask() {
 void VoiceAssistantService::PlaybackTask() {
     while (true) {
         VoicePlaybackQueue::Frame frame;
-        bool has_frame = false;
-        bool end_pending = false;
-        int64_t deadline_us = 0;
-        uint32_t clear_generation = 0;
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        const bool running = playback_.running;
-        if (running) {
-            has_frame = playback_.queue.Pop(frame);
-            playback_.writing = has_frame;
-            clear_generation = playback_.clear_generation;
-            end_pending = playback_.end_pending;
-            deadline_us = playback_.deadline_us;
-        }
+        const VoicePlaybackBuffer::Claim claim = playback_.ClaimNext(frame);
         xSemaphoreGive(mutex_);
-        if (!running) {
+        if (!claim.running) {
             break;
         }
-        if (!has_frame && end_pending) {
+        if (!claim.has_frame && claim.end_pending) {
             // The reply has ended and its last frame is in DMA. Closing disables I2S at
             // once, so let it play out before closing and re-arming the next turn.
-            const int64_t remaining_us = std::clamp(
-                deadline_us - esp_timer_get_time() + kPlaybackDrainMarginUs,
-                int64_t{0}, kMaxPlaybackDrainUs);
+            const int64_t remaining_us =
+                VoicePlaybackBuffer::RemainingDrainUs(claim.deadline_us, esp_timer_get_time());
             if (remaining_us > 0) {
                 ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(
                     1, pdMS_TO_TICKS((remaining_us + 999) / 1000)));
@@ -1597,17 +1492,11 @@ void VoiceAssistantService::PlaybackTask() {
             bool interrupt_waiting = false;
             xSemaphoreTake(mutex_, portMAX_DELAY);
             interrupt_waiting = interrupt_pending_;
-            if (playback_.running && playback_.end_pending && playback_.queue.empty() &&
-                !interrupt_waiting) {
-                playback_.end_pending = false;
-                playback_.deadline_us = 0;
+            if (playback_.CompleteDrain(interrupt_waiting)) {
                 barge_in_policy_.StopPlayback();
                 playback_vad_started_ = false;
                 close = true;
-                if (caption_timeline_.active()) {
-                    caption_timeline_.Reset();
-                    BumpDisplayRevisionLocked();
-                }
+                display_.EndReply();
                 if (!stopping_ && phase_ == VoiceAssistantPhase::kSpeaking &&
                     !speaking_interrupted_ && !announce_) {
                     follow_up_rearm_pending_ = true;
@@ -1626,7 +1515,7 @@ void VoiceAssistantService::PlaybackTask() {
             }
             continue;
         }
-        if (!has_frame) {
+        if (!claim.has_frame) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
             continue;
         }
@@ -1644,32 +1533,24 @@ void VoiceAssistantService::PlaybackTask() {
                 static_cast<int>(frame.pcm.size() * sizeof(int16_t)));
         }
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        playback_.writing = false;
         // A frame written after an interrupt cleared the queue is not counted, so the
         // drain deadline and barge-in window only follow audio that is still wanted.
-        const bool counted = written && clear_generation == playback_.clear_generation;
-        if (counted) {
+        if (playback_.FinishWrite(written, claim.clear_generation)) {
             const int64_t now_us = esp_timer_get_time();
             status_light_.OnPlaybackFrame(light_level, now_us);
             RecordPlaybackFrameLocked(frame.frame_duration_ms, now_us);
-            if (caption_timeline_.Advance(frame.playback_epoch, frame.audio_seq)) {
-                BumpDisplayRevisionLocked();
+            if (display_.OnFrameWritten(frame.playback_epoch, frame.audio_seq)) {
                 // The text is household reply speech; log its length only.
                 ESP_LOGI(TAG, "Caption shown: epoch=%" PRIu32 " seq=%" PRIu32 " bytes=%u",
                          frame.playback_epoch, frame.audio_seq,
-                         static_cast<unsigned>(caption_timeline_.current_text().size()));
+                         static_cast<unsigned>(display_.caption_text().size()));
             }
-        }
-        if (!written) {
-            ++playback_stats_.write_failures;
-            // Cleanup joins this task, so the I/O task ends the interaction instead.
-            playback_.failed = true;
         }
         xSemaphoreGive(mutex_);
     }
 
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    playback_.writing = false;
+    playback_.ReleaseWriter();
     playback_task_ = nullptr;
     VoiceAnnounceRecord deferred{};
     if (stopping_ && cleanup_resources_released_) {
@@ -1680,14 +1561,8 @@ void VoiceAssistantService::PlaybackTask() {
 }
 
 void VoiceAssistantService::ClearPlaybackLocked() {
-    playback_.queue.Clear();
-    playback_.end_pending = false;
-    ++playback_.clear_generation;
-    // An interrupted reply takes its caption with it at once (contract section 6.2).
-    if (caption_timeline_.active() || !caption_timeline_.current_text().empty()) {
-        caption_timeline_.Reset();
-        BumpDisplayRevisionLocked();
-    }
+    playback_.Clear();
+    display_.ClearCaption();
 }
 
 void VoiceAssistantService::WaitForPlaybackIdle() {
@@ -1695,8 +1570,7 @@ void VoiceAssistantService::WaitForPlaybackIdle() {
     // a clear, and after the queued audio when called at the end of a reply.
     while (true) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        const bool idle = !playback_.running ||
-                          (playback_.queue.empty() && !playback_.writing);
+        const bool idle = playback_.Idle();
         xSemaphoreGive(mutex_);
         if (idle) {
             return;
@@ -1723,8 +1597,7 @@ void VoiceAssistantService::IoTask() {
         bool playback_failed = false;
         xSemaphoreTake(mutex_, portMAX_DELAY);
         const bool running = io_running_;
-        if (running && playback_.failed) {
-            playback_.failed = false;
+        if (running && playback_.TakeFailure()) {
             playback_failed = true;
         } else if (running && transport_active_ && interrupt_pending_) {
             interrupt_pending_ = false;
@@ -1893,18 +1766,11 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
                 break;
             }
             conversation_policy_.OnSpeakingStarted(esp_timer_get_time() / 1000);
-            caption_timeline_.Begin(playback_epoch_policy_.current_epoch(),
-                                    std::move(event.payload));
-            BumpDisplayRevisionLocked();
-            playback_stats_.audio_events = 0;
-            playback_stats_.decoded_frames = 0;
-            playback_stats_.decoded_pcm_bytes = 0;
-            playback_stats_.write_failures = 0;
-            playback_stats_.level.Reset();
+            display_.BeginReply(playback_epoch_policy_.current_epoch(), std::move(event.payload));
+            playback_.BeginReply();
             // A queued reply supersedes the previous stop's delayed listen rearm.
             follow_up_rearm_pending_ = false;
             follow_up_rearm_not_before_us_ = 0;
-            playback_.end_pending = false;
             speaking_interrupted_ = false;
             xSemaphoreGive(mutex_);
             StopRecorderForPlayback();
@@ -1931,10 +1797,10 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
                 MarkError("Failed to decode assistant audio");
                 break;
             }
-            ++playback_stats_.audio_events;
-            ++playback_stats_.decoded_frames;
-            playback_stats_.decoded_pcm_bytes += pcm.size() * sizeof(int16_t);
-            playback_stats_.level.Add(pcm.data(), pcm.size());
+            ++playback_.stats.audio_events;
+            ++playback_.stats.decoded_frames;
+            playback_.stats.decoded_pcm_bytes += pcm.size() * sizeof(int16_t);
+            playback_.stats.level.Add(pcm.data(), pcm.size());
             VoicePlaybackQueue::Frame frame;
             frame.sample_rate = static_cast<uint32_t>(VoiceAssistantAudioCodec::kPlaybackSampleRate);
             frame.frame_duration_ms = frame_duration_ms;
@@ -1943,10 +1809,9 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
             frame.pcm = std::move(pcm);
             bool queued = false;
             xSemaphoreTake(mutex_, portMAX_DELAY);
-            if (!stopping_ && playback_.running && !speaking_interrupted_ &&
+            if (!stopping_ && playback_.running() && !speaking_interrupted_ &&
                 event.transport_generation == transport_generation_) {
-                queued = playback_.queue.Push(std::move(frame));
-                if (!queued) ++playback_stats_.write_failures;
+                queued = playback_.Enqueue(std::move(frame));
             }
             if (queued && playback_task_ != nullptr) xTaskNotifyGive(playback_task_);
             xSemaphoreGive(mutex_);
@@ -1965,12 +1830,12 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
             double rms_dbfs = 0.0;
             bool can_play = false;
             xSemaphoreTake(mutex_, portMAX_DELAY);
-            audio_events = playback_stats_.audio_events;
-            decoded_frames = playback_stats_.decoded_frames;
-            decoded_pcm_bytes = playback_stats_.decoded_pcm_bytes;
-            write_failures = playback_stats_.write_failures;
-            peak_dbfs = static_cast<double>(playback_stats_.level.PeakDbfs());
-            rms_dbfs = static_cast<double>(playback_stats_.level.RmsDbfs());
+            audio_events = playback_.stats.audio_events;
+            decoded_frames = playback_.stats.decoded_frames;
+            decoded_pcm_bytes = playback_.stats.decoded_pcm_bytes;
+            write_failures = playback_.stats.write_failures;
+            peak_dbfs = static_cast<double>(playback_.stats.level.PeakDbfs());
+            rms_dbfs = static_cast<double>(playback_.stats.level.RmsDbfs());
             barge_in_stats = barge_in_policy_.stats();
             action = conversation_policy_.OnSpeakingStopped(now_us / 1000);
             can_play = action != VoiceConversationAction::kIgnore &&
@@ -1978,14 +1843,13 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
                        event.transport_generation == transport_generation_ &&
                        phase_ == VoiceAssistantPhase::kSpeaking &&
                        !speaking_interrupted_;
-            const bool tail_active = !playback_.queue.empty() || playback_.writing ||
-                                     playback_.deadline_us > now_us;
+            const bool tail_active = playback_.TailActive(now_us);
             if (!can_play || !tail_active) {
                 barge_in_policy_.StopPlayback();
                 playback_vad_started_ = false;
             }
             if (can_play) {
-                playback_.end_pending = true;
+                playback_.MarkEndPending();
                 if (playback_task_ != nullptr) xTaskNotifyGive(playback_task_);
             }
             xSemaphoreGive(mutex_);
@@ -2022,9 +1886,7 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
                                   event.transport_generation == transport_generation_ &&
                                   conversation_policy_.OnTurnAccepted(esp_timer_get_time() / 1000);
             if (accepted) {
-                turn_stage_ = VoiceTurnStage::kNone;
-                turn_label_.clear();
-                BumpDisplayRevisionLocked();
+                display_.AcceptTurn();
             }
             xSemaphoreGive(mutex_);
             if (!accepted) {
@@ -2039,9 +1901,7 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
                                   event.transport_generation == transport_generation_ &&
                                   conversation_policy_.waiting_for_reply();
             if (accepted) {
-                turn_stage_ = event.turn_stage;
-                turn_label_ = std::move(event.payload);
-                BumpDisplayRevisionLocked();
+                display_.SetTurnProgress(event.turn_stage, std::move(event.payload));
             }
             xSemaphoreGive(mutex_);
             if (!accepted) {
@@ -2055,8 +1915,8 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
             if (!stopping_ && io_running_ && !speaking_interrupted_ &&
                 event.transport_generation == transport_generation_ &&
                 event.playback_epoch == playback_epoch_policy_.current_epoch()) {
-                caption_timeline_.AddCue(event.playback_epoch, event.caption_first_audio_seq,
-                                         event.caption_last_audio_seq, std::move(event.payload));
+                display_.AddCaption(event.playback_epoch, event.caption_first_audio_seq,
+                                    event.caption_last_audio_seq, std::move(event.payload));
             }
             xSemaphoreGive(mutex_);
             break;
@@ -2142,7 +2002,7 @@ void VoiceAssistantService::HandleTransportFailure(VoiceTransportFailure failure
             interrupt_manual_ = false;
             interrupt_onset_ms_ = 0;
             speaking_interrupted_ = false;
-            playback_.deadline_us = 0;
+            playback_.ClearDeadline();
             playback_epoch_policy_.Reset();
             playback_vad_started_ = false;
             listening_speech_frames_ = 0;
@@ -2551,7 +2411,8 @@ void VoiceAssistantService::PlayWakeChime() {
         kFocusOwner, chime.data(), static_cast<int>(chime.size() * sizeof(int16_t)));
     // Closing disables I2S at once; let the frames still queued in DMA play out first.
     const int64_t chime_us =
-        static_cast<int64_t>(chime.size()) * 1000000 / kChimeSampleRate + kPlaybackDrainMarginUs;
+        static_cast<int64_t>(chime.size()) * 1000000 / kChimeSampleRate +
+        VoicePlaybackBuffer::kDrainMarginUs;
     const int64_t remaining_us = started_us + chime_us - esp_timer_get_time();
     if (written && remaining_us > 0) {
         vTaskDelay(pdMS_TO_TICKS((remaining_us + 999) / 1000));
@@ -2584,8 +2445,7 @@ void VoiceAssistantService::RecordPlaybackFrameLocked(int frame_duration_ms, int
         ESP_LOGI(TAG, "Playback started: playback_epoch=%" PRIu32,
                  playback_epoch_policy_.current_epoch());
     }
-    playback_.deadline_us = std::max(playback_.deadline_us, now_us) +
-                            static_cast<int64_t>(frame_duration_ms) * 1000;
+    playback_.ExtendDeadline(frame_duration_ms, now_us);
 }
 
 void VoiceAssistantService::DrainPlayback() {
@@ -2594,14 +2454,11 @@ void VoiceAssistantService::DrainPlayback() {
     }
 
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const int64_t deadline_us = playback_.deadline_us;
-    playback_.deadline_us = 0;
+    const int64_t deadline_us = playback_.TakeDeadline();
     xSemaphoreGive(mutex_);
 
-    const int64_t remaining_us = std::clamp(
-        deadline_us - esp_timer_get_time() + kPlaybackDrainMarginUs,
-        int64_t{0},
-        kMaxPlaybackDrainUs);
+    const int64_t remaining_us =
+        VoicePlaybackBuffer::RemainingDrainUs(deadline_us, esp_timer_get_time());
     if (remaining_us > 0) {
         vTaskDelay(pdMS_TO_TICKS((remaining_us + 999) / 1000));
     }

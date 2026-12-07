@@ -2760,3 +2760,374 @@ RODAK_TEST("inbound handler allocation failure releases the assistant lock for S
     RODAK_CHECK_FALSE(f.service.GetState().initialized);
 }
 #endif
+
+#ifndef RODAK_ASSISTANT_LEGACY_BASELINE
+// Header-only collaborators split out of the assistant TU. Each is driven directly here; the
+// service cases above still run them through the real I/O, playback and cleanup paths.
+#include "opus_decoder.h"
+#include "opus_encoder.h"
+#include "phone_os/voice_assistant_audio_codec.h"
+#include "phone_os/voice_display_state.h"
+#include "phone_os/voice_playback_buffer.h"
+
+namespace {
+using rodakos::VoiceAssistantAudioCodec;
+using rodakos::VoiceDisplayState;
+using rodakos::VoicePlaybackBuffer;
+using rodakos::VoicePlaybackQueue;
+using rodakos::VoiceTurnStage;
+
+// Both values stay in place under the service mutex; a copy or move would split the
+// clear-generation fence from its queue or fork the display revision.
+static_assert(!std::is_copy_constructible_v<VoicePlaybackBuffer>);
+static_assert(!std::is_copy_assignable_v<VoicePlaybackBuffer>);
+static_assert(!std::is_move_constructible_v<VoicePlaybackBuffer>);
+static_assert(!std::is_move_assignable_v<VoicePlaybackBuffer>);
+static_assert(!std::is_copy_constructible_v<VoiceDisplayState>);
+static_assert(!std::is_copy_assignable_v<VoiceDisplayState>);
+static_assert(!std::is_move_constructible_v<VoiceDisplayState>);
+static_assert(!std::is_move_assignable_v<VoiceDisplayState>);
+
+rodakos::VoiceAudioPacket Downlink(int sample_rate, int duration_ms, uint8_t marker) {
+    rodakos::VoiceAudioPacket packet;
+    packet.sample_rate = sample_rate;
+    packet.frame_duration_ms = duration_ms;
+    packet.payload = {marker};
+    return packet;
+}
+
+rodakos::VoicePcmFrame Uplink(int sample_rate, int channels, int duration_ms, size_t samples) {
+    rodakos::VoicePcmFrame frame;
+    frame.config.sample_rate = sample_rate;
+    frame.config.channels = channels;
+    frame.config.frame_duration_ms = duration_ms;
+    frame.timestamp_ms = 1234;
+    frame.samples.assign(samples, 1);
+    return frame;
+}
+
+VoicePlaybackQueue::Frame PlaybackFrame(uint32_t seq, int duration_ms = 60) {
+    VoicePlaybackQueue::Frame frame;
+    frame.sample_rate = 16000;
+    frame.frame_duration_ms = duration_ms;
+    frame.playback_epoch = 1;
+    frame.audio_seq = seq;
+    frame.pcm.assign(4, static_cast<int16_t>(seq));
+    return frame;
+}
+}  // namespace
+
+RODAK_TEST("audio codec decodes every negotiated rate at 16 kHz with a 60 ms buffer floor") {
+    VoiceAssistantAudioCodec codec;
+    fake_opus_decoder::constructions = 0;
+    std::vector<int16_t> pcm;
+    RODAK_CHECK(codec.Decode(Downlink(24000, 20, 7), pcm));
+    RODAK_CHECK_EQ(fake_opus_decoder::constructions, 1);
+    RODAK_CHECK_EQ(fake_opus_decoder::last_sample_rate, VoiceAssistantAudioCodec::kPlaybackSampleRate);
+    RODAK_CHECK_EQ(fake_opus_decoder::last_duration_ms, VoiceAssistantAudioCodec::kMinDecodeBufferMs);
+    RODAK_CHECK_EQ(pcm.size(), size_t{960});
+    // A shorter frame at another source rate fits the existing 16 kHz buffer.
+    RODAK_CHECK(codec.Decode(Downlink(48000, 60, 8), pcm));
+    RODAK_CHECK(codec.Decode(Downlink(8000, 40, 9), pcm));
+    RODAK_CHECK_EQ(fake_opus_decoder::constructions, 1);
+    // Only a longer frame than the buffer holds rebuilds it, at that longer duration.
+    RODAK_CHECK(codec.Decode(Downlink(48000, 120, 10), pcm));
+    RODAK_CHECK_EQ(fake_opus_decoder::constructions, 2);
+    RODAK_CHECK_EQ(fake_opus_decoder::last_duration_ms, 120);
+    RODAK_CHECK_EQ(fake_opus_decoder::last_sample_rate, 16000);
+    RODAK_CHECK(codec.Decode(Downlink(24000, 60, 11), pcm));
+    RODAK_CHECK_EQ(fake_opus_decoder::constructions, 2);
+}
+
+RODAK_TEST("audio codec rejects invalid downlink metadata without building a decoder") {
+    VoiceAssistantAudioCodec codec;
+    fake_opus_decoder::constructions = 0;
+    std::vector<int16_t> pcm;
+    RODAK_CHECK_FALSE(codec.Decode(Downlink(0, 60, 1), pcm));
+    RODAK_CHECK_FALSE(codec.Decode(Downlink(16000, 0, 1), pcm));
+    RODAK_CHECK_FALSE(codec.Decode(Downlink(-16000, 60, 1), pcm));
+    RODAK_CHECK_EQ(fake_opus_decoder::constructions, 0);
+    rodakos::VoiceAudioPacket empty = Downlink(16000, 60, 1);
+    empty.payload.clear();
+    RODAK_CHECK_FALSE(codec.Decode(std::move(empty), pcm));
+    RODAK_CHECK_EQ(fake_opus_decoder::constructions, 1);
+}
+
+RODAK_TEST("audio codec rebuilds the encoder lazily on any capture format change") {
+    VoiceAssistantAudioCodec codec;
+    fake_opus_encoder::constructions = 0;
+    fake_opus_encoder::last_complexity = -1;
+    fake_opus_encoder::emit_payload = true;
+    rodakos::VoiceAudioPacket packet;
+    RODAK_CHECK(codec.Encode(Uplink(16000, 1, 20, 320), packet));
+    RODAK_CHECK_EQ(fake_opus_encoder::constructions, 1);
+    RODAK_CHECK_EQ(fake_opus_encoder::last_complexity, 0);
+    RODAK_CHECK_EQ(packet.sample_rate, 16000);
+    RODAK_CHECK_EQ(packet.frame_duration_ms, 20);
+    RODAK_CHECK_EQ(packet.timestamp_ms, 1234u);
+    RODAK_CHECK_EQ(packet.payload, (std::vector<uint8_t>{64}));
+    RODAK_CHECK(codec.Encode(Uplink(16000, 1, 20, 320), packet));
+    RODAK_CHECK_EQ(fake_opus_encoder::constructions, 1);
+    RODAK_CHECK(codec.Encode(Uplink(24000, 1, 20, 480), packet));
+    RODAK_CHECK(codec.Encode(Uplink(24000, 2, 20, 480), packet));
+    RODAK_CHECK(codec.Encode(Uplink(24000, 2, 60, 480), packet));
+    RODAK_CHECK_EQ(fake_opus_encoder::constructions, 4);
+    RODAK_CHECK_EQ(fake_opus_encoder::last_sample_rate, 24000);
+    RODAK_CHECK_EQ(fake_opus_encoder::last_channels, 2);
+    RODAK_CHECK_EQ(fake_opus_encoder::last_duration_ms, 60);
+    // An encoder that produced nothing reports no packet to send.
+    fake_opus_encoder::emit_payload = false;
+    rodakos::VoiceAudioPacket silent;
+    RODAK_CHECK_FALSE(codec.Encode(Uplink(24000, 2, 60, 480), silent));
+    RODAK_CHECK(silent.payload.empty());
+}
+
+RODAK_TEST("audio codec Reset drops both directions and ResetDecoder keeps the encoder") {
+    VoiceAssistantAudioCodec codec;
+    fake_opus_encoder::constructions = 0;
+    fake_opus_decoder::constructions = 0;
+    fake_opus_encoder::emit_payload = true;
+    rodakos::VoiceAudioPacket packet;
+    std::vector<int16_t> pcm;
+    RODAK_CHECK(codec.Encode(Uplink(16000, 1, 20, 320), packet));
+    RODAK_CHECK(codec.Decode(Downlink(24000, 120, 1), pcm));
+    codec.ResetDecoder();
+    RODAK_CHECK(codec.Encode(Uplink(16000, 1, 20, 320), packet));
+    RODAK_CHECK_EQ(fake_opus_encoder::constructions, 1);
+    // The next reply starts over at the 60 ms floor, not the previous reply's 120 ms.
+    RODAK_CHECK(codec.Decode(Downlink(24000, 20, 2), pcm));
+    RODAK_CHECK_EQ(fake_opus_decoder::constructions, 2);
+    RODAK_CHECK_EQ(fake_opus_decoder::last_duration_ms, 60);
+    codec.Reset();
+    RODAK_CHECK(codec.Encode(Uplink(16000, 1, 20, 320), packet));
+    RODAK_CHECK(codec.Decode(Downlink(24000, 20, 3), pcm));
+    RODAK_CHECK_EQ(fake_opus_encoder::constructions, 2);
+    RODAK_CHECK_EQ(fake_opus_decoder::constructions, 3);
+    fake_opus_encoder::emit_payload = false;
+}
+
+RODAK_TEST("playback buffer counts a full queue as a write failure and keeps queued audio") {
+    VoicePlaybackBuffer buffer(2);
+    buffer.set_running(true);
+    RODAK_CHECK(buffer.Enqueue(PlaybackFrame(1)));
+    RODAK_CHECK(buffer.Enqueue(PlaybackFrame(2)));
+    RODAK_CHECK_FALSE(buffer.Enqueue(PlaybackFrame(3)));
+    RODAK_CHECK_EQ(buffer.stats.write_failures, 1u);
+    RODAK_CHECK_EQ(buffer.queued_frames(), size_t{2});
+    VoicePlaybackQueue::Frame frame;
+    const auto claim = buffer.ClaimNext(frame);
+    RODAK_CHECK(claim.has_frame);
+    RODAK_CHECK_EQ(frame.audio_seq, 1u);
+    RODAK_CHECK(buffer.writing());
+    RODAK_CHECK_FALSE(buffer.Idle());
+    RODAK_CHECK(buffer.FinishWrite(true, claim.clear_generation));
+    // A new reply resets the per-reply stats, including the failure count.
+    buffer.MarkEndPending();
+    buffer.BeginReply();
+    RODAK_CHECK_EQ(buffer.stats.write_failures, 0u);
+    RODAK_CHECK_FALSE(buffer.end_pending());
+}
+
+RODAK_TEST("playback buffer stops counting a frame written across a clear") {
+    VoicePlaybackBuffer buffer(4);
+    buffer.set_running(true);
+    RODAK_CHECK(buffer.Enqueue(PlaybackFrame(1)));
+    RODAK_CHECK(buffer.Enqueue(PlaybackFrame(2)));
+    buffer.MarkEndPending();
+    VoicePlaybackQueue::Frame frame;
+    const auto claim = buffer.ClaimNext(frame);
+    RODAK_CHECK(claim.has_frame);
+    RODAK_CHECK(claim.end_pending);
+    // A barge-in clears while the frame is in the codec write, outside the lock.
+    buffer.Clear();
+    RODAK_CHECK(buffer.queue_empty());
+    RODAK_CHECK_FALSE(buffer.end_pending());
+    RODAK_CHECK_EQ(buffer.clear_generation(), claim.clear_generation + 1);
+    RODAK_CHECK_FALSE(buffer.Idle());
+    RODAK_CHECK_FALSE(buffer.FinishWrite(true, claim.clear_generation));
+    RODAK_CHECK(buffer.Idle());
+    RODAK_CHECK_FALSE(buffer.failed());
+    RODAK_CHECK_EQ(buffer.stats.write_failures, 0u);
+    RODAK_CHECK_EQ(buffer.deadline_us(), int64_t{0});
+}
+
+RODAK_TEST("playback buffer flags a failed write for the I/O task exactly once") {
+    VoicePlaybackBuffer buffer(4);
+    buffer.set_running(true);
+    RODAK_CHECK(buffer.Enqueue(PlaybackFrame(1)));
+    VoicePlaybackQueue::Frame frame;
+    const auto claim = buffer.ClaimNext(frame);
+    RODAK_CHECK_FALSE(buffer.FinishWrite(false, claim.clear_generation));
+    RODAK_CHECK_EQ(buffer.stats.write_failures, 1u);
+    RODAK_CHECK(buffer.failed());
+    RODAK_CHECK(buffer.TakeFailure());
+    RODAK_CHECK_FALSE(buffer.TakeFailure());
+    RODAK_CHECK_FALSE(buffer.FinishWrite(false, claim.clear_generation));
+    buffer.ClearFailure();
+    RODAK_CHECK_FALSE(buffer.failed());
+}
+
+RODAK_TEST("playback buffer drain time keeps the margin and clamps both ends") {
+    constexpr int64_t kNow = 10'000'000;
+    constexpr int64_t kMargin = VoicePlaybackBuffer::kDrainMarginUs;
+    constexpr int64_t kMax = VoicePlaybackBuffer::kMaxDrainUs;
+    RODAK_CHECK_EQ(VoicePlaybackBuffer::RemainingDrainUs(kNow + 60'000, kNow), 60'000 + kMargin);
+    RODAK_CHECK_EQ(VoicePlaybackBuffer::RemainingDrainUs(kNow, kNow), kMargin);
+    RODAK_CHECK_EQ(VoicePlaybackBuffer::RemainingDrainUs(kNow - kMargin + 1, kNow), int64_t{1});
+    RODAK_CHECK_EQ(VoicePlaybackBuffer::RemainingDrainUs(kNow - kMargin, kNow), int64_t{0});
+    RODAK_CHECK_EQ(VoicePlaybackBuffer::RemainingDrainUs(0, kNow), int64_t{0});
+    RODAK_CHECK_EQ(VoicePlaybackBuffer::RemainingDrainUs(kNow + kMax - kMargin, kNow), kMax);
+    RODAK_CHECK_EQ(VoicePlaybackBuffer::RemainingDrainUs(kNow + kMax, kNow), kMax);
+    RODAK_CHECK_EQ(VoicePlaybackBuffer::RemainingDrainUs(INT64_MAX / 2, kNow), kMax);
+}
+
+RODAK_TEST("playback buffer deadline extends from the later of now and the last frame") {
+    VoicePlaybackBuffer buffer(4);
+    buffer.ExtendDeadline(60, 1'000'000);
+    RODAK_CHECK_EQ(buffer.deadline_us(), int64_t{1'060'000});
+    // A burst written faster than real time queues back to back in DMA.
+    buffer.ExtendDeadline(60, 1'010'000);
+    RODAK_CHECK_EQ(buffer.deadline_us(), int64_t{1'120'000});
+    // After a gap, the next frame starts from now.
+    buffer.ExtendDeadline(20, 2'000'000);
+    RODAK_CHECK_EQ(buffer.deadline_us(), int64_t{2'020'000});
+    RODAK_CHECK(buffer.TailActive(2'019'999));
+    RODAK_CHECK_FALSE(buffer.TailActive(2'020'000));
+    RODAK_CHECK_EQ(buffer.TakeDeadline(), int64_t{2'020'000});
+    RODAK_CHECK_EQ(buffer.deadline_us(), int64_t{0});
+    RODAK_CHECK_EQ(buffer.TakeDeadline(), int64_t{0});
+}
+
+RODAK_TEST("playback buffer completes a drain only when idle and no interrupt waits") {
+    VoicePlaybackBuffer buffer(4);
+    RODAK_CHECK(buffer.Idle());
+    buffer.MarkEndPending();
+    // A stopped worker never completes a drain.
+    RODAK_CHECK_FALSE(buffer.CompleteDrain(false));
+    buffer.set_running(true);
+    buffer.ExtendDeadline(60, 1'000'000);
+    // A barge-in waiting for the I/O task owns the clear; the playback task yields to it.
+    RODAK_CHECK_FALSE(buffer.CompleteDrain(true));
+    RODAK_CHECK(buffer.end_pending());
+    RODAK_CHECK(buffer.Enqueue(PlaybackFrame(7)));
+    RODAK_CHECK_FALSE(buffer.CompleteDrain(false));
+    RODAK_CHECK(buffer.TailActive(0));
+    VoicePlaybackQueue::Frame frame;
+    const auto claim = buffer.ClaimNext(frame);
+    RODAK_CHECK(buffer.FinishWrite(true, claim.clear_generation));
+    RODAK_CHECK(buffer.CompleteDrain(false));
+    RODAK_CHECK_FALSE(buffer.end_pending());
+    RODAK_CHECK_EQ(buffer.deadline_us(), int64_t{0});
+    RODAK_CHECK_FALSE(buffer.CompleteDrain(false));
+    // A stopping worker reports nothing in flight and lets waiters return.
+    RODAK_CHECK(buffer.Enqueue(PlaybackFrame(8)));
+    const auto last = buffer.ClaimNext(frame);
+    RODAK_CHECK(last.has_frame);
+    buffer.set_running(false);
+    RODAK_CHECK(buffer.Idle());
+    VoicePlaybackQueue::Frame none;
+    RODAK_CHECK_FALSE(buffer.ClaimNext(none).running);
+    buffer.ReleaseWriter();
+    RODAK_CHECK_FALSE(buffer.writing());
+}
+
+RODAK_TEST("display state revision is monotonic and follows awaiting-reply on poll") {
+    VoiceDisplayState display;
+    RODAK_CHECK_EQ(display.revision(), 0u);
+    RODAK_CHECK_EQ(display.PollRevision(false), 0u);
+    RODAK_CHECK_EQ(display.PollRevision(true), 1u);
+    RODAK_CHECK_EQ(display.PollRevision(true), 1u);
+    RODAK_CHECK_EQ(display.PollRevision(false), 2u);
+    display.AcceptTurn();
+    display.SetTurnProgress(VoiceTurnStage::kTool, "查天气");
+    RODAK_CHECK_EQ(display.revision(), 4u);
+    display.OnPhaseChanged(rodakos::VoiceAssistantPhase::kListening);
+    RODAK_CHECK_EQ(display.revision(), 5u);
+    // Nothing to clear moves nothing.
+    display.ClearCaption();
+    display.EndReply();
+    RODAK_CHECK_EQ(display.revision(), 5u);
+}
+
+RODAK_TEST("display state reports stage and label only while a reply is awaited") {
+    VoiceDisplayState display;
+    display.SetTurnProgress(VoiceTurnStage::kThinking, "思考中");
+    rodakos::VoiceTurnProgressSnapshot awaiting;
+    display.Fill(awaiting, true, false);
+    RODAK_CHECK(awaiting.awaiting_reply);
+    RODAK_CHECK_EQ(awaiting.stage, VoiceTurnStage::kThinking);
+    RODAK_CHECK_EQ(awaiting.label, std::string("思考中"));
+    RODAK_CHECK_EQ(awaiting.revision, display.revision());
+    rodakos::VoiceTurnProgressSnapshot ended;
+    display.Fill(ended, false, false);
+    RODAK_CHECK_FALSE(ended.awaiting_reply);
+    RODAK_CHECK_EQ(ended.stage, VoiceTurnStage::kNone);
+    RODAK_CHECK(ended.label.empty());
+    rodakos::VoiceAssistantState state;
+    display.FillTurn(state, false);
+    RODAK_CHECK(state.turn_label.empty());
+    display.FillTurn(state, true);
+    RODAK_CHECK_EQ(state.turn_stage, VoiceTurnStage::kThinking);
+    RODAK_CHECK_EQ(state.turn_label, std::string("思考中"));
+    // turn.accepted of the next turn forgets the old progress.
+    display.AcceptTurn();
+    rodakos::VoiceTurnProgressSnapshot next;
+    display.Fill(next, true, false);
+    RODAK_CHECK_EQ(next.stage, VoiceTurnStage::kNone);
+    RODAK_CHECK(next.label.empty());
+}
+
+RODAK_TEST("display state switches captions with written frames and clears them") {
+    VoiceDisplayState display;
+    display.BeginReply(5, {});
+    const uint32_t begun = display.revision();
+    RODAK_CHECK(display.AddCaption(5, 1, 2, "第一句"));
+    RODAK_CHECK(display.AddCaption(5, 3, 4, "第二句"));
+    RODAK_CHECK_FALSE(display.AddCaption(4, 5, 6, "旧回复"));
+    RODAK_CHECK_EQ(display.revision(), begun);
+    RODAK_CHECK_FALSE(display.OnFrameWritten(4, 1));
+    RODAK_CHECK(display.OnFrameWritten(5, 1));
+    RODAK_CHECK_EQ(display.caption_text(), std::string("第一句"));
+    RODAK_CHECK_EQ(display.revision(), begun + 1);
+    RODAK_CHECK_FALSE(display.OnFrameWritten(5, 2));
+    RODAK_CHECK(display.OnFrameWritten(5, 3));
+    RODAK_CHECK_EQ(display.caption_text(), std::string("第二句"));
+    rodakos::VoiceTurnProgressSnapshot hidden;
+    display.Fill(hidden, false, false);
+    RODAK_CHECK(hidden.caption.empty());
+    rodakos::VoiceTurnProgressSnapshot shown;
+    display.Fill(shown, false, true);
+    RODAK_CHECK_EQ(shown.caption, std::string("第二句"));
+    // Draining the tail ends the reply and its caption.
+    const uint32_t before_end = display.revision();
+    display.EndReply();
+    RODAK_CHECK_FALSE(display.caption_active());
+    RODAK_CHECK(display.caption_text().empty());
+    RODAK_CHECK_EQ(display.revision(), before_end + 1);
+    display.EndReply();
+    RODAK_CHECK_EQ(display.revision(), before_end + 1);
+}
+
+RODAK_TEST("display state clears an interrupted caption and leaves speaking captions alone") {
+    VoiceDisplayState display;
+    display.BeginReply(9, "整段回复");
+    RODAK_CHECK(display.OnFrameWritten(9, 1));
+    RODAK_CHECK_EQ(display.caption_text(), std::string("整段回复"));
+    // Re-entering speaking keeps the caption; any other phase drops it.
+    const uint32_t speaking = display.revision();
+    display.OnPhaseChanged(rodakos::VoiceAssistantPhase::kSpeaking);
+    RODAK_CHECK_EQ(display.caption_text(), std::string("整段回复"));
+    RODAK_CHECK_EQ(display.revision(), speaking + 1);
+    const uint32_t before_clear = display.revision();
+    display.ClearCaption();
+    RODAK_CHECK(display.caption_text().empty());
+    RODAK_CHECK_FALSE(display.caption_active());
+    RODAK_CHECK_EQ(display.revision(), before_clear + 1);
+    display.ClearCaption();
+    RODAK_CHECK_EQ(display.revision(), before_clear + 1);
+    display.BeginReply(10, {});
+    display.OnPhaseChanged(rodakos::VoiceAssistantPhase::kListening);
+    RODAK_CHECK_FALSE(display.caption_active());
+    RODAK_CHECK_FALSE(display.OnFrameWritten(10, 1));
+}
+#endif
