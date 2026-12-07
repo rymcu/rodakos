@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 from pathlib import Path
 import sys
 
 root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root / 'tools'))
-from prepare_dvp_rcc_patch import SOURCE, function_text, prepare, verify
+patch_tool = importlib.import_module('prepare_dvp_rcc_patch')
+SOURCE, function_text, prepare, verify = patch_tool.SOURCE, patch_tool.function_text, patch_tool.prepare, patch_tool.verify
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--idf-path', type=Path, required=True)

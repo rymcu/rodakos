@@ -1,6 +1,7 @@
 """Exercise board ownership and path normalization without an IDF build."""
 
 import contextlib
+import importlib
 import io
 import logging
 from pathlib import Path
@@ -16,10 +17,16 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BMGR_ROOT = REPO_ROOT / 'components' / 'esp_board_manager'
 BOARD_COMPONENT = 'rodakos_hal_boards'
-sys.path.insert(0, str(BMGR_ROOT))
 
-from gen_bmgr_config_codes import BoardConfigGenerator
-from generators.utils.logger import get_global_log_level, set_global_log_level
+
+def load_board_manager():
+    sys.path.insert(0, str(BMGR_ROOT))
+    generator = importlib.import_module('gen_bmgr_config_codes')
+    logger = importlib.import_module('generators.utils.logger')
+    return generator.BoardConfigGenerator, logger.get_global_log_level, logger.set_global_log_level
+
+
+BoardConfigGenerator, get_global_log_level, set_global_log_level = load_board_manager()
 
 
 class BoardGenerationTests(unittest.TestCase):

@@ -392,8 +392,10 @@ def audited_codec_calls(args, elf, retained):
         identity = make_analysis_view(elf, view)
         edges, unresolved = [], []
         for name in sorted(retained):
-            disassemble = lambda start, end: run_tool(args.tool_prefix, "objdump", "-d",
-                f"--start-address={start}", f"--stop-address={end}", view)
+            def disassemble(start, end):
+                return run_tool(args.tool_prefix, "objdump", "-d",
+                                f"--start-address={start}", f"--stop-address={end}", view)
+
             function_edges, function_unresolved = codec_cfg(name, elf.symbols[name], disassemble, elf.word)
             edges.extend(function_edges)
             unresolved.extend(function_unresolved)
@@ -408,8 +410,10 @@ def audited_scope_calls(args, elf):
                 (name.startswith("__wrap_jpeg_") or "ScreenJpegAllocationScope" in name)}
     edges, unresolved = [], []
     for name in sorted(required):
-        disassemble = lambda start, end: run_tool(args.tool_prefix, "objdump", "-d",
-            f"--start-address={start}", f"--stop-address={end}", args.elf)
+        def disassemble(start, end):
+            return run_tool(args.tool_prefix, "objdump", "-d",
+                            f"--start-address={start}", f"--stop-address={end}", args.elf)
+
         found, unknown = codec_cfg(name, elf.symbols[name], disassemble, elf.word,
                                    CODEC_OPCODES | {"rur.threadptr"})
         edges.extend(found)
@@ -496,7 +500,9 @@ def verify_scope(elf, edges):
                 f"scope used outside reviewed JPEG codec callers: {edge['caller']}")
     # Exception-path exits may live in a separate .cold symbol, so match by name only.
     for owner, function in SCOPE_CALLERS:
-        matches = lambda edge: owner in edge["caller"] and function in edge["caller"]
+        def matches(edge):
+            return owner in edge["caller"] and function in edge["caller"]
+
         require(any(map(matches, enters)) and any(map(matches, leaves)),
                 f"reviewed JPEG scope lifetime missing/inlined: {owner}::{function}")
     forbidden = ("emutls", "pthread_setspecific", "__cxa_thread_atexit", "_ZTH")

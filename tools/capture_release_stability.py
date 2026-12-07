@@ -376,7 +376,8 @@ def main():
                 elapsed = time.monotonic() - started
                 data = port.read(min(port.in_waiting or 1, 4096))
                 if data:
-                    log.write(data); log.flush()
+                    log.write(data)
+                    log.flush()
                     stream.accept(data, elapsed)
                 if args.exercise_apps and elapsed >= next_action:
                     app = apps[evidence.exercise_requests % len(apps)]
@@ -384,7 +385,8 @@ def main():
                     evidence.record_app_request(app, elapsed)
                     next_action += 300
                 if elapsed >= next_status:
-                    save(); next_status += 30
+                    save()
+                    next_status += 30
     except (Exception, KeyboardInterrupt) as error:
         evidence.failures.add(type(error).__name__)
         stream.finish(time.monotonic() - started)

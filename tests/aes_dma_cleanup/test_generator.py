@@ -80,12 +80,18 @@ class GeneratorTests(unittest.TestCase):
         source.mkdir()
         original = (self.idf / patch.SOURCE).as_posix()
         target = f'add_library(tfpsacrypto STATIC "{original}")\nset_property(TARGET tfpsacrypto PROPERTY OUTPUT_NAME tfpsacrypto)'
-        if variant == 'missing': target = ''
-        if variant == 'imported': target = 'add_library(tfpsacrypto STATIC IMPORTED)'
-        if variant == 'shared': target = f'add_library(tfpsacrypto SHARED "{original}")'
-        if variant == 'duplicate': target += f'\ntarget_sources(tfpsacrypto PRIVATE "{original}")'
-        if variant == 'wrong-source': target = f'add_library(tfpsacrypto STATIC "{(self.idf / "components/mbedtls/port/aes/esp_aes.c").as_posix()}")\nset_property(TARGET tfpsacrypto PROPERTY OUTPUT_NAME tfpsacrypto)'
-        if variant == 'wrong-output': target += '\nset_property(TARGET tfpsacrypto PROPERTY OUTPUT_NAME other)'
+        if variant == 'missing':
+            target = ''
+        if variant == 'imported':
+            target = 'add_library(tfpsacrypto STATIC IMPORTED)'
+        if variant == 'shared':
+            target = f'add_library(tfpsacrypto SHARED "{original}")'
+        if variant == 'duplicate':
+            target += f'\ntarget_sources(tfpsacrypto PRIVATE "{original}")'
+        if variant == 'wrong-source':
+            target = f'add_library(tfpsacrypto STATIC "{(self.idf / "components/mbedtls/port/aes/esp_aes.c").as_posix()}")\nset_property(TARGET tfpsacrypto PROPERTY OUTPUT_NAME tfpsacrypto)'
+        if variant == 'wrong-output':
+            target += '\nset_property(TARGET tfpsacrypto PROPERTY OUTPUT_NAME other)'
         text = f'''cmake_minimum_required(VERSION 3.20)
 project(aes_target_contract C)
 set(PROJECT_DIR "{ROOT.as_posix()}")
