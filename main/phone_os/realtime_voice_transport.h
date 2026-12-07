@@ -4,6 +4,7 @@
 #include "phone_os/device_cloud_config.h"
 #include "phone_os/realtime_voice_contract.h"
 #include "phone_os/realtime_voice_frame_assembler.h"
+#include "phone_os/realtime_voice_transport_state.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
@@ -97,13 +98,15 @@ private:
     bool IsConnectionCurrent(uint32_t generation) const;
 
     DeviceCloudConfigService& config_service_;
+    // Lock order: open_mutex_ -> client_mutex_ -> esp_websocket_client::lock -> event loop ->
+    // mutex_. The SDK calls EventHandler with its client lock held, including from inside a
+    // failing send, so mutex_ is a leaf: it never spans an SDK call, an event wait or a handler.
+    // client_mutex_ stays separate because senders hold it across esp_websocket_client_send_*.
     mutable SemaphoreHandle_t mutex_ = nullptr;
     mutable SemaphoreHandle_t client_mutex_ = nullptr;
     SemaphoreHandle_t open_mutex_ = nullptr;
-    SemaphoreHandle_t frame_mutex_ = nullptr;
     EventGroupHandle_t events_ = nullptr;
     esp_websocket_client_handle_t client_ = nullptr;
-    esp_websocket_client_handle_t cleanup_client_ = nullptr;
     DeviceCloudConfig config_;
     bool config_prepared_ = false;
     std::string headers_;
@@ -124,7 +127,7 @@ private:
         .transport_generation = 0,
     };
     VoiceInboundHandler inbound_handler_;
-    // Guarded by frame_mutex_, together with the generation that owns its partial message.
+    // Guarded by mutex_, together with the generation that owns its partial message.
     RealtimeVoiceFrameAssembler inbound_assembler_;
     uint32_t inbound_frame_generation_ = 0;
     int server_sample_rate_ = 24000;
@@ -132,19 +135,12 @@ private:
     bool started_ = false;
     bool connected_ = false;
     bool channel_open_ = false;
-    bool closing_ = false;
-    bool cleanup_in_progress_ = false;
-    bool cleanup_inline_required_ = false;
-    bool cleanup_task_finished_ = false;
-    TaskHandle_t cleanup_task_ = nullptr;
+    RealtimeVoiceCleanupState cleanup_;
     uint32_t connection_generation_ = 0;
-    uint32_t inbound_playback_epoch_ = 0;
-    bool inbound_output_active_ = false;
     // session.open asked for output.caption. session.ready does not echo the request, so the
     // device keeps it and ignores output.start text for such a session.
     bool caption_requested_ = false;
-    uint32_t audio_sequence_ = 0;
-    uint32_t inbound_audio_sequence_ = 0;
+    RealtimeVoiceOutboundSequencer outbound_sequencer_;
     VoiceTransportFailureArbiter failure_arbiter_;
     std::string vad_strategy_ = "server-authoritative";
 };

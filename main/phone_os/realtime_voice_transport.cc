@@ -1,5 +1,6 @@
 #include "phone_os/realtime_voice_transport.h"
 #include "phone_os/realtime_voice_contract.h"
+#include "phone_os/realtime_voice_transport_state.h"
 #ifdef RODAKOS_RELEASE_TESTS
 #include "phone_os/voice_prepare_priority_observer.h"
 #endif
@@ -115,7 +116,6 @@ RodakRealtimeVoiceTransport::RodakRealtimeVoiceTransport(DeviceCloudConfigServic
     mutex_ = xSemaphoreCreateMutex();
     client_mutex_ = xSemaphoreCreateRecursiveMutex();
     open_mutex_ = xSemaphoreCreateMutex();
-    frame_mutex_ = xSemaphoreCreateMutex();
     events_ = xEventGroupCreate();
 }
 
@@ -140,10 +140,6 @@ RodakRealtimeVoiceTransport::~RodakRealtimeVoiceTransport() {
         vSemaphoreDelete(client_mutex_);
         client_mutex_ = nullptr;
     }
-    if (frame_mutex_ != nullptr) {
-        vSemaphoreDelete(frame_mutex_);
-        frame_mutex_ = nullptr;
-    }
 }
 
 bool RodakRealtimeVoiceTransport::Start() {
@@ -151,7 +147,7 @@ bool RodakRealtimeVoiceTransport::Start() {
         return true;
     }
     if (mutex_ == nullptr || client_mutex_ == nullptr || open_mutex_ == nullptr ||
-        frame_mutex_ == nullptr || events_ == nullptr) {
+        events_ == nullptr) {
         SetFailure(VoiceTransportFailureKind::kResource,
                    "transport_sync_unavailable",
                    "Voice transport synchronization unavailable", false);
@@ -223,7 +219,7 @@ bool RodakRealtimeVoiceTransport::PrepareInteraction(VoiceOpenGuard can_continue
 
 bool RodakRealtimeVoiceTransport::OpenAudioChannel(VoiceOpenGuard can_continue) {
     if (mutex_ == nullptr || client_mutex_ == nullptr || open_mutex_ == nullptr ||
-        frame_mutex_ == nullptr || events_ == nullptr) {
+        events_ == nullptr) {
         SetFailure(VoiceTransportFailureKind::kResource,
                    "transport_sync_unavailable",
                    "Voice transport synchronization unavailable", false);
@@ -250,9 +246,7 @@ bool RodakRealtimeVoiceTransport::OpenAudioChannel(VoiceOpenGuard can_continue) 
         return false;
     }
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool cleanup_pending = closing_ || cleanup_in_progress_ ||
-                                 cleanup_inline_required_ || cleanup_task_finished_ ||
-                                 cleanup_task_ != nullptr || cleanup_client_ != nullptr;
+    const bool cleanup_pending = cleanup_.Pending();
     xSemaphoreGive(mutex_);
     if (cleanup_pending) {
         SetFailure(VoiceTransportFailureKind::kResource,
@@ -265,16 +259,13 @@ bool RodakRealtimeVoiceTransport::OpenAudioChannel(VoiceOpenGuard can_continue) 
     xSemaphoreTake(mutex_, portMAX_DELAY);
     generation = NextRealtimeVoiceGeneration(connection_generation_);
     connection_generation_ = generation;
-    closing_ = false;
+    cleanup_.closing = false;
     connected_ = false;
     channel_open_ = false;
     session_id_.clear();
     session_gate_.Clear();
     vad_strategy_ = kRealtimeVoiceVadServerAuthoritative;
-    inbound_playback_epoch_ = 0;
-    inbound_output_active_ = false;
-    audio_sequence_ = 0;
-    inbound_audio_sequence_ = 0;
+    outbound_sequencer_.Reset();
     failure_arbiter_.Reset(generation);
     xSemaphoreGive(mutex_);
     RebindInboundFrame(generation);
@@ -316,22 +307,11 @@ bool RodakRealtimeVoiceTransport::OpenAudioChannel(VoiceOpenGuard can_continue) 
         return false;
     }
 
-    authorization_header_.clear();
-    if (!config_.aiot_access_token.empty()) {
-        authorization_header_ = config_.aiot_access_token.find(' ') == std::string::npos
-            ? "Bearer " + config_.aiot_access_token
-            : config_.aiot_access_token;
-    }
+    authorization_header_ = RealtimeVoiceAuthorizationHeader(config_.aiot_access_token);
     protocol_version_header_ = std::to_string(config_.realtime_voice_protocol_version);
     device_id_header_ = MacAddress();
-
-    headers_.clear();
-    if (!authorization_header_.empty()) {
-        headers_ += "Authorization: " + authorization_header_ + "\r\n";
-    }
-    headers_ += "Protocol-Version: " + protocol_version_header_ + "\r\n";
-    headers_ += "Device-Id: " + device_id_header_ + "\r\n";
-    headers_ += "Client-Id: " + client_id_header_ + "\r\n";
+    headers_ = FormatRealtimeVoiceHeaders(authorization_header_, protocol_version_header_,
+                                          device_id_header_, client_id_header_);
 
     esp_websocket_client_config_t ws_config = {};
     connect_uri_ = ServerTrustConnectUrl(config_.server_trust, config_.realtime_voice_url,
@@ -502,10 +482,18 @@ bool RodakRealtimeVoiceTransport::OpenAudioChannel(VoiceOpenGuard can_continue) 
     {
         RecursiveSemaphoreLock client_lock(client_mutex_);
         if (client_lock.locked() && mutex_ != nullptr) {
+            const auto still_current = [&]() {
+                return allowed && connection_generation_ == generation && !cleanup_.closing &&
+                       client_ == client && connected_;
+            };
             xSemaphoreTake(mutex_, portMAX_DELAY);
-            current = allowed && connection_generation_ == generation && !closing_ &&
-                      client_ == client && connected_ &&
-                      esp_websocket_client_is_connected(client);
+            current = still_current();
+            xSemaphoreGive(mutex_);
+            // Detaching client_ needs client_mutex_, held here, so |client| stays alive for the
+            // SDK query, which must stay outside the leaf mutex_.
+            current = current && esp_websocket_client_is_connected(client);
+            xSemaphoreTake(mutex_, portMAX_DELAY);
+            current = current && still_current();
             if (current) {
                 channel_open_ = true;
                 last_error_.clear();
@@ -533,17 +521,10 @@ void RodakRealtimeVoiceTransport::CloseAudioChannel() {
             connection_generation_ = NextRealtimeVoiceGeneration(connection_generation_);
             connected_ = false;
             channel_open_ = false;
-            closing_ = false;
-            cleanup_in_progress_ = false;
-            cleanup_inline_required_ = false;
-            cleanup_task_finished_ = false;
-            cleanup_task_ = nullptr;
+            cleanup_.Reset();
             client_ = nullptr;
-            cleanup_client_ = nullptr;
             session_id_.clear();
             session_gate_.Clear();
-            inbound_playback_epoch_ = 0;
-            inbound_output_active_ = false;
         };
         if (mutex_ != nullptr) {
             xSemaphoreTake(mutex_, portMAX_DELAY);
@@ -561,13 +542,9 @@ void RodakRealtimeVoiceTransport::CloseAudioChannel() {
     esp_websocket_client_handle_t client_to_cleanup = nullptr;
     bool cleanup_started = false;
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool already_closed = !closing_ && !cleanup_in_progress_ &&
-                                !cleanup_inline_required_ && !cleanup_task_finished_ &&
-                                cleanup_task_ == nullptr && client_ == nullptr &&
-                                cleanup_client_ == nullptr && !connected_ && !channel_open_;
-    const bool cleanup_pending = closing_ || cleanup_in_progress_ ||
-                                 cleanup_inline_required_ || cleanup_task_finished_ ||
-                                 cleanup_task_ != nullptr || cleanup_client_ != nullptr;
+    const bool cleanup_pending = cleanup_.Pending();
+    const bool already_closed = !cleanup_pending && client_ == nullptr && !connected_ &&
+                                !channel_open_;
     if (already_closed || cleanup_pending) {
         xSemaphoreGive(mutex_);
         if (cleanup_pending && events_ != nullptr) {
@@ -575,7 +552,7 @@ void RodakRealtimeVoiceTransport::CloseAudioChannel() {
         }
         return;
     }
-    closing_ = true;
+    cleanup_.closing = true;
     connection_generation_ = NextRealtimeVoiceGeneration(connection_generation_);
     xSemaphoreGive(mutex_);
     if (events_ != nullptr) {
@@ -592,29 +569,27 @@ void RodakRealtimeVoiceTransport::CloseAudioChannel() {
 
         if (mutex_ != nullptr) {
             xSemaphoreTake(mutex_, portMAX_DELAY);
-            if (!cleanup_in_progress_) {
-                cleanup_client_ = client_;
+            if (!cleanup_.in_progress) {
+                cleanup_.client = client_;
                 client_ = nullptr;
             }
             connected_ = false;
             channel_open_ = false;
             session_id_.clear();
             session_gate_.Clear();
-            inbound_playback_epoch_ = 0;
-            inbound_output_active_ = false;
-            if (cleanup_client_ != nullptr && !cleanup_in_progress_) {
-                cleanup_in_progress_ = true;
-                cleanup_inline_required_ = false;
-                cleanup_task_finished_ = false;
+            if (cleanup_.client != nullptr && !cleanup_.in_progress) {
+                cleanup_.in_progress = true;
+                cleanup_.inline_required = false;
+                cleanup_.task_finished = false;
                 cleanup_started = true;
-                client_to_cleanup = cleanup_client_;
+                client_to_cleanup = cleanup_.client;
             }
             xSemaphoreGive(mutex_);
         } else {
-            cleanup_client_ = client_;
+            cleanup_.client = client_;
             client_ = nullptr;
-            cleanup_started = cleanup_client_ != nullptr;
-            client_to_cleanup = cleanup_client_;
+            cleanup_started = cleanup_.client != nullptr;
+            client_to_cleanup = cleanup_.client;
         }
     }
 
@@ -637,7 +612,7 @@ void RodakRealtimeVoiceTransport::CloseAudioChannel() {
                     kCleanupTaskPriority, &cleanup_task, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
                 if (created == pdPASS) {
                     xSemaphoreTake(mutex_, portMAX_DELAY);
-                    cleanup_task_ = cleanup_task;
+                    cleanup_.task = cleanup_task;
                     xSemaphoreGive(mutex_);
                 }
             }
@@ -647,17 +622,17 @@ void RodakRealtimeVoiceTransport::CloseAudioChannel() {
             // Preserve the connection failure that caused this best-effort cleanup.
             ESP_LOGE(TAG, "Voice websocket cleanup task unavailable");
             xSemaphoreTake(mutex_, portMAX_DELAY);
-            cleanup_task_ = nullptr;
-            cleanup_task_finished_ = false;
-            cleanup_inline_required_ = true;
+            cleanup_.task = nullptr;
+            cleanup_.task_finished = false;
+            cleanup_.inline_required = true;
             xSemaphoreGive(mutex_);
         }
         return;
     }
 
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    if (!cleanup_in_progress_) {
-        closing_ = false;
+    if (!cleanup_.in_progress) {
+        cleanup_.closing = false;
     }
     xSemaphoreGive(mutex_);
 }
@@ -681,10 +656,10 @@ void RodakRealtimeVoiceTransport::CleanupTaskEntry(void* arg) {
                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
         if (owner->mutex_ != nullptr) {
             xSemaphoreTake(owner->mutex_, portMAX_DELAY);
-            owner->cleanup_task_finished_ = true;
+            owner->cleanup_.task_finished = true;
             xSemaphoreGive(owner->mutex_);
         } else {
-            owner->cleanup_task_finished_ = true;
+            owner->cleanup_.task_finished = true;
         }
     }
     while (true) {
@@ -696,10 +671,10 @@ void RodakRealtimeVoiceTransport::CleanupDetachedClient() {
     esp_websocket_client_handle_t client = nullptr;
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        client = cleanup_client_;
+        client = cleanup_.client;
         xSemaphoreGive(mutex_);
     } else {
-        client = cleanup_client_;
+        client = cleanup_.client;
     }
 
     if (client != nullptr) {
@@ -722,18 +697,18 @@ void RodakRealtimeVoiceTransport::CleanupDetachedClient() {
 
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        if (cleanup_client_ == client) {
-            cleanup_client_ = nullptr;
+        if (cleanup_.client == client) {
+            cleanup_.client = nullptr;
         }
-        cleanup_in_progress_ = false;
-        cleanup_inline_required_ = false;
-        closing_ = false;
+        cleanup_.in_progress = false;
+        cleanup_.inline_required = false;
+        cleanup_.closing = false;
         xSemaphoreGive(mutex_);
     } else {
-        cleanup_client_ = nullptr;
-        cleanup_in_progress_ = false;
-        cleanup_inline_required_ = false;
-        closing_ = false;
+        cleanup_.client = nullptr;
+        cleanup_.in_progress = false;
+        cleanup_.inline_required = false;
+        cleanup_.closing = false;
     }
 }
 
@@ -760,35 +735,33 @@ void RodakRealtimeVoiceTransport::WaitForAudioChannelClosed() {
             }
 
             xSemaphoreTake(mutex_, portMAX_DELAY);
-            if (cleanup_task_ != nullptr && cleanup_task_ == xTaskGetCurrentTaskHandle()) {
+            if (cleanup_.task != nullptr && cleanup_.task == xTaskGetCurrentTaskHandle()) {
                 // The worker cannot wait for its own suspension or delete itself.
                 xSemaphoreGive(mutex_);
                 ESP_LOGW(TAG, "Voice websocket cleanup worker cannot wait for itself");
                 return;
             }
-            if (cleanup_inline_required_) {
-                cleanup_inline_required_ = false;
+            if (cleanup_.inline_required) {
+                cleanup_.inline_required = false;
                 cleanup_inline = true;
-            } else if (cleanup_task_ != nullptr && cleanup_task_finished_) {
-                cleanup_task = cleanup_task_;
+            } else if (cleanup_.task != nullptr && cleanup_.task_finished) {
+                cleanup_task = cleanup_.task;
             }
-            complete = !closing_ && !cleanup_in_progress_ &&
-                       !cleanup_inline_required_ && !cleanup_task_finished_ &&
-                       cleanup_task_ == nullptr && cleanup_client_ == nullptr;
-            closing = closing_;
-            cleanup_in_progress = cleanup_in_progress_;
-            cleanup_inline_required = cleanup_inline_required_;
-            cleanup_task_finished = cleanup_task_finished_;
-            cleanup_client_pending = cleanup_client_ != nullptr;
+            complete = !cleanup_.Pending();
+            closing = cleanup_.closing;
+            cleanup_in_progress = cleanup_.in_progress;
+            cleanup_inline_required = cleanup_.inline_required;
+            cleanup_task_finished = cleanup_.task_finished;
+            cleanup_client_pending = cleanup_.client != nullptr;
             xSemaphoreGive(mutex_);
 
             if (cleanup_task != nullptr) {
                 if (eTaskGetState(cleanup_task) == eSuspended) {
                     vTaskDeleteWithCaps(cleanup_task);
                     xSemaphoreTake(mutex_, portMAX_DELAY);
-                    if (cleanup_task_ == cleanup_task) {
-                        cleanup_task_ = nullptr;
-                        cleanup_task_finished_ = false;
+                    if (cleanup_.task == cleanup_task) {
+                        cleanup_.task = nullptr;
+                        cleanup_.task_finished = false;
                     }
                     xSemaphoreGive(mutex_);
                     continue;
@@ -822,10 +795,10 @@ bool RodakRealtimeVoiceTransport::IsAudioChannelOpen() const {
         return false;
     }
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool open = !closing_ && channel_open_ && client_ != nullptr &&
-                      esp_websocket_client_is_connected(client_);
+    const esp_websocket_client_handle_t client = client_;
+    const bool open = !cleanup_.closing && channel_open_ && client != nullptr;
     xSemaphoreGive(mutex_);
-    return open;
+    return open && esp_websocket_client_is_connected(client);
 }
 
 uint32_t RodakRealtimeVoiceTransport::connection_generation() const {
@@ -851,7 +824,7 @@ bool RodakRealtimeVoiceTransport::SendAudio(const VoiceAudioPacket& packet,
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
         client = client_;
-        open = !closing_ && channel_open_ && connected_ && client != nullptr &&
+        open = !cleanup_.closing && channel_open_ && connected_ && client != nullptr &&
                connection_generation_ == expected_generation;
         xSemaphoreGive(mutex_);
     }
@@ -870,20 +843,17 @@ bool RodakRealtimeVoiceTransport::SendAudio(const VoiceAudioPacket& packet,
     }
 
     std::vector<uint8_t> frame(kRealtimeVoiceAudioHeaderBytes + packet.payload.size());
-    std::memcpy(frame.data(), kRealtimeVoiceAudioMagic, 4);
     uint32_t sequence = 0;
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        // Sequence zero is reserved by the canonical envelope.  Refuse to
-        // wrap instead of emitting a frame that the peer must reject.
-        if (audio_sequence_ == UINT32_MAX) {
+        if (outbound_sequencer_.exhausted()) {
             xSemaphoreGive(mutex_);
             return ResolveLocalOperationFailure(
                 VoiceTransportFailureKind::kProtocol, "audio_sequence_exhausted",
                 "Realtime voice audio sequence exhausted", false,
                 expected_generation);
         }
-        if (connection_generation_ != expected_generation || closing_ || !channel_open_ ||
+        if (connection_generation_ != expected_generation || cleanup_.closing || !channel_open_ ||
             !connected_) {
             xSemaphoreGive(mutex_);
             return ResolveLocalOperationFailure(
@@ -891,26 +861,19 @@ bool RodakRealtimeVoiceTransport::SendAudio(const VoiceAudioPacket& packet,
                 "Realtime voice audio channel changed before send", true,
                 expected_generation);
         }
-        sequence = ++audio_sequence_;
+        sequence = outbound_sequencer_.Next();
         xSemaphoreGive(mutex_);
     } else {
-        if (audio_sequence_ == UINT32_MAX) {
+        if (outbound_sequencer_.exhausted()) {
             return ResolveLocalOperationFailure(
                 VoiceTransportFailureKind::kProtocol, "audio_sequence_exhausted",
                 "Realtime voice audio sequence exhausted", false,
                 expected_generation);
         }
-        sequence = ++audio_sequence_;
+        sequence = outbound_sequencer_.Next();
     }
-    frame[4] = static_cast<uint8_t>(sequence >> 24);
-    frame[5] = static_cast<uint8_t>(sequence >> 16);
-    frame[6] = static_cast<uint8_t>(sequence >> 8);
-    frame[7] = static_cast<uint8_t>(sequence);
-    const uint32_t payload_size = static_cast<uint32_t>(packet.payload.size());
-    frame[8] = static_cast<uint8_t>(payload_size >> 24);
-    frame[9] = static_cast<uint8_t>(payload_size >> 16);
-    frame[10] = static_cast<uint8_t>(payload_size >> 8);
-    frame[11] = static_cast<uint8_t>(payload_size);
+    EncodeRealtimeVoiceAudioHeader(frame.data(), sequence,
+                                   static_cast<uint32_t>(packet.payload.size()));
     std::memcpy(frame.data() + kRealtimeVoiceAudioHeaderBytes,
                 packet.payload.data(), packet.payload.size());
 
@@ -1085,7 +1048,7 @@ void RodakRealtimeVoiceTransport::EventHandler(void* arg,
     uint32_t generation = 0;
     if (self->mutex_ != nullptr) {
         xSemaphoreTake(self->mutex_, portMAX_DELAY);
-        const bool current = !self->closing_ && self->client_ != nullptr &&
+        const bool current = !self->cleanup_.closing && self->client_ != nullptr &&
                              (data == nullptr || data->client == nullptr ||
                               self->client_ == data->client);
         generation = self->connection_generation_;
@@ -1099,7 +1062,7 @@ void RodakRealtimeVoiceTransport::EventHandler(void* arg,
         case WEBSOCKET_EVENT_CONNECTED:
             if (self->mutex_ != nullptr) {
                 xSemaphoreTake(self->mutex_, portMAX_DELAY);
-                if (self->closing_ || self->connection_generation_ != generation ||
+                if (self->cleanup_.closing || self->connection_generation_ != generation ||
                     self->client_ == nullptr ||
                     (data != nullptr && data->client != nullptr &&
                      self->client_ != data->client)) {
@@ -1130,8 +1093,6 @@ void RodakRealtimeVoiceTransport::EventHandler(void* arg,
                 self->channel_open_ = false;
                 self->session_id_.clear();
                 self->session_gate_.Clear();
-                self->inbound_playback_epoch_ = 0;
-                self->inbound_output_active_ = false;
                 xSemaphoreGive(self->mutex_);
             }
             self->UnbindInboundFrame(generation);
@@ -1161,7 +1122,7 @@ void RodakRealtimeVoiceTransport::EventHandler(void* arg,
                 VoiceTransportFailureOrigin::kInbound, &report_failure);
             if (self->mutex_ != nullptr) {
                 xSemaphoreTake(self->mutex_, portMAX_DELAY);
-                if (self->closing_ || self->connection_generation_ != generation) {
+                if (self->cleanup_.closing || self->connection_generation_ != generation) {
                     xSemaphoreGive(self->mutex_);
                     return;
                 }
@@ -1169,8 +1130,6 @@ void RodakRealtimeVoiceTransport::EventHandler(void* arg,
                 self->channel_open_ = false;
                 self->session_id_.clear();
                 self->session_gate_.Clear();
-                self->inbound_playback_epoch_ = 0;
-                self->inbound_output_active_ = false;
                 xSemaphoreGive(self->mutex_);
             }
             self->UnbindInboundFrame(generation);
@@ -1197,7 +1156,7 @@ void RodakRealtimeVoiceTransport::EventHandler(void* arg,
 }
 
 void RodakRealtimeVoiceTransport::RebindInboundFrame(uint32_t generation) {
-    SemaphoreLock frame_lock(frame_mutex_);
+    SemaphoreLock frame_lock(mutex_);
     if (!frame_lock.locked()) {
         return;
     }
@@ -1206,7 +1165,7 @@ void RodakRealtimeVoiceTransport::RebindInboundFrame(uint32_t generation) {
 }
 
 void RodakRealtimeVoiceTransport::UnbindInboundFrame(uint32_t generation) {
-    SemaphoreLock frame_lock(frame_mutex_);
+    SemaphoreLock frame_lock(mutex_);
     if (frame_lock.locked() && generation != 0 && generation == inbound_frame_generation_) {
         inbound_assembler_.Reset();
         inbound_frame_generation_ = 0;
@@ -1227,7 +1186,9 @@ void RodakRealtimeVoiceTransport::HandleDataFrame(
     std::vector<uint8_t> complete_frame;
     RealtimeVoiceMessageType complete_type = RealtimeVoiceMessageType::kNone;
     {
-        SemaphoreLock frame_lock(frame_mutex_);
+        // A separate acquisition from EventHandler's snapshot: Push() copies the chunk under the
+        // leaf lock, and nothing below it reaches the SDK or the inbound handler.
+        SemaphoreLock frame_lock(mutex_);
         if (!frame_lock.locked() || generation == 0 ||
             generation != inbound_frame_generation_) {
             return;
@@ -1261,7 +1222,7 @@ bool RodakRealtimeVoiceTransport::SendText(const std::string& text,
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
         client = client_;
-        connected = !closing_ && connected_ && client != nullptr &&
+        connected = !cleanup_.closing && connected_ && client != nullptr &&
                     connection_generation_ == expected_generation &&
                     (!require_open ||
                      (channel_open_ && session_id_ == expected_session));
@@ -1306,7 +1267,7 @@ bool RodakRealtimeVoiceTransport::SnapshotSession(uint32_t expected_generation,
         return false;
     }
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool valid = !closing_ && connected_ && channel_open_ && client_ != nullptr &&
+    const bool valid = !cleanup_.closing && connected_ && channel_open_ && client_ != nullptr &&
                        connection_generation_ == expected_generation &&
                        !session_id_.empty();
     if (valid) {
@@ -1320,23 +1281,7 @@ bool RodakRealtimeVoiceTransport::SnapshotSession(uint32_t expected_generation,
 }
 
 std::string RodakRealtimeVoiceTransport::BuildSessionOpenMessage(uint32_t generation) const {
-    RealtimeVoiceDescriptor descriptor;
-    descriptor.endpoint = config_.realtime_voice_url;
-    descriptor.protocol_version = config_.realtime_voice_protocol_version;
-    descriptor.downlink_sample_rate_hz = config_.realtime_voice_downlink_sample_rate_hz;
-    descriptor.downlink_frame_duration_ms = config_.realtime_voice_downlink_frame_duration_ms;
-    descriptor.max_audio_frame_bytes = config_.realtime_voice_max_audio_frame_bytes;
-    descriptor.max_control_bytes = config_.realtime_voice_max_control_bytes;
-    descriptor.vad_strategies = config_.realtime_voice_vad_strategies;
-    if (descriptor.vad_strategies.empty()) {
-        descriptor.vad_strategies = {kRealtimeVoiceVadServerAuthoritative};
-    }
-    descriptor.preferred_vad_strategy = config_.realtime_voice_preferred_vad_strategy;
-    if (!IsRealtimeVoiceVadStrategy(descriptor.preferred_vad_strategy) ||
-        std::find(descriptor.vad_strategies.begin(), descriptor.vad_strategies.end(),
-                  descriptor.preferred_vad_strategy) == descriptor.vad_strategies.end()) {
-        descriptor.preferred_vad_strategy = kRealtimeVoiceVadServerAuthoritative;
-    }
+    const RealtimeVoiceDescriptor descriptor = BuildRealtimeVoiceDescriptorFromConfig(config_);
     const bool supports_device_vad_epoch =
 #if CONFIG_USE_DEVICE_AEC
         true;
@@ -1420,11 +1365,11 @@ void RodakRealtimeVoiceTransport::HandleTextFrame(const char* data,
         bool session_matches = false;
         if (is_error && session_id == nullptr) {
             xSemaphoreTake(mutex_, portMAX_DELAY);
-            session_matches = !closing_ && connection_generation_ == generation;
+            session_matches = !cleanup_.closing && connection_generation_ == generation;
             xSemaphoreGive(mutex_);
         } else if (cJSON_IsString(session_id) && session_id->valuestring != nullptr) {
             xSemaphoreTake(mutex_, portMAX_DELAY);
-            session_matches = !closing_ && session_id_ == session_id->valuestring &&
+            session_matches = !cleanup_.closing && session_id_ == session_id->valuestring &&
                               connection_generation_ == generation;
             xSemaphoreGive(mutex_);
         }
@@ -1442,31 +1387,24 @@ void RodakRealtimeVoiceTransport::HandleTextFrame(const char* data,
     if (is_session_ready) {
         ParseSessionReady(payload, generation);
     } else if (is_output_start || is_output_stop) {
-        const cJSON* epoch_value = cJSON_GetObjectItemCaseSensitive(root, "playbackEpoch");
         uint32_t epoch = 0;
-        if (epoch_value != nullptr) {
-            if (!cJSON_IsNumber(epoch_value) || !(epoch_value->valuedouble >= 1 &&
-                epoch_value->valuedouble <= UINT32_MAX)) {
-                cJSON_Delete(root);
+        const RealtimeVoiceEpochParse epoch_parse = ParseRealtimeVoicePlaybackEpoch(
+            cJSON_GetObjectItemCaseSensitive(root, "playbackEpoch"), epoch);
+        if (epoch_parse != RealtimeVoiceEpochParse::kOk) {
+            cJSON_Delete(root);
+            if (epoch_parse == RealtimeVoiceEpochParse::kInvalid) {
                 ESP_LOGW(TAG, "Invalid realtime voice playback epoch");
-                return;
             }
-            epoch = static_cast<uint32_t>(epoch_value->valuedouble);
-            if (epoch_value->valuedouble != static_cast<double>(epoch)) {
-                cJSON_Delete(root);
-                return;
-            }
+            return;
         }
         if (is_output_start) {
             xSemaphoreTake(mutex_, portMAX_DELAY);
-            if (closing_ || connection_generation_ != generation ||
+            if (cleanup_.closing || connection_generation_ != generation ||
                 !session_gate_.AcceptOutputStart(generation, epoch)) {
                 xSemaphoreGive(mutex_);
                 cJSON_Delete(root);
                 return;
             }
-            inbound_playback_epoch_ = session_gate_.playback_epoch();
-            inbound_output_active_ = true;
             const bool caption_requested = caption_requested_;
             xSemaphoreGive(mutex_);
             ESP_LOGI(TAG, "Received realtime voice output start: playback_epoch=%u",
@@ -1495,12 +1433,10 @@ void RodakRealtimeVoiceTransport::HandleTextFrame(const char* data,
                     : std::string();
             uint32_t effective_epoch = epoch;
             xSemaphoreTake(mutex_, portMAX_DELAY);
-            const bool stale = closing_ || connection_generation_ != generation ||
-                               !inbound_output_active_ ||
+            const bool stale = cleanup_.closing || connection_generation_ != generation ||
                                !session_gate_.AcceptOutputStop(generation, epoch);
-            if (!stale) {
-                if (effective_epoch == 0) effective_epoch = inbound_playback_epoch_;
-                inbound_output_active_ = false;
+            if (!stale && effective_epoch == 0) {
+                effective_epoch = session_gate_.playback_epoch();
             }
             xSemaphoreGive(mutex_);
             if (stale) {
@@ -1525,7 +1461,7 @@ void RodakRealtimeVoiceTransport::HandleTextFrame(const char* data,
             .transport_generation = generation,
         };
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        if (closing_ || connection_generation_ != generation) {
+        if (cleanup_.closing || connection_generation_ != generation) {
             xSemaphoreGive(mutex_);
             cJSON_Delete(root);
             return;
@@ -1538,8 +1474,6 @@ void RodakRealtimeVoiceTransport::HandleTextFrame(const char* data,
         }
         channel_open_ = false;
         session_id_.clear();
-        inbound_playback_epoch_ = 0;
-        inbound_output_active_ = false;
         session_gate_.Clear();
         xSemaphoreGive(mutex_);
         if (report_session_end) {
@@ -1561,8 +1495,8 @@ void RodakRealtimeVoiceTransport::HandleTextFrame(const char* data,
         // Dropped without an error (contract section 6.1): an event while a reply plays, and a
         // turnId that is not greater than the last one.
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        const bool accepted = !closing_ && connection_generation_ == generation &&
-                              !inbound_output_active_ &&
+        const bool accepted = !cleanup_.closing && connection_generation_ == generation &&
+                              !session_gate_.output_active() &&
                               session_gate_.AcceptTurnAccepted(generation, turn_id);
         xSemaphoreGive(mutex_);
         if (!accepted) {
@@ -1590,8 +1524,8 @@ void RodakRealtimeVoiceTransport::HandleTextFrame(const char* data,
         // Dropped without an error (contract section 6.1): another turn than the current accepted
         // one, a seq that is not greater than the last one, and an event after output.start.
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        const bool accepted = !closing_ && connection_generation_ == generation &&
-                              !inbound_output_active_ &&
+        const bool accepted = !cleanup_.closing && connection_generation_ == generation &&
+                              !session_gate_.output_active() &&
                               session_gate_.AcceptTurnProgress(generation, progress.turn_id,
                                                                progress.seq);
         xSemaphoreGive(mutex_);
@@ -1623,8 +1557,8 @@ void RodakRealtimeVoiceTransport::HandleTextFrame(const char* data,
         // Dropped without an error (contract section 6.2): no caption was requested, another
         // epoch, an old captionSeq or a frame range that overlaps the previous caption.
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        const bool accepted = !closing_ && connection_generation_ == generation &&
-                              caption_requested_ && inbound_output_active_ &&
+        const bool accepted = !cleanup_.closing && connection_generation_ == generation &&
+                              caption_requested_ && session_gate_.output_active() &&
                               session_gate_.AcceptCaption(generation, caption);
         xSemaphoreGive(mutex_);
         if (!accepted) {
@@ -1655,7 +1589,7 @@ void RodakRealtimeVoiceTransport::HandleTextFrame(const char* data,
         VoiceInboundEvent inbound;
         std::string mcp_error;
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        const bool accepted = !closing_ && connection_generation_ == generation &&
+        const bool accepted = !cleanup_.closing && connection_generation_ == generation &&
             ParseRealtimeVoiceMcpInbound(root, generation, session_gate_, inbound, mcp_error);
         xSemaphoreGive(mutex_);
         if (!accepted) {
@@ -1696,15 +1630,13 @@ void RodakRealtimeVoiceTransport::HandleTextFrame(const char* data,
             server_error.retryable, generation, VoiceTransportFailureOrigin::kInbound,
             &report_failure);
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        if (closing_ || connection_generation_ != generation) {
+        if (cleanup_.closing || connection_generation_ != generation) {
             xSemaphoreGive(mutex_);
             cJSON_Delete(root);
             return;
         }
         channel_open_ = false;
         session_id_.clear();
-        inbound_playback_epoch_ = 0;
-        inbound_output_active_ = false;
         session_gate_.Clear();
         xSemaphoreGive(mutex_);
         if (!report_failure) {
@@ -1729,12 +1661,12 @@ void RodakRealtimeVoiceTransport::HandleBinaryFrame(const uint8_t* data,
     uint32_t playback_epoch = 0;
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        if (closing_ || connection_generation_ != generation || session_id_.empty() ||
-            !inbound_output_active_ || !session_gate_.Matches(generation, session_id_)) {
+        if (cleanup_.closing || connection_generation_ != generation || session_id_.empty() ||
+            !session_gate_.output_active() || !session_gate_.Matches(generation, session_id_)) {
             xSemaphoreGive(mutex_);
             return;
         }
-        playback_epoch = inbound_playback_epoch_;
+        playback_epoch = session_gate_.playback_epoch();
         packet.sample_rate = server_sample_rate_;
         packet.frame_duration_ms = server_frame_duration_ms_;
         xSemaphoreGive(mutex_);
@@ -1754,20 +1686,16 @@ void RodakRealtimeVoiceTransport::HandleBinaryFrame(const uint8_t* data,
     const uint32_t sequence = frame.sequence;
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        if (closing_ || connection_generation_ != generation || session_id_.empty() ||
+        if (cleanup_.closing || connection_generation_ != generation || session_id_.empty() ||
             !session_gate_.AcceptAudio(generation, sequence)) {
             xSemaphoreGive(mutex_);
             SetError("Invalid realtime voice audio sequence", generation);
             return;
         }
-        inbound_audio_sequence_ = session_gate_.audio_sequence();
         xSemaphoreGive(mutex_);
-    } else {
-        if (sequence == 0 || sequence <= inbound_audio_sequence_) {
-            SetError("Invalid realtime voice audio sequence", generation);
-            return;
-        }
-        inbound_audio_sequence_ = sequence;
+    } else if (!session_gate_.AcceptAudio(generation, sequence)) {
+        SetError("Invalid realtime voice audio sequence", generation);
+        return;
     }
     packet.timestamp_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
     packet.payload.assign(frame.payload, frame.payload + frame.payload_size);
@@ -1784,135 +1712,45 @@ void RodakRealtimeVoiceTransport::HandleBinaryFrame(const uint8_t* data,
 
 void RodakRealtimeVoiceTransport::ParseSessionReady(const std::string& payload,
                                                      uint32_t generation) {
-    cJSON* root = cJSON_Parse(payload.c_str());
-    if (root == nullptr) {
-        SetError("Invalid realtime voice session.ready event", generation);
+    RealtimeVoiceSessionReady ready;
+    const char* error = nullptr;
+    if (!ParseRealtimeVoiceSessionReady(payload, generation, config_.realtime_voice_vad_strategies,
+                                        ready, error)) {
+        SetError(error, generation);
         xEventGroupSetBits(events_, kErrorBit);
         return;
     }
-
-    cJSON* event = cJSON_GetObjectItemCaseSensitive(root, "event");
-    cJSON* protocol = cJSON_GetObjectItemCaseSensitive(root, "protocol");
-    cJSON* protocol_version = cJSON_GetObjectItemCaseSensitive(root, "protocolVersion");
-    cJSON* generation_value = cJSON_GetObjectItemCaseSensitive(root, "generation");
-    cJSON* transport = cJSON_GetObjectItemCaseSensitive(root, "transport");
-    cJSON* vad_strategy = cJSON_GetObjectItemCaseSensitive(root, "vadStrategy");
-    if (!cJSON_IsString(event) ||
-        std::strcmp(event->valuestring, kRealtimeVoiceEventSessionReady) != 0 ||
-        !cJSON_IsString(protocol) ||
-        std::strcmp(protocol->valuestring, kRodakRealtimeVoiceProtocol) != 0 ||
-        !cJSON_IsNumber(protocol_version) ||
-        protocol_version->valuedouble != kRodakRealtimeVoiceProtocolVersion ||
-        !cJSON_IsNumber(generation_value) || generation == 0 ||
-        generation_value->valuedouble != static_cast<double>(generation) ||
-        !cJSON_IsString(transport) ||
-        std::strcmp(transport->valuestring, kRealtimeVoiceTransportWebSocket) != 0) {
-        cJSON_Delete(root);
-        SetError("Unsupported realtime voice session.ready event", generation);
-        xEventGroupSetBits(events_, kErrorBit);
-        return;
-    }
-
-    const bool valid_vad_strategy =
-        vad_strategy == nullptr ||
-        (cJSON_IsString(vad_strategy) && vad_strategy->valuestring != nullptr &&
-         IsRealtimeVoiceVadStrategy(vad_strategy->valuestring));
-    if (!valid_vad_strategy) {
-        cJSON_Delete(root);
-        SetError("Invalid realtime voice VAD strategy", generation);
-        xEventGroupSetBits(events_, kErrorBit);
-        return;
-    }
-
-    cJSON* session_id = cJSON_GetObjectItem(root, "sessionId");
-    cJSON* downlink = cJSON_GetObjectItem(root, "downlink");
-    cJSON* format = cJSON_IsObject(downlink)
-                        ? cJSON_GetObjectItem(downlink, "codec")
-                        : nullptr;
-    cJSON* channels = cJSON_IsObject(downlink)
-                          ? cJSON_GetObjectItem(downlink, "channels")
-                          : nullptr;
-    cJSON* sample_rate = cJSON_IsObject(downlink)
-                             ? cJSON_GetObjectItem(downlink, "sampleRateHz")
-                             : nullptr;
-    cJSON* frame_duration = cJSON_IsObject(downlink)
-                                ? cJSON_GetObjectItem(downlink, "frameDurationMs")
-                                : nullptr;
-
-    const bool valid_session = cJSON_IsString(session_id) &&
-                               session_id->valuestring != nullptr &&
-                               session_id->valuestring[0] != '\0';
-    const bool valid_format = cJSON_IsString(format) &&
-                              std::strcmp(format->valuestring, "opus") == 0;
-    const bool valid_channels = cJSON_IsNumber(channels) && channels->valuedouble == 1;
-    const int negotiated_sample_rate = cJSON_IsNumber(sample_rate) &&
-                                               sample_rate->valuedouble ==
-                                                   static_cast<double>(sample_rate->valueint)
-                                           ? sample_rate->valueint
-                                           : 0;
-    const int negotiated_frame_duration = cJSON_IsNumber(frame_duration) &&
-                                                  frame_duration->valuedouble ==
-                                                      static_cast<double>(frame_duration->valueint)
-                                              ? frame_duration->valueint
-                                              : 0;
-    if (!valid_session || !valid_format || !valid_channels ||
-        (negotiated_sample_rate != 8000 && negotiated_sample_rate != 12000 &&
-         negotiated_sample_rate != 16000 && negotiated_sample_rate != 24000 &&
-         negotiated_sample_rate != 48000) ||
-        !IsSupportedRealtimeVoiceFrameDuration(negotiated_frame_duration)) {
-        cJSON_Delete(root);
-        SetError("Invalid realtime voice session.ready parameters", generation);
-        xEventGroupSetBits(events_, kErrorBit);
-        return;
-    }
-
-    const std::string negotiated_session_id = session_id->valuestring;
-    const std::string negotiated_vad_strategy =
-        vad_strategy != nullptr ? vad_strategy->valuestring : kRealtimeVoiceVadServerAuthoritative;
-    if (!config_.realtime_voice_vad_strategies.empty() &&
-        std::find(config_.realtime_voice_vad_strategies.begin(),
-                  config_.realtime_voice_vad_strategies.end(), negotiated_vad_strategy) ==
-            config_.realtime_voice_vad_strategies.end()) {
-        cJSON_Delete(root);
-        SetError("Server selected an unsupported realtime voice VAD strategy", generation);
-        xEventGroupSetBits(events_, kErrorBit);
-        return;
-    }
-    cJSON_Delete(root);
 
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        if (closing_ || client_ == nullptr || connection_generation_ != generation) {
+        if (cleanup_.closing || client_ == nullptr || connection_generation_ != generation) {
             xSemaphoreGive(mutex_);
             return;
         }
-        if (!session_gate_.Establish(generation, negotiated_session_id)) {
+        if (!session_gate_.Establish(generation, ready.session_id)) {
             xSemaphoreGive(mutex_);
             SetError("Duplicate realtime voice session.ready event", generation);
             xEventGroupSetBits(events_, kErrorBit);
             return;
         }
-        session_id_ = negotiated_session_id;
-        inbound_playback_epoch_ = 0;
-        inbound_output_active_ = false;
-        server_sample_rate_ = negotiated_sample_rate;
-        server_frame_duration_ms_ = negotiated_frame_duration;
-        vad_strategy_ = negotiated_vad_strategy;
+        session_id_ = ready.session_id;
+        server_sample_rate_ = ready.sample_rate_hz;
+        server_frame_duration_ms_ = ready.frame_duration_ms;
+        vad_strategy_ = ready.vad_strategy;
         xSemaphoreGive(mutex_);
     } else {
-        if (!session_gate_.Establish(generation, negotiated_session_id)) {
+        if (!session_gate_.Establish(generation, ready.session_id)) {
             SetError("Duplicate realtime voice session.ready event", generation);
             xEventGroupSetBits(events_, kErrorBit);
             return;
         }
-        session_id_ = negotiated_session_id;
-        server_sample_rate_ = negotiated_sample_rate;
-        server_frame_duration_ms_ = negotiated_frame_duration;
-        vad_strategy_ = negotiated_vad_strategy;
+        session_id_ = ready.session_id;
+        server_sample_rate_ = ready.sample_rate_hz;
+        server_frame_duration_ms_ = ready.frame_duration_ms;
+        vad_strategy_ = ready.vad_strategy;
     }
     ESP_LOGI(TAG, "Realtime voice session ready: session=%s sample_rate=%d frame=%d",
-             negotiated_session_id.c_str(), negotiated_sample_rate,
-             negotiated_frame_duration);
+             ready.session_id.c_str(), ready.sample_rate_hz, ready.frame_duration_ms);
     xEventGroupSetBits(events_, kSessionReadyBit);
 }
 
@@ -1945,7 +1783,7 @@ VoiceTransportFailure RodakRealtimeVoiceTransport::SetFailure(
         };
         if (generation == 0 || resolved_generation == connection_generation_) {
             if (origin != VoiceTransportFailureOrigin::kNone) {
-                accepted = !closing_ && failure_arbiter_.Claim(failure, origin);
+                accepted = !cleanup_.closing && failure_arbiter_.Claim(failure, origin);
             }
             if (!accepted && failure_arbiter_.HasClaim(resolved_generation)) {
                 failure = failure_arbiter_.failure();
@@ -2040,7 +1878,7 @@ bool RodakRealtimeVoiceTransport::IsConnectionCurrent(uint32_t generation) const
         return false;
     }
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool current = connection_generation_ == generation && !closing_;
+    const bool current = connection_generation_ == generation && !cleanup_.closing;
     xSemaphoreGive(mutex_);
     return current;
 }
@@ -2051,7 +1889,7 @@ void RodakRealtimeVoiceTransport::EmitInbound(VoiceInboundEvent&& event,
     VoiceInboundHandler handler;
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        if (!closing_ && generation != 0 && connection_generation_ == generation) {
+        if (!cleanup_.closing && generation != 0 && connection_generation_ == generation) {
             handler = inbound_handler_;
         }
         xSemaphoreGive(mutex_);

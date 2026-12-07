@@ -44,7 +44,8 @@ target_compile_definitions(prepare_transport_test PRIVATE RODAKOS_RELEASE_TESTS=
 # Keep the OFF specimen free of sanitizer file-path registration strings.
 target_compile_options(prepare_transport_off PRIVATE -fno-sanitize=all)
 
-add_executable(voice_prepare_priority_transport_tests transport_test.cc frame_assembler_test.cc sdk_runtime.cc
+add_executable(voice_prepare_priority_transport_tests transport_test.cc frame_assembler_test.cc
+    transport_state_test.cc sdk_runtime.cc
     "${ROOT}/tests/app_model/test_main.cc"
     "${MAIN}/phone_os/voice_prepare_priority_observer.cc"
     "${MAIN}/phone_os/realtime_voice_frame_assembler.cc"
