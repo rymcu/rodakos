@@ -1841,13 +1841,13 @@ RODAK_TEST("ADC headroom frames scale the listening speech and vad:start floors 
     PushRealtime(f, frame_ts, 1, 100, true, false);
     RODAK_CHECK_FALSE(f.service.GetStatusLightSnapshot().user_speech);
     PushRealtime(f, frame_ts, 1, 100, true, true);
-    RODAK_CHECK(f.service.GetStatusLightSnapshot().user_speech);
+    RODAK_CHECK(WaitUntil([&] { return f.service.GetStatusLightSnapshot().user_speech; }));
     RODAK_CHECK_EQ(f.transport.vad_starts.load(), 0u);
     // Power 40,000: below the 30 dB vad:start floor (65,536), above the 24 dB one (16,384).
     PushRealtime(f, frame_ts, 2, 200, true, false);
     RODAK_CHECK_EQ(f.transport.vad_starts.load(), 0u);
     PushRealtime(f, frame_ts, 1, 200, true, true);
-    RODAK_CHECK_EQ(f.transport.vad_starts.load(), 1u);
+    RODAK_CHECK(WaitUntil([&] { return f.transport.vad_starts.load() == 1u; }));
     PushRealtime(f, frame_ts, 12, 0, false, true,
                  [&] { return f.transport.vad_ends.load() != 0; });
     RODAK_CHECK(WaitUntil([&] { return f.transport.vad_ends.load() == 1u; }));

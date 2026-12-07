@@ -1214,6 +1214,7 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
                     adc_headroom_non_playback_since_us_ = now_us;
                 }
                 use_adc_headroom =
+                    now_us >= adc_headroom_non_playback_since_us_ &&
                     now_us - adc_headroom_non_playback_since_us_ < kAdcHeadroomMaxSpeechHoldUs;
             }
             if (!use_adc_headroom) {
