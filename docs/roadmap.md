@@ -1,6 +1,6 @@
 # RodakOS Roadmap
 
-Updated 2026-12-05. This page lists the current baseline and the open work.
+Updated 2026-12-07. This page lists the current baseline and the open work.
 [OTA release readiness](ota-release-readiness.md) and the feature documents linked below keep
 the dated candidate evidence (packages, hashes, serial windows). The
 [documentation archive](archive/README.md) keeps earlier versions of this page.
@@ -112,8 +112,8 @@ gates are local tests, local builds, package verification and recorded device wi
   while routing `RefreshCloudConfig()` to the `app_main` stack (`tests/ota_security`
   `ota_report_service`). No hardware run is recorded for these refactors; existing device gates
   remain open.
-- **Wave 4 lifecycle, lock and dependency hardening** (implemented and host-verified, integrated
-  at `63f4507d`): `espressif/cjson` 1.7.19~2 is built through a checked overlay that removes the
+- **Wave 4 lifecycle, lock and dependency hardening** (implemented and host-verified; cold boot,
+  preserved-NVS Wi-Fi and MQTT connection hardware-verified on `COM6`, [#86](https://github.com/rymcu/rodakos/pull/86)): `espressif/cjson` 1.7.19~2 is built through a checked overlay that removes the
   `global_error` write from every `cJSON_Parse*` call
   ([dependency maintenance](dependency-maintenance.md#cjson-parse-error-overlay)); MQTT Host
   fixtures carry per-case lock identity under TSan; `WebRtcCameraService` publishes its terminal
@@ -123,8 +123,10 @@ gates are local tests, local builds, package verification and recorded device wi
   plain `std::mutex`; `VoiceAssistantService` splits its inbound queue and status light into
   single-lock value types. `SystemWorkQueue` stays out of the production build. Production DIRAM
   is 170,045 B (16 B below the baseline), with no added `pthread_mutex_init` or `__cxa_atexit`.
-  No hardware run is recorded; the cold-boot, MQTT, Camera, slow-SD, voice-light and OTA/NVS
-  device gates remain open.
+  A 2026-12-07 incremental flash of package `20261207-103021` on `COM6` passed Recovery handoff,
+  boot health, local OTA confirmation, preserved-NVS Wi-Fi and `UnifiedMqtt` online health
+  ([OTA release readiness](ota-release-readiness.md)); interactive Camera, slow-SD, voice-light
+  and OTA device gates remain open.
 
 ## Open work
 

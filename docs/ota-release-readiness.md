@@ -4447,3 +4447,28 @@ Camera 期间内部堆碎片化，这块恰好落在 8 KiB 段中间；先用语
   `mbedtls/port/aes`、`mbedtls/port/include`、`soc/esp32s3/include/soc`，宿主依赖缺 `esp-sr` 与
   `esp_sccb_intf`；另外负对照用 `git show <commit>:<path>` 取冻结基线，浅检出没有这些提交，
   所以 rodakos 改为完整历史检出。GitHub Actions 运行 38512980288 全部通过，是 10-07 之后第一次。
+
+## 2026-12-07 Wave 4 增量刷写与冷启动/MQTT 在线验证（COM6）
+
+**构建与签名包。** 源码 `204e707c`（合入 `main` 为 `b59d6a8`，#86），生产配置（`RODAKOS_RELEASE_TESTS=OFF`、
+`RODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF`），开发密钥签名包 `build/packages/ota/20261207-103021`
+（`ota-20261207-wave4`，`v0.1.7`），复用已验证不可变 Recovery 基线 `20261206-082506`。
+主应用 `rodakos.bin` 7,604,544 B（SHA-256 `2db9d01b0d2fe9fc356bb6ac5b3b5ff1395e85d8e8dd5bbc2a0e2377d07bdf52`，
+`ota_0` 余量 46%），合并镜像 SHA-256 `2f007801a496539dfa08b9f0ff17c841fa96e9aedc2f15a31b280f9f722e8dc2`，
+静态 `DIRAM` 170,045 B。
+
+**设备窗口（ESP32-S3 BigSmart，`COM6`，MAC `28:84:85:a4:eb:a0`）。**
+
+- 只读校验（`-VerifyOnly`）：Bootloader（`0x0`）、分区表（`0x8000`）与不可变 Recovery（`0x20000`）摘要全部匹配。
+- 保留 NVS 增量刷写（`otadata` + `ota_0`）与首次启动：Recovery 信任锚点校验并移交主系统，完整命中启动健康序列
+  （`HomeApp` 15 App / 2 页、`VoiceWakeService` 监听在线、`OtaUpdate: Local boot confirmation complete`、
+  `RodakOS started successfully`、`BootAnimation` 2,555 ms 结束并恢复输入），自动读取既有 NVS 凭据连上 Wi-Fi。
+- 无复位被动观测至开机 39.6 s：`UnifiedMqtt` 在线（`connected=1`、`telemetry_queued=1`、`stack_min_free=3660`），
+  `InputRouter` 触摸轮询 `ret=ESP_OK errors=0`，主任务健康（`stack_min_free=4788`、`internal_free=48831`、
+  `internal_largest=14336`、`dma_free=41079`、`psram_free=2124140`），零错误/崩溃/重启。
+
+串口 SHA-256：`first-boot-20261207-104908.log` `1e3cfb1f…`、`runtime-observe-20261207-105032.log` `462059e1…`。
+设备当前运行生产包 `20261207-103021`（dev 签名）。
+
+仍开放：Wave 4 交互压测（Camera/Display WebRTC 连续启停与切 epoch、慢 SD / 热插拔反复进出 Files & SystemInfo、
+语音打断与灯光并发）、8 小时浸泡、生产迁移与生产签名 OTA、真实断电。发布继续 **NO_GO**。
