@@ -1,12 +1,15 @@
 """Compile original task/abort/stop bodies from the verified production overlay and upstream."""
 
 import argparse
+import importlib
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from prepare_websocket_redirect_patch import prepare, read_lf, require, write_if_changed
+patch_tool = importlib.import_module("prepare_websocket_redirect_patch")
+prepare, read_lf, require, write_if_changed = (
+    patch_tool.prepare, patch_tool.read_lf, patch_tool.require, patch_tool.write_if_changed)
 
 
 def between(source: str, first: str, following: str) -> str:

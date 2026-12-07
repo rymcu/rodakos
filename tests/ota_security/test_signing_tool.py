@@ -1,6 +1,5 @@
 import copy
 import hashlib
-import json
 from pathlib import Path
 import sys
 import tempfile
@@ -34,7 +33,8 @@ class SigningTests(unittest.TestCase):
         for field, value in (("taskNo", "other"), ("version", "v3"), ("fileSize", 4),
                              ("checksumValue", "a" * 64)):
             with self.subTest(field=field), self.assertRaises(InvalidSignature):
-                m = copy.copy(self.manifest); m[field] = value
+                m = copy.copy(self.manifest)
+                m[field] = value
                 ota.verify(m, self.key.public_key())
 
     def test_missing_bad_manifest(self):
@@ -43,7 +43,8 @@ class SigningTests(unittest.TestCase):
                              ("signatureValue", ""), ("signatureType", "none"),
                              ("taskNo", "a\nb"), ("version", "\x00"), ("checksumValue", "G" * 64)):
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
-                m = copy.copy(self.manifest); m[field] = value
+                m = copy.copy(self.manifest)
+                m[field] = value
                 ota.verify(m, self.key.public_key())
 
     def test_image_tamper_and_truncation(self):

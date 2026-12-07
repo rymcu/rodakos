@@ -34,7 +34,7 @@ jobs:
             ca-certificates git build-essential cmake ninja-build libmbedtls-dev \
             python3 python3-venv python3-cryptography zstd
           python3 -m venv --system-site-packages /opt/rodakos-host-python
-          /opt/rodakos-host-python/bin/python -m pip install idf-component-manager==3.0.3
+          /opt/rodakos-host-python/bin/python -m pip install idf-component-manager==3.0.3 ruff==0.15.12
           echo '/opt/rodakos-host-python/bin' >> "$GITHUB_PATH"
 
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -111,6 +111,7 @@ jobs:
             c++ --version
             python3 --version
             python3 -m pip freeze
+            ruff --version
             dpkg-query -W libmbedtls-dev python3-cryptography
             sha256sum dependencies.lock main/idf_component.yml
           } | tee "$RODAKOS_CHECKS/identities.log"

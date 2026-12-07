@@ -339,20 +339,28 @@ RELOCATION RECORDS FOR [.text.jpeg_enc_open]:
                          "global-flag", "dynamic-tls", "bad-bounds", "outside-tls", "not-tls-section"):
             with self.subTest(mutation=mutation):
                 elf, edges = self.scope_fixture()
-                if mutation == "wrong-caller": edges[0]["caller"] = "CameraService"
-                elif mutation == "partial-name": edges[2]["caller"] = "_ZN7rodakos13CameraService12StartPreviewEv"
+                if mutation == "wrong-caller":
+                    edges[0]["caller"] = "CameraService"
+                elif mutation == "partial-name":
+                    edges[2]["caller"] = "_ZN7rodakos13CameraService12StartPreviewEv"
                 elif mutation == "extra-caller":
                     edges.append({"caller": "_ZN7rodakos9PhotosApp6UpdateEv", "address": 0x7400, "target": 0x6000})
-                elif mutation == "missing-exit": edges.pop()
-                elif mutation == "missing-caller": edges = edges[:4]
-                elif mutation == "global-flag": elf.symbols["g_screen_jpeg_scope_active"]["type"] = 1
+                elif mutation == "missing-exit":
+                    edges.pop()
+                elif mutation == "missing-caller":
+                    edges = edges[:4]
+                elif mutation == "global-flag":
+                    elf.symbols["g_screen_jpeg_scope_active"]["type"] = 1
                 elif mutation == "dynamic-tls":
                     elf.symbols["__emutls_get_address"] = {"address": 0x8000}
                     elf.symbols["innocent_alias"] = {"address": 0x8000}
                     edges.append({"caller": "__wrap_jpeg_calloc", "address": 0x2004, "target": 0x8000})
-                elif mutation == "bad-bounds": elf.symbols["_thread_local_data_end"]["address"] += 16
-                elif mutation == "outside-tls": elf.symbols["g_screen_jpeg_scope_active"]["address"] = 8
-                elif mutation == "not-tls-section": elf.sections[1]["flags"] = 3
+                elif mutation == "bad-bounds":
+                    elf.symbols["_thread_local_data_end"]["address"] += 16
+                elif mutation == "outside-tls":
+                    elf.symbols["g_screen_jpeg_scope_active"]["address"] = 8
+                elif mutation == "not-tls-section":
+                    elf.sections[1]["flags"] = 3
                 with self.assertRaises(ValueError):
                     check.verify_scope(elf, edges)
 
@@ -387,13 +395,20 @@ RELOCATION RECORDS FOR [.text.jpeg_enc_open]:
                 root = Path(directory)
                 component, pins = self.fixture_identity(root)
                 target, idf = "esp32s3", "6.0.2"
-                if mutation == "target": target = "esp32p4"
-                elif mutation == "idf": idf = "6.0.3"
-                elif mutation == "archive": (component / "lib/esp32s3/libesp_new_jpeg.a").write_bytes(b"drift")
-                elif mutation == "header": (component / "include/esp_jpeg_common.h").write_bytes(b"drift")
-                elif mutation == "manifest": (root / "main/idf_component.yml").write_text('  espressif/esp_new_jpeg: "0.6.2"\n')
-                elif mutation == "lock": (root / "dependencies.lock").write_text('dependencies: {}\n')
-                elif mutation == "sdkconfig": (root / "sdkconfig").write_text('CONFIG_IDF_TARGET="esp32p4"\n')
+                if mutation == "target":
+                    target = "esp32p4"
+                elif mutation == "idf":
+                    idf = "6.0.3"
+                elif mutation == "archive":
+                    (component / "lib/esp32s3/libesp_new_jpeg.a").write_bytes(b"drift")
+                elif mutation == "header":
+                    (component / "include/esp_jpeg_common.h").write_bytes(b"drift")
+                elif mutation == "manifest":
+                    (root / "main/idf_component.yml").write_text('  espressif/esp_new_jpeg: "0.6.2"\n')
+                elif mutation == "lock":
+                    (root / "dependencies.lock").write_text('dependencies: {}\n')
+                elif mutation == "sdkconfig":
+                    (root / "sdkconfig").write_text('CONFIG_IDF_TARGET="esp32p4"\n')
                 else:
                     with (root / "sdkconfig").open("a") as config:
                         config.write('CONFIG_HEAP_ABORT_WHEN_ALLOCATION_FAILS=y\n')
