@@ -165,6 +165,10 @@ loss, acoustics or resource exhaustion.
 - Swipe unlock stays a privacy cover until the firmware has PIN, encrypted storage, Secure Boot
   and Flash Encryption policies.
 - Consider Board Manager IMU metadata only when Board Manager has a first-class device type for it.
+- Expand the Smart app from local board-light control to household-wide Rodak "My Home" device
+  display and capability-driven control over pinned HTTPS without adding a second internal-SRAM
+  sync stack. See [Smart Home design](smart-home-design.md) and
+  [#84](https://github.com/rymcu/rodakos/issues/84).
 
 ## Maintenance rules
 
