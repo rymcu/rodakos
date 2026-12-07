@@ -78,7 +78,7 @@ release runner 未包含该 suite；带有受控 WebSocket 修补及测试入口
 分区结果也不等于物理闪存掉电验收。下面的历史统计不包含此新增 suite。
 
 Python 代码由根目录 [`ruff.toml`](../ruff.toml) 统一检查：仅用 `extend-exclude` 隔离
-vendored、生成及 CI 检出目录，没有全局 `ignore`，也没有新增 `# noqa`。`tools/run_release_host_checks.sh`
+vendored、生成及 CI 检出目录，没有全局 `ignore`，也没有新增 `# noqa`。
 `tools/run_release_host_checks.sh` 运行 `ruff check --config ruff.toml .` 作为强门禁，失败即中止；
 `host-checks.yml` 安装锁定的 `ruff==0.15.12` 并调用该 runner。这是静态检查，不代表任何设备行为。
 

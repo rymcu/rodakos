@@ -127,19 +127,23 @@ gates are local tests, local builds, package verification and recorded device wi
   boot health, local OTA confirmation, preserved-NVS Wi-Fi and `UnifiedMqtt` online health
   ([OTA release readiness](ota-release-readiness.md)); interactive Camera, slow-SD, voice-light
   and OTA device gates remain open.
-- **Wave 5 architecture governance** (implemented and host-verified; software, Host and ESP-IDF
-  6.0.2 static build only, no flash and no hardware acceptance; `b7b41f3d` to `eaa01181`): a
-  root `ruff.toml` (exclude boundary only, no global `ignore`, no new `# noqa`) clears 51
-  diagnostics in 19 Python files and gates `tools/run_release_host_checks.sh` and the host-checks
-  workflow with `ruff==0.15.12`
+- **Wave 5 architecture governance** (implemented and host-verified; cold boot, preserved-NVS
+  Wi-Fi/MQTT and a 12-turn live voice dialogue/barge-in window hardware-verified on `COM6`;
+  `b7b41f3d` to `76f55d48`): a root `ruff.toml` (exclude boundary only, no global `ignore`, no new
+  `# noqa`) clears 51 diagnostics in 19 Python files and gates `tools/run_release_host_checks.sh`
+  and the host-checks workflow with `ruff==0.15.12`
   ([host CI](host-ci.md)). `VoiceAssistantService` splits three header-only value collaborators,
   and `UnifiedMqttService` splits two lock-free ones. `RodakRealtimeVoiceTransport` folds
   `frame_mutex_` into its leaf lock (four to three semaphores)
   ([architecture](architecture.md#service-notes)). A display ACK test race is fixed in test code
   only. Host runner (scope all) passed with ASan/UBSan, cJSON TSan and 11/11 voice negative
-  controls. The production build is 7,603,040 B (54.47% of `ota_0`), DIRAM 170,045 B (no change
-  from baseline) and `pthread_mutex_init` count 16 (no change). Recovery is 270,544 B. No hardware
-  run is recorded; existing device gates remain open.
+  controls. The production build is 7,603,936 B packaged (`ota_0` 46% free), DIRAM 170,045 B (no
+  change from baseline) and `pthread_mutex_init` count 16 (no change). Recovery is 270,544 B. A
+  2026-12-07 incremental flash of package `20261207-184718` on `COM6` confirmed `+84 B` live
+  internal SRAM headroom and passed 12 live dialogue turns (`1,242` Opus frames,
+  `write_failures=0`, background token renewal) while exposing `-6 dB` analog-headroom barge-in
+  threshold scaling and post-barge-in discarded-turn follow-up re-arming as open voice work
+  ([OTA release readiness](ota-release-readiness.md)); existing device gates remain open.
 
 ## Open work
 
