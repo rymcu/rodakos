@@ -144,20 +144,28 @@ gates are local tests, local builds, package verification and recorded device wi
   `write_failures=0`, background token renewal) while exposing `-6 dB` analog-headroom barge-in
   threshold scaling and post-barge-in discarded-turn follow-up re-arming as open voice work
   ([OTA release readiness](ota-release-readiness.md)); existing device gates remain open.
-- **Wave 6 voice recovery and analog-headroom barge-in** (implemented and host-verified; no
-  hardware run recorded): `UnifiedMqttService` decouples voice-recovery deferral from idle token
-  renewal polling and silently resets after a self-healing reconnect. With the ES7210 `-6 dB`
-  analog-gain backoff, `VoiceBargeInPolicy` applies a `1/4` power conversion, holds the gain for
-  `600 ms` after AFE `VAD_SPEECH` (capped at `15 s`), and carries frame-level `adc_headroom` across
-  the `200 ms` AFE pipeline window while keeping the dual-mic `ResetSession()`.
-  `VoiceAssistantService` consumes `frame.adc_headroom` and, after a `hybrid-fallback` barge-in
-  discards an empty ASR result, restores listening with an `epoch=0` `vad:start/end`. Host runner
-  (scope all) passed `ruff check`, 52 suites under ASan/UBSan/LSan, cJSON TSan, 11/11 voice
-  negative controls, UI glyphs, 8 Python unittest groups (161/161) and 5/5 JPEG negative controls.
-  The ESP-IDF 6.0.2 static build of all three artifacts gives a production-OFF package of
-  7,603,760 B (`ota_0` 45.5% free), resident DIRAM 170,045 B (`+0 B`), `main.cc`
-  `pthread_mutex_init` count 16 and Recovery 270,544 B. No hardware flash or acoustic validation was
-  performed (no hardware run recorded); existing device and acoustic gates remain open.
+- **Wave 6 voice recovery and analog-headroom barge-in** (implemented and host-verified; cold boot,
+  preserved-NVS Wi-Fi/MQTT, automated multi-turn/barge-in/live-mic voice runs and bounded Camera
+  smoke observed on `COM6`; `da1b632b` to `781b6d35`): `UnifiedMqttService` decouples
+  voice-recovery deferral from idle token renewal polling and silently resets after a self-healing
+  reconnect. With the ES7210 `-6 dB` analog-gain backoff, `VoiceBargeInPolicy` applies a `1/4`
+  power conversion, while `VoiceAudioFrontend` holds the gain for `600 ms` after AFE `VAD_SPEECH`
+  (capped at `15 s`), carries frame-level `adc_headroom` across the `200 ms` AFE pipeline window,
+  and keeps the dual-mic `ResetSession()`. `VoiceAssistantService` consumes `frame.adc_headroom`
+  and, after a `hybrid-fallback` barge-in discards an empty ASR result, restores listening with an
+  `epoch=0` `vad:start/end`. Host runner (scope all) passed `ruff check`, 52 suites under
+  ASan/UBSan/LSan, cJSON TSan, 11/11 voice negative controls, UI glyphs, 8 Python unittest groups
+  (161/161) and 5/5 JPEG negative controls. The ESP-IDF 6.0.2 static build of all three artifacts
+  gives `7,603,776 B` unbundled (`7,604,672 B` packaged `20261208-071326`, `ota_0` 46% free),
+  resident DIRAM `170,045 B` (`+0 B`), `main.cc` `pthread_mutex_init` count 16 and Recovery
+  `270,544 B`. A 2026-12-08 unattended `COM6` run on `20261208-071326` passed Recovery handoff,
+  first boot, 3-turn follow-up (`324` frames), 2x consecutive barge-in (`173` frames), and live
+  physical-mic playback (`204` frames, 0 false triggers) with `write_failures=0` and zero false
+  MQTT recovery deferral logs across 8 sessions, while Camera smoke observed clean `STREAMOFF`
+  teardown and zero heap drift alongside pre-existing DVP `VS-ISR OVF` and post-voice supervisor
+  stack watermark (`3,812 B`) notes ([OTA release readiness](ota-release-readiness.md)); high-volume
+  (`>= 80`) `24 dB` acoustic barge-in, live server empty-ASR discard, and existing release gates
+  remain open.
 
 ## Open work
 

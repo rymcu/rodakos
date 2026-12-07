@@ -4504,3 +4504,47 @@ Camera 期间内部堆碎片化，这块恰好落在 8 KiB 段中间；先用语
 
 仍开放：上述 24 dB 模拟避让打断门限与打断空识别续听缺口、Camera/Display WebRTC 交互压测、慢 SD / 热插拔、
 8 小时浸泡、生产迁移与生产签名 OTA、真实断电。发布继续 **NO_GO**。
+
+## 2026-12-08 Wave 6 无人值守真机语音与相机冒烟验证（COM6）
+
+**构建与签名包。** 源码 `781b6d35`，生产配置（`RODAKOS_RELEASE_TESTS=OFF`、
+`RODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF`），开发密钥签名包 `build/packages/ota/20261208-071326`
+（`ota-20261208-wave6`，`v0.1.7`），复用已验证不可变 Recovery 基线 `20261206-082506`。
+主应用 `rodakos.bin` 7,604,672 B（SHA-256 `56b4fabbc11eb96b35b60209bc00847ff02b7c175e49257a40e48c9c129e5abd`，
+`ota_0` 余量 46%），合并镜像 SHA-256 `a9af40bd9ec4206891f26e7f703eb8ab6ab34e7b2b1a9315cecc93b0edb8b726`，
+静态 `DIRAM` 170,045 B（`+0 B`），`main.cc` `pthread_mutex_init` 16（`+0`）。
+
+**设备窗口（ESP32-S3 BigSmart，`COM6`，MAC `28:84:85:a4:eb:a0`，全自动串口注入与观测）。**
+
+- 只读校验（`-VerifyOnly`）、保留 NVS 增量刷写（`otadata` + `ota_0`）与首次启动门禁：Bootloader（`0x0`）、
+  分区表（`0x8000`）与不可变 Recovery（`0x20000`）摘要全匹配；Recovery 信任锚点校验并移交主系统，
+  `capture_first_boot.py` 全部 10 项标记通过（`HomeApp` 15 App / 2 页、`VoiceWakeService` 启动期
+  `internal_free=56,987 B` / `internal_largest=30,720 B`、`OtaUpdate: Local boot confirmation complete`、
+  `RodakOS started successfully`），自动读取既有 NVS 凭据连上 Wi-Fi（`192.168.88.14`）且 `UnifiedMqtt connected=1`。
+- 自动化语音验证矩阵（`volume=60`，`run_serial_voice_test.py` 及复合语料脚本）：
+  - **V1 同会话 3 轮多轮追问**（`--turns 3`）：`session_gate_passed: True`，3/3 轮完成（`324` 帧 Opus、
+    `write_failures=0`），收尾 `internal_free=50,267 B`；
+  - **V2 同会话 2 次连续打断**（`--barge-in --interruptions 2`）：`session_gate_passed: True`，2/2 次连续
+    `AFE VAD confirmed` / `TTS interrupted` / `VAD end sent` 后完整接续第 3 轮回复（`173` 帧 Opus、
+    `write_failures=0`），收尾 `internal_free=51,015 B`；
+  - **V3 物理实麦放音防误打断**（`--live-mic-playback`）：`session_gate_passed: True`，完整播放 `204` 帧 Opus
+    （`12.24 s`，`write_failures=0`），`vad_speech_ms=2,760 ms` 全部被门限拦截（`quiet=2,700` + `echo=60`），
+    **0 次误打断**；
+  - **6A MQTT 零误报闭环**：横跨本次全部 8 次实机语音会话（`focus_token=1..9`），健康在线 MQTT 的
+    `MQTT recovery deferred` 与 `resuming pending MQTT recovery` 误导日志均为 **0 次**。
+  - **V4 倒放语料复合测试**：全程 3 轮回复（`playback_epoch=1 -> 2 -> 3`）无错误、零泄漏；但云端 ASR 将 600 ms
+    倒放片段也识别为有效轮次，未命中真实服务端空识别丢弃分支（`6C` 仍以 Host ASan/TSan 回归为直接证据）。
+- 自动化 Camera 冒烟（`run_serial_camera_smoke.py`）：8 轮语音后首轮及纯净冷启双轮共 3 次 Camera 开关均在
+  `570–650 ms` 提交首帧并在 `~250 ms` 命中全部 6 项 `STREAMOFF` 关闭标记，`VoiceWakeService` 恢复 `listening=1`，
+  `internal_heap_median_drop=0.0 B`。采集器诚实标记 `no-go`，原因均为非 Wave 6 引入的既有观察项：① 多轮语音会话后
+  `VoiceWakeService` 历史栈最低水位 `3,812 B`（纯净冷启 Camera 双轮期间保持 `4,408 B >= 4,096 B`）；② 纯净冷启第 2 轮开相机时出现
+  ESP32-S3 DVP 既有 `E:VS-ISR OVF / E:RX:153600-3072` 溢出日志。
+
+归档串口 SHA-256（`build/logs/wave6-20261208/`）：`first-boot-20261208-072647.log` `780640125499…`、
+`w6-flash-20261208.log` `c45ae637bf04…`、`w6-voice-v1-turns3.log` `da595a590c05…`、
+`w6-voice-v2-bargein2-rerun.log` `ad9582f7ad4e…`、`w6-voice-v3-livemic-rerun.log` `5efa63f359f6…`、
+`w6-voice-v4-rev.log` `c74ae15d15e8…`、`w6-camera-smoke-20261208/serial.log` `da7a4a9607db…`、
+`w6-camera-smoke-clean-20261208/serial.log` `7099d0fe94fe…`。设备当前运行生产包 `20261208-071326`（dev 签名）。
+
+仍开放：高音量（`volume >= 80`）`24 dB` 模拟增益避让物理声学打断实测、真实服务端空识别丢弃分支实测、
+Camera DVP `VS-ISR OVF` 与语音后 `supervisor_stack_min_free` 栈水位核算、8 小时浸泡、生产迁移与生产签名 OTA、真实断电。发布继续 **NO_GO**。
