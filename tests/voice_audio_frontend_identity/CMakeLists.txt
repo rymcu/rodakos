@@ -74,7 +74,10 @@ if(NOT RODAK_FRONTEND_NEGATIVE_CHILD)
     # Frozen negative-control frontends predate the wake evaluation and announce work APIs.
     target_sources(rodakos_voice_audio_frontend_identity_tests PRIVATE
         wake_evaluation_test.cc
-        announce_work_test.cc)
+        announce_work_test.cc
+        adc_headroom_test.cc)
+    # Drives the private gain-selection steps directly with the controlled host clock.
+    set_source_files_properties(adc_headroom_test.cc PROPERTIES COMPILE_OPTIONS "-fno-access-control")
 endif()
 if(RODAK_FRONTEND_OBSERVATION_TESTS)
     target_sources(rodakos_voice_audio_frontend_identity_tests PRIVATE afe_observation_test.cc)

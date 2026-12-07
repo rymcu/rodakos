@@ -120,6 +120,7 @@ private:
                                     bool vad_valid, bool vad_speech);
     void SelectMainMicrophone(const std::vector<int16_t>& input, std::vector<int16_t>& output);
     void RecordConversationInputPowerLocked(const std::vector<int16_t>& samples, int64_t read_end_us);
+    void ResetAdcHeadroomLocked();
     size_t ResolveReadSamples(Mode mode) const;
     void SetErrorLocked(const char* error);
 
@@ -169,6 +170,14 @@ private:
     VoiceIdentityConfig wake_identity_ = DefaultVoiceIdentityConfig();
     VoiceMicSelector mic_selector_;
     VoiceInputPowerHistory conversation_input_power_;
+    // Conversation input gain state. Explicit valid flags keep a zero timestamp meaningful.
+    bool adc_headroom_active_ = false;
+    bool adc_headroom_speech_hold_active_ = false;
+    int64_t adc_headroom_speech_hold_until_us_ = 0;
+    bool adc_headroom_non_playback_started_ = false;
+    int64_t adc_headroom_non_playback_since_us_ = 0;
+    bool adc_headroom_last_read_valid_ = false;
+    int64_t adc_headroom_last_read_us_ = 0;
     const esp_afe_sr_iface_t* afe_iface_ = nullptr;
     esp_afe_sr_data_t* afe_data_ = nullptr;
     TaskHandle_t afe_fetch_task_ = nullptr;

@@ -45,6 +45,14 @@ constexpr uint16_t kBitsPerSample = 16;
 constexpr uint16_t kInputChannelMask = 0;
 constexpr int kInputGain = 30;
 constexpr int kHighPlaybackInputGain = 24;
+// Returning to 30 dB while the user still talks after playback stops raises the input
+// by 6 dB mid-utterance. AFE VAD (after noise suppression) extends the 24 dB hold so
+// steady fan noise cannot latch it; the window matches the 600 ms end-of-speech silence.
+constexpr int64_t kAdcHeadroomSpeechHoldUs = 600 * 1000;
+// Bounds the hold if VAD stays on without playback, so 24 dB cannot persist indefinitely.
+constexpr int64_t kAdcHeadroomMaxSpeechHoldUs = 15 * 1000 * 1000;
+// Same window as VoiceInputPowerHistory: ~140 ms AFE delay plus one 32 ms fetch.
+constexpr int64_t kAdcHeadroomWindowUs = 200 * 1000;
 constexpr int kDetectionDurationMs = 3000;
 // 0.2 is conservative for a quiet near-field lab. The lower threshold is paired
 // with a distinctive command and the existing single-command gate so distant
@@ -273,6 +281,7 @@ void VoiceAudioFrontend::Deinit() {
     wake_frontend_.Stop();
     wake_chunk_buffer_.clear();
     mic_selector_.Reset();
+    ResetAdcHeadroomLocked();
     initialized_ = false;
     xSemaphoreGive(mutex_);
     xSemaphoreGiveRecursive(lifecycle_mutex_);
@@ -511,6 +520,7 @@ bool VoiceAudioFrontend::Start(const VoiceRecorderConfig& config) {
     last_error_.clear();
     mode_ = Mode::kConversation;
     mic_selector_.ResetSession();
+    ResetAdcHeadroomLocked();
     aec_diagnostic_capture_.Begin(generation);
     if (!afe_fetch_stopping_ && afe_fetch_task_ != nullptr) {
         xTaskNotifyGive(afe_fetch_task_);
@@ -539,6 +549,7 @@ void VoiceAudioFrontend::Stop() {
     conversation_assembler_.Reset();
     conversation_input_power_ = {};
     mic_selector_.ResetSession();
+    ResetAdcHeadroomLocked();
     xSemaphoreGive(mutex_);
     StopAfe();
     input_.CloseForOwner(kConversationAudioInputOwner);
@@ -1188,15 +1199,43 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
     using GainProfile = AudioCodecInput::InputGainProfile;
     int mic_gain = kInputGain;
     GainProfile gain_profile = GainProfile::kUniform;
-    if (mode == Mode::kConversation && mic_selector_.needs_adc_headroom()) {
-        mic_gain = kHighPlaybackInputGain;
-        gain_profile = GainProfile::kAecReference0Db;
-    } else if (mode == Mode::kConversation || wake_frontend_.aec_active()) {
+    bool use_adc_headroom = false;
+    if (mode == Mode::kConversation) {
+        use_adc_headroom = mic_selector_.needs_adc_headroom();
+        if (use_adc_headroom) {
+            adc_headroom_non_playback_started_ = false;
+            adc_headroom_non_playback_since_us_ = 0;
+        } else {
+            const int64_t now_us = esp_timer_get_time();
+            if (adc_headroom_active_ && adc_headroom_speech_hold_active_ &&
+                now_us < adc_headroom_speech_hold_until_us_) {
+                if (!adc_headroom_non_playback_started_) {
+                    adc_headroom_non_playback_started_ = true;
+                    adc_headroom_non_playback_since_us_ = now_us;
+                }
+                use_adc_headroom =
+                    now_us - adc_headroom_non_playback_since_us_ < kAdcHeadroomMaxSpeechHoldUs;
+            }
+            if (!use_adc_headroom) {
+                adc_headroom_speech_hold_active_ = false;
+                adc_headroom_speech_hold_until_us_ = 0;
+                adc_headroom_non_playback_started_ = false;
+                adc_headroom_non_playback_since_us_ = 0;
+            }
+        }
+        if (use_adc_headroom) {
+            mic_gain = kHighPlaybackInputGain;
+            gain_profile = GainProfile::kAecReference0Db;
+        } else {
+            gain_profile = GainProfile::kAecReference10Db;
+        }
+    } else if (wake_frontend_.aec_active()) {
         gain_profile = GainProfile::kAecReference10Db;
     }
     const bool opened = input_.OpenForOwner(owner, priority, kSampleRate, kInputChannels,
                                             kBitsPerSample, mic_gain, kInputChannelMask, gain_profile);
     input_open_ = opened;
+    if (mode == Mode::kConversation) adc_headroom_active_ = opened && use_adc_headroom;
     if (opened) {
         last_error_.clear();
     } else {
@@ -1241,6 +1280,7 @@ void VoiceAudioFrontend::CaptureTask() {
                     input_.CloseForOwner(kWakeAudioInputOwner);
                     input_.CloseForOwner(kConversationAudioInputOwner);
                     input_open_ = false;
+                    ResetAdcHeadroomLocked();
                 }
                 idle_iterations = 0;
             }
@@ -1280,6 +1320,7 @@ void VoiceAudioFrontend::CaptureTask() {
             xSemaphoreTake(mutex_, portMAX_DELAY);
             if (mode == Mode::kConversation) {
                 aec_diagnostic_capture_.MarkDiscontinuity(true, generation);
+                adc_headroom_active_ = false;
             }
             input_open_ = false;
             if (mode_ == mode) {
@@ -1302,6 +1343,12 @@ void VoiceAudioFrontend::CaptureTask() {
             const uint32_t stream_epoch = afe_stream_epoch_;
             if (can_feed) {
                 afe_feed_active_ = true;
+                // EnsureInputForMode set this for the read that just returned; the selector
+                // update below only affects the next read.
+                if (adc_headroom_active_) {
+                    adc_headroom_last_read_valid_ = true;
+                    adc_headroom_last_read_us_ = raw_observed_us;
+                }
                 SelectMainMicrophone(samples, selected_samples);
                 aec_diagnostic_capture_.AppendRaw(samples.data(), samples.size() / kInputChannels,
                     generation, raw_observed_us, mic_selector_.selected_slot());
@@ -1521,6 +1568,7 @@ void VoiceAudioFrontend::AfeFetchTask() {
                 afe_resync_pending_ = false;
                 ++afe_stream_epoch_;
                 conversation_input_power_ = {};
+                ResetAdcHeadroomLocked();
                 ++resyncs;
                 resync_errors = 0;
                 InvalidateAfeContinuityLocked();
@@ -2010,11 +2058,32 @@ void VoiceAudioFrontend::ProcessConversationSamples(const int16_t* samples, size
         return;
     }
     const int64_t observed_us = esp_timer_get_time();
+    if (adc_headroom_active_ && vad_valid && vad_speech) {
+        const int64_t hold_until_us = observed_us + kAdcHeadroomSpeechHoldUs;
+        adc_headroom_speech_hold_until_us_ = adc_headroom_speech_hold_active_
+            ? std::max(adc_headroom_speech_hold_until_us_, hold_until_us)
+            : hold_until_us;
+        adc_headroom_speech_hold_active_ = true;
+    }
+    const bool frame_adc_headroom = adc_headroom_last_read_valid_ &&
+        observed_us >= adc_headroom_last_read_us_ &&
+        (observed_us - adc_headroom_last_read_us_) < kAdcHeadroomWindowUs;
     aec_diagnostic_capture_.AppendAfe(samples, count, generation, observed_us);
     conversation_assembler_.Append(samples, count, recorder_config_, observed_us,
                                    vad_valid, vad_speech, frames_, kMaxQueuedFrames,
-                                   conversation_input_power_.Peak(observed_us));
+                                   conversation_input_power_.Peak(observed_us),
+                                   frame_adc_headroom);
     xSemaphoreGive(mutex_);
+}
+
+void VoiceAudioFrontend::ResetAdcHeadroomLocked() {
+    adc_headroom_active_ = false;
+    adc_headroom_speech_hold_active_ = false;
+    adc_headroom_speech_hold_until_us_ = 0;
+    adc_headroom_non_playback_started_ = false;
+    adc_headroom_non_playback_since_us_ = 0;
+    adc_headroom_last_read_valid_ = false;
+    adc_headroom_last_read_us_ = 0;
 }
 
 size_t VoiceAudioFrontend::ResolveReadSamples(Mode mode) const {

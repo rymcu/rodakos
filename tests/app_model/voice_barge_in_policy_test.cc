@@ -453,3 +453,94 @@ RODAK_TEST("barge in onset advances to earliest passing frame inside confirmatio
     RODAK_CHECK(Frames(policy, time, true, 1, onset, true, kLoud * 2));
     RODAK_CHECK_EQ(onset, frame6_start);
 }
+
+namespace {
+struct HeadroomRun {
+    bool fired = false;
+    rodakos::VoiceBargeInPolicy::Stats stats;
+};
+
+// Arms a fresh playback, then feeds six 60 ms speech frames at a fixed power.
+HeadroomRun RunSpeech(uint32_t pcm_power, uint32_t input_power, bool adc_headroom) {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    HeadroomRun run;
+    for (int i = 0; i < kConfirmFrames; ++i) {
+        time += 60;
+        run.fired = policy.Observe(time, 60, true, true, pcm_power, input_power, onset,
+                                   adc_headroom) || run.fired;
+    }
+    run.stats = policy.stats();
+    return run;
+}
+}
+
+RODAK_TEST("barge in effective speech power scales every floor by -6 dB under ADC headroom") {
+    static_assert(VoiceBargeInPolicy::EffectiveSpeechPower(
+        VoiceBargeInPolicy::kMinimumSpeechPower, false) == 65536U);
+    RODAK_CHECK_EQ(VoiceBargeInPolicy::EffectiveSpeechPower(
+        VoiceBargeInPolicy::kMinimumSpeechPower, false), uint32_t{65536});
+    RODAK_CHECK_EQ(VoiceBargeInPolicy::EffectiveSpeechPower(
+        VoiceBargeInPolicy::kMinimumSpeechPower, true), uint32_t{16384});
+    RODAK_CHECK_EQ(VoiceBargeInPolicy::EffectiveSpeechPower(
+        VoiceBargeInPolicy::kMinimumListeningSpeechPower, false), uint32_t{16384});
+    RODAK_CHECK_EQ(VoiceBargeInPolicy::EffectiveSpeechPower(
+        VoiceBargeInPolicy::kMinimumListeningSpeechPower, true), uint32_t{4096});
+    RODAK_CHECK_EQ(VoiceBargeInPolicy::EffectiveSpeechPower(
+        VoiceBargeInPolicy::kStrongSpeechPower, false), uint32_t{262144});
+    RODAK_CHECK_EQ(VoiceBargeInPolicy::EffectiveSpeechPower(
+        VoiceBargeInPolicy::kStrongSpeechPower, true), uint32_t{65536});
+}
+
+RODAK_TEST("barge in accepts -6 dB speech under ADC headroom that the 30 dB floor rejects") {
+    for (const uint32_t power : {20000U, 16384U}) {
+        const auto attenuated = RunSpeech(power, 0, true);
+        RODAK_CHECK(attenuated.fired);
+        RODAK_CHECK_EQ(attenuated.stats.quiet_rejected_ms, uint32_t{0});
+        const auto normal = RunSpeech(power, 0, false);
+        RODAK_CHECK_FALSE(normal.fired);
+        RODAK_CHECK_EQ(normal.stats.quiet_rejected_ms, uint32_t{360});
+    }
+    const auto below = RunSpeech(16383, 0, true);
+    RODAK_CHECK_FALSE(below.fired);
+    RODAK_CHECK_EQ(below.stats.quiet_rejected_ms, uint32_t{360});
+    // The default argument keeps existing callers on the 30 dB floor.
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    time += 60;
+    RODAK_CHECK_FALSE(policy.Observe(time, 60, true, true, 20000, 0, onset));
+    RODAK_CHECK_EQ(policy.stats().quiet_rejected_ms, uint32_t{60});
+}
+
+RODAK_TEST("barge in ADC headroom scales the strong speech tier but keeps both echo ratios") {
+    constexpr uint32_t kStrongHeadroom = 65536;
+    constexpr uint32_t kEchoAtStrongRatio = kStrongHeadroom * 96;
+    // Strong tier at 24 dB: 96x echo headroom applies from 65,536.
+    const auto strong = RunSpeech(kStrongHeadroom, kEchoAtStrongRatio, true);
+    RODAK_CHECK(strong.fired);
+    RODAK_CHECK_EQ(strong.stats.echo_rejected_ms, uint32_t{0});
+    // The same frame at 30 dB is below the strong tier and fails the 32x ratio.
+    const auto normal = RunSpeech(kStrongHeadroom, kEchoAtStrongRatio, false);
+    RODAK_CHECK_FALSE(normal.fired);
+    RODAK_CHECK_EQ(normal.stats.echo_rejected_ms, uint32_t{360});
+    // Just below the scaled strong tier, the 32x residual ratio still applies.
+    const auto weak = RunSpeech(kStrongHeadroom - 1, (kStrongHeadroom - 1) * 96, true);
+    RODAK_CHECK_FALSE(weak.fired);
+    RODAK_CHECK_EQ(weak.stats.echo_rejected_ms, uint32_t{360});
+    RODAK_CHECK(RunSpeech(kStrongHeadroom - 1, (kStrongHeadroom - 1) * 32, true).fired);
+    const auto weak_echo = RunSpeech(kStrongHeadroom - 1, (kStrongHeadroom - 1) * 32 + 1, true);
+    RODAK_CHECK_FALSE(weak_echo.fired);
+    RODAK_CHECK_EQ(weak_echo.stats.echo_rejected_ms, uint32_t{360});
+    // Pure echo just beyond the 96x ratio is still rejected exactly.
+    const auto echo = RunSpeech(kStrongHeadroom, kEchoAtStrongRatio + 1, true);
+    RODAK_CHECK_FALSE(echo.fired);
+    RODAK_CHECK_EQ(echo.stats.echo_rejected_ms, uint32_t{360});
+    RODAK_CHECK_EQ(echo.stats.quiet_rejected_ms, uint32_t{0});
+    const auto quiet_echo = RunSpeech(20000, 20000U * 32 + 1, true);
+    RODAK_CHECK_FALSE(quiet_echo.fired);
+    RODAK_CHECK_EQ(quiet_echo.stats.echo_rejected_ms, uint32_t{360});
+}

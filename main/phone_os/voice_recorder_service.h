@@ -21,6 +21,8 @@ struct VoicePcmFrame {
     bool vad_speech = false;
     // Peak microphone power before echo cancellation over this frame; 0 means unknown.
     uint32_t input_power = 0;
+    // Some input in this frame was captured at the reduced 24 dB microphone gain.
+    bool adc_headroom = false;
 };
 
 class VoiceRecorderService {
