@@ -90,13 +90,17 @@ public:
     bool HasOverlay(size_t index) const;
 
 private:
+    // Callers hold mutex_. A plain mutex has no owner re-entry, so locked paths never call the
+    // public operations.
+    bool EnsureInitializedLocked();
+    bool IsAvailableLocked() const;
     LightApplyResult ApplyLightPatchLocked(size_t index, const LightPatch& patch);
 
     std::vector<LightState> lights_;
     std::vector<BoardLightDevice> board_lights_;
     std::vector<std::optional<RgbColor>> overlays_;
     bool initialized_ = false;
-    mutable std::recursive_mutex mutex_;
+    mutable std::mutex mutex_;
 };
 
 }  // namespace rodakos

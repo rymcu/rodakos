@@ -64,6 +64,7 @@ add_executable(rodakos_display_control_ack_service_tests
     display_control_ack_service_test.cc
     peer_config_test.cc
     task_retirement_test.cc
+    camera_lifecycle_test.cc
     host_runtime.cc
     "${service_source}"
     "${camera_source}"
@@ -84,6 +85,10 @@ if(RODAK_SERVICE_BASELINE_INCLUDE)
     target_include_directories(rodakos_display_control_ack_service_tests BEFORE PRIVATE "${RODAK_SERVICE_BASELINE_INCLUDE}")
 endif()
 target_link_libraries(rodakos_display_control_ack_service_tests PRIVATE Threads::Threads rodakos_task_retirement_host)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+include("${RODAKOS_ROOT}/cmake/cjson_patch.cmake")
+rodak_apply_cjson_patch(rodakos_display_control_ack_service_tests
+    "${RODAKOS_ROOT}/managed_components/espressif__cjson" "${RODAKOS_ROOT}" "${Python3_EXECUTABLE}")
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(rodakos_display_control_ack_service_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -112,4 +117,11 @@ if(NOT RODAK_DISPLAY_NEGATIVE_SOURCE AND NOT RODAK_CAMERA_NEGATIVE_SOURCE)
         --idf-path "${RODAKOS_IDF_PATH}" --c-flags=${CMAKE_C_FLAGS}
         --cxx-flags=${CMAKE_CXX_FLAGS} --link-flags=${CMAKE_EXE_LINKER_FLAGS})
     set_tests_properties(rodakos_peer_retirement_negative_controls PROPERTIES TIMEOUT 400)
+    add_test(NAME rodakos_camera_lifecycle_negative_controls
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_camera_negative.py"
+        --output "${CMAKE_CURRENT_BINARY_DIR}/camera-lifecycle-negative-controls"
+        --c-flags=${CMAKE_C_FLAGS} --cxx-flags=${CMAKE_CXX_FLAGS}
+        --link-flags=${CMAKE_EXE_LINKER_FLAGS})
+    set_tests_properties(rodakos_camera_lifecycle_negative_controls PROPERTIES TIMEOUT 600
+        ENVIRONMENT "RODAKOS_IDF_PATH=${RODAKOS_IDF_PATH}")
 endif()

@@ -293,6 +293,60 @@ RODAK_TEST("command route cannot shadow stream control commands") {
     RODAK_CHECK(probe.Bindings().empty());
 }
 
+RODAK_TEST("camera.stream.start passes its own live lease to Camera and revokes it apart from a replacement") {
+    rodakos::WebRtcCameraService camera;
+    camera.start_result = camera.remote_result = true;
+    Fixture fixture;
+    fixture.service.SetWebRtcCameraService(&camera);
+    fixture.Start();
+    const std::string start = "{\"command\":\"camera.stream.start\",\"sessionId\":\"cam\"}";
+    RODAK_CHECK_EQ(Field(Ack(fixture, "cam-start-1", start), "status"), "ok");
+    RODAK_CHECK_EQ(camera.start_calls.load(), 1u);
+    // Camera admits its JPEG channel open with exactly this lease, so it must be the live one.
+    const auto original = camera.SavedLease();
+    RODAK_CHECK(original != nullptr);
+    RODAK_CHECK(original->IsActive());
+    RODAK_CHECK(original->WasStartAccepted());
+    RODAK_CHECK_EQ(original->session_id, "cam");
+    RODAK_CHECK_EQ(original->start_command_no, "cam-start-1");
+    unsigned admitted = 0;
+    RODAK_CHECK(original->TryApply([&]() { ++admitted; }));
+    RODAK_CHECK_EQ(admitted, 1u);
+
+    // A connection epoch change revokes the lease Camera holds before any Stop reaches it.
+    Disconnect();
+    RODAK_CHECK_FALSE(original->IsActive());
+    RODAK_CHECK_FALSE(original->TryApply([&]() { ++admitted; }));
+    RODAK_CHECK_EQ(admitted, 1u);
+    Connect();
+    RODAK_CHECK(WaitUntil([&]() { return fixture.service.IsConnected(); }));
+    fixture.Barrier();
+
+    // The replacement on the new epoch, even for the same session, gets a fresh lease and the
+    // revoked one stays revoked.
+    RODAK_CHECK_EQ(Field(Ack(fixture, "cam-start-2", start), "status"), "ok");
+    RODAK_CHECK(camera.stop_calls.load() >= 1u);
+    RODAK_CHECK_EQ(camera.start_calls.load(), 2u);
+    const auto replacement = camera.SavedLease(1);
+    RODAK_CHECK(replacement != nullptr);
+    RODAK_CHECK(replacement != original);
+    RODAK_CHECK(replacement->IsActive());
+    RODAK_CHECK_EQ(replacement->session_id, original->session_id);
+    RODAK_CHECK_NE(replacement->instance_nonce, original->instance_nonce);
+    RODAK_CHECK_NE(replacement->connection_epoch, original->connection_epoch);
+    RODAK_CHECK_FALSE(original->IsActive());
+
+    // An exact Stop revokes the replacement's lease too.
+    const auto stop = Ack(fixture, "cam-stop", "{\"command\":\"camera.stream.stop\","
+        "\"sessionId\":\"cam\",\"startCommandNo\":\"cam-start-2\"}");
+    RODAK_CHECK_EQ(Field(stop, "status"), "ok");
+    const auto stop_json = Parse(stop);
+    const char* outcome = cJSON_GetStringValue(Get(Get(stop_json.get(), "result"), "stopOutcome"));
+    RODAK_CHECK(outcome != nullptr);
+    RODAK_CHECK_EQ(std::string(outcome != nullptr ? outcome : ""), "stopped");
+    RODAK_CHECK_FALSE(replacement->IsActive());
+}
+
 RODAK_TEST("command route is rejected before entry when its connection epoch is stale") {
     Fixture fixture;
     Probe probe;

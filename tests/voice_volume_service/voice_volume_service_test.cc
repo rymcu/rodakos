@@ -7,6 +7,8 @@
 #include "phone_os/audio_output_service.h"
 #include "phone_os/realtime_voice_contract.h"
 #include "phone_os/voice_assistant_service.h"
+#include "phone_os/voice_inbound_event_queue.h"
+#include "phone_os/voice_status_light_tracker.h"
 
 #include <cJSON.h>
 #include <esp_codec_dev.h>
@@ -17,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <utility>
@@ -299,6 +302,11 @@ public:
     std::string WireResponse(size_t index) {
         std::lock_guard<std::mutex> lock(mutex);
         return wire_responses.at(index);
+    }
+    // The service's registered handler, copied out so a test can arm a fault right before it.
+    rodakos::VoiceInboundHandler Handler() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return handler;
     }
 
     std::function<void()> on_open;
@@ -1172,7 +1180,7 @@ RODAK_TEST("speaker writes run off the I/O task so the uplink keeps flowing whil
     f.StartInitialized();
     retirement_host::Gate write_gate;
     std::atomic<bool> hold{true};
-    fake_codec::on_write = [&] { if (hold.exchange(false)) write_gate.Enter(); };
+    fake_codec::SetOnWrite([&] { if (hold.exchange(false)) write_gate.Enter(); });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted);
     f.transport.SpeakingAudio(7);
     const bool writing = write_gate.Wait();
@@ -1182,7 +1190,7 @@ RODAK_TEST("speaker writes run off the I/O task so the uplink keeps flowing whil
     for (int i = 0; i < 5; ++i) f.recorder.PushFrame(SpeechFrame(NowMs()));
     const bool uplink = WaitUntil([&] { return f.recorder.popped.load() >= popped_before + 5; });
     write_gate.Release();
-    fake_codec::on_write = {};
+    fake_codec::SetOnWrite({});
     RODAK_CHECK(writing);
     RODAK_CHECK(uplink);
     RODAK_CHECK_EQ(f.service.GetPhaseSnapshot(), rodakos::VoiceAssistantPhase::kSpeaking);
@@ -1200,10 +1208,15 @@ RODAK_TEST("TTS frames reach the codec in order on the playback task") {
     RODAK_CHECK_EQ(CountMarker(2), size_t{960 * 4});
     RODAK_CHECK_EQ(CountMarker(3), size_t{960 * 4});
     // Order: every sample of frame 1 precedes frame 2, and so on.
-    size_t last_one = 0, first_four = fake_codec::written.size();
-    for (size_t i = 0; i < fake_codec::written.size(); ++i) {
-        if (fake_codec::written[i] == 1) last_one = i;
-        if (fake_codec::written[i] == 4 && i < first_four) first_four = i;
+    size_t last_one = 0;
+    size_t first_four = 0;
+    {
+        std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+        first_four = fake_codec::written.size();
+        for (size_t i = 0; i < fake_codec::written.size(); ++i) {
+            if (fake_codec::written[i] == 1) last_one = i;
+            if (fake_codec::written[i] == 4 && i < first_four) first_four = i;
+        }
     }
     RODAK_CHECK(last_one < first_four);
 }
@@ -1216,7 +1229,7 @@ RODAK_TEST("device barge-in during playback aborts the reply and drops queued au
     // 960-sample frame as two codec chunks, so frame 2 starts at codec write #2.
     retirement_host::Gate write_gate;
     std::atomic<int> writes{0};
-    fake_codec::on_write = [&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); };
+    fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted);
     for (uint8_t marker = 1; marker <= 6; ++marker) f.transport.SpeakingAudio(marker);
     const bool writing = write_gate.Wait();
@@ -1243,7 +1256,7 @@ RODAK_TEST("device barge-in during playback aborts the reply and drops queued au
     const bool listening = WaitUntil([&] {
         return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
     });
-    fake_codec::on_write = {};
+    fake_codec::SetOnWrite({});
     RODAK_CHECK(writing);
     RODAK_CHECK(aborted);
     RODAK_CHECK(listening);
@@ -1372,7 +1385,7 @@ RODAK_TEST("Stop while the speaker write is blocked waits for it before closing 
     retirement_host::Gate write_gate;
     std::atomic<bool> hold{true};
     std::atomic<bool> closed_during_write{false};
-    fake_codec::on_write = [&] { if (hold.exchange(false)) write_gate.Enter(); };
+    fake_codec::SetOnWrite([&] { if (hold.exchange(false)) write_gate.Enter(); });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted);
     f.transport.SpeakingAudio(1);
     f.transport.SpeakingAudio(2);
@@ -1384,7 +1397,7 @@ RODAK_TEST("Stop while the speaker write is blocked waits for it before closing 
     const bool returned_early = stopped.load();
     write_gate.Release();
     stopper.join();
-    fake_codec::on_write = {};
+    fake_codec::SetOnWrite({});
     RODAK_CHECK(writing);
     RODAK_CHECK_FALSE(returned_early);
     RODAK_CHECK_FALSE(closed_during_write.load());
@@ -1421,7 +1434,7 @@ RODAK_TEST("reply captions switch when their frame reaches the speaker and clear
     retirement_host::Gate write_gate;
     std::atomic<int> writes{0};
     // A 960-sample frame is two codec writes, so write #2 starts frame 2 after frame 1 counted.
-    fake_codec::on_write = [&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); };
+    fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 5);
     // Both cues arrive before any audio is written, as they do on the wire.
     f.transport.Caption(5, 1, 2, "第一句");
@@ -1446,7 +1459,7 @@ RODAK_TEST("reply captions switch when their frame reaches the speaker and clear
     const bool cleared = WaitUntil([&] {
         return f.service.GetTurnProgressSnapshot().caption.empty() && !fake_codec::open;
     });
-    fake_codec::on_write = {};
+    fake_codec::SetOnWrite({});
     RODAK_CHECK(cleared);
 }
 
@@ -1456,7 +1469,7 @@ RODAK_TEST("output.start text captions a short reply and an interrupt clears it 
     retirement_host::Gate write_gate;
     std::atomic<int> writes{0};
     // Park at frame 2 (codec write #2), after frame 1 reached the speaker and was counted.
-    fake_codec::on_write = [&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); };
+    fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 6, "好的，马上打开。");
     const bool empty_before_audio = f.service.GetTurnProgressSnapshot().caption.empty();
     for (uint8_t marker = 1; marker <= 3; ++marker) f.transport.SpeakingAudio(marker, 6, 16000, marker);
@@ -1466,7 +1479,7 @@ RODAK_TEST("output.start text captions a short reply and an interrupt clears it 
     // Checks run after the release so a failure cannot leave the speaker write parked.
     write_gate.Release();
     const bool cleared = WaitUntil([&] { return f.service.GetTurnProgressSnapshot().caption.empty(); });
-    fake_codec::on_write = {};
+    fake_codec::SetOnWrite({});
     RODAK_CHECK(empty_before_audio);
     RODAK_CHECK(writing);
     RODAK_CHECK_EQ(shown, std::string("好的，马上打开。"));
@@ -1494,7 +1507,7 @@ RODAK_TEST("barge-in during queued TTS tail after output.stop cuts speaker and s
     const unsigned initial_listens = f.transport.listen_starts.load();
     retirement_host::Gate write_gate;
     std::atomic<int> writes{0};
-    fake_codec::on_write = [&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); };
+    fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 2);
     for (uint8_t marker = 1; marker <= 6; ++marker) f.transport.SpeakingAudio(marker, 2);
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStopped, 2);
@@ -1521,7 +1534,7 @@ RODAK_TEST("barge-in during queued TTS tail after output.stop cuts speaker and s
         return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening &&
                f.transport.listen_starts.load() > initial_listens;
     });
-    fake_codec::on_write = {};
+    fake_codec::SetOnWrite({});
     RODAK_CHECK(writing);
     RODAK_CHECK(aborted);
     RODAK_CHECK(listening);
@@ -1537,7 +1550,7 @@ RODAK_TEST("barge-in confirming on the same cycle as queued output.stop still re
     const unsigned initial_listens = f.transport.listen_starts.load();
     retirement_host::Gate write_gate;
     std::atomic<int> writes{0};
-    fake_codec::on_write = [&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); };
+    fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 4);
     for (uint8_t marker = 1; marker <= 4; ++marker) f.transport.SpeakingAudio(marker, 4);
     RODAK_CHECK(write_gate.Wait());
@@ -1568,7 +1581,7 @@ RODAK_TEST("barge-in confirming on the same cycle as queued output.stop still re
         return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening &&
                f.transport.listen_starts.load() > initial_listens;
     }));
-    fake_codec::on_write = {};
+    fake_codec::SetOnWrite({});
     RODAK_CHECK_EQ(f.transport.vad_ends.load(), 0u);
 }
 
@@ -1579,7 +1592,7 @@ RODAK_TEST("server-authoritative VAD suppresses vad events without blocking next
     for (uint32_t epoch : {1U, 2U}) {
         retirement_host::Gate write_gate;
         std::atomic<int> writes{0};
-        fake_codec::on_write = [&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); };
+        fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
         f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, epoch);
         for (uint8_t marker = 1; marker <= 5; ++marker) f.transport.SpeakingAudio(marker, epoch);
         RODAK_CHECK(write_gate.Wait());
@@ -1607,7 +1620,7 @@ RODAK_TEST("server-authoritative VAD suppresses vad events without blocking next
         RODAK_CHECK(WaitUntil([&] {
             return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
         }));
-        fake_codec::on_write = {};
+        fake_codec::SetOnWrite({});
         // Note: no 600 ms silence between epoch 1 and epoch 2; epoch 2 barge-in still succeeds!
     }
     RODAK_CHECK_EQ(f.transport.vad_starts.load(), 0u);
@@ -2439,5 +2452,311 @@ RODAK_TEST("announce committed in the fence is not expired or stopped by later t
     RODAK_CHECK(h.Announcing(341));
     RODAK_CHECK_EQ(h.fence_calls.load(), 1u);
     RODAK_CHECK_EQ(h.fence_allocations.load(), size_t{0});
+}
+#endif
+
+#ifndef RODAK_ASSISTANT_LEGACY_BASELINE
+// Pure value collaborators the service keeps under its one mutex_.
+namespace {
+using rodakos::VoiceAssistantPhase;
+using rodakos::VoiceInboundEventQueue;
+using rodakos::VoiceStatusLightSnapshot;
+using rodakos::VoiceStatusLightTracker;
+
+VoiceInboundEvent Sized(VoiceInboundEventType type, size_t bytes, uint32_t tag = 0) {
+    VoiceInboundEvent event;
+    event.type = type;
+    event.audio_sequence = tag;
+    event.payload.assign(bytes, 'x');
+    return event;
+}
+
+size_t SumBytes(const VoiceInboundEventQueue& queue) {
+    size_t total = 0;
+    queue.Any([&](const VoiceInboundEvent& event) {
+        total += VoiceInboundEventQueue::EventBytes(event);
+        return false;
+    });
+    return total;
+}
+
+std::vector<uint32_t> Tags(const VoiceInboundEventQueue& queue) {
+    std::vector<uint32_t> tags;
+    queue.Any([&](const VoiceInboundEvent& event) {
+        tags.push_back(event.audio_sequence);
+        return false;
+    });
+    return tags;
+}
+
+// The service owns one queue in place; a moved-from deque would keep the old byte ledger.
+static_assert(std::is_default_constructible_v<VoiceInboundEventQueue>);
+static_assert(!std::is_copy_constructible_v<VoiceInboundEventQueue>);
+static_assert(!std::is_copy_assignable_v<VoiceInboundEventQueue>);
+static_assert(!std::is_move_constructible_v<VoiceInboundEventQueue>);
+static_assert(!std::is_move_assignable_v<VoiceInboundEventQueue>);
+}  // namespace
+
+RODAK_TEST("inbound queue counts every payload field in its byte ledger") {
+    VoiceInboundEvent event;
+    event.type = VoiceInboundEventType::kError;
+    event.audio.payload.assign(3, 1);
+    event.payload = "abcd";
+    event.failure.code = "e1";
+    event.failure.message = "boom!";
+    RODAK_CHECK_EQ(VoiceInboundEventQueue::EventBytes(event), size_t{14});
+    VoiceInboundEventQueue queue;
+    RODAK_CHECK(queue.Admit(std::move(event)));
+    RODAK_CHECK_EQ(queue.bytes(), size_t{14});
+    VoiceInboundEvent popped;
+    RODAK_CHECK(queue.Pop(popped));
+    RODAK_CHECK_EQ(queue.bytes(), size_t{0});
+    RODAK_CHECK(queue.empty());
+    RODAK_CHECK_FALSE(queue.Pop(popped));
+}
+
+RODAK_TEST("inbound queue event limit evicts the oldest droppable event first") {
+    VoiceInboundEventQueue queue;
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kSpeakingStarted, 1, 1000)));
+    for (uint32_t i = 1; i < VoiceInboundEventQueue::kMaxEvents; ++i) {
+        RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kAudio, 1, i)));
+    }
+    RODAK_CHECK_EQ(queue.size(), VoiceInboundEventQueue::kMaxEvents);
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kCaption, 1, 2000)));
+    RODAK_CHECK_EQ(queue.size(), VoiceInboundEventQueue::kMaxEvents);
+    const auto tags = Tags(queue);
+    RODAK_CHECK_EQ(tags.front(), 1000u);
+    RODAK_CHECK_EQ(tags[1], 2u);
+    RODAK_CHECK_EQ(tags.back(), 2000u);
+    RODAK_CHECK_EQ(queue.bytes(), SumBytes(queue));
+}
+
+RODAK_TEST("inbound queue full of control events drops new audio and evicts oldest for control") {
+    VoiceInboundEventQueue queue;
+    for (uint32_t i = 0; i < VoiceInboundEventQueue::kMaxEvents; ++i) {
+        RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kCaption, 2, i)));
+    }
+    RODAK_CHECK_FALSE(queue.Admit(Sized(VoiceInboundEventType::kAudio, 1, 500)));
+    RODAK_CHECK_FALSE(queue.Admit(Sized(VoiceInboundEventType::kMcp, 1, 501)));
+    RODAK_CHECK_EQ(queue.size(), VoiceInboundEventQueue::kMaxEvents);
+    RODAK_CHECK_EQ(Tags(queue).front(), 0u);
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kSessionFinished, 2, 600)));
+    const auto tags = Tags(queue);
+    RODAK_CHECK_EQ(tags.size(), VoiceInboundEventQueue::kMaxEvents);
+    RODAK_CHECK_EQ(tags.front(), 1u);
+    RODAK_CHECK_EQ(tags.back(), 600u);
+    RODAK_CHECK(queue.HasTerminal());
+    RODAK_CHECK_EQ(queue.bytes(), SumBytes(queue));
+}
+
+RODAK_TEST("inbound queue byte limit is inclusive and oversized audio never enters") {
+    constexpr size_t kMax = VoiceInboundEventQueue::kMaxBytes;
+    VoiceInboundEventQueue queue;
+    RODAK_CHECK_FALSE(queue.Admit(Sized(VoiceInboundEventType::kAudio, kMax + 1)));
+    RODAK_CHECK(queue.empty());
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kAudio, kMax - 10, 1)));
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kCaption, 10, 2)));
+    RODAK_CHECK_EQ(queue.bytes(), kMax);
+    RODAK_CHECK_EQ(queue.size(), size_t{2});
+    // One byte over the budget evicts the droppable audio, not the caption.
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kCaption, 1, 3)));
+    RODAK_CHECK_EQ(Tags(queue), (std::vector<uint32_t>{2, 3}));
+    RODAK_CHECK_EQ(queue.bytes(), size_t{11});
+    // An oversized control event is still delivered after evicting everything older.
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kError, kMax + 1, 4)));
+    RODAK_CHECK_EQ(Tags(queue), (std::vector<uint32_t>{4}));
+    RODAK_CHECK_EQ(queue.bytes(), kMax + 1);
+    RODAK_CHECK_EQ(queue.bytes(), SumBytes(queue));
+}
+
+RODAK_TEST("inbound queue allocation failure leaves ledger equal to contents") {
+    VoiceInboundEventQueue queue;
+    // std::deque allocates a new block once its current one fills; probe every insertion.
+    size_t failures = 0;
+    for (uint32_t i = 0; i < VoiceInboundEventQueue::kMaxEvents - 1; ++i) {
+        VoiceInboundEvent event = Sized(VoiceInboundEventType::kCaption, 3, i);
+        const size_t before_size = queue.size();
+        const size_t before_bytes = queue.bytes();
+        bool threw = false;
+        rodakos_test::ArmAllocationFailure();
+        try {
+            queue.Admit(std::move(event));
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        const bool thrown = rodakos_test::DisarmAllocationFailure();
+        RODAK_CHECK_EQ(threw, thrown);
+        if (threw) {
+            ++failures;
+            RODAK_CHECK_EQ(queue.size(), before_size);
+            RODAK_CHECK_EQ(queue.bytes(), before_bytes);
+            RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kCaption, 3, i)));
+        }
+        RODAK_CHECK_EQ(queue.bytes(), SumBytes(queue));
+    }
+    RODAK_CHECK(failures > 0u);
+    RODAK_CHECK_EQ(queue.size(), VoiceInboundEventQueue::kMaxEvents - 1);
+    queue.Clear();
+    RODAK_CHECK(queue.empty());
+    RODAK_CHECK_EQ(queue.bytes(), size_t{0});
+    RODAK_CHECK_FALSE(queue.HasTerminal());
+}
+
+RODAK_TEST("status light tracker expires speech and playback marks at their hold boundary") {
+    VoiceStatusLightTracker tracker;
+    VoiceStatusLightSnapshot snapshot;
+    tracker.Fill(snapshot, VoiceAssistantPhase::kListening, 1'000'000);
+    RODAK_CHECK_FALSE(snapshot.user_speech);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{0});
+
+    constexpr int64_t kAt = 5'000'000;
+    tracker.OnUserSpeech(kAt);
+    tracker.OnPlaybackFrame(200, kAt);
+    snapshot = {};
+    tracker.Fill(snapshot, VoiceAssistantPhase::kListening,
+                 kAt + VoiceStatusLightTracker::kSpeechHoldUs - 1);
+    RODAK_CHECK(snapshot.user_speech);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{0});
+    snapshot = {};
+    tracker.Fill(snapshot, VoiceAssistantPhase::kListening,
+                 kAt + VoiceStatusLightTracker::kSpeechHoldUs);
+    RODAK_CHECK_FALSE(snapshot.user_speech);
+
+    snapshot = {};
+    tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking,
+                 kAt + VoiceStatusLightTracker::kPlaybackHoldUs - 1);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{200});
+    RODAK_CHECK_FALSE(snapshot.user_speech);
+    snapshot = {};
+    tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking,
+                 kAt + VoiceStatusLightTracker::kPlaybackHoldUs);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{0});
+}
+
+RODAK_TEST("status light tracker treats a zero timestamp as no mark and counts monotonically") {
+    VoiceStatusLightTracker tracker;
+    tracker.OnUserSpeech(0);
+    tracker.OnPlaybackFrame(90, 0);
+    VoiceStatusLightSnapshot snapshot;
+    tracker.Fill(snapshot, VoiceAssistantPhase::kListening, 1);
+    RODAK_CHECK_FALSE(snapshot.user_speech);
+    tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking, 1);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{0});
+
+    tracker.OnInteractionStarted();
+    tracker.OnInteractionStarted();
+    tracker.OnBargeIn();
+    snapshot = {};
+    snapshot.phase = VoiceAssistantPhase::kError;
+    snapshot.follow_up_remaining_ms = 77;
+    tracker.Fill(snapshot, VoiceAssistantPhase::kIdle, 10);
+    RODAK_CHECK_EQ(snapshot.interaction_starts, 2u);
+    RODAK_CHECK_EQ(snapshot.barge_ins, 1u);
+    // Fields the service owns are left as the caller set them.
+    RODAK_CHECK_EQ(snapshot.phase, VoiceAssistantPhase::kError);
+    RODAK_CHECK_EQ(snapshot.follow_up_remaining_ms, int64_t{77});
+
+    rodakos_test::BeginAllocationProbe();
+    tracker.OnUserSpeech(20);
+    tracker.OnPlaybackFrame(1, 20);
+    tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking, 21);
+    RODAK_CHECK_EQ(rodakos_test::EndAllocationProbe().count, size_t{0});
+}
+
+RODAK_TEST("status light tracker clears playback level in a reused snapshot") {
+    constexpr int64_t kAt = 7'000'000;
+    constexpr int64_t kHold = VoiceStatusLightTracker::kPlaybackHoldUs;
+    VoiceStatusLightTracker tracker;
+    tracker.OnInteractionStarted();
+    tracker.OnBargeIn();
+    tracker.OnPlaybackFrame(70, kAt);
+    VoiceStatusLightSnapshot snapshot;
+    snapshot.phase = VoiceAssistantPhase::kSpeaking;
+    snapshot.reconnecting = true;
+    snapshot.awaiting_reply = true;
+    snapshot.follow_up_remaining_ms = 33;
+    const auto owned_by_caller_unchanged = [&]() {
+        return snapshot.phase == VoiceAssistantPhase::kSpeaking && snapshot.reconnecting &&
+               snapshot.awaiting_reply && snapshot.follow_up_remaining_ms == 33 &&
+               !snapshot.user_speech && snapshot.interaction_starts == 1u &&
+               snapshot.barge_ins == 1u;
+    };
+
+    tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking, kAt + kHold - 1);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{70});
+    tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking, kAt + kHold);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{0});
+    RODAK_CHECK(owned_by_caller_unchanged());
+
+    // Inside the hold, but the reply has just stopped speaking.
+    tracker.Fill(snapshot, VoiceAssistantPhase::kSpeaking, kAt + 1);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{70});
+    tracker.Fill(snapshot, VoiceAssistantPhase::kListening, kAt + 1);
+    RODAK_CHECK_EQ(snapshot.playback_level, uint8_t{0});
+    RODAK_CHECK(owned_by_caller_unchanged());
+}
+
+RODAK_TEST("inbound handler allocation failure releases the assistant lock for Stop") {
+    Fixture f;
+    f.StartInitialized();
+    // The I/O task parks idle at its delay, so the queue holds what the handler admits.
+    RODAK_CHECK(rodakos_test::PauseWorkers());
+    const auto handler = f.transport.Handler();
+    RODAK_CHECK(static_cast<bool>(handler));
+    const uint32_t generation = f.transport.connection_generation();
+    const auto progress = [&](uint32_t scope) {
+        VoiceInboundEvent event;
+        event.type = VoiceInboundEventType::kTurnProgress;
+        event.transport_generation = scope;
+        event.turn_stage = rodakos::VoiceTurnStage::kThinking;
+        event.payload.assign(5, 'p');
+        return event;
+    };
+
+    // The guard holds only the handle: a stale event takes and gives the lock allocation-free.
+    VoiceInboundEvent stale = progress(generation + 100);
+    rodakos_test::BeginAllocationProbe();
+    handler(std::move(stale));
+    RODAK_CHECK_EQ(rodakos_test::EndAllocationProbe().count, size_t{0});
+
+    // std::deque grows a block every few events; arm each delivery until one block fails.
+    bool threw = false;
+    size_t admitted = 0;
+    for (size_t i = 0; i < 16 && !threw; ++i) {
+        VoiceInboundEvent event = progress(generation);
+        rodakos_test::ArmAllocationFailure();
+        try {
+            handler(std::move(event));
+        } catch (const std::bad_alloc&) {
+            threw = true;
+        }
+        const bool fired = rodakos_test::DisarmAllocationFailure();
+        RODAK_CHECK_EQ(threw, fired);
+        if (!threw) ++admitted;
+    }
+    RODAK_CHECK(threw);
+
+    bool other_thread_took_lock = false;
+    std::thread other([&] {
+        other_thread_took_lock = rodakos_test::TryTakeAssistantLock(f.service);
+    });
+    other.join();
+    // A leaked lock is still owned here; give it back so the failure reports instead of hanging.
+    if (!other_thread_took_lock) rodakos_test::ReleaseLeakedAssistantLock(f.service);
+    RODAK_CHECK(other_thread_took_lock);
+
+    const auto ledger = rodakos_test::ReadInboundLedger(f.service);
+    RODAK_CHECK_EQ(ledger.events, admitted);
+    RODAK_CHECK_EQ(ledger.bytes, ledger.payload_bytes);
+    RODAK_CHECK_EQ(ledger.bytes, admitted * size_t{5});
+
+    rodakos_test::ResumeWorkers();
+    f.service.StopInteraction();
+    const auto state = f.service.GetState();
+    RODAK_CHECK_EQ(state.phase, rodakos::VoiceAssistantPhase::kIdle);
+    RODAK_CHECK_FALSE(state.stopping || state.transport_active || state.focus_active);
+    RODAK_CHECK_EQ(rodakos_test::ReadInboundLedger(f.service).events, size_t{0});
+    f.service.Deinit();
+    RODAK_CHECK_FALSE(f.service.GetState().initialized);
 }
 #endif

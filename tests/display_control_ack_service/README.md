@@ -79,6 +79,33 @@ lease、期限与 pending 缓冲全部释放，随后普通会话能正常开通
 SDK 返回后不处理取消、在服务锁内执行延后清理、SDK 失败时丢失取消、外部 Stop 不等待启动代、
 替代 Start 忽略启动占位。
 
+4B 将同一启动代占位与终态锁外发布用于 Camera peer（camera_lifecycle_test.cc，新增 8 项，共 87 项）。
+`Start` 自准入起由 `start_owner_` 与 `start_generation_` 占位，直到发布 peer task 或取消后的
+终态回调返回；首次无票据与第二次持已回收旧票据两例中，`NEW_CONNECTION` 内的自身 Stop 立即
+返回且不关闭 peer，SDK 返回后才关闭并在锁外发布一次 `CLOSED`；SDK 记录取消后返回失败走同一
+路径；无取消时透传。`FinishStop` 在两把锁外发布终态，回调与信令目标、stream lease 都在锁外
+析构；六个启动失败入口（预览、无实现、open NO_MEM、new_connection、任务 OOM、JPEG）同样锁外
+释放并清除占位，随后可重试。`Config::stream_lease` 可选：MQTT 传入时 `OnChannelOpen` 在同一
+`mutex_` 内以 lease 准入 open 与清期限，已撤销则以 `DATA_CHANNEL_CLOSED` 请求停止。Camera
+对象位于内部 .bss，成员重排后 ESP32-S3 布局仍为 144 B，由生产源码 `static_assert` 锁定。
+既有 lifecycle 用例中 Camera 的终态回调现与 Display 一致不再持服务锁。
+`run_camera_negative.py` 为第五个 CTest，13 个完整 Camera TU 变体：终态回调回到锁内、信令目标
+锁内析构、首次/第二次重入 Stop 忽略占位、SDK 返回后不处理取消、延后清理在锁内、SDK 失败丢失
+取消、外部 Stop 不等待启动代、替代 Start 忽略占位、open 忽略撤销 lease、失败 Start 锁内析构
+回调、open NO_MEM 保留 lease、任务 OOM 保留占位。每个必须在指定断言失败；TSan 下两个锁内
+关闭变体（首次重入 Stop、延后清理在锁内）另须只报告 Camera 两把锁之间的锁序反转，其余变体不得有任何 sanitizer 输出。
+
+4B 首轮返修补齐 Camera 代际收尾（新增 3 项，当时共 90 项）。取消的 Start 与任何启动失败都在两把锁外
+析构回调目标与 lease，且析构完成后才清除 `start_owner_` 并发布；其间外部 Stop 等待、替代 Start
+被拒、观测为 kUnsettled，回调内重入 Stop 仍立即返回。JPEG 启动失败只记录本代取消并 Join 本代
+票据，不再调用会作用于当前会话的 `Stop()`，旧代失败不能关闭已提交的新代 peer。共享取消场景里
+误准入的替代 Start 在暂停释放前即被停止，使“替代 Start 忽略占位”变体确定地在原断言失败而非挂死。
+负控增至 16 个：取消代先结算后析构、失败 Start 析构前清占位、JPEG 失败停止当前会话。
+
+4B 第二轮再补两项用例（共 92 项）：终态回调抛出异常时仍先解绑目标并清除 Start 占位；已发布任务
+的 JPEG 失败同样在回调目标析构完成后才结算本代。负控增至 18 个，新增“已发布任务先结算后析构”与
+“终态回调抛出时跳过结算”两个变体，每个仍须在指定断言失败。
+
 除原 5 个显示源码负变体（3C1 后为 18 个）外，`run_peer_config_negative.py` 为两个真实 TU 分别移除显式容量、
 移除信令采样，共 4 个负变体；每个必须完整编译并在指定断言失败。构建失败、超时、崩溃及
 sanitizer 报错均不算检出。每种构建的 3 CTest 分开记录 55 个正向、5 个既有负控、4 个新负控。

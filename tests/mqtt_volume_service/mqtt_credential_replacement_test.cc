@@ -270,7 +270,6 @@ RODAK_TEST("credential replacement retains the refreshed snapshot while voice is
     voice.SetState(state);
     CheckReplacement(f, original, "test-token-2");
     RODAK_CHECK_EQ(RefreshCalls(), 2u);
-    f.service.SetVoiceWakeService(nullptr);
 }
 
 RODAK_TEST("credential replacement retries SDK init failure without rotating HTTP credentials again") {

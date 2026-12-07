@@ -1,5 +1,6 @@
 #include "apps/file_manager/file_manager_app.h"
 
+#include "apps/sd_probe_slot.h"
 #include "phone_os/phone_app_context.h"
 #include "phone_os/phone_app_registry.h"
 #include "phone_os/phone_navigation.h"
@@ -10,8 +11,6 @@
 #include "phone_ui/rodakos_theme.h"
 
 #include <esp_log.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -20,6 +19,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -29,7 +29,6 @@ constexpr lv_coord_t kListTop = kRodakosAppHeaderHeight + kStripHeight;
 constexpr lv_coord_t kListHeight = 240 - kListTop;
 constexpr lv_coord_t kRowHeight = 40;
 constexpr lv_coord_t kNameWidth = 222;
-constexpr uint32_t kCapacityPollMs = 300;
 
 // Files under this folder belong to OTA, appearance and voice; the UI never offers to delete them.
 constexpr const char* kSystemFolder = "/rodakos";
@@ -41,11 +40,30 @@ struct EntryPayload {
     size_t index = 0;
 };
 
-struct CapacityProbeArgs {
-    std::shared_ptr<void> keep_alive;
-    void* snapshot = nullptr;
-    rodakos::FileService* files = nullptr;
+struct CapacityProbe {
+    struct Request {};
+    struct Sample {
+        bool known = false;
+        rodakos::FileService::Capacity capacity{};
+    };
+    using Observer = FileManagerApp;
+    static constexpr const char* kTaskName = "files_cap";
+
+    static Sample Probe(rodakos::FileService& files, const Request&) {
+        Sample sample;
+        sample.known = files.IsMounted() && files.GetCapacity(sample.capacity);
+        if (!sample.known) sample.capacity = {};
+        return sample;
+    }
+    static void Deliver(FileManagerApp& app, uint32_t generation, const Sample& sample) {
+        app.OnCapacityProbed(generation, sample.known, sample.capacity);
+    }
 };
+
+// One free-space worker for every File Manager instance (see sd_probe_slot.h).
+using CapacityProbeSlot = rodakos_apps::SdProbeSlot<CapacityProbe>;
+static_assert(std::is_trivially_destructible_v<CapacityProbeSlot>);
+constinit RODAKOS_SD_PROBE_SLOT_ATTR CapacityProbeSlot g_capacity_probe{};
 
 void DeferReturnHome(void* user_data) {
     auto* context = static_cast<PhoneAppContext*>(user_data);
@@ -243,15 +261,14 @@ bool FileManagerApp::OnCreate(PhoneAppContext& context) {
     context_ = &context;
     ui_ = &context.ui();
     file_service_ = context.services().file_service();
-    capacity_ = std::make_shared<CapacitySnapshot>();
-
-    LoadDirectory("/");
 
     PhoneUiLock lock(*ui_);
     if (!lock.locked()) {
         return false;
     }
 
+    // Under the LVGL lock, so no probe worker can start between the busy check and the card call.
+    LoadDirectory("/");
     CreateUi();
     RebuildList();
     RequestCapacity();
@@ -263,12 +280,14 @@ bool FileManagerApp::OnCreate(PhoneAppContext& context) {
 void FileManagerApp::OnDestroy() {
     if (ui_ != nullptr) {
         PhoneUiLock lock(*ui_, 0);
+        // A request exists only after OnCreate set |ui_|. The reaper delivers under the same lock,
+        // so it is not inside OnCapacityProbed for this instance now, and never will be again.
+        g_capacity_probe.Cancel(capacity_probe_generation_);
+        capacity_probe_generation_ = 0;
         if (lock.locked()) {
+            if (card_wait_timer_ != nullptr) lv_timer_delete(card_wait_timer_);
+            card_wait_timer_ = nullptr;
             lv_async_call_cancel(DeferReturnHome, context_);
-            if (capacity_timer_ != nullptr) {
-                lv_timer_delete(capacity_timer_);
-                capacity_timer_ = nullptr;
-            }
             ReleaseCurrentImage();
             if (delete_layer_ != nullptr && lv_obj_is_valid(delete_layer_)) {
                 lv_obj_delete(delete_layer_);
@@ -280,7 +299,9 @@ void FileManagerApp::OnDestroy() {
     }
 
     current_image_.reset();
-    capacity_.reset();
+    capacity_known_ = false;
+    capacity_ = {};
+    pending_card_work_ = CardWork::kNone;
     root_ = header_ = title_label_ = refresh_button_ = nullptr;
     strip_ = strip_left_label_ = strip_right_label_ = nullptr;
     list_container_ = status_box_ = nullptr;
@@ -290,7 +311,6 @@ void FileManagerApp::OnDestroy() {
     info_body_ = info_icon_label_ = info_title_label_ = info_path_label_ = nullptr;
     info_type_label_ = info_size_label_ = info_time_label_ = info_delete_button_ = nullptr;
     delete_layer_ = nullptr;
-    capacity_timer_ = nullptr;
     entries_.clear();
     preview_entry_ = {};
     info_entry_ = {};
@@ -377,15 +397,8 @@ void FileManagerApp::UpdateStrip() {
     if (!root) {
         lv_label_set_text(strip_left_label_, current_path_.c_str());
     } else {
-        bool known = false;
-        rodakos::FileService::Capacity capacity{};
-        if (capacity_ != nullptr) {
-            std::lock_guard<std::mutex> lock(capacity_->mutex);
-            known = capacity_->known;
-            capacity = capacity_->capacity;
-        }
-        if (known && capacity.total_bytes > 0) {
-            lv_label_set_text_fmt(strip_left_label_, "SD 卡 · 剩余 %s", FormatSize(capacity.free_bytes).c_str());
+        if (capacity_known_ && capacity_.total_bytes > 0) {
+            lv_label_set_text_fmt(strip_left_label_, "SD 卡 · 剩余 %s", FormatSize(capacity_.free_bytes).c_str());
         } else {
             lv_label_set_text(strip_left_label_, "SD 卡");
         }
@@ -418,6 +431,7 @@ void FileManagerApp::RebuildList() {
     UpdateHeader();
     UpdateStrip();
 
+    if (directory_status_ == DirectoryStatus::kCardBusy) WaitForCard(CardWork::kDirectory);
     if (directory_status_ != DirectoryStatus::kReady || entries_.empty()) {
         SetHidden(list_container_, true);
         const bool ready = directory_status_ == DirectoryStatus::kReady;
@@ -481,6 +495,11 @@ bool FileManagerApp::LoadDirectory(const std::string& path) {
         directory_status_ = DirectoryStatus::kServiceUnavailable;
         return false;
     }
+    // A probe worker may hold the card for seconds; the page waits for it on a timer instead.
+    if (rodakos_apps::SdCardBusy()) {
+        directory_status_ = DirectoryStatus::kCardBusy;
+        return false;
+    }
     if (!file_service_->IsMounted() && !file_service_->Init()) {
         directory_status_ = DirectoryStatus::kStorageUnavailable;
         return false;
@@ -512,6 +531,7 @@ const char* FileManagerApp::DirectoryTitle() const {
         case DirectoryStatus::kStorageUnavailable: return "读不到 SD 卡";
         case DirectoryStatus::kMissing: return "目录不存在";
         case DirectoryStatus::kReadFailed: return "无法读取目录";
+        case DirectoryStatus::kCardBusy: return "正在读取 SD 卡";
         case DirectoryStatus::kReady: return "空文件夹";
     }
     return "无法读取目录";
@@ -523,6 +543,7 @@ const char* FileManagerApp::DirectoryHint() const {
         case DirectoryStatus::kStorageUnavailable: return "请插入或重新插拔 SD 卡";
         case DirectoryStatus::kMissing: return "这个文件夹可能已被移走或删除";
         case DirectoryStatus::kReadFailed: return "读取时出错，请重试";
+        case DirectoryStatus::kCardBusy: return "SD 卡正忙，稍候自动显示";
         case DirectoryStatus::kReady: return "这个目录里没有文件";
     }
     return "读取时出错，请重试";
@@ -649,6 +670,11 @@ void FileManagerApp::ShowImagePreview(const rodakos::FileEntry& entry) {
     file_service_ = context_->services().file_service();
     if (file_service_ == nullptr) {
         ShowPreviewError("存储服务不可用");
+        return;
+    }
+    if (rodakos_apps::SdCardBusy()) {
+        ShowPreviewError("SD 卡正忙，稍候自动显示");
+        WaitForCard(CardWork::kPreview);
         return;
     }
     if (!file_service_->IsMounted() && !file_service_->Init()) {
@@ -849,6 +875,10 @@ void FileManagerApp::ConfirmDelete() {
         ui_->ShowToastUnlocked("存储服务不可用");
         return;
     }
+    if (rodakos_apps::SdCardBusy()) {
+        ui_->ShowToastUnlocked("SD 卡正忙，稍后再删");
+        return;
+    }
     // DeleteFile checks write leases itself (WritePathConflicts). Wrapping it in
     // WithWriteLease for the same path would hold that lease and make it fail with EBUSY.
     errno = 0;
@@ -918,45 +948,49 @@ void FileManagerApp::RefreshDirectory() {
     }
 }
 
-void FileManagerApp::RequestCapacity() {
-    if (capacity_ == nullptr || file_service_ == nullptr || directory_status_ != DirectoryStatus::kReady) return;
-    bool expected = false;
-    if (!capacity_->probing.compare_exchange_strong(expected, true)) return;
-    auto* args = new (std::nothrow) CapacityProbeArgs{capacity_, capacity_.get(), file_service_};
-    auto task = [](void* arg) {
-        auto* probe = static_cast<CapacityProbeArgs*>(arg);
-        auto* snapshot = static_cast<CapacitySnapshot*>(probe->snapshot);
-        rodakos::FileService::Capacity capacity{};
-        const bool known = probe->files->IsMounted() && probe->files->GetCapacity(capacity);
-        {
-            std::lock_guard<std::mutex> lock(snapshot->mutex);
-            snapshot->known = known;
-            snapshot->capacity = capacity;
-        }
-        snapshot->probing.store(false);
-        delete probe;
-        vTaskDelete(nullptr);
-    };
-    if (args == nullptr || xTaskCreate(task, "files_cap", 4096, args, 2, nullptr) != pdPASS) {
-        delete args;
-        capacity_->probing.store(false);
-        return;
-    }
-    if (capacity_timer_ == nullptr) {
-        capacity_timer_ = lv_timer_create([](lv_timer_t* timer) {
-            static_cast<FileManagerApp*>(lv_timer_get_user_data(timer))->PollCapacity();
-        }, kCapacityPollMs, this);
-    }
-    PollCapacity();
+// LVGL thread. Only the newest work waits; it runs once no probe worker can hold the card.
+void FileManagerApp::WaitForCard(CardWork work) {
+    pending_card_work_ = work;
+    if (card_wait_timer_ != nullptr) return;
+    card_wait_timer_ = lv_timer_create([](lv_timer_t* timer) {
+        static_cast<FileManagerApp*>(lv_timer_get_user_data(timer))->ResumeCardWork();
+    }, rodakos_apps::kSdProbeReapMs, this);
+    // Without the timer the page keeps its retry button.
+    if (card_wait_timer_ == nullptr) pending_card_work_ = CardWork::kNone;
 }
 
-void FileManagerApp::PollCapacity() {
-    if (capacity_ == nullptr) return;
-    if (view_mode_ == ViewMode::kList) UpdateStrip();
-    if (!capacity_->probing.load() && capacity_timer_ != nullptr) {
-        lv_timer_delete(capacity_timer_);
-        capacity_timer_ = nullptr;
+void FileManagerApp::ResumeCardWork() {
+    if (rodakos_apps::SdCardBusy()) return;
+    const CardWork work = pending_card_work_;
+    pending_card_work_ = CardWork::kNone;
+    lv_timer_delete(card_wait_timer_);
+    card_wait_timer_ = nullptr;
+    if (work == CardWork::kDirectory && view_mode_ == ViewMode::kList) {
+        LoadDirectory(current_path_);
+        RebuildList();
+        // The page's own request, made while it waited, may still be on its way.
+        if (!capacity_known_) RequestCapacity();
+    } else if (work == CardWork::kPreview && view_mode_ == ViewMode::kPreview) {
+        ShowImagePreview(preview_entry_);
     }
+}
+
+void FileManagerApp::RequestCapacity() {
+    // A page still waiting for the card asks too: the running worker samples it next.
+    if (file_service_ == nullptr) return;
+    if (directory_status_ != DirectoryStatus::kReady && directory_status_ != DirectoryStatus::kCardBusy) return;
+    // A request still waiting will deliver a fresh sample; a second one would only replace it.
+    if (g_capacity_probe.Waiting(capacity_probe_generation_)) return;
+    capacity_probe_generation_ = g_capacity_probe.Begin(*this, *file_service_, {});
+}
+
+void FileManagerApp::OnCapacityProbed(uint32_t generation, bool known,
+                                      const rodakos::FileService::Capacity& capacity) {
+    if (generation == 0 || generation != capacity_probe_generation_) return;
+    capacity_probe_generation_ = 0;
+    capacity_known_ = known;
+    capacity_ = capacity;
+    if (view_mode_ == ViewMode::kList) UpdateStrip();
 }
 
 std::string FileManagerApp::ParentPath() const {

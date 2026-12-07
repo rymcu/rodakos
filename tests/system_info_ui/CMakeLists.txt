@@ -40,6 +40,8 @@ target_include_directories(rodakos_system_info_ui_tests BEFORE PRIVATE
 target_compile_definitions(rodakos_system_info_ui_tests PRIVATE LV_LVGL_H_INCLUDE_SIMPLE)
 find_package(Threads REQUIRED)
 target_link_libraries(rodakos_system_info_ui_tests PRIVATE lvgl Threads::Threads m)
+# Fails the storage probe's reaper timer once, so a lost first mount check is caught.
+target_link_options(rodakos_system_info_ui_tests PRIVATE -Wl,--wrap=lv_timer_create)
 target_compile_options(rodakos_system_info_ui_tests PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
 add_test(NAME rodakos_system_info_ui COMMAND rodakos_system_info_ui_tests)

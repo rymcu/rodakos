@@ -1,0 +1,20 @@
+{
+  "component": "espressif/cjson",
+  "version": "1.7.19~2",
+  "registry_url": "https://components.espressif.com/",
+  "component_hash": "e788323270d90738662d66fffa910bfe1fba019bba087f01557e70c40485b469",
+  "repository": "git://github.com/espressif/idf-extra-components.git",
+  "repository_commit": "1387cec28a9b40654be7892114bd7d26fcd3869c",
+  "repository_path": "cjson",
+  "source_hashes_lf": {
+    "cJSON/cJSON.c": "607e756460fa0de37d20a7a9181f2de29c97bfb7ce5a0e6c2f548243836cd852",
+    "cJSON/cJSON.h": "25b0145150d500498e4d209cec69c18c42cf818bffcc54690be3b895a2a16dee",
+    "cJSON/cJSON_Utils.c": "bf3092696763a9a446c39365d7c35f23e5acfdca1bd1da33ef66c1161f9243e9",
+    "cJSON/cJSON_Utils.h": "1050a7cce8ffe352c509e0c1faad505b9b8a09cac3a1c45c544447868e05f3b5",
+    "CMakeLists.txt": "ed52bedef7b81ab94f0229eb17680e1c90de6776110e2d24a1ff12fd4b4a4d8d",
+    "idf_component.yml": "8cf02081bf037b8d0b89e613f5803d463d4a93d2eab892c4bbe20020cdbd4396",
+    "LICENSE": "a36dda207c36db5818729c54e7ad4e8b0c6fba847491ba64f372c1a2037b6d5c"
+  },
+  "generated_sha256_lf": "fab949a641ac46afebc9323336ed748219062708ff21e06db689c33c0986fa82",
+  "license": "MIT"
+}

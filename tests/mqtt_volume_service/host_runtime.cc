@@ -32,7 +32,11 @@ struct HostMqttClient {
 };
 
 namespace {
+// Mirrors production lock domains: SDK publication/client records versus
+// DeviceCloudConfigService persistence. One shared fake lock closed a
+// config -> mqtt_mutex_ -> SDK-record cycle that firmware does not have.
 std::mutex state_mutex;
+std::mutex config_mutex;
 std::vector<std::unique_ptr<HostMqttClient>> clients;
 std::vector<std::thread> workers;
 std::vector<mqtt_host::Publication> publications;
@@ -538,7 +542,7 @@ uint32_t DeviceCloudConfigService::BindingEpoch() const {
 }
 bool DeviceCloudConfigService::ApplyIfMqttConfigCurrent(
     const DeviceCloudConfig& snapshot, const std::function<bool()>& apply) {
-    std::lock_guard<std::mutex> lock(state_mutex);
+    std::lock_guard<std::mutex> lock(config_mutex);
     if (!apply || !stored_config.has_mqtt_config || stored_config.unbind_pending ||
         stored_config.server_trust_error || stored_config.server_trust_pending ||
         (stored_config.server_requires_bound_identity && !stored_config.has_aiot_config)) return false;
@@ -656,16 +660,22 @@ void Reset() {
         lifecycle_events.clear();
     }
     refresh_calls = 0;
-    std::lock_guard<std::mutex> lock(state_mutex);
-    clients.clear();
-    publications.clear();
-    wire_publications.clear();
-    direct_publish_attempts.clear();
+    {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        clients.clear();
+        publications.clear();
+        wire_publications.clear();
+        direct_publish_attempts.clear();
+        tls_uri.clear(); tls_certificate = nullptr; tls_common_name = nullptr;
+    }
     ClearNetworkEventRegistrations();
-    station_route = {};
+    {
+        std::lock_guard<std::recursive_mutex> lock(network_event_mutex);
+        station_route = {};
+    }
     station_connected = true;
+    std::lock_guard<std::mutex> lock(config_mutex);
     stored_config = {};
-    tls_uri.clear(); tls_certificate = nullptr; tls_common_name = nullptr;
     stored_config.mqtt_protocol_version = 2;
     stored_config.mqtt_broker_address = "host-broker";
     stored_config.mqtt_broker_port = 1883;
@@ -703,11 +713,11 @@ void JoinWorkers() {
     workers.clear();
 }
 void SetConfig(const rodakos::DeviceCloudConfig& config) {
-    std::lock_guard<std::mutex> lock(state_mutex);
+    std::lock_guard<std::mutex> lock(config_mutex);
     stored_config = config;
 }
 rodakos::DeviceCloudConfig Config() {
-    std::lock_guard<std::mutex> lock(state_mutex);
+    std::lock_guard<std::mutex> lock(config_mutex);
     return stored_config;
 }
 void SetStationRoute(uint32_t ip, uint32_t netmask, uint32_t gateway) {

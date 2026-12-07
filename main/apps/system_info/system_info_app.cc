@@ -1,5 +1,6 @@
 #include "apps/system_info/system_info_app.h"
 
+#include "apps/sd_probe_slot.h"
 #include "phone_os/audio_focus_service.h"
 #include "phone_os/audio_output_service.h"
 #include "phone_os/audio_service.h"
@@ -38,9 +39,7 @@
 #include <memory>
 #include <new>
 #include <string>
-
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
+#include <type_traits>
 
 using namespace rodakos_ui;
 
@@ -171,6 +170,34 @@ const char* AppName(PhoneAppContext* context, const std::string& id) {
     return app != nullptr ? app->title.c_str() : id.c_str();
 }
 
+struct StorageProbe {
+    struct Request {
+        bool allow_mount = false;
+    };
+    struct Sample {
+        bool mounted = false;
+        rodakos::FileService::Capacity capacity{};
+    };
+    using Observer = SystemInfoApp;
+    static constexpr const char* kTaskName = "sysinfo_sd";
+
+    static Sample Probe(rodakos::FileService& files, const Request& request) {
+        Sample sample;
+        sample.mounted = files.IsMounted();
+        if (!sample.mounted && request.allow_mount) sample.mounted = files.Init();
+        if (sample.mounted && !files.GetCapacity(sample.capacity)) sample.capacity = {};
+        return sample;
+    }
+    static void Deliver(SystemInfoApp& app, uint32_t generation, const Sample& sample) {
+        app.OnStorageProbed(generation, sample.mounted, sample.capacity);
+    }
+};
+
+// One card worker for every System instance (see sd_probe_slot.h).
+using StorageProbeSlot = rodakos_apps::SdProbeSlot<StorageProbe>;
+static_assert(std::is_trivially_destructible_v<StorageProbeSlot>);
+constinit RODAKOS_SD_PROBE_SLOT_ATTR StorageProbeSlot g_storage_probe{};
+
 const char* FocusGainText(rodakos::AudioFocusGain gain) {
     switch (gain) {
         case rodakos::AudioFocusGain::kDuck: return "duck";
@@ -184,12 +211,11 @@ const char* FocusGainText(rodakos::AudioFocusGain gain) {
 
 bool SystemInfoApp::OnCreate(PhoneAppContext& context) {
     BindServices(context);
-    storage_snapshot_ = std::make_shared<StorageSnapshot>();
-    // Draw first; the card may take a while to mount and report free space.
-    RequestStorageProbe(true);
-
     PhoneUiLock lock(*ui_);
     if (!lock.locked()) return false;
+    // Before drawing; the card may take a while to mount and report free space.
+    storage_mount_wanted_ = true;
+    RequestStorageProbe(true);
     CreateUi();
     Refresh();
     refresh_timer_ = lv_timer_create(RefreshTimerCallback, kRefreshMs, this);
@@ -200,12 +226,19 @@ bool SystemInfoApp::OnCreate(PhoneAppContext& context) {
 void SystemInfoApp::OnDestroy() {
     if (ui_ != nullptr) {
         PhoneUiLock lock(*ui_);
+        // A request exists only after BindServices set |ui_|. The reaper delivers under the same
+        // lock, so it is not inside OnStorageProbed for this instance now, and never will be again.
+        g_storage_probe.Cancel(storage_probe_generation_);
+        storage_probe_generation_ = 0;
         if (lock.locked()) DestroyUi();
     }
+    storage_mount_wanted_ = false;
     context_ = nullptr;
     ui_ = nullptr;
-    // A probe still running keeps its own reference to the snapshot.
-    storage_snapshot_.reset();
+    storage_checked_ = false;
+    storage_mounted_ = false;
+    storage_capacity_ = {};
+    storage_updated_ms_ = 0;
     file_service_ = nullptr;
     audio_focus_service_ = nullptr;
     audio_output_service_ = nullptr;
@@ -495,21 +528,11 @@ void SystemInfoApp::RefreshResources() {
     show(psram_, heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
          heap_caps_get_total_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
 
-    bool checked = false;
-    bool mounted = false;
-    rodakos::FileService::Capacity capacity{};
-    if (storage_snapshot_) {
-        {
-            std::lock_guard<std::mutex> lock(storage_snapshot_->mutex);
-            checked = storage_snapshot_->checked;
-            mounted = storage_snapshot_->mounted;
-            capacity = storage_snapshot_->capacity;
-        }
-        // Free space changes slowly; refresh it every 10 s instead of on every 2 s tick.
-        if (esp_timer_get_time() / 1000 - storage_snapshot_->updated_ms > 10000) {
-            RequestStorageProbe(false);
-        }
-    }
+    // Free space changes slowly; refresh it every 10 s instead of on every 2 s tick.
+    if (esp_timer_get_time() / 1000 - storage_updated_ms_ > 10000) RequestStorageProbe(false);
+    const bool checked = storage_checked_;
+    const bool mounted = storage_mounted_;
+    const rodakos::FileService::Capacity capacity = storage_capacity_;
     if (mounted && capacity.total_bytes > 0) {
         show(storage_, capacity.free_bytes, capacity.total_bytes);
         return;
@@ -887,7 +910,7 @@ void SystemInfoApp::RefreshDetail() {
             std::string blocks = std::string(a) + " / " + b;
             SetDetailRow(3, "最大连续块", blocks.c_str());
             raw = std::string("transition=") + (host.transition_in_progress ? "1" : "0") +
-                  " sd=" + (StorageMounted() ? "mounted" : "none");
+                  " sd=" + (storage_mounted_ ? "mounted" : "none");
             break;
         }
         case Service::kCount:
@@ -902,55 +925,29 @@ void SystemInfoApp::RefreshDetail() {
     lv_label_set_text(detail_raw_, raw.c_str());
 }
 
-namespace {
-struct StorageProbeArgs {
-    std::shared_ptr<void> keep_alive;
-    void* snapshot = nullptr;
-    rodakos::FileService* files = nullptr;
-    bool allow_mount = false;
-};
-}  // namespace
-
-bool SystemInfoApp::StorageMounted() const {
-    if (!storage_snapshot_) return false;
-    std::lock_guard<std::mutex> lock(storage_snapshot_->mutex);
-    return storage_snapshot_->mounted;
-}
-
 void SystemInfoApp::RequestStorageProbe(bool allow_mount) {
-    if (!storage_snapshot_) return;
     if (file_service_ == nullptr) {
-        std::lock_guard<std::mutex> lock(storage_snapshot_->mutex);
-        storage_snapshot_->checked = true;
-        storage_snapshot_->updated_ms = esp_timer_get_time() / 1000;
+        storage_checked_ = true;
+        storage_updated_ms_ = esp_timer_get_time() / 1000;
         return;
     }
-    bool expected = false;
-    if (!storage_snapshot_->probing.compare_exchange_strong(expected, true)) return;
-    auto* args = new (std::nothrow) StorageProbeArgs{storage_snapshot_, storage_snapshot_.get(),
-                                                     file_service_, allow_mount};
-    auto task = [](void* arg) {
-        auto* probe = static_cast<StorageProbeArgs*>(arg);
-        auto* snapshot = static_cast<StorageSnapshot*>(probe->snapshot);
-        bool mounted = probe->files->IsMounted();
-        if (!mounted && probe->allow_mount) mounted = probe->files->Init();
-        rodakos::FileService::Capacity capacity{};
-        if (mounted && !probe->files->GetCapacity(capacity)) capacity = {};
-        {
-            std::lock_guard<std::mutex> lock(snapshot->mutex);
-            snapshot->checked = true;
-            snapshot->mounted = mounted;
-            snapshot->capacity = capacity;
-            snapshot->updated_ms = esp_timer_get_time() / 1000;
-        }
-        snapshot->probing.store(false);
-        delete probe;
-        vTaskDelete(nullptr);
-    };
-    if (args == nullptr || xTaskCreate(task, "sysinfo_sd", 4096, args, 2, nullptr) != pdPASS) {
-        delete args;
-        storage_snapshot_->probing.store(false);
-    }
+    // A request still waiting will deliver a fresh sample; a second one would only replace it.
+    if (g_storage_probe.Waiting(storage_probe_generation_)) return;
+    const bool mount = allow_mount || storage_mount_wanted_;
+    storage_probe_generation_ = g_storage_probe.Begin(*this, *file_service_, {mount});
+}
+
+void SystemInfoApp::OnStorageProbed(uint32_t generation, bool mounted,
+                                    const rodakos::FileService::Capacity& capacity) {
+    if (generation == 0 || generation != storage_probe_generation_) return;
+    storage_probe_generation_ = 0;
+    // A pending intent rode on this request, so the mount check it asked for has now run.
+    storage_mount_wanted_ = false;
+    storage_checked_ = true;
+    storage_mounted_ = mounted;
+    storage_capacity_ = capacity;
+    storage_updated_ms_ = esp_timer_get_time() / 1000;
+    if (body_ != nullptr) RefreshResources();
 }
 
 bool SystemInfoApp::OnBackRequested() {

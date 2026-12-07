@@ -4,10 +4,12 @@ enable_testing()
 find_package(Threads REQUIRED)
 set(MAIN "${CMAKE_CURRENT_SOURCE_DIR}/../../main")
 set(APP_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../app_model")
+# run_lock_controls.py points this at a mutated copy; normal builds use the production unit.
+set(LIGHT_SERVICE_SOURCE "${MAIN}/phone_os/light_service.cc" CACHE FILEPATH "LightService unit under test")
 
 add_library(light_service_host STATIC
     host_driver.cc
-    "${MAIN}/phone_os/light_service.cc"
+    "${LIGHT_SERVICE_SOURCE}"
     "${MAIN}/rodakos_adapters/board_device_adapter.cc")
 target_include_directories(light_service_host BEFORE PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/fakes"

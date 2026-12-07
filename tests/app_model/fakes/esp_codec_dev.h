@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <cstdint>
 #include <functional>
@@ -25,7 +27,7 @@ inline bool fail_in_gain_write = false;
 inline bool fail_in_channel_gain_write = false;
 inline uint16_t fail_in_channel_gain_mask = 0;
 inline uint32_t required_sample_rate = 0;
-inline bool open = false;
+inline std::atomic<bool> open{false};
 inline int volume = -1;
 inline int volume_writes = 0;
 inline int in_gain_writes = 0;
@@ -39,16 +41,55 @@ inline int handle = 0;
 inline esp_codec_dev_sample_info_t format{};
 inline std::mutex written_mutex;
 inline std::vector<int16_t> written;
-// Called before each write is recorded; lets a test block the speaker mid-reply.
+
+namespace detail {
+inline std::mutex on_write_mutex;
+inline std::condition_variable on_write_cv;
+inline int on_write_active = 0;
 inline std::function<void()> on_write;
+}  // namespace detail
+
+// Installs or clears the pre-write hook and drains any active invocation before returning.
+// Call outside the hook itself (after releasing any gate held by an active hook).
+inline void SetOnWrite(std::function<void()> callback) {
+    std::function<void()> previous;
+    {
+        std::unique_lock<std::mutex> lock(detail::on_write_mutex);
+        previous = std::move(detail::on_write);
+        detail::on_write = std::move(callback);
+        detail::on_write_cv.wait(lock, [] { return detail::on_write_active == 0; });
+    }
+}
+
+inline void InvokeOnWrite() {
+    std::function<void()> callback;
+    {
+        std::lock_guard<std::mutex> lock(detail::on_write_mutex);
+        callback = detail::on_write;
+        if (!callback) return;
+        ++detail::on_write_active;
+    }
+    struct ActiveGuard {
+        std::function<void()> fn;
+        ~ActiveGuard() {
+            fn = {};
+            std::lock_guard<std::mutex> lock(detail::on_write_mutex);
+            if (--detail::on_write_active == 0) {
+                detail::on_write_cv.notify_all();
+            }
+        }
+    } guard{std::move(callback)};
+    guard.fn();
+}
 
 inline void Reset() {
+    SetOnWrite({});
     fail_volume_write = false;
     fail_in_gain_write = false;
     fail_in_channel_gain_write = false;
     fail_in_channel_gain_mask = 0;
     required_sample_rate = 0;
-    open = false;
+    open.store(false);
     volume = -1;
     volume_writes = 0;
     in_gain_writes = 0;
@@ -63,7 +104,6 @@ inline void Reset() {
         std::lock_guard<std::mutex> lock(written_mutex);
         written.clear();
     }
-    on_write = {};
 }
 }  // namespace fake_codec
 
@@ -90,8 +130,8 @@ inline int esp_codec_dev_set_out_vol(esp_codec_dev_handle_t, int volume) {
     return ESP_CODEC_DEV_OK;
 }
 inline int esp_codec_dev_write(esp_codec_dev_handle_t, void* data, int bytes) {
-    if (fake_codec::on_write) fake_codec::on_write();
-    if (!fake_codec::open) return -1;
+    fake_codec::InvokeOnWrite();
+    if (!fake_codec::open.load()) return -1;
     const auto* samples = static_cast<const int16_t*>(data);
     std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
     fake_codec::written.insert(fake_codec::written.end(), samples, samples + bytes / sizeof(int16_t));

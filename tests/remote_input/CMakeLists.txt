@@ -22,6 +22,10 @@ target_include_directories(rodakos_remote_input_tests PRIVATE
     "${RODAKOS_ROOT}/main" "${RODAKOS_ROOT}/tests/app_model"
     "${RODAKOS_ROOT}/managed_components/espressif__cjson/cJSON")
 target_link_libraries(rodakos_remote_input_tests PRIVATE lvgl)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+include("${RODAKOS_ROOT}/cmake/cjson_patch.cmake")
+rodak_apply_cjson_patch(rodakos_remote_input_tests "${RODAKOS_ROOT}/managed_components/espressif__cjson"
+    "${RODAKOS_ROOT}" "${Python3_EXECUTABLE}")
 if(UNIX)
     find_package(Threads REQUIRED)
     target_link_libraries(rodakos_remote_input_tests PRIVATE m Threads::Threads)

@@ -3,10 +3,7 @@
 #include "phone_os/phone_app.h"
 #include "rodakos_adapters/file_service.h"
 
-#include <atomic>
 #include <cstdint>
-#include <memory>
-#include <mutex>
 
 #include <lvgl.h>
 
@@ -53,6 +50,8 @@ public:
     bool OnThemeChanged(PhoneAppContext& context) override;
 
     void Refresh();
+    // LVGL thread: the card sample for |generation| from the shared storage probe worker.
+    void OnStorageProbed(uint32_t generation, bool mounted, const rodakos::FileService::Capacity& capacity);
     void OpenDetail(Service service);
     void CloseDetail();
 
@@ -85,24 +84,24 @@ private:
     Status ServiceStatus(Service service);
     static void ApplyStatus(lv_obj_t* dot, lv_obj_t* label, Status status);
     void SetDetailRow(int index, const char* key, const char* value, bool error = false);
-    // Card I/O (mount, f_getfree) runs on a short worker; the LVGL timer only reads the result.
-    struct StorageSnapshot {
-        std::mutex mutex;
-        bool checked = false;
-        bool mounted = false;
-        rodakos::FileService::Capacity capacity{};
-        int64_t updated_ms = 0;
-        std::atomic<bool> probing{false};
-    };
     void RequestStorageProbe(bool allow_mount);
-    bool StorageMounted() const;
     void NavigateBack();
     void NavigateHome();
 
     PhoneAppContext* context_ = nullptr;
     PhoneUi* ui_ = nullptr;
     rodakos::FileService* file_service_ = nullptr;
-    std::shared_ptr<StorageSnapshot> storage_snapshot_;
+    // Card I/O (mount, f_getfree) runs on a worker shared by every instance; these hold the last
+    // sample delivered to this one.
+    bool storage_checked_ = false;
+    bool storage_mounted_ = false;
+    rodakos::FileService::Capacity storage_capacity_{};
+    int64_t storage_updated_ms_ = 0;
+    // The request this instance still waits for; 0 when none.
+    uint32_t storage_probe_generation_ = 0;
+    // The first check of this instance may mount the card. Every request carries it until one
+    // delivers, so a failed or dropped start does not lose it, and a later check never repeats it.
+    bool storage_mount_wanted_ = false;
     rodakos::AudioFocusService* audio_focus_service_ = nullptr;
     rodakos::AudioOutputService* audio_output_service_ = nullptr;
     rodakos::AudioService* audio_service_ = nullptr;

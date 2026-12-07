@@ -9,4 +9,8 @@ struct AllocationRequests {
 };
 void BeginAllocationProbe();
 AllocationRequests EndAllocationProbe();
+// While armed, the next host operator new on this thread throws std::bad_alloc and disarms.
+void ArmAllocationFailure();
+// Disarms and returns whether an armed failure was thrown since the last ArmAllocationFailure.
+bool DisarmAllocationFailure();
 }

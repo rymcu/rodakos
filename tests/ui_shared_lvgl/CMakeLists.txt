@@ -23,8 +23,8 @@ add_subdirectory("${RODAKOS_ROOT}/tests/task_retirement" "${CMAKE_CURRENT_BINARY
 add_subdirectory("${RODAKOS_ROOT}/tests/home_ui" "${CMAKE_CURRENT_BINARY_DIR}/home_ui")
 add_subdirectory("${RODAKOS_ROOT}/tests/smart_ui" "${CMAKE_CURRENT_BINARY_DIR}/smart_ui")
 
-set(rodak_shared_ui_suites calendar_ui gyro_ui music_ui navigation_ui system_info_ui themes_ui wol_ui)
-set(rodak_wrapped_ui_suites camera_ui file_manager_ui recorder_ui assistant_ui remote_input)
+set(rodak_shared_ui_suites calendar_ui gyro_ui music_ui navigation_ui themes_ui wol_ui)
+set(rodak_wrapped_ui_suites camera_ui file_manager_ui recorder_ui assistant_ui remote_input system_info_ui)
 foreach(suite IN LISTS rodak_shared_ui_suites rodak_wrapped_ui_suites)
     add_subdirectory("${RODAKOS_ROOT}/tests/${suite}" "${CMAKE_CURRENT_BINARY_DIR}/${suite}")
 endforeach()
@@ -73,7 +73,7 @@ endforeach()
 set(camera_ui_target rodakos_camera_ui_tests)
 set(camera_ui_wrappers lv_async_call lv_image_set_src lv_label_set_text lv_obj_invalidate lv_timer_create)
 set(file_manager_ui_target rodakos_file_manager_ui_tests)
-set(file_manager_ui_wrappers lv_async_call)
+set(file_manager_ui_wrappers lv_async_call lv_timer_create)
 set(recorder_ui_target rodakos_recorder_ui_tests)
 set(recorder_ui_wrappers open close fdopen fopen fwrite fread ferror fseek fflush fclose remove time lv_timer_create)
 set(assistant_ui_target assistant_ui_tests)
@@ -83,6 +83,8 @@ set(remote_input_wrappers)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(remote_input_wrappers pthread_mutex_unlock)
 endif()
+set(system_info_ui_target rodakos_system_info_ui_tests)
+set(system_info_ui_wrappers lv_timer_create)
 foreach(suite IN LISTS rodak_wrapped_ui_suites)
     set(target ${${suite}_target})
     if(NOT TARGET ${target})
@@ -153,7 +155,11 @@ set(camera_ui_cases
     "preview start timer allocation failure cleans the already-created result timer"
     "capture completion does not need a worker LVGL lock or async allocation")
 set(file_manager_ui_cases
-    "home requests are deduplicated and async allocation failure is visible")
+    "home requests are deduplicated and async allocation failure is visible"
+    "capacity probe: reaper timer, task creation and restart failures stay visible and retryable"
+    "capacity probe: a card-wait timer that cannot be created keeps the retry button")
+set(system_info_ui_cases
+    "storage probe: one failed reaper timer keeps the first mount check, which runs once")
 set(recorder_ui_cases
     "final WAV header failure is visible in the real Recorder UI"
     "final flush failure is visible in the real Recorder UI"

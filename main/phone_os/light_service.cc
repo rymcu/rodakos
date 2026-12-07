@@ -18,13 +18,20 @@ LightConfiguration Configuration(const LightState& state) {
 }  // namespace
 
 bool LightService::Init() {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (initialized_) return IsAvailable();
-    initialized_ = true;
-    lights_.clear();
-    board_lights_.clear();
-    overlays_.clear();
+    std::lock_guard<std::mutex> lock(mutex_);
+    return EnsureInitializedLocked();
+}
 
+bool LightService::EnsureInitializedLocked() {
+    if (initialized_) return IsAvailableLocked();
+    // Discovery clears the strips, so a throwing allocation must not make a later call repeat it.
+    initialized_ = true;
+
+    // Build all three per-light tables before publishing them: an allocation failure part way
+    // through must not leave tables of different lengths behind one index check.
+    std::vector<LightState> lights;
+    std::vector<BoardLightDevice> board_lights;
+    std::vector<std::optional<RgbColor>> overlays;
     for (const auto& device : DiscoverBoardLights()) {
         LightState state;
         state.id = device.id;
@@ -37,27 +44,34 @@ bool LightService::Init() {
         state.last_error = device.last_error;
         state.application = device.available ? LightApplication::kDriverApplied
                                              : LightApplication::kUnverified;
-        board_lights_.push_back(device);
-        lights_.push_back(std::move(state));
-        overlays_.emplace_back();
+        board_lights.push_back(device);
+        lights.push_back(std::move(state));
+        overlays.emplace_back();
     }
+    lights_.swap(lights);
+    board_lights_.swap(board_lights);
+    overlays_.swap(overlays);
 
     ESP_LOGI(TAG, "Discovered %u board light(s)", static_cast<unsigned>(lights_.size()));
-    return IsAvailable();
+    return IsAvailableLocked();
 }
 
 bool LightService::IsAvailable() const {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
+    return IsAvailableLocked();
+}
+
+bool LightService::IsAvailableLocked() const {
     return !lights_.empty();
 }
 
 std::vector<LightState> LightService::ListLights() const {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     return lights_;
 }
 
 bool LightService::GetLight(size_t index, LightState& state) const {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     if (index >= lights_.size()) return false;
     state = lights_[index];
     return true;
@@ -70,8 +84,8 @@ bool LightService::SetEnabled(size_t index, bool enabled) {
 }
 
 bool LightService::Toggle(size_t index) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (!initialized_) Init();
+    std::lock_guard<std::mutex> lock(mutex_);
+    EnsureInitializedLocked();
     if (index >= lights_.size()) return false;
     LightPatch patch;
     patch.enabled = !lights_[index].enabled;
@@ -100,8 +114,8 @@ bool LightService::SetState(size_t index, bool enabled, uint8_t brightness_perce
 }
 
 bool LightService::Apply(size_t index) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (!initialized_) Init();
+    std::lock_guard<std::mutex> lock(mutex_);
+    EnsureInitializedLocked();
     if (index >= lights_.size()) return false;
     LightPatch patch;
     patch.enabled = lights_[index].enabled;
@@ -109,8 +123,8 @@ bool LightService::Apply(size_t index) {
 }
 
 esp_err_t LightService::SetOverlay(size_t index, const std::optional<RgbColor>& color) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (!initialized_) Init();
+    std::lock_guard<std::mutex> lock(mutex_);
+    EnsureInitializedLocked();
     if (index >= lights_.size() || index >= board_lights_.size()) return ESP_ERR_INVALID_ARG;
 
     if (color) {
@@ -137,18 +151,18 @@ esp_err_t LightService::SetOverlay(size_t index, const std::optional<RgbColor>& 
 }
 
 bool LightService::HasOverlay(size_t index) const {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     return index < overlays_.size() && overlays_[index].has_value();
 }
 
 LightApplyResult LightService::ApplyLightPatch(size_t index, const LightPatch& patch) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     return ApplyLightPatchLocked(index, patch);
 }
 
 LightApplyResult LightService::ApplyLightPatch(const std::string& id, const LightPatch& patch) {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (!initialized_) Init();
+    std::lock_guard<std::mutex> lock(mutex_);
+    EnsureInitializedLocked();
     for (size_t index = 0; index < lights_.size(); ++index) {
         if (lights_[index].id == id) return ApplyLightPatchLocked(index, patch);
     }
@@ -159,7 +173,7 @@ LightApplyResult LightService::ApplyLightPatch(const std::string& id, const Ligh
 }
 
 LightApplyResult LightService::ApplyLightPatchLocked(size_t index, const LightPatch& patch) {
-    if (!initialized_) Init();
+    EnsureInitializedLocked();
     LightApplyResult result;
     if (index >= lights_.size() || index >= board_lights_.size()) {
         result.error_code = "unknown-light";

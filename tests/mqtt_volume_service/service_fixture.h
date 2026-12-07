@@ -80,6 +80,10 @@ struct Fixture {
     rodakos::DeviceCloudConfigService config_service;
     rodakos::OtaUpdateService ota;
     rodakos::LightService lights;
-    rodakos::UnifiedMqttService service{config_service, ota, &output, nullptr, &lights};
+    // Heap-owned so each case gets fresh mutex identities; TSan keeps stale lock-order
+    // edges for trivially destroyed mutexes when a later frame reuses the stack address.
+    std::unique_ptr<rodakos::UnifiedMqttService> owned_service =
+        std::make_unique<rodakos::UnifiedMqttService>(config_service, ota, &output, nullptr, &lights);
+    rodakos::UnifiedMqttService& service = *owned_service;
 };
 }
