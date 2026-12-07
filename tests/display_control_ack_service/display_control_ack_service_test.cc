@@ -1755,6 +1755,10 @@ CancelledStartResult RunCancelledStart(Fixture& fixture, const CancelledStartPtr
             Service::Config again;
             again.stream_lease = std::make_shared<rodakos::StreamLease>(1, 1, 700, "self-restart");
             probe->self_restart = service.Start(again, [](auto, auto&&) {}) ? 1 : 0;
+            // A wrongly admitted restart is stopped here, before this callback returns into the
+            // cancelled generation's cleanup. Otherwise FinishStop clears peer_task_ready_ and the
+            // restart's parked PeerTask spins forever, turning the failed check into a hang.
+            if (probe->self_restart.load() == 1) service.Stop();
             probe->pause.Enter();
         });
         started = value ? 1 : 0;
@@ -1770,7 +1774,11 @@ CancelledStartResult RunCancelledStart(Fixture& fixture, const CancelledStartPtr
         signaled = service.HandleRemoteMessage(ESP_PEER_MSG_TYPE_SDP, sdp, sizeof(sdp)) ? 1 : 0;
         Service::Config other;
         other.stream_lease = std::make_shared<rodakos::StreamLease>(1, 1, 701, "replacement");
-        replaced = service.Start(other, [](auto, auto&&) {}) ? 1 : 0;
+        const bool admitted = service.Start(other, [](auto, auto&&) {});
+        // A wrongly admitted replacement is stopped before the pause can be released, for the
+        // same reason as the self restart above.
+        if (admitted) service.Stop();
+        replaced = admitted ? 1 : 0;
     });
     std::thread stopping([&] { service.Stop(); stop_returned = true; });
     result.answered = WaitUntil([&] { return replaced.load() != -1; }, std::chrono::milliseconds(1000));
