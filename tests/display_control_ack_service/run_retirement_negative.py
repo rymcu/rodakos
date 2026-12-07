@@ -11,7 +11,10 @@ import signal
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-SHA = lambda raw: hashlib.sha256(raw).hexdigest()
+
+
+def SHA(raw):
+    return hashlib.sha256(raw).hexdigest()
 
 
 def main():

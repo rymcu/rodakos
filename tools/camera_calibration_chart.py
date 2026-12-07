@@ -63,7 +63,9 @@ def write_svg(path, rows):
     n = len(rows)
     cell = QR_SIZE / n
     x0, y0 = qr_origin()
-    pts = lambda poly: " ".join(f"{x:.3f},{y:.3f}" for x, y in poly)
+    def pts(poly):
+        return " ".join(f"{x:.3f},{y:.3f}" for x, y in poly)
+
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{PAGE_W}mm" height="{PAGE_H}mm" viewBox="0 0 {PAGE_W} {PAGE_H}">',
            f'<rect width="{PAGE_W}" height="{PAGE_H}" fill="#fff"/>',
            '<text x="36" y="22" font-size="6" font-family="sans-serif" font-weight="700">RodakOS 相机校准图 · V2</text>',

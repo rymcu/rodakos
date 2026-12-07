@@ -1,13 +1,15 @@
 """Check fail-closed hashes and refusal to write inside managed dependencies."""
 from pathlib import Path
 import argparse
+import importlib
 import json
 import tempfile
 import sys
 
 root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root / 'tools'))
-from prepare_dvp_deinit_patch import PATCH, SOURCE, prepare
+patch_tool = importlib.import_module('prepare_dvp_deinit_patch')
+PATCH, SOURCE, prepare = patch_tool.PATCH, patch_tool.SOURCE, patch_tool.prepare
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--idf-path', type=Path, required=True)
 args = parser.parse_args()

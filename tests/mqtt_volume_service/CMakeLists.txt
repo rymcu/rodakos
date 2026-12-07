@@ -61,6 +61,18 @@ target_link_libraries(mqtt_volume_host PUBLIC Threads::Threads ${MBEDCRYPTO_LIBR
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(mqtt_volume_host PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+# The pure-value collaborators must stay C++17 and need no SDK fakes.
+add_executable(rodakos_mqtt_outbound_backoff_unit_tests
+    mqtt_outbound_backoff_unit_test.cc "${APP_MODEL}/test_main.cc")
+target_include_directories(rodakos_mqtt_outbound_backoff_unit_tests PRIVATE "${APP_MODEL}" "${MAIN}")
+set_target_properties(rodakos_mqtt_outbound_backoff_unit_tests PROPERTIES
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(rodakos_mqtt_outbound_backoff_unit_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME rodakos_mqtt_outbound_backoff_unit COMMAND rodakos_mqtt_outbound_backoff_unit_tests)
+set_tests_properties(rodakos_mqtt_outbound_backoff_unit PROPERTIES TIMEOUT 20)
+
 add_executable(rodakos_mqtt_volume_service_tests mqtt_volume_service_test.cc mqtt_light_service_test.cc "${APP_MODEL}/test_main.cc")
 target_link_libraries(rodakos_mqtt_volume_service_tests PRIVATE mqtt_volume_host)
 add_test(NAME rodakos_mqtt_volume_service COMMAND rodakos_mqtt_volume_service_tests)

@@ -1,6 +1,7 @@
 """Extract reviewed production functions verbatim; SDK dependencies are host fakes."""
 import argparse
 import hashlib
+import importlib
 import json
 from pathlib import Path
 import sys
@@ -11,7 +12,8 @@ parser.add_argument('--idf-path', type=Path, required=True)
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root / 'tools'))
-from prepare_dvp_deinit_patch import SOURCE, function_text, prepare, verify
+patch_tool = importlib.import_module('prepare_dvp_deinit_patch')
+SOURCE, function_text, prepare, verify = patch_tool.SOURCE, patch_tool.function_text, patch_tool.prepare, patch_tool.verify
 
 reviewed = verify(root / 'managed_components', args.idf_path)
 generated = prepare(root / 'managed_components', args.output / 'overlay', args.idf_path)

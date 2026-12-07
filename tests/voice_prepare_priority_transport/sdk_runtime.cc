@@ -24,10 +24,21 @@ unsigned creation=0, fail_creation=0, live_semaphores=0, critical_depth=0, cloud
 // Cleanup workers compare semaphore identities while the transport destructor clears them.
 std::atomic<bool> fail_open_take{false};
 std::atomic<PrepareSemaphore*> open_mutex{nullptr};
-std::atomic<PrepareSemaphore*> frame_mutex{nullptr};
 std::atomic<PrepareSemaphore*> state_mutex{nullptr};
+std::atomic<PrepareSemaphore*> client_mutex{nullptr};
+// WEBSOCKET_EVENT_DATA dispatch counts its takes of the state mutex on its own thread: the first
+// is EventHandler's generation snapshot, the second HandleDataFrame's assembler acquisition.
+thread_local unsigned data_dispatch_takes=0;
+thread_local bool in_data_dispatch=false;
+// The SDK lock the dispatching callback holds. The preemption hook stands for another task, which
+// does not hold it, so the hook runs with it released.
+thread_local std::unique_lock<std::recursive_mutex>* dispatch_sdk_lock=nullptr;
 std::mutex event_lock;
+// esp_websocket_client 1.8.0 without CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK has one recursive
+// client->lock: its task dispatches every event while holding it, and a failing send_* dispatches
+// ERROR and DISCONNECTED while holding it. The shared owner keeps it alive past destroy().
 struct FakeClient {
+    std::shared_ptr<std::recursive_mutex> sdk_lock=std::make_shared<std::recursive_mutex>();
     esp_event_handler_t handler=nullptr; void* arg=nullptr;
     bool started=false, connected=false, connect_dispatched=false, open_sent=false, ready_dispatched=false;
     bool ready_done=false; uint32_t generation=0;
@@ -39,6 +50,10 @@ std::map<uintptr_t,FakeClient> clients;
 uintptr_t next_client=0x1000, current_client=0;
 uint32_t session_generation=0;
 std::vector<std::string> sent_texts;
+std::vector<std::vector<uint8_t>> sent_binaries;
+bool fail_next_send=false;
+thread_local bool in_failing_send=false;
+std::atomic<unsigned> failing_send_dispatches{0}, failing_send_dispatches_under_client_mutex{0};
 std::vector<bool> priority_open_states;
 std::vector<unsigned> cloud_returns_at_priority_reads;
 [[noreturn]] void Fail(const char* message) { std::fprintf(stderr,"HOST_CONTRACT: %s\n",message); std::abort(); }
@@ -46,10 +61,10 @@ void Check(bool value,const char* message) { if(!value) Fail(message); }
 SemaphoreHandle_t Create(bool recursive) {
     if(++creation==fail_creation) return nullptr;
     auto* value=new PrepareSemaphore; value->recursive=recursive; ++live_semaphores;
-    // Construction order in RodakRealtimeVoiceTransport: mutex_, client_mutex_, open_mutex_, frame_mutex_.
+    // Construction order in RodakRealtimeVoiceTransport: mutex_, client_mutex_, open_mutex_.
     if(creation==1) state_mutex=value;
+    if(creation==2) client_mutex=value;
     if(creation==3) open_mutex=value;
-    if(creation==4) frame_mutex=value;
     return value;
 }
 // voice_ws_gc workers run on host threads. A suspended worker blocks until a waiter deletes it,
@@ -65,6 +80,10 @@ std::mutex gc_lock;
 std::condition_variable gc_changed;
 std::map<void*,std::unique_ptr<WorkerRecord>> workers;
 std::map<void*,sys_sem_t*> lwip_sems;
+// Process exit deletes every task, including the main task whose inline cleanup registered one.
+struct LwipSemsAtExit {
+    ~LwipSemsAtExit() { for(auto& entry:lwip_sems) delete entry.second; lwip_sems.clear(); }
+} lwip_sems_at_exit;
 std::vector<prepare_host::GcEvent> gc_trace;
 prepare_host::GcCounts gc_counts;
 bool workers_released=false;
@@ -74,14 +93,27 @@ std::atomic<unsigned> live_workers{0};
 void Record(prepare_host::GcEvent::Kind kind,void* task) { gc_trace.push_back({kind,task}); }
 void Dispatch(uintptr_t id,int32_t event,esp_websocket_event_data_t& data) {
     esp_event_handler_t handler=nullptr; void* arg=nullptr;
+    std::shared_ptr<std::recursive_mutex> sdk_lock;
     {
         std::lock_guard<std::mutex> lock(socket_lock);
         auto found=clients.find(id);
         if(found==clients.end() || found->second.handler==nullptr) return;
-        handler=found->second.handler; arg=found->second.arg;
+        handler=found->second.handler; arg=found->second.arg; sdk_lock=found->second.sdk_lock;
+    }
+    std::unique_lock<std::recursive_mutex> held(*sdk_lock);
+    if(in_failing_send) {
+        failing_send_dispatches.fetch_add(1);
+        PrepareSemaphore* sender=client_mutex.load();
+        if(sender!=nullptr && sender->depth!=0) failing_send_dispatches_under_client_mutex.fetch_add(1);
     }
     data.client=reinterpret_cast<void*>(id);
+    if(event!=WEBSOCKET_EVENT_DATA) { handler(arg,"WEBSOCKET_EVENTS",event,&data); return; }
+    // A hook may re-enter Dispatch on this thread for another client's chunk.
+    const bool outer=in_data_dispatch; const unsigned outer_takes=data_dispatch_takes;
+    auto* outer_lock=dispatch_sdk_lock;
+    in_data_dispatch=true; data_dispatch_takes=0; dispatch_sdk_lock=&held;
     handler(arg,"WEBSOCKET_EVENTS",event,&data);
+    in_data_dispatch=outer; data_dispatch_takes=outer_takes; dispatch_sdk_lock=outer_lock;
 }
 FakeClient& Client(esp_websocket_client_handle_t handle) {
     auto found=clients.find(reinterpret_cast<uintptr_t>(handle));
@@ -110,10 +142,11 @@ std::function<void()> after_cloud_return;
 std::function<void()> before_frame_lock;
 void Reset(unsigned fail) {
     Check(live_semaphores==0,"previous transport still alive");
-    creation=0; fail_creation=fail; open_mutex=nullptr; frame_mutex=nullptr; fail_open_take=false; ClearTrace();
+    creation=0; fail_creation=fail; open_mutex=nullptr; fail_open_take=false; ClearTrace();
     std::lock_guard<std::mutex> lock(socket_lock);
     socket_mode=false; socket_options={}; clients.clear(); current_client=0; session_generation=0;
-    sent_texts.clear(); before_frame_lock={};
+    sent_texts.clear(); sent_binaries.clear(); fail_next_send=false; before_frame_lock={};
+    failing_send_dispatches=0; failing_send_dispatches_under_client_mutex=0; client_mutex=nullptr;
     std::lock_guard<std::mutex> gc(gc_lock);
     Check(workers.empty(),"previous cleanup worker still alive");
     for(auto& entry:lwip_sems) delete entry.second;
@@ -152,6 +185,11 @@ bool OpenClient(void*& client,uint32_t& generation) {
 }
 uint32_t SessionGeneration() { std::lock_guard<std::mutex> lock(socket_lock); return session_generation; }
 const std::vector<std::string>& SentTexts() { return sent_texts; }
+// Declared by the tests that use them.
+std::vector<std::vector<uint8_t>> SentBinaries() { std::lock_guard<std::mutex> lock(socket_lock); return sent_binaries; }
+void FailNextSend() { std::lock_guard<std::mutex> lock(socket_lock); fail_next_send=true; }
+unsigned FailingSendDispatches() { return failing_send_dispatches.load(); }
+unsigned FailingSendDispatchesUnderClientMutex() { return failing_send_dispatches_under_client_mutex.load(); }
 void DeliverChunk(void* client,int op_code,bool fin,const uint8_t* data,int data_len,int payload_len,int payload_offset) {
     esp_websocket_event_data_t event;
     event.data_ptr=reinterpret_cast<const char*>(data); event.data_len=data_len;
@@ -248,8 +286,15 @@ SemaphoreHandle_t xSemaphoreCreateMutex() { return Create(false); }
 SemaphoreHandle_t xSemaphoreCreateRecursiveMutex() { return Create(true); }
 BaseType_t xSemaphoreTake(SemaphoreHandle_t value,TickType_t) {
     if(value==open_mutex.load() && fail_open_take.exchange(false)) return pdFALSE;
-    if(value==frame_mutex && prepare_host::before_frame_lock) {
-        auto hook=std::move(prepare_host::before_frame_lock); prepare_host::before_frame_lock={}; hook();
+    if(in_data_dispatch && value==state_mutex.load() && ++data_dispatch_takes==2 &&
+       prepare_host::before_frame_lock) {
+        auto hook=std::move(prepare_host::before_frame_lock); prepare_host::before_frame_lock={};
+        const bool outer=in_data_dispatch; in_data_dispatch=false;
+        auto* held=dispatch_sdk_lock; dispatch_sdk_lock=nullptr;
+        if(held!=nullptr) held->unlock();
+        hook();
+        if(held!=nullptr) held->lock();
+        in_data_dispatch=outer; dispatch_sdk_lock=held;
     }
     Check(value!=nullptr,"null semaphore take");
     value->lock.lock();
@@ -265,7 +310,8 @@ BaseType_t xSemaphoreGive(SemaphoreHandle_t value) {
 BaseType_t xSemaphoreTakeRecursive(SemaphoreHandle_t v,TickType_t t) { Check(v && v->recursive,"not recursive");return xSemaphoreTake(v,t); }
 BaseType_t xSemaphoreGiveRecursive(SemaphoreHandle_t v) { return xSemaphoreGive(v); }
 void vSemaphoreDelete(SemaphoreHandle_t value) {
-    Check(value && value->depth==0,"delete held semaphore"); PrepareSemaphore* expected=value; open_mutex.compare_exchange_strong(expected,nullptr);delete value;--live_semaphores;
+    Check(value && value->depth==0,"delete held semaphore"); for(auto* tracked:{&open_mutex,&state_mutex,&client_mutex}) { PrepareSemaphore* expected=value; tracked->compare_exchange_strong(expected,nullptr); }
+    delete value;--live_semaphores;
 }
 EventGroupHandle_t xEventGroupCreate() { return new EventBits_t(0); }
 void vEventGroupDelete(EventGroupHandle_t v) { delete v; }
@@ -417,20 +463,51 @@ bool esp_websocket_client_is_connected(esp_websocket_client_handle_t handle) {
     if(!socket_mode) Fail("unexpected websocket query");
     return Client(handle).connected;
 }
-int esp_websocket_client_send_bin(esp_websocket_client_handle_t,const char*,int,TickType_t) { Fail("unexpected websocket send"); }
-int esp_websocket_client_send_text(esp_websocket_client_handle_t handle,const char* text,int length,TickType_t) {
-    std::lock_guard<std::mutex> lock(socket_lock);
-    if(!socket_mode) Fail("unexpected websocket send");
-    auto& client=Client(handle);
-    const std::string message(text,static_cast<size_t>(length));
-    sent_texts.push_back(message);
-    const auto key=message.find("\"generation\":");
-    if(message.find("\"session.open\"")!=std::string::npos && key!=std::string::npos) {
-        session_generation=static_cast<uint32_t>(std::strtoul(message.c_str()+key+13,nullptr,10));
-        client.generation=session_generation;
-        client.open_sent=true;
+namespace {
+// send_with_exact_opcode(): a write failure reports ERROR, then aborts the connection, which with
+// auto-reconnect disabled reports DISCONNECTED, all on the sender with client->lock held.
+int Send(esp_websocket_client_handle_t handle,const char* data,int length,bool binary) {
+    std::shared_ptr<std::recursive_mutex> sdk_lock;
+    bool fail=false;
+    {
+        std::lock_guard<std::mutex> lock(socket_lock);
+        if(!socket_mode) Fail("unexpected websocket send");
+        auto& client=Client(handle);
+        sdk_lock=client.sdk_lock; fail=fail_next_send; fail_next_send=false;
     }
-    return length;
+    std::lock_guard<std::recursive_mutex> held(*sdk_lock);
+    std::unique_lock<std::mutex> lock(socket_lock);
+    auto& client=Client(handle);
+    if(!fail) {
+        if(binary) {
+            sent_binaries.emplace_back(reinterpret_cast<const uint8_t*>(data),reinterpret_cast<const uint8_t*>(data)+length);
+            return length;
+        }
+        const std::string message(data,static_cast<size_t>(length));
+        sent_texts.push_back(message);
+        const auto key=message.find("\"generation\":");
+        if(message.find("\"session.open\"")!=std::string::npos && key!=std::string::npos) {
+            session_generation=static_cast<uint32_t>(std::strtoul(message.c_str()+key+13,nullptr,10));
+            client.generation=session_generation;
+            client.open_sent=true;
+        }
+        return length;
+    }
+    client.connected=false; client.started=false;
+    lock.unlock();
+    const uintptr_t id=reinterpret_cast<uintptr_t>(handle);
+    in_failing_send=true;
+    esp_websocket_event_data_t error; Dispatch(id,WEBSOCKET_EVENT_ERROR,error);
+    esp_websocket_event_data_t disconnected; Dispatch(id,WEBSOCKET_EVENT_DISCONNECTED,disconnected);
+    in_failing_send=false;
+    return -1;
+}
+}
+int esp_websocket_client_send_bin(esp_websocket_client_handle_t handle,const char* data,int length,TickType_t) {
+    return Send(handle,data,length,true);
+}
+int esp_websocket_client_send_text(esp_websocket_client_handle_t handle,const char* text,int length,TickType_t) {
+    return Send(handle,text,length,false);
 }
 esp_err_t esp_websocket_register_events(esp_websocket_client_handle_t handle,int,esp_event_handler_t handler,void* arg) {
     std::lock_guard<std::mutex> lock(socket_lock);

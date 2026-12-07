@@ -63,6 +63,8 @@ file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/production-sources.json"
     "{\n  \"mode\": \"complete-mqtt-and-cloud-translation-units\"")
 foreach(source IN ITEMS "${RODAK_MQTT_SOURCE_ROOT}/phone_os/unified_mqtt_service.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/unified_mqtt_service.h"
+    "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_outbound_queue.h"
+    "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_credential_refresh_backoff.h"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_dispatch_handler.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_dispatch_handler.h"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_ota_appearance_handler.cc"

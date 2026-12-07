@@ -4472,3 +4472,35 @@ Camera 期间内部堆碎片化，这块恰好落在 8 KiB 段中间；先用语
 
 仍开放：Wave 4 交互压测（Camera/Display WebRTC 连续启停与切 epoch、慢 SD / 热插拔反复进出 Files & SystemInfo、
 语音打断与灯光并发）、8 小时浸泡、生产迁移与生产签名 OTA、真实断电。发布继续 **NO_GO**。
+
+## 2026-12-07 Wave 5 增量刷写与 12 轮多轮对话/打断实测（COM6）
+
+**构建与签名包。** 源码 `76f55d48`，生产配置（`RODAKOS_RELEASE_TESTS=OFF`、
+`RODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF`），开发密钥签名包 `build/packages/ota/20261207-184718`
+（`ota-20261207-wave5`，`v0.1.7`），复用已验证不可变 Recovery 基线 `20261206-082506`。
+主应用 `rodakos.bin` 7,603,936 B（SHA-256 `8fc1007a6c7c4311c072ac6c8e8a4b5c76ba6e4b552e25e88e5d0053c1efab10`，
+`ota_0` 余量 46%），合并镜像 SHA-256 `26c704e2f9995f0fd46aa5e22d6a6731cfbc885b05a77566f4e288fe3123a1cf`，
+静态 `DIRAM` 170,045 B。
+
+**设备窗口（ESP32-S3 BigSmart，`COM6`，MAC `28:84:85:a4:eb:a0`）。**
+
+- 只读校验（`-VerifyOnly`）与保留 NVS 增量刷写（`otadata` + `ota_0`）：Recovery 信任锚点校验通过并移交主系统，
+  完整命中启动健康序列（`HomeApp` 15 App / 2 页、`VoiceWakeService` 监听在线、
+  `OtaUpdate: Local boot confirmation complete`、`RodakOS started successfully`），自动读取既有 NVS 凭据连上 Wi-Fi
+  （`192.168.88.14`）并保持 `UnifiedMqtt connected=1`。
+- 折叠 `RodakRealtimeVoiceTransport::frame_mutex_` 后，实机 `VoiceWakeService` 启动期内部空闲 SRAM 由 Wave 4 的
+  `56,931 B`（最低 `47,823 B`）升至 `57,015 B`（最低 `47,907 B`），净增 `+84 B`（恰好对应 1 个 FreeRTOS 互斥量块）。
+- 10 分钟真机多轮语音交互窗口（2 次唤醒会话、12 轮连续问答、2 次语音打断、1 次后台 access token 自动续期）：
+  `VoicePlaybackBuffer` / `VoiceAssistantAudioCodec` / `RodakRealtimeVoiceTransport` 全程解码播放 1,242 帧 Opus
+  （2,384,640 B PCM），`write_failures=0`，结束时 `internal_free=50,371 B`、`internal_largest=22,528 B`，
+  零崩溃、零泄漏、零 MQTT 断连。
+- 实测暴露的开放项（不构成发布阻塞外的新回归，待后续语音打断专项治理）：① 大音量 TTS 触发 ES7210 `-6 dB`
+  （`30 dB -> 24 dB`）模拟增益避让时，`VoiceBargeInPolicy` 数字功率门限未按增益比例折算，且 `1.0 s` 保持期届满会在用户说话中途切回 `30 dB`；
+  ② `hybrid-fallback` 模式下语音打断 `vad:end` 若被服务端按空识别丢弃（无 `turn.accepted`），后续跟进说话未重新发送 `input.start` 导致等待 30 s 超时；
+  ③ `UnifiedMqttService` 空闲轮询在无待恢复连接时每次进入语音会话仍打印 `MQTT recovery deferred / resuming` 误导日志。
+
+串口 SHA-256：`first-boot-20261207-192322.log` `5c9bc83d…`、`runtime-observe-20261207-192456.log` `6967ce11…`、
+`interactive-observe-20261207-194208.log` `e2b56627…`。设备当前运行生产包 `20261207-184718`（dev 签名）。
+
+仍开放：上述 24 dB 模拟避让打断门限与打断空识别续听缺口、Camera/Display WebRTC 交互压测、慢 SD / 热插拔、
+8 小时浸泡、生产迁移与生产签名 OTA、真实断电。发布继续 **NO_GO**。

@@ -286,6 +286,16 @@ gates. The host suite validates Home behavior and object lifetime but cannot rep
   codec. The I/O task thus never blocks on the speaker, and uplink frames stay fresh for barge-in.
   Wake monitoring runs a synchronous ESP-SR AEC and AGC in front of MultiNet and plays a short
   chime after a match. See [wake word evaluation](voice-wake-evaluation.md).
+- `VoiceAssistantService` keeps its three header-only, lock-free value collaborators:
+  `voice_assistant_audio_codec.h` (audio codec), `voice_playback_buffer.h` (playback queue,
+  drain deadline, end-pending and clear fence) and `voice_display_state.h` (display and caption
+  state). They add no lock, no heap allocation and no source file. The service still owns every
+  lock and task.
+- `RodakRealtimeVoiceTransport` holds three `SemaphoreHandle_t` locks: the leaf `mutex_` (state and
+  the frame path), `client_mutex_` and `open_mutex_`. The former `frame_mutex_` was folded into
+  `mutex_` after checking the locked `esp_websocket_client` 1.8.0 synchronous callback lock edges.
+  `client_mutex_` and `open_mutex_` stay separate to avoid an AB-BA deadlock with the SDK client
+  lock. Pure transport state lives in the header-only `realtime_voice_transport_state.h`.
 - The MQTT command `voice.announce` asks for a playback-only voice session. Local admission and
   the session start are described in
   [server-initiated announce admission](#server-initiated-announce-admission). The firmware
@@ -399,8 +409,10 @@ the announce path has been recorded.
 `UnifiedMqttService` remains the MQTT transport and authority owner. It owns the ESP-MQTT
 client, the client generation, the connection epoch, the effect authority, the command ledger,
 the binding-scoped replay table, topic selection and publication. Fragment reassembly and the
-eight-item worker queue are unchanged. The domain logic now lives in a dispatch table and three
-handlers:
+eight-item worker queue are unchanged. The outbound queue and the credential refresh backoff are
+header-only, lock-free C++17 value types (`mqtt_outbound_queue.h`,
+`mqtt_credential_refresh_backoff.h`) that the service drives under its existing locks. The domain
+logic lives in a dispatch table and three handlers:
 
 - `MqttDispatchTable` (`mqtt_dispatch_handler.{h,cc}`) holds up to two topic routes, four
   command routes and two connected hooks. Registration fails after the first `Start()`, so the

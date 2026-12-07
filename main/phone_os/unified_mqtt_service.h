@@ -3,10 +3,12 @@
 #include "phone_os/device_cloud_config.h"
 #include "phone_os/battery_monitor.h"
 #include "phone_os/light_service.h"
+#include "phone_os/mqtt_credential_refresh_backoff.h"
 #include "phone_os/mqtt_credential_refresh_policy.h"
 #include "phone_os/mqtt_command_ledger.h"
 #include "phone_os/mqtt_dispatch_handler.h"
 #include "phone_os/mqtt_ota_appearance_handler.h"
+#include "phone_os/mqtt_outbound_queue.h"
 #include "phone_os/mqtt_shadow_effects_handler.h"
 #include "phone_os/mqtt_stream_handler.h"
 #include "phone_os/stream_lease.h"
@@ -100,20 +102,6 @@ private:
         std::string client_id;
     };
 
-    struct PublishedEvent {
-        uint32_t client_generation = 0;
-        uint64_t sequence = 0;
-        int message_id = -1;
-    };
-
-    struct ReliablePublishState {
-        uint32_t client_generation = 0;
-        int message_id = -1;
-        bool acknowledged = false;
-        std::string topic;
-        std::string payload;
-    };
-
     using CommandPublishContext = MqttCommandContext;
 
     struct PendingCommandPublication {
@@ -123,6 +111,15 @@ private:
         bool terminal_stream_event = false;
         bool display_stream = false;
     };
+
+    struct PendingEffectReceipt {
+        uint32_t client_generation = 0;
+        uint64_t connection_epoch = 0;
+        std::string topic;
+        std::string payload;
+    };
+
+    using OutboundQueue = MqttOutboundQueue<PendingCommandPublication, PendingEffectReceipt>;
 
     static void NetworkEventHandler(void* arg, esp_event_base_t event_base,
                                     int32_t event_id, void* event_data);
@@ -153,7 +150,7 @@ private:
     bool IsCurrentClientGeneration(uint32_t generation, uint64_t connection_epoch = 0) const;
     void AdvanceConnectionEpochLocked();
     void ResetEffectAuthorityLocked();
-    bool SchedulePublicationEventLocked();
+    bool PostPublicationEventLocked();
     void QueueEffectReceipt(const std::string& payload, uint32_t generation,
                             uint64_t connection_epoch);
     bool QueueCommandPublication(const CommandPublishContext& context,
@@ -223,22 +220,11 @@ private:
     uint32_t client_generation_ = 0;
     uint64_t connection_epoch_ = 0;
     bool effect_authority_active_ = false;
-    struct PendingEffectReceipt {
-        uint32_t client_generation = 0;
-        uint64_t connection_epoch = 0;
-        std::string topic;
-        std::string payload;
-    };
-    std::deque<PendingEffectReceipt> effect_receipts_;
-    std::deque<PendingCommandPublication> command_publications_;
-    size_t command_publication_bytes_ = 0;
-    // Shared wakeup belongs to the SDK client's lifetime, not an epoch or
-    // credential generation. Its payload queues carry their own scopes.
-    bool publication_event_pending_ = false;
-    uint64_t published_event_sequence_ = 0;
-    std::array<PublishedEvent, 4> recent_published_events_ = {};
-    size_t next_published_event_index_ = 0;
-    ReliablePublishState reliable_publish_;
+    // Guarded by mqtt_mutex_. Its shared wakeup belongs to the SDK client's
+    // lifetime, not an epoch or credential generation.
+    OutboundQueue outbound_;
+    // Guarded by mqtt_mutex_.
+    MqttReliablePublishTracker reliable_publish_;
     std::atomic<bool> started_{false};
     std::atomic<bool> connecting_{false};
     std::atomic<bool> connected_{false};
@@ -246,19 +232,12 @@ private:
     std::atomic<bool> force_refresh_{false};
     MqttTransportRecoveryPolicy transport_recovery_;
     bool transport_refresh_scheduled_ = false;
-    bool network_route_refresh_scheduled_ = false;
-    bool station_ip_valid_ = false;
-    uint32_t station_ip_ = 0;
-    uint32_t station_netmask_ = 0;
-    uint32_t station_gateway_ = 0;
-    uint64_t network_route_generation_ = 0;
-    uint64_t refresh_route_generation_ = 0;
+    // Guarded by mqtt_mutex_.
+    MqttNetworkRouteState network_route_;
     uint32_t auth_refresh_generation_ = 0;
     std::unique_ptr<DeviceCloudConfig> pending_credential_config_;
-    int64_t client_replacement_retry_at_ms_ = 0;
-    int client_replacement_retry_ms_ = 2000;
-    bool credential_restart_pending_ = false;
-    bool credential_refresh_deferred_for_voice_ = false;
+    // Owned by the worker task; Stop() resets it only after the worker exits.
+    MqttCredentialRefreshBackoff credential_refresh_;
     struct PendingMessage {
         uint32_t client_generation;
         uint64_t connection_epoch;

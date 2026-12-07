@@ -19,10 +19,12 @@ def function(source, name):
     opening = source.index('{', match.start())
     depth = 0
     for end in range(opening, len(source)):
-        if source[end] == '{': depth += 1
+        if source[end] == '{':
+            depth += 1
         elif source[end] == '}':
             depth -= 1
-            if depth == 0: return source[match.start():end + 1]
+            if depth == 0:
+                return source[match.start():end + 1]
     raise ValueError('Unclosed function: ' + name)
 
 
@@ -66,4 +68,5 @@ esp_err_t worker_stop(esp_cam_ctlr_handle_t handle) { return dvp_cam_ctlr_stop(h
     overlay.write_if_changed(args.output_dir.parent / 'production-sources.json', json.dumps(report, indent=2) + '\n')
 
 
-if __name__ == '__main__': main()
+if __name__ == '__main__':
+    main()

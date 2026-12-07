@@ -95,4 +95,5 @@ def main():
     (args.output / 'negative-results.json').write_text(json.dumps(results, indent=2) + '\n')
 
 
-if __name__ == '__main__': main()
+if __name__ == '__main__':
+    main()

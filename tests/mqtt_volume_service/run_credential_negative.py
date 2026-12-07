@@ -26,8 +26,8 @@ def main():
         ("discard-new-client-rejection", [(pending, "const bool pending = false;")],
          "new-client rejection received before SDK start returns", "check failed: WaitUntil([&]()"),
         ("forget-same-authority-ledger", [
-            ("    recent_published_events_ = {};\n    if (auth_refresh_generation_ == retired_generation)",
-             "    recent_published_events_ = {};\n    ResetEffectAuthorityLocked();\n"
+            ("    reliable_publish_.ResetOnDetach();\n    if (auth_refresh_generation_ == retired_generation)",
+             "    reliable_publish_.ResetOnDetach();\n    ResetEffectAuthorityLocked();\n"
              "    if (auth_refresh_generation_ == retired_generation)")],
          "discards the SDK outbox and old queued receipts on the wire",
          'check failed: Get(Get(replay.get(), "receipt"), "configurationRevision")->valueint == 1'),

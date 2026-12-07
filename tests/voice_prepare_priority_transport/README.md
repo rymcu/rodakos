@@ -46,6 +46,23 @@ worker 并 join（对齐 IDF 先确认任务离核再释放栈），worker 自�
 源码变异负控（无释放、延后到 finished 之后、移入共用 `CleanupDetachedClient()`、去掉自等保护、
 waiter 不认领句柄）均被上述用例判失败。
 
+## 3 把信号量与叶子锁
+
+transport 只创建 3 把信号量，创建序固定为 `mutex_`、`client_mutex_`、`open_mutex_`（替身按序号识别）；
+入站重组缓冲与其所属代改由叶子锁 `mutex_` 保护。锁序为 `open_mutex_` → `client_mutex_` →
+SDK `client->lock` → 事件循环 → `mutex_`：`mutex_` 下不调用任何 SDK 接口、事件等待或入站回调。
+替身为每个客户端建一把递归 SDK 锁，事件分发全程持有；`FailNextSend()` 让下一次 `send_*` 按
+esp_websocket_client 1.8.0（未开 `CONFIG_ESP_WS_CLIENT_SEPARATE_TX_LOCK`）在持该锁时同步分发
+ERROR 与 DISCONNECTED。`before_frame_lock` 在 DATA 分发内第 2 次取 `mutex_`（`HandleDataFrame`
+的独立获取）之前执行一次，执行期间释放 SDK 锁，模拟另一任务抢占。
+
+新增用例覆盖：恰好 3 把信号量且全部删除；入站输出态只取自 `session_gate_`（不再有镜像字段）；
+`SendAudio` 每连接从 1 编号 RAV1；`SendText`/`SendAudio` 写失败在发送者持 `client_mutex_` 与 SDK 锁
+时分发 ERROR/DISCONNECTED、只报一次且无死锁；SDK 回调线程与发送线程并发时锁序一致（TSan）。
+`transport_state_test.cc` 单测 header-only 的 `realtime_voice_transport_state.h`：清理态各字段、
+出站序号到 `UINT32_MAX` 拒绝回绕、RAV1 头编码、`playbackEpoch` 解析、握手头、由配置生成描述符与
+`session.ready` 解析的全部拒绝分支。
+
 在 WSL 使用 CMake/Ninja 配置本目录并运行本目标的两个 CTest。可使用常规
 `-fsanitize=address,undefined -fno-omit-frame-pointer` 与 leak 检查；不运行旧矩阵。
 

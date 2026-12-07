@@ -6,6 +6,8 @@
 namespace fake_opus_decoder {
 inline int last_sample_rate = 0;
 inline int last_duration_ms = 0;
+// Counts constructions so collaborator tests can see when the decoder is rebuilt.
+inline int constructions = 0;
 }  // namespace fake_opus_decoder
 
 // Host decoder: each payload byte becomes a 60 ms (960 sample) frame filled with that
@@ -16,6 +18,7 @@ public:
     OpusDecoderWrapper(int sample_rate, int, int duration_ms) {
         fake_opus_decoder::last_sample_rate = sample_rate;
         fake_opus_decoder::last_duration_ms = duration_ms;
+        ++fake_opus_decoder::constructions;
     }
     bool Decode(std::vector<uint8_t>&& payload, std::vector<int16_t>& pcm) {
         if (payload.empty()) return false;

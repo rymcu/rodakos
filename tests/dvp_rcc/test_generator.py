@@ -1,13 +1,15 @@
 """Check DVP RCC provenance, output boundaries and fail-closed drift handling."""
 from pathlib import Path
 import argparse
+import importlib
 import json
 import tempfile
 import sys
 
 root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root / 'tools'))
-from prepare_dvp_rcc_patch import PATCH_DIR, SOURCE, prepare
+patch_tool = importlib.import_module('prepare_dvp_rcc_patch')
+PATCH_DIR, SOURCE, prepare = patch_tool.PATCH_DIR, patch_tool.SOURCE, patch_tool.prepare
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--idf-path', type=Path, required=True)

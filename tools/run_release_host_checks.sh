@@ -74,6 +74,13 @@ if [[ "$rodak_scope" == cjson-tsan ]]; then
     rodak_run_cjson_tsan
     exit 0
 fi
+# Ruff 0.15.12 resolves extend-exclude entries that contain '/' against the caller's cwd rather than
+# the config file's directory, so lint from the repository root to keep the exclude boundary exact.
+if ! command -v ruff >/dev/null 2>&1; then
+    echo 'ruff is not on PATH; install ruff==0.15.12 to run the repository Python lint gate.' >&2
+    exit 1
+fi
+(cd "$rodak_root" && ruff check --config "$rodak_root/ruff.toml" .)
 rodak_idf_source="${RODAKOS_IDF_PATH:-${IDF_PATH:-}}"
 if [[ ! -f "$rodak_idf_source/components/esp_event/esp_event.c" ]]; then
     echo 'Set RODAKOS_IDF_PATH (or IDF_PATH) to the reviewed ESP-IDF 6.0.2 source tree.' >&2

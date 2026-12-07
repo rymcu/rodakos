@@ -14,7 +14,12 @@ source = root / 'main/phone_os/voice_feed_progress_observer.cc'
 original = source.read_text(encoding='utf-8')
 inputs = [source, root / 'main/phone_os/voice_feed_progress_observer.h'] + sorted(
     path for path in Path(__file__).parent.rglob('*') if path.is_file() and '__pycache__' not in str(path))
-sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 before = {str(path): sha(path) for path in inputs}
 specs = [
     ('post-return-washed', 'overrun', 'if (last > api_return_us) out.flags |= kVoiceFeedProgressCloseOverrun;',
@@ -67,8 +72,10 @@ for name, case, old, new, assertion in specs:
         log = folder / f'{index}.log'
         log.write_text(result.stdout + result.stderr, encoding='utf-8', newline='\n')
         results.append({'argv': command, 'exitCode': result.returncode, 'log': str(log), 'sha256': sha(log)})
-        if index < 2: assert result.returncode == 0, (name, 'not a negative detection', result.stderr)
-        else: assert result.returncode == 1 and 'ASSERTION: ' + assertion in result.stderr, (name, result.stdout, result.stderr)
+        if index < 2:
+            assert result.returncode == 0, (name, 'not a negative detection', result.stderr)
+        else:
+            assert result.returncode == 1 and 'ASSERTION: ' + assertion in result.stderr, (name, result.stdout, result.stderr)
     rows.append({'name': name, 'case': case, 'expectedAssertion': assertion,
                  'variantSha256': sha(variant), 'result': 'REJECTED_BY_EXACT_ASSERTION', 'commands': results})
 after = {str(path): sha(path) for path in inputs}

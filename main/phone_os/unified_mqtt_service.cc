@@ -33,15 +33,14 @@ namespace rodakos {
 namespace {
 constexpr const char* TAG = "UnifiedMqtt";
 constexpr int kTelemetryIntervalMs = 30 * 1000;
-constexpr int kConnectionRetryInitialMs = 2 * 1000;
-constexpr int kConnectionRetryMaxMs = 60 * 1000;
 constexpr int kCredentialRefreshDelayMs = 2 * 1000;
 constexpr int kBackgroundTaskPollMs = 50;
 constexpr int kReliablePublishTimeoutMs = 10 * 1000;
 constexpr int kReliablePublishRetryMs = 50;
-constexpr size_t kMaxCommandPublications = 8;
+constexpr size_t kMaxCommandPublications = MqttOutboundQueueLimits::kMaxPublications;
 constexpr size_t kMaxCommandPublicationPayloadBytes = 64 * 1024;
-constexpr size_t kMaxCommandPublicationBytes = 128 * 1024;
+constexpr size_t kMaxCommandPublicationBytes = MqttOutboundQueueLimits::kMaxPublicationBytes;
+static_assert(kMaxCommandPublicationPayloadBytes <= kMaxCommandPublicationBytes);
 constexpr size_t kMaxCommandPublicationTopicBytes = 512;
 
 cJSON* ParseCommandJson(const std::string& payload) {
@@ -308,13 +307,7 @@ bool UnifiedMqttService::Start() {
         if (station != nullptr && esp_netif_get_ip_info(station, &info) == ESP_OK &&
             info.ip.addr != 0) {
             std::lock_guard<std::mutex> lock(mqtt_mutex_);
-            // A registered GOT_IP callback may already own a newer baseline.
-            if (!station_ip_valid_) {
-                station_ip_ = info.ip.addr;
-                station_netmask_ = info.netmask.addr;
-                station_gateway_ = info.gw.addr;
-                station_ip_valid_ = true;
-            }
+            network_route_.SeedBaseline(info.ip.addr, info.netmask.addr, info.gw.addr);
         }
         StartConnectionAsync();
     }
@@ -360,21 +353,12 @@ void UnifiedMqttService::Stop() {
     shadow_effects_.ForgetIdentityReport();
     connected_pending_ = false;
     pending_credential_config_.reset();
-    client_replacement_retry_at_ms_ = 0;
-    client_replacement_retry_ms_ = kConnectionRetryInitialMs;
-    credential_restart_pending_ = false;
-    credential_refresh_deferred_for_voice_ = false;
+    credential_refresh_.Reset();
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
         transport_recovery_ = {};
         transport_refresh_scheduled_ = false;
-        network_route_refresh_scheduled_ = false;
-        station_ip_valid_ = false;
-        station_ip_ = 0;
-        station_netmask_ = 0;
-        station_gateway_ = 0;
-        ++network_route_generation_;
-        refresh_route_generation_ = 0;
+        network_route_.Reset();
         auth_refresh_generation_ = 0;
     }
     std::lock_guard<std::mutex> reliable_lock(reliable_publish_mutex_);
@@ -430,19 +414,12 @@ void UnifiedMqttService::HandleNetworkAddress(uint32_t address, uint32_t netmask
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
         if (!started_.load() || client_lifecycle_failed_.load() || address == 0) return;
-        const bool same_route = station_ip_valid_ && station_ip_ == address &&
-            station_netmask_ == netmask && station_gateway_ == gateway;
-        route_changed = !same_route &&
-            (station_ip_valid_ || client_ != nullptr || connecting_.load());
-        if (!same_route) {
-            station_ip_ = address;
-            station_netmask_ = netmask;
-            station_gateway_ = gateway;
-            station_ip_valid_ = true;
-            ++network_route_generation_;
-        }
+        const auto observation = network_route_.Observe(address, netmask, gateway);
+        route_changed = observation == MqttNetworkRouteState::Observation::kChangedRoute ||
+            (observation == MqttNetworkRouteState::Observation::kFirstRoute &&
+             (client_ != nullptr || connecting_.load()));
         if (route_changed) {
-            network_route_refresh_scheduled_ = true;
+            network_route_.ScheduleRefresh();
             bool expected = false;
             reset_scheduled_.compare_exchange_strong(expected, true);
         } else if (client_ == nullptr) {
@@ -490,7 +467,7 @@ void UnifiedMqttService::WorkerLoop() {
             config_service_.RenewAccessTokenIfDue();
         }
         if (connecting_.load() && started_.load() && pending_credential_config_ == nullptr &&
-            !credential_restart_pending_ && !client_lifecycle_failed_.load()) {
+            !credential_refresh_.restart_pending() && !client_lifecycle_failed_.load()) {
             RunConnection();
         }
         uint32_t generation = 0;
@@ -536,15 +513,15 @@ void UnifiedMqttService::WorkerLoop() {
 }
 
 void UnifiedMqttService::RunConnection() {
-    int retry_delay_ms = kConnectionRetryInitialMs;
+    MqttRetryBackoff retry;
     while (started_.load() && !client_lifecycle_failed_.load() && !HasClient()) {
         Connect();
         if (HasClient() || !started_.load()) {
             break;
         }
-        ESP_LOGW(TAG, "Unified MQTT setup failed; retrying in %d ms", retry_delay_ms);
-        DelayWhileStarted(started_, retry_delay_ms);
-        retry_delay_ms = std::min(retry_delay_ms * 2, kConnectionRetryMaxMs);
+        ESP_LOGW(TAG, "Unified MQTT setup failed; retrying in %d ms", retry.delay_ms());
+        DelayWhileStarted(started_, retry.delay_ms());
+        retry.Advance();
     }
     connecting_.store(false);
 }
@@ -568,9 +545,7 @@ void UnifiedMqttService::Connect() {
     bool route_refresh = false;
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
-        route_generation = network_route_generation_;
-        route_refresh = network_route_refresh_scheduled_;
-        if (route_refresh) refresh_route_generation_ = route_generation;
+        route_refresh = network_route_.CaptureRefresh(route_generation);
     }
     auto next = LoadMqttSnapshot();
     if (next == nullptr) return;
@@ -645,15 +620,15 @@ bool UnifiedMqttService::StartClient(DeviceCloudConfig& next_config,
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
         if (!started_.load() || client_ != nullptr || client_lifecycle_failed_.load() ||
             client_generation_ != instance->generation ||
-            route_generation != network_route_generation_) return false;
+            !network_route_.IsCurrent(route_generation)) return false;
         if (!HasSameEffectAuthority(config_, next_config) &&
-            !(network_route_refresh_scheduled_ && HasSamePinnedAuthority(config_, next_config))) {
+            !(network_route_.refresh_scheduled() && HasSamePinnedAuthority(config_, next_config))) {
             ResetEffectAuthorityLocked();
         }
         config_ = next_config;
         effect_authority_active_ = true;
         client_ = instance->handle;
-        publication_event_pending_ = false;
+        outbound_.ResetWakeup();
         AdvanceConnectionEpochLocked();
         client_instance_ = std::move(instance);
         return true;
@@ -697,14 +672,13 @@ std::unique_ptr<UnifiedMqttService::ClientInstance> UnifiedMqttService::DetachCl
     if (++client_generation_ == 0) ++client_generation_;
     AdvanceConnectionEpochLocked();
     connected_pending_ = false;
-    publication_event_pending_ = false;
-    recent_published_events_ = {};
+    outbound_.ResetWakeup();
+    reliable_publish_.ResetOnDetach();
     if (auth_refresh_generation_ == retired_generation) {
         auth_refresh_generation_ = 0;
         ESP_LOGI(TAG, "MQTT auth request from retired generation %u coalesced",
                  static_cast<unsigned>(retired_generation));
     }
-    reliable_publish_ = {};
     if (publish_ack_semaphore_ != nullptr) xSemaphoreGive(publish_ack_semaphore_);
     return std::move(client_instance_);
 }
@@ -777,22 +751,15 @@ void UnifiedMqttService::ScheduleCredentialRefresh(uint32_t generation) {
 
 void UnifiedMqttService::FinishCredentialRefresh() {
     pending_credential_config_.reset();
-    client_replacement_retry_at_ms_ = 0;
-    client_replacement_retry_ms_ = kConnectionRetryInitialMs;
+    credential_refresh_.ResetReplacementRetry();
     std::lock_guard<std::mutex> lock(mqtt_mutex_);
     transport_refresh_scheduled_ = false;
     if (!started_.load()) {
-        network_route_refresh_scheduled_ = false;
-        refresh_route_generation_ = 0;
+        network_route_.CancelRefresh();
         reset_scheduled_.store(false);
         return;
     }
-    const bool route_pending = network_route_refresh_scheduled_ &&
-        refresh_route_generation_ != network_route_generation_;
-    if (!route_pending) {
-        network_route_refresh_scheduled_ = false;
-        refresh_route_generation_ = 0;
-    }
+    const bool route_pending = network_route_.CompleteRefresh();
     // Only a rejection from the newly attached instance survives replacement.
     const bool pending = client_ != nullptr && auth_refresh_generation_ == client_generation_;
     reset_scheduled_.store(route_pending || pending);
@@ -806,11 +773,9 @@ void UnifiedMqttService::FinishCredentialRefresh() {
 }
 
 void UnifiedMqttService::RetryClientReplacement() {
-    client_replacement_retry_at_ms_ = esp_timer_get_time() / 1000 + client_replacement_retry_ms_;
-    ESP_LOGW(TAG, "MQTT replacement deferred; retrying latest configuration in %d ms",
-             client_replacement_retry_ms_);
-    client_replacement_retry_ms_ = std::min(client_replacement_retry_ms_ * 2,
-                                           kConnectionRetryMaxMs);
+    const int delay_ms =
+        credential_refresh_.ScheduleReplacementRetry(esp_timer_get_time() / 1000);
+    ESP_LOGW(TAG, "MQTT replacement deferred; retrying latest configuration in %d ms", delay_ms);
 }
 
 bool UnifiedMqttService::ShouldDeferCredentialRefresh() {
@@ -818,12 +783,12 @@ bool UnifiedMqttService::ShouldDeferCredentialRefresh() {
     const bool voice_active = voice_wake != nullptr &&
                               voice_wake->GetState().status ==
                                   VoiceWakeStatus::kAssistantActive;
-    if (voice_active && !credential_refresh_deferred_for_voice_) {
+    const auto edge = credential_refresh_.UpdateVoiceActive(voice_active);
+    if (edge == MqttCredentialRefreshBackoff::VoiceEdge::kDeferred) {
         ESP_LOGI(TAG, "MQTT recovery deferred until the active voice session finishes");
-    } else if (!voice_active && credential_refresh_deferred_for_voice_) {
+    } else if (edge == MqttCredentialRefreshBackoff::VoiceEdge::kResumed) {
         ESP_LOGI(TAG, "Voice session finished; resuming pending MQTT recovery");
     }
-    credential_refresh_deferred_for_voice_ = voice_active;
     return voice_active;
 }
 
@@ -857,7 +822,7 @@ void UnifiedMqttService::MaybeScheduleTransportRecovery() {
 
 void UnifiedMqttService::RefreshCredentials() {
     if (client_lifecycle_failed_.load()) return;
-    if (credential_restart_pending_) {
+    if (credential_refresh_.restart_pending()) {
         if (started_.load() && !ShouldDeferCredentialRefresh()) {
             ESP_LOGW(TAG, "Restarting to isolate refreshed MQTT session");
             esp_restart();
@@ -877,10 +842,8 @@ void UnifiedMqttService::RefreshCredentials() {
         }
         {
             std::lock_guard<std::mutex> lock(mqtt_mutex_);
-            route_refresh = network_route_refresh_scheduled_;
-            route_generation = network_route_generation_;
-            if (route_refresh) refresh_route_generation_ = route_generation;
-            if (transport_refresh_scheduled_ && !network_route_refresh_scheduled_ &&
+            route_refresh = network_route_.CaptureRefresh(route_generation);
+            if (transport_refresh_scheduled_ && !network_route_.refresh_scheduled() &&
                 connected_.load()) {
                 reset_scheduled_.store(false);
                 transport_refresh_scheduled_ = false;
@@ -900,7 +863,7 @@ void UnifiedMqttService::RefreshCredentials() {
             std::lock_guard<std::mutex> lock(mqtt_mutex_);
             if (refreshed->unbind_pending || !refreshed->has_mqtt_config ||
                 (!HasSameEffectAuthority(config_, *refreshed) &&
-                 !(network_route_refresh_scheduled_ && HasSamePinnedAuthority(config_, *refreshed)))) {
+                 !(network_route_.refresh_scheduled() && HasSamePinnedAuthority(config_, *refreshed)))) {
                 effect_authority_active_ = false;
                 AdvanceConnectionEpochLocked();
                 ResetEffectAuthorityLocked();
@@ -919,7 +882,7 @@ void UnifiedMqttService::RefreshCredentials() {
         }
         {
             std::lock_guard<std::mutex> lock(mqtt_mutex_);
-            if (route_refresh && route_generation != network_route_generation_) {
+            if (route_refresh && !network_route_.IsCurrent(route_generation)) {
                 ESP_LOGI(TAG, "MQTT route changed again during bootstrap refresh; retrying latest route");
                 pending_credential_config_.reset();
                 return;
@@ -930,17 +893,16 @@ void UnifiedMqttService::RefreshCredentials() {
         pending_credential_config_ = std::move(refreshed);
     }
     if (!started_.load() || ShouldDeferCredentialRefresh() ||
-        esp_timer_get_time() / 1000 < client_replacement_retry_at_ms_) {
+        !credential_refresh_.ReplacementRetryDue(esp_timer_get_time() / 1000)) {
         return;
     }
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
-        if (network_route_refresh_scheduled_ &&
-            refresh_route_generation_ != network_route_generation_) {
+        if (network_route_.RefreshSuperseded()) {
             pending_credential_config_.reset();
             return;
         }
-        route_generation = network_route_generation_;
+        route_generation = network_route_.generation();
     }
     // Voice may have rotated credentials while HTTP, teardown or a retry was
     // deferred. SDK creation failure must not rotate them by repeating HTTP.
@@ -970,7 +932,7 @@ void UnifiedMqttService::RefreshCredentials() {
         // config_ retains the prior authority while its replacement is offline.
         state.has_client = client_ != nullptr || config_.has_mqtt_config;
         state.same_effect_authority = HasSameEffectAuthority(config_, *pending_credential_config_) ||
-            (network_route_refresh_scheduled_ &&
+            (network_route_.refresh_scheduled() &&
              HasSamePinnedAuthority(config_, *pending_credential_config_));
     }
     const auto action = DecideMqttCredentialRefreshAction(state);
@@ -981,7 +943,7 @@ void UnifiedMqttService::RefreshCredentials() {
             AdvanceConnectionEpochLocked();
             ResetEffectAuthorityLocked();
         }
-        credential_restart_pending_ = true;
+        credential_refresh_.MarkRestartPending();
         if (!ShouldDeferCredentialRefresh()) {
             ESP_LOGW(TAG, "MQTT authority changed; restarting to isolate refreshed session");
             esp_restart();
@@ -1004,7 +966,7 @@ void UnifiedMqttService::RefreshCredentials() {
         if (!HasUsableMqttConfig(*pending_credential_config_) ||
             (config_.has_mqtt_config &&
              !HasSameEffectAuthority(config_, *pending_credential_config_) &&
-             !(network_route_refresh_scheduled_ &&
+             !(network_route_.refresh_scheduled() &&
                HasSamePinnedAuthority(config_, *pending_credential_config_)))) {
             RetryClientReplacement();
             return;
@@ -1034,9 +996,7 @@ bool UnifiedMqttService::IsCurrentClientGeneration(uint32_t generation,
 void UnifiedMqttService::AdvanceConnectionEpochLocked() {
     if (++connection_epoch_ == 0) ++connection_epoch_;
     message_assembly_ = {};
-    effect_receipts_.clear();
-    command_publications_.clear();
-    command_publication_bytes_ = 0;
+    outbound_.ClearPayloads();
     stream_.OnConnectionEpochAdvancedLocked();
 }
 
@@ -1072,17 +1032,14 @@ bool UnifiedMqttService::IsStreamScopeCurrentLocked(uint32_t client_generation,
            connection_epoch == connection_epoch_;
 }
 
-bool UnifiedMqttService::SchedulePublicationEventLocked() {
+bool UnifiedMqttService::PostPublicationEventLocked() {
     // Both producers hold client_api_mutex_ and mqtt_mutex_. The SDK overlay
     // only copies this wakeup into its independent zero-timeout custom queue;
     // it must never take the SDK API lock or run callbacks here.
-    if (publication_event_pending_) return true;
     esp_mqtt_event_t event = {};
     event.event_id = MQTT_USER_EVENT;
     event.client = client_;
-    if (esp_mqtt_dispatch_custom_event(client_, &event) != ESP_OK) return false;
-    publication_event_pending_ = true;
-    return true;
+    return esp_mqtt_dispatch_custom_event(client_, &event) == ESP_OK;
 }
 
 void UnifiedMqttService::QueueEffectReceipt(const std::string& payload,
@@ -1093,11 +1050,10 @@ void UnifiedMqttService::QueueEffectReceipt(const std::string& payload,
     std::lock_guard<std::mutex> lock(mqtt_mutex_);
     if (!started_.load() || !connected_.load() || !effect_authority_active_ || client_ == nullptr ||
         client_generation_ != generation || connection_epoch_ != connection_epoch ||
-        effect_receipts_.size() >= 8) return;
-    effect_receipts_.push_back({generation, connection_epoch,
-        "devices/" + config_.mqtt_device_key + "/effects/receipt", payload});
-    if (!SchedulePublicationEventLocked()) {
-        effect_receipts_.pop_back();
+        outbound_.receipts_full()) return;
+    if (!outbound_.PushReceipt({generation, connection_epoch,
+            "devices/" + config_.mqtt_device_key + "/effects/receipt", payload},
+            [this]() { return PostPublicationEventLocked(); })) {
         ESP_LOGW(TAG, "Device effect receipt event queue is unavailable; outcome remains cached");
     }
 }
@@ -1121,23 +1077,20 @@ bool UnifiedMqttService::QueueCommandPublication(const CommandPublishContext& co
         ESP_LOGW(TAG, "Dropping command output: original MQTT connection is no longer current");
         return false;
     }
-    const bool count_limit_reached = command_publications_.size() >= kMaxCommandPublications;
-    if (count_limit_reached ||
-        payload.size() > kMaxCommandPublicationBytes - command_publication_bytes_) {
+    const auto budget = outbound_.CheckPublicationBudget(payload.size());
+    const bool count_limit_reached = budget == OutboundQueue::Admission::kCountLimit;
+    if (budget != OutboundQueue::Admission::kAccepted) {
         ESP_LOGW(TAG, "Dropping command output: publication queue is full reason=%s "
                      "publication_count=%u publication_bytes=%u request_bytes=%u",
                  count_limit_reached ? "count_limit" : "byte_limit",
-                 static_cast<unsigned>(command_publications_.size()),
-                 static_cast<unsigned>(command_publication_bytes_),
+                 static_cast<unsigned>(outbound_.publication_count()),
+                 static_cast<unsigned>(outbound_.publication_bytes()),
                  static_cast<unsigned>(payload.size()));
         return false;
     }
-    command_publications_.push_back(
-        {context, payload, stream_lease, terminal_stream_event, display_stream});
-    command_publication_bytes_ += payload.size();
-    if (!SchedulePublicationEventLocked()) {
-        command_publication_bytes_ -= command_publications_.back().payload.size();
-        command_publications_.pop_back();
+    if (outbound_.PushPublication(
+            {context, payload, stream_lease, terminal_stream_event, display_stream},
+            [this]() { return PostPublicationEventLocked(); }) != OutboundQueue::Admission::kAccepted) {
         ESP_LOGW(TAG, "Dropping command output: SDK event loop is unavailable");
         return false;
     }
@@ -1153,10 +1106,7 @@ void UnifiedMqttService::DrainCommandPublications(esp_mqtt_client_handle_t event
         {
             std::lock_guard<std::mutex> lock(mqtt_mutex_);
             if (!started_.load() || !connected_.load() || client_ != event_client ||
-                command_publications_.empty()) return;
-            publication = std::move(command_publications_.front());
-            command_publications_.pop_front();
-            command_publication_bytes_ -= publication.payload.size();
+                !outbound_.PopPublication(publication)) return;
             if (publication.context.client_generation != client_generation_ ||
                 publication.context.connection_epoch != connection_epoch_ ||
                 !stream_.IsStreamPublicationCurrentLocked(publication.stream_lease,
@@ -1227,12 +1177,11 @@ void UnifiedMqttService::HandleMqttEvent(esp_mqtt_event_handle_t event, uint32_t
         } else if (event->event_id == MQTT_USER_EVENT) {
             // The SDK has consumed the shared wakeup. A producer arriving
             // during the bounded drain may now reserve the next one.
-            publication_event_pending_ = false;
+            outbound_.OnWakeupConsumed();
             drain_command_publications = true;
             // ESP-MQTT 在持 SDK 递归 API 锁时运行此回调；同线程 enqueue 不反转锁序。
-            while (!effect_receipts_.empty()) {
-                PendingEffectReceipt receipt = std::move(effect_receipts_.front());
-                effect_receipts_.pop_front();
+            PendingEffectReceipt receipt;
+            while (outbound_.PopReceipt(receipt)) {
                 if (connected_.load() && effect_authority_active_ &&
                     receipt.client_generation == client_generation_ &&
                     receipt.connection_epoch == connection_epoch_) {
@@ -1245,21 +1194,9 @@ void UnifiedMqttService::HandleMqttEvent(esp_mqtt_event_handle_t event, uint32_t
                    event->error_handle->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT) {
             transport_recovery_.RecordTransportFailure();
         } else if (event->event_id == MQTT_EVENT_PUBLISHED) {
-            const uint64_t sequence = ++published_event_sequence_;
-            recent_published_events_[next_published_event_index_] = {
-                client_generation_, sequence, event->msg_id};
-            next_published_event_index_ =
-                (next_published_event_index_ + 1) % recent_published_events_.size();
-            if (reliable_publish_.client_generation == client_generation_ &&
-                reliable_publish_.message_id == event->msg_id) {
-                reliable_publish_.acknowledged = true;
-                wake_publisher = true;
-            }
-        } else if (event->event_id == MQTT_EVENT_DELETED &&
-                   reliable_publish_.client_generation == client_generation_ &&
-                   reliable_publish_.message_id == event->msg_id) {
-            reliable_publish_ = {};
-            wake_publisher = true;
+            wake_publisher = reliable_publish_.OnPublished(client_generation_, event->msg_id);
+        } else if (event->event_id == MQTT_EVENT_DELETED) {
+            wake_publisher = reliable_publish_.OnDeleted(client_generation_, event->msg_id);
         } else if (event->event_id == MQTT_EVENT_DATA && connected_.load()) {
             const bool valid_lengths = event->current_data_offset >= 0 &&
                                        event->data_len >= 0 && event->total_data_len >= 0 &&
@@ -1703,18 +1640,18 @@ bool UnifiedMqttService::PublishWithAck(const std::string& topic,
 
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
-        if (reliable_publish_.message_id >= 0) {
-            if (reliable_publish_.client_generation != client_generation_) {
-                reliable_publish_ = {};
-            } else if (reliable_publish_.topic != topic ||
-                       reliable_publish_.payload != payload) {
+        const auto& pending = reliable_publish_.pending();
+        if (pending.message_id >= 0) {
+            if (pending.client_generation != client_generation_) {
+                reliable_publish_.ClearPending();
+            } else if (pending.topic != topic || pending.payload != payload) {
                 ESP_LOGW(TAG, "Another reliable MQTT publish is still pending");
                 return false;
             } else {
-                generation = reliable_publish_.client_generation;
-                message_id = reliable_publish_.message_id;
-                if (reliable_publish_.acknowledged) {
-                    reliable_publish_ = {};
+                generation = pending.client_generation;
+                message_id = pending.message_id;
+                if (pending.acknowledged) {
+                    reliable_publish_.ClearPending();
                     return true;
                 }
             }
@@ -1736,7 +1673,7 @@ bool UnifiedMqttService::PublishWithAck(const std::string& topic,
                 }
                 client = client_;
                 generation = client_generation_;
-                published_before_enqueue = published_event_sequence_;
+                published_before_enqueue = reliable_publish_.sequence();
             }
             message_id = esp_mqtt_client_enqueue(
                 client, topic.c_str(), payload.data(), payload.size(), 1, 0, true);
@@ -1745,17 +1682,9 @@ bool UnifiedMqttService::PublishWithAck(const std::string& topic,
                 if (client_ != client || client_generation_ != generation) {
                     return false;
                 }
-                bool already_acknowledged = false;
-                for (const PublishedEvent& published : recent_published_events_) {
-                    if (published.client_generation == generation &&
-                        published.message_id == message_id &&
-                        published.sequence > published_before_enqueue) {
-                        already_acknowledged = true;
-                        break;
-                    }
-                }
-                reliable_publish_ = {
-                    generation, message_id, already_acknowledged, topic, payload};
+                const bool already_acknowledged = reliable_publish_.AcknowledgedSince(
+                    generation, message_id, published_before_enqueue);
+                reliable_publish_.Track(generation, message_id, already_acknowledged, topic, payload);
             }
         }
         if (message_id < 0) {
@@ -1770,12 +1699,11 @@ bool UnifiedMqttService::PublishWithAck(const std::string& topic,
     while (true) {
         {
             std::lock_guard<std::mutex> lock(mqtt_mutex_);
-            if (reliable_publish_.client_generation != generation ||
-                reliable_publish_.message_id != message_id) {
+            if (!reliable_publish_.IsTracking(generation, message_id)) {
                 return false;
             }
-            if (reliable_publish_.acknowledged) {
-                reliable_publish_ = {};
+            if (reliable_publish_.pending().acknowledged) {
+                reliable_publish_.ClearPending();
                 return true;
             }
         }
@@ -1788,10 +1716,9 @@ bool UnifiedMqttService::PublishWithAck(const std::string& topic,
 
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
-        if (reliable_publish_.client_generation == generation &&
-            reliable_publish_.message_id == message_id &&
-            reliable_publish_.acknowledged) {
-            reliable_publish_ = {};
+        if (reliable_publish_.IsTracking(generation, message_id) &&
+            reliable_publish_.pending().acknowledged) {
+            reliable_publish_.ClearPending();
             return true;
         }
     }

@@ -1,0 +1,12 @@
+# Third-party, generated, and build output trees are outside RodakOS lint ownership.
+extend-exclude = [
+    "components/esp_board_manager",
+    "components/cmake_utilities",
+    "managed_components",
+    "components/gen_bmgr_codes",
+    "build",
+    "build-*",
+    "recovery/build",
+    ".host-idf",
+    "host-check-results",
+]

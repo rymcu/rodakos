@@ -1,12 +1,14 @@
 """Compile the exact reviewed dispatch functions with host queue/event fakes."""
 
 import argparse
+import importlib
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from prepare_mqtt_event_patch import prepare, read_lf
+patch_tool = importlib.import_module("prepare_mqtt_event_patch")
+prepare, read_lf = patch_tool.prepare, patch_tool.read_lf
 
 
 def between(source: str, first: str, following: str) -> str:

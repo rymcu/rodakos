@@ -15,7 +15,12 @@ original = source.read_text(encoding='utf-8')
 args.output.mkdir(parents=True, exist_ok=True)
 inputs = [source, root / 'main/phone_os/voice_tick_observer.h'] + sorted(
     path for path in Path(__file__).parent.rglob('*') if path.is_file() and '__pycache__' not in str(path))
-sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 before = {str(path): sha(path) for path in inputs}
 private_line = '    core.tick.previous_call_us = clock_valid ? entry_us : 0;\n'
 assert original.count(private_line) == 1
