@@ -1,16 +1,15 @@
 #pragma once
 
 #include "phone_os/audio_focus_service.h"
-#include "phone_os/pcm_level_meter.h"
 #include "phone_os/task-retirement.h"
 #include "phone_os/voice_assistant_state.h"
 #include "phone_os/voice_assistant_reconnect_coordinator.h"
 #include "phone_os/voice_assistant_transport.h"
 #include "phone_os/voice_conversation_policy.h"
 #include "phone_os/voice_barge_in_policy.h"
-#include "phone_os/voice_caption_timeline.h"
+#include "phone_os/voice_display_state.h"
 #include "phone_os/voice_inbound_event_queue.h"
-#include "phone_os/voice_playback_queue.h"
+#include "phone_os/voice_playback_buffer.h"
 #include "phone_os/voice_recorder_service.h"
 #include "phone_os/voice_status_light_tracker.h"
 
@@ -176,7 +175,6 @@ private:
     bool StartPlaybackTask();
     void PlaybackTask();
     void ClearPlaybackLocked();
-    void BumpDisplayRevisionLocked() { ++display_revision_; }
     void WaitForPlaybackIdle();
     void HandleInbound(VoiceInboundEvent&& event);
     void ProcessInbound(VoiceInboundEvent&& event);
@@ -208,20 +206,7 @@ private:
     TaskRetirementOwner playback_retirement_owner_;
     TaskRetirementTicket playback_retirement_;
     TaskHandle_t playback_task_ = nullptr;
-    // Speaker hand-off between the I/O and playback tasks. Guarded by mutex_ together with the
-    // interrupt, follow-up and caption state, because a barge-in clears all of them in one
-    // critical section; this is a layout grouping, not a separately locked controller.
-    struct PlaybackState {
-        explicit PlaybackState(size_t max_frames) : queue(max_frames) {}
-        VoicePlaybackQueue queue;
-        int64_t deadline_us = 0;
-        uint32_t clear_generation = 0;
-        bool running = false;
-        bool writing = false;
-        bool end_pending = false;
-        bool failed = false;
-    };
-    PlaybackState playback_;
+    VoicePlaybackBuffer playback_;
     int64_t follow_up_rearm_not_before_us_ = 0;
     VoiceInboundEventQueue inbound_events_;
     bool initialized_ = false;
@@ -271,24 +256,8 @@ private:
     VoiceAssistantReconnectCoordinator reconnect_coordinator_;
     bool playback_vad_started_ = false;
     uint8_t listening_speech_frames_ = 0;
-    // Per-reply diagnostics, reset at speaking start and logged at its end.
-    struct PlaybackStats {
-        uint64_t decoded_pcm_bytes = 0;
-        uint32_t audio_events = 0;
-        uint32_t decoded_frames = 0;
-        uint32_t write_failures = 0;
-        PcmLevelMeter level;
-    };
-    PlaybackStats playback_stats_;
     VoiceStatusLightTracker status_light_;
-    // Latest turn.progress of the accepted turn. Readers check conversation_policy_.waiting_for_reply()
-    // first, so the values need no clearing when the turn ends.
-    VoiceTurnStage turn_stage_ = VoiceTurnStage::kNone;
-    std::string turn_label_;
-    // Reply captions, advanced by the playback task as frames reach the speaker.
-    VoiceCaptionTimeline caption_timeline_;
-    bool last_reported_awaiting_reply_ = false;
-    uint32_t display_revision_ = 0;
+    VoiceDisplayState display_;
     VoiceAssistantPhase phase_ = VoiceAssistantPhase::kIdle;
     VoiceAssistantTrigger trigger_ = VoiceAssistantTrigger::kManual;
     std::string message_ = "Ready";

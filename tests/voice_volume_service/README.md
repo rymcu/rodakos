@@ -134,3 +134,29 @@ The optional baseline directory must contain `manifest.json` with its fixed `sou
 `files` entries (`bytes`/`sha256`) for `phone_os/voice_assistant_service.cc` and `.h`.
 Debug, independent ASan/UBSan/leak and the explicit negative subprocesses are recorded separately;
 this target does not exercise real WebSocket timing, DMA/audio, hardware OOM or production release.
+
+## Wave 5 assistant playback, display and codec values
+
+`VoiceAssistantAudioCodec`, `VoicePlaybackBuffer` and `VoiceDisplayState` are header-only values
+split out of the assistant TU without a new lock, task, allocation site or CMake source. The
+codec stays owned by the I/O task and is reached only through the service `.cc`, so the Opus
+wrappers stay out of `voice_assistant_service.h`. The playback buffer (queue, clear-generation
+fence, drain deadline, per-reply stats) and the display state (turn stage/label, caption
+timeline, awaiting-reply edge and revision) are neither copyable nor movable, checked at compile
+time, and stay under the service's one `mutex_`; only `write_failures` of the playback stats is
+touched under it, as before.
+
+Fourteen cases drive them directly. Codec: every negotiated downlink rate decodes at 16 kHz with
+a 60 ms buffer floor, rebuilt only for a longer frame; invalid metadata builds nothing; the
+encoder is rebuilt lazily on any rate/channel/duration change at complexity 0; `Reset` drops both
+directions and `ResetDecoder` keeps the encoder. The Opus fakes count constructions, and the
+encoder emits a one-byte packet only when a case sets `fake_opus_encoder::emit_payload`, so the
+service cases still send no uplink audio. Playback buffer: a full queue keeps its audio and
+counts a write failure; a frame written across a clear does not count; a failed write flags the
+I/O task once; `RemainingDrainUs` keeps the 20 ms margin and clamps to 0..2 s; the deadline
+extends from the later of now and the last frame; a drain completes only while running, empty and
+with no interrupt waiting. Display state: the revision only increases and follows the
+awaiting-reply edge on poll; stage and label are reported only while a reply is awaited; captions
+switch with written frames and clear on drain, interrupt and any non-speaking phase. All of them
+sit inside `#ifndef RODAK_ASSISTANT_LEGACY_BASELINE`. The nine anchors of the eleven negative
+controls in `voice_assistant_service.cc` are outside the moved code and unchanged.
