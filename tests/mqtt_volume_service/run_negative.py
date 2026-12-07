@@ -43,7 +43,7 @@ def main():
         ("merged-outbound-reason", [(reason_expression, '"count_limit"')],
          "outbound exact byte budget", "logs[0].message.find(expected) != std::string::npos"),
         ("byte-before-count", [(reason_expression,
-             '(command_publication_bytes_ >= kMaxCommandPublicationBytes) ? "byte_limit" : "count_limit"')],
+             '(outbound_.publication_bytes() >= kMaxCommandPublicationBytes) ? "byte_limit" : "count_limit"')],
          "outbound count reason takes precedence", "logs[0].message.find(expected) != std::string::npos"),
     ]
     args.output.mkdir(parents=True, exist_ok=True)

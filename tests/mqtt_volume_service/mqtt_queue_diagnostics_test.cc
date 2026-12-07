@@ -257,9 +257,9 @@ RODAK_TEST("MQTT diagnostics outbound count limit retains eight ordered outputs 
     size_t bytes = 0;
     {
         std::lock_guard<std::mutex> lock(fixture.service.mqtt_mutex_);
-        RODAK_CHECK_EQ(fixture.service.command_publications_.size(), size_t{8});
-        for (const auto& publication : fixture.service.command_publications_) bytes += publication.payload.size();
-        RODAK_CHECK_EQ(fixture.service.command_publication_bytes_, bytes);
+        RODAK_CHECK_EQ(fixture.service.outbound_.publication_count(), size_t{8});
+        for (const auto& publication : fixture.service.outbound_.publications()) bytes += publication.payload.size();
+        RODAK_CHECK_EQ(fixture.service.outbound_.publication_bytes(), bytes);
     }
     RODAK_CHECK_FALSE(fixture.service.QueueCommandPublication(Context(fixture, "diag-output-reject"), "ninth"));
     CheckOutbound("count_limit", 8, bytes, 5);

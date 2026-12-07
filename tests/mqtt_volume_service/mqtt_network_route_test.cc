@@ -75,7 +75,7 @@ void WaitSettled(Fixture& fixture) {
     RODAK_CHECK(WaitUntil([&]() {
         std::lock_guard<std::mutex> lock(fixture.service.mqtt_mutex_);
         return fixture.service.connected_.load() && !fixture.service.reset_scheduled_.load() &&
-            !fixture.service.network_route_refresh_scheduled_;
+            !fixture.service.network_route_.refresh_scheduled();
     }));
     fixture.Barrier();
 }
