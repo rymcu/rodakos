@@ -774,3 +774,138 @@ RODAK_TEST("Repeated open and close with concurrent GC workers releases every wo
     }
     CheckClean(f);
 }
+
+namespace prepare_host {
+std::vector<std::vector<uint8_t>> SentBinaries();
+void FailNextSend();
+unsigned FailingSendDispatches();
+unsigned FailingSendDispatchesUnderClientMutex();
+}
+namespace {
+rodakos::VoiceAudioPacket Packet(size_t size) {
+    rodakos::VoiceAudioPacket packet; packet.payload.assign(size,0x33); return packet;
+}
+}
+
+RODAK_TEST("Transport creates exactly three semaphores and deletes all of them") {
+    {
+        Fixture f;
+        RODAK_CHECK_EQ(prepare_host::LiveSemaphores(),3U);
+        RODAK_CHECK(f.transport->Start());
+        f.transport.reset();
+        RODAK_CHECK_EQ(prepare_host::LiveSemaphores(),0U);
+    }
+    // A fourth creation would fail here; none is attempted.
+    Fixture f(4);
+    RODAK_CHECK_EQ(prepare_host::LiveSemaphores(),3U);
+    RODAK_CHECK(f.transport->Start());
+}
+
+RODAK_TEST("Inbound output state follows the session gate without mirrored fields") {
+    SocketFixture f;
+    RODAK_CHECK(f.Open());
+    void* client=prepare_host::CurrentClient();
+    // No output yet: audio is ignored, not an error.
+    prepare_host::DeliverFrame(client,kBinary,true,Rav1(1,16));
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kAudio),0U);
+    StartOutput(f,1);
+    prepare_host::DeliverFrame(client,kBinary,true,Rav1(1,16));
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kAudio),1U);
+    RODAK_CHECK_EQ(f.recorder.Last().playback_epoch,1U);
+    // turn.accepted while a reply plays is dropped.
+    prepare_host::DeliverFrame(client,kText,true,Text(R"({"event":"turn.accepted","sessionId":")"+Session()+R"(","turnId":1})"));
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kTurnAccepted),0U);
+    // output.stop without an epoch reports the active one.
+    prepare_host::DeliverFrame(client,kText,true,Text(R"({"event":"output.stop","sessionId":")"+Session()+R"("})"));
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kSpeakingStopped),1U);
+    RODAK_CHECK_EQ(f.recorder.Last().playback_epoch,1U);
+    prepare_host::DeliverFrame(client,kText,true,Text(R"({"event":"output.stop","sessionId":")"+Session()+R"("})"));
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kSpeakingStopped),1U);
+    prepare_host::DeliverFrame(client,kBinary,true,Rav1(2,16));
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kAudio),1U);
+    prepare_host::DeliverFrame(client,kText,true,Text(R"({"event":"turn.accepted","sessionId":")"+Session()+R"(","turnId":1})"));
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kTurnAccepted),1U);
+    // A newer epoch restarts output; an old audio sequence is still refused.
+    prepare_host::DeliverFrame(client,kText,true,Text(R"({"event":"output.start","sessionId":")"+Session()+R"(","playbackEpoch":2})"));
+    prepare_host::DeliverFrame(client,kBinary,true,Rav1(1,16));
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kAudio),1U);
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kError),1U);
+    RODAK_CHECK(f.transport->OpenAudioChannel());
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kError,f.transport->connection_generation()),0U);
+}
+
+RODAK_TEST("SendAudio numbers RAV1 frames from one per connection") {
+    SocketFixture f;
+    RODAK_CHECK(f.Open());
+    const uint32_t generation=f.transport->connection_generation();
+    RODAK_CHECK(f.transport->SendAudio(Packet(20),generation));
+    RODAK_CHECK(f.transport->SendAudio(Packet(0),generation));
+    RODAK_CHECK(f.transport->SendAudio(Packet(300),generation));
+    auto frames=prepare_host::SentBinaries();
+    RODAK_CHECK_EQ(frames.size(),2U);
+    RODAK_CHECK_EQ(frames[0].size(),32U);
+    RODAK_CHECK(std::memcmp(frames[0].data(),Rav1(1,20).data(),12)==0);
+    RODAK_CHECK_EQ(frames[1].size(),312U);
+    RODAK_CHECK(std::memcmp(frames[1].data(),Rav1(2,300).data(),12)==0);
+    RODAK_CHECK_FALSE(f.transport->SendAudio(Packet(20),generation+1));
+    RODAK_CHECK(f.transport->OpenAudioChannel());
+    RODAK_CHECK(f.transport->SendAudio(Packet(8),f.transport->connection_generation()));
+    frames=prepare_host::SentBinaries();
+    RODAK_CHECK_EQ(frames.size(),3U);
+    RODAK_CHECK(std::memcmp(frames[2].data(),Rav1(1,8).data(),12)==0);
+}
+
+RODAK_TEST("A failing SendText and SendAudio report ERROR and DISCONNECTED under the SDK lock") {
+    SocketFixture f;
+    RODAK_CHECK(f.Open());
+    uint32_t generation=f.transport->connection_generation();
+    prepare_host::FailNextSend();
+    // The inbound callback claims the failure first, so the caller sees it as already reported.
+    RODAK_CHECK(f.transport->SendStartListening(rodakos::VoiceListeningMode::kAutoStop,generation));
+    RODAK_CHECK_EQ(prepare_host::FailingSendDispatches(),2U);
+    RODAK_CHECK_EQ(prepare_host::FailingSendDispatchesUnderClientMutex(),2U);
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kError,generation),1U);
+    RODAK_CHECK_FALSE(f.transport->IsAudioChannelOpen());
+    RODAK_CHECK_EQ(f.transport->last_failure().transport_generation,generation);
+
+    RODAK_CHECK(f.transport->OpenAudioChannel());
+    generation=f.transport->connection_generation();
+    prepare_host::FailNextSend();
+    RODAK_CHECK(f.transport->SendAudio(Packet(40),generation));
+    RODAK_CHECK_EQ(prepare_host::FailingSendDispatches(),4U);
+    RODAK_CHECK_EQ(prepare_host::FailingSendDispatchesUnderClientMutex(),4U);
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kError,generation),1U);
+    RODAK_CHECK_FALSE(f.transport->IsAudioChannelOpen());
+    // The inbound claim already reported this generation; a later send neither writes nor reports.
+    const size_t sent_before=prepare_host::SentBinaries().size();
+    RODAK_CHECK(f.transport->SendAudio(Packet(40),generation));
+    RODAK_CHECK_EQ(prepare_host::SentBinaries().size(),sent_before);
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kError,generation),1U);
+
+    f.transport->CloseAudioChannel();
+    f.transport->WaitForAudioChannelClosed();
+    RODAK_CHECK(f.transport->OpenAudioChannel());
+    RODAK_CHECK(f.transport->IsAudioChannelOpen());
+}
+
+RODAK_TEST("Senders and the SDK callback thread share one lock order (TSan)") {
+    SocketFixture f;
+    RODAK_CHECK(f.Open());
+    void* client=prepare_host::CurrentClient();
+    const uint32_t generation=f.transport->connection_generation();
+    StartOutput(f,1);
+    std::atomic<bool> stop{false};
+    // The callback thread holds client->lock, then takes mutex_; the sender holds client_mutex_,
+    // then client->lock, then mutex_. A merged sender and state lock would invert the order.
+    std::thread sdk([&] {
+        uint32_t sequence=0;
+        while(!stop.load()) prepare_host::DeliverFrame(client,kBinary,true,Rav1(++sequence,8));
+    });
+    for(int i=0;i<200;++i) RODAK_CHECK(f.transport->SendAudio(Packet(8),generation));
+    prepare_host::FailNextSend();
+    RODAK_CHECK(f.transport->SendAudio(Packet(8),generation));
+    stop.store(true);
+    sdk.join();
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kError,generation),1U);
+    RODAK_CHECK_FALSE(f.transport->IsAudioChannelOpen());
+}
