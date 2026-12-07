@@ -297,6 +297,24 @@ Host tests, failure mutations and audit details are in
 DMA/PSRAM recovery, TLS concurrency and task-stack headroom require separately
 identified hardware evidence in [media browsing](media-browsing.md).
 
+## cJSON parse-error overlay
+
+`espressif/cjson` 1.7.19~2 wrote a file-static `global_error` on every `cJSON_Parse*` call, so
+parses on different tasks or cores raced even on unrelated input. `cmake/cjson_patch.cmake` and
+`tools/prepare_cjson_patch.py` generate `<build>/rodak_patches/cjson/cJSON.c` and swap it in for the
+component's source; `managed_components/` is never edited. Callers get the error position through
+`return_parse_end`; `cJSON_GetErrorPtr()` keeps its ABI and returns NULL. Parse syntax, BOM,
+`require_null_terminated` and AST results are unchanged.
+
+The generator checks `patches/cjson/1.7.19~2/provenance.json` against `dependencies.lock`,
+`main/idf_component.yml`, the component `.component_hash` and the LF-normalized SHA-256 of each
+upstream source, and compares the tracked host copy at `tests/app_model/third_party/cjson/cJSON.c`.
+Any version or digest drift fails at configure time. `tests/cjson_patch` covers the generator and a
+concurrent success/failure parse stress, plus a negative control on the unpatched source.
+`tools/run_release_host_checks.sh` (scope `cjson-tsan`) requires both named TSan tests to register
+and pass under `setarch -R`. Update or remove it as described in
+[Updating or removing the overlay](#updating-or-removing-the-overlay).
+
 ## AES DMA 分配失败清理补丁
 
 ESP-IDF 6.0.2 的 AES DMA 路径在输入需要搬入 DMA 缓冲区、输出需要对齐缓冲区时，

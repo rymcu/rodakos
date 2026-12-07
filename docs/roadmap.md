@@ -112,6 +112,19 @@ gates are local tests, local builds, package verification and recorded device wi
   while routing `RefreshCloudConfig()` to the `app_main` stack (`tests/ota_security`
   `ota_report_service`). No hardware run is recorded for these refactors; existing device gates
   remain open.
+- **Wave 4 lifecycle, lock and dependency hardening** (implemented and host-verified, integrated
+  at `63f4507d`): `espressif/cjson` 1.7.19~2 is built through a checked overlay that removes the
+  `global_error` write from every `cJSON_Parse*` call
+  ([dependency maintenance](dependency-maintenance.md#cjson-parse-error-overlay)); MQTT Host
+  fixtures carry per-case lock identity under TSan; `WebRtcCameraService` publishes its terminal
+  state outside both locks, holds a Start generation across synchronous `NEW_CONNECTION` re-entry,
+  and admits data-channel open only by lease; `FileManagerApp` and `SystemInfoApp` share
+  single-flight SD-probe slots in PSRAM with same-core stack reclamation; `LightService` uses a
+  plain `std::mutex`; `VoiceAssistantService` splits its inbound queue and status light into
+  single-lock value types. `SystemWorkQueue` stays out of the production build. Production DIRAM
+  is 170,045 B (16 B below the baseline), with no added `pthread_mutex_init` or `__cxa_atexit`.
+  No hardware run is recorded; the cold-boot, MQTT, Camera, slow-SD, voice-light and OTA/NVS
+  device gates remain open.
 
 ## Open work
 
