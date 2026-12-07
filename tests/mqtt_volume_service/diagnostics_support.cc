@@ -19,7 +19,10 @@ bool overflow = false;
 void CaptureLog(char level, const char* tag, const char* format, ...) {
     if (std::strcmp(tag, "UnifiedMqtt") != 0 ||
         (std::strncmp(format, "MQTT message dropped:", 21) != 0 &&
-         std::strncmp(format, "Dropping command output:", 24) != 0)) return;
+         std::strncmp(format, "Dropping command output:", 24) != 0 &&
+         std::strncmp(format, "MQTT recovery deferred", 22) != 0 &&
+         std::strncmp(format, "Voice session finished;", 23) != 0 &&
+         std::strncmp(format, "MQTT TCP failed at least", 24) != 0)) return;
     std::lock_guard<std::mutex> lock(log_mutex);
     if (log_count == logs.size()) { overflow = true; return; }
     auto& entry = logs[log_count++];

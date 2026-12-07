@@ -14,12 +14,14 @@
 #include "phone_os/unified_mqtt_service.h"
 #undef private
 #include "service_fixture.h"
+#include "diagnostics_support.h"
 #include "phone_os/voice_wake_service.h"
 #include "phone_os/webrtc_display_service.h"
 
 #include <chrono>
 #include <condition_variable>
 #include <future>
+#include <thread>
 
 using namespace mqtt_host;
 
@@ -87,6 +89,31 @@ void CheckReplacement(Fixture& fixture, esp_mqtt_client_handle_t original,
             events[index].action == "init") next_init = index;
     }
     RODAK_CHECK(old_destroy < next_init);
+}
+
+constexpr const char* kDeferredLog = "MQTT recovery deferred until the active voice session finishes";
+constexpr const char* kResumedLog = "Voice session finished; resuming pending MQTT recovery";
+constexpr const char* kTcpRecoveryLog = "MQTT TCP failed at least 3 times";
+
+size_t CountLogs(const char* prefix) {
+    size_t count = 0;
+    for (const auto& log : DiagnosticLogs())
+        if (log.message.rfind(prefix, 0) == 0) ++count;
+    return count;
+}
+
+void SetVoice(rodakos::VoiceWakeService& voice, bool active) {
+    auto state = voice.GetState();
+    state.status = active ? rodakos::VoiceWakeStatus::kAssistantActive
+                          : rodakos::VoiceWakeStatus::kDisabled;
+    voice.SetState(state);
+}
+
+// Barrier() needs a connected client; a disconnected worker is observed over several polls.
+void LetWorkerPoll() { std::this_thread::sleep_for(std::chrono::milliseconds(300)); }
+
+void FailTcpThreeTimes() {
+    for (int attempt = 0; attempt < 3; ++attempt) FailTcpTransport();
 }
 
 void CheckRetry(SdkOperation operation, const char* failure_event) {
@@ -556,5 +583,102 @@ RODAK_TEST("credential replacement cancels a bound-identity snapshot whose persi
     RODAK_CHECK_FALSE(f.service.IsConnected());
     RODAK_CHECK(CurrentClient() == nullptr);
     RODAK_CHECK_EQ(Restarts(), 0u);
+    RODAK_CHECK_EQ(RefreshCalls(), 2u);
+}
+
+RODAK_TEST("credential recovery stays silent across a healthy voice session and still skips renewal") {
+    rodakos::VoiceWakeService voice;
+    Fixture f;
+    f.service.SetVoiceWakeService(&voice);
+    f.Start();
+    RODAK_CHECK(WaitUntil([]() { return RenewCalls() != 0; }));
+    SetVoice(voice, true);
+    f.Barrier();
+    const unsigned renewals = RenewCalls();
+    LetWorkerPoll();
+    f.Barrier();
+    RODAK_CHECK_EQ(RenewCalls(), renewals);
+    RODAK_CHECK_FALSE(f.service.credential_refresh_.deferred_for_voice());
+    SetVoice(voice, false);
+    RODAK_CHECK(WaitUntil([&]() { return RenewCalls() > renewals; }));
+    f.Barrier();
+    RODAK_CHECK_FALSE(f.service.credential_refresh_.deferred_for_voice());
+    RODAK_CHECK_EQ(CountLogs(kDeferredLog), 0u);
+    RODAK_CHECK_EQ(CountLogs(kResumedLog), 0u);
+    RODAK_CHECK_EQ(CountLogs(kTcpRecoveryLog), 0u);
+    RODAK_CHECK_EQ(RefreshCalls(), 1u);
+    RODAK_CHECK_EQ(Restarts(), 0u);
+}
+
+RODAK_TEST("credential recovery logs one deferral and one resume for a rejection during voice") {
+    rodakos::VoiceWakeService voice;
+    Fixture f;
+    f.service.SetVoiceWakeService(&voice);
+    f.Start();
+    auto* original = CurrentClient();
+    SetVoice(voice, true);
+    f.Barrier();
+    Rotate("test-token-2");
+    Disconnect();
+    RejectCredentials();
+    RODAK_CHECK(WaitUntil([]() { return CountLogs(kDeferredLog) != 0; }));
+    LetWorkerPoll();
+    RODAK_CHECK_EQ(CountLogs(kDeferredLog), 1u);
+    RODAK_CHECK_EQ(CountLogs(kResumedLog), 0u);
+    RODAK_CHECK_EQ(RefreshCalls(), 1u);
+    RODAK_CHECK(CurrentClient() == original);
+    SetVoice(voice, false);
+    CheckReplacement(f, original, "test-token-2");
+    f.Barrier();
+    RODAK_CHECK_EQ(CountLogs(kDeferredLog), 1u);
+    RODAK_CHECK_EQ(CountLogs(kResumedLog), 1u);
+    RODAK_CHECK_EQ(CountLogs(kTcpRecoveryLog), 0u);
+    RODAK_CHECK_EQ(RefreshCalls(), 2u);
+}
+
+RODAK_TEST("credential recovery clears a TCP voice deferral silently when ESP-MQTT reconnects itself") {
+    rodakos::VoiceWakeService voice;
+    Fixture f;
+    f.service.SetVoiceWakeService(&voice);
+    f.Start();
+    auto* original = CurrentClient();
+    SetVoice(voice, true);
+    f.Barrier();
+    Disconnect();
+    FailTcpThreeTimes();
+    RODAK_CHECK(WaitUntil([]() { return CountLogs(kDeferredLog) != 0; }));
+    LetWorkerPoll();
+    RODAK_CHECK_EQ(CountLogs(kDeferredLog), 1u);
+    RODAK_CHECK_EQ(CountLogs(kTcpRecoveryLog), 0u);
+
+    Connect();
+    RODAK_CHECK(WaitUntil([&]() { return f.service.IsConnected(); }));
+    f.Barrier();
+    RODAK_CHECK_FALSE(f.service.credential_refresh_.deferred_for_voice());
+    SetVoice(voice, false);
+    f.Barrier();
+    LetWorkerPoll();
+    RODAK_CHECK_EQ(CountLogs(kResumedLog), 0u);
+    RODAK_CHECK_EQ(CountLogs(kTcpRecoveryLog), 0u);
+    RODAK_CHECK_EQ(RefreshCalls(), 1u);
+    RODAK_CHECK(CurrentClient() == original);
+
+    SetVoice(voice, true);
+    f.Barrier();
+    Disconnect();
+    FailTcpThreeTimes();
+    RODAK_CHECK(WaitUntil([]() { return CountLogs(kDeferredLog) == 2; }));
+    LetWorkerPoll();
+    RODAK_CHECK_EQ(CountLogs(kDeferredLog), 2u);
+    RODAK_CHECK_EQ(CountLogs(kResumedLog), 0u);
+    RODAK_CHECK_EQ(CountLogs(kTcpRecoveryLog), 0u);
+    SetVoice(voice, false);
+    RODAK_CHECK(WaitUntil([]() { return CountLogs(kResumedLog) != 0; }));
+    RODAK_CHECK(WaitUntil([]() { return CountLogs(kTcpRecoveryLog) != 0; }));
+    f.CheckRefreshedClient(original, "test-token-1");
+    f.Barrier();
+    RODAK_CHECK_EQ(CountLogs(kDeferredLog), 2u);
+    RODAK_CHECK_EQ(CountLogs(kResumedLog), 1u);
+    RODAK_CHECK_EQ(CountLogs(kTcpRecoveryLog), 1u);
     RODAK_CHECK_EQ(RefreshCalls(), 2u);
 }
