@@ -274,6 +274,24 @@ RODAK_TEST("credential refresh reports voice edges once") {
     RODAK_CHECK(refresh.UpdateVoiceActive(false) == Edge::kUnchanged);
 }
 
+RODAK_TEST("credential refresh clears a stale voice deferral without a resume edge") {
+    using Edge = MqttCredentialRefreshBackoff::VoiceEdge;
+    MqttCredentialRefreshBackoff refresh;
+    refresh.MarkRestartPending();
+    refresh.ScheduleReplacementRetry(100);
+    RODAK_CHECK(refresh.UpdateVoiceActive(true) == Edge::kDeferred);
+    refresh.ClearVoiceDeferral();
+    RODAK_CHECK_FALSE(refresh.deferred_for_voice());
+    RODAK_CHECK(refresh.restart_pending());
+    RODAK_CHECK_FALSE(refresh.ReplacementRetryDue(0));
+    RODAK_CHECK_EQ(refresh.next_replacement_delay_ms(), 4000);
+    RODAK_CHECK(refresh.UpdateVoiceActive(false) == Edge::kUnchanged);
+    RODAK_CHECK(refresh.UpdateVoiceActive(true) == Edge::kDeferred);
+    refresh.ClearVoiceDeferral();
+    refresh.ClearVoiceDeferral();
+    RODAK_CHECK_FALSE(refresh.deferred_for_voice());
+}
+
 RODAK_TEST("credential refresh reset clears restart and voice state") {
     MqttCredentialRefreshBackoff refresh;
     refresh.MarkRestartPending();

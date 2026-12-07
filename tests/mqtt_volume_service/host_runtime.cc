@@ -72,6 +72,7 @@ std::array<bool, 7> sdk_failures{};
 std::function<void(mqtt_host::SdkOperation, esp_mqtt_client_handle_t)> sdk_hook;
 std::function<bool(unsigned, rodakos::DeviceCloudConfig&)> refresh_hook;
 std::atomic<unsigned> refresh_calls{0};
+std::atomic<unsigned> renew_calls{0};
 std::vector<mqtt_host::LifecycleEvent> lifecycle_events;
 struct NetworkEventRegistration {
     esp_event_base_t event_base = nullptr;
@@ -579,7 +580,10 @@ bool DeviceCloudConfigService::Refresh(DeviceCloudConfig& config) {
 }
 std::string DeviceCloudConfigService::last_error() const { return "host config unavailable"; }
 // 续期是 Cloud 翻译单元内部行为，由 mqtt_cloud_integration 编译真实实现验证。
-bool DeviceCloudConfigService::RenewAccessTokenIfDue() { return false; }
+bool DeviceCloudConfigService::RenewAccessTokenIfDue() {
+    ++renew_calls;
+    return false;
+}
 #endif
 BatteryMonitor::~BatteryMonitor() = default;
 BatterySnapshot BatteryMonitor::Read() { return {}; }
@@ -602,6 +606,7 @@ void SetRefreshHook(std::function<bool(unsigned, rodakos::DeviceCloudConfig&)> h
     refresh_hook = std::move(hook);
 }
 unsigned RefreshCalls() { return refresh_calls.load(); }
+unsigned RenewCalls() { return renew_calls.load(); }
 std::vector<LifecycleEvent> LifecycleEvents() {
     std::lock_guard<std::mutex> lock(control_mutex);
     return lifecycle_events;
@@ -660,6 +665,7 @@ void Reset() {
         lifecycle_events.clear();
     }
     refresh_calls = 0;
+    renew_calls = 0;
     {
         std::lock_guard<std::mutex> lock(state_mutex);
         clients.clear();
@@ -782,6 +788,14 @@ void RejectCredentials() {
     esp_mqtt_error_codes_t error;
     error.error_type = MQTT_ERROR_TYPE_CONNECTION_REFUSED;
     error.connect_return_code = MQTT_CONNECTION_REFUSE_NOT_AUTHORIZED;
+    esp_mqtt_event_t event;
+    event.event_id = MQTT_EVENT_ERROR;
+    event.error_handle = &error;
+    Deliver(event);
+}
+void FailTcpTransport() {
+    esp_mqtt_error_codes_t error;
+    error.error_type = MQTT_ERROR_TYPE_TCP_TRANSPORT;
     esp_mqtt_event_t event;
     event.event_id = MQTT_EVENT_ERROR;
     event.error_handle = &error;

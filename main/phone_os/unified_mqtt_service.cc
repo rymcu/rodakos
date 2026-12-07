@@ -463,7 +463,7 @@ void UnifiedMqttService::WorkerLoop() {
         }
         // 与路由迁移的 Refresh 同在本任务的内部 RAM 栈上，NVS 写入安全；语音会话中不续期，
         // 避免与会话抢网络和内部内存。
-        if (!reset_scheduled_.load() && connected_.load() && !ShouldDeferCredentialRefresh()) {
+        if (!reset_scheduled_.load() && connected_.load() && !IsVoiceSessionActive()) {
             config_service_.RenewAccessTokenIfDue();
         }
         if (connecting_.load() && started_.load() && pending_credential_config_ == nullptr &&
@@ -778,11 +778,16 @@ void UnifiedMqttService::RetryClientReplacement() {
     ESP_LOGW(TAG, "MQTT replacement deferred; retrying latest configuration in %d ms", delay_ms);
 }
 
-bool UnifiedMqttService::ShouldDeferCredentialRefresh() {
+bool UnifiedMqttService::IsVoiceSessionActive() const {
     VoiceWakeService* const voice_wake = shadow_effects_.voice_wake();
-    const bool voice_active = voice_wake != nullptr &&
-                              voice_wake->GetState().status ==
-                                  VoiceWakeStatus::kAssistantActive;
+    return voice_wake != nullptr &&
+           voice_wake->GetState().status == VoiceWakeStatus::kAssistantActive;
+}
+
+// Call only while MQTT recovery is actually pending; its edges are the
+// deferred/resumed logs.
+bool UnifiedMqttService::ShouldDeferCredentialRefresh() {
+    const bool voice_active = IsVoiceSessionActive();
     const auto edge = credential_refresh_.UpdateVoiceActive(voice_active);
     if (edge == MqttCredentialRefreshBackoff::VoiceEdge::kDeferred) {
         ESP_LOGI(TAG, "MQTT recovery deferred until the active voice session finishes");
@@ -794,13 +799,22 @@ bool UnifiedMqttService::ShouldDeferCredentialRefresh() {
 
 void UnifiedMqttService::MaybeScheduleTransportRecovery() {
     const int64_t now_ms = esp_timer_get_time() / 1000;
+    // A scheduled reset is the worker loop's pending recovery; it owns the edge.
+    if (reset_scheduled_.load()) return;
+    bool transport_recovery_due = false;
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
-        if (!started_.load() || client_ == nullptr || connected_.load() ||
-            transport_recovery_.Decide(now_ms, reset_scheduled_.load(), false) !=
-                MqttTransportRecoveryAction::kRefresh) {
-            return;
+        transport_recovery_due = started_.load() && client_ != nullptr && !connected_.load() &&
+            transport_recovery_.Decide(now_ms, reset_scheduled_.load(), false) ==
+                MqttTransportRecoveryAction::kRefresh;
+    }
+    if (!transport_recovery_due) {
+        // ESP-MQTT may reconnect by itself before the voice session ends; no
+        // recovery resumes then, and the next session must report its own deferral.
+        if (!reset_scheduled_.load() && credential_refresh_.deferred_for_voice()) {
+            credential_refresh_.ClearVoiceDeferral();
         }
+        return;
     }
     const bool voice_active = ShouldDeferCredentialRefresh();
     {

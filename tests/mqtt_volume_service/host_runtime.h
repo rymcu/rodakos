@@ -19,6 +19,7 @@ void FailNextSdk(SdkOperation operation);
 void SetSdkHook(std::function<void(SdkOperation, esp_mqtt_client_handle_t)> hook);
 void SetRefreshHook(std::function<bool(unsigned, rodakos::DeviceCloudConfig&)> hook);
 unsigned RefreshCalls();
+unsigned RenewCalls();
 std::vector<ClientSnapshot> ClientSnapshots();
 std::vector<LifecycleEvent> LifecycleEvents();
 void DeliverTo(esp_mqtt_client_handle_t client, esp_mqtt_event_t event);
@@ -54,6 +55,7 @@ void Message(const std::string& topic, const std::string& payload, bool fragment
 void Disconnect();
 void Connect();
 void RejectCredentials();
+void FailTcpTransport();
 void HoldUserEvents(bool hold);
 size_t PendingUserEvents();
 void UseLegacySharedEventQueue();
