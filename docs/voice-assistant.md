@@ -316,6 +316,21 @@ When the server selects `server-authoritative`, the device keeps streaming audio
 but suppresses device VAD events. `hybrid-fallback` permits device boundaries
 when server-side boundaries do not arrive.
 
+Under `hybrid-fallback`, a barge-in during a reply sends `vad:start` and `playback.abort` on that
+reply's epoch. It does not send `input.start`, because that would flush the server's pre-roll. After
+600 ms of silence the device sends the matching `vad:end`. The device then listens without an
+active `input.start`. The server can drop that utterance as an empty recognition, with no
+`turn.accepted` and no `output.start` (contract §6.1). In that case, the next speech gets its own
+`vad:start` and `vad:end` pair with epoch `0`. This fallback ends when `turn.accepted` or
+`output.start` arrives, or when a regular follow-up turn sends `input.start`. While an accepted turn
+waits for its reply, the device sends no new `vad:start`. Then speech or noise cannot flush a slow
+recognition.
+
+Loud playback lowers the ES7210 microphone gain from 30 dB to 24 dB. Each frame captured at the
+lower gain has the `adc_headroom` flag set. The assistant then uses power floors that are 6 dB lower
+(one quarter): the barge-in floor, the listening speech floor and the `vad:start` floor. The echo
+ratios do not change. Host tests cover this scaling. It has no acoustic hardware validation yet.
+
 Each later non-terminal reply starts another `input.start` on the same session
 without repeating `wake.detected`. `output.start` marks a playback epoch and
 the device decodes binary Opus frames and queues them for the DAC. `output.stop` drains the
