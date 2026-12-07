@@ -77,6 +77,11 @@ release runner 未包含该 suite；带有受控 WebSocket 修补及测试入口
 `RODAKOS_IDF_PATH` 指定来源。测试不读取设备 NVS 备份，不包含真实设备凭据；RAM
 分区结果也不等于物理闪存掉电验收。下面的历史统计不包含此新增 suite。
 
+Python 代码由根目录 [`ruff.toml`](../ruff.toml) 统一检查：仅用 `extend-exclude` 隔离
+vendored、生成及 CI 检出目录，没有全局 `ignore`，也没有新增 `# noqa`。`tools/run_release_host_checks.sh`
+`tools/run_release_host_checks.sh` 运行 `ruff check --config ruff.toml .` 作为强门禁，失败即中止；
+`host-checks.yml` 安装锁定的 `ruff==0.15.12` 并调用该 runner。这是静态检查，不代表任何设备行为。
+
 独立 `windows-2025` job 用 PowerShell 7 parser 检查全部 Git 跟踪的 `.ps1` 文件语法，
 只解析、不执行脚本。该检查不验证 Windows 驱动、Board Manager 生成或刷写行为。
 

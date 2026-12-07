@@ -127,6 +127,19 @@ gates are local tests, local builds, package verification and recorded device wi
   boot health, local OTA confirmation, preserved-NVS Wi-Fi and `UnifiedMqtt` online health
   ([OTA release readiness](ota-release-readiness.md)); interactive Camera, slow-SD, voice-light
   and OTA device gates remain open.
+- **Wave 5 architecture governance** (implemented and host-verified; software, Host and ESP-IDF
+  6.0.2 static build only, no flash and no hardware acceptance; `b7b41f3d` to `eaa01181`): a
+  root `ruff.toml` (exclude boundary only, no global `ignore`, no new `# noqa`) clears 51
+  diagnostics in 19 Python files and gates `tools/run_release_host_checks.sh` and the host-checks
+  workflow with `ruff==0.15.12`
+  ([host CI](host-ci.md)). `VoiceAssistantService` splits three header-only value collaborators,
+  and `UnifiedMqttService` splits two lock-free ones. `RodakRealtimeVoiceTransport` folds
+  `frame_mutex_` into its leaf lock (four to three semaphores)
+  ([architecture](architecture.md#service-notes)). A display ACK test race is fixed in test code
+  only. Host runner (scope all) passed with ASan/UBSan, cJSON TSan and 11/11 voice negative
+  controls. The production build is 7,603,040 B (54.47% of `ota_0`), DIRAM 170,045 B (no change
+  from baseline) and `pthread_mutex_init` count 16 (no change). Recovery is 270,544 B. No hardware
+  run is recorded; existing device gates remain open.
 
 ## Open work
 

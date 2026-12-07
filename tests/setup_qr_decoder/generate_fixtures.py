@@ -16,7 +16,7 @@ def write_pgm(path, rows):
             f.write(bytes(r))
 
 
-qr =segno.make(payload, error="m", micro=False, boost_error=False)
+qr = segno.make(payload, error="m", micro=False, boost_error=False)
 print("version", qr.version, "error", qr.error)
 matrix = [[0 if m else 255 for m in row] for row in qr.matrix_iter(scale=4, border=4)]
 write_pgm(f"{out}/rodak_payload_v{qr.version}_scale4.pgm", matrix)

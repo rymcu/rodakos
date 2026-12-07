@@ -74,7 +74,6 @@ public:
     void ClearDeadline() { deadline_us_ = 0; }
     void ClearFailure() { failed_ = false; }
     void MarkEndPending() { end_pending_ = true; }
-    void CancelEndPending() { end_pending_ = false; }
 
     // output.start of a new reply: a stop still draining no longer ends this one.
     void BeginReply() {

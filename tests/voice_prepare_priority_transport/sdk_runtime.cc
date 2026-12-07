@@ -310,7 +310,8 @@ BaseType_t xSemaphoreGive(SemaphoreHandle_t value) {
 BaseType_t xSemaphoreTakeRecursive(SemaphoreHandle_t v,TickType_t t) { Check(v && v->recursive,"not recursive");return xSemaphoreTake(v,t); }
 BaseType_t xSemaphoreGiveRecursive(SemaphoreHandle_t v) { return xSemaphoreGive(v); }
 void vSemaphoreDelete(SemaphoreHandle_t value) {
-    Check(value && value->depth==0,"delete held semaphore"); PrepareSemaphore* expected=value; open_mutex.compare_exchange_strong(expected,nullptr);delete value;--live_semaphores;
+    Check(value && value->depth==0,"delete held semaphore"); for(auto* tracked:{&open_mutex,&state_mutex,&client_mutex}) { PrepareSemaphore* expected=value; tracked->compare_exchange_strong(expected,nullptr); }
+    delete value;--live_semaphores;
 }
 EventGroupHandle_t xEventGroupCreate() { return new EventBits_t(0); }
 void vEventGroupDelete(EventGroupHandle_t v) { delete v; }
