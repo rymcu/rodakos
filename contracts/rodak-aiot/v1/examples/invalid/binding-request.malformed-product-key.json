@@ -1,0 +1,10 @@
+{
+  "protocol": "rodak-aiot",
+  "protocolVersion": 1,
+  "productKey": "singleword",
+  "product_key": "singleword",
+  "deviceCode": "aa:bb:cc:dd:ee:ff",
+  "deviceKey": "aa:bb:cc:dd:ee:ff",
+  "deviceSecret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "credentialSecret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}

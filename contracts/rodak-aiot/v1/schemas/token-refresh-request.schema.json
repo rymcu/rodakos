@@ -2,17 +2,27 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://rymcu.com/schemas/rodak-aiot/v1/token-refresh-request.schema.json",
   "title": "POST /auth/token body",
-  "description": "Rodak takes the first nonblank string per group, in the order credentialKey, productKey / deviceCode, deviceKey / credentialSecret, deviceSecret, secret, devicePassword, and ignores protocol . Errors: 400 missing/invalid, 404 unknown device, 403 product/secret mismatch, inactive, or BigSmart device not paired. Never 401.",
+  "description": "Rodak takes the first nonblank string per group, in the order credentialKey, productKey / deviceCode, deviceKey / credentialSecret, deviceSecret, secret, devicePassword, and ignores protocol . Errors: 400 missing/invalid, 404 unknown device, 403 product/secret mismatch, inactive, or device not paired. Never 401.",
   "type": "object",
   "properties": {
     "protocol": {
       "const": "rodak-aiot"
     },
     "productKey": {
-      "const": "rymcu-bigsmart"
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)+$",
+      "examples": [
+        "rymcu-bigsmart",
+        "rymcu-esp32-devkitc",
+        "rymcu-esp32c3-devkitm-1",
+        "rymcu-esp32s3-devkitc-1"
+      ]
     },
     "credentialKey": {
-      "const": "rymcu-bigsmart"
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)+$"
     },
     "deviceKey": {
       "type": "string",

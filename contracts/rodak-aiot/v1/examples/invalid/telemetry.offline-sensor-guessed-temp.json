@@ -1,0 +1,13 @@
+{
+  "firmware": "1.5.0",
+  "free_heap": 194560,
+  "minimum_free_heap_size": 152400,
+  "uptime_ms": 120000,
+  "ota_slot": "ota_0",
+  "sensors": {
+    "temp_humidity": {
+      "status": "offline",
+      "temperature_c": 25.0
+    }
+  }
+}

@@ -10,8 +10,22 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 ALGORITHM = "rsa2048-sha256"
-PREFIX = "rodakos-ota-v2\nrymcu-bigsmart\nota_0\nrsa2048-sha256\n"
+DEFAULT_PRODUCT_KEY = "rymcu-bigsmart"
+DEFAULT_TARGET_SLOT = "ota_0"
+VALID_TARGET_SLOTS = ("ota_0", "ota_ab")
+PRODUCT_KEY_PATTERN = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)+$")
+PREFIX = f"rodakos-ota-v2\n{DEFAULT_PRODUCT_KEY}\n{DEFAULT_TARGET_SLOT}\n{ALGORITHM}\n"
 FAULT_MARKER = b"RODAKOS_RELEASE_FAULT_INJECTION_ACTIVE"
+
+
+def resolve_target(manifest, product_key=None, target_slot=None):
+    pk = manifest.get("productKey", DEFAULT_PRODUCT_KEY) if product_key is None else product_key
+    slot = manifest.get("targetSlot", DEFAULT_TARGET_SLOT) if target_slot is None else target_slot
+    if not isinstance(pk, str) or len(pk) > 64 or not PRODUCT_KEY_PATTERN.fullmatch(pk):
+        raise ValueError("Invalid productKey")
+    if not isinstance(slot, str) or slot not in VALID_TARGET_SLOTS:
+        raise ValueError("Invalid targetSlot")
+    return pk, slot
 
 
 def public_key(path):
@@ -26,7 +40,8 @@ def key_id(key):
         serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)).hexdigest()
 
 
-def payload(manifest):
+def payload(manifest, product_key=None, target_slot=None):
+    pk, slot = resolve_target(manifest, product_key, target_slot)
     if type(manifest.get("manifestVersion")) is not int or manifest["manifestVersion"] != 2:
         raise ValueError("manifestVersion must equal 2")
     for field, limit in (("taskNo", 95), ("version", 127)):
@@ -41,8 +56,11 @@ def payload(manifest):
     if manifest.get("checksumType") != "sha256" or not re.fullmatch(
             "[0-9a-f]{64}", manifest.get("checksumValue", "")):
         raise ValueError("Invalid SHA-256 checksum")
-    return (PREFIX + f'{manifest["taskNo"]}\n{manifest["version"]}\n{size}\n'
-            + manifest["checksumValue"] + "\n").encode("utf-8")
+    return (
+        f"rodakos-ota-v2\n{pk}\n{slot}\n{ALGORITHM}\n"
+        f'{manifest["taskNo"]}\n{manifest["version"]}\n{size}\n'
+        + manifest["checksumValue"] + "\n"
+    ).encode("utf-8")
 
 
 def check_image(manifest, path):
@@ -51,8 +69,8 @@ def check_image(manifest, path):
         raise ValueError("Image size or SHA-256 does not match manifest")
 
 
-def verify(manifest, key, image=None):
-    data = payload(manifest)
+def verify(manifest, key, image=None, product_key=None, target_slot=None):
+    data = payload(manifest, product_key=product_key, target_slot=target_slot)
     if manifest.get("signatureType") != ALGORITHM or not re.fullmatch(
             "[0-9a-f]{512}", manifest.get("signatureValue", "")):
         raise ValueError("Missing or malformed signature")
@@ -63,23 +81,33 @@ def verify(manifest, key, image=None):
         check_image(manifest, image)
 
 
-def signing_request(manifest, image, task, version):
+def signing_request(manifest, image, task, version, product_key=None, target_slot=None):
     """Return the exact bytes an offline signer must sign; the image never leaves the build host."""
+    pk, slot = resolve_target(manifest, product_key, target_slot)
     data = Path(image).read_bytes()
     request = dict(manifestVersion=manifest.get("manifestVersion"), taskNo=task, version=version,
                    fileSize=len(data), checksumType="sha256",
                    checksumValue=hashlib.sha256(data).hexdigest())
+    if pk != DEFAULT_PRODUCT_KEY or "productKey" in manifest:
+        request["productKey"] = pk
+    if slot != DEFAULT_TARGET_SLOT or "targetSlot" in manifest:
+        request["targetSlot"] = slot
     if request["checksumValue"] != manifest.get("checksumValue") or request["fileSize"] != manifest.get("fileSize"):
         raise ValueError("Image size or SHA-256 does not match manifest")
-    request["payload"] = payload(request).decode("utf-8")
+    request["payload"] = payload(request, product_key=pk, target_slot=slot).decode("utf-8")
     return request
 
 
-def attach_signature(manifest, key, task, version, signature_hex, image):
+def attach_signature(manifest, key, task, version, signature_hex, image, product_key=None, target_slot=None):
     """Merge an offline signature into the manifest only after it verifies against the trust anchor."""
+    pk, slot = resolve_target(manifest, product_key, target_slot)
     signed = dict(manifest, taskNo=task, version=version, signatureType=ALGORITHM,
                   signatureValue=signature_hex.strip().lower(), signingKeyId=key_id(key))
-    verify(signed, key, image)
+    if pk != DEFAULT_PRODUCT_KEY or "productKey" in manifest:
+        signed["productKey"] = pk
+    if slot != DEFAULT_TARGET_SLOT or "targetSlot" in manifest:
+        signed["targetSlot"] = slot
+    verify(signed, key, image, product_key=pk, target_slot=slot)
     return signed
 
 
@@ -101,6 +129,8 @@ def main():
         sub.add_argument("--manifest", required=True)
         sub.add_argument("--public-key", required=True)
         sub.add_argument("--image", required=True)
+        sub.add_argument("--product-key", default=DEFAULT_PRODUCT_KEY)
+        sub.add_argument("--target-slot", default=DEFAULT_TARGET_SLOT, choices=VALID_TARGET_SLOTS)
         if action == "sign":
             sub.add_argument("--private-key", required=True)
             sub.add_argument("--task", required=True)
@@ -112,6 +142,8 @@ def main():
     request.add_argument("--task", required=True)
     request.add_argument("--version", required=True)
     request.add_argument("--output", required=True)
+    request.add_argument("--product-key", default=DEFAULT_PRODUCT_KEY)
+    request.add_argument("--target-slot", default=DEFAULT_TARGET_SLOT, choices=VALID_TARGET_SLOTS)
     attach = commands.add_parser("attach-signature",
                                  help="Verify an offline signature with the public key and merge it")
     attach.add_argument("--manifest", required=True)
@@ -120,9 +152,13 @@ def main():
     attach.add_argument("--task", required=True)
     attach.add_argument("--version", required=True)
     attach.add_argument("--signature", required=True, help="File holding 512 lowercase hex characters")
+    attach.add_argument("--product-key", default=DEFAULT_PRODUCT_KEY)
+    attach.add_argument("--target-slot", default=DEFAULT_TARGET_SLOT, choices=VALID_TARGET_SLOTS)
     package = commands.add_parser("verify-package")
     package.add_argument("--directory", required=True)
     package.add_argument("--allow-faults", action="store_true")
+    package.add_argument("--product-key", default=None)
+    package.add_argument("--target-slot", default=None, choices=VALID_TARGET_SLOTS)
     args = parser.parse_args()
     if args.command == "key-header":
         key = public_key(args.public_key) if args.public_key else None
@@ -139,7 +175,8 @@ def main():
         if Path(name).name != name:
             raise ValueError("Package image must be a basename")
         key = public_key(directory / "ota-public.pem")
-        verify(manifest, key, directory / name)
+        verify(manifest, key, directory / name,
+               product_key=args.product_key, target_slot=args.target_slot)
         if manifest.get("otaJournalSchemaVersion") != 1:
             raise ValueError("Unsupported Recovery journal ABI")
         image = (directory / name).read_bytes()
@@ -164,25 +201,36 @@ def main():
         return
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8-sig"))
     if args.command == "signing-request":
-        write_json(args.output, signing_request(manifest, args.image, args.task, args.version))
+        write_json(args.output, signing_request(
+            manifest, args.image, args.task, args.version,
+            product_key=args.product_key, target_slot=args.target_slot))
         return
     key = public_key(args.public_key)
     if args.command == "attach-signature":
         signature = Path(args.signature).read_text(encoding="ascii")
-        write_json(args.manifest, attach_signature(manifest, key, args.task, args.version, signature, args.image))
+        write_json(args.manifest, attach_signature(
+            manifest, key, args.task, args.version, signature, args.image,
+            product_key=args.product_key, target_slot=args.target_slot))
         return
     if args.command == "sign":
         private = serialization.load_pem_private_key(Path(args.private_key).read_bytes(), password=None)
         if not isinstance(private, rsa.RSAPrivateKey) or private.key_size != 2048 or key_id(private.public_key()) != key_id(key):
             raise ValueError("Private key must match the configured RSA-2048 trust anchor")
+        pk, slot = resolve_target(manifest, args.product_key, args.target_slot)
         manifest.update(taskNo=args.task, version=args.version)
+        if pk != DEFAULT_PRODUCT_KEY or "productKey" in manifest:
+            manifest["productKey"] = pk
+        if slot != DEFAULT_TARGET_SLOT or "targetSlot" in manifest:
+            manifest["targetSlot"] = slot
         check_image(manifest, args.image)
-        signature = private.sign(payload(manifest), padding.PKCS1v15(), hashes.SHA256())
+        signature = private.sign(
+            payload(manifest, product_key=pk, target_slot=slot), padding.PKCS1v15(), hashes.SHA256())
         manifest.update(signatureType=ALGORITHM, signatureValue=signature.hex(), signingKeyId=key_id(key))
-        verify(manifest, key, args.image)
+        verify(manifest, key, args.image, product_key=pk, target_slot=slot)
         write_json(args.manifest, manifest)
     else:
-        verify(manifest, key, args.image)
+        verify(manifest, key, args.image,
+               product_key=args.product_key, target_slot=args.target_slot)
 
 
 if __name__ == "__main__":

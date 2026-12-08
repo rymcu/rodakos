@@ -2,8 +2,19 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://rymcu.com/schemas/rodak-aiot/v1/binding-request.schema.json",
   "title": "POST /binding/request body",
-  "description": "Rodak takes the first non-null alias (deviceKey??deviceCode, productKey??credentialKey, deviceSecret??credentialSecret??secret), converts it to a string and trims it, so a blank canonical value hides a set alias. Different values in deviceKey/deviceCode or productKey/credentialKey give 400; for the secret the first present field simply wins. productKey must be rymcu-bigsmart . A trust-setup request must not carry a secret, and must not have a 'secret' key at all. At confirmation Rodak also reads product_key, application, board, deviceName, firmwareVersion and hardwareVersion for the device record.",
+  "description": "Rodak takes the first non-null alias (deviceKey??deviceCode, productKey??credentialKey, deviceSecret??credentialSecret??secret), converts it to a string and trims it, so a blank canonical value hides a set alias. Different values in deviceKey/deviceCode or productKey/credentialKey give 400; for the secret the first present field simply wins. productKey must be a registered RodakOS product key matching ^[a-z0-9]+(-[a-z0-9]+)+$ (at most 64 characters; built-in prototype keys rymcu-bigsmart, rymcu-esp32-devkitc, rymcu-esp32c3-devkitm-1, rymcu-esp32s3-devkitc-1). A trust-setup request must not carry a secret, and must not have a 'secret' key at all. At confirmation Rodak also reads product_key, application, board, deviceName, firmwareVersion and hardwareVersion for the device record.",
   "type": "object",
+  "x-equalFields": [
+    [
+      "deviceKey",
+      "deviceCode"
+    ],
+    [
+      "productKey",
+      "credentialKey",
+      "product_key"
+    ]
+  ],
   "x-selectedSecret": [
     "deviceSecret",
     "credentialSecret",
@@ -32,10 +43,20 @@
       "description": "Raw request value. Rodak trims it, then requires 1-128 UTF-16 units without C0 or DEL."
     },
     "productKey": {
-      "const": "rymcu-bigsmart"
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)+$",
+      "examples": [
+        "rymcu-bigsmart",
+        "rymcu-esp32-devkitc",
+        "rymcu-esp32c3-devkitm-1",
+        "rymcu-esp32s3-devkitc-1"
+      ]
     },
     "credentialKey": {
-      "const": "rymcu-bigsmart"
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)+$"
     },
     "deviceSecret": {
       "type": "string"
@@ -80,7 +101,9 @@
       "const": 1
     },
     "product_key": {
-      "const": "rymcu-bigsmart"
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)+$"
     },
     "deviceName": {
       "type": "string"
@@ -112,7 +135,9 @@
           "type": "string"
         },
         "productKey": {
-          "type": "string"
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)+$"
         }
       }
     }

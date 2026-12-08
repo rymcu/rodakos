@@ -1,0 +1,17 @@
+{
+  "firmware": "1.5.0",
+  "sensors": {
+    "temp_humidity": {
+      "status": "offline"
+    }
+  },
+  "capabilities": {
+    "profile": "headless-aiot",
+    "ota_mode": "direct-ab",
+    "features": [
+      "light",
+      "button",
+      "sensor.temp_humidity"
+    ]
+  }
+}

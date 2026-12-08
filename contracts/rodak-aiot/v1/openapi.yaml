@@ -84,18 +84,34 @@ paths:
     get:
       operationId: getBootstrap
       summary: Capability and routing discovery
+      description: |
+        Returns protocol, capability, broker and realtime-voice metadata. When `productKey` is
+        omitted (BigSmart default), Rodak selects `rymcu-bigsmart`. When `productKey` is supplied,
+        Rodak validates it against its registered RodakOS product keys and returns the selected
+        `productKey` in `data.productKey` (or a business 400/404 error if malformed or unregistered).
+      parameters:
+        - name: productKey
+          in: query
+          required: false
+          description: Optional registered RodakOS product key (for example `rymcu-esp32c3-devkitm-1`).
+          schema:
+            type: string
+            maxLength: 64
+            pattern: "^[a-z0-9]+(-[a-z0-9]+)+$"
       responses:
         "200":
-          description: "data: bootstrap"
+          description: "data: bootstrap, or a business error"
           content:
             application/json:
               schema:
-                type: object
-                required: [code, message, data]
-                properties:
-                  code: {const: 200}
-                  message: {type: string}
-                  data: {$ref: "schemas/bootstrap.schema.json"}
+                oneOf:
+                  - type: object
+                    required: [code, message, data]
+                    properties:
+                      code: {const: 200}
+                      message: {type: string}
+                      data: {$ref: "schemas/bootstrap.schema.json"}
+                  - {$ref: "#/components/schemas/BusinessError"}
   /api/v1/aiot/devices/binding/request:
     post:
       operationId: createBindingRequest

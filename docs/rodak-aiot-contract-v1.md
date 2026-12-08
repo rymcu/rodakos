@@ -65,7 +65,7 @@ flowchart LR
 | Legacy mode | No installed server trust pin. Plain HTTP/MQTT is allowed. |
 | Pin mode | A server trust anchor and fixed TLS name `rodak-<16 hex>.local`, installed over USB or by LAN trust setup. See [trusted server discovery](trusted-server-discovery.md), [LAN onboarding](lan-onboarding-design.md). |
 | Authority | One server identity (origin + trust) that issued the current credentials. Replacing it clears device-side command state. |
-| Board Manager | The Espressif board abstraction. Its board name `rymcu_bigsmart` is not the cloud product key. |
+| Board Manager | The Espressif board abstraction. Its board name (for example `rymcu_bigsmart` or `rymcu_esp32c3_devkitm_1`) is not the hyphenated cloud product key. |
 
 ## 2. Onboarding sequence
 
@@ -109,13 +109,14 @@ a new request token. The confirmed poll then continues as above. See
 | --- | --- |
 | `protocol` | `rodak-aiot` |
 | `protocolVersion` | `1` |
-| `productKey` | `rymcu-bigsmart` |
-| Board discriminator | `rymcu_bigsmart` in `board.type`. Rodak also reads `board.board_manager_type` and `board.name`. |
+| `productKey` | Registered RodakOS product key matching `^[a-z0-9]+(-[a-z0-9]+)+$` (at most 64 characters). Built-in prototype keys: `rymcu-bigsmart`, `rymcu-esp32-devkitc`, `rymcu-esp32c3-devkitm-1`, `rymcu-esp32s3-devkitc-1`, plus custom registered keys matching the same pattern. |
+| Board discriminator | Board Manager name in `board.type` (for example `rymcu_bigsmart`, `rymcu_esp32_devkitc`, `rymcu_esp32c3_devkitm_1`, `rymcu_esp32s3_devkitc_1`). Rodak also reads `board.board_manager_type` and `board.name`. |
 | `application.name` | `rodakos` |
 
 - RodakOS MUST reject a bootstrap whose `module` is present and not `aiot`, whose `protocol` is
-  present and not `rodak-aiot`, whose `productKey` is present and not `rymcu-bigsmart`, or whose
-  `protocolVersion` is present and not `1`.
+  present and not `rodak-aiot`, whose `productKey` is present and does not equal the build's
+  compiled product key (or is absent from `productKeys`), or whose `protocolVersion` is present and
+  not `1`.
 - RodakOS MUST NOT read legacy XiaoZhi bootstrap fields, WebSocket credentials or legacy NVS
   namespaces.
 
@@ -128,13 +129,21 @@ Operations that RodakOS uses:
 
 | Method and path | Auth | Request | Success `data` |
 | --- | --- | --- | --- |
-| `GET /api/v1/aiot/devices/bootstrap` | none | – | [bootstrap](../contracts/rodak-aiot/v1/schemas/bootstrap.schema.json) |
+| `GET /api/v1/aiot/devices/bootstrap` | none | optional `?productKey=<key>` | [bootstrap](../contracts/rodak-aiot/v1/schemas/bootstrap.schema.json) |
 | `POST /api/v1/aiot/devices/binding/request` | none | [binding-request](../contracts/rodak-aiot/v1/schemas/binding-request.schema.json) | [binding-request-created](../contracts/rodak-aiot/v1/schemas/binding-request-created.schema.json) |
 | `GET /api/v1/aiot/devices/binding/requests/{requestId}/status` | Bearer request token | – | [binding-status](../contracts/rodak-aiot/v1/schemas/binding-status.schema.json) |
 | `POST /api/v1/aiot/devices/binding/requests/{requestId}/trust` | Bearer request token, HTTPS only | SRP proof | `{status: confirmed, sealed}` or `{status: revoked}` |
 | `POST /api/v1/aiot/devices/auth/token` | none (secret in body) | [token-refresh-request](../contracts/rodak-aiot/v1/schemas/token-refresh-request.schema.json) | [token-response](../contracts/rodak-aiot/v1/schemas/token-response.schema.json) |
 | `POST /api/v1/aiot/devices/binding/unbind` | Bearer access token | ignored | [unbind-response](../contracts/rodak-aiot/v1/schemas/unbind-response.schema.json) |
 | OTA operations | Bearer access token | §12 | §12 |
+
+`GET /api/v1/aiot/devices/bootstrap` accepts an optional `?productKey=<key>` query parameter. When
+`productKey` is omitted (BigSmart default, preserving its exact `/api/v1/aiot/devices/bootstrap`
+wire URL), Rodak selects `rymcu-bigsmart` and lists all registered keys in `data.productKeys`.
+Other RodakOS builds pass `?productKey=<key>` (for example `?productKey=rymcu-esp32c3-devkitm-1`);
+Rodak validates `<key>` against its registered product keys and returns the selected key in
+`data.productKey` (which MUST appear in `data.productKeys`), or returns business `400`/`404` when
+malformed or unregistered.
 
 Rodak also serves HTTP fallbacks that RodakOS does not use, all with the access token:
 `POST /heartbeat`, `POST /telemetry`, `POST /shadow/report`, `GET /shadow/desired`,
@@ -189,7 +198,7 @@ What Rodak reads:
 | Value | Read from, first present field wins | Rule |
 | --- | --- | --- |
 | Device key | `deviceKey`, `deviceCode` | Trimmed, 1–128 UTF-16 code units, no C0 control or DEL. Keep it short plain ASCII for MQTT (§4.4). |
-| Product key | `productKey`, `credentialKey` | MUST be `rymcu-bigsmart` |
+| Product key | `productKey`, `credentialKey` | MUST be a registered RodakOS product key matching `^[a-z0-9]+(-[a-z0-9]+)+$` (at most 64 characters; built-in prototype keys `rymcu-bigsmart`, `rymcu-esp32-devkitc`, `rymcu-esp32c3-devkitm-1`, `rymcu-esp32s3-devkitc-1`). |
 | Secret | `deviceSecret`, `credentialSecret`, `secret` | Manual pairing: the selected secret is required and nonempty after trim; no length limit at this step. Trust setup: the selected secret (`deviceSecret ?? credentialSecret`) MUST be empty, and the `secret` key MUST be absent. A whitespace-only selected secret is rejected in trust setup. |
 | `trustSetup` | `{version: 1, srpSalt, srpB, seenSpki}` | HTTPS listener only |
 
@@ -262,7 +271,7 @@ A token response (from `/auth/token` or a confirmed status) always contains:
 | `expiresIn`, `tokenTtlSeconds` | Lifetime in seconds, at least 1 |
 | `expiresAt`, `expires_at` | Expiry in Unix seconds |
 | `deviceId`, `deviceKey`, `deviceCode` | Identity (`deviceCode` = `deviceKey`) |
-| `productKey`, `credentialKey` | The device's product key (`rymcu-bigsmart` for RodakOS) |
+| `productKey`, `credentialKey` | The device's registered product key (`rymcu-bigsmart` by default; board-specific key such as `rymcu-esp32c3-devkitm-1` on multi-product builds) |
 | `activationStatus`, `activationRequired` | `1`, `false` |
 | `unifiedMqtt` | §7.1 |
 | `mqttConnectInfo` | camelCase counterpart of `unifiedMqtt` without `keepalive`, plus `endpoint`, `sslEndpoint`, `wsEndpoint`, `clientId`, `subscribeTopics`, `publishTopics`, `vendorType: rodak-local`, `authMode: device-jwt` |
@@ -277,7 +286,7 @@ Refresh errors (business codes; Rodak never sends 401 here):
 | Code | Cause |
 | --- | --- |
 | 400 | Missing, too long or control-character credential field |
-| 403 | Product or secret mismatch, inactive device, or a `rymcu-bigsmart` device that is not paired |
+| 403 | Product or secret mismatch, inactive device, or a registered RodakOS device that is not paired |
 | 404 | Unknown device |
 
 | Mode | Device behavior on rejection (403 or 404) |
@@ -681,8 +690,19 @@ The full rules are in [MQTT command semantics](mqtt-command-semantics.md).
 | `charging` | boolean | charging state valid |
 | `free_heap`, `minimum_free_heap_size`, `uptime_ms` | integer | always |
 | `ota_slot` | string | always |
+| `sensors` | object | environmental sensor readings exist (see below) |
 
-A failed battery read MUST omit the field. The device MUST NOT publish a guessed value.
+`sensors` is an optional structured object:
+
+- `temperature_c`: finite number in `-40` to `125` (°C), present only when a temperature read succeeded.
+- `humidity_rh`: finite number in `0` to `100` (%RH), present only when a relative-humidity read succeeded.
+- `temp_humidity`: optional object `{status, model?, address?, temperature_c?, humidity_rh?}` where
+  `status` is `"ok"`, `"offline"` or `"error"`, `model` is a nonblank sensor identifier (for example
+  `"aht20"` or `"sht3x"`), `address` is a 7-bit I2C hex address string (`"0x38"`, `"0x44"`,
+  `"0x45"`), and `temperature_c` / `humidity_rh` match the top-level values when both are present.
+
+A failed battery read MUST omit `battery`, and failed or offline sensor reads MUST NOT emit guessed
+`temperature_c` or `humidity_rh` numbers (neither on `sensors` nor inside `sensors.temp_humidity`).
 
 *Informative:* this is the RodakOS emission profile. Rodak accepts any object, reads `firmware`
 or `firmwareVersion`, and only logs a warning for fields outside the thing model.
@@ -697,6 +717,8 @@ or `firmwareVersion`, and only logs a warning for fields outside the thing model
 | `battery`, `charging` | As in telemetry |
 | `appearance` | Appearance state, see [appearance customization](appearance-customization.md) |
 | `voice_identity` | §9.4 |
+| `sensors` | Optional environmental sensor state (`temperature_c`, `humidity_rh`, `temp_humidity`), obeying the same bounds and no-guessed-values rule as §9.1 (`status` in `["ok", "offline", "error"]`; numeric readings MUST be omitted when `status` is `"offline"` or `"error"`) |
+| `capabilities` | Optional node profile `{profile, ota_mode, features}`: `profile` (for example `"phone-os"` or `"headless-aiot"`), `ota_mode` (`"sd-recovery"` or `"direct-ab"`), and `features` (array of unique nonempty strings such as `["light", "button", "sensor.temp_humidity"]`). *Informative:* BigSmart omits `capabilities` by default so its reported shadow stays byte-identical. |
 
 Rodak stores the whole flat object as the new reported snapshot, increments the shadow version,
 and merges `voice_identity` specially. Connect and unrelated state changes also publish reported
@@ -831,11 +853,17 @@ sequenceDiagram
 - The manifest RodakOS installs MUST have `manifestVersion: 2`, matching `taskNo` and `version`,
   `packageCode`, `fileSize > 0`, `checksumType: sha256` with 64 lowercase hex characters,
   `signatureType: rsa2048-sha256` and a 512 lowercase hex `signatureValue`, optional
-  `signingKeyId`. The signature is RSA PKCS#1 v1.5 SHA-256 over:
+  `signingKeyId`, and optional `productKey` / `targetSlot`. The signature is RSA PKCS#1 v1.5
+  SHA-256 over:
 
   ```text
-  rodakos-ota-v2\nrymcu-bigsmart\nota_0\nrsa2048-sha256\n<taskNo>\n<version>\n<fileSize>\n<checksumValue>\n
+  rodakos-ota-v2\n<productKey>\n<targetSlot>\nrsa2048-sha256\n<taskNo>\n<version>\n<fileSize>\n<checksumValue>\n
   ```
+
+  where `<productKey>` is the device's registered product key (default `rymcu-bigsmart`) and
+  `<targetSlot>` is `"ota_0"` (SD-staged factory Recovery single-slot layout, BigSmart default) or
+  `"ota_ab"` (SD-less Direct A/B dual-slot layout on 4 MB+ headless boards). See
+  [modular AIoT design](modular-aiot-design.md).
 
   *Informative:* Rodak can also serve legacy manifests and external URLs. RodakOS rejects them.
 - Manifest errors are business codes: 403 invalid or expired ticket, 404 no owned task, 409
@@ -859,7 +887,11 @@ sequenceDiagram
   signature, also overwrites `signatureType` and `signatureValue`; `signingKeyId` comes from the
   attachment, or from the snapshot if the attachment has none. RodakOS always verifies the signature
   itself.
-- The device verifies size, SHA-256 and signature before Recovery writes `ota_0`.
+- On SD-Recovery boards (`ota_0`), the device verifies size, SHA-256 and signature before Recovery
+  writes `ota_0`. On Direct A/B boards (`ota_ab`), the running application verifies the RSA-2048
+  signature and passive partition capacity before `esp_ota_begin()`, streams into the passive slot,
+  and verifies total byte count and SHA-256 before `esp_ota_end()` and
+  `esp_ota_set_boot_partition()`.
 - Progress never completes a task. Only `POST /tasks/{taskNo}/result` records `succeeded` or
   `failed`. `success` MUST be a JSON boolean; any other type is business 400 and does not change
   the task.
@@ -929,6 +961,7 @@ Current test counts and build evidence are in [AIoT implementation notes](aiot-i
 
 | Date | Change |
 | --- | --- |
+| 2026-12-08 | Multi-product `productKey` / `credentialKey` support (`rymcu-bigsmart`, `rymcu-esp32-devkitc`, `rymcu-esp32c3-devkitm-1`, `rymcu-esp32s3-devkitc-1`, and custom keys matching `^[a-z0-9]+(-[a-z0-9]+)+$`, max 64 characters) plus optional `?productKey=<key>` on `GET /api/v1/aiot/devices/bootstrap` (§3, §4, §4.2, §4.4); optional `sensors` (`temperature_c`, `humidity_rh`, `temp_humidity` with no-guessed-values enforcement on `offline`/`error`) in `telemetry` and `shadow/report`, and optional `capabilities` (`profile`, `ota_mode`, `features`) in `shadow/report` (§9.1, §9.2); parameterized `<productKey>` and `<targetSlot>` (`ota_0` or `ota_ab`) in `rodakos-ota-v2` lines 2 and 3 while keeping `rymcu-bigsmart` and `ota_0` defaults (§12). |
 | 2026-11-30 | §7.3 corrected to Rodak 1.1.1: the broker subscribe ACL allows `inbox/changed` for the device's own key; a subscription for another device's key gets SUBACK return code 128. Reverts the same-day §7.6 note that said the subscription was refused. |
 | 2026-11-27 | Draft message center (§7.6): `inbox/changed` dirty signal, `GET /api/v1/aiot/devices/inbox` snapshot and `POST /api/v1/aiot/devices/inbox/actions` with `opId` and `expectedRevision`. RodakOS implements the device side; the server side is not implemented. |
 | 2026-11-20 | Corrected to the server's behavior: business errors keep HTTP 200 (except the artifact route and access-token rejection); binding statuses `pending`/`awaiting-device`/`confirmed`/`expired`/`revoked`; confirmed `expiresAt` is Unix seconds; `/auth/token` rejects with 400/403/404; full token response with `mqttConnectInfo`; `home_enabled` is an integer; desired shadow carries both state copies and `_meta`; `realtimeVoice` is always sent; stream commands carry `rodak/videoSignal`; OTA notify/check/ticket/manifest fields; OTA result needs a boolean `success`; artifact `Range` follows RFC 9110. Added `/trust`, the HTTP fallbacks and cross-field schema rules. |
