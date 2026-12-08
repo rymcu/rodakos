@@ -59,7 +59,7 @@ IDF 的自删除仍需创建清理任务；低内存时可能因创建失败而 
 | --- | --- | --- |
 | `VoiceAssistantService` | `assistant_io` | 49152 B PSRAM，优先级 4，双核时 core 1 |
 | `VoiceAudioFrontend` | `voice_frontend` | 8192 B PSRAM，优先级 4，双核时 core 0 |
-| `VoiceWakeService` | `voice_wake` | 6144 B PSRAM，优先级 2，双核时 core 0 |
+| `VoiceWakeService` | `voice_wake` | 8192 B PSRAM，优先级 2，双核时 core 0（Wave 7 由 6144 B 提升，`COM6` 实测冷启 6,592 B / 语音后 6,000 B） |
 
 每个服务持有自己的 owner 与最近一代 ticket。创建前保留记录，保存 ticket，再通过共享
 入口创建任务并发布 handle；创建失败取消新记录并恢复上一张 ticket。业务 handle 只表达

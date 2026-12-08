@@ -1,6 +1,6 @@
 # RodakOS Roadmap
 
-Updated 2026-12-07. This page lists the current baseline and the open work.
+Updated 2026-12-08. This page lists the current baseline and the open work.
 [OTA release readiness](ota-release-readiness.md) and the feature documents linked below keep
 the dated candidate evidence (packages, hashes, serial windows). The
 [documentation archive](archive/README.md) keeps earlier versions of this page.
@@ -166,6 +166,50 @@ gates are local tests, local builds, package verification and recorded device wi
   stack watermark (`3,812 B`) notes ([OTA release readiness](ota-release-readiness.md)); high-volume
   (`>= 80`) `24 dB` acoustic barge-in, live server empty-ASR discard, and existing release gates
   remain open.
+- **Wave 7 DVP startup/ISR race hardening and VoiceWakeService supervisor stack headroom**
+  (implemented, host-verified, and cold-boot/post-voice Camera smoke + multi-turn/barge-in voice
+  hardware-verified on `COM6`):
+  `VoiceWakeService` raises its PSRAM supervisor stack from `6,144` to `8,192 B` (`+2,048 B` PSRAM,
+  zero internal SRAM cost) and extracts `[[gnu::noinline]]` helpers (`PollAssistantStateLocked`,
+  `ExpireUnconfiguredIdentityLocked`, `ExpireActiveIdentityLocked`) so `SupervisorTick` (`80 B`
+  frame) and `ReconcileIdentityLocked` (`128 B` frame) stay shallow before deeper runtime/stop calls.
+  In the checked camera overlay (`tools/prepare_camera_teardown_patch.py`), `common_video_start`
+  starts `ESP_CAM_SENSOR_DVP` sensors before `esp_cam_ctlr_start` while preserving upstream
+  controller-before-sensor startup and rollback for non-DVP sensors; `esp_cam_new_dvp_ctlr_ext`
+  sets `GPIO_INTR_DISABLE` before `gpio_isr_handler_add`; `dvp_vsync_isr` and `dvp_receive_isr`
+  share IRAM-only `dvp_isr_try_enqueue` (zero flash calls in linked ELF) with spinlock-cached queue
+  and state checks (`dvp_receive_isr` gated to `DVP_CAM_FSM_RXING`); `dvp_cam_ctlr_start` resets
+  stale queue events, re-posts `DVP_CAM_EVENT_SHUTDOWN` on concurrent shutdown, advances a
+  spinlock-guarded `stream_generation`, and re-disables VSYNC if stop/teardown races
+  `gpio_intr_enable` while restoring VSYNC if a concurrent `stop -> start` already reactivated the
+  stream; `dvp_cam_ctlr_register_event_callbacks` and `dvp_cam_ctlr_stop` synchronize teardown,
+  FSM, callback, and generation state under `spinlock`; `dvp_task` keeps the
+  `DVP_CAM_EVENT_RECV_DATA` hot path in IRAM, moves per-frame `dvp_handle_sync_end` to flash, and
+  unifies the `dvp_stopping_locked` (`teardown_started || stream_stop_requested ||
+  shutdown_requested`) predicate plus `stream_generation` checks across `dvp_task`, lock-guarded
+  `on_trans_finished`/`on_get_new_trans` callbacks, `dvp_start_capturing_if_active`,
+  `dvp_enable_vsync_if_active`, and `dvp_cam_ctlr_start`. Host checks passed `ruff check`
+  (`0.15.12`), all 52 suites under ASan/UBSan/LSan (including `camera_teardown_patch` 53/53,
+  `camera_worker_lifecycle` 2/2 with 18/18 negative controls, and `voice_wake_service` 2/2;
+  `display_control_ack_service` `rodakos_display_preopen_negative_controls` exceeded its pre-existing
+  400 s CTest timeout on WSL 9p I/O and passed 18/18 in 430.6 s when run directly with the same
+  ASan/UBSan flags), cJSON strict TSan, 11/11 voice negative controls, UI glyphs, 8 Python unittest
+  groups (161/161), 5/5 JPEG negative controls, plus strict `setarch -R` TSan on
+  `camera_worker_lifecycle` (30/30) and `voice_wake_service`. The ESP-IDF 6.0.2 3-artifact static build gives Production OFF `7,607,248 B`
+  unbundled (`ota_0` 45.50% free), resident DIRAM `169,413 B` (`-632 B` vs Wave 6 baseline
+  `170,045 B`), `main.cc` `pthread_mutex_init` count `16` (`+0`), `0` `__cxa_atexit` in modified
+  units, zero test/fault symbol leaks, `camera-teardown-linked.json` and `screen-jpeg-linked.json`
+  verified; Diagnostic ON `7,632,976 B` (`ota_0` 45.32% free, DIRAM `171,937 B`); Recovery
+  `338,592 B` (`factory` 87.08% free). A 2026-12-08 unattended `COM6` run on packaged Production OFF
+  `20261208-185552` (`7,607,248 B`) passed `-VerifyOnly`, preserved-NVS incremental flash, first
+  boot (`internal_free=57,763 B`, `supervisor_stack_min_free=7,152 B`), clean-boot 3-cycle Camera
+  smoke (`software-smoke-observed`, `failures: []`, `error: 0`, `111/115/94 ms` first frames,
+  `0` `VS-ISR OVF`/`E:RX`, `supervisor_stack_min_free=6,592 B`), multi-turn voice (`--turns 3`,
+  `797` Opus frames, `write_failures=0`) + consecutive barge-in (`--barge-in --interruptions 2`,
+  `542` Opus frames, `write_failures=0`), and post-voice 3-cycle Camera smoke
+  (`software-smoke-observed`, `failures: []`, `error: 0`, `105/135/117 ms` first frames, `0`
+  `VS-ISR OVF`/`E:RX`, `internal_heap_median_drop=0.0 B`, `supervisor_stack_min_free=6,000 B >=
+  4,096 B`) ([OTA release readiness](ota-release-readiness.md)); existing release gates remain open.
 
 ## Open work
 

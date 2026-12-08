@@ -27,8 +27,10 @@ def main():
                             ("dvp_get_dma_buffer_hsize", "dvp_allocate_dma_ring",
                              "dvp_dma_deinit", "dvp_stop_capturing", "dvp_worker_quiesce",
                              "dvp_cam_ctlr_stop", "dvp_cam_ctlr_del"))
+    functions += "\n\n" + overlay.function_text(video, "common_video_start")
     functions += "\n\n" + overlay.function_text(video, "common_video_stop")
     wrappers = """
+esp_err_t run_common_start(struct esp_video *video) { return common_video_start(video, 0); }
 esp_err_t run_common_stop(struct esp_video *video) { return common_video_stop(video, 0); }
 esp_err_t run_dvp_del(dvp_cam_ctlr_t *ctlr) { return dvp_cam_ctlr_del(ctlr); }
 esp_err_t run_dvp_stop(dvp_cam_ctlr_t *ctlr) { return dvp_cam_ctlr_stop(ctlr); }

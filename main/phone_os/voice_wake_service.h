@@ -103,6 +103,14 @@ public:
     void ReleaseInputForMedia();
 
 private:
+    struct AssistantSupervisorSnapshot {
+        VoiceAssistantPhase phase = VoiceAssistantPhase::kIdle;
+        bool stopping = false;
+        bool focus_active = false;
+        bool awaiting_reply = false;
+        bool announce = false;
+    };
+
     static void SupervisorTask(void* arg);
 
     bool LoadSettingsLocked();
@@ -110,6 +118,7 @@ private:
     void EnsureSupervisorTaskLocked();
     void StopService(bool deinitialize);
     void FinishStopOperation(uint64_t epoch, bool supervisor_joined);
+    [[gnu::noinline]] AssistantSupervisorSnapshot PollAssistantStateLocked();
     void SupervisorTick();
     void LogHealthIfDueLocked();
     void HandleWakeWordDetected(const std::string& wake_word, uint32_t enable_generation);
@@ -120,6 +129,8 @@ private:
     bool ConfigureIdentityLocked(const VoiceIdentityConfig& config, std::string& error);
     bool ApplyIdentityRecordLocked(const VoiceIdentityRecord& next, const char* status,
                                    std::string& error, bool expiry = false);
+    [[gnu::noinline]] bool ExpireUnconfiguredIdentityLocked();
+    [[gnu::noinline]] bool ExpireActiveIdentityLocked();
     bool ReconcileIdentityLocked(bool allow_initialization = false);
     void FreezeIdentityLocked(const std::string& error);
     bool IsTemporaryExpiredLocked(const VoiceIdentityConfig& config,

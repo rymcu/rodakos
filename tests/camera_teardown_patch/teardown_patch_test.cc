@@ -13,6 +13,7 @@ struct Mark { uint32_t phase; uint32_t core; int32_t status; };
 std::vector<Mark> marks;
 std::vector<std::string> calls;
 std::string fail_at;
+std::string second_fail_at;
 std::string block_at;
 bool forward_delete = false;
 bool drop_records = false;
@@ -25,7 +26,7 @@ int buffer;
 int queue;
 int task;
 int channel;
-int sensor;
+esp_cam_sensor_device_t sensor{ESP_CAM_SENSOR_DVP};
 int dma_alloc_slots[8];
 std::vector<size_t> dma_alloc_sizes;
 std::vector<void *> dma_alloc_pointers;
@@ -73,7 +74,7 @@ void check(bool condition, const char *message) {
 int called(const char *name) {
     calls.emplace_back(name);
     if (block_at == name) std::longjmp(stopped, 1);
-    return fail_at == name ? -37 : ESP_OK;
+    return (fail_at == name || second_fail_at == name) ? -37 : ESP_OK;
 }
 void expect_calls(std::initializer_list<const char *> expected) {
     std::vector<std::string> wanted;
@@ -95,11 +96,31 @@ void expect_failure_status(uint32_t phase) {
     }
     check(found, "failed operation has no returned marker");
 }
+esp_err_t start_interface(esp_video_device_common_t *, esp_cam_ctlr_handle_t *out) {
+    const int result = called("interface_start");
+    if (result == ESP_OK) *out = &controller;
+    return result;
+}
 esp_err_t stop_interface(esp_video_device_common_t *) { return called("interface"); }
+int run_video_start(bool expect_handle_retained_on_error = false,
+                    esp_cam_sensor_port_t sensor_port = ESP_CAM_SENSOR_DVP) {
+    sensor.sensor_port = sensor_port;
+    fake_interface_t intf{start_interface, interface_stop ? stop_interface : nullptr};
+    esp_video_device_common_t common{{&sensor}, &intf, nullptr, false};
+    esp_video video{&common, 2};
+    int result = run_common_start(&video);
+    if (result == ESP_OK) {
+        check(common.cam_ctrl_handle == &controller, "successful start retains controller handle");
+    } else {
+        check((common.cam_ctrl_handle == nullptr) == !expect_handle_retained_on_error,
+              "failed start clears handle only when controller delete succeeds");
+    }
+    return result;
+}
 int run_video() {
-    fake_interface_t intf{interface_stop ? stop_interface : nullptr};
-    esp_video_device_common_t common{{&sensor}, &intf, &controller};
-    esp_video video{&common};
+    fake_interface_t intf{nullptr, interface_stop ? stop_interface : nullptr};
+    esp_video_device_common_t common{{&sensor}, &intf, &controller, false};
+    esp_video video{&common, 2};
     int result = run_common_stop(&video);
     check((common.cam_ctrl_handle == nullptr) == (result == ESP_OK), "handle clearing timing changed");
     return result;
@@ -125,9 +146,27 @@ void fake_dma_log(const char *format, ...) {
     ++dma_log_count;
 }
 void fake_dma_fault_log(const char *, ...) { ++dma_fault_log_count; }
-esp_err_t esp_cam_sensor_ioctl(void *handle, int command, int *flags) {
-    check(handle == &sensor && command == ESP_CAM_SENSOR_IOC_S_STREAM && *flags == 0, "sensor STREAMOFF arguments changed");
-    return called("sensor");
+void esp_video_device_common_on_get_new_trans(void) {}
+void esp_video_device_common_on_trans_finished(void) {}
+esp_err_t esp_cam_ctlr_register_event_callbacks(esp_cam_ctlr_handle_t handle,
+                                                const esp_cam_ctlr_evt_cbs_t *cbs, void *user_data) {
+    check(handle == &controller && cbs != nullptr && user_data != nullptr,
+          "register callbacks arguments");
+    return called("register_cbs");
+}
+esp_err_t esp_cam_ctlr_enable(esp_cam_ctlr_handle_t handle) {
+    check(handle == &controller, "enable handle");
+    return called("enable");
+}
+esp_err_t esp_cam_ctlr_start(esp_cam_ctlr_handle_t handle) {
+    check(handle == &controller, "start handle");
+    return called("ctlr_start");
+}
+esp_err_t esp_cam_sensor_ioctl(esp_cam_sensor_device_t *handle, int command, int *flags) {
+    check(handle == &sensor && command == ESP_CAM_SENSOR_IOC_S_STREAM &&
+              flags != nullptr && (*flags == 0 || *flags == 1),
+          "sensor stream ioctl arguments changed");
+    return called(*flags == 1 ? "sensor_on" : "sensor");
 }
 esp_err_t esp_cam_ctlr_stop(esp_cam_ctlr_handle_t handle) { check(handle == &controller, "stop handle"); return called("stop"); }
 esp_err_t esp_cam_ctlr_disable(esp_cam_ctlr_handle_t handle) { check(handle == &controller, "disable handle"); return called("disable"); }
@@ -175,7 +214,89 @@ int main(int argc, char **argv) {
     check(argc == 2, "one test scenario required");
     if (argc != 2) return 1;
     std::string scenario = argv[1];
-    if (scenario == "complete" || scenario == "record_drop") {
+    if (scenario == "start_complete") {
+        check(run_video_start() == ESP_OK, "complete start succeeds");
+        expect_calls({"interface_start", "register_cbs", "enable", "sensor_on", "ctlr_start"});
+        check(marks.empty(), "start consumes no teardown marks");
+        check(log_count == 0, "start success adds no log calls");
+    } else if (scenario == "start_fail_register") {
+        fail_at = "register_cbs";
+        interface_stop = true;
+        check(run_video_start() == -37, "start propagates register error");
+        expect_calls({"interface_start", "register_cbs", "interface", "delete"});
+        check(log_count == 1, "start failure retains error log");
+    } else if (scenario == "start_fail_enable") {
+        fail_at = "enable";
+        interface_stop = true;
+        check(run_video_start() == -37, "start propagates enable error");
+        expect_calls({"interface_start", "register_cbs", "enable", "interface", "delete"});
+        check(log_count == 1, "start failure retains error log");
+    } else if (scenario == "start_fail_sensor") {
+        fail_at = "sensor_on";
+        interface_stop = true;
+        check(run_video_start() == -37, "start propagates sensor STREAMON error");
+        expect_calls({"interface_start", "register_cbs", "enable", "sensor_on", "disable", "interface", "delete"});
+        check(log_count == 1, "start failure retains error log");
+    } else if (scenario == "start_fail_ctlr_start") {
+        fail_at = "ctlr_start";
+        interface_stop = true;
+        check(run_video_start() == -37, "start propagates controller start error");
+        expect_calls({"interface_start", "register_cbs", "enable", "sensor_on", "ctlr_start",
+                      "sensor", "disable", "interface", "delete"});
+        check(log_count == 1, "start failure retains error log");
+    } else if (scenario == "start_fail_ctlr_start_del_fails") {
+        fail_at = "ctlr_start";
+        second_fail_at = "delete";
+        interface_stop = true;
+        check(run_video_start(true) == -37, "start preserves controller start error when delete fails");
+        expect_calls({"interface_start", "register_cbs", "enable", "sensor_on", "ctlr_start",
+                      "sensor", "disable", "interface", "delete"});
+        check(log_count == 1, "start failure retains error log");
+    } else if (scenario == "start_fail_ctlr_start_sensor_stop_fails") {
+        fail_at = "ctlr_start";
+        second_fail_at = "sensor";
+        interface_stop = true;
+        check(run_video_start() == -37,
+              "start preserves controller start error when rollback sensor STREAMOFF fails");
+        expect_calls({"interface_start", "register_cbs", "enable", "sensor_on", "ctlr_start",
+                      "sensor", "disable", "interface", "delete"});
+        check(log_count == 1, "start failure retains error log");
+    } else if (scenario == "start_non_dvp_complete") {
+        check(run_video_start(false, ESP_CAM_SENSOR_MIPI_CSI) == ESP_OK, "non-DVP start succeeds");
+        expect_calls({"interface_start", "register_cbs", "enable", "ctlr_start", "sensor_on"});
+        check(marks.empty(), "non-DVP start consumes no teardown marks");
+        check(log_count == 0, "non-DVP start success adds no log calls");
+    } else if (scenario == "start_non_dvp_spi_complete") {
+        check(run_video_start(false, ESP_CAM_SENSOR_SPI) == ESP_OK, "SPI non-DVP start succeeds");
+        expect_calls({"interface_start", "register_cbs", "enable", "ctlr_start", "sensor_on"});
+        check(marks.empty(), "SPI non-DVP start consumes no teardown marks");
+        check(log_count == 0, "SPI non-DVP start success adds no log calls");
+    } else if (scenario == "start_non_dvp_fail_ctlr_start") {
+        fail_at = "ctlr_start";
+        interface_stop = true;
+        check(run_video_start(false, ESP_CAM_SENSOR_MIPI_CSI) == -37,
+              "non-DVP start propagates controller start error");
+        expect_calls({"interface_start", "register_cbs", "enable", "ctlr_start",
+                      "disable", "interface", "delete"});
+        check(log_count == 1, "non-DVP start failure retains error log");
+    } else if (scenario == "start_non_dvp_fail_sensor") {
+        fail_at = "sensor_on";
+        interface_stop = true;
+        check(run_video_start(false, ESP_CAM_SENSOR_MIPI_CSI) == -37,
+              "non-DVP start propagates sensor STREAMON error");
+        expect_calls({"interface_start", "register_cbs", "enable", "ctlr_start", "sensor_on",
+                      "stop", "disable", "interface", "delete"});
+        check(log_count == 1, "non-DVP start failure retains error log");
+    } else if (scenario == "start_non_dvp_fail_sensor_del_fails") {
+        fail_at = "sensor_on";
+        second_fail_at = "delete";
+        interface_stop = true;
+        check(run_video_start(true, ESP_CAM_SENSOR_MIPI_CSI) == -37,
+              "non-DVP start preserves sensor error when delete fails");
+        expect_calls({"interface_start", "register_cbs", "enable", "ctlr_start", "sensor_on",
+                      "stop", "disable", "interface", "delete"});
+        check(log_count == 1, "non-DVP start failure retains error log");
+    } else if (scenario == "complete" || scenario == "record_drop") {
         forward_delete = true;
         drop_records = scenario == "record_drop";
         check(run_video() == ESP_OK, "complete stop succeeds");

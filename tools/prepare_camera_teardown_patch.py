@@ -54,7 +54,12 @@ def replace_exact(source: str, original: str, replacement: str, count: int = 1) 
 
 
 def function_text(source: str, name: str) -> str:
-    definitions = list(re.finditer(r'(?m)^(?:static )?(?:IRAM_ATTR )?\w+\s+' + re.escape(name) + r'\(', source))
+    definitions = list(re.finditer(
+        r'(?m)^(?:static )?(?:inline )?(?:IRAM_ATTR )?'
+        r'(?:__attribute__\(\((?:noinline|always_inline)\)\) )?\w+\s+'
+        + re.escape(name) + r'\(',
+        source,
+    ))
     require(len(definitions) == 1, f"Expected one function definition: {name}")
     start = definitions[0].start()
     opening = source.index("{", start)
@@ -80,6 +85,25 @@ def require_controller_stop_before_sensor_stop(source: str) -> None:
     sensor = common.find("esp_cam_sensor_ioctl(common->cam.sensor")
     require(controller >= 0 and sensor >= 0 and controller < sensor,
             "Camera controller must stop before the sensor STREAMOFF command")
+
+
+def require_sensor_start_before_controller_start(source: str) -> None:
+    common = function_text(source, "common_video_start")
+    require("return ESP_OK;" in common, "Camera start function is missing its success boundary")
+    body = common.split("return ESP_OK;", 1)[0]
+    require("common->cam.sensor->sensor_port == ESP_CAM_SENSOR_DVP" in body,
+            "Camera start ordering must be scoped to ESP_CAM_SENSOR_DVP")
+    require("if (is_dvp) {" in body and "} else {" in body,
+            "Camera start function must split DVP and non-DVP start ordering")
+    dvp_branch, non_dvp_branch = body.split("if (is_dvp) {", 1)[1].split("} else {", 1)
+    dvp_sensor = dvp_branch.find("esp_cam_sensor_ioctl(common->cam.sensor")
+    dvp_controller = dvp_branch.find("esp_cam_ctlr_start(common->cam_ctrl_handle)")
+    require(dvp_sensor >= 0 and dvp_controller >= 0 and dvp_sensor < dvp_controller,
+            "DVP camera sensor must start streaming before the controller enables VSYNC")
+    other_sensor = non_dvp_branch.find("esp_cam_sensor_ioctl(common->cam.sensor")
+    other_controller = non_dvp_branch.find("esp_cam_ctlr_start(common->cam_ctrl_handle)")
+    require(other_sensor >= 0 and other_controller >= 0 and other_controller < other_sensor,
+            "Non-DVP camera controller must start before the sensor STREAMON command")
 
 
 def instrument_video(source: str) -> str:
@@ -131,7 +155,66 @@ def instrument_video(source: str) -> str:
 }'''
     require(patched.count("rodak_camera_teardown_record(") == 8, "Video mark budget changed")
     source = replace_exact(source, original, patched)
+    start_original = function_text(source, "common_video_start")
+    start_patched = '''static esp_err_t common_video_start(struct esp_video *video, uint32_t type)
+{
+    esp_err_t ret;
+    esp_video_device_common_t *common = VIDEO_DEVICE_COMMON(video);
+
+    assert(common->intf->start); // stop is not required
+
+    if (common->use_backup_element) {
+        uint32_t buffer_count = CAPTURE_VIDEO_BUF_COUNT(video);
+        if (buffer_count <= 1) {
+            ESP_LOGE(TAG, "buffer count=%" PRIu32 " is invalid, it should be greater than 1", buffer_count);
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+
+    ESP_RETURN_ON_ERROR(common->intf->start(common, &common->cam_ctrl_handle), TAG, "device start failed");
+
+    int flags = 1;
+    const bool is_dvp = common->cam.sensor && (common->cam.sensor->sensor_port == ESP_CAM_SENSOR_DVP);
+    esp_cam_ctlr_evt_cbs_t cam_ctrl_cbs = {
+        .on_get_new_trans = esp_video_device_common_on_get_new_trans,
+        .on_trans_finished = esp_video_device_common_on_trans_finished,
+    };
+    ESP_GOTO_ON_ERROR(esp_cam_ctlr_register_event_callbacks(common->cam_ctrl_handle, &cam_ctrl_cbs, video), fail_0, TAG, "failed to register CAM ctlr event callback");
+    ESP_GOTO_ON_ERROR(esp_cam_ctlr_enable(common->cam_ctrl_handle), fail_0, TAG, "failed to enable CAM ctlr");
+    if (is_dvp) {
+        // Start DVP sensor output before enabling VSYNC interrupts so a floating
+        // high-Z VSYNC line cannot flood the DVP event queue during I2C stream-on.
+        ESP_GOTO_ON_ERROR(esp_cam_sensor_ioctl(common->cam.sensor, ESP_CAM_SENSOR_IOC_S_STREAM, &flags), fail_1, TAG, "failed to start sensor stream");
+        ESP_GOTO_ON_ERROR(esp_cam_ctlr_start(common->cam_ctrl_handle), fail_2, TAG, "failed to start CAM ctlr");
+    } else {
+        ESP_GOTO_ON_ERROR(esp_cam_ctlr_start(common->cam_ctrl_handle), fail_1, TAG, "failed to start CAM ctlr");
+        ESP_GOTO_ON_ERROR(esp_cam_sensor_ioctl(common->cam.sensor, ESP_CAM_SENSOR_IOC_S_STREAM, &flags), fail_2, TAG, "failed to start sensor stream");
+    }
+
+    return ESP_OK;
+
+fail_2:
+    if (is_dvp) {
+        flags = 0;
+        (void)esp_cam_sensor_ioctl(common->cam.sensor, ESP_CAM_SENSOR_IOC_S_STREAM, &flags);
+    } else {
+        esp_cam_ctlr_stop(common->cam_ctrl_handle);
+    }
+fail_1:
+    esp_cam_ctlr_disable(common->cam_ctrl_handle);
+fail_0:
+    if (common->intf->stop) {
+        common->intf->stop(common);
+    }
+    if (esp_cam_ctlr_del(common->cam_ctrl_handle) == ESP_OK) {
+        common->cam_ctrl_handle = NULL;
+    }
+    return ret;
+}'''
+    source = replace_exact(source, start_original, start_patched)
+    require(source.count("rodak_camera_teardown_record(") == 8, "Video mark budget changed")
     require_controller_stop_before_sensor_stop(source)
+    require_sensor_start_before_controller_start(source)
     return source
 
 
@@ -158,6 +241,7 @@ def instrument_sensor(source: str) -> str:
         '    bool teardown_dma_disconnect_marked;              /*!< Diagnostics GDMA disconnect entry emitted */\n'
         '    bool teardown_dma_delete_marked;                  /*!< Diagnostics GDMA delete entry emitted */\n'
         '    bool stream_stop_requested;                       /*!< Owner is stopping capture */\n'
+        '    uint32_t stream_generation;                       /*!< Monotonic start epoch under spinlock */\n'
         '')
     original = function_text(source, "dvp_dma_deinit")
     patched = replace_exact(original,
@@ -287,6 +371,14 @@ static esp_err_t dvp_allocate_dma_ring(dvp_cam_ctlr_t *ctlr, size_t buffer_align
                       fail0, TAG, "no mem for CAM DVP DMA ring");
     memset(ctlr->dma_buffer, 0, ctlr->dma_buffer_size);''')
     patched = replace_exact(patched,
+        '''    ESP_GOTO_ON_ERROR(gpio_set_intr_type(ctlr->vsync_pin, GPIO_INTR_NEGEDGE), fail2, TAG, "Failed to set V-SYNC GPIO interrupt type");
+    ESP_GOTO_ON_ERROR(gpio_isr_handler_add(ctlr->vsync_pin, dvp_vsync_isr, ctlr), fail2, TAG, "failed to add V-SYNC interrupt handler");
+    ESP_GOTO_ON_ERROR(gpio_intr_disable(ctlr->vsync_pin), fail3, TAG, "failed to disable V-SYNC interrupt");''',
+        '''    ESP_GOTO_ON_ERROR(gpio_set_intr_type(ctlr->vsync_pin, GPIO_INTR_DISABLE), fail2, TAG, "Failed to disable V-SYNC GPIO interrupt type");
+    ESP_GOTO_ON_ERROR(gpio_isr_handler_add(ctlr->vsync_pin, dvp_vsync_isr, ctlr), fail2, TAG, "failed to add V-SYNC interrupt handler");
+    ESP_GOTO_ON_ERROR(gpio_intr_disable(ctlr->vsync_pin), fail3, TAG, "failed to disable V-SYNC interrupt");
+    ESP_GOTO_ON_ERROR(gpio_set_intr_type(ctlr->vsync_pin, GPIO_INTR_NEGEDGE), fail3, TAG, "Failed to set V-SYNC GPIO interrupt type");''')
+    patched = replace_exact(patched,
         '''fail2:
     heap_caps_free(ctlr->dma_desc);
 fail1:
@@ -305,22 +397,35 @@ fail1:
 
     return ret;''',
         '''    portENTER_CRITICAL(&ctlr->spinlock);
+    const uint32_t stop_gen = ctlr->stream_generation;
     ctlr->stream_stop_requested = true;
     ctlr->dvp_fsm = DVP_CAM_FSM_INIT;
+    const bool need_gpio_disable = !ctlr->teardown_gpio_disabled;
+    const bool need_capture_stop = !ctlr->teardown_capture_stopped;
     portEXIT_CRITICAL(&ctlr->spinlock);
-    if (!ctlr->teardown_gpio_disabled) {
+    if (need_gpio_disable) {
         ret = gpio_intr_disable(ctlr->vsync_pin);
         if (ret != ESP_OK) {
             return ret;
         }
-        ctlr->teardown_gpio_disabled = true;
+        portENTER_CRITICAL(&ctlr->spinlock);
+        if (ctlr->stream_generation == stop_gen &&
+            (ctlr->stream_stop_requested || ctlr->teardown_started)) {
+            ctlr->teardown_gpio_disabled = true;
+        }
+        portEXIT_CRITICAL(&ctlr->spinlock);
     }
-    if (!ctlr->teardown_capture_stopped) {
+    if (need_capture_stop) {
         ret = dvp_stop_capturing(ctlr);
         if (ret != ESP_OK) {
             return ret;
         }
-        ctlr->teardown_capture_stopped = true;
+        portENTER_CRITICAL(&ctlr->spinlock);
+        if (ctlr->stream_generation == stop_gen &&
+            (ctlr->stream_stop_requested || ctlr->teardown_started)) {
+            ctlr->teardown_capture_stopped = true;
+        }
+        portEXIT_CRITICAL(&ctlr->spinlock);
     }
 
     return ESP_OK;''')
@@ -389,6 +494,158 @@ def instrument_worker_lifecycle(source: str) -> str:
         '    bool teardown_dma_deleted;                        /*!< GDMA channel deleted */\n'
         '    bool shutdown_requested;                         /*!< Protected by spinlock */\n'
         '    bool worker_quiesced;                            /*!< Last controller access completed */')
+    isr_helper = '''static inline __attribute__((always_inline)) bool dvp_stopping_locked(const dvp_cam_ctlr_t *ctlr)
+{
+    return ctlr->teardown_started || ctlr->stream_stop_requested ||
+           ctlr->shutdown_requested;
+}
+
+static IRAM_ATTR __attribute__((noinline)) int dvp_isr_try_enqueue(dvp_cam_ctlr_t *dvp, dvp_cam_event_type_t type, bool require_rxing)
+{
+    portENTER_CRITICAL_ISR(&dvp->spinlock);
+    QueueHandle_t queue = dvp->event_queue;
+    const bool state_ok = require_rxing ? (dvp->dvp_fsm == DVP_CAM_FSM_RXING)
+                                        : (dvp->dvp_fsm != DVP_CAM_FSM_INIT);
+    const bool active = (queue != NULL) && !dvp_stopping_locked(dvp) && state_ok;
+    portEXIT_CRITICAL_ISR(&dvp->spinlock);
+    if (!active) {
+        return -1;
+    }
+    dvp_cam_event_t event = {.type = type};
+    BaseType_t need_switch = pdFALSE;
+    BaseType_t ret = xQueueSendFromISR(queue, &event, &need_switch);
+    if (ret == pdPASS) {
+        if (need_switch == pdTRUE) {
+            portYIELD_FROM_ISR();
+        }
+        return 1;
+    }
+    return 0;
+}
+
+'''
+    original = function_text(source, 'dvp_vsync_isr')
+    patched = isr_helper + '''static IRAM_ATTR void dvp_vsync_isr(void *arg)
+{
+    if (dvp_isr_try_enqueue((dvp_cam_ctlr_t *)arg, DVP_CAM_EVENT_SYNC_END, false) == 0) {
+        DVP_CAM_ERROR_ISR("VS-ISR OVF");
+    }
+}'''
+    source = replace_exact(source, original, patched)
+    original = function_text(source, 'dvp_receive_isr')
+    patched = '''static IRAM_ATTR bool dvp_receive_isr(gdma_channel_handle_t dma_chan, gdma_event_data_t *event_data, void *user_data)
+{
+    int queued = dvp_isr_try_enqueue((dvp_cam_ctlr_t *)user_data, DVP_CAM_EVENT_RECV_DATA, true);
+    if (queued == 0) {
+        DVP_CAM_ERROR_ISR("D-ISR OVF");
+    }
+    return queued > 0;
+}'''
+    source = replace_exact(source, original, patched)
+    original = function_text(source, 'dvp_cam_ctlr_register_event_callbacks')
+    patched = '''static esp_err_t dvp_cam_ctlr_register_event_callbacks(esp_cam_ctlr_handle_t handle, const esp_cam_ctlr_evt_cbs_t *cbs, void *user_data)
+{
+    esp_err_t ret = ESP_ERR_INVALID_STATE;
+    dvp_cam_ctlr_t *ctlr = (dvp_cam_ctlr_t *)handle;
+
+    ESP_RETURN_ON_FALSE(handle && cbs, ESP_ERR_INVALID_ARG, TAG, "invalid argument: handle or cbs is null");
+    ESP_RETURN_ON_FALSE(cbs->on_get_new_trans, ESP_ERR_INVALID_ARG, TAG, "invalid argument: on_get_new_trans is null");
+    ESP_RETURN_ON_FALSE(cbs->on_trans_finished, ESP_ERR_INVALID_ARG, TAG, "invalid argument: on_trans_finished is null");
+
+    portENTER_CRITICAL(&ctlr->spinlock);
+    const bool tearing_down = ctlr->teardown_started || ctlr->shutdown_requested;
+    if (!tearing_down && ctlr->dvp_fsm == DVP_CAM_FSM_INIT) {
+        ctlr->cbs.on_get_new_trans = cbs->on_get_new_trans;
+        ctlr->cbs.on_trans_finished = cbs->on_trans_finished;
+        ctlr->cbs_user_data = user_data;
+        ret = ESP_OK;
+    }
+    portEXIT_CRITICAL(&ctlr->spinlock);
+    ESP_RETURN_ON_FALSE(!tearing_down, ESP_ERR_INVALID_STATE, TAG, "controller teardown is pending");
+
+    return ret;
+}'''
+    source = replace_exact(source, original, patched)
+    original = function_text(source, 'dvp_cam_ctlr_start')
+    patched = replace_exact(original,
+        '    if (ctlr->teardown_started) {\n'
+        '        return ESP_ERR_INVALID_STATE;\n'
+        '    }\n'
+        '    ctlr->teardown_gpio_disabled = false;\n'
+        '    ctlr->teardown_capture_stopped = false;\n'
+        '    portENTER_CRITICAL(&ctlr->spinlock);\n'
+        '    ctlr->stream_stop_requested = false;\n'
+        '    ctlr->dvp_fsm = DVP_CAM_FSM_STARTED;\n'
+        '    portEXIT_CRITICAL(&ctlr->spinlock);',
+        '    portENTER_CRITICAL(&ctlr->spinlock);\n'
+        '    const bool blocked = ctlr->teardown_started || ctlr->shutdown_requested;\n'
+        '    portEXIT_CRITICAL(&ctlr->spinlock);\n'
+        '    if (blocked) {\n'
+        '        return ESP_ERR_INVALID_STATE;\n'
+        '    }\n'
+        '    (void)xQueueReset(ctlr->event_queue);\n'
+        '    portENTER_CRITICAL(&ctlr->spinlock);\n'
+        '    if (ctlr->teardown_started || ctlr->shutdown_requested) {\n'
+        '        const bool need_shutdown_wake = ctlr->shutdown_requested;\n'
+        '        portEXIT_CRITICAL(&ctlr->spinlock);\n'
+        '        if (need_shutdown_wake) {\n'
+        '            dvp_cam_event_t shutdown_event = {.type = DVP_CAM_EVENT_SHUTDOWN};\n'
+        '            (void)xQueueSendToFront(ctlr->event_queue, &shutdown_event, 0);\n'
+        '        }\n'
+        '        return ESP_ERR_INVALID_STATE;\n'
+        '    }\n'
+        '    const uint32_t start_gen = ++ctlr->stream_generation;\n'
+        '    ctlr->teardown_gpio_disabled = false;\n'
+        '    ctlr->teardown_capture_stopped = false;\n'
+        '    ctlr->stream_stop_requested = false;\n'
+        '    ctlr->dvp_fsm = DVP_CAM_FSM_STARTED;\n'
+        '    portEXIT_CRITICAL(&ctlr->spinlock);')
+    patched = replace_exact(patched,
+        '''    if (ret != ESP_OK) {
+        portENTER_CRITICAL(&ctlr->spinlock);
+        ctlr->dvp_fsm = DVP_CAM_FSM_INIT;
+        ctlr->stream_stop_requested = true;
+        portEXIT_CRITICAL(&ctlr->spinlock);
+        ESP_EARLY_LOGE(TAG, "failed to enable vsync interrupt");
+    }''',
+        '''    if (ret != ESP_OK) {
+        portENTER_CRITICAL(&ctlr->spinlock);
+        if (ctlr->stream_generation == start_gen) {
+            ctlr->dvp_fsm = DVP_CAM_FSM_INIT;
+            ctlr->stream_stop_requested = true;
+        }
+        portEXIT_CRITICAL(&ctlr->spinlock);
+        ESP_EARLY_LOGE(TAG, "failed to enable vsync interrupt");
+    } else {
+        portENTER_CRITICAL(&ctlr->spinlock);
+        const bool stopping = dvp_stopping_locked(ctlr);
+        const bool superseded = ctlr->stream_generation != start_gen;
+        if (stopping) {
+            ctlr->dvp_fsm = DVP_CAM_FSM_INIT;
+        }
+        portEXIT_CRITICAL(&ctlr->spinlock);
+        if (stopping) {
+            const esp_err_t disable_ret = gpio_intr_disable(ctlr->vsync_pin);
+            portENTER_CRITICAL(&ctlr->spinlock);
+            const bool still_stopping = dvp_stopping_locked(ctlr);
+            const bool restarted = !still_stopping && (ctlr->stream_generation != start_gen);
+            if (still_stopping) {
+                ctlr->dvp_fsm = DVP_CAM_FSM_INIT;
+                if (disable_ret != ESP_OK) {
+                    ctlr->teardown_gpio_disabled = false;
+                }
+            }
+            portEXIT_CRITICAL(&ctlr->spinlock);
+            if (restarted) {
+                dvp_enable_vsync_if_active(ctlr);
+            }
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (superseded) {
+            return ESP_ERR_INVALID_STATE;
+        }
+    }''')
+    source = replace_exact(source, original, patched)
     helpers = '''static bool dvp_worker_shutdown_requested(dvp_cam_ctlr_t *ctlr)
 {
     portENTER_CRITICAL(&ctlr->spinlock);
@@ -397,12 +654,90 @@ def instrument_worker_lifecycle(source: str) -> str:
     return requested;
 }
 
-static bool dvp_stream_stop_requested(dvp_cam_ctlr_t *ctlr)
+static __attribute__((noinline)) bool dvp_is_stopping(dvp_cam_ctlr_t *ctlr)
 {
     portENTER_CRITICAL(&ctlr->spinlock);
-    bool requested = ctlr->stream_stop_requested;
+    bool stopping = dvp_stopping_locked(ctlr);
     portEXIT_CRITICAL(&ctlr->spinlock);
-    return requested;
+    return stopping;
+}
+
+static __attribute__((noinline)) bool dvp_is_gen_stopping(dvp_cam_ctlr_t *ctlr, uint32_t gen)
+{
+    portENTER_CRITICAL(&ctlr->spinlock);
+    bool stopping = dvp_stopping_locked(ctlr) || (ctlr->stream_generation != gen);
+    portEXIT_CRITICAL(&ctlr->spinlock);
+    return stopping;
+}
+
+static bool dvp_try_set_fsm_if_active(dvp_cam_ctlr_t *ctlr, uint32_t gen, dvp_cam_fsm_t next_fsm)
+{
+    portENTER_CRITICAL(&ctlr->spinlock);
+    const bool active = !dvp_stopping_locked(ctlr) && (ctlr->stream_generation == gen);
+    if (active) {
+        ctlr->dvp_fsm = next_fsm;
+    }
+    portEXIT_CRITICAL(&ctlr->spinlock);
+    return active;
+}
+
+static __attribute__((noinline)) bool dvp_invoke_callback_if_active(dvp_cam_ctlr_t *ctlr, uint32_t gen, bool get_new_trans, esp_cam_ctlr_trans_t *trans)
+{
+    portENTER_CRITICAL(&ctlr->spinlock);
+    const bool active = !dvp_stopping_locked(ctlr) && (ctlr->stream_generation == gen);
+    if (active) {
+        if (get_new_trans) {
+            trans->buffer = NULL;
+            /* Use spinlock to protect the critical section from concurrent ISR access */
+            ctlr->cbs.on_get_new_trans(&(ctlr->base), trans, ctlr->cbs_user_data);
+        } else {
+            /* Use spinlock to protect the critical section from concurrent ISR access */
+            ctlr->cbs.on_trans_finished(&ctlr->base, trans, ctlr->cbs_user_data);
+        }
+    }
+    portEXIT_CRITICAL(&ctlr->spinlock);
+    return active;
+}
+
+static void dvp_start_capturing_if_active(dvp_cam_ctlr_t *ctlr, uint32_t gen)
+{
+    if (!dvp_try_set_fsm_if_active(ctlr, gen, DVP_CAM_FSM_RXING)) {
+        return;
+    }
+    dvp_start_capturing(ctlr);
+    if (dvp_is_gen_stopping(ctlr, gen)) {
+        const esp_err_t stop_ret = dvp_stop_capturing(ctlr);
+        portENTER_CRITICAL(&ctlr->spinlock);
+        if (dvp_stopping_locked(ctlr)) {
+            ctlr->dvp_fsm = DVP_CAM_FSM_INIT;
+            if (stop_ret != ESP_OK) {
+                ctlr->teardown_capture_stopped = false;
+            }
+        }
+        portEXIT_CRITICAL(&ctlr->spinlock);
+    }
+}
+
+static void dvp_enable_vsync_if_active(dvp_cam_ctlr_t *ctlr)
+{
+    if (!dvp_is_stopping(ctlr)) {
+        gpio_intr_enable(ctlr->vsync_pin);
+        if (dvp_is_stopping(ctlr)) {
+            const esp_err_t disable_ret = gpio_intr_disable(ctlr->vsync_pin);
+            portENTER_CRITICAL(&ctlr->spinlock);
+            const bool still_stopping = dvp_stopping_locked(ctlr);
+            if (still_stopping && disable_ret != ESP_OK) {
+                ctlr->teardown_gpio_disabled = false;
+            }
+            portEXIT_CRITICAL(&ctlr->spinlock);
+            if (!still_stopping) {
+                gpio_intr_enable(ctlr->vsync_pin);
+                if (dvp_is_stopping(ctlr)) {
+                    (void)gpio_intr_disable(ctlr->vsync_pin);
+                }
+            }
+        }
+    }
 }
 
 static void dvp_worker_quiesce(dvp_cam_ctlr_t *ctlr)
@@ -446,7 +781,10 @@ static void dvp_worker_quiesce(dvp_cam_ctlr_t *ctlr)
         if (worker == NULL || worker == xTaskGetCurrentTaskHandle()) {
             return ESP_ERR_INVALID_STATE;
         }
+        portENTER_CRITICAL(&ctlr->spinlock);
         ctlr->teardown_started = true;
+        ctlr->dvp_fsm = DVP_CAM_FSM_INIT;
+        portEXIT_CRITICAL(&ctlr->spinlock);
         const bool record_task = !ctlr->teardown_task_marked;
         if (record_task) {
             ctlr->teardown_task_marked = true;
@@ -463,7 +801,10 @@ static void dvp_worker_quiesce(dvp_cam_ctlr_t *ctlr)
         }
     }
 
-    if (!ctlr->teardown_gpio_disabled) {
+    portENTER_CRITICAL(&ctlr->spinlock);
+    const bool need_gpio_disable = !ctlr->teardown_gpio_disabled;
+    portEXIT_CRITICAL(&ctlr->spinlock);
+    if (need_gpio_disable) {
         const bool record_gpio_disable = !ctlr->teardown_gpio_disable_marked;
         if (record_gpio_disable) {
             ctlr->teardown_gpio_disable_marked = true;
@@ -478,10 +819,15 @@ static void dvp_worker_quiesce(dvp_cam_ctlr_t *ctlr)
         if (ret != ESP_OK) {
             return ret;
         }
+        portENTER_CRITICAL(&ctlr->spinlock);
         ctlr->teardown_gpio_disabled = true;
+        portEXIT_CRITICAL(&ctlr->spinlock);
     }
 
-    if (!ctlr->teardown_capture_stopped) {
+    portENTER_CRITICAL(&ctlr->spinlock);
+    const bool need_capture_stop = !ctlr->teardown_capture_stopped;
+    portEXIT_CRITICAL(&ctlr->spinlock);
+    if (need_capture_stop) {
         const bool record_capture = !ctlr->teardown_capture_marked;
         if (record_capture) {
             ctlr->teardown_capture_marked = true;
@@ -496,7 +842,9 @@ static void dvp_worker_quiesce(dvp_cam_ctlr_t *ctlr)
         if (ret != ESP_OK) {
             return ret;
         }
+        portENTER_CRITICAL(&ctlr->spinlock);
         ctlr->teardown_capture_stopped = true;
+        portEXIT_CRITICAL(&ctlr->spinlock);
     }
     if (!ctlr->teardown_hal_deinitialized) {
         cam_hal_deinit(&ctlr->hal);
@@ -569,109 +917,164 @@ static void dvp_worker_quiesce(dvp_cam_ctlr_t *ctlr)
     start = source.index(signature)
     end = source.index('\n/**', start)
     original = source[start:end]
-    patched = replace_exact(original, '''    while (1) {
-        if (xQueueReceive(ctlr->event_queue, &event, portMAX_DELAY) != pdPASS) {''',
-        '''    while (1) {
+    # Validate the reviewed upstream dvp_task boundaries before replacing it with
+    # the IRAM hot-path worker loop plus flash-resident per-frame sync handler.
+    require('if (xQueueReceive(ctlr->event_queue, &event, portMAX_DELAY) != pdPASS) {' in original,
+            'Worker receive boundary drifted')
+    require('case DVP_CAM_EVENT_RECV_DATA:' in original and 'case DVP_CAM_EVENT_SYNC_END:' in original,
+            'Worker event switch drifted')
+    require('DVP_CAM_ERROR("RX-DA OVF");' in original and 'DVP_CAM_ERROR("RX-SV OVF");' in original,
+            'Worker overflow log boundaries drifted')
+    require('ESP_LOGW(TAG, "invalid state %d\\n", ctlr->dvp_fsm);' in original,
+            'Worker invalid-state log boundary drifted')
+    require(original.endswith('    }\n}\n'), 'Worker terminal boundary drifted')
+    patched = '''static __attribute__((noinline)) void dvp_handle_sync_end(dvp_cam_ctlr_t *ctlr, dvp_cam_fsm_t fsm, uint32_t gen)
+{
+    esp_cam_ctlr_trans_t *trans = &ctlr->trans;
+
+    if (fsm == DVP_CAM_FSM_STARTED) {
+        gpio_intr_disable(ctlr->vsync_pin);
+        if (dvp_invoke_callback_if_active(ctlr, gen, true, trans) &&
+            trans->buffer && trans->buflen > 0) {
+            trans->received_size = 0;
+
+            ctlr->dma_desc_index = 0;
+            dvp_start_capturing_if_active(ctlr, gen);
+        }
+        dvp_enable_vsync_if_active(ctlr);
+    } else if (fsm == DVP_CAM_FSM_RXING) {
+        size_t frame_size;
+        uint32_t next_dma_desc_addr = 0;
+
+        if (ctlr->pic_format_jpeg) {
+            next_dma_desc_addr = get_next_dma_desc_addr(ctlr);
+        }
+
+        /* Stop DVP receive, and then no event will be sent */
+
+        dvp_stop_capturing(ctlr);
+        gpio_intr_disable(ctlr->vsync_pin);
+
+        /* Get rest received data size and check if frame left space is enough */
+
+        if (ctlr->pic_format_jpeg) {
+            frame_size = dvp_get_dma_valid_size(ctlr, next_dma_desc_addr);
+        } else {
+            frame_size = ctlr->dma_buffer_hsize;
+        }
+
+        /* JPEG format frame size is random value, and it may not fill all buffer space */
+
+        if (ctlr->pic_format_jpeg && ((trans->received_size + frame_size) > trans->buflen)) {
+            frame_size = trans->buflen - trans->received_size;
+        }
+
+        if ((trans->received_size + frame_size) <= trans->buflen) {
+            /* Decode received data and update receive data */
+
+            memcpy(trans->buffer + trans->received_size, DVP_CAM_CUR_BUF(ctlr), frame_size);
+            trans->received_size += frame_size;
+
+            if (ctlr->pic_format_jpeg) {
+                trans->received_size = dvp_calculate_jpeg_size(trans->buffer, trans->received_size);
+            } else {
+                if (ctlr->fb_size_in_bytes != trans->received_size) {
+                    if (!dvp_is_gen_stopping(ctlr, gen)) {
+                        DVP_CAM_ERROR("RX:%d-%d", (int)ctlr->fb_size_in_bytes, (int)trans->received_size);
+                    }
+                    trans->received_size = 0;
+                }
+            }
+        } else {
+            if (!dvp_is_gen_stopping(ctlr, gen)) {
+                DVP_CAM_ERROR("RX-SV OVF");
+            }
+        }
+
+        if (!dvp_is_gen_stopping(ctlr, gen)) {
+            if (trans->received_size) {
+                if (dvp_invoke_callback_if_active(ctlr, gen, false, trans) &&
+                    dvp_invoke_callback_if_active(ctlr, gen, true, trans)) {
+                    if (trans->buffer && trans->buflen > 0) {
+                        trans->received_size = 0;
+
+                        ctlr->dma_desc_index = 0;
+                        dvp_start_capturing_if_active(ctlr, gen);
+                    } else {
+                        (void)dvp_try_set_fsm_if_active(ctlr, gen, DVP_CAM_FSM_STARTED);
+                    }
+                }
+            } else {
+                trans->received_size = 0;
+
+                ctlr->dma_desc_index = 0;
+                dvp_start_capturing_if_active(ctlr, gen);
+            }
+        }
+
+        dvp_enable_vsync_if_active(ctlr);
+    } else if (!dvp_is_gen_stopping(ctlr, gen)) {
+        ESP_LOGW(TAG, "invalid state %d\\n", fsm);
+    }
+}
+
+static IRAM_ATTR void dvp_task(void *p)
+{
+    dvp_cam_event_t event;
+    dvp_cam_ctlr_t *ctlr = (dvp_cam_ctlr_t *)p;
+    esp_cam_ctlr_trans_t *trans = &ctlr->trans;
+
+    while (1) {
         if (dvp_worker_shutdown_requested(ctlr)) {
             break;
         }
         BaseType_t received = xQueueReceive(ctlr->event_queue, &event, portMAX_DELAY);
-        if (dvp_worker_shutdown_requested(ctlr)) {
+        portENTER_CRITICAL(&ctlr->spinlock);
+        const bool shutdown = ctlr->shutdown_requested;
+        const bool stopping = dvp_stopping_locked(ctlr);
+        const dvp_cam_fsm_t fsm = ctlr->dvp_fsm;
+        const uint32_t gen = ctlr->stream_generation;
+        portEXIT_CRITICAL(&ctlr->spinlock);
+        if (shutdown) {
             break;
         }
-        if (received != pdPASS) {''')
-    patched = patched.replace(
-        '''        if (received != pdPASS) {
+        if (received != pdPASS) {
             ESP_LOGE(TAG, "failed to receive message");
             continue;
         }
-
-        switch (event.type) {''',
-        '''        if (received != pdPASS) {
-            ESP_LOGE(TAG, "failed to receive message");
-            continue;
-        }
-        if (dvp_stream_stop_requested(ctlr)) {
+        if (stopping) {
             continue;
         }
 
-        switch (event.type) {''', 1)
-    patched = patched.replace(
-        'if (ctlr->dvp_fsm == DVP_CAM_FSM_RXING) {',
-        'if (!dvp_stream_stop_requested(ctlr) && ctlr->dvp_fsm == DVP_CAM_FSM_RXING) {', 1)
-    patched = replace_exact(patched,
-        '                    DVP_CAM_ERROR("RX-DA OVF");',
-        '''                    if (!dvp_stream_stop_requested(ctlr)) {
-                        DVP_CAM_ERROR("RX-DA OVF");
-                    }''')
-    patched = patched.replace(
-        '} else if (ctlr->dvp_fsm == DVP_CAM_FSM_RXING) {',
-        '} else if (!dvp_stream_stop_requested(ctlr) && ctlr->dvp_fsm == DVP_CAM_FSM_RXING) {', 1)
-    patched = patched.replace(
-        'if (trans->buffer && trans->buflen > 0) {',
-        'if (!dvp_stream_stop_requested(ctlr) && trans->buffer && trans->buflen > 0) {')
-    patched = patched.replace(
-        'if (ctlr->dvp_fsm == DVP_CAM_FSM_STARTED) {',
-        'if (!dvp_stream_stop_requested(ctlr) && ctlr->dvp_fsm == DVP_CAM_FSM_STARTED) {', 1)
-    patched = replace_exact(patched,
-        '                    DVP_CAM_ERROR("RX-SV OVF");',
-        '''                    if (!dvp_stream_stop_requested(ctlr)) {
-                        DVP_CAM_ERROR("RX-SV OVF");
-                    }''')
-    patched = replace_exact(patched,
-        '''                        if (ctlr->fb_size_in_bytes != trans->received_size) {
-                            DVP_CAM_ERROR("RX:%d-%d", (int)ctlr->fb_size_in_bytes, (int)trans->received_size);
-                            trans->received_size = 0;
-                        }''',
-        '''                        if (ctlr->fb_size_in_bytes != trans->received_size) {
-                            if (!dvp_stream_stop_requested(ctlr)) {
-                                DVP_CAM_ERROR("RX:%d-%d", (int)ctlr->fb_size_in_bytes, (int)trans->received_size);
-                            }
-                            trans->received_size = 0;
-                        }''')
-    patched = patched.replace(
-        '                if (trans->received_size) {',
-        '                if (trans->received_size && !dvp_stream_stop_requested(ctlr)) {', 1)
-    patched = replace_exact(patched,
-        '''                    } else {
-                        ctlr->dvp_fsm = DVP_CAM_FSM_STARTED;
-                    }''',
-        '''                    } else if (!dvp_stream_stop_requested(ctlr)) {
-                        ctlr->dvp_fsm = DVP_CAM_FSM_STARTED;
-                    }''')
-    patched = patched.replace(
-        '''                } else {
-                    trans->received_size = 0;
+        switch (event.type) {
+        case DVP_CAM_EVENT_RECV_DATA: {
+            if (fsm == DVP_CAM_FSM_RXING) {
+                size_t frame_size = ctlr->dma_buffer_hsize;
 
-                    ctlr->dma_desc_index = 0;
-                    ctlr->dvp_fsm = DVP_CAM_FSM_RXING;
-                    dvp_start_capturing(ctlr);
+                /* Calculate received data size and check if frame left space is enough */
+
+                if ((trans->received_size + frame_size) < trans->buflen) {
+                    memcpy(trans->buffer + trans->received_size, DVP_CAM_CUR_BUF(ctlr), frame_size);
+                    trans->received_size += frame_size;
+                    ctlr->dma_desc_index = (ctlr->dma_desc_index + 1) % DVP_CAM_BUFFER_COUNT;
+                } else if ((trans->received_size + frame_size) == trans->buflen) {
+                    /* Skip this event and let next "DVP_CAM_EVENT_SYNC_END" event process this */
+                } else if (!dvp_is_gen_stopping(ctlr, gen)) {
+                    DVP_CAM_ERROR("RX-DA OVF");
                 }
-
-                gpio_intr_enable(ctlr->vsync_pin);''',
-        '''                } else if (!dvp_stream_stop_requested(ctlr)) {
-                    trans->received_size = 0;
-
-                    ctlr->dma_desc_index = 0;
-                    ctlr->dvp_fsm = DVP_CAM_FSM_RXING;
-                    dvp_start_capturing(ctlr);
-                }
-
-                if (!dvp_stream_stop_requested(ctlr)) {
-                    gpio_intr_enable(ctlr->vsync_pin);
-                    if (dvp_stream_stop_requested(ctlr)) {
-                        gpio_intr_disable(ctlr->vsync_pin);
-                    }
-                }''', 1)
-    patched = patched.replace(
-        '''            } else {
-                ESP_LOGW(TAG, "invalid state %d\\n", ctlr->dvp_fsm);
-            }''',
-        '''            } else if (!dvp_stream_stop_requested(ctlr)) {
-                ESP_LOGW(TAG, "invalid state %d\\n", ctlr->dvp_fsm);
-            }''', 1)
-    require(patched.endswith('    }\n}\n'), 'Worker terminal boundary drifted')
-    patched = patched[:-2] + '''    portENTER_CRITICAL(&ctlr->spinlock);
+            }
+            break;
+        }
+        case DVP_CAM_EVENT_SYNC_END: {
+            dvp_handle_sync_end(ctlr, fsm, gen);
+            break;
+        }
+        default:
+            ESP_LOGE(TAG, "unknown event type %d\\n", event.type);
+            break;
+        }
+    }
+    portENTER_CRITICAL(&ctlr->spinlock);
     ctlr->worker_quiesced = true;
     portEXIT_CRITICAL(&ctlr->spinlock);
     // The owner reads quiesced under the same lock. Do not access ctlr, its

@@ -4548,3 +4548,47 @@ Camera 期间内部堆碎片化，这块恰好落在 8 KiB 段中间；先用语
 
 仍开放：高音量（`volume >= 80`）`24 dB` 模拟增益避让物理声学打断实测、真实服务端空识别丢弃分支实测、
 Camera DVP `VS-ISR OVF` 与语音后 `supervisor_stack_min_free` 栈水位核算、8 小时浸泡、生产迁移与生产签名 OTA、真实断电。发布继续 **NO_GO**。
+
+## 2026-12-08 Wave 7 无人值守真机相机冒烟与语音后栈水位验证（COM6）
+
+**构建与签名包。** 基线 `06ea686` + Wave 7 工作树，生产配置（`RODAKOS_RELEASE_TESTS=OFF`、
+`RODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF`、`RODAKOS_CAMERA_DMA_FORCE_4096=OFF`、
+`RODAKOS_CAMERA_DMA_FAIL_FIRST_RING=OFF`），开发密钥签名包 `build/packages/ota/20261208-185552`
+（`ota-20261208-wave7`，`v0.1.7`），复用已验证不可变 Recovery 基线 `20261206-082506`。
+主应用 `rodakos.bin` 7,607,248 B（SHA-256 `7fccd82ddd8ed3041c40a0523af3cb6ec68ae629b6dd6bbee66545cac5348f4d`，
+`ota_0` 余量 45.50% / 46%），合并镜像 SHA-256 `84f46a61e5d3b9a442322cf2def8abdb43a6aaff01bd2cd622409e1a606b00b6`，
+静态常驻 `DIRAM` 169,413 B（较 Wave 6 `170,045 B` 净降 `-632 B`），`main.cc` `pthread_mutex_init` 16（`+0`）。
+
+**设备窗口（ESP32-S3 BigSmart，`COM6`，MAC `28:84:85:a4:eb:a0`，同一开机周期连续执行）。**
+
+- 只读校验（`-VerifyOnly`）、保留 NVS 增量刷写（`otadata` + `ota_0`）与首次启动门禁：Bootloader（`0x0`）、
+  分区表（`0x8000`）与不可变 Recovery（`0x20000`）摘要全匹配；Recovery 信任锚点校验并移交主系统，
+  `capture_first_boot.py` 全部 10 项标记通过（`HomeApp` 15 App / 2 页、`VoiceWakeService` 启动期
+  `internal_free=57,763 B` / `internal_min=48,655 B` / `internal_largest=30,720 B`、
+  `supervisor_stack_bytes=8192` / `supervisor_stack_min_free=7,152 B`、`OtaUpdate: Local boot confirmation complete`、
+  `RodakOS started successfully`），自动读取既有 NVS 凭据连上 Wi-Fi（`192.168.88.14`）且 `UnifiedMqtt connected=1`。
+- 冷启动 3 轮 Camera 冒烟（`run_serial_camera_smoke.py --cycles 3`，`w7-camera-smoke-clean`）：
+  **`status: "software-smoke-observed"`，`failures: []`，`error: 0`**；3/3 轮在 `111 / 115 / 94 ms`
+  提交首帧并命中全部 6 项 `STREAMOFF` 关闭标记，**0 次 `E:VS-ISR OVF`、0 次 `E:D-ISR OVF`、0 次 `E:RX` 残帧**，
+  `internal_heap_median_drop=0.0 B`，`VoiceWakeService` 保持 `listening=1` 且
+  `supervisor_stack_min_free=6,592 B`（Wave 6 冷启为 `4,408 B`）。
+- 自动化语音回归（`run_serial_voice_test.py`，`volume=60`）：
+  - **V1 同会话 3 轮追问**（`--turns 3`）：`session_gate_passed: True`，3/3 轮完成（`797` 帧 Opus、
+    `write_failures=0`），`MQTT recovery deferred` 误报为 0；
+  - **V2 连续打断**（`--barge-in --interruptions 2`，2 轮会话共 4 次打断 / 6 次回复）：`session_gate_passed: True`
+    （`542` 帧 Opus、`write_failures=0`），会话结束后唤醒重武装，`VoiceWakeService`
+    `supervisor_stack_min_free=6,000 B`（Wave 6 为 `3,812 B`，提升 `+2,188 B`，高于 `4,096 B` 门限 `+1,904 B`）。
+- 语音后 3 轮 Camera 冒烟（`run_serial_camera_smoke.py --cycles 3`，`w7-camera-smoke-post-voice`）：
+  **`status: "software-smoke-observed"`，`failures: []`，`error: 0`**；3/3 轮在 `105 / 135 / 117 ms`
+  提交首帧并命中全部 6 项 `STREAMOFF` 关闭标记，**0 次 `E:VS-ISR OVF`、0 次 `E:D-ISR OVF`、0 次 `E:RX` 残帧**，
+  `internal_heap_median_drop=0.0 B`，空闲态 `internal_largest=14,336 B`（开相机期间 `8,192 B`），
+  `VoiceWakeService` 全程保持 `listening=1` 且 `supervisor_stack_min_free=6,000 B`。
+
+归档串口 SHA-256（`build/logs/wave7-20261208/`）：`w7-verify-only.log` `dd6988a89782…`、
+`w7-flash.log` `272d35958c33…`、`first-boot-20261208-192405.log` `5712d9585271…`、
+`w7-camera-smoke-clean/serial.log` `ff37c838376f…`、`w7-voice-v1-turns3.log` `09a618c78aad…`、
+`w7-voice-v2-bargein2.log` `fe6d1a610e53…`、`w7-camera-smoke-post-voice/serial.log` `7dd639984612…`。
+设备当前运行生产包 `20261208-185552`（dev 签名）。
+
+仍开放：高音量（`volume >= 80`）`24 dB` 模拟增益避让物理声学打断实测、真实服务端空识别丢弃分支实测、
+8 小时浸泡、生产迁移与生产签名 OTA、真实断电。发布继续 **NO_GO**。
