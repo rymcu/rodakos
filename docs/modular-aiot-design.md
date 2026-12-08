@@ -64,7 +64,7 @@ control plane so 4 MiB no-PSRAM targets link only the components and overlays th
 | --- | --- | :---: | :---: | --- |
 | `FEAT_AIOT_CORE` | NVS, WiFi STA, SNTP, mDNS/DNS-SD trusted discovery, `DeviceCloudConfigService`, `UnifiedMqttService`, `LanOnboardingService` | ON | ON | Core identity, pinned HTTPS/MQTTS, shadow, telemetry, `ping`. |
 | `FEAT_SERIAL_PROVISIONING` | `SerialProvisioningService` + `SerialConsoleTransport` (`RODAK_PROVISION_V1`) | ON (`usb_serial_jtag`) | ON (`UART0` / dual S3) | 4 KiB RX ring buffer; supports `server_trust:1` and `binding_nonce` HMAC proof. |
-| `FEAT_BOARD_RGB_LIGHT` | `LightService` (`ws2812` RMT) + correlated MQTT `light.patch` | ON (`GPIO48`) | ON (`HeadlessStatusLed`) | Headless status overlay clears once online so user `light.patch` controls the LED. |
+| `FEAT_BOARD_RGB_LIGHT` | `LightService` (`ws2812` RMT) + correlated MQTT `light.patch` | ON (`GPIO43`) | ON (`HeadlessStatusLed`) | Headless status overlay clears once online so user `light.patch` controls the LED. |
 | `FEAT_BOARD_BUTTON` | Board Manager `button` (`DiscoverBoardButtons`) | ON (`IO10` + `ButtonBindingService`) | ON (`boot_button`) | Headless: single click -> immediate sensor sample/publish; 5 s hold -> factory reset. |
 | `FEAT_SENSOR_TEMP_HUMIDITY` | `main/iot_kit/` (`TempHumidityI2cSensor`, `SensorHubService`, `AHT20`/`SHT3x` codec) | Optional | ON | 4 KiB internal worker stack, auto-probe + hot-plug re-probe, zero `std::string` poll churn. |
 | `FEAT_OTA_SD_RECOVERY` | SD-staged candidate + `ota_state` journal + immutable factory `recovery` -> `ota_0` | ON | OFF | Requires SD card and 16 MiB partition layout (`partitions_16m.csv`). |
@@ -108,7 +108,7 @@ map to distinct hyphenated `rodak-aiot/v1` product keys via `main/phone_os/board
 | **Runtime profile** | `phone-os` | `headless-aiot` | `headless-aiot` | `headless-aiot` |
 | **Partition table & OTA** | `partitions_16m.csv` (`ota_0` + SD Recovery) | `partitions_4m_ab.csv` (`ota_ab` Direct A/B) | `partitions_4m_ab.csv` (`ota_ab` Direct A/B) | `partitions_4m_ab.csv` (`ota_ab` Direct A/B) |
 | **USB / UART bridge** | Native USB Serial/JTAG (`GPIO19`/`GPIO20`) | Single Type-C -> `CH343P` -> `UART0` (`GPIO1`/`GPIO3`); **no native USB** | Type-C -> `CH343P` (`UART0` default console; `GPIO18`/`GPIO19` USB) | Dual Type-C: `CH343P` `UART0` + native USB (`GPIO19`/`GPIO20`) |
-| **Onboard WS2812 RGB (`board_rgb`)** | `GPIO48` (RMT, GRB) | **`GPIO17`** (RMT, GRB, 1 LED) | **`GPIO8`** (RMT, GRB, 1 LED) | **`GPIO38`** (RMT, GRB, 1 LED) |
+| **Onboard WS2812 RGB (`board_rgb`)** | `GPIO43` (RMT, GRB) | **`GPIO17`** (RMT, GRB, 1 LED) | **`GPIO8`** (RMT, GRB, 1 LED) | **`GPIO38`** (RMT, GRB, 1 LED) |
 | **User / BOOT button** | `GPIO10` (`IO10`, active-low) | **`GPIO0`** (`boot_button`, active-low) | **`GPIO9`** (`boot_button`, active-low) | **`GPIO0`** (`boot_button`, active-low) |
 | **External sensor `i2c_master` (Port 0)** | Shared internal I2C bus | **`SDA = GPIO21`, `SCL = GPIO22`** (never use `GPIO6..11` SPI flash pins!) | **`SDA = GPIO4`, `SCL = GPIO5`** | **`SDA = GPIO8`, `SCL = GPIO9`** |
 
