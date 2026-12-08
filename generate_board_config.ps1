@@ -1,29 +1,166 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
-    [string]$Board = "rymcu_bigsmart"
+    [string]$Board = "rymcu_bigsmart",
+    [switch]$ValidateOnly
 )
 
 $ErrorActionPreference = "Stop"
 
+$supportedBoards = [ordered]@{
+    "rymcu_bigsmart" = @{
+        BoardRelDir       = "components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart"
+        Chip              = "esp32s3"
+        Headless          = $false
+        PartitionFile     = "partitions_16m.csv"
+        SdkconfigDefaults = @(
+            "sdkconfig.defaults"
+        )
+    }
+    "rymcu_esp32_devkitc" = @{
+        BoardRelDir       = "components/rodakos_hal_boards/boards/rymcu/rymcu_esp32_devkitc"
+        Chip              = "esp32"
+        Headless          = $true
+        PartitionFile     = "partitions_4m_ab.csv"
+        SdkconfigDefaults = @(
+            "sdkconfig.defaults.headless",
+            "components/rodakos_hal_boards/boards/rymcu/rymcu_esp32_devkitc/sdkconfig.defaults.board"
+        )
+    }
+    "rymcu_esp32c3_devkitm_1" = @{
+        BoardRelDir       = "components/rodakos_hal_boards/boards/rymcu/rymcu_esp32c3_devkitm_1"
+        Chip              = "esp32c3"
+        Headless          = $true
+        PartitionFile     = "partitions_4m_ab.csv"
+        SdkconfigDefaults = @(
+            "sdkconfig.defaults.headless",
+            "components/rodakos_hal_boards/boards/rymcu/rymcu_esp32c3_devkitm_1/sdkconfig.defaults.board"
+        )
+    }
+    "rymcu_esp32s3_devkitc_1" = @{
+        BoardRelDir       = "components/rodakos_hal_boards/boards/rymcu/rymcu_esp32s3_devkitc_1"
+        Chip              = "esp32s3"
+        Headless          = $true
+        PartitionFile     = "partitions_4m_ab.csv"
+        SdkconfigDefaults = @(
+            "sdkconfig.defaults.headless",
+            "components/rodakos_hal_boards/boards/rymcu/rymcu_esp32s3_devkitc_1/sdkconfig.defaults.board"
+        )
+    }
+}
+
+if (-not $supportedBoards.Contains($Board)) {
+    $validNames = $supportedBoards.Keys -join ", "
+    throw "RodakOS 不支持板型：$Board（支持：$validNames）"
+}
+
+$boardMeta = $supportedBoards[$Board]
+$repoRoot = $PSScriptRoot
+$boardManagerRoot = Join-Path $repoRoot "components/esp_board_manager"
+$boardPath = Join-Path $repoRoot $boardMeta.BoardRelDir
+$genDir = Join-Path $repoRoot "components/gen_bmgr_codes"
+$generatedCmake = Join-Path $genDir "CMakeLists.txt"
+$buildDir = Join-Path $repoRoot "build"
+$selectedBoardCmake = Join-Path $buildDir "rodakos_selected_board.cmake"
+$sdkconfigPath = Join-Path $repoRoot "sdkconfig"
+$fixPaths = Join-Path $repoRoot "fix_gen_paths.ps1"
+$partitionPath = Join-Path $repoRoot $boardMeta.PartitionFile
+
+if (-not (Test-Path -LiteralPath $boardManagerRoot) -or
+    -not (Test-Path -LiteralPath $boardPath) -or
+    -not (Test-Path -LiteralPath $fixPaths) -or
+    -not (Test-Path -LiteralPath $partitionPath)) {
+    throw "Board Manager、板级目录、分区表或生成路径修复脚本缺失：$Board"
+}
+
+foreach ($requiredYaml in @("board_info.yaml", "board_peripherals.yaml", "board_devices.yaml")) {
+    $yamlPath = Join-Path $boardPath $requiredYaml
+    if (-not (Test-Path -LiteralPath $yamlPath -PathType Leaf)) {
+        throw "板级目录缺少必要配置文件：$yamlPath"
+    }
+}
+
+foreach ($defaultsRel in $boardMeta.SdkconfigDefaults) {
+    $defaultsPath = Join-Path $repoRoot $defaultsRel
+    if (-not (Test-Path -LiteralPath $defaultsPath -PathType Leaf)) {
+        throw "缺少板级默认配置文件：$defaultsPath"
+    }
+}
+
+if ($ValidateOnly) {
+    Write-Host "Validated board '$Board': chip=$($boardMeta.Chip) partition=$($boardMeta.PartitionFile) defaults=$($boardMeta.SdkconfigDefaults -join ';')" -ForegroundColor Green
+    return
+}
+
 if (-not $env:IDF_PATH) {
     throw "未检测到 ESP-IDF 环境，请先执行 . .\activate_idf.ps1"
 }
-if ($Board -ne "rymcu_bigsmart") {
-    throw "RodakOS 仅支持 rymcu_bigsmart，不能生成板型：$Board"
+
+function Get-FirstRegexGroup {
+    param(
+        [string]$FilePath,
+        [string]$Pattern
+    )
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        return $null
+    }
+    $match = Select-String -LiteralPath $FilePath -Pattern $Pattern | Select-Object -First 1
+    if ($match -and $match.Matches.Count -gt 0) {
+        return $match.Matches[0].Groups[1].Value
+    }
+    return $null
 }
 
-$repoRoot = $PSScriptRoot
-$boardManagerRoot = Join-Path $repoRoot "components/esp_board_manager"
-$boardPath = Join-Path $repoRoot "components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart"
-$generatedCmake = Join-Path $repoRoot "components/gen_bmgr_codes/CMakeLists.txt"
-$fixPaths = Join-Path $repoRoot "fix_gen_paths.ps1"
-if (-not (Test-Path -LiteralPath $boardManagerRoot) -or
-    -not (Test-Path -LiteralPath $boardPath) -or
-    -not (Test-Path -LiteralPath $fixPaths)) {
-    throw "Board Manager、BigSmart board 或生成路径修复脚本缺失"
+function Write-SelectedBoardCmake {
+    New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
+    $defaultsEntries = @(
+        foreach ($defaultsRel in $boardMeta.SdkconfigDefaults) {
+            '    "${CMAKE_SOURCE_DIR}/' + $defaultsRel.Replace('\', '/') + '"'
+        }
+    ) -join "`n"
+    $lines = @(
+        "# Auto-generated by generate_board_config.ps1. Do not commit."
+        "set(RODAKOS_BOARD `"$Board`" CACHE STRING `"Selected RodakOS board`" FORCE)"
+        "set(IDF_TARGET `"$($boardMeta.Chip)`" CACHE STRING `"IDF Build Target`" FORCE)"
+        "set(RODAKOS_SELECTED_SDKCONFIG_DEFAULTS"
+        $defaultsEntries
+        ")"
+        ""
+    ) -join "`n"
+    [System.IO.File]::WriteAllText(
+        $selectedBoardCmake,
+        $lines,
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+}
+
+$cmakeBoard = Get-FirstRegexGroup -FilePath $selectedBoardCmake -Pattern 'set\(RODAKOS_BOARD\s+"([^"]+)"'
+$genBoard = Get-FirstRegexGroup -FilePath (Join-Path $genDir "gen_board_info.c") -Pattern '\.name\s*=\s*"([^"]+)"'
+$sdkconfigBoard = Get-FirstRegexGroup -FilePath $sdkconfigPath -Pattern '^CONFIG_ESP_BOARD_NAME="([^"]+)"'
+$sdkconfigTarget = Get-FirstRegexGroup -FilePath $sdkconfigPath -Pattern '^CONFIG_IDF_TARGET="([^"]+)"'
+$sdkconfigPartition = Get-FirstRegexGroup -FilePath $sdkconfigPath -Pattern '^CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="([^"]+)"'
+
+$boardChanged = ($cmakeBoard -and $cmakeBoard -ne $Board) -or
+                ($genBoard -and $genBoard -ne $Board) -or
+                ($sdkconfigBoard -and $sdkconfigBoard -ne $Board) -or
+                ($sdkconfigTarget -and $sdkconfigTarget -ne $boardMeta.Chip) -or
+                ($sdkconfigPartition -and $sdkconfigPartition -ne $boardMeta.PartitionFile)
+
+if ($boardChanged) {
+    Write-Host "检测到板型或目标芯片切换 -> $Board ($($boardMeta.Chip))，清理旧配置与构建缓存..." -ForegroundColor Yellow
+    if (Test-Path -LiteralPath $buildDir) {
+        Remove-Item -Recurse -Force -LiteralPath $buildDir
+    }
+    if (Test-Path -LiteralPath $genDir) {
+        Remove-Item -Recurse -Force -LiteralPath $genDir
+    }
+    if (Test-Path -LiteralPath $sdkconfigPath) {
+        Remove-Item -Force -LiteralPath $sdkconfigPath
+    }
 }
 
 $originalExtraActionsPath = $env:IDF_EXTRA_ACTIONS_PATH
+$originalIdfTarget = $env:IDF_TARGET
+$originalSdkconfigDefaults = $env:SDKCONFIG_DEFAULTS
 $extraActionPaths = @($originalExtraActionsPath -split ';') |
     Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
 if ($extraActionPaths -notcontains $boardManagerRoot) {
@@ -34,7 +171,7 @@ $passes = if (Test-Path -LiteralPath $generatedCmake) { 1 } else { 2 }
 Push-Location $repoRoot
 try {
     for ($pass = 1; $pass -le $passes; ++$pass) {
-        Write-Host "Board Manager generation pass $pass/$passes..." -ForegroundColor Yellow
+        Write-Host "Board Manager generation pass $pass/$passes ($Board -> $($boardMeta.Chip))..." -ForegroundColor Yellow
         & idf.py bmgr -b $Board -c $boardPath
         if ($LASTEXITCODE -ne 0) {
             throw "Board Manager 配置生成失败（pass $pass/$passes）"
@@ -45,6 +182,10 @@ try {
         }
     }
 
+    Write-SelectedBoardCmake
+    $env:IDF_TARGET = $boardMeta.Chip
+    $env:SDKCONFIG_DEFAULTS = ($boardMeta.SdkconfigDefaults -join ';')
+
     & idf.py reconfigure
     if ($LASTEXITCODE -ne 0) {
         throw "Board Manager 生成后的项目重新配置失败"
@@ -52,4 +193,6 @@ try {
 } finally {
     Pop-Location
     $env:IDF_EXTRA_ACTIONS_PATH = $originalExtraActionsPath
+    $env:IDF_TARGET = $originalIdfTarget
+    $env:SDKCONFIG_DEFAULTS = $originalSdkconfigDefaults
 }

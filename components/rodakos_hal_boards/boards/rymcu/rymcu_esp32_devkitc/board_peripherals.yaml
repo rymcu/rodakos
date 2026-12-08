@@ -1,0 +1,24 @@
+peripherals:
+  # External I2C expansion bus (e.g. AHT20 0x38 / SHT3x 0x44-0x45 at 100kHz/400kHz).
+  # GPIO6..11 are internal SPI flash on ESP32-WROOM-32 and must never be assigned.
+  - name: i2c_master
+    type: i2c
+    role: master
+    config:
+      port: 0
+      clk_source: I2C_CLK_SRC_DEFAULT
+      pins:
+        sda: 21
+        scl: 22
+      enable_internal_pullup: true
+
+  - name: gpio_boot_button
+    type: gpio
+    role: io
+    config:
+      pin: 0
+      mode: GPIO_MODE_INPUT
+      pull_up: true
+      pull_down: false
+      intr_type: GPIO_INTR_DISABLE
+      default_level: 0

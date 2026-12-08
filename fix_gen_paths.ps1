@@ -1,4 +1,4 @@
-# RodakOS - 板级组件生成路径归一化
+﻿# RodakOS - 板级组件生成路径归一化
 # 用途: 在 idf.py bmgr 后修正生成代码中的绝对路径为相对路径
 #
 $ErrorActionPreference = "Stop"
@@ -30,16 +30,30 @@ $content = Get-Content -Raw -LiteralPath $componentManifest
 $content = $content.Replace($boardForward, '../rodakos_hal_boards')
 $content = $content.Replace($boardBackward, '../rodakos_hal_boards')
 $content = $content.Replace('\', '/')
-Set-Content -LiteralPath $componentManifest -Value $content -Encoding utf8 -NoNewline
+[System.IO.File]::WriteAllText(
+    $componentManifest,
+    $content,
+    (New-Object System.Text.UTF8Encoding($false))
+)
 Write-Host "  ✅ idf_component.yml 路径已修正" -ForegroundColor Green
 
 # 2. 修正 CMakeLists.txt
+# rodakos_hal_boards 拥有所有仓库内板型的板级源码编译归属；移除 gen_bmgr_codes 对仓库内板级目录的重复 SRC_DIRS 扫描。
 $content = Get-Content -Raw -LiteralPath $generatedCmake
 $content = $content.Replace($boardForward,
                             '${CMAKE_SOURCE_DIR}/components/rodakos_hal_boards')
 $content = $content.Replace($boardBackward,
                             '${CMAKE_SOURCE_DIR}/components/rodakos_hal_boards')
-Set-Content -LiteralPath $generatedCmake -Value $content -Encoding utf8 -NoNewline
+$content = [regex]::Replace(
+    $content,
+    '(?m)^(\s*SRC_DIRS\s+"\.")(?:\s+"(?:\.\./rodakos_hal_boards|\$\{CMAKE_SOURCE_DIR\}/components/rodakos_hal_boards)/boards/[^"]+")+\s*$',
+    '$1'
+)
+[System.IO.File]::WriteAllText(
+    $generatedCmake,
+    $content,
+    (New-Object System.Text.UTF8Encoding($false))
+)
 Write-Host "  ✅ CMakeLists.txt 路径已修正" -ForegroundColor Green
 
 $absolutePathPatterns = @([regex]::Escape($repoRoot), [regex]::Escape($repoForward))

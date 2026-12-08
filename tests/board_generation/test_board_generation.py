@@ -1,10 +1,12 @@
-"""Exercise board ownership and path normalization without an IDF build."""
+"""Exercise multi-board ownership, YAML generation, partitions, CMake overlays, and path normalization."""
 
 import contextlib
 import importlib
 import io
 import logging
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,9 +20,39 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 BMGR_ROOT = REPO_ROOT / 'components' / 'esp_board_manager'
 BOARD_COMPONENT = 'rodakos_hal_boards'
 
+HEADLESS_BOARDS = {
+    'rymcu_esp32_devkitc': {
+        'chip': 'esp32',
+        'boot_gpio': 0,
+        'rgb_gpio': 17,
+        'i2c_sda': 21,
+        'i2c_scl': 22,
+        'forbidden_gpios': set(range(6, 12)),
+    },
+    'rymcu_esp32c3_devkitm_1': {
+        'chip': 'esp32c3',
+        'boot_gpio': 9,
+        'rgb_gpio': 8,
+        'i2c_sda': 4,
+        'i2c_scl': 5,
+        'forbidden_gpios': set(),
+    },
+    'rymcu_esp32s3_devkitc_1': {
+        'chip': 'esp32s3',
+        'boot_gpio': 0,
+        'rgb_gpio': 38,
+        'i2c_sda': 8,
+        'i2c_scl': 9,
+        'forbidden_gpios': set(),
+    },
+}
+
+ALL_BOARDS = ('rymcu_bigsmart', *HEADLESS_BOARDS.keys())
+
 
 def load_board_manager():
-    sys.path.insert(0, str(BMGR_ROOT))
+    if str(BMGR_ROOT) not in sys.path:
+        sys.path.insert(0, str(BMGR_ROOT))
     generator = importlib.import_module('gen_bmgr_config_codes')
     logger = importlib.import_module('generators.utils.logger')
     return generator.BoardConfigGenerator, logger.get_global_log_level, logger.set_global_log_level
@@ -40,35 +72,70 @@ class BoardGenerationTests(unittest.TestCase):
         self.generated = self.root / 'components' / 'gen_bmgr_codes'
         resources = self.root / 'board manager resources'
         resources.mkdir()
+        for resource_subdir in ('peripherals', 'devices', 'include'):
+            shutil.copytree(BMGR_ROOT / resource_subdir, resources / resource_subdir)
         # 构造器会创建 gen_codes；使用临时资源根，避免触碰仓库内的生成目录。
         self.addCleanup(set_global_log_level, get_global_log_level())
         set_global_log_level(logging.WARNING)
         with contextlib.redirect_stdout(io.StringIO()):
             self.generator = BoardConfigGenerator(resources, project_dir=str(self.root))
 
-    def generate(self, board=None, selected_board='rymcu_bigsmart'):
-        board = board or self.board
+    def board_dir(self, board_name: str) -> Path:
+        return self.component / 'boards' / 'rymcu' / board_name
+
+    def generate(self, board=None, selected_board='rymcu_bigsmart', full_parse=False):
+        board = board or self.board_dir(selected_board)
+        if full_parse:
+            self.generator.clear_gen_bmgr_codes_directory(str(self.root))
+            peripherals_dict, periph_name_map, peripheral_types = self.generator.process_peripherals(
+                str(board / 'board_peripherals.yaml')
+            )
+            device_types, device_subtypes = self.generator.process_devices(
+                str(board / 'board_devices.yaml'),
+                peripherals_dict,
+                periph_name_map,
+                str(board),
+            )
+            self.generator.write_board_info(
+                str(board),
+                out_path=str(self.generated / 'gen_board_info.c'),
+            )
+            chip_name = self.generator.get_chip_name_from_board_path(str(board))
+            self.assertIsNotNone(chip_name)
+            self.generator.sdkconfig_manager.generate_board_manager_defaults(
+                board_path=str(board),
+                project_path=str(self.root),
+                board_name=selected_board,
+                chip_name=chip_name,
+                output_file=str(self.generated / 'board_manager.defaults'),
+                device_types=device_types,
+                peripheral_types=peripheral_types,
+                device_subtypes=device_subtypes,
+            )
         dependencies = {}
         device_file = board / 'board_devices.yaml'
         if device_file.is_file():
             devices = yaml.safe_load(device_file.read_text(encoding='utf-8'))['devices']
             for device in devices:
                 dependencies.update(device.get('dependencies', {}))
-        self.assertTrue(self.generator.setup_gen_bmgr_codes_component(
-            str(self.root), str(board), dependencies, selected_board
-        ))
+        self.assertTrue(
+            self.generator.setup_gen_bmgr_codes_component(
+                str(self.root), str(board), dependencies, selected_board
+            )
+        )
 
-    def evaluate_sources(self, include_board=True):
+    def evaluate_sources(self, include_board=True, rodakos_board=None, expect_success=True):
         cmake = shutil.which('cmake')
         if cmake is None:
             self.skipTest('需要 cmake 以脚本模式读取真实组件注册；不执行构建')
         harness = self.root / 'inspect registration.cmake'
         report = self.root / 'registration.txt'
-        # 只替换 IDF 的注册入口；变量展开、引号及 include 仍由真实 CMake 解释。
-        harness.write_text(r'''
+        harness.write_text(
+            r'''
 cmake_minimum_required(VERSION 3.16)
 file(WRITE "${REPORT}" "")
 set(CMAKE_SOURCE_DIR "${PROJECT_ROOT}")
+set(CMAKE_BINARY_DIR "${PROJECT_ROOT}/build")
 function(idf_component_register)
     cmake_parse_arguments(ARG "" "" "SRCS;SRC_DIRS;INCLUDE_DIRS;REQUIRES" ${ARGN})
     if(ARG_SRCS)
@@ -85,6 +152,10 @@ function(idf_component_register)
             endforeach()
         endforeach()
     endif()
+    foreach(inc IN LISTS ARG_INCLUDE_DIRS)
+        get_filename_component(inc "${inc}" ABSOLUTE BASE_DIR "${COMPONENT_DIR}")
+        file(APPEND "${REPORT}" "include|${COMPONENT_NAME}|${inc}\n")
+    endforeach()
     foreach(dependency IN LISTS ARG_REQUIRES)
         file(APPEND "${REPORT}" "requires|${COMPONENT_NAME}|${dependency}\n")
     endforeach()
@@ -96,32 +167,66 @@ if(INCLUDE_BOARD)
     set(COMPONENT_DIR "${PROJECT_ROOT}/components/${COMPONENT_NAME}")
     include("${COMPONENT_DIR}/CMakeLists.txt")
 endif()
-set(COMPONENT_NAME gen_bmgr_codes)
-set(COMPONENT_DIR "${PROJECT_ROOT}/components/${COMPONENT_NAME}")
-include("${COMPONENT_DIR}/CMakeLists.txt")
-''', encoding='utf-8')
-        result = subprocess.run([
-            cmake, f'-DPROJECT_ROOT={self.root.as_posix()}',
-            f'-DREPORT={report.as_posix()}', f'-DINCLUDE_BOARD={"ON" if include_board else "OFF"}',
-            '-P', str(harness)
-        ], cwd=self.root, capture_output=True, text=True, encoding='utf-8', timeout=30)
+if(EXISTS "${PROJECT_ROOT}/components/gen_bmgr_codes/CMakeLists.txt")
+    set(COMPONENT_NAME gen_bmgr_codes)
+    set(COMPONENT_DIR "${PROJECT_ROOT}/components/${COMPONENT_NAME}")
+    include("${COMPONENT_DIR}/CMakeLists.txt")
+endif()
+''',
+            encoding='utf-8',
+        )
+        cmd = [
+            cmake,
+            f'-DPROJECT_ROOT={self.root.as_posix()}',
+            f'-DREPORT={report.as_posix()}',
+            f'-DINCLUDE_BOARD={"ON" if include_board else "OFF"}',
+        ]
+        if rodakos_board is not None:
+            cmd.append(f'-DRODAKOS_BOARD={rodakos_board}')
+        cmd.extend(['-P', str(harness)])
+        result = subprocess.run(
+            cmd,
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            timeout=30,
+        )
+        if not expect_success:
+            self.assertNotEqual(result.returncode, 0)
+            return result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return [line.split('|', 2) for line in report.read_text(encoding='utf-8').splitlines()]
 
+    def find_powershell(self):
+        return shutil.which('pwsh') or shutil.which('powershell')
+
     def normalize_paths(self):
-        pwsh = shutil.which('pwsh')
-        if pwsh is None:
-            self.skipTest('路径集成测试需要 PowerShell 7 (pwsh)')
+        shell = self.find_powershell()
+        if shell is None:
+            self.skipTest('路径集成测试需要 PowerShell (pwsh 或 powershell)')
         script = self.root / 'fix_gen_paths.ps1'
         shutil.copyfile(REPO_ROOT / 'fix_gen_paths.ps1', script)
-        result = subprocess.run([
-            pwsh, '-NoLogo', '-NoProfile', '-NonInteractive', '-File', str(script)
-        ], cwd=self.root, capture_output=True, text=True, encoding='utf-8', timeout=30)
+        args = [shell, '-NoLogo', '-NoProfile', '-NonInteractive']
+        if Path(shell).stem.lower() == 'powershell':
+            args.extend(['-ExecutionPolicy', 'Bypass'])
+        args.extend(['-File', str(script)])
+        result = subprocess.run(
+            args,
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=30,
+        )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def portable_snapshot(self):
-        return {name: (self.generated / name).read_bytes()
-                for name in ('CMakeLists.txt', 'idf_component.yml')}
+        return {
+            name: (self.generated / name).read_bytes()
+            for name in ('CMakeLists.txt', 'idf_component.yml')
+        }
 
     def test_bigsmart_setup_has_one_source_owner_and_generated_tables_remain(self):
         self.generate()
@@ -129,14 +234,36 @@ include("${COMPONENT_DIR}/CMakeLists.txt")
         table.write_text('const int fixture_generated_table = 1;\n', encoding='utf-8')
         registrations = self.evaluate_sources()
         setup = (self.board / 'setup_device.c').resolve()
-        self.assertEqual([
-            owner for kind, owner, value in registrations
-            if kind == 'source' and Path(value).resolve() == setup
-        ], [BOARD_COMPONENT])
-        self.assertEqual([
-            owner for kind, owner, value in registrations
-            if kind == 'source' and Path(value).resolve() == table.resolve()
-        ], ['gen_bmgr_codes'])
+        self.assertEqual(
+            [
+                owner
+                for kind, owner, value in registrations
+                if kind == 'source' and Path(value).resolve() == setup
+            ],
+            [BOARD_COMPONENT],
+        )
+        self.assertEqual(
+            [
+                owner
+                for kind, owner, value in registrations
+                if kind == 'source' and Path(value).resolve() == table.resolve()
+            ],
+            ['gen_bmgr_codes'],
+        )
+        bigsmart_requires = [
+            value
+            for kind, owner, value in registrations
+            if kind == 'requires' and owner == BOARD_COMPONENT
+        ]
+        self.assertEqual(
+            bigsmart_requires,
+            [
+                'esp_board_manager',
+                'esp_io_expander_pca9557',
+                'esp_lcd',
+                'esp_lcd_touch_gt911',
+            ],
+        )
         self.assertIn(['requires', 'gen_bmgr_codes', BOARD_COMPONENT], registrations)
         self.assertIn(['requires', 'gen_bmgr_codes', 'esp_board_manager'], registrations)
         for kind, _, value in registrations:
@@ -157,10 +284,14 @@ include("${COMPONENT_DIR}/CMakeLists.txt")
         source.write_text('void fixture_board_setup(void) {}\n', encoding='utf-8')
         self.generate(board, 'fixture_board')
         registrations = self.evaluate_sources(include_board=False)
-        self.assertEqual([
-            owner for kind, owner, value in registrations
-            if kind == 'source' and Path(value).resolve() == source.resolve()
-        ], ['gen_bmgr_codes'])
+        self.assertEqual(
+            [
+                owner
+                for kind, owner, value in registrations
+                if kind == 'source' and Path(value).resolve() == source.resolve()
+            ],
+            ['gen_bmgr_codes'],
+        )
 
     def test_generated_paths_resolve_after_normalization_and_remain_idempotent(self):
         self.generate()
@@ -183,6 +314,353 @@ include("${COMPONENT_DIR}/CMakeLists.txt")
         self.generate()
         self.normalize_paths()
         self.assertEqual(first, self.portable_snapshot())
+
+    def test_all_headless_boards_parse_and_generate_expected_hardware_tables(self):
+        for board_name, expected in HEADLESS_BOARDS.items():
+            with self.subTest(board=board_name):
+                bdir = self.board_dir(board_name)
+                self.assertTrue((bdir / 'board_info.yaml').is_file())
+                self.assertTrue((bdir / 'board_peripherals.yaml').is_file())
+                self.assertTrue((bdir / 'board_devices.yaml').is_file())
+                self.assertTrue((bdir / 'sdkconfig.defaults.board').is_file())
+
+                self.generate(board=bdir, selected_board=board_name, full_parse=True)
+
+                info_c = (self.generated / 'gen_board_info.c').read_text(encoding='utf-8')
+                periph_c = (self.generated / 'gen_board_periph_config.c').read_text(encoding='utf-8')
+                device_c = (self.generated / 'gen_board_device_config.c').read_text(encoding='utf-8')
+                defaults_txt = (self.generated / 'board_manager.defaults').read_text(encoding='utf-8')
+
+                self.assertIn(f'.name = "{board_name}"', info_c)
+                self.assertIn(f'.chip = "{expected["chip"]}"', info_c)
+                self.assertIn(f'CONFIG_IDF_TARGET="{expected["chip"]}"', defaults_txt)
+                self.assertIn(f'CONFIG_ESP_BOARD_{board_name.upper()}=y', defaults_txt)
+                self.assertIn('CONFIG_ESP_BOARD_PERIPH_I2C_SUPPORT=y', defaults_txt)
+                self.assertIn('CONFIG_ESP_BOARD_PERIPH_GPIO_SUPPORT=y', defaults_txt)
+                self.assertIn('CONFIG_ESP_BOARD_DEV_BUTTON_SUPPORT=y', defaults_txt)
+                self.assertIn('CONFIG_ESP_BOARD_DEV_BUTTON_SUB_GPIO_SUPPORT=y', defaults_txt)
+                self.assertIn('CONFIG_ESP_BOARD_DEV_LED_STRIP_SUPPORT=y', defaults_txt)
+                self.assertIn('CONFIG_ESP_BOARD_DEV_LED_STRIP_SUB_RMT_SUPPORT=y', defaults_txt)
+
+                self.assertIn('.i2c_port = I2C_NUM_0', periph_c)
+                self.assertIn(f'.sda_io_num = {expected["i2c_sda"]},', periph_c)
+                self.assertIn(f'.scl_io_num = {expected["i2c_scl"]},', periph_c)
+                self.assertIn('.enable_internal_pullup = true', periph_c)
+                self.assertIn(f'.pin_bit_mask = BIT64({expected["boot_gpio"]}),', periph_c)
+
+                self.assertIn('.name = "boot_button"', device_c)
+                self.assertIn('.long_press_time = 5000,', device_c)
+                self.assertIn('.short_press_time = 300,', device_c)
+                self.assertIn('.active_level = 0,', device_c)
+                self.assertIn('.single_click = 1,', device_c)
+                self.assertIn('.double_click = 1,', device_c)
+                self.assertIn('.long_press_start = 1,', device_c)
+
+                self.assertIn('.name = "rgb_light"', device_c)
+                self.assertIn('.chip = "ws2812"', device_c)
+                self.assertIn('.sub_type = "rmt"', device_c)
+                self.assertIn(f'.strip_gpio_num = {expected["rgb_gpio"]},', device_c)
+                self.assertIn('.max_leds = 1,', device_c)
+                self.assertIn('.color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB,', device_c)
+                self.assertIn('.id = "board_rgb"', device_c)
+                self.assertIn('.title = "Board RGB"', device_c)
+
+                if expected['forbidden_gpios']:
+                    used_gpios = {
+                        expected['boot_gpio'],
+                        expected['rgb_gpio'],
+                        expected['i2c_sda'],
+                        expected['i2c_scl'],
+                    }
+                    self.assertTrue(used_gpios.isdisjoint(expected['forbidden_gpios']))
+
+        s3_overlay = self.board_dir('rymcu_esp32s3_devkitc_1') / 'sdkconfig.psram.overlay'
+        self.assertTrue(s3_overlay.is_file())
+        self.assertIn('CONFIG_SPIRAM=y', s3_overlay.read_text(encoding='utf-8'))
+        s3_base = (self.board_dir('rymcu_esp32s3_devkitc_1') / 'sdkconfig.defaults.board').read_text(
+            encoding='utf-8'
+        )
+        self.assertIn('# CONFIG_SPIRAM is not set', s3_base)
+
+    def test_hal_boards_cmake_selection_and_selected_board_persistence(self):
+        build_dir = self.root / 'build'
+        build_dir.mkdir(exist_ok=True)
+        selected_cmake = build_dir / 'rodakos_selected_board.cmake'
+
+        for board_name in HEADLESS_BOARDS:
+            with self.subTest(board=board_name):
+                self.generate(selected_board=board_name, full_parse=True)
+                selected_cmake.write_text(
+                    f'set(RODAKOS_BOARD "{board_name}" CACHE STRING "Selected RodakOS board" FORCE)\n',
+                    encoding='utf-8',
+                )
+                registrations = self.evaluate_sources(include_board=True, rodakos_board=None)
+                requires = [
+                    value
+                    for kind, owner, value in registrations
+                    if kind == 'requires' and owner == BOARD_COMPONENT
+                ]
+                self.assertEqual(requires, ['esp_board_manager', 'driver'])
+                includes = [
+                    Path(value).resolve()
+                    for kind, owner, value in registrations
+                    if kind == 'include' and owner == BOARD_COMPONENT
+                ]
+                self.assertEqual(includes, [self.board_dir(board_name).resolve()])
+
+                if self.find_powershell() is not None:
+                    self.normalize_paths()
+                    normalized_cmake = (self.generated / 'CMakeLists.txt').read_text(encoding='utf-8')
+                    self.assertNotIn(str(self.root), normalized_cmake)
+                    self.assertNotIn(self.root.as_posix(), normalized_cmake)
+                    self.assertRegex(normalized_cmake, r'(?m)^\s*SRC_DIRS\s+"\."\s*$')
+
+        error_output = self.evaluate_sources(
+            include_board=True,
+            rodakos_board='unknown_board',
+            expect_success=False,
+        )
+        self.assertIn("Unsupported RODAKOS_BOARD 'unknown_board'", error_output)
+
+    def test_partitions_4m_ab_and_headless_defaults_invariants(self):
+        partitions_4m = (REPO_ROOT / 'partitions_4m_ab.csv').read_text(encoding='utf-8')
+        entries = []
+        for raw_line in partitions_4m.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith('#'):
+                continue
+            parts = [part.strip() for part in line.split(',')]
+            self.assertGreaterEqual(len(parts), 5, line)
+            name, ptype, subtype, offset_str, size_str = parts[:5]
+            self.assertRegex(offset_str, r'^0x[0-9a-fA-F]+$')
+            self.assertRegex(size_str, r'^0x[0-9a-fA-F]+$')
+            offset = int(offset_str, 16)
+            size = int(size_str, 16)
+            self.assertGreater(size, 0)
+            self.assertEqual(offset % 0x1000, 0, name)
+            self.assertEqual(size % 0x1000, 0, name)
+            if ptype == 'app':
+                self.assertEqual(offset % 0x10000, 0, name)
+            entries.append((name, ptype, subtype, offset, size))
+
+        by_name = {entry[0]: entry for entry in entries}
+        self.assertEqual(
+            list(by_name.keys()),
+            ['nvs', 'otadata', 'phy_init', 'ota_0', 'ota_1', 'coredump'],
+        )
+        self.assertEqual(by_name['ota_0'][3:], (0x20000, 0x1D0000))
+        self.assertEqual(by_name['ota_1'][3:], (0x1F0000, 0x1D0000))
+        self.assertEqual(by_name['coredump'][3:], (0x3C0000, 0x10000))
+
+        previous_end = 0
+        for name, _, _, offset, size in entries:
+            self.assertGreaterEqual(offset, previous_end, name)
+            previous_end = offset + size
+        self.assertLessEqual(previous_end, 0x400000)
+
+        headless_defaults = (REPO_ROOT / 'sdkconfig.defaults.headless').read_text(encoding='utf-8')
+        required_lines = (
+            'CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y',
+            'CONFIG_PARTITION_TABLE_CUSTOM=y',
+            'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_4m_ab.csv"',
+            'CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y',
+            '# CONFIG_SPIRAM is not set',
+            'CONFIG_BT_ENABLED=n',
+            'CONFIG_ESP_WIFI_IRAM_OPT=n',
+            'CONFIG_ESP_WIFI_RX_IRAM_OPT=n',
+            'CONFIG_COMPILER_CXX_EXCEPTIONS=y',
+            'CONFIG_COMPILER_CXX_RTTI=y',
+            'CONFIG_MBEDTLS_THREADING_C=y',
+            'CONFIG_MBEDTLS_THREADING_PTHREAD=y',
+            'CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC=y',
+            'CONFIG_MQTT_REPORT_DELETED_MESSAGES=y',
+            'CONFIG_LWIP_IPV6=y',
+            'CONFIG_MDNS_TASK_CREATE_FROM_INTERNAL=y',
+            'CONFIG_MDNS_MEMORY_ALLOC_INTERNAL=y',
+        )
+        for expected_line in required_lines:
+            self.assertIn(expected_line, headless_defaults)
+        self.assertIsNone(re.search(r'(?m)^CONFIG_SPIRAM=y\s*$', headless_defaults))
+
+        bigsmart_defaults = (REPO_ROOT / 'sdkconfig.defaults').read_text(encoding='utf-8')
+        self.assertIn('CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y', bigsmart_defaults)
+        self.assertIn('CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_16m.csv"', bigsmart_defaults)
+        self.assertIn('CONFIG_SPIRAM=y', bigsmart_defaults)
+
+    def test_root_cmakelists_conditional_overlays_and_board_pinning(self):
+        cmake = shutil.which('cmake')
+        if cmake is None:
+            self.skipTest('需要 cmake 以脚本模式验证根 CMakeLists.txt')
+
+        shutil.copyfile(REPO_ROOT / 'CMakeLists.txt', self.root / 'CMakeLists.txt')
+        shutil.copyfile(REPO_ROOT / 'sdkconfig.defaults', self.root / 'sdkconfig.defaults')
+        shutil.copyfile(REPO_ROOT / 'sdkconfig.defaults.headless', self.root / 'sdkconfig.defaults.headless')
+
+        fake_idf = self.root / 'fake_idf'
+        (fake_idf / 'tools' / 'cmake').mkdir(parents=True)
+        (fake_idf / 'tools' / 'cmake' / 'project.cmake').write_text(
+            r'''
+set(PROJECT_DIR "${CMAKE_CURRENT_LIST_DIR}")
+function(idf_build_set_property prop val)
+    file(APPEND "${REPORT}" "build_prop|${prop}|${val}\n")
+endfunction()
+macro(project name)
+    file(APPEND "${REPORT}" "project|${name}|${RODAKOS_BOARD}|${IDF_TARGET}|${SDKCONFIG_DEFAULTS}\n")
+endmacro()
+function(idf_build_get_property out_var prop)
+    if(prop STREQUAL "PYTHON")
+        set(${out_var} "python3" PARENT_SCOPE)
+    elseif(prop STREQUAL "BUILD_COMPONENTS")
+        set(${out_var} "${FAKE_BUILD_COMPONENTS}" PARENT_SCOPE)
+    endif()
+endfunction()
+function(idf_component_get_property out_var comp prop)
+    set(${out_var} "${comp}_${prop}" PARENT_SCOPE)
+endfunction()
+function(target_compile_definitions target scope def)
+    file(APPEND "${REPORT}" "compile_def|${target}|${def}\n")
+endfunction()
+''',
+            encoding='utf-8',
+        )
+
+        cmake_dir = self.root / 'cmake'
+        cmake_dir.mkdir()
+        overlay_files = (
+            'codec_volume_patch.cmake',
+            'mqtt_event_patch.cmake',
+            'websocket_redirect_patch.cmake',
+            'lodepng_patch.cmake',
+            'cjson_patch.cmake',
+            'screen_jpeg_allocator.cmake',
+            'camera_teardown_patch.cmake',
+            'camera_teardown_diagnostics.cmake',
+            'dvp_deinit_patch.cmake',
+            'dvp_rcc_patch.cmake',
+            'aes_dma_cleanup_patch.cmake',
+        )
+        for name in overlay_files:
+            extra = ''
+            if name == 'lodepng_patch.cmake':
+                extra = (
+                    'function(rodak_apply_lodepng_patch target dir root py)\n'
+                    '    file(APPEND "${REPORT}" "apply|lodepng|${target}\n")\n'
+                    'endfunction()\n'
+                )
+            elif name == 'cjson_patch.cmake':
+                extra = (
+                    'function(rodak_apply_cjson_patch target dir root py)\n'
+                    '    file(APPEND "${REPORT}" "apply|cjson|${target}\n")\n'
+                    'endfunction()\n'
+                )
+            (cmake_dir / name).write_text(
+                f'file(APPEND "${{REPORT}}" "overlay|{name}\\n")\n{extra}',
+                encoding='utf-8',
+            )
+
+        runner = self.root / 'run_root_cmake.cmake'
+        runner.write_text(
+            r'''
+file(WRITE "${REPORT}" "")
+set(CMAKE_BINARY_DIR "${PROJECT_ROOT}/build")
+include("${PROJECT_ROOT}/CMakeLists.txt")
+''',
+            encoding='utf-8',
+        )
+        report = self.root / 'root_report.txt'
+        env = os.environ.copy()
+        env['IDF_PATH'] = fake_idf.as_posix()
+
+        def run_case(build_components):
+            result = subprocess.run(
+                [
+                    cmake,
+                    f'-DPROJECT_ROOT={self.root.as_posix()}',
+                    f'-DREPORT={report.as_posix()}',
+                    f'-DFAKE_BUILD_COMPONENTS={build_components}',
+                    '-P',
+                    str(runner),
+                ],
+                cwd=self.root,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return report.read_text(encoding='utf-8').splitlines()
+
+        # 1. Default (no rodakos_selected_board.cmake): BigSmart preserves all overlays.
+        bigsmart_lines = run_case('espressif__mqtt,espressif__cjson,lvgl__lvgl')
+        bigsmart_overlays = [line.split('|')[1] for line in bigsmart_lines if line.startswith('overlay|')]
+        self.assertEqual(bigsmart_overlays, list(overlay_files))
+        self.assertIn('apply|lodepng|lvgl__lvgl_COMPONENT_LIB', bigsmart_lines)
+        self.assertIn('apply|cjson|espressif__cjson_COMPONENT_LIB', bigsmart_lines)
+
+        # 2. Headless boards via build/rodakos_selected_board.cmake (with and without websocket).
+        build_dir = self.root / 'build'
+        build_dir.mkdir(exist_ok=True)
+        self.generated.mkdir(parents=True, exist_ok=True)
+        (self.generated / 'board_manager.defaults').write_text('# fixture\n', encoding='utf-8')
+
+        for board_name, meta in HEADLESS_BOARDS.items():
+            (build_dir / 'rodakos_selected_board.cmake').write_text(
+                f'set(RODAKOS_BOARD "{board_name}" CACHE STRING "" FORCE)\n'
+                f'set(IDF_TARGET "{meta["chip"]}" CACHE STRING "" FORCE)\n'
+                'set(RODAKOS_SELECTED_SDKCONFIG_DEFAULTS\n'
+                f'    "{self.root.as_posix()}/sdkconfig.defaults.headless"\n'
+                f'    "{self.board_dir(board_name).as_posix()}/sdkconfig.defaults.board"\n'
+                ')\n',
+                encoding='utf-8',
+            )
+            with_ws = run_case('espressif__mqtt;espressif__cjson;espressif__esp_websocket_client')
+            self.assertEqual(
+                [line.split('|')[1] for line in with_ws if line.startswith('overlay|')],
+                ['mqtt_event_patch.cmake', 'websocket_redirect_patch.cmake', 'cjson_patch.cmake'],
+            )
+            self.assertIn('apply|cjson|espressif__cjson_COMPONENT_LIB', with_ws)
+            self.assertNotIn('apply|lodepng|lvgl__lvgl_COMPONENT_LIB', with_ws)
+            project_line = next(line for line in with_ws if line.startswith('project|'))
+            self.assertIn(f'|{board_name}|{meta["chip"]}|', project_line)
+            self.assertIn('board_manager.defaults', project_line)
+            self.assertIn('sdkconfig.defaults.headless', project_line)
+            self.assertNotIn(f'{self.root.as_posix()}/sdkconfig.defaults;', project_line)
+
+            without_ws = run_case('espressif__mqtt;espressif__cjson')
+            self.assertEqual(
+                [line.split('|')[1] for line in without_ws if line.startswith('overlay|')],
+                ['mqtt_event_patch.cmake', 'cjson_patch.cmake'],
+            )
+
+    def test_generate_board_config_script_validation_logic(self):
+        shell = self.find_powershell()
+        if shell is None:
+            self.skipTest('脚本参数校验测试需要 PowerShell (pwsh 或 powershell)')
+        script = REPO_ROOT / 'generate_board_config.ps1'
+
+        def invoke_ps(extra_args):
+            cmd = [shell, '-NoLogo', '-NoProfile', '-NonInteractive']
+            if Path(shell).stem.lower() == 'powershell':
+                cmd.extend(['-ExecutionPolicy', 'Bypass'])
+            cmd.extend(['-File', str(script), *extra_args])
+            return subprocess.run(
+                cmd,
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                timeout=30,
+            )
+
+        for board_name in ALL_BOARDS:
+            res = invoke_ps(['-Board', board_name, '-ValidateOnly'])
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn(f"Validated board '{board_name}'", res.stdout)
+
+        bad = invoke_ps(['-Board', 'invalid_board'])
+        self.assertNotEqual(bad.returncode, 0)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,5 @@
+board: rymcu_esp32_devkitc
+chip: esp32
+version: 1.0.0
+description: "RYMCU RY-ESP32-DevKitC Development Board"
+manufacturer: "RYMCU"

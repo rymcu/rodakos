@@ -1,0 +1,5 @@
+board: rymcu_esp32c3_devkitm_1
+chip: esp32c3
+version: 1.0.0
+description: "RYMCU RY-ESP32-C3-DevKitM-1 Development Board"
+manufacturer: "RYMCU"
