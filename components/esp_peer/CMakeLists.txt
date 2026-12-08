@@ -1,3 +1,33 @@
+if(NOT DEFINED RODAKOS_BOARD OR RODAKOS_BOARD STREQUAL "")
+    set(rodakos_selected_board_candidates "")
+    if(DEFINED BUILD_DIR AND NOT BUILD_DIR STREQUAL "")
+        list(APPEND rodakos_selected_board_candidates "${BUILD_DIR}/rodakos_selected_board.cmake")
+    endif()
+    if(DEFINED CMAKE_BINARY_DIR AND NOT CMAKE_BINARY_DIR STREQUAL "")
+        list(APPEND rodakos_selected_board_candidates "${CMAKE_BINARY_DIR}/rodakos_selected_board.cmake")
+    endif()
+    list(APPEND rodakos_selected_board_candidates
+        "${CMAKE_CURRENT_LIST_DIR}/../../build/rodakos_selected_board.cmake")
+    foreach(rodakos_selected_board_file IN LISTS rodakos_selected_board_candidates)
+        if(EXISTS "${rodakos_selected_board_file}")
+            include("${rodakos_selected_board_file}")
+            break()
+        endif()
+    endforeach()
+endif()
+
+if(DEFINED RODAKOS_BOARD AND NOT RODAKOS_BOARD STREQUAL "")
+    set(rodakos_board "${RODAKOS_BOARD}")
+else()
+    set(rodakos_board "rymcu_bigsmart")
+endif()
+
+if(NOT rodakos_board STREQUAL "rymcu_bigsmart" OR
+   NOT EXISTS "${CMAKE_CURRENT_LIST_DIR}/libs/${IDF_TARGET}/libpeer_default.a")
+    idf_component_register()
+    return()
+endif()
+
 idf_build_get_property(idf_ver_major IDF_VERSION_MAJOR)
 
 set(COMPONENT_SRCS src/esp_peer.c src/media_lib_weak.c)

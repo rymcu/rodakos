@@ -9,13 +9,17 @@
 #endif
 
 #if defined(ESP_PLATFORM)
+#if __has_include(<esp_attr.h>)
 #include <esp_attr.h>
+#endif
+#include <esp_heap_caps.h>
+#elif defined(heap_caps_calloc)
 #include <esp_heap_caps.h>
 #endif
 
 #if defined(CONFIG_SPIRAM) && CONFIG_SPIRAM
 #define RODAK_HAS_SPIRAM 1
-#if defined(ESP_PLATFORM) || defined(EXT_RAM_BSS_ATTR)
+#if defined(EXT_RAM_BSS_ATTR)
 #define RODAK_EXT_BSS EXT_RAM_BSS_ATTR
 #else
 #define RODAK_EXT_BSS
@@ -39,7 +43,7 @@ constexpr uint32_t SelectRodakPreferPsramCaps(bool spiram_available,
     return spiram_available ? spiram_caps : fallback_caps;
 }
 
-#if defined(ESP_PLATFORM)
+#if defined(ESP_PLATFORM) && defined(IDF_VER)
 
 inline bool RodakHasPsram() {
 #if RODAK_HAS_SPIRAM
@@ -89,11 +93,51 @@ inline void RodakFree(void* ptr) {
     heap_caps_free(ptr);
 }
 
+#elif defined(heap_caps_calloc)
+
+inline bool RodakHasPsram() {
+    return true;
+}
+
+inline uint32_t RodakTaskStackCaps() {
+    return MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+}
+
+inline void* RodakMallocPreferPsram(size_t size) {
+    if (size == 0) {
+        return nullptr;
+    }
+    return heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
+inline void* RodakCallocPreferPsram(size_t n, size_t size) {
+    if (n == 0 || size == 0 || size > (SIZE_MAX / n)) {
+        return nullptr;
+    }
+    return heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
+inline void RodakFree(void* ptr) {
+    heap_caps_free(ptr);
+}
+
 #else
 
 inline bool RodakHasPsram() {
+#if defined(ESP_PLATFORM)
+    return true;
+#else
     return RODAK_HAS_SPIRAM != 0;
+#endif
 }
+
+#if defined(MALLOC_CAP_SPIRAM) && defined(MALLOC_CAP_INTERNAL) && defined(MALLOC_CAP_8BIT)
+inline uint32_t RodakTaskStackCaps() {
+    return SelectRodakPreferPsramCaps(RodakHasPsram(),
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+#endif
 
 inline void* RodakMallocPreferPsram(size_t size) {
     if (size == 0) {

@@ -35,6 +35,18 @@ def scalar(text: str, key: str, indent: int) -> str:
     return matches[0].strip().strip("\"'")
 
 
+def manifest_dependency_version(text: str, key: str, indent: int) -> str:
+    direct = re.findall(rf"(?m)^{' ' * indent}{re.escape(key)}: ([^\n]+)$", text)
+    if len(direct) == 1:
+        return direct[0].strip().strip("\"'")
+    blocks = re.findall(
+        rf"(?m)^{' ' * indent}{re.escape(key)}:\n((?:{' ' * (indent + 2)}[^\n]*\n)+)",
+        text,
+    )
+    require(len(blocks) == 1, f"Expected exactly one {key} at indentation {indent}")
+    return scalar(blocks[0], "version", indent + 2)
+
+
 def replace_checked(source: bytes, before: bytes, after: bytes, count: int = 1) -> bytes:
     require(source.count(before) == count, "Reviewed codec patch boundary changed")
     return source.replace(before, after)
@@ -229,7 +241,8 @@ def prepare(component_dir: Path, lock_file: Path, project_manifest: Path, output
     name = provenance["component"]
     version = provenance["version"]
     manifest = read_lf(project_manifest).decode("utf-8")
-    require(scalar(manifest, name, 2) == version, "Project codec version differs from reviewed pin")
+    require(manifest_dependency_version(manifest, name, 2) == version,
+            "Project codec version differs from reviewed pin")
 
     lock = read_lf(lock_file).decode("utf-8")
     blocks = re.findall(rf"(?m)^  {re.escape(name)}:\n((?:    [^\n]*\n)+)", lock)

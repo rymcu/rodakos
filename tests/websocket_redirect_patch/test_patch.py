@@ -91,7 +91,7 @@ class WebSocketPatchTests(unittest.TestCase):
 
     def test_rejects_changed_project_pin(self):
         self.manifest.write_text(self.manifest.read_text().replace(
-            'espressif/esp_websocket_client: "1.8.0"', 'espressif/esp_websocket_client: "1.9.0"'))
+            'version: "1.8.0"', 'version: "1.9.0"', 1))
         with self.assertRaisesRegex(ValueError, "reviewed pin"):
             self.prepare()
 

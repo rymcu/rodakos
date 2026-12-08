@@ -119,7 +119,7 @@ class CodecPatchTests(unittest.TestCase):
         self.assert_refused()
 
     def test_project_version_drift_is_rejected(self):
-        self.replace(self.manifest, 'esp_codec_dev: "1.5.7"', 'esp_codec_dev: "1.5.8"')
+        self.replace(self.manifest, 'version: "1.5.7"', 'version: "1.5.8"')
         self.assert_refused()
 
     def test_locked_version_drift_is_rejected(self):

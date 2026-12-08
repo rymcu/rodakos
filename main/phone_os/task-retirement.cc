@@ -1,4 +1,5 @@
 #include "task-retirement.h"
+#include "phone_os/rodakos_platform.h"
 
 #include <cstdlib>
 #include <limits>
@@ -59,8 +60,8 @@ bool EnsureRecords() {
             vTaskDelay(1);
             continue;
         }
-        auto* allocated = static_cast<Record*>(heap_caps_calloc(
-            kTaskRetirementSlots, sizeof(Record), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        auto* allocated = static_cast<Record*>(
+            rodakos::RodakCallocPreferPsram(kTaskRetirementSlots, sizeof(Record)));
         if (allocated != nullptr) {
             for (uint32_t slot = 0; slot < kTaskRetirementSlots; ++slot) {
                 new (&allocated[slot]) Record{};

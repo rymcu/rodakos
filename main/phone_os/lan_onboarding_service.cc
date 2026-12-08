@@ -1,5 +1,7 @@
 #include "phone_os/lan_onboarding_service.h"
 
+#include "phone_os/board_identity.h"
+#include "phone_os/rodakos_platform.h"
 #include "phone_os/trust_setup_protocol.h"
 #include "phone_os/trust_setup_transport.h"
 
@@ -79,6 +81,9 @@ LanOnboardingService::~LanOnboardingService() {
     cancel_generation_.fetch_add(1);
     retirement_owner_.Close();
     retirement_owner_.Drain();
+    while (busy_.load()) {
+        vTaskDelay(1);
+    }
 }
 
 bool LanOnboardingService::Available() {
@@ -148,20 +153,35 @@ bool LanOnboardingService::StartJob(Job job, const DiscoveredRodakServer& server
         if (job == Job::kConnect) snapshot_.server_name = server.display_name;
         ++snapshot_.revision;
     }
-    retirement_ = ReserveTaskRetirement(retirement_owner_, TaskBody, this);
+    if (RodakHasPsram()) {
+        retirement_ = ReserveTaskRetirement(retirement_owner_, TaskBody, this);
+        TaskHandle_t handle = nullptr;
+        const BaseType_t created = !retirement_ ? pdFAIL
+            : xTaskCreateWithCaps(TaskRetirementEntry, "lan_onboard", kTaskStackBytes,
+                                  TaskRetirementContext(retirement_), 4, &handle,
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (created != pdPASS) {
+            if (retirement_) CancelTaskRetirement(retirement_);
+            retirement_.Reset();
+            busy_.store(false);
+            Publish(LanOnboardingPhase::kFailed, "设备内存不足，请稍后重试");
+            return false;
+        }
+        PublishTaskRetirement(retirement_, handle);
+        return true;
+    }
     TaskHandle_t handle = nullptr;
-    const BaseType_t created = !retirement_ ? pdFAIL
-        : xTaskCreateWithCaps(TaskRetirementEntry, "lan_onboard", kTaskStackBytes,
-                              TaskRetirementContext(retirement_), 4, &handle,
-                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const BaseType_t created = xTaskCreate(
+        [](void* arg) {
+            TaskBody(arg);
+            vTaskDelete(nullptr);
+        },
+        "lan_onboard", kTaskStackBytes, this, 4, &handle);
     if (created != pdPASS) {
-        if (retirement_) CancelTaskRetirement(retirement_);
-        retirement_.Reset();
         busy_.store(false);
         Publish(LanOnboardingPhase::kFailed, "设备内存不足，请稍后重试");
         return false;
     }
-    PublishTaskRetirement(retirement_, handle);
     return true;
 }
 
@@ -280,24 +300,25 @@ void LanOnboardingService::RunConnect(const DiscoveredRodakServer& server) {
     }
     if (Cancelled()) return;
 
+    const BoardIdentity board_identity = CurrentBoardIdentity();
     cJSON* request = cJSON_CreateObject();
     cJSON_AddStringToObject(request, "protocol", kRodakAiotProtocol);
     cJSON_AddNumberToObject(request, "protocolVersion", kRodakAiotProtocolVersion);
-    cJSON_AddStringToObject(request, "productKey", kRodakBigSmartProductKey);
+    cJSON_AddStringToObject(request, "productKey", board_identity.product_key);
     cJSON_AddStringToObject(request, "deviceKey", device_key.c_str());
-    cJSON_AddStringToObject(request, "deviceName", "RodakOS RYMCU BigSmart");
+    cJSON_AddStringToObject(request, "deviceName", board_identity.device_name);
     cJSON_AddStringToObject(request, "clientId", client_id.c_str());
-    // Rodak 据 application/board 认定这是 RodakOS BigSmart，与现有绑定申请一致
+    // Rodak 据 application/board 认定当前 RodakOS 设备身份，与现有绑定申请一致
     const esp_app_desc_t* app_desc = esp_app_get_description();
     const char* firmware_version = app_desc != nullptr ? app_desc->version : "unknown";
     cJSON_AddStringToObject(request, "firmwareVersion", firmware_version);
-    cJSON_AddStringToObject(request, "hardwareVersion", "rymcu_bigsmart");
+    cJSON_AddStringToObject(request, "hardwareVersion", board_identity.hardware_version);
     cJSON* application = cJSON_AddObjectToObject(request, "application");
     cJSON_AddStringToObject(application, "name", "rodakos");
     cJSON_AddStringToObject(application, "version", firmware_version);
     cJSON* board = cJSON_AddObjectToObject(request, "board");
-    cJSON_AddStringToObject(board, "type", "rymcu_bigsmart");
-    cJSON_AddStringToObject(board, "productKey", kRodakBigSmartProductKey);
+    cJSON_AddStringToObject(board, "type", board_identity.board_type);
+    cJSON_AddStringToObject(board, "productKey", board_identity.product_key);
     cJSON* trust_setup = cJSON_Parse(session->RequestObjectJson().c_str());
     cJSON_AddItemToObject(request, "trustSetup", trust_setup);
     char* printed = cJSON_PrintUnformatted(request);

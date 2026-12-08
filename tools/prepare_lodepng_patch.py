@@ -33,7 +33,15 @@ def prepare(component, lock, manifest, output):
     component, output = component.resolve(), output.resolve()
     require(component != output and component not in output.parents, "Output must be outside managed sources")
     provenance = json.loads((PATCH / "provenance.json").read_text())
-    require(re.search(r'(?m)^  lvgl/lvgl: ["\']?9\.3\.0["\']?$', read(manifest).decode()), "Unreviewed LVGL project version")
+    manifest_text = read(manifest).decode()
+    require(
+        re.search(r'(?m)^  lvgl/lvgl: ["\']?9\.3\.0["\']?$', manifest_text)
+        or re.search(
+            r'(?m)^  lvgl/lvgl:\n(?:    [^\n]*\n)*?    version: ["\']?9\.3\.0["\']?$',
+            manifest_text,
+        ),
+        "Unreviewed LVGL project version",
+    )
     blocks = re.findall(r"(?m)^  lvgl/lvgl:\n((?:    [^\n]*\n)+)", read(lock).decode())
     require(len(blocks) == 1, "LVGL lock entry missing or ambiguous")
     for expected in ["    version: 9.3.0", "    component_hash: " + provenance["component_hash"],

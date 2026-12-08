@@ -11,4 +11,7 @@ tags:
    - "P2P"
 
 dependencies:
-  espressif/esp_libsrtp: "^1.0.0"
+  espressif/esp_libsrtp:
+    version: "^1.0.0"
+    rules:
+      - if: "target == esp32s3"

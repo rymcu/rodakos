@@ -1,8 +1,10 @@
 #include "phone_os/mqtt_stream_handler.h"
 
 #include "phone_os/mqtt_shadow_effects_handler.h"
+#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
 #include "phone_os/webrtc_camera_service.h"
 #include "phone_os/webrtc_display_service.h"
+#endif
 
 #include <cJSON.h>
 #include <esp_log.h>
@@ -32,6 +34,7 @@ bool HasCommandJsonNul(const std::string& json) {
     return false;
 }
 
+#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
 std::string EncodeJson(cJSON* root) {
     char* text = cJSON_PrintUnformatted(root);
     if (text == nullptr) {
@@ -105,6 +108,7 @@ std::vector<uint8_t> DecodeBase64(const char* data) {
     decoded.resize(output_size);
     return decoded;
 }
+#endif
 }  // namespace
 
 MqttStreamHandler::Request MqttStreamHandler::ParseRequest(const std::string& command,
@@ -226,6 +230,7 @@ void MqttStreamHandler::CleanupRevokedStreamsLocked() {
         }
         if (lease == nullptr) continue;
         bool stop_completed = false;
+#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
         if (display) {
             if (web_rtc_display_service_ != nullptr) {
                 web_rtc_display_service_->Stop();
@@ -235,6 +240,7 @@ void MqttStreamHandler::CleanupRevokedStreamsLocked() {
             web_rtc_camera_service_->Stop();
             stop_completed = true;
         }
+#endif
         std::lock_guard<std::mutex> lock(state_mutex_);
         auto& current = display ? display_lease_ : camera_lease_;
         if (current == lease) {
@@ -332,7 +338,9 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
     } else if (exact_stop && (stop_start_command.empty() ||
                stop_start_command.size() > MqttCommandLedger::kMaxCommandNoBytes)) {
         error_code = "invalid_start_command_no";
-    } else if (command == prefix + ".stream.start") {
+    }
+#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
+    else if (command == prefix + ".stream.start") {
         StreamLeasePtr lease;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -533,6 +541,7 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
             }
         }
     }
+#endif
     // A disconnect or terminal callback may have invalidated an admitted
     // operation. Finish its own peer before the next command can start one.
     CleanupRevokedStreamsLocked();

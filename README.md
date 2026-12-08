@@ -65,8 +65,13 @@ scripts reject other IDF versions. You do not need a global PowerShell profile.
 . .\activate_idf.ps1
 . .\activate_idf.ps1 -Version v6.0.2
 
-# First build, board changes, or after deleting generated board files
+# First build, board changes, or after deleting generated board files (default: rymcu_bigsmart)
 .\build_rodakos.ps1
+
+# Build headless AIoT firmware for rymcu/ESP32-Open 4 MB Direct A/B boards
+.\build_rodakos.ps1 -Board rymcu_esp32_devkitc
+.\build_rodakos.ps1 -Board rymcu_esp32c3_devkitm_1
+.\build_rodakos.ps1 -Board rymcu_esp32s3_devkitc_1
 
 # Daily incremental build of the ota_0 application
 idf.py build
@@ -164,8 +169,13 @@ Board configuration lives in `components/rodakos_hal_boards/boards/rymcu/rymcu_b
 - `setup_device.c`: board-specific initialization hooks (including the camera DVP_EN power reset).
 - `components/esp_io_expander_pca9557/`: the board's local IO-expander driver.
 
-BigSmart is the only supported board. Future ports belong under `boards/<vendor>/<board>/` with
-explicit build selection and validation. Board schematics are in `images/`. The open-source 3D
+BigSmart is the default full Phone OS board (`16 MB` flash, `partitions_16m.csv`, SD + Recovery
+OTA). Headless AIoT node builds for `rymcu/ESP32-Open` prototype boards (`rymcu_esp32_devkitc`,
+`rymcu_esp32c3_devkitm_1`, `rymcu_esp32s3_devkitc_1`) live alongside it under
+`components/rodakos_hal_boards/boards/rymcu/<board>/`, using `4 MB` Direct A/B flash
+(`partitions_4m_ab.csv`), UART0 (`CH343P`) / USB provisioning, WS2812 status RGB, and `AHT20` /
+`SHT3x` I2C temperature-humidity reporting; see [modular AIoT design](docs/modular-aiot-design.md).
+Board schematics are in `images/`. The open-source 3D
 parametric enclosure (`build123d`, STL/STEP, and assembly guide) lives in
 [BigSmart-Open (`enclosure/v6_parametric`)](https://github.com/rymcu/BigSmart-Open/tree/main/enclosure/v6_parametric).
 

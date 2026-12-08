@@ -1,3 +1,10 @@
+#if defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS
+#include "headless_runtime.h"
+
+extern "C" void app_main(void) {
+    (void)rodakos::RunHeadlessRodakOs();
+}
+#else
 #include "rodakos_adapters/backlight_adapter.h"
 #include "rodakos_adapters/wifi_adapter.h"
 #include "rodakos_adapters/wifi_config.h"
@@ -696,3 +703,4 @@ extern "C" void app_main(void) {
         }
     }
 }
+#endif

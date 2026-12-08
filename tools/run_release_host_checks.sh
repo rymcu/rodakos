@@ -99,7 +99,7 @@ for rodak_suite in app_model ui_shared_lvgl ota_security codec_volume cjson_patc
     file_path_lease web_file_upload file_directory audio_playback_service file_writer \
     recording_service camera_capture camera_teardown_diagnostics camera_teardown_patch camera_worker_lifecycle board_periph_lifecycle camera_device_lifecycle dvp_deinit dvp_rcc aes_dma_cleanup \
     photos_ui lunar_calendar \
-    display_service display_control_ack_service light_service appearance screen_jpeg_allocator lodepng_decode \
+    display_service display_control_ack_service light_service iot_sensor_kit appearance screen_jpeg_allocator lodepng_decode \
     task_retirement system_work_queue resource_arbiter; do
     rodak_target="$rodak_checks/asan-$rodak_suite"
     rodak_suite_options=()

@@ -75,7 +75,14 @@ def check_identity(repo, target, idf_version, sdkconfig=None):
         require(actual == expected, f"unreviewed bytes: {name}")
         hashes[name] = actual
     manifest = (Path(repo) / "main/idf_component.yml").read_text(encoding="utf-8")
-    require(re.search(r'espressif/esp_new_jpeg:\s*[\"\']0\.6\.1[\"\']', manifest), "project JPEG version drift")
+    require(
+        re.search(r'espressif/esp_new_jpeg:\s*["\']0\.6\.1["\']', manifest)
+        or re.search(
+            r'(?m)^  espressif/esp_new_jpeg:\n(?:    [^\n]*\n)*?    version:\s*["\']0\.6\.1["\']$',
+            manifest,
+        ),
+        "project JPEG version drift",
+    )
     lock = (Path(repo) / "dependencies.lock").read_text(encoding="utf-8")
     block = re.search(r"(?ms)^  espressif/esp_new_jpeg:\n(.*?)(?=^  \S|\Z)", lock)
     require(block and COMPONENT_HASH in block.group(1), "lock component identity drift")

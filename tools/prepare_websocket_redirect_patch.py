@@ -37,6 +37,18 @@ def scalar(text: str, key: str, indent: int) -> str:
     return matches[0].strip().strip("\"'")
 
 
+def manifest_dependency_version(text: str, key: str, indent: int) -> str:
+    direct = re.findall(rf"(?m)^{' ' * indent}{re.escape(key)}: ([^\n]+)$", text)
+    if len(direct) == 1:
+        return direct[0].strip().strip("\"'")
+    blocks = re.findall(
+        rf"(?m)^{' ' * indent}{re.escape(key)}:\n((?:{' ' * (indent + 2)}[^\n]*\n)+)",
+        text,
+    )
+    require(len(blocks) == 1, f"Expected exactly one {key} at indentation {indent}")
+    return scalar(blocks[0], "version", indent + 2)
+
+
 def write_if_changed(path: Path, text: str) -> bool:
     content = text.encode("utf-8")
     if path.exists() and path.read_bytes() == content:
@@ -55,7 +67,7 @@ def prepare(component_dir: Path, lock_file: Path, project_manifest: Path,
             "Generated WebSocket overlay must be outside managed component sources")
     provenance = json.loads((PATCH_DIR / "provenance.json").read_text(encoding="utf-8"))
     name, version = provenance["component"], provenance["version"]
-    require(scalar(read_lf(project_manifest).decode(), name, 2) == version,
+    require(manifest_dependency_version(read_lf(project_manifest).decode(), name, 2) == version,
             "Project WebSocket version differs from reviewed pin")
     lock = read_lf(lock_file).decode()
     blocks = re.findall(rf"(?m)^  {re.escape(name)}:\n((?:    [^\n]*\n)+)", lock)

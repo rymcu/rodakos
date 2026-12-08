@@ -1,9 +1,13 @@
 #include "phone_os/resource_failure_injection.h"
 #include "phone_os/unified_mqtt_service.h"
 
+#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
 #include "phone_os/audio_output_service.h"
+#endif
 #include "phone_os/realtime_voice_contract.h"
+#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
 #include "phone_os/voice_wake_service.h"
+#endif
 
 #include <cJSON.h>
 #include <esp_app_desc.h>
@@ -782,9 +786,13 @@ void UnifiedMqttService::RetryClientReplacement() {
 }
 
 bool UnifiedMqttService::IsVoiceSessionActive() const {
+#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
     VoiceWakeService* const voice_wake = shadow_effects_.voice_wake();
     return voice_wake != nullptr &&
            voice_wake->GetState().status == VoiceWakeStatus::kAssistantActive;
+#else
+    return false;
+#endif
 }
 
 // Call only while MQTT recovery is actually pending; its edges are the
@@ -1603,9 +1611,11 @@ void UnifiedMqttService::PublishTelemetry() {
 }
 
 void UnifiedMqttService::PublishChangedVoiceIdentity() {
+#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
     if (!started_.load() || !connected_.load()) return;
     VoiceWakeState state;
     if (shadow_effects_.ReadChangedIdentity(state)) PublishShadowReport(&state);
+#endif
 }
 
 void UnifiedMqttService::PublishShadowReport(const VoiceWakeState* voice_state) {

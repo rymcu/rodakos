@@ -56,6 +56,14 @@ idf_build_set_property(RODAKOS_BOARD "${RODAKOS_BOARD}")
 idf_build_set_property(RODAKOS_HEADLESS "${rodak_is_headless}")
 project(rodakos)
 
+idf_build_get_property(rodak_build_components BUILD_COMPONENTS)
+if("espressif__esp-dsp" IN_LIST rodak_build_components)
+    # esp-dsp 1.6.0 EKF headers include <math.h> and call std::sin/cos/atan; picolibc.specs
+    # places picolibc/include ahead of libstdc++, bypassing C++'s <math.h> std:: wrapper.
+    idf_component_get_property(rodak_esp_dsp_target espressif__esp-dsp COMPONENT_LIB)
+    target_compile_options(${rodak_esp_dsp_target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-include;cmath>")
+endif()
+
 if(NOT rodak_is_headless)
     include(cmake/codec_volume_patch.cmake)
     include(cmake/mqtt_event_patch.cmake)

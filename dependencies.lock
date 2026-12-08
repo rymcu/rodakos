@@ -427,6 +427,6 @@ direct_dependencies:
 - espressif/usb_host_uvc
 - idf
 - lvgl/lvgl
-manifest_hash: 50259e2566e1f59849dacfdfeb93c6bc9c40b82dea21822a3c5c92eeeb67a82c
+manifest_hash: 9e20611e7a3b0e209fde625e388f8bd9c29b5e7ba2c9b5c43e73629dcefffeec
 target: esp32s3
 version: 3.0.0

@@ -11,6 +11,133 @@ option(RODAKOS_CAMERA_TEST_PATTERN "Enable the GC0308 diagnostic test pattern" O
 option(RODAKOS_CAMERA_SENSOR_DIAGNOSTICS "Enable read-only GC0308 register diagnostics" OFF)
 option(RODAKOS_CAMERA_SIGNAL_DIAGNOSTICS "Enable read-only DVP signal edge diagnostics" OFF)
 
+if(NOT DEFINED RODAKOS_BOARD OR RODAKOS_BOARD STREQUAL "")
+    set(rodakos_selected_board_candidates "")
+    if(DEFINED BUILD_DIR AND NOT BUILD_DIR STREQUAL "")
+        list(APPEND rodakos_selected_board_candidates "${BUILD_DIR}/rodakos_selected_board.cmake")
+    endif()
+    if(DEFINED CMAKE_BINARY_DIR AND NOT CMAKE_BINARY_DIR STREQUAL "")
+        list(APPEND rodakos_selected_board_candidates "${CMAKE_BINARY_DIR}/rodakos_selected_board.cmake")
+    endif()
+    list(APPEND rodakos_selected_board_candidates
+        "${CMAKE_CURRENT_LIST_DIR}/../build/rodakos_selected_board.cmake")
+    foreach(rodakos_selected_board_file IN LISTS rodakos_selected_board_candidates)
+        if(EXISTS "${rodakos_selected_board_file}")
+            include("${rodakos_selected_board_file}")
+            break()
+        endif()
+    endforeach()
+endif()
+
+if(DEFINED RODAKOS_BOARD AND NOT RODAKOS_BOARD STREQUAL "")
+    set(rodakos_board "${RODAKOS_BOARD}")
+else()
+    set(rodakos_board "rymcu_bigsmart")
+endif()
+
+if(rodakos_board STREQUAL "rymcu_esp32_devkitc" OR
+   rodakos_board STREQUAL "rymcu_esp32c3_devkitm_1" OR
+   rodakos_board STREQUAL "rymcu_esp32s3_devkitc_1")
+    set(HEADLESS_SOURCES
+        "main.cc"
+        "headless_runtime.cc"
+        "settings.cc"
+        "factory_reset.cc"
+        "iot_kit/temp_humidity_codec.cc"
+        "iot_kit/temp_humidity_i2c_sensor.cc"
+        "iot_kit/sensor_hub_service.cc"
+        "iot_kit/headless_status_led.cc"
+        "rodakos_adapters/board_device_adapter.cc"
+        "rodakos_adapters/wifi_connection_policy.cc"
+        "rodakos_adapters/wifi_adapter.cc"
+        "rodakos_adapters/wifi_config.cc"
+        "phone_os/task-retirement.cc"
+        "phone_os/light_service.cc"
+        "phone_os/time_service.cc"
+        "phone_os/battery_level_model.cc"
+        "phone_os/battery_monitor.cc"
+        "phone_os/device_cloud_config.cc"
+        "phone_os/device_cloud_http.cc"
+        "phone_os/device_cloud_json.cc"
+        "phone_os/device_cloud_nvs.cc"
+        "phone_os/device_cloud_transactions.cc"
+        "phone_os/device_pairing_protocol.cc"
+        "phone_os/realtime_voice_contract.cc"
+        "phone_os/server_trust.cc"
+        "phone_os/server_trust_route.cc"
+        "phone_os/server_trust_transport.cc"
+        "phone_os/server_trust_discovery.cc"
+        "phone_os/trust_setup_protocol.cc"
+        "phone_os/trust_setup_transport.cc"
+        "phone_os/lan_onboarding_service.cc"
+        "phone_os/serial_console_transport.cc"
+        "phone_os/serial_provisioning_protocol.cc"
+        "phone_os/serial_provisioning_binding.cc"
+        "phone_os/serial_provisioning_service.cc"
+        "phone_os/internal_work_slot.cc"
+        "phone_os/ota_direct_ab.cc"
+        "phone_os/ota_update_service.cc"
+        "phone_os/mqtt_command_ledger.cc"
+        "phone_os/mqtt_credential_refresh_policy.cc"
+        "phone_os/mqtt_light_effect.cc"
+        "phone_os/mqtt_volume_effect.cc"
+        "phone_os/mqtt_dispatch_handler.cc"
+        "phone_os/mqtt_ota_appearance_handler.cc"
+        "phone_os/mqtt_shadow_effects_handler.cc"
+        "phone_os/mqtt_stream_handler.cc"
+        "phone_os/unified_mqtt_service.cc"
+    )
+    set(HEADLESS_REQUIRES
+        nvs_flash
+        esp_wifi
+        esp_adc
+        esp_http_client
+        mqtt
+        esp_netif
+        lwip
+        esp_board_manager
+        esp_driver_i2c
+        esp_driver_uart
+        esp_driver_gpio
+        app_update
+        bootloader_support
+        esp_app_format
+        esp_timer
+        heap
+        mbedtls
+        protocomm
+        rodak_ota_state
+        led_strip
+        spi_flash
+        mdns
+        cjson
+        button
+    )
+    if(NOT IDF_TARGET STREQUAL "esp32" AND NOT rodakos_board STREQUAL "rymcu_esp32_devkitc")
+        list(APPEND HEADLESS_REQUIRES esp_driver_usb_serial_jtag)
+    endif()
+
+    idf_component_register(
+        SRCS ${HEADLESS_SOURCES}
+        INCLUDE_DIRS "." "iot_kit" "rodakos_adapters" "phone_os"
+        REQUIRES ${HEADLESS_REQUIRES}
+    )
+
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE
+        RODAKOS_HEADLESS=1
+        RODAKOS_OTA_DIRECT_AB=1
+        RODAKOS_BOARD_NAME="${rodakos_board}"
+    )
+    if(rodakos_board STREQUAL "rymcu_esp32_devkitc")
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE RODAKOS_CONSOLE_UART=1)
+    else()
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE RODAKOS_CONSOLE_DUAL_UART_USB_JTAG=1)
+    endif()
+    return()
+elseif(NOT rodakos_board STREQUAL "rymcu_bigsmart")
+    message(FATAL_ERROR "Unsupported RODAKOS_BOARD '${rodakos_board}'")
+endif()
+
 set(SOURCES
     "main.cc"
     "settings.cc"
@@ -101,6 +228,7 @@ set(SOURCES
     "phone_os/device_pairing_protocol.cc"
     "phone_os/battery_level_model.cc"
     "phone_os/battery_monitor.cc"
+    "phone_os/serial_console_transport.cc"
     "phone_os/serial_provisioning_protocol.cc"
     "phone_os/setup_qr_payload.cc"
     "phone_os/setup_qr_decoder.cc"
@@ -113,6 +241,7 @@ set(SOURCES
     "phone_os/serial_provisioning_service.cc"
     "phone_os/mqtt_credential_refresh_policy.cc"
     "phone_os/internal_work_slot.cc"
+    "phone_os/ota_direct_ab.cc"
     "phone_os/ota_update_service.cc"
     "phone_os/appearance_service.cc"
     "phone_os/inbox_model.cc"
@@ -213,6 +342,7 @@ idf_component_register(
         esp_board_manager
         esp_driver_i2c
         esp_driver_pcnt
+        esp_driver_uart
         esp_driver_usb_serial_jtag
         espressif__esp_websocket_client
         esp_peer
