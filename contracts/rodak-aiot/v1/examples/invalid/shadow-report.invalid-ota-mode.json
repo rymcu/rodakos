@@ -1,0 +1,10 @@
+{
+  "firmware": "1.5.0",
+  "capabilities": {
+    "profile": "headless-aiot",
+    "ota_mode": "usb-dfu",
+    "features": [
+      "light"
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "firmware": "1.5.0",
+  "sensors": {
+    "temperature_c": 0.0,
+    "temp_humidity": {
+      "status": "error",
+      "model": "sht3x",
+      "address": "0x44"
+    }
+  }
+}

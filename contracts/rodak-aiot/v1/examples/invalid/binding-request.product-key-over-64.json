@@ -1,0 +1,7 @@
+{
+  "protocol": "rodak-aiot",
+  "protocolVersion": 1,
+  "productKey": "rymcu-esp32c3-devkitm-1-custom-product-key-that-exceeds-64-chars-x",
+  "deviceKey": "aa:bb:cc:dd:ee:ff",
+  "deviceSecret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}

@@ -1,0 +1,11 @@
+{
+  "firmware": "1.5.0",
+  "capabilities": {
+    "profile": "headless-aiot",
+    "ota_mode": "direct-ab",
+    "features": [
+      "light",
+      "   "
+    ]
+  }
+}

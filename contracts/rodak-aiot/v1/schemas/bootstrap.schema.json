@@ -5,6 +5,10 @@
   "description": "GET /api/v1/aiot/devices/bootstrap data. Capability and routing only; it grants no access.",
   "type": "object",
   "additionalProperties": false,
+  "x-preferredInList": {
+    "value": "productKey",
+    "list": "productKeys"
+  },
   "required": [
     "module",
     "protocol",
@@ -32,12 +36,27 @@
       "const": 1
     },
     "productKey": {
-      "const": "rymcu-bigsmart"
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)+$",
+      "examples": [
+        "rymcu-bigsmart",
+        "rymcu-esp32-devkitc",
+        "rymcu-esp32c3-devkitm-1",
+        "rymcu-esp32s3-devkitc-1"
+      ],
+      "description": "Selected registered RodakOS product key (default rymcu-bigsmart, or the ?productKey=<key> query match). Must appear in productKeys."
     },
     "productKeys": {
-      "const": [
-        "rymcu-bigsmart"
-      ]
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "maxLength": 64,
+        "pattern": "^[a-z0-9]+(-[a-z0-9]+)+$"
+      },
+      "description": "Registered RodakOS product keys on this server."
     },
     "protocols": {
       "enum": [

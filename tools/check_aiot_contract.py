@@ -224,6 +224,9 @@ def extension_errors(schema, value, schemas, path="<root>"):
         for name, sub in schema.get("properties", {}).items():
             if name in value:
                 yield from extension_errors(sub, value[name], schemas, f"{path}/{name}")
+    elif isinstance(value, list) and isinstance(schema.get("items"), dict):
+        for idx, item in enumerate(value):
+            yield from extension_errors(schema["items"], item, schemas, f"{path}/{idx}")
 
 
 def check_contract(contract_name: str, doc: pathlib.Path) -> tuple[list[str], int, int]:
@@ -291,8 +294,7 @@ def check_contract(contract_name: str, doc: pathlib.Path) -> tuple[list[str], in
         if not (contract / ref.rstrip(").")).exists():
             errors.append(f"{doc.name}: link to missing {ref}")
 
-    manifest = examples / "valid" / "ota-manifest.signed-v2.json"
-    if manifest.exists():
+    for manifest in sorted((examples / "valid").glob("ota-manifest.*.json")):
         errors += verify_ota_signature(manifest, examples / "ota-signing-public-key.pem")
 
     total = sum(c["valid"] + c["invalid"] for c in coverage.values())
@@ -307,7 +309,9 @@ def verify_ota_signature(manifest: pathlib.Path, public_key: pathlib.Path) -> li
         print("note: cryptography not installed; OTA signature fixture not verified")
         return []
     m = load_json(manifest)
-    fields = ["rodakos-ota-v2", "rymcu-bigsmart", "ota_0", "rsa2048-sha256", m["taskNo"], m["version"],
+    product_key = m.get("productKey", "rymcu-bigsmart")
+    target_slot = m.get("targetSlot", "ota_0")
+    fields = ["rodakos-ota-v2", product_key, target_slot, "rsa2048-sha256", m["taskNo"], m["version"],
               str(m["fileSize"]), m["checksumValue"], ""]
     key = serialization.load_pem_public_key(public_key.read_bytes())
     try:

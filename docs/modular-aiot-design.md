@@ -1,0 +1,338 @@
+# RodakOS Modular AIoT And Multi-Board Design
+
+This document specifies how RodakOS scales down from the 16 MiB Flash / 8 MiB PSRAM ESP32-S3
+RYMCU BigSmart "Phone OS" target to 4 MiB Flash, no-PSRAM, screenless AIoT nodes across Xtensa and
+RISC-V ESP32 SoCs while sharing one Board Manager HAL (`components/rodakos_hal_boards/`), one
+cloud wire contract ([Rodak AIoT v1](rodak-aiot-contract-v1.md)), and zero behavioral or binary
+regression on BigSmart.
+
+## 1. Design Goals And Non-Regression Rules
+
+1. **One firmware repository, two runtime profiles**:
+   - **`phone-os`** (`rymcu_bigsmart` default): full LVGL 320x240 UI shell, 16 built-in apps, SD
+     card storage, immutable factory Recovery (`partitions_16m.csv`), MultiNet wake + Opus realtime
+     voice, and GC0308/Display WebRTC peers.
+   - **`headless-aiot`** (`rymcu_esp32_devkitc`, `rymcu_esp32c3_devkitm_1`,
+     `rymcu_esp32s3_devkitc_1`): compact screenless runtime (`RunHeadlessRodakOs()` in
+     `main/headless_runtime.{h,cc}`) fitting comfortably within a 1,856 KiB A/B OTA slot on 4 MiB
+     Flash with **zero PSRAM requirement**.
+2. **BigSmart default invariance**:
+   - Plain `.\generate_board_config.ps1`, `.\build_rodakos.ps1`, `.\build_ota_bundle.ps1`, and
+     `tools/ota_security.py` default to `rymcu_bigsmart`, `productKey = rymcu-bigsmart`,
+     `targetSlot = ota_0`, `partitions_16m.csv`, `sdkconfig.defaults`, `usb_serial_jtag`, and the
+     byte-identical BigSmart MQTT reported-shadow payload (`capabilities` omitted unless configured).
+3. **Board Manager HAL discipline**:
+   - Every supported board lives under `components/rodakos_hal_boards/boards/rymcu/<board>/` with
+     `board_info.yaml`, `board_peripherals.yaml`, `board_devices.yaml`, and
+     `sdkconfig.defaults.board`. Handwritten parallel board layers under `main/board/` remain
+     prohibited.
+
+```mermaid
+flowchart TD
+  subgraph HAL["components/rodakos_hal_boards + esp_board_manager"]
+    BS["rymcu_bigsmart (ESP32-S3, 16MB+8MB PSRAM)"]
+    E32["rymcu_esp32_devkitc (ESP32-WROOM-32, 4MB, no PSRAM)"]
+    EC3["rymcu_esp32c3_devkitm_1 (ESP32-C3-MINI-1, 4MB, no PSRAM)"]
+    ES3["rymcu_esp32s3_devkitc_1 (ESP32-S3-DevKitC-1, 4MB+, optional PSRAM)"]
+  end
+  subgraph Core["Shared AIoT & Platform Core (main/phone_os/)"]
+    PLAT["rodakos_platform.h + board_identity.h"]
+    PROV["SerialConsoleTransport (UART0 CH343P / USB Serial-JTAG) + LanOnboardingService"]
+    CLOUD["DeviceCloudConfigService + UnifiedMqttService + LightService"]
+    OTA_SD["SD + Factory Recovery OTA (ota_0)"]
+    OTA_AB["Direct A/B Flash OTA (ota_ab: ota_0 <-> ota_1)"]
+  end
+  subgraph Profiles["Runtime Entry & Domain Modules"]
+    PHONE["PhoneSystem + LVGL UI + Voice + Camera WebRTC"]
+    KIT["HeadlessRuntime + SensorHubService (AHT20/SHT3x) + HeadlessStatusLed"]
+  end
+  BS --> PLAT
+  E32 --> PLAT
+  EC3 --> PLAT
+  ES3 --> PLAT
+  PLAT --> PROV --> CLOUD
+  BS --> OTA_SD --> PHONE
+  E32 & EC3 & ES3 --> OTA_AB --> KIT
+```
+
+## 2. Modular Feature Trimming Matrix (`FEAT_*`)
+
+Compile-time feature flags partition heavy UI/media subsystems away from the always-present AIoT
+control plane so 4 MiB no-PSRAM targets link only the components and overlays they use.
+
+| Feature macro | Subsystem / services | `phone-os` (`rymcu_bigsmart`) | `headless-aiot` (4 MiB baseline) | Notes & resource impact |
+| --- | --- | :---: | :---: | --- |
+| `FEAT_AIOT_CORE` | NVS, WiFi STA, SNTP, mDNS/DNS-SD trusted discovery, `DeviceCloudConfigService`, `UnifiedMqttService`, `LanOnboardingService` | ON | ON | Core identity, pinned HTTPS/MQTTS, shadow, telemetry, `ping`. |
+| `FEAT_SERIAL_PROVISIONING` | `SerialProvisioningService` + `SerialConsoleTransport` (`RODAK_PROVISION_V1`) | ON (`usb_serial_jtag`) | ON (`UART0` / dual S3) | 4 KiB RX ring buffer; supports `server_trust:1` and `binding_nonce` HMAC proof. |
+| `FEAT_BOARD_RGB_LIGHT` | `LightService` (`ws2812` RMT) + correlated MQTT `light.patch` | ON (`GPIO48`) | ON (`HeadlessStatusLed`) | Headless status overlay clears once online so user `light.patch` controls the LED. |
+| `FEAT_BOARD_BUTTON` | Board Manager `button` (`DiscoverBoardButtons`) | ON (`IO10` + `ButtonBindingService`) | ON (`boot_button`) | Headless: single click -> immediate sensor sample/publish; 5 s hold -> factory reset. |
+| `FEAT_SENSOR_TEMP_HUMIDITY` | `main/iot_kit/` (`TempHumidityI2cSensor`, `SensorHubService`, `AHT20`/`SHT3x` codec) | Optional | ON | 4 KiB internal worker stack, auto-probe + hot-plug re-probe, zero `std::string` poll churn. |
+| `FEAT_OTA_SD_RECOVERY` | SD-staged candidate + `ota_state` journal + immutable factory `recovery` -> `ota_0` | ON | OFF | Requires SD card and 16 MiB partition layout (`partitions_16m.csv`). |
+| `FEAT_OTA_DIRECT_AB` | `RODAKOS_OTA_DIRECT_AB`: streaming HTTP(S) -> passive `ota_0`/`ota_1` + `ota_ab` NVS | OFF | ON | Pre-flash RSA-2048 verify, pre-commit SHA-256 verify, ESP-IDF bootloader rollback. |
+| `FEAT_BATTERY_ADC` | `BatteryMonitor` (voltage divider + charge detector ADC) | ON | Optional (auto-omitted) | Supports curve-fitting (S3/C3) and line-fitting (ESP32); omits telemetry when absent. |
+| `FEAT_UI_LVGL` | LVGL 9.3, `esp_lvgl_port`, `PhoneUi`, `PhoneShell`, 16 built-in apps, `rodakos_fonts` | ON | OFF | Saves ~5 MiB CJK/icon font flash and internal RGB565 DMA display buffers. |
+| `FEAT_SD_STORAGE` | `FileService` (`fs_sdcard`), path leases, `WebFileServer` | ON | OFF | Headless nodes operate completely without SD storage. |
+| `FEAT_USB_MSC` | Early-boot TinyUSB mass-storage gate (`usb_msc_mode.cc`) | ON | OFF | Requires native USB OTG + SD card. |
+| `FEAT_AUDIO_CODEC` | `ES8311`/`ES7210`, `AudioOutputService`, `AudioService`, MP3/WAV `MusicService`, `RecordingService` | ON | OFF | Skips `esp_codec_dev` and Helix MP3 on headless nodes. |
+| `FEAT_VOICE_ASSISTANT` | ESP-SR `MultiNet`, wake AEC/AGC, `VoiceAssistantService`, `rodak-realtime-voice/v1` | ON | OFF | Saves multi-megabyte embedded speech model flash and PSRAM audio rings. |
+| `FEAT_CAMERA_WEBRTC` | `GC0308` DVP camera, `esp_peer` WebRTC Camera/Display streams, JPEG screen encoder | ON | OFF | Skips DVP, LodePNG, screen-JPEG, and S3 AES-DMA overlays when excluded. |
+| `FEAT_MOTION_IMU` | `MotionService` + `QMI8658` I2C adapter | ON | OFF | Used by `GyroApp` on BigSmart. |
+| `FEAT_APPEARANCE` | `AppearanceService` (`components/rodak_appearance`, signed RAP1 SD packages) | ON | OFF | Coupled to LVGL boot logo, wallpaper, and themes. |
+| `FEAT_INBOX` | `InboxService` (`inbox/changed` + pinned HTTPS RAM cache) | ON | OFF | Coupled to `MessagesApp`, Home unread dot, and Lock Screen counter. |
+
+### Cross-SoC & No-PSRAM Platform Helpers (`main/phone_os/rodakos_platform.h`)
+
+- `RODAK_EXT_BSS`: expands to `EXT_RAM_BSS_ATTR` only when `CONFIG_SPIRAM` is enabled; empty on
+  no-PSRAM chips (`ESP32-WROOM-32`, `ESP32-C3-MINI-1`, 4 MiB `ESP32-S3-WROOM-1-N4`).
+- `RODAK_APP_CORE_ID`: `1` when `CONFIG_SOC_CPU_CORES_NUM > 1` (`esp32`, `esp32s3`), `0` on
+  single-core RISC-V (`esp32c3`).
+- `RodakMallocPreferPsram` / `RodakCallocPreferPsram`: prefers `MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT`
+  when PSRAM is compiled and available at runtime, falling back to
+  `MALLOC_CAP_DEFAULT | MALLOC_CAP_8BIT` on internal-SRAM-only targets.
+- Root `CMakeLists.txt` applies `mqtt_event_patch.cmake`, `cjson_patch.cmake`, and (when present)
+  `websocket_redirect_patch.cmake` across all boards while skipping LVGL, `esp_codec_dev`, screen
+  JPEG, camera DVP, and ESP32-S3 AES-DMA overlays when their target components are not in the
+  headless build graph.
+
+## 3. Prototype Board Hardware Matrix (`rymcu/ESP32-Open`)
+
+All four boards are defined under `components/rodakos_hal_boards/boards/rymcu/<board_name>/` and
+map to distinct hyphenated `rodak-aiot/v1` product keys via `main/phone_os/board_identity.h`.
+
+| Attribute | RYMCU BigSmart | RY-ESP32-DevKitC | RY-ESP32-C3-DevKitM-1 | ESP32-S3-DevKitC-1 |
+| --- | --- | --- | --- | --- |
+| **Board Manager ID** (`RODAKOS_BOARD`) | `rymcu_bigsmart` | `rymcu_esp32_devkitc` | `rymcu_esp32c3_devkitm_1` | `rymcu_esp32s3_devkitc_1` |
+| **Cloud `productKey`** | `rymcu-bigsmart` | `rymcu-esp32-devkitc` | `rymcu-esp32c3-devkitm-1` | `rymcu-esp32s3-devkitc-1` |
+| **Module / SoC** | `ESP32-S3` (dual Xtensa LX7) | `ESP32-WROOM-32` (`esp32`, dual Xtensa LX6) | `ESP32-C3-MINI-1` (`esp32c3`, single RISC-V) | `ESP32-S3-WROOM-1/2` (`esp32s3`, dual Xtensa LX7) |
+| **Flash / PSRAM baseline** | 16 MiB / 8 MiB PSRAM | 4 MiB / No PSRAM | 4 MiB / No PSRAM | 4 MiB / No PSRAM baseline (+ optional `sdkconfig.psram.overlay`) |
+| **Runtime profile** | `phone-os` | `headless-aiot` | `headless-aiot` | `headless-aiot` |
+| **Partition table & OTA** | `partitions_16m.csv` (`ota_0` + SD Recovery) | `partitions_4m_ab.csv` (`ota_ab` Direct A/B) | `partitions_4m_ab.csv` (`ota_ab` Direct A/B) | `partitions_4m_ab.csv` (`ota_ab` Direct A/B) |
+| **USB / UART bridge** | Native USB Serial/JTAG (`GPIO19`/`GPIO20`) | Single Type-C -> `CH343P` -> `UART0` (`GPIO1`/`GPIO3`); **no native USB** | Type-C -> `CH343P` (`UART0` default console; `GPIO18`/`GPIO19` USB) | Dual Type-C: `CH343P` `UART0` + native USB (`GPIO19`/`GPIO20`) |
+| **Onboard WS2812 RGB (`board_rgb`)** | `GPIO48` (RMT, GRB) | **`GPIO17`** (RMT, GRB, 1 LED) | **`GPIO8`** (RMT, GRB, 1 LED) | **`GPIO38`** (RMT, GRB, 1 LED) |
+| **User / BOOT button** | `GPIO10` (`IO10`, active-low) | **`GPIO0`** (`boot_button`, active-low) | **`GPIO9`** (`boot_button`, active-low) | **`GPIO0`** (`boot_button`, active-low) |
+| **External sensor `i2c_master` (Port 0)** | Shared internal I2C bus | **`SDA = GPIO21`, `SCL = GPIO22`** (never use `GPIO6..11` SPI flash pins!) | **`SDA = GPIO4`, `SCL = GPIO5`** | **`SDA = GPIO8`, `SCL = GPIO9`** |
+
+### Multi-Board Build Selection
+
+`generate_board_config.ps1` and `build_rodakos.ps1` accept `-Board` (defaulting to
+`rymcu_bigsmart`) and persist `build/rodakos_selected_board.cmake` so subsequent `idf.py build`
+invocations retain `RODAKOS_BOARD`, `IDF_TARGET`, and `SDKCONFIG_DEFAULTS`:
+
+```powershell
+. .\activate_idf.ps1 -Version v6.0.2
+
+# Default BigSmart build (unchanged)
+.\build_rodakos.ps1
+
+# Headless 4 MiB prototype builds
+.\build_rodakos.ps1 -Board rymcu_esp32_devkitc
+.\build_rodakos.ps1 -Board rymcu_esp32c3_devkitm_1
+.\build_rodakos.ps1 -Board rymcu_esp32s3_devkitc_1
+```
+
+Switching `-Board` automatically purges stale `sdkconfig` and `components/gen_bmgr_codes/` before
+regenerating the Board Manager tables for the target chip (`esp32`, `esp32c3`, or `esp32s3`). Note
+that `esp32c3` requires the `riscv32-esp-elf` toolchain alongside `xtensa-esp-elf` in ESP-IDF 6.0.2.
+
+## 4. 4 MiB Direct A/B OTA Layout And Security Model
+
+### `partitions_4m_ab.csv`
+
+Headless 4 MiB boards have no SD card slot and cannot stage a full firmware backup externally. They
+use standard ESP-IDF dual-slot A/B partitions with explicit hexadecimal offsets and sizes fitting
+strictly below `0x400000` (4 MiB):
+
+```csv
+# Name,   Type, SubType,  Offset,   Size,     Flags
+nvs,      data, nvs,      0x9000,   0x6000,
+otadata,  data, ota,      0xf000,   0x2000,
+phy_init, data, phy,      0x11000,  0x1000,
+ota_0,    app,  ota_0,    0x20000,  0x1d0000,
+ota_1,    app,  ota_1,    0x1f0000, 0x1d0000,
+coredump, data, coredump, 0x3c0000, 0x10000,
+```
+
+| Partition | Offset | Size (Hex) | Size (KiB) | Purpose |
+| --- | ---: | ---: | ---: | --- |
+| `nvs` | `0x9000` | `0x6000` | 24 KiB | WiFi, `device_cloud`, `unified_mqtt`, `serial_prov`, and `ota_ab` state |
+| `otadata` | `0xF000` | `0x2000` | 8 KiB | ESP-IDF A/B boot selector and `ESP_OTA_IMG_PENDING_VERIFY` rollback state |
+| `phy_init` | `0x11000` | `0x1000` | 4 KiB | RF PHY calibration data |
+| `ota_0` | `0x20000` | `0x1D0000` | 1,856 KiB | Application slot A (1,900,544 B) |
+| `ota_1` | `0x1F0000` | `0x1D0000` | 1,856 KiB | Application slot B (1,900,544 B) |
+| `coredump` | `0x3C0000` | `0x10000` | 64 KiB | Crash diagnostics (ends at `0x3D0000`, leaving 192 KiB margin below `0x400000`) |
+
+### Direct A/B Signed State Machine (`rodakos-ota-v2`)
+
+To prevent cross-board or cross-layout confusion, `rodakos-ota-v2` binds both `<productKey>` (line
+2) and `<targetSlot>` (line 3, `"ota_ab"` for Direct A/B vs `"ota_0"` for SD-Recovery):
+
+```text
+rodakos-ota-v2
+<productKey>
+ota_ab
+rsa2048-sha256
+<taskNo>
+<version>
+<fileSize>
+<checksumValue>
+```
+
+```mermaid
+sequenceDiagram
+  participant S as Rodak Server
+  participant A as Running Slot (ota_0 / ota_1)
+  participant P as Passive Slot (esp_ota_get_next_update_partition)
+  participant B as ESP-IDF Bootloader
+  S->>A: MQTT ota/notify {taskNo, toVersion}
+  A->>S: POST /api/v1/ota/download-ticket + GET /api/v1/ota/manifest/{taskNo}
+  Note over A: 1. Verify RSA-2048 signature (productKey, ota_ab) & fileSize <= P.size BEFORE flash erase
+  A->>P: esp_ota_begin(P, OTA_WITH_SEQUENTIAL_WRITES)
+  A->>S: GET artifact stream (4 KiB chunks)
+  loop each chunk
+    A->>P: esp_ota_write() + incremental SHA-256 + ota/progress
+  end
+  Note over A: 2. Verify exact byte count & SHA-256 == checksumValue BEFORE esp_ota_end
+  A->>P: esp_ota_end() + esp_ota_set_boot_partition(P)
+  Note over A: Persist ota_ab NVS {task_no, target_version, phase=booting_new}
+  A->>B: esp_restart()
+  B->>P: Boot passive slot in ESP_OTA_IMG_PENDING_VERIFY
+  Note over P: Healthy startup -> esp_ota_mark_app_valid_cancel_rollback()
+  P->>S: MQTT connect -> POST /api/v1/ota/tasks/{taskNo}/result {success: true}
+```
+
+Security invariants:
+
+1. **Authenticate before erase**: an invalid RSA-2048 signature, wrong `productKey`/`targetSlot`, or
+   `fileSize` exceeding the passive partition is rejected before `esp_ota_begin()` touches flash.
+2. **Verify digest before boot switch**: truncated downloads or mid-stream bit flips fail the final
+   SHA-256 comparison before `esp_ota_end()` and `esp_ota_set_boot_partition()`, leaving the running
+   slot active.
+3. **Automatic bootloader rollback (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`)**: if the newly
+   booted slot resets before `OtaUpdateService::ConfirmRunningImage()` marks it valid, the
+   bootloader falls back to the previous slot. On boot, `OtaUpdateService` compares the running
+   partition against the persisted `ota_ab` target, detects the rollback, marks the task failed, and
+   reports the failure to Rodak with exponential backoff once network connectivity returns.
+
+Signing for a headless Direct A/B target uses `tools/ota_security.py`:
+
+```bash
+python tools/ota_security.py sign \
+  --manifest manifest.json \
+  --private-key ota-private.pem \
+  --public-key ota-public.pem \
+  --image build/rodakos.bin \
+  --task ota_1796800000000_1234abcd \
+  --version 1.5.0 \
+  --product-key rymcu-esp32c3-devkitm-1 \
+  --target-slot ota_ab
+```
+
+## 5. UART0 (`CH343P`) And USB Provisioning & Headless UX
+
+### `SerialConsoleTransport`
+
+BigSmart connects directly through ESP32-S3's internal `usb_serial_jtag` peripheral. By contrast:
+
+- `RY-ESP32-DevKitC` (`ESP32-WROOM-32`) has **no native USB peripheral** (`SOC_USB_SERIAL_JTAG_SUPPORTED == 0`)
+  and routes its USB Type-C connector through an onboard `CH343P` USB-UART bridge to `UART0`
+  (`GPIO1` TX / `GPIO3` RX).
+- `RY-ESP32-C3-DevKitM-1` and `ESP32-S3-DevKitC-1` also wire `CH343P` to `UART0` (`ESP32-S3-DevKitC-1`
+  provides a second Type-C port wired to native USB `GPIO19`/`GPIO20`).
+
+`SerialConsoleTransport` (`main/phone_os/serial_console_transport.{h,cc}`) abstracts console driver
+installation, non-blocking ring-buffer reads (`4096 B` RX ring, above the `2048 B` wire frame cap),
+and TX drain synchronization behind one interface:
+
+- **BigSmart default**: preserves the existing `usb_serial_jtag` VFS driver path unchanged.
+- **UART0 console path** (`RODAKOS_CONSOLE_UART` or `!SOC_USB_SERIAL_JTAG_SUPPORTED`): installs the
+  ESP-IDF `UART_NUM_0` ring-buffer driver and attaches `uart_vfs_dev_use_driver()` so standard
+  `ESP_LOG*` output and `RODAK_PROVISION_V1` share the `CH343P` serial port cleanly.
+- **Dual-port ESP32-S3 DevKitC-1 option** (`RODAKOS_CONSOLE_DUAL_UART_USB_JTAG`): polls both
+  `UART0` and `usb_serial_jtag` so plugging a USB-C cable into either connector on
+  `ESP32-S3-DevKitC-1` completes provisioning without rebuilding.
+
+### Screenless Owner Binding, Status LED, And Button Controls
+
+Because headless boards cannot display an 8-digit pairing code on an LCD:
+
+1. **Nonce-authenticated USB/UART binding**: Rodak's desktop Serial Lab sends `RODAK_PROVISION_V1`
+   with WiFi credentials, `bootstrap_url`, optional `server_trust`, and a 64-hex `binding_nonce`
+   ([serial provisioning](serial-provisioning.md)). The device persists its random 256-bit secret,
+   returns `bindingProof = HMAC-SHA256(SHA256(deviceSecret), binding_nonce)`, reboots cleanly after
+   TX drain, calls `GET /api/v1/aiot/devices/bootstrap?productKey=<key>`, and posts
+   `POST /api/v1/aiot/devices/binding/request` with its board `productKey`. Rodak matches the
+   pending request against the verified `bindingProof` to confirm binding without a screen.
+2. **`HeadlessStatusLed` WS2812 state cues**:
+   - **Slow blue pulse**: WiFi unconfigured / awaiting serial provisioning.
+   - **Cyan blink**: associating WiFi or connecting to Rodak cloud.
+   - **Amber double-blink**: `binding/request` pending owner confirmation.
+   - **Purple fast blink**: Direct A/B OTA download/write in progress.
+   - **Online & bound**: clears the status overlay (`LightService::SetOverlay(0, std::nullopt)`) so
+     the onboard WS2812 immediately reflects user-controlled MQTT `light.patch` colors (or stays
+     off when disabled).
+3. **`boot_button` physical actions**:
+   - **Single click**: triggers `SensorHubService::RequestImmediateSample()` and an immediate MQTT
+     `telemetry` + `shadow/report` publication.
+   - **Long press (5 s)**: flashes a red warning overlay on `board_rgb`, schedules a full default
+     `nvs` factory reset via `RunPendingFactoryReset`, and reboots.
+
+## 6. `AHT20` And `SHT3x` I2C Temperature-Humidity Sensor Integration
+
+### Wiring And Bus Sharing
+
+External I2C temperature-humidity modules connect to the board's `i2c_master` (Port 0) pins at
+`3.3 V`:
+
+| Board | `VCC` | `GND` | `SDA` | `SCL` | Supported I2C addresses |
+| --- | --- | --- | --- | --- | --- |
+| `RY-ESP32-DevKitC` | `3V3` | `GND` | `GPIO21` | `GPIO22` | `0x38` (`AHT20`), `0x44` / `0x45` (`SHT3x`) |
+| `RY-ESP32-C3-DevKitM-1` | `3V3` | `GND` | `GPIO4` | `GPIO5` | `0x38` (`AHT20`), `0x44` / `0x45` (`SHT3x`) |
+| `ESP32-S3-DevKitC-1` | `3V3` | `GND` | `GPIO8` | `GPIO9` | `0x38` (`AHT20`), `0x44` / `0x45` (`SHT3x`) |
+
+Internal GPIO pull-ups are enabled in `board_peripherals.yaml` so bare breakout wires do not float
+when unplugged; standard `AHT20` and `SHT30`/`SHT31`/`SHT35` modules provide 4.7 kΩ–10 kΩ pull-ups
+for reliable 100 kHz–400 kHz signaling.
+
+### Pure-C++17 Protocol Codec & CRC-8 (`main/iot_kit/temp_humidity_codec.{h,cc}`)
+
+Both sensor families use the same **CRC-8** polynomial (`0x31`, `x^8 + x^5 + x^4 + 1`, `init = 0xFF`,
+no input/output reflection, `xor_out = 0x00`), implemented without ESP-IDF dependencies so host
+ASan/UBSan suites (`tests/iot_sensor_kit/`) test the production parser directly:
+
+- **`AHT20` (`0x38`)**:
+  - Initialization: `0xBE 0x08 0x00` when status calibration bit (`status & 0x08`) is unset; soft
+    reset `0xBA`.
+  - Measurement: `0xAC 0x33 0x00`, wait ~80 ms, read 7 bytes (`[status, rh_hi, rh_mid, rh_lo_t_hi, t_mid, t_lo, crc]`).
+  - Validation: rejects frame if busy (`(status & 0x80) != 0`), uncalibrated (`(status & 0x08) == 0`),
+    or CRC-8 over bytes `0..5` mismatches byte `6`.
+  - Conversion: 20-bit raw humidity `S_RH / 2^20 * 100.0` (`0..100 %RH`) and 20-bit raw temperature
+    `S_T / 2^20 * 200.0 - 50.0` (`-40..85 °C`).
+- **`SHT30` / `SHT31` / `SHT35` (`0x44` ADDR=LOW, `0x45` ADDR=HIGH)**:
+  - Measurement: single-shot high repeatability without clock stretching (`0x24 0x00`; soft reset
+    `0x30 0xA2`), read 6 bytes (`[t_msb, t_lsb, t_crc, rh_msb, rh_lsb, rh_crc]`).
+  - Validation: verifies **both** 2-byte CRC-8 checksums independently before conversion.
+  - Conversion: `T = -45.0 + 175.0 * raw_t / 65535.0` and `RH = 100.0 * raw_rh / 65535.0`.
+
+### Auto-Probe, Delta Polling, And Wire Projection
+
+1. **Hot-plug-safe auto-probe (`TempHumidityI2cSensor`)**: acquires Board Manager's `"i2c_master"`
+   `i2c_master_bus_handle_t` and probes `SHT3x (0x44)` -> `SHT3x (0x45)` -> `AHT20 (0x38)`. If no
+   sensor responds (for example, a bare DevKit booted before wiring the sensor), the driver enters
+   `kOffline`, logs only on state transitions (`kOffline <-> kOk <-> kError`), and periodically
+   re-probes so attaching a sensor at runtime recovers automatically.
+2. **Allocation-free `SensorHubService`**: a single `4,096 B` internal-SRAM worker polls every
+   `10 s`, stores a fixed-size POD `TempHumiditySnapshot` (`char model[16]`, `uint8_t i2c_address`,
+   `float temperature_c`, `float humidity_rh`, `SensorReadStatus status`) with zero `std::string`
+   allocations, and triggers an immediate MQTT update (rate-limited to `>= 2 s`) whenever status
+   changes, `|ΔT| >= 0.2 °C`, or `|ΔRH| >= 1.0 %RH`.
+3. **Wire contract compliance ([AIoT §9.1–§9.2](rodak-aiot-contract-v1.md#9-shadow-and-telemetry))**:
+   - When `status == "ok"`, both `devices/{k}/telemetry` and `devices/{k}/shadow/report` emit
+     `sensors.temperature_c`, `sensors.humidity_rh`, and `sensors.temp_humidity` (`status: "ok"`,
+     `model`, `address`, `temperature_c`, `humidity_rh`).
+   - When `status` is `"offline"` or `"error"`, `shadow/report` emits
+     `sensors.temp_humidity.status` without numeric readings, and `telemetry` omits `sensors`
+     completely — **never emitting `0.0` or stale/guessed numbers**.
+   - Headless nodes also report `capabilities` (`profile: "headless-aiot"`,
+     `ota_mode: "direct-ab"`, `features: ["light", "button", "sensor.temp_humidity"]`) in
+     `shadow/report` so Rodak discovers the node's hardware profile without firmware-version
+     heuristics.

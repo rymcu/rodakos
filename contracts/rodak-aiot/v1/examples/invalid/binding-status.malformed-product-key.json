@@ -1,0 +1,9 @@
+{
+  "requestId": "4a9d1e2f3b8c4d7a9e0f1a2b3c4d5e6f",
+  "deviceKey": "aa:bb:cc:dd:ee:ff",
+  "deviceName": "RodakOS RY-ESP32-C3-DevKitM-1",
+  "productKey": "rymcu--esp32c3",
+  "requestedAt": "2026-12-08T08:00:00.000Z",
+  "expiresAt": "2026-12-08T08:10:00.000Z",
+  "status": "pending"
+}

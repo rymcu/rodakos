@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://rymcu.com/schemas/rodak-aiot/v1/ota-manifest.schema.json",
   "title": "GET /api/v1/ota/manifest/{taskNo} data, RodakOS install profile",
-  "description": "This is what RodakOS accepts for installation, not everything Rodak can serve. Rodak can also return legacy manifests, external or missing URLs, and a pre-signed v2 snapshot whose original field spelling (for example an uppercase signature) passes through; RodakOS rejects those. When Rodak attaches a signature itself it requires checksumType sha256, the stored size and lowercased checksum, and 512 lowercase hex signature digits; it verifies the RSA signature only when the attachment request supplies a nonblank publicKeyPem. When serving, Rodak overwrites checksumValue and similar fields from the stored package or artifact metadata. Signed text: rodakos-ota-v2\\nrymcu-bigsmart\\nota_0\\nrsa2048-sha256\\n<taskNo>\\n<version>\\n<fileSize>\\n<checksum>\\n. version is at most 127 UTF-8 bytes. The fileSize ceiling is the RodakOS ota_0 size.",
+  "description": "This is what RodakOS accepts for installation, not everything Rodak can serve. Rodak can also return legacy manifests, external or missing URLs, and a pre-signed v2 snapshot whose original field spelling (for example an uppercase signature) passes through; RodakOS rejects those. When Rodak attaches a signature itself it requires checksumType sha256, the stored size and lowercased checksum, and 512 lowercase hex signature digits; it verifies the RSA signature only when the attachment request supplies a nonblank publicKeyPem. When serving, Rodak overwrites checksumValue and similar fields from the stored package or artifact metadata. Signed text: rodakos-ota-v2\\n<productKey>\\n<targetSlot>\\nrsa2048-sha256\\n<taskNo>\\n<version>\\n<fileSize>\\n<checksum>\\n (defaulting to productKey rymcu-bigsmart and targetSlot ota_0; Direct A/B boards use targetSlot ota_ab). version is at most 127 UTF-8 bytes. The fileSize ceiling is the RodakOS ota_0 size.",
   "type": "object",
   "required": [
     "manifestVersion",
@@ -67,6 +67,17 @@
     "signingKeyId": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
+    },
+    "productKey": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)+$"
+    },
+    "targetSlot": {
+      "enum": [
+        "ota_0",
+        "ota_ab"
+      ]
     }
   }
 }

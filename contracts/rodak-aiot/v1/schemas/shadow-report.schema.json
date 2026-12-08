@@ -99,6 +99,250 @@
           "type": "string"
         }
       }
+    },
+    "sensors": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "Optional environmental sensor state. Failed or offline sensor reads MUST NOT emit guessed temperature_c or humidity_rh numbers.",
+      "x-equalFields": [
+        [
+          "temperature_c",
+          "temp_humidity.temperature_c"
+        ],
+        [
+          "humidity_rh",
+          "temp_humidity.humidity_rh"
+        ]
+      ],
+      "properties": {
+        "temperature_c": {
+          "type": "number",
+          "minimum": -40,
+          "maximum": 125
+        },
+        "humidity_rh": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "temp_humidity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "ok",
+                "offline",
+                "error"
+              ]
+            },
+            "model": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+              "x-nonblankAfterTrim": true,
+              "x-noControlAfterTrim": true,
+              "examples": [
+                "aht20",
+                "sht3x"
+              ]
+            },
+            "address": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{2}$",
+              "examples": [
+                "0x38",
+                "0x44",
+                "0x45"
+              ]
+            },
+            "temperature_c": {
+              "type": "number",
+              "minimum": -40,
+              "maximum": 125
+            },
+            "humidity_rh": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            }
+          },
+          "if": {
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "enum": [
+                  "offline",
+                  "error"
+                ]
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "temperature_c"
+                  ]
+                },
+                {
+                  "required": [
+                    "humidity_rh"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "temp_humidity"
+            ],
+            "properties": {
+              "temp_humidity": {
+                "type": "object",
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "enum": [
+                      "offline",
+                      "error"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "temperature_c"
+                  ]
+                },
+                {
+                  "required": [
+                    "humidity_rh"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "temp_humidity"
+            ],
+            "properties": {
+              "temp_humidity": {
+                "type": "object",
+                "required": [
+                  "status"
+                ],
+                "properties": {
+                  "status": {
+                    "const": "ok"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "anyOf": [
+              {
+                "required": [
+                  "temperature_c"
+                ]
+              },
+              {
+                "required": [
+                  "humidity_rh"
+                ]
+              },
+              {
+                "properties": {
+                  "temp_humidity": {
+                    "anyOf": [
+                      {
+                        "required": [
+                          "temperature_c"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "humidity_rh"
+                        ]
+                      }
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional device capability profile reported by modular/headless RodakOS builds. Omitted by default on BigSmart.",
+      "required": [
+        "profile",
+        "ota_mode",
+        "features"
+      ],
+      "properties": {
+        "profile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+          "examples": [
+            "phone-os",
+            "headless-aiot"
+          ]
+        },
+        "ota_mode": {
+          "enum": [
+            "sd-recovery",
+            "direct-ab"
+          ]
+        },
+        "features": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+            "x-nonblankAfterTrim": true,
+            "x-noControlAfterTrim": true
+          },
+          "examples": [
+            [
+              "light",
+              "button",
+              "sensor.temp_humidity"
+            ]
+          ]
+        }
+      }
     }
   }
 }
