@@ -5,6 +5,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include "phone_os/serial_console_transport.h"
 #include "phone_os/server_trust.h"
 
 #include <freertos/FreeRTOS.h>
@@ -97,8 +98,7 @@ private:
     mutable std::mutex lifecycle_mutex_;
     std::atomic<bool> running_{false};
     std::atomic<bool> cloud_refresh_pending_{false};
-    bool owns_usb_serial_driver_ = false;
-    BaseType_t usb_serial_driver_core_ = tskNO_AFFINITY;
+    SerialConsoleTransport console_transport_;
     TaskHandle_t task_ = nullptr;
     StaticSemaphore_t stopped_semaphore_storage_ = {};
     SemaphoreHandle_t stopped_semaphore_ = nullptr;

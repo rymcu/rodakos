@@ -61,3 +61,15 @@ RODAK_TEST("signature sidecar reader requires exact length and successful read")
         RODAK_CHECK_FALSE(rodakos::ReadOtaSignatureFile(File(name), signature));
     }
 }
+RODAK_TEST("parameterized verifier enforces exact productKey and targetSlot binding") {
+    const auto rec = Record();
+    RODAK_CHECK(rodakos::VerifyOtaSignature(rec, kC3AbSignature, "rymcu-esp32c3-devkitm-1", "ota_ab"));
+    RODAK_CHECK(rodakos::VerifyOtaSignature(rec, kC3Slot0Signature, "rymcu-esp32c3-devkitm-1", "ota_0"));
+    RODAK_CHECK(rodakos::VerifyOtaSignature(rec, kEsp32AbSignature, "rymcu-esp32-devkitc", "ota_ab"));
+
+    // Cross-product and cross-slot signatures are strictly rejected.
+    RODAK_CHECK_FALSE(rodakos::VerifyOtaSignature(rec, kSignature, "rymcu-esp32c3-devkitm-1", "ota_ab"));
+    RODAK_CHECK_FALSE(rodakos::VerifyOtaSignature(rec, kEsp32AbSignature, "rymcu-esp32c3-devkitm-1", "ota_ab"));
+    RODAK_CHECK_FALSE(rodakos::VerifyOtaSignature(rec, kC3AbSignature, "rymcu-esp32c3-devkitm-1", "ota_0"));
+    RODAK_CHECK_FALSE(rodakos::VerifyOtaSignature(rec, kC3AbSignature));
+}

@@ -39,10 +39,7 @@ bool DecodeHex(const std::string& value, std::array<unsigned char, 256>& output,
     return true;
 }
 
-}  // namespace
-
-bool VerifyOtaSignature(const OtaUpdateRecord& record, const std::string& signature_hex) {
-    const std::string payload = BuildOtaSignaturePayload(record);
+bool VerifySignedPayload(const std::string& payload, const std::string& signature_hex) {
     std::array<unsigned char, 256> signature = {};
     size_t signature_size = 0;
     if (kOtaPublicKeyPem[0] == '\0' || psa_crypto_init() != PSA_SUCCESS ||
@@ -82,6 +79,18 @@ bool VerifyOtaSignature(const OtaUpdateRecord& record, const std::string& signat
                                   : -1;
     mbedtls_pk_free(&key);
     return verify_result == 0;
+}
+
+}  // namespace
+
+bool VerifyOtaSignature(const OtaUpdateRecord& record, const std::string& signature_hex) {
+    return VerifySignedPayload(BuildOtaSignaturePayload(record), signature_hex);
+}
+
+bool VerifyOtaSignature(const OtaUpdateRecord& record, const std::string& signature_hex,
+                        const std::string& product_key, const std::string& target_slot) {
+    return VerifySignedPayload(
+        BuildOtaSignaturePayload(record, product_key, target_slot), signature_hex);
 }
 
 const char* OtaTrustMarker() {

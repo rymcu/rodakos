@@ -48,6 +48,20 @@ inline constexpr TickType_t pdMS_TO_TICKS(uint32_t ms) { return ms; }
 inline constexpr int ESP_PARTITION_TYPE_APP = 0;
 inline constexpr int ESP_PARTITION_SUBTYPE_APP_FACTORY = 0;
 inline constexpr int ESP_PARTITION_SUBTYPE_APP_OTA_0 = 16;
+inline constexpr int ESP_PARTITION_SUBTYPE_APP_OTA_1 = 17;
+
+using esp_ota_handle_t = uint32_t;
+inline constexpr size_t OTA_SIZE_UNKNOWN = 0xffffffffU;
+inline constexpr size_t OTA_WITH_SEQUENTIAL_WRITES = 0xfffffffeU;
+
+enum esp_ota_img_states_t : uint32_t {
+    ESP_OTA_IMG_NEW = 0x0U,
+    ESP_OTA_IMG_PENDING_VERIFY = 0x1U,
+    ESP_OTA_IMG_VALID = 0x2U,
+    ESP_OTA_IMG_INVALID = 0x3U,
+    ESP_OTA_IMG_ABORTED = 0x4U,
+    ESP_OTA_IMG_UNDEFINED = 0xffffffffU,
+};
 
 struct esp_partition_t {
     uint32_t address = 0;
@@ -95,6 +109,12 @@ const esp_partition_t* esp_partition_find_first(int type, int subtype, const cha
 esp_err_t esp_partition_read(const esp_partition_t* part, size_t offset, void* dst, size_t size);
 esp_err_t esp_image_get_metadata(const esp_partition_pos_t* pos, esp_image_metadata_t* out);
 const esp_partition_t* esp_ota_get_running_partition();
+const esp_partition_t* esp_ota_get_next_update_partition(const esp_partition_t* start_from);
+esp_err_t esp_ota_begin(const esp_partition_t* partition, size_t image_size, esp_ota_handle_t* out_handle);
+esp_err_t esp_ota_write(esp_ota_handle_t handle, const void* data, size_t size);
+esp_err_t esp_ota_end(esp_ota_handle_t handle);
+esp_err_t esp_ota_abort(esp_ota_handle_t handle);
+esp_err_t esp_ota_get_state_partition(const esp_partition_t* partition, esp_ota_img_states_t* ota_state);
 esp_err_t esp_ota_set_boot_partition(const esp_partition_t* part);
 esp_err_t esp_ota_mark_app_valid_cancel_rollback();
 void esp_restart();
@@ -166,9 +186,20 @@ struct Snapshot {
     int selected_boot_subtype = -1;
     int restart_count = 0;
     int mark_valid_count = 0;
+    int ota_begin_count = 0;
+    int ota_write_count = 0;
+    int ota_end_count = 0;
+    int ota_abort_count = 0;
+    std::string flashed_bytes;
+    std::vector<std::string> http_post_bodies;
+    std::vector<std::string> http_urls;
 };
 
 void Reset();
+void SetRunningPartitionSubtype(int subtype);
+void SetPassivePartitionSize(uint32_t size);
+void SetRunningPartitionState(esp_ota_img_states_t state);
+void SetFailOtaEnd(bool fail);
 void SetNvsCommitError(bool fail);
 void SetNvsCommitErrorOnce(bool fail);
 void SetNvsWriteThenFailOnce(bool fail);

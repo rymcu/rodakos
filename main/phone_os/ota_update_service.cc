@@ -1,7 +1,10 @@
 #include "phone_os/ota_update_service.h"
 
+#include "phone_os/board_identity.h"
 #include "phone_os/device_cloud_config.h"
+#include "phone_os/ota_direct_ab.h"
 #include "phone_os/resource_failure_injection.h"
+#include "phone_os/rodakos_platform.h"
 #include "phone_os/server_trust_transport.h"
 #include "rodak_sha256.h"
 #include "rodak_ota_signature.h"
@@ -229,26 +232,42 @@ bool OtaUpdateService::HandleNotification(const std::string& payload) {
     // ticket and payload can be replaced. busy_ admits only one download at a time.
     download_retirement_.Join();
     download_payload_ = payload;
-    download_retirement_ = ReserveTaskRetirement(download_retirement_owner_, DownloadTask, this);
+#if RODAK_HAS_SPIRAM
+    if (RodakHasPsram()) {
+        download_retirement_ = ReserveTaskRetirement(download_retirement_owner_, DownloadTask, this);
+        TaskHandle_t created_task = nullptr;
+        // Internal RAM is often fragmented below the 10 KiB that this task needs, and a failed
+        // internal allocation lost the notification. The stack is in PSRAM, so each flash or NVS
+        // step goes through internal_work_.
+        const BaseType_t created = !download_retirement_ ? pdFAIL
+            : xTaskCreateWithCaps(TaskRetirementEntry, "ota_download", 10 * 1024,
+                                  TaskRetirementContext(download_retirement_), 4, &created_task,
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (created != pdPASS) {
+            if (download_retirement_) CancelTaskRetirement(download_retirement_);
+            download_retirement_.Reset();
+            ESP_LOGE(TAG, "Cannot start the OTA download task: psram_largest=%u",
+                     static_cast<unsigned>(
+                         heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+            busy_.store(false);
+            return false;
+        }
+        PublishTaskRetirement(download_retirement_, created_task);
+        return true;
+    }
+#endif
     TaskHandle_t created_task = nullptr;
-    // Internal RAM is often fragmented below the 10 KiB that this task needs, and a failed
-    // internal allocation lost the notification. The stack is in PSRAM, so each flash or NVS
-    // step goes through internal_work_.
-    const BaseType_t created = !download_retirement_ ? pdFAIL
-        : xTaskCreateWithCaps(TaskRetirementEntry, "ota_download", 10 * 1024,
-                              TaskRetirementContext(download_retirement_), 4, &created_task,
-                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (created != pdPASS) {
-        if (download_retirement_) CancelTaskRetirement(download_retirement_);
-        download_retirement_.Reset();
-        ESP_LOGE(TAG, "Cannot start the OTA download task: psram_largest=%u",
-                 static_cast<unsigned>(
-                     heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+    if (xTaskCreate(InternalDownloadTask, "ota_download", 8192, this, 4, &created_task) != pdPASS) {
+        ESP_LOGE(TAG, "Cannot start the internal OTA download task");
         busy_.store(false);
         return false;
     }
-    PublishTaskRetirement(download_retirement_, created_task);
     return true;
+}
+
+void OtaUpdateService::InternalDownloadTask(void* arg) {
+    DownloadTask(arg);
+    vTaskDelete(nullptr);
 }
 
 void OtaUpdateService::DownloadTask(void* arg) {
@@ -324,6 +343,49 @@ bool OtaUpdateService::SelectRecoveryPartition() {
 }
 
 void OtaUpdateService::RunDownload(const std::string& notification_payload) {
+#if defined(RODAKOS_OTA_DIRECT_AB) && RODAKOS_OTA_DIRECT_AB
+    DirectAbOtaContext ab_context{
+        config_service_,
+        internal_work_,
+        [this](DeviceCloudConfig& cloud) { return PrepareHttpCredentials(cloud); },
+        [this](const DeviceCloudConfig& cloud, const std::string& task_no, std::string& ticket_id) {
+            return RequestTicket(cloud, task_no, ticket_id);
+        },
+        [this](const DeviceCloudConfig& cloud, const std::string& task_no,
+               const std::string& ticket_id, DirectAbOtaManifest& out_manifest) {
+            Manifest manifest;
+            if (!RequestManifest(cloud, task_no, ticket_id, manifest)) {
+                return false;
+            }
+            out_manifest.task_no = std::move(manifest.task_no);
+            out_manifest.version = std::move(manifest.version);
+            out_manifest.url = std::move(manifest.url);
+            out_manifest.checksum_type = std::move(manifest.checksum_type);
+            out_manifest.checksum_value = std::move(manifest.checksum_value);
+            out_manifest.signature_type = std::move(manifest.signature_type);
+            out_manifest.signature_value = std::move(manifest.signature_value);
+            out_manifest.manifest_version = manifest.manifest_version;
+            out_manifest.file_size = manifest.file_size;
+            return true;
+        },
+        [this](const std::string& task_no, int percent, const std::string& step_code,
+               const std::string& detail, bool wait_for_ack) {
+            return PublishProgress(task_no, percent, step_code, detail, wait_for_ack);
+        },
+        [this](const OtaUpdateRecord& record, bool success) {
+            ReportResultUntilSuccess(record, success);
+        },
+        [this]() { OnNetworkReady(); },
+        [this]() {
+            if (report_retry_timer_ != nullptr) {
+                xTimerStop(report_retry_timer_, 0);
+            }
+        },
+        true,
+    };
+    DirectAbFlashOtaBackend::RunDownloadAndFlash(notification_payload, ab_context);
+    return;
+#else
     cJSON* notification = cJSON_Parse(notification_payload.c_str());
     if (!cJSON_IsObject(notification)) {
         cJSON_Delete(notification);
@@ -517,6 +579,7 @@ void OtaUpdateService::RunDownload(const std::string& notification_payload) {
     if (!CompleteStagedHandoff()) {
         ScheduleStateRetry("staged progress acknowledgement failure");
     }
+#endif
 }
 
 bool OtaUpdateService::CompleteStagedHandoff() {
@@ -959,6 +1022,17 @@ bool OtaUpdateService::ConfirmRunningImage() {
 }
 
 OtaUpdateService::ConfirmationResult OtaUpdateService::ConfirmRunningImageImpl() {
+#if defined(RODAKOS_OTA_DIRECT_AB) && RODAKOS_OTA_DIRECT_AB
+    switch (DirectAbFlashOtaBackend::ConfirmRunningImage(internal_work_)) {
+        case DirectAbBootConfirmOutcome::kSuccess:
+            return ConfirmationResult::kSuccess;
+        case DirectAbBootConfirmOutcome::kRetryableFailure:
+            return ConfirmationResult::kRetryableFailure;
+        case DirectAbBootConfirmOutcome::kTerminalFailure:
+            return ConfirmationResult::kTerminalFailure;
+    }
+    return ConfirmationResult::kTerminalFailure;
+#else
     const esp_partition_t* running = esp_ota_get_running_partition();
     if (running == nullptr || running->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_0) {
         ESP_LOGE(TAG, "Cannot confirm a non-ota_0 running image");
@@ -1017,6 +1091,7 @@ OtaUpdateService::ConfirmationResult OtaUpdateService::ConfirmRunningImageImpl()
     }
     FaultPoint("after_boot_confirmation");
     return ConfirmationResult::kSuccess;
+#endif
 }
 
 void OtaUpdateService::OnNetworkReady() {
@@ -1029,6 +1104,38 @@ void OtaUpdateService::OnNetworkReady(bool on_worker_task) {
         return;
     }
 
+#if defined(RODAKOS_OTA_DIRECT_AB) && RODAKOS_OTA_DIRECT_AB
+    DirectAbOtaRecord ab_record;
+    OtaUpdateLoadResult ab_load = OtaUpdateLoadResult::kError;
+    internal_work_.RunWithInternalStack([&]() {
+        ab_load = LoadDirectAbOtaRecordStatus(ab_record);
+    });
+    if (ab_load != OtaUpdateLoadResult::kValid) {
+        if (ab_load == OtaUpdateLoadResult::kError) {
+            ScheduleStateRetry("Direct A/B OTA NVS load failure");
+        }
+        return;
+    }
+    if (ab_record.phase == DirectAbOtaPhase::kReportAcknowledged) {
+        bool cleared = false;
+        internal_work_.RunWithInternalStack([&]() {
+            cleared = ClearDirectAbOtaRecord();
+        });
+        if (cleared) {
+            std::lock_guard<std::mutex> lock(report_mutex_);
+            acknowledged_task_no_.clear();
+        } else {
+            ScheduleStateRetry("acknowledged Direct A/B OTA cleanup failure");
+        }
+        return;
+    }
+    if ((ab_record.phase != DirectAbOtaPhase::kConfirmed &&
+         ab_record.phase != DirectAbOtaPhase::kRollbackFailed &&
+         ab_record.phase != DirectAbOtaPhase::kFailed) ||
+        ab_record.task_no.empty()) {
+        return;
+    }
+#else
     OtaUpdateRecord record;
     OtaUpdateLoadResult load_result = LoadRecord(record);
     if (load_result != OtaUpdateLoadResult::kValid) {
@@ -1080,6 +1187,7 @@ void OtaUpdateService::OnNetworkReady(bool on_worker_task) {
         record.task_no.empty()) {
         return;
     }
+#endif
 
     bool expected = false;
     if (!reporting_.compare_exchange_strong(expected, true)) {
@@ -1185,6 +1293,93 @@ void OtaUpdateService::ReportTask(void* arg) {
 }
 
 bool OtaUpdateService::ReportPendingResult() {
+#if defined(RODAKOS_OTA_DIRECT_AB) && RODAKOS_OTA_DIRECT_AB
+    DirectAbOtaRecord ab_record;
+    OtaUpdateLoadResult ab_load = OtaUpdateLoadResult::kError;
+    internal_work_.RunWithInternalStack([&]() {
+        ab_load = LoadDirectAbOtaRecordStatus(ab_record);
+    });
+    if (ab_load == OtaUpdateLoadResult::kEmpty) {
+        return true;
+    }
+    if (ab_load == OtaUpdateLoadResult::kError) {
+        return false;
+    }
+    if (ab_load == OtaUpdateLoadResult::kCorrupt) {
+        ESP_LOGE(TAG, "Cannot report Direct A/B OTA result because NVS record is corrupt");
+        return true;
+    }
+
+    const auto clear_ab = [&]() {
+        bool cleared = false;
+        internal_work_.RunWithInternalStack([&]() {
+            cleared = ClearDirectAbOtaRecord();
+        });
+        if (!cleared) {
+            ESP_LOGE(TAG, "Failed to clear acknowledged Direct A/B OTA result");
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(report_mutex_);
+        acknowledged_task_no_.clear();
+        return true;
+    };
+
+    if (ab_record.phase == DirectAbOtaPhase::kReportAcknowledged) {
+        return clear_ab();
+    }
+    if (ab_record.phase != DirectAbOtaPhase::kConfirmed &&
+        ab_record.phase != DirectAbOtaPhase::kRollbackFailed &&
+        ab_record.phase != DirectAbOtaPhase::kFailed) {
+        return true;
+    }
+
+    const bool success = ab_record.phase == DirectAbOtaPhase::kConfirmed;
+    if (success && ab_record.detail.empty()) {
+        ab_record.detail = "新固件已通过启动与联网确认";
+    }
+
+    OtaUpdateRecord report_record;
+    report_record.task_no = ab_record.task_no;
+    report_record.target_version = ab_record.target_version;
+    report_record.detail = ab_record.detail;
+    report_record.error_code = ab_record.error_code;
+
+    bool already_acknowledged = false;
+    {
+        std::lock_guard<std::mutex> lock(report_mutex_);
+        already_acknowledged = acknowledged_task_no_ == ab_record.task_no;
+    }
+    if (!already_acknowledged) {
+        const ReportResultOutcome outcome = ReportResultHttp(report_record, success);
+        if (outcome == ReportResultOutcome::kRetryableFailure) {
+            return false;
+        }
+        if (outcome == ReportResultOutcome::kTerminalFailure) {
+            ESP_LOGE(TAG, "Rodak rejected Direct A/B OTA result for task %s; clearing local task",
+                     ab_record.task_no.c_str());
+            PublishProgress(ab_record.task_no, 0, "result_rejected",
+                            "Rodak 已拒绝 OTA 结果，本地任务已结束");
+        } else {
+            PublishProgress(ab_record.task_no, success ? 100 : 0,
+                            success ? "success" : "failed", ab_record.detail);
+        }
+        {
+            std::lock_guard<std::mutex> lock(report_mutex_);
+            acknowledged_task_no_ = ab_record.task_no;
+        }
+    }
+
+    ab_record.phase = DirectAbOtaPhase::kReportAcknowledged;
+    bool ack_saved = false;
+    internal_work_.RunWithInternalStack([&]() {
+        ack_saved = SaveDirectAbOtaRecord(ab_record);
+    });
+    if (!ack_saved) {
+        ESP_LOGE(TAG, "Failed to persist Direct A/B OTA result acknowledgement");
+        return false;
+    }
+    return clear_ab();
+#else
     OtaUpdateRecord record;
     const OtaUpdateLoadResult load_result = LoadRecord(record);
     if (load_result == OtaUpdateLoadResult::kEmpty) {
@@ -1251,6 +1446,7 @@ bool OtaUpdateService::ReportPendingResult() {
     }
     FaultPoint("after_report_acknowledged");
     return ClearCompletedRecord(record);
+#endif
 }
 
 bool OtaUpdateService::ClearCompletedRecord(OtaUpdateRecord& record) {

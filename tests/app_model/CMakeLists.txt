@@ -42,6 +42,7 @@ add_executable(rodakos_app_model_tests
     battery_level_model_test.cc
     wifi_connection_policy_test.cc
     ota_signature_format_test.cc
+    board_identity_platform_test.cc
     audio_output_service_test.cc
     audio_codec_input_test.cc
     mqtt_volume_effect_test.cc
@@ -115,6 +116,46 @@ target_include_directories(rodakos_app_model_tests PRIVATE "${TEST_CJSON_DIR}")
 if(UNIX)
     find_package(Threads REQUIRED)
     target_link_libraries(rodakos_app_model_tests PRIVATE m Threads::Threads)
+
+    find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
+    find_library(MBEDX509_LIBRARY mbedx509 REQUIRED)
+    add_executable(device_cloud_board_identity_tests
+        test_main.cc
+        device_cloud_board_identity_test.cc
+        ../server_trust/host_runtime.cc
+        "${TEST_CJSON_DIR}/cJSON.c"
+        ../../main/phone_os/server_trust.cc
+        ../../main/phone_os/server_trust_route.cc
+        ../../main/phone_os/server_trust_transport.cc
+        ../../main/phone_os/server_trust_discovery.cc
+        ../../main/phone_os/device_cloud_config.cc
+        ../../main/phone_os/device_cloud_http.cc
+        ../../main/phone_os/device_cloud_json.cc
+        ../../main/phone_os/device_cloud_nvs.cc
+        ../../main/phone_os/device_cloud_transactions.cc
+        ../../main/phone_os/device_pairing_protocol.cc
+        ../../main/phone_os/realtime_voice_contract.cc
+        ../../main/phone_os/serial_provisioning_protocol.cc
+        ../../main/phone_os/serial_provisioning_binding.cc
+    )
+    target_include_directories(device_cloud_board_identity_tests BEFORE PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../server_trust/fakes"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../server_trust"
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${TEST_CJSON_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../main"
+    )
+    target_compile_definitions(device_cloud_board_identity_tests PRIVATE
+        TEST_CA_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../server_trust/test-ca.pem"
+    )
+    target_compile_features(device_cloud_board_identity_tests PRIVATE cxx_std_20)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(device_cloud_board_identity_tests PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    target_link_libraries(device_cloud_board_identity_tests PRIVATE
+        "${MBEDX509_LIBRARY}" "${MBEDCRYPTO_LIBRARY}" Threads::Threads
+    )
+    add_test(NAME device_cloud_board_identity COMMAND device_cloud_board_identity_tests)
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

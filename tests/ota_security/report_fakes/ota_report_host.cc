@@ -51,10 +51,22 @@ struct HostState {
 
     // OTA/Partition state
     esp_partition_t app_part{0x2a0000, 0xd50000, ESP_PARTITION_SUBTYPE_APP_OTA_0, "ota_0"};
+    esp_partition_t ota1_part{0x1f0000, 0x1d0000, ESP_PARTITION_SUBTYPE_APP_OTA_1, "ota_1"};
     esp_partition_t recovery_part{0x20000, 0x280000, ESP_PARTITION_SUBTYPE_APP_FACTORY, "recovery"};
+    int running_subtype = ESP_PARTITION_SUBTYPE_APP_OTA_0;
+    esp_ota_img_states_t running_ota_state = ESP_OTA_IMG_VALID;
+    bool fail_ota_end = false;
     int selected_boot_subtype = -1;
     int restart_count = 0;
     int mark_valid_count = 0;
+    int ota_begin_count = 0;
+    int ota_write_count = 0;
+    int ota_end_count = 0;
+    int ota_abort_count = 0;
+    bool ota_session_open = false;
+    std::string flashed_bytes;
+    std::vector<std::string> http_post_bodies;
+    std::vector<std::string> http_urls;
 
     // Cloud/HTTP state
     bool cloud_ready = true;
@@ -126,6 +138,7 @@ size_t heap_caps_get_largest_free_block(uint32_t) {
 const esp_partition_t* esp_partition_find_first(int, int subtype, const char*) {
     auto& s = State();
     if (subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0) return &s.app_part;
+    if (subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1) return &s.ota1_part;
     if (subtype == ESP_PARTITION_SUBTYPE_APP_FACTORY) return &s.recovery_part;
     return nullptr;
 }
@@ -140,7 +153,60 @@ esp_err_t esp_image_get_metadata(const esp_partition_pos_t*, esp_image_metadata_
 }
 
 const esp_partition_t* esp_ota_get_running_partition() {
-    return &State().app_part;
+    auto& s = State();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.running_subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1) return &s.ota1_part;
+    if (s.running_subtype == ESP_PARTITION_SUBTYPE_APP_FACTORY) return &s.recovery_part;
+    return &s.app_part;
+}
+
+const esp_partition_t* esp_ota_get_next_update_partition(const esp_partition_t*) {
+    auto& s = State();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.running_subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0 ? &s.ota1_part : &s.app_part;
+}
+
+esp_err_t esp_ota_begin(const esp_partition_t* partition, size_t, esp_ota_handle_t* out_handle) {
+    if (partition == nullptr || out_handle == nullptr) return ESP_FAIL;
+    std::lock_guard<std::mutex> lock(State().mutex);
+    ++State().ota_begin_count;
+    State().flashed_bytes.clear();
+    State().ota_session_open = true;
+    *out_handle = 1;
+    return ESP_OK;
+}
+
+esp_err_t esp_ota_write(esp_ota_handle_t handle, const void* data, size_t size) {
+    if (handle != 1 || (data == nullptr && size != 0)) return ESP_FAIL;
+    std::lock_guard<std::mutex> lock(State().mutex);
+    if (!State().ota_session_open) return ESP_FAIL;
+    ++State().ota_write_count;
+    State().flashed_bytes.append(static_cast<const char*>(data), size);
+    return ESP_OK;
+}
+
+esp_err_t esp_ota_end(esp_ota_handle_t handle) {
+    if (handle != 1) return ESP_FAIL;
+    std::lock_guard<std::mutex> lock(State().mutex);
+    if (!State().ota_session_open) return ESP_FAIL;
+    State().ota_session_open = false;
+    ++State().ota_end_count;
+    return State().fail_ota_end ? ESP_FAIL : ESP_OK;
+}
+
+esp_err_t esp_ota_abort(esp_ota_handle_t handle) {
+    if (handle != 1) return ESP_FAIL;
+    std::lock_guard<std::mutex> lock(State().mutex);
+    State().ota_session_open = false;
+    ++State().ota_abort_count;
+    return ESP_OK;
+}
+
+esp_err_t esp_ota_get_state_partition(const esp_partition_t* partition, esp_ota_img_states_t* ota_state) {
+    if (partition == nullptr || ota_state == nullptr) return ESP_FAIL;
+    std::lock_guard<std::mutex> lock(State().mutex);
+    *ota_state = State().running_ota_state;
+    return ESP_OK;
 }
 
 esp_err_t esp_ota_set_boot_partition(const esp_partition_t* part) {
@@ -153,6 +219,7 @@ esp_err_t esp_ota_set_boot_partition(const esp_partition_t* part) {
 esp_err_t esp_ota_mark_app_valid_cancel_rollback() {
     std::lock_guard<std::mutex> lock(State().mutex);
     ++State().mark_valid_count;
+    State().running_ota_state = ESP_OTA_IMG_VALID;
     return ESP_OK;
 }
 
@@ -231,6 +298,7 @@ esp_err_t esp_http_client_set_header(esp_http_client_handle_t, const char*, cons
 
 esp_err_t esp_http_client_open(esp_http_client_handle_t client, int) {
     std::lock_guard<std::mutex> lock(State().mutex);
+    State().http_urls.push_back(client->url);
     if (client->method == HTTP_METHOD_POST) {
         ++State().http_post_count;
     }
@@ -243,7 +311,11 @@ esp_err_t esp_http_client_open(esp_http_client_handle_t client, int) {
     return client->scripted.open_err;
 }
 
-int esp_http_client_write(esp_http_client_handle_t, const char*, int len) {
+int esp_http_client_write(esp_http_client_handle_t, const char* buffer, int len) {
+    if (buffer != nullptr && len > 0) {
+        std::lock_guard<std::mutex> lock(State().mutex);
+        State().http_post_bodies.emplace_back(buffer, static_cast<size_t>(len));
+    }
     return len;
 }
 
@@ -467,6 +539,14 @@ std::string DeviceCloudConfigService::GetDeviceKey() {
     return "00:11:22:33:44:55";
 }
 
+void DeviceCloudConfigService::SetBoardIdentityOverride(const BoardIdentity* identity) {
+    board_identity_override_ = identity;
+}
+
+BoardIdentity DeviceCloudConfigService::EffectiveBoardIdentity() const {
+    return board_identity_override_ != nullptr ? *board_identity_override_ : CurrentBoardIdentity();
+}
+
 // Minimal stubs for TaskRetirement symbols referenced by OtaUpdateService constructor/DownloadTask.
 TaskRetirementOwner::TaskRetirementOwner() = default;
 TaskRetirementOwner::~TaskRetirementOwner() = default;
@@ -521,9 +601,22 @@ void Reset() {
     State().nvs_commit_error = false;
     State().nvs_commit_error_once = false;
     State().nvs_write_then_fail_once = false;
+    State().app_part.size = 0xd50000;
+    State().ota1_part.size = 0x1d0000;
+    State().running_subtype = ESP_PARTITION_SUBTYPE_APP_OTA_0;
+    State().running_ota_state = ESP_OTA_IMG_VALID;
+    State().fail_ota_end = false;
     State().selected_boot_subtype = -1;
     State().restart_count = 0;
     State().mark_valid_count = 0;
+    State().ota_begin_count = 0;
+    State().ota_write_count = 0;
+    State().ota_end_count = 0;
+    State().ota_abort_count = 0;
+    State().ota_session_open = false;
+    State().flashed_bytes.clear();
+    State().http_post_bodies.clear();
+    State().http_urls.clear();
     State().cloud_ready = true;
     State().http_responses.clear();
     State().http_post_count = 0;
@@ -538,6 +631,26 @@ void Reset() {
     State().timer_block.reset();
     State().timer_periods_ms.clear();
     State().ticks.store(1000);
+}
+
+void SetRunningPartitionSubtype(int subtype) {
+    std::lock_guard<std::mutex> lock(State().mutex);
+    State().running_subtype = subtype;
+}
+
+void SetPassivePartitionSize(uint32_t size) {
+    std::lock_guard<std::mutex> lock(State().mutex);
+    State().ota1_part.size = size;
+}
+
+void SetRunningPartitionState(esp_ota_img_states_t state) {
+    std::lock_guard<std::mutex> lock(State().mutex);
+    State().running_ota_state = state;
+}
+
+void SetFailOtaEnd(bool fail) {
+    std::lock_guard<std::mutex> lock(State().mutex);
+    State().fail_ota_end = fail;
 }
 
 void SetNvsCommitError(bool fail) {
@@ -661,6 +774,13 @@ Snapshot GetSnapshot() {
     snap.selected_boot_subtype = State().selected_boot_subtype;
     snap.restart_count = State().restart_count;
     snap.mark_valid_count = State().mark_valid_count;
+    snap.ota_begin_count = State().ota_begin_count;
+    snap.ota_write_count = State().ota_write_count;
+    snap.ota_end_count = State().ota_end_count;
+    snap.ota_abort_count = State().ota_abort_count;
+    snap.flashed_bytes = State().flashed_bytes;
+    snap.http_post_bodies = State().http_post_bodies;
+    snap.http_urls = State().http_urls;
     return snap;
 }
 

@@ -71,6 +71,7 @@ private:
     };
 
     static void DownloadTask(void* arg);
+    static void InternalDownloadTask(void* arg);
     OtaUpdateLoadResult LoadRecord(OtaUpdateRecord& record);
     bool SaveRecord(const OtaUpdateRecord& record);
     void FaultPoint(const char* phase);

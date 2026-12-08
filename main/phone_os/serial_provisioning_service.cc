@@ -1,10 +1,15 @@
 #include "phone_os/resource_failure_injection.h"
+#include "phone_os/rodakos_platform.h"
 #include "phone_os/serial_provisioning_service.h"
 #ifdef RODAKOS_RELEASE_TESTS
+#if !defined(RODAKOS_HEADLESS) || !RODAKOS_HEADLESS
 #include "phone_os/voice_lifecycle_diagnostic.h"
 #include "phone_os/voice_prepare_priority_diagnostic.h"
 #include "phone_os/lvgl_alloc_failure.h"
+#endif
+#if defined(CONFIG_HEAP_TRACING_STANDALONE) && CONFIG_HEAP_TRACING_STANDALONE
 #include <esp_heap_trace.h>
+#endif
 #endif
 
 #include "phone_os/device_cloud_config.h"
@@ -15,8 +20,6 @@
 #include "settings.h"
 
 #include <cJSON.h>
-#include <driver/usb_serial_jtag.h>
-#include <driver/usb_serial_jtag_vfs.h>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
@@ -53,9 +56,9 @@ constexpr uint32_t kProvisioningTaskStackBytes = 6144;
 constexpr TickType_t kPollIntervalTicks = pdMS_TO_TICKS(20);
 constexpr int64_t kReadyIntervalUs = 5000000;
 constexpr size_t kMaxDrainBytesPerPoll = 512;
-constexpr size_t kUsbSerialRxBufferBytes = kMaxFrameBytes * 2;
-constexpr size_t kUsbSerialTxBufferBytes = 512;
-constexpr TickType_t kProvisioningReplyDrainTicks = pdMS_TO_TICKS(250);
+constexpr size_t kConsoleRxBufferBytes = kMaxFrameBytes * 2;
+constexpr size_t kConsoleTxBufferBytes = 512;
+constexpr uint32_t kProvisioningReplyDrainMs = 250;
 
 bool HasControlCharacter(const std::string& value) {
     for (const unsigned char character : value) {
@@ -80,24 +83,6 @@ bool ReadStringField(cJSON* root, const char* key, size_t max_bytes, bool allow_
         return false;
     }
     return true;
-}
-
-int ReadUsbSerialJtagBytes(uint8_t* buffer, size_t capacity) {
-    if (buffer == nullptr || capacity == 0) {
-        return 0;
-    }
-
-    // Read the ring buffer directly. The VFS and stdio layers can retain a
-    // descriptor-level read state, while the driver API is the unambiguous RX
-    // path after PrepareConsoleInput() has installed the driver.
-    if (!usb_serial_jtag_is_driver_installed()) {
-        static std::atomic<bool> missing_driver_logged{false};
-        if (!missing_driver_logged.exchange(true)) {
-            ESP_LOGE(TAG, "USB Serial/JTAG provisioning RX driver is unavailable");
-        }
-        return 0;
-    }
-    return usb_serial_jtag_read_bytes(buffer, static_cast<uint32_t>(capacity), 0);
 }
 
 bool SetPendingTransaction(bool pending) {
@@ -187,7 +172,7 @@ bool SerialProvisioningService::Start() {
     cloud_refresh_pending_.store(false);
     running_.store(true);
     if (xTaskCreatePinnedToCore(TaskEntry, "serial_prov", kProvisioningTaskStackBytes, this, 2, &task_,
-                                usb_serial_driver_core_) != pdPASS) {
+                                console_transport_.PinnedCore()) != pdPASS) {
         running_.store(false);
         cloud_refresh_pending_.store(false);
         task_ = nullptr;
@@ -218,54 +203,11 @@ void SerialProvisioningService::Stop() {
 }
 
 bool SerialProvisioningService::PrepareConsoleInput() {
-    if (usb_serial_jtag_is_driver_installed()) {
-        ESP_LOGE(TAG, "USB Serial/JTAG driver is already owned by another service");
-        return false;
-    }
-
-    usb_serial_jtag_driver_config_t config = {
-        .tx_buffer_size = kUsbSerialTxBufferBytes,
-        .rx_buffer_size = kUsbSerialRxBufferBytes,
-    };
-    usb_serial_driver_core_ = xPortGetCoreID();
-    const esp_err_t err = usb_serial_jtag_driver_install(&config);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to install USB Serial/JTAG driver: %s",
-                 esp_err_to_name(err));
-        usb_serial_driver_core_ = tskNO_AFFINITY;
-        RestoreConsoleInput();
-        return false;
-    }
-    owns_usb_serial_driver_ = true;
-
-    // The hardware RX FIFO is only 64 bytes. Backing the existing console VFS
-    // with the official ring buffer keeps complete provisioning frames intact;
-    // Run() reads that same ring directly through the driver API.
-    usb_serial_jtag_vfs_use_driver();
-    ESP_LOGI(TAG,
-             "USB Serial/JTAG provisioning RX ready (direct driver, ring=%u, frame_limit=%u)",
-             static_cast<unsigned>(kUsbSerialRxBufferBytes),
-             static_cast<unsigned>(kMaxFrameBytes));
-    return true;
+    return console_transport_.Install(kConsoleRxBufferBytes, kConsoleTxBufferBytes);
 }
 
 void SerialProvisioningService::RestoreConsoleInput() {
-    if (owns_usb_serial_driver_) {
-        std::fflush(stdout);
-        std::fflush(stderr);
-        const esp_err_t drain_err = usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(250));
-        usb_serial_jtag_vfs_use_nonblocking();
-        const esp_err_t uninstall_err = usb_serial_jtag_driver_uninstall();
-        owns_usb_serial_driver_ = false;
-        usb_serial_driver_core_ = tskNO_AFFINITY;
-        if (drain_err != ESP_OK) {
-            ESP_LOGW(TAG, "USB Serial/JTAG TX drain timed out");
-        }
-        if (uninstall_err != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to uninstall USB Serial/JTAG driver: %s",
-                     esp_err_to_name(uninstall_err));
-        }
-    }
+    console_transport_.Uninstall();
 }
 
 void SerialProvisioningService::TaskEntry(void* arg) {
@@ -288,50 +230,33 @@ void SerialProvisioningService::Run() {
     SendReady();
     int64_t last_ready_us = esp_timer_get_time();
     std::string line;
-    SerialProvisioningFrameAccumulator accumulator;
+    SerialProvisioningFrameAccumulator primary_accumulator;
+    SerialProvisioningFrameAccumulator secondary_accumulator;
     bool first_rx_logged = false;
     uint8_t input[128];
 
-    while (running_.load()) {
-        if (cloud_refresh_pending_.exchange(false)) {
-            // SendResult() must reach the host before the callback restarts
-            // the device and tears down the shared USB console.
-            if (owns_usb_serial_driver_) {
-                const esp_err_t drain_err =
-                    usb_serial_jtag_wait_tx_done(kProvisioningReplyDrainTicks);
-                if (drain_err != ESP_OK) {
-                    ESP_LOGW(TAG, "Provisioning result TX drain timed out before cloud restart");
-                }
-            }
-            if (cloud_refresh_callback_) {
-                cloud_refresh_callback_();
-            }
-            continue;
-        }
-        const int64_t now_us = esp_timer_get_time();
-        if (now_us - last_ready_us >= kReadyIntervalUs) {
-            SendReady();
-            last_ready_us = now_us;
-        }
-        size_t drained = 0;
-        while (running_.load() && drained < kMaxDrainBytesPerPoll) {
-            const int count = ReadUsbSerialJtagBytes(input, sizeof(input));
+    const auto drain_channel = [&](SerialConsoleChannel channel,
+                                   SerialProvisioningFrameAccumulator& accumulator) {
+        size_t channel_drained = 0;
+        while (running_.load() && channel_drained < kMaxDrainBytesPerPoll) {
+            const int count = console_transport_.ReadBytes(channel, input, sizeof(input));
             if (count <= 0) {
                 break;
             }
             if (!first_rx_logged) {
-                ESP_LOGI(TAG, "USB Serial/JTAG provisioning RX received first chunk (%d bytes)",
-                         count);
+                ESP_LOGI(TAG, "Serial provisioning RX received first chunk (%d bytes)", count);
                 first_rx_logged = true;
             }
-            drained += static_cast<size_t>(count);
+            channel_drained += static_cast<size_t>(count);
 
             for (int index = 0; index < count; ++index) {
                 const auto result = accumulator.Push(input[index], line);
                 if (result == SerialProvisioningFrameResult::kFrameTooLarge) {
+                    console_transport_.SetActiveReplyChannel(channel);
                     SendResult(false, "frame_too_large");
                 } else if (result == SerialProvisioningFrameResult::kLineReady &&
                            !line.empty()) {
+                    console_transport_.SetActiveReplyChannel(channel);
                     HandleLine(line);
                     if (line.rfind(kFramePrefix, 0) == 0) {
                         ESP_LOGI(TAG, "Provisioning health: stack_min_free=%u internal_free=%u internal_largest=%u dma_free=%u dma_largest=%u",
@@ -343,6 +268,29 @@ void SerialProvisioningService::Run() {
                     }
                 }
             }
+        }
+        return channel_drained;
+    };
+
+    while (running_.load()) {
+        if (cloud_refresh_pending_.exchange(false)) {
+            if (console_transport_.IsInstalled() &&
+                !console_transport_.WaitTxDone(kProvisioningReplyDrainMs)) {
+                ESP_LOGW(TAG, "Provisioning result TX drain timed out before cloud restart");
+            }
+            if (cloud_refresh_callback_) {
+                cloud_refresh_callback_();
+            }
+            continue;
+        }
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us - last_ready_us >= kReadyIntervalUs) {
+            SendReady();
+            last_ready_us = now_us;
+        }
+        size_t drained = drain_channel(SerialConsoleChannel::kPrimary, primary_accumulator);
+        if (console_transport_.HasSecondaryChannel()) {
+            drained += drain_channel(SerialConsoleChannel::kSecondary, secondary_accumulator);
         }
         if (drained == 0 || drained < kMaxDrainBytesPerPoll) {
             vTaskDelay(kPollIntervalTicks);
@@ -398,7 +346,7 @@ bool CaptureHeapBlock(walker_heap_into_t, walker_block_info_t block, void* user_
 
 void PrintInternalHeapMap() {
     auto* capture = static_cast<HeapMapCapture*>(
-        heap_caps_malloc(sizeof(HeapMapCapture), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        RodakMallocPreferPsram(sizeof(HeapMapCapture)));
     if (capture == nullptr) {
         std::fprintf(stdout, "RODAK_RELEASE_TEST_RESULT {\"heap_map\":false}\n");
         std::fflush(stdout);
@@ -419,7 +367,7 @@ void PrintInternalHeapMap() {
     }
     std::fprintf(stdout, "RODAK_HEAP_MAP end\n");
     std::fflush(stdout);
-    heap_caps_free(capture);
+    RodakFree(capture);
 }
 
 // Release-test memory pressure: holds internal DMA-capable blocks until release, so a real
@@ -449,7 +397,7 @@ void HoldDmaPressure(const std::string& arguments) {
     const size_t limit = std::strtoul(arguments.c_str(), nullptr, 10);
     if (g_pressure_blocks == nullptr) {
         g_pressure_blocks = static_cast<void**>(
-            heap_caps_calloc(kPressureSlots, sizeof(void*), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            RodakCallocPreferPsram(kPressureSlots, sizeof(void*)));
     }
     while (g_pressure_blocks != nullptr && g_pressure_count < kPressureSlots) {
         const size_t largest = InternalDmaLargest();
@@ -470,7 +418,7 @@ void ReleaseDmaPressure() {
     PrintPressureResult("release_dma");
 }
 
-#if CONFIG_HEAP_TRACING_STANDALONE
+#if defined(CONFIG_HEAP_TRACING_STANDALONE) && CONFIG_HEAP_TRACING_STANDALONE
 // Release-test leak trace: records only allocations still alive between start and
 // dump, in a PSRAM buffer so tracing does not consume the internal heap it measures.
 constexpr size_t kHeapTraceRecords = 600;
@@ -478,8 +426,8 @@ heap_trace_record_t* g_heap_trace_records = nullptr;
 
 void StartHeapLeakTrace() {
     if (g_heap_trace_records == nullptr) {
-        g_heap_trace_records = static_cast<heap_trace_record_t*>(heap_caps_calloc(
-            kHeapTraceRecords, sizeof(heap_trace_record_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        g_heap_trace_records = static_cast<heap_trace_record_t*>(
+            RodakCallocPreferPsram(kHeapTraceRecords, sizeof(heap_trace_record_t)));
     }
     esp_err_t result = g_heap_trace_records == nullptr ? ESP_ERR_NO_MEM : ESP_OK;
     if (result == ESP_OK) {
@@ -510,6 +458,7 @@ void DumpHeapLeakTrace() {
 
 bool SerialProvisioningService::HandleLine(const std::string& line) {
 #ifdef RODAKOS_RELEASE_TESTS
+#if !defined(RODAKOS_HEADLESS) || !RODAKOS_HEADLESS
     if (voice_lifecycle_diagnostic_ != nullptr) {
         if (voice_lifecycle_diagnostic_->HandleSerialLine(line)) return true;
         if (voice_lifecycle_diagnostic_->BlocksSerialMutation(line)) {
@@ -518,7 +467,8 @@ bool SerialProvisioningService::HandleLine(const std::string& line) {
             return false;
         }
     }
-#if CONFIG_HEAP_TRACING_STANDALONE
+#endif
+#if defined(CONFIG_HEAP_TRACING_STANDALONE) && CONFIG_HEAP_TRACING_STANDALONE
     if (line == "RODAK_RELEASE_TEST_V1 heap_trace_start") {
         StartHeapLeakTrace();
         return true;
@@ -528,6 +478,7 @@ bool SerialProvisioningService::HandleLine(const std::string& line) {
         return true;
     }
 #endif
+#if !defined(RODAKOS_HEADLESS) || !RODAKOS_HEADLESS
     constexpr char kLvglAllocFailPrefix[] = "RODAK_RELEASE_TEST_V1 lvgl_alloc_fail ";
     if (line.rfind(kLvglAllocFailPrefix, 0) == 0) {
         char* end = nullptr;
@@ -537,6 +488,7 @@ bool SerialProvisioningService::HandleLine(const std::string& line) {
         ArmLvglAllocationFailure(static_cast<uint32_t>(skip), static_cast<uint32_t>(count));
         return true;
     }
+#endif
     constexpr char kHoldDmaPrefix[] = "RODAK_RELEASE_TEST_V1 hold_dma ";
     if (line.rfind(kHoldDmaPrefix, 0) == 0) {
         HoldDmaPressure(line.substr(sizeof(kHoldDmaPrefix) - 1));
@@ -586,10 +538,12 @@ bool SerialProvisioningService::HandleLine(const std::string& line) {
         PrintInternalHeapMap();
         return true;
     }
+#if !defined(RODAKOS_HEADLESS) || !RODAKOS_HEADLESS
     if (line == "RODAK_RELEASE_TEST_V1 voice_prepare_take") {
         PrintVoicePreparePrioritySnapshot();
         return true;
     }
+#endif
     constexpr char kResourceTestPrefix[] = "RODAK_RELEASE_TEST_V1 fail_alloc ";
     if (line.rfind(kResourceTestPrefix, 0) == 0) {
         const bool armed = ArmResourceFailure(line.substr(sizeof(kResourceTestPrefix) - 1).c_str());
@@ -831,17 +785,16 @@ bool SerialProvisioningService::ApplyRequest(const Request& request, std::string
 }
 
 void SerialProvisioningService::SendReady() {
-    std::fwrite(kReadyLine, 1, strlen(kReadyLine), stdout);
-    std::fflush(stdout);
+    console_transport_.WriteFrame(kReadyLine, strlen(kReadyLine), true);
 }
 
 void SerialProvisioningService::SendResult(bool ok, const char* error, const char* device_key,
                                          const char* binding_proof) {
+    static constexpr char kFallbackError[] =
+        "RODAK_PROVISION_RESULT {\"ok\":false,\"error\":\"internal_error\"}\n";
     cJSON* root = cJSON_CreateObject();
     if (root == nullptr) {
-        std::fputs("RODAK_PROVISION_RESULT {\"ok\":false,\"error\":\"internal_error\"}\n",
-                   stdout);
-        std::fflush(stdout);
+        console_transport_.WriteFrame(kFallbackError, sizeof(kFallbackError) - 1, false);
         return;
     }
     cJSON_AddBoolToObject(root, "ok", ok);
@@ -857,17 +810,16 @@ void SerialProvisioningService::SendResult(bool ok, const char* error, const cha
     char* json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (json == nullptr) {
-        std::fputs("RODAK_PROVISION_RESULT {\"ok\":false,\"error\":\"internal_error\"}\n",
-                   stdout);
-        std::fflush(stdout);
+        console_transport_.WriteFrame(kFallbackError, sizeof(kFallbackError) - 1, false);
         return;
     }
-    // Emit the complete response through one stdio call.  Logs share this
-    // console, so separate writes could otherwise be interleaved between the
-    // prefix, JSON body, and terminating LF.
-    std::fprintf(stdout, "RODAK_PROVISION_RESULT %s\n", json);
-    std::fflush(stdout);
+    // Emit the complete response through one write call so logs sharing the
+    // console cannot interleave between the prefix, JSON body, and trailing LF.
+    std::string response = "RODAK_PROVISION_RESULT ";
+    response += json;
+    response.push_back('\n');
     cJSON_free(json);
+    console_transport_.WriteFrame(response.data(), response.size(), false);
 }
 
 }  // namespace rodakos
