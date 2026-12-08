@@ -4,6 +4,8 @@
 #include "phone_os/mqtt_light_effect.h"
 #include "phone_os/mqtt_volume_effect.h"
 
+#include <array>
+#include <cstddef>
 #include <string>
 #include <utility>
 
@@ -16,6 +18,29 @@ class LightService;
 class MqttOtaAppearanceHandler;
 class VoiceWakeService;
 struct VoiceWakeState;
+
+struct MqttNodeCapabilities {
+    const char* profile = nullptr;
+    const char* ota_mode = nullptr;
+    const char* const* features = nullptr;
+    size_t feature_count = 0;
+};
+
+struct MqttTempHumidityReport {
+    bool present = false;
+    bool valid = false;
+    const char* status = "offline";
+    const char* model = nullptr;
+    const char* address = nullptr;
+    double temperature_c = 0.0;
+    double humidity_rh = 0.0;
+};
+
+class MqttSensorStateProvider {
+public:
+    virtual ~MqttSensorStateProvider() = default;
+    virtual MqttTempHumidityReport ReadTempHumidity() = 0;
+};
 
 // Strict object check shared by desired shadow and command parsing: at most 256 named fields,
 // none repeated.
@@ -51,6 +76,14 @@ public:
     // Set before Start(); the worker reads the pointer without a lock.
     void SetVoiceWake(VoiceWakeService* voice_wake) { voice_wake_ = voice_wake; }
     VoiceWakeService* voice_wake() const { return voice_wake_; }
+    void SetSensorProvider(MqttSensorStateProvider* sensor_provider) {
+        sensor_provider_ = sensor_provider;
+    }
+    MqttSensorStateProvider* sensor_provider() const { return sensor_provider_; }
+    void SetNodeCapabilities(const MqttNodeCapabilities& capabilities);
+    void ClearNodeCapabilities();
+    void SetBatteryEnabled(bool enabled) { battery_enabled_ = enabled; }
+    bool battery_enabled() const { return battery_enabled_; }
 
     // Rejects oversized, deep, non-object, duplicate-field or duplicate-metadata frames.
     static bool ParseDesired(const std::string& payload, DesiredFrame& frame);
@@ -85,12 +118,28 @@ public:
     void AddTelemetry(cJSON* root);
 
 private:
+    struct StoredCapabilities {
+        static constexpr size_t kMaxFeatures = 12;
+        static constexpr size_t kMaxTextBytes = 40;
+        bool configured = false;
+        char profile[kMaxTextBytes] = {};
+        char ota_mode[kMaxTextBytes] = {};
+        std::array<std::array<char, kMaxTextBytes>, kMaxFeatures> features{};
+        size_t feature_count = 0;
+    };
+
     void AddBattery(cJSON* root);
+    void AddCapabilities(cJSON* root) const;
+    void AddShadowSensors(cJSON* root);
+    void AddTelemetrySensors(cJSON* root);
 
     AudioOutputService* audio_output_ = nullptr;
     BatteryStateProvider* battery_provider_ = nullptr;
     LightService* light_service_ = nullptr;
     VoiceWakeService* voice_wake_ = nullptr;
+    MqttSensorStateProvider* sensor_provider_ = nullptr;
+    bool battery_enabled_ = true;
+    StoredCapabilities capabilities_;
     MqttVolumeEffect volume_effect_;
     MqttLightEffect light_effect_;
     BatteryMonitor fallback_battery_monitor_;

@@ -87,6 +87,15 @@ public:
     bool RegisterCommandRoute(const MqttCommandRoute& route);
     bool RegisterConnectedHook(const MqttConnectedHook& hook);
     void SetAppearanceService(AppearanceService* appearance);
+    void SetSensorProvider(MqttSensorStateProvider* sensor_provider) {
+        shadow_effects_.SetSensorProvider(sensor_provider);
+    }
+    void SetNodeCapabilities(const MqttNodeCapabilities& capabilities) {
+        shadow_effects_.SetNodeCapabilities(capabilities);
+    }
+    void SetBatteryEnabled(bool enabled) { shadow_effects_.SetBatteryEnabled(enabled); }
+    void RequestShadowReport();
+    void RequestTelemetryPublish();
     bool IsConnected() const { return connected_.load(); }
     bool Publish(const std::string& topic, const std::string& payload);
 
@@ -258,6 +267,7 @@ private:
     TaskHandle_t worker_ = nullptr;
     std::atomic<bool> worker_running_{false};
     std::atomic<bool> telemetry_pending_{false};
+    std::atomic<bool> shadow_report_pending_{false};
     bool connected_pending_ = false;
     uint32_t connected_pending_generation_ = 0;
 };
