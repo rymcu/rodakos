@@ -350,6 +350,7 @@ void UnifiedMqttService::Stop() {
     connecting_.store(false);
     reset_scheduled_.store(false);
     telemetry_pending_.store(false);
+    shadow_report_pending_.store(false);
     shadow_effects_.ForgetIdentityReport();
     connected_pending_ = false;
     pending_credential_config_.reset();
@@ -498,7 +499,9 @@ void UnifiedMqttService::WorkerLoop() {
             PublishTelemetry();
             ota_appearance_.OnTelemetryPublished();
         }
-        if (ota_appearance_.TakeReportPending() && connected_.load()) PublishShadowReport();
+        const bool appearance_report = ota_appearance_.TakeReportPending();
+        const bool requested_report = shadow_report_pending_.exchange(false);
+        if ((appearance_report || requested_report) && connected_.load()) PublishShadowReport();
         PublishChangedVoiceIdentity();
         ota_appearance_.RunDeferredOta();
         PendingMessage* raw = nullptr;
@@ -1348,6 +1351,7 @@ void UnifiedMqttService::OnConnected(uint32_t generation) {
         if (service->IsCurrentClientGeneration(generation)) {
             service->ota_appearance_.OnConnected();
             service->PublishTelemetry();
+            service->shadow_report_pending_.store(false);
             service->PublishShadowReport();
         }
         std::lock_guard<std::mutex> lock(service->mqtt_mutex_);
@@ -1614,6 +1618,18 @@ void UnifiedMqttService::PublishShadowReport(const VoiceWakeState* voice_state) 
 
 void UnifiedMqttService::SetAppearanceService(AppearanceService* appearance) {
     ota_appearance_.SetAppearance(appearance);
+}
+
+void UnifiedMqttService::RequestShadowReport() {
+    if (started_.load()) {
+        shadow_report_pending_.store(true);
+    }
+}
+
+void UnifiedMqttService::RequestTelemetryPublish() {
+    if (started_.load()) {
+        telemetry_pending_.store(true);
+    }
 }
 
 bool UnifiedMqttService::Publish(const std::string& topic, const std::string& payload) {

@@ -18,6 +18,49 @@ namespace rodakos {
 namespace {
 // Keeps the service tag so shadow diagnostics read the same as before the split.
 constexpr const char* TAG = "UnifiedMqtt";
+constexpr double kMinWireTemperatureC = -40.0;
+constexpr double kMaxWireTemperatureC = 125.0;
+constexpr double kMinWireHumidityRh = 0.0;
+constexpr double kMaxWireHumidityRh = 100.0;
+
+void CopyBoundedCString(char* dest, size_t capacity, const char* source) {
+    if (dest == nullptr || capacity == 0) {
+        return;
+    }
+    dest[0] = '\0';
+    if (source == nullptr) {
+        return;
+    }
+    const size_t len = std::strlen(source);
+    const size_t copy_len = len < (capacity - 1) ? len : (capacity - 1);
+    std::memcpy(dest, source, copy_len);
+    dest[copy_len] = '\0';
+}
+
+double RoundWireSensorTenths(double value) {
+    const double rounded = std::round(value * 10.0) / 10.0;
+    return rounded == 0.0 ? 0.0 : rounded;
+}
+
+bool HasValidTempHumidityNumbers(const MqttTempHumidityReport& report) {
+    return report.present && report.valid &&
+           std::isfinite(report.temperature_c) &&
+           std::isfinite(report.humidity_rh) &&
+           report.temperature_c >= kMinWireTemperatureC &&
+           report.temperature_c <= kMaxWireTemperatureC &&
+           report.humidity_rh >= kMinWireHumidityRh &&
+           report.humidity_rh <= kMaxWireHumidityRh;
+}
+
+const char* NormalizeSensorWireStatus(const MqttTempHumidityReport& report, bool valid_numbers) {
+    if (valid_numbers) {
+        return "ok";
+    }
+    if (report.status != nullptr && std::strcmp(report.status, "error") == 0) {
+        return "error";
+    }
+    return "offline";
+}
 
 std::string EncodeJson(cJSON* root) {
     char* text = cJSON_PrintUnformatted(root);
@@ -131,6 +174,34 @@ MqttShadowEffectsHandler::MqttShadowEffectsHandler(AudioOutputService* audio_out
       light_service_(light_service),
       volume_effect_(audio_output),
       light_effect_(light_service) {}
+
+void MqttShadowEffectsHandler::SetNodeCapabilities(const MqttNodeCapabilities& capabilities) {
+    capabilities_ = {};
+    if (capabilities.profile == nullptr || capabilities.profile[0] == '\0' ||
+        capabilities.ota_mode == nullptr || capabilities.ota_mode[0] == '\0') {
+        return;
+    }
+    CopyBoundedCString(capabilities_.profile, sizeof(capabilities_.profile), capabilities.profile);
+    CopyBoundedCString(capabilities_.ota_mode, sizeof(capabilities_.ota_mode), capabilities.ota_mode);
+    if (capabilities.features != nullptr) {
+        for (size_t i = 0; i < capabilities.feature_count &&
+                           capabilities_.feature_count < StoredCapabilities::kMaxFeatures;
+             ++i) {
+            const char* feature = capabilities.features[i];
+            if (feature == nullptr || feature[0] == '\0') {
+                continue;
+            }
+            CopyBoundedCString(capabilities_.features[capabilities_.feature_count].data(),
+                               StoredCapabilities::kMaxTextBytes, feature);
+            ++capabilities_.feature_count;
+        }
+    }
+    capabilities_.configured = true;
+}
+
+void MqttShadowEffectsHandler::ClearNodeCapabilities() {
+    capabilities_ = {};
+}
 
 bool MqttShadowEffectsHandler::ParseDesired(const std::string& payload, DesiredFrame& frame) {
     if (payload.size() > 256 * 1024 || !IsBoundedRealtimeVoiceControlJson(payload, 16)) return false;
@@ -252,6 +323,8 @@ std::string MqttShadowEffectsHandler::BuildShadowReport(
         }
     }
     AddBattery(root);
+    AddCapabilities(root);
+    AddShadowSensors(root);
     identity_report.clear();
     if (voice_wake_ != nullptr) {
         const VoiceWakeState state = voice_state != nullptr ? *voice_state : voice_wake_->GetState();
@@ -269,9 +342,17 @@ void MqttShadowEffectsHandler::AddTelemetry(cJSON* root) {
         cJSON_AddNumberToObject(root, "volume", audio_output_->volume());
     }
     AddBattery(root);
+    AddTelemetrySensors(root);
 }
 
 void MqttShadowEffectsHandler::AddBattery(cJSON* root) {
+    if (!battery_enabled_) {
+        return;
+    }
+    if (battery_provider_ == nullptr && capabilities_.configured &&
+        std::strcmp(capabilities_.profile, "headless-aiot") == 0) {
+        return;
+    }
     const BatterySnapshot battery = battery_provider_ != nullptr
                                         ? battery_provider_->Read()
                                         : fallback_battery_monitor_.Read();
@@ -281,6 +362,80 @@ void MqttShadowEffectsHandler::AddBattery(cJSON* root) {
     if (battery.charging_valid) {
         cJSON_AddBoolToObject(root, "charging", battery.charging);
     }
+}
+
+void MqttShadowEffectsHandler::AddCapabilities(cJSON* root) const {
+    if (!capabilities_.configured) {
+        return;
+    }
+    cJSON* capabilities_json = cJSON_CreateObject();
+    cJSON_AddStringToObject(capabilities_json, "profile", capabilities_.profile);
+    cJSON_AddStringToObject(capabilities_json, "ota_mode", capabilities_.ota_mode);
+    cJSON* features_json = cJSON_CreateArray();
+    for (size_t i = 0; i < capabilities_.feature_count; ++i) {
+        cJSON_AddItemToArray(features_json,
+                             cJSON_CreateString(capabilities_.features[i].data()));
+    }
+    cJSON_AddItemToObject(capabilities_json, "features", features_json);
+    cJSON_AddItemToObject(root, "capabilities", capabilities_json);
+}
+
+void MqttShadowEffectsHandler::AddShadowSensors(cJSON* root) {
+    if (sensor_provider_ == nullptr) {
+        return;
+    }
+    const MqttTempHumidityReport report = sensor_provider_->ReadTempHumidity();
+    if (!report.present) {
+        return;
+    }
+    const bool valid_numbers = HasValidTempHumidityNumbers(report);
+    cJSON* sensors_json = cJSON_CreateObject();
+    cJSON* temp_humidity_json = cJSON_CreateObject();
+    cJSON_AddStringToObject(temp_humidity_json, "status",
+                            NormalizeSensorWireStatus(report, valid_numbers));
+    if (report.model != nullptr && report.model[0] != '\0') {
+        cJSON_AddStringToObject(temp_humidity_json, "model", report.model);
+    }
+    if (report.address != nullptr && report.address[0] != '\0') {
+        cJSON_AddStringToObject(temp_humidity_json, "address", report.address);
+    }
+    if (valid_numbers) {
+        const double temp = RoundWireSensorTenths(report.temperature_c);
+        const double hum = RoundWireSensorTenths(report.humidity_rh);
+        cJSON_AddNumberToObject(sensors_json, "temperature_c", temp);
+        cJSON_AddNumberToObject(sensors_json, "humidity_rh", hum);
+        cJSON_AddNumberToObject(temp_humidity_json, "temperature_c", temp);
+        cJSON_AddNumberToObject(temp_humidity_json, "humidity_rh", hum);
+    }
+    cJSON_AddItemToObject(sensors_json, "temp_humidity", temp_humidity_json);
+    cJSON_AddItemToObject(root, "sensors", sensors_json);
+}
+
+void MqttShadowEffectsHandler::AddTelemetrySensors(cJSON* root) {
+    if (sensor_provider_ == nullptr) {
+        return;
+    }
+    const MqttTempHumidityReport report = sensor_provider_->ReadTempHumidity();
+    if (!HasValidTempHumidityNumbers(report)) {
+        return;
+    }
+    const double temp = RoundWireSensorTenths(report.temperature_c);
+    const double hum = RoundWireSensorTenths(report.humidity_rh);
+    cJSON* sensors_json = cJSON_CreateObject();
+    cJSON_AddNumberToObject(sensors_json, "temperature_c", temp);
+    cJSON_AddNumberToObject(sensors_json, "humidity_rh", hum);
+    cJSON* temp_humidity_json = cJSON_CreateObject();
+    cJSON_AddStringToObject(temp_humidity_json, "status", "ok");
+    if (report.model != nullptr && report.model[0] != '\0') {
+        cJSON_AddStringToObject(temp_humidity_json, "model", report.model);
+    }
+    if (report.address != nullptr && report.address[0] != '\0') {
+        cJSON_AddStringToObject(temp_humidity_json, "address", report.address);
+    }
+    cJSON_AddNumberToObject(temp_humidity_json, "temperature_c", temp);
+    cJSON_AddNumberToObject(temp_humidity_json, "humidity_rh", hum);
+    cJSON_AddItemToObject(sensors_json, "temp_humidity", temp_humidity_json);
+    cJSON_AddItemToObject(root, "sensors", sensors_json);
 }
 
 }  // namespace rodakos
