@@ -1,5 +1,6 @@
 #pragma once
 
+#include "phone_os/board_identity.h"
 #include "phone_os/cloud_binding_coordinator.h"
 #include "phone_os/cloud_credential_freshness.h"
 #include "phone_os/cloud_credential_renewal.h"
@@ -176,6 +177,9 @@ public:
 
     static const char* DefaultProvisioningUrl();
 
+    void SetBoardIdentityOverride(const BoardIdentity* identity);
+    BoardIdentity EffectiveBoardIdentity() const;
+
 private:
     bool CreateProvisioningBindingProof(const std::string& nonce, std::string& proof);
     bool RefreshAiot(DeviceCloudConfig& config,
@@ -229,6 +233,7 @@ private:
     std::string fresh_access_token_;
     CloudCredentialFreshness credential_freshness_;
     CloudCredentialRenewal credential_renewal_;
+    const BoardIdentity* board_identity_override_ = nullptr;
 };
 
 }  // namespace rodakos

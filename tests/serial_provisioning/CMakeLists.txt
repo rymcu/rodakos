@@ -6,6 +6,8 @@ add_executable(serial_provisioning_tests
     ../app_model/test_main.cc
     ../app_model/serial_provisioning_frame_test.cc
     binding_proof_test.cc
+    serial_console_transport_test.cc
+    ../../main/phone_os/serial_console_transport.cc
     ../../main/phone_os/serial_provisioning_protocol.cc
     ../../main/phone_os/serial_provisioning_binding.cc)
 target_include_directories(serial_provisioning_tests PRIVATE ../app_model ../../main)

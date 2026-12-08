@@ -36,6 +36,7 @@ void SortSamples(int* samples, int count) {
 }  // namespace
 
 BatteryMonitor::~BatteryMonitor() {
+#if defined(CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT) && CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT
 #if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
     if (charge_calibration_handle_ != nullptr) {
         adc_cali_delete_scheme_curve_fitting(
@@ -45,6 +46,16 @@ BatteryMonitor::~BatteryMonitor() {
         adc_cali_delete_scheme_curve_fitting(
             static_cast<adc_cali_handle_t>(voltage_calibration_handle_));
     }
+#elif ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
+    if (charge_calibration_handle_ != nullptr) {
+        adc_cali_delete_scheme_line_fitting(
+            static_cast<adc_cali_handle_t>(charge_calibration_handle_));
+    }
+    if (voltage_calibration_handle_ != nullptr) {
+        adc_cali_delete_scheme_line_fitting(
+            static_cast<adc_cali_handle_t>(voltage_calibration_handle_));
+    }
+#endif
 #endif
 }
 
@@ -52,6 +63,16 @@ bool BatteryMonitor::ReadAveragedMillivolts(const char* peripheral_name,
                                             void*& calibration_handle,
                                             bool& calibration_attempted,
                                             int& millivolts) {
+#if !(defined(CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT) && CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT)
+    (void)peripheral_name;
+    (void)calibration_handle;
+    (void)calibration_attempted;
+    (void)millivolts;
+    return false;
+#else
+    if (peripheral_name == nullptr || !esp_board_manager_check_name(peripheral_name)) {
+        return false;
+    }
     void* raw_handle = nullptr;
     void* raw_config = nullptr;
     if (esp_board_manager_get_periph_handle(peripheral_name, &raw_handle) != ESP_OK ||
@@ -69,12 +90,11 @@ bool BatteryMonitor::ReadAveragedMillivolts(const char* peripheral_name,
     if (!calibration_attempted) {
         calibration_attempted = true;
 #if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
-        adc_cali_curve_fitting_config_t calibration_config = {
-            .unit_id = config->cfg.oneshot.unit_cfg.unit_id,
-            .chan = config->cfg.oneshot.channel_id,
-            .atten = config->cfg.oneshot.chan_cfg.atten,
-            .bitwidth = config->cfg.oneshot.chan_cfg.bitwidth,
-        };
+        adc_cali_curve_fitting_config_t calibration_config = {};
+        calibration_config.unit_id = config->cfg.oneshot.unit_cfg.unit_id;
+        calibration_config.chan = config->cfg.oneshot.channel_id;
+        calibration_config.atten = config->cfg.oneshot.chan_cfg.atten;
+        calibration_config.bitwidth = config->cfg.oneshot.chan_cfg.bitwidth;
         adc_cali_handle_t created_handle = nullptr;
         const esp_err_t calibration_error =
             adc_cali_create_scheme_curve_fitting(&calibration_config, &created_handle);
@@ -85,8 +105,26 @@ bool BatteryMonitor::ReadAveragedMillivolts(const char* peripheral_name,
             ESP_LOGW(TAG, "ADC calibration unavailable for %s: %s",
                      peripheral_name, esp_err_to_name(calibration_error));
         }
+#elif ADC_CALI_SCHEME_LINE_FITTING_SUPPORTED
+        adc_cali_line_fitting_config_t calibration_config = {};
+        calibration_config.unit_id = config->cfg.oneshot.unit_cfg.unit_id;
+        calibration_config.atten = config->cfg.oneshot.chan_cfg.atten;
+        calibration_config.bitwidth = config->cfg.oneshot.chan_cfg.bitwidth;
+#if defined(CONFIG_IDF_TARGET_ESP32) && CONFIG_IDF_TARGET_ESP32
+        calibration_config.default_vref = 1100;
+#endif
+        adc_cali_handle_t created_handle = nullptr;
+        const esp_err_t calibration_error =
+            adc_cali_create_scheme_line_fitting(&calibration_config, &created_handle);
+        if (calibration_error == ESP_OK) {
+            calibration_handle = created_handle;
+            ESP_LOGI(TAG, "ADC line-fitting calibration ready for %s", peripheral_name);
+        } else {
+            ESP_LOGW(TAG, "ADC calibration unavailable for %s: %s",
+                     peripheral_name, esp_err_to_name(calibration_error));
+        }
 #else
-        ESP_LOGW(TAG, "ADC curve-fitting calibration is unavailable for %s", peripheral_name);
+        ESP_LOGW(TAG, "ADC calibration is unavailable for %s", peripheral_name);
 #endif
     }
     if (calibration_handle == nullptr) {
@@ -120,6 +158,7 @@ bool BatteryMonitor::ReadAveragedMillivolts(const char* peripheral_name,
     }
     millivolts = static_cast<int>(sum / count);
     return true;
+#endif
 }
 
 int BatteryMonitor::StabilizeBatteryLevel(float estimated_level) {

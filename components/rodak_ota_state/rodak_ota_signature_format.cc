@@ -19,16 +19,25 @@ bool IsField(const std::string& value, size_t limit) {
 
 }  // namespace
 
-std::string BuildOtaSignaturePayload(const OtaUpdateRecord& record) {
-    if (!IsField(record.task_no, kOtaTaskNoMaxBytes) ||
+std::string BuildOtaSignaturePayload(const OtaUpdateRecord& record,
+                                     const std::string& product_key,
+                                     const std::string& target_slot) {
+    if (!IsField(product_key, 64) ||
+        !IsField(target_slot, 32) ||
+        !IsField(record.task_no, kOtaTaskNoMaxBytes) ||
         !IsField(record.target_version, kOtaVersionMaxBytes) ||
         record.pending_size == 0 || record.pending_size > 0xd50000 ||
         record.pending_sha256.size() != 64 ||
         !std::all_of(record.pending_sha256.begin(), record.pending_sha256.end(), IsHex)) {
         return {};
     }
-    return std::string("rodakos-ota-v2\nrymcu-bigsmart\nota_0\nrsa2048-sha256\n") + record.task_no + "\n" + record.target_version +
+    return std::string("rodakos-ota-v2\n") + product_key + "\n" + target_slot +
+           "\nrsa2048-sha256\n" + record.task_no + "\n" + record.target_version +
            "\n" + std::to_string(record.pending_size) + "\n" + record.pending_sha256 + "\n";
+}
+
+std::string BuildOtaSignaturePayload(const OtaUpdateRecord& record) {
+    return BuildOtaSignaturePayload(record, kOtaDefaultProductKey, kOtaDefaultTargetSlot);
 }
 
 bool IsValidOtaSignatureHex(const std::string& value) {

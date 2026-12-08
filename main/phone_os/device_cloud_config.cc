@@ -104,6 +104,16 @@ const char* DeviceCloudConfigService::DefaultProvisioningUrl() {
     return kDefaultCloudProvisioningUrl;
 }
 
+void DeviceCloudConfigService::SetBoardIdentityOverride(const BoardIdentity* identity) {
+    std::lock_guard<std::recursive_mutex> lock(config_mutex_);
+    board_identity_override_ = identity;
+}
+
+BoardIdentity DeviceCloudConfigService::EffectiveBoardIdentity() const {
+    std::lock_guard<std::recursive_mutex> lock(config_mutex_);
+    return board_identity_override_ != nullptr ? *board_identity_override_ : CurrentBoardIdentity();
+}
+
 bool DeviceCloudConfigService::Load(DeviceCloudConfig& config) {
     std::lock_guard<std::recursive_mutex> lock(config_mutex_);
     LoadCloudPersistedConfig(config);
@@ -140,6 +150,7 @@ struct DeviceCloudConfigService::AiotRefreshContext {
     cJSON* bootstrap_data = nullptr;
     cJSON* token_root = nullptr;
     cJSON* token_data = nullptr;
+    BoardIdentity board_identity = CurrentBoardIdentity();
     int token_lifetime_seconds = 0;
 
     ~AiotRefreshContext() {
@@ -193,16 +204,19 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
             return false;
         }
     }
+    const BoardIdentity board_identity = EffectiveBoardIdentity();
     AiotRefreshContext context{*this, config, can_continue, deadline_ms, allow_pairing,
                                credentials_rejected, failure, refresh_started_ms,
-                               config_generation, config.binding_revision, {}, {}, {}, {}};
+                               config_generation, config.binding_revision, {}, {}, {}, {},
+                               nullptr, nullptr, nullptr, nullptr, board_identity};
     if (config.server_trust_error) {
         context.Fail("Server trust record is unreadable; refusing cloud access",
                      CloudDiagnosticCode::kTrustUnavailable);
         return false;
     }
-    context.bootstrap_url = ResolveCloudAiotBootstrapUrl(config.provisioning_url);
-    context.origin = CloudUrlOrigin(context.bootstrap_url);
+    const std::string base_bootstrap_url = ResolveCloudAiotBootstrapUrl(config.provisioning_url);
+    context.origin = CloudUrlOrigin(base_bootstrap_url);
+    context.bootstrap_url = FormatBoardBootstrapUrl(base_bootstrap_url, board_identity);
     if (context.origin.empty()) {
         context.Fail("AIoT bootstrap URL has no valid origin");
         return false;
@@ -275,9 +289,14 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
         context.ClearBootstrap();
         return false;
     }
+    const char* expected_product_key =
+        context.board_identity.product_key != nullptr && context.board_identity.product_key[0] != '\0'
+            ? context.board_identity.product_key
+            : kRodakBigSmartProductKey;
     if (cJSON_IsString(bootstrap_product) && bootstrap_product->valuestring != nullptr &&
-        std::strcmp(bootstrap_product->valuestring, kRodakBigSmartProductKey) != 0) {
-        context.Fail("AIoT bootstrap product is not rymcu-bigsmart");
+        bootstrap_product->valuestring[0] != '\0' &&
+        std::strcmp(bootstrap_product->valuestring, expected_product_key) != 0) {
+        context.Fail(std::string("AIoT bootstrap product is not ") + expected_product_key);
         context.ClearBootstrap();
         return false;
     }
@@ -307,7 +326,7 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
         (!config.has_pairing_request || config.server_requires_bound_identity)) {
         cJSON* token_body = cJSON_CreateObject();
         cJSON_AddStringToObject(token_body, "protocol", kRodakAiotProtocol);
-        cJSON_AddStringToObject(token_body, "productKey", kRodakBigSmartProductKey);
+        cJSON_AddStringToObject(token_body, "productKey", expected_product_key);
         cJSON_AddStringToObject(token_body, "deviceKey", device_key.c_str());
         cJSON_AddStringToObject(token_body, "credentialSecret",
                                 config.aiot_device_secret.c_str());
@@ -411,26 +430,43 @@ bool DeviceCloudConfigService::RefreshAiot(DeviceCloudConfig& config,
 
     std::string pairing_status;
     if (config.pairing_request_id.empty() || config.pairing_request_token.empty()) {
+        const auto& identity = context.board_identity;
+        const char* product_key =
+            identity.product_key != nullptr && identity.product_key[0] != '\0'
+                ? identity.product_key
+                : kRodakBigSmartProductKey;
+        const char* board_type =
+            identity.board_type != nullptr && identity.board_type[0] != '\0'
+                ? identity.board_type
+                : "rymcu_bigsmart";
+        const char* device_name =
+            identity.device_name != nullptr && identity.device_name[0] != '\0'
+                ? identity.device_name
+                : "RodakOS RYMCU BigSmart";
+        const char* hardware_version =
+            identity.hardware_version != nullptr && identity.hardware_version[0] != '\0'
+                ? identity.hardware_version
+                : board_type;
         cJSON* request_body = cJSON_CreateObject();
         cJSON_AddStringToObject(request_body, "protocol", kRodakAiotProtocol);
         cJSON_AddNumberToObject(request_body, "protocolVersion", kRodakAiotProtocolVersion);
-        cJSON_AddStringToObject(request_body, "productKey", kRodakBigSmartProductKey);
-        cJSON_AddStringToObject(request_body, "product_key", kRodakBigSmartProductKey);
+        cJSON_AddStringToObject(request_body, "productKey", product_key);
+        cJSON_AddStringToObject(request_body, "product_key", product_key);
         cJSON_AddStringToObject(request_body, "deviceCode", device_key.c_str());
         cJSON_AddStringToObject(request_body, "deviceKey", device_key.c_str());
         cJSON_AddStringToObject(request_body, "deviceSecret", config.aiot_device_secret.c_str());
         cJSON_AddStringToObject(request_body, "credentialSecret", config.aiot_device_secret.c_str());
-        cJSON_AddStringToObject(request_body, "deviceName", "RodakOS RYMCU BigSmart");
+        cJSON_AddStringToObject(request_body, "deviceName", device_name);
         cJSON_AddStringToObject(request_body, "clientId", client_id.c_str());
         cJSON_AddStringToObject(request_body, "firmwareVersion", firmware_version.c_str());
-        cJSON_AddStringToObject(request_body, "hardwareVersion", "rymcu_bigsmart");
+        cJSON_AddStringToObject(request_body, "hardwareVersion", hardware_version);
         cJSON* application = cJSON_CreateObject();
         cJSON_AddStringToObject(application, "name", "rodakos");
         cJSON_AddStringToObject(application, "version", firmware_version.c_str());
         cJSON_AddItemToObject(request_body, "application", application);
         cJSON* board = cJSON_CreateObject();
-        cJSON_AddStringToObject(board, "type", "rymcu_bigsmart");
-        cJSON_AddStringToObject(board, "productKey", kRodakBigSmartProductKey);
+        cJSON_AddStringToObject(board, "type", board_type);
+        cJSON_AddStringToObject(board, "productKey", product_key);
         cJSON_AddItemToObject(request_body, "board", board);
         const std::string request_json = CloudJsonToString(request_body);
         cJSON_Delete(request_body);

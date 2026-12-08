@@ -24,6 +24,19 @@ RODAK_TEST("OTA signature payload binds task, version, size, and digest") {
         "rodakos-ota-v2\nrymcu-bigsmart\nota_0\nrsa2048-sha256\nota-task-7\n2026.09.28\n123456\n" + std::string(64, 'a') + "\n");
 }
 
+RODAK_TEST("OTA signature payload supports parameterized productKey and ota_ab target slot") {
+    const rodakos::OtaUpdateRecord record = SampleRecord();
+    RODAK_CHECK_EQ(
+        rodakos::BuildOtaSignaturePayload(record, "rymcu-esp32c3-devkitm-1", "ota_ab"),
+        "rodakos-ota-v2\nrymcu-esp32c3-devkitm-1\nota_ab\nrsa2048-sha256\nota-task-7\n2026.09.28\n123456\n" +
+            std::string(64, 'a') + "\n");
+    RODAK_CHECK(rodakos::BuildOtaSignaturePayload(record, "", "ota_ab").empty());
+    RODAK_CHECK(rodakos::BuildOtaSignaturePayload(record, "rymcu-esp32\n-devkitc", "ota_ab").empty());
+    RODAK_CHECK(rodakos::BuildOtaSignaturePayload(record, "rymcu-esp32-devkitc", "").empty());
+    RODAK_CHECK(rodakos::BuildOtaSignaturePayload(record, "rymcu-esp32-devkitc", "ota_ab\n").empty());
+    RODAK_CHECK(rodakos::BuildOtaSignaturePayload(record, std::string(65, 'a'), "ota_ab").empty());
+}
+
 RODAK_TEST("OTA signature payload rejects incomplete records") {
     rodakos::OtaUpdateRecord record = SampleRecord();
     record.pending_sha256.clear();
