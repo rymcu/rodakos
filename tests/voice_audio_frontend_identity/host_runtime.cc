@@ -28,6 +28,8 @@ bool audio_read_blocked = false;
 size_t audio_read_release_through = 0;
 bool audio_reads_released = false;
 int16_t audio_sample_value = 250;
+int16_t audio_reference_amplitude = 0;
+std::vector<rodakos_test::voice_frontend::InputOpenRecord> input_opens;
 // Per task: the first callback must run only after the task reserved its lwIP semaphore.
 std::vector<std::thread::id> netconn_thread_inits;
 std::vector<std::string> audio_input_events;
@@ -56,6 +58,8 @@ void Reset() {
     audio_read_blocked = audio_reads_released = false;
     audio_read_release_through = 0;
     audio_sample_value = 250;
+    audio_reference_amplitude = 0;
+    input_opens.clear();
     netconn_thread_inits.clear();
     audio_input_events.clear();
 }
@@ -105,6 +109,14 @@ void SetAudioSampleValue(int16_t value) {
     std::lock_guard<std::mutex> lock(state_mutex);
     audio_sample_value = value;
 }
+void SetAudioReferenceAmplitude(int16_t amplitude) {
+    std::lock_guard<std::mutex> lock(state_mutex);
+    audio_reference_amplitude = amplitude;
+}
+std::vector<InputOpenRecord> InputOpens() {
+    std::lock_guard<std::mutex> lock(state_mutex);
+    return input_opens;
+}
 }
 
 namespace rodakos {
@@ -116,10 +128,13 @@ bool AudioCodecInput::Open(uint32_t, uint16_t, uint16_t, int, uint16_t) { return
 void AudioCodecInput::Close() {}
 bool AudioCodecInput::Read(void*, int) { return false; }
 bool AudioCodecInput::SetGain(int) { return true; }
-bool AudioCodecInput::OpenForOwner(const char* owner, int, uint32_t, uint16_t, uint16_t, int,
-                                   uint16_t, InputGainProfile) {
+bool AudioCodecInput::OpenForOwner(const char* owner, int, uint32_t, uint16_t, uint16_t, int gain,
+                                   uint16_t, InputGainProfile profile) {
     std::lock_guard<std::mutex> lock(state_mutex);
-    if (owner != nullptr) audio_input_events.push_back(std::string("open:") + owner);
+    if (owner != nullptr) {
+        audio_input_events.push_back(std::string("open:") + owner);
+        input_opens.push_back({owner, gain, profile});
+    }
     return true;
 }
 void AudioCodecInput::CloseForOwner(const char* owner) {
@@ -131,6 +146,7 @@ bool AudioCodecInput::ReadForOwner(const char*, void* output, int bytes) {
     if (supplied_audio_reads == 0) return false;
     --supplied_audio_reads;
     const auto sample_value = audio_sample_value;
+    const auto reference_amplitude = audio_reference_amplitude;
     const auto read_call = ++audio_read_calls;
     if (read_call == block_audio_read) {
         audio_read_blocked = true;
@@ -139,7 +155,15 @@ bool AudioCodecInput::ReadForOwner(const char*, void* output, int bytes) {
             return audio_reads_released || audio_read_release_through >= read_call;
         });
     }
-    std::fill_n(static_cast<int16_t*>(output), bytes / sizeof(int16_t), sample_value);
+    auto* samples = static_cast<int16_t*>(output);
+    const size_t count = static_cast<size_t>(bytes) / sizeof(int16_t);
+    std::fill_n(samples, count, sample_value);
+    if (reference_amplitude != 0) {
+        for (size_t frame = 0; frame * 4 + 1 < count; ++frame) {
+            samples[frame * 4 + 1] = frame % 2 == 0 ? reference_amplitude
+                                                    : static_cast<int16_t>(-reference_amplitude);
+        }
+    }
     return true;
 }
 bool AudioCodecInput::IsOpen() const { return false; }

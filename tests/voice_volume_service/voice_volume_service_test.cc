@@ -151,13 +151,33 @@ public:
         ++aborts;
         return Current(expected);
     }
-    bool SendVadStart(const char*, uint32_t, uint32_t, uint32_t expected, uint32_t) override {
+    bool SendVadStart(const char*, uint32_t sequence, uint32_t, uint32_t expected,
+                      uint32_t epoch) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            vad_start_log.emplace_back(sequence, epoch);
+        }
         ++vad_starts;
         return Current(expected);
     }
-    bool SendVadEnd(const char*, uint32_t, uint32_t, uint32_t expected, uint32_t) override {
+    bool SendVadEnd(const char*, uint32_t sequence, uint32_t, uint32_t expected,
+                    uint32_t epoch) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            vad_end_log.emplace_back(sequence, epoch);
+        }
         ++vad_ends;
         return Current(expected);
+    }
+    // (sequence, playbackEpoch) of each vad event, in send order.
+    using VadLog = std::vector<std::pair<uint32_t, uint32_t>>;
+    VadLog VadStarts() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return vad_start_log;
+    }
+    VadLog VadEnds() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return vad_end_log;
     }
     bool SuppressesDeviceVadEvents(uint32_t expected) const override {
         return Current(expected) && suppress_vad;
@@ -336,6 +356,8 @@ private:
     std::condition_variable changed;
     std::vector<std::string> responses;
     std::vector<std::string> wire_responses;
+    VadLog vad_start_log;
+    VadLog vad_end_log;
     rodakos::VoiceInboundHandler handler;
     rodakos::RealtimeVoiceSessionGate session_gate;
 };
@@ -1645,6 +1667,189 @@ RODAK_TEST("device-authoritative VAD emits start and end boundaries in listening
         quiet.timestamp_ms = frame_ts;
         f.recorder.PushFrame(quiet);
     }
+    RODAK_CHECK(WaitUntil([&] { return f.transport.vad_ends.load() == 1u; }));
+}
+
+namespace {
+// Alternating +/-amplitude: AC power amplitude^2.
+rodakos::VoicePcmFrame ToneFrame(uint32_t timestamp_ms, int16_t amplitude, bool vad_speech,
+                                 bool adc_headroom = false) {
+    rodakos::VoicePcmFrame frame = SpeechFrame(timestamp_ms);
+    for (size_t i = 0; i < frame.samples.size(); ++i) {
+        frame.samples[i] = static_cast<int16_t>(i % 2 ? amplitude : -amplitude);
+    }
+    frame.vad_speech = vad_speech;
+    frame.adc_headroom = adc_headroom;
+    return frame;
+}
+
+// Pushes frames paced to their timestamps so every one passes the 300 ms freshness gate and
+// keeps a 60 ms cadence, then waits for the I/O task to consume each.
+void PushRealtime(Fixture& f, uint32_t& frame_ts, int count, int16_t amplitude, bool vad_speech,
+                  bool adc_headroom = false, const std::function<bool()>& stop = {}) {
+    for (int i = 0; i < count && !(stop && stop()); ++i) {
+        const unsigned before = f.recorder.popped.load();
+        f.recorder.PushFrame(ToneFrame(frame_ts, amplitude, vad_speech, adc_headroom));
+        RODAK_CHECK(WaitUntil([&] { return f.recorder.popped.load() > before; }));
+        frame_ts += 60;
+        const int32_t ahead_ms = static_cast<int32_t>(frame_ts - NowMs());
+        if (ahead_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ahead_ms));
+    }
+}
+
+// Starts `epoch` with its second speaker frame parked like a full DMA ring, waits out the
+// playback grace and arms barge-in with 240 ms of silence.
+void ParkPlaybackAndArmBargeIn(Fixture& f, retirement_host::Gate& write_gate,
+                               std::atomic<int>& writes, uint32_t epoch, uint32_t& frame_ts) {
+    fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, epoch);
+    for (uint8_t marker = 1; marker <= 5; ++marker) f.transport.SpeakingAudio(marker, epoch);
+    RODAK_CHECK(write_gate.Wait());
+    std::this_thread::sleep_for(480ms);
+    frame_ts = NowMs();
+    PushRealtime(f, frame_ts, 4, 0, false);
+}
+
+// Barge-in with loud speech; returns once the service listens again after the abort.
+void HybridBargeIn(Fixture& f, uint32_t epoch) {
+    retirement_host::Gate write_gate;
+    std::atomic<int> writes{0};
+    uint32_t frame_ts = 0;
+    ParkPlaybackAndArmBargeIn(f, write_gate, writes, epoch, frame_ts);
+    PushRealtime(f, frame_ts, 8, 1000, true, false,
+                 [&] { return f.transport.aborts.load() != 0; });
+    const bool aborted = WaitUntil([&] { return f.transport.aborts.load() == 1; });
+    write_gate.Release();
+    const bool listening = WaitUntil([&] {
+        return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
+    });
+    fake_codec::SetOnWrite({});
+    RODAK_CHECK(aborted);
+    RODAK_CHECK(listening);
+}
+}  // namespace
+
+RODAK_TEST("hybrid-fallback barge-in dropped as empty ASR reopens with a paired epoch-0 VAD turn") {
+    using Log = Transport::VadLog;
+    Fixture f;
+    f.StartInitialized();
+    const unsigned initial_listens = f.transport.listen_starts.load();
+    HybridBargeIn(f, 2);
+    RODAK_CHECK_EQ(f.transport.listen_starts.load(), initial_listens);
+    const Log starts = f.transport.VadStarts();
+    RODAK_CHECK_EQ(starts.size(), size_t{1});
+    const uint32_t first = starts.at(0).first;
+    RODAK_CHECK_EQ(starts.at(0).second, 2u);
+
+    // The barge-in utterance ends after 600 ms of silence; the server drops it without
+    // turn.accepted, so the session stays listening with no input.start in flight.
+    uint32_t frame_ts = NowMs();
+    PushRealtime(f, frame_ts, 12, 0, false, false,
+                 [&] { return f.transport.vad_ends.load() != 0; });
+    RODAK_CHECK(WaitUntil([&] { return f.transport.vad_ends.load() == 1u; }));
+    RODAK_CHECK((f.transport.VadEnds() == Log{{first, 2u}}));
+    RODAK_CHECK_FALSE(f.service.GetState().awaiting_reply);
+
+    // The user speaks again: a fresh epoch-0 pair delimits the new utterance.
+    PushRealtime(f, frame_ts, 3, 1000, true);
+    RODAK_CHECK((f.transport.VadStarts() == Log{{first, 2u}, {first + 1, 0u}}));
+    PushRealtime(f, frame_ts, 12, 0, false, false,
+                 [&] { return f.transport.vad_ends.load() != 1; });
+    RODAK_CHECK(WaitUntil([&] { return f.transport.vad_ends.load() == 2u; }));
+    RODAK_CHECK((f.transport.VadEnds() == Log{{first, 2u}, {first + 1, 0u}}));
+    RODAK_CHECK_EQ(f.transport.listen_starts.load(), initial_listens);
+
+    // The server answers; the regular follow-up turn re-arms with input.start and owns the
+    // boundaries again, so speech there sends no device vad:start.
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 3);
+    f.transport.SpeakingAudio(9, 3);
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStopped, 3);
+    RODAK_CHECK(WaitUntil([&] {
+        return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening &&
+               f.transport.listen_starts.load() == initial_listens + 1;
+    }));
+    frame_ts = NowMs();
+    PushRealtime(f, frame_ts, 4, 1000, true);
+    PushRealtime(f, frame_ts, 12, 0, false);
+    RODAK_CHECK_EQ(f.transport.vad_starts.load(), 2u);
+    RODAK_CHECK_EQ(f.transport.vad_ends.load(), 2u);
+}
+
+RODAK_TEST("hybrid-fallback barge-in followed by turn.accepted sends no further vad:start") {
+    Fixture f;
+    f.StartInitialized();
+    HybridBargeIn(f, 2);
+    uint32_t frame_ts = NowMs();
+    PushRealtime(f, frame_ts, 12, 0, false, false,
+                 [&] { return f.transport.vad_ends.load() != 0; });
+    RODAK_CHECK(WaitUntil([&] { return f.transport.vad_ends.load() == 1u; }));
+    f.transport.TurnAccepted();
+    RODAK_CHECK(WaitUntil([&] { return f.service.GetState().awaiting_reply; }));
+
+    // Slow ASR: neither the user's speech nor noise may flush the accepted turn's buffer.
+    PushRealtime(f, frame_ts, 4, 1000, true);
+    PushRealtime(f, frame_ts, 12, 0, false);
+    PushRealtime(f, frame_ts, 2, 1000, true);
+    RODAK_CHECK_EQ(f.transport.vad_starts.load(), 1u);
+    RODAK_CHECK_EQ(f.transport.vad_ends.load(), 1u);
+    RODAK_CHECK(f.service.GetState().awaiting_reply);
+    RODAK_CHECK_EQ(f.service.GetPhaseSnapshot(), rodakos::VoiceAssistantPhase::kListening);
+}
+
+RODAK_TEST("hybrid-fallback without a barge-in sends no listening vad:start") {
+    Fixture f;
+    f.StartInitialized();
+    uint32_t frame_ts = NowMs();
+    PushRealtime(f, frame_ts, 4, 1000, true);
+    PushRealtime(f, frame_ts, 12, 0, false);
+    RODAK_CHECK_EQ(f.transport.vad_starts.load(), 0u);
+    RODAK_CHECK_EQ(f.transport.vad_ends.load(), 0u);
+}
+
+RODAK_TEST("ADC headroom frames scale the service barge-in floor by -6 dB") {
+    Fixture f;
+    f.StartInitialized();
+    retirement_host::Gate write_gate;
+    std::atomic<int> writes{0};
+    uint32_t frame_ts = 0;
+    ParkPlaybackAndArmBargeIn(f, write_gate, writes, 2, frame_ts);
+    // Power 40,000: below the 30 dB floor (65,536), above the 24 dB floor (16,384).
+    constexpr int16_t kSixDbDown = 200;
+    PushRealtime(f, frame_ts, 10, kSixDbDown, true, false);
+    const unsigned quiet_aborts = f.transport.aborts.load();
+    PushRealtime(f, frame_ts, 4, 0, false);
+    PushRealtime(f, frame_ts, 10, kSixDbDown, true, true,
+                 [&] { return f.transport.aborts.load() != 0; });
+    const bool aborted = WaitUntil([&] { return f.transport.aborts.load() == 1; });
+    write_gate.Release();
+    const bool listening = WaitUntil([&] {
+        return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
+    });
+    fake_codec::SetOnWrite({});
+    RODAK_CHECK_EQ(quiet_aborts, 0u);
+    RODAK_CHECK(aborted);
+    RODAK_CHECK(listening);
+    RODAK_CHECK_EQ(f.transport.vad_starts.load(), 1u);
+}
+
+RODAK_TEST("ADC headroom frames scale the listening speech and vad:start floors by -6 dB") {
+    Fixture f;
+    f.transport.device_authoritative_vad = true;
+    f.StartInitialized();
+    uint32_t frame_ts = NowMs();
+    // Power 10,000: below the 30 dB listening floor (16,384), above the 24 dB one (4,096).
+    PushRealtime(f, frame_ts, 1, 100, true, false);
+    RODAK_CHECK_FALSE(f.service.GetStatusLightSnapshot().user_speech);
+    PushRealtime(f, frame_ts, 1, 100, true, true);
+    RODAK_CHECK(WaitUntil([&] { return f.service.GetStatusLightSnapshot().user_speech; }));
+    RODAK_CHECK_EQ(f.transport.vad_starts.load(), 0u);
+    // Power 40,000: below the 30 dB vad:start floor (65,536), above the 24 dB one (16,384).
+    PushRealtime(f, frame_ts, 2, 200, true, false);
+    RODAK_CHECK_EQ(f.transport.vad_starts.load(), 0u);
+    PushRealtime(f, frame_ts, 1, 200, true, true);
+    RODAK_CHECK(WaitUntil([&] { return f.transport.vad_starts.load() == 1u; }));
+    PushRealtime(f, frame_ts, 12, 0, false, true,
+                 [&] { return f.transport.vad_ends.load() != 0; });
     RODAK_CHECK(WaitUntil([&] { return f.transport.vad_ends.load() == 1u; }));
 }
 

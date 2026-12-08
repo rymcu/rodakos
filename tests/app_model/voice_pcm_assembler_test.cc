@@ -164,3 +164,38 @@ RODAK_TEST("pcm assembly keeps timestamps strictly monotonic across backlogged s
     RODAK_CHECK(frames[8].vad_valid);
     RODAK_CHECK_EQ(frames[8].timestamp_ms, eighth_ts + 1);
 }
+
+RODAK_TEST("pcm assembly carries the ADC headroom flag across fetch boundaries and resets it") {
+    VoicePcmAssembler assembler;
+    std::deque<VoicePcmFrame> frames;
+    const std::vector<int16_t> input(512, 42);
+    auto append = [&](int64_t at_us, bool headroom) {
+        assembler.Append(input.data(), input.size(), Config(), at_us, true, false, frames, 80,
+                         0, headroom);
+    };
+    // 32 ms fetches into 60 ms frames: frame 1 = A + 448 of B, frame 2 = 64 of B + C + 384 of D.
+    append(1032000, false);
+    append(1064000, true);
+    RODAK_CHECK_EQ(frames.size(), size_t{1});
+    RODAK_CHECK(frames[0].adc_headroom);
+    append(1096000, false);
+    append(1128000, false);
+    RODAK_CHECK_EQ(frames.size(), size_t{2});
+    // B's tail straddles the boundary, so it marks both frames.
+    RODAK_CHECK(frames[1].adc_headroom);
+    append(1160000, false);
+    append(1192000, false);
+    RODAK_CHECK_EQ(frames.size(), size_t{3});
+    RODAK_CHECK_FALSE(frames[2].adc_headroom);
+    // A flagged partial frame is discarded by Reset and does not mark the next session.
+    append(1224000, true);
+    assembler.Reset();
+    append(2032000, false);
+    append(2064000, false);
+    RODAK_CHECK_EQ(frames.size(), size_t{4});
+    RODAK_CHECK_FALSE(frames[3].adc_headroom);
+    // Default arguments keep existing callers unflagged.
+    const std::vector<int16_t> full(960, 42);
+    assembler.Append(full.data(), full.size(), Config(), 2124000, true, false, frames, 80);
+    RODAK_CHECK_FALSE(frames.back().adc_headroom);
+}

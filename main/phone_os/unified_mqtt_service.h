@@ -145,6 +145,7 @@ private:
     void ScheduleCredentialRefresh(uint32_t generation);
     void FinishCredentialRefresh();
     void MaybeScheduleTransportRecovery();
+    bool IsVoiceSessionActive() const;
     bool ShouldDeferCredentialRefresh();
     bool HasClient() const;
     bool IsCurrentClientGeneration(uint32_t generation, uint64_t connection_epoch = 0) const;

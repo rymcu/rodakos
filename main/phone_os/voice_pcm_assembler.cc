@@ -13,6 +13,7 @@ constexpr int64_t kMaxClockLagUs = 250 * 1000;
 void VoicePcmAssembler::Reset() {
     samples_.clear();
     input_power_ = 0;
+    adc_headroom_ = false;
     last_timestamp_ms_ = 0;
     have_emitted_frame_ = false;
     InvalidateContinuity();
@@ -32,7 +33,7 @@ void VoicePcmAssembler::Append(const int16_t* samples, size_t count,
                                const VoiceRecorderConfig& config, int64_t fetched_at_us,
                                bool vad_valid, bool vad_speech,
                                std::deque<VoicePcmFrame>& frames, size_t queue_limit,
-                               uint32_t input_power) {
+                               uint32_t input_power, bool adc_headroom) {
     if (samples == nullptr || count == 0 || config.sample_rate <= 0 ||
         config.frame_duration_ms <= 0 || queue_limit == 0) return;
     const size_t frame_samples = static_cast<size_t>(
@@ -68,6 +69,7 @@ void VoicePcmAssembler::Append(const int16_t* samples, size_t count,
         vad_valid_samples_ += vad_valid ? take : 0;
         vad_speech_samples_ += vad_valid && vad_speech ? take : 0;
         input_power_ = std::max(input_power_, input_power);
+        adc_headroom_ = adc_headroom_ || adc_headroom;
         offset += take;
         clock_samples_ += take;
         if (samples_.size() < frame_samples) continue;
@@ -89,6 +91,8 @@ void VoicePcmAssembler::Append(const int16_t* samples, size_t count,
         frame.vad_speech = frame.vad_valid && vad_speech_samples_ * 2 >= frame_samples;
         frame.input_power = input_power_;
         input_power_ = 0;
+        frame.adc_headroom = adc_headroom_;
+        adc_headroom_ = false;
         discontinuity_ = false;
         samples_.clear();
         vad_valid_samples_ = 0;

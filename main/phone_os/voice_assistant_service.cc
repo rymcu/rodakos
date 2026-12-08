@@ -261,6 +261,7 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
         trigger_ = trigger;
         last_wake_word_ = wake_word;
         active_transport_generation = transport_generation_;
+        barge_in_listening_vad_fallback_ = false;
     }
     xSemaphoreGive(mutex_);
 
@@ -312,6 +313,7 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
     vad_end_sequence_ = 0;
     vad_end_epoch_ = 0;
     playback_vad_started_ = false;
+    barge_in_listening_vad_fallback_ = false;
     listening_speech_frames_ = 0;
     interrupt_onset_ms_ = 0;
     interrupt_manual_ = false;
@@ -612,6 +614,7 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq, int64_t claim_d
         vad_end_sequence_ = 0;
         vad_end_epoch_ = 0;
         playback_vad_started_ = false;
+        barge_in_listening_vad_fallback_ = false;
         listening_speech_frames_ = 0;
         interrupt_onset_ms_ = 0;
         interrupt_manual_ = false;
@@ -845,10 +848,14 @@ void VoiceAssistantService::ProcessInterrupt() {
             vad_end_policy_.Reset();
             vad_end_sequence_ = 0;
             vad_end_epoch_ = 0;
+            barge_in_listening_vad_fallback_ = false;
         } else if (send_vad_events && vad_sent && sent) {
             vad_end_sequence_ = vad_sequence;
             vad_end_epoch_ = playback_epoch;
             vad_end_policy_.Start(static_cast<uint32_t>(esp_timer_get_time() / 1000));
+            barge_in_listening_vad_fallback_ = true;
+        } else {
+            barge_in_listening_vad_fallback_ = false;
         }
         follow_up_rearm_pending_ = rearm_follow_up;
         follow_up_rearm_not_before_us_ = 0;
@@ -1152,6 +1159,7 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     vad_end_epoch_ = 0;
     playback_epoch_policy_.Reset();
     playback_vad_started_ = false;
+    barge_in_listening_vad_fallback_ = false;
     listening_speech_frames_ = 0;
     follow_up_rearm_pending_ = false;
     follow_up_rearm_not_before_us_ = 0;
@@ -1772,6 +1780,7 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
             follow_up_rearm_pending_ = false;
             follow_up_rearm_not_before_us_ = 0;
             speaking_interrupted_ = false;
+            barge_in_listening_vad_fallback_ = false;
             xSemaphoreGive(mutex_);
             StopRecorderForPlayback();
             MarkSpeaking("Speaking");
@@ -1887,6 +1896,7 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
                                   conversation_policy_.OnTurnAccepted(esp_timer_get_time() / 1000);
             if (accepted) {
                 display_.AcceptTurn();
+                barge_in_listening_vad_fallback_ = false;
             }
             xSemaphoreGive(mutex_);
             if (!accepted) {
@@ -2005,6 +2015,7 @@ void VoiceAssistantService::HandleTransportFailure(VoiceTransportFailure failure
             playback_.ClearDeadline();
             playback_epoch_policy_.Reset();
             playback_vad_started_ = false;
+            barge_in_listening_vad_fallback_ = false;
             listening_speech_frames_ = 0;
             barge_in_policy_.Reset();
             vad_end_policy_.Reset();
@@ -2256,6 +2267,7 @@ bool VoiceAssistantService::BeginFollowUpTurn() {
         vad_end_policy_.Reset();
         vad_end_sequence_ = 0;
         vad_end_epoch_ = 0;
+        barge_in_listening_vad_fallback_ = false;
         listening_speech_frames_ = 0;
         conversation_policy_.OnFollowUpStarted(
             esp_timer_get_time() / 1000);
@@ -2315,8 +2327,12 @@ bool VoiceAssistantService::SendNextAudioFrame() {
     const bool fresh_vad = frame.vad_valid && frame_age_ms >= -30 && frame_age_ms <= 300;
     const uint32_t pcm_power = VoiceBargeInPolicy::CalculatePcmPower(
         frame.samples.data(), frame.samples.size());
+    const uint32_t min_listening_speech_power = VoiceBargeInPolicy::EffectiveSpeechPower(
+        VoiceBargeInPolicy::kMinimumListeningSpeechPower, frame.adc_headroom);
+    const uint32_t min_speech_power = VoiceBargeInPolicy::EffectiveSpeechPower(
+        VoiceBargeInPolicy::kMinimumSpeechPower, frame.adc_headroom);
     const bool effective_vad_speech =
-        frame.vad_speech && pcm_power >= VoiceBargeInPolicy::kMinimumListeningSpeechPower;
+        frame.vad_speech && pcm_power >= min_listening_speech_power;
     if (!stopping_ && phase_ == VoiceAssistantPhase::kListening && fresh_vad) {
         if (effective_vad_speech) {
             if (listening_speech_frames_ < 2) ++listening_speech_frames_;
@@ -2325,8 +2341,13 @@ bool VoiceAssistantService::SendNextAudioFrame() {
                 conversation_policy_.OnUserSpeech(esp_timer_get_time() / 1000);
             }
             status_light_.OnUserSpeech(esp_timer_get_time());
-            if (device_authoritative_vad && !vad_end_policy_.pending() &&
-                pcm_power >= VoiceBargeInPolicy::kMinimumSpeechPower) {
+            // An accepted turn may still be in slow ASR; a new boundary would flush its buffer.
+            const bool allow_listen_vad_start =
+                device_authoritative_vad ||
+                (barge_in_listening_vad_fallback_ && !suppress_vad_events &&
+                 !conversation_policy_.waiting_for_reply());
+            if (allow_listen_vad_start && !vad_end_policy_.pending() &&
+                pcm_power >= min_speech_power) {
                 send_listen_vad_start = true;
                 listen_vad_sequence = ++vad_sequence_;
                 listen_vad_onset_ms =
@@ -2352,7 +2373,7 @@ bool VoiceAssistantService::SendNextAudioFrame() {
         !speaking_interrupted_ && !interrupt_pending_ &&
         barge_in_policy_.Observe(frame.timestamp_ms, frame.config.frame_duration_ms,
                                  fresh_vad, frame.vad_speech, pcm_power, frame.input_power,
-                                 onset_ms)) {
+                                 onset_ms, frame.adc_headroom)) {
         interrupt_pending_ = true;
         interrupt_manual_ = false;
         interrupt_onset_ms_ = onset_ms;

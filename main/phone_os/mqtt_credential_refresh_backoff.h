@@ -46,6 +46,9 @@ public:
         return edge;
     }
     bool deferred_for_voice() const { return deferred_for_voice_; }
+    // Recovery that disappeared during voice must not report a resume, and the
+    // next voice session must still report its own deferral.
+    void ClearVoiceDeferral() { deferred_for_voice_ = false; }
 
     // Returns the delay applied to this retry; the next one doubles.
     int ScheduleReplacementRetry(int64_t now_ms) {

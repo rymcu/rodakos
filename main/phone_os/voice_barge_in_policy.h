@@ -49,14 +49,27 @@ public:
 
     static constexpr uint32_t kMinimumSpeechPower = 256 * 256;
     static constexpr uint32_t kMinimumListeningSpeechPower = 128 * 128;
+    // At high speaker volume the raw microphone is dominated by acoustic echo before AEC.
+    // Strong post-AEC speech (-36 dBFS, 4x the floor) gets a wider echo headroom (-19.8 dB)
+    // so real human double-talk is not rejected when the speaker is loud.
+    static constexpr uint32_t kStrongSpeechPower = 512 * 512;
+
+    // Loud playback lowers the ES7210 microphone gain from 30 dB to 24 dB, which cuts
+    // every digital power by 6 dB (1/4). Echo ratios need no change because the
+    // microphone input power is attenuated by the same amount.
+    static constexpr uint32_t EffectiveSpeechPower(uint32_t base_power, bool adc_headroom) {
+        return adc_headroom ? (base_power >> 2) : base_power;
+    }
 
     static uint32_t CalculatePcmPower(const int16_t* samples, size_t count);
     void Reset();
     void StartPlayback(uint32_t timestamp_ms);
     void StopPlayback();
     // input_power is the microphone power before echo cancellation; 0 means unknown.
+    // adc_headroom marks a frame captured at the reduced 24 dB microphone gain.
     bool Observe(uint32_t frame_end_ms, uint32_t duration_ms, bool vad_valid, bool vad_speech,
-                 uint32_t pcm_power, uint32_t input_power, uint32_t& onset_ms);
+                 uint32_t pcm_power, uint32_t input_power, uint32_t& onset_ms,
+                 bool adc_headroom = false);
     const Stats& stats() const { return stats_; }
 
 private:

@@ -255,6 +255,10 @@ private:
     VoicePlaybackEpochPolicy playback_epoch_policy_;
     VoiceAssistantReconnectCoordinator reconnect_coordinator_;
     bool playback_vad_started_ = false;
+    // A hybrid-fallback barge-in entered listening without input.start. If the server drops
+    // that utterance as an empty recognition, only a device vad:start/end pair can open the
+    // next turn; turn.accepted, output.start or a real input.start ends this fallback.
+    bool barge_in_listening_vad_fallback_ = false;
     uint8_t listening_speech_frames_ = 0;
     VoiceStatusLightTracker status_light_;
     VoiceDisplayState display_;

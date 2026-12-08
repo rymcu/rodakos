@@ -21,10 +21,6 @@ constexpr uint32_t kTimestampToleranceMs = 30;
 // 15 dB below the input is treated as echo residual; -12 dB still rejected a third of
 // the speech frames on hardware.
 constexpr uint64_t kEchoResidualRatio = 32;
-// At high speaker volume the raw microphone is dominated by acoustic echo before AEC.
-// Strong post-AEC speech (-36 dBFS, 4x the floor) gets a wider echo headroom (-19.8 dB)
-// so real human double-talk is not rejected when the speaker is loud.
-constexpr uint32_t kStrongSpeechPower = 512 * 512;
 constexpr uint64_t kStrongSpeechEchoRatio = 96;
 }
 
@@ -152,7 +148,7 @@ uint32_t VoiceBargeInPolicy::CalculatePcmPower(const int16_t* samples, size_t co
 
 bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
                                bool vad_valid, bool vad_speech, uint32_t pcm_power,
-                               uint32_t input_power, uint32_t& onset_ms) {
+                               uint32_t input_power, uint32_t& onset_ms, bool adc_headroom) {
     if (!playing_ || fired_) {
         return false;
     }
@@ -174,9 +170,10 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     last_frame_ms_ = frame_end_ms;
     // WebRTC VAD also labels low-level residual playback as speech after AEC.
     // Require AC energy; DC offset must not turn a quiet frame into speech.
-    const bool quiet = pcm_power < kMinimumSpeechPower;
+    const bool quiet = pcm_power < EffectiveSpeechPower(kMinimumSpeechPower, adc_headroom);
     const uint64_t allowed_ratio =
-        pcm_power >= kStrongSpeechPower ? kStrongSpeechEchoRatio : kEchoResidualRatio;
+        pcm_power >= EffectiveSpeechPower(kStrongSpeechPower, adc_headroom)
+            ? kStrongSpeechEchoRatio : kEchoResidualRatio;
     const bool echo = !quiet && input_power != 0 &&
                       static_cast<uint64_t>(pcm_power) * allowed_ratio < input_power;
     if (vad_speech) {
