@@ -47,6 +47,25 @@ int callback_delete_result = -999;
 size_t callback_calls = 0;
 size_t partial_frame_logs = 0;
 size_t invalid_state_logs = 0;
+size_t unknown_event_logs = 0;
+size_t vsync_ovf_logs = 0;
+size_t dma_ovf_logs = 0;
+size_t queue_reset_calls = 0;
+bool block_queue_reset = false, queue_reset_entered = false, release_queue_reset = false;
+int last_gpio_intr_type = -1;
+bool fire_vsync_on_isr_add = false;
+bool fail_gpio_enable = false;
+bool fail_gpio_enable_once = false;
+bool fail_gpio_negedge = false;
+bool gpio_intr_enabled = false;
+bool block_gpio_enable = false, block_gpio_enable_once = false;
+bool gpio_enable_entered = false, release_gpio_enable = false;
+bool block_worker_gpio_disable = false, worker_gpio_disable_entered = false,
+     release_worker_gpio_disable = false;
+bool block_owner_gpio_disable_once = false, owner_gpio_disable_entered = false,
+     release_owner_gpio_disable = false;
+size_t gpio_remove_calls = 0;
+std::vector<std::string> gpio_calls;
 bool block_final_unlock = false, final_unlock_entered = false, release_final_unlock = false;
 bool unsafe_final_unlock = false;
 size_t owner_lock_waiting = 0;
@@ -62,6 +81,7 @@ bool fail_task_stack = false, fail_task_tcb = false;
 int fail_allocation = 0, allocation_count = 0;
 size_t delete_calls = 0, with_caps_deletes = 0, full_wakeups = 0;
 size_t capture_start_calls = 0, gpio_enable_calls = 0;
+bool capture_active = false;
 size_t stack_bytes = 0;
 unsigned stack_caps = 0, priority = 0;
 std::vector<std::string> calls;
@@ -153,6 +173,23 @@ void Reset() {
     callback_calls = 0;
     partial_frame_logs = 0;
     invalid_state_logs = 0;
+    unknown_event_logs = 0;
+    vsync_ovf_logs = 0;
+    dma_ovf_logs = 0;
+    queue_reset_calls = 0;
+    block_queue_reset = queue_reset_entered = release_queue_reset = false;
+    last_gpio_intr_type = -1;
+    fire_vsync_on_isr_add = false;
+    fail_gpio_enable = false;
+    fail_gpio_enable_once = false;
+    fail_gpio_negedge = false;
+    gpio_intr_enabled = false;
+    block_gpio_enable = block_gpio_enable_once = false;
+    gpio_enable_entered = release_gpio_enable = false;
+    block_worker_gpio_disable = worker_gpio_disable_entered = release_worker_gpio_disable = false;
+    block_owner_gpio_disable_once = owner_gpio_disable_entered = release_owner_gpio_disable = false;
+    gpio_remove_calls = 0;
+    gpio_calls.clear();
     block_final_unlock = final_unlock_entered = release_final_unlock = unsafe_final_unlock = false;
     owner_lock_waiting = 0;
     early_task_run = provide_frame = false;
@@ -164,6 +201,7 @@ void Reset() {
     fail_allocation = allocation_count = 0;
     delete_calls = with_caps_deletes = full_wakeups = 0;
     capture_start_calls = gpio_enable_calls = 0;
+    capture_active = false;
     stack_bytes = stack_caps = priority = 0;
 }
 void BlockLog() {
@@ -296,6 +334,10 @@ size_t InvalidStateLogs() {
     std::lock_guard<std::mutex> lock(mutex);
     return invalid_state_logs;
 }
+size_t UnknownEventLogs() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return unknown_event_logs;
+}
 void BlockFinalUnlock() {
     std::lock_guard<std::mutex> lock(mutex);
     block_final_unlock = true;
@@ -335,11 +377,112 @@ size_t CaptureStartCalls() {
     std::lock_guard<std::mutex> lock(mutex);
     return capture_start_calls;
 }
+bool CaptureActive() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return capture_active;
+}
 size_t GpioEnableCalls() {
     std::lock_guard<std::mutex> lock(mutex);
     return gpio_enable_calls;
 }
+bool GpioIntrEnabled() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return gpio_intr_enabled;
+}
+void BlockGpioEnable() {
+    std::lock_guard<std::mutex> lock(mutex);
+    block_gpio_enable = true;
+}
+void BlockGpioEnableOnce() {
+    std::lock_guard<std::mutex> lock(mutex);
+    block_gpio_enable_once = true;
+}
+bool WaitGpioEnable() {
+    return Wait([] { return gpio_enable_entered; });
+}
+void ReleaseGpioEnable() {
+    std::lock_guard<std::mutex> lock(mutex);
+    release_gpio_enable = true;
+    condition.notify_all();
+}
+void FailGpioEnableOnce() {
+    std::lock_guard<std::mutex> lock(mutex);
+    fail_gpio_enable_once = true;
+}
+void BlockWorkerGpioDisable() {
+    std::lock_guard<std::mutex> lock(mutex);
+    block_worker_gpio_disable = true;
+}
+bool WaitWorkerGpioDisable() {
+    return Wait([] { return worker_gpio_disable_entered; });
+}
+void ReleaseWorkerGpioDisable() {
+    std::lock_guard<std::mutex> lock(mutex);
+    release_worker_gpio_disable = true;
+    condition.notify_all();
+}
+void BlockOwnerGpioDisableOnce() {
+    std::lock_guard<std::mutex> lock(mutex);
+    block_owner_gpio_disable_once = true;
+}
+bool WaitOwnerGpioDisable() {
+    return Wait([] { return owner_gpio_disable_entered; });
+}
+void ReleaseOwnerGpioDisable() {
+    std::lock_guard<std::mutex> lock(mutex);
+    release_owner_gpio_disable = true;
+    condition.notify_all();
+}
+size_t GpioRemoveCalls() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return gpio_remove_calls;
+}
 size_t QueueFullWakeups() { return full_wakeups; }
+size_t QueueResetCalls() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return queue_reset_calls;
+}
+void BlockQueueReset() {
+    std::lock_guard<std::mutex> lock(mutex);
+    block_queue_reset = true;
+}
+bool WaitQueueReset() {
+    return Wait([] { return queue_reset_entered; });
+}
+void ReleaseQueueReset() {
+    std::lock_guard<std::mutex> lock(mutex);
+    release_queue_reset = true;
+    condition.notify_all();
+}
+size_t QueuedEvents(esp_cam_ctlr_handle_t handle) {
+    auto* ctlr = static_cast<dvp_cam_ctlr_t*>(handle);
+    std::lock_guard<std::mutex> lock(mutex);
+    return static_cast<Queue*>(ctlr->event_queue)->values.size();
+}
+size_t VsyncOvfLogs() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return vsync_ovf_logs;
+}
+size_t DmaOvfLogs() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return dma_ovf_logs;
+}
+std::vector<std::string> GpioCalls() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return gpio_calls;
+}
+void FireVsyncOnIsrAdd(bool value) {
+    std::lock_guard<std::mutex> lock(mutex);
+    fire_vsync_on_isr_add = value;
+}
+void FailGpioEnable(bool value) {
+    std::lock_guard<std::mutex> lock(mutex);
+    fail_gpio_enable = value;
+}
+void FailGpioNegedge(bool value) {
+    std::lock_guard<std::mutex> lock(mutex);
+    fail_gpio_negedge = value;
+}
 std::vector<std::string> Calls() {
     std::lock_guard<std::mutex> lock(mutex);
     return calls;
@@ -385,12 +528,28 @@ void worker_unlock(portMUX_TYPE* key) {
     value->unlock();
 }
 void worker_log(const char*, const char* format, ...) {
-    if (std::string(format).find("RX:%d-%d") != std::string::npos) {
+    const std::string message(format);
+    if (message.find("VS-ISR OVF") != std::string::npos) {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++vsync_ovf_logs;
+        return;
+    }
+    if (message.find("D-ISR OVF") != std::string::npos) {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++dma_ovf_logs;
+        return;
+    }
+    if (message.find("RX:%d-%d") != std::string::npos) {
         std::lock_guard<std::mutex> lock(mutex);
         ++partial_frame_logs;
         return;
     }
-    if (std::string(format).find("invalid state") == std::string::npos) return;
+    if (message.find("unknown event type") != std::string::npos) {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++unknown_event_logs;
+        return;
+    }
+    if (message.find("invalid state") == std::string::npos) return;
     std::unique_lock<std::mutex> output_lock(stdout_mutex);
     std::unique_lock<std::mutex> lock(mutex);
     ++invalid_state_logs;
@@ -468,6 +627,26 @@ BaseType_t xQueueSendToFront(QueueHandle_t handle, const void* input, TickType_t
     condition.notify_all();
     return pdPASS;
 }
+BaseType_t xQueueSendFromISR(QueueHandle_t handle, const void* input, BaseType_t* woken) {
+    if (handle == nullptr) std::abort();
+    std::lock_guard<std::mutex> lock(mutex);
+    auto* q = static_cast<Queue*>(handle);
+    if (woken != nullptr) *woken = pdFALSE;
+    if (q->values.size() >= q->capacity) return pdFALSE;
+    q->values.push_back(*static_cast<const dvp_cam_event_t*>(input));
+    condition.notify_all();
+    return pdPASS;
+}
+BaseType_t xQueueReset(QueueHandle_t handle) {
+    if (handle == nullptr) std::abort();
+    std::unique_lock<std::mutex> lock(mutex);
+    queue_reset_entered = true;
+    condition.notify_all();
+    if (block_queue_reset) condition.wait(lock, [] { return release_queue_reset; });
+    ++queue_reset_calls;
+    static_cast<Queue*>(handle)->values.clear();
+    return pdPASS;
+}
 void vQueueDelete(QueueHandle_t handle) {
     std::lock_guard<std::mutex> lock(mutex);
     static_cast<Queue*>(handle)->deleted = true;
@@ -510,6 +689,7 @@ esp_err_t gdma_del_channel(gdma_channel_handle_t) {
 }
 esp_err_t gdma_stop(gdma_channel_handle_t) {
     std::unique_lock<std::mutex> lock(mutex);
+    capture_active = false;
     if (current_task) {
         capture_stop_entered = true;
         condition.notify_all();
@@ -517,16 +697,65 @@ esp_err_t gdma_stop(gdma_channel_handle_t) {
     }
     return ESP_OK;
 }
-esp_err_t gpio_intr_disable(int) { return ESP_OK; }
-esp_err_t gpio_intr_enable(int) {
-    std::lock_guard<std::mutex> lock(mutex);
-    ++gpio_enable_calls;
+esp_err_t gpio_intr_disable(int) {
+    std::unique_lock<std::mutex> lock(mutex);
+    if (current_task && block_worker_gpio_disable) {
+        worker_gpio_disable_entered = true;
+        condition.notify_all();
+        condition.wait(lock, [] { return release_worker_gpio_disable; });
+    } else if (!current_task && block_owner_gpio_disable_once) {
+        block_owner_gpio_disable_once = false;
+        owner_gpio_disable_entered = true;
+        condition.notify_all();
+        condition.wait(lock, [] { return release_owner_gpio_disable; });
+    }
+    gpio_calls.emplace_back("gpio-disable");
+    gpio_intr_enabled = false;
     return ESP_OK;
 }
-esp_err_t gpio_isr_handler_remove(int) { return ESP_OK; }
+esp_err_t gpio_intr_enable(int) {
+    std::unique_lock<std::mutex> lock(mutex);
+    const bool should_block = block_gpio_enable || block_gpio_enable_once;
+    if (block_gpio_enable_once) {
+        block_gpio_enable_once = false;
+    }
+    gpio_enable_entered = true;
+    condition.notify_all();
+    if (should_block) condition.wait(lock, [] { return release_gpio_enable; });
+    gpio_calls.emplace_back("gpio-enable");
+    ++gpio_enable_calls;
+    if (fail_gpio_enable || fail_gpio_enable_once) {
+        fail_gpio_enable_once = false;
+        return ESP_ERR_INVALID_STATE;
+    }
+    gpio_intr_enabled = true;
+    return ESP_OK;
+}
+esp_err_t gpio_isr_handler_remove(int) {
+    std::lock_guard<std::mutex> lock(mutex);
+    ++gpio_remove_calls;
+    return ESP_OK;
+}
 esp_err_t gpio_install_isr_service(int) { return ESP_OK; }
-esp_err_t gpio_set_intr_type(int, int) { return ESP_OK; }
-esp_err_t gpio_isr_handler_add(int, void*, void*) { return ESP_OK; }
+esp_err_t gpio_set_intr_type(int, int type) {
+    std::lock_guard<std::mutex> lock(mutex);
+    last_gpio_intr_type = type;
+    gpio_calls.emplace_back(type == GPIO_INTR_DISABLE ? "intr-disable" : "intr-negedge");
+    if (type == GPIO_INTR_NEGEDGE && fail_gpio_negedge) return ESP_ERR_INVALID_STATE;
+    return ESP_OK;
+}
+esp_err_t gpio_isr_handler_add(int, void* handler, void* arg) {
+    bool trigger = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        gpio_calls.emplace_back("isr-add");
+        trigger = fire_vsync_on_isr_add && last_gpio_intr_type != GPIO_INTR_DISABLE;
+    }
+    if (trigger && handler != nullptr) {
+        reinterpret_cast<void (*)(void*)>(handler)(arg);
+    }
+    return ESP_OK;
+}
 esp_err_t gdma_get_channel_id(gdma_channel_handle_t, int* id) {
     *id = 0;
     return ESP_OK;
@@ -557,6 +786,7 @@ esp_err_t dvp_start_capturing(dvp_cam_ctlr_t*) {
     condition.notify_all();
     if (block_capture_start) condition.wait(lock, [] { return release_capture_start; });
     CheckDeleted();
+    capture_active = true;
     return ESP_OK;
 }
 }

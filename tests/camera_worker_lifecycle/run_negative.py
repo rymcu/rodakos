@@ -25,10 +25,11 @@ def main():
         ('old-delete-held-log', '    dvp_worker_quiesce(ctlr);', '',
          'worker deletion waits for active log', '!(host::DeletedWhileLogHeld())'),
         ('missing-post-receive-check',
-         '        BaseType_t received = xQueueReceive(ctlr->event_queue, &event, portMAX_DELAY);\n'
-         '        if (dvp_worker_shutdown_requested(ctlr)) {\n            break;\n        }',
-         '        BaseType_t received = xQueueReceive(ctlr->event_queue, &event, portMAX_DELAY);',
-         'worker shutdown rechecks after a queued event', 'host::CallbackCalls() == 0u'),
+         '        const bool shutdown = ctlr->shutdown_requested;\n'
+         '        const bool stopping = dvp_stopping_locked(ctlr);',
+         '        const bool shutdown = false;\n'
+         '        const bool stopping = ctlr->stream_stop_requested;',
+         'worker shutdown wakes an empty queue before receive', 'host::UnknownEventLogs() == 0u'),
         ('wrong-owner-delete-api', '    vTaskDeleteWithCaps(worker);', '    vTaskDelete(worker);',
          'worker constructor uses PSRAM only', 'host::WithCapsDeleteCalls() == 1u'),
         ('internal-stack-regression', '&ctlr->task_handle, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);',
@@ -44,20 +45,70 @@ def main():
          '        bool quiesced = ctlr->worker_quiesced;',
          'worker final access confirmation', 'retained'),
         ('missing-stream-stop-check',
-         '''static bool dvp_stream_stop_requested(dvp_cam_ctlr_t *ctlr)
-{
-    portENTER_CRITICAL(&ctlr->spinlock);
-    bool requested = ctlr->stream_stop_requested;
-    portEXIT_CRITICAL(&ctlr->spinlock);
-    return requested;
-}''',
-         '''static bool dvp_stream_stop_requested(dvp_cam_ctlr_t *ctlr)
-{
-    (void)ctlr;
-    return false;
-}''',
-         'stream stop drops an admitted partial frame without restart or error',
-         'host::InvalidStateLogs() == 0u')]
+         '    return ctlr->teardown_started || ctlr->stream_stop_requested ||',
+         '    return ctlr->teardown_started ||',
+         'stream stop suppresses a partial frame already inside capture shutdown',
+         'host::PartialFrameLogs() == 0u'),
+        ('early-vsync-negedge-before-isr-add',
+         '    ESP_GOTO_ON_ERROR(gpio_set_intr_type(ctlr->vsync_pin, GPIO_INTR_DISABLE), fail2, TAG, '
+         '"Failed to disable V-SYNC GPIO interrupt type");',
+         '    ESP_GOTO_ON_ERROR(gpio_set_intr_type(ctlr->vsync_pin, GPIO_INTR_NEGEDGE), fail2, TAG, '
+         '"Failed to set V-SYNC GPIO interrupt type");',
+         'worker constructor disables VSYNC interrupt type before registering ISR',
+         'host::GpioCalls() == expected_gpio_calls'),
+        ('missing-vsync-isr-inactive-guard',
+         '    if (!active) {\n        return -1;\n    }',
+         '    if (queue == NULL || (!active && require_rxing)) {\n        return -1;\n    }',
+         'dvp ISRs ignore spurious interrupts while controller is inactive or stopping',
+         'host::QueuedEvents(fixture.controller) == 0u'),
+        ('missing-start-queue-reset',
+         '    (void)xQueueReset(ctlr->event_queue);\n',
+         '',
+         'controller start resets stale events and active ISRs report genuine overflow',
+         'host::QueueResetCalls() == 1u'),
+        ('missing-receive-isr-rxing-guard',
+         'require_rxing ? (dvp->dvp_fsm == DVP_CAM_FSM_RXING)',
+         'require_rxing ? (dvp->dvp_fsm != DVP_CAM_FSM_INIT)',
+         'dvp receive ISR ignores interrupts in DVP_CAM_FSM_STARTED',
+         '!(worker_trigger_receive_isr(fixture.controller))'),
+        ('missing-capture-start-post-stop-recheck',
+         '    if (dvp_is_gen_stopping(ctlr, gen)) {\n        const esp_err_t stop_ret = dvp_stop_capturing(ctlr);',
+         '    if (false) {\n        const esp_err_t stop_ret = dvp_stop_capturing(ctlr);',
+         'stream stop racing capture start stops capture and keeps FSM INIT',
+         '!(host::CaptureActive())'),
+        ('missing-start-shutdown-rewake',
+         '        if (need_shutdown_wake) {\n'
+         '            dvp_cam_event_t shutdown_event = {.type = DVP_CAM_EVENT_SHUTDOWN};\n'
+         '            (void)xQueueSendToFront(ctlr->event_queue, &shutdown_event, 0);\n'
+         '        }',
+         '        (void)need_shutdown_wake;',
+         'controller start racing concurrent worker shutdown preserves shutdown wakeup',
+         'queued_after_start == 1u'),
+        ('missing-start-post-enable-guard',
+         '        if (stopping) {\n            const esp_err_t disable_ret = gpio_intr_disable(ctlr->vsync_pin);',
+         '        if (false) {\n            const esp_err_t disable_ret = gpio_intr_disable(ctlr->vsync_pin);',
+         'controller start racing concurrent stream stop re-disables VSYNC IRQ',
+         'start_future.get() == ESP_ERR_INVALID_STATE'),
+        ('missing-teardown-started-in-stopping',
+         '    return ctlr->teardown_started || ctlr->stream_stop_requested ||',
+         '    return ctlr->stream_stop_requested ||',
+         'teardown_started racing capture start stops capture and keeps FSM INIT',
+         '!(host::CaptureActive())'),
+        ('unlocked-sync-end-callback',
+         '    const bool active = !dvp_stopping_locked(ctlr) && (ctlr->stream_generation == gen);\n    if (active) {\n        if (get_new_trans) {',
+         '    const bool active = true;\n    (void)gen;\n    if (active) {\n        if (get_new_trans) {',
+         'stream stop between worker snapshot and sync-end callback skips on_get_new_trans',
+         'host::CallbackCalls() == 0u'),
+        ('missing-generation-in-capture-start',
+         '    bool stopping = dvp_stopping_locked(ctlr) || (ctlr->stream_generation != gen);',
+         '    (void)gen;\n    bool stopping = dvp_stopping_locked(ctlr);',
+         'stop then restart racing stale capture start stops stale capture and preserves new stream',
+         '!(host::CaptureActive())'),
+        ('missing-start-rollback-restart-restore',
+         '            if (restarted) {\n                dvp_enable_vsync_if_active(ctlr);\n            }',
+         '            (void)restarted;',
+         'controller start racing back-to-back stop then restart preserves new VSYNC IRQ',
+         'host::GpioIntrEnabled()')]
     args.output.mkdir(parents=True, exist_ok=True)
     results = []
     for name, before, after, test_filter, expected in variants:

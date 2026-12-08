@@ -67,7 +67,10 @@ typedef struct {
     bool byte_swap_en;
 } cam_hal_config_t;
 typedef struct {
-    void* on_recv_eof;
+    int unused;
+} gdma_event_data_t;
+typedef struct {
+    bool (*on_recv_eof)(gdma_channel_handle_t, gdma_event_data_t*, void*);
 } gdma_rx_event_callbacks_t;
 #include "production_types.h"
 #define IRAM_ATTR
@@ -96,6 +99,7 @@ typedef struct {
 #define DVP_CAM_BUS_IO_NUM 8
 #define LCD_CAM_PERIPH_NUM 1
 #define GPIO_NUM_NC -1
+#define GPIO_INTR_DISABLE 0
 #define GPIO_INTR_NEGEDGE 1
 #define ESP_INTR_FLAG_LOWMED 1
 #define ESP_INTR_FLAG_IRAM 2
@@ -127,8 +131,12 @@ typedef struct {
 #define ESP_LOGI(...) worker_log(__VA_ARGS__)
 #define ESP_EARLY_LOGE(...) worker_log(__VA_ARGS__)
 #define DVP_CAM_ERROR(...) worker_log("dvp_ext", __VA_ARGS__)
+#define DVP_CAM_ERROR_ISR(...) worker_log("dvp_ext", __VA_ARGS__)
 #define portENTER_CRITICAL(p) worker_lock(p)
 #define portEXIT_CRITICAL(p) worker_unlock(p)
+#define portENTER_CRITICAL_ISR(p) worker_lock(p)
+#define portEXIT_CRITICAL_ISR(p) worker_unlock(p)
+#define portYIELD_FROM_ISR() ((void)0)
 void worker_lock(portMUX_TYPE*);
 void worker_unlock(portMUX_TYPE*);
 void worker_log(const char*, const char*, ...);
@@ -144,6 +152,8 @@ BaseType_t xTaskCreateWithCaps(void (*)(void*), const char*, size_t, void*, unsi
 QueueHandle_t xQueueCreate(unsigned, unsigned);
 BaseType_t xQueueReceive(QueueHandle_t, void*, TickType_t);
 BaseType_t xQueueSendToFront(QueueHandle_t, const void*, TickType_t);
+BaseType_t xQueueSendFromISR(QueueHandle_t, const void*, BaseType_t*);
+BaseType_t xQueueReset(QueueHandle_t);
 void vQueueDelete(QueueHandle_t);
 void* heap_caps_calloc(size_t, size_t, unsigned);
 void* heap_caps_aligned_alloc(size_t, size_t, unsigned);
@@ -170,11 +180,13 @@ uint32_t get_next_dma_desc_addr(dvp_cam_ctlr_t*);
 uint32_t dvp_get_dma_valid_size(dvp_cam_ctlr_t*, uint32_t);
 uint32_t dvp_calculate_jpeg_size(const uint8_t*, size_t);
 esp_err_t dvp_start_capturing(dvp_cam_ctlr_t*);
-#define dvp_vsync_isr NULL
-#define dvp_receive_isr NULL
 esp_err_t worker_create(esp_cam_ctlr_handle_t*);
 esp_err_t worker_delete(esp_cam_ctlr_handle_t);
+esp_err_t worker_start(esp_cam_ctlr_handle_t);
 esp_err_t worker_stop(esp_cam_ctlr_handle_t);
+esp_err_t worker_register_callbacks(esp_cam_ctlr_handle_t, const esp_cam_ctlr_evt_cbs_t*, void*);
+void worker_trigger_vsync_isr(esp_cam_ctlr_handle_t);
+bool worker_trigger_receive_isr(esp_cam_ctlr_handle_t);
 #ifdef __cplusplus
 }
 #endif

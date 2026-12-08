@@ -53,7 +53,13 @@ add_executable(rodakos_camera_dma_fail_once_tests teardown_patch_test.cc
 configure_camera_teardown_target(rodakos_camera_dma_fail_once_tests)
 target_compile_definitions(rodakos_camera_dma_fail_once_tests
     PRIVATE RODAKOS_CAMERA_DMA_FAIL_FIRST_RING=1)
-foreach(scenario IN ITEMS complete record_drop common_fail_sensor common_fail_interface
+foreach(scenario IN ITEMS start_complete start_fail_register start_fail_enable start_fail_sensor
+        start_fail_ctlr_start start_fail_ctlr_start_del_fails
+        start_fail_ctlr_start_sensor_stop_fails
+        start_non_dvp_complete start_non_dvp_spi_complete
+        start_non_dvp_fail_ctlr_start start_non_dvp_fail_sensor
+        start_non_dvp_fail_sensor_del_fails
+        complete record_drop common_fail_sensor common_fail_interface
         common_fail_stop common_fail_disable common_fail_delete del_fail_gpio_disable
         del_fail_capture del_fail_gpio_remove del_fail_disconnect del_fail_dma_delete
         del_retry_gpio_disable del_retry_capture del_retry_gpio_remove del_retry_disconnect

@@ -69,8 +69,20 @@ phase13 现在包含合作等待和 WithCaps 删除，phase14 仍在成功删除
 
 当前 EXT_MEM stack 配置允许 PSRAM，但 cache disabled 时不可访问外部 stack。IRAM_ATTR
 不能证明此条件；真实 flash/NVS/媒体并发仍需独立验证。此次保留既有 IRQ 清理顺序，没有
-把 GPIO handler remove 视为跨核 in-flight ISR join，也不扩大构造时 GPIO 启用到 queue
-创建之间的旧生命周期保证。合作退出避免主动删除仍持应用锁的 worker，不承诺所有外部阻塞
+把 GPIO handler remove 视为跨核 in-flight ISR join。Wave 7 进一步收敛启动期与 ISR/worker
+竞态：`common_video_start` 仅对 `ESP_CAM_SENSOR_DVP` 传感器改为先通过 `ESP_CAM_SENSOR_IOC_S_STREAM`
+启动 sensor 输出再调用 `esp_cam_ctlr_start`（失败时在 `fail_2` 补停 sensor），非 DVP 传感器保留上游
+controller-before-sensor 顺序及回滚，并按删除成功与否清理 `cam_ctrl_handle`；
+`esp_cam_new_dvp_ctlr_ext` 先设置 `GPIO_INTR_DISABLE` 再注册 ISR 并禁用中断，最后设置
+`GPIO_INTR_NEGEDGE`；`dvp_vsync_isr` 与 `dvp_receive_isr` 共用 IRAM helper `dvp_isr_try_enqueue`，在
+`spinlock` 下缓存 `event_queue` 并校验状态（`dvp_receive_isr` 仅在 `DVP_CAM_FSM_RXING` 投递）；
+`dvp_cam_ctlr_start` 清空陈旧队列并在与 shutdown 并发时重投 `DVP_CAM_EVENT_SHUTDOWN`，递增受 `spinlock` 保护的
+`stream_generation`，启用 VSYNC 后若已进入停流/拆解则立即补关中断并回滚为 `DVP_CAM_FSM_INIT`（若在回滚期间并发
+`stop -> start` 已开启新流则恢复新流中断且不覆写新流状态）；`dvp_cam_ctlr_register_event_callbacks` 与
+`dvp_cam_ctlr_stop` 也在同一 `spinlock` 下同步拆解/FSM/世代标志；`dvp_task` 保留热路径 `DVP_CAM_EVENT_RECV_DATA` 在
+IRAM 并抽出每帧一次的 `dvp_handle_sync_end` 到 flash，通过统一停流/拆解判定 `dvp_stopping_locked` 与
+`stream_generation` 世代绑定保护 `on_trans_finished`/`on_get_new_trans` 回调（锁内复核）、`dvp_start_capturing_if_active`
+及 `dvp_enable_vsync_if_active`。合作退出避免主动删除仍持应用锁的 worker，不承诺所有外部阻塞
 可恢复。
 
 新[真实 worker host 目标](../../../tests/camera_worker_lifecycle/README.md)覆盖持日志锁的

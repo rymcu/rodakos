@@ -14,7 +14,7 @@
 namespace rodakos {
 namespace {
 constexpr const char* TAG = "VoiceWakeService";
-constexpr uint32_t kSupervisorTaskStackBytes = 6144;
+constexpr uint32_t kSupervisorTaskStackBytes = 8192;
 constexpr TickType_t kSupervisorIntervalTicks = pdMS_TO_TICKS(1000);
 constexpr TickType_t kMediaReleaseGraceTicks = pdMS_TO_TICKS(3000);
 constexpr TickType_t kAssistantSessionTimeoutTicks = pdMS_TO_TICKS(120000);
@@ -574,6 +574,22 @@ void VoiceWakeService::LogHealthIfDueLocked() {
              static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr) * sizeof(StackType_t)));
 }
 
+VoiceWakeService::AssistantSupervisorSnapshot VoiceWakeService::PollAssistantStateLocked() {
+    const auto state = assistant_.GetState();
+    AssistantSupervisorSnapshot snapshot;
+    snapshot.phase = state.phase;
+    snapshot.stopping = state.stopping;
+    snapshot.focus_active = state.focus_active;
+    snapshot.awaiting_reply = state.awaiting_reply;
+    snapshot.announce = state.announce;
+    if (state.phase == VoiceAssistantPhase::kError) {
+        assistant_active_since_ticks_ = 0;
+        SetStatusLocked(VoiceWakeStatus::kError,
+                        state.message.empty() ? "Assistant failed" : state.message.c_str());
+    }
+    return snapshot;
+}
+
 void VoiceWakeService::SupervisorTick() {
     // Probe outside the wake mutex: it takes the audio service locks.
     const bool media_active = media_playback_probe_ && media_playback_probe_();
@@ -603,12 +619,10 @@ void VoiceWakeService::SupervisorTick() {
         return;
     }
 
-    const auto assistant_state = assistant_.GetState();
+    // Release VoiceAssistantState before deeper StartRuntimeLocked/StopInteraction calls.
+    const auto assistant_state = PollAssistantStateLocked();
 
     if (assistant_state.phase == VoiceAssistantPhase::kError) {
-        assistant_active_since_ticks_ = 0;
-        SetStatusLocked(VoiceWakeStatus::kError,
-                        assistant_state.message.empty() ? "Assistant failed" : assistant_state.message.c_str());
         xSemaphoreGive(mutex_);
         assistant_.StopInteraction();
         return;
@@ -856,6 +870,26 @@ bool VoiceWakeService::ApplyIdentityRecordLocked(const VoiceIdentityRecord& next
     return false;
 }
 
+bool VoiceWakeService::ExpireUnconfiguredIdentityLocked() {
+    VoiceIdentityRecord expired = identity_record_;
+    expired.active = expired.persistent;
+    std::string error;
+    if (SaveVoiceWakeIdentitySettings(expired, error) != VoiceIdentitySaveStatus::kSaved) {
+        FreezeIdentityLocked(error.empty() ? "failed to persist identity expiry" : error);
+        return false;
+    }
+    identity_record_ = expired;
+    identity_deadline_ = {};
+    return true;
+}
+
+bool VoiceWakeService::ExpireActiveIdentityLocked() {
+    VoiceIdentityRecord expired = identity_record_;
+    expired.active = expired.persistent;
+    std::string error;
+    return ApplyIdentityRecordLocked(expired, "expired", error, true);
+}
+
 bool VoiceWakeService::ReconcileIdentityLocked(bool allow_initialization) {
     if (!initialized_ || identity_recovery_required_ || service_stopping_) return false;
     const auto clock = identity_clock_();
@@ -863,15 +897,9 @@ bool VoiceWakeService::ReconcileIdentityLocked(bool allow_initialization) {
         bool changed = false;
         const bool was_waiting = identity_waiting_clock_;
         if (IsTemporaryExpiredLocked(identity_record_.active, clock)) {
-            VoiceIdentityRecord expired = identity_record_;
-            expired.active = expired.persistent;
-            std::string error;
-            if (SaveVoiceWakeIdentitySettings(expired, error) != VoiceIdentitySaveStatus::kSaved) {
-                FreezeIdentityLocked(error.empty() ? "failed to persist identity expiry" : error);
+            if (!ExpireUnconfiguredIdentityLocked()) {
                 return false;
             }
-            identity_record_ = expired;
-            identity_deadline_ = {};
             changed = true;
         }
         identity_waiting_clock_ = identity_record_.active.mode == VoiceIdentityApplyMode::kTemporary &&
@@ -886,10 +914,7 @@ bool VoiceWakeService::ReconcileIdentityLocked(bool allow_initialization) {
     }
     if (identity_record_.active.mode == VoiceIdentityApplyMode::kTemporary) {
         if (IsTemporaryExpiredLocked(identity_record_.active, clock)) {
-            VoiceIdentityRecord expired = identity_record_;
-            expired.active = expired.persistent;
-            std::string error;
-            return ApplyIdentityRecordLocked(expired, "expired", error, true);
+            return ExpireActiveIdentityLocked();
         }
         if (!clock.unix_valid) {
             identity_waiting_clock_ = true;

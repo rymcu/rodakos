@@ -1,6 +1,7 @@
 #pragma once
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -55,20 +56,39 @@ typedef struct dvp_cam_ctlr {
     bool teardown_dma_disconnect_marked;
     bool teardown_dma_delete_marked;
     bool stream_stop_requested;
+    uint32_t stream_generation;
     bool shutdown_requested;
     bool worker_quiesced;
 } dvp_cam_ctlr_t;
+typedef enum {
+    ESP_CAM_SENSOR_DVP = 0,
+    ESP_CAM_SENSOR_MIPI_CSI = 1,
+    ESP_CAM_SENSOR_SPI = 2,
+} esp_cam_sensor_port_t;
+typedef struct {
+    esp_cam_sensor_port_t sensor_port;
+} esp_cam_sensor_device_t;
+typedef struct {
+    void *on_get_new_trans;
+    void *on_trans_finished;
+} esp_cam_ctlr_evt_cbs_t;
 typedef struct esp_video_device_common esp_video_device_common_t;
 typedef struct {
+    esp_err_t (*start)(esp_video_device_common_t *, esp_cam_ctlr_handle_t *);
     esp_err_t (*stop)(esp_video_device_common_t *);
 } fake_interface_t;
 struct esp_video_device_common {
-    struct { void *sensor; } cam;
+    struct { esp_cam_sensor_device_t *sensor; } cam;
     fake_interface_t *intf;
     esp_cam_ctlr_handle_t cam_ctrl_handle;
+    bool use_backup_element;
 };
-struct esp_video { esp_video_device_common_t *common; };
+struct esp_video {
+    esp_video_device_common_t *common;
+    uint32_t buf_count;
+};
 #define VIDEO_DEVICE_COMMON(video) ((video)->common)
+#define CAPTURE_VIDEO_BUF_COUNT(video) ((video)->buf_count)
 #define ESP_OK 0
 #define ESP_ERR_NO_MEM 257
 #define ESP_ERR_INVALID_ARG 258
@@ -77,6 +97,10 @@ struct esp_video { esp_video_device_common_t *common; };
 #define ESP_RETURN_ON_ERROR(call, tag, message) do { \
     esp_err_t fake_return = (call); \
     if (fake_return != ESP_OK) { fake_log(); return fake_return; } \
+} while (0)
+#define ESP_GOTO_ON_ERROR(call, label, tag, message) do { \
+    ret = (call); \
+    if (ret != ESP_OK) { fake_log(); goto label; } \
 } while (0)
 #define ESP_LOGE(...) fake_log()
 #define ESP_EARLY_LOGE(...) fake_log()
@@ -93,7 +117,12 @@ void fake_log(void);
 void fake_dma_log(const char *, ...);
 void fake_dma_fault_log(const char *, ...);
 uint32_t xPortGetCoreID(void);
-esp_err_t esp_cam_sensor_ioctl(void *, int, int *);
+void esp_video_device_common_on_get_new_trans(void);
+void esp_video_device_common_on_trans_finished(void);
+esp_err_t esp_cam_ctlr_register_event_callbacks(esp_cam_ctlr_handle_t, const esp_cam_ctlr_evt_cbs_t *, void *);
+esp_err_t esp_cam_ctlr_enable(esp_cam_ctlr_handle_t);
+esp_err_t esp_cam_ctlr_start(esp_cam_ctlr_handle_t);
+esp_err_t esp_cam_sensor_ioctl(esp_cam_sensor_device_t *, int, int *);
 esp_err_t esp_cam_ctlr_stop(esp_cam_ctlr_handle_t);
 esp_err_t esp_cam_ctlr_disable(esp_cam_ctlr_handle_t);
 esp_err_t esp_cam_ctlr_del(esp_cam_ctlr_handle_t);
@@ -112,6 +141,7 @@ void cam_hal_deinit(cam_hal_context_t *);
 void heap_caps_free(void *);
 void *heap_caps_aligned_alloc(size_t, size_t, uint32_t);
 void vQueueDelete(void *);
+esp_err_t run_common_start(struct esp_video *);
 esp_err_t run_common_stop(struct esp_video *);
 esp_err_t run_dvp_del(dvp_cam_ctlr_t *);
 esp_err_t run_dvp_stop(dvp_cam_ctlr_t *);

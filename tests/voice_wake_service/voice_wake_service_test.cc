@@ -595,7 +595,11 @@ RODAK_TEST("wake retirement reclaims the complete supervisor without allocating 
     Fixture f;
     f.Start();
     const auto running = retirement_host::Snapshot();
-    RODAK_CHECK_EQ(running.last_stack_bytes, 6144U);
+#if defined(RODAK_WAKE_BASELINE_HEADER)
+    RODAK_CHECK_EQ(running.last_stack_bytes, 4096U);
+#else
+    RODAK_CHECK_EQ(running.last_stack_bytes, 8192U);
+#endif
     const auto allocations = running.allocation_calls;
     f.service->Stop();
     RODAK_CHECK_EQ(retirement_host::Snapshot().allocation_calls, allocations);
@@ -815,6 +819,79 @@ RODAK_TEST("disabling wake during assistant handoff releases microphone ownershi
     RODAK_CHECK_FALSE(pending_after_disable);
     RODAK_CHECK(stops_after > stops_before);
     RODAK_CHECK_EQ(f.assistant.starts, 0u);
+    f.service->Stop();
+    CheckReclaimed();
+}
+
+RODAK_TEST("supervisor reports assistant error message stops interaction and rearms wake") {
+    std::mutex error_mutex;
+    std::vector<std::string> observed_messages;
+    std::vector<VoiceWakeStatus> observed_statuses;
+    Fixture f;
+    {
+        std::lock_guard<std::mutex> lock(f.assistant.mutex);
+        f.assistant.stop_hook = [&]() {
+            if (!retirement_host::IsWorkerTask()) return;
+            const auto wake_state = f.service->GetState();
+            std::lock_guard<std::mutex> error_lock(error_mutex);
+            observed_statuses.push_back(wake_state.status);
+            observed_messages.push_back(wake_state.message);
+        };
+    }
+    f.Start();
+    RODAK_CHECK(Await([&] { return f.runtime.IsListening(); }));
+
+    {
+        std::lock_guard<std::mutex> lock(f.assistant.mutex);
+        f.assistant.state.phase = VoiceAssistantPhase::kSpeaking;
+        f.assistant.state.focus_active = true;
+    }
+    RODAK_CHECK(Await([&] { return !f.runtime.IsListening(); }));
+    RODAK_CHECK_EQ(f.service->GetState().status, VoiceWakeStatus::kAssistantActive);
+
+    const unsigned starts_before_error = f.runtime.start_calls.load();
+    {
+        std::lock_guard<std::mutex> lock(f.assistant.mutex);
+        f.assistant.state.phase = VoiceAssistantPhase::kError;
+        f.assistant.state.focus_active = false;
+        f.assistant.state.message = "upstream voice error";
+    }
+    RODAK_CHECK(Await([&] {
+        std::lock_guard<std::mutex> error_lock(error_mutex);
+        return observed_statuses.size() >= 1u;
+    }));
+    RODAK_CHECK(Await([&] {
+        return f.runtime.IsListening() && f.runtime.start_calls.load() > starts_before_error;
+    }));
+
+    {
+        std::lock_guard<std::mutex> lock(f.assistant.mutex);
+        f.assistant.state.phase = VoiceAssistantPhase::kError;
+        f.assistant.state.message.clear();
+    }
+    RODAK_CHECK(Await([&] {
+        std::lock_guard<std::mutex> error_lock(error_mutex);
+        return observed_statuses.size() >= 2u;
+    }));
+    {
+        std::lock_guard<std::mutex> lock(f.assistant.mutex);
+        RODAK_CHECK(f.assistant.stops >= 2u);
+    }
+    {
+        std::lock_guard<std::mutex> error_lock(error_mutex);
+        RODAK_CHECK_EQ(observed_statuses.size(), 2u);
+        if (observed_statuses.size() == 2u) {
+            RODAK_CHECK_EQ(observed_statuses[0], VoiceWakeStatus::kError);
+            RODAK_CHECK_EQ(observed_messages[0], "upstream voice error");
+            RODAK_CHECK_EQ(observed_statuses[1], VoiceWakeStatus::kError);
+            RODAK_CHECK_EQ(observed_messages[1], "Assistant failed");
+        }
+    }
+    RODAK_CHECK(Await([&] { return f.runtime.IsListening(); }));
+    {
+        std::lock_guard<std::mutex> lock(f.assistant.mutex);
+        f.assistant.stop_hook = {};
+    }
     f.service->Stop();
     CheckReclaimed();
 }

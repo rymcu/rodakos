@@ -166,6 +166,35 @@ class CameraGeneratorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "controller must stop before"):
             overlay.require_controller_stop_before_sensor_stop(regressed)
 
+    def test_controller_first_start_regression_is_rejected(self):
+        source = overlay.read_lf(self.video / overlay.VIDEO_SOURCE).decode()
+        generated = overlay.instrument_video(source)
+        common = overlay.function_text(generated, "common_video_start")
+        body, tail = common.split("return ESP_OK;", 1)
+        prefix, rest = body.split("if (is_dvp) {", 1)
+        dvp_branch, non_dvp_branch = rest.split("} else {", 1)
+        dvp_sensor = dvp_branch.index("esp_cam_sensor_ioctl(common->cam.sensor")
+        dvp_controller = dvp_branch.index("esp_cam_ctlr_start(common->cam_ctrl_handle)")
+        self.assertLess(dvp_sensor, dvp_controller)
+        regressed_dvp = (
+            prefix + "if (is_dvp) {" +
+            dvp_branch[:dvp_sensor] + dvp_branch[dvp_controller:] + dvp_branch[dvp_sensor:dvp_controller] +
+            "} else {" + non_dvp_branch + "return ESP_OK;" + tail
+        )
+        with self.assertRaisesRegex(ValueError, "DVP camera sensor must start streaming before"):
+            overlay.require_sensor_start_before_controller_start(regressed_dvp)
+
+        other_controller = non_dvp_branch.index("esp_cam_ctlr_start(common->cam_ctrl_handle)")
+        other_sensor = non_dvp_branch.index("esp_cam_sensor_ioctl(common->cam.sensor")
+        self.assertLess(other_controller, other_sensor)
+        regressed_non_dvp = (
+            prefix + "if (is_dvp) {" + dvp_branch + "} else {" +
+            non_dvp_branch[:other_controller] + non_dvp_branch[other_sensor:] +
+            non_dvp_branch[other_controller:other_sensor] + "return ESP_OK;" + tail
+        )
+        with self.assertRaisesRegex(ValueError, "Non-DVP camera controller must start before"):
+            overlay.require_sensor_start_before_controller_start(regressed_non_dvp)
+
     def test_production_cmake_replaces_exactly_one_source_per_component(self):
         for scenario in ("valid", "fault", "fail_once", "conflicting_faults", "missing_video",
                          "duplicate_video", "missing_sensor", "duplicate_sensor"):
