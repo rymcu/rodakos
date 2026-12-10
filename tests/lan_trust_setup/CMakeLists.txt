@@ -36,11 +36,11 @@ add_executable(lan_trust_setup_tests
     ../../main/phone_os/server_trust_route.cc
     host_random.c
     srp_harness.cc
-    ../app_model/third_party/cjson/cJSON.c
+    ../../third_party/cjson/cJSON.c
     "${srp}/src/crypto/srp6a/esp_srp.c"
     "${srp}/src/crypto/srp6a/esp_srp_mpi.c")
 target_include_directories(lan_trust_setup_tests BEFORE PRIVATE
-    fakes . ../../main ../app_model ../app_model/third_party/cjson "${srp}/include/crypto/srp6a" "${srp}/src/crypto/srp6a")
+    fakes . ../../main ../app_model ../../third_party/cjson "${srp}/include/crypto/srp6a" "${srp}/src/crypto/srp6a")
 target_compile_definitions(lan_trust_setup_tests PRIVATE
     LAN_TRUST_SETUP_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/srp6a-esp-vectors.json"
     LAN_TRUST_SETUP_PROTOCOL_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/trust-setup-protocol-vectors.json"
@@ -81,9 +81,9 @@ add_executable(lan_qr_internal_work_tests
     "${work_main}/phone_os/setup_qr_payload.cc"
     "${work_main}/phone_os/serial_provisioning_protocol.cc"
     "${work_main}/phone_os/server_trust_route.cc"
-    ../app_model/third_party/cjson/cJSON.c)
+    ../../third_party/cjson/cJSON.c)
 target_include_directories(lan_qr_internal_work_tests BEFORE PRIVATE
-    "${work_shims}" . fakes "${work_main}" ../app_model/third_party/cjson)
+    "${work_shims}" . fakes "${work_main}" ../../third_party/cjson)
 target_compile_definitions(lan_qr_internal_work_tests PRIVATE ESP_PLATFORM
     RODAK_MAIN_CC="${work_main}/main.cc")
 target_compile_features(lan_qr_internal_work_tests PRIVATE cxx_std_20)

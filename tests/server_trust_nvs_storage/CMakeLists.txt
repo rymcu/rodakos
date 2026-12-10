@@ -26,7 +26,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${sdk_inputs}
 set(nvs "${RODAKOS_IDF_PATH}/components/nvs_flash")
 add_executable(server_trust_nvs_storage_tests
     ../app_model/test_main.cc storage_test.cc
-    ../app_model/third_party/cjson/cJSON.c
+    ../../third_party/cjson/cJSON.c
     "${RODAKOS_ROOT}/main/phone_os/server_trust.cc"
     "${RODAKOS_ROOT}/main/phone_os/server_trust_route.cc"
     "${nvs}/src/nvs_storage.cpp" "${nvs}/src/nvs_page.cpp"
@@ -34,7 +34,7 @@ add_executable(server_trust_nvs_storage_tests
     "${nvs}/src/nvs_item_hash_list.cpp"
     "${RODAKOS_IDF_PATH}/components/esp_rom/linux/esp_rom_crc.c")
 target_include_directories(server_trust_nvs_storage_tests BEFORE PRIVATE
-    fakes ../app_model ../app_model/third_party/cjson "${RODAKOS_ROOT}/main"
+    fakes ../app_model ../../third_party/cjson "${RODAKOS_ROOT}/main"
     "${nvs}/src" "${nvs}/include" "${nvs}/private_include"
     "${RODAKOS_IDF_PATH}/components/esp_common/include"
     "${RODAKOS_IDF_PATH}/components/esp_rom/include")

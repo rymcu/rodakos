@@ -50,7 +50,7 @@ add_executable(ota_report_service_tests
     ota_report_service_test.cc
     internal_work_slot_test.cc
     report_fakes/ota_report_host.cc
-    ../app_model/third_party/cjson/cJSON.c
+    ../../third_party/cjson/cJSON.c
     "${RODAK_MAIN}/phone_os/internal_work_slot.cc"
     "${RODAK_MAIN}/phone_os/ota_direct_ab.cc"
     "${RODAK_MAIN}/phone_os/ota_update_service.cc"
@@ -59,7 +59,7 @@ add_executable(ota_report_service_tests
     "${OTA}/rodak_ota_signature_format.cc"
     "${OTA}/rodak_release_fault.cc")
 target_include_directories(ota_report_service_tests BEFORE PRIVATE
-    report_fakes "${REPORT_SHIMS}" ../app_model ../app_model/third_party/cjson
+    report_fakes "${REPORT_SHIMS}" ../app_model ../../third_party/cjson
     "${RODAK_MAIN}" "${OTA}/include" "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(ota_report_service_tests PRIVATE cxx_std_20)
 target_compile_options(ota_report_service_tests PRIVATE -Wall -Wextra -Wpedantic)
@@ -70,7 +70,7 @@ add_executable(ota_direct_ab_tests
     ../app_model/test_main.cc
     ota_direct_ab_test.cc
     report_fakes/ota_report_host.cc
-    ../app_model/third_party/cjson/cJSON.c
+    ../../third_party/cjson/cJSON.c
     "${RODAK_MAIN}/phone_os/internal_work_slot.cc"
     "${RODAK_MAIN}/phone_os/ota_direct_ab.cc"
     "${RODAK_MAIN}/phone_os/ota_update_service.cc"
@@ -79,7 +79,7 @@ add_executable(ota_direct_ab_tests
     "${OTA}/rodak_ota_signature_format.cc"
     "${OTA}/rodak_release_fault.cc")
 target_include_directories(ota_direct_ab_tests BEFORE PRIVATE
-    report_fakes "${REPORT_SHIMS}" ../app_model ../app_model/third_party/cjson
+    report_fakes "${REPORT_SHIMS}" ../app_model ../../third_party/cjson
     "${RODAK_MAIN}" "${OTA}/include" "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(ota_direct_ab_tests PRIVATE cxx_std_20)
 target_compile_definitions(ota_direct_ab_tests PRIVATE

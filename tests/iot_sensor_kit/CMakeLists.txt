@@ -7,7 +7,8 @@ find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
 set(APP_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../app_model")
 set(MQTT "${CMAKE_CURRENT_SOURCE_DIR}/../mqtt_volume_service")
 set(LIGHT "${CMAKE_CURRENT_SOURCE_DIR}/../light_service")
-set(MAIN "${CMAKE_CURRENT_SOURCE_DIR}/../../main")
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/rodak_sources.cmake")
+set(MAIN "${RODAK_MAIN_DIR}")
 
 # Pure C++17 target with zero ESP-IDF fake include paths: proves thing_capability.h and
 # temp_humidity_codec.{h,cc} remain free of ESP-IDF dependencies.
@@ -43,7 +44,7 @@ add_executable(rodakos_iot_sensor_kit_tests
     "${MQTT}/host_runtime.cc"
     "${MQTT}/diagnostics_support.cc"
     "${LIGHT}/host_driver.cc"
-    "${APP_MODEL}/third_party/cjson/cJSON.c"
+    "${RODAK_THIRD_PARTY_CJSON_SOURCE}"
     "${MAIN}/iot_kit/temp_humidity_codec.cc"
     "${MAIN}/iot_kit/temp_humidity_i2c_sensor.cc"
     "${MAIN}/iot_kit/sensor_hub_service.cc"
@@ -74,7 +75,7 @@ target_include_directories(rodakos_iot_sensor_kit_tests BEFORE PRIVATE
     "${LIGHT}"
     "${APP_MODEL}/fakes"
     "${APP_MODEL}"
-    "${APP_MODEL}/third_party/cjson"
+    "${RODAK_THIRD_PARTY_CJSON_DIR}"
     "${MAIN}"
     "${MAIN}/../components/rodak_ota_state/include"
 )

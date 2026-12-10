@@ -7,7 +7,8 @@ find_library(MBEDX509_LIBRARY mbedx509 REQUIRED)
 set(MQTT "${CMAKE_CURRENT_SOURCE_DIR}/../mqtt_volume_service")
 set(TRUST "${CMAKE_CURRENT_SOURCE_DIR}/../server_trust")
 set(APP_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../app_model")
-set(MAIN "${CMAKE_CURRENT_SOURCE_DIR}/../../main")
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/rodak_sources.cmake")
+set(MAIN "${RODAK_MAIN_DIR}")
 set(RODAK_MQTT_SOURCE_ROOT "${MAIN}" CACHE PATH "Complete MQTT source/header snapshot root")
 set(RODAK_CLOUD_SOURCE "${MAIN}/phone_os/device_cloud_config.cc" CACHE FILEPATH
     "Complete cloud translation unit for source-negative controls")
@@ -18,7 +19,7 @@ add_executable(mqtt_cloud_integration_tests
     "${MQTT}/diagnostics_support.cc"
     "${TRUST}/host_runtime.cc"
     ../light_service/host_driver.cc
-    "${APP_MODEL}/third_party/cjson/cJSON.c"
+    "${RODAK_THIRD_PARTY_CJSON_SOURCE}"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/unified_mqtt_service.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_dispatch_handler.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_ota_appearance_handler.cc"
@@ -49,7 +50,7 @@ add_executable(mqtt_cloud_integration_tests
 target_include_directories(mqtt_cloud_integration_tests BEFORE PRIVATE
     fakes "${MQTT}/fakes" "${TRUST}/fakes" "${MQTT}"
     ../light_service/fakes ../light_service
-    "${APP_MODEL}/fakes" "${APP_MODEL}" "${APP_MODEL}/third_party/cjson"
+    "${APP_MODEL}/fakes" "${APP_MODEL}" "${RODAK_THIRD_PARTY_CJSON_DIR}"
     "${RODAK_MQTT_SOURCE_ROOT}" "${MAIN}" "${MAIN}/../components/rodak_ota_state/include")
 target_compile_features(mqtt_cloud_integration_tests PRIVATE cxx_std_20)
 target_compile_definitions(mqtt_cloud_integration_tests PRIVATE

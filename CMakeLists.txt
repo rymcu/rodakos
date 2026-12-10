@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+﻿cmake_minimum_required(VERSION 3.16)
 
 set(PROJECT_VER "0.1.7")
 
@@ -84,7 +84,7 @@ if(NOT rodak_is_headless)
     idf_component_get_property(rodak_cjson_target espressif__cjson COMPONENT_LIB)
     # rodak_appearance compiles the tracked copy directly, so it must carry the same overlay.
     rodak_apply_cjson_patch(${rodak_cjson_target} "${rodak_cjson_dir}" "${PROJECT_DIR}" "${rodak_patch_python}"
-        VENDORED "${PROJECT_DIR}/tests/app_model/third_party/cjson/cJSON.c")
+        VENDORED "${PROJECT_DIR}/third_party/cjson/cJSON.c")
     # LVGL's default assert handler is `while(1);`, which freezes the UI task forever. The header
     # makes a remaining LVGL assert trap, so it ends in a panic and a reboot with a backtrace.
     target_compile_definitions(${rodak_lvgl_target} PRIVATE
@@ -100,5 +100,5 @@ else()
     idf_component_get_property(rodak_cjson_dir espressif__cjson COMPONENT_DIR)
     idf_component_get_property(rodak_cjson_target espressif__cjson COMPONENT_LIB)
     rodak_apply_cjson_patch(${rodak_cjson_target} "${rodak_cjson_dir}" "${PROJECT_DIR}" "${rodak_patch_python}"
-        VENDORED "${PROJECT_DIR}/tests/app_model/third_party/cjson/cJSON.c")
+        VENDORED "${PROJECT_DIR}/third_party/cjson/cJSON.c")
 endif()

@@ -308,7 +308,7 @@ component's source; `managed_components/` is never edited. Callers get the error
 
 The generator checks `patches/cjson/1.7.19~2/provenance.json` against `dependencies.lock`,
 `main/idf_component.yml`, the component `.component_hash` and the LF-normalized SHA-256 of each
-upstream source, and compares the tracked host copy at `tests/app_model/third_party/cjson/cJSON.c`.
+upstream source, and compares the tracked host copy at `third_party/cjson/cJSON.c`.
 Any version or digest drift fails at configure time. `tests/cjson_patch` covers the generator and a
 concurrent success/failure parse stress, plus a negative control on the unpatched source.
 `tools/run_release_host_checks.sh` (scope `cjson-tsan`) requires both named TSan tests to register

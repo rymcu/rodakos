@@ -21,7 +21,7 @@ managed package hash、组件 metadata 的 repository / commit / path、`provena
 不修改 managed sources。
 
 `components/rodak_appearance/rodak_appearance_json.c` 直接 include 受跟踪的
-`tests/app_model/third_party/cjson/cJSON.c`，用 `appearance_` 前缀和独立 allocator 隔离。
+`third_party/cjson/cJSON.c`，用 `appearance_` 前缀和独立 allocator 隔离。
 该副本与生成结果逐字节相同；固件根 CMake 及 `tests/cjson_patch` 在配置时用 `--vendored`
 做机械比对，不一致即拒绝。
 

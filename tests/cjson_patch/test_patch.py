@@ -18,7 +18,7 @@ SPEC = importlib.util.spec_from_file_location("cjson_patch", ROOT / "tools/prepa
 PATCH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PATCH)
 COMPONENT = ROOT / "managed_components/espressif__cjson"
-VENDORED = ROOT / "tests/app_model/third_party/cjson/cJSON.c"
+VENDORED = ROOT / "third_party/cjson/cJSON.c"
 UPSTREAM_SHA = "607e756460fa0de37d20a7a9181f2de29c97bfb7ce5a0e6c2f548243836cd852"
 REVIEWED_FILES = ("cJSON/cJSON.c", "cJSON/cJSON.h", "cJSON/cJSON_Utils.c", "cJSON/cJSON_Utils.h",
                   "CMakeLists.txt", "idf_component.yml", "LICENSE", ".component_hash")
@@ -181,7 +181,7 @@ class CjsonPatchTests(unittest.TestCase):
         root = (ROOT / "CMakeLists.txt").read_text()
         self.assertIn("include(cmake/cjson_patch.cmake)", root)
         self.assertIn("rodak_apply_cjson_patch(${rodak_cjson_target}", root)
-        self.assertIn('VENDORED "${PROJECT_DIR}/tests/app_model/third_party/cjson/cJSON.c"', root)
+        self.assertIn('VENDORED "${PROJECT_DIR}/third_party/cjson/cJSON.c"', root)
 
 
 @unittest.skipUnless(shutil.which("cmake"), "cmake is required for target substitution checks")

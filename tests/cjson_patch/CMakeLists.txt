@@ -30,7 +30,7 @@ set_source_files_properties("${reference_dir}/upstream_cjson.c" PROPERTIES
     INCLUDE_DIRECTORIES "${cjson_component}/cJSON" OBJECT_DEPENDS "${cjson_upstream}")
 include("${RODAKOS_ROOT}/cmake/cjson_patch.cmake")
 rodak_apply_cjson_patch(rodakos_cjson_patch_tests "${cjson_component}" "${RODAKOS_ROOT}" "${Python3_EXECUTABLE}"
-    VENDORED "${RODAKOS_ROOT}/tests/app_model/third_party/cjson/cJSON.c")
+    VENDORED "${RODAKOS_ROOT}/third_party/cjson/cJSON.c")
 target_include_directories(rodakos_cjson_patch_tests PRIVATE "${RODAKOS_ROOT}/tests/app_model")
 target_compile_features(rodakos_cjson_patch_tests PRIVATE cxx_std_17)
 target_link_libraries(rodakos_cjson_patch_tests PRIVATE Threads::Threads)

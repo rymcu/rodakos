@@ -52,7 +52,7 @@ add_executable(rodakos_icon_preview
     "${RODAKOS_ROOT}/components/rodakos_fonts/src/rodakos_icons_30_4.c"
     "${RODAKOS_ROOT}/components/rodakos_fonts/src/font_puhui_16_4.c"
     "${RODAKOS_ROOT}/components/rodakos_fonts/src/font_edix_36_4.c"
-    "${RODAKOS_ROOT}/tests/app_model/third_party/cjson/cJSON.c"
+    "${RODAKOS_ROOT}/third_party/cjson/cJSON.c"
 )
 
 # The Home UI fakes replace platform services, but this target links the production font
@@ -62,7 +62,7 @@ target_include_directories(rodakos_icon_preview BEFORE PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/fakes"
     "${HOME_UI_TESTS}/fakes"
     "${RODAKOS_ROOT}/main"
-    "${RODAKOS_ROOT}/tests/app_model/third_party/cjson"
+    "${RODAKOS_ROOT}/third_party/cjson"
     "${RODAKOS_ROOT}/components/rodakos_fonts/include"
 )
 target_link_libraries(rodakos_icon_preview PRIVATE lvgl)

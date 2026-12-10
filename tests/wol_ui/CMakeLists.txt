@@ -14,7 +14,8 @@ if(NOT TARGET lvgl)
 endif()
 # Production WolApp, device store, codec and packet parsing on the home_ui Settings fake (NVS),
 # a scripted WakeOnLanService, the production soft keyboard and fonts.
-set(TEST_CJSON_DIR "${RODAKOS_ROOT}/tests/app_model/third_party/cjson")
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/rodak_sources.cmake")
+set(TEST_CJSON_DIR "${RODAK_THIRD_PARTY_CJSON_DIR}")
 add_executable(rodakos_wol_ui_tests
     wol_ui_test.cc
     "${RODAKOS_ROOT}/tests/home_ui/test_main.cc"

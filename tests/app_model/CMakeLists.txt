@@ -109,7 +109,8 @@ target_compile_definitions(rodakos_app_model_tests PRIVATE
     RODAK_AIOT_CONTRACT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/rodak-aiot/v1"
     RODAK_VOICE_CONTRACT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/rodak-realtime-voice/v1")
 
-set(TEST_CJSON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cjson")
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/rodak_sources.cmake")
+set(TEST_CJSON_DIR "${RODAK_THIRD_PARTY_CJSON_DIR}")
 target_sources(rodakos_app_model_tests PRIVATE "${TEST_CJSON_DIR}/cJSON.c")
 target_include_directories(rodakos_app_model_tests PRIVATE "${TEST_CJSON_DIR}")
 

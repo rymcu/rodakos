@@ -35,14 +35,14 @@ add_executable(rodakos_site_screenshots
     "${RODAKOS_ROOT}/components/rodakos_fonts/src/rodakos_icons_30_4.c"
     "${RODAKOS_ROOT}/components/rodakos_fonts/src/font_puhui_16_4.c"
     "${RODAKOS_ROOT}/components/rodakos_fonts/src/font_edix_36_4.c"
-    "${RODAKOS_ROOT}/tests/app_model/third_party/cjson/cJSON.c"
+    "${RODAKOS_ROOT}/third_party/cjson/cJSON.c"
 )
 
 target_include_directories(rodakos_site_screenshots BEFORE PRIVATE
     "${ICON_PREVIEW}/fakes"
     "${HOME_UI_TESTS}/fakes"
     "${RODAKOS_ROOT}/main"
-    "${RODAKOS_ROOT}/tests/app_model/third_party/cjson"
+    "${RODAKOS_ROOT}/third_party/cjson"
     "${RODAKOS_ROOT}/components/rodakos_fonts/include"
 )
 

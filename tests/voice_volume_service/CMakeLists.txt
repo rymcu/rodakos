@@ -4,7 +4,8 @@ project(rodakos_voice_volume_service_tests LANGUAGES C CXX)
 enable_testing()
 find_package(Threads REQUIRED)
 set(APP_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../app_model")
-set(MAIN "${CMAKE_CURRENT_SOURCE_DIR}/../../main")
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/rodak_sources.cmake")
+set(MAIN "${RODAK_MAIN_DIR}")
 set(RODAK_TASK_RETIREMENT_BUILD_TESTS OFF)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../task_retirement" "${CMAKE_CURRENT_BINARY_DIR}/task-retirement")
 set(VOICE_ASSISTANT_SOURCE "${MAIN}/phone_os/voice_assistant_service.cc" CACHE FILEPATH "Complete production or negative-control assistant TU")
@@ -26,7 +27,7 @@ add_executable(rodakos_voice_volume_service_tests
     host_runtime.cc
     fake_audio_focus.cc
     test_main.cc
-    "${APP_MODEL}/third_party/cjson/cJSON.c"
+    "${RODAK_THIRD_PARTY_CJSON_SOURCE}"
     "${VOICE_ASSISTANT_SOURCE}"
     "${MAIN}/phone_os/voice_assistant_reconnect_coordinator.cc"
     "${MAIN}/phone_os/voice_assistant_transport.cc"
@@ -46,7 +47,7 @@ target_include_directories(rodakos_voice_volume_service_tests BEFORE PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${APP_MODEL}/fakes"
     "${APP_MODEL}"
-    "${APP_MODEL}/third_party/cjson"
+    "${RODAK_THIRD_PARTY_CJSON_DIR}"
     "${MAIN}"
 )
 if(VOICE_ASSISTANT_BASELINE_INCLUDE)

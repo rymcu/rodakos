@@ -4,7 +4,8 @@ enable_testing()
 find_package(Threads REQUIRED)
 find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
 set(APP_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../app_model")
-set(MAIN "${CMAKE_CURRENT_SOURCE_DIR}/../../main")
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/rodak_sources.cmake")
+set(MAIN "${RODAK_MAIN_DIR}")
 set(RODAK_MQTT_SERVICE_SOURCE "${MAIN}/phone_os/unified_mqtt_service.cc" CACHE FILEPATH
     "Complete MQTT service translation unit for baseline and negative host controls")
 set(RODAK_MQTT_POLICY_SOURCE "${MAIN}/phone_os/mqtt_credential_refresh_policy.cc" CACHE FILEPATH
@@ -26,7 +27,7 @@ add_library(mqtt_volume_host STATIC
     host_runtime.cc
     diagnostics_support.cc
     ../light_service/host_driver.cc
-    "${APP_MODEL}/third_party/cjson/cJSON.c"
+    "${RODAK_THIRD_PARTY_CJSON_SOURCE}"
     "${RODAK_MQTT_SERVICE_SOURCE}"
     "${MAIN}/phone_os/mqtt_dispatch_handler.cc"
     "${MAIN}/phone_os/mqtt_ota_appearance_handler.cc"
@@ -52,7 +53,7 @@ target_include_directories(mqtt_volume_host BEFORE PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/../light_service"
     "${APP_MODEL}/fakes"
     "${APP_MODEL}"
-    "${APP_MODEL}/third_party/cjson"
+    "${RODAK_THIRD_PARTY_CJSON_DIR}"
     "${MAIN}"
     "${MAIN}/../components/rodak_ota_state/include"
 )

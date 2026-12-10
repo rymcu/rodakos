@@ -55,7 +55,7 @@ add_executable(rodakos_home_ui_tests
     "${RODAKOS_ROOT}/tests/screen_jpeg_allocator/original_allocators.cc"
     "${RODAKOS_ROOT}/components/rodak_appearance/rodak_appearance.cc"
     "${RODAKOS_ROOT}/components/rodak_appearance/rodak_appearance_json.c"
-    "${RODAKOS_ROOT}/tests/app_model/third_party/cjson/cJSON.c"
+    "${RODAKOS_ROOT}/third_party/cjson/cJSON.c"
 )
 
 target_include_directories(rodakos_home_ui_tests BEFORE PRIVATE
@@ -64,7 +64,7 @@ target_include_directories(rodakos_home_ui_tests BEFORE PRIVATE
     "${RODAKOS_ROOT}/tests/screen_jpeg_allocator"
     "${RODAKOS_ROOT}/tests/screen_jpeg_allocator/fakes"
     "${RODAKOS_ROOT}/main"
-    "${RODAKOS_ROOT}/tests/app_model/third_party/cjson"
+    "${RODAKOS_ROOT}/third_party/cjson"
     "${RODAKOS_ROOT}/components/rodakos_fonts/include"
     "${RODAKOS_ROOT}/components/rodak_appearance/include"
 )

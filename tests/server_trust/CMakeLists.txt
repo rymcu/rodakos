@@ -8,7 +8,7 @@ add_executable(server_trust_tests
     server_trust_test.cc
     device_cloud_json_test.cc
     host_runtime.cc
-    ../app_model/third_party/cjson/cJSON.c
+    ../../third_party/cjson/cJSON.c
     ../../main/phone_os/server_trust.cc
     ../../main/phone_os/server_trust_route.cc
     ../../main/phone_os/server_trust_transport.cc
@@ -23,7 +23,7 @@ add_executable(server_trust_tests
     ../../main/phone_os/serial_provisioning_protocol.cc
     ../../main/phone_os/serial_provisioning_binding.cc)
 target_include_directories(server_trust_tests BEFORE PRIVATE
-    fakes . ../app_model ../app_model/third_party/cjson ../../main)
+    fakes . ../app_model ../../third_party/cjson ../../main)
 target_compile_definitions(server_trust_tests PRIVATE TEST_CA_PATH="${CMAKE_CURRENT_SOURCE_DIR}/test-ca.pem")
 target_compile_features(server_trust_tests PRIVATE cxx_std_20)
 target_compile_options(server_trust_tests PRIVATE -Wall -Wextra -Wpedantic)

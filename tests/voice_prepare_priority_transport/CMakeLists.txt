@@ -11,11 +11,11 @@ set(RODAK_PREPARE_TRANSPORT_SOURCE "${MAIN}/phone_os/realtime_voice_transport.cc
     "Complete transport TU; may select a frozen precise negative control")
 set(HOST_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/fakes" "${CMAKE_CURRENT_SOURCE_DIR}"
     "${TRUST}/fakes" "${TRUST}" "${ROOT}/tests/app_model"
-    "${ROOT}/tests/app_model/third_party/cjson" "${MAIN}")
+    "${ROOT}/third_party/cjson" "${MAIN}")
 
 add_library(prepare_cloud_host STATIC
     "${TRUST}/host_runtime.cc"
-    "${ROOT}/tests/app_model/third_party/cjson/cJSON.c"
+    "${ROOT}/third_party/cjson/cJSON.c"
     "${MAIN}/phone_os/device_cloud_config.cc"
     "${MAIN}/phone_os/device_cloud_http.cc"
     "${MAIN}/phone_os/device_cloud_json.cc"
