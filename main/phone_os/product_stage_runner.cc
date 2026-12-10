@@ -68,15 +68,17 @@ void DeviceOnSystemWarning(void*, const char* message) {
     }
 }
 
-const ProductSystemOps kDefaultSystemOps{
-    .context = nullptr,
-    .on_stage_enter = nullptr,
-    .init_nvs_and_factory_reset = DeviceInitNvsAndFactoryReset,
-    .init_board_manager = DeviceInitBoardManager,
-    .default_auto_connect_wifi = DeviceDefaultAutoConnectWifi,
-    .on_boot_ready = DeviceOnBootReady,
-    .on_system_warning = DeviceOnSystemWarning,
-};
+ProductSystemOps MakeDeviceDefaultSystemOps() {
+    ProductSystemOps ops{};
+    ops.init_nvs_and_factory_reset = DeviceInitNvsAndFactoryReset;
+    ops.init_board_manager = DeviceInitBoardManager;
+    ops.default_auto_connect_wifi = DeviceDefaultAutoConnectWifi;
+    ops.on_boot_ready = DeviceOnBootReady;
+    ops.on_system_warning = DeviceOnSystemWarning;
+    return ops;
+}
+
+const ProductSystemOps kDefaultSystemOps = MakeDeviceDefaultSystemOps();
 #else
 const ProductSystemOps kDefaultSystemOps{};
 #endif

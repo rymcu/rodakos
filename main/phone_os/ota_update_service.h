@@ -1,7 +1,6 @@
 #pragma once
 
 #include "phone_os/internal_work_slot.h"
-#include "phone_os/ota_direct_ab.h"
 #include "phone_os/ota_staging_backend.h"
 #include "phone_os/task-retirement.h"
 #include "rodak_ota_state.h"
@@ -9,6 +8,7 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 
 #include <freertos/FreeRTOS.h>
@@ -65,7 +65,6 @@ public:
     OtaUpdateService(DeviceCloudConfigService& config_service, OtaStagingBackend& staging_backend);
     OtaUpdateService(DeviceCloudConfigService& config_service, FileService* file_service);
 
-    void SetStagingBackend(OtaStagingBackend* staging_backend);
     OtaStagingBackend& active_backend() { return *staging_backend_; }
 
     void SetProgressPublisher(ProgressPublisher publisher);
@@ -132,8 +131,7 @@ private:
     bool IsDownloadBusy() const override { return busy_.load(); }
 
     DeviceCloudConfigService& config_service_;
-    SdRecoveryOtaStagingBackend default_sd_backend_;
-    DirectAbOtaStagingBackend default_direct_ab_backend_;
+    std::optional<SdRecoveryOtaStagingBackend> default_sd_backend_;
     OtaStagingBackend* staging_backend_ = nullptr;
     ProgressPublisher progress_publisher_;
     std::mutex progress_publisher_mutex_;

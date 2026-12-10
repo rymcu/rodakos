@@ -9,6 +9,7 @@
 #include "phone_os/internal_work_slot.h"
 #include "phone_os/lan_onboarding_service.h"
 #include "phone_os/light_service.h"
+#include "phone_os/ota_direct_ab.h"
 #include "phone_os/ota_update_service.h"
 #include "phone_os/product_stage_runner.h"
 #include "phone_os/serial_provisioning_service.h"
@@ -308,7 +309,9 @@ bool ComposeHeadless(rodak::ProductContext& ctx) {
     static SensorHubService sensor_hub_service(&temp_humidity_sensor);
     static SensorHubMqttProvider sensor_mqtt_provider(sensor_hub_service);
 
-    static OtaUpdateService ota_update_service(device_cloud_config_service, nullptr);
+    static DirectAbOtaStagingBackend direct_ab_ota_backend;
+    static OtaUpdateService ota_update_service(device_cloud_config_service,
+                                               direct_ab_ota_backend);
     ota_update_service.SetInternalWorkTask(main_task_handle);
 
     RODAK_EXT_BSS static UnifiedMqttService unified_mqtt_service(
@@ -389,7 +392,7 @@ bool ComposeHeadless(rodak::ProductContext& ctx) {
     return true;
 }
 
-bool StartHeadless(rodak::ProductContext& ctx) {
+bool PostTransportHeadless(rodak::ProductContext& ctx) {
     auto& state = *static_cast<HeadlessBootState*>(ctx.user_state);
     if (state.sensor_hub != nullptr && !state.sensor_hub->Start()) {
         ESP_LOGW(TAG, "SensorHub service failed to start");
@@ -400,15 +403,16 @@ bool StartHeadless(rodak::ProductContext& ctx) {
 }  // namespace
 
 int RunHeadlessRodakOs() {
-    HeadlessBootState state{};
+    static HeadlessBootState state{};
+    state = {};
     const rodak::ProductHooks hooks{
         .user_state = &state,
         .early_gate = nullptr,
         .shape_heap = ShapeHeadlessHeap,
         .display = nullptr,
         .compose = ComposeHeadless,
-        .start = StartHeadless,
-        .post_transport = nullptr,
+        .start = nullptr,
+        .post_transport = PostTransportHeadless,
     };
     return rodak::Run(hooks) == rodak::BootOutcome::kCompleted ? 0 : 1;
 }

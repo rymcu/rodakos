@@ -1003,7 +1003,6 @@ std::string SdRecoveryOtaStagingBackend::SdPath(const char* relative_path) const
 OtaUpdateService::OtaUpdateService(DeviceCloudConfigService& config_service,
                                    OtaStagingBackend& staging_backend)
     : config_service_(config_service),
-      default_sd_backend_(nullptr),
       staging_backend_(&staging_backend) {
     report_retry_timer_ = xTimerCreateStatic(
         "ota_report_retry", pdMS_TO_TICKS(kReportTaskCreationRetryMs), pdFALSE,
@@ -1012,20 +1011,17 @@ OtaUpdateService::OtaUpdateService(DeviceCloudConfigService& config_service,
 
 OtaUpdateService::OtaUpdateService(DeviceCloudConfigService& config_service,
                                    FileService* file_service)
-    : config_service_(config_service),
-      default_sd_backend_(file_service),
-      staging_backend_(kDefaultUseDirectAbBackend
-                           ? static_cast<OtaStagingBackend*>(&default_direct_ab_backend_)
-                           : static_cast<OtaStagingBackend*>(&default_sd_backend_)) {
+    : config_service_(config_service) {
+    if constexpr (kDefaultUseDirectAbBackend) {
+        static DirectAbOtaStagingBackend default_direct_ab_backend;
+        staging_backend_ = &default_direct_ab_backend;
+    } else {
+        default_sd_backend_.emplace(file_service);
+        staging_backend_ = &*default_sd_backend_;
+    }
     report_retry_timer_ = xTimerCreateStatic(
         "ota_report_retry", pdMS_TO_TICKS(kReportTaskCreationRetryMs), pdFALSE,
         this, ReportRetryTimerCallback, &report_retry_timer_storage_);
-}
-
-void OtaUpdateService::SetStagingBackend(OtaStagingBackend* staging_backend) {
-    if (staging_backend != nullptr) {
-        staging_backend_ = staging_backend;
-    }
 }
 
 void OtaUpdateService::SetProgressPublisher(ProgressPublisher publisher) {

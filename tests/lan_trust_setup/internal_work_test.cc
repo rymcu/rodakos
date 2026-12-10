@@ -696,13 +696,16 @@ void CheckPumpSource(std::string text) {
         }
         return found;
     };
-    const std::string body =
-        "const auto PumpInternalWork = []() {\n"
+    const std::string body_tail =
+        "() {\n"
         "        ota_update_service.PumpInternalStackWork();\n"
         "        lan_onboarding_service.PumpInternalStackWork();\n"
         "        setup_qr_scan_service.PumpInternalStackWork();\n"
         "    };";
-    Check(count(body) == 1, "PumpInternalWork pumps OTA, LAN, QR once each");
+    Check(count("const auto PumpInternalWork = []" + body_tail) +
+                  count("const auto PumpInternalWork = [&]" + body_tail) ==
+              1,
+          "PumpInternalWork pumps OTA, LAN, QR once each");
     Check(count("PumpInternalStackWork()") == 3, "no other direct slot pump in main.cc");
     Check(count("PumpInternalWork();") == 2, "both wake points use PumpInternalWork");
     const size_t loop = text.find("rodakos::PumpTaskRetirements();\n        PumpInternalWork();");

@@ -185,8 +185,6 @@ struct BigSmartBootState {
     PhoneSystem* system = nullptr;
 };
 
-BigSmartBootState* g_bigsmart_boot = nullptr;
-
 rodak::EarlyGateOutcome EarlyGateBigSmart(void*) {
     const bool enter_msc_by_flag = ConsumeUsbMscModeBootRequest();
     const bool enter_msc_by_button = CheckMscButtonAtStartup();
@@ -351,20 +349,13 @@ bool DisplayBigSmart(rodak::ProductContext& ctx) {
 
 void RunBigSmartMainLoop(void* raw_state) {
     auto& state = *static_cast<BigSmartBootState*>(raw_state);
-    static rodakos::OtaUpdateService& ota_update_service = *g_bigsmart_boot->ota_update_service;
-    static rodakos::LanOnboardingService& lan_onboarding_service =
-        *g_bigsmart_boot->lan_onboarding_service;
-    static rodakos::SetupQrScanService& setup_qr_scan_service =
-        *g_bigsmart_boot->setup_qr_scan_service;
-    auto& appearance_service = *state.appearance_service;
-    auto& unified_mqtt_service = *state.unified_mqtt_service;
-    auto& boot_animation = *state.boot_animation;
-    bool& animation_started = state.animation_started;
-    bool& appearance_confirm_pending = state.appearance_confirm_pending;
+    auto& ota_update_service = *state.ota_update_service;
+    auto& lan_onboarding_service = *state.lan_onboarding_service;
+    auto& setup_qr_scan_service = *state.setup_qr_scan_service;
 
     // The only pump for the three internal work slots, in a fixed OTA -> LAN -> QR order with at
     // most one hand-over each, so a busy slot cannot starve the others.
-    const auto PumpInternalWork = []() {
+    const auto PumpInternalWork = [&]() {
         ota_update_service.PumpInternalStackWork();
         lan_onboarding_service.PumpInternalStackWork();
         setup_qr_scan_service.PumpInternalStackWork();
@@ -378,18 +369,20 @@ void RunBigSmartMainLoop(void* raw_state) {
 #endif
         rodakos::PumpTaskRetirements();
         PumpInternalWork();
-        if (animation_started && boot_animation.HasCompleted()) {
-            appearance_service.RecordAnimationMs(boot_animation.duration_ms());
-            appearance_service.ReleaseBootAssets();
-            animation_started = false;
+        if (state.animation_started && state.boot_animation->HasCompleted()) {
+            state.appearance_service->RecordAnimationMs(state.boot_animation->duration_ms());
+            state.appearance_service->ReleaseBootAssets();
+            state.animation_started = false;
         }
-        if (!animation_started && appearance_confirm_pending &&
-            appearance_service.ConfirmBootHealthy()) {
-            appearance_confirm_pending = false;
+        if (!state.animation_started && state.appearance_confirm_pending &&
+            state.appearance_service->ConfirmBootHealthy()) {
+            state.appearance_confirm_pending = false;
         }
         if (++appearance_retry_ticks >= 5) {
             appearance_retry_ticks = 0;
-            if (unified_mqtt_service.IsConnected()) appearance_service.OnNetworkReady();
+            if (state.unified_mqtt_service->IsConnected()) {
+                state.appearance_service->OnNetworkReady();
+            }
         }
         if (++main_health_ticks >= 30) {
             main_health_ticks = 0;
@@ -416,13 +409,8 @@ void RunBigSmartMainLoop(void* raw_state) {
 bool ComposeBigSmart(rodak::ProductContext& ctx) {
     auto& state = *static_cast<BigSmartBootState*>(ctx.user_state);
     rodakos::FileService* file_service = state.file_service;
-    static rodakos::DeviceCloudConfigService& device_cloud_config_service =
-        *state.device_cloud_config_service;
-    static rodakos::AppearanceService& appearance_service = *state.appearance_service;
-    PhoneUi& ui = *state.ui;
-    lv_display_t* disp = state.disp;
-    static rodakos::InputRouter& input_router = *state.input_router;
-    BacklightAdapter& backlight = *state.backlight;
+    auto& device_cloud_config_service = *state.device_cloud_config_service;
+    auto& appearance_service = *state.appearance_service;
 
     static WiFiAdapter* wifi = CreateWiFiAdapter();
     if (!wifi->Init()) {
@@ -494,8 +482,12 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
             return music_player_service.GetState().audio.status ==
                    rodakos::AudioPlaybackStatus::kPlaying;
         },
-        .binding_epoch = [] { return device_cloud_config_service.BindingEpoch(); },
-        .commit_if_binding = [](uint32_t epoch, void (*commit)(void*), void* context) {
+        .binding_epoch = [&device_cloud_config_service] {
+            return device_cloud_config_service.BindingEpoch();
+        },
+        .commit_if_binding = [&device_cloud_config_service](uint32_t epoch,
+                                                            void (*commit)(void*),
+                                                            void* context) {
             return device_cloud_config_service.RunIfBindingCurrent(epoch, commit, context);
         },
         // 会话建立要等网络，放到 wake_notify 任务上做，MQTT 线程只排队。
@@ -576,7 +568,7 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
                      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
     });
     ESP_LOGI(TAG, "WebRTC camera service ready - starts on MQTT camera.stream.start");
-    static rodakos::DisplayService display_service(disp, &jpeg_encode_gate);
+    static rodakos::DisplayService display_service(state.disp, &jpeg_encode_gate);
     if (lvgl_port_lock(1000)) {
         if (!display_service.Attach()) {
             ESP_LOGW(TAG, "Display capture listener unavailable");
@@ -591,7 +583,7 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     });
     // 消息中心同步只要很小的 TLS 连接，但同样让出内部 SRAM 和 DMA 给语音、视频流和 OTA。
     EXT_RAM_BSS_ATTR static rodakos::InboxService inbox_service(device_cloud_config_service);
-    inbox_service.SetBusyGate([]() {
+    inbox_service.SetBusyGate([&appearance_service]() {
         return rodakos::InboxBusyGate(ota_update_service, voice_assistant_service,
                                       web_rtc_display_service, web_rtc_camera_service,
                                       appearance_service);
@@ -631,7 +623,7 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
 
     static PhoneServices services;
     services.SetAppearance(&appearance_service);
-    services.SetBacklight(&backlight);
+    services.SetBacklight(state.backlight);
     services.SetWiFi(wifi);
     services.SetBattery(&battery_monitor);
     services.SetFileService(file_service);
@@ -647,7 +639,7 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     cloud_binding_coordinator.SetHooks({
         .on_inbox_unbound = []() { inbox_service.OnBindingChanged(false); },
         .on_inbox_bound = []() { inbox_service.OnBindingChanged(true); },
-        .on_appearance_forget = []() { appearance_service.ForgetPublisher(); },
+        .on_appearance_forget = [&appearance_service]() { appearance_service.ForgetPublisher(); },
         .on_stop_camera_stream = []() { unified_mqtt_service.StopWebRtcCameraStream(); },
         .on_stop_display_stream = []() { unified_mqtt_service.StopWebRtcDisplayStream(); },
         .on_stop_voice = []() { voice_assistant_service.StopInteraction(); },
@@ -674,9 +666,10 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     // Lock-free: the Shell and Messages read it on LVGL timers, and the WebRTC display Start
     // holds its own mutex while it waits for the LVGL lock.
     services.SetScreenShareProbe([]() { return display_service.IsCapturePublishing(); });
-    services.SetRemoteControlProbe([]() { return input_router.IsRemoteControlEnabled(); });
+    services.SetRemoteControlProbe(
+        [input_router = state.input_router]() { return input_router->IsRemoteControlEnabled(); });
 
-    EXT_RAM_BSS_ATTR static PhoneSystem system(ui, services);
+    EXT_RAM_BSS_ATTR static PhoneSystem system(*state.ui, services);
 
     state.button_binding_service = &button_binding_service;
     state.ota_update_service = &ota_update_service;
@@ -709,35 +702,36 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
 
 bool StartBigSmart(rodak::ProductContext& ctx) {
     auto& state = *static_cast<BigSmartBootState*>(ctx.user_state);
-    static PhoneSystem& system = *state.system;
-    static rodakos::InputRouter& input_router = *state.input_router;
 
     // Runs on the LVGL task before the first frame of a display share is captured.
     state.display_service->SetBeforeFirstFrameHook(
-        [](void*) { system.HidePrivateContentNow(); }, nullptr);
-    if (!system.Start()) {
+        [](void* target) { static_cast<PhoneSystem*>(target)->HidePrivateContentNow(); },
+        state.system);
+    if (!state.system->Start()) {
         ESP_LOGE(TAG, "PhoneSystem start failed");
         state.boot_animation->Stop();
         return false;
     }
-    state.serial_provisioning_service->SetAppLaunchCallback([](const std::string& requested_id) {
-        return system.navigation().RequestLaunch(requested_id, CompleteSerialLaunch);
-    });
+    state.serial_provisioning_service->SetAppLaunchCallback(
+        [system = state.system](const std::string& requested_id) {
+            return system->navigation().RequestLaunch(requested_id, CompleteSerialLaunch);
+        });
 
-    input_router.AttachNavigation(&system.navigation());
-    input_router.SetRemoteIndicatorCallback(
+    state.input_router->AttachNavigation(&state.system->navigation());
+    state.input_router->SetRemoteIndicatorCallback(
         [](void* target, bool visible) {
             static_cast<PhoneSystem*>(target)->SetRemoteControlIndicatorVisible(visible);
         },
-        &system);
+        state.system);
     state.unified_mqtt_service->SetWebRtcDisplayControlCallback(
-        [](const rodakos::StreamLeasePtr& lease, const std::string& payload,
-           rodakos::UnifiedMqttService::DisplayControlReply reply) {
-            input_router.HandleRemoteControlPayload(lease, payload, std::move(reply));
+        [input_router = state.input_router](const rodakos::StreamLeasePtr& lease,
+                                            const std::string& payload,
+                                            rodakos::UnifiedMqttService::DisplayControlReply reply) {
+            input_router->HandleRemoteControlPayload(lease, payload, std::move(reply));
         });
 
     state.boot_animation->Finish();
-    state.button_binding_service->Init(system.navigation(), *state.ui);
+    state.button_binding_service->Init(state.system->navigation(), *state.ui);
     return true;
 }
 
@@ -770,8 +764,7 @@ bool PostTransportBigSmart(rodak::ProductContext& ctx) {
 }  // namespace
 
 extern "C" void app_main(void) {
-    BigSmartBootState boot_state{};
-    g_bigsmart_boot = &boot_state;
+    static BigSmartBootState boot_state{};
     const rodak::ProductHooks kBigSmartHooks{
         .user_state = &boot_state,
         .early_gate = EarlyGateBigSmart,
