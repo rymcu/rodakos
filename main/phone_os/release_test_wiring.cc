@@ -4,12 +4,14 @@
 #include "phone_os/audio_service.h"
 #include "phone_os/camera_service.h"
 #include "phone_os/lan_onboarding_service.h"
+#include "phone_os/lvgl_alloc_failure.h"
 #include "phone_os/ota_update_service.h"
 #include "phone_os/recording_service.h"
 #include "phone_os/serial_provisioning_service.h"
 #include "phone_os/unified_mqtt_service.h"
 #include "phone_os/voice_assistant_service.h"
 #include "phone_os/voice_lifecycle_diagnostic.h"
+#include "phone_os/voice_prepare_priority_diagnostic.h"
 #include "phone_os/voice_wake_service.h"
 #include "phone_os/webrtc_camera_service.h"
 #include "phone_os/webrtc_display_service.h"
@@ -165,7 +167,37 @@ void InstallReleaseTestDiagnostics(const ReleaseTestServices& services) {
     });
     g_voice_lifecycle_diagnostic = &voice_lifecycle_diagnostic;
 
-    services.serial_provisioning.SetVoiceLifecycleDiagnostic(&voice_lifecycle_diagnostic);
+    services.serial_provisioning.RegisterReleaseDiagnostic({
+        .context = &voice_lifecycle_diagnostic,
+        .handle_line = [](void* ctx, std::string_view line) {
+            return static_cast<VoiceLifecycleDiagnostic*>(ctx)->HandleSerialLine(line);
+        },
+        .mutation_block_reason = [](void* ctx, std::string_view line) -> const char* {
+            return static_cast<VoiceLifecycleDiagnostic*>(ctx)->BlocksSerialMutation(line)
+                       ? "voice_cycle_busy"
+                       : nullptr;
+        },
+    });
+    services.serial_provisioning.RegisterReleaseDiagnostic({
+        .handle_line = [](void*, std::string_view line) {
+            constexpr std::string_view kLvglAllocFailPrefix =
+                "RODAK_RELEASE_TEST_V1 lvgl_alloc_fail ";
+            if (line.substr(0, kLvglAllocFailPrefix.size()) == kLvglAllocFailPrefix) {
+                const std::string arguments(line.substr(kLvglAllocFailPrefix.size()));
+                char* end = nullptr;
+                const unsigned long skip = std::strtoul(arguments.c_str(), &end, 10);
+                const unsigned long count =
+                    end != nullptr && *end == ' ' ? std::strtoul(end + 1, nullptr, 10) : 1;
+                ArmLvglAllocationFailure(static_cast<uint32_t>(skip), static_cast<uint32_t>(count));
+                return true;
+            }
+            if (line == "RODAK_RELEASE_TEST_V1 voice_prepare_take") {
+                PrintVoicePreparePrioritySnapshot();
+                return true;
+            }
+            return false;
+        },
+    });
     services.serial_provisioning.SetMqttDropCallback(
         []() { return g_state.mqtt->DropTransportForTest(); });
     // 硬件验收：discover / connect <index> / manual <ipv4> <port> / cancel / status

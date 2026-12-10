@@ -7,21 +7,10 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
+#include "phone_os/audio_volume_types.h"
 #include "rodakos_adapters/audio_codec_output.h"
 
 namespace rodakos {
-
-enum class AudioVolumeOperation { kSet, kUp, kDown };
-
-enum class AudioVolumeApplication { kDeferred, kCodecApplied, kUnverified };
-
-struct AudioVolumeResult {
-    bool accepted = false;
-    int previous_volume = 60;
-    int volume = 60;
-    uint32_t configuration_revision = 0;
-    AudioVolumeApplication application = AudioVolumeApplication::kUnverified;
-};
 
 class AudioOutputService {
 public:

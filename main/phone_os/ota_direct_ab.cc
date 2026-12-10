@@ -29,7 +29,7 @@
 namespace rodakos {
 namespace {
 
-constexpr const char* TAG = "OtaUpdate";
+[[maybe_unused]] constexpr const char* TAG = "OtaUpdate";
 constexpr const char* kSlotAKey = "ab_slot_a";
 constexpr const char* kSlotBKey = "ab_slot_b";
 constexpr uint32_t kDirectAbMagic = 0x52414231U;
@@ -843,6 +843,152 @@ DirectAbBootConfirmOutcome DirectAbFlashOtaBackend::ConfirmRunningImage(
     }
 
     return DirectAbBootConfirmOutcome::kSuccess;
+}
+
+void DirectAbOtaStagingBackend::StageAndApply(const std::string& notification_payload,
+                                              OtaCoreHost& host) {
+    DirectAbOtaContext ab_context{
+        host.CloudConfig(),
+        host.InternalWork(),
+        [&host](DeviceCloudConfig& cloud) { return host.PrepareHttpCredentials(cloud); },
+        [&host](const DeviceCloudConfig& cloud, const std::string& task_no,
+                std::string& ticket_id) {
+            return host.RequestTicket(cloud, task_no, ticket_id);
+        },
+        [&host](const DeviceCloudConfig& cloud, const std::string& task_no,
+                const std::string& ticket_id, DirectAbOtaManifest& out_manifest) {
+            return host.RequestManifest(cloud, task_no, ticket_id, out_manifest);
+        },
+        [&host](const std::string& task_no, int percent, const std::string& step_code,
+                const std::string& detail, bool wait_for_ack) {
+            return host.PublishProgress(task_no, percent, step_code, detail, wait_for_ack);
+        },
+        [&host](const OtaUpdateRecord& record, bool success) {
+            host.ReportResultUntilSuccess(record, success);
+        },
+        [&host]() { host.NotifyNetworkReady(); },
+        [&host]() { host.StopRetryTimer(); },
+        allow_default_slot_signature_,
+    };
+    DirectAbFlashOtaBackend::RunDownloadAndFlash(notification_payload, ab_context);
+}
+
+OtaBootConfirmOutcome DirectAbOtaStagingBackend::ConfirmRunningImage(OtaCoreHost& host) {
+    return DirectAbFlashOtaBackend::ConfirmRunningImage(host.InternalWork());
+}
+
+OtaNetworkReadyAction DirectAbOtaStagingBackend::InspectPendingNetworkWork(
+    OtaCoreHost& host, const char*& retry_reason) {
+    DirectAbOtaRecord ab_record;
+    OtaUpdateLoadResult ab_load = OtaUpdateLoadResult::kError;
+    host.InternalWork().RunWithInternalStack([&]() {
+        ab_load = LoadDirectAbOtaRecordStatus(ab_record);
+    });
+    if (ab_load != OtaUpdateLoadResult::kValid) {
+        if (ab_load == OtaUpdateLoadResult::kError) {
+            retry_reason = "Direct A/B OTA NVS load failure";
+            return OtaNetworkReadyAction::kRetryLater;
+        }
+        return OtaNetworkReadyAction::kIdle;
+    }
+    if (ab_record.phase == DirectAbOtaPhase::kReportAcknowledged) {
+        bool cleared = false;
+        host.InternalWork().RunWithInternalStack([&]() {
+            cleared = ClearDirectAbOtaRecord();
+        });
+        if (cleared) {
+            host.ClearTaskResultAcknowledged();
+            return OtaNetworkReadyAction::kIdle;
+        }
+        retry_reason = "acknowledged Direct A/B OTA cleanup failure";
+        return OtaNetworkReadyAction::kRetryLater;
+    }
+    if ((ab_record.phase != DirectAbOtaPhase::kConfirmed &&
+         ab_record.phase != DirectAbOtaPhase::kRollbackFailed &&
+         ab_record.phase != DirectAbOtaPhase::kFailed) ||
+        ab_record.task_no.empty()) {
+        return OtaNetworkReadyAction::kIdle;
+    }
+    return OtaNetworkReadyAction::kNeedsReport;
+}
+
+bool DirectAbOtaStagingBackend::ReportPendingResult(OtaCoreHost& host) {
+    DirectAbOtaRecord ab_record;
+    OtaUpdateLoadResult ab_load = OtaUpdateLoadResult::kError;
+    host.InternalWork().RunWithInternalStack([&]() {
+        ab_load = LoadDirectAbOtaRecordStatus(ab_record);
+    });
+    if (ab_load == OtaUpdateLoadResult::kEmpty) {
+        return true;
+    }
+    if (ab_load == OtaUpdateLoadResult::kError) {
+        return false;
+    }
+    if (ab_load == OtaUpdateLoadResult::kCorrupt) {
+        ESP_LOGE(TAG, "Cannot report Direct A/B OTA result because NVS record is corrupt");
+        return true;
+    }
+
+    const auto clear_ab = [&]() {
+        bool cleared = false;
+        host.InternalWork().RunWithInternalStack([&]() {
+            cleared = ClearDirectAbOtaRecord();
+        });
+        if (!cleared) {
+            ESP_LOGE(TAG, "Failed to clear acknowledged Direct A/B OTA result");
+            return false;
+        }
+        host.ClearTaskResultAcknowledged();
+        return true;
+    };
+
+    if (ab_record.phase == DirectAbOtaPhase::kReportAcknowledged) {
+        return clear_ab();
+    }
+    if (ab_record.phase != DirectAbOtaPhase::kConfirmed &&
+        ab_record.phase != DirectAbOtaPhase::kRollbackFailed &&
+        ab_record.phase != DirectAbOtaPhase::kFailed) {
+        return true;
+    }
+
+    const bool success = ab_record.phase == DirectAbOtaPhase::kConfirmed;
+    if (success && ab_record.detail.empty()) {
+        ab_record.detail = "新固件已通过启动与联网确认";
+    }
+
+    OtaUpdateRecord report_record;
+    report_record.task_no = ab_record.task_no;
+    report_record.target_version = ab_record.target_version;
+    report_record.detail = ab_record.detail;
+    report_record.error_code = ab_record.error_code;
+
+    if (!host.IsTaskResultAcknowledged(ab_record.task_no)) {
+        const OtaReportHttpOutcome outcome = host.ReportResultHttp(report_record, success);
+        if (outcome == OtaReportHttpOutcome::kRetryableFailure) {
+            return false;
+        }
+        if (outcome == OtaReportHttpOutcome::kTerminalFailure) {
+            ESP_LOGE(TAG, "Rodak rejected Direct A/B OTA result for task %s; clearing local task",
+                     ab_record.task_no.c_str());
+            host.PublishProgress(ab_record.task_no, 0, "result_rejected",
+                                 "Rodak 已拒绝 OTA 结果，本地任务已结束");
+        } else {
+            host.PublishProgress(ab_record.task_no, success ? 100 : 0,
+                                 success ? "success" : "failed", ab_record.detail);
+        }
+        host.MarkTaskResultAcknowledged(ab_record.task_no);
+    }
+
+    ab_record.phase = DirectAbOtaPhase::kReportAcknowledged;
+    bool ack_saved = false;
+    host.InternalWork().RunWithInternalStack([&]() {
+        ack_saved = SaveDirectAbOtaRecord(ab_record);
+    });
+    if (!ack_saved) {
+        ESP_LOGE(TAG, "Failed to persist Direct A/B OTA result acknowledgement");
+        return false;
+    }
+    return clear_ab();
 }
 
 }  // namespace rodakos

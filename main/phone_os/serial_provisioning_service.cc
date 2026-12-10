@@ -2,11 +2,6 @@
 #include "phone_os/rodakos_platform.h"
 #include "phone_os/serial_provisioning_service.h"
 #ifdef RODAKOS_RELEASE_TESTS
-#if !defined(RODAKOS_HEADLESS) || !RODAKOS_HEADLESS
-#include "phone_os/voice_lifecycle_diagnostic.h"
-#include "phone_os/voice_prepare_priority_diagnostic.h"
-#include "phone_os/lvgl_alloc_failure.h"
-#endif
 #if defined(CONFIG_HEAP_TRACING_STANDALONE) && CONFIG_HEAP_TRACING_STANDALONE
 #include <esp_heap_trace.h>
 #endif
@@ -458,16 +453,22 @@ void DumpHeapLeakTrace() {
 
 bool SerialProvisioningService::HandleLine(const std::string& line) {
 #ifdef RODAKOS_RELEASE_TESTS
-#if !defined(RODAKOS_HEADLESS) || !RODAKOS_HEADLESS
-    if (voice_lifecycle_diagnostic_ != nullptr) {
-        if (voice_lifecycle_diagnostic_->HandleSerialLine(line)) return true;
-        if (voice_lifecycle_diagnostic_->BlocksSerialMutation(line)) {
-            std::fprintf(stdout, "RODAK_RELEASE_TEST_RESULT {\"accepted\":false,\"reason\":\"voice_cycle_busy\"}\n");
-            std::fflush(stdout);
-            return false;
+    for (size_t i = 0; i < release_diagnostic_count_; ++i) {
+        const auto& entry = release_diagnostics_[i];
+        if (entry.handle_line != nullptr && entry.handle_line(entry.context, line)) {
+            return true;
+        }
+        if (entry.mutation_block_reason != nullptr) {
+            const char* reason = entry.mutation_block_reason(entry.context, line);
+            if (reason != nullptr) {
+                std::fprintf(stdout,
+                             "RODAK_RELEASE_TEST_RESULT {\"accepted\":false,\"reason\":\"%s\"}\n",
+                             reason);
+                std::fflush(stdout);
+                return false;
+            }
         }
     }
-#endif
 #if defined(CONFIG_HEAP_TRACING_STANDALONE) && CONFIG_HEAP_TRACING_STANDALONE
     if (line == "RODAK_RELEASE_TEST_V1 heap_trace_start") {
         StartHeapLeakTrace();
@@ -475,17 +476,6 @@ bool SerialProvisioningService::HandleLine(const std::string& line) {
     }
     if (line == "RODAK_RELEASE_TEST_V1 heap_trace_dump") {
         DumpHeapLeakTrace();
-        return true;
-    }
-#endif
-#if !defined(RODAKOS_HEADLESS) || !RODAKOS_HEADLESS
-    constexpr char kLvglAllocFailPrefix[] = "RODAK_RELEASE_TEST_V1 lvgl_alloc_fail ";
-    if (line.rfind(kLvglAllocFailPrefix, 0) == 0) {
-        char* end = nullptr;
-        const char* arguments = line.c_str() + sizeof(kLvglAllocFailPrefix) - 1;
-        const unsigned long skip = std::strtoul(arguments, &end, 10);
-        const unsigned long count = end != nullptr && *end == ' ' ? std::strtoul(end + 1, nullptr, 10) : 1;
-        ArmLvglAllocationFailure(static_cast<uint32_t>(skip), static_cast<uint32_t>(count));
         return true;
     }
 #endif
@@ -538,12 +528,6 @@ bool SerialProvisioningService::HandleLine(const std::string& line) {
         PrintInternalHeapMap();
         return true;
     }
-#if !defined(RODAKOS_HEADLESS) || !RODAKOS_HEADLESS
-    if (line == "RODAK_RELEASE_TEST_V1 voice_prepare_take") {
-        PrintVoicePreparePrioritySnapshot();
-        return true;
-    }
-#endif
     constexpr char kResourceTestPrefix[] = "RODAK_RELEASE_TEST_V1 fail_alloc ";
     if (line.rfind(kResourceTestPrefix, 0) == 0) {
         const bool armed = ArmResourceFailure(line.substr(sizeof(kResourceTestPrefix) - 1).c_str());

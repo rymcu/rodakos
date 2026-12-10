@@ -43,6 +43,7 @@ add_executable(rodakos_app_model_tests
     wifi_connection_policy_test.cc
     ota_signature_format_test.cc
     board_identity_platform_test.cc
+    product_stage_runner_test.cc
     audio_output_service_test.cc
     audio_codec_input_test.cc
     mqtt_volume_effect_test.cc
@@ -84,6 +85,7 @@ add_executable(rodakos_app_model_tests
     ../../main/phone_os/realtime_voice_reconnect_policy.cc
     ../../main/phone_os/realtime_voice_transport_harness.cc
     ../../main/phone_os/battery_level_model.cc
+    ../../main/phone_os/product_stage_runner.cc
     ../../main/phone_os/audio_output_service.cc
     ../../main/phone_os/audio_service.cc
     ../../main/phone_os/mqtt_volume_effect.cc

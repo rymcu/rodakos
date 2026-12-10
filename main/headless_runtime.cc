@@ -9,7 +9,9 @@
 #include "phone_os/internal_work_slot.h"
 #include "phone_os/lan_onboarding_service.h"
 #include "phone_os/light_service.h"
+#include "phone_os/ota_direct_ab.h"
 #include "phone_os/ota_update_service.h"
+#include "phone_os/product_stage_runner.h"
 #include "phone_os/serial_provisioning_service.h"
 #include "phone_os/task-retirement.h"
 #include "phone_os/time_service.h"
@@ -27,7 +29,6 @@
 
 #include <driver/gpio.h>
 #include <esp_attr.h>
-#include <esp_board_manager.h>
 #include <esp_err.h>
 #include <esp_heap_caps.h>
 #include <esp_intr_alloc.h>
@@ -37,7 +38,6 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <inttypes.h>
-#include <nvs_flash.h>
 
 #include <atomic>
 #include <cstdio>
@@ -67,6 +67,19 @@ struct HeadlessButtonContext {
     UnifiedMqttService* mqtt = nullptr;
     TaskHandle_t main_task = nullptr;
     std::atomic<bool> factory_reset_requested{false};
+};
+
+struct HeadlessBootState {
+    DeviceCloudConfigService* cloud_config = nullptr;
+    WiFiAdapter* wifi = nullptr;
+    HeadlessStatusLed* status_led = nullptr;
+    SensorHubService* sensor_hub = nullptr;
+    OtaUpdateService* ota_update = nullptr;
+    UnifiedMqttService* unified_mqtt = nullptr;
+    LanOnboardingService* lan_onboarding = nullptr;
+    SerialProvisioningService* serial_provisioning = nullptr;
+    HeadlessButtonContext* button_context = nullptr;
+    bool cached_has_wifi_creds = false;
 };
 
 bool IsBootButtonId(const char* button_id) {
@@ -126,17 +139,7 @@ void ExecuteHeadlessFactoryReset(HeadlessStatusLed& status_led) {
     esp_restart();
 }
 
-}  // namespace
-
-int RunHeadlessRodakOs() {
-    esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        err = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(err);
-    RunPendingFactoryReset();
-
+void ShapeHeadlessHeap(void*) {
     ESP_LOGI(TAG, "Starting RodakOS with Board Manager HAL");
 
     const esp_err_t gpio_isr_ret =
@@ -144,113 +147,40 @@ int RunHeadlessRodakOs() {
     if (gpio_isr_ret != ESP_OK && gpio_isr_ret != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(TAG, "GPIO ISR service install failed: %s", esp_err_to_name(gpio_isr_ret));
     }
+}
 
-    ESP_ERROR_CHECK(esp_board_manager_init());
-    ESP_LOGI(TAG, "Board manager initialized");
-
-    const TaskHandle_t main_task_handle = xTaskGetCurrentTaskHandle();
-
-    static DeviceCloudConfigService device_cloud_config_service;
-    static WiFiAdapter* wifi = CreateWiFiAdapter();
-    if (wifi == nullptr || !wifi->Init()) {
-        ESP_LOGE(TAG, "WiFi adapter initialization failed");
-    }
-
-    static LightService light_service;
-    light_service.Init();
-    static HeadlessStatusLed status_led(light_service);
-
-    static TempHumidityI2cSensor temp_humidity_sensor;
-    static SensorHubService sensor_hub_service(&temp_humidity_sensor);
-    static SensorHubMqttProvider sensor_mqtt_provider(sensor_hub_service);
-
-    static OtaUpdateService ota_update_service(device_cloud_config_service, nullptr);
-    ota_update_service.SetInternalWorkTask(main_task_handle);
-
-    RODAK_EXT_BSS static UnifiedMqttService unified_mqtt_service(
-        device_cloud_config_service, ota_update_service, nullptr, nullptr, &light_service);
-    unified_mqtt_service.SetBatteryEnabled(false);
-    unified_mqtt_service.SetSensorProvider(&sensor_mqtt_provider);
-
-    static std::vector<BoardButtonDevice> board_buttons = DiscoverBoardButtons();
-    const char* features[3] = {};
-    size_t feature_count = 0;
-    if (light_service.IsAvailable()) {
-        features[feature_count++] = "light";
-    }
-    if (!board_buttons.empty()) {
-        features[feature_count++] = "button";
-    }
-    features[feature_count++] = "sensor.temp_humidity";
-    unified_mqtt_service.SetNodeCapabilities({
-        .profile = "headless-aiot",
-        .ota_mode = "direct-ab",
-        .features = features,
-        .feature_count = feature_count,
-    });
-
-    sensor_hub_service.SetSignificantChangeCallback([](const TempHumiditySnapshot&) {
-        unified_mqtt_service.RequestTelemetryPublish();
-        unified_mqtt_service.RequestShadowReport();
-    });
-
-    static HeadlessButtonContext button_context;
-    button_context.sensor_hub = &sensor_hub_service;
-    button_context.mqtt = &unified_mqtt_service;
-    button_context.main_task = main_task_handle;
-    if (!board_buttons.empty() &&
-        !RegisterBoardButtonCallbacks(board_buttons, OnHeadlessBoardButtonEvent,
-                                      &button_context)) {
-        ESP_LOGW(TAG, "No board button callbacks were registered");
-    }
-
-    RODAK_EXT_BSS static LanOnboardingService lan_onboarding_service(device_cloud_config_service);
-    lan_onboarding_service.SetInternalWorkTask(main_task_handle);
-    lan_onboarding_service.SetCompletedCallback([]() {
-        unified_mqtt_service.RequestCredentialRefresh();
-    });
-
-    static SerialProvisioningService serial_provisioning_service(
-        wifi, device_cloud_config_service,
-        []() { unified_mqtt_service.RequestCredentialRefresh(); });
-    if (!SerialProvisioningService::RecoverPendingTransaction(device_cloud_config_service)) {
-        ESP_LOGW(TAG, "Pending serial provisioning recovery did not complete");
-    }
-
-    if (!serial_provisioning_service.Start()) {
-        ESP_LOGW(TAG, "Serial provisioning service failed to start");
-    }
-    if (!sensor_hub_service.Start()) {
-        ESP_LOGW(TAG, "SensorHub service failed to start");
-    }
-    if (!unified_mqtt_service.Start()) {
-        ESP_LOGW(TAG, "Unified MQTT service failed to start");
-    }
-
-    if (!ota_update_service.ConfirmRunningImage()) {
-        ESP_LOGW(TAG, "Local boot confirmation did not complete");
-    }
-
-    bool cached_has_wifi_creds = false;
-    {
-        WiFiConfig wifi_config;
-        std::string saved_ssid;
-        std::string saved_password;
-        if (wifi_config.LoadCredentials(saved_ssid, saved_password)) {
-            cached_has_wifi_creds = true;
-            if (wifi != nullptr) {
-                ESP_LOGI(TAG, "Auto-connecting to saved WiFi: %s", saved_ssid.c_str());
-                wifi->Connect(saved_ssid, saved_password, [](WiFiStatus status) {
-                    if (status == WiFiStatus::kConnected) {
-                        ESP_LOGI(TAG, "Auto-connect successful");
-                        TimeServiceStartSavedSync();
-                    } else {
-                        ESP_LOGW(TAG, "Auto-connect failed");
-                    }
-                });
-            }
+void AutoConnectHeadlessWifi(void* raw_state) {
+    auto& state = *static_cast<HeadlessBootState*>(raw_state);
+    WiFiConfig wifi_config;
+    std::string saved_ssid;
+    std::string saved_password;
+    if (wifi_config.LoadCredentials(saved_ssid, saved_password)) {
+        state.cached_has_wifi_creds = true;
+        if (state.wifi != nullptr) {
+            ESP_LOGI(TAG, "Auto-connecting to saved WiFi: %s", saved_ssid.c_str());
+            state.wifi->Connect(saved_ssid, saved_password, [](WiFiStatus status) {
+                if (status == WiFiStatus::kConnected) {
+                    ESP_LOGI(TAG, "Auto-connect successful");
+                    TimeServiceStartSavedSync();
+                } else {
+                    ESP_LOGW(TAG, "Auto-connect failed");
+                }
+            });
         }
     }
+}
+
+void RunHeadlessMainLoop(void* raw_state) {
+    auto& state = *static_cast<HeadlessBootState*>(raw_state);
+    auto& device_cloud_config_service = *state.cloud_config;
+    WiFiAdapter* wifi = state.wifi;
+    auto& status_led = *state.status_led;
+    auto& sensor_hub_service = *state.sensor_hub;
+    auto& ota_update_service = *state.ota_update;
+    auto& unified_mqtt_service = *state.unified_mqtt;
+    auto& lan_onboarding_service = *state.lan_onboarding;
+    auto& button_context = *state.button_context;
+    bool cached_has_wifi_creds = state.cached_has_wifi_creds;
 
     bool cached_pairing_pending = false;
     bool cached_lan_pairing_active = false;
@@ -262,9 +192,7 @@ int RunHeadlessRodakOs() {
         last_cloud_diag_revision = device_cloud_config_service.diagnostic_state().revision;
     }
 
-    ESP_LOGI(TAG, "RodakOS started successfully");
-
-    const auto PumpInternalWork = []() {
+    const auto PumpInternalWork = [&]() {
         ota_update_service.PumpInternalStackWork();
         lan_onboarding_service.PumpInternalStackWork();
     };
@@ -361,6 +289,132 @@ int RunHeadlessRodakOs() {
             }
         }
     }
+}
+
+bool ComposeHeadless(rodak::ProductContext& ctx) {
+    auto& state = *static_cast<HeadlessBootState*>(ctx.user_state);
+    const TaskHandle_t main_task_handle = xTaskGetCurrentTaskHandle();
+
+    static DeviceCloudConfigService device_cloud_config_service;
+    static WiFiAdapter* wifi = CreateWiFiAdapter();
+    if (wifi == nullptr || !wifi->Init()) {
+        ESP_LOGE(TAG, "WiFi adapter initialization failed");
+    }
+
+    static LightService light_service;
+    light_service.Init();
+    static HeadlessStatusLed status_led(light_service);
+
+    static TempHumidityI2cSensor temp_humidity_sensor;
+    static SensorHubService sensor_hub_service(&temp_humidity_sensor);
+    static SensorHubMqttProvider sensor_mqtt_provider(sensor_hub_service);
+
+    static DirectAbOtaStagingBackend direct_ab_ota_backend;
+    static OtaUpdateService ota_update_service(device_cloud_config_service,
+                                               direct_ab_ota_backend);
+    ota_update_service.SetInternalWorkTask(main_task_handle);
+
+    RODAK_EXT_BSS static UnifiedMqttService unified_mqtt_service(
+        device_cloud_config_service, ota_update_service, nullptr, nullptr, &light_service);
+    unified_mqtt_service.SetBatteryEnabled(false);
+    unified_mqtt_service.SetSensorProvider(&sensor_mqtt_provider);
+
+    static std::vector<BoardButtonDevice> board_buttons = DiscoverBoardButtons();
+    const char* features[3] = {};
+    size_t feature_count = 0;
+    if (light_service.IsAvailable()) {
+        features[feature_count++] = "light";
+    }
+    if (!board_buttons.empty()) {
+        features[feature_count++] = "button";
+    }
+    features[feature_count++] = "sensor.temp_humidity";
+    unified_mqtt_service.SetNodeCapabilities({
+        .profile = "headless-aiot",
+        .ota_mode = "direct-ab",
+        .features = features,
+        .feature_count = feature_count,
+    });
+
+    sensor_hub_service.SetSignificantChangeCallback([](const TempHumiditySnapshot&) {
+        unified_mqtt_service.RequestTelemetryPublish();
+        unified_mqtt_service.RequestShadowReport();
+    });
+
+    static HeadlessButtonContext button_context;
+    button_context.sensor_hub = &sensor_hub_service;
+    button_context.mqtt = &unified_mqtt_service;
+    button_context.main_task = main_task_handle;
+    if (!board_buttons.empty() &&
+        !RegisterBoardButtonCallbacks(board_buttons, OnHeadlessBoardButtonEvent,
+                                      &button_context)) {
+        ESP_LOGW(TAG, "No board button callbacks were registered");
+    }
+
+    RODAK_EXT_BSS static LanOnboardingService lan_onboarding_service(device_cloud_config_service);
+    lan_onboarding_service.SetInternalWorkTask(main_task_handle);
+    lan_onboarding_service.SetCompletedCallback([]() {
+        unified_mqtt_service.RequestCredentialRefresh();
+    });
+
+    static SerialProvisioningService serial_provisioning_service(
+        wifi, device_cloud_config_service,
+        []() { unified_mqtt_service.RequestCredentialRefresh(); });
+    if (!SerialProvisioningService::RecoverPendingTransaction(device_cloud_config_service)) {
+        ESP_LOGW(TAG, "Pending serial provisioning recovery did not complete");
+    }
+
+    state.cloud_config = &device_cloud_config_service;
+    state.wifi = wifi;
+    state.status_led = &status_led;
+    state.sensor_hub = &sensor_hub_service;
+    state.ota_update = &ota_update_service;
+    state.unified_mqtt = &unified_mqtt_service;
+    state.lan_onboarding = &lan_onboarding_service;
+    state.serial_provisioning = &serial_provisioning_service;
+    state.button_context = &button_context;
+
+    ctx.wifi_adapter = wifi;
+    ctx.serial_provisioning_ctx = &serial_provisioning_service;
+    ctx.start_serial_provisioning = [](void* svc) {
+        return static_cast<SerialProvisioningService*>(svc)->Start();
+    };
+    ctx.mqtt_ctx = &unified_mqtt_service;
+    ctx.start_mqtt = [](void* svc) { return static_cast<UnifiedMqttService*>(svc)->Start(); };
+    ctx.ota_ctx = &ota_update_service;
+    ctx.confirm_running_image = [](void* svc) {
+        return static_cast<OtaUpdateService*>(svc)->ConfirmRunningImage();
+    };
+    ctx.wifi_connect_ctx = &state;
+    ctx.auto_connect_wifi = AutoConnectHeadlessWifi;
+    ctx.main_loop_ctx = &state;
+    ctx.run_main_loop = RunHeadlessMainLoop;
+    return true;
+}
+
+bool PostTransportHeadless(rodak::ProductContext& ctx) {
+    auto& state = *static_cast<HeadlessBootState*>(ctx.user_state);
+    if (state.sensor_hub != nullptr && !state.sensor_hub->Start()) {
+        ESP_LOGW(TAG, "SensorHub service failed to start");
+    }
+    return true;
+}
+
+}  // namespace
+
+int RunHeadlessRodakOs() {
+    static HeadlessBootState state{};
+    state = {};
+    const rodak::ProductHooks hooks{
+        .user_state = &state,
+        .early_gate = nullptr,
+        .shape_heap = ShapeHeadlessHeap,
+        .display = nullptr,
+        .compose = ComposeHeadless,
+        .start = nullptr,
+        .post_transport = PostTransportHeadless,
+    };
+    return rodak::Run(hooks) == rodak::BootOutcome::kCompleted ? 0 : 1;
 }
 
 }  // namespace rodakos

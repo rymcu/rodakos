@@ -24,4 +24,37 @@ private:
     std::mutex control_mutex_;
     std::vector<ControlCallback> controls_;
 };
+
+inline MqttDisplayStreamPeerBinding BindMqttDisplayStreamPeer(WebRtcDisplayService* peer) {
+    if (peer == nullptr) return {};
+    static const MqttDisplayStreamPeerOps kOps{
+        [](void* ctx, const MqttStreamStartConfig& start_cfg,
+           MqttStreamSignalingCallback on_signaling, MqttStreamStateCallback on_state,
+           MqttDisplayStreamControlCallback on_control) {
+            WebRtcDisplayService::Config config;
+            config.stream_lease = start_cfg.stream_lease;
+            config.width = start_cfg.width;
+            config.height = start_cfg.height;
+            config.fps = start_cfg.fps;
+            config.chunk_size = start_cfg.chunk_size;
+            return static_cast<WebRtcDisplayService*>(ctx)->Start(
+                config,
+                [signal = std::move(on_signaling)](esp_peer_msg_type_t type,
+                                                   std::vector<uint8_t>&& data) {
+                    if (signal) signal(ToMqttStreamSignalType(type), std::move(data));
+                },
+                [state = std::move(on_state)](esp_peer_state_t peer_state) {
+                    if (state) state(ToMqttStreamPeerState(peer_state));
+                },
+                std::move(on_control));
+        },
+        [](void* ctx) { static_cast<WebRtcDisplayService*>(ctx)->Stop(); },
+        [](void* ctx, MqttStreamSignalType type, const std::vector<uint8_t>& data) {
+            return static_cast<WebRtcDisplayService*>(ctx)->HandleRemoteMessage(
+                ToEspPeerMsgType(type), data);
+        },
+    };
+    return {peer, &kOps};
+}
+
 }

@@ -372,7 +372,7 @@ RODAK_TEST("main.cc installs the shared busy_gate_policy gates in place of the l
     RODAK_CHECK(appearance_gate.find("GetState") == std::string::npos);
     RODAK_CHECK(appearance_gate.find("IsRunning") == std::string::npos);
 
-    const std::string inbox_gate = Between(text, "inbox_service.SetBusyGate([]() {", "});");
+    const std::string inbox_gate = Between(text, "inbox_service.SetBusyGate(", "});");
     RODAK_CHECK(inbox_gate.find("rodakos::InboxBusyGate(ota_update_service, "
                                 "voice_assistant_service,") != std::string::npos);
     RODAK_CHECK(inbox_gate.find("web_rtc_display_service, web_rtc_camera_service,") !=

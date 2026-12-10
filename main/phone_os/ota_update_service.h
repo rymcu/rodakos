@@ -1,12 +1,14 @@
 #pragma once
 
 #include "phone_os/internal_work_slot.h"
+#include "phone_os/ota_staging_backend.h"
 #include "phone_os/task-retirement.h"
 #include "rodak_ota_state.h"
 
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 
 #include <freertos/FreeRTOS.h>
@@ -19,12 +21,51 @@ class DeviceCloudConfigService;
 struct DeviceCloudConfig;
 class FileService;
 
-class OtaUpdateService {
+// SD-card + Recovery factory-partition OTA staging backend (relocates to rodakos_storage in Phase 2).
+class SdRecoveryOtaStagingBackend final : public OtaStagingBackend {
+public:
+    explicit SdRecoveryOtaStagingBackend(FileService* file_service = nullptr)
+        : file_service_(file_service) {}
+
+    void RunWithDownloadLock(const std::function<void()>& download_fn) override;
+    void StageAndApply(const std::string& notification_payload, OtaCoreHost& host) override;
+    OtaBootConfirmOutcome ConfirmRunningImage(OtaCoreHost& host) override;
+    OtaNetworkReadyAction InspectPendingNetworkWork(OtaCoreHost& host,
+                                                    const char*& retry_reason) override;
+    bool CompleteStagedHandoff(OtaCoreHost& host) override;
+    bool ReportPendingResult(OtaCoreHost& host) override;
+
+private:
+    OtaUpdateLoadResult LoadRecord(OtaCoreHost& host, OtaUpdateRecord& record);
+    bool SaveRecord(OtaCoreHost& host, const OtaUpdateRecord& record);
+    void FaultPoint(OtaCoreHost& host, const char* phase);
+    bool SelectRecoveryPartition(OtaCoreHost& host);
+    bool SelectRecoveryAndRestart(OtaCoreHost& host, const std::string& task_no);
+    bool ClearCompletedRecord(OtaCoreHost& host, OtaUpdateRecord& record);
+    bool DownloadToSd(OtaCoreHost& host, const OtaManifest& manifest,
+                      const DeviceCloudConfig& cloud);
+    bool BackupRunningImage(OtaCoreHost& host, OtaUpdateRecord& record);
+    bool PromotePendingImage(OtaCoreHost& host, OtaUpdateRecord& record);
+    bool VerifySdImage(const char* relative_path, uint64_t expected_size,
+                       const std::string& expected_sha256) const;
+    bool VerifyPendingSignature(const OtaUpdateRecord& record) const;
+    bool WritePendingSignature(const OtaManifest& manifest);
+    void FailStaging(OtaCoreHost& host, const std::string& task_no, const std::string& error_code,
+                     const std::string& detail);
+    std::string SdPath(const char* relative_path) const;
+
+    FileService* file_service_ = nullptr;
+};
+
+class OtaUpdateService : private OtaCoreHost {
 public:
     using ProgressPublisher =
         std::function<bool(const std::string& payload, bool wait_for_ack)>;
 
+    OtaUpdateService(DeviceCloudConfigService& config_service, OtaStagingBackend& staging_backend);
     OtaUpdateService(DeviceCloudConfigService& config_service, FileService* file_service);
+
+    OtaStagingBackend& active_backend() { return *staging_backend_; }
 
     void SetProgressPublisher(ProgressPublisher publisher);
     bool HandleNotification(const std::string& payload);
@@ -39,18 +80,6 @@ public:
     bool PumpInternalStackWork() { return internal_work_.Pump(); }
 
 private:
-    enum class ConfirmationResult {
-        kSuccess,
-        kRetryableFailure,
-        kTerminalFailure,
-    };
-
-    enum class ReportResultOutcome {
-        kSuccess,
-        kRetryableFailure,
-        kTerminalFailure,
-    };
-
     struct UpgradeCheck {
         bool upgrade_available = false;
         std::string task_no;
@@ -58,69 +87,52 @@ private:
         std::string to_version;
     };
 
-    struct Manifest {
-        std::string task_no;
-        std::string version;
-        std::string url;
-        std::string checksum_type;
-        std::string checksum_value;
-        std::string signature_type;
-        std::string signature_value;
-        uint32_t manifest_version = 0;
-        uint64_t file_size = 0;
-    };
-
     static void DownloadTask(void* arg);
     static void InternalDownloadTask(void* arg);
-    OtaUpdateLoadResult LoadRecord(OtaUpdateRecord& record);
-    bool SaveRecord(const OtaUpdateRecord& record);
-    void FaultPoint(const char* phase);
-    bool SelectRecoveryPartition();
     void RefreshCloudConfig();
-    // OTA HTTP sends the AIoT access token as its bearer. Rodak issues it for a short time
-    // (10 minutes by default), and a backup plus download can take longer, so each request
-    // first renews a token that is close to expiry. A renewal runs a TLS bootstrap and writes
-    // NVS, so it always runs on the bound task, never on the 6 KiB ota_report stack.
-    bool PrepareHttpCredentials(DeviceCloudConfig& cloud);
     static void StagedHandoffTask(void* arg);
     static void ReportTask(void* arg);
     static void RetryTask(void* arg);
     // on_worker_task: the caller is the state-retry worker, so staged work runs on its stack.
     void OnNetworkReady(bool on_worker_task);
     static void ReportRetryTimerCallback(TimerHandle_t timer);
-    ConfirmationResult ConfirmRunningImageImpl();
-    bool ScheduleStateRetry(const char* reason);
+    OtaBootConfirmOutcome ConfirmRunningImageImpl();
     bool ScheduleStateRetryAfter(int delay_ms, const char* reason);
     void RunSingleReportAttempt();
     void RunDownload(const std::string& notification_payload);
-    bool CompleteStagedHandoff();
-    bool SelectRecoveryAndRestart(const std::string& task_no);
-    bool ReportPendingResult();
-    bool ClearCompletedRecord(OtaUpdateRecord& record);
-    bool RequestUpgradeCheck(const DeviceCloudConfig& cloud, UpgradeCheck& check);
-    bool RequestTicket(const DeviceCloudConfig& cloud,
-                       const std::string& task_no, std::string& ticket_id);
-    bool RequestManifest(const DeviceCloudConfig& cloud,
-                         const std::string& task_no, const std::string& ticket_id,
-                         Manifest& manifest);
-    bool DownloadToSd(const Manifest& manifest, const DeviceCloudConfig& cloud);
-    bool BackupRunningImage(OtaUpdateRecord& record);
-    bool PromotePendingImage(OtaUpdateRecord& record);
-    bool VerifySdImage(const char* relative_path, uint64_t expected_size,
-                       const std::string& expected_sha256);
-    bool VerifyPendingSignature(const OtaUpdateRecord& record);
-    bool WritePendingSignature(const Manifest& manifest);
+    bool RequestUpgradeCheckImpl(const DeviceCloudConfig& cloud, UpgradeCheck& check);
+
+    // OtaCoreHost implementation.
+    DeviceCloudConfigService& CloudConfig() override { return config_service_; }
+    InternalWorkSlot& InternalWork() override { return internal_work_; }
+    // OTA HTTP sends the AIoT access token as its bearer. Rodak issues it for a short time
+    // (10 minutes by default), and a backup plus download can take longer, so each request
+    // first renews a token that is close to expiry. A renewal runs a TLS bootstrap and writes
+    // NVS, so it always runs on the bound task, never on the 6 KiB ota_report stack.
+    bool PrepareHttpCredentials(DeviceCloudConfig& cloud) override;
+    bool RequestUpgradeCheck(const DeviceCloudConfig& cloud, bool& upgrade_available,
+                             std::string& task_no, std::string& from_version,
+                             std::string& to_version) override;
+    bool RequestTicket(const DeviceCloudConfig& cloud, const std::string& task_no,
+                       std::string& ticket_id) override;
+    bool RequestManifest(const DeviceCloudConfig& cloud, const std::string& task_no,
+                         const std::string& ticket_id, OtaManifest& manifest) override;
     bool PublishProgress(const std::string& task_no, int progress_percent,
                          const std::string& step_code, const std::string& detail = {},
-                         bool wait_for_ack = false);
-    ReportResultOutcome ReportResultHttp(const OtaUpdateRecord& record, bool success);
-    void ReportResultUntilSuccess(const OtaUpdateRecord& record, bool success);
-    void FailStaging(const std::string& task_no, const std::string& error_code,
-                     const std::string& detail);
-    std::string SdPath(const char* relative_path) const;
+                         bool wait_for_ack = false) override;
+    OtaReportHttpOutcome ReportResultHttp(const OtaUpdateRecord& record, bool success) override;
+    void ReportResultUntilSuccess(const OtaUpdateRecord& record, bool success) override;
+    bool IsTaskResultAcknowledged(const std::string& task_no) override;
+    void MarkTaskResultAcknowledged(const std::string& task_no) override;
+    void ClearTaskResultAcknowledged() override;
+    void StopRetryTimer() override;
+    void ScheduleStateRetry(const char* reason) override;
+    void NotifyNetworkReady() override { OnNetworkReady(); }
+    bool IsDownloadBusy() const override { return busy_.load(); }
 
     DeviceCloudConfigService& config_service_;
-    FileService* file_service_ = nullptr;
+    std::optional<SdRecoveryOtaStagingBackend> default_sd_backend_;
+    OtaStagingBackend* staging_backend_ = nullptr;
     ProgressPublisher progress_publisher_;
     std::mutex progress_publisher_mutex_;
     std::atomic<bool> busy_{false};
