@@ -5,13 +5,87 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 struct cJSON;
 
 namespace rodakos {
 
-class AppearanceService;
 class OtaUpdateService;
+
+struct MqttAppearanceOps {
+    void (*set_state_publisher)(void* context, std::function<void()> publisher) = nullptr;
+    bool (*is_busy)(const void* context) = nullptr;
+    void (*on_network_ready)(void* context) = nullptr;
+    void (*apply_desired_json)(void* context, const char* encoded) = nullptr;
+    std::string (*reported_json)(const void* context) = nullptr;
+};
+
+struct MqttAppearanceBinding {
+    void* context = nullptr;
+    const MqttAppearanceOps* ops = nullptr;
+
+    constexpr MqttAppearanceBinding() = default;
+    constexpr MqttAppearanceBinding(std::nullptr_t) {}
+    constexpr MqttAppearanceBinding(void* ctx, const MqttAppearanceOps* table)
+        : context(ctx), ops(table) {}
+
+    template <typename Service,
+              typename = std::enable_if_t<!std::is_same_v<std::decay_t<Service>, void> &&
+                                          !std::is_same_v<std::decay_t<Service>,
+                                                          MqttAppearanceBinding>>>
+    MqttAppearanceBinding(Service* service) : MqttAppearanceBinding(Bind(service)) {}
+
+    explicit constexpr operator bool() const { return context != nullptr && ops != nullptr; }
+
+    void SetStatePublisher(std::function<void()> publisher) const {
+        if (context != nullptr && ops != nullptr && ops->set_state_publisher != nullptr) {
+            ops->set_state_publisher(context, std::move(publisher));
+        }
+    }
+
+    bool IsBusy() const {
+        return context != nullptr && ops != nullptr && ops->is_busy != nullptr &&
+               ops->is_busy(context);
+    }
+
+    void OnNetworkReady() const {
+        if (context != nullptr && ops != nullptr && ops->on_network_ready != nullptr) {
+            ops->on_network_ready(context);
+        }
+    }
+
+    void ApplyDesiredJson(const char* encoded) const {
+        if (context != nullptr && ops != nullptr && ops->apply_desired_json != nullptr) {
+            ops->apply_desired_json(context, encoded);
+        }
+    }
+
+    std::string ReportedJson() const {
+        if (context != nullptr && ops != nullptr && ops->reported_json != nullptr) {
+            return ops->reported_json(context);
+        }
+        return {};
+    }
+
+    template <typename Service>
+    static MqttAppearanceBinding Bind(Service* service) {
+        if (service == nullptr) return {};
+        static const MqttAppearanceOps kOps{
+            [](void* ctx, std::function<void()> publisher) {
+                static_cast<Service*>(ctx)->SetStatePublisher(std::move(publisher));
+            },
+            [](const void* ctx) { return static_cast<const Service*>(ctx)->IsBusy(); },
+            [](void* ctx) { static_cast<Service*>(ctx)->OnNetworkReady(); },
+            [](void* ctx, const char* encoded) {
+                (void)static_cast<Service*>(ctx)->ApplyDesiredJson(encoded);
+            },
+            [](const void* ctx) { return static_cast<const Service*>(ctx)->ReportedJson(); },
+        };
+        return {service, &kOps};
+    }
+};
 
 // The OTA and Appearance side of the MQTT service. The transport still selects the OTA notify
 // topic, matches generation and epoch, decides the effect authority of a desired shadow and
@@ -30,8 +104,8 @@ public:
     void BindProgressPublisher(ProgressPublisher publisher);
     void UnbindProgressPublisher();
 
-    // Set before Start(); the worker reads the pointer without a lock.
-    void SetAppearance(AppearanceService* appearance);
+    // Set before Start(); the worker reads the binding without a lock.
+    void SetAppearance(MqttAppearanceBinding appearance);
 
     // A notification that arrives while Appearance is downloading waits in a single slot; a
     // newer one replaces it, so only the latest is acted on once Appearance is idle.
@@ -54,7 +128,7 @@ public:
 private:
     OtaUpdateService& ota_;
     std::mutex& slot_mutex_;
-    AppearanceService* appearance_ = nullptr;
+    MqttAppearanceBinding appearance_;
     std::atomic<bool> report_pending_{false};
     std::string deferred_ota_payload_;
 };

@@ -1,7 +1,4 @@
 #include "phone_os/mqtt_volume_effect.h"
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
-#include "phone_os/audio_output_service.h"
-#endif
 #include "phone_os/realtime_voice_contract.h"
 
 #include <cJSON.h>
@@ -16,16 +13,6 @@
 #include <utility>
 
 namespace rodakos {
-#if defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS
-enum class AudioVolumeApplication { kDeferred, kCodecApplied, kUnverified };
-struct AudioVolumeResult {
-    bool accepted = false;
-    int previous_volume = 60;
-    int volume = 60;
-    uint32_t configuration_revision = 0;
-    AudioVolumeApplication application = AudioVolumeApplication::kUnverified;
-};
-#endif
 namespace {
 constexpr size_t kMaxPayload = 256 * 1024;
 constexpr size_t kMaxLedger = 64;
@@ -141,7 +128,7 @@ bool DesiredMatches(const cJSON* desired, int volume) {
 }
 }  // namespace
 
-MqttVolumeEffect::MqttVolumeEffect(AudioOutputService* output) : output_(output) {
+MqttVolumeEffect::MqttVolumeEffect(MqttVolumeOutputBinding output) : output_(output) {
     ledger_.reserve(kMaxLedger);
 }
 
@@ -176,9 +163,7 @@ std::string MqttVolumeEffect::Handle(const std::string& payload, const std::stri
             !versioned) return {};
         if (versioned && version <= volume_shadow_version_) return {};
         if (versioned) volume_shadow_version_ = version;
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
-        if (output_ != nullptr) output_->SetVolume(std::clamp(volume->valueint, 0, 100));
-#endif
+        if (output_) output_.SetVolume(std::clamp(volume->valueint, 0, 100));
         return {};
     }
     if (!Unique(correlation) || !Identifier(Get(correlation, "effectId")) ||
@@ -235,12 +220,10 @@ std::string MqttVolumeEffect::Handle(const std::string& payload, const std::stri
         return saved.response;
     }
     volume_shadow_version_ = version;
-    if (output_ == nullptr) return saved.response;
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
-    const AudioVolumeResult outcome = output_->ApplyVolume(AudioVolumeOperation::kSet, amount);
+    if (!output_) return saved.response;
+    const AudioVolumeResult outcome = output_.ApplyVolume(AudioVolumeOperation::kSet, amount);
     const size_t length = FormatResult(response, identity, nullptr, &outcome, amount);
     if (length != 0 && length <= saved.response.capacity()) saved.response.assign(response, length);
-#endif
     return saved.response;
 }
 }  // namespace rodakos

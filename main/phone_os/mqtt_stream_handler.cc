@@ -1,10 +1,6 @@
 #include "phone_os/mqtt_stream_handler.h"
 
 #include "phone_os/mqtt_shadow_effects_handler.h"
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
-#include "phone_os/webrtc_camera_service.h"
-#include "phone_os/webrtc_display_service.h"
-#endif
 
 #include <cJSON.h>
 #include <esp_log.h>
@@ -34,7 +30,6 @@ bool HasCommandJsonNul(const std::string& json) {
     return false;
 }
 
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
 std::string EncodeJson(cJSON* root) {
     char* text = cJSON_PrintUnformatted(root);
     if (text == nullptr) {
@@ -45,38 +40,43 @@ std::string EncodeJson(cJSON* root) {
     return result;
 }
 
-const char* PeerMessageTypeName(esp_peer_msg_type_t type) {
+const char* PeerMessageTypeName(MqttStreamSignalType type) {
     switch (type) {
-        case ESP_PEER_MSG_TYPE_SDP:
+        case MqttStreamSignalType::kSdp:
             return "sdp";
-        case ESP_PEER_MSG_TYPE_CANDIDATE:
+        case MqttStreamSignalType::kCandidate:
             return "candidate";
         default:
             return "unknown";
     }
 }
 
-const char* PeerStateName(esp_peer_state_t state) {
+const char* PeerStateName(MqttStreamPeerState state) {
     switch (state) {
-        case ESP_PEER_STATE_NEW_CONNECTION:
+        case MqttStreamPeerState::kNew:
             return "new";
-        case ESP_PEER_STATE_CONNECTING:
+        case MqttStreamPeerState::kConnecting:
             return "connecting";
-        case ESP_PEER_STATE_CONNECTED:
+        case MqttStreamPeerState::kConnected:
             return "connected";
-        case ESP_PEER_STATE_DATA_CHANNEL_CONNECTED:
+        case MqttStreamPeerState::kDataChannelConnected:
             return "data-channel-connected";
-        case ESP_PEER_STATE_DISCONNECTED:
-        case ESP_PEER_STATE_DATA_CHANNEL_DISCONNECTED:
+        case MqttStreamPeerState::kDisconnected:
             return "disconnected";
-        case ESP_PEER_STATE_CONNECT_FAILED:
+        case MqttStreamPeerState::kFailed:
             return "failed";
-        case ESP_PEER_STATE_CLOSED:
-        case ESP_PEER_STATE_DATA_CHANNEL_CLOSED:
+        case MqttStreamPeerState::kClosed:
             return "closed";
-        default:
+        case MqttStreamPeerState::kUnknown:
             return "unknown";
     }
+    return "unknown";
+}
+
+bool IsTerminalPeerState(MqttStreamPeerState state) {
+    return state == MqttStreamPeerState::kClosed ||
+           state == MqttStreamPeerState::kFailed ||
+           state == MqttStreamPeerState::kDisconnected;
 }
 
 std::string EncodeBase64(const uint8_t* data, size_t size) {
@@ -108,7 +108,6 @@ std::vector<uint8_t> DecodeBase64(const char* data) {
     decoded.resize(output_size);
     return decoded;
 }
-#endif
 }  // namespace
 
 MqttStreamHandler::Request MqttStreamHandler::ParseRequest(const std::string& command,
@@ -230,17 +229,15 @@ void MqttStreamHandler::CleanupRevokedStreamsLocked() {
         }
         if (lease == nullptr) continue;
         bool stop_completed = false;
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
         if (display) {
-            if (web_rtc_display_service_ != nullptr) {
-                web_rtc_display_service_->Stop();
+            if (display_peer_) {
+                display_peer_.Stop();
                 stop_completed = true;
             }
-        } else if (web_rtc_camera_service_ != nullptr) {
-            web_rtc_camera_service_->Stop();
+        } else if (camera_peer_) {
+            camera_peer_.Stop();
             stop_completed = true;
         }
-#endif
         std::lock_guard<std::mutex> lock(state_mutex_);
         auto& current = display ? display_lease_ : camera_lease_;
         if (current == lease) {
@@ -327,7 +324,7 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
     }
     if (!admitted) {
         error_code = "command_scope_expired";
-    } else if (display ? web_rtc_display_service_ == nullptr : web_rtc_camera_service_ == nullptr) {
+    } else if (display ? !display_peer_ : !camera_peer_) {
         error_code = prefix + "_stream_unavailable";
     } else if (!cJSON_IsObject(json)) {
         error_code = "invalid_payload";
@@ -338,9 +335,7 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
     } else if (exact_stop && (stop_start_command.empty() ||
                stop_start_command.size() > MqttCommandLedger::kMaxCommandNoBytes)) {
         error_code = "invalid_start_command_no";
-    }
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
-    else if (command == prefix + ".stream.start") {
+    } else if (command == prefix + ".stream.start") {
         StreamLeasePtr lease;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -365,7 +360,7 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
                 const char* type, const uint8_t* data, size_t size, bool terminal = false) {
                 cJSON* signal = cJSON_CreateObject();
                 cJSON_AddStringToObject(signal, "status", "ok");
-                cJSON* result = cJSON_CreateObject();
+                cJSON* stream_result = cJSON_CreateObject();
                 cJSON* stream = cJSON_CreateObject();
                 cJSON_AddStringToObject(stream, "sessionId", lease->session_id.c_str());
                 cJSON_AddStringToObject(stream, "event", event);
@@ -374,26 +369,24 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
                     const std::string encoded = EncodeBase64(data, size);
                     if (!encoded.empty()) cJSON_AddStringToObject(stream, "data", encoded.c_str());
                 }
-                cJSON_AddItemToObject(result, display ? "displayStream" : "cameraStream", stream);
-                cJSON_AddItemToObject(signal, "result", result);
+                cJSON_AddItemToObject(stream_result, display ? "displayStream" : "cameraStream", stream);
+                cJSON_AddItemToObject(signal, "result", stream_result);
                 const std::string encoded = EncodeJson(signal);
                 cJSON_Delete(signal);
                 transport_.QueueStreamPublication(context, encoded, lease, terminal, display);
             };
-            auto on_signaling = [publish_signal](esp_peer_msg_type_t type,
+            auto on_signaling = [publish_signal](MqttStreamSignalType type,
                                                  std::vector<uint8_t>&& data) {
                 while (!data.empty() && data.back() == 0) data.pop_back();
                 publish_signal("signal", PeerMessageTypeName(type), data.data(), data.size());
             };
-            auto on_state = [this, publish_signal, lease](esp_peer_state_t state) {
-                const bool terminal = state == ESP_PEER_STATE_CLOSED ||
-                    state == ESP_PEER_STATE_CONNECT_FAILED || state == ESP_PEER_STATE_DISCONNECTED ||
-                    state == ESP_PEER_STATE_DATA_CHANNEL_CLOSED ||
-                    state == ESP_PEER_STATE_DATA_CHANNEL_DISCONNECTED;
+            auto on_state = [this, publish_signal, lease](MqttStreamPeerState state) {
+                const bool terminal = IsTerminalPeerState(state);
                 if (terminal) RevokeStreamLease(lease);
                 publish_signal("state", PeerStateName(state), nullptr, 0, terminal);
             };
-            const auto configure = [json](auto& config, int max_chunk_size) {
+            const auto configure = [json](MqttStreamStartConfig& config, int max_chunk_size) {
+                config.chunk_size = static_cast<uint16_t>(max_chunk_size);
                 const cJSON* width = cJSON_GetObjectItemCaseSensitive(json, "width");
                 const cJSON* height = cJSON_GetObjectItemCaseSensitive(json, "height");
                 const cJSON* fps = cJSON_GetObjectItemCaseSensitive(json, "fps");
@@ -407,7 +400,7 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
             };
             bool peer_started = false;
             if (display) {
-                WebRtcDisplayService::Config config;
+                MqttStreamStartConfig config;
                 configure(config, 20000);
                 config.stream_lease = lease;
                 auto on_control = [this, lease](const std::string& data, DisplayControlReply reply) {
@@ -439,13 +432,13 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
                         reply(false, "stream_lease_expired");
                     }
                 };
-                peer_started = web_rtc_display_service_->Start(config, std::move(on_signaling),
+                peer_started = display_peer_.Start(config, std::move(on_signaling),
                     std::move(on_state), std::move(on_control));
             } else {
-                WebRtcCameraService::Config config;
+                MqttStreamStartConfig config;
                 configure(config, 10000);
                 config.stream_lease = lease;
-                peer_started = web_rtc_camera_service_->Start(
+                peer_started = camera_peer_.Start(
                     config, std::move(on_signaling), std::move(on_state));
             }
             {
@@ -503,15 +496,16 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
     } else {
         const cJSON* type_json = cJSON_GetObjectItemCaseSensitive(json, "type");
         const cJSON* data_json = cJSON_GetObjectItemCaseSensitive(json, "data");
-        esp_peer_msg_type_t message_type = ESP_PEER_MSG_TYPE_NONE;
+        MqttStreamSignalType message_type = MqttStreamSignalType::kNone;
         if (cJSON_IsString(type_json) && type_json->valuestring != nullptr) {
-            if (std::strcmp(type_json->valuestring, "sdp") == 0) message_type = ESP_PEER_MSG_TYPE_SDP;
-            else if (std::strcmp(type_json->valuestring, "candidate") == 0) {
-                message_type = ESP_PEER_MSG_TYPE_CANDIDATE;
+            if (std::strcmp(type_json->valuestring, "sdp") == 0) {
+                message_type = MqttStreamSignalType::kSdp;
+            } else if (std::strcmp(type_json->valuestring, "candidate") == 0) {
+                message_type = MqttStreamSignalType::kCandidate;
             }
         }
         if (!cJSON_IsString(data_json) || data_json->valuestring == nullptr ||
-            message_type == ESP_PEER_MSG_TYPE_NONE) {
+            message_type == MqttStreamSignalType::kNone) {
             error_code = "invalid_signal";
         } else {
             std::vector<uint8_t> decoded = DecodeBase64(data_json->valuestring);
@@ -533,15 +527,14 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
                     }
                 }
                 if (lease != nullptr) {
-                    success = display ? web_rtc_display_service_->HandleRemoteMessage(message_type, decoded)
-                                      : web_rtc_camera_service_->HandleRemoteMessage(message_type, decoded);
+                    success = display ? display_peer_.HandleRemoteMessage(message_type, decoded)
+                                      : camera_peer_.HandleRemoteMessage(message_type, decoded);
                     if (success) cJSON_AddStringToObject(result, "sessionId", session_id.c_str());
                     else error_code = prefix + "_signal_rejected";
                 }
             }
         }
     }
-#endif
     // A disconnect or terminal callback may have invalidated an admitted
     // operation. Finish its own peer before the next command can start one.
     CleanupRevokedStreamsLocked();

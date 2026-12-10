@@ -7,6 +7,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include "phone_os/mqtt_stream_peer.h"
 #include "phone_os/stream_lease.h"
 enum esp_peer_msg_type_t { ESP_PEER_MSG_TYPE_NONE, ESP_PEER_MSG_TYPE_SDP, ESP_PEER_MSG_TYPE_CANDIDATE };
 enum esp_peer_state_t {
@@ -118,4 +119,80 @@ private:
     std::vector<Callbacks> callbacks_;
     std::vector<StreamLeasePtr> leases_;
 };
+
+inline MqttStreamSignalType ToMqttStreamSignalType(esp_peer_msg_type_t type) {
+    switch (type) {
+        case ESP_PEER_MSG_TYPE_SDP:
+            return MqttStreamSignalType::kSdp;
+        case ESP_PEER_MSG_TYPE_CANDIDATE:
+            return MqttStreamSignalType::kCandidate;
+        default:
+            return MqttStreamSignalType::kNone;
+    }
+}
+
+inline esp_peer_msg_type_t ToEspPeerMsgType(MqttStreamSignalType type) {
+    switch (type) {
+        case MqttStreamSignalType::kSdp:
+            return ESP_PEER_MSG_TYPE_SDP;
+        case MqttStreamSignalType::kCandidate:
+            return ESP_PEER_MSG_TYPE_CANDIDATE;
+        default:
+            return ESP_PEER_MSG_TYPE_NONE;
+    }
+}
+
+inline MqttStreamPeerState ToMqttStreamPeerState(esp_peer_state_t state) {
+    switch (state) {
+        case ESP_PEER_STATE_NEW_CONNECTION:
+            return MqttStreamPeerState::kNew;
+        case ESP_PEER_STATE_CONNECTING:
+            return MqttStreamPeerState::kConnecting;
+        case ESP_PEER_STATE_CONNECTED:
+            return MqttStreamPeerState::kConnected;
+        case ESP_PEER_STATE_DATA_CHANNEL_CONNECTED:
+            return MqttStreamPeerState::kDataChannelConnected;
+        case ESP_PEER_STATE_DISCONNECTED:
+        case ESP_PEER_STATE_DATA_CHANNEL_DISCONNECTED:
+            return MqttStreamPeerState::kDisconnected;
+        case ESP_PEER_STATE_CONNECT_FAILED:
+            return MqttStreamPeerState::kFailed;
+        case ESP_PEER_STATE_CLOSED:
+        case ESP_PEER_STATE_DATA_CHANNEL_CLOSED:
+            return MqttStreamPeerState::kClosed;
+        default:
+            return MqttStreamPeerState::kUnknown;
+    }
+}
+
+inline MqttCameraStreamPeerBinding BindMqttCameraStreamPeer(WebRtcCameraService* peer) {
+    if (peer == nullptr) return {};
+    static const MqttCameraStreamPeerOps kOps{
+        [](void* ctx, const MqttStreamStartConfig& start_cfg,
+           MqttStreamSignalingCallback on_signaling, MqttStreamStateCallback on_state) {
+            WebRtcCameraService::Config config;
+            config.stream_lease = start_cfg.stream_lease;
+            config.width = start_cfg.width;
+            config.height = start_cfg.height;
+            config.fps = start_cfg.fps;
+            config.chunk_size = start_cfg.chunk_size;
+            return static_cast<WebRtcCameraService*>(ctx)->Start(
+                config,
+                [signal = std::move(on_signaling)](esp_peer_msg_type_t type,
+                                                   std::vector<uint8_t>&& data) {
+                    if (signal) signal(ToMqttStreamSignalType(type), std::move(data));
+                },
+                [state = std::move(on_state)](esp_peer_state_t peer_state) {
+                    if (state) state(ToMqttStreamPeerState(peer_state));
+                });
+        },
+        [](void* ctx) { static_cast<WebRtcCameraService*>(ctx)->Stop(); },
+        [](void* ctx, MqttStreamSignalType type, const std::vector<uint8_t>& data) {
+            return static_cast<WebRtcCameraService*>(ctx)->HandleRemoteMessage(
+                ToEspPeerMsgType(type), data);
+        },
+    };
+    return {peer, &kOps};
+}
+
 }

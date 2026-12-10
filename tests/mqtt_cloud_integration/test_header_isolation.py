@@ -116,6 +116,279 @@ class HeaderIsolationTests(unittest.TestCase):
             record["expected_missing_declarations"] = ["esp_http_client_config_t", "esp_http_client_handle_t"]
             (EVIDENCE / "result.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
 
+    @staticmethod
+    def _extract_included_headers(preprocess_stderr: str) -> list[str]:
+        included = []
+        for line in preprocess_stderr.splitlines():
+            match = re.match(r"^\.+\s+(.+)$", line)
+            if match:
+                included.append(match.group(1).strip().replace("\\", "/"))
+        return included
+
+    @staticmethod
+    def _system_mbedtls_flags() -> list[str]:
+        for candidate in (
+            Path("/opt/homebrew/opt/mbedtls/include"),
+            Path("/usr/local/opt/mbedtls/include"),
+        ):
+            if (candidate / "mbedtls/sha256.h").is_file():
+                return ["-isystem", str(candidate)]
+        return []
+
+    def test_cloud_units_exclude_ui_and_media_headers(self):
+        forbidden_basenames = {
+            "lvgl.h",
+            "esp_lvgl_port.h",
+            "appearance_service.h",
+            "rodak_appearance_policy.h",
+            "audio_output_service.h",
+            "audio_codec_output.h",
+            "dev_audio_codec.h",
+            "esp_codec_dev.h",
+            "mp3dec.h",
+            "voice_wake_service.h",
+            "voice_identity.h",
+            "realtime_voice_service.h",
+            "esp_afe_sr_iface.h",
+            "esp_wn_iface.h",
+            "esp_mn_iface.h",
+            "camera_service.h",
+            "esp_camera.h",
+            "webrtc_camera_service.h",
+            "webrtc_display_service.h",
+            "esp_peer.h",
+            "setup_qr_scan_service.h",
+            "inbox_service.h",
+        }
+        excluded_fake_entries = {
+            "phone_os",
+            "dev_audio_codec.h",
+            "esp_codec_dev.h",
+            "rodak_appearance_policy.h",
+        }
+        cloud_units = (
+            "main/phone_os/unified_mqtt_service.cc",
+            "main/phone_os/mqtt_dispatch_handler.cc",
+            "main/phone_os/mqtt_ota_appearance_handler.cc",
+            "main/phone_os/mqtt_shadow_effects_handler.cc",
+            "main/phone_os/mqtt_stream_handler.cc",
+            "main/phone_os/mqtt_volume_effect.cc",
+            "main/phone_os/mqtt_light_effect.cc",
+            "main/phone_os/mqtt_command_ledger.cc",
+            "main/phone_os/mqtt_credential_refresh_policy.cc",
+            "main/phone_os/device_cloud_config.cc",
+            "main/phone_os/serial_provisioning_protocol.cc",
+            "main/phone_os/serial_provisioning_binding.cc",
+        )
+        ota_units = (
+            "main/phone_os/ota_direct_ab.cc",
+            "main/phone_os/ota_update_service.cc",
+        )
+        ota_shims = (
+            "esp_app_desc.h",
+            "esp_cpu.h",
+            "esp_err.h",
+            "esp_heap_caps.h",
+            "esp_http_client.h",
+            "esp_image_format.h",
+            "esp_log.h",
+            "esp_memory_utils.h",
+            "esp_ota_ops.h",
+            "esp_partition.h",
+            "esp_system.h",
+            "nvs.h",
+            "nvs_flash.h",
+            "freertos/FreeRTOS.h",
+            "freertos/task.h",
+            "freertos/timers.h",
+        )
+
+        environment = {**os.environ, "LC_ALL": "C"}
+        mbedtls_flags = self._system_mbedtls_flags()
+        with tempfile.TemporaryDirectory(prefix="rodak-cloud-ui-media-fence-") as temporary:
+            sandbox = Path(temporary)
+            sdk_fakes = sandbox / "tests/mqtt_volume_service/fakes"
+            sdk_fakes.mkdir(parents=True, exist_ok=True)
+            mqtt_fakes_root = ROOT / "tests/mqtt_volume_service/fakes"
+            for entry in mqtt_fakes_root.iterdir():
+                if entry.name in excluded_fake_entries:
+                    continue
+                destination = sdk_fakes / entry.name
+                if entry.is_dir():
+                    shutil.copytree(entry, destination)
+                else:
+                    shutil.copy2(entry, destination)
+            timers_header = sdk_fakes / "freertos/timers.h"
+            timers_header.write_text(
+                timers_header.read_text(encoding="utf-8")
+                + "\nstruct StaticTimer_t { int reserved; };\n",
+                encoding="utf-8",
+            )
+            server_trust_fakes = sandbox / "tests/server_trust/fakes"
+            shutil.copytree(ROOT / "tests/server_trust/fakes", server_trust_fakes)
+
+            cloud_includes = [
+                f"-I{ROOT / 'tests/mqtt_cloud_integration/fakes'}",
+                f"-I{sdk_fakes}",
+                f"-I{server_trust_fakes}",
+                f"-I{ROOT / 'tests/light_service/fakes'}",
+                f"-I{ROOT / 'third_party/cjson'}",
+                f"-I{ROOT / 'main'}",
+                f"-I{ROOT / 'components/rodak_ota_state/include'}",
+                *mbedtls_flags,
+            ]
+            for relative in cloud_units:
+                source = str(ROOT / relative)
+                base_cmd = [
+                    COMPILER,
+                    "-std=c++20",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wpedantic",
+                    "-Werror",
+                    "-DRODAK_MQTT_REAL_CLOUD=1",
+                    *cloud_includes,
+                ]
+                preprocess = subprocess.run(
+                    [*base_cmd, "-E", "-H", source],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    env=environment,
+                )
+                self.assertEqual(
+                    preprocess.returncode,
+                    0,
+                    f"{relative} preprocess failed:\n{preprocess.stderr}",
+                )
+                syntax = subprocess.run(
+                    [*base_cmd, "-fsyntax-only", source],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    env=environment,
+                )
+                self.assertEqual(
+                    syntax.returncode,
+                    0,
+                    f"{relative} syntax check failed:\n{syntax.stderr}",
+                )
+                for header in self._extract_included_headers(preprocess.stderr):
+                    basename = Path(header).name
+                    self.assertNotIn(
+                        basename,
+                        forbidden_basenames,
+                        f"{relative} transitively included forbidden UI/media header {header}",
+                    )
+                    self.assertNotIn(
+                        "/phone_ui/",
+                        header,
+                        f"{relative} transitively included phone_ui header {header}",
+                    )
+                    self.assertNotIn(
+                        "/screens/",
+                        header,
+                        f"{relative} transitively included screen header {header}",
+                    )
+
+            report_shims = sandbox / "ota_report_shims"
+            for shim in ota_shims:
+                shim_path = report_shims / shim
+                shim_path.parent.mkdir(parents=True, exist_ok=True)
+                shim_path.write_text('#pragma once\n#include "ota_report_host.h"\n', encoding="utf-8")
+
+            ota_includes = [
+                f"-I{ROOT / 'tests/ota_security/report_fakes'}",
+                f"-I{report_shims}",
+                f"-I{ROOT / 'third_party/cjson'}",
+                f"-I{ROOT / 'main'}",
+                f"-I{ROOT / 'components/rodak_ota_state/include'}",
+                *mbedtls_flags,
+            ]
+            for relative in ota_units:
+                source = str(ROOT / relative)
+                base_cmd = [
+                    COMPILER,
+                    "-std=c++20",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wpedantic",
+                    "-Werror",
+                    *ota_includes,
+                ]
+                preprocess = subprocess.run(
+                    [*base_cmd, "-E", "-H", source],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    env=environment,
+                )
+                self.assertEqual(
+                    preprocess.returncode,
+                    0,
+                    f"{relative} preprocess failed:\n{preprocess.stderr}",
+                )
+                syntax = subprocess.run(
+                    [*base_cmd, "-fsyntax-only", source],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    env=environment,
+                )
+                self.assertEqual(
+                    syntax.returncode,
+                    0,
+                    f"{relative} syntax check failed:\n{syntax.stderr}",
+                )
+                for header in self._extract_included_headers(preprocess.stderr):
+                    basename = Path(header).name
+                    self.assertNotIn(
+                        basename,
+                        forbidden_basenames,
+                        f"{relative} transitively included forbidden UI/media header {header}",
+                    )
+                    self.assertNotIn(
+                        "/phone_ui/",
+                        header,
+                        f"{relative} transitively included phone_ui header {header}",
+                    )
+
+    def test_product_stage_runner_compiles_without_sdk_or_ui_headers(self):
+        environment = {**os.environ, "LC_ALL": "C"}
+        source = str(ROOT / "main/phone_os/product_stage_runner.cc")
+        base_cmd = [
+            COMPILER,
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Wpedantic",
+            "-Werror",
+            f"-I{ROOT / 'main'}",
+        ]
+        preprocess = subprocess.run(
+            [*base_cmd, "-E", "-H", source],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=environment,
+        )
+        self.assertEqual(preprocess.returncode, 0, preprocess.stderr)
+        syntax = subprocess.run(
+            [*base_cmd, "-fsyntax-only", source],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=environment,
+        )
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        repo_root_posix = ROOT.as_posix()
+        repo_headers = [
+            Path(h).resolve().relative_to(ROOT).as_posix()
+            for h in self._extract_included_headers(preprocess.stderr)
+            if Path(h).resolve().as_posix().startswith(repo_root_posix + "/")
+        ]
+        self.assertEqual(repo_headers, ["main/phone_os/product_stage_runner.h"])
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

@@ -32,14 +32,8 @@
 
 namespace rodakos {
 
-class AudioOutputService;
 class DeviceCloudConfigService;
 class OtaUpdateService;
-class VoiceWakeService;
-struct VoiceWakeState;
-class WebRtcCameraService;
-class WebRtcDisplayService;
-class AppearanceService;
 
 class UnifiedMqttService : private MqttStreamTransport {
 public:
@@ -52,7 +46,7 @@ public:
     using VoiceAnnounceHandler = MqttVoiceAnnounceCommand::Handler;
     UnifiedMqttService(DeviceCloudConfigService& config_service,
                        OtaUpdateService& ota_update,
-                       AudioOutputService* audio_output,
+                       MqttVolumeOutputBinding audio_output,
                        BatteryStateProvider* battery_provider = nullptr,
                        LightService* light_service = nullptr);
     ~UnifiedMqttService();
@@ -68,13 +62,19 @@ public:
     // while every other session (Camera, WebRTC, voice) keeps running.
     bool DropTransportForTest();
 #endif
-    void SetVoiceWakeService(VoiceWakeService* voice_wake) { shadow_effects_.SetVoiceWake(voice_wake); }
+    void SetVoiceWakeService(MqttVoiceIdentityBinding voice_wake) {
+        shadow_effects_.SetVoiceWake(voice_wake);
+    }
     // The camera peer is injected after the camera hardware service has been
     // constructed. MQTT remains the control plane; JPEG payloads never pass
     // through MQTT.
-    void SetWebRtcCameraService(WebRtcCameraService* camera_peer) { stream_.SetCameraPeer(camera_peer); }
+    void SetWebRtcCameraService(MqttCameraStreamPeerBinding camera_peer) {
+        stream_.SetCameraPeer(camera_peer);
+    }
     void StopWebRtcCameraStream() { stream_.StopStream(false); }
-    void SetWebRtcDisplayService(WebRtcDisplayService* display_peer) { stream_.SetDisplayPeer(display_peer); }
+    void SetWebRtcDisplayService(MqttDisplayStreamPeerBinding display_peer) {
+        stream_.SetDisplayPeer(display_peer);
+    }
     void SetWebRtcDisplayControlCallback(DisplayControlCallback callback) {
         stream_.SetDisplayControlCallback(std::move(callback));
     }
@@ -86,7 +86,7 @@ public:
     bool RegisterTopicRoute(const MqttTopicRoute& route);
     bool RegisterCommandRoute(const MqttCommandRoute& route);
     bool RegisterConnectedHook(const MqttConnectedHook& hook);
-    void SetAppearanceService(AppearanceService* appearance);
+    void SetAppearanceService(MqttAppearanceBinding appearance);
     void SetSensorProvider(MqttSensorStateProvider* sensor_provider) {
         shadow_effects_.SetSensorProvider(sensor_provider);
     }
@@ -186,7 +186,7 @@ private:
     void SubscribeTopics();
     bool PublishWithAck(const std::string& topic, const std::string& payload);
     void PublishTelemetry();
-    void PublishShadowReport(const VoiceWakeState* voice_state = nullptr);
+    void PublishShadowReport(const MqttVoiceIdentityReport* voice_state = nullptr);
     void PublishChangedVoiceIdentity();
     void ApplyDesiredShadow(const std::string& payload, uint32_t generation,
                             uint64_t connection_epoch);

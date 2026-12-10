@@ -13,6 +13,7 @@ extern "C" void app_main(void) {
 #include "rodakos_adapters/qmi8658_motion_sensor.h"
 #include "phone_os/phone_system.h"
 #include "phone_os/phone_navigation.h"
+#include "phone_os/product_stage_runner.h"
 #include "phone_os/task-retirement.h"
 #include "phone_os/phone_services.h"
 #include "phone_os/appearance_service.h"
@@ -64,7 +65,6 @@ extern "C" void app_main(void) {
 #include "phone_ui/phone_fonts.h"
 #include "settings.h"
 #include "usb_msc_mode.h"
-#include "factory_reset.h"
 
 #include <driver/gpio.h>
 #include <esp_board_manager.h>
@@ -79,7 +79,6 @@ extern "C" void app_main(void) {
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <inttypes.h>
-#include <nvs_flash.h>
 #include <soc/interrupts.h>
 #include <cJSON.h>
 #include <lvgl.h>
@@ -90,6 +89,7 @@ extern "C" void app_main(void) {
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -160,25 +160,45 @@ void WarmInterruptLines() {
         }
     }
 }
-}
 
-extern "C" void app_main(void) {
-    esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        err = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(err);
-    RunPendingFactoryReset();
+struct BigSmartBootState {
+    rodakos::FileService* file_service = nullptr;
+    rodakos::DeviceCloudConfigService* device_cloud_config_service = nullptr;
+    rodakos::AppearanceService* appearance_service = nullptr;
+    PhoneUi* ui = nullptr;
+    lv_display_t* disp = nullptr;
+    rodakos::InputRouter* input_router = nullptr;
+    BacklightAdapter* backlight = nullptr;
+    std::optional<BootAnimation> boot_animation;
+    bool appearance_confirm_pending = false;
+    bool animation_started = false;
 
+    rodakos::ButtonBindingService* button_binding_service = nullptr;
+    rodakos::OtaUpdateService* ota_update_service = nullptr;
+    rodakos::UnifiedMqttService* unified_mqtt_service = nullptr;
+    rodakos::VoiceWakeService* voice_wake_service = nullptr;
+    rodakos::LanOnboardingService* lan_onboarding_service = nullptr;
+    rodakos::SerialProvisioningService* serial_provisioning_service = nullptr;
+    rodakos::SetupQrScanService* setup_qr_scan_service = nullptr;
+    rodakos::DisplayService* display_service = nullptr;
+    rodakos::InboxService* inbox_service = nullptr;
+    PhoneSystem* system = nullptr;
+};
+
+BigSmartBootState* g_bigsmart_boot = nullptr;
+
+rodak::EarlyGateOutcome EarlyGateBigSmart(void*) {
     const bool enter_msc_by_flag = ConsumeUsbMscModeBootRequest();
     const bool enter_msc_by_button = CheckMscButtonAtStartup();
     if (enter_msc_by_flag || enter_msc_by_button) {
         ESP_LOGI(TAG, "Entering USB MSC mode before normal RodakOS startup");
         EnterUsbMscMode();
-        return;
+        return rodak::EarlyGateOutcome::kHalted;
     }
+    return rodak::EarlyGateOutcome::kContinue;
+}
 
+void ShapeBigSmartHeap(void*) {
     ESP_LOGI(TAG, "Starting RodakOS with Board Manager HAL");
 
     WarmInterruptLines();
@@ -189,24 +209,26 @@ extern "C" void app_main(void) {
     // largest free block, and later Camera sessions can never get 8 KiB contiguous again.
     // Use the same flags as the DVP driver, so its own install call returns
     // ESP_ERR_INVALID_STATE and keeps this service.
-    const esp_err_t gpio_isr_ret = gpio_install_isr_service(ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM);
+    const esp_err_t gpio_isr_ret =
+        gpio_install_isr_service(ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM);
     if (gpio_isr_ret != ESP_OK && gpio_isr_ret != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(TAG, "GPIO ISR service install failed: %s", esp_err_to_name(gpio_isr_ret));
     }
+}
 
-    // Initialize Board Manager (replaces BigSmartBoard::Initialize)
-    ESP_ERROR_CHECK(esp_board_manager_init());
-    ESP_LOGI(TAG, "Board manager initialized");
+bool DisplayBigSmart(rodak::ProductContext& ctx) {
+    auto& state = *static_cast<BigSmartBootState*>(ctx.user_state);
 
     static rodakos::FileService* file_service = rodakos::CreateFileService();
     static rodakos::DeviceCloudConfigService device_cloud_config_service;
-    EXT_RAM_BSS_ATTR static rodakos::AppearanceService appearance_service(device_cloud_config_service, file_service);
+    EXT_RAM_BSS_ATTR static rodakos::AppearanceService appearance_service(
+        device_cloud_config_service, file_service);
     appearance_service.BeginBootLoad();
 
     // Get LCD configuration for resolution
-    dev_display_lcd_config_t *lcd_cfg = nullptr;
+    dev_display_lcd_config_t* lcd_cfg = nullptr;
     ESP_ERROR_CHECK(esp_board_manager_get_device_config("display_lcd",
-        reinterpret_cast<void**>(&lcd_cfg)));
+                                                        reinterpret_cast<void**>(&lcd_cfg)));
 
     Settings display_settings("display", false);
     const std::string theme_name = display_settings.GetString("theme", "dark");
@@ -215,13 +237,10 @@ extern "C" void app_main(void) {
     ui.SetThemeName(theme_name);
 
     // Initialize LVGL adapter with LCD and touch
-    void *lcd_handle = nullptr;
+    void* lcd_handle = nullptr;
     ESP_ERROR_CHECK(esp_board_manager_get_device_handle("display_lcd", &lcd_handle));
+    auto* lcd_handles = static_cast<dev_display_lcd_handles_t*>(lcd_handle);
 
-    // Cast to device structures to get real handles
-    auto lcd_handles = static_cast<dev_display_lcd_handles_t*>(lcd_handle);
-
-    // Initialize LVGL port with LCD.
     // Keep the LVGL task stack in internal RAM. App creation can read NVS from
     // LVGL async callbacks, and ESP-IDF asserts if a flash operation runs while
     // the current task stack lives in PSRAM.
@@ -265,10 +284,10 @@ extern "C" void app_main(void) {
     ESP_LOGI(TAG, "Display DMA draw buffers: rows=%u buffers=2 bytes=%u",
              static_cast<unsigned>(kDisplayDrawBufferRows),
              static_cast<unsigned>(disp_cfg.buffer_size * sizeof(uint16_t) * 2));
-    lv_display_t *disp = lvgl_port_add_disp(&disp_cfg);
+    lv_display_t* disp = lvgl_port_add_disp(&disp_cfg);
     if (disp == nullptr) {
         ESP_LOGE(TAG, "Failed to add LVGL display");
-        return;
+        return false;
     }
 
     static rodakos::InputRouter input_router;
@@ -285,7 +304,7 @@ extern "C" void app_main(void) {
     static BacklightAdapter backlight;
     if (!backlight.Initialize()) {
         ESP_LOGE(TAG, "Backlight adapter initialization failed");
-        return;
+        return false;
     }
 
     // 立即打开背光，避免用户看到黑屏
@@ -308,17 +327,102 @@ extern "C" void app_main(void) {
         rodakos_theme_apply_preset_primary(local_theme.c_str(), local_primary);
         ui.SyncThemeName(local_theme);
     }
-    BootAnimation boot_animation(ui);
-    bool appearance_confirm_pending = boot_assets != nullptr;
-    bool animation_started = boot_animation.Start(boot_assets);
-    if (!animation_started && boot_assets) {
+    state.boot_animation.emplace(ui);
+    state.appearance_confirm_pending = boot_assets != nullptr;
+    state.animation_started = state.boot_animation->Start(boot_assets);
+    if (!state.animation_started && boot_assets) {
         appearance_service.RejectBootCandidate("animation_surface_unavailable");
-        appearance_confirm_pending = false;
+        state.appearance_confirm_pending = false;
         ui.SetWallpaper({}, 0, 0);
         ui.SetThemeName(theme_name);
-        animation_started = boot_animation.Start();
+        state.animation_started = state.boot_animation->Start();
     }
     boot_assets.reset();
+
+    state.file_service = file_service;
+    state.device_cloud_config_service = &device_cloud_config_service;
+    state.appearance_service = &appearance_service;
+    state.ui = &ui;
+    state.disp = disp;
+    state.input_router = &input_router;
+    state.backlight = &backlight;
+    return true;
+}
+
+void RunBigSmartMainLoop(void* raw_state) {
+    auto& state = *static_cast<BigSmartBootState*>(raw_state);
+    static rodakos::OtaUpdateService& ota_update_service = *g_bigsmart_boot->ota_update_service;
+    static rodakos::LanOnboardingService& lan_onboarding_service =
+        *g_bigsmart_boot->lan_onboarding_service;
+    static rodakos::SetupQrScanService& setup_qr_scan_service =
+        *g_bigsmart_boot->setup_qr_scan_service;
+    auto& appearance_service = *state.appearance_service;
+    auto& unified_mqtt_service = *state.unified_mqtt_service;
+    auto& boot_animation = *state.boot_animation;
+    bool& animation_started = state.animation_started;
+    bool& appearance_confirm_pending = state.appearance_confirm_pending;
+
+    // The only pump for the three internal work slots, in a fixed OTA -> LAN -> QR order with at
+    // most one hand-over each, so a busy slot cannot starve the others.
+    const auto PumpInternalWork = []() {
+        ota_update_service.PumpInternalStackWork();
+        lan_onboarding_service.PumpInternalStackWork();
+        setup_qr_scan_service.PumpInternalStackWork();
+    };
+    uint32_t appearance_retry_ticks = 0;
+    uint32_t main_health_ticks = 0;
+    while (true) {
+#ifdef RODAKOS_RELEASE_TESTS
+        // Outside all service/UI/serial locks, on the permanent internal-stack task.
+        rodakos::PumpReleaseTestDiagnostics();
+#endif
+        rodakos::PumpTaskRetirements();
+        PumpInternalWork();
+        if (animation_started && boot_animation.HasCompleted()) {
+            appearance_service.RecordAnimationMs(boot_animation.duration_ms());
+            appearance_service.ReleaseBootAssets();
+            animation_started = false;
+        }
+        if (!animation_started && appearance_confirm_pending &&
+            appearance_service.ConfirmBootHealthy()) {
+            appearance_confirm_pending = false;
+        }
+        if (++appearance_retry_ticks >= 5) {
+            appearance_retry_ticks = 0;
+            if (unified_mqtt_service.IsConnected()) appearance_service.OnNetworkReady();
+        }
+        if (++main_health_ticks >= 30) {
+            main_health_ticks = 0;
+            ESP_LOGI(TAG, "Main health: stack_min_free=%u internal_free=%u internal_largest=%u dma_free=%u dma_largest=%u",
+                     static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+        }
+        // Keep the 1 s tick for the work above. A hand-over notification from any slot ends each
+        // wait early, so its flash and NVS steps run at once rather than at the next tick.
+        const TickType_t tick_start = xTaskGetTickCount();
+        const TickType_t tick_period = pdMS_TO_TICKS(1000);
+        while (true) {
+            const TickType_t remaining =
+                rodakos::RemainingWaitTicks(tick_start, xTaskGetTickCount(), tick_period);
+            if (remaining == 0) break;
+            if (ulTaskNotifyTake(pdTRUE, remaining) != 0) PumpInternalWork();
+        }
+    }
+}
+
+bool ComposeBigSmart(rodak::ProductContext& ctx) {
+    auto& state = *static_cast<BigSmartBootState*>(ctx.user_state);
+    rodakos::FileService* file_service = state.file_service;
+    static rodakos::DeviceCloudConfigService& device_cloud_config_service =
+        *state.device_cloud_config_service;
+    static rodakos::AppearanceService& appearance_service = *state.appearance_service;
+    PhoneUi& ui = *state.ui;
+    lv_display_t* disp = state.disp;
+    static rodakos::InputRouter& input_router = *state.input_router;
+    BacklightAdapter& backlight = *state.backlight;
 
     static WiFiAdapter* wifi = CreateWiFiAdapter();
     if (!wifi->Init()) {
@@ -339,7 +443,8 @@ extern "C" void app_main(void) {
     static rodakos::AudioFocusService audio_focus_service(
         music_player_service, audio_output_service);
     static rodakos::AudioCodecInput audio_input;
-    EXT_RAM_BSS_ATTR static rodakos::RecordingService recording_service(audio_input, file_service, &audio_focus_service);
+    EXT_RAM_BSS_ATTR static rodakos::RecordingService recording_service(
+        audio_input, file_service, &audio_focus_service);
     static rodakos::OtaUpdateService ota_update_service(
         device_cloud_config_service, file_service);
     static rodakos::BatteryMonitor battery_monitor;
@@ -415,7 +520,8 @@ extern "C" void app_main(void) {
         [](uint32_t announce_seq, bool urgent, uint32_t binding_epoch) -> std::string {
             return announce_admission.Admit(announce_seq, urgent, binding_epoch);
         });
-    EXT_RAM_BSS_ATTR static rodakos::LanOnboardingService lan_onboarding_service(device_cloud_config_service);
+    EXT_RAM_BSS_ATTR static rodakos::LanOnboardingService lan_onboarding_service(
+        device_cloud_config_service);
     static rodakos::SerialProvisioningService serial_provisioning_service(
         wifi, device_cloud_config_service,
         []() { unified_mqtt_service.RequestCredentialRefresh(); },
@@ -571,44 +677,73 @@ extern "C" void app_main(void) {
     services.SetRemoteControlProbe([]() { return input_router.IsRemoteControlEnabled(); });
 
     EXT_RAM_BSS_ATTR static PhoneSystem system(ui, services);
+
+    state.button_binding_service = &button_binding_service;
+    state.ota_update_service = &ota_update_service;
+    state.unified_mqtt_service = &unified_mqtt_service;
+    state.voice_wake_service = &voice_wake_service;
+    state.lan_onboarding_service = &lan_onboarding_service;
+    state.serial_provisioning_service = &serial_provisioning_service;
+    state.setup_qr_scan_service = &setup_qr_scan_service;
+    state.display_service = &display_service;
+    state.inbox_service = &inbox_service;
+    state.system = &system;
+
+    ctx.wifi_adapter = wifi;
+    ctx.serial_provisioning_ctx = &serial_provisioning_service;
+    ctx.start_serial_provisioning = [](void* svc) {
+        return static_cast<rodakos::SerialProvisioningService*>(svc)->Start();
+    };
+    ctx.mqtt_ctx = &unified_mqtt_service;
+    ctx.start_mqtt = [](void* svc) {
+        return static_cast<rodakos::UnifiedMqttService*>(svc)->Start();
+    };
+    ctx.ota_ctx = &ota_update_service;
+    ctx.confirm_running_image = [](void* svc) {
+        return static_cast<rodakos::OtaUpdateService*>(svc)->ConfirmRunningImage();
+    };
+    ctx.main_loop_ctx = &state;
+    ctx.run_main_loop = RunBigSmartMainLoop;
+    return true;
+}
+
+bool StartBigSmart(rodak::ProductContext& ctx) {
+    auto& state = *static_cast<BigSmartBootState*>(ctx.user_state);
+    static PhoneSystem& system = *state.system;
+    static rodakos::InputRouter& input_router = *state.input_router;
+
     // Runs on the LVGL task before the first frame of a display share is captured.
-    display_service.SetBeforeFirstFrameHook([](void*) { system.HidePrivateContentNow(); }, nullptr);
+    state.display_service->SetBeforeFirstFrameHook(
+        [](void*) { system.HidePrivateContentNow(); }, nullptr);
     if (!system.Start()) {
         ESP_LOGE(TAG, "PhoneSystem start failed");
-        boot_animation.Stop();
-        return;
+        state.boot_animation->Stop();
+        return false;
     }
-    serial_provisioning_service.SetAppLaunchCallback([](const std::string& requested_id) {
+    state.serial_provisioning_service->SetAppLaunchCallback([](const std::string& requested_id) {
         return system.navigation().RequestLaunch(requested_id, CompleteSerialLaunch);
     });
 
     input_router.AttachNavigation(&system.navigation());
     input_router.SetRemoteIndicatorCallback(
-        [](void* ctx, bool visible) {
-            static_cast<PhoneSystem*>(ctx)->SetRemoteControlIndicatorVisible(visible);
+        [](void* target, bool visible) {
+            static_cast<PhoneSystem*>(target)->SetRemoteControlIndicatorVisible(visible);
         },
         &system);
-    unified_mqtt_service.SetWebRtcDisplayControlCallback(
+    state.unified_mqtt_service->SetWebRtcDisplayControlCallback(
         [](const rodakos::StreamLeasePtr& lease, const std::string& payload,
            rodakos::UnifiedMqttService::DisplayControlReply reply) {
             input_router.HandleRemoteControlPayload(lease, payload, std::move(reply));
         });
 
-    boot_animation.Finish();
+    state.boot_animation->Finish();
+    state.button_binding_service->Init(system.navigation(), *state.ui);
+    return true;
+}
 
-    button_binding_service.Init(system.navigation(), ui);
-
-    if (!serial_provisioning_service.Start()) {
-        ESP_LOGW(TAG, "Serial provisioning service failed to start");
-    }
-
-    // Reserve the internal MQTT worker stack before the wake model fragments SRAM.
-    // WiFi auto-connect remains below local OTA confirmation.
-    const bool mqtt_started = unified_mqtt_service.Start();
-    if (!mqtt_started) {
-        ESP_LOGW(TAG, "Unified MQTT service failed to start");
-    }
-    if (!inbox_service.Start()) {
+bool PostTransportBigSmart(rodak::ProductContext& ctx) {
+    auto& state = *static_cast<BigSmartBootState*>(ctx.user_state);
+    if (!state.inbox_service->Start()) {
         ESP_LOGW(TAG, "Inbox service failed to start");
     }
 
@@ -616,9 +751,9 @@ extern "C" void app_main(void) {
     std::string boot_ssid;
     std::string boot_password;
     const bool has_saved_wifi = boot_wifi_config.LoadCredentials(boot_ssid, boot_password);
-    const bool voice_wake_started = has_saved_wifi && voice_wake_service.Start();
-    const auto voice_wake_state = has_saved_wifi ? voice_wake_service.GetState()
-                                                  : rodakos::VoiceWakeState{};
+    const bool voice_wake_started = has_saved_wifi && state.voice_wake_service->Start();
+    const auto voice_wake_state = has_saved_wifi ? state.voice_wake_service->GetState()
+                                                 : rodakos::VoiceWakeState{};
     if (!has_saved_wifi) {
         ESP_LOGI(TAG, "Voice wake deferred until serial WiFi provisioning completes");
     } else if (!voice_wake_started) {
@@ -629,78 +764,23 @@ extern "C" void app_main(void) {
                  voice_wake_state.enabled ? "enabled" : "disabled",
                  voice_wake_state.message.c_str());
     }
-    // 到达此处即通过本地启动健康门槛；先持久化，再允许 MQTT connected 回调上报。
-    if (!ota_update_service.ConfirmRunningImage()) {
-        ESP_LOGW(TAG, "Local boot confirmation did not complete");
-    }
+    return true;
+}
 
-    // WiFi 自动连接放在系统启动后，避免阻塞 UI
-    if (wifi != nullptr) {
-        WiFiConfig wifi_config;
-        std::string saved_ssid, saved_password;
-        if (wifi_config.LoadCredentials(saved_ssid, saved_password)) {
-            ESP_LOGI(TAG, "Auto-connecting to saved WiFi: %s", saved_ssid.c_str());
-            wifi->Connect(saved_ssid, saved_password, [](WiFiStatus status) {
-                if (status == WiFiStatus::kConnected) {
-                    ESP_LOGI(TAG, "Auto-connect successful");
-                    TimeServiceStartSavedSync();
-                } else {
-                    ESP_LOGW(TAG, "Auto-connect failed");
-                }
-            });
-        }
-    }
+}  // namespace
 
-    ESP_LOGI(TAG, "RodakOS started successfully");
-
-    // The only pump for the three internal work slots, in a fixed OTA -> LAN -> QR order with at
-    // most one hand-over each, so a busy slot cannot starve the others.
-    const auto PumpInternalWork = []() {
-        ota_update_service.PumpInternalStackWork();
-        lan_onboarding_service.PumpInternalStackWork();
-        setup_qr_scan_service.PumpInternalStackWork();
+extern "C" void app_main(void) {
+    BigSmartBootState boot_state{};
+    g_bigsmart_boot = &boot_state;
+    const rodak::ProductHooks kBigSmartHooks{
+        .user_state = &boot_state,
+        .early_gate = EarlyGateBigSmart,
+        .shape_heap = ShapeBigSmartHeap,
+        .display = DisplayBigSmart,
+        .compose = ComposeBigSmart,
+        .start = StartBigSmart,
+        .post_transport = PostTransportBigSmart,
     };
-    uint32_t appearance_retry_ticks = 0;
-    uint32_t main_health_ticks = 0;
-    while (true) {
-#ifdef RODAKOS_RELEASE_TESTS
-        // Outside all service/UI/serial locks, on the permanent internal-stack task.
-        rodakos::PumpReleaseTestDiagnostics();
-#endif
-        rodakos::PumpTaskRetirements();
-        PumpInternalWork();
-        if (animation_started && boot_animation.HasCompleted()) {
-            appearance_service.RecordAnimationMs(boot_animation.duration_ms());
-            appearance_service.ReleaseBootAssets();
-            animation_started = false;
-        }
-        if (!animation_started && appearance_confirm_pending &&
-            appearance_service.ConfirmBootHealthy()) {
-            appearance_confirm_pending = false;
-        }
-        if (++appearance_retry_ticks >= 5) {
-            appearance_retry_ticks = 0;
-            if (unified_mqtt_service.IsConnected()) appearance_service.OnNetworkReady();
-        }
-        if (++main_health_ticks >= 30) {
-            main_health_ticks = 0;
-            ESP_LOGI(TAG, "Main health: stack_min_free=%u internal_free=%u internal_largest=%u dma_free=%u dma_largest=%u",
-                     static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)),
-                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
-                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
-                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
-        }
-        // Keep the 1 s tick for the work above. A hand-over notification from any slot ends each
-        // wait early, so its flash and NVS steps run at once rather than at the next tick.
-        const TickType_t tick_start = xTaskGetTickCount();
-        const TickType_t tick_period = pdMS_TO_TICKS(1000);
-        while (true) {
-            const TickType_t remaining =
-                rodakos::RemainingWaitTicks(tick_start, xTaskGetTickCount(), tick_period);
-            if (remaining == 0) break;
-            if (ulTaskNotifyTake(pdTRUE, remaining) != 0) PumpInternalWork();
-        }
-    }
+    (void)rodak::Run(kBigSmartHooks);
 }
 #endif

@@ -15,6 +15,7 @@
 
 #include "esp_peer.h"
 #include "phone_os/display_control_ack_tracker.h"
+#include "phone_os/mqtt_stream_peer.h"
 #include "phone_os/stream_lease.h"
 #include "phone_os/task-retirement.h"
 #include "phone_os/webrtc-peer-resources.h"
@@ -223,5 +224,75 @@ private:
     std::atomic<uint64_t> stats_api_lock_max_wait_us_{0};
     std::atomic<int64_t> stats_next_log_at_us_{0};
 };
+
+inline MqttDisplayStreamPeerBinding BindMqttDisplayStreamPeer(WebRtcDisplayService* peer) {
+    if (peer == nullptr) return {};
+    static const MqttDisplayStreamPeerOps kOps{
+        [](void* ctx, const MqttStreamStartConfig& start_cfg,
+           MqttStreamSignalingCallback on_signaling, MqttStreamStateCallback on_state,
+           MqttDisplayStreamControlCallback on_control) {
+            WebRtcDisplayService::Config config;
+            config.stream_lease = start_cfg.stream_lease;
+            config.width = start_cfg.width;
+            config.height = start_cfg.height;
+            config.fps = start_cfg.fps;
+            config.chunk_size = start_cfg.chunk_size;
+            return static_cast<WebRtcDisplayService*>(ctx)->Start(
+                config,
+                [signal = std::move(on_signaling)](esp_peer_msg_type_t type,
+                                                   std::vector<uint8_t>&& data) {
+                    MqttStreamSignalType mapped = MqttStreamSignalType::kNone;
+                    if (type == ESP_PEER_MSG_TYPE_SDP) mapped = MqttStreamSignalType::kSdp;
+                    else if (type == ESP_PEER_MSG_TYPE_CANDIDATE) {
+                        mapped = MqttStreamSignalType::kCandidate;
+                    }
+                    if (signal) signal(mapped, std::move(data));
+                },
+                [state = std::move(on_state)](esp_peer_state_t peer_state) {
+                    MqttStreamPeerState mapped = MqttStreamPeerState::kUnknown;
+                    switch (peer_state) {
+                        case ESP_PEER_STATE_NEW_CONNECTION:
+                            mapped = MqttStreamPeerState::kNew;
+                            break;
+                        case ESP_PEER_STATE_CONNECTING:
+                            mapped = MqttStreamPeerState::kConnecting;
+                            break;
+                        case ESP_PEER_STATE_CONNECTED:
+                            mapped = MqttStreamPeerState::kConnected;
+                            break;
+                        case ESP_PEER_STATE_DATA_CHANNEL_CONNECTED:
+                            mapped = MqttStreamPeerState::kDataChannelConnected;
+                            break;
+                        case ESP_PEER_STATE_DISCONNECTED:
+                        case ESP_PEER_STATE_DATA_CHANNEL_DISCONNECTED:
+                            mapped = MqttStreamPeerState::kDisconnected;
+                            break;
+                        case ESP_PEER_STATE_CONNECT_FAILED:
+                            mapped = MqttStreamPeerState::kFailed;
+                            break;
+                        case ESP_PEER_STATE_CLOSED:
+                        case ESP_PEER_STATE_DATA_CHANNEL_CLOSED:
+                            mapped = MqttStreamPeerState::kClosed;
+                            break;
+                        default:
+                            mapped = MqttStreamPeerState::kUnknown;
+                            break;
+                    }
+                    if (state) state(mapped);
+                },
+                std::move(on_control));
+        },
+        [](void* ctx) { static_cast<WebRtcDisplayService*>(ctx)->Stop(); },
+        [](void* ctx, MqttStreamSignalType type, const std::vector<uint8_t>& data) {
+            esp_peer_msg_type_t mapped = ESP_PEER_MSG_TYPE_NONE;
+            if (type == MqttStreamSignalType::kSdp) mapped = MqttStreamSignalType::kSdp;
+            else if (type == MqttStreamSignalType::kCandidate) {
+                mapped = MqttStreamSignalType::kCandidate;
+            }
+            return static_cast<WebRtcDisplayService*>(ctx)->HandleRemoteMessage(mapped, data);
+        },
+    };
+    return {peer, &kOps};
+}
 
 }  // namespace rodakos

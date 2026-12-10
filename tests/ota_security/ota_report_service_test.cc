@@ -304,3 +304,80 @@ RODAK_TEST("OTA report without a bound task fails retryably instead of renewing 
     RODAK_CHECK_EQ(rodakos::LoadOtaUpdateRecordStatus(loaded), rodakos::OtaUpdateLoadResult::kValid);
     RODAK_CHECK_EQ(loaded.phase, rodakos::OtaUpdatePhase::kConfirmed);
 }
+
+RODAK_TEST("OTA update service delegates staging, boot confirm, and reporting through injected OtaStagingBackend") {
+    struct FakeStagingBackend final : rodakos::OtaStagingBackend {
+        int lock_calls = 0;
+        int stage_calls = 0;
+        int confirm_calls = 0;
+        int inspect_calls = 0;
+        int report_calls = 0;
+        std::string last_payload;
+        rodakos::OtaNetworkReadyAction next_action = rodakos::OtaNetworkReadyAction::kNeedsReport;
+
+        void RunWithDownloadLock(const std::function<void()>& download_fn) override {
+            ++lock_calls;
+            download_fn();
+        }
+        void StageAndApply(const std::string& notification_payload,
+                           rodakos::OtaCoreHost& host) override {
+            ++stage_calls;
+            last_payload = notification_payload;
+            (void)host.PublishProgress("task-custom-backend", 42, "custom_staged", "ok", false);
+        }
+        rodakos::OtaBootConfirmOutcome ConfirmRunningImage(rodakos::OtaCoreHost&) override {
+            ++confirm_calls;
+            return rodakos::OtaBootConfirmOutcome::kSuccess;
+        }
+        rodakos::OtaNetworkReadyAction InspectPendingNetworkWork(rodakos::OtaCoreHost&,
+                                                                 const char*& retry_reason) override {
+            ++inspect_calls;
+            retry_reason = "custom_retry";
+            return next_action;
+        }
+        bool ReportPendingResult(rodakos::OtaCoreHost& host) override {
+            ++report_calls;
+            rodakos::OtaUpdateRecord rec = MakeConfirmedRecord("task-custom-report");
+            const auto outcome = host.ReportResultHttp(rec, true);
+            if (outcome == rodakos::OtaReportHttpOutcome::kSuccess) {
+                next_action = rodakos::OtaNetworkReadyAction::kIdle;
+                return true;
+            }
+            return false;
+        }
+    };
+
+    ota_report_host::Reset();
+    rodakos::DeviceCloudConfigService cloud;
+    FakeStagingBackend custom_backend;
+    rodakos::OtaUpdateService service(cloud, custom_backend);
+    AppMainPumpGuard pump(service);
+
+    std::vector<std::string> published;
+    service.SetProgressPublisher([&](const std::string& payload, bool) {
+        published.push_back(payload);
+        return true;
+    });
+
+    RODAK_CHECK_EQ(&service.active_backend(), static_cast<rodakos::OtaStagingBackend*>(&custom_backend));
+    RODAK_CHECK(service.ConfirmRunningImage());
+    RODAK_CHECK(service.ConfirmRunningImage());
+    RODAK_CHECK_EQ(custom_backend.confirm_calls, 1);
+
+    RODAK_CHECK(service.HandleNotification(R"({"taskNo":"task-custom-backend"})"));
+    RODAK_CHECK(ota_report_host::WaitForNoActiveTasks());
+    ota_report_host::DrainAllTasks();
+    RODAK_CHECK_EQ(custom_backend.lock_calls, 1);
+    RODAK_CHECK_EQ(custom_backend.stage_calls, 1);
+    RODAK_CHECK_EQ(custom_backend.last_payload, std::string(R"({"taskNo":"task-custom-backend"})"));
+    RODAK_CHECK_EQ(published.size(), 1U);
+    RODAK_CHECK(published[0].find("custom_staged") != std::string::npos);
+
+    ota_report_host::EnqueueHttpResponse({200, R"({"code":200})", ESP_OK});
+    service.OnNetworkReady();
+    RODAK_CHECK(ota_report_host::WaitForNoActiveTasks());
+    ota_report_host::DrainAllTasks();
+    RODAK_CHECK_EQ(custom_backend.inspect_calls, 1);
+    RODAK_CHECK_EQ(custom_backend.report_calls, 1);
+    RODAK_CHECK_EQ(ota_report_host::GetSnapshot().http_post_count, 1);
+}

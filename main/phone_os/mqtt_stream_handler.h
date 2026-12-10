@@ -1,6 +1,7 @@
 #pragma once
 
 #include "phone_os/mqtt_command_ledger.h"
+#include "phone_os/mqtt_stream_peer.h"
 #include "phone_os/stream_lease.h"
 
 #include <cstdint>
@@ -12,9 +13,6 @@
 struct cJSON;
 
 namespace rodakos {
-
-class WebRtcCameraService;
-class WebRtcDisplayService;
 
 // The connection a command arrived on; its output may only leave on that same connection.
 struct MqttCommandContext {
@@ -62,7 +60,7 @@ protected:
 // under mqtt_mutex_.
 class MqttStreamHandler {
 public:
-    using DisplayControlReply = std::function<void(bool accepted, const char* reason)>;
+    using DisplayControlReply = MqttDisplayStreamControlReply;
     using DisplayControlCallback = std::function<void(const StreamLeasePtr& lease,
         const std::string& payload, DisplayControlReply reply)>;
 
@@ -91,9 +89,9 @@ public:
     MqttStreamHandler(const MqttStreamHandler&) = delete;
     MqttStreamHandler& operator=(const MqttStreamHandler&) = delete;
 
-    // Set before Start(); command and cleanup paths read the pointers without a lock.
-    void SetCameraPeer(WebRtcCameraService* peer) { web_rtc_camera_service_ = peer; }
-    void SetDisplayPeer(WebRtcDisplayService* peer) { web_rtc_display_service_ = peer; }
+    // Set before Start(); command and cleanup paths read the bindings without a lock.
+    void SetCameraPeer(MqttCameraStreamPeerBinding peer) { camera_peer_ = peer; }
+    void SetDisplayPeer(MqttDisplayStreamPeerBinding peer) { display_peer_ = peer; }
     void SetDisplayControlCallback(DisplayControlCallback callback) {
         display_control_callback_ = std::move(callback);
     }
@@ -137,8 +135,8 @@ private:
 
     MqttStreamTransport& transport_;
     std::mutex& state_mutex_;
-    WebRtcCameraService* web_rtc_camera_service_ = nullptr;
-    WebRtcDisplayService* web_rtc_display_service_ = nullptr;
+    MqttCameraStreamPeerBinding camera_peer_;
+    MqttDisplayStreamPeerBinding display_peer_;
     DisplayControlCallback display_control_callback_;
     // Only command/worker callers enter this lock. SDK and peer callbacks
     // revoke leases under the MQTT state lock without waiting for resource teardown.

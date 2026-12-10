@@ -2,6 +2,7 @@
 
 #include "phone_os/board_identity.h"
 #include "phone_os/internal_work_slot.h"
+#include "phone_os/ota_staging_backend.h"
 #include "rodak_ota_state.h"
 
 #include <cstddef>
@@ -47,23 +48,8 @@ bool VerifyDirectAbOtaSignature(const OtaUpdateRecord& signed_record,
                                 const BoardIdentity& identity,
                                 bool allow_default_slot_fallback = true);
 
-enum class DirectAbBootConfirmOutcome {
-    kSuccess,
-    kRetryableFailure,
-    kTerminalFailure,
-};
-
-struct DirectAbOtaManifest {
-    std::string task_no;
-    std::string version;
-    std::string url;
-    std::string checksum_type;
-    std::string checksum_value;
-    std::string signature_type;
-    std::string signature_value;
-    uint32_t manifest_version = 0;
-    uint64_t file_size = 0;
-};
+using DirectAbBootConfirmOutcome = OtaBootConfirmOutcome;
+using DirectAbOtaManifest = OtaManifest;
 
 struct DirectAbOtaContext {
     DeviceCloudConfigService& config_service;
@@ -92,6 +78,21 @@ public:
     static void FailTask(const std::string& task_no, const std::string& target_version,
                          const std::string& error_code, const std::string& detail,
                          DirectAbOtaContext& context);
+};
+
+class DirectAbOtaStagingBackend final : public OtaStagingBackend {
+public:
+    explicit DirectAbOtaStagingBackend(bool allow_default_slot_signature = true)
+        : allow_default_slot_signature_(allow_default_slot_signature) {}
+
+    void StageAndApply(const std::string& notification_payload, OtaCoreHost& host) override;
+    OtaBootConfirmOutcome ConfirmRunningImage(OtaCoreHost& host) override;
+    OtaNetworkReadyAction InspectPendingNetworkWork(OtaCoreHost& host,
+                                                    const char*& retry_reason) override;
+    bool ReportPendingResult(OtaCoreHost& host) override;
+
+private:
+    bool allow_default_slot_signature_ = true;
 };
 
 }  // namespace rodakos

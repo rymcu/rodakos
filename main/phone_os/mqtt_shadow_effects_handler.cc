@@ -1,14 +1,8 @@
 #include "phone_os/mqtt_shadow_effects_handler.h"
 
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
-#include "phone_os/audio_output_service.h"
-#endif
 #include "phone_os/light_service.h"
 #include "phone_os/mqtt_ota_appearance_handler.h"
 #include "phone_os/realtime_voice_contract.h"
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
-#include "phone_os/voice_wake_service.h"
-#endif
 
 #include <cJSON.h>
 #include <esp_app_desc.h>
@@ -76,14 +70,13 @@ std::string EncodeJson(cJSON* root) {
     return result;
 }
 
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
-bool ParseVoiceIdentityDesired(const cJSON* source, VoiceIdentityConfig& config,
-                                std::string& error) {
+bool ParseVoiceIdentityDesired(const cJSON* source, MqttVoiceIdentityDesired& config,
+                               std::string& error) {
     if (!HasUniqueMqttJsonKeys(source)) {
         error = "voice identity must be an object with unique fields";
         return false;
     }
-    config = DefaultVoiceIdentityConfig();
+    config = MqttVoiceIdentityDesired{};
     for (const auto& field : {std::pair<const char*, std::string*>{"name", &config.name},
             {"wakeWord", &config.wake_word}, {"wakeCommand", &config.wake_command}}) {
         const auto* value = cJSON_GetObjectItemCaseSensitive(source, field.first);
@@ -102,7 +95,7 @@ bool ParseVoiceIdentityDesired(const cJSON* source, VoiceIdentityConfig& config,
             return false;
         }
         if (std::strcmp(mode->valuestring, "temporary") == 0)
-            config.mode = VoiceIdentityApplyMode::kTemporary;
+            config.mode = MqttVoiceIdentityMode::kTemporary;
     }
     const auto* revision = cJSON_GetObjectItemCaseSensitive(source, "revision");
     if (revision != nullptr) {
@@ -124,37 +117,31 @@ bool ParseVoiceIdentityDesired(const cJSON* source, VoiceIdentityConfig& config,
         }
         config.expires_at_ms = static_cast<int64_t>(expiry->valuedouble);
     }
-    VoiceIdentityConfig normalized;
-    if (!NormalizeVoiceIdentityConfig(config, normalized, error)) return false;
-    config = std::move(normalized);
     return true;
 }
 
-cJSON* BuildVoiceIdentityReport(const VoiceWakeState& state) {
-    const auto& identity = state.voice_identity;
+cJSON* BuildVoiceIdentityReport(const MqttVoiceIdentityReport& state) {
     cJSON* report = cJSON_CreateObject();
-    cJSON_AddStringToObject(report, "name", identity.name.c_str());
-    cJSON_AddStringToObject(report, "wakeWord", identity.wake_word.c_str());
-    cJSON_AddStringToObject(report, "wakeCommand", identity.wake_command.c_str());
+    cJSON_AddStringToObject(report, "name", state.name.c_str());
+    cJSON_AddStringToObject(report, "wakeWord", state.wake_word.c_str());
+    cJSON_AddStringToObject(report, "wakeCommand", state.wake_command.c_str());
     cJSON_AddStringToObject(report, "mode",
-        identity.mode == VoiceIdentityApplyMode::kTemporary ? "temporary" : "persistent");
-    cJSON_AddNumberToObject(report, "revision", identity.revision);
-    if (identity.expires_at_ms > 0)
-        cJSON_AddNumberToObject(report, "expiresAtMs", identity.expires_at_ms);
-    cJSON_AddNumberToObject(report, "revisionWatermark", state.voice_identity_revision_watermark);
-    cJSON_AddBoolToObject(report, "activeConfirmed", state.voice_identity_active_confirmed);
-    cJSON_AddStringToObject(report, "status", state.voice_identity_status.c_str());
+        state.mode == MqttVoiceIdentityMode::kTemporary ? "temporary" : "persistent");
+    cJSON_AddNumberToObject(report, "revision", state.revision);
+    if (state.expires_at_ms > 0)
+        cJSON_AddNumberToObject(report, "expiresAtMs", state.expires_at_ms);
+    cJSON_AddNumberToObject(report, "revisionWatermark", state.revision_watermark);
+    cJSON_AddBoolToObject(report, "activeConfirmed", state.active_confirmed);
+    cJSON_AddStringToObject(report, "status", state.status.c_str());
     cJSON_AddStringToObject(report, "runtime", state.runtime_name.c_str());
-#if CONFIG_SR_MN_CN_MULTINET7_QUANT
-    cJSON_AddStringToObject(report, "model", "multinet7_cn");
-#else
-    cJSON_AddStringToObject(report, "model", "multinet5q8_cn");
-#endif
-    if (!state.voice_identity_error.empty())
-        cJSON_AddStringToObject(report, "error", state.voice_identity_error.c_str());
+    cJSON_AddStringToObject(
+        report, "model",
+        state.model_name != nullptr && state.model_name[0] != '\0' ? state.model_name
+                                                                   : "multinet5q8_cn");
+    if (!state.error.empty())
+        cJSON_AddStringToObject(report, "error", state.error.c_str());
     return report;
 }
-#endif
 }  // namespace
 
 bool HasUniqueMqttJsonKeys(const cJSON* object) {
@@ -172,7 +159,7 @@ MqttShadowEffectsHandler::DesiredFrame::~DesiredFrame() {
     cJSON_Delete(root_);
 }
 
-MqttShadowEffectsHandler::MqttShadowEffectsHandler(AudioOutputService* audio_output,
+MqttShadowEffectsHandler::MqttShadowEffectsHandler(MqttVolumeOutputBinding audio_output,
                                                    BatteryStateProvider* battery_provider,
                                                    LightService* light_service)
     : audio_output_(audio_output),
@@ -273,50 +260,41 @@ bool MqttShadowEffectsHandler::ApplyDesiredDomains(const DesiredFrame& frame,
     cJSON* voice_identity = cJSON_IsObject(desired)
                                 ? cJSON_GetObjectItemCaseSensitive(desired, "voice_identity")
                                 : nullptr;
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
-    bool voice_identity_changed = false;
-    if (voice_identity != nullptr && voice_wake_ != nullptr) {
-        VoiceIdentityConfig config;
+    if (voice_identity != nullptr && voice_wake_) {
+        MqttVoiceIdentityDesired config;
         std::string error;
+        bool voice_identity_changed = false;
         if (!ParseVoiceIdentityDesired(voice_identity, config, error)) {
-            voice_wake_->RejectVoiceIdentity(error);
+            voice_wake_.RejectDesired(error);
         } else {
-            voice_identity_changed = voice_wake_->ApplyVoiceIdentity(config, error);
+            voice_identity_changed = voice_wake_.ApplyDesired(config, error);
         }
         if (!voice_identity_changed) {
             ESP_LOGW(TAG, "Rejected desired voice identity: %s", error.c_str());
         }
     }
-#endif
     return cJSON_IsNumber(volume) || cJSON_IsObject(light) || voice_identity != nullptr || appearance;
 }
 
-bool MqttShadowEffectsHandler::ReadChangedIdentity(VoiceWakeState& state) {
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
-    if (voice_wake_ == nullptr) return false;
-    state = voice_wake_->GetState();
+bool MqttShadowEffectsHandler::ReadChangedIdentity(MqttVoiceIdentityReport& state) {
+    if (!voice_wake_) return false;
+    state = voice_wake_.ReadState();
     cJSON* report = BuildVoiceIdentityReport(state);
     const std::string encoded = EncodeJson(report);
     cJSON_Delete(report);
     return encoded != last_identity_report_;
-#else
-    (void)state;
-    return false;
-#endif
 }
 
 std::string MqttShadowEffectsHandler::BuildShadowReport(
-    const MqttOtaAppearanceHandler& appearance, const VoiceWakeState* voice_state,
+    const MqttOtaAppearanceHandler& appearance, const MqttVoiceIdentityReport* voice_state,
     std::string& identity_report) {
     const esp_app_desc_t* app = esp_app_get_description();
     cJSON* root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "firmware", app != nullptr ? app->version : "unknown");
     appearance.AddReported(root);
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
-    if (audio_output_ != nullptr) {
-        cJSON_AddNumberToObject(root, "volume", audio_output_->volume());
+    if (audio_output_) {
+        cJSON_AddNumberToObject(root, "volume", audio_output_.Volume());
     }
-#endif
     if (light_service_ != nullptr) {
         LightState light;
         if (light_service_->GetLight(0, light)) {
@@ -341,27 +319,22 @@ std::string MqttShadowEffectsHandler::BuildShadowReport(
     AddCapabilities(root);
     AddShadowSensors(root);
     identity_report.clear();
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
-    if (voice_wake_ != nullptr) {
-        const VoiceWakeState state = voice_state != nullptr ? *voice_state : voice_wake_->GetState();
+    if (voice_wake_) {
+        const MqttVoiceIdentityReport state =
+            voice_state != nullptr ? *voice_state : voice_wake_.ReadState();
         cJSON* identity_json = BuildVoiceIdentityReport(state);
         identity_report = EncodeJson(identity_json);
         cJSON_AddItemToObject(root, "voice_identity", identity_json);
     }
-#else
-    (void)voice_state;
-#endif
     const std::string payload = EncodeJson(root);
     cJSON_Delete(root);
     return payload;
 }
 
 void MqttShadowEffectsHandler::AddTelemetry(cJSON* root) {
-#if !(defined(RODAKOS_HEADLESS) && RODAKOS_HEADLESS)
-    if (audio_output_ != nullptr) {
-        cJSON_AddNumberToObject(root, "volume", audio_output_->volume());
+    if (audio_output_) {
+        cJSON_AddNumberToObject(root, "volume", audio_output_.Volume());
     }
-#endif
     AddBattery(root);
     AddTelemetrySensors(root);
 }
