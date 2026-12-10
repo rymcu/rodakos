@@ -285,9 +285,9 @@ inline MqttDisplayStreamPeerBinding BindMqttDisplayStreamPeer(WebRtcDisplayServi
         [](void* ctx) { static_cast<WebRtcDisplayService*>(ctx)->Stop(); },
         [](void* ctx, MqttStreamSignalType type, const std::vector<uint8_t>& data) {
             esp_peer_msg_type_t mapped = ESP_PEER_MSG_TYPE_NONE;
-            if (type == MqttStreamSignalType::kSdp) mapped = MqttStreamSignalType::kSdp;
+            if (type == MqttStreamSignalType::kSdp) mapped = ESP_PEER_MSG_TYPE_SDP;
             else if (type == MqttStreamSignalType::kCandidate) {
-                mapped = MqttStreamSignalType::kCandidate;
+                mapped = ESP_PEER_MSG_TYPE_CANDIDATE;
             }
             return static_cast<WebRtcDisplayService*>(ctx)->HandleRemoteMessage(mapped, data);
         },

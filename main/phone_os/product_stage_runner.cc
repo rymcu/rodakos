@@ -50,7 +50,7 @@ void DeviceDefaultAutoConnectWifi(void*, void* raw_wifi) {
         wifi->Connect(saved_ssid, saved_password, [](WiFiStatus status) {
             if (status == WiFiStatus::kConnected) {
                 ESP_LOGI(TAG, "Auto-connect successful");
-                rodakos::TimeServiceStartSavedSync();
+                ::TimeServiceStartSavedSync();
             } else {
                 ESP_LOGW(TAG, "Auto-connect failed");
             }
