@@ -9,13 +9,18 @@ set(mqtt_original_source "${mqtt_component_dir}/mqtt_client.c")
 set(mqtt_generated_dir "${CMAKE_BINARY_DIR}/rodak_patches/esp_mqtt")
 set(mqtt_generated_source "${mqtt_generated_dir}/mqtt_client.c")
 set(mqtt_generated_header "${mqtt_generated_dir}/mqtt_client_priv.h")
+if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL "")
+    set(mqtt_lock_file "${RODAKOS_DEPENDENCIES_LOCK}")
+else()
+    set(mqtt_lock_file "${PROJECT_DIR}/dependencies.lock")
+endif()
 set(mqtt_patch_inputs
     "${mqtt_patch_script}"
     "${mqtt_patch_dir}/provenance.json"
     "${mqtt_patch_dir}/custom_dispatch.c"
     "${mqtt_patch_dir}/run_event_loop.c"
     "${mqtt_patch_dir}/task_storage.c"
-    "${PROJECT_DIR}/dependencies.lock"
+    "${mqtt_lock_file}"
     "${PROJECT_DIR}/main/idf_component.yml"
     "${mqtt_component_dir}/idf_component.yml"
     "${mqtt_component_dir}/.component_hash"
@@ -29,7 +34,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${mqtt_patch_inpu
 set(mqtt_patch_command
     "${mqtt_patch_python}" "${mqtt_patch_script}"
     --component-dir "${mqtt_component_dir}"
-    --lock-file "${PROJECT_DIR}/dependencies.lock"
+    --lock-file "${mqtt_lock_file}"
     --project-manifest "${PROJECT_DIR}/main/idf_component.yml"
     --idf-path "${mqtt_patch_idf_path}"
     --output-dir "${mqtt_generated_dir}"

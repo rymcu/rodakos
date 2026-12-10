@@ -2,23 +2,28 @@
 # compile the same checked overlay. Resolved managed sources remain untouched.
 # Optional VENDORED <path>: a tracked copy compiled elsewhere must equal the generated overlay.
 function(rodak_apply_cjson_patch target component_dir rodak_root python)
-    cmake_parse_arguments(PARSE_ARGV 4 arg "" "VENDORED" "")
+    cmake_parse_arguments(PARSE_ARGV 4 arg "" "VENDORED;LOCK_FILE" "")
     set(script "${rodak_root}/tools/prepare_cjson_patch.py")
     set(patch_dir "${rodak_root}/patches/cjson/1.7.19~2")
     set(provenance "${patch_dir}/provenance.json")
     set(original "${component_dir}/cJSON/cJSON.c")
     set(generated "${CMAKE_BINARY_DIR}/rodak_patches/cjson/cJSON.c")
+    if(arg_LOCK_FILE)
+        set(lock_file "${arg_LOCK_FILE}")
+    else()
+        set(lock_file "${rodak_root}/dependencies.lock")
+    endif()
     file(READ "${provenance}" provenance_json)
     string(JSON source_count LENGTH "${provenance_json}" source_hashes_lf)
     math(EXPR last_source "${source_count} - 1")
-    set(inputs "${script}" "${provenance}" "${rodak_root}/dependencies.lock"
+    set(inputs "${script}" "${provenance}" "${lock_file}"
         "${rodak_root}/main/idf_component.yml" "${component_dir}/.component_hash")
     foreach(index RANGE ${last_source})
         string(JSON source MEMBER "${provenance_json}" source_hashes_lf ${index})
         list(APPEND inputs "${component_dir}/${source}")
     endforeach()
     set(command "${python}" "${script}" --component-dir "${component_dir}"
-        --lock-file "${rodak_root}/dependencies.lock"
+        --lock-file "${lock_file}"
         --project-manifest "${rodak_root}/main/idf_component.yml" --output "${generated}")
     if(arg_VENDORED)
         list(APPEND inputs "${arg_VENDORED}")

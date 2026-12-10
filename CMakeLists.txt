@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.16)
 
 set(PROJECT_VER "0.1.7")
 
@@ -10,23 +10,39 @@ if(NOT DEFINED RODAKOS_BOARD OR RODAKOS_BOARD STREQUAL "")
     set(RODAKOS_BOARD "rymcu_bigsmart" CACHE STRING "Selected RodakOS board")
 endif()
 
-if(RODAKOS_BOARD STREQUAL "rymcu_bigsmart")
-    set(rodak_selected_target "esp32s3")
-    set(rodak_selected_board_dir "components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart")
-    set(rodak_is_headless OFF)
-elseif(RODAKOS_BOARD STREQUAL "rymcu_esp32_devkitc")
-    set(rodak_selected_target "esp32")
-    set(rodak_selected_board_dir "components/rodakos_hal_boards/boards/rymcu/rymcu_esp32_devkitc")
-    set(rodak_is_headless ON)
-elseif(RODAKOS_BOARD STREQUAL "rymcu_esp32c3_devkitm_1")
-    set(rodak_selected_target "esp32c3")
-    set(rodak_selected_board_dir "components/rodakos_hal_boards/boards/rymcu/rymcu_esp32c3_devkitm_1")
-    set(rodak_is_headless ON)
-elseif(RODAKOS_BOARD STREQUAL "rymcu_esp32s3_devkitc_1")
-    set(rodak_selected_target "esp32s3")
-    set(rodak_selected_board_dir "components/rodakos_hal_boards/boards/rymcu/rymcu_esp32s3_devkitc_1")
-    set(rodak_is_headless ON)
-else()
+file(GLOB rodak_board_json_files
+    "${CMAKE_CURRENT_LIST_DIR}/components/rodakos_hal_boards/boards/*/*/board.json"
+)
+set(rodak_board_found OFF)
+set(rodak_selected_target "")
+set(rodak_selected_board_dir "")
+set(rodak_selected_board_json "")
+set(rodak_is_headless OFF)
+set(rodak_board_sdkconfig_defaults "")
+
+foreach(rodak_board_json IN LISTS rodak_board_json_files)
+    file(READ "${rodak_board_json}" rodak_board_json_text)
+    string(JSON candidate_board GET "${rodak_board_json_text}" "board")
+    if(candidate_board STREQUAL RODAKOS_BOARD)
+        string(JSON rodak_selected_target GET "${rodak_board_json_text}" "chip")
+        string(JSON rodak_is_headless GET "${rodak_board_json_text}" "headless")
+        get_filename_component(rodak_board_abs_dir "${rodak_board_json}" DIRECTORY)
+        file(RELATIVE_PATH rodak_selected_board_dir "${CMAKE_CURRENT_LIST_DIR}" "${rodak_board_abs_dir}")
+        set(rodak_selected_board_json "${rodak_board_json}")
+        string(JSON defaults_count LENGTH "${rodak_board_json_text}" "sdkconfig_defaults")
+        if(defaults_count GREATER 0)
+            math(EXPR last_default "${defaults_count} - 1")
+            foreach(default_idx RANGE 0 ${last_default})
+                string(JSON default_rel GET "${rodak_board_json_text}" "sdkconfig_defaults" ${default_idx})
+                list(APPEND rodak_board_sdkconfig_defaults "${CMAKE_CURRENT_LIST_DIR}/${default_rel}")
+            endforeach()
+        endif()
+        set(rodak_board_found ON)
+        break()
+    endif()
+endforeach()
+
+if(NOT rodak_board_found)
     message(FATAL_ERROR "Unsupported RODAKOS_BOARD '${RODAKOS_BOARD}'")
 endif()
 
@@ -43,17 +59,32 @@ if(rodak_is_headless)
     if(DEFINED RODAKOS_SELECTED_SDKCONFIG_DEFAULTS AND RODAKOS_SELECTED_SDKCONFIG_DEFAULTS)
         list(APPEND rodak_headless_defaults ${RODAKOS_SELECTED_SDKCONFIG_DEFAULTS})
     else()
-        list(APPEND rodak_headless_defaults
-            "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults.headless"
-            "${CMAKE_CURRENT_LIST_DIR}/${rodak_selected_board_dir}/sdkconfig.defaults.board")
+        list(APPEND rodak_headless_defaults ${rodak_board_sdkconfig_defaults})
     endif()
     list(REMOVE_DUPLICATES rodak_headless_defaults)
     set(SDKCONFIG_DEFAULTS "${rodak_headless_defaults}" CACHE STRING "RodakOS SDKCONFIG_DEFAULTS" FORCE)
+
+    # Exclude UI/media local components so headless builds do not scan or compile them.
+    list(APPEND EXCLUDE_COMPONENTS
+        esp_peer
+        quirc
+        rodak_appearance
+        rodakos_fonts
+    )
+    list(REMOVE_DUPLICATES EXCLUDE_COMPONENTS)
+endif()
+
+if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL "")
+    set(DEPENDENCIES_LOCK "${RODAKOS_DEPENDENCIES_LOCK}")
 endif()
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_build_set_property(RODAKOS_BOARD "${RODAKOS_BOARD}")
 idf_build_set_property(RODAKOS_HEADLESS "${rodak_is_headless}")
+idf_build_set_property(RODAKOS_BOARD_JSON "${rodak_selected_board_json}")
+if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL "")
+    idf_build_set_property(DEPENDENCIES_LOCK "${RODAKOS_DEPENDENCIES_LOCK}")
+endif()
 project(rodakos)
 
 idf_build_get_property(rodak_build_components BUILD_COMPONENTS)
@@ -62,6 +93,11 @@ if("espressif__esp-dsp" IN_LIST rodak_build_components)
     # places picolibc/include ahead of libstdc++, bypassing C++'s <math.h> std:: wrapper.
     idf_component_get_property(rodak_esp_dsp_target espressif__esp-dsp COMPONENT_LIB)
     target_compile_options(${rodak_esp_dsp_target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-include;cmath>")
+endif()
+
+set(rodak_cjson_lock_args "")
+if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL "")
+    set(rodak_cjson_lock_args LOCK_FILE "${RODAKOS_DEPENDENCIES_LOCK}")
 endif()
 
 if(NOT rodak_is_headless)
@@ -84,7 +120,7 @@ if(NOT rodak_is_headless)
     idf_component_get_property(rodak_cjson_target espressif__cjson COMPONENT_LIB)
     # rodak_appearance compiles the tracked copy directly, so it must carry the same overlay.
     rodak_apply_cjson_patch(${rodak_cjson_target} "${rodak_cjson_dir}" "${PROJECT_DIR}" "${rodak_patch_python}"
-        VENDORED "${PROJECT_DIR}/third_party/cjson/cJSON.c")
+        VENDORED "${PROJECT_DIR}/third_party/cjson/cJSON.c" ${rodak_cjson_lock_args})
     # LVGL's default assert handler is `while(1);`, which freezes the UI task forever. The header
     # makes a remaining LVGL assert trap, so it ends in a panic and a reboot with a backtrace.
     target_compile_definitions(${rodak_lvgl_target} PRIVATE
@@ -100,5 +136,5 @@ else()
     idf_component_get_property(rodak_cjson_dir espressif__cjson COMPONENT_DIR)
     idf_component_get_property(rodak_cjson_target espressif__cjson COMPONENT_LIB)
     rodak_apply_cjson_patch(${rodak_cjson_target} "${rodak_cjson_dir}" "${PROJECT_DIR}" "${rodak_patch_python}"
-        VENDORED "${PROJECT_DIR}/third_party/cjson/cJSON.c")
+        VENDORED "${PROJECT_DIR}/third_party/cjson/cJSON.c" ${rodak_cjson_lock_args})
 endif()

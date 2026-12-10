@@ -3,6 +3,7 @@
 import contextlib
 import importlib
 import io
+import json
 import logging
 import os
 from pathlib import Path
@@ -659,8 +660,150 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn(f"Validated board '{board_name}'", res.stdout)
 
+            iso_res = invoke_ps(['-Board', board_name, '-Isolated', '-ValidateOnly'])
+            self.assertEqual(iso_res.returncode, 0, iso_res.stdout + iso_res.stderr)
+            self.assertIn(f"Validated board '{board_name}'", iso_res.stdout)
+            self.assertIn('isolatedBuild=', iso_res.stdout)
+
         bad = invoke_ps(['-Board', 'invalid_board'])
         self.assertNotEqual(bad.returncode, 0)
+
+    def test_board_json_single_source_of_truth_and_rodak_paths(self):
+        required_keys = {
+            'board',
+            'vendor',
+            'chip',
+            'compiler',
+            'profile',
+            'headless',
+            'product_key',
+            'board_type',
+            'device_name',
+            'hardware_version',
+            'ota_mode',
+            'ota_target_slot',
+            'console',
+            'partition_file',
+            'sdkconfig_defaults',
+            'hal_requires',
+        }
+        boards_root = REPO_ROOT / 'components' / BOARD_COMPONENT / 'boards'
+        discovered = {}
+        for json_path in sorted(boards_root.glob('*/*/board.json')):
+            meta = json.loads(json_path.read_text(encoding='utf-8'))
+            self.assertTrue(required_keys.issubset(meta.keys()), f'{json_path}: missing keys')
+            board_name = meta['board']
+            discovered[board_name] = meta
+            board_info = yaml.safe_load((json_path.parent / 'board_info.yaml').read_text(encoding='utf-8'))
+            self.assertEqual(board_info['board'], board_name)
+            self.assertEqual(board_info['chip'], meta['chip'])
+            self.assertTrue((REPO_ROOT / meta['partition_file']).is_file())
+            self.assertTrue(meta['sdkconfig_defaults'])
+            for rel_default in meta['sdkconfig_defaults']:
+                self.assertTrue((REPO_ROOT / rel_default).is_file(), rel_default)
+            self.assertIn('esp_board_manager', meta['hal_requires'])
+        self.assertEqual(set(discovered.keys()), set(ALL_BOARDS))
+
+        if str(REPO_ROOT / 'tools') not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT / 'tools'))
+        rodak_paths = importlib.import_module('rodak_paths')
+        self.assertTrue(rodak_paths.THIRD_PARTY_CJSON_SOURCE.is_file())
+        self.assertEqual(
+            rodak_paths.resolve_source('third_party/cjson/cJSON.c').resolve(),
+            (REPO_ROOT / 'third_party' / 'cjson' / 'cJSON.c').resolve(),
+        )
+        self.assertEqual(set(rodak_paths.list_boards()), set(ALL_BOARDS))
+
+    def test_root_cmakelists_headless_excludes_and_isolated_lock(self):
+        cmake = shutil.which('cmake')
+        if cmake is None:
+            self.skipTest('需要 cmake 以脚本模式验证根 CMakeLists.txt 隔离锁与组件排除')
+
+        shutil.copyfile(REPO_ROOT / 'CMakeLists.txt', self.root / 'CMakeLists.txt')
+        shutil.copyfile(REPO_ROOT / 'sdkconfig.defaults', self.root / 'sdkconfig.defaults')
+        shutil.copyfile(REPO_ROOT / 'sdkconfig.defaults.headless', self.root / 'sdkconfig.defaults.headless')
+
+        fake_idf = self.root / 'fake_idf'
+        (fake_idf / 'tools' / 'cmake').mkdir(parents=True)
+        (fake_idf / 'tools' / 'cmake' / 'project.cmake').write_text(
+            r'''
+set(PROJECT_DIR "${CMAKE_CURRENT_LIST_DIR}")
+function(idf_build_set_property prop val)
+    file(APPEND "${REPORT}" "build_prop|${prop}|${val}\n")
+endfunction()
+macro(project name)
+    file(APPEND "${REPORT}" "exclude|${EXCLUDE_COMPONENTS}\n")
+    file(APPEND "${REPORT}" "lock_var|${DEPENDENCIES_LOCK}\n")
+endmacro()
+function(idf_build_get_property out_var prop)
+    if(prop STREQUAL "PYTHON")
+        set(${out_var} "python3" PARENT_SCOPE)
+    elseif(prop STREQUAL "BUILD_COMPONENTS")
+        set(${out_var} "espressif__mqtt;espressif__cjson" PARENT_SCOPE)
+    endif()
+endfunction()
+function(idf_component_get_property out_var comp prop)
+    set(${out_var} "${comp}_${prop}" PARENT_SCOPE)
+endfunction()
+function(target_compile_definitions target scope def)
+endfunction()
+''',
+            encoding='utf-8',
+        )
+        cmake_dir = self.root / 'cmake'
+        cmake_dir.mkdir(exist_ok=True)
+        (cmake_dir / 'mqtt_event_patch.cmake').write_text('\n', encoding='utf-8')
+        (cmake_dir / 'cjson_patch.cmake').write_text(
+            'function(rodak_apply_cjson_patch target dir root py)\n'
+            '    cmake_parse_arguments(PARSE_ARGV 4 arg "" "VENDORED;LOCK_FILE" "")\n'
+            '    file(APPEND "${REPORT}" "cjson_lock|${arg_LOCK_FILE}\n")\n'
+            'endfunction()\n',
+            encoding='utf-8',
+        )
+
+        build_dir = self.root / 'build' / 'rymcu_esp32s3_devkitc_1'
+        build_dir.mkdir(parents=True, exist_ok=True)
+        iso_lock = (build_dir / 'dependencies.lock').as_posix()
+        (build_dir / 'rodakos_selected_board.cmake').write_text(
+            'set(RODAKOS_BOARD "rymcu_esp32s3_devkitc_1" CACHE STRING "" FORCE)\n'
+            'set(IDF_TARGET "esp32s3" CACHE STRING "" FORCE)\n'
+            f'set(RODAKOS_DEPENDENCIES_LOCK "{iso_lock}" CACHE FILEPATH "" FORCE)\n',
+            encoding='utf-8',
+        )
+
+        runner = self.root / 'run_isolated_cmake.cmake'
+        runner.write_text(
+            'file(WRITE "${REPORT}" "")\n'
+            f'set(CMAKE_BINARY_DIR "{build_dir.as_posix()}")\n'
+            'include("${PROJECT_ROOT}/CMakeLists.txt")\n',
+            encoding='utf-8',
+        )
+        report = self.root / 'isolated_report.txt'
+        env = os.environ.copy()
+        env['IDF_PATH'] = fake_idf.as_posix()
+        result = subprocess.run(
+            [
+                cmake,
+                f'-DPROJECT_ROOT={self.root.as_posix()}',
+                f'-DREPORT={report.as_posix()}',
+                '-P',
+                str(runner),
+            ],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = report.read_text(encoding='utf-8').splitlines()
+        exclude_line = next(line for line in lines if line.startswith('exclude|'))
+        for comp in ('esp_peer', 'quirc', 'rodak_appearance', 'rodakos_fonts'):
+            self.assertIn(comp, exclude_line)
+        self.assertIn(f'lock_var|{iso_lock}', lines)
+        self.assertIn(f'build_prop|DEPENDENCIES_LOCK|{iso_lock}', lines)
+        self.assertIn(f'cjson_lock|{iso_lock}', lines)
 
 
 if __name__ == '__main__':

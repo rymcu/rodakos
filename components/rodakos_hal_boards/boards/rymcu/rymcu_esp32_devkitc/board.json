@@ -1,0 +1,24 @@
+{
+  "board": "rymcu_esp32_devkitc",
+  "vendor": "rymcu",
+  "chip": "esp32",
+  "compiler": "xtensa-esp32-elf-gcc",
+  "profile": "headless-aiot",
+  "headless": true,
+  "product_key": "rymcu-esp32-devkitc",
+  "board_type": "rymcu_esp32_devkitc",
+  "device_name": "RodakOS RYMCU ESP32-DevKitC",
+  "hardware_version": "rymcu_esp32_devkitc",
+  "ota_mode": "direct_ab",
+  "ota_target_slot": "ota_ab",
+  "console": "uart",
+  "partition_file": "partitions_4m_ab.csv",
+  "sdkconfig_defaults": [
+    "sdkconfig.defaults.headless",
+    "components/rodakos_hal_boards/boards/rymcu/rymcu_esp32_devkitc/sdkconfig.defaults.board"
+  ],
+  "hal_requires": [
+    "esp_board_manager",
+    "driver"
+  ]
+}

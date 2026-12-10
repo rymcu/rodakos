@@ -1,36 +1,28 @@
 ﻿[CmdletBinding()]
 param(
-    [string]$Board = "rymcu_bigsmart"
+    [string]$Board = "rymcu_bigsmart",
+    [string]$BuildDir = "",
+    [switch]$Isolated
 )
 
 # RodakOS - 冷启动构建脚本
 #
 # 功能: 清理构建目录、经 generate_board_config.ps1 生成板级配置，然后构建主应用
 
-$supportedBoards = [ordered]@{
-    "rymcu_bigsmart" = @{
-        Chip          = "esp32s3"
-        Compiler      = "xtensa-esp32s3-elf-gcc"
-        Headless      = $false
-        PartitionFile = "partitions_16m.csv"
-    }
-    "rymcu_esp32_devkitc" = @{
-        Chip          = "esp32"
-        Compiler      = "xtensa-esp32-elf-gcc"
-        Headless      = $true
-        PartitionFile = "partitions_4m_ab.csv"
-    }
-    "rymcu_esp32c3_devkitm_1" = @{
-        Chip          = "esp32c3"
-        Compiler      = "riscv32-esp-elf-gcc"
-        Headless      = $true
-        PartitionFile = "partitions_4m_ab.csv"
-    }
-    "rymcu_esp32s3_devkitc_1" = @{
-        Chip          = "esp32s3"
-        Compiler      = "xtensa-esp32s3-elf-gcc"
-        Headless      = $true
-        PartitionFile = "partitions_4m_ab.csv"
+$repoRoot = $PSScriptRoot
+$boardsRoot = Join-Path $repoRoot "components/rodakos_hal_boards/boards"
+$boardJsonFiles = Get-ChildItem -LiteralPath $boardsRoot -Filter "board.json" -Recurse -File |
+    Sort-Object FullName
+
+$supportedBoards = [ordered]@{}
+foreach ($jsonFile in $boardJsonFiles) {
+    $raw = Get-Content -LiteralPath $jsonFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+    $supportedBoards[$raw.board] = @{
+        Chip              = [string]$raw.chip
+        Compiler          = [string]$raw.compiler
+        Headless          = [bool]$raw.headless
+        PartitionFile     = [string]$raw.partition_file
+        SdkconfigDefaults = @($raw.sdkconfig_defaults | ForEach-Object { [string]$_ })
     }
 }
 
@@ -47,7 +39,6 @@ if (-not $env:IDF_PATH) {
 }
 
 $ErrorActionPreference = "Stop"
-$repoRoot = $PSScriptRoot
 $boardMeta = $supportedBoards[$Board]
 & (Join-Path $repoRoot "assert_idf6_environment.ps1")
 
@@ -55,8 +46,28 @@ if (-not (Get-Command $boardMeta.Compiler -ErrorAction SilentlyContinue)) {
     throw "未检测到目标芯片 $($boardMeta.Chip) 所需的编译器 $($boardMeta.Compiler)，请检查 ESP-IDF 工具链激活状态"
 }
 
+$isIsolated = $Isolated -or (-not [string]::IsNullOrWhiteSpace($BuildDir))
+if ($isIsolated) {
+    $targetBuildRel = if ([string]::IsNullOrWhiteSpace($BuildDir)) { "build/$Board" } else { $BuildDir }
+    if ([System.IO.Path]::IsPathRooted($targetBuildRel)) {
+        $resolvedBuildDir = $targetBuildRel
+    } else {
+        $resolvedBuildDir = Join-Path $repoRoot $targetBuildRel
+    }
+    $sdkconfigPath = Join-Path $resolvedBuildDir "sdkconfig"
+    $lockPath = Join-Path $resolvedBuildDir "dependencies.lock"
+} else {
+    $resolvedBuildDir = Join-Path $repoRoot "build"
+    $sdkconfigPath = Join-Path $repoRoot "sdkconfig"
+    $lockPath = $null
+}
+
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "RodakOS 自动化构建脚本 ($Board / $($boardMeta.Chip))" -ForegroundColor Cyan
+if ($isIsolated) {
+    Write-Host "RodakOS 自动化构建脚本 ($Board / $($boardMeta.Chip) / 隔离目录: $resolvedBuildDir)" -ForegroundColor Cyan
+} else {
+    Write-Host "RodakOS 自动化构建脚本 ($Board / $($boardMeta.Chip))" -ForegroundColor Cyan
+}
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -64,12 +75,7 @@ Push-Location $repoRoot
 try {
     # 1. 检查必要文件
     Write-Host "[1/5] 检查必要文件..." -ForegroundColor Yellow
-    $requiredFiles = @($boardMeta.PartitionFile)
-    if ($boardMeta.Headless) {
-        $requiredFiles += "sdkconfig.defaults.headless"
-    } else {
-        $requiredFiles += "sdkconfig.defaults"
-    }
+    $requiredFiles = @($boardMeta.PartitionFile) + $boardMeta.SdkconfigDefaults
     foreach ($reqFile in $requiredFiles) {
         if (-not (Test-Path -LiteralPath (Join-Path $repoRoot $reqFile))) {
             Write-Host "  ❌ 缺少 $reqFile" -ForegroundColor Red
@@ -80,21 +86,26 @@ try {
 
     # 2. 清理旧构建目录
     Write-Host "[2/5] 清理旧构建目录..." -ForegroundColor Yellow
-    if (Test-Path -LiteralPath "build") {
-        Remove-Item -Recurse -Force -LiteralPath "build"
+    if (Test-Path -LiteralPath $resolvedBuildDir) {
+        Remove-Item -Recurse -Force -LiteralPath $resolvedBuildDir
     }
-    Write-Host "  ✅ 旧构建目录已清理" -ForegroundColor Green
+    Write-Host "  ✅ 旧构建目录已清理 ($resolvedBuildDir)" -ForegroundColor Green
 
     # 3. 生成板级配置并重新配置
     Write-Host "[3/5] 生成板级配置并重新配置 ($Board)..." -ForegroundColor Yellow
-    & (Join-Path $repoRoot "generate_board_config.ps1") -Board $Board
+    $genArgs = @{ Board = $Board }
+    if ($isIsolated) {
+        $genArgs["BuildDir"] = $resolvedBuildDir
+        $genArgs["Isolated"] = $true
+    }
+    & (Join-Path $repoRoot "generate_board_config.ps1") @genArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Write-Host "  ✅ 板级配置生成完成" -ForegroundColor Green
 
     # 4. 验证生成配置
     Write-Host "[4/5] 验证生成配置..." -ForegroundColor Yellow
     $generatedCmake = Join-Path $repoRoot "components/gen_bmgr_codes/CMakeLists.txt"
-    $selectedBoardCmake = Join-Path $repoRoot "build/rodakos_selected_board.cmake"
+    $selectedBoardCmake = Join-Path $resolvedBuildDir "rodakos_selected_board.cmake"
     if (-not (Test-Path -LiteralPath $generatedCmake) -or
         -not (Test-Path -LiteralPath $selectedBoardCmake)) {
         Write-Host "  ❌ 缺少 Board Manager 生成组件或板型选择记录" -ForegroundColor Red
@@ -104,7 +115,13 @@ try {
 
     # 5. 构建项目
     Write-Host "[5/5] 构建项目 ($Board)..." -ForegroundColor Yellow
-    & idf.py build
+    if ($isIsolated) {
+        $sdkconfigPosix = $sdkconfigPath.Replace('\', '/')
+        $lockPosix = $lockPath.Replace('\', '/')
+        & idf.py -B $resolvedBuildDir -D "SDKCONFIG=$sdkconfigPosix" -D "RODAKOS_DEPENDENCIES_LOCK=$lockPosix" build
+    } else {
+        & idf.py build
+    }
     if ($LASTEXITCODE -ne 0) {
         Write-Host "  ❌ 构建失败" -ForegroundColor Red
         exit 1
@@ -114,15 +131,16 @@ try {
     Pop-Location
 }
 
+$binDisplay = Join-Path $resolvedBuildDir "rodakos.bin"
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Cyan
 if (-not $boardMeta.Headless) {
     Write-Host "构建完成！首次迁移请生成并烧录 merged 镜像：" -ForegroundColor Cyan
     Write-Host "  .\build_ota_bundle.ps1" -ForegroundColor White
     Write-Host "  .\flash_and_test.ps1 -Port COM3 -Erase" -ForegroundColor White
-    Write-Host "日常 Rodak OTA 仅上传 build\rodakos.bin。" -ForegroundColor Cyan
+    Write-Host "日常 Rodak OTA 仅上传 $binDisplay。" -ForegroundColor Cyan
 } else {
     Write-Host "构建完成 ($Board / $($boardMeta.Chip)，4MB Direct A/B 分区)！" -ForegroundColor Cyan
-    Write-Host "日常 Direct A/B OTA 仅上传 build\rodakos.bin。" -ForegroundColor Cyan
+    Write-Host "日常 Direct A/B OTA 仅上传 $binDisplay。" -ForegroundColor Cyan
 }
 Write-Host "========================================" -ForegroundColor Cyan

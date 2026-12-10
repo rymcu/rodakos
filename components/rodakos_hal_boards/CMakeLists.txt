@@ -22,33 +22,32 @@ else()
     set(rodakos_board "rymcu_bigsmart")
 endif()
 
-if(rodakos_board STREQUAL "rymcu_bigsmart")
-    set(board_dir "boards/rymcu/rymcu_bigsmart")
-    set(board_requires
-        esp_board_manager
-        esp_io_expander_pca9557
-        esp_lcd
-        esp_lcd_touch_gt911
-    )
-elseif(rodakos_board STREQUAL "rymcu_esp32_devkitc")
-    set(board_dir "boards/rymcu/rymcu_esp32_devkitc")
-    set(board_requires
-        esp_board_manager
-        driver
-    )
-elseif(rodakos_board STREQUAL "rymcu_esp32c3_devkitm_1")
-    set(board_dir "boards/rymcu/rymcu_esp32c3_devkitm_1")
-    set(board_requires
-        esp_board_manager
-        driver
-    )
-elseif(rodakos_board STREQUAL "rymcu_esp32s3_devkitc_1")
-    set(board_dir "boards/rymcu/rymcu_esp32s3_devkitc_1")
-    set(board_requires
-        esp_board_manager
-        driver
-    )
-else()
+file(GLOB rodakos_board_json_files
+    "${CMAKE_CURRENT_LIST_DIR}/boards/*/*/board.json"
+)
+set(rodakos_board_found OFF)
+set(board_dir "")
+set(board_requires "")
+foreach(rodakos_board_json IN LISTS rodakos_board_json_files)
+    file(READ "${rodakos_board_json}" rodakos_board_json_text)
+    string(JSON candidate_board GET "${rodakos_board_json_text}" "board")
+    if(candidate_board STREQUAL rodakos_board)
+        get_filename_component(rodakos_board_abs_dir "${rodakos_board_json}" DIRECTORY)
+        file(RELATIVE_PATH board_dir "${CMAKE_CURRENT_LIST_DIR}" "${rodakos_board_abs_dir}")
+        string(JSON req_count LENGTH "${rodakos_board_json_text}" "hal_requires")
+        if(req_count GREATER 0)
+            math(EXPR last_req "${req_count} - 1")
+            foreach(req_idx RANGE 0 ${last_req})
+                string(JSON req_item GET "${rodakos_board_json_text}" "hal_requires" ${req_idx})
+                list(APPEND board_requires "${req_item}")
+            endforeach()
+        endif()
+        set(rodakos_board_found ON)
+        break()
+    endif()
+endforeach()
+
+if(NOT rodakos_board_found)
     message(FATAL_ERROR "Unsupported RODAKOS_BOARD '${rodakos_board}'")
 endif()
 

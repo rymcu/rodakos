@@ -8,11 +8,16 @@ set(ws_patch_dir "${CMAKE_CURRENT_LIST_DIR}/../patches/esp_websocket_client/1.8.
 set(ws_original_source "${ws_component_dir}/esp_websocket_client.c")
 set(ws_generated_dir "${CMAKE_BINARY_DIR}/rodak_patches/esp_websocket_client")
 set(ws_generated_source "${ws_generated_dir}/esp_websocket_client.c")
+if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL "")
+    set(ws_lock_file "${RODAKOS_DEPENDENCIES_LOCK}")
+else()
+    set(ws_lock_file "${PROJECT_DIR}/dependencies.lock")
+endif()
 set(ws_patch_inputs
     "${ws_patch_script}"
     "${ws_patch_dir}/provenance.json"
     "${ws_patch_dir}/reject_redirect.c"
-    "${PROJECT_DIR}/dependencies.lock"
+    "${ws_lock_file}"
     "${PROJECT_DIR}/main/idf_component.yml"
     "${ws_component_dir}/idf_component.yml"
     "${ws_component_dir}/.component_hash"
@@ -28,7 +33,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${ws_patch_inputs
 set(ws_patch_command
     "${ws_patch_python}" "${ws_patch_script}"
     --component-dir "${ws_component_dir}"
-    --lock-file "${PROJECT_DIR}/dependencies.lock"
+    --lock-file "${ws_lock_file}"
     --project-manifest "${PROJECT_DIR}/main/idf_component.yml"
     --idf-path "${ws_patch_idf_path}"
     --output-dir "${ws_generated_dir}"

@@ -1,0 +1,24 @@
+{
+  "board": "rymcu_esp32c3_devkitm_1",
+  "vendor": "rymcu",
+  "chip": "esp32c3",
+  "compiler": "riscv32-esp-elf-gcc",
+  "profile": "headless-aiot",
+  "headless": true,
+  "product_key": "rymcu-esp32c3-devkitm-1",
+  "board_type": "rymcu_esp32c3_devkitm_1",
+  "device_name": "RodakOS RYMCU ESP32-C3-DevKitM-1",
+  "hardware_version": "rymcu_esp32c3_devkitm_1",
+  "ota_mode": "direct_ab",
+  "ota_target_slot": "ota_ab",
+  "console": "dual_uart_usb_jtag",
+  "partition_file": "partitions_4m_ab.csv",
+  "sdkconfig_defaults": [
+    "sdkconfig.defaults.headless",
+    "components/rodakos_hal_boards/boards/rymcu/rymcu_esp32c3_devkitm_1/sdkconfig.defaults.board"
+  ],
+  "hal_requires": [
+    "esp_board_manager",
+    "driver"
+  ]
+}

@@ -35,9 +35,43 @@ else()
     set(rodakos_board "rymcu_bigsmart")
 endif()
 
-if(rodakos_board STREQUAL "rymcu_esp32_devkitc" OR
-   rodakos_board STREQUAL "rymcu_esp32c3_devkitm_1" OR
-   rodakos_board STREQUAL "rymcu_esp32s3_devkitc_1")
+file(GLOB rodakos_board_json_files
+    "${CMAKE_CURRENT_LIST_DIR}/../components/rodakos_hal_boards/boards/*/*/board.json"
+)
+set(rodakos_board_found OFF)
+set(rodakos_board_is_headless OFF)
+set(rodakos_board_chip "")
+set(rodakos_board_ota_mode "")
+set(rodakos_board_ota_target_slot "")
+set(rodakos_board_console "")
+set(rodakos_board_product_key "")
+set(rodakos_board_type "")
+set(rodakos_board_device_name "")
+set(rodakos_board_hw_version "")
+
+foreach(rodakos_board_json IN LISTS rodakos_board_json_files)
+    file(READ "${rodakos_board_json}" rodakos_board_json_text)
+    string(JSON candidate_board GET "${rodakos_board_json_text}" "board")
+    if(candidate_board STREQUAL rodakos_board)
+        string(JSON rodakos_board_is_headless GET "${rodakos_board_json_text}" "headless")
+        string(JSON rodakos_board_chip GET "${rodakos_board_json_text}" "chip")
+        string(JSON rodakos_board_ota_mode GET "${rodakos_board_json_text}" "ota_mode")
+        string(JSON rodakos_board_ota_target_slot GET "${rodakos_board_json_text}" "ota_target_slot")
+        string(JSON rodakos_board_console GET "${rodakos_board_json_text}" "console")
+        string(JSON rodakos_board_product_key GET "${rodakos_board_json_text}" "product_key")
+        string(JSON rodakos_board_type GET "${rodakos_board_json_text}" "board_type")
+        string(JSON rodakos_board_device_name GET "${rodakos_board_json_text}" "device_name")
+        string(JSON rodakos_board_hw_version GET "${rodakos_board_json_text}" "hardware_version")
+        set(rodakos_board_found ON)
+        break()
+    endif()
+endforeach()
+
+if(NOT rodakos_board_found)
+    message(FATAL_ERROR "Unsupported RODAKOS_BOARD '${rodakos_board}'")
+endif()
+
+if(rodakos_board_is_headless)
     set(HEADLESS_SOURCES
         "main.cc"
         "headless_runtime.cc"
@@ -113,7 +147,7 @@ if(rodakos_board STREQUAL "rymcu_esp32_devkitc" OR
         cjson
         button
     )
-    if(NOT IDF_TARGET STREQUAL "esp32" AND NOT rodakos_board STREQUAL "rymcu_esp32_devkitc")
+    if(NOT IDF_TARGET STREQUAL "esp32" AND NOT rodakos_board_chip STREQUAL "esp32" AND NOT rodakos_board_console STREQUAL "uart")
         list(APPEND HEADLESS_REQUIRES esp_driver_usb_serial_jtag)
     endif()
 
@@ -123,19 +157,27 @@ if(rodakos_board STREQUAL "rymcu_esp32_devkitc" OR
         REQUIRES ${HEADLESS_REQUIRES}
     )
 
+    set(rodakos_ota_direct_ab 0)
+    if(rodakos_board_ota_mode STREQUAL "direct_ab")
+        set(rodakos_ota_direct_ab 1)
+    endif()
+
     target_compile_definitions(${COMPONENT_LIB} PRIVATE
         RODAKOS_HEADLESS=1
-        RODAKOS_OTA_DIRECT_AB=1
+        RODAKOS_OTA_DIRECT_AB=${rodakos_ota_direct_ab}
         RODAKOS_BOARD_NAME="${rodakos_board}"
+        RODAKOS_PRODUCT_KEY="${rodakos_board_product_key}"
+        RODAKOS_BOARD_TYPE="${rodakos_board_type}"
+        RODAKOS_DEVICE_DISPLAY_NAME="${rodakos_board_device_name}"
+        RODAKOS_HARDWARE_VERSION="${rodakos_board_hw_version}"
+        RODAKOS_OTA_TARGET_SLOT="${rodakos_board_ota_target_slot}"
     )
-    if(rodakos_board STREQUAL "rymcu_esp32_devkitc")
+    if(rodakos_board_console STREQUAL "uart")
         target_compile_definitions(${COMPONENT_LIB} PRIVATE RODAKOS_CONSOLE_UART=1)
-    else()
+    elseif(rodakos_board_console STREQUAL "dual_uart_usb_jtag")
         target_compile_definitions(${COMPONENT_LIB} PRIVATE RODAKOS_CONSOLE_DUAL_UART_USB_JTAG=1)
     endif()
     return()
-elseif(NOT rodakos_board STREQUAL "rymcu_bigsmart")
-    message(FATAL_ERROR "Unsupported RODAKOS_BOARD '${rodakos_board}'")
 endif()
 
 set(SOURCES

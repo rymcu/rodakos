@@ -1,0 +1,25 @@
+{
+  "board": "rymcu_bigsmart",
+  "vendor": "rymcu",
+  "chip": "esp32s3",
+  "compiler": "xtensa-esp32s3-elf-gcc",
+  "profile": "phone-os",
+  "headless": false,
+  "product_key": "rymcu-bigsmart",
+  "board_type": "rymcu_bigsmart",
+  "device_name": "RodakOS RYMCU BigSmart",
+  "hardware_version": "rymcu_bigsmart",
+  "ota_mode": "sd_recovery",
+  "ota_target_slot": "ota_0",
+  "console": "usb_serial_jtag",
+  "partition_file": "partitions_16m.csv",
+  "sdkconfig_defaults": [
+    "sdkconfig.defaults"
+  ],
+  "hal_requires": [
+    "esp_board_manager",
+    "esp_io_expander_pca9557",
+    "esp_lcd",
+    "esp_lcd_touch_gt911"
+  ]
+}
