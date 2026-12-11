@@ -87,8 +87,6 @@ endif()
 
 set(SOURCES
     "main.cc"
-    "phone_os/webrtc_camera_service.cc"
-    "phone_os/webrtc_display_service.cc"
     "apps/built_in_apps.cc"
     "apps/home/home_layout_model.cc"
     "apps/home/home_layout_codec.cc"
@@ -170,7 +168,7 @@ idf_component_register(
         esp_driver_uart
         esp_driver_usb_serial_jtag
         espressif__esp_websocket_client
-        esp_peer
+        rodakos_rtc
         espressif__esp_codec_dev
         espressif__esp-sr
         78__esp-opus
