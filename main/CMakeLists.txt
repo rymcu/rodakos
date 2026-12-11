@@ -87,7 +87,6 @@ endif()
 
 set(SOURCES
     "main.cc"
-    "usb_msc_mode.cc"
     "rodakos_adapters/audio_codec_input.cc"
     "rodakos_adapters/audio_codec_output.cc"
     "rodakos_adapters/backlight_adapter.cc"
@@ -262,7 +261,7 @@ idf_component_register(
         spi_flash
         fatfs
         sdmmc
-        esp_tinyusb
+        rodakos_usb_msc
         esp_new_jpeg
         rodakos_fonts
         quirc
