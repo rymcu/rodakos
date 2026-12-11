@@ -3,15 +3,6 @@ dependencies:
 
 
 
-  # Audio codec playback through Board Manager audio_dac
-  espressif/esp_codec_dev:
-    version: "1.5.7"
-    rules:
-      - if: "target == esp32s3"
-  chmorgan/esp-libhelix-mp3:
-    version: "1.0.3"
-    rules:
-      - if: "target == esp32s3"
 
   # Voice cloud websocket transport
   espressif/esp_websocket_client:

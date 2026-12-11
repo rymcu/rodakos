@@ -87,14 +87,7 @@ endif()
 
 set(SOURCES
     "main.cc"
-    "rodakos_adapters/audio_codec_input.cc"
-    "rodakos_adapters/audio_codec_output.cc"
     "rodakos_adapters/camera_device.cc"
-    "phone_os/audio_focus_service.cc"
-    "phone_os/audio_output_service.cc"
-    "phone_os/audio_service.cc"
-    "phone_os/music_player_service.cc"
-    "phone_os/recording_service.cc"
     "phone_os/camera_service.cc"
     "phone_os/camera_signal_diagnostics.cc"
     "phone_os/camera-teardown-diagnostics.cc"
@@ -195,6 +188,7 @@ idf_component_register(
         rodakos_cloud
         rodakos_storage
         rodakos_ui
+        rodakos_audio
         lvgl
         esp_lvgl_port
         nvs_flash
