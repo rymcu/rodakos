@@ -23,8 +23,8 @@ import sys
 import tarfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-COMPONENT = ROOT / "components" / "rodakos_fonts"
+from rodak_paths import REPO_ROOT as ROOT, resolve_component_dir
+COMPONENT = resolve_component_dir("rodakos_fonts")
 LV_FONT_CONV = "lv_font_conv@1.5.3"
 
 sys.path.insert(0, str(ROOT / "tools" / "icon_preview"))

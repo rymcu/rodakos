@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 project(rodakos_server_trust_nvs_storage_tests LANGUAGES C CXX)
 enable_testing()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
+rodak_resolve_source(_rodak_src_1_server_trust "main/phone_os/server_trust.cc")
+rodak_resolve_source(_rodak_src_2_server_trust_route "main/phone_os/server_trust_route.cc")
+rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
 find_library(MBEDX509_LIBRARY mbedx509 REQUIRED)
@@ -27,14 +31,14 @@ set(nvs "${RODAKOS_IDF_PATH}/components/nvs_flash")
 add_executable(server_trust_nvs_storage_tests
     ../app_model/test_main.cc storage_test.cc
     ../../third_party/cjson/cJSON.c
-    "${RODAKOS_ROOT}/main/phone_os/server_trust.cc"
-    "${RODAKOS_ROOT}/main/phone_os/server_trust_route.cc"
+    "${_rodak_src_1_server_trust}"
+    "${_rodak_src_2_server_trust_route}"
     "${nvs}/src/nvs_storage.cpp" "${nvs}/src/nvs_page.cpp"
     "${nvs}/src/nvs_pagemanager.cpp" "${nvs}/src/nvs_types.cpp"
     "${nvs}/src/nvs_item_hash_list.cpp"
     "${RODAKOS_IDF_PATH}/components/esp_rom/linux/esp_rom_crc.c")
 target_include_directories(server_trust_nvs_storage_tests BEFORE PRIVATE
-    fakes ../app_model ../../third_party/cjson "${RODAKOS_ROOT}/main"
+    fakes ../app_model ../../third_party/cjson ${_rodak_inc_MAIN}
     "${nvs}/src" "${nvs}/include" "${nvs}/private_include"
     "${RODAKOS_IDF_PATH}/components/esp_common/include"
     "${RODAKOS_IDF_PATH}/components/esp_rom/include")

@@ -3,6 +3,12 @@
 import argparse
 import importlib
 from pathlib import Path
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_manifest_for_dependency  # noqa: E402
+
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,7 +43,7 @@ def main() -> None:
     parser.add_argument("--output-dir", required=True, type=Path)
     args = parser.parse_args()
     component = ROOT / "managed_components/espressif__esp_websocket_client"
-    prepare(component, ROOT / "dependencies.lock", ROOT / "main/idf_component.yml",
+    prepare(component, ROOT / "dependencies.lock", resolve_manifest_for_dependency("espressif/esp_websocket_client", ROOT),
             args.idf_path, args.output_dir)
     original = read_lf(component / "esp_websocket_client.c").decode()
     patched = read_lf(args.output_dir / "esp_websocket_client.c").decode()

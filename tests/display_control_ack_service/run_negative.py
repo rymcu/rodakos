@@ -6,12 +6,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 import re
 import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "main/phone_os/webrtc_display_service.cc"
+SOURCE = resolve_source("phone_os/webrtc_display_service.cc", ROOT)
 TEST_DIRECTORY = ROOT / "tests/display_control_ack_service"
 TEST_SOURCE = "tests/display_control_ack_service/display_control_ack_service_test.cc"
 # These variants restore the 984947e close inside Start's outer service lock. Under TSan that

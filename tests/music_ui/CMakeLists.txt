@@ -1,6 +1,19 @@
 cmake_minimum_required(VERSION 3.20)
 project(rodakos_music_ui_tests LANGUAGES C CXX)
 enable_testing()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
+rodak_resolve_source(_rodak_src_1_music_app "main/apps/music/music_app.cc")
+rodak_resolve_source(_rodak_src_2_music_player_service "main/phone_os/music_player_service.cc")
+rodak_resolve_source(_rodak_src_3_audio_service "main/phone_os/audio_service.cc")
+rodak_resolve_source(_rodak_src_4_audio_output_service "main/phone_os/audio_output_service.cc")
+rodak_resolve_source(_rodak_src_5_audio_codec_output "main/rodakos_adapters/audio_codec_output.cc")
+rodak_resolve_source(_rodak_src_6_phone_app_registry "main/phone_os/phone_app_registry.cc")
+rodak_resolve_source(_rodak_src_7_phone_ui "main/phone_ui/phone_ui.cc")
+rodak_resolve_source(_rodak_src_8_phone_components "main/phone_ui/phone_components.cc")
+rodak_resolve_source(_rodak_src_9_phone_theme "main/phone_ui/phone_theme.cc")
+rodak_resolve_source(_rodak_src_10_rodakos_theme "main/phone_ui/rodakos_theme.cc")
+rodak_resolve_include_dirs(_rodak_inc_FONTS FONTS)
+rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,24 +29,24 @@ add_executable(rodakos_music_ui_tests
     music_ui_test.cc
     "${RODAKOS_ROOT}/tests/home_ui/test_main.cc"
     "${RODAKOS_ROOT}/tests/home_ui/fakes/test_fonts.cc"
-    "${RODAKOS_ROOT}/main/apps/music/music_app.cc"
-    "${RODAKOS_ROOT}/main/phone_os/music_player_service.cc"
-    "${RODAKOS_ROOT}/main/phone_os/audio_service.cc"
-    "${RODAKOS_ROOT}/main/phone_os/audio_output_service.cc"
-    "${RODAKOS_ROOT}/main/rodakos_adapters/audio_codec_output.cc"
-    "${RODAKOS_ROOT}/main/phone_os/phone_app_registry.cc"
-    "${RODAKOS_ROOT}/main/phone_ui/phone_ui.cc"
-    "${RODAKOS_ROOT}/main/phone_ui/phone_components.cc"
-    "${RODAKOS_ROOT}/main/phone_ui/phone_theme.cc"
-    "${RODAKOS_ROOT}/main/phone_ui/rodakos_theme.cc"
+    "${_rodak_src_1_music_app}"
+    "${_rodak_src_2_music_player_service}"
+    "${_rodak_src_3_audio_service}"
+    "${_rodak_src_4_audio_output_service}"
+    "${_rodak_src_5_audio_codec_output}"
+    "${_rodak_src_6_phone_app_registry}"
+    "${_rodak_src_7_phone_ui}"
+    "${_rodak_src_8_phone_components}"
+    "${_rodak_src_9_phone_theme}"
+    "${_rodak_src_10_rodakos_theme}"
 )
 target_include_directories(rodakos_music_ui_tests BEFORE PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/fakes"
     "${RODAKOS_ROOT}/tests/home_ui/fakes"
     "${RODAKOS_ROOT}/tests/home_ui"
-    "${RODAKOS_ROOT}/main"
+    ${_rodak_inc_MAIN}
     "${RODAKOS_ROOT}/tests/app_model/fakes"
-    "${RODAKOS_ROOT}/components/rodakos_fonts/include"
+    ${_rodak_inc_FONTS}
 )
 find_package(Threads REQUIRED)
 target_link_libraries(rodakos_music_ui_tests PRIVATE lvgl Threads::Threads m)

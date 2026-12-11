@@ -5,8 +5,14 @@ import json
 import subprocess
 from pathlib import Path
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / 'main/phone_os/light_service.cc'
+SOURCE = resolve_source('phone_os/light_service.cc', ROOT)
 SUITE = ROOT / 'tests/light_service'
 # LF digest of the last LightService that used std::recursive_mutex with public re-entry
 # (git show 0a8a096d27c76f59970ffb716db92523eaaebcaa:main/phone_os/light_service.cc).

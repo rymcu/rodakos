@@ -6,6 +6,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 CASES = [
     ('publish_handshake', 'publication',
@@ -46,7 +52,7 @@ def main():
     parser.add_argument('--idf-path', required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    source_path = ROOT / 'main/phone_os/task-retirement.cc'
+    source_path = resolve_source('phone_os/task-retirement.cc', ROOT)
     source = source_path.read_text()
     args.output.mkdir(parents=True, exist_ok=True)
     reports = []

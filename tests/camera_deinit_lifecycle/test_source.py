@@ -12,13 +12,19 @@ import unittest
 from pathlib import Path
 
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "components/esp_board_manager/devices/dev_camera/dev_camera_sub_dvp.c"
-CAMERA_DEVICE_HEADER = ROOT / "main/rodakos_adapters/camera_device.h"
-CAMERA_DEVICE_SOURCE = ROOT / "main/rodakos_adapters/camera_device.cc"
+CAMERA_DEVICE_HEADER = resolve_source("rodakos_adapters/camera_device.h", ROOT)
+CAMERA_DEVICE_SOURCE = resolve_source("rodakos_adapters/camera_device.cc", ROOT)
 CAMERA_CAPTURE_FAKE_HEADER = ROOT / "tests/camera_capture/fakes/rodakos_adapters/camera_device.h"
-CAMERA_SERVICE_SOURCE = ROOT / "main/phone_os/camera_service.cc"
-CAMERA_APP_SOURCE = ROOT / "main/apps/camera/camera_app.cc"
+CAMERA_SERVICE_SOURCE = resolve_source("phone_os/camera_service.cc", ROOT)
+CAMERA_APP_SOURCE = resolve_source("apps/camera/camera_app.cc", ROOT)
 
 
 def function_body(source: str, name: str) -> str:

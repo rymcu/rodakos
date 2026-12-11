@@ -11,6 +11,13 @@ set(codec_original_i2s_source "${codec_component_dir}/platform/audio_codec_data_
 set(codec_generated_i2s_source "${CMAKE_BINARY_DIR}/rodak_patches/esp_codec_dev/platform/audio_codec_data_i2s.c")
 set(codec_original_es7210_source "${codec_component_dir}/device/es7210/es7210.c")
 set(codec_generated_es7210_source "${CMAKE_BINARY_DIR}/rodak_patches/esp_codec_dev/device/es7210/es7210.c")
+if(DEFINED RODAKOS_CODEC_PROJECT_MANIFEST AND NOT RODAKOS_CODEC_PROJECT_MANIFEST STREQUAL "")
+    set(codec_project_manifest "${RODAKOS_CODEC_PROJECT_MANIFEST}")
+elseif(EXISTS "${PROJECT_DIR}/rodakos_modules/rodakos_audio/idf_component.yml")
+    set(codec_project_manifest "${PROJECT_DIR}/rodakos_modules/rodakos_audio/idf_component.yml")
+else()
+    set(codec_project_manifest "${PROJECT_DIR}/main/idf_component.yml")
+endif()
 set(codec_patch_inputs
     "${codec_patch_script}"
     "${codec_patch_dir}/provenance.json"
@@ -20,7 +27,7 @@ set(codec_patch_inputs
     "${codec_patch_dir}/set_fs.c"
     "${codec_patch_dir}/i2s_format_fault.c"
     "${PROJECT_DIR}/dependencies.lock"
-    "${PROJECT_DIR}/main/idf_component.yml"
+    "${codec_project_manifest}"
     "${codec_component_dir}/idf_component.yml"
     "${codec_component_dir}/.component_hash"
     "${codec_original_source}"
@@ -33,7 +40,7 @@ set(codec_patch_command
     "${codec_patch_python}" "${codec_patch_script}"
     --component-dir "${codec_component_dir}"
     --lock-file "${PROJECT_DIR}/dependencies.lock"
-    --project-manifest "${PROJECT_DIR}/main/idf_component.yml"
+    --project-manifest "${codec_project_manifest}"
     --output "${codec_generated_source}"
 )
 execute_process(

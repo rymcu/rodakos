@@ -3,6 +3,12 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 import subprocess
 
 
@@ -25,7 +31,7 @@ def main():
     includes.mkdir(parents=True)
     for name in ['voice_audio_frontend.h', 'voice_afe_observation.h']:
         original = subprocess.run(['git', '-C', str(root), 'show', 'd852d9fdb6b16a0a34a49eb7555ddd5a9b944396:main/phone_os/' + name], capture_output=True, check=True).stdout
-        assert original.replace(b'\r\n', b'\n') == (root / 'main/phone_os' / name).read_bytes().replace(b'\r\n', b'\n')
+        assert original.replace(b'\r\n', b'\n') == resolve_source(f'phone_os/{name}', root).read_bytes().replace(b'\r\n', b'\n')
         (includes / name).write_bytes(original)
     build = args.output / 'build'
     commands = [

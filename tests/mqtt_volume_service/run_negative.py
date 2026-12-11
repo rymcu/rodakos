@@ -5,11 +5,17 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "main/phone_os/unified_mqtt_service.cc"
+SOURCE = resolve_source("phone_os/unified_mqtt_service.cc", ROOT)
 
 
 def main():

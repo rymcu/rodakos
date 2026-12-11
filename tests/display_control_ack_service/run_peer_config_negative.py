@@ -5,6 +5,12 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 import re
 import subprocess
 
@@ -22,7 +28,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     results = []
     for kind in ("camera", "display"):
-        source_path = ROOT / "main/phone_os" / f"webrtc_{kind}_service.cc"
+        source_path = resolve_source(f"phone_os/webrtc_{kind}_service.cc", ROOT)
         original_bytes = source_path.read_bytes()
         source = original_bytes.decode().replace("\r\n", "\n")
         variants = [

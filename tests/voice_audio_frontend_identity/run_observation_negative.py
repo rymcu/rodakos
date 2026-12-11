@@ -6,6 +6,12 @@ import subprocess
 from pathlib import Path
 
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--idf-path', required=True)
@@ -13,9 +19,9 @@ def main():
     args = parser.parse_args()
     suite = Path(__file__).resolve().parent
     root = suite.parents[1]
-    source = (root / 'main/phone_os/voice_audio_frontend.cc').read_text()
-    header = (root / 'main/phone_os/voice_audio_frontend.h').read_text()
-    diagnostic = (root / 'main/phone_os/voice_afe_observation.h').read_text()
+    source = resolve_source('phone_os/voice_audio_frontend.cc', root).read_text()
+    header = resolve_source('phone_os/voice_audio_frontend.h', root).read_text()
+    diagnostic = resolve_source('phone_os/voice_afe_observation.h', root).read_text()
     return_marker = '''                    const int64_t api_return_us = esp_timer_get_time();
 #if defined(RODAKOS_RELEASE_TESTS)
                     VoiceFeedProgressSnapshot feed_progress;

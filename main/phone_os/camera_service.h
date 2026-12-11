@@ -14,7 +14,7 @@
 
 #include "rodakos_adapters/camera_device.h"
 #include "phone_os/camera_signal_diagnostics.h"
-#include "task-retirement.h"
+#include "phone_os/task-retirement.h"
 
 namespace rodakos {
 

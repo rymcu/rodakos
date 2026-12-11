@@ -8,9 +8,44 @@ set(MQTT "${CMAKE_CURRENT_SOURCE_DIR}/../mqtt_volume_service")
 set(TRUST "${CMAKE_CURRENT_SOURCE_DIR}/../server_trust")
 set(APP_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../app_model")
 include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/rodak_sources.cmake")
-set(MAIN "${RODAK_MAIN_DIR}")
-set(RODAK_MQTT_SOURCE_ROOT "${MAIN}" CACHE PATH "Complete MQTT source/header snapshot root")
-set(RODAK_CLOUD_SOURCE "${MAIN}/phone_os/device_cloud_config.cc" CACHE FILEPATH
+
+rodak_resolve_source(_default_unified_mqtt_cc "phone_os/unified_mqtt_service.cc")
+get_filename_component(_default_mqtt_phone_os "${_default_unified_mqtt_cc}" DIRECTORY)
+get_filename_component(_default_mqtt_root "${_default_mqtt_phone_os}" DIRECTORY)
+rodak_resolve_source(_default_cloud_cc "phone_os/device_cloud_config.cc")
+rodak_resolve_source(_default_cloud_hdr "phone_os/device_cloud_config.h")
+rodak_resolve_sources(_cloud_extra_sources
+    "phone_os/device_cloud_http.cc"
+    "phone_os/device_cloud_json.cc"
+    "phone_os/device_cloud_nvs.cc"
+    "phone_os/device_cloud_transactions.cc"
+    "phone_os/server_trust.cc"
+    "phone_os/server_trust_route.cc"
+    "phone_os/server_trust_transport.cc"
+    "phone_os/server_trust_discovery.cc"
+    "phone_os/device_pairing_protocol.cc"
+    "phone_os/serial_provisioning_protocol.cc"
+    "phone_os/serial_provisioning_binding.cc"
+    "phone_os/mqtt_command_ledger.cc"
+    "phone_os/mqtt_volume_effect.cc"
+    "phone_os/mqtt_light_effect.cc"
+    "phone_os/light_service.cc"
+    "rodakos_adapters/board_device_adapter.cc"
+    "phone_os/audio_output_service.cc"
+    "phone_os/realtime_voice_contract.cc"
+    "phone_os/voice_identity.cc"
+    "rodakos_adapters/audio_codec_output.cc"
+)
+rodak_resolve_sources(_cloud_hash_extra_sources
+    "phone_os/device_cloud_http.cc"
+    "phone_os/device_cloud_json.cc"
+    "phone_os/device_cloud_nvs.cc"
+    "phone_os/device_cloud_transactions.cc"
+)
+rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN OTA_STATE)
+
+set(RODAK_MQTT_SOURCE_ROOT "${_default_mqtt_root}" CACHE PATH "Complete MQTT source/header snapshot root")
+set(RODAK_CLOUD_SOURCE "${_default_cloud_cc}" CACHE FILEPATH
     "Complete cloud translation unit for source-negative controls")
 add_executable(mqtt_cloud_integration_tests
     mqtt_cloud_integration_test.cc
@@ -26,32 +61,13 @@ add_executable(mqtt_cloud_integration_tests
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_shadow_effects_handler.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_stream_handler.cc"
     "${RODAK_CLOUD_SOURCE}"
-    "${MAIN}/phone_os/device_cloud_http.cc"
-    "${MAIN}/phone_os/device_cloud_json.cc"
-    "${MAIN}/phone_os/device_cloud_nvs.cc"
-    "${MAIN}/phone_os/device_cloud_transactions.cc"
-    "${MAIN}/phone_os/server_trust.cc"
-    "${MAIN}/phone_os/server_trust_route.cc"
-    "${MAIN}/phone_os/server_trust_transport.cc"
-    "${MAIN}/phone_os/server_trust_discovery.cc"
-    "${MAIN}/phone_os/device_pairing_protocol.cc"
-    "${MAIN}/phone_os/serial_provisioning_protocol.cc"
-    "${MAIN}/phone_os/serial_provisioning_binding.cc"
-    "${MAIN}/phone_os/mqtt_command_ledger.cc"
-    "${MAIN}/phone_os/mqtt_volume_effect.cc"
-    "${MAIN}/phone_os/mqtt_light_effect.cc"
-    "${MAIN}/phone_os/light_service.cc"
-    "${MAIN}/rodakos_adapters/board_device_adapter.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_credential_refresh_policy.cc"
-    "${MAIN}/phone_os/audio_output_service.cc"
-    "${MAIN}/phone_os/realtime_voice_contract.cc"
-    "${MAIN}/phone_os/voice_identity.cc"
-    "${MAIN}/rodakos_adapters/audio_codec_output.cc")
+    ${_cloud_extra_sources})
 target_include_directories(mqtt_cloud_integration_tests BEFORE PRIVATE
     fakes "${MQTT}/fakes" "${TRUST}/fakes" "${MQTT}"
     ../light_service/fakes ../light_service
     "${APP_MODEL}/fakes" "${APP_MODEL}" "${RODAK_THIRD_PARTY_CJSON_DIR}"
-    "${RODAK_MQTT_SOURCE_ROOT}" "${MAIN}" "${MAIN}/../components/rodak_ota_state/include")
+    "${RODAK_MQTT_SOURCE_ROOT}" ${_rodak_inc_MAIN})
 target_compile_features(mqtt_cloud_integration_tests PRIVATE cxx_std_20)
 target_compile_definitions(mqtt_cloud_integration_tests PRIVATE
     RODAK_MQTT_REAL_CLOUD=1 TEST_CA_PATH="${TRUST}/test-ca.pem")
@@ -77,10 +93,7 @@ foreach(source IN ITEMS "${RODAK_MQTT_SOURCE_ROOT}/phone_os/unified_mqtt_service
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_credential_refresh_policy.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_credential_refresh_policy.h"
     "${RODAK_CLOUD_SOURCE}"
-    "${MAIN}/phone_os/device_cloud_http.cc"
-    "${MAIN}/phone_os/device_cloud_json.cc"
-    "${MAIN}/phone_os/device_cloud_nvs.cc"
-    "${MAIN}/phone_os/device_cloud_transactions.cc" "${MAIN}/phone_os/device_cloud_config.h")
+    ${_cloud_hash_extra_sources} "${_default_cloud_hdr}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
     file(SHA256 "${source}" source_sha)
     get_filename_component(source_name "${source}" NAME)
@@ -89,9 +102,9 @@ foreach(source IN ITEMS "${RODAK_MQTT_SOURCE_ROOT}/phone_os/unified_mqtt_service
 endforeach()
 file(APPEND "${CMAKE_CURRENT_BINARY_DIR}/production-sources.json" "\n}\n")
 get_filename_component(selected_cloud "${RODAK_CLOUD_SOURCE}" ABSOLUTE)
-get_filename_component(production_cloud "${MAIN}/phone_os/device_cloud_config.cc" ABSOLUTE)
+get_filename_component(production_cloud "${_default_cloud_cc}" ABSOLUTE)
 get_filename_component(selected_mqtt "${RODAK_MQTT_SOURCE_ROOT}" ABSOLUTE)
-get_filename_component(production_mqtt "${MAIN}" ABSOLUTE)
+get_filename_component(production_mqtt "${_default_mqtt_root}" ABSOLUTE)
 if(selected_cloud STREQUAL production_cloud AND selected_mqtt STREQUAL production_mqtt)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_test(NAME mqtt_cloud_header_isolation

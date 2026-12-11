@@ -4,9 +4,16 @@ idf_build_get_property(jpeg_audit_elf EXECUTABLE)
 idf_build_get_property(jpeg_audit_sdkconfig SDKCONFIG)
 set(jpeg_audit_script "${PROJECT_DIR}/tools/check_screen_jpeg_allocator.py")
 set(jpeg_audit_component "${PROJECT_DIR}/managed_components/espressif__esp_new_jpeg")
+if(DEFINED RODAKOS_JPEG_PROJECT_MANIFEST AND NOT RODAKOS_JPEG_PROJECT_MANIFEST STREQUAL "")
+    set(jpeg_project_manifest "${RODAKOS_JPEG_PROJECT_MANIFEST}")
+elseif(EXISTS "${PROJECT_DIR}/rodakos_modules/rodakos_jpeg_alloc/idf_component.yml")
+    set(jpeg_project_manifest "${PROJECT_DIR}/rodakos_modules/rodakos_jpeg_alloc/idf_component.yml")
+else()
+    set(jpeg_project_manifest "${PROJECT_DIR}/main/idf_component.yml")
+endif()
 set(jpeg_audit_inputs
     "${jpeg_audit_script}"
-    "${PROJECT_DIR}/main/idf_component.yml"
+    "${jpeg_project_manifest}"
     "${PROJECT_DIR}/dependencies.lock"
     "${jpeg_audit_sdkconfig}"
     "${jpeg_audit_component}/lib/esp32s3/libesp_new_jpeg.a"
@@ -25,6 +32,7 @@ set(jpeg_audit_command
     --target "${IDF_TARGET}"
     --idf-version "${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH}"
     --sdkconfig "${jpeg_audit_sdkconfig}"
+    --project-manifest "${jpeg_project_manifest}"
 )
 execute_process(COMMAND ${jpeg_audit_command} --output "${CMAKE_BINARY_DIR}/screen-jpeg-preflight.json"
     RESULT_VARIABLE jpeg_audit_result OUTPUT_VARIABLE jpeg_audit_output ERROR_VARIABLE jpeg_audit_error)

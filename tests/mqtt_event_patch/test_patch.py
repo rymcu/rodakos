@@ -3,6 +3,12 @@
 import importlib.util
 import os
 from pathlib import Path
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_manifest_for_dependency  # noqa: E402
+
 import shutil
 import tempfile
 import unittest
@@ -37,7 +43,7 @@ class MqttPatchTests(unittest.TestCase):
         event.parent.mkdir(parents=True)
         shutil.copyfile(Path(configured) / "components/esp_event/esp_event.c", event)
         shutil.copyfile(ROOT / "dependencies.lock", self.lock)
-        shutil.copyfile(ROOT / "main/idf_component.yml", self.manifest)
+        shutil.copyfile(resolve_manifest_for_dependency("espressif/mqtt", ROOT), self.manifest)
 
     def prepare(self):
         return PATCH.prepare(self.component, self.lock, self.manifest, self.idf, self.output)

@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
 project(rodakos_websocket_redirect_patch_tests LANGUAGES C)
 enable_testing()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
+rodak_resolve_manifest_for_dependency(_rodak_dep_manifest "espressif/esp_websocket_client")
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
 get_filename_component(RODAKOS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
@@ -18,7 +20,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/extract_functions.py"
     "${RODAKOS_ROOT}/tools/prepare_websocket_redirect_patch.py"
     "${RODAKOS_ROOT}/dependencies.lock"
-    "${RODAKOS_ROOT}/main/idf_component.yml"
+    "${_rodak_dep_manifest}"
     "${RODAKOS_ROOT}/managed_components/espressif__esp_websocket_client/esp_websocket_client.c"
     "${RODAKOS_ROOT}/managed_components/espressif__esp_websocket_client/include/esp_websocket_client.h"
     "${RODAKOS_ROOT}/managed_components/espressif__esp_websocket_client/idf_component.yml"

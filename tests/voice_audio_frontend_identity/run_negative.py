@@ -7,6 +7,12 @@ import subprocess
 from pathlib import Path
 
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 SCENARIO = 'Capture retirement frees the actual AFE vector before external task delete'
 BASELINE = '34c9e6453344b8eb7896ab5476ef222504c12a94'
 
@@ -20,7 +26,7 @@ def main():
     suite = Path(__file__).resolve().parent
     root = suite.parents[1]
     args.output.mkdir(parents=True, exist_ok=True)
-    source = root / 'main/phone_os/voice_audio_frontend.cc'
+    source = resolve_source('phone_os/voice_audio_frontend.cc', root)
     original = source.read_text()
     baseline = subprocess.run(
         ['git', '-C', str(root), 'show', f'{BASELINE}:main/phone_os/voice_audio_frontend.cc'],
@@ -51,7 +57,7 @@ def main():
         header = include_root / 'phone_os/voice_audio_frontend.h'
         header.parent.mkdir(parents=True, exist_ok=True)
         header_content = baseline_header if name == 'legacy_self_delete' else (
-            root / 'main/phone_os/voice_audio_frontend.h').read_text()
+            resolve_source('phone_os/voice_audio_frontend.h', root)).read_text()
         header.write_text(header_content)
         build = directory / 'build'
         commands = [

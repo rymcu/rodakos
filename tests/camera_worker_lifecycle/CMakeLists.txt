@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(rodakos_camera_worker_lifecycle_tests LANGUAGES C CXX)
 enable_testing()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
+rodak_resolve_include_dirs(_rodak_inc_CAMERA_PHONE_OS CAMERA_PHONE_OS)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
 get_filename_component(RODAKOS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
@@ -22,7 +24,7 @@ add_executable(rodakos_camera_worker_lifecycle_tests worker_test.cc host_runtime
 target_compile_features(rodakos_camera_worker_lifecycle_tests PRIVATE c_std_11 cxx_std_20)
 target_include_directories(rodakos_camera_worker_lifecycle_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}" "${generated}" "${RODAKOS_ROOT}/tests/app_model"
-    "${RODAKOS_ROOT}/main/phone_os")
+    ${_rodak_inc_CAMERA_PHONE_OS})
 target_link_libraries(rodakos_camera_worker_lifecycle_tests PRIVATE Threads::Threads)
 target_compile_options(rodakos_camera_worker_lifecycle_tests PRIVATE
     -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -fexceptions)

@@ -151,6 +151,7 @@ if retirement != expected_retirement or capture != expected_capture:
     sys.exit(f'Voice negative controls incomplete: retirement={sorted(retirement)} capture={sorted(capture)}')
 print(f'Voice negative controls detected {len(retirement)} retirement + {len(capture)} capture variants')
 PY
+python3 "$rodak_root/tools/check_dependency_pins.py"
 python3 "$rodak_root/tools/check_ui_glyphs.py"
 python3 -m unittest discover -s "$rodak_root/tests/ota_security" -p 'test_*.py'
 python3 -m unittest discover -s "$rodak_root/tests/codec_volume" -p 'test_*.py'

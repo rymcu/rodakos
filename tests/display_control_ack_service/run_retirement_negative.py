@@ -6,6 +6,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 import re
 import signal
 import subprocess
@@ -38,7 +44,7 @@ def main():
     original_files = {}
     for name in sources:
         for suffix in ('cc', 'h'):
-            path = ROOT / 'main/phone_os' / f'{name}.{suffix}'
+            path = resolve_source(f'phone_os/{name}.{suffix}', ROOT)
             original_files[path] = path.read_bytes()
 
     def execute(name, overrides, test_filter, assertion=None, baseline=False):
@@ -76,7 +82,7 @@ def main():
         print('Detected ' + name, flush=True)
 
     for name in ([] if args.baseline_only else sources):
-        path = ROOT / 'main/phone_os' / f'{name}.cc'
+        path = resolve_source(f'phone_os/{name}.cc', ROOT)
         source = original_files[path].decode().replace('\r\n', '\n')
         peer = name.startswith('webrtc_')
         kind = 'camera' if name == 'webrtc_camera_service' else 'display'

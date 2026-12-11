@@ -4,6 +4,65 @@ project(rodakos_app_model_tests LANGUAGES C CXX)
 
 enable_testing()
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/rodak_sources.cmake")
+rodak_resolve_source(_rodak_src_1_phone_app_registry "main/phone_os/phone_app_registry.cc")
+rodak_resolve_source(_rodak_src_2_phone_app_host "main/phone_os/phone_app_host.cc")
+rodak_resolve_source(_rodak_src_3_phone_navigation "main/phone_os/phone_navigation.cc")
+rodak_resolve_source(_rodak_src_4_home_layout_model "main/apps/home/home_layout_model.cc")
+rodak_resolve_source(_rodak_src_5_home_layout_codec "main/apps/home/home_layout_codec.cc")
+rodak_resolve_source(_rodak_src_6_home_layout_store "main/apps/home/home_layout_store.cc")
+rodak_resolve_source(_rodak_src_7_wol_device_codec "main/apps/wol/wol_device_codec.cc")
+rodak_resolve_source(_rodak_src_8_wake_on_lan_packet "main/phone_os/wake_on_lan_packet.cc")
+rodak_resolve_source(_rodak_src_9_voice_conversation_policy "main/phone_os/voice_conversation_policy.cc")
+rodak_resolve_source(_rodak_src_10_voice_status_light_model "main/phone_os/voice_status_light_model.cc")
+rodak_resolve_source(_rodak_src_11_voice_barge_in_policy "main/phone_os/voice_barge_in_policy.cc")
+rodak_resolve_source(_rodak_src_12_voice_mic_selector "main/phone_os/voice_mic_selector.cc")
+rodak_resolve_source(_rodak_src_13_voice_playback_queue "main/phone_os/voice_playback_queue.cc")
+rodak_resolve_source(_rodak_src_14_voice_caption_timeline "main/phone_os/voice_caption_timeline.cc")
+rodak_resolve_source(_rodak_src_15_voice_overlay_model "main/phone_os/voice_overlay_model.cc")
+rodak_resolve_source(_rodak_src_16_inbox_model "main/phone_os/inbox_model.cc")
+rodak_resolve_source(_rodak_src_17_cloud_binding_coordinator "main/phone_os/cloud_binding_coordinator.cc")
+rodak_resolve_source(_rodak_src_18_voice_pcm_assembler "main/phone_os/voice_pcm_assembler.cc")
+rodak_resolve_source(_rodak_src_19_voice_aec_diagnostic_capture "main/phone_os/voice_aec_diagnostic_capture.cc")
+rodak_resolve_source(_rodak_src_20_voice_wake_settings "main/phone_os/voice_wake_settings.cc")
+rodak_resolve_source(_rodak_src_21_voice_identity "main/phone_os/voice_identity.cc")
+rodak_resolve_source(_rodak_src_22_voice_identity_record "main/phone_os/voice_identity_record.cc")
+rodak_resolve_source(_rodak_src_23_voice_assistant_reconnect_coordinator "main/phone_os/voice_assistant_reconnect_coordinator.cc")
+rodak_resolve_source(_rodak_src_24_voice_assistant_transport "main/phone_os/voice_assistant_transport.cc")
+rodak_resolve_source(_rodak_src_25_serial_provisioning_protocol "main/phone_os/serial_provisioning_protocol.cc")
+rodak_resolve_source(_rodak_src_26_setup_qr_payload "main/phone_os/setup_qr_payload.cc")
+rodak_resolve_source(_rodak_src_27_setup_qr_provisioning "main/phone_os/setup_qr_provisioning.cc")
+rodak_resolve_source(_rodak_src_28_device_cloud_page_model "main/apps/settings/device_cloud_page_model.cc")
+rodak_resolve_source(_rodak_src_29_web_access_guard "main/phone_os/web_access_guard.cc")
+rodak_resolve_source(_rodak_src_30_mqtt_credential_refresh_policy "main/phone_os/mqtt_credential_refresh_policy.cc")
+rodak_resolve_source(_rodak_src_31_device_pairing_protocol "main/phone_os/device_pairing_protocol.cc")
+rodak_resolve_source(_rodak_src_32_realtime_voice_contract "main/phone_os/realtime_voice_contract.cc")
+rodak_resolve_source(_rodak_src_33_realtime_voice_reconnect_policy "main/phone_os/realtime_voice_reconnect_policy.cc")
+rodak_resolve_source(_rodak_src_34_realtime_voice_transport_harness "main/phone_os/realtime_voice_transport_harness.cc")
+rodak_resolve_source(_rodak_src_35_battery_level_model "main/phone_os/battery_level_model.cc")
+rodak_resolve_source(_rodak_src_36_product_stage_runner "main/phone_os/product_stage_runner.cc")
+rodak_resolve_source(_rodak_src_37_audio_output_service "main/phone_os/audio_output_service.cc")
+rodak_resolve_source(_rodak_src_38_audio_service "main/phone_os/audio_service.cc")
+rodak_resolve_source(_rodak_src_39_mqtt_volume_effect "main/phone_os/mqtt_volume_effect.cc")
+rodak_resolve_source(_rodak_src_40_audio_codec_output "main/rodakos_adapters/audio_codec_output.cc")
+rodak_resolve_source(_rodak_src_41_audio_codec_input "main/rodakos_adapters/audio_codec_input.cc")
+rodak_resolve_source(_rodak_src_42_wifi_connection_policy "main/rodakos_adapters/wifi_connection_policy.cc")
+rodak_resolve_source(_rodak_src_43_rodak_appearance "components/rodak_appearance/rodak_appearance.cc")
+rodak_resolve_source(_rodak_src_44_rodak_appearance_policy "components/rodak_appearance/rodak_appearance_policy.cc")
+rodak_resolve_source(_rodak_src_45_rodak_appearance_json "components/rodak_appearance/rodak_appearance_json.c")
+rodak_resolve_source(_rodak_src_46_server_trust "main/phone_os/server_trust.cc")
+rodak_resolve_source(_rodak_src_47_server_trust_route "main/phone_os/server_trust_route.cc")
+rodak_resolve_source(_rodak_src_48_server_trust_transport "main/phone_os/server_trust_transport.cc")
+rodak_resolve_source(_rodak_src_49_server_trust_discovery "main/phone_os/server_trust_discovery.cc")
+rodak_resolve_source(_rodak_src_50_device_cloud_config "main/phone_os/device_cloud_config.cc")
+rodak_resolve_source(_rodak_src_51_device_cloud_http "main/phone_os/device_cloud_http.cc")
+rodak_resolve_source(_rodak_src_52_device_cloud_json "main/phone_os/device_cloud_json.cc")
+rodak_resolve_source(_rodak_src_53_device_cloud_nvs "main/phone_os/device_cloud_nvs.cc")
+rodak_resolve_source(_rodak_src_54_device_cloud_transactions "main/phone_os/device_cloud_transactions.cc")
+rodak_resolve_source(_rodak_src_55_serial_provisioning_binding "main/phone_os/serial_provisioning_binding.cc")
+rodak_resolve_include_dirs(_rodak_inc_APPEARANCE APPEARANCE)
+rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
+
 add_executable(rodakos_app_model_tests
     test_main.cc
     registry_test.cc
@@ -50,60 +109,60 @@ add_executable(rodakos_app_model_tests
     ../appearance/package_test.cc
     ../appearance/policy_test.cc
     ../appearance/json_allocator_test.cc
-    ../../main/phone_os/phone_app_registry.cc
-    ../../main/phone_os/phone_app_host.cc
-    ../../main/phone_os/phone_navigation.cc
-    ../../main/apps/home/home_layout_model.cc
-    ../../main/apps/home/home_layout_codec.cc
-    ../../main/apps/home/home_layout_store.cc
-    ../../main/apps/wol/wol_device_codec.cc
-    ../../main/phone_os/wake_on_lan_packet.cc
-    ../../main/phone_os/voice_conversation_policy.cc
-    ../../main/phone_os/voice_status_light_model.cc
-    ../../main/phone_os/voice_barge_in_policy.cc
-    ../../main/phone_os/voice_mic_selector.cc
-    ../../main/phone_os/voice_playback_queue.cc
-    ../../main/phone_os/voice_caption_timeline.cc
-    ../../main/phone_os/voice_overlay_model.cc
-    ../../main/phone_os/inbox_model.cc
-    ../../main/phone_os/cloud_binding_coordinator.cc
-    ../../main/phone_os/voice_pcm_assembler.cc
-    ../../main/phone_os/voice_aec_diagnostic_capture.cc
-    ../../main/phone_os/voice_wake_settings.cc
-    ../../main/phone_os/voice_identity.cc
-    ../../main/phone_os/voice_identity_record.cc
-    ../../main/phone_os/voice_assistant_reconnect_coordinator.cc
-    ../../main/phone_os/voice_assistant_transport.cc
-    ../../main/phone_os/serial_provisioning_protocol.cc
-    ../../main/phone_os/setup_qr_payload.cc
-    ../../main/phone_os/setup_qr_provisioning.cc
-    ../../main/apps/settings/device_cloud_page_model.cc
-    ../../main/phone_os/web_access_guard.cc
-    ../../main/phone_os/mqtt_credential_refresh_policy.cc
-    ../../main/phone_os/device_pairing_protocol.cc
-    ../../main/phone_os/realtime_voice_contract.cc
-    ../../main/phone_os/realtime_voice_reconnect_policy.cc
-    ../../main/phone_os/realtime_voice_transport_harness.cc
-    ../../main/phone_os/battery_level_model.cc
-    ../../main/phone_os/product_stage_runner.cc
-    ../../main/phone_os/audio_output_service.cc
-    ../../main/phone_os/audio_service.cc
-    ../../main/phone_os/mqtt_volume_effect.cc
-    ../../main/rodakos_adapters/audio_codec_output.cc
-    ../../main/rodakos_adapters/audio_codec_input.cc
-    ../../main/rodakos_adapters/wifi_connection_policy.cc
+    "${_rodak_src_1_phone_app_registry}"
+    "${_rodak_src_2_phone_app_host}"
+    "${_rodak_src_3_phone_navigation}"
+    "${_rodak_src_4_home_layout_model}"
+    "${_rodak_src_5_home_layout_codec}"
+    "${_rodak_src_6_home_layout_store}"
+    "${_rodak_src_7_wol_device_codec}"
+    "${_rodak_src_8_wake_on_lan_packet}"
+    "${_rodak_src_9_voice_conversation_policy}"
+    "${_rodak_src_10_voice_status_light_model}"
+    "${_rodak_src_11_voice_barge_in_policy}"
+    "${_rodak_src_12_voice_mic_selector}"
+    "${_rodak_src_13_voice_playback_queue}"
+    "${_rodak_src_14_voice_caption_timeline}"
+    "${_rodak_src_15_voice_overlay_model}"
+    "${_rodak_src_16_inbox_model}"
+    "${_rodak_src_17_cloud_binding_coordinator}"
+    "${_rodak_src_18_voice_pcm_assembler}"
+    "${_rodak_src_19_voice_aec_diagnostic_capture}"
+    "${_rodak_src_20_voice_wake_settings}"
+    "${_rodak_src_21_voice_identity}"
+    "${_rodak_src_22_voice_identity_record}"
+    "${_rodak_src_23_voice_assistant_reconnect_coordinator}"
+    "${_rodak_src_24_voice_assistant_transport}"
+    "${_rodak_src_25_serial_provisioning_protocol}"
+    "${_rodak_src_26_setup_qr_payload}"
+    "${_rodak_src_27_setup_qr_provisioning}"
+    "${_rodak_src_28_device_cloud_page_model}"
+    "${_rodak_src_29_web_access_guard}"
+    "${_rodak_src_30_mqtt_credential_refresh_policy}"
+    "${_rodak_src_31_device_pairing_protocol}"
+    "${_rodak_src_32_realtime_voice_contract}"
+    "${_rodak_src_33_realtime_voice_reconnect_policy}"
+    "${_rodak_src_34_realtime_voice_transport_harness}"
+    "${_rodak_src_35_battery_level_model}"
+    "${_rodak_src_36_product_stage_runner}"
+    "${_rodak_src_37_audio_output_service}"
+    "${_rodak_src_38_audio_service}"
+    "${_rodak_src_39_mqtt_volume_effect}"
+    "${_rodak_src_40_audio_codec_output}"
+    "${_rodak_src_41_audio_codec_input}"
+    "${_rodak_src_42_wifi_connection_policy}"
     ../../components/rodak_ota_state/rodak_ota_signature_format.cc
-    ../../components/rodak_appearance/rodak_appearance.cc
-    ../../components/rodak_appearance/rodak_appearance_policy.cc
-    ../../components/rodak_appearance/rodak_appearance_json.c
+    "${_rodak_src_43_rodak_appearance}"
+    "${_rodak_src_44_rodak_appearance_policy}"
+    "${_rodak_src_45_rodak_appearance_json}"
 )
 
 target_include_directories(rodakos_app_model_tests BEFORE PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/fakes"
     "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../main"
+    ${_rodak_inc_MAIN}
     "${CMAKE_CURRENT_SOURCE_DIR}/../../components/rodak_ota_state/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../components/rodak_appearance/include"
+    ${_rodak_inc_APPEARANCE}
 )
 
 target_compile_features(rodakos_app_model_tests PRIVATE cxx_std_17)
@@ -111,7 +170,6 @@ target_compile_definitions(rodakos_app_model_tests PRIVATE
     RODAK_AIOT_CONTRACT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/rodak-aiot/v1"
     RODAK_VOICE_CONTRACT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/rodak-realtime-voice/v1")
 
-include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/rodak_sources.cmake")
 set(TEST_CJSON_DIR "${RODAK_THIRD_PARTY_CJSON_DIR}")
 target_sources(rodakos_app_model_tests PRIVATE "${TEST_CJSON_DIR}/cJSON.c")
 target_include_directories(rodakos_app_model_tests PRIVATE "${TEST_CJSON_DIR}")
@@ -127,26 +185,26 @@ if(UNIX)
         device_cloud_board_identity_test.cc
         ../server_trust/host_runtime.cc
         "${TEST_CJSON_DIR}/cJSON.c"
-        ../../main/phone_os/server_trust.cc
-        ../../main/phone_os/server_trust_route.cc
-        ../../main/phone_os/server_trust_transport.cc
-        ../../main/phone_os/server_trust_discovery.cc
-        ../../main/phone_os/device_cloud_config.cc
-        ../../main/phone_os/device_cloud_http.cc
-        ../../main/phone_os/device_cloud_json.cc
-        ../../main/phone_os/device_cloud_nvs.cc
-        ../../main/phone_os/device_cloud_transactions.cc
-        ../../main/phone_os/device_pairing_protocol.cc
-        ../../main/phone_os/realtime_voice_contract.cc
-        ../../main/phone_os/serial_provisioning_protocol.cc
-        ../../main/phone_os/serial_provisioning_binding.cc
+        "${_rodak_src_46_server_trust}"
+        "${_rodak_src_47_server_trust_route}"
+        "${_rodak_src_48_server_trust_transport}"
+        "${_rodak_src_49_server_trust_discovery}"
+        "${_rodak_src_50_device_cloud_config}"
+        "${_rodak_src_51_device_cloud_http}"
+        "${_rodak_src_52_device_cloud_json}"
+        "${_rodak_src_53_device_cloud_nvs}"
+        "${_rodak_src_54_device_cloud_transactions}"
+        "${_rodak_src_31_device_pairing_protocol}"
+        "${_rodak_src_32_realtime_voice_contract}"
+        "${_rodak_src_25_serial_provisioning_protocol}"
+        "${_rodak_src_55_serial_provisioning_binding}"
     )
     target_include_directories(device_cloud_board_identity_tests BEFORE PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../server_trust/fakes"
         "${CMAKE_CURRENT_SOURCE_DIR}/../server_trust"
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${TEST_CJSON_DIR}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../../main"
+        ${_rodak_inc_MAIN}
     )
     target_compile_definitions(device_cloud_board_identity_tests PRIVATE
         TEST_CA_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../server_trust/test-ca.pem"

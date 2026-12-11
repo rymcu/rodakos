@@ -2,12 +2,25 @@ cmake_minimum_required(VERSION 3.20)
 project(rodakos_display_control_ack_service_tests LANGUAGES C CXX)
 
 enable_testing()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
+rodak_resolve_source(_rodak_src_1_webrtc_display_service "main/phone_os/webrtc_display_service.cc")
+rodak_resolve_source(_rodak_src_2_webrtc_camera_service "main/phone_os/webrtc_camera_service.cc")
+rodak_resolve_source(_rodak_src_3_webrtc_display_service "main/phone_os/webrtc_display_service.h")
+rodak_resolve_source(_rodak_src_4_display_control_ack_tracker "main/phone_os/display_control_ack_tracker.h")
+rodak_resolve_source(_rodak_src_5_remote_input_controller "main/phone_os/remote_input_controller.cc")
+rodak_resolve_source(_rodak_src_6_webrtc_camera_service "main/phone_os/webrtc_camera_service.h")
+rodak_resolve_source(_rodak_src_7_webrtc_peer_config "main/phone_os/webrtc-peer-config.h")
+rodak_resolve_source(_rodak_src_8_webrtc_peer_resources "main/phone_os/webrtc-peer-resources.h")
+rodak_resolve_source(_rodak_src_9_esp_peer "components/esp_peer/include/esp_peer.h")
+rodak_resolve_source(_rodak_src_10_esp_peer_default "components/esp_peer/include/esp_peer_default.h")
+rodak_resolve_include_dirs(_rodak_inc_ESP_PEER ESP_PEER)
+rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 find_package(Threads REQUIRED)
 get_filename_component(RODAKOS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(RODAK_TASK_RETIREMENT_BUILD_TESTS OFF)
 add_subdirectory("${RODAKOS_ROOT}/tests/task_retirement" "${CMAKE_CURRENT_BINARY_DIR}/task-retirement")
-set(service_source "${RODAKOS_ROOT}/main/phone_os/webrtc_display_service.cc")
-set(camera_source "${RODAKOS_ROOT}/main/phone_os/webrtc_camera_service.cc")
+set(service_source "${_rodak_src_1_webrtc_display_service}")
+set(camera_source "${_rodak_src_2_webrtc_camera_service}")
 set(RODAK_DISPLAY_NEGATIVE_SOURCE "" CACHE FILEPATH "Generated source for an isolated negative-control build")
 set(RODAK_CAMERA_NEGATIVE_SOURCE "" CACHE FILEPATH "Generated camera source for an isolated negative-control build")
 set(RODAK_SERVICE_BASELINE_INCLUDE "" CACHE PATH "Original peer header tree for an explicit old-source control")
@@ -26,12 +39,12 @@ if(RODAK_CAMERA_NEGATIVE_SOURCE)
     endif()
     set(test_mode "complete-translation-unit-negative-control")
 endif()
-set(service_header "${RODAKOS_ROOT}/main/phone_os/webrtc_display_service.h")
+set(service_header "${_rodak_src_3_webrtc_display_service}")
 if(RODAK_SERVICE_BASELINE_INCLUDE)
     set(service_header "${RODAK_SERVICE_BASELINE_INCLUDE}/phone_os/webrtc_display_service.h")
 endif()
-set(tracker_header "${RODAKOS_ROOT}/main/phone_os/display_control_ack_tracker.h")
-set(input_source "${RODAKOS_ROOT}/main/phone_os/remote_input_controller.cc")
+set(tracker_header "${_rodak_src_4_display_control_ack_tracker}")
+set(input_source "${_rodak_src_5_remote_input_controller}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${service_source}" "${service_header}" "${tracker_header}" "${input_source}")
 file(SHA256 "${service_source}" service_sha)
@@ -40,17 +53,17 @@ file(SHA256 "${tracker_header}" tracker_sha)
 file(SHA256 "${input_source}" input_sha)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/production-sources.json"
     "{\n  \"mode\": \"${test_mode}\",\n  \"webrtc_display_service.cc\": \"${service_sha}\",\n  \"webrtc_display_service.h\": \"${header_sha}\",\n  \"display_control_ack_tracker.h\": \"${tracker_sha}\",\n  \"remote_input_controller.cc\": \"${input_sha}\"\n}\n")
-set(camera_header "${RODAKOS_ROOT}/main/phone_os/webrtc_camera_service.h")
+set(camera_header "${_rodak_src_6_webrtc_camera_service}")
 if(RODAK_SERVICE_BASELINE_INCLUDE)
     set(camera_header "${RODAK_SERVICE_BASELINE_INCLUDE}/phone_os/webrtc_camera_service.h")
 endif()
 set(peer_sources
     "${camera_source}"
     "${camera_header}"
-    "${RODAKOS_ROOT}/main/phone_os/webrtc-peer-config.h"
-    "${RODAKOS_ROOT}/main/phone_os/webrtc-peer-resources.h"
-    "${RODAKOS_ROOT}/components/esp_peer/include/esp_peer.h"
-    "${RODAKOS_ROOT}/components/esp_peer/include/esp_peer_default.h")
+    "${_rodak_src_7_webrtc_peer_config}"
+    "${_rodak_src_8_webrtc_peer_resources}"
+    "${_rodak_src_9_esp_peer}"
+    "${_rodak_src_10_esp_peer_default}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${peer_sources})
 set(peer_manifest "{\n  \"mode\": \"${test_mode}\"")
 foreach(peer_source IN LISTS peer_sources)
@@ -76,8 +89,8 @@ target_include_directories(rodakos_display_control_ack_service_tests PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/fakes"
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${RODAKOS_ROOT}/tests/app_model"
-    "${RODAKOS_ROOT}/main"
-    "${RODAKOS_ROOT}/components/esp_peer/include"
+    ${_rodak_inc_MAIN}
+    ${_rodak_inc_ESP_PEER}
     "${RODAKOS_ROOT}/managed_components/espressif__cjson/cJSON")
 target_include_directories(rodakos_display_control_ack_service_tests BEFORE PRIVATE
     "${RODAKOS_ROOT}/tests/task_retirement/fakes")

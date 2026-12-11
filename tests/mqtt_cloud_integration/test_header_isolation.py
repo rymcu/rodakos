@@ -7,6 +7,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_include_roots, resolve_source  # noqa: E402
+
 import re
 import shutil
 import subprocess
@@ -167,22 +173,22 @@ class HeaderIsolationTests(unittest.TestCase):
             "rodak_appearance_policy.h",
         }
         cloud_units = (
-            "main/phone_os/unified_mqtt_service.cc",
-            "main/phone_os/mqtt_dispatch_handler.cc",
-            "main/phone_os/mqtt_ota_appearance_handler.cc",
-            "main/phone_os/mqtt_shadow_effects_handler.cc",
-            "main/phone_os/mqtt_stream_handler.cc",
-            "main/phone_os/mqtt_volume_effect.cc",
-            "main/phone_os/mqtt_light_effect.cc",
-            "main/phone_os/mqtt_command_ledger.cc",
-            "main/phone_os/mqtt_credential_refresh_policy.cc",
-            "main/phone_os/device_cloud_config.cc",
-            "main/phone_os/serial_provisioning_protocol.cc",
-            "main/phone_os/serial_provisioning_binding.cc",
+            "phone_os/unified_mqtt_service.cc",
+            "phone_os/mqtt_dispatch_handler.cc",
+            "phone_os/mqtt_ota_appearance_handler.cc",
+            "phone_os/mqtt_shadow_effects_handler.cc",
+            "phone_os/mqtt_stream_handler.cc",
+            "phone_os/mqtt_volume_effect.cc",
+            "phone_os/mqtt_light_effect.cc",
+            "phone_os/mqtt_command_ledger.cc",
+            "phone_os/mqtt_credential_refresh_policy.cc",
+            "phone_os/device_cloud_config.cc",
+            "phone_os/serial_provisioning_protocol.cc",
+            "phone_os/serial_provisioning_binding.cc",
         )
         ota_units = (
-            "main/phone_os/ota_direct_ab.cc",
-            "main/phone_os/ota_update_service.cc",
+            "phone_os/ota_direct_ab.cc",
+            "phone_os/ota_update_service.cc",
         )
         ota_shims = (
             "esp_app_desc.h",
@@ -233,12 +239,12 @@ class HeaderIsolationTests(unittest.TestCase):
                 f"-I{server_trust_fakes}",
                 f"-I{ROOT / 'tests/light_service/fakes'}",
                 f"-I{ROOT / 'third_party/cjson'}",
-                f"-I{ROOT / 'main'}",
+                *[f"-I{inc}" for inc in resolve_include_roots(ROOT)],
                 f"-I{ROOT / 'components/rodak_ota_state/include'}",
                 *mbedtls_flags,
             ]
             for relative in cloud_units:
-                source = str(ROOT / relative)
+                source = str(resolve_source(relative, ROOT))
                 base_cmd = [
                     COMPILER,
                     "-std=c++20",
@@ -301,12 +307,12 @@ class HeaderIsolationTests(unittest.TestCase):
                 f"-I{ROOT / 'tests/ota_security/report_fakes'}",
                 f"-I{report_shims}",
                 f"-I{ROOT / 'third_party/cjson'}",
-                f"-I{ROOT / 'main'}",
+                *[f"-I{inc}" for inc in resolve_include_roots(ROOT)],
                 f"-I{ROOT / 'components/rodak_ota_state/include'}",
                 *mbedtls_flags,
             ]
             for relative in ota_units:
-                source = str(ROOT / relative)
+                source = str(resolve_source(relative, ROOT))
                 base_cmd = [
                     COMPILER,
                     "-std=c++20",
@@ -355,7 +361,9 @@ class HeaderIsolationTests(unittest.TestCase):
 
     def test_product_stage_runner_compiles_without_sdk_or_ui_headers(self):
         environment = {**os.environ, "LC_ALL": "C"}
-        source = str(ROOT / "main/phone_os/product_stage_runner.cc")
+        runner_source = resolve_source("phone_os/product_stage_runner.cc", ROOT)
+        runner_header = resolve_source("phone_os/product_stage_runner.h", ROOT)
+        source = str(runner_source)
         base_cmd = [
             COMPILER,
             "-std=c++17",
@@ -363,7 +371,7 @@ class HeaderIsolationTests(unittest.TestCase):
             "-Wextra",
             "-Wpedantic",
             "-Werror",
-            f"-I{ROOT / 'main'}",
+            *[f"-I{inc}" for inc in resolve_include_roots(ROOT)],
         ]
         preprocess = subprocess.run(
             [*base_cmd, "-E", "-H", source],
@@ -387,7 +395,7 @@ class HeaderIsolationTests(unittest.TestCase):
             for h in self._extract_included_headers(preprocess.stderr)
             if Path(h).resolve().as_posix().startswith(repo_root_posix + "/")
         ]
-        self.assertEqual(repo_headers, ["main/phone_os/product_stage_runner.h"])
+        self.assertEqual(repo_headers, [runner_header.resolve().relative_to(ROOT).as_posix()])
 
 
 if __name__ == "__main__":

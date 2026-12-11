@@ -4,6 +4,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_manifest_for_dependency  # noqa: E402
+
 import shutil
 import tempfile
 import unittest
@@ -38,7 +44,7 @@ class WebSocketPatchTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(Path(configured) / relative, target)
         shutil.copyfile(ROOT / "dependencies.lock", self.lock)
-        shutil.copyfile(ROOT / "main/idf_component.yml", self.manifest)
+        shutil.copyfile(resolve_manifest_for_dependency("espressif/esp_websocket_client", ROOT), self.manifest)
 
     def prepare(self):
         return PATCH.prepare(self.component, self.lock, self.manifest, self.idf, self.output)

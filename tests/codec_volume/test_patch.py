@@ -2,6 +2,12 @@
 
 import importlib.util
 from pathlib import Path
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_manifest_for_dependency  # noqa: E402
+
 import shutil
 import tempfile
 import unittest
@@ -35,7 +41,7 @@ class CodecPatchTests(unittest.TestCase):
         self.lock = self.root / "dependencies.lock"
         self.manifest = self.root / "idf_component.yml"
         shutil.copyfile(ROOT / "dependencies.lock", self.lock)
-        shutil.copyfile(ROOT / "main" / "idf_component.yml", self.manifest)
+        shutil.copyfile(resolve_manifest_for_dependency("espressif/esp_codec_dev", ROOT), self.manifest)
         self.output = self.root / "build" / "esp_codec_dev.c"
 
     def generate(self):

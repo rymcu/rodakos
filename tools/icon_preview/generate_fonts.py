@@ -68,8 +68,10 @@ def static_font(source: dict, package_dir: Path, fonts: Path, key: str) -> Path:
 
 def production_codepoints(glyphs: dict[str, str]) -> dict[str, str]:
     """Maps app -> ICON_* name to app -> hex codepoint using the generated rodakos_icons.h."""
-    header = (Path(__file__).resolve().parents[2] / "components" / "rodakos_fonts" / "include"
-              / "rodakos_icons.h").read_text(encoding="utf-8")
+    repo_root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(repo_root / "tools"))
+    from rodak_paths import resolve_source
+    header = resolve_source("rodakos_fonts/include/rodakos_icons.h", repo_root).read_text(encoding="utf-8")
     codepoints = {}
     for name, literal in re.findall(r'#define ICON_(\w+)\s+"([^"]+)"', header):
         raw = bytes(int(value, 16) for value in re.findall(r"\\x([0-9a-f]{2})", literal))

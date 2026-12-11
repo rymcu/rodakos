@@ -5,6 +5,12 @@ import hashlib
 import importlib.util
 import os
 from pathlib import Path
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_manifest_for_dependency  # noqa: E402
+
 import re
 import shutil
 import subprocess
@@ -39,7 +45,7 @@ class CjsonPatchTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(COMPONENT / relative, target)
         shutil.copyfile(ROOT / "dependencies.lock", self.lock)
-        shutil.copyfile(ROOT / "main/idf_component.yml", self.manifest)
+        shutil.copyfile(resolve_manifest_for_dependency("espressif/cjson", ROOT), self.manifest)
         shutil.copyfile(VENDORED, self.vendored)
 
     def prepare(self, vendored=None):

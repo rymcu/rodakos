@@ -2,6 +2,18 @@ cmake_minimum_required(VERSION 3.20)
 project(rodakos_voice_audio_frontend_identity_tests LANGUAGES C CXX)
 
 enable_testing()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
+rodak_resolve_source(_rodak_src_1_voice_audio_frontend "main/phone_os/voice_audio_frontend.cc")
+rodak_resolve_source(_rodak_src_2_voice_feed_progress_observer "main/phone_os/voice_feed_progress_observer.cc")
+rodak_resolve_source(_rodak_src_3_voice_identity "main/phone_os/voice_identity.cc")
+rodak_resolve_source(_rodak_src_4_voice_pcm_assembler "main/phone_os/voice_pcm_assembler.cc")
+rodak_resolve_source(_rodak_src_5_voice_mic_selector "main/phone_os/voice_mic_selector.cc")
+rodak_resolve_source(_rodak_src_6_voice_aec_diagnostic_capture "main/phone_os/voice_aec_diagnostic_capture.cc")
+rodak_resolve_source(_rodak_src_7_voice_diagnostic_audio_buffer "main/phone_os/voice_diagnostic_audio_buffer.cc")
+rodak_resolve_source(_rodak_src_8_voice_wake_evaluator "main/phone_os/voice_wake_evaluator.cc")
+rodak_resolve_source(_rodak_src_9_voice_wake_frontend "main/phone_os/voice_wake_frontend.cc")
+rodak_resolve_source(_rodak_src_10_voice_tick_observer "main/phone_os/voice_tick_observer.cc")
+rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
 get_filename_component(RODAKOS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
@@ -35,10 +47,10 @@ foreach(CONTRACT IN LISTS AFE_CONTRACT_FILES)
         message(FATAL_ERROR "ESP-SR 2.2.2 AFE output contract changed: ${RELATIVE_PATH}")
     endif()
 endforeach()
-set(RODAK_VOICE_FRONTEND_SOURCE "${RODAKOS_ROOT}/main/phone_os/voice_audio_frontend.cc"
+set(RODAK_VOICE_FRONTEND_SOURCE "${_rodak_src_1_voice_audio_frontend}"
     CACHE FILEPATH "Complete production frontend TU or frozen negative control")
 set(RODAK_VOICE_FRONTEND_INCLUDE_ROOT "" CACHE PATH "Frozen matching frontend header override")
-set(RODAK_FEED_PROGRESS_SOURCE "${RODAKOS_ROOT}/main/phone_os/voice_feed_progress_observer.cc"
+set(RODAK_FEED_PROGRESS_SOURCE "${_rodak_src_2_voice_feed_progress_observer}"
     CACHE FILEPATH "Complete production feed observer TU or precise negative control")
 option(RODAK_FRONTEND_LEGACY_PROBE "Compile only the legacy-compatible retirement probe" OFF)
 option(RODAK_FRONTEND_NEGATIVE_CHILD "Skip recursive negative controls" OFF)
@@ -61,13 +73,13 @@ add_executable(rodakos_voice_audio_frontend_identity_tests
     mn_registry.c
     mn_ownership_test.cc
     "${RODAK_VOICE_FRONTEND_SOURCE}"
-    "${RODAKOS_ROOT}/main/phone_os/voice_identity.cc"
-    "${RODAKOS_ROOT}/main/phone_os/voice_pcm_assembler.cc"
-    "${RODAKOS_ROOT}/main/phone_os/voice_mic_selector.cc"
-    "${RODAKOS_ROOT}/main/phone_os/voice_aec_diagnostic_capture.cc"
-    "${RODAKOS_ROOT}/main/phone_os/voice_diagnostic_audio_buffer.cc"
-    "${RODAKOS_ROOT}/main/phone_os/voice_wake_evaluator.cc"
-    "${RODAKOS_ROOT}/main/phone_os/voice_wake_frontend.cc"
+    "${_rodak_src_3_voice_identity}"
+    "${_rodak_src_4_voice_pcm_assembler}"
+    "${_rodak_src_5_voice_mic_selector}"
+    "${_rodak_src_6_voice_aec_diagnostic_capture}"
+    "${_rodak_src_7_voice_diagnostic_audio_buffer}"
+    "${_rodak_src_8_voice_wake_evaluator}"
+    "${_rodak_src_9_voice_wake_frontend}"
     wake_frontend_runtime.cc)
 if(NOT RODAK_FRONTEND_NEGATIVE_CHILD)
     target_sources(rodakos_voice_audio_frontend_identity_tests PRIVATE wake_frontend_test.cc)
@@ -90,26 +102,26 @@ if(RODAK_FRONTEND_TEST_OBSERVER_INTEGRATION)
     # pthread mux and platform symbols must never be shared across the two ABIs.
     add_library(rodakos_frontend_observer_modules OBJECT
         observer_platform.cc
-        "${RODAKOS_ROOT}/main/phone_os/voice_tick_observer.cc"
+        "${_rodak_src_10_voice_tick_observer}"
         "${RODAK_FEED_PROGRESS_SOURCE}")
     target_compile_features(rodakos_frontend_observer_modules PRIVATE cxx_std_20)
     target_compile_definitions(rodakos_frontend_observer_modules PRIVATE RODAKOS_RELEASE_TESTS=1)
     target_include_directories(rodakos_frontend_observer_modules PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/observer_fakes"
-        "${CMAKE_CURRENT_SOURCE_DIR}" "${RODAKOS_ROOT}/main")
+        "${CMAKE_CURRENT_SOURCE_DIR}" ${_rodak_inc_MAIN})
     target_compile_options(rodakos_frontend_observer_modules PRIVATE -Wall -Wextra -Werror)
 
     add_executable(rodakos_voice_frontend_observer_tests
         test_main.cc frontend_observer_test.cc allocation_observer.cc host_runtime.cc
         observation_control.cc afe_fetch_control.cc mn_runtime.cc mn_registry.c
         "${RODAK_VOICE_FRONTEND_SOURCE}"
-        "${RODAKOS_ROOT}/main/phone_os/voice_identity.cc"
-        "${RODAKOS_ROOT}/main/phone_os/voice_pcm_assembler.cc"
-        "${RODAKOS_ROOT}/main/phone_os/voice_mic_selector.cc"
-        "${RODAKOS_ROOT}/main/phone_os/voice_aec_diagnostic_capture.cc"
-        "${RODAKOS_ROOT}/main/phone_os/voice_diagnostic_audio_buffer.cc"
-        "${RODAKOS_ROOT}/main/phone_os/voice_wake_evaluator.cc"
-        "${RODAKOS_ROOT}/main/phone_os/voice_wake_frontend.cc"
+        "${_rodak_src_3_voice_identity}"
+        "${_rodak_src_4_voice_pcm_assembler}"
+        "${_rodak_src_5_voice_mic_selector}"
+        "${_rodak_src_6_voice_aec_diagnostic_capture}"
+        "${_rodak_src_7_voice_diagnostic_audio_buffer}"
+        "${_rodak_src_8_voice_wake_evaluator}"
+        "${_rodak_src_9_voice_wake_frontend}"
         wake_frontend_runtime.cc
         $<TARGET_OBJECTS:rodakos_frontend_observer_modules>)
     target_compile_features(rodakos_voice_frontend_observer_tests PRIVATE cxx_std_20)
@@ -120,7 +132,7 @@ if(RODAK_FRONTEND_TEST_OBSERVER_INTEGRATION)
     target_include_directories(rodakos_voice_frontend_observer_tests BEFORE PRIVATE
         "${RODAKOS_ROOT}/tests/task_retirement/fakes"
         "${CMAKE_CURRENT_SOURCE_DIR}/fakes" "${CMAKE_CURRENT_SOURCE_DIR}"
-        "${RODAKOS_ROOT}/tests/app_model" "${RODAKOS_ROOT}/main")
+        "${RODAKOS_ROOT}/tests/app_model" ${_rodak_inc_MAIN})
     target_include_directories(rodakos_voice_frontend_observer_tests PRIVATE
         "${ESP_SR_ROOT}/include/esp32s3" "${ESP_SR_ROOT}/src/include")
     if(RODAK_VOICE_FRONTEND_INCLUDE_ROOT)
@@ -159,7 +171,7 @@ target_include_directories(rodakos_voice_audio_frontend_identity_tests BEFORE PR
     "${CMAKE_CURRENT_SOURCE_DIR}/fakes"
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${RODAKOS_ROOT}/tests/app_model"
-    "${RODAKOS_ROOT}/main")
+    ${_rodak_inc_MAIN})
 target_include_directories(rodakos_voice_audio_frontend_identity_tests PRIVATE
     "${ESP_SR_ROOT}/include/esp32s3"
     "${ESP_SR_ROOT}/src/include")

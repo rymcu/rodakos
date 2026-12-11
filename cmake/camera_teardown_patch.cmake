@@ -18,14 +18,29 @@ set(camera_patch_script "${PROJECT_DIR}/tools/prepare_camera_teardown_patch.py")
 set(camera_generated_dir "${CMAKE_BINARY_DIR}/rodak_patches/camera_teardown")
 set(camera_generated_video "${camera_generated_dir}/esp_video_device_common.c")
 set(camera_generated_sensor "${camera_generated_dir}/esp_cam_ctlr_dvp_cam.c")
+if(DEFINED RODAKOS_CAMERA_PROJECT_MANIFEST AND NOT RODAKOS_CAMERA_PROJECT_MANIFEST STREQUAL "")
+    set(camera_project_manifest "${RODAKOS_CAMERA_PROJECT_MANIFEST}")
+elseif(EXISTS "${PROJECT_DIR}/rodakos_modules/rodakos_camera/idf_component.yml")
+    set(camera_project_manifest "${PROJECT_DIR}/rodakos_modules/rodakos_camera/idf_component.yml")
+else()
+    set(camera_project_manifest "${PROJECT_DIR}/main/idf_component.yml")
+endif()
+if(DEFINED RODAKOS_CAMERA_DIAGNOSTICS_HEADER AND NOT RODAKOS_CAMERA_DIAGNOSTICS_HEADER STREQUAL "")
+    set(camera_diagnostics_header "${RODAKOS_CAMERA_DIAGNOSTICS_HEADER}")
+elseif(EXISTS "${PROJECT_DIR}/rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.h")
+    set(camera_diagnostics_header "${PROJECT_DIR}/rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.h")
+else()
+    set(camera_diagnostics_header "${PROJECT_DIR}/main/phone_os/camera-teardown-diagnostics.h")
+endif()
+get_filename_component(camera_diagnostics_include_dir "${camera_diagnostics_header}" DIRECTORY)
 set(camera_patch_command
     "${camera_patch_python}" "${camera_patch_script}"
     --video-dir "${camera_video_dir}"
     --sensor-dir "${camera_sensor_dir}"
     --lock-file "${PROJECT_DIR}/dependencies.lock"
-    --project-manifest "${PROJECT_DIR}/main/idf_component.yml"
+    --project-manifest "${camera_project_manifest}"
     --idf-path "${camera_patch_idf_path}"
-    --diagnostics-header "${PROJECT_DIR}/main/phone_os/camera-teardown-diagnostics.h"
+    --diagnostics-header "${camera_diagnostics_header}"
     --output-dir "${camera_generated_dir}"
 )
 execute_process(COMMAND ${camera_patch_command} --print-inputs
@@ -66,8 +81,8 @@ function(rodak_replace_camera_source component_lib component_dir original_source
     endif()
     set_property(TARGET ${component_lib} PROPERTY SOURCES "${camera_replaced_sources}")
     add_dependencies(${component_lib} rodak_camera_teardown_overlay)
-    # A private C ABI header introduces no reverse component dependency on main.
-    target_include_directories(${component_lib} PRIVATE "${PROJECT_DIR}/main/phone_os")
+    # A private C ABI header introduces no reverse component dependency on rodakos_camera/main.
+    target_include_directories(${component_lib} PRIVATE "${camera_diagnostics_include_dir}")
 endfunction()
 rodak_replace_camera_source("${camera_video_lib}" "${camera_video_dir}"
     "${camera_video_dir}/src/device/esp_video_device_common.c" "${camera_generated_video}")

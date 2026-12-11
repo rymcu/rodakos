@@ -6,6 +6,12 @@ import subprocess
 from pathlib import Path
 
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 def failed_exactly(output, scenario, assertion):
     lines = output.splitlines()
     checks = [line for line in lines if 'check failed: ' in line]
@@ -21,8 +27,8 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     args.output.mkdir(parents=True, exist_ok=False)
-    assistant = root / 'main/phone_os/voice_assistant_service.cc'
-    wake = root / 'main/phone_os/voice_wake_service.cc'
+    assistant = resolve_source('phone_os/voice_assistant_service.cc', root)
+    wake = resolve_source('phone_os/voice_wake_service.cc', root)
     inputs = {path: path.read_bytes() for path in (assistant, wake)}
     variants = [
         ('full-snapshot-getter', assistant,

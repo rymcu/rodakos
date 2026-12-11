@@ -14,6 +14,13 @@ if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL 
 else()
     set(mqtt_lock_file "${PROJECT_DIR}/dependencies.lock")
 endif()
+if(DEFINED RODAKOS_MQTT_PROJECT_MANIFEST AND NOT RODAKOS_MQTT_PROJECT_MANIFEST STREQUAL "")
+    set(mqtt_project_manifest "${RODAKOS_MQTT_PROJECT_MANIFEST}")
+elseif(EXISTS "${PROJECT_DIR}/components/rodakos_cloud/idf_component.yml")
+    set(mqtt_project_manifest "${PROJECT_DIR}/components/rodakos_cloud/idf_component.yml")
+else()
+    set(mqtt_project_manifest "${PROJECT_DIR}/main/idf_component.yml")
+endif()
 set(mqtt_patch_inputs
     "${mqtt_patch_script}"
     "${mqtt_patch_dir}/provenance.json"
@@ -21,7 +28,7 @@ set(mqtt_patch_inputs
     "${mqtt_patch_dir}/run_event_loop.c"
     "${mqtt_patch_dir}/task_storage.c"
     "${mqtt_lock_file}"
-    "${PROJECT_DIR}/main/idf_component.yml"
+    "${mqtt_project_manifest}"
     "${mqtt_component_dir}/idf_component.yml"
     "${mqtt_component_dir}/.component_hash"
     "${mqtt_original_source}"
@@ -35,7 +42,7 @@ set(mqtt_patch_command
     "${mqtt_patch_python}" "${mqtt_patch_script}"
     --component-dir "${mqtt_component_dir}"
     --lock-file "${mqtt_lock_file}"
-    --project-manifest "${PROJECT_DIR}/main/idf_component.yml"
+    --project-manifest "${mqtt_project_manifest}"
     --idf-path "${mqtt_patch_idf_path}"
     --output-dir "${mqtt_generated_dir}"
 )

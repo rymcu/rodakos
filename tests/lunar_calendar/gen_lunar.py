@@ -8,6 +8,12 @@ import datetime
 import sys
 from pathlib import Path
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 from lunar_python import Lunar, LunarYear, Solar
 
 TERMS = ['小寒', '大寒', '立春', '雨水', '惊蛰', '春分', '清明', '谷雨', '立夏', '小满', '芒种', '夏至',
@@ -76,7 +82,7 @@ def main(root):
     for i in range(0, len(packed), 4):
         lines.append('    ' + ' '.join(f'0x{w:012x}ULL,' for w in packed[i:i + 4]))
     lines.append('};')
-    (root / 'main/phone_os/lunar_calendar_data.inc').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    resolve_source('phone_os/lunar_calendar_data.inc', root).write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
     # Reference fixture, two sections. "T y d0..d23": the 24 solar term days of year y.
     # "M y m d lunar_year lunar_month leap": the solar date each lunar month starts on, which

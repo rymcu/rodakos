@@ -4,6 +4,12 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_manifest_for_dependency, resolve_source  # noqa: E402
+
 import re
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,8 +47,8 @@ def main():
     args = parser.parse_args()
     overlay.prepare(ROOT / 'managed_components/espressif__esp_video',
                     ROOT / 'managed_components/espressif__esp_cam_sensor', ROOT / 'dependencies.lock',
-                    ROOT / 'main/idf_component.yml', args.idf_path,
-                    ROOT / 'main/phone_os/camera-teardown-diagnostics.h', args.output_dir)
+                    resolve_manifest_for_dependency('espressif/esp_video', ROOT), args.idf_path,
+                    resolve_source('phone_os/camera-teardown-diagnostics.h', ROOT), args.output_dir)
     path = Path(args.source) if args.source else args.output_dir / 'esp_cam_ctlr_dvp_cam.c'
     source = path.read_text().replace('\r\n', '\n')
     types = source[source.index('typedef enum dvp_cam_event_type'):source.index('static const char *TAG')]

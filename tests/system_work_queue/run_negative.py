@@ -7,6 +7,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 # (name, scenario, [(original, replacement), ...], marker). Each original must occur
 # exactly once in the production TU, so a source change forces a review of the mutant.
@@ -137,7 +143,7 @@ def main():
     parser.add_argument('--c-flags', default='')
     parser.add_argument('--cxx-flags', default='')
     args = parser.parse_args()
-    source_path = ROOT / 'main/phone_os/system_work_queue.cc'
+    source_path = resolve_source('phone_os/system_work_queue.cc', ROOT)
     source = source_path.read_text().replace('\r\n', '\n')
     args.output.mkdir(parents=True, exist_ok=True)
     reports = []

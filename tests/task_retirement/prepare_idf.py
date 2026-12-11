@@ -4,6 +4,12 @@ import hashlib
 import json
 from pathlib import Path
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 PIN = 'a89370f78711e8051b530603c08c02fd8675e090e1598e58f3d94fbdc24f56d4'
 FUNCTIONS = ['xTaskCreatePinnedToCoreWithCaps', 'prvTaskDeleteWithCaps',
              'prvTaskDeleteWithCapsTask', 'vTaskDeleteWithCaps']
@@ -60,8 +66,8 @@ def prepare(idf_path, output, retirement_source=None):
     (output / 'idf_withcaps.c').write_text(compiled, newline='\n')
     fixture_root = Path(__file__).resolve().parent
     project_root = fixture_root.parents[1]
-    production_source = retirement_source or project_root / 'main/phone_os/task-retirement.cc'
-    inputs = [production_source, project_root / 'main/phone_os/task-retirement.h',
+    production_source = retirement_source or resolve_source('phone_os/task-retirement.cc', project_root)
+    inputs = [production_source, resolve_source('phone_os/task-retirement.h', project_root),
               fixture_root / 'host_runtime.cc', fixture_root / 'task_retirement_host.h',
               fixture_root / 'prepare_idf.py', fixture_root / 'retirement_test.cc',
               fixture_root / 'CMakeLists.txt', fixture_root / 'assert_abort.py',
