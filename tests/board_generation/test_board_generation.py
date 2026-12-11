@@ -733,6 +733,7 @@ function(idf_build_set_property prop val)
 endfunction()
 macro(project name)
     file(APPEND "${REPORT}" "exclude|${EXCLUDE_COMPONENTS}\n")
+    file(APPEND "${REPORT}" "extra_dirs|${EXTRA_COMPONENT_DIRS}\n")
     file(APPEND "${REPORT}" "lock_var|${DEPENDENCIES_LOCK}\n")
 endmacro()
 function(idf_build_get_property out_var prop)
@@ -804,6 +805,10 @@ endfunction()
         self.assertIn(f'lock_var|{iso_lock}', lines)
         self.assertIn(f'build_prop|DEPENDENCIES_LOCK|{iso_lock}', lines)
         self.assertIn(f'cjson_lock|{iso_lock}', lines)
+        extra_line = next(line for line in lines if line.startswith('extra_dirs|'))
+        self.assertIn('rodakos_modules/rodakos_iot_kit', extra_line)
+        for forbidden_mod in ('rodakos_ui', 'rodakos_voice', 'rodakos_camera', 'rodakos_rtc', 'rodakos_usb_msc', 'esp_peer', 'quirc', 'rodak_appearance', 'rodakos_fonts'):
+            self.assertNotIn(forbidden_mod, extra_line)
 
 
 if __name__ == '__main__':

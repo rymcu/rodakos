@@ -161,6 +161,28 @@ endif()
 project(rodakos)
 
 idf_build_get_property(rodak_build_components BUILD_COMPONENTS)
+
+set(_rodak_forbidden_when_disabled
+    "ui:lvgl__lvgl;espressif__esp_lvgl_port;rodakos_ui;rodak_appearance;rodakos_fonts"
+    "voice:espressif__esp-sr;rodakos_voice"
+    "camera:espressif__esp_video;rodakos_camera;quirc"
+    "rtc:esp_peer;espressif__esp_libsrtp;rodakos_rtc"
+    "usb_msc:espressif__esp_tinyusb;espressif__tinyusb;rodakos_usb_msc"
+)
+foreach(_rule IN LISTS _rodak_forbidden_when_disabled)
+    string(REPLACE ":" ";" _rule_parts "${_rule}")
+    list(GET _rule_parts 0 _rule_feat)
+    list(REMOVE_AT _rule_parts 0)
+    if(NOT _rule_feat IN_LIST RODAKOS_FEATURES)
+        foreach(_forbidden_comp IN LISTS _rule_parts)
+            if(_forbidden_comp IN_LIST rodak_build_components)
+                message(FATAL_ERROR
+                    "Stage A violation on board '${RODAKOS_BOARD}': disabled feature '${_rule_feat}' "
+                    "still pulled component '${_forbidden_comp}' into BUILD_COMPONENTS")
+            endif()
+        endforeach()
+    endif()
+endforeach()
 if("espressif__esp-dsp" IN_LIST rodak_build_components)
     # esp-dsp 1.6.0 EKF headers include <math.h> and call std::sin/cos/atan; picolibc.specs
     # places picolibc/include ahead of libstdc++, bypassing C++'s <math.h> std:: wrapper.

@@ -398,6 +398,47 @@ class HeaderIsolationTests(unittest.TestCase):
         self.assertEqual(repo_headers, [runner_header.resolve().relative_to(ROOT).as_posix()])
 
 
+    def test_physical_component_include_boundaries_enforce_core_and_cloud_isolation(self):
+        core_dir = (ROOT / "components/rodakos_core").resolve()
+        cloud_dir = (ROOT / "components/rodakos_cloud").resolve()
+        modules_dir = (ROOT / "rodakos_modules").resolve()
+        main_dir = (ROOT / "main").resolve()
+        self.assertTrue(core_dir.is_dir())
+        self.assertTrue(cloud_dir.is_dir())
+        self.assertTrue(modules_dir.is_dir())
+
+        inc_pattern = re.compile(r'^\s*#include\s+"([^"]+)"', re.M)
+        cloud_rel_files = {
+            p.relative_to(cloud_dir).as_posix()
+            for p in cloud_dir.rglob("*")
+            if p.is_file()
+        }
+        module_rel_files = {
+            p.relative_to(mod).as_posix()
+            for mod in modules_dir.iterdir()
+            if mod.is_dir()
+            for p in mod.rglob("*")
+            if p.is_file()
+        }
+        main_rel_files = {
+            p.relative_to(main_dir).as_posix()
+            for p in main_dir.rglob("*")
+            if p.is_file()
+        }
+
+        for p in sorted(core_dir.rglob("*")):
+            if p.is_file() and p.suffix in {".c", ".cc", ".h"}:
+                for inc in inc_pattern.findall(p.read_text(encoding="utf-8")):
+                    self.assertNotIn(inc, cloud_rel_files, f"rodakos_core file {p.name} includes cloud header {inc}")
+                    self.assertNotIn(inc, module_rel_files, f"rodakos_core file {p.name} includes module header {inc}")
+                    self.assertNotIn(inc, main_rel_files, f"rodakos_core file {p.name} includes main header {inc}")
+
+        for p in sorted(cloud_dir.rglob("*")):
+            if p.is_file() and p.suffix in {".c", ".cc", ".h"}:
+                for inc in inc_pattern.findall(p.read_text(encoding="utf-8")):
+                    self.assertNotIn(inc, module_rel_files, f"rodakos_cloud file {p.name} includes module header {inc}")
+                    self.assertNotIn(inc, main_rel_files, f"rodakos_cloud file {p.name} includes main header {inc}")
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", required=True)
