@@ -152,8 +152,10 @@ if(DEFINED EXTRA_COMPONENT_DIRS)
 endif()
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+# project() re-exports every build property as a same-named variable, so the property must not
+# be called RODAKOS_FEATURES or the scalar CSV would overwrite the list used by the Stage A gate.
 string(REPLACE ";" "," rodak_features_csv "${RODAKOS_FEATURES}")
-idf_build_set_property(RODAKOS_FEATURES "${rodak_features_csv}")
+idf_build_set_property(RODAKOS_FEATURES_CSV "${rodak_features_csv}")
 idf_build_set_property(RODAKOS_BOARD "${RODAKOS_BOARD}")
 idf_build_set_property(RODAKOS_HEADLESS "${rodak_is_headless}")
 idf_build_set_property(RODAKOS_BOARD_JSON "${rodak_selected_board_json}")

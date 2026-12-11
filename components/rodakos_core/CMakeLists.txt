@@ -27,6 +27,7 @@ idf_component_register(
         spi_flash
         led_strip
         button
+        mdns
 )
 idf_build_get_property(_rodak_board_json RODAKOS_BOARD_JSON)
 if(NOT _rodak_board_json OR NOT EXISTS "${_rodak_board_json}")

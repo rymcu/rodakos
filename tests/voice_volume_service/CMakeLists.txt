@@ -74,7 +74,7 @@ else()
     target_sources(rodakos_voice_volume_service_tests PRIVATE delayed_recording_failure.cc announce_admission_wiring_test.cc)
     set_source_files_properties(delayed_recording_failure.cc PROPERTIES COMPILE_OPTIONS "-fno-access-control")
     set_source_files_properties(announce_admission_wiring_test.cc PROPERTIES
-        COMPILE_DEFINITIONS "RODAK_MAIN_SOURCE=\"${MAIN}/main.cc\"")
+        COMPILE_DEFINITIONS "RODAK_MAIN_SOURCE=\"${_rodak_src_14_main}\"")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_rodak_src_14_main}")
 endif()
 target_compile_definitions(rodakos_voice_volume_service_tests PRIVATE CONFIG_SOC_CPU_CORES_NUM=2)

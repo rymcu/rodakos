@@ -1,5 +1,7 @@
 dependencies:
   espressif/led_strip: "3.0.3"
   espressif/button: "4.2.0"
+  # Candidate discovery only; every service is authenticated with the USB TLS pin.
+  espressif/mdns: "1.14.0"
   idf:
     version: "6.0.2"

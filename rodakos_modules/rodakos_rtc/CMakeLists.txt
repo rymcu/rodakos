@@ -1,4 +1,4 @@
-idf_build_get_property(_rodak_rtc_features RODAKOS_FEATURES)
+idf_build_get_property(_rodak_rtc_features RODAKOS_FEATURES_CSV)
 if(_rodak_rtc_features)
     string(REPLACE "," ";" _rodak_rtc_features "${_rodak_rtc_features}")
 endif()

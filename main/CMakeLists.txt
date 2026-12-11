@@ -1,12 +1,12 @@
 idf_build_get_property(_rodak_is_headless RODAKOS_HEADLESS)
-idf_build_get_property(_rodak_features RODAKOS_FEATURES)
+idf_build_get_property(_rodak_features RODAKOS_FEATURES_CSV)
 idf_build_get_property(_rodak_release_tests RODAKOS_RELEASE_TESTS)
 
 if(_rodak_is_headless STREQUAL "" OR _rodak_is_headless STREQUAL "NOTFOUND")
     message(FATAL_ERROR "RODAKOS_HEADLESS build property is not set")
 endif()
 if(NOT _rodak_features)
-    message(FATAL_ERROR "RODAKOS_FEATURES build property is not set")
+    message(FATAL_ERROR "RODAKOS_FEATURES_CSV build property is not set")
 endif()
 string(REPLACE "," ";" _rodak_features "${_rodak_features}")
 

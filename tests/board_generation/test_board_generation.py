@@ -504,9 +504,17 @@ endif()
 set(PROJECT_DIR "${CMAKE_CURRENT_LIST_DIR}")
 function(idf_build_set_property prop val)
     file(APPEND "${REPORT}" "build_prop|${prop}|${val}\n")
+    set_property(GLOBAL APPEND PROPERTY RODAK_FAKE_BUILD_PROPERTIES "${prop}")
+    set_property(GLOBAL PROPERTY "RODAK_FAKE_BUILD_PROP_${prop}" "${val}")
 endfunction()
 macro(project name)
     file(APPEND "${REPORT}" "project|${name}|${RODAKOS_BOARD}|${IDF_TARGET}|${SDKCONFIG_DEFAULTS}\n")
+    # ESP-IDF __build_process_project_includes re-exports every build property as a variable.
+    get_property(_fake_props GLOBAL PROPERTY RODAK_FAKE_BUILD_PROPERTIES)
+    foreach(_fake_prop IN LISTS _fake_props)
+        get_property(_fake_val GLOBAL PROPERTY "RODAK_FAKE_BUILD_PROP_${_fake_prop}")
+        set(${_fake_prop} "${_fake_val}")
+    endforeach()
 endmacro()
 function(idf_build_get_property out_var prop)
     if(prop STREQUAL "PYTHON")
@@ -592,8 +600,19 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return report.read_text(encoding='utf-8').splitlines()
 
-        # 1. Default (no rodakos_selected_board.cmake): BigSmart preserves all overlays.
-        bigsmart_lines = run_case('espressif__mqtt,espressif__cjson,lvgl__lvgl')
+        # 1. Default (no rodakos_selected_board.cmake): BigSmart preserves all overlays. Every
+        # optional-module component is in BUILD_COMPONENTS, so the Stage A gate must still see the
+        # full feature list after project() re-exports build properties as variables.
+        bigsmart_lines = run_case(
+            'espressif__mqtt;espressif__cjson;lvgl__lvgl;espressif__esp_lvgl_port;rodakos_ui;'
+            'rodak_appearance;rodakos_fonts;espressif__esp-sr;rodakos_voice;espressif__esp_video;'
+            'rodakos_camera;quirc;esp_peer;espressif__esp_libsrtp;rodakos_rtc;espressif__esp_tinyusb;'
+            'espressif__tinyusb;rodakos_usb_msc'
+        )
+        self.assertIn(
+            'build_prop|RODAKOS_FEATURES_CSV|storage,usb_msc,jpeg_alloc,ui,audio,voice,camera,rtc,apps',
+            bigsmart_lines,
+        )
         bigsmart_overlays = [line.split('|')[1] for line in bigsmart_lines if line.startswith('overlay|')]
         self.assertEqual(bigsmart_overlays, list(overlay_files))
         self.assertIn('apply|lodepng|lvgl__lvgl_COMPONENT_LIB', bigsmart_lines)
@@ -723,6 +742,11 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
         shutil.copyfile(REPO_ROOT / 'sdkconfig.defaults', self.root / 'sdkconfig.defaults')
         shutil.copyfile(REPO_ROOT / 'sdkconfig.defaults.headless', self.root / 'sdkconfig.defaults.headless')
 
+        # Root CMakeLists.txt only adds module directories that exist next to it.
+        for module_dir in (REPO_ROOT / 'rodakos_modules').iterdir():
+            if module_dir.is_dir():
+                (self.root / 'rodakos_modules' / module_dir.name).mkdir(parents=True, exist_ok=True)
+
         fake_idf = self.root / 'fake_idf'
         (fake_idf / 'tools' / 'cmake').mkdir(parents=True)
         (fake_idf / 'tools' / 'cmake' / 'project.cmake').write_text(
@@ -834,7 +858,7 @@ function(idf_build_get_property out_var prop)
         set(${out_var} "${PROP_BOARD_JSON}" PARENT_SCOPE)
     elseif(prop STREQUAL "RODAKOS_HEADLESS")
         set(${out_var} "${PROP_HEADLESS}" PARENT_SCOPE)
-    elseif(prop STREQUAL "RODAKOS_FEATURES")
+    elseif(prop STREQUAL "RODAKOS_FEATURES_CSV")
         set(${out_var} "${PROP_FEATURES}" PARENT_SCOPE)
     elseif(prop STREQUAL "RODAKOS_RELEASE_TESTS")
         set(${out_var} "${PROP_RELEASE_TESTS}" PARENT_SCOPE)
