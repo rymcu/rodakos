@@ -3,22 +3,12 @@ idf_build_get_property(_rodak_features RODAKOS_FEATURES)
 idf_build_get_property(_rodak_release_tests RODAKOS_RELEASE_TESTS)
 
 if(_rodak_is_headless STREQUAL "" OR _rodak_is_headless STREQUAL "NOTFOUND")
-    idf_build_get_property(_rodak_board_json RODAKOS_BOARD_JSON)
-    if(NOT _rodak_board_json OR _rodak_board_json STREQUAL "NOTFOUND")
-        set(_rodak_board_json
-            "${CMAKE_CURRENT_LIST_DIR}/../components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart/board.json")
-    endif()
-    file(READ "${_rodak_board_json}" _rodak_bj_text)
-    string(JSON _rodak_is_headless GET "${_rodak_bj_text}" "headless")
+    message(FATAL_ERROR "RODAKOS_HEADLESS build property is not set")
 endif()
-
-if(NOT _rodak_features OR _rodak_features STREQUAL "NOTFOUND")
-    if(_rodak_is_headless)
-        set(_rodak_features "iot_kit")
-    else()
-        set(_rodak_features "storage;usb_msc;jpeg_alloc;ui;audio;voice;camera;rtc;apps")
-    endif()
+if(NOT _rodak_features)
+    message(FATAL_ERROR "RODAKOS_FEATURES build property is not set")
 endif()
+string(REPLACE "," ";" _rodak_features "${_rodak_features}")
 
 set(_rodak_main_requires
     rodakos_core
@@ -65,9 +55,7 @@ list(APPEND _rodak_main_requires
     esp_driver_gpio
     esp_timer
 )
-if(_rodak_release_tests AND NOT _rodak_release_tests STREQUAL "NOTFOUND")
-    list(APPEND _rodak_main_requires rodakos_release_diag)
-elseif(RODAKOS_RELEASE_TESTS)
+if(_rodak_release_tests OR RODAKOS_RELEASE_TESTS)
     list(APPEND _rodak_main_requires rodakos_release_diag)
 endif()
 list(REMOVE_DUPLICATES _rodak_main_requires)

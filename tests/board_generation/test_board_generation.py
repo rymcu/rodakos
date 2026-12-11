@@ -828,7 +828,9 @@ cmake_minimum_required(VERSION 3.16)
 set(CMAKE_BUILD_EARLY_EXPANSION 1)
 file(WRITE "${REPORT}" "")
 function(idf_build_get_property out_var prop)
-    if(prop STREQUAL "RODAKOS_BOARD_JSON")
+    if(prop STREQUAL "RODAKOS_BOARD")
+        set(${out_var} "${PROP_BOARD}" PARENT_SCOPE)
+    elseif(prop STREQUAL "RODAKOS_BOARD_JSON")
         set(${out_var} "${PROP_BOARD_JSON}" PARENT_SCOPE)
     elseif(prop STREQUAL "RODAKOS_HEADLESS")
         set(${out_var} "${PROP_HEADLESS}" PARENT_SCOPE)
@@ -853,22 +855,30 @@ function(eval_comp name dir)
     include("${dir}/CMakeLists.txt")
 endfunction()
 
+eval_comp(rodakos_hal_boards "${REPO_ROOT}/components/rodakos_hal_boards")
 eval_comp(rodakos_core "${REPO_ROOT}/components/rodakos_core")
 eval_comp(rodakos_cloud "${REPO_ROOT}/components/rodakos_cloud")
+eval_comp(rodakos_rtc "${REPO_ROOT}/rodakos_modules/rodakos_rtc")
+eval_comp(rodakos_voice "${REPO_ROOT}/rodakos_modules/rodakos_voice")
 eval_comp(main "${REPO_ROOT}/main")
 ''',
             encoding='utf-8',
         )
 
-        def run_early(board_name, headless, features, release_tests='OFF'):
-            board_json = (REPO_ROOT / 'components' / BOARD_COMPONENT / 'boards' / 'rymcu' / board_name / 'board.json').as_posix()
+        def run_early(board_name, headless, features, release_tests='OFF', board_json_override=None, expect_ok=True):
+            board_json = (
+                board_json_override
+                if board_json_override is not None
+                else (REPO_ROOT / 'components' / BOARD_COMPONENT / 'boards' / 'rymcu' / board_name / 'board.json').as_posix()
+            )
             res = subprocess.run(
                 [
                     cmake,
                     f'-DREPO_ROOT={REPO_ROOT.as_posix()}',
                     f'-DREPORT={report.as_posix()}',
+                    f'-DPROP_BOARD={board_name}',
                     f'-DPROP_BOARD_JSON={board_json}',
-                    f'-DPROP_HEADLESS={"true" if headless else "false"}',
+                    f'-DPROP_HEADLESS={"ON" if headless else "OFF"}',
                     f'-DPROP_FEATURES={features}',
                     f'-DPROP_RELEASE_TESTS={release_tests}',
                     '-P',
@@ -880,6 +890,9 @@ eval_comp(main "${REPO_ROOT}/main")
                 encoding='utf-8',
                 timeout=30,
             )
+            if not expect_ok:
+                self.assertNotEqual(res.returncode, 0)
+                return res.stdout + res.stderr
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             out = {}
             for line in report.read_text(encoding='utf-8').splitlines():
@@ -887,27 +900,88 @@ eval_comp(main "${REPO_ROOT}/main")
                 out[cname] = [r for r in reqs.split(',') if r]
             return out
 
-        # 1. BigSmart normal vs RODAKOS_RELEASE_TESTS=ON vs trimmed RODAKOS_FEATURES (without camera/rtc)
-        bs_normal = run_early('rymcu_bigsmart', False, 'storage;usb_msc;jpeg_alloc;ui;audio;voice;camera;rtc;apps', 'OFF')
+        # 1. BigSmart normal (comma-serialized RODAKOS_FEATURES matching root CMakeLists.txt) vs RELEASE_TESTS=ON vs trimmed
+        bs_normal = run_early('rymcu_bigsmart', False, 'storage,usb_msc,jpeg_alloc,ui,audio,voice,camera,rtc,apps', 'OFF')
         self.assertNotIn('rodakos_release_diag', bs_normal['main'])
         self.assertIn('rodakos_camera', bs_normal['main'])
+        self.assertIn('rodakos_ui', bs_normal['rodakos_rtc'])
         self.assertIn('esp_driver_usb_serial_jtag', bs_normal['rodakos_cloud'])
 
-        bs_rel = run_early('rymcu_bigsmart', False, 'storage;usb_msc;jpeg_alloc;ui;audio;voice;camera;rtc;apps', 'ON')
+        bs_rel = run_early('rymcu_bigsmart', False, 'storage,usb_msc,jpeg_alloc,ui,audio,voice,camera,rtc,apps', 'ON')
         self.assertIn('rodakos_release_diag', bs_rel['main'])
 
-        bs_trimmed = run_early('rymcu_bigsmart', False, 'storage;jpeg_alloc;ui;apps', 'OFF')
-        self.assertNotIn('rodakos_camera', bs_trimmed['main'])
-        self.assertNotIn('rodakos_rtc', bs_trimmed['main'])
-        self.assertIn('rodakos_ui', bs_trimmed['main'])
+        bs_trimmed = run_early('rymcu_bigsmart', False, 'storage,jpeg_alloc,camera,rtc', 'OFF')
+        self.assertNotIn('rodakos_ui', bs_trimmed['main'])
+        self.assertNotIn('rodakos_ui', bs_trimmed['rodakos_rtc'])
+        self.assertIn('rodakos_camera', bs_trimmed['main'])
 
         # 2. All 3 headless boards in early expansion
         for hb in HEADLESS_BOARDS:
             hb_reqs = run_early(hb, True, 'iot_kit', 'OFF')
             self.assertEqual(hb_reqs['main'], ['rodakos_core', 'rodakos_cloud', 'rodakos_iot_kit'])
+            self.assertEqual(hb_reqs['rodakos_hal_boards'], ['esp_board_manager', 'driver'])
         # esp32 classic UART console must omit esp_driver_usb_serial_jtag
         esp32_reqs = run_early('rymcu_esp32_devkitc', True, 'iot_kit', 'OFF')
         self.assertNotIn('esp_driver_usb_serial_jtag', esp32_reqs['rodakos_cloud'])
+
+        # 3. Missing RODAKOS_BOARD_JSON must fail loudly rather than silently falling back to BigSmart
+        err_out = run_early('rymcu_esp32_devkitc', True, 'iot_kit', 'OFF', board_json_override='NOTFOUND', expect_ok=False)
+        self.assertIn('RODAKOS_BOARD_JSON build property is missing or invalid', err_out)
+
+    def test_rodak_sources_cmake_nested_scope_isolation(self):
+        cmake = shutil.which('cmake')
+        if cmake is None:
+            self.skipTest('需要 cmake 验证 rodak_sources.cmake 嵌套作用域')
+
+        # Simulate ui_shared_lvgl including rodak_sources.cmake inside one child scope first,
+        # and then resolving relocated rodakos_fonts + vendored cJSON variables in a sibling scope.
+        src_dir = self.root / 'nested_sources_test'
+        child_a = src_dir / 'child_a'
+        child_b = src_dir / 'child_b'
+        bld_dir = self.root / 'nested_sources_build'
+        child_a.mkdir(parents=True)
+        child_b.mkdir(parents=True)
+        report = self.root / 'nested_sources_report.txt'
+
+        rodak_sources_cmake = (REPO_ROOT / 'tests' / 'cmake' / 'rodak_sources.cmake').as_posix()
+        (src_dir / 'CMakeLists.txt').write_text(
+            'cmake_minimum_required(VERSION 3.16)\n'
+            'project(nested_rodak_sources LANGUAGES NONE)\n'
+            'add_subdirectory(child_a)\n'
+            'add_subdirectory(child_b)\n',
+            encoding='utf-8',
+        )
+        (child_a / 'CMakeLists.txt').write_text(
+            f'include("{rodak_sources_cmake}")\n'
+            'rodak_resolve_source(a_src "main/phone_os/task-retirement.cc")\n',
+            encoding='utf-8',
+        )
+        (child_b / 'CMakeLists.txt').write_text(
+            f'include("{rodak_sources_cmake}")\n'
+            'rodak_resolve_source(font_src "components/rodakos_fonts/src/rodakos_icons_20_4.c")\n'
+            'rodak_resolve_include_dirs(inc_dirs MAIN FONTS APPEARANCE CJSON)\n'
+            f'file(WRITE "{report.as_posix()}" "${{font_src}}\\n${{RODAK_THIRD_PARTY_CJSON_SOURCE}}\\n")\n',
+            encoding='utf-8',
+        )
+
+        res = subprocess.run(
+            [cmake, '-S', str(src_dir), '-B', str(bld_dir)],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        lines = report.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(
+            Path(lines[0]).resolve(),
+            (REPO_ROOT / 'rodakos_modules' / 'rodakos_fonts' / 'src' / 'rodakos_icons_20_4.c').resolve(),
+        )
+        self.assertEqual(
+            Path(lines[1]).resolve(),
+            (REPO_ROOT / 'third_party' / 'cjson' / 'cJSON.c').resolve(),
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

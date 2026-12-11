@@ -1,3 +1,10 @@
+if((NOT DEFINED RODAKOS_BOARD OR RODAKOS_BOARD STREQUAL "") AND COMMAND idf_build_get_property)
+    idf_build_get_property(_rodakos_prop_board RODAKOS_BOARD)
+    if(_rodakos_prop_board)
+        set(RODAKOS_BOARD "${_rodakos_prop_board}")
+    endif()
+endif()
+
 if(NOT DEFINED RODAKOS_BOARD OR RODAKOS_BOARD STREQUAL "")
     set(rodakos_selected_board_candidates "")
     if(DEFINED BUILD_DIR AND NOT BUILD_DIR STREQUAL "")

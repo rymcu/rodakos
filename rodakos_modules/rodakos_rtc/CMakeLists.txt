@@ -1,4 +1,7 @@
 idf_build_get_property(_rodak_rtc_features RODAKOS_FEATURES)
+if(_rodak_rtc_features)
+    string(REPLACE "," ";" _rodak_rtc_features "${_rodak_rtc_features}")
+endif()
 
 set(_rodak_rtc_srcs
     "phone_os/webrtc_camera_service.cc"
@@ -11,7 +14,7 @@ set(_rodak_rtc_requires
     esp_psram
 )
 
-if(NOT DEFINED _rodak_rtc_features OR "ui" IN_LIST _rodak_rtc_features)
+if(NOT _rodak_rtc_features OR "ui" IN_LIST _rodak_rtc_features)
     list(APPEND _rodak_rtc_srcs "phone_os/webrtc_display_service.cc")
     list(APPEND _rodak_rtc_requires rodakos_ui)
 endif()

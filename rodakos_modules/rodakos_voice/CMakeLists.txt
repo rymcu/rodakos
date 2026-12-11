@@ -39,11 +39,10 @@ idf_component_register(
 )
 
 idf_build_get_property(_rodak_release_tests RODAKOS_RELEASE_TESTS)
-if((_rodak_release_tests AND NOT _rodak_release_tests STREQUAL "NOTFOUND") OR RODAKOS_RELEASE_TESTS)
+if(_rodak_release_tests OR RODAKOS_RELEASE_TESTS)
     target_include_directories(${COMPONENT_LIB} PRIVATE
         "${CMAKE_CURRENT_LIST_DIR}/../rodakos_release_diag"
         "${CMAKE_CURRENT_LIST_DIR}/../rodakos_release_diag/phone_os")
-endif()
 endif()
 
 # ESP-SR normally flashes models into a dedicated partition. RodakOS has an

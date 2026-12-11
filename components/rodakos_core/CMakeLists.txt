@@ -29,12 +29,8 @@ idf_component_register(
         button
 )
 idf_build_get_property(_rodak_board_json RODAKOS_BOARD_JSON)
-if(NOT _rodak_board_json OR _rodak_board_json STREQUAL "NOTFOUND")
-    set(_rodak_board_json
-        "${CMAKE_CURRENT_LIST_DIR}/../rodakos_hal_boards/boards/rymcu/rymcu_bigsmart/board.json")
-endif()
-if(NOT EXISTS "${_rodak_board_json}")
-    message(FATAL_ERROR "Missing RODAKOS_BOARD_JSON '${_rodak_board_json}'")
+if(NOT _rodak_board_json OR NOT EXISTS "${_rodak_board_json}")
+    message(FATAL_ERROR "RODAKOS_BOARD_JSON build property is missing or invalid: '${_rodak_board_json}'")
 endif()
 
 file(READ "${_rodak_board_json}" _rodak_bj_text)
