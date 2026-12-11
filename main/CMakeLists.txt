@@ -72,73 +72,16 @@ if(NOT rodakos_board_found)
 endif()
 
 if(rodakos_board_is_headless)
-    set(HEADLESS_SOURCES
-        "main.cc"
-    "phone_os/ota_sd_recovery.cc"
-        "headless_runtime.cc"
-        "iot_kit/temp_humidity_codec.cc"
-        "iot_kit/temp_humidity_i2c_sensor.cc"
-        "iot_kit/sensor_hub_service.cc"
-        "iot_kit/headless_status_led.cc"
-    )
-    set(HEADLESS_REQUIRES
-        rodakos_core
-        rodakos_cloud
-        nvs_flash
-        esp_wifi
-        esp_adc
-        esp_http_client
-        mqtt
-        esp_netif
-        lwip
-        esp_board_manager
-        esp_driver_i2c
-        esp_driver_uart
-        esp_driver_gpio
-        app_update
-        bootloader_support
-        esp_app_format
-        esp_timer
-        heap
-        mbedtls
-        protocomm
-        rodak_ota_state
-        led_strip
-        spi_flash
-        mdns
-        cjson
-        button
-    )
-    if(NOT IDF_TARGET STREQUAL "esp32" AND NOT rodakos_board_chip STREQUAL "esp32" AND NOT rodakos_board_console STREQUAL "uart")
-        list(APPEND HEADLESS_REQUIRES esp_driver_usb_serial_jtag)
-    endif()
-
     idf_component_register(
-        SRCS ${HEADLESS_SOURCES}
-        INCLUDE_DIRS "." "iot_kit" "rodakos_adapters" "phone_os"
-        REQUIRES ${HEADLESS_REQUIRES}
+        SRCS
+            "main.cc"
+            "headless_runtime.cc"
+        INCLUDE_DIRS "."
+        REQUIRES
+            rodakos_core
+            rodakos_cloud
+            rodakos_iot_kit
     )
-
-    set(rodakos_ota_direct_ab 0)
-    if(rodakos_board_ota_mode STREQUAL "direct_ab")
-        set(rodakos_ota_direct_ab 1)
-    endif()
-
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE
-        RODAKOS_HEADLESS=1
-        RODAKOS_OTA_DIRECT_AB=${rodakos_ota_direct_ab}
-        RODAKOS_BOARD_NAME="${rodakos_board}"
-        RODAKOS_PRODUCT_KEY="${rodakos_board_product_key}"
-        RODAKOS_BOARD_TYPE="${rodakos_board_type}"
-        RODAKOS_DEVICE_DISPLAY_NAME="${rodakos_board_device_name}"
-        RODAKOS_HARDWARE_VERSION="${rodakos_board_hw_version}"
-        RODAKOS_OTA_TARGET_SLOT="${rodakos_board_ota_target_slot}"
-    )
-    if(rodakos_board_console STREQUAL "uart")
-        target_compile_definitions(${COMPONENT_LIB} PRIVATE RODAKOS_CONSOLE_UART=1)
-    elseif(rodakos_board_console STREQUAL "dual_uart_usb_jtag")
-        target_compile_definitions(${COMPONENT_LIB} PRIVATE RODAKOS_CONSOLE_DUAL_UART_USB_JTAG=1)
-    endif()
     return()
 endif()
 
