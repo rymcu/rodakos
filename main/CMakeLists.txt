@@ -89,30 +89,17 @@ set(SOURCES
     "main.cc"
     "rodakos_adapters/audio_codec_input.cc"
     "rodakos_adapters/audio_codec_output.cc"
-    "rodakos_adapters/backlight_adapter.cc"
     "rodakos_adapters/camera_device.cc"
-    "rodakos_adapters/qmi8658_motion_sensor.cc"
-    "phone_os/phone_app_registry.cc"
-    "phone_os/phone_app_host.cc"
-    "phone_os/phone_navigation.cc"
-    "phone_os/deferred_navigation.cc"
-    "phone_os/phone_system.cc"
-    "phone_os/phone_shell.cc"
-    "phone_os/input_router.cc"
     "phone_os/audio_focus_service.cc"
     "phone_os/audio_output_service.cc"
     "phone_os/audio_service.cc"
     "phone_os/music_player_service.cc"
     "phone_os/recording_service.cc"
-    "phone_os/motion_service.cc"
-    "phone_os/button_binding_service.cc"
     "phone_os/camera_service.cc"
     "phone_os/camera_signal_diagnostics.cc"
     "phone_os/camera-teardown-diagnostics.cc"
     "phone_os/webrtc_camera_service.cc"
-    "phone_os/display_service.cc"
     "phone_os/webrtc_display_service.cc"
-    "phone_os/lunar_calendar.cc"
     "phone_os/voice_audio_frontend.cc"
     "phone_os/voice_diagnostic_audio_buffer.cc"
     "phone_os/voice_wake_evaluator.cc"
@@ -126,11 +113,9 @@ set(SOURCES
     "phone_os/voice_pcm_assembler.cc"
     "phone_os/voice_assistant_reconnect_coordinator.cc"
     "phone_os/voice_assistant_service.cc"
-    "phone_os/remote_input_controller.cc"
     "phone_os/voice_conversation_policy.cc"
     "phone_os/voice_status_light_model.cc"
     "phone_os/voice_caption_timeline.cc"
-    "phone_os/voice_overlay_model.cc"
     "phone_os/voice_status_light_service.cc"
     "phone_os/voice_barge_in_policy.cc"
     "phone_os/voice_mic_selector.cc"
@@ -145,24 +130,9 @@ set(SOURCES
     "phone_os/setup_qr_provisioning.cc"
     "phone_os/setup_qr_provisioning_store.cc"
     "phone_os/setup_qr_scan_service.cc"
-    "phone_os/appearance_service.cc"
     "phone_os/realtime_voice_transport.cc"
     "phone_os/realtime_voice_frame_assembler.cc"
     "phone_os/realtime_voice_reconnect_policy.cc"
-    "phone_ui/phone_ui.cc"
-    "phone_ui/lvgl_psram_alloc.c"
-    "phone_ui/boot_animation.cc"
-    "phone_ui/phone_fonts.cc"
-    "phone_ui/phone_theme.cc"
-    "phone_ui/phone_screen.cc"
-    "phone_ui/phone_components.cc"
-    "phone_ui/rodakos_layout.cc"
-    "phone_ui/rodakos_list.cc"
-    "phone_ui/rodakos_theme.cc"
-    "phone_ui/theme_presets.cc"
-    "phone_ui/soft_keyboard.cc"
-    "phone_ui/image_library.cc"
-    "phone_ui/jpg/jpeg_to_image.c"
     "apps/built_in_apps.cc"
     "apps/home/home_layout_model.cc"
     "apps/home/home_layout_codec.cc"
@@ -218,12 +188,13 @@ endif()
 
 idf_component_register(
     SRCS ${SOURCES}
-    INCLUDE_DIRS "." "rodakos_adapters" "phone_os" "phone_ui" "apps"
+    INCLUDE_DIRS "." "rodakos_adapters" "phone_os" "apps"
     LDFRAGMENTS ${VOICE_OBSERVER_LDFRAGMENTS}
     REQUIRES
         rodakos_core
         rodakos_cloud
         rodakos_storage
+        rodakos_ui
         lvgl
         esp_lvgl_port
         nvs_flash
@@ -266,9 +237,6 @@ idf_component_register(
         quirc
 )
 
-# LVGL's custom heap backend lives in main; LVGL's archive links after it, so pull the
-# definitions in explicitly.
-target_link_libraries(${COMPONENT_LIB} INTERFACE "-u lv_mem_init")
 
 
 

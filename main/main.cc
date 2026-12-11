@@ -11,6 +11,7 @@ extern "C" void app_main(void) {
 #include "rodakos_adapters/file_service.h"
 #include "rodakos_adapters/audio_codec_input.h"
 #include "rodakos_adapters/qmi8658_motion_sensor.h"
+#include "apps/built_in_apps.h"
 #include "phone_os/phone_system.h"
 #include "phone_os/phone_navigation.h"
 #include "phone_os/product_stage_runner.h"
@@ -671,7 +672,7 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     services.SetRemoteControlProbe(
         [input_router = state.input_router]() { return input_router->IsRemoteControlEnabled(); });
 
-    EXT_RAM_BSS_ATTR static PhoneSystem system(*state.ui, services);
+    EXT_RAM_BSS_ATTR static PhoneSystem system(*state.ui, services, RegisterRodakBuiltInApps);
 
     state.button_binding_service = &button_binding_service;
     state.ota_update_service = &ota_update_service;

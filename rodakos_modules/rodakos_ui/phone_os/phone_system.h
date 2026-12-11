@@ -15,7 +15,9 @@ class PhoneUi;
 
 class PhoneSystem {
 public:
-    PhoneSystem(PhoneUi& ui, PhoneServices& services);
+    using AppRegistrar = void (*)(PhoneAppRegistry&);
+
+    PhoneSystem(PhoneUi& ui, PhoneServices& services, AppRegistrar app_registrar = nullptr);
     ~PhoneSystem();
 
     void RegisterBuiltInApps();
@@ -54,4 +56,5 @@ private:
     PhoneShell shell_;
     Settings settings_;
     PhoneAppContext context_;
+    AppRegistrar app_registrar_ = nullptr;
 };

@@ -33,6 +33,8 @@ bool PhoneShell::SetControlCenterGestureEnabled(bool value) {
     return true;
 }
 
+void RegisterRodakBuiltInApps(PhoneAppRegistry& registry);
+
 namespace {
 int home_requests = 0;
 int partial_cleanups = 0;
@@ -128,7 +130,7 @@ struct Fixture {
         services.SetCamera(&camera);
         services.SetAudioFocus(&focus);
         ui.SetThemeName("dark");
-        system = std::make_unique<PhoneSystem>(ui, services);
+        system = std::make_unique<PhoneSystem>(ui, services, RegisterRodakBuiltInApps);
         RODAK_CHECK(system->Start());
         Pump();
         home_timers = TimerCount();

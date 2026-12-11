@@ -1,6 +1,5 @@
 #include "phone_os/phone_system.h"
 
-#include "apps/built_in_apps.h"
 #include "phone_ui/phone_ui.h"
 
 #include <esp_log.h>
@@ -9,13 +8,14 @@ namespace {
 constexpr const char* TAG = "PhoneSystem";
 }  // namespace
 
-PhoneSystem::PhoneSystem(PhoneUi& ui, PhoneServices& services)
+PhoneSystem::PhoneSystem(PhoneUi& ui, PhoneServices& services, AppRegistrar app_registrar)
     : ui_(ui),
       navigation_(*this),
       services_(services),
       shell_(*this, ui_, services_),
       settings_("rodakos", true),
-      context_(ui_, navigation_, registry_, services_, settings_) {}
+      context_(ui_, navigation_, registry_, services_, settings_),
+      app_registrar_(app_registrar) {}
 
 PhoneSystem::~PhoneSystem() {
     PhoneUiLock lock(ui_, 0);
@@ -24,7 +24,9 @@ PhoneSystem::~PhoneSystem() {
 }
 
 void PhoneSystem::RegisterBuiltInApps() {
-    RegisterRodakBuiltInApps(registry_);
+    if (app_registrar_ != nullptr) {
+        app_registrar_(registry_);
+    }
 }
 
 bool PhoneSystem::Start() {
