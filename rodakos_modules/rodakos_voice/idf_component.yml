@@ -1,0 +1,19 @@
+dependencies:
+  espressif/esp_websocket_client:
+    version: "1.8.0"
+    rules:
+      - if: "target == esp32s3"
+  espressif/esp-sr:
+    version: "2.2.2"
+    rules:
+      - if: "target == esp32s3"
+  78/esp-opus:
+    version: "1.0.5"
+    rules:
+      - if: "target == esp32s3"
+  78/esp-opus-encoder:
+    version: "2.4.1"
+    rules:
+      - if: "target == esp32s3"
+  idf:
+    version: "6.0.2"

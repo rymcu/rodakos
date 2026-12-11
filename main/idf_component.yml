@@ -4,11 +4,6 @@ dependencies:
 
 
 
-  # Voice cloud websocket transport
-  espressif/esp_websocket_client:
-    version: "1.8.0"
-    rules:
-      - if: "target == esp32s3"
 
   # Embedded WebRTC peer connection for the BigSmart camera stream.
   # The component source is kept under components/esp_peer so the ESP32-S3
@@ -18,19 +13,6 @@ dependencies:
     rules:
       - if: "target == esp32s3"
 
-  # Local custom wake-word detection and realtime Opus audio.
-  espressif/esp-sr:
-    version: "2.2.2"
-    rules:
-      - if: "target == esp32s3"
-  78/esp-opus:
-    version: "1.0.5"
-    rules:
-      - if: "target == esp32s3"
-  78/esp-opus-encoder:
-    version: "2.4.1"
-    rules:
-      - if: "target == esp32s3"
 
 
   # Board Manager regenerates its conditional dependency set, so broad transitive ranges can
