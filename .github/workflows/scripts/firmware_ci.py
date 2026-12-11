@@ -153,8 +153,8 @@ def inspect_camera_teardown(build, config, commands, output):
         ROOT / "managed_components/espressif__esp_video/src/device/esp_video_device_common.c",
         ROOT / "managed_components/espressif__esp_cam_sensor/src/driver_dvp/esp_cam_ctlr_dvp_cam.c",
     ]
-    paths = [ROOT / "main/phone_os/camera-teardown-diagnostics.cc",
-             ROOT / "main/phone_os/camera_service.cc",
+    paths = [ROOT / "rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.cc",
+             ROOT / "rodakos_modules/rodakos_camera/phone_os/camera_service.cc",
              build / "rodak_patches/camera_teardown/esp_video_device_common.c",
              build / "rodak_patches/camera_teardown/esp_cam_ctlr_dvp_cam.c"]
 
@@ -222,8 +222,8 @@ def inspect_camera_teardown(build, config, commands, output):
             "Camera recorder is not internal IRAM")
     require(code.get("native_cas_count") == 1 and code.get("calls") == []
             and code.get("backward_branches") == [], "Camera recorder lost its bounded native-CAS contract")
-    inputs = ["main/phone_os/camera-teardown-diagnostics.cc", "main/phone_os/camera-teardown-diagnostics.h",
-              "main/phone_os/camera_service.cc", "tools/check_camera_teardown_diagnostics.py",
+    inputs = ["rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.cc", "rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.h",
+              "rodakos_modules/rodakos_camera/phone_os/camera_service.cc", "tools/check_camera_teardown_diagnostics.py",
               "tools/check_screen_jpeg_allocator.py", "tools/prepare_camera_teardown_patch.py",
               "patches/camera_teardown/2.3.0/provenance.json"]
     require(all((ROOT / name).is_file() for name in inputs), "Camera feature source evidence is missing")
@@ -240,7 +240,7 @@ def inspect_camera_teardown(build, config, commands, output):
                 "linkedReportSha256": digest(linked_path), "compiledSources": source_hashes,
                 "sourceHashes": {name: digest(ROOT / name) for name in inputs},
                 "generatedSources": generated, "selectedCompileCommandsSha256": digest(compile_path),
-                "nativeAtomicTranslationUnit": "main/phone_os/camera-teardown-diagnostics.cc",
+                "nativeAtomicTranslationUnit": "rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.cc",
                 "managedSourcesNotCompiled": [path.relative_to(ROOT).as_posix() for path in original_sources]}
     write_json(output / "camera-teardown-build.json", evidence)
     return evidence

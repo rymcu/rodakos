@@ -18,24 +18,6 @@ dependencies:
   # Board Manager regenerates its conditional dependency set, so broad transitive ranges can
   # silently change the button/camera baseline when the generated component is recreated.
 
-  espressif/esp_video:
-    version: "2.3.0"
-    rules:
-      - if: "target == esp32s3"
-  espressif/esp_sccb_intf:
-    version: "0.0.8"
-    rules:
-      - if: "target == esp32s3"
-
-  espressif/usb_host_uvc:
-    version: "2.5.1"
-    rules:
-      - if: "target == esp32s3"
-  # usb_host_uvc 只约束 ^1.0.0：注册表发布 1.6.0 后重新配置会静默升级，改变 Camera 依赖图
-  espressif/usb:
-    version: "1.5.0"
-    rules:
-      - if: "target == esp32s3"
 
   idf:
     version: "6.0.2"

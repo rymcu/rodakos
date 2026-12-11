@@ -129,15 +129,15 @@ class LockedGraphTests(unittest.TestCase):
 
 class CameraTeardownEvidenceTests(unittest.TestCase):
     SOURCES = (
-        "main/phone_os/camera-teardown-diagnostics.cc",
-        "main/phone_os/camera_service.cc",
+        "rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.cc",
+        "rodakos_modules/rodakos_camera/phone_os/camera_service.cc",
         "build/rodak_patches/camera_teardown/esp_video_device_common.c",
         "build/rodak_patches/camera_teardown/esp_cam_ctlr_dvp_cam.c",
     )
     HASH_INPUTS = (
-        "main/phone_os/camera-teardown-diagnostics.cc",
-        "main/phone_os/camera-teardown-diagnostics.h",
-        "main/phone_os/camera_service.cc",
+        "rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.cc",
+        "rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.h",
+        "rodakos_modules/rodakos_camera/phone_os/camera_service.cc",
         "tools/check_camera_teardown_diagnostics.py",
         "tools/check_screen_jpeg_allocator.py",
         "tools/prepare_camera_teardown_patch.py",
