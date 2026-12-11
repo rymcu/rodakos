@@ -102,7 +102,7 @@ RODAK_TEST("VerifyDirectAbOtaSignature accepts ota_ab or same-product ota_0 fall
 RODAK_TEST("Direct A/B OTA streams 4 KB chunks to passive slot, confirms PENDING_VERIFY boot, and reports success") {
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
-    rodakos::OtaUpdateService service(cloud, nullptr);
+    rodakos::OtaUpdateService service(cloud);
     AppMainPumpGuard pump(service);
 
     std::vector<std::string> progress_events;
@@ -156,7 +156,7 @@ RODAK_TEST("Direct A/B OTA streams 4 KB chunks to passive slot, confirms PENDING
     ota_report_host::SetRunningPartitionSubtype(ESP_PARTITION_SUBTYPE_APP_OTA_1);
     ota_report_host::SetRunningPartitionState(ESP_OTA_IMG_PENDING_VERIFY);
 
-    rodakos::OtaUpdateService post_reboot_service(cloud, nullptr);
+    rodakos::OtaUpdateService post_reboot_service(cloud);
     AppMainPumpGuard post_pump(post_reboot_service);
     std::vector<std::string> post_progress;
     post_reboot_service.SetProgressPublisher([&](const std::string& payload, bool) {
@@ -189,7 +189,7 @@ RODAK_TEST("Direct A/B OTA rejects wrong-product signature and oversized image B
     // 1. Wrong-product signature (signed for rymcu-bigsmart instead of rymcu-esp32c3-devkitm-1).
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
-    rodakos::OtaUpdateService service(cloud, nullptr);
+    rodakos::OtaUpdateService service(cloud);
     AppMainPumpGuard pump(service);
 
     ota_report_host::EnqueueHttpResponse({200, R"({"code":200,"data":{"ticketId":"t-bad-sig"}})", ESP_OK});
@@ -213,7 +213,7 @@ RODAK_TEST("Direct A/B OTA rejects wrong-product signature and oversized image B
     ota_report_host::StopAppMainPump();
     ota_report_host::Reset();
     ota_report_host::SetPassivePartitionSize(8192);
-    rodakos::OtaUpdateService size_service(cloud, nullptr);
+    rodakos::OtaUpdateService size_service(cloud);
     AppMainPumpGuard size_pump(size_service);
 
     ota_report_host::EnqueueHttpResponse({200, R"({"code":200,"data":{"ticketId":"t-oversize"}})", ESP_OK});
@@ -236,7 +236,7 @@ RODAK_TEST("Direct A/B OTA rejects wrong-product signature and oversized image B
 RODAK_TEST("Direct A/B OTA aborts on SHA-256 mismatch BEFORE esp_ota_end and esp_ota_set_boot_partition") {
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
-    rodakos::OtaUpdateService service(cloud, nullptr);
+    rodakos::OtaUpdateService service(cloud);
     AppMainPumpGuard pump(service);
 
     ota_report_host::EnqueueHttpResponse({200, R"({"code":200,"data":{"ticketId":"t-tamper"}})", ESP_OK});
@@ -273,7 +273,7 @@ RODAK_TEST("Direct A/B OTA detects bootloader rollback and retries failed HTTP r
     ota_report_host::SetRunningPartitionSubtype(ESP_PARTITION_SUBTYPE_APP_OTA_0);
 
     rodakos::DeviceCloudConfigService cloud;
-    rodakos::OtaUpdateService service(cloud, nullptr);
+    rodakos::OtaUpdateService service(cloud);
     AppMainPumpGuard pump(service);
 
     RODAK_CHECK(service.ConfirmRunningImage());

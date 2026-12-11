@@ -5,27 +5,29 @@ LVGL draws a missing glyph as an empty box. The firmware text fonts fall back
 Montserrat -> RodakOS icons -> PuHui CJK subset, so a character must exist in one
 of those three. The PuHui font is a subset; symbols such as U+24D8 are not in it.
 
-Usage: tools/check_ui_glyphs.py [source files...]   (default: main/apps, main/phone_ui)
+Usage: tools/check_ui_glyphs.py [source files...]   (default: apps/, phone_ui/)
 """
 import pathlib
 import re
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-FONT_FILES = (
-    'components/rodakos_fonts/src/font_puhui_16_4.c',
-    'components/rodakos_fonts/src/rodakos_icons_20_4.c',
-    'managed_components/lvgl__lvgl/src/font/lv_font_montserrat_14.c',
+from rodak_paths import REPO_ROOT as ROOT, resolve_include_roots, resolve_source
+
+FONT_LOGICAL_FILES = (
+    'rodakos_fonts/src/font_puhui_16_4.c',
+    'rodakos_fonts/src/rodakos_icons_20_4.c',
 )
+MANAGED_MONTSERRAT = 'managed_components/lvgl__lvgl/src/font/lv_font_montserrat_14.c'
 GLYPH_COMMENT = re.compile(r'/\* U\+([0-9A-Fa-f]+) ')
 STRING_LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
-LUNAR_CELL_FONT = 'components/rodakos_fonts/src/font_puhui_lunar_12_4.c'
+LUNAR_CELL_FONT = 'rodakos_fonts/src/font_puhui_lunar_12_4.c'
 
 
 def font_code_points():
     covered = set(range(32, 127))
-    for name in FONT_FILES:
-        path = ROOT / name
+    font_paths = [resolve_source(name) for name in FONT_LOGICAL_FILES]
+    font_paths.append(ROOT / MANAGED_MONTSERRAT)
+    for path in font_paths:
         if not path.exists():
             # managed_components is fetched by the IDF build; skip when absent.
             continue
@@ -37,8 +39,11 @@ def sources(arguments):
     if arguments:
         return [pathlib.Path(a).resolve() for a in arguments]
     found = []
-    for folder in ('main/apps', 'main/phone_ui'):
-        found += sorted((ROOT / folder).rglob('*.cc'))
+    for root_dir in resolve_include_roots():
+        for folder in ('apps', 'phone_ui'):
+            candidate = root_dir / folder
+            if candidate.is_dir():
+                found += sorted(candidate.rglob('*.cc'))
     return found
 
 
@@ -67,8 +72,8 @@ def lunar_cell_gaps():
     The stem-branch year name only appears on the day page in the 16 px font, so its table
     (kStems/kBranches/kZodiac) is not checked against the cell subset.
     """
-    font = ROOT / LUNAR_CELL_FONT
-    source = ROOT / 'main/phone_os/lunar_calendar.cc'
+    font = resolve_source(LUNAR_CELL_FONT)
+    source = resolve_source('phone_os/lunar_calendar.cc')
     if not font.exists() or not source.exists():
         return {}
     covered = set(range(32, 127)) | {
@@ -80,7 +85,8 @@ def lunar_cell_gaps():
         for literal in STRING_LITERAL.findall(line.split('//', 1)[0]):
             for ch in literal:
                 if ord(ch) > 126 and ord(ch) not in covered:
-                    gaps.setdefault(ch, []).append(f'{source.relative_to(ROOT)}:{lineno} ({LUNAR_CELL_FONT})')
+                    gaps.setdefault(ch, []).append(
+                        f'{source.relative_to(ROOT)}:{lineno} ({font.relative_to(ROOT)})')
     return gaps
 
 

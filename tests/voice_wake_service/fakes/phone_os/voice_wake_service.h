@@ -1,2 +1,2 @@
 #pragma once
-#include "../../../../main/phone_os/voice_wake_service.h"
+#include "../../../../rodakos_modules/rodakos_voice/phone_os/voice_wake_service.h"

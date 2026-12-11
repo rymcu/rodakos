@@ -1,14 +1,19 @@
 cmake_minimum_required(VERSION 3.16)
 project(rodakos_web_file_upload_tests LANGUAGES CXX ASM)
 enable_testing()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
+rodak_resolve_source(_rodak_src_1_web_file_system_service "main/phone_os/web_file_system_service.cc")
+rodak_resolve_source(_rodak_src_2_web_access_guard "main/phone_os/web_access_guard.cc")
+rodak_resolve_source(_rodak_src_3_file_path_lease "main/rodakos_adapters/file_path_lease.cc")
+rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 add_executable(rodakos_web_file_upload_tests
     web_file_upload_test.cc
     web_stdio_faults.cc
-    ../../main/phone_os/web_file_system_service.cc
-    ../../main/phone_os/web_access_guard.cc
-    ../../main/rodakos_adapters/file_path_lease.cc
+    "${_rodak_src_1_web_file_system_service}"
+    "${_rodak_src_2_web_access_guard}"
+    "${_rodak_src_3_file_path_lease}"
     ../app_model/test_main.cc)
-target_include_directories(rodakos_web_file_upload_tests BEFORE PRIVATE fakes ../app_model ../../main)
+target_include_directories(rodakos_web_file_upload_tests BEFORE PRIVATE fakes ../app_model ${_rodak_inc_MAIN})
 target_compile_features(rodakos_web_file_upload_tests PRIVATE cxx_std_17)
 target_compile_options(rodakos_web_file_upload_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 find_package(Threads REQUIRED)
@@ -18,7 +23,7 @@ target_link_options(rodakos_web_file_upload_tests PRIVATE
 )
 # Same symbols the IDF build's target_add_binary_data(... TEXT) provides, from the real pages.
 function(embed_text_page name)
-    set(page "${CMAKE_CURRENT_SOURCE_DIR}/../../main/phone_os/${name}.html")
+    rodak_resolve_source(page "phone_os/${name}.html")
     set(asm "${CMAKE_CURRENT_BINARY_DIR}/${name}.S")
     file(WRITE "${asm}"
         ".section .rodata

@@ -5,10 +5,14 @@ import json
 import subprocess
 from pathlib import Path
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
 
 BASELINE = 'e6edadcd8d72ea8300c8afe3b0ccc1bb359eb80c'
 STARTUP_BASELINE = '78917fae1b9acb02010cef026facefc96a008c5c'
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -17,8 +21,8 @@ def main():
     args = parser.parse_args()
     suite = Path(__file__).resolve().parent
     root = suite.parents[1]
-    source = (root / 'main/phone_os/voice_audio_frontend.cc').read_text()
-    header = (root / 'main/phone_os/voice_audio_frontend.h').read_text()
+    source = resolve_source('phone_os/voice_audio_frontend.cc', root).read_text()
+    header = resolve_source('phone_os/voice_audio_frontend.h', root).read_text()
     old_source = subprocess.run(
         ['git', '-C', str(root), 'show', BASELINE + ':main/phone_os/voice_audio_frontend.cc'],
         capture_output=True, check=True).stdout.decode()
@@ -121,7 +125,6 @@ def main():
         if not detected:
             raise AssertionError(f'{name}: expected precise lifecycle assertion: {report}')
     (args.output / 'results.json').write_text(json.dumps(reports, indent=2) + '\n')
-
 
 if __name__ == '__main__':
     main()

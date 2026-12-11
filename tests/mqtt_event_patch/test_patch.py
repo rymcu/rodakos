@@ -3,16 +3,21 @@
 import importlib.util
 import os
 from pathlib import Path
+
 import shutil
 import tempfile
 import unittest
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_manifest_for_dependency  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("mqtt_patch", ROOT / "tools/prepare_mqtt_event_patch.py")
 PATCH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PATCH)
-
 
 class MqttPatchTests(unittest.TestCase):
     def setUp(self):
@@ -37,7 +42,7 @@ class MqttPatchTests(unittest.TestCase):
         event.parent.mkdir(parents=True)
         shutil.copyfile(Path(configured) / "components/esp_event/esp_event.c", event)
         shutil.copyfile(ROOT / "dependencies.lock", self.lock)
-        shutil.copyfile(ROOT / "main/idf_component.yml", self.manifest)
+        shutil.copyfile(resolve_manifest_for_dependency("espressif/mqtt", ROOT), self.manifest)
 
     def prepare(self):
         return PATCH.prepare(self.component, self.lock, self.manifest, self.idf, self.output)
@@ -145,7 +150,6 @@ class MqttPatchTests(unittest.TestCase):
         self.assertNotIn("xTaskCreate(", source)
         self.assertLess(create.index("client->run = true;"), create.index("xTaskCreateStatic"))
         self.assertIn("StackType_t       *rodak_task_stack;", header)
-
 
 if __name__ == "__main__":
     unittest.main()

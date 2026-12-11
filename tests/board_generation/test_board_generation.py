@@ -504,9 +504,17 @@ endif()
 set(PROJECT_DIR "${CMAKE_CURRENT_LIST_DIR}")
 function(idf_build_set_property prop val)
     file(APPEND "${REPORT}" "build_prop|${prop}|${val}\n")
+    set_property(GLOBAL APPEND PROPERTY RODAK_FAKE_BUILD_PROPERTIES "${prop}")
+    set_property(GLOBAL PROPERTY "RODAK_FAKE_BUILD_PROP_${prop}" "${val}")
 endfunction()
 macro(project name)
     file(APPEND "${REPORT}" "project|${name}|${RODAKOS_BOARD}|${IDF_TARGET}|${SDKCONFIG_DEFAULTS}\n")
+    # ESP-IDF __build_process_project_includes re-exports every build property as a variable.
+    get_property(_fake_props GLOBAL PROPERTY RODAK_FAKE_BUILD_PROPERTIES)
+    foreach(_fake_prop IN LISTS _fake_props)
+        get_property(_fake_val GLOBAL PROPERTY "RODAK_FAKE_BUILD_PROP_${_fake_prop}")
+        set(${_fake_prop} "${_fake_val}")
+    endforeach()
 endmacro()
 function(idf_build_get_property out_var prop)
     if(prop STREQUAL "PYTHON")
@@ -592,8 +600,19 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return report.read_text(encoding='utf-8').splitlines()
 
-        # 1. Default (no rodakos_selected_board.cmake): BigSmart preserves all overlays.
-        bigsmart_lines = run_case('espressif__mqtt,espressif__cjson,lvgl__lvgl')
+        # 1. Default (no rodakos_selected_board.cmake): BigSmart preserves all overlays. Every
+        # optional-module component is in BUILD_COMPONENTS, so the Stage A gate must still see the
+        # full feature list after project() re-exports build properties as variables.
+        bigsmart_lines = run_case(
+            'espressif__mqtt;espressif__cjson;lvgl__lvgl;espressif__esp_lvgl_port;rodakos_ui;'
+            'rodak_appearance;rodakos_fonts;espressif__esp-sr;rodakos_voice;espressif__esp_video;'
+            'rodakos_camera;quirc;esp_peer;espressif__esp_libsrtp;rodakos_rtc;espressif__esp_tinyusb;'
+            'espressif__tinyusb;rodakos_usb_msc'
+        )
+        self.assertIn(
+            'build_prop|RODAKOS_FEATURES_CSV|storage,usb_msc,jpeg_alloc,ui,audio,voice,camera,rtc,apps',
+            bigsmart_lines,
+        )
         bigsmart_overlays = [line.split('|')[1] for line in bigsmart_lines if line.startswith('overlay|')]
         self.assertEqual(bigsmart_overlays, list(overlay_files))
         self.assertIn('apply|lodepng|lvgl__lvgl_COMPONENT_LIB', bigsmart_lines)
@@ -723,6 +742,11 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
         shutil.copyfile(REPO_ROOT / 'sdkconfig.defaults', self.root / 'sdkconfig.defaults')
         shutil.copyfile(REPO_ROOT / 'sdkconfig.defaults.headless', self.root / 'sdkconfig.defaults.headless')
 
+        # Root CMakeLists.txt only adds module directories that exist next to it.
+        for module_dir in (REPO_ROOT / 'rodakos_modules').iterdir():
+            if module_dir.is_dir():
+                (self.root / 'rodakos_modules' / module_dir.name).mkdir(parents=True, exist_ok=True)
+
         fake_idf = self.root / 'fake_idf'
         (fake_idf / 'tools' / 'cmake').mkdir(parents=True)
         (fake_idf / 'tools' / 'cmake' / 'project.cmake').write_text(
@@ -733,6 +757,7 @@ function(idf_build_set_property prop val)
 endfunction()
 macro(project name)
     file(APPEND "${REPORT}" "exclude|${EXCLUDE_COMPONENTS}\n")
+    file(APPEND "${REPORT}" "extra_dirs|${EXTRA_COMPONENT_DIRS}\n")
     file(APPEND "${REPORT}" "lock_var|${DEPENDENCIES_LOCK}\n")
 endmacro()
 function(idf_build_get_property out_var prop)
@@ -804,6 +829,182 @@ endfunction()
         self.assertIn(f'lock_var|{iso_lock}', lines)
         self.assertIn(f'build_prop|DEPENDENCIES_LOCK|{iso_lock}', lines)
         self.assertIn(f'cjson_lock|{iso_lock}', lines)
+        extra_line = next(line for line in lines if line.startswith('extra_dirs|'))
+        self.assertIn('rodakos_modules/rodakos_iot_kit', extra_line)
+        for forbidden_mod in ('rodakos_ui', 'rodakos_voice', 'rodakos_camera', 'rodakos_rtc', 'rodakos_usb_msc', 'esp_peer', 'quirc', 'rodak_appearance', 'rodakos_fonts'):
+            self.assertNotIn(forbidden_mod, extra_line)
+
+
+    def test_early_expansion_works_with_external_cmake_source_dir_and_release_tests(self):
+        cmake = shutil.which('cmake')
+        if cmake is None:
+            self.skipTest('需要 cmake 以脚本模式模拟 ESP-IDF early expansion')
+
+        # Simulate ESP-IDF component_get_requirements.cmake where CMAKE_SOURCE_DIR points to
+        # $IDF_PATH/tools/cmake/scripts (NOT the repository root!).
+        fake_scripts_dir = self.root / 'fake_idf_scripts'
+        fake_scripts_dir.mkdir(parents=True, exist_ok=True)
+        report = self.root / 'early_expansion_report.txt'
+        harness = fake_scripts_dir / 'early_expansion.cmake'
+        harness.write_text(
+            r'''
+cmake_minimum_required(VERSION 3.16)
+set(CMAKE_BUILD_EARLY_EXPANSION 1)
+file(WRITE "${REPORT}" "")
+function(idf_build_get_property out_var prop)
+    if(prop STREQUAL "RODAKOS_BOARD")
+        set(${out_var} "${PROP_BOARD}" PARENT_SCOPE)
+    elseif(prop STREQUAL "RODAKOS_BOARD_JSON")
+        set(${out_var} "${PROP_BOARD_JSON}" PARENT_SCOPE)
+    elseif(prop STREQUAL "RODAKOS_HEADLESS")
+        set(${out_var} "${PROP_HEADLESS}" PARENT_SCOPE)
+    elseif(prop STREQUAL "RODAKOS_FEATURES_CSV")
+        set(${out_var} "${PROP_FEATURES}" PARENT_SCOPE)
+    elseif(prop STREQUAL "RODAKOS_RELEASE_TESTS")
+        set(${out_var} "${PROP_RELEASE_TESTS}" PARENT_SCOPE)
+    else()
+        set(${out_var} "NOTFOUND" PARENT_SCOPE)
+    endif()
+endfunction()
+macro(idf_component_register)
+    cmake_parse_arguments(ARG "WHOLE_ARCHIVE" "" "SRCS;INCLUDE_DIRS;REQUIRES;PRIV_REQUIRES;LDFRAGMENTS" ${ARGN})
+    string(REPLACE ";" "," req_csv "${ARG_REQUIRES}")
+    file(APPEND "${REPORT}" "${COMPONENT_NAME}|${req_csv}\n")
+    return()
+endmacro()
+
+function(eval_comp name dir)
+    set(COMPONENT_NAME "${name}")
+    set(COMPONENT_DIR "${dir}")
+    include("${dir}/CMakeLists.txt")
+endfunction()
+
+eval_comp(rodakos_hal_boards "${REPO_ROOT}/components/rodakos_hal_boards")
+eval_comp(rodakos_core "${REPO_ROOT}/components/rodakos_core")
+eval_comp(rodakos_cloud "${REPO_ROOT}/components/rodakos_cloud")
+eval_comp(rodakos_rtc "${REPO_ROOT}/rodakos_modules/rodakos_rtc")
+eval_comp(rodakos_voice "${REPO_ROOT}/rodakos_modules/rodakos_voice")
+eval_comp(main "${REPO_ROOT}/main")
+''',
+            encoding='utf-8',
+        )
+
+        def run_early(board_name, headless, features, release_tests='OFF', board_json_override=None, expect_ok=True):
+            board_json = (
+                board_json_override
+                if board_json_override is not None
+                else (REPO_ROOT / 'components' / BOARD_COMPONENT / 'boards' / 'rymcu' / board_name / 'board.json').as_posix()
+            )
+            res = subprocess.run(
+                [
+                    cmake,
+                    f'-DREPO_ROOT={REPO_ROOT.as_posix()}',
+                    f'-DREPORT={report.as_posix()}',
+                    f'-DPROP_BOARD={board_name}',
+                    f'-DPROP_BOARD_JSON={board_json}',
+                    f'-DPROP_HEADLESS={"ON" if headless else "OFF"}',
+                    f'-DPROP_FEATURES={features}',
+                    f'-DPROP_RELEASE_TESTS={release_tests}',
+                    '-P',
+                    str(harness),
+                ],
+                cwd=fake_scripts_dir,
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                timeout=30,
+            )
+            if not expect_ok:
+                self.assertNotEqual(res.returncode, 0)
+                return res.stdout + res.stderr
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            out = {}
+            for line in report.read_text(encoding='utf-8').splitlines():
+                cname, reqs = line.split('|', 1)
+                out[cname] = [r for r in reqs.split(',') if r]
+            return out
+
+        # 1. BigSmart normal (comma-serialized RODAKOS_FEATURES matching root CMakeLists.txt) vs RELEASE_TESTS=ON vs trimmed
+        bs_normal = run_early('rymcu_bigsmart', False, 'storage,usb_msc,jpeg_alloc,ui,audio,voice,camera,rtc,apps', 'OFF')
+        self.assertNotIn('rodakos_release_diag', bs_normal['main'])
+        self.assertIn('rodakos_camera', bs_normal['main'])
+        self.assertIn('rodakos_ui', bs_normal['rodakos_rtc'])
+        self.assertIn('esp_driver_usb_serial_jtag', bs_normal['rodakos_cloud'])
+
+        bs_rel = run_early('rymcu_bigsmart', False, 'storage,usb_msc,jpeg_alloc,ui,audio,voice,camera,rtc,apps', 'ON')
+        self.assertIn('rodakos_release_diag', bs_rel['main'])
+
+        bs_trimmed = run_early('rymcu_bigsmart', False, 'storage,jpeg_alloc,camera,rtc', 'OFF')
+        self.assertNotIn('rodakos_ui', bs_trimmed['main'])
+        self.assertNotIn('rodakos_ui', bs_trimmed['rodakos_rtc'])
+        self.assertIn('rodakos_camera', bs_trimmed['main'])
+
+        # 2. All 3 headless boards in early expansion
+        for hb in HEADLESS_BOARDS:
+            hb_reqs = run_early(hb, True, 'iot_kit', 'OFF')
+            self.assertEqual(hb_reqs['main'], ['rodakos_core', 'rodakos_cloud', 'rodakos_iot_kit'])
+            self.assertEqual(hb_reqs['rodakos_hal_boards'], ['esp_board_manager', 'driver'])
+        # esp32 classic UART console must omit esp_driver_usb_serial_jtag
+        esp32_reqs = run_early('rymcu_esp32_devkitc', True, 'iot_kit', 'OFF')
+        self.assertNotIn('esp_driver_usb_serial_jtag', esp32_reqs['rodakos_cloud'])
+
+        # 3. Missing RODAKOS_BOARD_JSON must fail loudly rather than silently falling back to BigSmart
+        err_out = run_early('rymcu_esp32_devkitc', True, 'iot_kit', 'OFF', board_json_override='NOTFOUND', expect_ok=False)
+        self.assertIn('RODAKOS_BOARD_JSON build property is missing or invalid', err_out)
+
+    def test_rodak_sources_cmake_nested_scope_isolation(self):
+        cmake = shutil.which('cmake')
+        if cmake is None:
+            self.skipTest('需要 cmake 验证 rodak_sources.cmake 嵌套作用域')
+
+        # Simulate ui_shared_lvgl including rodak_sources.cmake inside one child scope first,
+        # and then resolving relocated rodakos_fonts + vendored cJSON variables in a sibling scope.
+        src_dir = self.root / 'nested_sources_test'
+        child_a = src_dir / 'child_a'
+        child_b = src_dir / 'child_b'
+        bld_dir = self.root / 'nested_sources_build'
+        child_a.mkdir(parents=True)
+        child_b.mkdir(parents=True)
+        report = self.root / 'nested_sources_report.txt'
+
+        rodak_sources_cmake = (REPO_ROOT / 'tests' / 'cmake' / 'rodak_sources.cmake').as_posix()
+        (src_dir / 'CMakeLists.txt').write_text(
+            'cmake_minimum_required(VERSION 3.16)\n'
+            'project(nested_rodak_sources LANGUAGES NONE)\n'
+            'add_subdirectory(child_a)\n'
+            'add_subdirectory(child_b)\n',
+            encoding='utf-8',
+        )
+        (child_a / 'CMakeLists.txt').write_text(
+            f'include("{rodak_sources_cmake}")\n'
+            'rodak_resolve_source(a_src "main/phone_os/task-retirement.cc")\n',
+            encoding='utf-8',
+        )
+        (child_b / 'CMakeLists.txt').write_text(
+            f'include("{rodak_sources_cmake}")\n'
+            'rodak_resolve_source(font_src "components/rodakos_fonts/src/rodakos_icons_20_4.c")\n'
+            'rodak_resolve_include_dirs(inc_dirs MAIN FONTS APPEARANCE CJSON)\n'
+            f'file(WRITE "{report.as_posix()}" "${{font_src}}\\n${{RODAK_THIRD_PARTY_CJSON_SOURCE}}\\n")\n',
+            encoding='utf-8',
+        )
+
+        res = subprocess.run(
+            [cmake, '-S', str(src_dir), '-B', str(bld_dir)],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        lines = report.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(
+            Path(lines[0]).resolve(),
+            (REPO_ROOT / 'rodakos_modules' / 'rodakos_fonts' / 'src' / 'rodakos_icons_20_4.c').resolve(),
+        )
+        self.assertEqual(
+            Path(lines[1]).resolve(),
+            (REPO_ROOT / 'third_party' / 'cjson' / 'cJSON.c').resolve(),
+        )
 
 
 if __name__ == '__main__':

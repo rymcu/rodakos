@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
 project(rodakos_mqtt_event_patch_tests LANGUAGES C CXX)
 enable_testing()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
+rodak_resolve_manifest_for_dependency(_rodak_dep_manifest "espressif/mqtt")
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 get_filename_component(RODAKOS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(RODAKOS_IDF_PATH "$ENV{IDF_PATH}" CACHE PATH "Reviewed ESP-IDF 6.0.2 source tree")
@@ -20,7 +22,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/extract_functions.py"
     "${RODAKOS_ROOT}/tools/prepare_mqtt_event_patch.py"
     "${RODAKOS_ROOT}/dependencies.lock"
-    "${RODAKOS_ROOT}/main/idf_component.yml"
+    "${_rodak_dep_manifest}"
     "${RODAKOS_ROOT}/managed_components/espressif__mqtt/mqtt_client.c"
     "${RODAKOS_ROOT}/managed_components/espressif__mqtt/lib/include/mqtt_client_priv.h"
     "${RODAKOS_ROOT}/managed_components/espressif__mqtt/include/mqtt_client.h"

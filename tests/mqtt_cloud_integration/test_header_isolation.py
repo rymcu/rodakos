@@ -7,11 +7,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
+
 import re
 import shutil
 import subprocess
 import tempfile
 import unittest
+
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_include_roots, resolve_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPILER = "c++"
@@ -22,7 +29,6 @@ HEADERS = (
     "tests/server_trust/fakes/esp_http_client.h",
     "tests/server_trust/fakes/host_sdk.h",
 )
-
 
 class HeaderIsolationTests(unittest.TestCase):
     def compile_headers(self, http_first=False, old_wrapper=False):
@@ -167,22 +173,22 @@ class HeaderIsolationTests(unittest.TestCase):
             "rodak_appearance_policy.h",
         }
         cloud_units = (
-            "main/phone_os/unified_mqtt_service.cc",
-            "main/phone_os/mqtt_dispatch_handler.cc",
-            "main/phone_os/mqtt_ota_appearance_handler.cc",
-            "main/phone_os/mqtt_shadow_effects_handler.cc",
-            "main/phone_os/mqtt_stream_handler.cc",
-            "main/phone_os/mqtt_volume_effect.cc",
-            "main/phone_os/mqtt_light_effect.cc",
-            "main/phone_os/mqtt_command_ledger.cc",
-            "main/phone_os/mqtt_credential_refresh_policy.cc",
-            "main/phone_os/device_cloud_config.cc",
-            "main/phone_os/serial_provisioning_protocol.cc",
-            "main/phone_os/serial_provisioning_binding.cc",
+            "phone_os/unified_mqtt_service.cc",
+            "phone_os/mqtt_dispatch_handler.cc",
+            "phone_os/mqtt_ota_appearance_handler.cc",
+            "phone_os/mqtt_shadow_effects_handler.cc",
+            "phone_os/mqtt_stream_handler.cc",
+            "phone_os/mqtt_volume_effect.cc",
+            "phone_os/mqtt_light_effect.cc",
+            "phone_os/mqtt_command_ledger.cc",
+            "phone_os/mqtt_credential_refresh_policy.cc",
+            "phone_os/device_cloud_config.cc",
+            "phone_os/serial_provisioning_protocol.cc",
+            "phone_os/serial_provisioning_binding.cc",
         )
         ota_units = (
-            "main/phone_os/ota_direct_ab.cc",
-            "main/phone_os/ota_update_service.cc",
+            "phone_os/ota_direct_ab.cc",
+            "phone_os/ota_update_service.cc",
         )
         ota_shims = (
             "esp_app_desc.h",
@@ -233,12 +239,12 @@ class HeaderIsolationTests(unittest.TestCase):
                 f"-I{server_trust_fakes}",
                 f"-I{ROOT / 'tests/light_service/fakes'}",
                 f"-I{ROOT / 'third_party/cjson'}",
-                f"-I{ROOT / 'main'}",
+                *[f"-I{inc}" for inc in resolve_include_roots(ROOT)],
                 f"-I{ROOT / 'components/rodak_ota_state/include'}",
                 *mbedtls_flags,
             ]
             for relative in cloud_units:
-                source = str(ROOT / relative)
+                source = str(resolve_source(relative, ROOT))
                 base_cmd = [
                     COMPILER,
                     "-std=c++20",
@@ -301,12 +307,12 @@ class HeaderIsolationTests(unittest.TestCase):
                 f"-I{ROOT / 'tests/ota_security/report_fakes'}",
                 f"-I{report_shims}",
                 f"-I{ROOT / 'third_party/cjson'}",
-                f"-I{ROOT / 'main'}",
+                *[f"-I{inc}" for inc in resolve_include_roots(ROOT)],
                 f"-I{ROOT / 'components/rodak_ota_state/include'}",
                 *mbedtls_flags,
             ]
             for relative in ota_units:
-                source = str(ROOT / relative)
+                source = str(resolve_source(relative, ROOT))
                 base_cmd = [
                     COMPILER,
                     "-std=c++20",
@@ -355,7 +361,9 @@ class HeaderIsolationTests(unittest.TestCase):
 
     def test_product_stage_runner_compiles_without_sdk_or_ui_headers(self):
         environment = {**os.environ, "LC_ALL": "C"}
-        source = str(ROOT / "main/phone_os/product_stage_runner.cc")
+        runner_source = resolve_source("phone_os/product_stage_runner.cc", ROOT)
+        runner_header = resolve_source("phone_os/product_stage_runner.h", ROOT)
+        source = str(runner_source)
         base_cmd = [
             COMPILER,
             "-std=c++17",
@@ -363,7 +371,7 @@ class HeaderIsolationTests(unittest.TestCase):
             "-Wextra",
             "-Wpedantic",
             "-Werror",
-            f"-I{ROOT / 'main'}",
+            *[f"-I{inc}" for inc in resolve_include_roots(ROOT)],
         ]
         preprocess = subprocess.run(
             [*base_cmd, "-E", "-H", source],
@@ -387,8 +395,48 @@ class HeaderIsolationTests(unittest.TestCase):
             for h in self._extract_included_headers(preprocess.stderr)
             if Path(h).resolve().as_posix().startswith(repo_root_posix + "/")
         ]
-        self.assertEqual(repo_headers, ["main/phone_os/product_stage_runner.h"])
+        self.assertEqual(repo_headers, [runner_header.resolve().relative_to(ROOT).as_posix()])
 
+    def test_physical_component_include_boundaries_enforce_core_and_cloud_isolation(self):
+        core_dir = (ROOT / "components/rodakos_core").resolve()
+        cloud_dir = (ROOT / "components/rodakos_cloud").resolve()
+        modules_dir = (ROOT / "rodakos_modules").resolve()
+        main_dir = (ROOT / "main").resolve()
+        self.assertTrue(core_dir.is_dir())
+        self.assertTrue(cloud_dir.is_dir())
+        self.assertTrue(modules_dir.is_dir())
+
+        inc_pattern = re.compile(r'^\s*#include\s+"([^"]+)"', re.M)
+        cloud_rel_files = {
+            p.relative_to(cloud_dir).as_posix()
+            for p in cloud_dir.rglob("*")
+            if p.is_file()
+        }
+        module_rel_files = {
+            p.relative_to(mod).as_posix()
+            for mod in modules_dir.iterdir()
+            if mod.is_dir()
+            for p in mod.rglob("*")
+            if p.is_file()
+        }
+        main_rel_files = {
+            p.relative_to(main_dir).as_posix()
+            for p in main_dir.rglob("*")
+            if p.is_file()
+        }
+
+        for p in sorted(core_dir.rglob("*")):
+            if p.is_file() and p.suffix in {".c", ".cc", ".h"}:
+                for inc in inc_pattern.findall(p.read_text(encoding="utf-8")):
+                    self.assertNotIn(inc, cloud_rel_files, f"rodakos_core file {p.name} includes cloud header {inc}")
+                    self.assertNotIn(inc, module_rel_files, f"rodakos_core file {p.name} includes module header {inc}")
+                    self.assertNotIn(inc, main_rel_files, f"rodakos_core file {p.name} includes main header {inc}")
+
+        for p in sorted(cloud_dir.rglob("*")):
+            if p.is_file() and p.suffix in {".c", ".cc", ".h"}:
+                for inc in inc_pattern.findall(p.read_text(encoding="utf-8")):
+                    self.assertNotIn(inc, module_rel_files, f"rodakos_cloud file {p.name} includes module header {inc}")
+                    self.assertNotIn(inc, main_rel_files, f"rodakos_cloud file {p.name} includes main header {inc}")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

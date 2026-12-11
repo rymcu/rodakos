@@ -5,6 +5,11 @@ import json
 import subprocess
 from pathlib import Path
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
 
 def failed_exactly(output, scenario, assertion):
     lines = output.splitlines()
@@ -13,7 +18,6 @@ def failed_exactly(output, scenario, assertion):
             checks[0].startswith('[FAIL] ' + scenario) and
             checks[0].endswith(': check failed: ' + assertion))
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
@@ -21,8 +25,8 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     args.output.mkdir(parents=True, exist_ok=False)
-    assistant = root / 'main/phone_os/voice_assistant_service.cc'
-    wake = root / 'main/phone_os/voice_wake_service.cc'
+    assistant = resolve_source('phone_os/voice_assistant_service.cc', root)
+    wake = resolve_source('phone_os/voice_wake_service.cc', root)
     inputs = {path: path.read_bytes() for path in (assistant, wake)}
     variants = [
         ('full-snapshot-getter', assistant,
@@ -93,7 +97,6 @@ def main():
     for path, original in inputs.items():
         if path.read_bytes() != original:
             raise RuntimeError('Source changed during controls: ' + str(path))
-
 
 if __name__ == '__main__':
     main()

@@ -6,12 +6,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
+
 import re
 import subprocess
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "main/phone_os/webrtc_display_service.cc"
+SOURCE = resolve_source("phone_os/webrtc_display_service.cc", ROOT)
 TEST_DIRECTORY = ROOT / "tests/display_control_ack_service"
 TEST_SOURCE = "tests/display_control_ack_service/display_control_ack_service_test.cc"
 # These variants restore the 984947e close inside Start's outer service lock. Under TSan that
@@ -54,10 +60,8 @@ SERVICE_FRAME = re.compile(r"    #[0-9]+ rodakos::WebRtcDisplayService::(\w+)\(.
 LOCK_STATEMENT = re.compile(r"\s*std::(?:lock_guard|unique_lock)<std::recursive_mutex> \w+\("
                             r"(?:service->)?(mutex_|peer_api_mutex_)\);")
 
-
 class EvidenceError(Exception):
     pass
-
 
 def split_operands(expression):
     depth = 0
@@ -69,7 +73,6 @@ def split_operands(expression):
         elif character == "," and depth == 0:
             return expression[:index].strip(), expression[index + 1:].strip()
     return None
-
 
 def rendered_check(statement):
     """Return the message test_framework.h reports for a one-line check statement."""
@@ -85,7 +88,6 @@ def rendered_check(statement):
     if not operands:
         return None
     return f"check failed: {operands[0]} {'==' if kind == '_EQ' else '!='} {operands[1]}"
-
 
 def require_functional_failure(lines, test_name, failure, test_lines):
     # The failure must name the one selected test and point at a real check statement in the
@@ -107,7 +109,6 @@ def require_functional_failure(lines, test_name, failure, test_lines):
         raise EvidenceError(f"expected exactly one '{FAILURE_COUNT}' line and no pass, found {counts}")
     return site
 
-
 def method_ranges(source_lines):
     """Map each WebRtcDisplayService method to the line spans of its definitions."""
     starts = [(index + 1, match[1]) for index, line in enumerate(source_lines)
@@ -119,7 +120,6 @@ def method_ranges(source_lines):
         end = min([end] + [close for close in closes if close > start])
         ranges.setdefault(method, []).append((start, end))
     return ranges
-
 
 def parse_tsan_sections(body, name, source_lines):
     sections = []
@@ -154,7 +154,6 @@ def parse_tsan_sections(body, name, source_lines):
             raise EvidenceError(f"innermost service frame is not a service lock statement: {service[0].group(0)}")
         resolved.append((header, (statement[1], tuple(frame[1] for frame in service)), site))
     return resolved
-
 
 def require_lock_inversion(lines, name, source_lines):
     separators = [index for index, line in enumerate(lines) if line == TSAN_SEPARATOR]
@@ -193,7 +192,6 @@ def require_lock_inversion(lines, name, source_lines):
         raise EvidenceError(f"lock cycle is not this variant's target edges: {sorted(edges)}")
     return sorted([list(held), list(acquired)] for held, acquired in edges), sites
 
-
 def require_detection(result, name, test_name, failure, observe_inversion, source_lines, test_lines):
     output = result.stdout + result.stderr
     lines = output.splitlines()
@@ -208,7 +206,6 @@ def require_detection(result, name, test_name, failure, observe_inversion, sourc
         raise EvidenceError(f"expected TSan exit {TSAN_EXIT_CODE}, got {result.returncode}")
     return (failure_line, *require_lock_inversion(lines, name, source_lines))
 
-
 def full_test_name(test_filter):
     # The runner's --filter is a substring match; resolve it to the one registered test it selects.
     names = [test_name for path in sorted(TEST_DIRECTORY.glob("*.cc"))
@@ -218,7 +215,6 @@ def full_test_name(test_filter):
         raise RuntimeError(f"Reviewed test filter does not select exactly one test: {test_filter}")
     return selected[0]
 
-
 def tsan_continue_environment():
     # Only the listed lock-inversion variants continue past their first report, because detection
     # requires the inversion and the variant's own functional assertion. TSan still exits 66 for it.
@@ -226,7 +222,6 @@ def tsan_continue_environment():
     options = environment.get("TSAN_OPTIONS", "")
     environment["TSAN_OPTIONS"] = (options + ":" if options else "") + "halt_on_error=0"
     return environment
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -375,7 +370,6 @@ def main():
         raise RuntimeError("Test source changed during negative controls")
     (args.output / "negative-results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"{len(variants)} negative controls detected; production source unchanged")
-
 
 if __name__ == "__main__":
     main()

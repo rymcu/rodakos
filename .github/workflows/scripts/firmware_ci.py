@@ -114,7 +114,62 @@ def locked_components(original_lock, *, download=True):
         print(f"Verified {name}@{component.version}: {component.component_hash}", flush=True)
 
 
-def normalize_board_paths(root):
+HEADLESS_CI_BOARDS = (
+    ("rymcu_esp32_devkitc", "esp32"),
+    ("rymcu_esp32c3_devkitm_1", "esp32c3"),
+    ("rymcu_esp32s3_devkitc_1", "esp32s3"),
+)
+HEADLESS_FORBIDDEN_COMPONENT_TOKENS = (
+    "lvgl",
+    "esp-sr",
+    "esp_peer",
+    "esp_video",
+    "tinyusb",
+)
+
+
+def verify_headless_build_components(build_components, board_name):
+    require(isinstance(build_components, list) and len(build_components) > 0,
+            f"Missing build_components for headless board {board_name}")
+    offending = [
+        comp for comp in build_components
+        if any(token in comp.lower() for token in HEADLESS_FORBIDDEN_COMPONENT_TOKENS)
+    ]
+    require(not offending,
+            f"Headless board {board_name} pulled forbidden heavy UI/media components: {offending}")
+    for required in ("rodakos_core", "rodakos_cloud", "rodakos_iot_kit", "main"):
+        require(required in build_components,
+                f"Headless board {board_name} is missing mandatory component {required}")
+
+
+def inspect_headless_build(build_dir, board_name, expected_chip, idf, output):
+    build_dir, output = Path(build_dir).resolve(), Path(output)
+    desc_path = build_dir / "project_description.json"
+    require(desc_path.is_file(), f"Headless project_description.json missing for {board_name}")
+    project = json.loads(desc_path.read_text(encoding="utf-8"))
+    require(project.get("target") == expected_chip,
+            f"Headless target mismatch for {board_name}: {project.get('target')} != {expected_chip}")
+    normal_flavor(build_dir, main=True)
+    verify_headless_build_components(project.get("build_components"), board_name)
+    partition = build_dir / "partition_table/partition-table.bin"
+    image = build_dir / "rodakos.bin"
+    require(partition.is_file() and image.is_file(), f"Headless binary missing for {board_name}")
+    run(sys.executable, idf / "components/partition_table/check_sizes.py", "partition",
+        "--type", "app", "--subtype", "ota_0", partition, image)
+    require(HOME_MARKER not in image.read_bytes() and FAULT_MARKER not in image.read_bytes(),
+            f"Test marker entered headless normal flavor for {board_name}")
+    output.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(desc_path, output / f"{board_name}-project_description.json")
+    return {
+        "board": board_name,
+        "target": expected_chip,
+        "buildComponentCount": len(project["build_components"]),
+        "bytes": image.stat().st_size,
+        "sha256": digest(image),
+    }
+
+
+def normalize_board_paths(root, expected_board="rymcu_bigsmart"):
     # Same substitutions as fix_gen_paths.ps1; only generated files are changed.
     generated = root / "components/gen_bmgr_codes"
     board = (root / BOARD_COMPONENT).as_posix()
@@ -128,8 +183,8 @@ def normalize_board_paths(root):
         require(root.as_posix() not in text and "brookesia_hal_boards" not in text,
                 f"Generated Board Manager path is not portable: {name}")
         path.write_text(text, encoding="utf-8", newline="\n")
-    require('Selected Board: rymcu_bigsmart' in (generated / "CMakeLists.txt").read_text(),
-            "Generated Board Manager target is not BigSmart")
+    require(f"Selected Board: {expected_board}" in (generated / "CMakeLists.txt").read_text(),
+            f"Generated Board Manager target is not {expected_board}")
 
 
 def normal_flavor(build, *, main):
@@ -153,8 +208,8 @@ def inspect_camera_teardown(build, config, commands, output):
         ROOT / "managed_components/espressif__esp_video/src/device/esp_video_device_common.c",
         ROOT / "managed_components/espressif__esp_cam_sensor/src/driver_dvp/esp_cam_ctlr_dvp_cam.c",
     ]
-    paths = [ROOT / "main/phone_os/camera-teardown-diagnostics.cc",
-             ROOT / "main/phone_os/camera_service.cc",
+    paths = [ROOT / "rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.cc",
+             ROOT / "rodakos_modules/rodakos_camera/phone_os/camera_service.cc",
              build / "rodak_patches/camera_teardown/esp_video_device_common.c",
              build / "rodak_patches/camera_teardown/esp_cam_ctlr_dvp_cam.c"]
 
@@ -222,8 +277,8 @@ def inspect_camera_teardown(build, config, commands, output):
             "Camera recorder is not internal IRAM")
     require(code.get("native_cas_count") == 1 and code.get("calls") == []
             and code.get("backward_branches") == [], "Camera recorder lost its bounded native-CAS contract")
-    inputs = ["main/phone_os/camera-teardown-diagnostics.cc", "main/phone_os/camera-teardown-diagnostics.h",
-              "main/phone_os/camera_service.cc", "tools/check_camera_teardown_diagnostics.py",
+    inputs = ["rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.cc", "rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.h",
+              "rodakos_modules/rodakos_camera/phone_os/camera_service.cc", "tools/check_camera_teardown_diagnostics.py",
               "tools/check_screen_jpeg_allocator.py", "tools/prepare_camera_teardown_patch.py",
               "patches/camera_teardown/2.3.0/provenance.json"]
     require(all((ROOT / name).is_file() for name in inputs), "Camera feature source evidence is missing")
@@ -240,7 +295,7 @@ def inspect_camera_teardown(build, config, commands, output):
                 "linkedReportSha256": digest(linked_path), "compiledSources": source_hashes,
                 "sourceHashes": {name: digest(ROOT / name) for name in inputs},
                 "generatedSources": generated, "selectedCompileCommandsSha256": digest(compile_path),
-                "nativeAtomicTranslationUnit": "main/phone_os/camera-teardown-diagnostics.cc",
+                "nativeAtomicTranslationUnit": "rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.cc",
                 "managedSourcesNotCompiled": [path.relative_to(ROOT).as_posix() for path in original_sources]}
     write_json(output / "camera-teardown-build.json", evidence)
     return evidence
@@ -469,9 +524,50 @@ def build():
         version = inspect_builds(idf, output)
         baseline, _ = package(output, keys, version, "baseline")
         _, manifest = package(output, keys, version, "refresh", baseline)
+        headless_evidence = {}
+        tracked_lock_bytes = (ROOT / "dependencies.lock").read_bytes()
+        for board_name, chip in HEADLESS_CI_BOARDS:
+            board_dir = ROOT / BOARD_COMPONENT / "boards/rymcu" / board_name
+            board_meta = json.loads((board_dir / "board.json").read_text(encoding="utf-8"))
+            headless_build = ROOT / "build" / board_name
+            gen_dir = ROOT / "components/gen_bmgr_codes"
+            if gen_dir.exists():
+                shutil.rmtree(gen_dir)
+            os.environ["IDF_EXTRA_ACTIONS_PATH"] = str(ROOT / "components/esp_board_manager")
+            os.environ["IDF_TARGET"] = chip
+            for _ in range(2):
+                run("idf.py", "bmgr", "-b", board_name, "-c", board_dir)
+                normalize_board_paths(ROOT, expected_board=board_name)
+            headless_build.mkdir(parents=True, exist_ok=True)
+            iso_lock = (headless_build / "dependencies.lock").as_posix()
+            iso_sdkconfig = (headless_build / "sdkconfig").as_posix()
+            defaults_cmake = "\n".join(
+                f'    "${{CMAKE_SOURCE_DIR}}/{rel}"' for rel in board_meta["sdkconfig_defaults"]
+            )
+            (headless_build / "rodakos_selected_board.cmake").write_text(
+                f'set(RODAKOS_BOARD "{board_name}" CACHE STRING "" FORCE)\n'
+                f'set(IDF_TARGET "{chip}" CACHE STRING "" FORCE)\n'
+                f'set(RODAKOS_DEPENDENCIES_LOCK "{iso_lock}" CACHE FILEPATH "" FORCE)\n'
+                f"set(RODAKOS_SELECTED_SDKCONFIG_DEFAULTS\n{defaults_cmake}\n)\n",
+                encoding="utf-8",
+            )
+            run("idf.py", "-B", headless_build,
+                f"-DSDKCONFIG={iso_sdkconfig}",
+                f"-DRODAKOS_BOARD={board_name}",
+                f"-DRODAKOS_DEPENDENCIES_LOCK={iso_lock}",
+                *flags,
+                "-DRODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF",
+                "-DRODAKOS_RELEASE_TESTS=OFF",
+                "build")
+            require((ROOT / "dependencies.lock").read_bytes() == tracked_lock_bytes,
+                    f"Headless build {board_name} mutated tracked root dependencies.lock")
+            headless_evidence[board_name] = inspect_headless_build(
+                headless_build, board_name, chip, idf, output)
+        del os.environ["IDF_EXTRA_ACTIONS_PATH"]
         write_json(output / "result.json", {"sourceCommit": identity["sourceCommit"], "version": version,
                    "developmentPackage": True, "immutableRecoveryPreserved": True,
-                   "main": {"bytes": manifest["fileSize"], "sha256": manifest["checksumValue"]}})
+                   "main": {"bytes": manifest["fileSize"], "sha256": manifest["checksumValue"]},
+                   "headless": headless_evidence})
 
 
 def main():

@@ -5,12 +5,17 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+
 import re
 import subprocess
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -22,7 +27,7 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     results = []
     for kind in ("camera", "display"):
-        source_path = ROOT / "main/phone_os" / f"webrtc_{kind}_service.cc"
+        source_path = resolve_source(f"phone_os/webrtc_{kind}_service.cc", ROOT)
         original_bytes = source_path.read_bytes()
         source = original_bytes.decode().replace("\r\n", "\n")
         variants = [
@@ -64,7 +69,6 @@ def main():
         assert source_path.read_bytes() == original_bytes, "production source changed during controls"
     (args.output / "negative-results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     print(f"{len(results)} peer config/resource negative controls detected")
-
 
 if __name__ == "__main__":
     main()

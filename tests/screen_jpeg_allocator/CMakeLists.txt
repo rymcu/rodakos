@@ -4,12 +4,16 @@ enable_testing()
 find_package(Threads REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 get_filename_component(RODAKOS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
-set(ADAPTER_SOURCE "${RODAKOS_ROOT}/main/phone_os/screen_jpeg_allocation.cc" CACHE FILEPATH
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/rodak_sources.cmake")
+rodak_resolve_source(_default_adapter_src "phone_os/screen_jpeg_allocation.cc")
+rodak_resolve_source(_default_adapter_hdr "phone_os/screen_jpeg_allocation.h")
+get_filename_component(_default_adapter_phone_os "${_default_adapter_hdr}" DIRECTORY)
+set(ADAPTER_SOURCE "${_default_adapter_src}" CACHE FILEPATH
     "Production adapter; override only for explicit negative mutation tests")
 add_executable(rodakos_screen_jpeg_allocator_tests
     allocator_test.cc host_heap.cc original_allocators.cc "${ADAPTER_SOURCE}")
 target_include_directories(rodakos_screen_jpeg_allocator_tests PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/fakes" "${RODAKOS_ROOT}/main/phone_os")
+    "${CMAKE_CURRENT_SOURCE_DIR}/fakes" "${_default_adapter_phone_os}")
 target_compile_features(rodakos_screen_jpeg_allocator_tests PRIVATE cxx_std_20)
 target_compile_options(rodakos_screen_jpeg_allocator_tests PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rodakos_screen_jpeg_allocator_tests PRIVATE Threads::Threads)

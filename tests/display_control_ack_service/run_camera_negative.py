@@ -6,12 +6,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
+
 import re
 import subprocess
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "main/phone_os/webrtc_camera_service.cc"
+SOURCE = resolve_source("phone_os/webrtc_camera_service.cc", ROOT)
 TEST_DIRECTORY = ROOT / "tests/display_control_ack_service"
 TEST_SOURCE = "tests/display_control_ack_service/camera_lifecycle_test.cc"
 EXECUTABLE = "rodakos_display_control_ack_service_tests"
@@ -124,10 +130,8 @@ VARIANTS = [
      "check failed: !(replacement_was_closed)"),
 ]
 
-
 class EvidenceError(Exception):
     pass
-
 
 def split_operands(expression):
     depth = 0
@@ -139,7 +143,6 @@ def split_operands(expression):
         elif character == "," and depth == 0:
             return expression[:index].strip(), expression[index + 1:].strip()
     return None
-
 
 def rendered_check(statement):
     """Return the message test_framework.h reports for a one-line check statement."""
@@ -156,7 +159,6 @@ def rendered_check(statement):
         return None
     return f"check failed: {operands[0]} {'==' if kind == '_EQ' else '!='} {operands[1]}"
 
-
 def full_test_name(test_filter):
     # The runner's --filter is a substring match; resolve it to the one registered test it selects.
     names = [name for path in sorted(TEST_DIRECTORY.glob("*.cc"))
@@ -165,7 +167,6 @@ def full_test_name(test_filter):
     if len(selected) != 1:
         raise RuntimeError(f"Reviewed test filter does not select exactly one test: {test_filter}")
     return selected[0]
-
 
 def require_functional_failure(lines, test_name, failure, test_lines):
     # The one [FAIL] line must name the selected test and point at a check statement in the current
@@ -184,7 +185,6 @@ def require_functional_failure(lines, test_name, failure, test_lines):
     if counts != [FAILURE_COUNT] or any(line.startswith("[PASS]") for line in lines):
         raise EvidenceError(f"expected exactly one '{FAILURE_COUNT}' line and no pass, found {counts}")
     return site
-
 
 def require_lock_inversion(output, name, mutated_lines):
     """Every report must be a lock-order inversion between the two Camera locks, in Camera frames."""
@@ -215,13 +215,11 @@ def require_lock_inversion(output, name, mutated_lines):
     return {"reports": len(kinds), "camera_frames": sorted({method for method, _ in sites}),
             "locks": sorted(locks)}
 
-
 def tsan_continue_environment():
     environment = dict(os.environ)
     options = environment.get("TSAN_OPTIONS", "")
     environment["TSAN_OPTIONS"] = (options + ":" if options else "") + "halt_on_error=0"
     return environment
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -302,7 +300,6 @@ def main():
         raise RuntimeError("Test source changed during negative controls")
     (args.output / "negative-results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"{len(selected)} camera lifecycle negative controls detected; production source unchanged")
-
 
 if __name__ == "__main__":
     main()

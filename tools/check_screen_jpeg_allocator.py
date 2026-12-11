@@ -65,7 +65,20 @@ def run_tool(prefix, name, *args):
     return result.stdout
 
 
-def check_identity(repo, target, idf_version, sdkconfig=None):
+def resolve_jpeg_manifest(repo, project_manifest=None):
+    if project_manifest is not None:
+        return Path(project_manifest)
+    root = Path(repo)
+    for candidate in (
+        root / "rodakos_modules/rodakos_jpeg_alloc/idf_component.yml",
+        root / "main/idf_component.yml",
+    ):
+        if candidate.is_file():
+            return candidate
+    return root / "rodakos_modules/rodakos_jpeg_alloc/idf_component.yml"
+
+
+def check_identity(repo, target, idf_version, sdkconfig=None, project_manifest=None):
     require(target == "esp32s3", "unreviewed target")
     require(idf_version == "6.0.2", "unreviewed ESP-IDF version")
     component = Path(repo) / "managed_components/espressif__esp_new_jpeg"
@@ -74,7 +87,7 @@ def check_identity(repo, target, idf_version, sdkconfig=None):
         actual = digest(component / name)
         require(actual == expected, f"unreviewed bytes: {name}")
         hashes[name] = actual
-    manifest = (Path(repo) / "main/idf_component.yml").read_text(encoding="utf-8")
+    manifest = resolve_jpeg_manifest(repo, project_manifest).read_text(encoding="utf-8")
     require(
         re.search(r'espressif/esp_new_jpeg:\s*["\']0\.6\.1["\']', manifest)
         or re.search(
@@ -572,7 +585,10 @@ def verify_native_tls(elf, disassembly, unresolved):
 
 
 def preflight(args):
-    component, hashes = check_identity(args.repo, args.target, args.idf_version, args.sdkconfig)
+    project_manifest = getattr(args, "project_manifest", None)
+    component, hashes = check_identity(
+        args.repo, args.target, args.idf_version, args.sdkconfig, project_manifest
+    )
     archive = component / "lib/esp32s3/libesp_new_jpeg.a"
     dwarf = run_tool(args.tool_prefix, "objdump", "--dwarf=info", archive)
     prototypes = dwarf_prototypes(dwarf)
@@ -593,6 +609,7 @@ def main():
     parser.add_argument("--target", required=True)
     parser.add_argument("--idf-version", required=True)
     parser.add_argument("--sdkconfig", type=Path)
+    parser.add_argument("--project-manifest", type=Path)
     parser.add_argument("--elf", type=Path)
     parser.add_argument("--map", type=Path)
     parser.add_argument("--baseline-elf", type=Path)

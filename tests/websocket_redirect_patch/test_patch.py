@@ -4,16 +4,22 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+
 import shutil
 import tempfile
 import unittest
+
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_manifest_for_dependency  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("ws_patch", ROOT / "tools/prepare_websocket_redirect_patch.py")
 PATCH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PATCH)
 PROVENANCE = json.loads((PATCH.PATCH_DIR / "provenance.json").read_text())
-
 
 class WebSocketPatchTests(unittest.TestCase):
     def setUp(self):
@@ -38,7 +44,7 @@ class WebSocketPatchTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(Path(configured) / relative, target)
         shutil.copyfile(ROOT / "dependencies.lock", self.lock)
-        shutil.copyfile(ROOT / "main/idf_component.yml", self.manifest)
+        shutil.copyfile(resolve_manifest_for_dependency("espressif/esp_websocket_client", ROOT), self.manifest)
 
     def prepare(self):
         return PATCH.prepare(self.component, self.lock, self.manifest, self.idf, self.output)
@@ -157,7 +163,6 @@ class WebSocketPatchTests(unittest.TestCase):
         self.assertIn("esp_transport_ws_get_upgrade_request_status", branch)
         self.assertIn("WEBSOCKET_ERROR_TYPE_HANDSHAKE", branch)
         self.assertIn("esp_websocket_client_abort_connection", branch)
-
 
 if __name__ == "__main__":
     unittest.main()

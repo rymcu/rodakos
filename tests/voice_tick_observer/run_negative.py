@@ -4,22 +4,27 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+
 import subprocess
+
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--output', type=Path, required=True)
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2]
-source = root / 'main/phone_os/voice_tick_observer.cc'
+source = resolve_source('phone_os/voice_tick_observer.cc', root)
 original = source.read_text(encoding='utf-8')
 args.output.mkdir(parents=True, exist_ok=True)
-inputs = [source, root / 'main/phone_os/voice_tick_observer.h'] + sorted(
+inputs = [source, resolve_source('phone_os/voice_tick_observer.h', root)] + sorted(
     path for path in Path(__file__).parent.rglob('*') if path.is_file() and '__pycache__' not in str(path))
-
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
 
 before = {str(path): sha(path) for path in inputs}
 private_line = '    core.tick.previous_call_us = clock_valid ? entry_us : 0;\n'

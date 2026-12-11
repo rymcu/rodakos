@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.16)
 
 project(rodakos_codec_volume_tests LANGUAGES C CXX)
 enable_testing()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
+rodak_resolve_manifest_for_dependency(_rodak_dep_manifest "espressif/esp_codec_dev")
 
 get_filename_component(RODAKOS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(RODAKOS_CODEC_COMPONENT_DIR
@@ -22,7 +24,7 @@ else()
         COMMAND "${Python3_EXECUTABLE}" "${RODAKOS_ROOT}/tools/prepare_codec_volume_patch.py"
             --component-dir "${RODAKOS_CODEC_COMPONENT_DIR}"
             --lock-file "${RODAKOS_ROOT}/dependencies.lock"
-            --project-manifest "${RODAKOS_ROOT}/main/idf_component.yml"
+            --project-manifest "${_rodak_dep_manifest}"
             --output "${RODAKOS_CODEC_SOURCE}"
         RESULT_VARIABLE RODAKOS_PATCH_RESULT
         OUTPUT_VARIABLE RODAKOS_PATCH_OUTPUT
@@ -40,7 +42,7 @@ else()
         "${RODAKOS_ROOT}/patches/esp_codec_dev/1.5.7/set_fs.c"
         "${RODAKOS_ROOT}/patches/esp_codec_dev/1.5.7/i2s_format_fault.c"
         "${RODAKOS_ROOT}/dependencies.lock"
-        "${RODAKOS_ROOT}/main/idf_component.yml"
+        "${_rodak_dep_manifest}"
         "${RODAKOS_CODEC_COMPONENT_DIR}/esp_codec_dev.c"
         "${RODAKOS_CODEC_COMPONENT_DIR}/platform/audio_codec_data_i2s.c"
         "${RODAKOS_CODEC_COMPONENT_DIR}/device/es7210/es7210.c"

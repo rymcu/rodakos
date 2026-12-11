@@ -129,15 +129,15 @@ class LockedGraphTests(unittest.TestCase):
 
 class CameraTeardownEvidenceTests(unittest.TestCase):
     SOURCES = (
-        "main/phone_os/camera-teardown-diagnostics.cc",
-        "main/phone_os/camera_service.cc",
+        "rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.cc",
+        "rodakos_modules/rodakos_camera/phone_os/camera_service.cc",
         "build/rodak_patches/camera_teardown/esp_video_device_common.c",
         "build/rodak_patches/camera_teardown/esp_cam_ctlr_dvp_cam.c",
     )
     HASH_INPUTS = (
-        "main/phone_os/camera-teardown-diagnostics.cc",
-        "main/phone_os/camera-teardown-diagnostics.h",
-        "main/phone_os/camera_service.cc",
+        "rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.cc",
+        "rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.h",
+        "rodakos_modules/rodakos_camera/phone_os/camera_service.cc",
         "tools/check_camera_teardown_diagnostics.py",
         "tools/check_screen_jpeg_allocator.py",
         "tools/prepare_camera_teardown_patch.py",
@@ -357,6 +357,38 @@ class CameraTeardownEvidenceTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     self.inspect()
 
+
+
+class HeadlessComponentExclusionTests(unittest.TestCase):
+    VALID_COMPONENTS = [
+        "freertos", "esp_wifi", "nvs_flash", "espressif__mqtt", "espressif__cjson",
+        "espressif__mdns", "espressif__led_strip", "espressif__button",
+        "rodak_ota_state", "rodakos_hal_boards", "esp_board_manager", "gen_bmgr_codes",
+        "rodakos_core", "rodakos_cloud", "rodakos_iot_kit", "main",
+    ]
+
+    def test_clean_headless_component_list_is_accepted_on_all_three_boards(self):
+        for board_name, _ in firmware_ci.HEADLESS_CI_BOARDS:
+            with self.subTest(board=board_name):
+                firmware_ci.verify_headless_build_components(list(self.VALID_COMPONENTS), board_name)
+
+    def test_any_heavy_ui_voice_rtc_camera_or_usb_component_is_rejected(self):
+        forbidden_samples = (
+            "lvgl__lvgl",
+            "espressif__esp_lvgl_port",
+            "espressif__esp-sr",
+            "esp_peer",
+            "espressif__esp_video",
+            "espressif__tinyusb",
+            "espressif__esp_tinyusb",
+        )
+        for board_name, _ in firmware_ci.HEADLESS_CI_BOARDS:
+            for forbidden in forbidden_samples:
+                with self.subTest(board=board_name, forbidden=forbidden):
+                    with self.assertRaisesRegex(RuntimeError, "forbidden heavy UI/media components"):
+                        firmware_ci.verify_headless_build_components(
+                            [*self.VALID_COMPONENTS, forbidden], board_name
+                        )
 
 if __name__ == "__main__":
     unittest.main()

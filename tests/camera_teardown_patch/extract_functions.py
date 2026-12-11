@@ -6,11 +6,16 @@ import importlib.util
 import json
 from pathlib import Path
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_manifest_for_dependency, resolve_source  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("camera_overlay", ROOT / "tools/prepare_camera_teardown_patch.py")
 overlay = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(overlay)
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -19,8 +24,8 @@ def main():
     args = parser.parse_args()
     overlay.prepare(ROOT / "managed_components/espressif__esp_video",
                     ROOT / "managed_components/espressif__esp_cam_sensor",
-                    ROOT / "dependencies.lock", ROOT / "main/idf_component.yml", args.idf_path,
-                    ROOT / "main/phone_os/camera-teardown-diagnostics.h", args.output_dir)
+                    ROOT / "dependencies.lock", resolve_manifest_for_dependency("espressif/esp_video", ROOT), args.idf_path,
+                    resolve_source("phone_os/camera-teardown-diagnostics.h", ROOT), args.output_dir)
     video = (args.output_dir / "esp_video_device_common.c").read_text()
     sensor = (args.output_dir / "esp_cam_ctlr_dvp_cam.c").read_text()
     functions = '\n\n'.join(overlay.function_text(sensor, name) for name in
@@ -48,11 +53,10 @@ esp_err_t run_dma_allocate(dvp_cam_ctlr_t *ctlr, size_t align, size_t frame_size
             ("generated_video", args.output_dir / "esp_video_device_common.c"),
             ("generated_sensor", args.output_dir / "esp_cam_ctlr_dvp_cam.c"),
             ("compiled_functions", args.output_dir / "production_functions.c"),
-            ("diagnostics_header", ROOT / "main/phone_os/camera-teardown-diagnostics.h")):
+            ("diagnostics_header", resolve_source("phone_os/camera-teardown-diagnostics.h", ROOT))):
         evidence[name] = {"sha256_lf": hashlib.sha256(overlay.read_lf(path)).hexdigest()}
     overlay.write_if_changed(args.output_dir.parent / "production-sources.json",
                              json.dumps(evidence, indent=2) + "\n")
-
 
 if __name__ == "__main__":
     main()

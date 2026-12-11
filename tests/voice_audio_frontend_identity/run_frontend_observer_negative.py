@@ -3,8 +3,14 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+
 import subprocess
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
 
 def main():
     parser = argparse.ArgumentParser()
@@ -13,8 +19,8 @@ def main():
     args = parser.parse_args()
     suite = Path(__file__).resolve().parent
     root = suite.parents[1]
-    source = (root / 'main/phone_os/voice_audio_frontend.cc').read_text()
-    observer = (root / 'main/phone_os/voice_feed_progress_observer.cc').read_text()
+    source = resolve_source('phone_os/voice_audio_frontend.cc', root).read_text()
+    observer = resolve_source('phone_os/voice_feed_progress_observer.cc', root).read_text()
     arm = '''                    const auto feed_progress_ticket = ArmVoiceFeedProgress(
                         generation, stream_epoch, feed_call,
                         reinterpret_cast<uintptr_t>(xTaskGetCurrentTaskHandle()),
@@ -60,7 +66,7 @@ def main():
         includes = directory / 'include/phone_os'
         includes.mkdir(parents=True)
         for filename in ['voice_audio_frontend.h', 'voice_afe_observation.h']:
-            (includes / filename).write_bytes((root / 'main/phone_os' / filename).read_bytes())
+            (includes / filename).write_bytes(resolve_source(f'phone_os/{filename}', root).read_bytes())
         build = directory / 'build'
         commands = [
             ['cmake', '-S', str(suite), '-B', str(build), '-G', 'Ninja',
@@ -93,7 +99,6 @@ def main():
         if not detected:
             raise AssertionError(f'{name}: expected precise ordering assertion absent: {report}')
     (args.output / 'results.json').write_text(json.dumps(reports, indent=2) + '\n')
-
 
 if __name__ == '__main__':
     main()

@@ -8,12 +8,16 @@ import signal
 import subprocess
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
 
+ROOT = Path(__file__).resolve().parents[2]
 
 def sha256_hex(raw):
     return hashlib.sha256(raw).hexdigest()
-
 
 def failed_exactly(output, test_filter, assertion):
     lines = output.splitlines()
@@ -21,7 +25,6 @@ def failed_exactly(output, test_filter, assertion):
     return ('1 tests, 1 failures' in lines and len(checks) == 1 and
             checks[0].startswith('[FAIL] ' + test_filter) and
             checks[0].endswith(': check failed: ' + assertion))
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -31,7 +34,7 @@ def main():
     parser.add_argument('--idf-path', default=os.environ.get('RODAKOS_IDF_PATH', os.environ.get('IDF_PATH', '')))
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    source_path = ROOT / 'main/phone_os/voice_assistant_service.cc'
+    source_path = resolve_source('phone_os/voice_assistant_service.cc', ROOT)
     header_path = source_path.with_suffix('.h')
     original = source_path.read_bytes()
     header = header_path.read_bytes()
@@ -128,7 +131,6 @@ def main():
         raise RuntimeError('No negative control selected')
     (args.output / 'negative-results.json').write_text(json.dumps({'sourceSha256': sha256_hex(original),
         'headerSha256': sha256_hex(header), 'records': records}, indent=2) + '\n', encoding='utf-8', newline='\n')
-
 
 if __name__ == '__main__':
     main()

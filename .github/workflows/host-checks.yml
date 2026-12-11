@@ -113,14 +113,15 @@ jobs:
             python3 -m pip freeze
             ruff --version
             dpkg-query -W libmbedtls-dev python3-cryptography
-            sha256sum dependencies.lock main/idf_component.yml
+            git ls-files 'dependencies.lock' '*idf_component.yml' | xargs sha256sum
           } | tee "$RODAKOS_CHECKS/identities.log"
 
       - name: Fetch and verify locked host components
         run: |
+          python3 tools/check_dependency_pins.py
           python3 .github/workflows/scripts/prepare_host_dependencies.py \
             2>&1 | tee "$RODAKOS_CHECKS/dependencies.log"
-          git diff --exit-code -- dependencies.lock main/idf_component.yml
+          git diff --exit-code -- dependencies.lock $(git ls-files '*idf_component.yml')
 
       # Default container seccomp denies setarch -R; cjson-tsan below runs that stage natively.
       - name: Run release host checks
@@ -235,14 +236,15 @@ jobs:
             c++ --version
             python3 --version
             python3 -m pip freeze
-            sha256sum dependencies.lock main/idf_component.yml
+            git ls-files 'dependencies.lock' '*idf_component.yml' | xargs sha256sum
           } | tee "$RODAKOS_CHECKS/identities.log"
 
       - name: Fetch and verify locked host components
         run: |
+          python3 tools/check_dependency_pins.py
           python3 .github/workflows/scripts/prepare_host_dependencies.py \
             2>&1 | tee "$RODAKOS_CHECKS/dependencies.log"
-          git diff --exit-code -- dependencies.lock main/idf_component.yml
+          git diff --exit-code -- dependencies.lock $(git ls-files '*idf_component.yml')
 
       - name: Run cJSON strict TSan with the upstream race negative control
         env:

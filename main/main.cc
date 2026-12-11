@@ -11,6 +11,7 @@ extern "C" void app_main(void) {
 #include "rodakos_adapters/file_service.h"
 #include "rodakos_adapters/audio_codec_input.h"
 #include "rodakos_adapters/qmi8658_motion_sensor.h"
+#include "apps/built_in_apps.h"
 #include "phone_os/phone_system.h"
 #include "phone_os/phone_navigation.h"
 #include "phone_os/product_stage_runner.h"
@@ -35,6 +36,7 @@ extern "C" void app_main(void) {
 #include "phone_os/internal_work_slot.h"
 #include "phone_os/lan_onboarding_service.h"
 #include "phone_os/setup_qr_scan_service.h"
+#include "phone_os/ota_sd_recovery.h"
 #include "phone_os/ota_update_service.h"
 #include "phone_os/unified_mqtt_service.h"
 #include "phone_os/camera_service.h"
@@ -433,8 +435,9 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     static rodakos::AudioCodecInput audio_input;
     EXT_RAM_BSS_ATTR static rodakos::RecordingService recording_service(
         audio_input, file_service, &audio_focus_service);
+    static rodakos::SdRecoveryOtaStagingBackend sd_recovery_ota_backend(file_service);
     static rodakos::OtaUpdateService ota_update_service(
-        device_cloud_config_service, file_service);
+        device_cloud_config_service, sd_recovery_ota_backend);
     static rodakos::BatteryMonitor battery_monitor;
     EXT_RAM_BSS_ATTR static rodakos::UnifiedMqttService unified_mqtt_service(
         device_cloud_config_service, ota_update_service, &audio_output_service,
@@ -669,7 +672,7 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     services.SetRemoteControlProbe(
         [input_router = state.input_router]() { return input_router->IsRemoteControlEnabled(); });
 
-    EXT_RAM_BSS_ATTR static PhoneSystem system(*state.ui, services);
+    EXT_RAM_BSS_ATTR static PhoneSystem system(*state.ui, services, RegisterRodakBuiltInApps);
 
     state.button_binding_service = &button_binding_service;
     state.ota_update_service = &ota_update_service;

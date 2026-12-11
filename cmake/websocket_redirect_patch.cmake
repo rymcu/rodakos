@@ -13,12 +13,19 @@ if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL 
 else()
     set(ws_lock_file "${PROJECT_DIR}/dependencies.lock")
 endif()
+if(DEFINED RODAKOS_WEBSOCKET_PROJECT_MANIFEST AND NOT RODAKOS_WEBSOCKET_PROJECT_MANIFEST STREQUAL "")
+    set(ws_project_manifest "${RODAKOS_WEBSOCKET_PROJECT_MANIFEST}")
+elseif(EXISTS "${PROJECT_DIR}/rodakos_modules/rodakos_voice/idf_component.yml")
+    set(ws_project_manifest "${PROJECT_DIR}/rodakos_modules/rodakos_voice/idf_component.yml")
+else()
+    set(ws_project_manifest "${PROJECT_DIR}/main/idf_component.yml")
+endif()
 set(ws_patch_inputs
     "${ws_patch_script}"
     "${ws_patch_dir}/provenance.json"
     "${ws_patch_dir}/reject_redirect.c"
     "${ws_lock_file}"
-    "${PROJECT_DIR}/main/idf_component.yml"
+    "${ws_project_manifest}"
     "${ws_component_dir}/idf_component.yml"
     "${ws_component_dir}/.component_hash"
     "${ws_component_dir}/CMakeLists.txt"
@@ -34,7 +41,7 @@ set(ws_patch_command
     "${ws_patch_python}" "${ws_patch_script}"
     --component-dir "${ws_component_dir}"
     --lock-file "${ws_lock_file}"
-    --project-manifest "${PROJECT_DIR}/main/idf_component.yml"
+    --project-manifest "${ws_project_manifest}"
     --idf-path "${ws_patch_idf_path}"
     --output-dir "${ws_generated_dir}"
 )

@@ -2,10 +2,16 @@
 
 import importlib.util
 from pathlib import Path
+
 import shutil
 import tempfile
 import unittest
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_manifest_for_dependency  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -13,7 +19,6 @@ SPEC = importlib.util.spec_from_file_location(
 )
 PATCH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PATCH)
-
 
 class CodecPatchTests(unittest.TestCase):
     def setUp(self):
@@ -35,7 +40,7 @@ class CodecPatchTests(unittest.TestCase):
         self.lock = self.root / "dependencies.lock"
         self.manifest = self.root / "idf_component.yml"
         shutil.copyfile(ROOT / "dependencies.lock", self.lock)
-        shutil.copyfile(ROOT / "main" / "idf_component.yml", self.manifest)
+        shutil.copyfile(resolve_manifest_for_dependency("espressif/esp_codec_dev", ROOT), self.manifest)
         self.output = self.root / "build" / "esp_codec_dev.c"
 
     def generate(self):
@@ -158,7 +163,6 @@ class CodecPatchTests(unittest.TestCase):
             path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
         self.assertFalse(self.generate())
         self.assertEqual(self.output.read_bytes(), original)
-
 
 if __name__ == "__main__":
     unittest.main()

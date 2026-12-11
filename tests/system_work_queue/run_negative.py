@@ -7,6 +7,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 # (name, scenario, [(original, replacement), ...], marker). Each original must occur
 # exactly once in the production TU, so a source change forces a review of the mutant.
@@ -122,13 +128,11 @@ CASES = [
      'SWQ_TEST_ASSERT: long-lived item keeps its FIFO place'),
 ]
 
-
 def checked(command, log):
     result = subprocess.run(command, text=True, capture_output=True, timeout=600, check=False)
     log.write_text(result.stdout + result.stderr)
     if result.returncode:
         raise AssertionError(f'Build/setup is not a negative pass: {command}\n{result.stdout}{result.stderr}')
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -137,7 +141,7 @@ def main():
     parser.add_argument('--c-flags', default='')
     parser.add_argument('--cxx-flags', default='')
     args = parser.parse_args()
-    source_path = ROOT / 'main/phone_os/system_work_queue.cc'
+    source_path = resolve_source('phone_os/system_work_queue.cc', ROOT)
     source = source_path.read_text().replace('\r\n', '\n')
     args.output.mkdir(parents=True, exist_ok=True)
     reports = []
@@ -176,7 +180,6 @@ def main():
                 'negativeControls': reports}
     (args.output / 'negative-results.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(f'{len(reports)} complete-TU negative controls rejected by exact expected assertions')
-
 
 if __name__ == '__main__':
     sys.exit(main())

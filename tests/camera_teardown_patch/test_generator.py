@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+
 import shutil
 import subprocess
 import sys
@@ -14,12 +15,17 @@ import unittest
 
 from ruamel.yaml import YAML
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_manifest_for_dependency, resolve_source  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("camera_overlay", ROOT / "tools/prepare_camera_teardown_patch.py")
 overlay = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(overlay)
 IDF_PATH = None
-
 
 class CameraGeneratorTests(unittest.TestCase):
     def setUp(self):
@@ -39,9 +45,12 @@ class CameraGeneratorTests(unittest.TestCase):
                 self.copy(ROOT / "managed_components" / ("espressif__" + component) / name, destination / name)
         for name in provenance["idf_source_hashes_lf"]:
             self.copy(IDF_PATH / name, self.idf / name)
-        for name, destination in (("dependencies.lock", self.lock), ("main/idf_component.yml", self.manifest),
-                                  ("main/phone_os/camera-teardown-diagnostics.h", self.header)):
-            self.copy(ROOT / name, destination)
+        for src, destination in (
+            (ROOT / "dependencies.lock", self.lock),
+            (resolve_manifest_for_dependency("espressif/esp_video", ROOT), self.manifest),
+            (resolve_source("phone_os/camera-teardown-diagnostics.h", ROOT), self.header),
+        ):
+            self.copy(src, destination)
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -260,7 +269,6 @@ class CameraGeneratorTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "dependency graph differs"):
                     self.prepare()
                 self.assertEqual(expected, {path: path.read_bytes() for path in self.output.iterdir()})
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

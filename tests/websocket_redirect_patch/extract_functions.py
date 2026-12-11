@@ -3,7 +3,14 @@
 import argparse
 import importlib
 from pathlib import Path
+
 import sys
+
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_manifest_for_dependency  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -11,12 +18,10 @@ patch_tool = importlib.import_module("prepare_websocket_redirect_patch")
 prepare, read_lf, require, write_if_changed = (
     patch_tool.prepare, patch_tool.read_lf, patch_tool.require, patch_tool.write_if_changed)
 
-
 def between(source: str, first: str, following: str) -> str:
     require(source.count(first) == 1 and source.count(following) == 1,
             "Reviewed WebSocket test extraction boundaries differ")
     return source[source.index(first):source.index(following, source.index(first))]
-
 
 def functions(source: str) -> str:
     return "\n".join([
@@ -30,14 +35,13 @@ def functions(source: str) -> str:
                 "static int esp_websocket_client_send_close(esp_websocket_client_handle_t client, int code, const char *additional_data, int total_len, TickType_t timeout)\n{"),
     ])
 
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--idf-path", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
     args = parser.parse_args()
     component = ROOT / "managed_components/espressif__esp_websocket_client"
-    prepare(component, ROOT / "dependencies.lock", ROOT / "main/idf_component.yml",
+    prepare(component, ROOT / "dependencies.lock", resolve_manifest_for_dependency("espressif/esp_websocket_client", ROOT),
             args.idf_path, args.output_dir)
     original = read_lf(component / "esp_websocket_client.c").decode()
     patched = read_lf(args.output_dir / "esp_websocket_client.c").decode()
@@ -47,7 +51,6 @@ def main() -> None:
     write_if_changed(args.output_dir / "ws_types.inc", errors + "\n" + types)
     write_if_changed(args.output_dir / "ws_functions.inc", functions(patched))
     write_if_changed(args.output_dir / "ws_upstream_functions.inc", functions(original))
-
 
 if __name__ == "__main__":
     main()

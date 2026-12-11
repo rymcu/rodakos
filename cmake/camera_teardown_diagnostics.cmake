@@ -5,9 +5,16 @@
 if(NOT IDF_TARGET STREQUAL "esp32s3" OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     message(FATAL_ERROR "Camera teardown diagnostics require reviewed ESP32-S3 GCC code generation")
 endif()
-idf_component_get_property(camera_diag_main main COMPONENT_LIB)
-set(camera_diag_source "${PROJECT_DIR}/main/phone_os/camera-teardown-diagnostics.cc")
-set_property(SOURCE "${camera_diag_source}" TARGET_DIRECTORY ${camera_diag_main}
+if(EXISTS "${PROJECT_DIR}/rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.cc")
+    idf_component_get_property(camera_diag_owner rodakos_camera COMPONENT_LIB)
+    set(camera_diag_source "${PROJECT_DIR}/rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.cc")
+    set(camera_diag_header "${PROJECT_DIR}/rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.h")
+else()
+    idf_component_get_property(camera_diag_owner main COMPONENT_LIB)
+    set(camera_diag_source "${PROJECT_DIR}/main/phone_os/camera-teardown-diagnostics.cc")
+    set(camera_diag_header "${PROJECT_DIR}/main/phone_os/camera-teardown-diagnostics.h")
+endif()
+set_property(SOURCE "${camera_diag_source}" TARGET_DIRECTORY ${camera_diag_owner}
     APPEND PROPERTY COMPILE_OPTIONS "-mno-disable-hardware-atomics")
 
 idf_build_get_property(camera_diag_python PYTHON)
@@ -18,7 +25,7 @@ set(camera_diag_inputs
     "${camera_diag_script}"
     "${PROJECT_DIR}/tools/check_screen_jpeg_allocator.py"
     "${camera_diag_source}"
-    "${PROJECT_DIR}/main/phone_os/camera-teardown-diagnostics.h"
+    "${camera_diag_header}"
     "${CMAKE_CURRENT_LIST_FILE}"
     "${camera_diag_sdkconfig}"
 )

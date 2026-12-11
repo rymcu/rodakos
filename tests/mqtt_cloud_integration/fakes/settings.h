@@ -1,2 +1,2 @@
 #pragma once
-#include "../../../main/settings.h"
+#include "../../../components/rodakos_core/settings.h"

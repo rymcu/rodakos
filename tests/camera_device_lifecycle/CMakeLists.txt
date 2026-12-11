@@ -2,6 +2,10 @@ cmake_minimum_required(VERSION 3.20)
 project(rodakos_camera_device_lifecycle_tests LANGUAGES C CXX)
 
 enable_testing()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
+rodak_resolve_source(_rodak_src_1_camera_device "main/rodakos_adapters/camera_device.cc")
+rodak_resolve_source(_rodak_src_2_i2c_bus_guard "main/rodakos_adapters/i2c_bus_guard.h")
+rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
 
@@ -12,7 +16,8 @@ foreach(source IN ITEMS
     "components/esp_board_manager/devices/dev_camera/dev_camera.c"
     "components/esp_board_manager/src/esp_board_device.c"
     "main/rodakos_adapters/camera_device.cc")
-    file(SHA256 "${RODAKOS_ROOT}/${source}" source_sha)
+    rodak_resolve_source(source_path "${source}")
+    file(SHA256 "${source_path}" source_sha)
     file(APPEND "${CMAKE_CURRENT_BINARY_DIR}/production-sources.json"
         ",\n  \"${source}\": \"${source_sha}\"")
 endforeach()
@@ -33,11 +38,11 @@ endforeach()
 function(configure_camera_target target source)
     add_executable(${target} camera_device_lifecycle_test.cc fixture_runtime.cc
         "${RODAKOS_ROOT}/components/esp_board_manager/src/esp_board_device.c"
-        "${source}" "${RODAKOS_ROOT}/main/rodakos_adapters/camera_device.cc")
+        "${source}" "${_rodak_src_1_camera_device}")
     target_include_directories(${target} PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/fakes"
         "${CMAKE_CURRENT_SOURCE_DIR}"
-        "${RODAKOS_ROOT}/main"
+        ${_rodak_inc_MAIN}
         "${RODAKOS_ROOT}/components/esp_board_manager/include"
         "${RODAKOS_ROOT}/components/esp_board_manager/private_inc")
     target_compile_features(${target} PRIVATE c_std_11 cxx_std_17)
@@ -76,5 +81,5 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/camera_device_lifecycle_test.cc"
     "${RODAKOS_ROOT}/components/esp_board_manager/src/esp_board_device.c"
     "${RODAKOS_ROOT}/components/esp_board_manager/devices/dev_camera/dev_camera.c"
-    "${RODAKOS_ROOT}/main/rodakos_adapters/camera_device.cc"
-    "${RODAKOS_ROOT}/main/rodakos_adapters/i2c_bus_guard.h")
+    "${_rodak_src_1_camera_device}"
+    "${_rodak_src_2_i2c_bus_guard}")

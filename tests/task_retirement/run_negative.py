@@ -6,6 +6,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 CASES = [
     ('publish_handshake', 'publication',
@@ -34,19 +40,17 @@ CASES = [
      'RETIREMENT_TEST_ASSERT: closed owner rejects new generation'),
 ]
 
-
 def checked(command):
     result = subprocess.run(command, text=True, capture_output=True, timeout=60)
     if result.returncode:
         raise AssertionError(f'Build/setup is not a negative pass: {command}\n{result.stdout}{result.stderr}')
-
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--idf-path', required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    source_path = ROOT / 'main/phone_os/task-retirement.cc'
+    source_path = resolve_source('phone_os/task-retirement.cc', ROOT)
     source = source_path.read_text()
     args.output.mkdir(parents=True, exist_ok=True)
     reports = []
@@ -76,7 +80,6 @@ def main():
                 'negativeControls': reports}
     (args.output / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(f'{len(reports)} complete-TU negative controls rejected by exact expected assertions')
-
 
 if __name__ == '__main__':
     main()

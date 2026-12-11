@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import os
 from pathlib import Path
+
 import re
 import shutil
 import subprocess
@@ -12,6 +13,11 @@ import sys
 import tempfile
 import unittest
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_manifest_for_dependency  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("cjson_patch", ROOT / "tools/prepare_cjson_patch.py")
@@ -22,7 +28,6 @@ VENDORED = ROOT / "third_party/cjson/cJSON.c"
 UPSTREAM_SHA = "607e756460fa0de37d20a7a9181f2de29c97bfb7ce5a0e6c2f548243836cd852"
 REVIEWED_FILES = ("cJSON/cJSON.c", "cJSON/cJSON.h", "cJSON/cJSON_Utils.c", "cJSON/cJSON_Utils.h",
                   "CMakeLists.txt", "idf_component.yml", "LICENSE", ".component_hash")
-
 
 class CjsonPatchTests(unittest.TestCase):
     def setUp(self):
@@ -39,7 +44,7 @@ class CjsonPatchTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(COMPONENT / relative, target)
         shutil.copyfile(ROOT / "dependencies.lock", self.lock)
-        shutil.copyfile(ROOT / "main/idf_component.yml", self.manifest)
+        shutil.copyfile(resolve_manifest_for_dependency("espressif/cjson", ROOT), self.manifest)
         shutil.copyfile(VENDORED, self.vendored)
 
     def prepare(self, vendored=None):
@@ -183,7 +188,6 @@ class CjsonPatchTests(unittest.TestCase):
         self.assertIn("rodak_apply_cjson_patch(${rodak_cjson_target}", root)
         self.assertIn('VENDORED "${PROJECT_DIR}/third_party/cjson/cJSON.c"', root)
 
-
 @unittest.skipUnless(shutil.which("cmake"), "cmake is required for target substitution checks")
 class CjsonCmakeTargetTests(unittest.TestCase):
     """Configure-time behavior of rodak_apply_cjson_patch on a throwaway project."""
@@ -251,7 +255,6 @@ class CjsonCmakeTargetTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertIsNone(sources)
                 path.write_bytes(content)
-
 
 if __name__ == "__main__":
     unittest.main()

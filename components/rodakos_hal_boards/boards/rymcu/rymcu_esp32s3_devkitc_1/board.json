@@ -20,5 +20,8 @@
   "hal_requires": [
     "esp_board_manager",
     "driver"
+  ],
+  "features": [
+    "iot_kit"
   ]
 }

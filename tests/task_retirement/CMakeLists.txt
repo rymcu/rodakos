@@ -14,7 +14,12 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 endif()
 option(RODAK_TASK_RETIREMENT_BUILD_TESTS "Build standalone retirement tests" ${retirement_tests_default})
 option(RODAK_RETIREMENT_NEGATIVE_CHILD "Skip recursive negative-control test registration" OFF)
-set(RODAK_RETIREMENT_SOURCE "${RODAKOS_ROOT}/main/phone_os/task-retirement.cc" CACHE FILEPATH "Complete production retirement TU or negative-control copy")
+include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/rodak_sources.cmake")
+rodak_resolve_source(_default_retirement_src "phone_os/task-retirement.cc")
+rodak_resolve_source(_default_retirement_hdr "phone_os/task-retirement.h")
+get_filename_component(_default_retirement_phone_os "${_default_retirement_hdr}" DIRECTORY)
+rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
+set(RODAK_RETIREMENT_SOURCE "${_default_retirement_src}" CACHE FILEPATH "Complete production retirement TU or negative-control copy")
 set(generated "${CMAKE_CURRENT_BINARY_DIR}/generated")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/prepare_idf.py"
     --idf-path "${RODAKOS_IDF_PATH}" --output-dir "${generated}"
@@ -27,8 +32,8 @@ add_library(rodakos_task_retirement_host STATIC
     host_runtime.cc "${RODAK_RETIREMENT_SOURCE}" "${generated}/idf_withcaps.c")
 target_compile_features(rodakos_task_retirement_host PUBLIC cxx_std_20 PRIVATE c_std_11)
 target_include_directories(rodakos_task_retirement_host
-    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/private_fakes" "${RODAKOS_ROOT}/main/phone_os"
-    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/fakes" "${CMAKE_CURRENT_SOURCE_DIR}" "${RODAKOS_ROOT}/main")
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/private_fakes" "${_default_retirement_phone_os}"
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/fakes" "${CMAKE_CURRENT_SOURCE_DIR}" ${_rodak_inc_MAIN})
 target_compile_options(rodakos_task_retirement_host PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_link_libraries(rodakos_task_retirement_host PUBLIC Threads::Threads)
 set_source_files_properties("${RODAK_RETIREMENT_SOURCE}" "${generated}/idf_withcaps.c" PROPERTIES
@@ -38,7 +43,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/host_runtime.cc"
     "${CMAKE_CURRENT_SOURCE_DIR}/task_retirement_host.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/retirement_test.cc"
-    "${RODAK_RETIREMENT_SOURCE}" "${RODAKOS_ROOT}/main/phone_os/task-retirement.h"
+    "${RODAK_RETIREMENT_SOURCE}" "${_default_retirement_hdr}"
     "${RODAKOS_ROOT}/sdkconfig"
     "${RODAKOS_IDF_PATH}/components/freertos/esp_additions/idf_additions.c"
     "${RODAKOS_IDF_PATH}/components/freertos/esp_additions/include/freertos/idf_additions.h"

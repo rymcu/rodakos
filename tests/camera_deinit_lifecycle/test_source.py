@@ -11,15 +11,19 @@ import re
 import unittest
 from pathlib import Path
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "components/esp_board_manager/devices/dev_camera/dev_camera_sub_dvp.c"
-CAMERA_DEVICE_HEADER = ROOT / "main/rodakos_adapters/camera_device.h"
-CAMERA_DEVICE_SOURCE = ROOT / "main/rodakos_adapters/camera_device.cc"
+CAMERA_DEVICE_HEADER = resolve_source("rodakos_adapters/camera_device.h", ROOT)
+CAMERA_DEVICE_SOURCE = resolve_source("rodakos_adapters/camera_device.cc", ROOT)
 CAMERA_CAPTURE_FAKE_HEADER = ROOT / "tests/camera_capture/fakes/rodakos_adapters/camera_device.h"
-CAMERA_SERVICE_SOURCE = ROOT / "main/phone_os/camera_service.cc"
-CAMERA_APP_SOURCE = ROOT / "main/apps/camera/camera_app.cc"
-
+CAMERA_SERVICE_SOURCE = resolve_source("phone_os/camera_service.cc", ROOT)
+CAMERA_APP_SOURCE = resolve_source("apps/camera/camera_app.cc", ROOT)
 
 def function_body(source: str, name: str) -> str:
     match = re.search(
@@ -39,7 +43,6 @@ def function_body(source: str, name: str) -> str:
     if depth:
         raise AssertionError(f"unterminated {name}")
     return source[start : index - 1]
-
 
 class DvpDeinitContractTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -91,7 +94,6 @@ class DvpDeinitContractTest(unittest.TestCase):
         self.assertIn("vTaskDelay", self.body)
         self.assertLess(self.body.index("ESP_ERR_INVALID_STATE"), self.body.index("if (ret != ESP_OK)"))
 
-
 class CameraDeviceRetryContractTest(unittest.TestCase):
     def setUp(self) -> None:
         self.header = CAMERA_DEVICE_HEADER.read_text(encoding="utf-8")
@@ -130,13 +132,11 @@ class CameraDeviceRetryContractTest(unittest.TestCase):
             self.release.index("esp_board_manager_deinit_device_by_name"),
         )
 
-
 class CameraCaptureFakeContractTest(unittest.TestCase):
     def test_camera_capture_fake_matches_error_returning_release_contract(self) -> None:
         header = CAMERA_CAPTURE_FAKE_HEADER.read_text(encoding="utf-8")
         self.assertRegex(header, r"\besp_err_t\s+Release\s*\(\)\s*\{\s*return\s+ESP_OK;\s*\}")
         self.assertNotRegex(header, r"\bvoid\s+Release\s*\(")
-
 
 class CameraServiceReleaseLogContractTest(unittest.TestCase):
     def test_close_stream_does_not_report_failed_release_as_complete(self) -> None:
@@ -165,7 +165,6 @@ class CameraServiceReleaseLogContractTest(unittest.TestCase):
         self.assertNotIn("munmap", failure_body)
         self.assertNotIn("close(fd_)", failure_body)
         self.assertNotIn("camera_device_.Release()", failure_body)
-
 
 class CameraDmaHeadroomContractTest(unittest.TestCase):
     def test_camera_start_releases_home_reserve_when_dma_block_is_too_small(self) -> None:
@@ -197,7 +196,6 @@ class CameraDmaHeadroomContractTest(unittest.TestCase):
         self.assertIn("PublishTaskRetirement", capture)
         self.assertIn("CancelTaskRetirement", capture)
         self.assertNotIn("xTaskCreate(", capture)
-
 
 if __name__ == "__main__":
     unittest.main()

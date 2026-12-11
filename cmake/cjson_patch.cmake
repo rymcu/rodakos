@@ -1,8 +1,9 @@
 # Used by the ESP-IDF build and by host suites that compile the managed cJSON source, so both
 # compile the same checked overlay. Resolved managed sources remain untouched.
 # Optional VENDORED <path>: a tracked copy compiled elsewhere must equal the generated overlay.
+# Optional PROJECT_MANIFEST <path>: component manifest pinning espressif/cjson.
 function(rodak_apply_cjson_patch target component_dir rodak_root python)
-    cmake_parse_arguments(PARSE_ARGV 4 arg "" "VENDORED;LOCK_FILE" "")
+    cmake_parse_arguments(PARSE_ARGV 4 arg "" "VENDORED;LOCK_FILE;PROJECT_MANIFEST" "")
     set(script "${rodak_root}/tools/prepare_cjson_patch.py")
     set(patch_dir "${rodak_root}/patches/cjson/1.7.19~2")
     set(provenance "${patch_dir}/provenance.json")
@@ -13,18 +14,25 @@ function(rodak_apply_cjson_patch target component_dir rodak_root python)
     else()
         set(lock_file "${rodak_root}/dependencies.lock")
     endif()
+    if(arg_PROJECT_MANIFEST)
+        set(project_manifest "${arg_PROJECT_MANIFEST}")
+    elseif(EXISTS "${rodak_root}/components/rodakos_cloud/idf_component.yml")
+        set(project_manifest "${rodak_root}/components/rodakos_cloud/idf_component.yml")
+    else()
+        set(project_manifest "${rodak_root}/main/idf_component.yml")
+    endif()
     file(READ "${provenance}" provenance_json)
     string(JSON source_count LENGTH "${provenance_json}" source_hashes_lf)
     math(EXPR last_source "${source_count} - 1")
     set(inputs "${script}" "${provenance}" "${lock_file}"
-        "${rodak_root}/main/idf_component.yml" "${component_dir}/.component_hash")
+        "${project_manifest}" "${component_dir}/.component_hash")
     foreach(index RANGE ${last_source})
         string(JSON source MEMBER "${provenance_json}" source_hashes_lf ${index})
         list(APPEND inputs "${component_dir}/${source}")
     endforeach()
     set(command "${python}" "${script}" --component-dir "${component_dir}"
         --lock-file "${lock_file}"
-        --project-manifest "${rodak_root}/main/idf_component.yml" --output "${generated}")
+        --project-manifest "${project_manifest}" --output "${generated}")
     if(arg_VENDORED)
         list(APPEND inputs "${arg_VENDORED}")
         list(APPEND command --vendored "${arg_VENDORED}")

@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 project(rodakos_camera_teardown_patch_tests LANGUAGES C CXX)
 enable_testing()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
+rodak_resolve_source(_rodak_src_1_camera_teardown_diagnostics "main/phone_os/camera-teardown-diagnostics.h")
+rodak_resolve_include_dirs(_rodak_inc_CAMERA_PHONE_OS CAMERA_PHONE_OS)
+rodak_resolve_manifest_for_dependency(_rodak_dep_manifest "espressif/esp_video")
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 get_filename_component(RODAKOS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(RODAKOS_IDF_PATH "$ENV{IDF_PATH}" CACHE PATH "Reviewed ESP-IDF 6.0.2 source tree")
@@ -13,9 +17,9 @@ set(camera_patch_command
     --video-dir "${RODAKOS_ROOT}/managed_components/espressif__esp_video"
     --sensor-dir "${RODAKOS_ROOT}/managed_components/espressif__esp_cam_sensor"
     --lock-file "${RODAKOS_ROOT}/dependencies.lock"
-    --project-manifest "${RODAKOS_ROOT}/main/idf_component.yml"
+    --project-manifest "${_rodak_dep_manifest}"
     --idf-path "${RODAKOS_IDF_PATH}"
-    --diagnostics-header "${RODAKOS_ROOT}/main/phone_os/camera-teardown-diagnostics.h"
+    --diagnostics-header "${_rodak_src_1_camera_teardown_diagnostics}"
     --output-dir "${generated_dir}")
 execute_process(COMMAND ${camera_patch_command} --print-inputs
     RESULT_VARIABLE inputs_result OUTPUT_VARIABLE inputs_output ERROR_VARIABLE inputs_error
@@ -35,7 +39,7 @@ if(NOT extract_result EQUAL 0)
 endif()
 function(configure_camera_teardown_target target)
     target_include_directories(${target} PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}" "${RODAKOS_ROOT}/main/phone_os")
+        "${CMAKE_CURRENT_SOURCE_DIR}" ${_rodak_inc_CAMERA_PHONE_OS})
     target_compile_features(${target} PRIVATE c_std_11 cxx_std_17)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${target} PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter)

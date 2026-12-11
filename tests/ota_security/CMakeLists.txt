@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
 project(rodakos_ota_security_tests LANGUAGES C CXX)
 enable_testing()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
+rodak_resolve_source(_rodak_src_1_internal_work_slot "phone_os/internal_work_slot.cc")
+rodak_resolve_source(_rodak_src_2_ota_direct_ab "phone_os/ota_direct_ab.cc")
+rodak_resolve_source(_rodak_src_3_ota_update_service "phone_os/ota_update_service.cc")
+rodak_resolve_source(_rodak_src_4_ota_sd_recovery "phone_os/ota_sd_recovery.cc")
+rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
 set(OTA "${CMAKE_CURRENT_SOURCE_DIR}/../../components/rodak_ota_state")
@@ -36,7 +42,7 @@ target_link_libraries(recovery_tests PRIVATE "${MBEDCRYPTO_LIBRARY}")
 add_test(NAME recovery_state_machine COMMAND recovery_tests)
 
 find_package(Threads REQUIRED)
-set(RODAK_MAIN "${CMAKE_CURRENT_SOURCE_DIR}/../../main")
+set(RODAK_MAIN ${_rodak_inc_MAIN})
 set(REPORT_SHIMS "${CMAKE_CURRENT_BINARY_DIR}/report_shims")
 foreach(SHIM IN ITEMS
     esp_app_desc.h esp_cpu.h esp_err.h esp_heap_caps.h esp_http_client.h
@@ -51,16 +57,17 @@ add_executable(ota_report_service_tests
     internal_work_slot_test.cc
     report_fakes/ota_report_host.cc
     ../../third_party/cjson/cJSON.c
-    "${RODAK_MAIN}/phone_os/internal_work_slot.cc"
-    "${RODAK_MAIN}/phone_os/ota_direct_ab.cc"
-    "${RODAK_MAIN}/phone_os/ota_update_service.cc"
+    "${_rodak_src_1_internal_work_slot}"
+    "${_rodak_src_2_ota_direct_ab}"
+    "${_rodak_src_3_ota_update_service}"
+    "${_rodak_src_4_ota_sd_recovery}"
     "${OTA}/rodak_ota_state.cc"
     "${OTA}/rodak_ota_signature.cc"
     "${OTA}/rodak_ota_signature_format.cc"
     "${OTA}/rodak_release_fault.cc")
 target_include_directories(ota_report_service_tests BEFORE PRIVATE
     report_fakes "${REPORT_SHIMS}" ../app_model ../../third_party/cjson
-    "${RODAK_MAIN}" "${OTA}/include" "${CMAKE_CURRENT_BINARY_DIR}")
+    ${_rodak_inc_MAIN} "${OTA}/include" "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(ota_report_service_tests PRIVATE cxx_std_20)
 target_compile_options(ota_report_service_tests PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(ota_report_service_tests PRIVATE "${MBEDCRYPTO_LIBRARY}" Threads::Threads)
@@ -71,16 +78,16 @@ add_executable(ota_direct_ab_tests
     ota_direct_ab_test.cc
     report_fakes/ota_report_host.cc
     ../../third_party/cjson/cJSON.c
-    "${RODAK_MAIN}/phone_os/internal_work_slot.cc"
-    "${RODAK_MAIN}/phone_os/ota_direct_ab.cc"
-    "${RODAK_MAIN}/phone_os/ota_update_service.cc"
+    "${_rodak_src_1_internal_work_slot}"
+    "${_rodak_src_2_ota_direct_ab}"
+    "${_rodak_src_3_ota_update_service}"
     "${OTA}/rodak_ota_state.cc"
     "${OTA}/rodak_ota_signature.cc"
     "${OTA}/rodak_ota_signature_format.cc"
     "${OTA}/rodak_release_fault.cc")
 target_include_directories(ota_direct_ab_tests BEFORE PRIVATE
     report_fakes "${REPORT_SHIMS}" ../app_model ../../third_party/cjson
-    "${RODAK_MAIN}" "${OTA}/include" "${CMAKE_CURRENT_BINARY_DIR}")
+    ${_rodak_inc_MAIN} "${OTA}/include" "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_features(ota_direct_ab_tests PRIVATE cxx_std_20)
 target_compile_definitions(ota_direct_ab_tests PRIVATE
     RODAKOS_OTA_DIRECT_AB=1

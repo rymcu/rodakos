@@ -3,8 +3,14 @@ import argparse
 import json
 import os
 from pathlib import Path
+
 import subprocess
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_source  # noqa: E402
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -15,9 +21,9 @@ def main():
     repo = Path(__file__).resolve().parents[2]
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    adapter = (repo / "main/phone_os/screen_jpeg_allocation.cc").read_text()
-    service = (repo / "main/phone_os/display_service.cc").read_text()
-    camera = (repo / "main/phone_os/camera_service.cc").read_text()
+    adapter = resolve_source("phone_os/screen_jpeg_allocation.cc", repo).read_text()
+    service = resolve_source("phone_os/display_service.cc", repo).read_text()
+    camera = resolve_source("phone_os/camera_service.cc", repo).read_text()
     variants = {
         "global-policy": (adapter, "thread_local bool g_screen_jpeg_scope_active", "bool g_screen_jpeg_scope_active"),
         "scope-bypass": (adapter, "if (!g_screen_jpeg_scope_active)", "if (true)"),
@@ -59,7 +65,6 @@ def main():
     (output / "result.json").write_text(json.dumps(results, indent=2) + "\n")
     print(json.dumps(results, indent=2))
     return 0 if all(item["detected"] for item in results.values()) else 1
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

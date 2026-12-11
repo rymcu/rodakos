@@ -1,14 +1,22 @@
 cmake_minimum_required(VERSION 3.20)
 project(rodakos_voice_wake_service_tests LANGUAGES C CXX)
 enable_testing()
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
+rodak_resolve_source(_rodak_src_1_voice_wake_service "main/phone_os/voice_wake_service.cc")
+rodak_resolve_source(_rodak_src_2_voice_wake_service "main/phone_os/voice_wake_service.h")
+rodak_resolve_source(_rodak_src_3_voice_wake_settings "main/phone_os/voice_wake_settings.cc")
+rodak_resolve_source(_rodak_src_4_voice_identity "main/phone_os/voice_identity.cc")
+rodak_resolve_source(_rodak_src_5_voice_identity_record "main/phone_os/voice_identity_record.cc")
+rodak_resolve_source(_rodak_src_6_time_service "main/phone_os/time_service.cc")
+rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 find_package(Threads REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 get_filename_component(RODAKOS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 set(RODAK_TASK_RETIREMENT_BUILD_TESTS OFF)
 add_subdirectory("${RODAKOS_ROOT}/tests/task_retirement" "${CMAKE_CURRENT_BINARY_DIR}/task-retirement")
-set(VOICE_WAKE_SOURCE "${RODAKOS_ROOT}/main/phone_os/voice_wake_service.cc" CACHE FILEPATH "Complete wake production TU")
+set(VOICE_WAKE_SOURCE "${_rodak_src_1_voice_wake_service}" CACHE FILEPATH "Complete wake production TU")
 set(VOICE_WAKE_BASELINE_INCLUDE "" CACHE PATH "Frozen full old-source header tree")
-set(wake_header "${RODAKOS_ROOT}/main/phone_os/voice_wake_service.h")
+set(wake_header "${_rodak_src_2_voice_wake_service}")
 if(VOICE_WAKE_BASELINE_INCLUDE)
     set(wake_header "${VOICE_WAKE_BASELINE_INCLUDE}/phone_os/voice_wake_service.h")
 endif()
@@ -21,16 +29,16 @@ add_executable(rodakos_voice_wake_service_tests
     voice_wake_service_test.cc host_runtime.cc
     test_main.cc
     "${VOICE_WAKE_SOURCE}"
-    "${RODAKOS_ROOT}/main/phone_os/voice_wake_settings.cc"
-    "${RODAKOS_ROOT}/main/phone_os/voice_identity.cc"
-    "${RODAKOS_ROOT}/main/phone_os/voice_identity_record.cc"
-    "${RODAKOS_ROOT}/main/phone_os/time_service.cc"
+    "${_rodak_src_3_voice_wake_settings}"
+    "${_rodak_src_4_voice_identity}"
+    "${_rodak_src_5_voice_identity_record}"
+    "${_rodak_src_6_time_service}"
     "${RODAKOS_ROOT}/managed_components/espressif__cjson/cJSON/cJSON.c")
 target_include_directories(rodakos_voice_wake_service_tests BEFORE PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/retirement_fakes"
     "${RODAKOS_ROOT}/tests/task_retirement/fakes"
     "${CMAKE_CURRENT_SOURCE_DIR}/fakes" "${RODAKOS_ROOT}/tests/app_model"
-    "${RODAKOS_ROOT}/main" "${RODAKOS_ROOT}/managed_components/espressif__cjson/cJSON")
+    ${_rodak_inc_MAIN} "${RODAKOS_ROOT}/managed_components/espressif__cjson/cJSON")
 if(VOICE_WAKE_BASELINE_INCLUDE)
     target_include_directories(rodakos_voice_wake_service_tests BEFORE PRIVATE "${VOICE_WAKE_BASELINE_INCLUDE}")
     # The frozen header predates the assistant-handoff runtime hook.

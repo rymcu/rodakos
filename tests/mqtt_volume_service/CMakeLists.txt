@@ -5,14 +5,31 @@ find_package(Threads REQUIRED)
 find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
 set(APP_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../app_model")
 include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/rodak_sources.cmake")
-set(MAIN "${RODAK_MAIN_DIR}")
-set(RODAK_MQTT_SERVICE_SOURCE "${MAIN}/phone_os/unified_mqtt_service.cc" CACHE FILEPATH
+rodak_resolve_source(_mv_src_1 "phone_os/mqtt_dispatch_handler.cc")
+rodak_resolve_source(_mv_src_2 "phone_os/mqtt_ota_appearance_handler.cc")
+rodak_resolve_source(_mv_src_3 "phone_os/mqtt_shadow_effects_handler.cc")
+rodak_resolve_source(_mv_src_4 "phone_os/mqtt_stream_handler.cc")
+rodak_resolve_source(_mv_src_5 "phone_os/server_trust_route.cc")
+rodak_resolve_source(_mv_src_6 "phone_os/mqtt_command_ledger.cc")
+rodak_resolve_source(_mv_src_7 "phone_os/mqtt_volume_effect.cc")
+rodak_resolve_source(_mv_src_8 "phone_os/mqtt_light_effect.cc")
+rodak_resolve_source(_mv_src_9 "phone_os/light_service.cc")
+rodak_resolve_source(_mv_src_10 "rodakos_adapters/board_device_adapter.cc")
+rodak_resolve_source(_mv_src_11 "phone_os/audio_output_service.cc")
+rodak_resolve_source(_mv_src_12 "phone_os/realtime_voice_contract.cc")
+rodak_resolve_source(_mv_src_13 "phone_os/voice_identity.cc")
+rodak_resolve_source(_mv_src_14 "rodakos_adapters/audio_codec_output.cc")
+rodak_resolve_source(_default_mqtt_service_src "phone_os/unified_mqtt_service.cc")
+rodak_resolve_source(_default_mqtt_policy_src "phone_os/mqtt_credential_refresh_policy.cc")
+rodak_resolve_source(_default_mqtt_service_hdr "phone_os/unified_mqtt_service.h")
+rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN OTA_STATE)
+set(RODAK_MQTT_SERVICE_SOURCE "${_default_mqtt_service_src}" CACHE FILEPATH
     "Complete MQTT service translation unit for baseline and negative host controls")
-set(RODAK_MQTT_POLICY_SOURCE "${MAIN}/phone_os/mqtt_credential_refresh_policy.cc" CACHE FILEPATH
+set(RODAK_MQTT_POLICY_SOURCE "${_default_mqtt_policy_src}" CACHE FILEPATH
     "Credential refresh policy source paired with the reviewed complete service")
 set(RODAK_MQTT_INCLUDE_ROOT "" CACHE PATH
     "Optional complete baseline header root containing phone_os MQTT service/policy headers")
-set(RODAK_MQTT_SERVICE_HEADER "${MAIN}/phone_os/unified_mqtt_service.h")
+set(RODAK_MQTT_SERVICE_HEADER "${_default_mqtt_service_hdr}")
 if(RODAK_MQTT_INCLUDE_ROOT)
     set(RODAK_MQTT_SERVICE_HEADER "${RODAK_MQTT_INCLUDE_ROOT}/phone_os/unified_mqtt_service.h")
 endif()
@@ -29,21 +46,21 @@ add_library(mqtt_volume_host STATIC
     ../light_service/host_driver.cc
     "${RODAK_THIRD_PARTY_CJSON_SOURCE}"
     "${RODAK_MQTT_SERVICE_SOURCE}"
-    "${MAIN}/phone_os/mqtt_dispatch_handler.cc"
-    "${MAIN}/phone_os/mqtt_ota_appearance_handler.cc"
-    "${MAIN}/phone_os/mqtt_shadow_effects_handler.cc"
-    "${MAIN}/phone_os/mqtt_stream_handler.cc"
-    "${MAIN}/phone_os/server_trust_route.cc"
-    "${MAIN}/phone_os/mqtt_command_ledger.cc"
-    "${MAIN}/phone_os/mqtt_volume_effect.cc"
-    "${MAIN}/phone_os/mqtt_light_effect.cc"
-    "${MAIN}/phone_os/light_service.cc"
-    "${MAIN}/rodakos_adapters/board_device_adapter.cc"
+    "${_mv_src_1}"
+    "${_mv_src_2}"
+    "${_mv_src_3}"
+    "${_mv_src_4}"
+    "${_mv_src_5}"
+    "${_mv_src_6}"
+    "${_mv_src_7}"
+    "${_mv_src_8}"
+    "${_mv_src_9}"
+    "${_mv_src_10}"
     "${RODAK_MQTT_POLICY_SOURCE}"
-    "${MAIN}/phone_os/audio_output_service.cc"
-    "${MAIN}/phone_os/realtime_voice_contract.cc"
-    "${MAIN}/phone_os/voice_identity.cc"
-    "${MAIN}/rodakos_adapters/audio_codec_output.cc"
+    "${_mv_src_11}"
+    "${_mv_src_12}"
+    "${_mv_src_13}"
+    "${_mv_src_14}"
 )
 target_include_directories(mqtt_volume_host BEFORE PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/fakes"
@@ -54,8 +71,7 @@ target_include_directories(mqtt_volume_host BEFORE PUBLIC
     "${APP_MODEL}/fakes"
     "${APP_MODEL}"
     "${RODAK_THIRD_PARTY_CJSON_DIR}"
-    "${MAIN}"
-    "${MAIN}/../components/rodak_ota_state/include"
+    ${_rodak_inc_MAIN}
 )
 target_compile_features(mqtt_volume_host PUBLIC cxx_std_20)
 target_link_libraries(mqtt_volume_host PUBLIC Threads::Threads ${MBEDCRYPTO_LIBRARY})
@@ -65,7 +81,7 @@ endif()
 # The pure-value collaborators must stay C++17 and need no SDK fakes.
 add_executable(rodakos_mqtt_outbound_backoff_unit_tests
     mqtt_outbound_backoff_unit_test.cc "${APP_MODEL}/test_main.cc")
-target_include_directories(rodakos_mqtt_outbound_backoff_unit_tests PRIVATE "${APP_MODEL}" "${MAIN}")
+target_include_directories(rodakos_mqtt_outbound_backoff_unit_tests PRIVATE "${APP_MODEL}" ${_rodak_inc_MAIN})
 set_target_properties(rodakos_mqtt_outbound_backoff_unit_tests PROPERTIES
     CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -119,7 +135,7 @@ target_link_options(rodakos_mqtt_queue_diagnostics_tests PRIVATE
 add_test(NAME rodakos_mqtt_queue_diagnostics COMMAND rodakos_mqtt_queue_diagnostics_tests)
 set_tests_properties(rodakos_mqtt_queue_diagnostics PROPERTIES TIMEOUT 40)
 get_filename_component(selected_service "${RODAK_MQTT_SERVICE_SOURCE}" ABSOLUTE)
-get_filename_component(production_service "${MAIN}/phone_os/unified_mqtt_service.cc" ABSOLUTE)
+get_filename_component(production_service "${_default_mqtt_service_src}" ABSOLUTE)
 if(selected_service STREQUAL production_service)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_test(NAME rodakos_mqtt_diagnostic_negative_controls
