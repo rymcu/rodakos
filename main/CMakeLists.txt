@@ -111,7 +111,6 @@ set(SOURCES
     "phone_os/camera-teardown-diagnostics.cc"
     "phone_os/webrtc_camera_service.cc"
     "phone_os/display_service.cc"
-    "phone_os/screen_jpeg_allocation.cc"
     "phone_os/webrtc_display_service.cc"
     "phone_os/lunar_calendar.cc"
     "phone_os/voice_audio_frontend.cc"
@@ -262,7 +261,7 @@ idf_component_register(
         fatfs
         sdmmc
         rodakos_usb_msc
-        esp_new_jpeg
+        rodakos_jpeg_alloc
         rodakos_fonts
         quirc
 )
@@ -271,12 +270,6 @@ idf_component_register(
 # definitions in explicitly.
 target_link_libraries(${COMPONENT_LIB} INTERFACE "-u lv_mem_init")
 
-target_link_options(${COMPONENT_LIB} INTERFACE
-    "-Wl,--wrap=jpeg_calloc"
-    "-Wl,--wrap=jpeg_calloc_inner"
-    "-Wl,--wrap=jpeg_calloc_align"
-    "-Wl,--wrap=jpeg_calloc_align_inner"
-)
 
 
 
