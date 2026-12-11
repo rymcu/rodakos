@@ -2,6 +2,7 @@
 #include "ota_report_host.h"
 
 #include "phone_os/device_cloud_config.h"
+#include "phone_os/ota_sd_recovery.h"
 #include "phone_os/ota_update_service.h"
 #include "rodak_ota_state.h"
 
@@ -36,7 +37,8 @@ struct AppMainPumpGuard {
 RODAK_TEST("OTA boot confirmation transitions kReadyToBoot to kConfirmed and is idempotent") {
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
-    rodakos::OtaUpdateService service(cloud, nullptr);
+    rodakos::SdRecoveryOtaStagingBackend sd_backend(nullptr);
+    rodakos::OtaUpdateService service(cloud, sd_backend);
 
     rodakos::OtaUpdateRecord record = MakeConfirmedRecord("task-boot-1");
     record.phase = rodakos::OtaUpdatePhase::kReadyToBoot;
@@ -54,7 +56,8 @@ RODAK_TEST("OTA boot confirmation transitions kReadyToBoot to kConfirmed and is 
 RODAK_TEST("OTA report deduplicates HTTP ACK when kReportAcknowledged commit fails once") {
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
-    rodakos::OtaUpdateService service(cloud, nullptr);
+    rodakos::SdRecoveryOtaStagingBackend sd_backend(nullptr);
+    rodakos::OtaUpdateService service(cloud, sd_backend);
     // Credential preparation can renew over TLS and write NVS, so it needs the app_main task.
     AppMainPumpGuard pump(service);
 
@@ -102,7 +105,8 @@ RODAK_TEST("OTA report deduplicates HTTP ACK when kReportAcknowledged commit fai
 RODAK_TEST("OTA report treats terminal 400 rejection as finished and clears local journal") {
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
-    rodakos::OtaUpdateService service(cloud, nullptr);
+    rodakos::SdRecoveryOtaStagingBackend sd_backend(nullptr);
+    rodakos::OtaUpdateService service(cloud, sd_backend);
     // Credential preparation can renew over TLS and write NVS, so it needs the app_main task.
     AppMainPumpGuard pump(service);
 
@@ -129,7 +133,8 @@ RODAK_TEST("OTA report treats terminal 400 rejection as finished and clears loca
 RODAK_TEST("OTA staged handoff runs inline on ota_state_retry without nesting a second worker") {
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
-    rodakos::OtaUpdateService service(cloud, nullptr);
+    rodakos::SdRecoveryOtaStagingBackend sd_backend(nullptr);
+    rodakos::OtaUpdateService service(cloud, sd_backend);
 
     // Persisted kPending simulates a journal write that succeeded before reporting failure.
     rodakos::OtaUpdateRecord record = MakeConfirmedRecord("task-pending-1");
@@ -158,7 +163,8 @@ RODAK_TEST("OTA staged handoff runs inline on ota_state_retry without nesting a 
 RODAK_TEST("OTA report cleans up kReportAcknowledged journal on network ready after power loss") {
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
-    rodakos::OtaUpdateService service(cloud, nullptr);
+    rodakos::SdRecoveryOtaStagingBackend sd_backend(nullptr);
+    rodakos::OtaUpdateService service(cloud, sd_backend);
 
     rodakos::OtaUpdateRecord record = MakeConfirmedRecord("task-powerloss-ack");
     record.phase = rodakos::OtaUpdatePhase::kReportAcknowledged;
@@ -173,7 +179,8 @@ RODAK_TEST("OTA report cleans up kReportAcknowledged journal on network ready af
 RODAK_TEST("OTA report releases 6 KiB internal stack between exponential timer-driven backoff retries") {
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
-    rodakos::OtaUpdateService service(cloud, nullptr);
+    rodakos::SdRecoveryOtaStagingBackend sd_backend(nullptr);
+    rodakos::OtaUpdateService service(cloud, sd_backend);
     // Credential preparation can renew over TLS and write NVS, so it needs the app_main task.
     AppMainPumpGuard pump(service);
 
@@ -229,7 +236,8 @@ RODAK_TEST("OTA report releases 6 KiB internal stack between exponential timer-d
 RODAK_TEST("OTA report routes RefreshCloudConfig to registered app_main internal stack on HTTP 401") {
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
-    rodakos::OtaUpdateService service(cloud, nullptr);
+    rodakos::SdRecoveryOtaStagingBackend sd_backend(nullptr);
+    rodakos::OtaUpdateService service(cloud, sd_backend);
     TaskHandle_t app_main_handle = ota_report_host::StartAppMainPump(service);
 
     RODAK_CHECK(rodakos::SaveOtaUpdateRecord(MakeConfirmedRecord("task-401-refresh")));
@@ -259,7 +267,8 @@ RODAK_TEST("OTA report routes RefreshCloudConfig to registered app_main internal
 RODAK_TEST("OTA report prepares HTTP credentials only on the bound app_main task") {
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
-    rodakos::OtaUpdateService service(cloud, nullptr);
+    rodakos::SdRecoveryOtaStagingBackend sd_backend(nullptr);
+    rodakos::OtaUpdateService service(cloud, sd_backend);
     TaskHandle_t app_main_handle = ota_report_host::StartAppMainPump(service);
 
     RODAK_CHECK(rodakos::SaveOtaUpdateRecord(MakeConfirmedRecord("task-prepare-target")));
@@ -285,7 +294,8 @@ RODAK_TEST("OTA report prepares HTTP credentials only on the bound app_main task
 RODAK_TEST("OTA report without a bound task fails retryably instead of renewing on ota_report") {
     ota_report_host::Reset();
     rodakos::DeviceCloudConfigService cloud;
-    rodakos::OtaUpdateService service(cloud, nullptr);
+    rodakos::SdRecoveryOtaStagingBackend sd_backend(nullptr);
+    rodakos::OtaUpdateService service(cloud, sd_backend);
 
     RODAK_CHECK(rodakos::SaveOtaUpdateRecord(MakeConfirmedRecord("task-unbound")));
     ota_report_host::EnqueueHttpResponse({200, R"({"code":200})", ESP_OK});

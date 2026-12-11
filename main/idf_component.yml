@@ -21,8 +21,6 @@ dependencies:
     rules:
       - if: "target == esp32s3"
 
-  # Board RGB LED control through RMT
-  espressif/led_strip: "3.0.3"
 
   # JPEG decode for SD card photo rendering
   espressif/esp_new_jpeg:
@@ -68,15 +66,10 @@ dependencies:
     rules:
       - if: "target == esp32s3"
 
-  # ESP-IDF 6 moved MQTT and cJSON to managed components.
-  espressif/mqtt: "1.0.0"
-  espressif/cjson: "1.7.19~2"
-  # Candidate discovery only; every service is authenticated with the USB TLS pin.
-  espressif/mdns: "1.14.0"
 
   # Board Manager regenerates its conditional dependency set, so broad transitive ranges can
   # silently change the button/camera baseline when the generated component is recreated.
-  espressif/button: "4.2.0"
+
   espressif/esp_video:
     version: "2.3.0"
     rules:

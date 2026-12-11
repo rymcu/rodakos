@@ -1,0 +1,5 @@
+dependencies:
+  espressif/led_strip: "3.0.3"
+  espressif/button: "4.2.0"
+  idf:
+    version: "6.0.2"

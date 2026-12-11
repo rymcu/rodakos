@@ -2,7 +2,7 @@
   "purpose": "Bounded Camera teardown diagnostics plus cooperative DVP worker deletion and PSRAM-only worker stack",
   "idf_version": "6.0.2",
   "idf_commit": "7101770dc6db2667b3c477cc31365dd1acd6db4e",
-  "project_manifest_sha256_lf": "04f139203ecd9dd51f7f6f4d9400c3be516fbb1d195d4bbb1c462539b677aa99",
+  "project_manifest_sha256_lf": "c8d8853755e56851785a183eeebba9320d2577a26f430931780ff50832281b32",
   "lock_graph_sha256_canonical_json": "3c96b1aec25b78611c6bb7ec919e2f2de7cdcb3e652030df428bdd7847ead3a6",
   "lock_graph_ignored_top_level_keys": [
     "manifest_hash"

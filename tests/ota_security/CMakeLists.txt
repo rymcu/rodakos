@@ -5,6 +5,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
 rodak_resolve_source(_rodak_src_1_internal_work_slot "phone_os/internal_work_slot.cc")
 rodak_resolve_source(_rodak_src_2_ota_direct_ab "phone_os/ota_direct_ab.cc")
 rodak_resolve_source(_rodak_src_3_ota_update_service "phone_os/ota_update_service.cc")
+rodak_resolve_source(_rodak_src_4_ota_sd_recovery "phone_os/ota_sd_recovery.cc")
 rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
@@ -59,6 +60,7 @@ add_executable(ota_report_service_tests
     "${_rodak_src_1_internal_work_slot}"
     "${_rodak_src_2_ota_direct_ab}"
     "${_rodak_src_3_ota_update_service}"
+    "${_rodak_src_4_ota_sd_recovery}"
     "${OTA}/rodak_ota_state.cc"
     "${OTA}/rodak_ota_signature.cc"
     "${OTA}/rodak_ota_signature_format.cc"
