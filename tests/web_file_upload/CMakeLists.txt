@@ -23,7 +23,7 @@ target_link_options(rodakos_web_file_upload_tests PRIVATE
 )
 # Same symbols the IDF build's target_add_binary_data(... TEXT) provides, from the real pages.
 function(embed_text_page name)
-    set(page "${CMAKE_CURRENT_SOURCE_DIR}/${_rodak_inc_MAIN}/phone_os/${name}.html")
+    rodak_resolve_source(page "phone_os/${name}.html")
     set(asm "${CMAKE_CURRENT_BINARY_DIR}/${name}.S")
     file(WRITE "${asm}"
         ".section .rodata

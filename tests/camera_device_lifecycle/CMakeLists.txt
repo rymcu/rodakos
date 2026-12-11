@@ -16,7 +16,8 @@ foreach(source IN ITEMS
     "components/esp_board_manager/devices/dev_camera/dev_camera.c"
     "components/esp_board_manager/src/esp_board_device.c"
     "main/rodakos_adapters/camera_device.cc")
-    file(SHA256 "${RODAKOS_ROOT}/${source}" source_sha)
+    rodak_resolve_source(source_path "${source}")
+    file(SHA256 "${source_path}" source_sha)
     file(APPEND "${CMAKE_CURRENT_BINARY_DIR}/production-sources.json"
         ",\n  \"${source}\": \"${source_sha}\"")
 endforeach()
