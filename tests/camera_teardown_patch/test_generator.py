@@ -6,11 +6,6 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
-import sys as _rodak_sys
-_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
-if _RODAK_TOOLS not in _rodak_sys.path:
-    _rodak_sys.path.insert(0, _RODAK_TOOLS)
-from rodak_paths import resolve_manifest_for_dependency, resolve_source  # noqa: E402
 
 import shutil
 import subprocess
@@ -20,12 +15,17 @@ import unittest
 
 from ruamel.yaml import YAML
 
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_manifest_for_dependency, resolve_source  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("camera_overlay", ROOT / "tools/prepare_camera_teardown_patch.py")
 overlay = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(overlay)
 IDF_PATH = None
-
 
 class CameraGeneratorTests(unittest.TestCase):
     def setUp(self):
@@ -269,7 +269,6 @@ class CameraGeneratorTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "dependency graph differs"):
                     self.prepare()
                 self.assertEqual(expected, {path: path.read_bytes() for path in self.output.iterdir()})
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

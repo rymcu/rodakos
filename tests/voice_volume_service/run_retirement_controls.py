@@ -16,10 +16,8 @@ from rodak_paths import resolve_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
-
 def sha256_hex(raw):
     return hashlib.sha256(raw).hexdigest()
-
 
 def failed_exactly(output, test_filter, assertion):
     lines = output.splitlines()
@@ -27,7 +25,6 @@ def failed_exactly(output, test_filter, assertion):
     return ('1 tests, 1 failures' in lines and len(checks) == 1 and
             checks[0].startswith('[FAIL] ' + test_filter) and
             checks[0].endswith(': check failed: ' + assertion))
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -134,7 +131,6 @@ def main():
         raise RuntimeError('No negative control selected')
     (args.output / 'negative-results.json').write_text(json.dumps({'sourceSha256': sha256_hex(original),
         'headerSha256': sha256_hex(header), 'records': records}, indent=2) + '\n', encoding='utf-8', newline='\n')
-
 
 if __name__ == '__main__':
     main()

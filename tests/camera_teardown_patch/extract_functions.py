@@ -17,7 +17,6 @@ spec = importlib.util.spec_from_file_location("camera_overlay", ROOT / "tools/pr
 overlay = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(overlay)
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--idf-path", required=True, type=Path)
@@ -58,7 +57,6 @@ esp_err_t run_dma_allocate(dvp_cam_ctlr_t *ctlr, size_t align, size_t frame_size
         evidence[name] = {"sha256_lf": hashlib.sha256(overlay.read_lf(path)).hexdigest()}
     overlay.write_if_changed(args.output_dir.parent / "production-sources.json",
                              json.dumps(evidence, indent=2) + "\n")
-
 
 if __name__ == "__main__":
     main()

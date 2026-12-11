@@ -7,17 +7,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import sys as _rodak_sys
-_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
-if _RODAK_TOOLS not in _rodak_sys.path:
-    _rodak_sys.path.insert(0, _RODAK_TOOLS)
-from rodak_paths import resolve_include_roots, resolve_source  # noqa: E402
 
 import re
 import shutil
 import subprocess
 import tempfile
 import unittest
+
+import sys as _rodak_sys
+_RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
+if _RODAK_TOOLS not in _rodak_sys.path:
+    _rodak_sys.path.insert(0, _RODAK_TOOLS)
+from rodak_paths import resolve_include_roots, resolve_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPILER = "c++"
@@ -28,7 +29,6 @@ HEADERS = (
     "tests/server_trust/fakes/esp_http_client.h",
     "tests/server_trust/fakes/host_sdk.h",
 )
-
 
 class HeaderIsolationTests(unittest.TestCase):
     def compile_headers(self, http_first=False, old_wrapper=False):
@@ -396,7 +396,6 @@ class HeaderIsolationTests(unittest.TestCase):
             if Path(h).resolve().as_posix().startswith(repo_root_posix + "/")
         ]
         self.assertEqual(repo_headers, [runner_header.resolve().relative_to(ROOT).as_posix()])
-
 
     def test_physical_component_include_boundaries_enforce_core_and_cloud_isolation(self):
         core_dir = (ROOT / "components/rodakos_core").resolve()

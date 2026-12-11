@@ -811,5 +811,103 @@ endfunction()
             self.assertNotIn(forbidden_mod, extra_line)
 
 
+    def test_early_expansion_works_with_external_cmake_source_dir_and_release_tests(self):
+        cmake = shutil.which('cmake')
+        if cmake is None:
+            self.skipTest('需要 cmake 以脚本模式模拟 ESP-IDF early expansion')
+
+        # Simulate ESP-IDF component_get_requirements.cmake where CMAKE_SOURCE_DIR points to
+        # $IDF_PATH/tools/cmake/scripts (NOT the repository root!).
+        fake_scripts_dir = self.root / 'fake_idf_scripts'
+        fake_scripts_dir.mkdir(parents=True, exist_ok=True)
+        report = self.root / 'early_expansion_report.txt'
+        harness = fake_scripts_dir / 'early_expansion.cmake'
+        harness.write_text(
+            r'''
+cmake_minimum_required(VERSION 3.16)
+set(CMAKE_BUILD_EARLY_EXPANSION 1)
+file(WRITE "${REPORT}" "")
+function(idf_build_get_property out_var prop)
+    if(prop STREQUAL "RODAKOS_BOARD_JSON")
+        set(${out_var} "${PROP_BOARD_JSON}" PARENT_SCOPE)
+    elseif(prop STREQUAL "RODAKOS_HEADLESS")
+        set(${out_var} "${PROP_HEADLESS}" PARENT_SCOPE)
+    elseif(prop STREQUAL "RODAKOS_FEATURES")
+        set(${out_var} "${PROP_FEATURES}" PARENT_SCOPE)
+    elseif(prop STREQUAL "RODAKOS_RELEASE_TESTS")
+        set(${out_var} "${PROP_RELEASE_TESTS}" PARENT_SCOPE)
+    else()
+        set(${out_var} "NOTFOUND" PARENT_SCOPE)
+    endif()
+endfunction()
+macro(idf_component_register)
+    cmake_parse_arguments(ARG "WHOLE_ARCHIVE" "" "SRCS;INCLUDE_DIRS;REQUIRES;PRIV_REQUIRES;LDFRAGMENTS" ${ARGN})
+    string(REPLACE ";" "," req_csv "${ARG_REQUIRES}")
+    file(APPEND "${REPORT}" "${COMPONENT_NAME}|${req_csv}\n")
+    return()
+endmacro()
+
+function(eval_comp name dir)
+    set(COMPONENT_NAME "${name}")
+    set(COMPONENT_DIR "${dir}")
+    include("${dir}/CMakeLists.txt")
+endfunction()
+
+eval_comp(rodakos_core "${REPO_ROOT}/components/rodakos_core")
+eval_comp(rodakos_cloud "${REPO_ROOT}/components/rodakos_cloud")
+eval_comp(main "${REPO_ROOT}/main")
+''',
+            encoding='utf-8',
+        )
+
+        def run_early(board_name, headless, features, release_tests='OFF'):
+            board_json = (REPO_ROOT / 'components' / BOARD_COMPONENT / 'boards' / 'rymcu' / board_name / 'board.json').as_posix()
+            res = subprocess.run(
+                [
+                    cmake,
+                    f'-DREPO_ROOT={REPO_ROOT.as_posix()}',
+                    f'-DREPORT={report.as_posix()}',
+                    f'-DPROP_BOARD_JSON={board_json}',
+                    f'-DPROP_HEADLESS={"true" if headless else "false"}',
+                    f'-DPROP_FEATURES={features}',
+                    f'-DPROP_RELEASE_TESTS={release_tests}',
+                    '-P',
+                    str(harness),
+                ],
+                cwd=fake_scripts_dir,
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            out = {}
+            for line in report.read_text(encoding='utf-8').splitlines():
+                cname, reqs = line.split('|', 1)
+                out[cname] = [r for r in reqs.split(',') if r]
+            return out
+
+        # 1. BigSmart normal vs RODAKOS_RELEASE_TESTS=ON vs trimmed RODAKOS_FEATURES (without camera/rtc)
+        bs_normal = run_early('rymcu_bigsmart', False, 'storage;usb_msc;jpeg_alloc;ui;audio;voice;camera;rtc;apps', 'OFF')
+        self.assertNotIn('rodakos_release_diag', bs_normal['main'])
+        self.assertIn('rodakos_camera', bs_normal['main'])
+        self.assertIn('esp_driver_usb_serial_jtag', bs_normal['rodakos_cloud'])
+
+        bs_rel = run_early('rymcu_bigsmart', False, 'storage;usb_msc;jpeg_alloc;ui;audio;voice;camera;rtc;apps', 'ON')
+        self.assertIn('rodakos_release_diag', bs_rel['main'])
+
+        bs_trimmed = run_early('rymcu_bigsmart', False, 'storage;jpeg_alloc;ui;apps', 'OFF')
+        self.assertNotIn('rodakos_camera', bs_trimmed['main'])
+        self.assertNotIn('rodakos_rtc', bs_trimmed['main'])
+        self.assertIn('rodakos_ui', bs_trimmed['main'])
+
+        # 2. All 3 headless boards in early expansion
+        for hb in HEADLESS_BOARDS:
+            hb_reqs = run_early(hb, True, 'iot_kit', 'OFF')
+            self.assertEqual(hb_reqs['main'], ['rodakos_core', 'rodakos_cloud', 'rodakos_iot_kit'])
+        # esp32 classic UART console must omit esp_driver_usb_serial_jtag
+        esp32_reqs = run_early('rymcu_esp32_devkitc', True, 'iot_kit', 'OFF')
+        self.assertNotIn('esp_driver_usb_serial_jtag', esp32_reqs['rodakos_cloud'])
+
 if __name__ == '__main__':
     unittest.main()

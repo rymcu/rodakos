@@ -8,18 +8,17 @@ import datetime
 import sys
 from pathlib import Path
 
+from lunar_python import Lunar, LunarYear, Solar
+
 import sys as _rodak_sys
 _RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
 if _RODAK_TOOLS not in _rodak_sys.path:
     _rodak_sys.path.insert(0, _RODAK_TOOLS)
 from rodak_paths import resolve_source  # noqa: E402
 
-from lunar_python import Lunar, LunarYear, Solar
-
 TERMS = ['小寒', '大寒', '立春', '雨水', '惊蛰', '春分', '清明', '谷雨', '立夏', '小满', '芒种', '夏至',
          '小暑', '大暑', '立秋', '处暑', '白露', '秋分', '寒露', '霜降', '立冬', '小雪', '大雪', '冬至']
 FIRST, LAST = 1900, 2100
-
 
 def year_info(y):
     ly = LunarYear.fromYear(y)
@@ -40,7 +39,6 @@ def year_info(y):
     # bits 0-11 big months, 12 leap month big, 13-16 leap month (0 none), 17-22 day of year of 正月初一.
     return big | (leap_big << 12) | (leap << 13) | (first_doy << 17)
 
-
 def term_days(y):
     days = [0] * 24
     d = datetime.date(y, 1, 1)
@@ -51,7 +49,6 @@ def term_days(y):
         d += datetime.timedelta(1)
     assert all(days), y
     return days
-
 
 def main(root):
     root = Path(root)
@@ -99,7 +96,6 @@ def main(root):
                                                       y, abs(m.getMonth()), 1 if m.getMonth() < 0 else 0))
     (root / 'tests/lunar_calendar/reference.txt').write_text('\n'.join(fixture) + '\n', encoding='utf-8')
     print(len(words), 'years,', len(fixture), 'fixture rows')
-
 
 if __name__ == '__main__':
     main(sys.argv[1])

@@ -3,22 +3,21 @@
 import importlib.util
 import os
 from pathlib import Path
+
+import shutil
+import tempfile
+import unittest
+
 import sys as _rodak_sys
 _RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
 if _RODAK_TOOLS not in _rodak_sys.path:
     _rodak_sys.path.insert(0, _RODAK_TOOLS)
 from rodak_paths import resolve_manifest_for_dependency  # noqa: E402
 
-import shutil
-import tempfile
-import unittest
-
-
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("mqtt_patch", ROOT / "tools/prepare_mqtt_event_patch.py")
 PATCH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PATCH)
-
 
 class MqttPatchTests(unittest.TestCase):
     def setUp(self):
@@ -151,7 +150,6 @@ class MqttPatchTests(unittest.TestCase):
         self.assertNotIn("xTaskCreate(", source)
         self.assertLess(create.index("client->run = true;"), create.index("xTaskCreateStatic"))
         self.assertIn("StackType_t       *rodak_task_stack;", header)
-
 
 if __name__ == "__main__":
     unittest.main()

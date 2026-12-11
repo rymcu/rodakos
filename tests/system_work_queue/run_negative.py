@@ -128,13 +128,11 @@ CASES = [
      'SWQ_TEST_ASSERT: long-lived item keeps its FIFO place'),
 ]
 
-
 def checked(command, log):
     result = subprocess.run(command, text=True, capture_output=True, timeout=600, check=False)
     log.write_text(result.stdout + result.stderr)
     if result.returncode:
         raise AssertionError(f'Build/setup is not a negative pass: {command}\n{result.stdout}{result.stderr}')
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -182,7 +180,6 @@ def main():
                 'negativeControls': reports}
     (args.output / 'negative-results.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(f'{len(reports)} complete-TU negative controls rejected by exact expected assertions')
-
 
 if __name__ == '__main__':
     sys.exit(main())

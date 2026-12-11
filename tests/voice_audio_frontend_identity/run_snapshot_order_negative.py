@@ -3,14 +3,14 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+
+import subprocess
+
 import sys as _rodak_sys
 _RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
 if _RODAK_TOOLS not in _rodak_sys.path:
     _rodak_sys.path.insert(0, _RODAK_TOOLS)
 from rodak_paths import resolve_source  # noqa: E402
-
-import subprocess
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -82,7 +82,6 @@ def main():
             raise AssertionError(f'{name}: expected exact ordering assertion absent: {record}')
     (args.output / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
     print(json.dumps({'status': 'PASS_PREVIOUS_ORDER_NEGATIVES', 'detected': len(results)}))
-
 
 if __name__ == '__main__':
     main()

@@ -5,7 +5,6 @@ import json
 import subprocess
 from pathlib import Path
 
-
 import sys as _rodak_sys
 _RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
 if _RODAK_TOOLS not in _rodak_sys.path:
@@ -110,7 +109,6 @@ def main():
         if not detected:
             raise AssertionError(f'{name}: exact diagnostic assertion was not detected: {report}')
     (args.output / 'results.json').write_text(json.dumps(reports, indent=2) + '\n')
-
 
 if __name__ == '__main__':
     main()

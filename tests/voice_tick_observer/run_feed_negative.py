@@ -4,13 +4,14 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+
+import subprocess
+
 import sys as _rodak_sys
 _RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
 if _RODAK_TOOLS not in _rodak_sys.path:
     _rodak_sys.path.insert(0, _RODAK_TOOLS)
 from rodak_paths import resolve_source  # noqa: E402
-
-import subprocess
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--output', type=Path, required=True)
@@ -21,10 +22,8 @@ original = source.read_text(encoding='utf-8')
 inputs = [source, resolve_source('phone_os/voice_feed_progress_observer.h', root)] + sorted(
     path for path in Path(__file__).parent.rglob('*') if path.is_file() and '__pycache__' not in str(path))
 
-
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
 
 before = {str(path): sha(path) for path in inputs}
 specs = [

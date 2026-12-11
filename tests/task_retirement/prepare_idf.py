@@ -28,7 +28,6 @@ SUPPORT_PINS = {
         '7a62b39c80f119d2c06dc7eee4dae4d4b4c68581f832b8b8b052345b5d6d2366',
 }
 
-
 def prepare(idf_path, output, retirement_source=None):
     source = idf_path / 'components/freertos/esp_additions/idf_additions.c'
     raw = source.read_bytes()
@@ -91,7 +90,6 @@ def prepare(idf_path, output, retirement_source=None):
               'allocatorBoundary': 'compile-time names mapped to retirement_host_heap_*',
               'scope': 'Real IDF WithCaps functions; scheduler, core queries and allocator are host fakes'}
     (output / 'provenance.json').write_text(json.dumps(report, indent=2) + '\n', newline='\n')
-
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()

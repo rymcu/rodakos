@@ -5,18 +5,18 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+
+import re
+import subprocess
+
 import sys as _rodak_sys
 _RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
 if _RODAK_TOOLS not in _rodak_sys.path:
     _rodak_sys.path.insert(0, _RODAK_TOOLS)
 from rodak_paths import resolve_source  # noqa: E402
 
-import re
-import subprocess
-
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = resolve_source("phone_os/unified_mqtt_service.cc", ROOT)
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -99,7 +99,6 @@ def main():
     (args.output / "negative-results.json").write_text(json.dumps(report, indent=2) + "\n",
                                                      encoding="utf-8", newline="\n")
     print(f"{len(variants)} negative controls detected; production source unchanged")
-
 
 if __name__ == "__main__":
     main()

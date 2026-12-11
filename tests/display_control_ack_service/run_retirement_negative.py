@@ -6,22 +6,21 @@ import hashlib
 import json
 import os
 from pathlib import Path
+
+import re
+import signal
+import subprocess
+
 import sys as _rodak_sys
 _RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
 if _RODAK_TOOLS not in _rodak_sys.path:
     _rodak_sys.path.insert(0, _RODAK_TOOLS)
 from rodak_paths import resolve_source  # noqa: E402
 
-import re
-import signal
-import subprocess
-
 ROOT = Path(__file__).resolve().parents[2]
-
 
 def SHA(raw):
     return hashlib.sha256(raw).hexdigest()
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -138,7 +137,6 @@ def main():
             raise RuntimeError('Production source changed during controls: ' + str(path))
     (args.output / 'negative-results.json').write_text(json.dumps(records, indent=2) + '\n', encoding='utf-8')
     print(f'{len(records)} full service retirement controls detected', flush=True)
-
 
 if __name__ == '__main__':
     main()

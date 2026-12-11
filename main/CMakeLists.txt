@@ -1,93 +1,76 @@
-if(NOT DEFINED RODAKOS_BOARD OR RODAKOS_BOARD STREQUAL "")
-    set(_rodak_sel_candidates "")
-    if(DEFINED BUILD_DIR AND NOT BUILD_DIR STREQUAL "")
-        list(APPEND _rodak_sel_candidates "${BUILD_DIR}/rodakos_selected_board.cmake")
+idf_build_get_property(_rodak_is_headless RODAKOS_HEADLESS)
+idf_build_get_property(_rodak_features RODAKOS_FEATURES)
+idf_build_get_property(_rodak_release_tests RODAKOS_RELEASE_TESTS)
+
+if(_rodak_is_headless STREQUAL "" OR _rodak_is_headless STREQUAL "NOTFOUND")
+    idf_build_get_property(_rodak_board_json RODAKOS_BOARD_JSON)
+    if(NOT _rodak_board_json OR _rodak_board_json STREQUAL "NOTFOUND")
+        set(_rodak_board_json
+            "${CMAKE_CURRENT_LIST_DIR}/../components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart/board.json")
     endif()
-    if(DEFINED CMAKE_BINARY_DIR AND NOT CMAKE_BINARY_DIR STREQUAL "")
-        list(APPEND _rodak_sel_candidates "${CMAKE_BINARY_DIR}/rodakos_selected_board.cmake")
+    file(READ "${_rodak_board_json}" _rodak_bj_text)
+    string(JSON _rodak_is_headless GET "${_rodak_bj_text}" "headless")
+endif()
+
+if(NOT _rodak_features OR _rodak_features STREQUAL "NOTFOUND")
+    if(_rodak_is_headless)
+        set(_rodak_features "iot_kit")
+    else()
+        set(_rodak_features "storage;usb_msc;jpeg_alloc;ui;audio;voice;camera;rtc;apps")
     endif()
-    list(APPEND _rodak_sel_candidates "${CMAKE_SOURCE_DIR}/build/rodakos_selected_board.cmake")
-    foreach(_rodak_sel_file IN LISTS _rodak_sel_candidates)
-        if(EXISTS "${_rodak_sel_file}")
-            include("${_rodak_sel_file}")
-            break()
-        endif()
-    endforeach()
 endif()
-if(DEFINED RODAKOS_BOARD AND NOT RODAKOS_BOARD STREQUAL "")
-    set(_rodak_board "${RODAKOS_BOARD}")
-else()
-    set(_rodak_board "rymcu_bigsmart")
-endif()
-file(GLOB _rodak_board_jsons
-    "${CMAKE_SOURCE_DIR}/components/rodakos_hal_boards/boards/*/*/board.json"
+
+set(_rodak_main_requires
+    rodakos_core
+    rodakos_cloud
 )
-set(_rodak_board_found OFF)
-set(_rodak_is_headless OFF)
-set(_rodak_chip "")
-set(_rodak_ota_mode "")
-set(_rodak_ota_target_slot "")
-set(_rodak_console "")
-set(_rodak_product_key "")
-set(_rodak_board_type "")
-set(_rodak_device_name "")
-set(_rodak_hw_version "")
-foreach(_rodak_bj IN LISTS _rodak_board_jsons)
-    file(READ "${_rodak_bj}" _rodak_bj_text)
-    string(JSON _cand_board GET "${_rodak_bj_text}" "board")
-    if(_cand_board STREQUAL _rodak_board)
-        string(JSON _rodak_is_headless GET "${_rodak_bj_text}" "headless")
-        string(JSON _rodak_chip GET "${_rodak_bj_text}" "chip")
-        string(JSON _rodak_ota_mode GET "${_rodak_bj_text}" "ota_mode")
-        string(JSON _rodak_ota_target_slot GET "${_rodak_bj_text}" "ota_target_slot")
-        string(JSON _rodak_console GET "${_rodak_bj_text}" "console")
-        string(JSON _rodak_product_key GET "${_rodak_bj_text}" "product_key")
-        string(JSON _rodak_board_type GET "${_rodak_bj_text}" "board_type")
-        string(JSON _rodak_device_name GET "${_rodak_bj_text}" "device_name")
-        string(JSON _rodak_hw_version GET "${_rodak_bj_text}" "hardware_version")
-        set(_rodak_board_found ON)
-        break()
+foreach(_rodak_feat IN LISTS _rodak_features)
+    if(_rodak_feat STREQUAL "iot_kit")
+        list(APPEND _rodak_main_requires rodakos_iot_kit)
+    elseif(_rodak_feat STREQUAL "storage")
+        list(APPEND _rodak_main_requires rodakos_storage)
+    elseif(_rodak_feat STREQUAL "usb_msc")
+        list(APPEND _rodak_main_requires rodakos_usb_msc)
+    elseif(_rodak_feat STREQUAL "jpeg_alloc")
+        list(APPEND _rodak_main_requires rodakos_jpeg_alloc)
+    elseif(_rodak_feat STREQUAL "ui")
+        list(APPEND _rodak_main_requires rodakos_ui esp_lvgl_port lvgl)
+    elseif(_rodak_feat STREQUAL "audio")
+        list(APPEND _rodak_main_requires rodakos_audio)
+    elseif(_rodak_feat STREQUAL "voice")
+        list(APPEND _rodak_main_requires rodakos_voice)
+    elseif(_rodak_feat STREQUAL "camera")
+        list(APPEND _rodak_main_requires rodakos_camera)
+    elseif(_rodak_feat STREQUAL "rtc")
+        list(APPEND _rodak_main_requires rodakos_rtc)
+    elseif(_rodak_feat STREQUAL "apps")
+        list(APPEND _rodak_main_requires rodakos_apps)
     endif()
 endforeach()
-if(NOT _rodak_board_found)
-    message(FATAL_ERROR "Unsupported RODAKOS_BOARD '${_rodak_board}'")
-endif()
+
 if(_rodak_is_headless)
     idf_component_register(
         SRCS
             "main.cc"
             "headless_runtime.cc"
         INCLUDE_DIRS "."
-        REQUIRES
-            rodakos_core
-            rodakos_cloud
-            rodakos_iot_kit
+        REQUIRES ${_rodak_main_requires}
     )
     return()
 endif()
 
-set(_rodak_main_requires
-    rodakos_core
-    rodakos_cloud
-    rodakos_storage
-    rodakos_usb_msc
-    rodakos_jpeg_alloc
-    rodakos_ui
-    rodakos_audio
-    rodakos_voice
-    rodakos_camera
-    rodakos_rtc
-    rodakos_apps
+list(APPEND _rodak_main_requires
     esp_board_manager
-    esp_lvgl_port
-    lvgl
     cjson
     esp_driver_gpio
     esp_timer
 )
-if(RODAKOS_RELEASE_TESTS)
+if(_rodak_release_tests AND NOT _rodak_release_tests STREQUAL "NOTFOUND")
+    list(APPEND _rodak_main_requires rodakos_release_diag)
+elseif(RODAKOS_RELEASE_TESTS)
     list(APPEND _rodak_main_requires rodakos_release_diag)
 endif()
+list(REMOVE_DUPLICATES _rodak_main_requires)
 
 idf_component_register(
     SRCS

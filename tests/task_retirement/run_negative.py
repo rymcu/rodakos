@@ -40,12 +40,10 @@ CASES = [
      'RETIREMENT_TEST_ASSERT: closed owner rejects new generation'),
 ]
 
-
 def checked(command):
     result = subprocess.run(command, text=True, capture_output=True, timeout=60)
     if result.returncode:
         raise AssertionError(f'Build/setup is not a negative pass: {command}\n{result.stdout}{result.stderr}')
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -82,7 +80,6 @@ def main():
                 'negativeControls': reports}
     (args.output / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
     print(f'{len(reports)} complete-TU negative controls rejected by exact expected assertions')
-
 
 if __name__ == '__main__':
     main()

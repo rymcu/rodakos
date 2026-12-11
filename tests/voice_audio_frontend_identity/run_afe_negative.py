@@ -5,7 +5,6 @@ import json
 import subprocess
 from pathlib import Path
 
-
 import sys as _rodak_sys
 _RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
 if _RODAK_TOOLS not in _rodak_sys.path:
@@ -14,7 +13,6 @@ from rodak_paths import resolve_source  # noqa: E402
 
 BASELINE = 'e6edadcd8d72ea8300c8afe3b0ccc1bb359eb80c'
 STARTUP_BASELINE = '78917fae1b9acb02010cef026facefc96a008c5c'
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -127,7 +125,6 @@ def main():
         if not detected:
             raise AssertionError(f'{name}: expected precise lifecycle assertion: {report}')
     (args.output / 'results.json').write_text(json.dumps(reports, indent=2) + '\n')
-
 
 if __name__ == '__main__':
     main()

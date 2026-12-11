@@ -3,14 +3,14 @@ import argparse
 import json
 import os
 from pathlib import Path
+
+import subprocess
+
 import sys as _rodak_sys
 _RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
 if _RODAK_TOOLS not in _rodak_sys.path:
     _rodak_sys.path.insert(0, _RODAK_TOOLS)
 from rodak_paths import resolve_source  # noqa: E402
-
-import subprocess
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -65,7 +65,6 @@ def main():
     (output / "result.json").write_text(json.dumps(results, indent=2) + "\n")
     print(json.dumps(results, indent=2))
     return 0 if all(item["detected"] for item in results.values()) else 1
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

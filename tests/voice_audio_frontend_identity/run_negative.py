@@ -6,7 +6,6 @@ import signal
 import subprocess
 from pathlib import Path
 
-
 import sys as _rodak_sys
 _RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
 if _RODAK_TOOLS not in _rodak_sys.path:
@@ -15,7 +14,6 @@ from rodak_paths import resolve_source  # noqa: E402
 
 SCENARIO = 'Capture retirement frees the actual AFE vector before external task delete'
 BASELINE = '34c9e6453344b8eb7896ab5476ef222504c12a94'
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -100,7 +98,6 @@ def main():
         elif result.returncode != 1 or 'buffer_released_before_delete.load()' not in combined:
             raise AssertionError('Skipped vector destructor did not trigger the precise lifecycle check')
     (args.output / 'results.json').write_text(json.dumps(reports, indent=2) + '\n')
-
 
 if __name__ == '__main__':
     main()

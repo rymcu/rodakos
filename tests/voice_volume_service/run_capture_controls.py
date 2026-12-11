@@ -5,7 +5,6 @@ import json
 import subprocess
 from pathlib import Path
 
-
 import sys as _rodak_sys
 _RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
 if _RODAK_TOOLS not in _rodak_sys.path:
@@ -18,7 +17,6 @@ def failed_exactly(output, scenario, assertion):
     return ('1 tests, 1 failures' in lines and len(checks) == 1 and
             checks[0].startswith('[FAIL] ' + scenario) and
             checks[0].endswith(': check failed: ' + assertion))
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -99,7 +97,6 @@ def main():
     for path, original in inputs.items():
         if path.read_bytes() != original:
             raise RuntimeError('Source changed during controls: ' + str(path))
-
 
 if __name__ == '__main__':
     main()
