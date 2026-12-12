@@ -16,7 +16,6 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -180,6 +179,7 @@ private:
                                  const StreamLeasePtr& stream_lease = {},
                                  bool terminal_stream_event = false,
                                  bool display_stream = false);
+    void ClearDeferredAckHandoffsLocked();
     void DrainDeferredAckHandoffs();
     void DrainCommandPublications(esp_mqtt_client_handle_t event_client);
     bool IsBindingReplayCurrentLocked(MqttCommandLedger::Ticket ticket,
@@ -232,7 +232,10 @@ private:
         CommandPublishContext context;
         std::string payload;
     };
-    std::deque<DeferredAckHandoff> deferred_ack_handoffs_;
+    std::array<DeferredAckHandoff, MqttOutboundQueueLimits::kMaxPublications>
+        deferred_ack_handoffs_{};
+    size_t deferred_ack_handoff_head_ = 0;
+    size_t deferred_ack_handoff_count_ = 0;
     size_t deferred_ack_handoff_bytes_ = 0;
     MqttDispatchTable dispatch_;
     MqttUserCommandDispatcher user_command_dispatcher_{};

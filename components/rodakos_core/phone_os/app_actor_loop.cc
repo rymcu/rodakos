@@ -207,6 +207,13 @@ uint32_t AppActorLoop::ComputeNextWaitMs(int64_t now_us) const {
     if (config_.health_log_period_us > 0 && callbacks_.on_health_tick != nullptr) {
         earliest_us = std::min(earliest_us, next_health_log_us_);
     }
+    if (callbacks_.next_external_deadline_us != nullptr) {
+        const int64_t external_deadline_us =
+            callbacks_.next_external_deadline_us(callbacks_.context);
+        if (external_deadline_us > 0) {
+            earliest_us = std::min(earliest_us, external_deadline_us);
+        }
+    }
     if (earliest_us == std::numeric_limits<int64_t>::max()) {
         return 100;
     }

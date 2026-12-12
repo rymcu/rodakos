@@ -90,6 +90,10 @@ struct ActorCallbacks {
     void (*on_user_timer)(void* context, int64_t now_us) = nullptr;
     // Periodic 30 s Main health diagnostic callback.
     void (*on_health_tick)(void* context, int64_t now_us, uint32_t lowest_stack_free_bytes) = nullptr;
+    // Optional earliest auxiliary deadline in microseconds (<= 0 or INT64_MAX when none is active),
+    // allowing runtime timers such as deferred-command timeouts to wake the loop even when
+    // led_tick_period_us is disabled.
+    int64_t (*next_external_deadline_us)(void* context) = nullptr;
 };
 
 struct ActorScheduleConfig {

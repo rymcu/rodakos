@@ -385,8 +385,7 @@ void UnifiedMqttService::Stop() {
     credential_refresh_.Reset();
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
-        deferred_ack_handoffs_.clear();
-        deferred_ack_handoff_bytes_ = 0;
+        ClearDeferredAckHandoffsLocked();
         transport_recovery_ = {};
         transport_refresh_scheduled_ = false;
         network_route_.Reset();
@@ -1054,8 +1053,7 @@ void UnifiedMqttService::AdvanceConnectionEpochLocked() {
     if (++connection_epoch_ == 0) ++connection_epoch_;
     message_assembly_ = {};
     outbound_.ClearPayloads();
-    deferred_ack_handoffs_.clear();
-    deferred_ack_handoff_bytes_ = 0;
+    ClearDeferredAckHandoffsLocked();
     stream_.OnConnectionEpochAdvancedLocked();
 }
 
@@ -1166,16 +1164,30 @@ bool UnifiedMqttService::QueueCommandPublication(const CommandPublishContext& co
                                               terminal_stream_event, display_stream);
 }
 
+void UnifiedMqttService::ClearDeferredAckHandoffsLocked() {
+    for (size_t index = 0; index < deferred_ack_handoff_count_; ++index) {
+        const size_t slot =
+            (deferred_ack_handoff_head_ + index) % deferred_ack_handoffs_.size();
+        deferred_ack_handoffs_[slot] = {};
+    }
+    deferred_ack_handoff_head_ = 0;
+    deferred_ack_handoff_count_ = 0;
+    deferred_ack_handoff_bytes_ = 0;
+}
+
 void UnifiedMqttService::DrainDeferredAckHandoffs() {
-    for (size_t drained = 0; drained < kMaxCommandPublications; ++drained) {
+    for (size_t drained = 0; drained < deferred_ack_handoffs_.size(); ++drained) {
         DeferredAckHandoff handoff;
         {
             std::lock_guard<std::mutex> lock(mqtt_mutex_);
-            if (deferred_ack_handoffs_.empty()) {
+            if (deferred_ack_handoff_count_ == 0) {
                 return;
             }
-            handoff = std::move(deferred_ack_handoffs_.front());
-            deferred_ack_handoffs_.pop_front();
+            handoff = std::move(deferred_ack_handoffs_[deferred_ack_handoff_head_]);
+            deferred_ack_handoffs_[deferred_ack_handoff_head_] = {};
+            deferred_ack_handoff_head_ =
+                (deferred_ack_handoff_head_ + 1) % deferred_ack_handoffs_.size();
+            --deferred_ack_handoff_count_;
             deferred_ack_handoff_bytes_ -= handoff.payload.size();
         }
         QueueCommandPublication(handoff.context, handoff.payload);
@@ -1789,14 +1801,37 @@ bool UnifiedMqttService::CompleteDeferredCommand(
         QueueCommandPublicationWithApiLock(publish_context, ack_payload);
         return true;
     }
+    const char* drop_reason = nullptr;
+    size_t handoff_count_sample = 0;
+    size_t handoff_bytes_sample = 0;
+    const size_t request_bytes = ack_payload.size();
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
-        if (IsCommandContextCurrentLocked(publish_context) &&
-            deferred_ack_handoffs_.size() < kMaxCommandPublications &&
-            ack_payload.size() <= kMaxCommandPublicationBytes - deferred_ack_handoff_bytes_) {
-            deferred_ack_handoff_bytes_ += ack_payload.size();
-            deferred_ack_handoffs_.push_back({publish_context, ack_payload});
+        handoff_count_sample = deferred_ack_handoff_count_;
+        handoff_bytes_sample = deferred_ack_handoff_bytes_;
+        if (!IsCommandContextCurrentLocked(publish_context)) {
+            drop_reason = "connection_not_current";
+        } else if (deferred_ack_handoff_count_ >= deferred_ack_handoffs_.size()) {
+            drop_reason = "count_limit";
+        } else if (request_bytes > kMaxCommandPublicationBytes - deferred_ack_handoff_bytes_) {
+            drop_reason = "byte_limit";
+        } else {
+            const size_t tail =
+                (deferred_ack_handoff_head_ + deferred_ack_handoff_count_) %
+                deferred_ack_handoffs_.size();
+            deferred_ack_handoffs_[tail] = {std::move(publish_context),
+                                            std::move(ack_payload)};
+            ++deferred_ack_handoff_count_;
+            deferred_ack_handoff_bytes_ += request_bytes;
         }
+    }
+    if (drop_reason != nullptr) {
+        ESP_LOGW(TAG,
+                 "Dropping deferred command output during worker handoff: reason=%s "
+                 "handoff_count=%u handoff_bytes=%u request_bytes=%u (cached in ledger)",
+                 drop_reason, static_cast<unsigned>(handoff_count_sample),
+                 static_cast<unsigned>(handoff_bytes_sample),
+                 static_cast<unsigned>(request_bytes));
     }
     return true;
 }

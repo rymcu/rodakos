@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -48,6 +49,7 @@ public:
                    const UserAppRuntimeHooks& hooks = {},
                    std::span<const UserServiceEntry> services = {},
                    const ActorScheduleConfig& schedule_overrides = {});
+    ~UserAppRuntime();
     UserAppRuntime(const UserAppRuntime&) = delete;
     UserAppRuntime& operator=(const UserAppRuntime&) = delete;
 
@@ -98,6 +100,11 @@ private:
         int64_t deadline_us = 0;
     };
 
+    struct RuntimeLifetimeCell {
+        std::recursive_mutex mutex;
+        UserAppRuntime* runtime = nullptr;
+    };
+
     static ActorCallbacks MakeActorCallbacks(UserAppRuntime* self);
     static ActorScheduleConfig MakeScheduleConfig(const UserAppDescriptor& descriptor,
                                                   const ActorScheduleConfig& overrides);
@@ -113,8 +120,9 @@ private:
     static void OnMqttConnected(void* context);
     static void OnMqttDisconnected(void* context);
 
-    // DeferredReply completion callback (safe from app_main or background threads).
-    static bool CompleteDeferredFromApp(void* context, uint64_t authority, uint64_t sequence,
+    // DeferredReply completion callback (safe from app_main, background threads, or after teardown).
+    static bool CompleteDeferredFromApp(void* context, const std::weak_ptr<void>& lifetime_guard,
+                                        uint64_t authority, uint64_t sequence,
                                         uint32_t binding_epoch, bool binding_scoped_replay,
                                         bool success, std::string_view json_or_error);
 
@@ -126,9 +134,11 @@ private:
     static void OnActorLedTickThunk(void* context, int64_t now_us);
     static void OnActorUserTimerThunk(void* context, int64_t now_us);
     static void OnActorHealthTickThunk(void* context, int64_t now_us, uint32_t lowest_stack_free);
+    static int64_t NextExternalDeadlineUsThunk(void* context);
 
     int64_t NowUs() const;
     void BindActorThread();
+    int64_t EarliestDeferredDeadlineUs();
     void TrackDeferredDeadline(const rodakos::MqttDeferredCommandToken& token);
     void ClearActiveDeferredLocked(uint64_t authority, uint64_t sequence);
     bool SweepExpiredDeferredCommandsOnAppMain();
@@ -150,6 +160,7 @@ private:
     std::array<CommandSlot, kCommandSlotCapacity> command_slots_{};
     uint32_t next_command_seq_ = 0;
 
+    std::shared_ptr<RuntimeLifetimeCell> lifetime_cell_;
     std::mutex deferred_mutex_;
     std::array<ActiveDeferredSlot, rodakos::UnifiedMqttService::kMaxUserInFlightCommands>
         active_deferred_{};

@@ -3,8 +3,10 @@
 #include <cJSON.h>
 #include <esp_log.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 
 namespace rodak {
 namespace {
@@ -75,6 +77,7 @@ ActorCallbacks UserAppRuntime::MakeActorCallbacks(UserAppRuntime* self) {
         .on_led_tick = OnActorLedTickThunk,
         .on_user_timer = OnActorUserTimerThunk,
         .on_health_tick = OnActorHealthTickThunk,
+        .next_external_deadline_us = NextExternalDeadlineUsThunk,
     };
 }
 
@@ -136,7 +139,17 @@ UserAppRuntime::UserAppRuntime(const UserAppDescriptor& descriptor,
                }),
       actor_loop_(platform_ops, MakeActorCallbacks(this),
                   MakeScheduleConfig(descriptor, schedule_overrides)),
-      deferred_timeout_us_(static_cast<int64_t>(descriptor.deferred_command_timeout_ms) * 1000) {}
+      lifetime_cell_(std::make_shared<RuntimeLifetimeCell>()),
+      deferred_timeout_us_(static_cast<int64_t>(descriptor.deferred_command_timeout_ms) * 1000) {
+    lifetime_cell_->runtime = this;
+}
+
+UserAppRuntime::~UserAppRuntime() {
+    if (lifetime_cell_ != nullptr) {
+        std::lock_guard<std::recursive_mutex> lock(lifetime_cell_->mutex);
+        lifetime_cell_->runtime = nullptr;
+    }
+}
 
 int64_t UserAppRuntime::NowUs() const {
     if (platform_ops_.now_us != nullptr) {
@@ -156,6 +169,20 @@ void UserAppRuntime::BindActorThread() {
 void UserAppRuntime::SetDeferredCommandTimeoutMs(uint32_t timeout_ms) {
     std::lock_guard<std::mutex> lock(deferred_mutex_);
     deferred_timeout_us_ = static_cast<int64_t>(timeout_ms) * 1000;
+}
+
+int64_t UserAppRuntime::EarliestDeferredDeadlineUs() {
+    std::lock_guard<std::mutex> lock(deferred_mutex_);
+    if (deferred_timeout_us_ <= 0) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    int64_t earliest = std::numeric_limits<int64_t>::max();
+    for (const auto& slot : active_deferred_) {
+        if (slot.active) {
+            earliest = std::min(earliest, slot.deadline_us);
+        }
+    }
+    return earliest;
 }
 
 void UserAppRuntime::TrackDeferredDeadline(const rodakos::MqttDeferredCommandToken& token) {
@@ -477,10 +504,21 @@ void UserAppRuntime::OnMqttDisconnected(void* context) {
     self->actor_loop_.SignalBits(ActorSignalBits::kCloudDisconnected);
 }
 
-bool UserAppRuntime::CompleteDeferredFromApp(void* context, uint64_t authority, uint64_t sequence,
+bool UserAppRuntime::CompleteDeferredFromApp(void*, const std::weak_ptr<void>& lifetime_guard,
+                                             uint64_t authority, uint64_t sequence,
                                              uint32_t binding_epoch, bool binding_scoped_replay,
                                              bool success, std::string_view json_or_error) {
-    auto* self = static_cast<UserAppRuntime*>(context);
+    const std::shared_ptr<void> pinned = lifetime_guard.lock();
+    if (pinned == nullptr) {
+        return false;
+    }
+    auto* cell = static_cast<RuntimeLifetimeCell*>(pinned.get());
+    std::lock_guard<std::recursive_mutex> live_lock(cell->mutex);
+    UserAppRuntime* self = cell->runtime;
+    if (self == nullptr) {
+        return false;
+    }
+
     bool on_actor_thread = false;
     {
         std::lock_guard<std::mutex> lock(self->deferred_mutex_);
@@ -577,6 +615,10 @@ void UserAppRuntime::OnActorHealthTickThunk(void* context, int64_t now_us,
     }
 }
 
+int64_t UserAppRuntime::NextExternalDeadlineUsThunk(void* context) {
+    return static_cast<UserAppRuntime*>(context)->EarliestDeferredDeadlineUs();
+}
+
 void UserAppRuntime::HandleActorCommand(const ActorCommandItem& item) {
     rodakos::MqttDeferredCommandToken token{};
     std::string raw_payload;
@@ -608,6 +650,7 @@ void UserAppRuntime::HandleActorCommand(const ActorCommandItem& item) {
         DeferredReply deferred(
             DeferredCompletionBackend{
                 .context = this,
+                .lifetime_guard = lifetime_cell_,
                 .complete = CompleteDeferredFromApp,
             },
             token.ticket.authority, token.ticket.sequence, token.binding_epoch,

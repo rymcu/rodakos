@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -139,7 +140,9 @@ private:
 
 struct DeferredCompletionBackend {
     void* context = nullptr;
-    bool (*complete)(void* context, uint64_t authority, uint64_t sequence,
+    std::weak_ptr<void> lifetime_guard{};
+    bool (*complete)(void* context, const std::weak_ptr<void>& lifetime_guard,
+                     uint64_t authority, uint64_t sequence,
                      uint32_t binding_epoch, bool binding_scoped_replay,
                      bool success, std::string_view json_or_error) = nullptr;
 };
@@ -155,12 +158,12 @@ public:
     DeferredReply() = default;
     DeferredReply(DeferredCompletionBackend backend, uint64_t authority, uint64_t sequence,
                   uint32_t binding_epoch, bool binding_scoped_replay)
-        : backend_(backend),
+        : backend_(std::move(backend)),
           authority_(authority),
           sequence_(sequence),
           binding_epoch_(binding_epoch),
           binding_scoped_replay_(binding_scoped_replay),
-          pending_(backend.complete != nullptr) {}
+          pending_(backend_.complete != nullptr) {}
 
     ~DeferredReply() {
         if (pending_) {
@@ -210,7 +213,7 @@ public:
 private:
     bool CompleteOkWithBuilder(void (*invoker)(void*, JsonObjectWriter&), void* fn_ptr);
     void MoveFrom(DeferredReply&& other) noexcept {
-        backend_ = other.backend_;
+        backend_ = std::move(other.backend_);
         authority_ = other.authority_;
         sequence_ = other.sequence_;
         binding_epoch_ = other.binding_epoch_;

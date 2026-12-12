@@ -598,3 +598,44 @@ RODAK_TEST("UserAppRuntime executes all UserApp callbacks on app_main thread, ha
     actor_thread.join();
     RODAK_CHECK_FALSE(app_state.thread_violation.load());
 }
+
+RODAK_TEST("UserAppRuntime deferred command timeout wakes AppActorLoop even when led_tick_period_us is zero") {
+    Fixture fixture;
+    SampleThermostatApp app_state;
+    rodak::StdThreadDoorbell doorbell;
+    rodak::ActorPlatformOps platform{
+        .context = &doorbell,
+        .now_us = nullptr,
+        .wait_doorbell = rodak::StdThreadDoorbell::WaitThunk,
+        .ring_doorbell = rodak::StdThreadDoorbell::RingThunk,
+    };
+    rodak::ActorScheduleConfig zero_ticks{
+        .led_tick_period_us = 0,
+        .user_timer_period_us = 0,
+        .health_log_period_us = 0,
+    };
+
+    rodak::UserAppRuntime runtime(
+        kThermostatDescriptor, &app_state, &fixture.service, platform, {}, {}, zero_ticks);
+    runtime.SetDeferredCommandTimeoutMs(35);
+    RODAK_CHECK(runtime.AttachToMqtt());
+
+    std::thread actor_thread([&]() {
+        app_state.actor_tid = std::this_thread::get_id();
+        runtime.StartOnAppMain();
+        runtime.RunLoop();
+    });
+
+    fixture.Start();
+    fixture.Barrier();
+
+    // With all periodic ticks disabled, only next_external_deadline_us wakes wait_doorbell after 35 ms.
+    Message("devices/test-device/commands/c-tickless-timeout",
+            R"({"command":"thermostat.calibrate"})");
+    const std::string ack = WaitForCommandAck("c-tickless-timeout");
+    RODAK_CHECK_EQ(JsonStringField(ack, "errorCode"), "command_timeout");
+
+    runtime.RequestStop();
+    actor_thread.join();
+    RODAK_CHECK_FALSE(app_state.thread_violation.load());
+}
