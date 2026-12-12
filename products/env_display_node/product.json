@@ -1,0 +1,26 @@
+{
+  "product": "env_display_node",
+  "tier": "standard",
+  "board": "rymcu_esp32s3_devkitc_1",
+  "profile": "hybrid-aiot",
+  "product_key": "rymcu-esp32s3-env-display-node",
+  "device_name": "RodakOS Env Display Node",
+  "features": [
+    "iot_kit",
+    "ui"
+  ],
+  "amend_dir": "products/env_display_node/amend",
+  "sdkconfig_defaults_user": "products/env_display_node/sdkconfig.defaults.user",
+  "sources": [
+    "env_display_app.cc",
+    "env_display_ui.cc",
+    "main/app_main.cc"
+  ],
+  "capabilities": {
+    "status_led": true,
+    "temp_humidity_sensor": true,
+    "board_buttons": true,
+    "compact_display": true,
+    "battery": false
+  }
+}

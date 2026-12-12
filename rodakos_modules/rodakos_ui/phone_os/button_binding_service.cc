@@ -1,6 +1,7 @@
 #include "phone_os/button_binding_service.h"
 
 #include "phone_os/phone_navigation.h"
+#include "phone_os/rodakos_platform.h"
 #include "phone_ui/phone_ui.h"
 #include "settings.h"
 
@@ -386,7 +387,7 @@ bool ButtonBindingService::StartWorker() {
 
     const BaseType_t ret = xTaskCreateWithCaps(
         WorkerTask, "btn_bind", kWorkerStackBytes, this, 4, &worker_task_,
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        RodakTaskStackCaps());
     if (ret != pdPASS) {
         ESP_LOGW(TAG, "Failed to start button worker task");
         vQueueDelete(event_queue_);

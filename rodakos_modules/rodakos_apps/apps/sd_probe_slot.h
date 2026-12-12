@@ -1,5 +1,6 @@
 #pragma once
 
+#include "phone_os/rodakos_platform.h"
 #include "rodakos_adapters/file_service.h"
 
 #include <esp_log.h>
@@ -10,13 +11,8 @@
 #include <cstdint>
 #include <type_traits>
 
-// Host builds have no linker sections, so a slot there is an ordinary constant-initialized global.
-#ifdef ESP_PLATFORM
-#include <esp_attr.h>
-#define RODAKOS_SD_PROBE_SLOT_ATTR EXT_RAM_BSS_ATTR
-#else
-#define RODAKOS_SD_PROBE_SLOT_ATTR
-#endif
+// Host builds and no-PSRAM targets expand RODAK_EXT_BSS to empty.
+#define RODAKOS_SD_PROBE_SLOT_ATTR RODAK_EXT_BSS
 
 namespace rodakos_apps {
 

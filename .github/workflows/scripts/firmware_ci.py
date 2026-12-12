@@ -126,6 +126,34 @@ HEADLESS_FORBIDDEN_COMPONENT_TOKENS = (
     "esp_video",
     "tinyusb",
 )
+HYBRID_CI_PRODUCTS = (
+    ("env_display_node", "rymcu_esp32s3_devkitc_1", "esp32s3"),
+)
+HYBRID_ENV_DISPLAY_REQUIRED_COMPONENTS = (
+    "rodakos_core",
+    "rodakos_cloud",
+    "rodakos_iot_kit",
+    "rodakos_ui",
+    "lvgl__lvgl",
+    "main",
+)
+HYBRID_ENV_DISPLAY_FORBIDDEN_TOKENS = (
+    "esp-sr",
+    "rodakos_voice",
+    "esp_peer",
+    "rodakos_rtc",
+    "esp_video",
+    "rodakos_camera",
+    "tinyusb",
+    "rodakos_usb_msc",
+    "rodakos_storage",
+    "esp_new_jpeg",
+    "rodakos_jpeg_alloc",
+    "esp_codec_dev",
+    "rodakos_audio",
+    "rodakos_apps",
+)
+PARTITION_4M_OTA0_MAX_BYTES = 0x1D0000
 
 
 def verify_headless_build_components(build_components, board_name):
@@ -169,20 +197,86 @@ def inspect_headless_build(build_dir, board_name, expected_chip, idf, output):
     }
 
 
+def inspect_hybrid_product_build(build_dir, product_name, board_name, expected_chip, idf, output):
+    build_dir, output = Path(build_dir).resolve(), Path(output)
+    desc_path = build_dir / "project_description.json"
+    sdkconfig_path = build_dir / "sdkconfig"
+    require(desc_path.is_file() and sdkconfig_path.is_file(),
+            f"Hybrid product project_description.json/sdkconfig missing for {product_name}")
+    project = json.loads(desc_path.read_text(encoding="utf-8"))
+    require(project.get("target") == expected_chip,
+            f"Hybrid target mismatch for {product_name}: {project.get('target')} != {expected_chip}")
+    normal_flavor(build_dir, main=True)
+    sdkconfig_text = sdkconfig_path.read_text(encoding="utf-8")
+    require("CONFIG_SPIRAM=y" not in sdkconfig_text.splitlines(),
+            f"Hybrid 4 MiB no-PSRAM product {product_name} unexpectedly enabled CONFIG_SPIRAM")
+    require("CONFIG_RODAKOS_UI_CJK_FONT=y" not in sdkconfig_text.splitlines(),
+            f"Hybrid 4 MiB product {product_name} unexpectedly enabled CONFIG_RODAKOS_UI_CJK_FONT")
+
+    build_components = project.get("build_components")
+    require(isinstance(build_components, list) and len(build_components) > 0,
+            f"Missing build_components for hybrid product {product_name}")
+    for required in HYBRID_ENV_DISPLAY_REQUIRED_COMPONENTS:
+        require(required in build_components,
+                f"Hybrid product {product_name} is missing required component {required}")
+    offending = [
+        comp for comp in build_components
+        if any(token in comp.lower() for token in HYBRID_ENV_DISPLAY_FORBIDDEN_TOKENS)
+    ]
+    require(not offending,
+            f"Hybrid product {product_name} pulled forbidden media/voice/storage components: {offending}")
+
+    partition = build_dir / "partition_table/partition-table.bin"
+    image = build_dir / "rodakos.bin"
+    require(partition.is_file() and image.is_file(), f"Hybrid binary missing for {product_name}")
+    run(sys.executable, idf / "components/partition_table/check_sizes.py", "partition",
+        "--type", "app", "--subtype", "ota_0", partition, image)
+    image_size = image.stat().st_size
+    require(image_size <= PARTITION_4M_OTA0_MAX_BYTES,
+            f"Hybrid product {product_name} exceeds 4 MiB ota_0 slot: {image_size} > {PARTITION_4M_OTA0_MAX_BYTES}")
+    require(HOME_MARKER not in image.read_bytes() and FAULT_MARKER not in image.read_bytes(),
+            f"Test marker entered hybrid normal flavor for {product_name}")
+    output.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(desc_path, output / f"{product_name}-project_description.json")
+    shutil.copy2(sdkconfig_path, output / f"{product_name}-sdkconfig.txt")
+    return {
+        "product": product_name,
+        "board": board_name,
+        "target": expected_chip,
+        "buildComponentCount": len(build_components),
+        "bytes": image_size,
+        "ota0MaxBytes": PARTITION_4M_OTA0_MAX_BYTES,
+        "sha256": digest(image),
+    }
+
+
 def normalize_board_paths(root, expected_board="rymcu_bigsmart"):
     # Same substitutions as fix_gen_paths.ps1; only generated files are changed.
     generated = root / "components/gen_bmgr_codes"
+    root_posix = root.as_posix()
     board = (root / BOARD_COMPONENT).as_posix()
     for name in ("idf_component.yml", "CMakeLists.txt"):
         path = generated / name
         text = path.read_text(encoding="utf-8-sig")
         if name.endswith(".yml"):
             text = text.replace(board, "../rodakos_hal_boards")
+            text = text.replace(root_posix, "../..")
         else:
             text = text.replace(board, "${CMAKE_SOURCE_DIR}/components/rodakos_hal_boards")
-        require(root.as_posix() not in text and "brookesia_hal_boards" not in text,
+            text = text.replace(root_posix, "${CMAKE_SOURCE_DIR}")
+            text = re.sub(
+                r'(?m)^(\s*SRC_DIRS\s+"\.")(?:\s+"(?:\.\./rodakos_hal_boards|\$\{CMAKE_SOURCE_DIR\}/components/rodakos_hal_boards)/boards/[^"]+")+\s*$',
+                r"\1",
+                text,
+            )
+        require(root_posix not in text and "brookesia_hal_boards" not in text,
                 f"Generated Board Manager path is not portable: {name}")
         path.write_text(text, encoding="utf-8", newline="\n")
+    for aux_name in ("Kconfig.projbuild", "board_manager.defaults"):
+        aux_path = generated / aux_name
+        if aux_path.is_file():
+            aux_text = aux_path.read_text(encoding="utf-8-sig").replace(root_posix, ".")
+            aux_path.write_text(aux_text, encoding="utf-8", newline="\n")
     require(f"Selected Board: {expected_board}" in (generated / "CMakeLists.txt").read_text(),
             f"Generated Board Manager target is not {expected_board}")
 
@@ -563,11 +657,53 @@ def build():
                     f"Headless build {board_name} mutated tracked root dependencies.lock")
             headless_evidence[board_name] = inspect_headless_build(
                 headless_build, board_name, chip, idf, output)
+
+        hybrid_evidence = {}
+        for product_name, board_name, chip in HYBRID_CI_PRODUCTS:
+            product_dir = ROOT / "products" / product_name
+            product_meta = json.loads((product_dir / "product.json").read_text(encoding="utf-8"))
+            board_dir = ROOT / BOARD_COMPONENT / "boards/rymcu" / board_name
+            hybrid_build = ROOT / "build" / product_name
+            gen_dir = ROOT / "components/gen_bmgr_codes"
+            if gen_dir.exists():
+                shutil.rmtree(gen_dir)
+            os.environ["IDF_EXTRA_ACTIONS_PATH"] = str(ROOT / "components/esp_board_manager")
+            os.environ["IDF_TARGET"] = chip
+            bmgr_cmd = ["idf.py", "bmgr", "-b", board_name, "-c", board_dir]
+            amend_rel = product_meta.get("amend_dir", "")
+            if amend_rel:
+                bmgr_cmd.extend(["-a", ROOT / amend_rel])
+            for _ in range(2):
+                run(*bmgr_cmd)
+                normalize_board_paths(ROOT, expected_board=board_name)
+            hybrid_build.mkdir(parents=True, exist_ok=True)
+            iso_lock = (hybrid_build / "dependencies.lock").as_posix()
+            iso_sdkconfig = (hybrid_build / "sdkconfig").as_posix()
+            (hybrid_build / "rodakos_selected_board.cmake").write_text(
+                f'set(RODAKOS_PRODUCT "{product_name}" CACHE STRING "" FORCE)\n'
+                f'set(RODAKOS_BOARD "{board_name}" CACHE STRING "" FORCE)\n'
+                f'set(IDF_TARGET "{chip}" CACHE STRING "" FORCE)\n'
+                f'set(RODAKOS_DEPENDENCIES_LOCK "{iso_lock}" CACHE FILEPATH "" FORCE)\n',
+                encoding="utf-8",
+            )
+            run("idf.py", "-B", hybrid_build,
+                f"-DSDKCONFIG={iso_sdkconfig}",
+                f"-DRODAKOS_PRODUCT={product_name}",
+                f"-DRODAKOS_DEPENDENCIES_LOCK={iso_lock}",
+                *flags,
+                "-DRODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF",
+                "-DRODAKOS_RELEASE_TESTS=OFF",
+                "build")
+            require((ROOT / "dependencies.lock").read_bytes() == tracked_lock_bytes,
+                    f"Hybrid product build {product_name} mutated tracked root dependencies.lock")
+            hybrid_evidence[product_name] = inspect_hybrid_product_build(
+                hybrid_build, product_name, board_name, chip, idf, output)
         del os.environ["IDF_EXTRA_ACTIONS_PATH"]
         write_json(output / "result.json", {"sourceCommit": identity["sourceCommit"], "version": version,
                    "developmentPackage": True, "immutableRecoveryPreserved": True,
                    "main": {"bytes": manifest["fileSize"], "sha256": manifest["checksumValue"]},
-                   "headless": headless_evidence})
+                   "headless": headless_evidence,
+                   "hybridProducts": hybrid_evidence})
 
 
 def main():

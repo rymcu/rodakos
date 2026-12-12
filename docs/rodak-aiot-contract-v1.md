@@ -626,7 +626,8 @@ settle them. The first terminal result is frozen.
 | `stream_instance_capacity_exceeded` | Instance nonces are exhausted. |
 | `stream_lease_expired`, `command_scope_expired` | The connection epoch or authority changed during the command. |
 | `voice_unavailable` | Build has no voice announce handler. |
-| `busy` | `voice.announce` while the assistant is busy, or the command queue is full. Rodak records an ordinary failed command and does not retry it. |
+| `busy` | `voice.announce` while the assistant is busy, or the actor command queue / concurrent user in-flight limit is full. Stored in the device replay ledger as a final failure for that `commandNo` (redelivering the same `commandNo` replays `busy` without running the command); retrying requires a new `commandNo`. Rodak records an ordinary failed command and does not retry it automatically. |
+| `command_timeout`, `command_abandoned` | Deferred user command exceeded its deadline or was dropped before completion. Stored as a final failure for that `commandNo`. |
 | `command_conflict` | Same `commandNo`, different payload bytes. |
 | `command_result_unavailable` | Same `commandNo`, but the cached reply was not retained. The original may have been applied. |
 | `command_limits_exceeded`, `command_hash_failed`, `command_capacity_exceeded` | Replay ledger admission failure. |
@@ -667,8 +668,9 @@ Device side:
 ### 8.5 Replay summary
 
 - The device keeps the latest 64 command numbers per authority. The same `commandNo` with the
-  same payload bytes replays the original ACK without re-execution. Different bytes return
-  `command_conflict`.
+  same payload bytes replays the original final ACK (including `busy` and `command_timeout`
+  failures) without re-execution; retrying after `busy` therefore requires a new `commandNo`.
+  Different bytes return `command_conflict`.
 - Reboot, eviction and authority replacement remove this guarantee.
 - The server MUST use a new `commandNo` for each new command and a new Start `commandNo` for each
   stream instance.

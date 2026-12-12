@@ -126,3 +126,30 @@ RODAK_TEST("Command ledger bounds command numbers and raw payloads before admiss
     RODAK_CHECK(boundary.disposition == Disposition::kExecute);
     RODAK_CHECK_FALSE(ledger.Complete({}, "invalid-ticket"));
 }
+
+RODAK_TEST("Command ledger exposes explicit kInFlight state and tracks active in-flight tickets") {
+    Ledger ledger;
+    RODAK_CHECK_FALSE(ledger.IsInFlight({}));
+
+    const auto admitted = ledger.Begin("cmd-1", R"({"command":"sensor.read"})");
+    RODAK_CHECK(admitted.disposition == Disposition::kExecute);
+    RODAK_CHECK(ledger.IsInFlight(admitted.ticket));
+
+    const auto duplicate = ledger.Begin("cmd-1", R"({"command":"sensor.read"})");
+    RODAK_CHECK(duplicate.disposition == Disposition::kInFlight);
+    RODAK_CHECK(duplicate.ticket.authority == admitted.ticket.authority);
+    RODAK_CHECK(duplicate.ticket.sequence == admitted.ticket.sequence);
+
+    RODAK_CHECK(ledger.Complete(admitted.ticket, R"({"status":"ok","result":{"temp":24.6}})"));
+    RODAK_CHECK_FALSE(ledger.IsInFlight(admitted.ticket));
+
+    const auto replay = ledger.Begin("cmd-1", R"({"command":"sensor.read"})");
+    RODAK_CHECK(replay.disposition == Disposition::kReplay);
+    RODAK_CHECK_EQ(replay.acknowledgement, R"({"status":"ok","result":{"temp":24.6}})");
+
+    const auto second = ledger.Begin("cmd-2", R"({"command":"relay.set"})");
+    RODAK_CHECK(second.disposition == Disposition::kExecute);
+    RODAK_CHECK(ledger.IsInFlight(second.ticket));
+    ledger.ResetAuthority();
+    RODAK_CHECK_FALSE(ledger.IsInFlight(second.ticket));
+}

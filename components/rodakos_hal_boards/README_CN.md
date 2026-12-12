@@ -28,8 +28,7 @@ boards/
         ├── board_info.yaml
         ├── board_devices.yaml
         ├── board_peripherals.yaml
-        ├── sdkconfig.defaults.board
-        └── sdkconfig.psram.overlay
+        └── sdkconfig.defaults.board
 ```
 
 默认板型为 `rymcu_bigsmart`。在仓库根目录激活 ESP-IDF 6.0.2 后，可通过

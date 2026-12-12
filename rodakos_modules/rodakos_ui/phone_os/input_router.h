@@ -4,7 +4,13 @@
 #include "phone_os/touch_pointer_state.h"
 #include "phone_os/unified_mqtt_service.h"
 
+#if __has_include(<sdkconfig.h>)
+#include <sdkconfig.h>
+#endif
+
+#if CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT
 #include <esp_lcd_touch.h>
+#endif
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <lvgl.h>
@@ -39,23 +45,27 @@ private:
     static void ResetInputThunk(void* user_data);
     static bool IsPhysicalInputThunk(void* user_data);
     static void TouchReadCallback(lv_indev_t* indev, lv_indev_data_t* data);
+#if CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT
     static void TouchPollTask(void* arg);
+#endif
     static void ApplyDeferredRemoteAction(void* user_data);
 
     void WakeRemoteInput();
     void ReadInput(lv_indev_t* indev, lv_indev_data_t* data);
+#if CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT
     void PollLoop();
 
     esp_lcd_touch_handle_t handle_ = nullptr;
-    lv_indev_t* indev_ = nullptr;
     TaskHandle_t task_ = nullptr;
-    mutable portMUX_TYPE lock_ = portMUX_INITIALIZER_UNLOCKED;
     bool running_ = false;
-    bool pressed_ = false;
-    lv_point_t point_ = {0, 0};
     uint32_t consecutive_errors_ = 0;
     uint32_t press_log_count_ = 0;
     uint32_t poll_count_ = 0;
+#endif
+    lv_indev_t* indev_ = nullptr;
+    mutable portMUX_TYPE lock_ = portMUX_INITIALIZER_UNLOCKED;
+    bool pressed_ = false;
+    lv_point_t point_ = {0, 0};
     uint8_t release_samples_ = 0;
     bool suppress_until_release_ = false;
     uint8_t suppress_release_samples_ = 0;

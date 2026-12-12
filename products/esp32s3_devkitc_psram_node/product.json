@@ -1,0 +1,22 @@
+{
+  "product": "esp32s3_devkitc_psram_node",
+  "tier": "standard",
+  "board": "rymcu_esp32s3_devkitc_1",
+  "profile": "headless-aiot",
+  "product_key": "rymcu-esp32s3-devkitc-1-psram",
+  "device_name": "RodakOS ESP32-S3 DevKitC-1 PSRAM Node",
+  "features": [
+    "iot_kit"
+  ],
+  "sdkconfig_defaults_user": "products/esp32s3_devkitc_psram_node/sdkconfig.defaults.user",
+  "sources": [
+    "main/app_main.cc"
+  ],
+  "capabilities": {
+    "status_led": true,
+    "temp_humidity_sensor": true,
+    "board_buttons": true,
+    "compact_display": false,
+    "battery": false
+  }
+}

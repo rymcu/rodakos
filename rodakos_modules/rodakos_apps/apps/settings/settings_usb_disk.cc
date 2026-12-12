@@ -5,11 +5,10 @@
 #include "phone_ui/phone_ui.h"
 #include "phone_os/phone_app_context.h"
 #include "phone_os/phone_services.h"
+#include "phone_os/rodakos_platform.h"
 #include "phone_os/web_file_system_service.h"
 #include "rodakos_adapters/file_service.h"
 #include "usb_msc_mode.h"
-
-#include <esp_attr.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_system.h>
@@ -109,7 +108,7 @@ struct UsbSdProbeSlot {
 
 // Constant-initialized and never torn down: no startup constructor and no exit registration.
 static_assert(std::is_trivially_destructible_v<UsbSdProbeSlot>);
-constinit EXT_RAM_BSS_ATTR UsbSdProbeSlot g_usb_probe{};
+constinit RODAK_EXT_BSS UsbSdProbeSlot g_usb_probe{};
 
 // Each queued delivery carries its own generation and sample, so a late callback never reads or
 // consumes a newer dialog's result. The low bit holds the sample.

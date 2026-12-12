@@ -1,6 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [string]$Board = "rymcu_bigsmart",
+    [string]$Product = "",
+    [string]$Amend = "",
     [switch]$ValidateOnly,
     [string]$BuildDir = "",
     [switch]$Isolated
@@ -28,20 +30,92 @@ foreach ($jsonFile in $boardJsonFiles) {
     }
 }
 
+$productJsonPath = $null
+$productUserDefaultsRel = ""
+if (-not [string]::IsNullOrWhiteSpace($Product)) {
+    $candidateProductJson = if ([System.IO.Path]::IsPathRooted($Product)) {
+        Join-Path $Product "product.json"
+    } else {
+        Join-Path $repoRoot "products/$Product/product.json"
+    }
+    if (-not (Test-Path -LiteralPath $candidateProductJson -PathType Leaf)) {
+        throw "未找到 RodakOS 产品清单：$candidateProductJson"
+    }
+    $productRaw = Get-Content -LiteralPath $candidateProductJson -Raw -Encoding UTF8 | ConvertFrom-Json
+    $productJsonPath = $candidateProductJson
+    $Product = [string]$productRaw.product
+    $Board = [string]$productRaw.board
+    if ([string]::IsNullOrWhiteSpace($Amend) -and $productRaw.PSObject.Properties.Name -contains "amend_dir" -and
+        -not [string]::IsNullOrWhiteSpace([string]$productRaw.amend_dir)) {
+        $Amend = [string]$productRaw.amend_dir
+    }
+    if ($productRaw.PSObject.Properties.Name -contains "sdkconfig_defaults_user" -and
+        -not [string]::IsNullOrWhiteSpace([string]$productRaw.sdkconfig_defaults_user)) {
+        $productUserDefaultsRel = [string]$productRaw.sdkconfig_defaults_user
+    }
+}
+
 if (-not $supportedBoards.Contains($Board)) {
     $validNames = $supportedBoards.Keys -join ", "
     throw "RodakOS 不支持板型：$Board（支持：$validNames）"
 }
+
+function Resolve-AmendDirectory {
+    param([string]$RawAmend)
+    if ([string]::IsNullOrWhiteSpace($RawAmend)) {
+        return $null
+    }
+    $candidate = if ([System.IO.Path]::IsPathRooted($RawAmend)) {
+        $RawAmend
+    } else {
+        Join-Path $repoRoot $RawAmend
+    }
+    if (-not (Test-Path -LiteralPath $candidate -PathType Container)) {
+        throw "未找到 Board Manager amend 目录：$candidate"
+    }
+    $manifest = Join-Path $candidate "board_amend.yaml"
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+        throw "Board Manager amend 目录缺少 board_amend.yaml：$manifest"
+    }
+    return (Resolve-Path -LiteralPath $candidate).Path
+}
+
+function Get-AmendDirectoryHash {
+    param([string]$AmendDirPath)
+    if ([string]::IsNullOrWhiteSpace($AmendDirPath)) {
+        return "none"
+    }
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $builder = [System.Text.StringBuilder]::new()
+        $files = Get-ChildItem -LiteralPath $AmendDirPath -Recurse -File | Sort-Object FullName
+        foreach ($file in $files) {
+            $rel = $file.FullName.Substring($AmendDirPath.Length).TrimStart('\', '/').Replace('\', '/')
+            $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+            $fileHash = [System.BitConverter]::ToString($sha256.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+            [void]$builder.AppendLine("$rel`:$fileHash")
+        }
+        $combined = [System.Text.Encoding]::UTF8.GetBytes($builder.ToString())
+        return [System.BitConverter]::ToString($sha256.ComputeHash($combined)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha256.Dispose()
+    }
+}
+
+$amendPath = Resolve-AmendDirectory -RawAmend $Amend
+$amendHash = Get-AmendDirectoryHash -AmendDirPath $amendPath
 
 $boardMeta = $supportedBoards[$Board]
 $boardManagerRoot = Join-Path $repoRoot "components/esp_board_manager"
 $boardPath = Join-Path $repoRoot $boardMeta.BoardRelDir
 $genDir = Join-Path $repoRoot "components/gen_bmgr_codes"
 $generatedCmake = Join-Path $genDir "CMakeLists.txt"
+$genAmendStamp = Join-Path $genDir ".rodakos_amend_hash"
 
-$isIsolated = $Isolated -or (-not [string]::IsNullOrWhiteSpace($BuildDir))
+$isIsolated = $Isolated -or (-not [string]::IsNullOrWhiteSpace($BuildDir)) -or (-not [string]::IsNullOrWhiteSpace($Product))
 if ($isIsolated) {
-    $targetBuildRel = if ([string]::IsNullOrWhiteSpace($BuildDir)) { "build/$Board" } else { $BuildDir }
+    $defaultSubdir = if (-not [string]::IsNullOrWhiteSpace($Product)) { "build/$Product" } else { "build/$Board" }
+    $targetBuildRel = if ([string]::IsNullOrWhiteSpace($BuildDir)) { $defaultSubdir } else { $BuildDir }
     if ([System.IO.Path]::IsPathRooted($targetBuildRel)) {
         $buildDir = $targetBuildRel
     } else {
@@ -73,16 +147,31 @@ foreach ($requiredYaml in @("board_info.yaml", "board_peripherals.yaml", "board_
     }
 }
 
+$effectiveDefaultsList = [System.Collections.Generic.List[string]]::new()
 foreach ($defaultsRel in $boardMeta.SdkconfigDefaults) {
     $defaultsPath = Join-Path $repoRoot $defaultsRel
     if (-not (Test-Path -LiteralPath $defaultsPath -PathType Leaf)) {
         throw "缺少板级默认配置文件：$defaultsPath"
     }
+    $effectiveDefaultsList.Add($defaultsRel)
+}
+if (-not [string]::IsNullOrWhiteSpace($productUserDefaultsRel)) {
+    $userDefaultsPath = if ([System.IO.Path]::IsPathRooted($productUserDefaultsRel)) {
+        $productUserDefaultsRel
+    } else {
+        Join-Path $repoRoot $productUserDefaultsRel
+    }
+    if (-not (Test-Path -LiteralPath $userDefaultsPath -PathType Leaf)) {
+        throw "缺少产品级 sdkconfig.defaults.user：$userDefaultsPath"
+    }
+    $effectiveDefaultsList.Add($productUserDefaultsRel)
 }
 
 if ($ValidateOnly) {
     $modeLabel = if ($isIsolated) { " isolatedBuild=$buildDir" } else { "" }
-    Write-Host "Validated board '$Board': chip=$($boardMeta.Chip) partition=$($boardMeta.PartitionFile) defaults=$($boardMeta.SdkconfigDefaults -join ';')$modeLabel" -ForegroundColor Green
+    $productLabel = if (-not [string]::IsNullOrWhiteSpace($Product)) { " product=$Product" } else { "" }
+    $amendLabel = if ($amendPath) { " amendHash=$amendHash" } else { "" }
+    Write-Host "Validated board '$Board': chip=$($boardMeta.Chip) partition=$($boardMeta.PartitionFile) defaults=$($effectiveDefaultsList -join ';')$productLabel$amendLabel$modeLabel" -ForegroundColor Green
     return
 }
 
@@ -108,14 +197,26 @@ function Get-FirstRegexGroup {
 function Write-SelectedBoardCmake {
     New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
     $defaultsEntries = @(
-        foreach ($defaultsRel in $boardMeta.SdkconfigDefaults) {
-            '    "${CMAKE_SOURCE_DIR}/' + $defaultsRel.Replace('\', '/') + '"'
+        foreach ($defaultsRel in $effectiveDefaultsList) {
+            if ([System.IO.Path]::IsPathRooted($defaultsRel)) {
+                '    "' + $defaultsRel.Replace('\', '/') + '"'
+            } else {
+                '    "${CMAKE_SOURCE_DIR}/' + $defaultsRel.Replace('\', '/') + '"'
+            }
         }
     ) -join "`n"
     $linesList = [System.Collections.Generic.List[string]]::new()
     $linesList.Add("# Auto-generated by generate_board_config.ps1. Do not commit.")
     $linesList.Add("set(RODAKOS_BOARD `"$Board`" CACHE STRING `"Selected RodakOS board`" FORCE)")
     $linesList.Add("set(IDF_TARGET `"$($boardMeta.Chip)`" CACHE STRING `"IDF Build Target`" FORCE)")
+    $linesList.Add("set(RODAKOS_AMEND_HASH `"$amendHash`" CACHE STRING `"Board Manager amend hash`" FORCE)")
+    if (-not [string]::IsNullOrWhiteSpace($Product)) {
+        $linesList.Add("set(RODAKOS_PRODUCT `"$Product`" CACHE STRING `"Selected RodakOS product`" FORCE)")
+        if ($productJsonPath) {
+            $pjPosix = (Resolve-Path -LiteralPath $productJsonPath).Path.Replace('\', '/')
+            $linesList.Add("set(RODAKOS_PRODUCT_JSON `"$pjPosix`" CACHE FILEPATH `"Selected RodakOS product.json`" FORCE)")
+        }
+    }
     if ($lockPath) {
         $lockPosix = $lockPath.Replace('\', '/')
         $linesList.Add("set(RODAKOS_DEPENDENCIES_LOCK `"$lockPosix`" CACHE FILEPATH `"Isolated RodakOS dependencies.lock`" FORCE)")
@@ -132,32 +233,47 @@ function Write-SelectedBoardCmake {
 }
 
 $cmakeBoard = Get-FirstRegexGroup -FilePath $selectedBoardCmake -Pattern 'set\(RODAKOS_BOARD\s+"([^"]+)"'
+$cmakeAmendHash = Get-FirstRegexGroup -FilePath $selectedBoardCmake -Pattern 'set\(RODAKOS_AMEND_HASH\s+"([^"]+)"'
+$cmakeProduct = Get-FirstRegexGroup -FilePath $selectedBoardCmake -Pattern 'set\(RODAKOS_PRODUCT\s+"([^"]+)"'
 $genBoard = Get-FirstRegexGroup -FilePath (Join-Path $genDir "gen_board_info.c") -Pattern '\.name\s*=\s*"([^"]+)"'
+$recordedGenAmendHash = if (Test-Path -LiteralPath $genAmendStamp -PathType Leaf) {
+    (Get-Content -LiteralPath $genAmendStamp -Raw -Encoding UTF8).Trim()
+} elseif ($genBoard) {
+    "none"
+} else {
+    $null
+}
 $sdkconfigBoard = Get-FirstRegexGroup -FilePath $sdkconfigPath -Pattern '^CONFIG_ESP_BOARD_NAME="([^"]+)"'
 $sdkconfigTarget = Get-FirstRegexGroup -FilePath $sdkconfigPath -Pattern '^CONFIG_IDF_TARGET="([^"]+)"'
 $sdkconfigPartition = Get-FirstRegexGroup -FilePath $sdkconfigPath -Pattern '^CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="([^"]+)"'
 
+$expectedProduct = if ([string]::IsNullOrWhiteSpace($Product)) { "" } else { $Product }
+$recordedProduct = if ([string]::IsNullOrWhiteSpace($cmakeProduct)) { "" } else { $cmakeProduct }
+
 $buildBoardChanged = ($cmakeBoard -and $cmakeBoard -ne $Board) -or
+                     ($cmakeAmendHash -and $cmakeAmendHash -ne $amendHash) -or
+                     ($cmakeBoard -and $recordedProduct -ne $expectedProduct) -or
                      ($sdkconfigBoard -and $sdkconfigBoard -ne $Board) -or
                      ($sdkconfigTarget -and $sdkconfigTarget -ne $boardMeta.Chip) -or
                      ($sdkconfigPartition -and $sdkconfigPartition -ne $boardMeta.PartitionFile)
-$genBoardChanged = ($genBoard -and $genBoard -ne $Board)
+$genBoardChanged = ($genBoard -and $genBoard -ne $Board) -or
+                   ($recordedGenAmendHash -and $recordedGenAmendHash -ne $amendHash)
 
 if ($isIsolated) {
     if ($genBoardChanged) {
-        Write-Host "检测到 Board Manager 生成产物切换 -> $Board，清理 components/gen_bmgr_codes..." -ForegroundColor Yellow
+        Write-Host "检测到 Board Manager 板型或 amend 变更 -> $Board (amend=$amendHash)，清理 components/gen_bmgr_codes..." -ForegroundColor Yellow
         if (Test-Path -LiteralPath $genDir) {
             Remove-Item -Recurse -Force -LiteralPath $genDir
         }
     }
     if ($buildBoardChanged) {
-        Write-Host "检测到隔离构建目录板型切换 -> $Board ($($boardMeta.Chip))，清理 $buildDir..." -ForegroundColor Yellow
+        Write-Host "检测到隔离构建目录配置变更 -> $Board ($($boardMeta.Chip))，清理 $buildDir..." -ForegroundColor Yellow
         if (Test-Path -LiteralPath $buildDir) {
             Remove-Item -Recurse -Force -LiteralPath $buildDir
         }
     }
 } elseif ($buildBoardChanged -or $genBoardChanged) {
-    Write-Host "检测到板型或目标芯片切换 -> $Board ($($boardMeta.Chip))，清理旧配置与构建缓存..." -ForegroundColor Yellow
+    Write-Host "检测到板型、目标芯片或 amend 切换 -> $Board ($($boardMeta.Chip))，清理旧配置与构建缓存..." -ForegroundColor Yellow
     if (Test-Path -LiteralPath $buildDir) {
         Remove-Item -Recurse -Force -LiteralPath $buildDir
     }
@@ -183,7 +299,11 @@ Push-Location $repoRoot
 try {
     for ($pass = 1; $pass -le $passes; ++$pass) {
         Write-Host "Board Manager generation pass $pass/$passes ($Board -> $($boardMeta.Chip))..." -ForegroundColor Yellow
-        & idf.py bmgr -b $Board -c $boardPath
+        if ($amendPath) {
+            & idf.py bmgr -b $Board -c $boardPath -a $amendPath
+        } else {
+            & idf.py bmgr -b $Board -c $boardPath
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "Board Manager 配置生成失败（pass $pass/$passes）"
         }
@@ -193,14 +313,25 @@ try {
         }
     }
 
+    [System.IO.File]::WriteAllText(
+        $genAmendStamp,
+        "$amendHash`n",
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+
     Write-SelectedBoardCmake
     $env:IDF_TARGET = $boardMeta.Chip
-    $env:SDKCONFIG_DEFAULTS = ($boardMeta.SdkconfigDefaults -join ';')
+    $env:SDKCONFIG_DEFAULTS = ($effectiveDefaultsList -join ';')
 
     if ($isIsolated) {
         $sdkconfigPosix = $sdkconfigPath.Replace('\', '/')
         $lockPosix = $lockPath.Replace('\', '/')
-        & idf.py -B $buildDir -D "SDKCONFIG=$sdkconfigPosix" -D "RODAKOS_DEPENDENCIES_LOCK=$lockPosix" reconfigure
+        $idfArgs = @("-B", $buildDir, "-D", "SDKCONFIG=$sdkconfigPosix", "-D", "RODAKOS_DEPENDENCIES_LOCK=$lockPosix")
+        if (-not [string]::IsNullOrWhiteSpace($Product)) {
+            $idfArgs += @("-D", "RODAKOS_PRODUCT=$Product")
+        }
+        $idfArgs += "reconfigure"
+        & idf.py @idfArgs
     } else {
         & idf.py reconfigure
     }

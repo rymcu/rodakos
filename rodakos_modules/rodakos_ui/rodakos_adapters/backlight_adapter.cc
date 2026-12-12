@@ -9,9 +9,14 @@
 #include "backlight_adapter.h"
 #include "settings.h"
 
+#if __has_include(<sdkconfig.h>)
+#include <sdkconfig.h>
+#endif
 #include <esp_board_manager.h>
+#if !__has_include(<sdkconfig.h>) || CONFIG_ESP_BOARD_PERIPH_LEDC_SUPPORT
 #include <periph_ledc.h>
 #include <driver/ledc.h>
+#endif
 #include <esp_log.h>
 
 namespace {
@@ -52,6 +57,7 @@ void BacklightAdapter::SetBrightness(uint8_t brightness, bool permanent) {
     }
 
     if (ledc_handle_ != nullptr) {
+#if !__has_include(<sdkconfig.h>) || CONFIG_ESP_BOARD_PERIPH_LEDC_SUPPORT
         auto handle = static_cast<periph_ledc_handle_t*>(ledc_handle_);
 
         // Calculate duty based on percentage (assume 13-bit resolution = 8191 max)
@@ -70,6 +76,9 @@ void BacklightAdapter::SetBrightness(uint8_t brightness, bool permanent) {
         } else {
             ESP_LOGI(TAG, "Brightness set successfully");
         }
+#else
+        ESP_LOGW(TAG, "LEDC peripheral support is disabled in board configuration");
+#endif
     } else {
         ESP_LOGW(TAG, "LEDC handle is null, cannot set brightness");
     }

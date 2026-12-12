@@ -375,9 +375,14 @@ endif()
                     }
                     self.assertTrue(used_gpios.isdisjoint(expected['forbidden_gpios']))
 
-        s3_overlay = self.board_dir('rymcu_esp32s3_devkitc_1') / 'sdkconfig.psram.overlay'
-        self.assertTrue(s3_overlay.is_file())
-        self.assertIn('CONFIG_SPIRAM=y', s3_overlay.read_text(encoding='utf-8'))
+        s3_retired_overlay = self.board_dir('rymcu_esp32s3_devkitc_1') / 'sdkconfig.psram.overlay'
+        self.assertFalse(s3_retired_overlay.exists())
+        s3_psram_product = REPO_ROOT / 'products' / 'esp32s3_devkitc_psram_node'
+        self.assertTrue((s3_psram_product / 'product.json').is_file())
+        self.assertIn(
+            'CONFIG_SPIRAM=y',
+            (s3_psram_product / 'sdkconfig.defaults.user').read_text(encoding='utf-8'),
+        )
         s3_base = (self.board_dir('rymcu_esp32s3_devkitc_1') / 'sdkconfig.defaults.board').read_text(
             encoding='utf-8'
         )
@@ -1005,6 +1010,86 @@ eval_comp(main "${REPO_ROOT}/main")
             Path(lines[1]).resolve(),
             (REPO_ROOT / 'third_party' / 'cjson' / 'cJSON.c').resolve(),
         )
+
+    def test_env_display_node_board_amend_and_gen_skip_generation(self):
+        amend_src = REPO_ROOT / 'products' / 'env_display_node' / 'amend'
+        self.assertTrue((amend_src / 'board_amend.yaml').is_file())
+        amend_copy = self.root / 'products' / 'env_display_node' / 'amend'
+        shutil.copytree(amend_src, amend_copy)
+
+        resources = self.root / 'board manager resources'
+        with contextlib.redirect_stdout(io.StringIO()):
+            amended_gen = BoardConfigGenerator(
+                resources, project_dir=str(self.root), amend_dir=str(amend_copy)
+            )
+        s3_board = self.board_dir('rymcu_esp32s3_devkitc_1')
+        self.assertTrue(amended_gen.resolve_amend_path(str(s3_board)))
+
+        amended_gen.clear_gen_bmgr_codes_directory(str(self.root))
+        periphs_dict, periph_map, periph_types = amended_gen.process_peripherals(
+            str(s3_board / 'board_peripherals.yaml')
+        )
+        dev_types, dev_subtypes = amended_gen.process_devices(
+            str(s3_board / 'board_devices.yaml'), periphs_dict, periph_map, str(s3_board)
+        )
+        amended_gen.write_board_info(str(s3_board), out_path=str(self.generated / 'gen_board_info.c'))
+        amended_gen.sdkconfig_manager.generate_board_manager_defaults(
+            board_path=str(s3_board),
+            project_path=str(self.root),
+            board_name='rymcu_esp32s3_devkitc_1',
+            chip_name='esp32s3',
+            output_file=str(self.generated / 'board_manager.defaults'),
+            device_types=dev_types,
+            peripheral_types=periph_types,
+            device_subtypes=dev_subtypes,
+        )
+        deps = amended_gen.dependency_manager.extract_device_dependencies(
+            str(s3_board / 'board_devices.yaml'), amend_plan=amended_gen.amend_plan
+        )
+        self.assertTrue(
+            amended_gen.setup_gen_bmgr_codes_component(
+                str(self.root), str(s3_board), deps, 'rymcu_esp32s3_devkitc_1'
+            )
+        )
+
+        periph_c = (self.generated / 'gen_board_periph_config.c').read_text(encoding='utf-8')
+        device_c = (self.generated / 'gen_board_device_config.c').read_text(encoding='utf-8')
+        defaults_txt = (self.generated / 'board_manager.defaults').read_text(encoding='utf-8')
+        self.assertIn('.name = "i2c_master"', periph_c)
+        self.assertIn('.name = "spi_display"', periph_c)
+        self.assertIn('.name = "ledc_backlight"', periph_c)
+        self.assertIn('.name = "display_lcd"', device_c)
+        self.assertIn('.chip = "st7789"', device_c)
+        self.assertIn('.name = "lcd_brightness"', device_c)
+        self.assertIn('.name = "rgb_light"', device_c)
+        self.assertIn('CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT=y', defaults_txt)
+        self.assertIn('CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUB_SPI_SUPPORT=y', defaults_txt)
+
+        # Verify gen_skip: true removes a base board device cleanly.
+        skip_amend = self.root / 'skip_amend'
+        skip_amend.mkdir(parents=True)
+        (skip_amend / 'board_amend.yaml').write_text(
+            'version: "1.0"\napply:\n  - skip_rgb.yaml\n', encoding='utf-8'
+        )
+        (skip_amend / 'skip_rgb.yaml').write_text(
+            'devices:\n  - name: rgb_light\n    gen_skip: true\n', encoding='utf-8'
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            skip_gen = BoardConfigGenerator(
+                resources, project_dir=str(self.root), amend_dir=str(skip_amend)
+            )
+        self.assertTrue(skip_gen.resolve_amend_path(str(s3_board)))
+        skip_gen.clear_gen_bmgr_codes_directory(str(self.root))
+        p_dict, p_map, _ = skip_gen.process_peripherals(str(s3_board / 'board_peripherals.yaml'))
+        skip_gen.process_devices(str(s3_board / 'board_devices.yaml'), p_dict, p_map, str(s3_board))
+        skipped_device_c = (self.generated / 'gen_board_device_config.c').read_text(encoding='utf-8')
+        self.assertNotIn('.name = "rgb_light"', skipped_device_c)
+        self.assertIn('.name = "boot_button"', skipped_device_c)
+
+        # Windows PowerShell 5.1 requires UTF-8 BOM on .ps1 scripts containing Chinese text.
+        for script_name in ('build_rodakos.ps1', 'fix_gen_paths.ps1', 'generate_board_config.ps1'):
+            raw = (REPO_ROOT / script_name).read_bytes()
+            self.assertTrue(raw.startswith(b'\xef\xbb\xbf'), f'{script_name} is missing UTF-8 BOM')
 
 
 if __name__ == '__main__':

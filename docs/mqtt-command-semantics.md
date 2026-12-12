@@ -97,7 +97,10 @@ The firmware keeps a volatile window of the latest 64 admitted command numbers w
 authority. Identical raw payload bytes (SHA-256) replay the original final ACK without re-entering
 the handler. Changed bytes return `command_conflict`, including JSON whitespace changes. An
 in-flight duplicate neither executes nor emits an additional result. The original request completes.
-Completed records are immutable. Reconnects,
+Completed records are immutable, including failure outcomes such as `busy` (for example when the
+actor command queue or the user in-flight command cap is saturated) and `command_timeout`:
+redelivering the same `commandNo` replays that stored `busy` or `command_timeout` ACK rather than
+re-running the command, so an application-level retry MUST allocate a fresh `commandNo`. Reconnects,
 ordinary token refresh and Stop/Start on the same service object retain the window. Authority
 replacement clears it, and old completion tickets cannot enter the new authority.
 Exact Stop successes additionally obey the completed-instance response-scope check described above.

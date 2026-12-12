@@ -6,6 +6,7 @@ idf_component_register(
         "rodakos_adapters/wifi_adapter.cc"
         "rodakos_adapters/wifi_config.cc"
         "rodakos_adapters/wifi_connection_policy.cc"
+        "phone_os/app_actor_loop.cc"
         "phone_os/battery_level_model.cc"
         "phone_os/battery_monitor.cc"
         "phone_os/internal_work_slot.cc"

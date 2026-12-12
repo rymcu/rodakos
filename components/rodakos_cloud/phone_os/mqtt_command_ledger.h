@@ -17,6 +17,11 @@ public:
     static constexpr size_t kMaxPayloadBytes = 256 * 1024;
     static constexpr size_t kResponseBudgetBytes = 64 * 1024;
 
+    enum class EntryState : uint8_t {
+        kInFlight = 0,
+        kCompleted = 1,
+    };
+
     struct Ticket {
         uint64_t authority = 0;
         uint64_t sequence = 0;
@@ -28,7 +33,13 @@ public:
         uint64_t connection_epoch = 0;
         uint64_t stream_instance_nonce = 0;
     };
-    enum class Disposition { kExecute, kReplay, kPending, kReject };
+    enum class Disposition {
+        kExecute,
+        kReplay,
+        kInFlight,
+        kPending = kInFlight,
+        kReject,
+    };
     struct Admission {
         Disposition disposition = Disposition::kReject;
         Ticket ticket;
@@ -39,6 +50,7 @@ public:
     Admission Begin(const std::string& command_no, const std::string& payload);
     bool Complete(Ticket ticket, const std::string& acknowledgement);
     bool Complete(Ticket ticket, const std::string& acknowledgement, CompletionScope scope);
+    bool IsInFlight(Ticket ticket) const;
     void ResetAuthority();
 
 private:
@@ -46,7 +58,7 @@ private:
         Ticket ticket;
         std::string command_no;
         std::array<unsigned char, 32> payload_hash;
-        bool complete = false;
+        EntryState state = EntryState::kInFlight;
         bool has_response = false;
         std::string response;
         CompletionScope completion_scope{};
