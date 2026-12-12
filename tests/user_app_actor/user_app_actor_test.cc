@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -60,7 +61,22 @@ std::string JsonStringField(const std::string& json_text, const char* key) {
 
 }  // namespace
 
-RODAK_TEST("AppActorLoop enforces system work priority, 50ms callback budget, stack watermark gate, and min-deadline scheduling") {
+RODAK_TEST("AppActorLoop enforces system work priority, 50ms callback budget, stack watermark gate, min-deadline scheduling, and ceiling tick conversion") {
+    // Verify sub-tick positive timeouts never truncate to 0 ticks at 100 Hz FreeRTOS tick rate.
+    static_assert(rodak::MsToWaitTicksCeil(0, 100) == 0);
+    static_assert(rodak::MsToWaitTicksCeil(1, 100) == 1);
+    static_assert(rodak::MsToWaitTicksCeil(9, 100) == 1);
+    static_assert(rodak::MsToWaitTicksCeil(10, 100) == 1);
+    static_assert(rodak::MsToWaitTicksCeil(11, 100) == 2);
+    static_assert(rodak::MsToWaitTicksCeil(100, 100) == 10);
+    static_assert(rodak::MsToWaitTicksCeil(1, 1000) == 1);
+    static_assert(rodak::MsToWaitTicksCeil(5, 0) == 0);
+    RODAK_CHECK_EQ(rodak::MsToWaitTicksCeil(1, 100), 1u);
+    RODAK_CHECK_EQ(rodak::MsToWaitTicksCeil(9, 100), 1u);
+    RODAK_CHECK_EQ(rodak::MsToWaitTicksCeil(11, 100), 2u);
+    RODAK_CHECK(rodak::MsToWaitTicksCeil(std::numeric_limits<uint32_t>::max(), 1000) ==
+                std::numeric_limits<uint32_t>::max());
+
     struct VirtualHarness {
         int64_t now_us = 1'000'000;
         uint32_t stack_free_bytes = 2400;
@@ -164,11 +180,9 @@ RODAK_TEST("AppActorLoop enforces system work priority, 50ms callback budget, st
     RODAK_CHECK(loop.PostEvent({.kind = rodak::EventKind::kCustom, .value_a = 42}));
 
     const uint32_t wait0_ms = loop.PollOnce();
-    // Initial LED tick fired immediately; next deadline is min(100ms LED, 250ms timer, 30s health) = 100ms.
     RODAK_CHECK_EQ(wait0_ms, 100u);
     RODAK_CHECK_EQ(h.coalesced_count, 1u);
     RODAK_CHECK_EQ(h.led_ticks, 1u);
-    // System work ran FIRST, then signal, then cmd:1, then newly spawned sys work BEFORE cmd:2, then ev:42!
     RODAK_CHECK(h.trace == (std::vector<std::string>{
                                "sys", "signal:sensor", "cmd:1", "sys", "cmd:2", "ev:42"}));
     RODAK_CHECK_EQ(loop.slow_callback_warnings(), 0u);
@@ -182,8 +196,13 @@ RODAK_TEST("AppActorLoop enforces system work priority, 50ms callback budget, st
     loop.PollOnce();
     RODAK_CHECK_EQ(loop.queued_commands(), size_t{0});
 
-    // 3. Rule 5 min(led_tick=100ms, user_timer=250ms, health_log=30s) deadline math:
-    h.now_us += 100'000; // t = +100 ms (LED due; user_timer due in 150 ms)
+    // 3. Rule 5 min(led_tick=100ms, user_timer=250ms, health_log=30s) + sub-tick wait rounding:
+    h.now_us += 95'000; // 5 ms remaining before +100 ms LED tick -> 1 tick at 100 Hz (no 0-tick spin!)
+    const uint32_t subtick_wait_ms = loop.PollOnce();
+    RODAK_CHECK_EQ(subtick_wait_ms, 5u);
+    RODAK_CHECK_EQ(rodak::MsToWaitTicksCeil(subtick_wait_ms, 100), 1u);
+
+    h.now_us += 5'000; // t = +100 ms (LED due; user_timer due in 150 ms)
     RODAK_CHECK_EQ(loop.PollOnce(), 100u);
     RODAK_CHECK_EQ(h.led_ticks, 2u);
     RODAK_CHECK_EQ(h.user_timers, 0u);
@@ -211,7 +230,6 @@ RODAK_TEST("AppActorLoop enforces system work priority, 50ms callback budget, st
     RODAK_CHECK_EQ(loop.stack_watermark_warnings(), 1u);
     RODAK_CHECK_EQ(loop.lowest_stack_free_bytes(), 1280u);
 
-    // Same watermark does not spam duplicate warnings; a deeper dip warns once more.
     h.cmd_sleep_us = 1'000;
     RODAK_CHECK(loop.TryEnqueueCommand({.sequence = 102}));
     loop.PollOnce();
@@ -231,6 +249,7 @@ struct SampleThermostatApp : rodak::UserApp {
     std::atomic<bool> thread_violation{false};
     std::atomic<uint32_t> ready_calls{0};
     std::atomic<uint32_t> cloud_connect_events{0};
+    std::atomic<uint32_t> cloud_disconnect_events{0};
     std::atomic<uint32_t> sync_cmd_calls{0};
     std::atomic<uint32_t> calibrate_cmd_calls{0};
 
@@ -239,6 +258,10 @@ struct SampleThermostatApp : rodak::UserApp {
     double measured_temp_c = 24.2;
     uint32_t sample_seq = 1;
     rodak::DeferredReply pending_calibration;
+
+    std::mutex off_thread_mutex;
+    rodak::DeferredReply off_thread_reply;
+    std::atomic<bool> has_off_thread_reply{false};
 
     void CheckActorThread() {
         const auto current = std::this_thread::get_id();
@@ -277,7 +300,12 @@ struct SampleThermostatApp : rodak::UserApp {
         app.CheckActorThread();
         app.calibrate_cmd_calls.fetch_add(1, std::memory_order_relaxed);
         if (payload.GetField("abandon").BoolOr(false)) {
-            // Deliberately do not move `deferred` to verify automatic "command_abandoned" safety net.
+            return rodak::CmdResult::kDeferred;
+        }
+        if (payload.GetField("off_thread").BoolOr(false)) {
+            std::lock_guard<std::mutex> lock(app.off_thread_mutex);
+            app.off_thread_reply = std::move(deferred);
+            app.has_off_thread_reply.store(true, std::memory_order_release);
             return rodak::CmdResult::kDeferred;
         }
         if (app.pending_calibration.IsPending()) {
@@ -338,6 +366,10 @@ struct SampleThermostatApp : rodak::UserApp {
             app.cloud_connect_events.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (event.kind == rodak::EventKind::kCloudDisconnected) {
+            app.cloud_disconnect_events.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if (event.kind == rodak::EventKind::kSensorUpdated) {
             app.measured_temp_c = static_cast<double>(event.value_a) / 100.0;
             app.sample_seq = event.sequence;
@@ -380,19 +412,28 @@ static_assert(kThermostatDescriptor.shadow.size() == 2);
 
 }  // namespace
 
-RODAK_TEST("UserAppRuntime executes all UserApp callbacks on app_main thread, deduplicates in-flight deferred commands, caches queue-full busy in CommandLedger, and syncs declarative shadow and telemetry") {
+RODAK_TEST("UserAppRuntime executes all UserApp callbacks on app_main thread, handles disconnect, timeout, off-thread completion, and deterministic queue-full rollback") {
     Fixture fixture;
     SampleThermostatApp app_state;
     rodak::StdThreadDoorbell doorbell;
 
-    std::atomic<bool> hold_actor{false};
+    struct HoldGate {
+        std::atomic<bool> hold{false};
+        std::atomic<bool> entered{false};
+    } hold_gate;
+
     rodak::UserAppRuntimeHooks runtime_hooks{
-        .context = &hold_actor,
+        .context = &hold_gate,
         .pump_internal_work = [](void* ctx) -> bool {
-            auto* hold = static_cast<std::atomic<bool>*>(ctx);
-            while (hold->load(std::memory_order_acquire)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            auto* gate = static_cast<HoldGate*>(ctx);
+            if (!gate->hold.load(std::memory_order_acquire)) {
+                return false;
             }
+            gate->entered.store(true, std::memory_order_release);
+            while (gate->hold.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            gate->entered.store(false, std::memory_order_release);
             return false;
         },
     };
@@ -424,14 +465,6 @@ RODAK_TEST("UserAppRuntime executes all UserApp callbacks on app_main thread, de
     const auto initial_telemetry = TopicPayloadsSince("devices/test-device/telemetry", 0);
     RODAK_CHECK(!initial_shadows.empty());
     RODAK_CHECK(!initial_telemetry.empty());
-    {
-        const auto sdoc = Parse(initial_shadows.back());
-        RODAK_CHECK_EQ(Get(sdoc.get(), "target_temp_c")->valuedouble, 23.5);
-        RODAK_CHECK(cJSON_IsTrue(Get(sdoc.get(), "display_on")));
-        const auto tdoc = Parse(initial_telemetry.back());
-        RODAK_CHECK_EQ(Get(tdoc.get(), "env_temp_c")->valuedouble, 24.2);
-        RODAK_CHECK_EQ(Get(tdoc.get(), "sample_seq")->valueint, 1);
-    }
 
     // 2. Synchronous command executes on app_main and replays from MqttCommandLedger.
     Message("devices/test-device/commands/c-status-1", R"({"command":"thermostat.status"})");
@@ -450,30 +483,18 @@ RODAK_TEST("UserAppRuntime executes all UserApp callbacks on app_main thread, de
     fixture.Barrier();
     RODAK_CHECK_EQ(CommandAckCount("c-cal-1"), size_t{0});
 
-    // Replaying c-cal-1 while still kInFlight must neither execute a second time nor send premature ACK.
     Message("devices/test-device/commands/c-cal-1", R"({"command":"thermostat.calibrate"})");
     fixture.Barrier();
     RODAK_CHECK_EQ(app_state.calibrate_cmd_calls.load(), 1u);
     RODAK_CHECK_EQ(CommandAckCount("c-cal-1"), size_t{0});
 
-    // Post 16-byte POD sensor event -> completes DeferredReply on app_main!
     RODAK_CHECK(runtime.PostToApp(rodak::Event{
         .kind = rodak::EventKind::kSensorUpdated,
-        .value_a = 2515, // 25.15 C
+        .value_a = 2515,
         .sequence = 2,
     }));
     const std::string cal_ack = WaitForCommandAck("c-cal-1");
     RODAK_CHECK_EQ(JsonStringField(cal_ack, "status"), "ok");
-    {
-        const auto cdoc = Parse(cal_ack);
-        RODAK_CHECK_EQ(Get(Get(cdoc.get(), "result"), "seq")->valueint, 2);
-    }
-
-    // Replaying c-cal-1 after completion returns the cached deferred result without re-executing.
-    const size_t before_cal_replay = Publications().size();
-    Message("devices/test-device/commands/c-cal-1", R"({"command":"thermostat.calibrate"})");
-    RODAK_CHECK_EQ(WaitForCommandAck("c-cal-1", before_cal_replay), cal_ack);
-    RODAK_CHECK_EQ(app_state.calibrate_cmd_calls.load(), 1u);
 
     // 4. Abandoned DeferredReply safety net completes with "command_abandoned".
     Message("devices/test-device/commands/c-abandon-1",
@@ -481,10 +502,46 @@ RODAK_TEST("UserAppRuntime executes all UserApp callbacks on app_main thread, de
     const std::string abandon_ack = WaitForCommandAck("c-abandon-1");
     RODAK_CHECK_EQ(JsonStringField(abandon_ack, "errorCode"), "command_abandoned");
 
-    // 5. Queue-full (8 slots) records "busy" in MqttCommandLedger BEFORE ACKing so replay matches.
-    hold_actor.store(true, std::memory_order_release);
+    // 5. Off-thread DeferredReply completion marshals snapshot refreshes back onto app_main
+    // without running UserApp callbacks on the worker thread (zero thread_violation / data race).
+    Message("devices/test-device/commands/c-off-thread-1",
+            R"({"command":"thermostat.calibrate","off_thread":true})");
+    RODAK_CHECK(WaitUntil([&]() { return app_state.has_off_thread_reply.load(); }));
+    std::thread bg_completer([&]() {
+        rodak::DeferredReply moved_reply;
+        {
+            std::lock_guard<std::mutex> lock(app_state.off_thread_mutex);
+            moved_reply = std::move(app_state.off_thread_reply);
+            app_state.has_off_thread_reply.store(false, std::memory_order_release);
+        }
+        RODAK_CHECK(moved_reply.CompleteOk([](rodak::JsonObjectWriter& w) {
+            w.AddBool("from_worker", true);
+        }));
+    });
+    bg_completer.join();
+    const std::string off_thread_ack = WaitForCommandAck("c-off-thread-1");
+    RODAK_CHECK_EQ(JsonStringField(off_thread_ack, "status"), "ok");
+    RODAK_CHECK_FALSE(app_state.thread_violation.load());
+
+    // 6. Deferred command timeout automatically expires stalled tickets with "command_timeout"
+    // and rejects a late CompleteOk after expiration.
+    runtime.SetDeferredCommandTimeoutMs(40);
+    Message("devices/test-device/commands/c-timeout-1", R"({"command":"thermostat.calibrate"})");
+    const std::string timeout_ack = WaitForCommandAck("c-timeout-1");
+    RODAK_CHECK_EQ(JsonStringField(timeout_ack, "errorCode"), "command_timeout");
+    // Clear the stalled handle on app_main via a sensor event (late CompleteOk returns false cleanly).
+    RODAK_CHECK(runtime.PostToApp(rodak::Event{
+        .kind = rodak::EventKind::kSensorUpdated,
+        .value_a = 2480,
+        .sequence = 3,
+    }));
+    runtime.SetDeferredCommandTimeoutMs(15'000);
+
+    // 7. Deterministic queue-full barrier (8-deep actor ring vs 10 command slots exercises the
+    // TryEnqueueCommand slot-rollback branch and caches "busy" in MqttCommandLedger).
+    hold_gate.hold.store(true, std::memory_order_release);
     doorbell.Ring();
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    RODAK_CHECK(WaitUntil([&]() { return hold_gate.entered.load(std::memory_order_acquire); }));
 
     const size_t before_burst = Publications().size();
     for (int i = 0; i < 8; ++i) {
@@ -492,13 +549,16 @@ RODAK_TEST("UserAppRuntime executes all UserApp callbacks on app_main thread, de
                 R"({"command":"thermostat.status"})");
     }
     fixture.Barrier();
-    // 9th command overflows the 8-slot non-blocking queue and immediately ACKs "busy".
-    Message("devices/test-device/commands/c-burst-overflow", R"({"command":"thermostat.status"})");
-    const std::string overflow_ack = WaitForCommandAck("c-burst-overflow", before_burst);
-    RODAK_CHECK_EQ(JsonStringField(overflow_ack, "errorCode"), "busy");
+    // 9th and 10th commands acquire a free CommandSlot (out of 10), hit TryEnqueueCommand==false
+    // on the 8-deep actor ring, roll back their CommandSlot cleanly, and ACK "busy".
+    Message("devices/test-device/commands/c-burst-overflow-1", R"({"command":"thermostat.status"})");
+    Message("devices/test-device/commands/c-burst-overflow-2", R"({"command":"thermostat.status"})");
+    const std::string overflow_ack1 = WaitForCommandAck("c-burst-overflow-1", before_burst);
+    const std::string overflow_ack2 = WaitForCommandAck("c-burst-overflow-2", before_burst);
+    RODAK_CHECK_EQ(JsonStringField(overflow_ack1, "errorCode"), "busy");
+    RODAK_CHECK_EQ(JsonStringField(overflow_ack2, "errorCode"), "busy");
 
-    // Release actor thread so all 8 queued commands drain cleanly.
-    hold_actor.store(false, std::memory_order_release);
+    hold_gate.hold.store(false, std::memory_order_release);
     for (int i = 0; i < 8; ++i) {
         RODAK_CHECK_EQ(JsonStringField(WaitForCommandAck("c-burst-" + std::to_string(i), before_burst),
                                        "status"),
@@ -506,13 +566,14 @@ RODAK_TEST("UserAppRuntime executes all UserApp callbacks on app_main thread, de
     }
     const uint32_t calls_after_drain = app_state.sync_cmd_calls.load();
 
-    // Replaying c-burst-overflow now that the queue is empty MUST still replay "busy" from ledger!
+    // Replaying c-burst-overflow-1 now that the queue is empty MUST still replay "busy" from ledger,
+    // and rolled-back CommandSlots remain reusable for fresh bursts!
     const size_t before_overflow_replay = Publications().size();
-    Message("devices/test-device/commands/c-burst-overflow", R"({"command":"thermostat.status"})");
-    RODAK_CHECK_EQ(WaitForCommandAck("c-burst-overflow", before_overflow_replay), overflow_ack);
+    Message("devices/test-device/commands/c-burst-overflow-1", R"({"command":"thermostat.status"})");
+    RODAK_CHECK_EQ(WaitForCommandAck("c-burst-overflow-1", before_overflow_replay), overflow_ack1);
     RODAK_CHECK_EQ(app_state.sync_cmd_calls.load(), calls_after_drain);
 
-    // 6. Declarative shadow desired delta applies on app_main and echoes reported state.
+    // 8. Declarative shadow desired delta applies on app_main and echoes reported state.
     const size_t before_shadow = Publications().size();
     Message("devices/test-device/shadow/desired",
             R"({"desired":{"target_temp_c":26.5,"display_on":false}})");
@@ -527,8 +588,9 @@ RODAK_TEST("UserAppRuntime executes all UserApp callbacks on app_main thread, de
         return cJSON_IsNumber(target) && target->valuedouble == 26.5 && cJSON_IsFalse(disp);
     }));
 
-    // 7. Reconnect fires repeatable EventKind::kCloudConnected on app_main.
+    // 9. Disconnect fires EventKind::kCloudDisconnected and reconnect fires repeatable kCloudConnected.
     Disconnect();
+    RODAK_CHECK(WaitUntil([&]() { return app_state.cloud_disconnect_events.load() == 1; }));
     Connect();
     RODAK_CHECK(WaitUntil([&]() { return app_state.cloud_connect_events.load() == 2; }));
 

@@ -39,6 +39,14 @@ bool MqttDispatchTable::AddConnected(const MqttConnectedHook& hook) {
     return true;
 }
 
+bool MqttDispatchTable::AddDisconnected(const MqttDisconnectedHook& hook) {
+    if (sealed_ || disconnected_count_ == disconnected_.size() || hook.handle == nullptr) {
+        return false;
+    }
+    disconnected_[disconnected_count_++] = hook;
+    return true;
+}
+
 const MqttCommandRoute* MqttDispatchTable::FindCommand(const std::string& command) const {
     for (size_t index = 0; index < command_count_; ++index) {
         if (command == commands_[index].command) return &commands_[index];

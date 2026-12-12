@@ -81,18 +81,6 @@ bool MqttCommandLedger::IsInFlight(Ticket ticket) const {
     });
 }
 
-bool MqttCommandLedger::IsInFlightCommand(const std::string& command_no) const {
-    return std::any_of(entries_.begin(), entries_.end(), [&](const Entry& entry) {
-        return entry.command_no == command_no && entry.state == EntryState::kInFlight;
-    });
-}
-
-size_t MqttCommandLedger::in_flight_count() const {
-    return static_cast<size_t>(std::count_if(entries_.begin(), entries_.end(), [](const Entry& entry) {
-        return entry.state == EntryState::kInFlight;
-    }));
-}
-
 void MqttCommandLedger::ResetAuthority() {
     entries_.clear();
     response_bytes_ = 0;

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace rodak {
 
@@ -37,6 +38,8 @@ struct UserAppRuntimeHooks {
 class UserAppRuntime {
 public:
     static constexpr size_t kMaxInlineCommandPayloadBytes = 512;
+    static constexpr size_t kCommandSlotCapacity = AppActorLoop::kCommandQueueCapacity + 2;
+    static constexpr uint32_t kDefaultDeferredTimeoutMs = 15'000;
 
     UserAppRuntime(const UserAppDescriptor& descriptor,
                    void* user_state,
@@ -48,19 +51,23 @@ public:
     UserAppRuntime(const UserAppRuntime&) = delete;
     UserAppRuntime& operator=(const UserAppRuntime&) = delete;
 
-    // Registers Command, Shadow, Telemetry, and Connected hooks on UnifiedMqttService.
-    // Must be called before UnifiedMqttService::Start().
+    // Registers Command, Shadow, Telemetry, Connected, and Disconnected hooks on
+    // UnifiedMqttService. Must be called before UnifiedMqttService::Start().
     bool AttachToMqtt();
+
+    // Overrides the per-command deadline for deferred user commands (0 disables timeout; default is
+    // descriptor.deferred_command_timeout_ms when non-zero, otherwise kDefaultDeferredTimeoutMs).
+    void SetDeferredCommandTimeoutMs(uint32_t timeout_ms);
 
     // Executes UserAppDescriptor::on_system_ready on app_main and populates initial reported shadow
     // and telemetry snapshots before UnifiedMqttService::Start() connects.
     void StartOnAppMain();
 
     // Runs one actor iteration on app_main (for host tests).
-    uint32_t PollOnce() { return actor_loop_.PollOnce(); }
+    uint32_t PollOnce();
 
     // Runs the blocking app_main actor loop until RequestStop().
-    void RunLoop() { actor_loop_.Run(); }
+    void RunLoop();
     void RequestStop() { actor_loop_.RequestStop(); }
 
     AppActorLoop& actor_loop() { return actor_loop_; }
@@ -85,6 +92,12 @@ private:
         std::array<char, kMaxInlineCommandPayloadBytes + 1> payload{};
     };
 
+    struct ActiveDeferredSlot {
+        bool active = false;
+        rodakos::MqttDeferredCommandToken token{};
+        int64_t deadline_us = 0;
+    };
+
     static ActorCallbacks MakeActorCallbacks(UserAppRuntime* self);
     static ActorScheduleConfig MakeScheduleConfig(const UserAppDescriptor& descriptor,
                                                   const ActorScheduleConfig& overrides);
@@ -98,8 +111,9 @@ private:
     static void OnMqttAddReportedShadow(void* context, cJSON* reported_root);
     static void OnMqttAddTelemetry(void* context, cJSON* telemetry_root);
     static void OnMqttConnected(void* context);
+    static void OnMqttDisconnected(void* context);
 
-    // DeferredReply completion callback.
+    // DeferredReply completion callback (safe from app_main or background threads).
     static bool CompleteDeferredFromApp(void* context, uint64_t authority, uint64_t sequence,
                                         uint32_t binding_epoch, bool binding_scoped_replay,
                                         bool success, std::string_view json_or_error);
@@ -113,6 +127,11 @@ private:
     static void OnActorUserTimerThunk(void* context, int64_t now_us);
     static void OnActorHealthTickThunk(void* context, int64_t now_us, uint32_t lowest_stack_free);
 
+    int64_t NowUs() const;
+    void BindActorThread();
+    void TrackDeferredDeadline(const rodakos::MqttDeferredCommandToken& token);
+    void ClearActiveDeferredLocked(uint64_t authority, uint64_t sequence);
+    bool SweepExpiredDeferredCommandsOnAppMain();
     void HandleActorCommand(const ActorCommandItem& item);
     void HandleActorSignals(uint32_t signal_bits);
     void ApplyPendingDesiredShadowOnAppMain();
@@ -128,8 +147,16 @@ private:
     AppActorLoop actor_loop_;
 
     std::mutex command_slot_mutex_;
-    std::array<CommandSlot, AppActorLoop::kCommandQueueCapacity> command_slots_{};
+    std::array<CommandSlot, kCommandSlotCapacity> command_slots_{};
     uint32_t next_command_seq_ = 0;
+
+    std::mutex deferred_mutex_;
+    std::array<ActiveDeferredSlot, rodakos::UnifiedMqttService::kMaxUserInFlightCommands>
+        active_deferred_{};
+    int64_t deferred_timeout_us_ = static_cast<int64_t>(kDefaultDeferredTimeoutMs) * 1000;
+    std::thread::id actor_thread_id_{};
+    bool actor_thread_bound_ = false;
+    std::atomic<bool> off_thread_completion_pending_{false};
 
     std::mutex snapshot_mutex_;
     std::string pending_desired_shadow_json_;

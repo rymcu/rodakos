@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Board = "rymcu_bigsmart",
     [string]$Product = "",

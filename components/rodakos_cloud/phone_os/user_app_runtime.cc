@@ -122,12 +122,7 @@ UserAppRuntime::UserAppRuntime(const UserAppDescriptor& descriptor,
                        return self->mqtt_service_ != nullptr && self->mqtt_service_->IsConnected();
                    },
                    .now_ms = [](void* rt) -> int64_t {
-                       auto* self = static_cast<UserAppRuntime*>(rt);
-                       if (self->platform_ops_.now_us != nullptr) {
-                           return self->platform_ops_.now_us(self->platform_ops_.context) / 1000;
-                       }
-                       const auto now = std::chrono::steady_clock::now().time_since_epoch();
-                       return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+                       return static_cast<UserAppRuntime*>(rt)->NowUs() / 1000;
                    },
                    .lookup_service = [](void* rt, std::string_view name) -> void* {
                        auto* self = static_cast<UserAppRuntime*>(rt);
@@ -140,7 +135,83 @@ UserAppRuntime::UserAppRuntime(const UserAppDescriptor& descriptor,
                    },
                }),
       actor_loop_(platform_ops, MakeActorCallbacks(this),
-                  MakeScheduleConfig(descriptor, schedule_overrides)) {}
+                  MakeScheduleConfig(descriptor, schedule_overrides)),
+      deferred_timeout_us_(static_cast<int64_t>(descriptor.deferred_command_timeout_ms) * 1000) {}
+
+int64_t UserAppRuntime::NowUs() const {
+    if (platform_ops_.now_us != nullptr) {
+        return platform_ops_.now_us(platform_ops_.context);
+    }
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+}
+
+void UserAppRuntime::BindActorThread() {
+    const auto current = std::this_thread::get_id();
+    std::lock_guard<std::mutex> lock(deferred_mutex_);
+    actor_thread_id_ = current;
+    actor_thread_bound_ = true;
+}
+
+void UserAppRuntime::SetDeferredCommandTimeoutMs(uint32_t timeout_ms) {
+    std::lock_guard<std::mutex> lock(deferred_mutex_);
+    deferred_timeout_us_ = static_cast<int64_t>(timeout_ms) * 1000;
+}
+
+void UserAppRuntime::TrackDeferredDeadline(const rodakos::MqttDeferredCommandToken& token) {
+    const int64_t now_us = NowUs();
+    std::lock_guard<std::mutex> lock(deferred_mutex_);
+    if (deferred_timeout_us_ <= 0) {
+        return;
+    }
+    for (auto& slot : active_deferred_) {
+        if (!slot.active) {
+            slot.active = true;
+            slot.token = token;
+            slot.deadline_us = now_us + deferred_timeout_us_;
+            return;
+        }
+    }
+}
+
+void UserAppRuntime::ClearActiveDeferredLocked(uint64_t authority, uint64_t sequence) {
+    for (auto& slot : active_deferred_) {
+        if (slot.active && slot.token.ticket.authority == authority &&
+            slot.token.ticket.sequence == sequence) {
+            slot = {};
+            return;
+        }
+    }
+}
+
+bool UserAppRuntime::SweepExpiredDeferredCommandsOnAppMain() {
+    const int64_t now_us = NowUs();
+    std::array<rodakos::MqttDeferredCommandToken,
+               rodakos::UnifiedMqttService::kMaxUserInFlightCommands>
+        expired{};
+    size_t expired_count = 0;
+    {
+        std::lock_guard<std::mutex> lock(deferred_mutex_);
+        if (deferred_timeout_us_ <= 0) {
+            return false;
+        }
+        for (auto& slot : active_deferred_) {
+            if (slot.active && now_us >= slot.deadline_us) {
+                expired[expired_count++] = slot.token;
+                slot = {};
+            }
+        }
+    }
+    if (expired_count == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < expired_count; ++i) {
+        if (mqtt_service_ != nullptr) {
+            mqtt_service_->CompleteDeferredCommand(expired[i], false, "command_timeout");
+        }
+    }
+    return true;
+}
 
 bool UserAppRuntime::AttachToMqtt() {
     if (mqtt_service_ == nullptr) {
@@ -178,10 +249,17 @@ bool UserAppRuntime::AttachToMqtt() {
         })) {
         return false;
     }
+    if (!mqtt_service_->RegisterDisconnectedHook({
+            .handle = OnMqttDisconnected,
+            .context = this,
+        })) {
+        return false;
+    }
     return true;
 }
 
 void UserAppRuntime::StartOnAppMain() {
+    BindActorThread();
     if (started_on_app_main_) {
         return;
     }
@@ -191,6 +269,16 @@ void UserAppRuntime::StartOnAppMain() {
     }
     RefreshSnapshotsOnAppMain();
     FlushPendingPublishRequestsOnAppMain();
+}
+
+uint32_t UserAppRuntime::PollOnce() {
+    BindActorThread();
+    return actor_loop_.PollOnce();
+}
+
+void UserAppRuntime::RunLoop() {
+    BindActorThread();
+    actor_loop_.Run();
 }
 
 void UserAppRuntime::RefreshSnapshotsOnAppMain() {
@@ -384,12 +472,31 @@ void UserAppRuntime::OnMqttConnected(void* context) {
     self->actor_loop_.SignalBits(ActorSignalBits::kCloudConnected);
 }
 
+void UserAppRuntime::OnMqttDisconnected(void* context) {
+    auto* self = static_cast<UserAppRuntime*>(context);
+    self->actor_loop_.SignalBits(ActorSignalBits::kCloudDisconnected);
+}
+
 bool UserAppRuntime::CompleteDeferredFromApp(void* context, uint64_t authority, uint64_t sequence,
                                              uint32_t binding_epoch, bool binding_scoped_replay,
                                              bool success, std::string_view json_or_error) {
     auto* self = static_cast<UserAppRuntime*>(context);
-    self->RefreshSnapshotsOnAppMain();
-    self->FlushPendingPublishRequestsOnAppMain();
+    bool on_actor_thread = false;
+    {
+        std::lock_guard<std::mutex> lock(self->deferred_mutex_);
+        self->ClearActiveDeferredLocked(authority, sequence);
+        on_actor_thread = (self->actor_thread_bound_ &&
+                           std::this_thread::get_id() == self->actor_thread_id_);
+    }
+    if (on_actor_thread) {
+        self->RefreshSnapshotsOnAppMain();
+        self->FlushPendingPublishRequestsOnAppMain();
+    } else {
+        // Never touch UserApp callbacks or non-atomic actor flags off app_main; wake app_main via
+        // Rule 1 system work so snapshot refreshes run serially on app_main.
+        self->off_thread_completion_pending_.store(true, std::memory_order_release);
+        self->actor_loop_.NotifyInternalWork();
+    }
     if (self->mqtt_service_ == nullptr) {
         return false;
     }
@@ -403,9 +510,21 @@ bool UserAppRuntime::CompleteDeferredFromApp(void* context, uint64_t authority, 
 
 bool UserAppRuntime::PumpInternalWorkThunk(void* context) {
     auto* self = static_cast<UserAppRuntime*>(context);
-    return self->hooks_.pump_internal_work != nullptr
-               ? self->hooks_.pump_internal_work(self->hooks_.context)
-               : false;
+    self->BindActorThread();
+    bool ran = false;
+    if (self->off_thread_completion_pending_.exchange(false, std::memory_order_acq_rel)) {
+        self->RefreshSnapshotsOnAppMain();
+        self->FlushPendingPublishRequestsOnAppMain();
+        ran = true;
+    }
+    if (self->SweepExpiredDeferredCommandsOnAppMain()) {
+        ran = true;
+    }
+    if (self->hooks_.pump_internal_work != nullptr &&
+        self->hooks_.pump_internal_work(self->hooks_.context)) {
+        ran = true;
+    }
+    return ran;
 }
 
 void UserAppRuntime::OnActorCommandThunk(void* context, const ActorCommandItem& item) {
@@ -427,6 +546,7 @@ void UserAppRuntime::OnActorEventThunk(void* context, const Event& event) {
 
 void UserAppRuntime::OnActorLedTickThunk(void* context, int64_t now_us) {
     auto* self = static_cast<UserAppRuntime*>(context);
+    self->SweepExpiredDeferredCommandsOnAppMain();
     if (self->hooks_.on_led_tick != nullptr) {
         self->hooks_.on_led_tick(self->hooks_.context, now_us);
     }
@@ -483,31 +603,38 @@ void UserAppRuntime::HandleActorCommand(const ActorCommandItem& item) {
     cJSON* parsed_request = ParseStrictJsonObject(raw_payload);
     cJSON* result_obj = cJSON_CreateObject();
     CommandReply reply(result_obj);
-    DeferredReply deferred(
-        DeferredCompletionBackend{
-            .context = this,
-            .complete = CompleteDeferredFromApp,
-        },
-        token.ticket.authority, token.ticket.sequence, token.binding_epoch,
-        token.binding_scoped_replay);
+    {
+        TrackDeferredDeadline(token);
+        DeferredReply deferred(
+            DeferredCompletionBackend{
+                .context = this,
+                .complete = CompleteDeferredFromApp,
+            },
+            token.ticket.authority, token.ticket.sequence, token.binding_epoch,
+            token.binding_scoped_replay);
 
-    const CmdResult outcome = descriptor_.commands[cmd_index].handler(
-        app_ctx_, JsonValueView(parsed_request), reply, deferred);
+        const CmdResult outcome = descriptor_.commands[cmd_index].handler(
+            app_ctx_, JsonValueView(parsed_request), reply, deferred);
 
-    RefreshSnapshotsOnAppMain();
-    FlushPendingPublishRequestsOnAppMain();
+        RefreshSnapshotsOnAppMain();
+        FlushPendingPublishRequestsOnAppMain();
 
-    if (outcome == CmdResult::kDone) {
-        deferred.Disarm();
-        const std::string encoded_result =
-            reply.failed() ? std::string(reply.error_code()) : EncodeJsonObject(result_obj);
-        if (mqtt_service_ != nullptr) {
-            mqtt_service_->CompleteDeferredCommand(token, !reply.failed(), encoded_result);
+        if (outcome == CmdResult::kDone) {
+            deferred.Disarm();
+            {
+                std::lock_guard<std::mutex> lock(deferred_mutex_);
+                ClearActiveDeferredLocked(token.ticket.authority, token.ticket.sequence);
+            }
+            const std::string encoded_result =
+                reply.failed() ? std::string(reply.error_code()) : EncodeJsonObject(result_obj);
+            if (mqtt_service_ != nullptr) {
+                mqtt_service_->CompleteDeferredCommand(token, !reply.failed(), encoded_result);
+            }
+        } else {
+            ESP_LOGD(TAG, "Command '%.*s' deferred on app_main",
+                     static_cast<int>(descriptor_.commands[cmd_index].name.size()),
+                     descriptor_.commands[cmd_index].name.data());
         }
-    } else {
-        ESP_LOGD(TAG, "Command '%.*s' deferred on app_main",
-                 static_cast<int>(descriptor_.commands[cmd_index].name.size()),
-                 descriptor_.commands[cmd_index].name.data());
     }
 
     cJSON_Delete(result_obj);
@@ -518,13 +645,22 @@ void UserAppRuntime::HandleActorSignals(uint32_t signal_bits) {
     if ((signal_bits & ActorSignalBits::kShadowDesired) != 0) {
         ApplyPendingDesiredShadowOnAppMain();
     }
-    if ((signal_bits & ActorSignalBits::kCloudConnected) != 0 &&
-        descriptor_.on_event != nullptr) {
-        descriptor_.on_event(app_ctx_, Event{.kind = EventKind::kCloudConnected});
-    }
-    if ((signal_bits & ActorSignalBits::kCloudDisconnected) != 0 &&
-        descriptor_.on_event != nullptr) {
-        descriptor_.on_event(app_ctx_, Event{.kind = EventKind::kCloudDisconnected});
+    const bool got_conn = (signal_bits & ActorSignalBits::kCloudConnected) != 0;
+    const bool got_disc = (signal_bits & ActorSignalBits::kCloudDisconnected) != 0;
+    if (descriptor_.on_event != nullptr && (got_conn || got_disc)) {
+        if (got_conn && got_disc) {
+            if (app_ctx_.IsCloudConnected()) {
+                descriptor_.on_event(app_ctx_, Event{.kind = EventKind::kCloudDisconnected});
+                descriptor_.on_event(app_ctx_, Event{.kind = EventKind::kCloudConnected});
+            } else {
+                descriptor_.on_event(app_ctx_, Event{.kind = EventKind::kCloudConnected});
+                descriptor_.on_event(app_ctx_, Event{.kind = EventKind::kCloudDisconnected});
+            }
+        } else if (got_conn) {
+            descriptor_.on_event(app_ctx_, Event{.kind = EventKind::kCloudConnected});
+        } else {
+            descriptor_.on_event(app_ctx_, Event{.kind = EventKind::kCloudDisconnected});
+        }
     }
     if (hooks_.on_system_signals != nullptr) {
         hooks_.on_system_signals(hooks_.context, signal_bits, app_ctx_);

@@ -80,6 +80,8 @@ struct StandardRuntimeState {
     std::vector<rodakos::BoardButtonDevice>* board_buttons = nullptr;
 
     std::optional<UserAppRuntime> app_runtime;
+    std::atomic<UserAppRuntime*> published_app_runtime{nullptr};
+    std::atomic<uint32_t> pending_early_signals{0};
     StandardCtx compose_ctx{};
 
     std::atomic<bool> factory_reset_requested{false};
@@ -89,6 +91,24 @@ struct StandardRuntimeState {
     uint32_t last_cloud_diag_revision = 0;
     uint32_t sub_ticks = kTicksPerSecond;
 };
+
+void SignalStandardActorBits(StandardRuntimeState& state, uint32_t bits) {
+    if (UserAppRuntime* rt = state.published_app_runtime.load(std::memory_order_acquire);
+        rt != nullptr) {
+        rt->SignalSystemBits(bits);
+        return;
+    }
+    state.pending_early_signals.fetch_or(bits, std::memory_order_acq_rel);
+    if (UserAppRuntime* rt = state.published_app_runtime.load(std::memory_order_acquire);
+        rt != nullptr) {
+        const uint32_t early = state.pending_early_signals.exchange(0, std::memory_order_acq_rel);
+        if (early != 0) {
+            rt->SignalSystemBits(early);
+        }
+    } else if (state.main_task != nullptr) {
+        xTaskNotifyGive(state.main_task);
+    }
+}
 
 bool IsBootButtonId(const char* button_id) {
     if (button_id == nullptr || button_id[0] == '\0') {
@@ -110,22 +130,14 @@ void OnStandardBoardButtonEvent(const char* button_id, rodakos::BoardButtonEvent
         return;
     }
     if (event == rodakos::BoardButtonEvent::kSingleClick) {
-        if (state->app_runtime.has_value()) {
-            state->app_runtime->SignalSystemBits(ActorSignalBits::kButtonSingleClick);
-        } else if (state->main_task != nullptr) {
-            xTaskNotifyGive(state->main_task);
-        }
+        SignalStandardActorBits(*state, ActorSignalBits::kButtonSingleClick);
         return;
     }
     if (event == rodakos::BoardButtonEvent::kLongPressStart) {
         bool expected = false;
         if (state->factory_reset_requested.compare_exchange_strong(expected, true)) {
             ESP_LOGW(TAG, "BOOT button long-press (5s): scheduling factory reset");
-            if (state->app_runtime.has_value()) {
-                state->app_runtime->SignalSystemBits(ActorSignalBits::kButtonLongPress);
-            } else if (state->main_task != nullptr) {
-                xTaskNotifyGive(state->main_task);
-            }
+            SignalStandardActorBits(*state, ActorSignalBits::kButtonLongPress);
         }
     }
 }
@@ -160,7 +172,8 @@ bool DeviceWaitDoorbell(void* ctx, uint32_t timeout_ms) {
     if (state != nullptr && state->factory_reset_requested.load(std::memory_order_acquire)) {
         return true;
     }
-    const TickType_t ticks = timeout_ms == 0 ? 0 : pdMS_TO_TICKS(timeout_ms);
+    const TickType_t ticks =
+        static_cast<TickType_t>(MsToWaitTicksCeil(timeout_ms, configTICK_RATE_HZ));
     return ulTaskNotifyTake(pdTRUE, ticks) != 0;
 }
 
@@ -443,8 +456,8 @@ bool StepInitUnifiedMqtt(StandardCtx& ctx) {
         static StandardRuntimeState* s_sensor_cb_state = nullptr;
         s_sensor_cb_state = &state;
         state.sensor_hub->SetSignificantChangeCallback([](const rodakos::TempHumiditySnapshot&) {
-            if (s_sensor_cb_state != nullptr && s_sensor_cb_state->app_runtime.has_value()) {
-                s_sensor_cb_state->app_runtime->SignalSystemBits(ActorSignalBits::kSensorUpdated);
+            if (s_sensor_cb_state != nullptr) {
+                SignalStandardActorBits(*s_sensor_cb_state, ActorSignalBits::kSensorUpdated);
             }
         });
     }
@@ -548,6 +561,11 @@ bool StepBindUserAppRuntime(StandardCtx& ctx) {
     };
     state.app_runtime.emplace(*state.descriptor, state.user_app_state, state.unified_mqtt,
                               platform_ops, runtime_hooks, ctx.registered_services());
+    state.published_app_runtime.store(&(*state.app_runtime), std::memory_order_release);
+    if (const uint32_t early = state.pending_early_signals.exchange(0, std::memory_order_acq_rel);
+        early != 0) {
+        state.app_runtime->SignalSystemBits(early);
+    }
     return state.app_runtime->AttachToMqtt();
 }
 
@@ -594,7 +612,7 @@ void AutoConnectStandardWifi(void* raw_state) {
             state.wifi->Connect(saved_ssid, saved_password, [](WiFiStatus status) {
                 if (status == WiFiStatus::kConnected) {
                     ESP_LOGI(TAG, "Auto-connect successful");
-                    rodakos::TimeServiceStartSavedSync();
+                    ::TimeServiceStartSavedSync();
                 } else {
                     ESP_LOGW(TAG, "Auto-connect failed");
                 }
@@ -685,6 +703,8 @@ int RunStandardProduct(const UserAppDescriptor& descriptor,
                        const StandardProductSpec& spec,
                        const StandardDisplayHooks* display_hooks) {
     RODAK_EXT_BSS static StandardRuntimeState state{};
+    state.published_app_runtime.store(nullptr, std::memory_order_release);
+    state.pending_early_signals.store(0, std::memory_order_release);
     state.descriptor = &descriptor;
     state.user_app_state = user_state;
     state.compose_fn = compose_fn;

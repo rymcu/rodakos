@@ -145,6 +145,9 @@ struct DeferredCompletionBackend {
 };
 
 // Move-only completion handle for asynchronous commands returning CmdResult::kDeferred.
+// UserApp state must only be accessed on app_main; completing a DeferredReply from an app_main
+// callback refreshes shadow/telemetry snapshots synchronously, while completing from another
+// thread safely records the MQTT completion and marshals snapshot refreshes back onto app_main.
 // If destroyed while still pending, automatically completes with errorCode="command_abandoned"
 // so MqttCommandLedger never leaks an eternal in-flight ticket.
 class DeferredReply {
@@ -317,6 +320,7 @@ struct UserAppDescriptor {
     void (*on_telemetry)(AppCtx& ctx, TelemetryWriter& out) = nullptr;
     void (*on_event)(AppCtx& ctx, const Event& event) = nullptr;
     uint32_t timer_period_ms = 0;
+    uint32_t deferred_command_timeout_ms = 15'000;
 };
 
 // Optional marker base / trait helper for stateful user applications.

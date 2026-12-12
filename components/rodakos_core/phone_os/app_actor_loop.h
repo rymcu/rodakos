@@ -76,7 +76,7 @@ struct ActorPlatformOps {
 
 struct ActorCallbacks {
     void* context = nullptr;
-    //Rule 1: System internal work (OTA / LAN NVS handoffs). Returns true when a work item ran.
+    // Rule 1: System internal work (OTA / LAN NVS handoffs). Returns true when a work item ran.
     bool (*pump_internal_work)(void* context) = nullptr;
     // Dispatches one dequeued command item on app_main.
     void (*on_command)(void* context, const ActorCommandItem& item) = nullptr;
@@ -100,6 +100,21 @@ struct ActorScheduleConfig {
     uint32_t min_stack_watermark_bytes = 1536;     // ~1.5 KiB Rule 4 stack watermark gate
     size_t max_internal_work_burst = 16;
 };
+
+// Converts a millisecond timeout into RTOS ticks using ceiling division so positive sub-tick
+// remaining waits (e.g., 1..9 ms at CONFIG_FREERTOS_HZ=100) block for at least 1 tick instead of
+// truncating to 0 ticks and busy-spinning the actor task until the deadline.
+constexpr uint32_t MsToWaitTicksCeil(uint32_t timeout_ms, uint32_t tick_hz) {
+    if (timeout_ms == 0 || tick_hz == 0) {
+        return 0;
+    }
+    const uint64_t ticks =
+        (static_cast<uint64_t>(timeout_ms) * static_cast<uint64_t>(tick_hz) + 999ULL) / 1000ULL;
+    if (ticks == 0) {
+        return 1u;
+    }
+    return ticks > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(ticks);
+}
 
 // Portable std::thread doorbell + monotonic/injectable clock for host ASan/UBSan tests.
 class StdThreadDoorbell {
@@ -208,5 +223,6 @@ using rodak::ActorSignalBits;
 using rodak::AppActorLoop;
 using rodak::Event;
 using rodak::EventKind;
+using rodak::MsToWaitTicksCeil;
 using rodak::StdThreadDoorbell;
 }  // namespace rodakos

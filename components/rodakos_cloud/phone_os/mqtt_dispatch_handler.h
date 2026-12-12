@@ -83,6 +83,12 @@ struct MqttConnectedHook {
     void* context = nullptr;
 };
 
+// Runs on the MQTT worker when an active broker connection drops or is detached.
+struct MqttDisconnectedHook {
+    void (*handle)(void* context) = nullptr;
+    void* context = nullptr;
+};
+
 // Fixed before the service first starts, so the worker reads it without a lock and no route
 // can be added, replaced or removed under a running client.
 class MqttDispatchTable {
@@ -90,16 +96,21 @@ public:
     static constexpr size_t kMaxTopicRoutes = 2;
     static constexpr size_t kMaxCommandRoutes = 4;
     static constexpr size_t kMaxConnectedHooks = 2;
+    static constexpr size_t kMaxDisconnectedHooks = 2;
 
     bool AddTopic(const MqttTopicRoute& route);
     bool AddCommand(const MqttCommandRoute& route);
     bool AddConnected(const MqttConnectedHook& hook);
+    bool AddDisconnected(const MqttDisconnectedHook& hook);
     void Seal() { sealed_ = true; }
     bool sealed() const { return sealed_; }
 
     std::span<const MqttTopicRoute> topic_routes() const { return {topics_.data(), topic_count_}; }
     std::span<const MqttConnectedHook> connected_hooks() const {
         return {connected_.data(), connected_count_};
+    }
+    std::span<const MqttDisconnectedHook> disconnected_hooks() const {
+        return {disconnected_.data(), disconnected_count_};
     }
     const MqttCommandRoute* FindCommand(const std::string& command) const;
     // The subscription for a route, or empty when the server did not list it for this device.
@@ -109,9 +120,11 @@ private:
     std::array<MqttTopicRoute, kMaxTopicRoutes> topics_{};
     std::array<MqttCommandRoute, kMaxCommandRoutes> commands_{};
     std::array<MqttConnectedHook, kMaxConnectedHooks> connected_{};
+    std::array<MqttDisconnectedHook, kMaxDisconnectedHooks> disconnected_{};
     size_t topic_count_ = 0;
     size_t command_count_ = 0;
     size_t connected_count_ = 0;
+    size_t disconnected_count_ = 0;
     bool sealed_ = false;
 };
 

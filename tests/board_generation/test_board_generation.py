@@ -1086,6 +1086,11 @@ eval_comp(main "${REPO_ROOT}/main")
         self.assertNotIn('.name = "rgb_light"', skipped_device_c)
         self.assertIn('.name = "boot_button"', skipped_device_c)
 
+        # Windows PowerShell 5.1 requires UTF-8 BOM on .ps1 scripts containing Chinese text.
+        for script_name in ('build_rodakos.ps1', 'fix_gen_paths.ps1', 'generate_board_config.ps1'):
+            raw = (REPO_ROOT / script_name).read_bytes()
+            self.assertTrue(raw.startswith(b'\xef\xbb\xbf'), f'{script_name} is missing UTF-8 BOM')
+
 
 if __name__ == '__main__':
     unittest.main()

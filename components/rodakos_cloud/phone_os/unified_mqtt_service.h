@@ -37,6 +37,7 @@ class OtaUpdateService;
 
 class UnifiedMqttService : private MqttStreamTransport {
 public:
+    static constexpr size_t kMaxUserInFlightCommands = 8;
     using DisplayControlReply = MqttStreamHandler::DisplayControlReply;
     using DisplayControlCallback = MqttStreamHandler::DisplayControlCallback;
     // 服务端发起播报（voice.announce）：接受时返回空串，否则返回 ACK 的 errorCode（如 busy）。
@@ -86,6 +87,7 @@ public:
     bool RegisterTopicRoute(const MqttTopicRoute& route);
     bool RegisterCommandRoute(const MqttCommandRoute& route);
     bool RegisterConnectedHook(const MqttConnectedHook& hook);
+    bool RegisterDisconnectedHook(const MqttDisconnectedHook& hook);
     bool SetUserCommandDispatcher(const MqttUserCommandDispatcher& dispatcher);
     bool SetUserShadowContributor(const MqttUserShadowContributor& contributor);
     bool SetUserTelemetryContributor(const MqttUserTelemetryContributor& contributor);
@@ -168,11 +170,17 @@ private:
     bool PostPublicationEventLocked();
     void QueueEffectReceipt(const std::string& payload, uint32_t generation,
                             uint64_t connection_epoch);
+    bool QueueCommandPublicationWithApiLock(const CommandPublishContext& context,
+                                            const std::string& payload,
+                                            const StreamLeasePtr& stream_lease = {},
+                                            bool terminal_stream_event = false,
+                                            bool display_stream = false);
     bool QueueCommandPublication(const CommandPublishContext& context,
                                  const std::string& payload,
                                  const StreamLeasePtr& stream_lease = {},
                                  bool terminal_stream_event = false,
                                  bool display_stream = false);
+    void DrainDeferredAckHandoffs();
     void DrainCommandPublications(esp_mqtt_client_handle_t event_client);
     bool IsBindingReplayCurrentLocked(MqttCommandLedger::Ticket ticket,
                                       uint32_t binding_epoch) const;
@@ -217,8 +225,15 @@ private:
         CommandPublishContext context;
         uint32_t binding_epoch = 0;
         bool binding_scoped_replay = false;
+        bool is_user_command = false;
     };
     std::array<InFlightCommandSlot, MqttCommandLedger::kCapacity> in_flight_commands_{};
+    struct DeferredAckHandoff {
+        CommandPublishContext context;
+        std::string payload;
+    };
+    std::deque<DeferredAckHandoff> deferred_ack_handoffs_;
+    size_t deferred_ack_handoff_bytes_ = 0;
     MqttDispatchTable dispatch_;
     MqttUserCommandDispatcher user_command_dispatcher_{};
     MqttVoiceAnnounceCommand voice_announce_command_;
@@ -283,6 +298,7 @@ private:
     std::atomic<bool> telemetry_pending_{false};
     std::atomic<bool> shadow_report_pending_{false};
     bool connected_pending_ = false;
+    bool disconnected_pending_ = false;
     uint32_t connected_pending_generation_ = 0;
 };
 

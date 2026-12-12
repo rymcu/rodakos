@@ -1,4 +1,4 @@
-# RodakOS - 板级组件生成路径归一化
+﻿# RodakOS - 板级组件生成路径归一化
 # 用途: 在 idf.py bmgr (含 -a/--amend) 后修正生成代码中的绝对路径为相对路径
 #
 $ErrorActionPreference = "Stop"

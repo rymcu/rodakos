@@ -157,6 +157,17 @@ RODAK_TEST("env_display_node UserApp handles deferred env.sample_now, local butt
                !snap.high_temp_alarm && snap.backlight_percent == 60;
     }));
 
+    // 5. Broker disconnect delivers EventKind::kCloudDisconnected so view_mailbox reports OFFLINE,
+    // and reconnect restores ONLINE.
+    Disconnect();
+    RODAK_CHECK(WaitUntil([&]() {
+        return app_state.view_mailbox.ReadIfChanged(seen_rev, snap) && !snap.cloud_connected;
+    }));
+    Connect();
+    RODAK_CHECK(WaitUntil([&]() {
+        return app_state.view_mailbox.ReadIfChanged(seen_rev, snap) && snap.cloud_connected;
+    }));
+
     runtime.RequestStop();
     actor_thread.join();
 }

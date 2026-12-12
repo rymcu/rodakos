@@ -51,8 +51,6 @@ public:
     bool Complete(Ticket ticket, const std::string& acknowledgement);
     bool Complete(Ticket ticket, const std::string& acknowledgement, CompletionScope scope);
     bool IsInFlight(Ticket ticket) const;
-    bool IsInFlightCommand(const std::string& command_no) const;
-    size_t in_flight_count() const;
     void ResetAuthority();
 
 private:
