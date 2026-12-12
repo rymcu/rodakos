@@ -174,6 +174,8 @@ class HeaderIsolationTests(unittest.TestCase):
         }
         cloud_units = (
             "phone_os/unified_mqtt_service.cc",
+            "phone_os/user_app.cc",
+            "phone_os/user_app_runtime.cc",
             "phone_os/mqtt_dispatch_handler.cc",
             "phone_os/mqtt_ota_appearance_handler.cc",
             "phone_os/mqtt_shadow_effects_handler.cc",
@@ -396,6 +398,44 @@ class HeaderIsolationTests(unittest.TestCase):
             if Path(h).resolve().as_posix().startswith(repo_root_posix + "/")
         ]
         self.assertEqual(repo_headers, [runner_header.resolve().relative_to(ROOT).as_posix()])
+
+    def test_app_actor_loop_compiles_without_sdk_or_ui_headers(self):
+        environment = {**os.environ, "LC_ALL": "C"}
+        actor_source = resolve_source("phone_os/app_actor_loop.cc", ROOT)
+        actor_header = resolve_source("phone_os/app_actor_loop.h", ROOT)
+        source = str(actor_source)
+        base_cmd = [
+            COMPILER,
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Wpedantic",
+            "-Werror",
+            *[f"-I{inc}" for inc in resolve_include_roots(ROOT)],
+        ]
+        preprocess = subprocess.run(
+            [*base_cmd, "-E", "-H", source],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=environment,
+        )
+        self.assertEqual(preprocess.returncode, 0, preprocess.stderr)
+        syntax = subprocess.run(
+            [*base_cmd, "-fsyntax-only", source],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=environment,
+        )
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        repo_root_posix = ROOT.as_posix()
+        repo_headers = [
+            Path(h).resolve().relative_to(ROOT).as_posix()
+            for h in self._extract_included_headers(preprocess.stderr)
+            if Path(h).resolve().as_posix().startswith(repo_root_posix + "/")
+        ]
+        self.assertEqual(repo_headers, [actor_header.resolve().relative_to(ROOT).as_posix()])
 
     def test_physical_component_include_boundaries_enforce_core_and_cloud_isolation(self):
         core_dir = (ROOT / "components/rodakos_core").resolve()

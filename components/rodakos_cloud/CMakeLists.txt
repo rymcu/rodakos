@@ -58,6 +58,8 @@ idf_component_register(
         "phone_os/trust_setup_protocol.cc"
         "phone_os/trust_setup_transport.cc"
         "phone_os/unified_mqtt_service.cc"
+        "phone_os/user_app.cc"
+        "phone_os/user_app_runtime.cc"
         "phone_os/voice_assistant_transport.cc"
         "phone_os/wake_on_lan_packet.cc"
         "phone_os/wake_on_lan_service.cc"

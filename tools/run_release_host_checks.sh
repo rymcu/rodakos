@@ -100,7 +100,7 @@ for rodak_suite in app_model ui_shared_lvgl ota_security codec_volume cjson_patc
     recording_service camera_capture camera_teardown_diagnostics camera_teardown_patch camera_worker_lifecycle board_periph_lifecycle camera_device_lifecycle dvp_deinit dvp_rcc aes_dma_cleanup \
     photos_ui lunar_calendar \
     display_service display_control_ack_service light_service iot_sensor_kit appearance screen_jpeg_allocator lodepng_decode \
-    task_retirement system_work_queue resource_arbiter; do
+    task_retirement system_work_queue resource_arbiter user_app_actor; do
     rodak_target="$rodak_checks/asan-$rodak_suite"
     rodak_suite_options=()
     if [[ "$rodak_suite" == mqtt_event_patch || "$rodak_suite" == websocket_redirect_patch || "$rodak_suite" == server_trust_nvs_storage || "$rodak_suite" == lan_trust_setup || "$rodak_suite" == camera_teardown_patch || "$rodak_suite" == camera_worker_lifecycle || "$rodak_suite" == dvp_deinit || "$rodak_suite" == dvp_rcc || "$rodak_suite" == aes_dma_cleanup || "$rodak_suite" == task_retirement || "$rodak_suite" == system_work_queue || "$rodak_suite" == ui_shared_lvgl ]]; then
