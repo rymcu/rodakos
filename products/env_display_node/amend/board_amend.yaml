@@ -1,0 +1,5 @@
+version: "1.0"
+description: "Compact 240x240 SPI ST7789 LCD and LEDC backlight amendment on rymcu_esp32s3_devkitc_1"
+apply:
+  - peripherals_amend.yaml
+  - devices_amend.yaml

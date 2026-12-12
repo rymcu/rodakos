@@ -38,6 +38,7 @@ set(_rodak_ui_requires
     rodakos_cloud
     lvgl
     esp_lvgl_port
+    esp_lcd
     rodak_appearance
     rodakos_fonts
     esp_board_manager

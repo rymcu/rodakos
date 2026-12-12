@@ -208,6 +208,25 @@ int main() {
             subprocess.run(cmd, check=True)
             subprocess.run([str(bin_path)], check=True)
 
+    def test_env_display_node_hybrid_product_manifest_validates_and_generates_compose(self):
+        env_product_json = REPO_ROOT / "products" / "env_display_node" / "product.json"
+        self.assertTrue(env_product_json.is_file())
+        with tempfile.TemporaryDirectory(prefix="rodak-env-compose-") as tmp:
+            out_dir = Path(tmp)
+            spec = generate_product_compose.generate_product_compose(
+                env_product_json, out_dir, repo_root=REPO_ROOT
+            )
+            self.assertEqual(spec["product"], "env_display_node")
+            self.assertEqual(spec["board"], "rymcu_esp32s3_devkitc_1")
+            self.assertEqual(spec["profile"], "hybrid-aiot")
+            self.assertEqual(spec["features"], ["iot_kit", "ui"])
+            self.assertTrue(spec["capabilities"]["compact_display"])
+            self.assertTrue(spec["capabilities"]["temp_humidity_sensor"])
+            self.assertFalse(spec["capabilities"]["battery"])
+            cc_text = (out_dir / "rodakos_compose_generated.cc").read_text(encoding="utf-8")
+            self.assertIn(".compact_display = true", cc_text)
+            self.assertIn('"iot_kit", "ui"', cc_text)
+
 
 if __name__ == "__main__":
     unittest.main()

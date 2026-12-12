@@ -1,0 +1,5 @@
+# 4 MiB no-PSRAM hybrid product user defaults (SPI ST7789 compact display + I2C AHT20/SHT3x).
+# Omit the 1.2 MiB CJK bitmap font so ui + lvgl + iot_kit + cloud + core fit comfortably inside
+# partitions_4m_ab.csv ota_0 (0x1D0000 = 1,900,544 B) with Direct A/B OTA rollback enabled.
+# CONFIG_SPIRAM is not set
+CONFIG_RODAKOS_UI_CJK_FONT=n
