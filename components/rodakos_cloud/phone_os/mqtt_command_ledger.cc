@@ -23,7 +23,9 @@ MqttCommandLedger::Admission MqttCommandLedger::Begin(
     for (const auto& entry : entries_) {
         if (entry.command_no != command_no) continue;
         if (entry.payload_hash != digest) return Reject("command_conflict");
-        if (!entry.complete) return {Disposition::kPending, entry.ticket, {}};
+        if (entry.state == EntryState::kInFlight) {
+            return {Disposition::kInFlight, entry.ticket, {}};
+        }
         if (!entry.has_response) return Reject("command_result_unavailable");
         return {Disposition::kReplay, entry.ticket, entry.response, entry.completion_scope};
     }
@@ -31,13 +33,15 @@ MqttCommandLedger::Admission MqttCommandLedger::Begin(
         return Reject("command_capacity_exceeded");
     if (entries_.size() == kCapacity) {
         const auto completed = std::find_if(entries_.begin(), entries_.end(),
-                                            [](const Entry& entry) { return entry.complete; });
+                                            [](const Entry& entry) {
+                                                return entry.state == EntryState::kCompleted;
+                                            });
         if (completed == entries_.end()) return Reject("command_capacity_exceeded");
         response_bytes_ -= completed->response.size();
         entries_.erase(completed);
     }
     const Ticket ticket{authority_, ++next_sequence_};
-    entries_.push_back({ticket, command_no, digest, false, false, {}});
+    entries_.push_back({ticket, command_no, digest, EntryState::kInFlight, false, {}});
     return {Disposition::kExecute, ticket, {}};
 }
 
@@ -51,8 +55,8 @@ bool MqttCommandLedger::Complete(Ticket ticket, const std::string& acknowledgeme
     const auto current = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& entry) {
         return entry.ticket.sequence == ticket.sequence;
     });
-    if (current == entries_.end() || current->complete) return false;
-    current->complete = true;
+    if (current == entries_.end() || current->state != EntryState::kInFlight) return false;
+    current->state = EntryState::kCompleted;
     current->completion_scope = scope;
     if (acknowledgement.empty() || acknowledgement.size() > kResponseBudgetBytes) return true;
     // Preserve remembered command IDs even when large replies consume the byte
@@ -67,6 +71,26 @@ bool MqttCommandLedger::Complete(Ticket ticket, const std::string& acknowledgeme
     current->has_response = true;
     response_bytes_ += acknowledgement.size();
     return true;
+}
+
+bool MqttCommandLedger::IsInFlight(Ticket ticket) const {
+    if (ticket.authority == 0 || ticket.authority != authority_) return false;
+    return std::any_of(entries_.begin(), entries_.end(), [&](const Entry& entry) {
+        return entry.ticket.sequence == ticket.sequence &&
+               entry.state == EntryState::kInFlight;
+    });
+}
+
+bool MqttCommandLedger::IsInFlightCommand(const std::string& command_no) const {
+    return std::any_of(entries_.begin(), entries_.end(), [&](const Entry& entry) {
+        return entry.command_no == command_no && entry.state == EntryState::kInFlight;
+    });
+}
+
+size_t MqttCommandLedger::in_flight_count() const {
+    return static_cast<size_t>(std::count_if(entries_.begin(), entries_.end(), [](const Entry& entry) {
+        return entry.state == EntryState::kInFlight;
+    }));
 }
 
 void MqttCommandLedger::ResetAuthority() {

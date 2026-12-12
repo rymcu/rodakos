@@ -1,6 +1,7 @@
 #pragma once
 
 #include "phone_os/device_cloud_config.h"
+#include "phone_os/mqtt_command_ledger.h"
 
 #include <array>
 #include <cstddef>
@@ -8,6 +9,7 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 
 struct cJSON;
@@ -35,7 +37,21 @@ struct MqttCommandRequest {
     uint32_t binding_epoch = 0;
 };
 
-// Runs once per ledger-admitted command number. A false return publishes error_code.
+enum class MqttCommandExecOutcome : uint8_t {
+    kCompletedOk = 0,
+    kCompletedError = 1,
+    kInFlight = 2,
+    kUnsupported = 3,
+};
+
+struct MqttDeferredCommandToken {
+    MqttCommandLedger::Ticket ticket;
+    uint32_t binding_epoch = 0;
+    bool binding_scoped_replay = false;
+};
+
+// Runs once per ledger-admitted command number. Synchronous routes set |handle|; deferred/actor
+// routes set |handle_async| and finish via UnifiedMqttService::CompleteDeferredCommand.
 struct MqttCommandRoute {
     const char* command = nullptr;
     // The ledger survives a same-identity rebind; a binding-scoped result replays only to the
@@ -44,6 +60,20 @@ struct MqttCommandRoute {
     bool (*handle)(void* context, const MqttCommandRequest& request, cJSON* result,
                    std::string& error_code) = nullptr;
     void* context = nullptr;
+    MqttCommandExecOutcome (*handle_async)(void* context, const MqttCommandRequest& request,
+                                           const MqttDeferredCommandToken& token, cJSON* result,
+                                           std::string& error_code) = nullptr;
+};
+
+// Declarative UserApp command bridge registered before UnifiedMqttService::Start().
+struct MqttUserCommandDispatcher {
+    void* context = nullptr;
+    MqttCommandExecOutcome (*dispatch)(void* context, std::string_view command_name,
+                                       std::string_view command_no, std::string_view raw_payload,
+                                       const MqttCommandRequest& request,
+                                       const MqttDeferredCommandToken& token, cJSON* result,
+                                       std::string& error_code) = nullptr;
+    bool binding_scoped_replay = false;
 };
 
 // Runs after each successful connect and subscribe, so signals missed while offline are

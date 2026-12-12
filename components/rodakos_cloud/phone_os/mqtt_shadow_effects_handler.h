@@ -182,6 +182,21 @@ public:
 // none repeated.
 bool HasUniqueMqttJsonKeys(const cJSON* object);
 
+struct MqttUserShadowContributor {
+    void* context = nullptr;
+    // Invoked on the MQTT worker with the inner "desired" JSON object for non-correlated frames.
+    // Return true when an immediate shadow report should be published by the worker; async actor
+    // bridges enqueue the delta to app_main, return false, and call RequestShadowReport() after
+    // applying on app_main.
+    bool (*apply_desired)(void* context, const cJSON* desired_object) = nullptr;
+    void (*add_reported)(void* context, cJSON* reported_root) = nullptr;
+};
+
+struct MqttUserTelemetryContributor {
+    void* context = nullptr;
+    void (*add_telemetry)(void* context, cJSON* telemetry_root) = nullptr;
+};
+
 // The device shadow and correlated effect side of the MQTT service: desired volume, light and
 // voice identity, the volume and light effect ledgers, and the reported and telemetry device
 // state. The transport still matches generation, epoch and effect authority, holds the MQTT
@@ -217,6 +232,16 @@ public:
         sensor_provider_ = sensor_provider;
     }
     MqttSensorStateProvider* sensor_provider() const { return sensor_provider_; }
+    void SetUserShadowContributor(const MqttUserShadowContributor& contributor) {
+        user_shadow_ = contributor;
+    }
+    const MqttUserShadowContributor& user_shadow_contributor() const { return user_shadow_; }
+    void SetUserTelemetryContributor(const MqttUserTelemetryContributor& contributor) {
+        user_telemetry_ = contributor;
+    }
+    const MqttUserTelemetryContributor& user_telemetry_contributor() const {
+        return user_telemetry_;
+    }
     void SetNodeCapabilities(const MqttNodeCapabilities& capabilities);
     void ClearNodeCapabilities();
     void SetBatteryEnabled(bool enabled) { battery_enabled_ = enabled; }
@@ -276,6 +301,8 @@ private:
     LightService* light_service_ = nullptr;
     MqttVoiceIdentityBinding voice_wake_;
     MqttSensorStateProvider* sensor_provider_ = nullptr;
+    MqttUserShadowContributor user_shadow_{};
+    MqttUserTelemetryContributor user_telemetry_{};
     bool battery_enabled_ = true;
     StoredCapabilities capabilities_;
     MqttVolumeEffect volume_effect_;

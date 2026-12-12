@@ -251,6 +251,30 @@ bool UnifiedMqttService::RegisterConnectedHook(const MqttConnectedHook& hook) {
     return dispatch_.AddConnected(hook);
 }
 
+bool UnifiedMqttService::SetUserCommandDispatcher(
+    const MqttUserCommandDispatcher& dispatcher) {
+    std::lock_guard<std::recursive_mutex> lifecycle_lock(lifecycle_mutex_);
+    if (dispatch_.sealed()) return false;
+    user_command_dispatcher_ = dispatcher;
+    return true;
+}
+
+bool UnifiedMqttService::SetUserShadowContributor(
+    const MqttUserShadowContributor& contributor) {
+    std::lock_guard<std::recursive_mutex> lifecycle_lock(lifecycle_mutex_);
+    if (dispatch_.sealed()) return false;
+    shadow_effects_.SetUserShadowContributor(contributor);
+    return true;
+}
+
+bool UnifiedMqttService::SetUserTelemetryContributor(
+    const MqttUserTelemetryContributor& contributor) {
+    std::lock_guard<std::recursive_mutex> lifecycle_lock(lifecycle_mutex_);
+    if (dispatch_.sealed()) return false;
+    shadow_effects_.SetUserTelemetryContributor(contributor);
+    return true;
+}
+
 void UnifiedMqttService::BindOtaProgressPublisher() {
     ota_appearance_.BindProgressPublisher([this](const std::string& payload, bool wait_for_ack) {
         const std::string topic = CopyTopic(&DeviceCloudConfig::mqtt_topic_ota_progress);
@@ -1016,6 +1040,7 @@ void UnifiedMqttService::AdvanceConnectionEpochLocked() {
 void UnifiedMqttService::ResetEffectAuthorityLocked() {
     shadow_effects_.ResetAuthorityLocked();
     command_ledger_.ResetAuthority();
+    in_flight_commands_ = {};
     stream_.ForgetClosedStreamsLocked();
 }
 
@@ -1470,9 +1495,24 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
 
     const MqttStreamHandler::Request stream_request = MqttStreamHandler::ParseRequest(command, request);
     const MqttCommandRoute* route = stream_request.stream ? nullptr : dispatch_.FindCommand(command);
+    // A bare JSON string "ping" has no command field but keeps its old ping reply.
+    if (!stream_request.stream && route == nullptr && IsPingCommand(payload)) {
+        route = dispatch_.FindCommand("ping");
+        if (command.empty()) command = "ping";
+    }
+    const bool use_user_dispatcher = !stream_request.stream && route == nullptr &&
+                                     user_command_dispatcher_.dispatch != nullptr &&
+                                     !command.empty();
+    const bool binding_scoped_replay =
+        (route != nullptr && route->binding_scoped_replay) ||
+        (use_user_dispatcher && user_command_dispatcher_.binding_scoped_replay);
+    const bool potentially_async =
+        (route != nullptr && route->handle_async != nullptr) || use_user_dispatcher;
     std::unique_lock<std::mutex> operation_lock = stream_.BeginCommand(stream_request);
     MqttCommandLedger::Admission admission;
     uint32_t binding_epoch = 0;
+    size_t reserved_in_flight_index = in_flight_commands_.size();
+    bool send_in_flight_binding_mismatch = false;
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
         if (!IsCommandContextCurrentLocked(context) || !effect_authority_active_) {
@@ -1486,11 +1526,34 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
         admission = command_ledger_.Begin(command_no, payload);
         // The ledger survives a same-identity rebind; an announce result replays only to the
         // binding that admitted it. Byte collisions keep the ledger's own result.
-        if (route != nullptr && route->binding_scoped_replay &&
+        if (binding_scoped_replay &&
             admission.disposition == MqttCommandLedger::Disposition::kReplay &&
             !IsBindingReplayCurrentLocked(admission.ticket, binding_epoch)) {
             admission.acknowledgement =
                 "{\"status\":\"error\",\"errorCode\":\"command_result_unavailable\"}";
+        } else if (admission.disposition == MqttCommandLedger::Disposition::kInFlight) {
+            for (auto& slot : in_flight_commands_) {
+                if (slot.active && slot.ticket.authority == admission.ticket.authority &&
+                    slot.ticket.sequence == admission.ticket.sequence) {
+                    if (!slot.binding_scoped_replay ||
+                        (binding_epoch != 0 && slot.binding_epoch == binding_epoch)) {
+                        slot.context = context;
+                    } else {
+                        send_in_flight_binding_mismatch = true;
+                    }
+                    break;
+                }
+            }
+        } else if (admission.disposition == MqttCommandLedger::Disposition::kExecute &&
+                   potentially_async) {
+            for (size_t index = 0; index < in_flight_commands_.size(); ++index) {
+                auto& slot = in_flight_commands_[index];
+                if (!slot.active || !command_ledger_.IsInFlight(slot.ticket)) {
+                    slot = {true, admission.ticket, context, binding_epoch, binding_scoped_replay};
+                    reserved_in_flight_index = index;
+                    break;
+                }
+            }
         }
     }
     if (admission.disposition != MqttCommandLedger::Disposition::kExecute) {
@@ -1500,7 +1563,10 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
         }
         cJSON_Delete(request);
         if (operation_lock.owns_lock()) operation_lock.unlock();
-        if (admission.disposition != MqttCommandLedger::Disposition::kPending) {
+        if (send_in_flight_binding_mismatch) {
+            QueueCommandPublication(
+                context, "{\"status\":\"error\",\"errorCode\":\"command_result_unavailable\"}");
+        } else if (admission.disposition != MqttCommandLedger::Disposition::kInFlight) {
             QueueCommandPublication(context, admission.acknowledgement);
         }
         return;
@@ -1516,13 +1582,25 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
         success = stream_.Execute(stream_request, command, command_no, payload, request, context,
                                   result, error_code, completion_scope);
         operation_lock.unlock();
-    } else {
-        // A bare JSON string "ping" has no command field but keeps its old ping reply.
-        if (route == nullptr && IsPingCommand(payload)) route = dispatch_.FindCommand("ping");
-        if (route != nullptr) {
-            handled = true;
-            success = route->handle(route->context, {request, binding_epoch}, result, error_code);
+    } else if (route != nullptr && route->handle != nullptr) {
+        handled = true;
+        success = route->handle(route->context, {request, binding_epoch}, result, error_code);
+    } else if (potentially_async) {
+        const MqttDeferredCommandToken token{admission.ticket, binding_epoch, binding_scoped_replay};
+        const MqttCommandExecOutcome outcome =
+            (route != nullptr && route->handle_async != nullptr)
+                ? route->handle_async(route->context, {request, binding_epoch}, token, result,
+                                      error_code)
+                : user_command_dispatcher_.dispatch(user_command_dispatcher_.context, command,
+                                                    command_no, payload, {request, binding_epoch},
+                                                    token, result, error_code);
+        if (outcome == MqttCommandExecOutcome::kInFlight) {
+            cJSON_Delete(result);
+            cJSON_Delete(request);
+            return;
         }
+        handled = (outcome != MqttCommandExecOutcome::kUnsupported);
+        success = (outcome == MqttCommandExecOutcome::kCompletedOk);
     }
 
     cJSON* root = cJSON_CreateObject();
@@ -1540,10 +1618,17 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
     cJSON_Delete(root);
     {
         std::lock_guard<std::mutex> lock(mqtt_mutex_);
+        if (reserved_in_flight_index < in_flight_commands_.size()) {
+            auto& slot = in_flight_commands_[reserved_in_flight_index];
+            if (slot.active && slot.ticket.authority == admission.ticket.authority &&
+                slot.ticket.sequence == admission.ticket.sequence) {
+                slot = {};
+            }
+        }
         // A completed operation remains replayable after a transport epoch
         // changes. The ledger ticket rejects completion after authority reset.
         if (command_ledger_.Complete(admission.ticket, ack_payload, completion_scope) &&
-            route != nullptr && route->binding_scoped_replay) {
+            binding_scoped_replay) {
             binding_replay_scopes_[next_binding_replay_scope_] = {admission.ticket, binding_epoch};
             next_binding_replay_scope_ =
                 (next_binding_replay_scope_ + 1) % binding_replay_scopes_.size();
@@ -1556,6 +1641,63 @@ void UnifiedMqttService::HandleCommand(const std::string& command_no,
     } else {
         ESP_LOGW(TAG, "Failed to acknowledge command %s", command_no.c_str());
     }
+}
+
+bool UnifiedMqttService::CompleteDeferredCommand(
+    const MqttDeferredCommandToken& token, bool success,
+    std::string_view result_json_or_error_code) {
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "status", success ? "ok" : "error");
+    if (success) {
+        cJSON* parsed_result = nullptr;
+        if (!result_json_or_error_code.empty()) {
+            const std::string json_copy(result_json_or_error_code);
+            parsed_result = ParseCommandJson(json_copy);
+            if (!cJSON_IsObject(parsed_result)) {
+                cJSON_Delete(parsed_result);
+                parsed_result = nullptr;
+            }
+        }
+        cJSON_AddItemToObject(root, "result",
+                              parsed_result != nullptr ? parsed_result : cJSON_CreateObject());
+    } else {
+        const std::string code(result_json_or_error_code.empty() ? "command_failed"
+                                                                 : result_json_or_error_code);
+        cJSON_AddStringToObject(root, "errorCode", code.c_str());
+    }
+    const std::string ack_payload = EncodeJson(root);
+    cJSON_Delete(root);
+
+    CommandPublishContext publish_context;
+    bool has_publish_context = false;
+    {
+        std::lock_guard<std::mutex> lock(mqtt_mutex_);
+        if (!effect_authority_active_) {
+            return false;
+        }
+        for (auto& slot : in_flight_commands_) {
+            if (slot.active && slot.ticket.authority == token.ticket.authority &&
+                slot.ticket.sequence == token.ticket.sequence) {
+                publish_context = slot.context;
+                has_publish_context = true;
+                slot = {};
+                break;
+            }
+        }
+        if (!command_ledger_.Complete(token.ticket, ack_payload)) {
+            return false;
+        }
+        if (token.binding_scoped_replay) {
+            binding_replay_scopes_[next_binding_replay_scope_] = {token.ticket,
+                                                                  token.binding_epoch};
+            next_binding_replay_scope_ =
+                (next_binding_replay_scope_ + 1) % binding_replay_scopes_.size();
+        }
+    }
+    if (has_publish_context) {
+        QueueCommandPublication(publish_context, ack_payload);
+    }
+    return true;
 }
 
 void UnifiedMqttService::TelemetryTimerCallback(TimerHandle_t timer) {

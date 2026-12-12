@@ -273,7 +273,11 @@ bool MqttShadowEffectsHandler::ApplyDesiredDomains(const DesiredFrame& frame,
             ESP_LOGW(TAG, "Rejected desired voice identity: %s", error.c_str());
         }
     }
-    return cJSON_IsNumber(volume) || cJSON_IsObject(light) || voice_identity != nullptr || appearance;
+    const bool user_shadow_report_due =
+        cJSON_IsObject(desired) && user_shadow_.apply_desired != nullptr &&
+        user_shadow_.apply_desired(user_shadow_.context, desired);
+    return cJSON_IsNumber(volume) || cJSON_IsObject(light) || voice_identity != nullptr ||
+           appearance || user_shadow_report_due;
 }
 
 bool MqttShadowEffectsHandler::ReadChangedIdentity(MqttVoiceIdentityReport& state) {
@@ -318,6 +322,9 @@ std::string MqttShadowEffectsHandler::BuildShadowReport(
     AddBattery(root);
     AddCapabilities(root);
     AddShadowSensors(root);
+    if (user_shadow_.add_reported != nullptr) {
+        user_shadow_.add_reported(user_shadow_.context, root);
+    }
     identity_report.clear();
     if (voice_wake_) {
         const MqttVoiceIdentityReport state =
@@ -337,6 +344,9 @@ void MqttShadowEffectsHandler::AddTelemetry(cJSON* root) {
     }
     AddBattery(root);
     AddTelemetrySensors(root);
+    if (user_telemetry_.add_telemetry != nullptr) {
+        user_telemetry_.add_telemetry(user_telemetry_.context, root);
+    }
 }
 
 void MqttShadowEffectsHandler::AddBattery(cJSON* root) {

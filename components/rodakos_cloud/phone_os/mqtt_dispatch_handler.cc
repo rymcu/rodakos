@@ -20,8 +20,10 @@ bool MqttDispatchTable::AddTopic(const MqttTopicRoute& route) {
 }
 
 bool MqttDispatchTable::AddCommand(const MqttCommandRoute& route) {
+    const bool has_sync = route.handle != nullptr;
+    const bool has_async = route.handle_async != nullptr;
     if (sealed_ || command_count_ == commands_.size() || route.command == nullptr ||
-        route.command[0] == '\0' || route.handle == nullptr) {
+        route.command[0] == '\0' || has_sync == has_async) {
         return false;
     }
     for (size_t index = 0; index < command_count_; ++index) {

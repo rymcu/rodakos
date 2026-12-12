@@ -86,6 +86,11 @@ public:
     bool RegisterTopicRoute(const MqttTopicRoute& route);
     bool RegisterCommandRoute(const MqttCommandRoute& route);
     bool RegisterConnectedHook(const MqttConnectedHook& hook);
+    bool SetUserCommandDispatcher(const MqttUserCommandDispatcher& dispatcher);
+    bool SetUserShadowContributor(const MqttUserShadowContributor& contributor);
+    bool SetUserTelemetryContributor(const MqttUserTelemetryContributor& contributor);
+    bool CompleteDeferredCommand(const MqttDeferredCommandToken& token, bool success,
+                                 std::string_view result_json_or_error_code = {});
     void SetAppearanceService(MqttAppearanceBinding appearance);
     void SetSensorProvider(MqttSensorStateProvider* sensor_provider) {
         shadow_effects_.SetSensorProvider(sensor_provider);
@@ -206,7 +211,16 @@ private:
     };
     std::array<BindingReplayScope, MqttCommandLedger::kCapacity> binding_replay_scopes_{};
     size_t next_binding_replay_scope_ = 0;
+    struct InFlightCommandSlot {
+        bool active = false;
+        MqttCommandLedger::Ticket ticket;
+        CommandPublishContext context;
+        uint32_t binding_epoch = 0;
+        bool binding_scoped_replay = false;
+    };
+    std::array<InFlightCommandSlot, MqttCommandLedger::kCapacity> in_flight_commands_{};
     MqttDispatchTable dispatch_;
+    MqttUserCommandDispatcher user_command_dispatcher_{};
     MqttVoiceAnnounceCommand voice_announce_command_;
     DeviceCloudConfig config_;
     uint32_t mqtt_sdk_stack_min_free_ = UINT32_MAX;

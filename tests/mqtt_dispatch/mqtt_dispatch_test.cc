@@ -690,3 +690,149 @@ RODAK_TEST("Appearance state change publishes one shadow report carrying its rep
     fixture.Barrier();
     RODAK_CHECK(ShadowReportsSince(offline).empty());
 }
+
+RODAK_TEST("deferred user commands execute at most once across in-flight replays and cache busy rejections") {
+    struct UserBridge {
+        std::mutex mutex;
+        std::vector<rodakos::MqttDeferredCommandToken> pending_tokens;
+        std::atomic<unsigned> executions{0};
+        bool reject_busy = false;
+
+        static rodakos::MqttCommandExecOutcome Dispatch(
+            void* context, std::string_view command_name, std::string_view, std::string_view,
+            const rodakos::MqttCommandRequest&, const rodakos::MqttDeferredCommandToken& token,
+            cJSON* result, std::string& error_code) {
+            auto* self = static_cast<UserBridge*>(context);
+            if (command_name == "app.sync") {
+                ++self->executions;
+                cJSON_AddStringToObject(result, "mode", "sync");
+                return rodakos::MqttCommandExecOutcome::kCompletedOk;
+            }
+            if (command_name != "app.defer") {
+                return rodakos::MqttCommandExecOutcome::kUnsupported;
+            }
+            std::lock_guard<std::mutex> lock(self->mutex);
+            if (self->reject_busy) {
+                error_code = "busy";
+                return rodakos::MqttCommandExecOutcome::kCompletedError;
+            }
+            ++self->executions;
+            self->pending_tokens.push_back(token);
+            return rodakos::MqttCommandExecOutcome::kInFlight;
+        }
+    };
+
+    Fixture fixture;
+    UserBridge bridge;
+    RODAK_CHECK(fixture.service.SetUserCommandDispatcher({&bridge, UserBridge::Dispatch, false}));
+    fixture.Start();
+    RODAK_CHECK_FALSE(fixture.service.SetUserCommandDispatcher({&bridge, UserBridge::Dispatch, false}));
+
+    // Synchronous user command completes immediately and replays from ledger.
+    const auto sync_ack = Ack(fixture, "u-sync-1", R"({"command":"app.sync"})");
+    RODAK_CHECK_EQ(Field(sync_ack, "status"), "ok");
+    RODAK_CHECK_EQ(Ack(fixture, "u-sync-1", R"({"command":"app.sync"})"), sync_ack);
+    RODAK_CHECK_EQ(bridge.executions.load(), 1u);
+
+    // Deferred command stays in-flight without premature ACK; duplicate replay does not re-enter.
+    Message("devices/test-device/commands/u-defer-1", R"({"command":"app.defer","step":1})");
+    fixture.Barrier();
+    RODAK_CHECK_EQ(bridge.executions.load(), 2u);
+    RODAK_CHECK_EQ(AckCount("u-defer-1"), size_t{0});
+
+    Message("devices/test-device/commands/u-defer-1", R"({"command":"app.defer","step":1})");
+    fixture.Barrier();
+    RODAK_CHECK_EQ(bridge.executions.load(), 2u);
+    RODAK_CHECK_EQ(AckCount("u-defer-1"), size_t{0});
+
+    rodakos::MqttDeferredCommandToken token{};
+    {
+        std::lock_guard<std::mutex> lock(bridge.mutex);
+        RODAK_CHECK_EQ(bridge.pending_tokens.size(), size_t{1});
+        token = bridge.pending_tokens.front();
+    }
+    RODAK_CHECK(fixture.service.CompleteDeferredCommand(token, true, R"({"done":true,"step":1})"));
+    RODAK_CHECK_FALSE(fixture.service.CompleteDeferredCommand(token, false, "late_duplicate"));
+    RODAK_CHECK(WaitUntil([&]() { return AckCount("u-defer-1") == 1; }));
+
+    // Subsequent replay after completion returns the cached deferred ACK without re-executing.
+    const auto replayed = Ack(fixture, "u-defer-1", R"({"command":"app.defer","step":1})");
+    RODAK_CHECK_EQ(Field(replayed, "status"), "ok");
+    const auto replayed_json = Parse(replayed);
+    RODAK_CHECK_EQ(Get(Get(replayed_json.get(), "result"), "step")->valueint, 1);
+    RODAK_CHECK_EQ(bridge.executions.load(), 2u);
+
+    // Queue-full "busy" is cached in CommandLedger before ACKing so replays return identical busy.
+    {
+        std::lock_guard<std::mutex> lock(bridge.mutex);
+        bridge.reject_busy = true;
+    }
+    const auto busy_ack = Ack(fixture, "u-busy-1", R"({"command":"app.defer","step":2})");
+    RODAK_CHECK_EQ(Field(busy_ack, "errorCode"), "busy");
+    {
+        std::lock_guard<std::mutex> lock(bridge.mutex);
+        bridge.reject_busy = false;
+    }
+    RODAK_CHECK_EQ(Ack(fixture, "u-busy-1", R"({"command":"app.defer","step":2})"), busy_ack);
+    RODAK_CHECK_EQ(bridge.executions.load(), 2u);
+}
+
+RODAK_TEST("user shadow and telemetry contributors round-trip desired deltas, reported fields, and telemetry") {
+    struct UserShadowState {
+        std::mutex mutex;
+        int target_temp_c = 24;
+        int sample_count = 7;
+
+        static bool ApplyDesired(void* context, const cJSON* desired) {
+            auto* self = static_cast<UserShadowState*>(context);
+            const cJSON* item = cJSON_GetObjectItemCaseSensitive(desired, "target_temp_c");
+            if (!cJSON_IsNumber(item)) return false;
+            std::lock_guard<std::mutex> lock(self->mutex);
+            self->target_temp_c = item->valueint;
+            return true;
+        }
+        static void AddReported(void* context, cJSON* root) {
+            auto* self = static_cast<UserShadowState*>(context);
+            std::lock_guard<std::mutex> lock(self->mutex);
+            cJSON_AddNumberToObject(root, "target_temp_c", self->target_temp_c);
+        }
+        static void AddTelemetry(void* context, cJSON* root) {
+            auto* self = static_cast<UserShadowState*>(context);
+            std::lock_guard<std::mutex> lock(self->mutex);
+            cJSON_AddNumberToObject(root, "app_samples", self->sample_count);
+        }
+    };
+
+    Fixture fixture;
+    UserShadowState state;
+    RODAK_CHECK(fixture.service.SetUserShadowContributor(
+        {&state, UserShadowState::ApplyDesired, UserShadowState::AddReported}));
+    RODAK_CHECK(fixture.service.SetUserTelemetryContributor(
+        {&state, UserShadowState::AddTelemetry}));
+    fixture.Start();
+    fixture.Barrier();
+
+    // Initial connect published both shadow report and telemetry with user fields.
+    bool saw_initial_shadow = false;
+    bool saw_initial_telemetry = false;
+    for (const auto& pub : Publications()) {
+        if (pub.topic == "devices/test-device/shadow/report") {
+            const auto doc = Parse(pub.payload);
+            const cJSON* field = Get(doc.get(), "target_temp_c");
+            if (cJSON_IsNumber(field) && field->valueint == 24) saw_initial_shadow = true;
+        } else if (pub.topic == "devices/test-device/telemetry") {
+            const auto doc = Parse(pub.payload);
+            const cJSON* field = Get(doc.get(), "app_samples");
+            if (cJSON_IsNumber(field) && field->valueint == 7) saw_initial_telemetry = true;
+        }
+    }
+    RODAK_CHECK(saw_initial_shadow);
+    RODAK_CHECK(saw_initial_telemetry);
+
+    const size_t before = Publications().size();
+    Message("devices/test-device/shadow/desired", R"({"desired":{"target_temp_c":27}})");
+    RODAK_CHECK(WaitUntil([&]() { return !ShadowReportsSince(before).empty(); }));
+    const auto updated = Parse(ShadowReportsSince(before).back());
+    RODAK_CHECK_EQ(Get(updated.get(), "target_temp_c")->valueint, 27);
+}
+
