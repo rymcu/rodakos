@@ -20,15 +20,12 @@
 #include "rodakos_adapters/wifi_adapter.h"
 #include "rodakos_adapters/wifi_config.h"
 
-#if __has_include("phone_os/rodakos_platform.h")
 #include "phone_os/rodakos_platform.h"
-#endif
 #if __has_include("phone_os/board_identity.h")
 #include "phone_os/board_identity.h"
 #endif
 
 #include <driver/gpio.h>
-#include <esp_attr.h>
 #include <esp_err.h>
 #include <esp_heap_caps.h>
 #include <esp_intr_alloc.h>
@@ -44,14 +41,6 @@
 #include <cstring>
 #include <string>
 #include <vector>
-
-#ifndef RODAK_EXT_BSS
-#if defined(CONFIG_SPIRAM) && CONFIG_SPIRAM
-#define RODAK_EXT_BSS EXT_RAM_BSS_ATTR
-#else
-#define RODAK_EXT_BSS
-#endif
-#endif
 
 namespace rodakos {
 namespace {

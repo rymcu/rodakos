@@ -1,6 +1,7 @@
 #include "phone_os/input_router.h"
 
 #include "phone_os/phone_navigation.h"
+#include "phone_os/rodakos_platform.h"
 #include "phone_ui/phone_ui.h"
 #include "phone_ui/remote_text_input.h"
 #include "rodakos_adapters/i2c_bus_guard.h"
@@ -367,11 +368,11 @@ lv_indev_t* InputRouter::InitTouchInput(lv_display_t* disp) {
 #if CONFIG_SOC_CPU_CORES_NUM > 1
     const BaseType_t task_ret = xTaskCreatePinnedToCoreWithCaps(
         TouchPollTask, "touch_poll", 4096, this, 2, &task_, 0,
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        RodakTaskStackCaps());
 #else
     const BaseType_t task_ret = xTaskCreateWithCaps(
         TouchPollTask, "touch_poll", 4096, this, 2, &task_,
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        RodakTaskStackCaps());
 #endif
     if (task_ret != pdPASS) {
         ESP_LOGW(TAG, "Failed to start touch polling task");

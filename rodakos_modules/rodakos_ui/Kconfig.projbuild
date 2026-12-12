@@ -1,0 +1,11 @@
+menu "RodakOS UI"
+
+config RODAKOS_UI_CJK_FONT
+    bool "Include full CJK fallback font (font_puhui_16_4)"
+    default y
+    help
+        Links the full CJK font_puhui_16_4 fallback into PhoneFontsInit().
+        Disable on 4 MiB Direct A/B compact display products to save ~1.2 MiB
+        of flash while preserving Montserrat and RodakOS icon fonts.
+
+endmenu

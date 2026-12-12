@@ -169,6 +169,7 @@ idf_build_get_property(rodak_build_components BUILD_COMPONENTS)
 
 set(_rodak_forbidden_when_disabled
     "ui:lvgl__lvgl;espressif__esp_lvgl_port;rodakos_ui;rodak_appearance;rodakos_fonts"
+    "jpeg_alloc:espressif__esp_new_jpeg;rodakos_jpeg_alloc"
     "voice:espressif__esp-sr;rodakos_voice"
     "camera:espressif__esp_video;rodakos_camera;quirc"
     "rtc:esp_peer;espressif__esp_libsrtp;rodakos_rtc"
@@ -200,41 +201,43 @@ if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL 
     set(rodak_cjson_lock_args LOCK_FILE "${RODAKOS_DEPENDENCIES_LOCK}")
 endif()
 
-if(NOT rodak_is_headless)
+idf_build_get_property(rodak_patch_python PYTHON)
+if("audio" IN_LIST RODAKOS_FEATURES)
     include(cmake/codec_volume_patch.cmake)
-    include(cmake/mqtt_event_patch.cmake)
+endif()
+include(cmake/mqtt_event_patch.cmake)
+if("voice" IN_LIST RODAKOS_FEATURES OR "espressif__esp_websocket_client" IN_LIST rodak_build_components)
     include(cmake/websocket_redirect_patch.cmake)
+endif()
+if("ui" IN_LIST RODAKOS_FEATURES)
     include(cmake/lodepng_patch.cmake)
-    include(cmake/cjson_patch.cmake)
+endif()
+include(cmake/cjson_patch.cmake)
+if("jpeg_alloc" IN_LIST RODAKOS_FEATURES)
     include(cmake/screen_jpeg_allocator.cmake)
+endif()
+if("camera" IN_LIST RODAKOS_FEATURES)
     include(cmake/camera_teardown_patch.cmake)
     include(cmake/camera_teardown_diagnostics.cmake)
     include(cmake/dvp_deinit_patch.cmake)
     include(cmake/dvp_rcc_patch.cmake)
+endif()
+if(NOT rodak_is_headless AND IDF_TARGET STREQUAL "esp32s3")
     include(cmake/aes_dma_cleanup_patch.cmake)
+endif()
+if("ui" IN_LIST RODAKOS_FEATURES)
     idf_component_get_property(rodak_lvgl_dir lvgl__lvgl COMPONENT_DIR)
     idf_component_get_property(rodak_lvgl_target lvgl__lvgl COMPONENT_LIB)
-    idf_build_get_property(rodak_patch_python PYTHON)
     rodak_apply_lodepng_patch(${rodak_lvgl_target} "${rodak_lvgl_dir}" "${PROJECT_DIR}" "${rodak_patch_python}")
-    idf_component_get_property(rodak_cjson_dir espressif__cjson COMPONENT_DIR)
-    idf_component_get_property(rodak_cjson_target espressif__cjson COMPONENT_LIB)
-    # rodak_appearance compiles the tracked copy directly, so it must carry the same overlay.
-    rodak_apply_cjson_patch(${rodak_cjson_target} "${rodak_cjson_dir}" "${PROJECT_DIR}" "${rodak_patch_python}"
-        VENDORED "${PROJECT_DIR}/third_party/cjson/cJSON.c" ${rodak_cjson_lock_args})
+endif()
+idf_component_get_property(rodak_cjson_dir espressif__cjson COMPONENT_DIR)
+idf_component_get_property(rodak_cjson_target espressif__cjson COMPONENT_LIB)
+# rodak_appearance compiles the tracked copy directly, so it must carry the same overlay.
+rodak_apply_cjson_patch(${rodak_cjson_target} "${rodak_cjson_dir}" "${PROJECT_DIR}" "${rodak_patch_python}"
+    VENDORED "${PROJECT_DIR}/third_party/cjson/cJSON.c" ${rodak_cjson_lock_args})
+if("ui" IN_LIST RODAKOS_FEATURES)
     # LVGL's default assert handler is `while(1);`, which freezes the UI task forever. The header
     # makes a remaining LVGL assert trap, so it ends in a panic and a reboot with a backtrace.
     target_compile_definitions(${rodak_lvgl_target} PRIVATE
         "LV_ASSERT_HANDLER_INCLUDE=\"${PROJECT_DIR}/cmake/lvgl_assert/rodak_lvgl_assert.h\"")
-else()
-    idf_build_get_property(rodak_build_components BUILD_COMPONENTS)
-    idf_build_get_property(rodak_patch_python PYTHON)
-    include(cmake/mqtt_event_patch.cmake)
-    if("espressif__esp_websocket_client" IN_LIST rodak_build_components)
-        include(cmake/websocket_redirect_patch.cmake)
-    endif()
-    include(cmake/cjson_patch.cmake)
-    idf_component_get_property(rodak_cjson_dir espressif__cjson COMPONENT_DIR)
-    idf_component_get_property(rodak_cjson_target espressif__cjson COMPONENT_LIB)
-    rodak_apply_cjson_patch(${rodak_cjson_target} "${rodak_cjson_dir}" "${PROJECT_DIR}" "${rodak_patch_python}"
-        VENDORED "${PROJECT_DIR}/third_party/cjson/cJSON.c" ${rodak_cjson_lock_args})
 endif()

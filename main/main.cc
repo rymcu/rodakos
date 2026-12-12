@@ -15,6 +15,7 @@ extern "C" void app_main(void) {
 #include "phone_os/phone_system.h"
 #include "phone_os/phone_navigation.h"
 #include "phone_os/product_stage_runner.h"
+#include "phone_os/rodakos_platform.h"
 #include "phone_os/task-retirement.h"
 #include "phone_os/phone_services.h"
 #include "phone_os/appearance_service.h"
@@ -221,7 +222,7 @@ bool DisplayBigSmart(rodak::ProductContext& ctx) {
 
     static rodakos::FileService* file_service = rodakos::CreateFileService();
     static rodakos::DeviceCloudConfigService device_cloud_config_service;
-    EXT_RAM_BSS_ATTR static rodakos::AppearanceService appearance_service(
+    RODAK_EXT_BSS static rodakos::AppearanceService appearance_service(
         device_cloud_config_service, file_service);
     appearance_service.BeginBootLoad();
 
@@ -427,31 +428,31 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     static rodakos::MusicPlayerService music_player_service(audio_service, file_service);
     static rodakos::LightService light_service;
     light_service.Init();
-    EXT_RAM_BSS_ATTR static rodakos::Qmi8658MotionSensor qmi8658_motion_sensor;
+    RODAK_EXT_BSS static rodakos::Qmi8658MotionSensor qmi8658_motion_sensor;
     static rodakos::MotionService motion_service(&qmi8658_motion_sensor);
     static rodakos::ButtonBindingService button_binding_service;
     static rodakos::AudioFocusService audio_focus_service(
         music_player_service, audio_output_service);
     static rodakos::AudioCodecInput audio_input;
-    EXT_RAM_BSS_ATTR static rodakos::RecordingService recording_service(
+    RODAK_EXT_BSS static rodakos::RecordingService recording_service(
         audio_input, file_service, &audio_focus_service);
     static rodakos::SdRecoveryOtaStagingBackend sd_recovery_ota_backend(file_service);
     static rodakos::OtaUpdateService ota_update_service(
         device_cloud_config_service, sd_recovery_ota_backend);
     static rodakos::BatteryMonitor battery_monitor;
-    EXT_RAM_BSS_ATTR static rodakos::UnifiedMqttService unified_mqtt_service(
+    RODAK_EXT_BSS static rodakos::UnifiedMqttService unified_mqtt_service(
         device_cloud_config_service, ota_update_service, &audio_output_service,
         &battery_monitor, &light_service);
     unified_mqtt_service.SetAppearanceService(&appearance_service);
-    EXT_RAM_BSS_ATTR static rodakos::RodakRealtimeVoiceTransport voice_assistant_transport(
+    RODAK_EXT_BSS static rodakos::RodakRealtimeVoiceTransport voice_assistant_transport(
         device_cloud_config_service);
-    EXT_RAM_BSS_ATTR static rodakos::VoiceAudioFrontend voice_audio_frontend(audio_input);
-    EXT_RAM_BSS_ATTR static rodakos::VoiceAssistantService voice_assistant_service(
+    RODAK_EXT_BSS static rodakos::VoiceAudioFrontend voice_audio_frontend(audio_input);
+    RODAK_EXT_BSS static rodakos::VoiceAssistantService voice_assistant_service(
         audio_focus_service,
         voice_assistant_transport,
         voice_audio_frontend,
         audio_output_service);
-    EXT_RAM_BSS_ATTR static rodakos::VoiceWakeService voice_wake_service(
+    RODAK_EXT_BSS static rodakos::VoiceWakeService voice_wake_service(
         voice_assistant_service, voice_audio_frontend);
     static rodakos::VoiceStatusLightService voice_status_light_service(
         light_service, [] { return voice_assistant_service.GetStatusLightSnapshot(); });
@@ -469,7 +470,7 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     // 替换的调用什么都不运行。记录自带本地准入时刻（30 s 后在占用会话前丢弃）与准入时的设备
     // 绑定，换绑后的旧记录不会拿新凭据建连。
     using AnnounceAdmission = rodakos::VoiceAnnounceAdmission<rodakos::VoiceAssistantService>;
-    EXT_RAM_BSS_ATTR static AnnounceAdmission announce_admission(voice_assistant_service);
+    RODAK_EXT_BSS static AnnounceAdmission announce_admission(voice_assistant_service);
     static esp_timer_handle_t deferred_announce_timer = nullptr;
     const esp_timer_create_args_t deferred_announce_timer_args = {
         .callback = [](void*) { announce_admission.OnTimer(); },
@@ -515,7 +516,7 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
         [](uint32_t announce_seq, bool urgent, uint32_t binding_epoch) -> std::string {
             return announce_admission.Admit(announce_seq, urgent, binding_epoch);
         });
-    EXT_RAM_BSS_ATTR static rodakos::LanOnboardingService lan_onboarding_service(
+    RODAK_EXT_BSS static rodakos::LanOnboardingService lan_onboarding_service(
         device_cloud_config_service);
     static rodakos::SerialProvisioningService serial_provisioning_service(
         wifi, device_cloud_config_service,
@@ -534,14 +535,14 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     ESP_LOGI(TAG, "Audio services ready - focus, assistant, and playback open codec on demand");
     ESP_LOGI(TAG, "Recording service ready - audio ADC opens on demand");
 
-    EXT_RAM_BSS_ATTR static rodakos::WebFileSystemService web_files_service(file_service);
+    RODAK_EXT_BSS static rodakos::WebFileSystemService web_files_service(file_service);
     ESP_LOGI(TAG, "Web file system ready - start from Settings when needed");
 
     static rodakos::JpegEncodeGate jpeg_encode_gate;
-    EXT_RAM_BSS_ATTR static rodakos::CameraService camera_service(file_service, &jpeg_encode_gate);
+    RODAK_EXT_BSS static rodakos::CameraService camera_service(file_service, &jpeg_encode_gate);
     ESP_LOGI(TAG, "Camera service ready - camera opens on demand");
     static rodakos::WebRtcCameraService web_rtc_camera_service(&camera_service);
-    EXT_RAM_BSS_ATTR static rodakos::SetupQrScanService setup_qr_scan_service(
+    RODAK_EXT_BSS static rodakos::SetupQrScanService setup_qr_scan_service(
         &camera_service, &audio_focus_service, wifi, device_cloud_config_service);
     // A new bootstrap URL cleared the cached credentials; restart cloud like USB provisioning.
     setup_qr_scan_service.SetServerChangedCallback([]() {
@@ -578,14 +579,14 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
         }
         lvgl_port_unlock();
     }
-    EXT_RAM_BSS_ATTR static rodakos::WebRtcDisplayService web_rtc_display_service(&display_service);
+    RODAK_EXT_BSS static rodakos::WebRtcDisplayService web_rtc_display_service(&display_service);
     unified_mqtt_service.SetWebRtcDisplayService(&web_rtc_display_service);
     appearance_service.SetBusyGate([]() {
         return rodakos::AppearanceBusyGate(ota_update_service, voice_assistant_service,
                                            web_rtc_display_service, web_rtc_camera_service);
     });
     // 消息中心同步只要很小的 TLS 连接，但同样让出内部 SRAM 和 DMA 给语音、视频流和 OTA。
-    EXT_RAM_BSS_ATTR static rodakos::InboxService inbox_service(device_cloud_config_service);
+    RODAK_EXT_BSS static rodakos::InboxService inbox_service(device_cloud_config_service);
     inbox_service.SetBusyGate([&appearance_service]() {
         return rodakos::InboxBusyGate(ota_update_service, voice_assistant_service,
                                       web_rtc_display_service, web_rtc_camera_service,
@@ -672,7 +673,7 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     services.SetRemoteControlProbe(
         [input_router = state.input_router]() { return input_router->IsRemoteControlEnabled(); });
 
-    EXT_RAM_BSS_ATTR static PhoneSystem system(*state.ui, services, RegisterRodakBuiltInApps);
+    RODAK_EXT_BSS static PhoneSystem system(*state.ui, services, RegisterRodakBuiltInApps);
 
     state.button_binding_service = &button_binding_service;
     state.ota_update_service = &ota_update_service;

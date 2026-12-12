@@ -17,8 +17,12 @@ bool DeferredNavigation::Initialize(Dispatch dispatch, void* context) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (initialized_ || closed_ || dispatch == nullptr) return false;
     initialized_ = true;
-    requests_ = static_cast<Request*>(heap_caps_calloc(
-        kCapacity, sizeof(Request), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+#if defined(ESP_PLATFORM) && (!defined(CONFIG_SPIRAM) || !CONFIG_SPIRAM)
+    constexpr uint32_t kRequestCaps = MALLOC_CAP_DEFAULT | MALLOC_CAP_8BIT;
+#else
+    constexpr uint32_t kRequestCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+#endif
+    requests_ = static_cast<Request*>(heap_caps_calloc(kCapacity, sizeof(Request), kRequestCaps));
     if (requests_ == nullptr) return false;
     dispatch_ = dispatch;
     context_ = context;

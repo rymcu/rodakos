@@ -1,4 +1,5 @@
 #include "rodakos_adapters/qmi8658_motion_sensor.h"
+#include "phone_os/rodakos_platform.h"
 #include "rodakos_adapters/i2c_bus_guard.h"
 
 #include <esp_board_manager_defs.h>
@@ -271,7 +272,7 @@ bool Qmi8658MotionSensor::StartTask() {
     const BaseType_t ret = !retirement_ ? pdFAIL
         : xTaskCreateWithCaps(TaskRetirementEntry, "qmi8658_motion", kTaskStackBytes,
                               TaskRetirementContext(retirement_), kTaskPriority, &handle,
-                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                              RodakTaskStackCaps());
     if (ret != pdPASS) {
         if (retirement_) CancelTaskRetirement(retirement_);
         retirement_.Reset();
