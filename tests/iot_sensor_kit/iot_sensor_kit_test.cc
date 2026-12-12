@@ -1,8 +1,11 @@
 #include "service_fixture.h"
 
 #include "diagnostics_support.h"
+#include "fake_gpio.h"
 #include "fake_i2c.h"
+#include "iot_kit/actuator_hub.h"
 #include "iot_kit/headless_status_led.h"
+#include "iot_kit/relay_gpio_driver.h"
 #include "iot_kit/sensor_hub_mqtt_provider.h"
 #include "iot_kit/sensor_hub_service.h"
 #include "iot_kit/temp_humidity_i2c_sensor.h"
@@ -467,4 +470,54 @@ RODAK_TEST("HeadlessStatusLed drives distinct WS2812 status overlays and clears 
                      .mqtt_connected = true},
                     1500);
     RODAK_CHECK_EQ(fake_light::refresh_calls.load(), refreshes_after_clear);
+}
+
+RODAK_TEST("GpioRelayDriver pre-latches inactive output level before gpio_config and safely releases on destruction") {
+    fake_gpio::Reset();
+
+    // Input-only pin (GPIO 34) and negative pin must fail Init cleanly without touching hardware.
+    {
+        GpioRelayDriver bad_pin(34, /*active_high=*/true);
+        RODAK_CHECK_FALSE(bad_pin.Init(false));
+        RODAK_CHECK_FALSE(bad_pin.IsAvailable());
+        GpioRelayDriver neg_pin(-1, /*active_high=*/true);
+        RODAK_CHECK_FALSE(neg_pin.Init(false));
+        RODAK_CHECK_EQ(fake_gpio::Events().size(), 0u);
+    }
+
+    // Active-low optocoupler relay on GPIO 4 initialized OFF: output level MUST be pre-latched to 1
+    // BEFORE gpio_config enables GPIO_MODE_OUTPUT so the relay never chatters at boot.
+    {
+        GpioRelayDriver active_low(4, /*active_high=*/false);
+        ActuatorHub hub;
+        RODAK_CHECK(hub.RegisterRelay(
+            {.id = "fan", .title = "Exhaust Fan", .gpio_num = 4, .active_high = false},
+            &active_low, 100));
+        const auto events = fake_gpio::Events();
+        RODAK_CHECK(events.size() >= 2u);
+        RODAK_CHECK(events[0].kind == fake_gpio::OpKind::kSetLevel);
+        RODAK_CHECK_EQ(events[0].pin, 4);
+        RODAK_CHECK_EQ(events[0].level, 1u);
+        RODAK_CHECK(events[1].kind == fake_gpio::OpKind::kConfig);
+        RODAK_CHECK(events[1].mode == GPIO_MODE_OUTPUT);
+        RODAK_CHECK_EQ(events[1].level, 1u);
+
+        // Energizing active-low relay drives GPIO 4 low (0).
+        RODAK_CHECK(hub.SetRelayState("fan", true, 200) == ActuatorWriteStatus::kOk);
+        RODAK_CHECK_EQ(fake_gpio::GetPinState(4).level, 0u);
+
+        // Simulated GPIO write error surfaces kHardwareError without corrupting snapshot state.
+        fake_gpio::SetFailSetLevel(true);
+        RODAK_CHECK(hub.SetRelayState("fan", false, 300) == ActuatorWriteStatus::kHardwareError);
+        RelayChannelSnapshot snap{};
+        RODAK_CHECK(hub.GetChannelSnapshot("fan", snap));
+        RODAK_CHECK(snap.on);
+        fake_gpio::SetFailSetLevel(false);
+    }
+
+    // Destructor de-energizes active-low relay back to inactive high (1) and resets GPIO.
+    const auto pin4 = fake_gpio::GetPinState(4);
+    RODAK_CHECK_FALSE(pin4.configured_output);
+    RODAK_CHECK_EQ(pin4.level, 1u);
+    RODAK_CHECK_EQ(pin4.reset_calls, 1u);
 }
