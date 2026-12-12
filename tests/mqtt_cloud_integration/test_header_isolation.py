@@ -437,6 +437,51 @@ class HeaderIsolationTests(unittest.TestCase):
         ]
         self.assertEqual(repo_headers, [actor_header.resolve().relative_to(ROOT).as_posix()])
 
+    def test_actuator_hub_compiles_without_sdk_or_ui_headers(self):
+        environment = {**os.environ, "LC_ALL": "C"}
+        hub_source = resolve_source("iot_kit/actuator_hub.cc", ROOT)
+        hub_header = resolve_source("iot_kit/actuator_hub.h", ROOT)
+        cap_header = resolve_source("iot_kit/thing_capability.h", ROOT)
+        source = str(hub_source)
+        base_cmd = [
+            COMPILER,
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Wpedantic",
+            "-Werror",
+            *[f"-I{inc}" for inc in resolve_include_roots(ROOT)],
+        ]
+        preprocess = subprocess.run(
+            [*base_cmd, "-E", "-H", source],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=environment,
+        )
+        self.assertEqual(preprocess.returncode, 0, preprocess.stderr)
+        syntax = subprocess.run(
+            [*base_cmd, "-fsyntax-only", source],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=environment,
+        )
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        repo_root_posix = ROOT.as_posix()
+        repo_headers = [
+            Path(h).resolve().relative_to(ROOT).as_posix()
+            for h in self._extract_included_headers(preprocess.stderr)
+            if Path(h).resolve().as_posix().startswith(repo_root_posix + "/")
+        ]
+        self.assertEqual(
+            repo_headers,
+            [
+                hub_header.resolve().relative_to(ROOT).as_posix(),
+                cap_header.resolve().relative_to(ROOT).as_posix(),
+            ],
+        )
+
     def test_physical_component_include_boundaries_enforce_core_and_cloud_isolation(self):
         core_dir = (ROOT / "components/rodakos_core").resolve()
         cloud_dir = (ROOT / "components/rodakos_cloud").resolve()

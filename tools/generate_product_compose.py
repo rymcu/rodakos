@@ -34,6 +34,7 @@ CANONICAL_STAGE_A_FEATURES = (
 CAPABILITY_REQUIRED_FEATURE = {
     "status_led": "iot_kit",
     "temp_humidity_sensor": "iot_kit",
+    "relay_actuator": "iot_kit",
     "compact_display": "ui",
 }
 CAPABILITY_KEYS = (
@@ -42,6 +43,7 @@ CAPABILITY_KEYS = (
     "board_buttons",
     "compact_display",
     "battery",
+    "relay_actuator",
 )
 
 
@@ -110,6 +112,7 @@ def load_and_validate_product(
         "board_buttons": bool(raw_caps.get("board_buttons", True)),
         "compact_display": bool(raw_caps.get("compact_display", False)),
         "battery": bool(raw_caps.get("battery", False)),
+        "relay_actuator": bool(raw_caps.get("relay_actuator", False)),
     }
     for cap_name, req_feat in CAPABILITY_REQUIRED_FEATURE.items():
         if capabilities[cap_name] and req_feat not in ordered_features:
@@ -223,6 +226,7 @@ def render_compose_files(spec: dict[str, Any]) -> tuple[str, str]:
         ("init_light", True),
         ("init_status_led", caps["status_led"]),
         ("init_temp_humidity_sensor", caps["temp_humidity_sensor"]),
+        ("init_actuator_hub", caps["relay_actuator"]),
         ("init_ota_direct_ab", True),
         ("init_unified_mqtt", True),
         ("init_board_buttons", caps["board_buttons"]),
@@ -256,6 +260,7 @@ def render_compose_files(spec: dict[str, Any]) -> tuple[str, str]:
         f'        .board_buttons = {"true" if caps["board_buttons"] else "false"},',
         f'        .compact_display = {"true" if caps["compact_display"] else "false"},',
         f'        .battery = {"true" if caps["battery"] else "false"},',
+        f'        .relay_actuator = {"true" if caps["relay_actuator"] else "false"},',
         "    },",
         "};",
         "",

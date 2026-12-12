@@ -12,20 +12,23 @@ regression on BigSmart.
    - **`phone-os`** (`rymcu_bigsmart` default): full LVGL 320x240 UI shell, 16 built-in apps, SD
      card storage, immutable factory Recovery (`partitions_16m.csv`), MultiNet wake + Opus realtime
      voice, and GC0308/Display WebRTC peers.
-   - **`headless-aiot`** (`rymcu_esp32_devkitc`, `rymcu_esp32c3_devkitm_1`,
-     `rymcu_esp32s3_devkitc_1`): compact screenless runtime (`RunHeadlessRodakOs()` in
-     `main/headless_runtime.{h,cc}`) fitting comfortably within a 1,856 KiB A/B OTA slot on 4 MiB
-     Flash with **zero PSRAM requirement**.
+   - **`headless-aiot` & `hybrid-aiot`** (`rymcu_esp32_devkitc`, `rymcu_esp32c3_devkitm_1`,
+     `rymcu_esp32s3_devkitc_1`, plus declarative `products/<product>/product.json` targets):
+     converged onto `rodak::RunStandardProduct(...)` (`main/standard_product_runtime.{h,cc}`,
+     with `RunHeadlessRodakOs()` in `main/headless_runtime.{h,cc}` delegating directly to it),
+     fitting comfortably within a 1,856 KiB A/B OTA slot on 4 MiB Flash with **zero PSRAM requirement**.
 2. **BigSmart default invariance**:
    - Plain `.\generate_board_config.ps1`, `.\build_rodakos.ps1`, `.\build_ota_bundle.ps1`, and
      `tools/ota_security.py` default to `rymcu_bigsmart`, `productKey = rymcu-bigsmart`,
      `targetSlot = ota_0`, `partitions_16m.csv`, `sdkconfig.defaults`, `usb_serial_jtag`, and the
      byte-identical BigSmart MQTT reported-shadow payload (`capabilities` omitted unless configured).
-3. **Board Manager HAL discipline**:
+3. **Board Manager HAL & Two-Stage Trimming discipline**:
    - Every supported board lives under `components/rodakos_hal_boards/boards/rymcu/<board>/` with
-     `board_info.yaml`, `board_peripherals.yaml`, `board_devices.yaml`, and
-     `sdkconfig.defaults.board`. Handwritten parallel board layers under `main/board/` remain
-     prohibited.
+     `board.json`, `board_info.yaml`, `board_peripherals.yaml`, `board_devices.yaml`, and
+     `sdkconfig.defaults.board` (plus optional per-product `-a/--amend` `board_amend.yaml`).
+     Handwritten parallel board layers under `main/board/` remain prohibited. Optional modules live
+     under `rodakos_modules/` and enter `EXTRA_COMPONENT_DIRS` before `project()` (Stage A), while
+     intra-module leaf drivers trim via Kconfig (Stage B); see [Architecture V2 Blueprint](architecture-v2-blueprint.md).
 
 ```mermaid
 flowchart TD
@@ -35,16 +38,16 @@ flowchart TD
     EC3["rymcu_esp32c3_devkitm_1 (ESP32-C3-MINI-1, 4MB, no PSRAM)"]
     ES3["rymcu_esp32s3_devkitc_1 (ESP32-S3-DevKitC-1, 4MB+, optional PSRAM)"]
   end
-  subgraph Core["Shared AIoT & Platform Core (main/phone_os/)"]
-    PLAT["rodakos_platform.h + board_identity.h"]
+  subgraph Core["Mandatory System Core (components/rodakos_core + rodakos_cloud)"]
+    PLAT["rodakos_platform.h + board_identity.h + rodak::Run"]
     PROV["SerialConsoleTransport (UART0 CH343P / USB Serial-JTAG) + LanOnboardingService"]
-    CLOUD["DeviceCloudConfigService + UnifiedMqttService + LightService"]
-    OTA_SD["SD + Factory Recovery OTA (ota_0)"]
+    CLOUD["DeviceCloudConfigService + UnifiedMqttService + AppActorLoop/UserApp"]
+    OTA_SD["SD + Factory Recovery OTA (rodakos_storage -> ota_0)"]
     OTA_AB["Direct A/B Flash OTA (ota_ab: ota_0 <-> ota_1)"]
   end
-  subgraph Profiles["Runtime Entry & Domain Modules"]
-    PHONE["PhoneSystem + LVGL UI + Voice + Camera WebRTC"]
-    KIT["HeadlessRuntime + SensorHubService (AHT20/SHT3x) + HeadlessStatusLed"]
+  subgraph Profiles["Opt-In Modules (rodakos_modules/*) & Product Layer (products/*)"]
+    PHONE["PhoneSystem + rodakos_ui + rodakos_voice + rodakos_camera/rtc"]
+    KIT["StandardProductRuntime + rodakos_iot_kit (SensorHub, ActuatorHub, StatusLed)"]
   end
   BS --> PLAT
   E32 --> PLAT
@@ -66,21 +69,21 @@ control plane so 4 MiB no-PSRAM targets link only the components and overlays th
 | `FEAT_SERIAL_PROVISIONING` | `SerialProvisioningService` + `SerialConsoleTransport` (`RODAK_PROVISION_V1`) | ON (`usb_serial_jtag`) | ON (`UART0` / dual S3) | 4 KiB RX ring buffer; supports `server_trust:1` and `binding_nonce` HMAC proof. |
 | `FEAT_BOARD_RGB_LIGHT` | `LightService` (`ws2812` RMT) + correlated MQTT `light.patch` | ON (`GPIO43`) | ON (`HeadlessStatusLed`) | Headless status overlay clears once online so user `light.patch` controls the LED. |
 | `FEAT_BOARD_BUTTON` | Board Manager `button` (`DiscoverBoardButtons`) | ON (`IO10` + `ButtonBindingService`) | ON (`boot_button`) | Headless: single click -> immediate sensor sample/publish; 5 s hold -> factory reset. |
-| `FEAT_SENSOR_TEMP_HUMIDITY` | `main/iot_kit/` (`TempHumidityI2cSensor`, `SensorHubService`, `AHT20`/`SHT3x` codec) | Optional | ON | 4 KiB internal worker stack, auto-probe + hot-plug re-probe, zero `std::string` poll churn. |
-| `FEAT_OTA_SD_RECOVERY` | SD-staged candidate + `ota_state` journal + immutable factory `recovery` -> `ota_0` | ON | OFF | Requires SD card and 16 MiB partition layout (`partitions_16m.csv`). |
-| `FEAT_OTA_DIRECT_AB` | `RODAKOS_OTA_DIRECT_AB`: streaming HTTP(S) -> passive `ota_0`/`ota_1` + `ota_ab` NVS | OFF | ON | Pre-flash RSA-2048 verify, pre-commit SHA-256 verify, ESP-IDF bootloader rollback. |
+| `FEAT_SENSOR_TEMP_HUMIDITY` | `rodakos_modules/rodakos_iot_kit/` (`TempHumidityI2cSensor`, `SensorHubService`, `ActuatorHub`, `GpioRelayDriver`, Stage B `CONFIG_RODAKOS_IOT_DRIVER_*`) | Optional | ON | 4 KiB internal worker stack, auto-probe + hot-plug re-probe, pre-latched relay GPIO & pulse/cooldown guards. |
+| `FEAT_OTA_SD_RECOVERY` | SD-staged candidate + `ota_state` journal + immutable factory `recovery` -> `ota_0` (`rodakos_storage`) | ON | OFF | Requires SD card and 16 MiB partition layout (`partitions_16m.csv`). |
+| `FEAT_OTA_DIRECT_AB` | `RODAKOS_OTA_DIRECT_AB`: streaming HTTP(S) -> passive `ota_0`/`ota_1` + `ota_ab` NVS (`rodakos_cloud`) | OFF | ON | Pre-flash RSA-2048 verify, pre-commit SHA-256 verify, ESP-IDF bootloader rollback. |
 | `FEAT_BATTERY_ADC` | `BatteryMonitor` (voltage divider + charge detector ADC) | ON | Optional (auto-omitted) | Supports curve-fitting (S3/C3) and line-fitting (ESP32); omits telemetry when absent. |
-| `FEAT_UI_LVGL` | LVGL 9.3, `esp_lvgl_port`, `PhoneUi`, `PhoneShell`, 16 built-in apps, `rodakos_fonts` | ON | OFF | Saves ~5 MiB CJK/icon font flash and internal RGB565 DMA display buffers. |
-| `FEAT_SD_STORAGE` | `FileService` (`fs_sdcard`), path leases, `WebFileServer` | ON | OFF | Headless nodes operate completely without SD storage. |
-| `FEAT_USB_MSC` | Early-boot TinyUSB mass-storage gate (`usb_msc_mode.cc`) | ON | OFF | Requires native USB OTG + SD card. |
-| `FEAT_AUDIO_CODEC` | `ES8311`/`ES7210`, `AudioOutputService`, `AudioService`, MP3/WAV `MusicService`, `RecordingService` | ON | OFF | Skips `esp_codec_dev` and Helix MP3 on headless nodes. |
-| `FEAT_VOICE_ASSISTANT` | ESP-SR `MultiNet`, wake AEC/AGC, `VoiceAssistantService`, `rodak-realtime-voice/v1` | ON | OFF | Saves multi-megabyte embedded speech model flash and PSRAM audio rings. |
-| `FEAT_CAMERA_WEBRTC` | `GC0308` DVP camera, `esp_peer` WebRTC Camera/Display streams, JPEG screen encoder | ON | OFF | Skips DVP, LodePNG, screen-JPEG, and S3 AES-DMA overlays when excluded. |
-| `FEAT_MOTION_IMU` | `MotionService` + `QMI8658` I2C adapter | ON | OFF | Used by `GyroApp` on BigSmart. |
-| `FEAT_APPEARANCE` | `AppearanceService` (`components/rodak_appearance`, signed RAP1 SD packages) | ON | OFF | Coupled to LVGL boot logo, wallpaper, and themes. |
+| `FEAT_UI_LVGL` | `rodakos_modules/rodakos_ui` + `rodakos_apps` + `rodakos_fonts` (Stage B `CONFIG_RODAKOS_UI_CJK_FONT`) | ON | OFF (ON for `hybrid-aiot`) | Headless skips all LVGL/font flash; compact hybrid displays can disable 1.2 MiB CJK font via Stage B. |
+| `FEAT_SD_STORAGE` | `rodakos_modules/rodakos_storage` (`FileService`, path leases, `WebFileSystemService`) | ON | OFF | Headless nodes operate completely without SD storage. |
+| `FEAT_USB_MSC` | `rodakos_modules/rodakos_usb_msc` (`usb_msc_mode.cc` TinyUSB gate) | ON | OFF | Requires native USB OTG + SD card. |
+| `FEAT_AUDIO_CODEC` | `rodakos_modules/rodakos_audio` (`ES8311`/`ES7210`, `AudioOutputService`, `AudioService`, MP3/WAV, `RecordingService`) | ON | OFF | Skips `esp_codec_dev` and Helix MP3 on headless nodes. |
+| `FEAT_VOICE_ASSISTANT` | `rodakos_modules/rodakos_voice` (ESP-SR `MultiNet`, wake AEC/AGC, `VoiceAssistantService`, `rodak-realtime-voice/v1`) | ON | OFF | Saves multi-megabyte embedded speech model flash and PSRAM audio rings. |
+| `FEAT_CAMERA_WEBRTC` | `rodakos_modules/rodakos_camera` + `rodakos_rtc` + `rodakos_jpeg_alloc` (`GC0308` DVP, `esp_peer` WebRTC, JPEG shim) | ON | OFF | Skips DVP, LodePNG, screen-JPEG, and S3 AES-DMA overlays when excluded. |
+| `FEAT_MOTION_IMU` | `MotionService` + `QMI8658` I2C adapter (`rodakos_core`) | ON | OFF | Used by `GyroApp` on BigSmart. |
+| `FEAT_APPEARANCE` | `AppearanceService` (`rodakos_modules/rodak_appearance`, signed RAP1 SD packages) | ON | OFF | Coupled to LVGL boot logo, wallpaper, and themes. |
 | `FEAT_INBOX` | `InboxService` (`inbox/changed` + pinned HTTPS RAM cache) | ON | OFF | Coupled to `MessagesApp`, Home unread dot, and Lock Screen counter. |
 
-### Cross-SoC & No-PSRAM Platform Helpers (`main/phone_os/rodakos_platform.h`)
+### Cross-SoC & No-PSRAM Platform Helpers (`components/rodakos_core/phone_os/rodakos_platform.h`)
 
 - `RODAK_EXT_BSS`: expands to `EXT_RAM_BSS_ATTR` only when `CONFIG_SPIRAM` is enabled; empty on
   no-PSRAM chips (`ESP32-WROOM-32`, `ESP32-C3-MINI-1`, 4 MiB `ESP32-S3-WROOM-1-N4`).
@@ -97,7 +100,7 @@ control plane so 4 MiB no-PSRAM targets link only the components and overlays th
 ## 3. Prototype Board Hardware Matrix (`rymcu/ESP32-Open`)
 
 All four boards are defined under `components/rodakos_hal_boards/boards/rymcu/<board_name>/` and
-map to distinct hyphenated `rodak-aiot/v1` product keys via `main/phone_os/board_identity.h`.
+map to distinct hyphenated `rodak-aiot/v1` product keys via `components/rodakos_core/phone_os/board_identity.h`.
 
 | Attribute | RYMCU BigSmart | RY-ESP32-DevKitC | RY-ESP32-C3-DevKitM-1 | ESP32-S3-DevKitC-1 |
 | --- | --- | --- | --- | --- |
@@ -239,7 +242,7 @@ BigSmart connects directly through ESP32-S3's internal `usb_serial_jtag` periphe
 - `RY-ESP32-C3-DevKitM-1` and `ESP32-S3-DevKitC-1` also wire `CH343P` to `UART0` (`ESP32-S3-DevKitC-1`
   provides a second Type-C port wired to native USB `GPIO19`/`GPIO20`).
 
-`SerialConsoleTransport` (`main/phone_os/serial_console_transport.{h,cc}`) abstracts console driver
+`SerialConsoleTransport` (`components/rodakos_core/phone_os/serial_console_transport.{h,cc}`) abstracts console driver
 installation, non-blocking ring-buffer reads (`4096 B` RX ring, above the `2048 B` wire frame cap),
 and TX drain synchronization behind one interface:
 
@@ -293,7 +296,7 @@ Internal GPIO pull-ups are enabled in `board_peripherals.yaml` so bare breakout 
 when unplugged; standard `AHT20` and `SHT30`/`SHT31`/`SHT35` modules provide 4.7 kΩ–10 kΩ pull-ups
 for reliable 100 kHz–400 kHz signaling.
 
-### Pure-C++17 Protocol Codec & CRC-8 (`main/iot_kit/temp_humidity_codec.{h,cc}`)
+### Pure-C++20 Protocol Codec, Stage B Trimming & `ActuatorHub` (`rodakos_modules/rodakos_iot_kit/iot_kit/`)
 
 Both sensor families use the same **CRC-8** polynomial (`0x31`, `x^8 + x^5 + x^4 + 1`, `init = 0xFF`,
 no input/output reflection, `xor_out = 0x00`), implemented without ESP-IDF dependencies so host

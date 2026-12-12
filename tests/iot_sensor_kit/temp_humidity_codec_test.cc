@@ -1,5 +1,6 @@
 #include "test_framework.h"
 
+#include "iot_kit/actuator_hub.h"
 #include "iot_kit/temp_humidity_codec.h"
 #include "iot_kit/thing_capability.h"
 
@@ -8,7 +9,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <type_traits>
+#include <vector>
 
 using namespace rodakos;
 
@@ -37,11 +40,42 @@ std::array<uint8_t, 6> MakeSht3xFrame(uint16_t raw_t, uint16_t raw_rh) {
     return frame;
 }
 
+class FakeRelayDriver final : public IRelayDriver {
+public:
+    bool allow_init = true;
+    bool allow_write = true;
+    bool available = false;
+    bool state = false;
+    uint32_t write_calls = 0;
+
+    bool Init(bool initial_on) override {
+        if (!allow_init) {
+            available = false;
+            return false;
+        }
+        available = true;
+        state = initial_on;
+        return true;
+    }
+
+    bool WriteState(bool on) override {
+        if (!available || !allow_write) {
+            return false;
+        }
+        state = on;
+        ++write_calls;
+        return true;
+    }
+
+    bool IsAvailable() const noexcept override { return available; }
+};
+
 }  // namespace
 
 RODAK_TEST("ThingCapability primitives and TempHumiditySnapshot remain allocation-free PODs") {
     static_assert(std::is_trivially_copyable_v<TempHumiditySnapshot>);
     static_assert(std::is_trivially_copyable_v<ThingCapabilityValue>);
+    static_assert(std::is_trivially_copyable_v<RelayChannelSnapshot>);
 
     const std::pair<ThingCapabilityKind, const char*> kPrimitives[] = {
         {ThingCapabilityKind::kMetric, "metric"},
@@ -194,4 +228,124 @@ RODAK_TEST("SHT3x command builders and 6-byte parser verify both CRC-8 bytes and
     RODAK_CHECK_EQ(RoundTempHumidityTenths(25.34), 25.3);
     RODAK_CHECK_EQ(RoundTempHumidityTenths(-0.02), 0.0);
     RODAK_CHECK_EQ(RoundTempHumidityTenths(std::numeric_limits<double>::quiet_NaN()), 0.0);
+}
+
+RODAK_TEST("ActuatorHub enforces mechanical-chatter cooldown, timed pulse auto-off, emergency shutoff, and ThingCapability projection") {
+    ActuatorHub hub;
+    std::vector<RelayChannelSnapshot> notifications;
+    hub.SetStateChangedCallback(
+        [](void* ctx, const RelayChannelSnapshot& snap) {
+            static_cast<std::vector<RelayChannelSnapshot>*>(ctx)->push_back(snap);
+        },
+        &notifications);
+
+    FakeRelayDriver pump_drv;
+    FakeRelayDriver valve_drv;
+    FakeRelayDriver broken_drv;
+    broken_drv.allow_init = false;
+
+    RODAK_CHECK_FALSE(hub.RegisterRelay({.id = nullptr}, &pump_drv, 100));
+    RODAK_CHECK_FALSE(hub.RegisterRelay({.id = "pump"}, nullptr, 100));
+
+    RODAK_CHECK(hub.RegisterRelay(
+        {
+            .id = "pump",
+            .title = "Irrigation Pump",
+            .gpio_num = 4,
+            .active_high = false,
+            .initial_on = false,
+            .min_switch_interval_ms = 500,
+        },
+        &pump_drv, 100));
+    // Duplicate ID must be rejected.
+    RODAK_CHECK_FALSE(hub.RegisterRelay({.id = "pump"}, &valve_drv, 100));
+
+    RODAK_CHECK(hub.RegisterRelay(
+        {
+            .id = "valve",
+            .title = "Zone Valve",
+            .gpio_num = 5,
+            .active_high = true,
+            .initial_on = false,
+            .min_switch_interval_ms = 200,
+        },
+        &valve_drv, 100));
+
+    // Failed driver initialization still records the channel as unavailable so diagnostics report it.
+    RODAK_CHECK_FALSE(hub.RegisterRelay({.id = "broken", .gpio_num = 34}, &broken_drv, 100));
+    RODAK_CHECK_EQ(hub.channel_count(), 3u);
+    RODAK_CHECK(hub.SetRelayState("broken", true, 200) == ActuatorWriteStatus::kUnavailable);
+    RODAK_CHECK(hub.SetRelayState("missing", true, 200) == ActuatorWriteStatus::kNotFound);
+
+    // First switch after registration succeeds immediately (no synthetic boot cooldown).
+    RODAK_CHECK(hub.SetRelayState("pump", true, 150) == ActuatorWriteStatus::kOk);
+    RODAK_CHECK(pump_drv.state);
+    RODAK_CHECK_EQ(pump_drv.write_calls, 1u);
+    RODAK_CHECK_EQ(notifications.size(), 1u);
+
+    // Idempotent write to same state does not touch hardware or increment change_count.
+    RODAK_CHECK(hub.SetRelayState("pump", true, 200) == ActuatorWriteStatus::kOk);
+    RODAK_CHECK_EQ(pump_drv.write_calls, 1u);
+
+    // Opposite switch inside 500 ms cooldown window is rejected with kCooldown.
+    RODAK_CHECK(hub.SetRelayState("pump", false, 649) == ActuatorWriteStatus::kCooldown);
+    RODAK_CHECK(pump_drv.state);
+    RODAK_CHECK_EQ(std::string(ActuatorWriteStatusName(ActuatorWriteStatus::kCooldown)),
+                   "cooldown");
+
+    // Once 500 ms has elapsed (150 + 500 = 650), ToggleRelay turns it off cleanly.
+    RODAK_CHECK(hub.ToggleRelay("pump", 650) == ActuatorWriteStatus::kOk);
+    RODAK_CHECK_FALSE(pump_drv.state);
+    RODAK_CHECK_EQ(notifications.size(), 2u);
+    RODAK_CHECK_EQ(notifications.back().change_count, 2u);
+
+    // Timed auto-off pulse on valve: 0 ms is invalid; 1500 ms energizes and auto-turns off on Tick.
+    RODAK_CHECK(hub.PulseRelay("valve", 0, 1000) == ActuatorWriteStatus::kInvalidArgument);
+    RODAK_CHECK(hub.PulseRelay("valve", 1500, 1000) == ActuatorWriteStatus::kOk);
+    RODAK_CHECK(valve_drv.state);
+    RelayChannelSnapshot valve_snap{};
+    RODAK_CHECK(hub.GetChannelSnapshot("valve", valve_snap));
+    RODAK_CHECK(valve_snap.on);
+    RODAK_CHECK(valve_snap.pulse_active);
+    RODAK_CHECK_EQ(valve_snap.auto_off_deadline_ms, 2500);
+
+    RODAK_CHECK_EQ(hub.Tick(2499), 0u);
+    RODAK_CHECK(valve_drv.state);
+    RODAK_CHECK_EQ(hub.Tick(2500), 1u);
+    RODAK_CHECK_FALSE(valve_drv.state);
+    RODAK_CHECK(hub.GetChannelSnapshot("valve", valve_snap));
+    RODAK_CHECK_FALSE(valve_snap.on);
+    RODAK_CHECK_FALSE(valve_snap.pulse_active);
+
+    // EmergencyAllOff bypasses cooldown even 10 ms after energizing both relays.
+    RODAK_CHECK(hub.SetRelayState("pump", true, 3000) == ActuatorWriteStatus::kOk);
+    RODAK_CHECK(hub.PulseRelay("valve", 5000, 3000) == ActuatorWriteStatus::kOk);
+    RODAK_CHECK_EQ(hub.EmergencyAllOff(3010), 2u);
+    RODAK_CHECK_FALSE(pump_drv.state);
+    RODAK_CHECK_FALSE(valve_drv.state);
+
+    // ThingCapability projection exposes writable kToggle and validates incoming values.
+    ThingCapabilityDescriptor desc{};
+    RODAK_CHECK(hub.BuildCapabilityDescriptor("pump", desc));
+    RODAK_CHECK(desc.kind == ThingCapabilityKind::kToggle);
+    RODAK_CHECK(desc.writable);
+    RODAK_CHECK_EQ(std::string(desc.title), "Irrigation Pump");
+
+    ThingCapabilityValue val{};
+    RODAK_CHECK(hub.ReadCapabilityValue("pump", val));
+    RODAK_CHECK(val.valid);
+    RODAK_CHECK_FALSE(val.boolean);
+
+    ThingCapabilityValue wrong_kind{};
+    wrong_kind.kind = ThingCapabilityKind::kRange;
+    wrong_kind.valid = true;
+    RODAK_CHECK(hub.ApplyCapabilityValue("pump", wrong_kind, 4000) ==
+                ActuatorWriteStatus::kInvalidArgument);
+
+    val.boolean = true;
+    RODAK_CHECK(hub.ApplyCapabilityValue("pump", val, 4000) == ActuatorWriteStatus::kOk);
+    RODAK_CHECK(pump_drv.state);
+
+    std::array<RelayChannelSnapshot, 4> all_snaps{};
+    RODAK_CHECK_EQ(hub.CopySnapshots(all_snaps), 3u);
 }
