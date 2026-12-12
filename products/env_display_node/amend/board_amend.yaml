@@ -3,3 +3,5 @@ description: "Compact 240x240 SPI ST7789 LCD and LEDC backlight amendment on rym
 apply:
   - peripherals_amend.yaml
   - devices_amend.yaml
+  # The core board is headless; the display_lcd device added here needs its panel factory.
+  - setup_panel.c

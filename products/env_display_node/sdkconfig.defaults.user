@@ -3,3 +3,6 @@
 # partitions_4m_ab.csv ota_0 (0x1D0000 = 1,900,544 B) with Direct A/B OTA rollback enabled.
 # CONFIG_SPIRAM is not set
 CONFIG_RODAKOS_UI_CJK_FONT=n
+# The default -Og debug optimisation overflows ota_0 by ~30 KiB with lvgl + cloud + iot_kit;
+# optimise for size so the hybrid image keeps OTA headroom inside the 0x1D0000 slot.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
