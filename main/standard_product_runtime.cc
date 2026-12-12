@@ -21,6 +21,7 @@
 
 #if __has_include("iot_kit/headless_status_led.h")
 #define RODAKOS_STANDARD_HAS_IOT_KIT 1
+#include "iot_kit/actuator_hub.h"
 #include "iot_kit/headless_status_led.h"
 #include "iot_kit/sensor_hub_mqtt_provider.h"
 #include "iot_kit/sensor_hub_service.h"
@@ -53,9 +54,11 @@ namespace {
 constexpr const char* TAG = "RodakOS";
 constexpr uint32_t kStatusLedTickMs = 100;
 constexpr uint32_t kTicksPerSecond = 1000 / kStatusLedTickMs;
+#if RODAKOS_STANDARD_HAS_IOT_KIT
 constexpr uint32_t kFactoryResetFlashTicks = 10;
 constexpr uint32_t kFirstSampleWaitMaxMs = 300;
 constexpr uint32_t kFirstSamplePollStepMs = 10;
+#endif
 
 struct StandardRuntimeState {
     const UserAppDescriptor* descriptor = nullptr;
@@ -72,6 +75,7 @@ struct StandardRuntimeState {
     rodakos::HeadlessStatusLed* status_led = nullptr;
     rodakos::SensorHubService* sensor_hub = nullptr;
     rodakos::SensorHubMqttProvider* sensor_mqtt_provider = nullptr;
+    rodakos::ActuatorHub* actuator_hub = nullptr;
 #endif
     rodakos::OtaUpdateService* ota_update = nullptr;
     rodakos::UnifiedMqttService* unified_mqtt = nullptr;
@@ -144,6 +148,9 @@ void OnStandardBoardButtonEvent(const char* button_id, rodakos::BoardButtonEvent
 
 void ExecuteFactoryResetSequence(StandardRuntimeState& state) {
 #if RODAKOS_STANDARD_HAS_IOT_KIT
+    if (state.actuator_hub != nullptr) {
+        (void)state.actuator_hub->EmergencyAllOff(esp_timer_get_time() / 1000);
+    }
     if (state.status_led != nullptr) {
         rodakos::HeadlessStatusSnapshot warning_snapshot{};
         warning_snapshot.factory_reset_warning = true;
@@ -307,6 +314,11 @@ void OnStandardLedTick(void* ctx, int64_t now_us) {
     }
 
 #if RODAKOS_STANDARD_HAS_IOT_KIT
+    if (state.actuator_hub != nullptr && state.actuator_hub->Tick(now_us / 1000) > 0) {
+        if (state.unified_mqtt != nullptr) {
+            state.unified_mqtt->RequestShadowReport();
+        }
+    }
     if (state.status_led != nullptr) {
         const rodakos::HeadlessStatusSnapshot led_snapshot{
             .has_wifi_credentials = state.cached_has_wifi_creds,
@@ -428,6 +440,18 @@ bool StepInitTempHumiditySensor(StandardCtx& ctx) {
     return true;
 }
 
+bool StepInitActuatorHub(StandardCtx& ctx) {
+#if RODAKOS_STANDARD_HAS_IOT_KIT
+    auto& state = *static_cast<StandardRuntimeState*>(ctx.runtime_state);
+    static rodakos::ActuatorHub actuator_hub;
+    state.actuator_hub = &actuator_hub;
+    ctx.RegisterService("actuator_hub", &actuator_hub);
+#else
+    (void)ctx;
+#endif
+    return true;
+}
+
 bool StepInitOtaDirectAb(StandardCtx& ctx) {
     auto& state = *static_cast<StandardRuntimeState*>(ctx.runtime_state);
     if (state.cloud_config == nullptr) {
@@ -521,7 +545,7 @@ bool StepBindUserAppRuntime(StandardCtx& ctx) {
         return false;
     }
 
-    const char* reported_features[5] = {};
+    const char* reported_features[6] = {};
     size_t feature_count = 0;
     if (state.light != nullptr && state.light->IsAvailable()) {
         reported_features[feature_count++] = "light";
@@ -531,6 +555,9 @@ bool StepBindUserAppRuntime(StandardCtx& ctx) {
     }
     if (ctx.spec != nullptr && ctx.spec->capabilities.temp_humidity_sensor) {
         reported_features[feature_count++] = "sensor.temp_humidity";
+    }
+    if (ctx.spec != nullptr && ctx.spec->capabilities.relay_actuator) {
+        reported_features[feature_count++] = "actuator.relay";
     }
     if (ctx.spec != nullptr && ctx.spec->capabilities.compact_display) {
         reported_features[feature_count++] = "display.compact";
@@ -575,6 +602,7 @@ constexpr StandardComposeOps kDeviceComposeOps{
     .init_light = StepInitLight,
     .init_status_led = StepInitStatusLed,
     .init_temp_humidity_sensor = StepInitTempHumiditySensor,
+    .init_actuator_hub = StepInitActuatorHub,
     .init_ota_direct_ab = StepInitOtaDirectAb,
     .init_unified_mqtt = StepInitUnifiedMqtt,
     .init_board_buttons = StepInitBoardButtons,
