@@ -375,9 +375,14 @@ endif()
                     }
                     self.assertTrue(used_gpios.isdisjoint(expected['forbidden_gpios']))
 
-        s3_overlay = self.board_dir('rymcu_esp32s3_devkitc_1') / 'sdkconfig.psram.overlay'
-        self.assertTrue(s3_overlay.is_file())
-        self.assertIn('CONFIG_SPIRAM=y', s3_overlay.read_text(encoding='utf-8'))
+        s3_retired_overlay = self.board_dir('rymcu_esp32s3_devkitc_1') / 'sdkconfig.psram.overlay'
+        self.assertFalse(s3_retired_overlay.exists())
+        s3_psram_product = REPO_ROOT / 'products' / 'esp32s3_devkitc_psram_node'
+        self.assertTrue((s3_psram_product / 'product.json').is_file())
+        self.assertIn(
+            'CONFIG_SPIRAM=y',
+            (s3_psram_product / 'sdkconfig.defaults.user').read_text(encoding='utf-8'),
+        )
         s3_base = (self.board_dir('rymcu_esp32s3_devkitc_1') / 'sdkconfig.defaults.board').read_text(
             encoding='utf-8'
         )

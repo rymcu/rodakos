@@ -30,8 +30,7 @@ boards/
         ├── board_info.yaml
         ├── board_devices.yaml
         ├── board_peripherals.yaml
-        ├── sdkconfig.defaults.board
-        └── sdkconfig.psram.overlay
+        └── sdkconfig.defaults.board
 ```
 
 `rymcu_bigsmart` is the default board. Select one of the four supported boards

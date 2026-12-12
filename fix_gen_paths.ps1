@@ -1,10 +1,11 @@
-﻿# RodakOS - 板级组件生成路径归一化
-# 用途: 在 idf.py bmgr 后修正生成代码中的绝对路径为相对路径
+# RodakOS - 板级组件生成路径归一化
+# 用途: 在 idf.py bmgr (含 -a/--amend) 后修正生成代码中的绝对路径为相对路径
 #
 $ErrorActionPreference = "Stop"
 $repoRoot = $PSScriptRoot
 $genDir = Join-Path $repoRoot "components/gen_bmgr_codes"
 $repoForward = $repoRoot.Replace('\', '/')
+$repoBackward = $repoForward.Replace('/', '\')
 $boardForward = "$repoForward/components/rodakos_hal_boards"
 $boardBackward = $boardForward.Replace('/', '\')
 
@@ -29,6 +30,8 @@ if ($missingPortableFiles.Count -gt 0) {
 $content = Get-Content -Raw -LiteralPath $componentManifest
 $content = $content.Replace($boardForward, '../rodakos_hal_boards')
 $content = $content.Replace($boardBackward, '../rodakos_hal_boards')
+$content = $content.Replace($repoForward, '../..')
+$content = $content.Replace($repoBackward, '../..')
 $content = $content.Replace('\', '/')
 [System.IO.File]::WriteAllText(
     $componentManifest,
@@ -38,12 +41,14 @@ $content = $content.Replace('\', '/')
 Write-Host "  ✅ idf_component.yml 路径已修正" -ForegroundColor Green
 
 # 2. 修正 CMakeLists.txt
-# rodakos_hal_boards 拥有所有仓库内板型的板级源码编译归属；移除 gen_bmgr_codes 对仓库内板级目录的重复 SRC_DIRS 扫描。
+# rodakos_hal_boards 拥有所有仓库内板型的板级源码编译归属；移除 gen_bmgr_codes 对仓库内板级目录的重复 SRC_DIRS 扫描，但保留 amend 的 INCLUDE_DIRS 与 target_sources。
 $content = Get-Content -Raw -LiteralPath $generatedCmake
 $content = $content.Replace($boardForward,
                             '${CMAKE_SOURCE_DIR}/components/rodakos_hal_boards')
 $content = $content.Replace($boardBackward,
                             '${CMAKE_SOURCE_DIR}/components/rodakos_hal_boards')
+$content = $content.Replace($repoForward, '${CMAKE_SOURCE_DIR}')
+$content = $content.Replace($repoBackward, '${CMAKE_SOURCE_DIR}')
 $content = [regex]::Replace(
     $content,
     '(?m)^(\s*SRC_DIRS\s+"\.")(?:\s+"(?:\.\./rodakos_hal_boards|\$\{CMAKE_SOURCE_DIR\}/components/rodakos_hal_boards)/boards/[^"]+")+\s*$',
@@ -55,6 +60,21 @@ $content = [regex]::Replace(
     (New-Object System.Text.UTF8Encoding($false))
 )
 Write-Host "  ✅ CMakeLists.txt 路径已修正" -ForegroundColor Green
+
+# 3. 修正 Kconfig.projbuild 与 board_manager.defaults 中可能出现的仓库绝对路径注释
+foreach ($auxName in @("Kconfig.projbuild", "board_manager.defaults")) {
+    $auxFile = Join-Path $genDir $auxName
+    if (Test-Path -LiteralPath $auxFile -PathType Leaf) {
+        $auxContent = Get-Content -Raw -LiteralPath $auxFile
+        $auxContent = $auxContent.Replace($repoForward, '.')
+        $auxContent = $auxContent.Replace($repoBackward, '.')
+        [System.IO.File]::WriteAllText(
+            $auxFile,
+            $auxContent,
+            (New-Object System.Text.UTF8Encoding($false))
+        )
+    }
+}
 
 $absolutePathPatterns = @([regex]::Escape($repoRoot), [regex]::Escape($repoForward))
 $remainingAbsolutePath = Select-String -LiteralPath $portableFiles `

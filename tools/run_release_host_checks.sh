@@ -161,3 +161,4 @@ python3 -m unittest discover -s "$rodak_root/tests/websocket_redirect_patch" -p 
 python3 -m unittest discover -s "$rodak_root/tests/camera_deinit_lifecycle" -p 'test_*.py'
 python3 -m unittest discover -s "$rodak_root/tests/voice_serial_tool" -p 'test_*.py'
 python3 -m unittest discover -s "$rodak_root/tests/camera_serial_tool" -p 'test_*.py'
+python3 -m unittest discover -s "$rodak_root/tests/product_compose" -p 'test_*.py'

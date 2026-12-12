@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Generate topological ComposeStandard(StandardCtx&) C++ code from products/<product>/product.json."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+import rodak_paths  # noqa: E402
+
+PRODUCT_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+VALID_TIERS = ("standard", "advanced")
+# Canonical Stage A topological module order.
+CANONICAL_STAGE_A_FEATURES = (
+    "iot_kit",
+    "storage",
+    "usb_msc",
+    "jpeg_alloc",
+    "ui",
+    "audio",
+    "voice",
+    "camera",
+    "rtc",
+    "apps",
+)
+CAPABILITY_REQUIRED_FEATURE = {
+    "status_led": "iot_kit",
+    "temp_humidity_sensor": "iot_kit",
+    "compact_display": "ui",
+}
+CAPABILITY_KEYS = (
+    "status_led",
+    "temp_humidity_sensor",
+    "board_buttons",
+    "compact_display",
+    "battery",
+)
+
+
+def _c_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def load_and_validate_product(
+    product_json_path: Path,
+    *,
+    repo_root: Path = REPO_ROOT,
+    boards_root: Path | None = None,
+) -> dict[str, Any]:
+    """Load, validate, and normalize a RodakOS product.json manifest."""
+    if not product_json_path.is_file():
+        raise FileNotFoundError(f"Missing product manifest: {product_json_path}")
+
+    raw = json.loads(product_json_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{product_json_path}: root must be a JSON object")
+
+    product = raw.get("product")
+    if not isinstance(product, str) or not PRODUCT_ID_RE.match(product):
+        raise ValueError(
+            f"{product_json_path}: 'product' must match {PRODUCT_ID_RE.pattern}, got {product!r}"
+        )
+
+    tier = raw.get("tier", "standard")
+    if tier not in VALID_TIERS:
+        raise ValueError(f"{product_json_path}: 'tier' must be one of {VALID_TIERS}, got {tier!r}")
+
+    board_name = raw.get("board")
+    if not isinstance(board_name, str) or not board_name:
+        raise ValueError(f"{product_json_path}: missing required string 'board'")
+
+    effective_boards_root = boards_root or (repo_root / "components" / "rodakos_hal_boards" / "boards")
+    board_meta = rodak_paths.load_board_manifest(board_name, boards_root=effective_boards_root)
+
+    raw_features = raw.get("features")
+    if not isinstance(raw_features, list) or not all(isinstance(f, str) for f in raw_features):
+        raise ValueError(f"{product_json_path}: 'features' must be a list of Stage A feature names")
+    unknown_features = [f for f in raw_features if f not in CANONICAL_STAGE_A_FEATURES]
+    if unknown_features:
+        raise ValueError(
+            f"{product_json_path}: unknown Stage A features {unknown_features}; "
+            f"valid={CANONICAL_STAGE_A_FEATURES}"
+        )
+    if len(set(raw_features)) != len(raw_features):
+        raise ValueError(f"{product_json_path}: duplicate entries in 'features': {raw_features}")
+
+    # Canonicalize features into deterministic Stage A topological order.
+    ordered_features = [f for f in CANONICAL_STAGE_A_FEATURES if f in raw_features]
+
+    raw_caps = raw.get("capabilities", {})
+    if not isinstance(raw_caps, dict):
+        raise ValueError(f"{product_json_path}: 'capabilities' must be a JSON object")
+    unknown_caps = [k for k in raw_caps if k not in CAPABILITY_KEYS]
+    if unknown_caps:
+        raise ValueError(
+            f"{product_json_path}: unknown capability keys {unknown_caps}; valid={CAPABILITY_KEYS}"
+        )
+
+    capabilities = {
+        "status_led": bool(raw_caps.get("status_led", "iot_kit" in ordered_features)),
+        "temp_humidity_sensor": bool(raw_caps.get("temp_humidity_sensor", "iot_kit" in ordered_features)),
+        "board_buttons": bool(raw_caps.get("board_buttons", True)),
+        "compact_display": bool(raw_caps.get("compact_display", False)),
+        "battery": bool(raw_caps.get("battery", False)),
+    }
+    for cap_name, req_feat in CAPABILITY_REQUIRED_FEATURE.items():
+        if capabilities[cap_name] and req_feat not in ordered_features:
+            raise ValueError(
+                f"{product_json_path}: capability '{cap_name}' requires Stage A feature "
+                f"'{req_feat}' in 'features' (got {ordered_features})"
+            )
+
+    ota_mode_wire = "direct-ab" if board_meta.get("ota_mode") == "direct_ab" else "sd-recovery"
+    profile = str(raw.get("profile") or board_meta.get("profile") or "headless-aiot")
+    product_key = str(raw.get("product_key") or board_meta.get("product_key") or product)
+    device_name = str(raw.get("device_name") or board_meta.get("device_name") or product)
+
+    product_dir = product_json_path.resolve().parent
+    amend_dir = raw.get("amend_dir", "")
+    if amend_dir:
+        if not isinstance(amend_dir, str):
+            raise ValueError(f"{product_json_path}: 'amend_dir' must be a string path")
+        cand = Path(amend_dir)
+        resolved_amend = cand if cand.is_absolute() else (repo_root / cand)
+        if not resolved_amend.is_dir():
+            resolved_amend = product_dir / cand
+        if not (resolved_amend / "board_amend.yaml").is_file():
+            raise FileNotFoundError(
+                f"{product_json_path}: amend_dir '{amend_dir}' is missing board_amend.yaml"
+            )
+
+    user_defaults = raw.get("sdkconfig_defaults_user", "")
+    if user_defaults:
+        if not isinstance(user_defaults, str):
+            raise ValueError(f"{product_json_path}: 'sdkconfig_defaults_user' must be a string path")
+        cand = Path(user_defaults)
+        resolved_defaults = cand if cand.is_absolute() else (repo_root / cand)
+        if not resolved_defaults.is_file():
+            resolved_defaults = product_dir / cand
+        if not resolved_defaults.is_file():
+            raise FileNotFoundError(
+                f"{product_json_path}: sdkconfig_defaults_user '{user_defaults}' does not exist"
+            )
+
+    sources = raw.get("sources", ["main/app_main.cc"])
+    if not isinstance(sources, list) or not sources or not all(isinstance(s, str) for s in sources):
+        raise ValueError(f"{product_json_path}: 'sources' must be a non-empty list of source paths")
+
+    extra_component_dirs = raw.get("extra_component_dirs", [])
+    if not isinstance(extra_component_dirs, list) or not all(
+        isinstance(d, str) for d in extra_component_dirs
+    ):
+        raise ValueError(f"{product_json_path}: 'extra_component_dirs' must be a list of paths")
+
+    return {
+        "product": product,
+        "tier": tier,
+        "board": board_name,
+        "chip": board_meta["chip"],
+        "profile": profile,
+        "ota_mode": ota_mode_wire,
+        "product_key": product_key,
+        "device_name": device_name,
+        "features": ordered_features,
+        "capabilities": capabilities,
+        "amend_dir": amend_dir,
+        "sdkconfig_defaults_user": user_defaults,
+        "sources": sources,
+        "extra_component_dirs": extra_component_dirs,
+    }
+
+
+def render_compose_files(spec: dict[str, Any]) -> tuple[str, str]:
+    """Render deterministic (header_text, source_text) for rodakos_compose_generated.{h,cc}."""
+    product = _c_escape(spec["product"])
+    board = _c_escape(spec["board"])
+    profile = _c_escape(spec["profile"])
+    ota_mode = _c_escape(spec["ota_mode"])
+    product_key = _c_escape(spec["product_key"])
+    device_name = _c_escape(spec["device_name"])
+    caps = spec["capabilities"]
+    features = spec["features"]
+
+    header_lines = [
+        "// Auto-generated by tools/generate_product_compose.py. Do not edit manually.",
+        "#pragma once",
+        "",
+        '#include "phone_os/standard_product_runner.h"',
+        "",
+        "namespace rodak::generated {",
+        "",
+        "const StandardProductSpec& GetProductSpec();",
+        "bool ComposeStandard(StandardCtx& ctx);",
+        "",
+        "}  // namespace rodak::generated",
+        "",
+    ]
+
+    feature_array_lines: list[str] = []
+    if features:
+        feature_literals = ", ".join(f'"{_c_escape(f)}"' for f in features)
+        feature_array_lines = [
+            f"constexpr const char* kStageAFeatures[] = {{{feature_literals}}};",
+            "constexpr std::span<const char* const> kStageAFeaturesSpan{kStageAFeatures};",
+        ]
+    else:
+        feature_array_lines = [
+            "constexpr std::span<const char* const> kStageAFeaturesSpan{};",
+        ]
+
+    # Topologically ordered composition steps matching Blueprint Sections 3 & 4.1-4.2.
+    step_calls: list[tuple[str, bool]] = [
+        ("init_cloud_config", True),
+        ("init_wifi", True),
+        ("init_light", True),
+        ("init_status_led", caps["status_led"]),
+        ("init_temp_humidity_sensor", caps["temp_humidity_sensor"]),
+        ("init_ota_direct_ab", True),
+        ("init_unified_mqtt", True),
+        ("init_board_buttons", caps["board_buttons"]),
+        ("init_lan_onboarding", True),
+        ("init_serial_provisioning", True),
+        ("bind_user_app_runtime", True),
+    ]
+
+    active_steps = [name for name, enabled in step_calls if enabled]
+
+    source_lines = [
+        "// Auto-generated by tools/generate_product_compose.py. Do not edit manually.",
+        '#include "rodakos_compose_generated.h"',
+        "",
+        "namespace rodak::generated {",
+        "namespace {",
+        "",
+        *feature_array_lines,
+        "",
+        "const StandardProductSpec kProductSpec{",
+        f'    .product_name = "{product}",',
+        f'    .board_name = "{board}",',
+        f'    .profile = "{profile}",',
+        f'    .ota_mode = "{ota_mode}",',
+        f'    .product_key = "{product_key}",',
+        f'    .device_name = "{device_name}",',
+        "    .stage_a_features = kStageAFeaturesSpan,",
+        "    .capabilities = {",
+        f'        .status_led = {"true" if caps["status_led"] else "false"},',
+        f'        .temp_humidity_sensor = {"true" if caps["temp_humidity_sensor"] else "false"},',
+        f'        .board_buttons = {"true" if caps["board_buttons"] else "false"},',
+        f'        .compact_display = {"true" if caps["compact_display"] else "false"},',
+        f'        .battery = {"true" if caps["battery"] else "false"},',
+        "    },",
+        "};",
+        "",
+        "}  // namespace",
+        "",
+        "const StandardProductSpec& GetProductSpec() {",
+        "    return kProductSpec;",
+        "}",
+        "",
+        "bool ComposeStandard(StandardCtx& ctx) {",
+        "    if (ctx.ops == nullptr) {",
+        "        return false;",
+        "    }",
+        "    ctx.spec = &kProductSpec;",
+    ]
+
+    for step in active_steps:
+        source_lines.extend([
+            f"    if (ctx.ops->{step} == nullptr || !ctx.ops->{step}(ctx)) {{",
+            "        return false;",
+            "    }",
+        ])
+
+    source_lines.extend([
+        "    return true;",
+        "}",
+        "",
+        "}  // namespace rodak::generated",
+        "",
+    ])
+
+    return "\n".join(header_lines), "\n".join(source_lines)
+
+
+def write_if_changed(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = content.encode("utf-8")
+    if path.is_file() and path.read_bytes() == encoded:
+        return
+    path.write_bytes(encoded)
+
+
+def generate_product_compose(
+    product_json_path: Path,
+    output_dir: Path,
+    *,
+    repo_root: Path = REPO_ROOT,
+    boards_root: Path | None = None,
+) -> dict[str, Any]:
+    spec = load_and_validate_product(
+        product_json_path, repo_root=repo_root, boards_root=boards_root
+    )
+    header_text, source_text = render_compose_files(spec)
+    write_if_changed(output_dir / "rodakos_compose_generated.h", header_text)
+    write_if_changed(output_dir / "rodakos_compose_generated.cc", source_text)
+    return spec
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--product-json", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
+    parser.add_argument("--boards-root", type=Path, default=None)
+    args = parser.parse_args(argv)
+    generate_product_compose(
+        args.product_json.resolve(),
+        args.output_dir.resolve(),
+        repo_root=args.repo_root.resolve(),
+        boards_root=args.boards_root.resolve() if args.boards_root else None,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

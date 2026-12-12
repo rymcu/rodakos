@@ -1,6 +1,8 @@
 idf_build_get_property(_rodak_is_headless RODAKOS_HEADLESS)
 idf_build_get_property(_rodak_features RODAKOS_FEATURES_CSV)
 idf_build_get_property(_rodak_release_tests RODAKOS_RELEASE_TESTS)
+idf_build_get_property(_rodak_product_json RODAKOS_PRODUCT_JSON)
+idf_build_get_property(_rodak_product_dir RODAKOS_PRODUCT_DIR)
 
 if(_rodak_is_headless STREQUAL "" OR _rodak_is_headless STREQUAL "NOTFOUND")
     message(FATAL_ERROR "RODAKOS_HEADLESS build property is not set")
@@ -38,11 +40,83 @@ foreach(_rodak_feat IN LISTS _rodak_features)
     endif()
 endforeach()
 
+if(_rodak_product_json AND NOT _rodak_product_json STREQUAL "NOTFOUND")
+    list(APPEND _rodak_main_requires
+        esp_board_manager
+        cjson
+        esp_driver_gpio
+        esp_timer
+    )
+    if(_rodak_release_tests OR RODAKOS_RELEASE_TESTS)
+        list(APPEND _rodak_main_requires rodakos_release_diag)
+    endif()
+    list(REMOVE_DUPLICATES _rodak_main_requires)
+
+    if(CMAKE_BUILD_EARLY_EXPANSION)
+        idf_component_register(
+            REQUIRES ${_rodak_main_requires}
+        )
+        return()
+    endif()
+
+    idf_build_get_property(_rodak_python PYTHON)
+    if(NOT _rodak_python OR _rodak_python STREQUAL "NOTFOUND")
+        set(_rodak_python "python3")
+    endif()
+    set(_rodak_gen_dir "${CMAKE_BINARY_DIR}/rodakos_generated")
+    execute_process(
+        COMMAND "${_rodak_python}"
+                "${CMAKE_CURRENT_LIST_DIR}/../tools/generate_product_compose.py"
+                --product-json "${_rodak_product_json}"
+                --output-dir "${_rodak_gen_dir}"
+        RESULT_VARIABLE _rodak_gen_rc
+    )
+    if(NOT _rodak_gen_rc EQUAL 0)
+        message(FATAL_ERROR
+            "generate_product_compose.py failed for '${_rodak_product_json}' (exit=${_rodak_gen_rc})")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${_rodak_product_json}"
+        "${CMAKE_CURRENT_LIST_DIR}/../tools/generate_product_compose.py"
+    )
+
+    file(READ "${_rodak_product_json}" _rodak_pj_content)
+    set(_rodak_product_srcs "")
+    string(JSON _pj_src_len ERROR_VARIABLE _pj_src_err LENGTH "${_rodak_pj_content}" "sources")
+    if(NOT _pj_src_err AND _pj_src_len GREATER 0)
+        math(EXPR _pj_src_last "${_pj_src_len} - 1")
+        foreach(_sidx RANGE 0 ${_pj_src_last})
+            string(JSON _srel GET "${_rodak_pj_content}" "sources" ${_sidx})
+            if(IS_ABSOLUTE "${_srel}")
+                list(APPEND _rodak_product_srcs "${_srel}")
+            else()
+                list(APPEND _rodak_product_srcs "${_rodak_product_dir}/${_srel}")
+            endif()
+        endforeach()
+    else()
+        list(APPEND _rodak_product_srcs "${_rodak_product_dir}/main/app_main.cc")
+    endif()
+
+    idf_component_register(
+        SRCS
+            ${_rodak_product_srcs}
+            "standard_product_runtime.cc"
+            "${_rodak_gen_dir}/rodakos_compose_generated.cc"
+        INCLUDE_DIRS
+            "."
+            "${_rodak_product_dir}"
+            "${_rodak_gen_dir}"
+        REQUIRES ${_rodak_main_requires}
+    )
+    return()
+endif()
+
 if(_rodak_is_headless)
     idf_component_register(
         SRCS
             "main.cc"
             "headless_runtime.cc"
+            "standard_product_runtime.cc"
         INCLUDE_DIRS "."
         REQUIRES ${_rodak_main_requires}
     )
