@@ -1,9 +1,11 @@
 #include "phone_os/input_router.h"
 
 #include "phone_os/phone_navigation.h"
-#include "phone_os/rodakos_platform.h"
 #include "phone_ui/phone_ui.h"
 #include "phone_ui/remote_text_input.h"
+
+#if CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT
+#include "phone_os/rodakos_platform.h"
 #include "rodakos_adapters/i2c_bus_guard.h"
 
 #include <dev_lcd_touch.h>
@@ -11,17 +13,20 @@
 #include <esp_err.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <inttypes.h>
+#endif
 #include <esp_lvgl_port.h>
 
 #include <functional>
-#include <inttypes.h>
 #include <memory>
 #include <utility>
 
 namespace rodakos {
+#if CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT
 namespace {
 constexpr const char* TAG = "InputRouter";
 }  // namespace
+#endif
 
 InputRouter::InputRouter()
     : remote_inputs_({
@@ -200,6 +205,7 @@ void InputRouter::ReadInput(lv_indev_t* indev, lv_indev_data_t* data) {
     data->continue_reading = cancelled_remote_gesture;
 }
 
+#if CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT
 void InputRouter::TouchPollTask(void* arg) {
     auto* self = static_cast<InputRouter*>(arg);
     if (self != nullptr) {
@@ -321,8 +327,10 @@ void InputRouter::PollLoop() {
         vTaskDelayUntil(&last_wake, period);
     }
 }
+#endif  // CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT
 
 lv_indev_t* InputRouter::InitTouchInput(lv_display_t* disp) {
+#if CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT
     void* touch_handle = nullptr;
     esp_err_t ret = esp_board_manager_get_device_handle("lcd_touch", &touch_handle);
     if (ret != ESP_OK || touch_handle == nullptr) {
@@ -384,6 +392,10 @@ lv_indev_t* InputRouter::InitTouchInput(lv_display_t* disp) {
     }
 
     return indev;
+#else
+    (void)disp;
+    return nullptr;
+#endif
 }
 
 }  // namespace rodakos

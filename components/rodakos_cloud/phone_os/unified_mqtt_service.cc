@@ -1753,7 +1753,7 @@ bool UnifiedMqttService::CompleteDeferredCommand(
                                                                  : result_json_or_error_code);
         cJSON_AddStringToObject(root, "errorCode", code.c_str());
     }
-    const std::string ack_payload = EncodeJson(root);
+    std::string ack_payload = EncodeJson(root);
     cJSON_Delete(root);
 
     CommandPublishContext publish_context;

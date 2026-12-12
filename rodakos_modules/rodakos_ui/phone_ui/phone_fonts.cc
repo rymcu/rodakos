@@ -2,9 +2,12 @@
 
 #if __has_include("sdkconfig.h")
 #include "sdkconfig.h"
+#if defined(CONFIG_RODAKOS_UI_CJK_FONT) && CONFIG_RODAKOS_UI_CJK_FONT
+#define RODAKOS_UI_ENABLE_CJK_FONT 1
+#else
+#define RODAKOS_UI_ENABLE_CJK_FONT 0
 #endif
-
-#if !defined(CONFIG_RODAKOS_UI_CJK_FONT) || CONFIG_RODAKOS_UI_CJK_FONT
+#elif !defined(CONFIG_RODAKOS_UI_CJK_FONT) || CONFIG_RODAKOS_UI_CJK_FONT
 #define RODAKOS_UI_ENABLE_CJK_FONT 1
 #else
 #define RODAKOS_UI_ENABLE_CJK_FONT 0

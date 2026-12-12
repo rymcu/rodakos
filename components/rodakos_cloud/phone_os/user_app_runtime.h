@@ -121,7 +121,7 @@ private:
     static void OnMqttDisconnected(void* context);
 
     // DeferredReply completion callback (safe from app_main, background threads, or after teardown).
-    static bool CompleteDeferredFromApp(void* context, const std::weak_ptr<void>& lifetime_guard,
+    static bool CompleteDeferredFromApp(const std::weak_ptr<void>& lifetime_guard,
                                         uint64_t authority, uint64_t sequence,
                                         uint32_t binding_epoch, bool binding_scoped_replay,
                                         bool success, std::string_view json_or_error);

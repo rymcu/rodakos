@@ -504,7 +504,7 @@ void UserAppRuntime::OnMqttDisconnected(void* context) {
     self->actor_loop_.SignalBits(ActorSignalBits::kCloudDisconnected);
 }
 
-bool UserAppRuntime::CompleteDeferredFromApp(void*, const std::weak_ptr<void>& lifetime_guard,
+bool UserAppRuntime::CompleteDeferredFromApp(const std::weak_ptr<void>& lifetime_guard,
                                              uint64_t authority, uint64_t sequence,
                                              uint32_t binding_epoch, bool binding_scoped_replay,
                                              bool success, std::string_view json_or_error) {
@@ -649,7 +649,6 @@ void UserAppRuntime::HandleActorCommand(const ActorCommandItem& item) {
         TrackDeferredDeadline(token);
         DeferredReply deferred(
             DeferredCompletionBackend{
-                .context = this,
                 .lifetime_guard = lifetime_cell_,
                 .complete = CompleteDeferredFromApp,
             },

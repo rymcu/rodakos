@@ -213,7 +213,7 @@ bool DeferredReply::CompleteOkJson(std::string_view result_object_json) {
     if (backend.complete == nullptr) {
         return false;
     }
-    return backend.complete(backend.context, backend.lifetime_guard, authority_, sequence_,
+    return backend.complete(backend.lifetime_guard, authority_, sequence_,
                             binding_epoch_, binding_scoped_replay_, true,
                             result_object_json.empty() ? "{}" : result_object_json);
 }
@@ -228,7 +228,7 @@ bool DeferredReply::CompleteError(std::string_view error_code) {
     if (backend.complete == nullptr) {
         return false;
     }
-    return backend.complete(backend.context, backend.lifetime_guard, authority_, sequence_,
+    return backend.complete(backend.lifetime_guard, authority_, sequence_,
                             binding_epoch_, binding_scoped_replay_, false,
                             error_code.empty() ? "command_failed" : error_code);
 }

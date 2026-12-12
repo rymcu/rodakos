@@ -139,9 +139,8 @@ private:
 };
 
 struct DeferredCompletionBackend {
-    void* context = nullptr;
     std::weak_ptr<void> lifetime_guard{};
-    bool (*complete)(void* context, const std::weak_ptr<void>& lifetime_guard,
+    bool (*complete)(const std::weak_ptr<void>& lifetime_guard,
                      uint64_t authority, uint64_t sequence,
                      uint32_t binding_epoch, bool binding_scoped_replay,
                      bool success, std::string_view json_or_error) = nullptr;
