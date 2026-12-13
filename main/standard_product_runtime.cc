@@ -274,7 +274,7 @@ void OnStandardSystemSignals(void* ctx, uint32_t signal_bits, AppCtx& app_ctx) {
         }
     }
 #endif
-    RunStandardDisplayTick(state.display_hooks, esp_timer_get_time());
+    RunStandardDisplayTick(state.display_hooks, [] { return esp_timer_get_time(); });
 }
 
 void OnStandardLedTick(void* ctx, int64_t now_us) {
@@ -339,7 +339,7 @@ void OnStandardLedTick(void* ctx, int64_t now_us) {
     }
 #endif
 
-    RunStandardDisplayTick(state.display_hooks, now_us);
+    RunStandardDisplayTick(state.display_hooks, [now_us] { return now_us; });
 }
 
 void OnStandardHealthTick(void* ctx, int64_t, uint32_t lowest_stack_free) {

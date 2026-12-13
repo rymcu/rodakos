@@ -170,4 +170,7 @@ RODAK_TEST("env_display_node UserApp handles deferred env.sample_now, local butt
 
     runtime.RequestStop();
     actor_thread.join();
+    // The MQTT worker still reads the runtime's reported-shadow snapshot until Stop() observes
+    // worker_running_ cleared, so the service must stop before the runtime is destroyed.
+    fixture.service.Stop();
 }

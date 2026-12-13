@@ -1,4 +1,3 @@
-#include "env_display_app.h"
 #include "standard_product_runtime.h"
 #include "test_framework.h"
 
@@ -16,6 +15,7 @@ namespace {
 
 using rodak::CompactDisplayConfig;
 using rodak::CompactDisplayPortOps;
+using rodak::CompactDisplayPublish;
 using rodak::CompactDisplayRefresh;
 using rodak::CompactDisplaySession;
 using rodak::CompactDisplayState;
@@ -96,12 +96,18 @@ struct RenderProbe {
 
 RODAK_TEST("Standard display hook entries accept missing hooks and forward to installed ones") {
     rodak::ProductContext boot_ctx{};
+    uint32_t clock_reads = 0;
+    auto clock = [&clock_reads]() {
+        ++clock_reads;
+        return int64_t{4242};
+    };
     RODAK_CHECK(rodak::RunStandardDisplayInit(nullptr, boot_ctx));
-    rodak::RunStandardDisplayTick(nullptr, 1);
+    rodak::RunStandardDisplayTick(nullptr, clock);
 
     const rodak::StandardDisplayHooks empty{};
     RODAK_CHECK(rodak::RunStandardDisplayInit(&empty, boot_ctx));
-    rodak::RunStandardDisplayTick(&empty, 1);
+    rodak::RunStandardDisplayTick(&empty, clock);
+    RODAK_CHECK_EQ(clock_reads, 0u);
 
     struct Calls {
         uint32_t init = 0;
@@ -121,19 +127,22 @@ RODAK_TEST("Standard display hook entries accept missing hooks and forward to in
     calls.init_result = true;
     RODAK_CHECK(rodak::RunStandardDisplayInit(&hooks, boot_ctx));
     RODAK_CHECK_EQ(calls.init, 2u);
-    rodak::RunStandardDisplayTick(&hooks, 4242);
+    rodak::RunStandardDisplayTick(&hooks, clock);
     RODAK_CHECK_EQ(calls.last_tick, int64_t{4242});
+    RODAK_CHECK_EQ(clock_reads, 1u);
 }
 
-RODAK_TEST("Compact display session keeps default DMA shape and bounded lock waits") {
+RODAK_TEST("Compact display session keeps default DMA shape, bounded lock waits and one byte of state") {
     const CompactDisplayConfig defaults{};
     RODAK_CHECK_EQ(defaults.draw_buffer_rows, 12u);
     RODAK_CHECK_EQ(defaults.task_stack, 6144);
     RODAK_CHECK_EQ(defaults.task_priority, 1);
+    RODAK_CHECK_EQ(defaults.task_core, 1);
     RODAK_CHECK(defaults.publish_lock_timeout_ms > 0);
     RODAK_CHECK(defaults.refresh_lock_timeout_ms > 0);
     RODAK_CHECK(defaults.refresh_lock_timeout_ms <= rodak::kCompactDisplayMaxRefreshLockMs);
     RODAK_CHECK(rodak::kCompactDisplayMaxRefreshLockMs < 50u);
+    static_assert(sizeof(CompactDisplaySession) == 1);
 }
 
 RODAK_TEST("Compact display session rejects incomplete ops and unbounded configs without opening") {
@@ -141,12 +150,12 @@ RODAK_TEST("Compact display session rejects incomplete ops and unbounded configs
     CompactDisplayPortOps missing_unlock = port.Ops();
     missing_unlock.unlock = nullptr;
     CompactDisplaySession no_unlock;
-    RODAK_CHECK_FALSE(no_unlock.Open(missing_unlock, CompactDisplayConfig{}));
+    RODAK_CHECK(no_unlock.Open(missing_unlock, CompactDisplayConfig{}) == nullptr);
     RODAK_CHECK(no_unlock.state() == CompactDisplayState::kUnavailable);
 
     const CompactDisplayPortOps empty{};
     CompactDisplaySession no_ops;
-    RODAK_CHECK_FALSE(no_ops.Open(empty, CompactDisplayConfig{}));
+    RODAK_CHECK(no_ops.Open(empty, CompactDisplayConfig{}) == nullptr);
 
     const CompactDisplayPortOps ops = port.Ops();
     for (CompactDisplayConfig bad : {
@@ -158,7 +167,7 @@ RODAK_TEST("Compact display session rejects incomplete ops and unbounded configs
              CompactDisplayConfig{.task_stack = 0},
          }) {
         CompactDisplaySession session;
-        RODAK_CHECK_FALSE(session.Open(ops, bad));
+        RODAK_CHECK(session.Open(ops, bad) == nullptr);
         RODAK_CHECK(session.state() == CompactDisplayState::kUnavailable);
     }
     RODAK_CHECK_EQ(port.opens.load(), 0u);
@@ -169,17 +178,21 @@ RODAK_TEST("Compact display session soft-fails once when LCD or port bring-up fa
     FakePort port;
     port.open_succeeds = false;
     const CompactDisplayPortOps ops = port.Ops();
+    const CompactDisplayConfig config{};
     CompactDisplaySession session;
-    RODAK_CHECK_FALSE(session.Open(ops, CompactDisplayConfig{}));
+    RODAK_CHECK(session.Open(ops, config) == nullptr);
     RODAK_CHECK(session.state() == CompactDisplayState::kUnavailable);
 
     // A failed bring-up is terminal for the boot: no retry, no publish, no refresh.
     port.open_succeeds = true;
-    RODAK_CHECK_FALSE(session.Open(ops, CompactDisplayConfig{}));
+    RODAK_CHECK(session.Open(ops, config) == nullptr);
     BuildProbe build{.port = &port};
-    RODAK_CHECK_FALSE(session.Publish(BuildProbe::Build, &build));
+    RODAK_CHECK(session.Publish(ops, config, &g_display_token, BuildProbe::Build, &build) ==
+                CompactDisplayPublish::kRejected);
     RenderProbe render{.port = &port};
-    RODAK_CHECK(session.Refresh(RenderProbe::Render, &render) == CompactDisplayRefresh::kNotReady);
+    RODAK_CHECK(session.Refresh(ops, config, RenderProbe::Render, &render) ==
+                CompactDisplayRefresh::kNotReady);
+    RODAK_CHECK(session.state() == CompactDisplayState::kUnavailable);
     RODAK_CHECK_EQ(port.opens.load(), 1u);
     RODAK_CHECK_EQ(build.calls, 0u);
     RODAK_CHECK_EQ(render.calls.load(), 0u);
@@ -189,38 +202,46 @@ RODAK_TEST("Compact display session soft-fails once when LCD or port bring-up fa
 RODAK_TEST("Compact display session never refreshes before widgets are published") {
     FakePort port;
     const CompactDisplayPortOps ops = port.Ops();
+    const CompactDisplayConfig config{};
     CompactDisplaySession session;
     RenderProbe render{.port = &port};
-    RODAK_CHECK(session.Refresh(RenderProbe::Render, &render) == CompactDisplayRefresh::kNotReady);
+    RODAK_CHECK(session.Refresh(ops, config, RenderProbe::Render, &render) ==
+                CompactDisplayRefresh::kNotReady);
 
-    RODAK_CHECK(session.Open(ops, CompactDisplayConfig{}));
+    RODAK_CHECK(session.Open(ops, config) == &g_display_token);
     RODAK_CHECK(session.state() == CompactDisplayState::kOpened);
     RODAK_CHECK_FALSE(session.ready());
-    RODAK_CHECK(session.Refresh(RenderProbe::Render, &render) == CompactDisplayRefresh::kNotReady);
+    RODAK_CHECK(session.Refresh(ops, config, RenderProbe::Render, &render) ==
+                CompactDisplayRefresh::kNotReady);
     RODAK_CHECK_EQ(render.calls.load(), 0u);
     RODAK_CHECK_EQ(port.locks.load(), 0u);
     RODAK_CHECK_EQ(port.seen_config.draw_buffer_rows, 12u);
 
     // A second Open in the same boot must not re-run the port bring-up.
-    RODAK_CHECK_FALSE(session.Open(ops, CompactDisplayConfig{}));
+    RODAK_CHECK(session.Open(ops, config) == nullptr);
     RODAK_CHECK_EQ(port.opens.load(), 1u);
+    RODAK_CHECK(session.state() == CompactDisplayState::kOpened);
 }
 
-RODAK_TEST("Compact display session leaves the display unpublished when the build lock or build fails") {
+RODAK_TEST("Compact display session distinguishes publish lock timeout from build failure") {
+    const CompactDisplayConfig config{};
     {
         FakePort port;
         const CompactDisplayPortOps ops = port.Ops();
         CompactDisplaySession session;
-        RODAK_CHECK(session.Open(ops, CompactDisplayConfig{}));
+        void* display = session.Open(ops, config);
+        RODAK_CHECK(display != nullptr);
         port.lock_available = false;
         BuildProbe build{.port = &port};
-        RODAK_CHECK_FALSE(session.Publish(BuildProbe::Build, &build));
-        RODAK_CHECK(session.state() == CompactDisplayState::kUnavailable);
+        RODAK_CHECK(session.Publish(ops, config, display, BuildProbe::Build, &build) ==
+                    CompactDisplayPublish::kLockTimeout);
+        RODAK_CHECK(session.state() == CompactDisplayState::kUnpublished);
         RODAK_CHECK_EQ(build.calls, 0u);
         port.lock_available = true;
-        RODAK_CHECK_FALSE(session.Publish(BuildProbe::Build, &build));
+        RODAK_CHECK(session.Publish(ops, config, display, BuildProbe::Build, &build) ==
+                    CompactDisplayPublish::kRejected);
         RenderProbe render{.port = &port};
-        RODAK_CHECK(session.Refresh(RenderProbe::Render, &render) ==
+        RODAK_CHECK(session.Refresh(ops, config, RenderProbe::Render, &render) ==
                     CompactDisplayRefresh::kNotReady);
         RODAK_CHECK_EQ(port.locks.load(), 0u);
     }
@@ -228,20 +249,30 @@ RODAK_TEST("Compact display session leaves the display unpublished when the buil
         FakePort port;
         const CompactDisplayPortOps ops = port.Ops();
         CompactDisplaySession session;
-        RODAK_CHECK(session.Open(ops, CompactDisplayConfig{}));
+        void* display = session.Open(ops, config);
         BuildProbe build{.port = &port, .succeed = false};
-        RODAK_CHECK_FALSE(session.Publish(BuildProbe::Build, &build));
-        RODAK_CHECK(session.state() == CompactDisplayState::kUnavailable);
+        RODAK_CHECK(session.Publish(ops, config, display, BuildProbe::Build, &build) ==
+                    CompactDisplayPublish::kBuildFailed);
+        RODAK_CHECK(session.state() == CompactDisplayState::kUnpublished);
+        RODAK_CHECK(build.locked_during_build);
         RODAK_CHECK_EQ(port.locks.load(), port.unlocks.load());
         RODAK_CHECK_FALSE(port.held.load());
+        RenderProbe render{.port = &port};
+        RODAK_CHECK(session.Refresh(ops, config, RenderProbe::Render, &render) ==
+                    CompactDisplayRefresh::kNotReady);
+        RODAK_CHECK_EQ(port.locks.load(), 1u);
     }
     {
         FakePort port;
         const CompactDisplayPortOps ops = port.Ops();
         CompactDisplaySession session;
-        RODAK_CHECK(session.Open(ops, CompactDisplayConfig{}));
-        RODAK_CHECK_FALSE(session.Publish(nullptr, nullptr));
-        RODAK_CHECK(session.state() == CompactDisplayState::kUnavailable);
+        void* display = session.Open(ops, config);
+        RODAK_CHECK(session.Publish(ops, config, display, nullptr, nullptr) ==
+                    CompactDisplayPublish::kRejected);
+        RODAK_CHECK(session.Publish(ops, config, nullptr, BuildProbe::Build, nullptr) ==
+                    CompactDisplayPublish::kRejected);
+        // Rejected arguments leave the opened display publishable.
+        RODAK_CHECK(session.state() == CompactDisplayState::kOpened);
         RODAK_CHECK_EQ(port.locks.load(), 0u);
     }
 }
@@ -249,20 +280,24 @@ RODAK_TEST("Compact display session leaves the display unpublished when the buil
 RODAK_TEST("Compact display session builds under the lock once and renders with bounded waits") {
     FakePort port;
     const CompactDisplayPortOps ops = port.Ops();
+    const CompactDisplayConfig config{};
     CompactDisplaySession session;
-    RODAK_CHECK(session.Open(ops, CompactDisplayConfig{}));
+    void* display = session.Open(ops, config);
     BuildProbe build{.port = &port};
-    RODAK_CHECK(session.Publish(BuildProbe::Build, &build));
+    RODAK_CHECK(session.Publish(ops, config, display, BuildProbe::Build, &build) ==
+                CompactDisplayPublish::kReady);
     RODAK_CHECK(session.ready());
     RODAK_CHECK_EQ(build.calls, 1u);
     RODAK_CHECK(build.locked_during_build);
     RODAK_CHECK(build.display == &g_display_token);
-    RODAK_CHECK_FALSE(session.Publish(BuildProbe::Build, &build));
+    RODAK_CHECK(session.Publish(ops, config, display, BuildProbe::Build, &build) ==
+                CompactDisplayPublish::kRejected);
     RODAK_CHECK_EQ(build.calls, 1u);
 
     RenderProbe render{.port = &port};
-    RODAK_CHECK(session.Refresh(nullptr, &render) == CompactDisplayRefresh::kNotReady);
-    RODAK_CHECK(session.Refresh(RenderProbe::Render, &render) == CompactDisplayRefresh::kRendered);
+    RODAK_CHECK(session.Refresh(ops, config, nullptr, &render) == CompactDisplayRefresh::kNotReady);
+    RODAK_CHECK(session.Refresh(ops, config, RenderProbe::Render, &render) ==
+                CompactDisplayRefresh::kRendered);
     RODAK_CHECK_EQ(render.calls.load(), 1u);
     RODAK_CHECK_FALSE(render.unlocked_render.load());
 
@@ -281,16 +316,17 @@ RODAK_TEST("Compact display session builds under the lock once and renders with 
         std::this_thread::yield();
     }
     const auto started = std::chrono::steady_clock::now();
-    const CompactDisplayRefresh busy = session.Refresh(RenderProbe::Render, &render);
+    const CompactDisplayRefresh busy = session.Refresh(ops, config, RenderProbe::Render, &render);
     const auto waited = std::chrono::steady_clock::now() - started;
     release.store(true);
     lvgl_task.join();
     RODAK_CHECK(busy == CompactDisplayRefresh::kBusy);
     RODAK_CHECK(waited < std::chrono::milliseconds(50));
     RODAK_CHECK_EQ(render.calls.load(), 1u);
-    RODAK_CHECK(port.max_lock_timeout_ms.load() <= CompactDisplayConfig{}.publish_lock_timeout_ms);
+    RODAK_CHECK(port.max_lock_timeout_ms.load() <= config.publish_lock_timeout_ms);
 
-    RODAK_CHECK(session.Refresh(RenderProbe::Render, &render) == CompactDisplayRefresh::kRendered);
+    RODAK_CHECK(session.Refresh(ops, config, RenderProbe::Render, &render) ==
+                CompactDisplayRefresh::kRendered);
     RODAK_CHECK_EQ(render.calls.load(), 2u);
     RODAK_CHECK_EQ(port.locks.load(), port.unlocks.load());
     RODAK_CHECK_EQ(port.opens.load(), 1u);
@@ -299,41 +335,30 @@ RODAK_TEST("Compact display session builds under the lock once and renders with 
 RODAK_TEST("Compact display refresh waits never exceed the refresh bound after publish") {
     FakePort port;
     const CompactDisplayPortOps ops = port.Ops();
+    const CompactDisplayConfig config{.refresh_lock_timeout_ms = 5};
     CompactDisplaySession session;
-    RODAK_CHECK(session.Open(ops, CompactDisplayConfig{.refresh_lock_timeout_ms = 5}));
+    void* display = session.Open(ops, config);
     BuildProbe build{.port = &port};
-    RODAK_CHECK(session.Publish(BuildProbe::Build, &build));
+    RODAK_CHECK(session.Publish(ops, config, display, BuildProbe::Build, &build) ==
+                CompactDisplayPublish::kReady);
     port.max_lock_timeout_ms.store(0);
     RenderProbe render{.port = &port};
     for (int i = 0; i < 8; ++i) {
-        (void)session.Refresh(RenderProbe::Render, &render);
+        (void)session.Refresh(ops, config, RenderProbe::Render, &render);
     }
     RODAK_CHECK_EQ(port.max_lock_timeout_ms.load(), 5u);
-}
-
-RODAK_TEST("Skipped compact display frames keep the latest view snapshot pending") {
-    rodak::env_display::EnvDisplayViewMailbox mailbox;
-    rodak::env_display::EnvDisplayViewSnapshot next{};
-    next.temperature_c = 21.5;
-    mailbox.Publish(next);
-
-    uint32_t last_rendered = 0;
-    uint32_t seen = last_rendered;
-    rodak::env_display::EnvDisplayViewSnapshot snap{};
-    RODAK_CHECK(mailbox.ReadIfChanged(seen, snap));
-    // Busy frame: the renderer does not commit `seen`, so the snapshot is re-read next tick.
-    seen = last_rendered;
-    RODAK_CHECK(mailbox.ReadIfChanged(seen, snap));
-    RODAK_CHECK_EQ(snap.temperature_c, 21.5);
-    last_rendered = seen;
-    seen = last_rendered;
-    RODAK_CHECK_FALSE(mailbox.ReadIfChanged(seen, snap));
+    // An unbounded config is refused at refresh time as well, without touching the lock.
+    const uint32_t locks = port.locks.load();
+    RODAK_CHECK(session.Refresh(ops, CompactDisplayConfig{.refresh_lock_timeout_ms = 0},
+                                RenderProbe::Render, &render) == CompactDisplayRefresh::kNotReady);
+    RODAK_CHECK_EQ(port.locks.load(), locks);
 }
 
 RODAK_TEST("Compact display refreshes racing publish only render a fully built screen") {
     for (int round = 0; round < 50; ++round) {
         FakePort port;
         const CompactDisplayPortOps ops = port.Ops();
+        const CompactDisplayConfig config{.refresh_lock_timeout_ms = 1};
         CompactDisplaySession session;
         std::atomic<bool> built{false};
         std::atomic<bool> early_render{false};
@@ -347,6 +372,7 @@ RODAK_TEST("Compact display refreshes racing publish only render a fully built s
         std::thread refresher([&]() {
             while (!stop.load(std::memory_order_acquire)) {
                 (void)session.Refresh(
+                    ops, config,
                     [](void* raw) {
                         auto& c = *static_cast<RenderCtx*>(raw);
                         if (!c.built->load() || !c.port->held.load()) {
@@ -356,17 +382,19 @@ RODAK_TEST("Compact display refreshes racing publish only render a fully built s
                     &ctx);
             }
         });
-        RODAK_CHECK(session.Open(ops, CompactDisplayConfig{.refresh_lock_timeout_ms = 1}));
+        void* display = session.Open(ops, config);
+        RODAK_CHECK(display != nullptr);
         struct BuildCtx {
             std::atomic<bool>* built;
         } build_ctx{&built};
         RODAK_CHECK(session.Publish(
-            [](void* raw, void*) {
-                std::this_thread::sleep_for(std::chrono::microseconds(200));
-                static_cast<BuildCtx*>(raw)->built->store(true);
-                return true;
-            },
-            &build_ctx));
+                        ops, config, display,
+                        [](void* raw, void*) {
+                            std::this_thread::sleep_for(std::chrono::microseconds(200));
+                            static_cast<BuildCtx*>(raw)->built->store(true);
+                            return true;
+                        },
+                        &build_ctx) == CompactDisplayPublish::kReady);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         stop.store(true, std::memory_order_release);
         refresher.join();

@@ -20,10 +20,13 @@ public:
         static_cast<EnvDisplayUiController*>(ctx)->OnTick(now_us);
     }
 
+    CompactDisplayState display_state() const { return session_.state(); }
+
 private:
+    // Ordered so the static controller packs into 12 B on 32-bit targets.
     EnvDisplayAppState& app_state_;
-    CompactDisplaySession session_;
     uint32_t last_rendered_revision_ = 0;
+    CompactDisplaySession session_;
     uint8_t applied_backlight_percent_ = 0;
 };
 
