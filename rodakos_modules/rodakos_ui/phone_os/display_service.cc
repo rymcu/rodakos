@@ -179,17 +179,24 @@ bool HasRgb565Frame(const DisplayFrame& frame) {
             metrics->heap[3] = ReadEncoderHeap();
         }
     };
-    // esp_new_jpeg 的 320x240 RGB888 示例使用 100 KiB 输出缓冲。屏幕帧实测约
-    // 6-13 KiB，固定上限避免在 PNG 常驻时再申请一份 225 KiB 原始帧大小缓冲。
-    HeapBuffer encoded(AllocAligned(kJpegOutputCapacity));
-    if (!encoded) {
+    // esp_new_jpeg 的 320x240 RGB888 示例使用 100 KiB 输出缓冲。持有 gate permit 时复用
+    // 共享 PSRAM 输出缓冲，避免 5 Hz 反复申请释放 100 KiB 造成碎片并与相机拍照竞争。
+    HeapBuffer local_encoded;
+    uint8_t* encoded = nullptr;
+    if (jpeg_encode_gate_ != nullptr && jpeg_encode_gate_->IsHeldByCurrentTask()) {
+        encoded = jpeg_encode_gate_->AcquireOutputBufferForCurrentOwner(kJpegOutputCapacity);
+    } else {
+        local_encoded.reset(AllocAligned(kJpegOutputCapacity));
+        encoded = local_encoded.get();
+    }
+    if (encoded == nullptr) {
         close_encoder();
         return false;
     }
     int output_size = 0;
     const int64_t process_started_us = esp_timer_get_time();
     const auto ret = jpeg_enc_process(encoder, input, static_cast<int>(input_size),
-                                      encoded.get(), static_cast<int>(kJpegOutputCapacity), &output_size);
+                                      encoded, static_cast<int>(kJpegOutputCapacity), &output_size);
     if (metrics != nullptr) metrics->process_us = esp_timer_get_time() - process_started_us;
     if (metrics != nullptr) metrics->heap[2] = ReadEncoderHeap();
     close_encoder();
@@ -198,7 +205,7 @@ bool HasRgb565Frame(const DisplayFrame& frame) {
         return false;
     }
     // 传输队列只保留实际 JPEG 字节，不持有 100 KiB 编码缓冲。
-    std::vector<uint8_t> compact(encoded.get(), encoded.get() + output_size);
+    std::vector<uint8_t> compact(encoded, encoded + output_size);
     if (metrics != nullptr) metrics->output_size = compact.size();
     jpeg = std::move(compact);
     return true;

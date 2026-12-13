@@ -65,8 +65,10 @@ void CheckConfig(const host::OpenAttempt& attempt) {
     RODAK_CHECK_EQ(attempt.config.extra_size, sizeof(esp_peer_default_cfg_t));
     RODAK_CHECK_EQ(attempt.defaults.max_candidates, 32u);
     RODAK_CHECK_EQ(attempt.defaults.agent_recv_timeout, 50u);
-    RODAK_CHECK_EQ(attempt.defaults.data_ch_cfg.send_cache_size, 400u * 1024u);
-    RODAK_CHECK_EQ(attempt.defaults.data_ch_cfg.recv_cache_size, 400u * 1024u);
+    RODAK_CHECK_EQ(attempt.defaults.data_ch_cfg.send_cache_size,
+                   rodakos::kWebRtcDataChannelSendCacheBytes);
+    RODAK_CHECK_EQ(attempt.defaults.data_ch_cfg.recv_cache_size,
+                   rodakos::kWebRtcDataChannelRecvCacheBytes);
     RODAK_CHECK_FALSE(attempt.defaults.ipv6_support);
     RODAK_CHECK_FALSE(attempt.defaults.tcp_support);
     RODAK_CHECK_FALSE(attempt.defaults.insecure_skip_turn_cert_verify);
