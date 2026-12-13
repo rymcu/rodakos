@@ -12,8 +12,6 @@ struct Fixture {
     Fixture() { host::Reset(); }
     ~Fixture() {
         host::ReleaseLog();
-        host::ReleaseReceive();
-        host::ReleaseAfterReceive();
         host::ReleaseCallback();
         host::ReleaseFinalUnlock();
         host::ReleaseCaptureStart();
@@ -22,6 +20,18 @@ struct Fixture {
         host::ReleaseGpioEnable();
         host::ReleaseWorkerGpioDisable();
         host::ReleaseOwnerGpioDisable();
+        // Mark the controller stopped before unblocking xQueueReceive so an assertion-unwind
+        // cannot wake dvp_task into processing stale events with unregistered callbacks.
+        if (controller) {
+            auto* ctlr = static_cast<dvp_cam_ctlr_t*>(controller);
+            worker_lock(&ctlr->spinlock);
+            ctlr->teardown_started = true;
+            ctlr->stream_stop_requested = true;
+            ctlr->dvp_fsm = DVP_CAM_FSM_INIT;
+            worker_unlock(&ctlr->spinlock);
+        }
+        host::ReleaseReceive();
+        host::ReleaseAfterReceive();
         if (controller) worker_delete(controller);
         host::Join();
         host::Reset();
