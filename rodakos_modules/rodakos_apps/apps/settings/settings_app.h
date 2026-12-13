@@ -1,11 +1,14 @@
 #pragma once
 
+#include "apps/app_features.h"
 #include "phone_os/phone_app.h"
 #include "phone_os/server_trust.h"
 #include "phone_ui/soft_keyboard.h"
 #include "rodakos_adapters/wifi_adapter.h"
 #include "rodakos_adapters/wifi_config.h"
+#if RODAKOS_SETTINGS_WEB_FILES
 #include "apps/settings/settings_web_files_page.h"
+#endif
 #include "apps/settings/device_cloud_page_model.h"
 #include <lvgl.h>
 #include <atomic>
@@ -54,7 +57,9 @@ enum class SettingsPage {
     kSystemShell, // 系统壳页面
     kButtons,     // 按键绑定页面
     kDeviceCloud, // 设备云配置页面
+#if RODAKOS_SETTINGS_WEB_FILES
     kWebFiles,    // Web 文件管理页面
+#endif
 };
 
 class SettingsApp final : public PhoneApp {
@@ -74,8 +79,10 @@ public:
                                      uint32_t generation);
     void ReloadUiForTheme();
     void OnCloudSummaryReady(SettingsCloudSummary summary);
+#if RODAKOS_SETTINGS_USB_DISK
     // Ignored unless `generation` is the probe the open USB disk dialog is waiting for.
     void OnUsbDiskSdProbed(uint32_t generation, bool ready);
+#endif
     // Runs on the LVGL thread when the IO10 hold confirmation is accepted.
     void StartFactoryReset();
     void OnWiFiScanAsyncComplete(const std::vector<WiFiScanResult>& results);
@@ -90,7 +97,9 @@ private:
     void ResetUiPointers();
     void ShowPage(SettingsPage page);
     void CreateMainPage();
+#if RODAKOS_SETTINGS_VOICE_LIGHT
     void CreateVoiceStatusLightRows(lv_obj_t* list, rodakos::VoiceStatusLightService& light);
+#endif
     // Refreshes the row-end values; NVS-backed values are read off the LVGL thread.
     void UpdateMainPageStatus();
     void PaintCloudSummary();
@@ -123,6 +132,7 @@ private:
     void ShowLanOnboarding();
     void CloseLanOnboarding();
     void UpdateLanOnboarding();
+#if RODAKOS_SETTINGS_SETUP_QR
     void ShowSetupQr();
     void CloseSetupQr();
     // Cancels the scan and frees the overlay without touching other pages (used by DestroyUi).
@@ -134,11 +144,14 @@ private:
     void UpdateSetupQr();
     void UpdateSetupQrWifiResult();
     void RetrySetupQrWifi();
+#endif
+#if RODAKOS_SETTINGS_USB_DISK
     void ShowUsbDiskDialog();
     void CloseUsbDiskDialog();
     void ShowUsbDiskSdState(bool ready);
     void EnterUsbDiskMode();
     void ShowUsbDiskEnablePage();
+#endif
     void ShowFactoryResetDialog();
     void CloseFactoryResetDialog();
     void ShowFactoryResetHoldPage();
@@ -183,15 +196,20 @@ private:
     lv_obj_t* brightness_slider_ = nullptr;
     // The Control Center changes the backlight without pausing Settings; this keeps the slider in step.
     lv_timer_t* brightness_sync_timer_ = nullptr;
+#if RODAKOS_SETTINGS_VOICE_LIGHT
     lv_obj_t* voice_light_switch_ = nullptr;
     lv_obj_t* voice_light_slider_ = nullptr;
     lv_obj_t* voice_light_level_label_ = nullptr;
+#endif
     lv_obj_t* home_wifi_value_ = nullptr;
     lv_obj_t* home_cloud_value_ = nullptr;
     lv_obj_t* home_time_zone_value_ = nullptr;
+#if RODAKOS_SETTINGS_WEB_FILES
     lv_obj_t* home_web_files_value_ = nullptr;
+#endif
     SettingsCloudSummary home_cloud_summary_ = SettingsCloudSummary::kUnknown;
     std::string home_time_zone_label_;
+#if RODAKOS_SETTINGS_USB_DISK
     lv_obj_t* usb_disk_dialog_ = nullptr;
     lv_obj_t* usb_disk_hint_page_ = nullptr;
     lv_obj_t* usb_disk_sd_label_ = nullptr;
@@ -199,6 +217,7 @@ private:
     bool usb_disk_sd_ready_ = false;
     // Probe generation the open dialog waits for; 0 once answered or when no dialog is open.
     uint32_t usb_disk_probe_generation_ = 0;
+#endif
     lv_obj_t* factory_reset_dialog_ = nullptr;
     lv_obj_t* factory_reset_hold_page_ = nullptr;
     lv_timer_t* factory_reset_hold_timer_ = nullptr;
@@ -278,6 +297,7 @@ private:
     bool lan_onboarding_locked_ = false;
     std::vector<rodakos::DiscoveredRodakServer> lan_onboarding_servers_;
 
+#if RODAKOS_SETTINGS_SETUP_QR
     // 扫码配网全屏页
     lv_obj_t* setup_qr_overlay_ = nullptr;
     lv_obj_t* setup_qr_body_ = nullptr;
@@ -293,9 +313,12 @@ private:
     lv_image_dsc_t setup_qr_preview_dsc_ = {};
     std::vector<uint8_t> setup_qr_preview_pixels_;
     uint32_t setup_qr_preview_sequence_ = 0;
+#endif
 
+#if RODAKOS_SETTINGS_WEB_FILES
     // Web 上传页面控件
     SettingsWebFilesPage web_files_page_;
+#endif
 
     // WiFi 页面控件
     lv_obj_t* wifi_body_ = nullptr;

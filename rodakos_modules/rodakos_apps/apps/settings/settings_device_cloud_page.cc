@@ -8,7 +8,9 @@
 #include "phone_os/lan_onboarding_service.h"
 #include "phone_os/phone_app_context.h"
 #include "phone_os/phone_services.h"
+#if RODAKOS_SETTINGS_SETUP_QR
 #include "phone_os/setup_qr_scan_service.h"
+#endif
 #include "phone_ui/phone_fonts.h"
 #include "phone_ui/phone_ui.h"
 
@@ -375,7 +377,12 @@ void SettingsApp::ShowDeviceCloudDetails(bool show) {
 
 void SettingsApp::RunDeviceCloudAction(DeviceCloudAction action) {
     switch (action) {
+#if RODAKOS_SETTINGS_SETUP_QR
         case DeviceCloudAction::kScanQr: ShowSetupQr(); break;
+#else
+        // Never resolved: qr_available stays false without the camera module.
+        case DeviceCloudAction::kScanQr: break;
+#endif
         case DeviceCloudAction::kLanOnboarding: ShowLanOnboarding(); break;
         case DeviceCloudAction::kManualPairing:
         case DeviceCloudAction::kCheckPairing:
@@ -426,9 +433,13 @@ void SettingsApp::UpdateDeviceCloudPage() {
     in.diagnostic_needs_attention = diagnostic != rodakos::CloudDiagnosticCode::kReady &&
                                     diagnostic != rodakos::CloudDiagnosticCode::kRefreshing &&
                                     diagnostic != rodakos::CloudDiagnosticCode::kUnconfigured;
+#if RODAKOS_SETTINGS_SETUP_QR
     auto* scan = context_->services().setup_qr_scan();
     in.qr_available = scan != nullptr && scan->Available() && config.server_trust.empty() &&
                       !config.server_trust_pending;
+#else
+    in.qr_available = false;
+#endif
     auto* onboarding = context_->services().lan_onboarding();
     in.lan_available = onboarding != nullptr && onboarding->Available();
     const DeviceCloudPageLayout layout = ResolveDeviceCloudPage(in);
@@ -448,9 +459,13 @@ void SettingsApp::UpdateDeviceCloudPage() {
                 ? "设备已有服务地址。点「按已有地址连接」，再在服务端输入屏幕上的配对码。"
                 : "把设备接入 Rodak 或兼容服务，就能在电脑或手机上管理它。";
             if (layout.primary != DeviceCloudAction::kManualPairing) {
+#if RODAKOS_SETTINGS_SETUP_QR
                 summary = in.lan_available
                     ? "扫码：用控制台生成的配网二维码\n局域网：电脑上运行 Rodak"
                     : "扫码：用控制台生成的配网二维码";
+#else
+                summary = "局域网：电脑上运行 Rodak";
+#endif
             }
             break;
         case DeviceCloudPageState::kPairing:
