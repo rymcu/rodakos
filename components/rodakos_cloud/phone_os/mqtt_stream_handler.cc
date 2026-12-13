@@ -230,7 +230,6 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
     const bool exact_stop = request.exact_stop;
     const std::string& session_id = request.session_id;
     const std::string& stop_start_command = request.stop_start_command;
-    const std::string prefix = display ? "display" : "camera";
     bool admitted = false;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -240,7 +239,7 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
     if (!admitted) {
         error_code = "command_scope_expired";
     } else if (display ? !display_peer_ : !camera_peer_) {
-        error_code = prefix + "_stream_unavailable";
+        error_code = (display ? "display_stream_unavailable" : "camera_stream_unavailable");
     } else if (!cJSON_IsObject(json)) {
         error_code = "invalid_payload";
     } else if (!HasUniqueMqttJsonKeys(json) || HasCommandJsonNul(payload)) {
@@ -260,7 +259,7 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
         static_cast<void>(command_no);
         static_cast<void>(result);
         static_cast<void>(completion_scope);
-        error_code = prefix + "_stream_unavailable";
+        error_code = (display ? "display_stream_unavailable" : "camera_stream_unavailable");
 #endif
     }
     // A disconnect or terminal callback may have invalidated an admitted

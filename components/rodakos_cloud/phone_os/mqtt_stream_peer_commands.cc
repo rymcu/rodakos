@@ -119,8 +119,7 @@ bool MqttStreamHandler::ExecutePeerCommand(const Request& request, const std::st
     const bool exact_stop = request.exact_stop;
     const std::string& session_id = request.session_id;
     const std::string& stop_start_command = request.stop_start_command;
-    const std::string prefix = display ? "display" : "camera";
-    if (command == prefix + ".stream.start") {
+    if (command == (display ? "display.stream.start" : "camera.stream.start")) {
         StreamLeasePtr lease;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -128,7 +127,7 @@ bool MqttStreamHandler::ExecutePeerCommand(const Request& request, const std::st
                 !transport_.IsEffectAuthorityActiveLocked()) {
                 error_code = "command_scope_expired";
             } else if (camera_lease_ != nullptr || display_lease_ != nullptr) {
-                error_code = prefix + "_stream_busy";
+                error_code = (display ? "display_stream_busy" : "camera_stream_busy");
             } else if (next_stream_instance_nonce_ == std::numeric_limits<uint64_t>::max()) {
                 error_code = "stream_instance_capacity_exceeded";
             } else {
@@ -234,7 +233,7 @@ bool MqttStreamHandler::ExecutePeerCommand(const Request& request, const std::st
                 } else {
                     lease->Revoke();
                     stream_cleanup_pending_ = true;
-                    error_code = peer_started ? "command_scope_expired" : prefix + "_stream_start_failed";
+                    error_code = peer_started ? "command_scope_expired" : (display ? "display_stream_start_failed" : "camera_stream_start_failed");
                 }
             }
             if (success) {
@@ -243,7 +242,7 @@ bool MqttStreamHandler::ExecutePeerCommand(const Request& request, const std::st
                 cJSON_AddStringToObject(result, "transport", "webrtc-datachannel");
             }
         }
-    } else if (command == prefix + ".stream.stop") {
+    } else if (command == (display ? "display.stream.stop" : "camera.stream.stop")) {
         StreamLeasePtr lease;
         StreamLeasePtr closed;
         {
@@ -261,7 +260,7 @@ bool MqttStreamHandler::ExecutePeerCommand(const Request& request, const std::st
             } else if (exact_stop && (closed = FindClosedStreamLocked(display, session_id, stop_start_command))) {
                 success = true;
             } else {
-                error_code = prefix + "_stream_not_found";
+                error_code = (display ? "display_stream_not_found" : "camera_stream_not_found");
             }
         }
         if (lease != nullptr) {
@@ -308,14 +307,14 @@ bool MqttStreamHandler::ExecutePeerCommand(const Request& request, const std::st
                                IsStreamPublicationCurrentLocked(current, false, display)) {
                         lease = current;
                     } else {
-                        error_code = prefix + "_stream_not_found";
+                        error_code = (display ? "display_stream_not_found" : "camera_stream_not_found");
                     }
                 }
                 if (lease != nullptr) {
                     success = display ? display_peer_.HandleRemoteMessage(message_type, decoded)
                                       : camera_peer_.HandleRemoteMessage(message_type, decoded);
                     if (success) cJSON_AddStringToObject(result, "sessionId", session_id.c_str());
-                    else error_code = prefix + "_signal_rejected";
+                    else error_code = (display ? "display_signal_rejected" : "camera_signal_rejected");
                 }
             }
         }
