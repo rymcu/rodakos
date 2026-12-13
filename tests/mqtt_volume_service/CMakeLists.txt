@@ -85,6 +85,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(${_mv_host} PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 endforeach()
+# rodakos_cloud defines this exactly when it registers the peer unit.
+target_compile_definitions(mqtt_volume_host PRIVATE RODAKOS_CLOUD_STREAM_PEERS=1)
 # The pure-value collaborators must stay C++17 and need no SDK fakes.
 add_executable(rodakos_mqtt_outbound_backoff_unit_tests
     mqtt_outbound_backoff_unit_test.cc "${APP_MODEL}/test_main.cc")

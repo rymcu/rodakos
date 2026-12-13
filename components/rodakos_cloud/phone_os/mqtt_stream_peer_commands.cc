@@ -98,12 +98,10 @@ std::vector<uint8_t> DecodeBase64(const char* data) {
 
 void MqttStreamHandler::SetCameraPeer(MqttCameraStreamPeerBinding peer) {
     camera_peer_ = peer;
-    peer_command_ = &MqttStreamHandler::ExecutePeerCommand;
 }
 
 void MqttStreamHandler::SetDisplayPeer(MqttDisplayStreamPeerBinding peer) {
     display_peer_ = peer;
-    peer_command_ = &MqttStreamHandler::ExecutePeerCommand;
 }
 
 void MqttStreamHandler::SetDisplayControlCallback(DisplayControlCallback callback) {

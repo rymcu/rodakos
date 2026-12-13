@@ -127,14 +127,9 @@ public:
     bool TakeControlGateTimingLocked(ControlGateTiming& timing);
 
 private:
-    using PeerCommand = bool (MqttStreamHandler::*)(
-        const Request& request, const std::string& command, const std::string& command_no,
-        const std::string& payload, const cJSON* json, const MqttCommandContext& context,
-        cJSON* result, std::string& error_code,
-        MqttCommandLedger::CompletionScope& completion_scope);
-
     // The rest of an admitted command once its scope is current and its peer is bound. Defined
-    // with the peer setters, which are its only binders, so this file never links it.
+    // with the peer setters; Execute() calls it only when rodakos_cloud defines
+    // RODAKOS_CLOUD_STREAM_PEERS for the same recipes, so the class layout never depends on it.
     bool ExecutePeerCommand(const Request& request, const std::string& command,
                             const std::string& command_no, const std::string& payload,
                             const cJSON* json, const MqttCommandContext& context, cJSON* result,
@@ -150,8 +145,6 @@ private:
     MqttCameraStreamPeerBinding camera_peer_;
     MqttDisplayStreamPeerBinding display_peer_;
     DisplayControlCallback display_control_callback_;
-    // Written with the bindings before Start(), and read the same way.
-    PeerCommand peer_command_ = nullptr;
     // Only command/worker callers enter this lock. SDK and peer callbacks
     // revoke leases under the MQTT state lock without waiting for resource teardown.
     std::mutex stream_operation_mutex_;

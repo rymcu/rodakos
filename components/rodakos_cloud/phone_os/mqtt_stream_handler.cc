@@ -250,11 +250,18 @@ bool MqttStreamHandler::Execute(const Request& request, const std::string& comma
     } else if (exact_stop && (stop_start_command.empty() ||
                stop_start_command.size() > MqttCommandLedger::kMaxCommandNoBytes)) {
         error_code = "invalid_start_command_no";
-    } else if (peer_command_ == nullptr) {
-        error_code = prefix + "_stream_unavailable";
     } else {
-        success = (this->*peer_command_)(request, command, command_no, payload, json, context,
-                                         result, error_code, completion_scope);
+#if defined(RODAKOS_CLOUD_STREAM_PEERS)
+        success = ExecutePeerCommand(request, command, command_no, payload, json, context,
+                                     result, error_code, completion_scope);
+#else
+        // Unreachable: without the peer unit no peer can be bound, and the check above answers.
+        static_cast<void>(command);
+        static_cast<void>(command_no);
+        static_cast<void>(result);
+        static_cast<void>(completion_scope);
+        error_code = prefix + "_stream_unavailable";
+#endif
     }
     // A disconnect or terminal callback may have invalidated an admitted
     // operation. Finish its own peer before the next command can start one.

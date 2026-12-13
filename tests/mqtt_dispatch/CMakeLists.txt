@@ -57,6 +57,7 @@ target_include_directories(rodakos_mqtt_dispatch_tests BEFORE PRIVATE
     "${APP_MODEL}/fakes" "${APP_MODEL}" "${RODAK_THIRD_PARTY_CJSON_DIR}"
     ${_rodak_inc_MAIN} ${_rodak_inc_OTA_STATE})
 target_compile_features(rodakos_mqtt_dispatch_tests PRIVATE cxx_std_20)
+target_compile_definitions(rodakos_mqtt_dispatch_tests PRIVATE RODAKOS_CLOUD_STREAM_PEERS=1)
 target_link_libraries(rodakos_mqtt_dispatch_tests PRIVATE Threads::Threads ${MBEDCRYPTO_LIBRARY})
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(rodakos_mqtt_dispatch_tests PRIVATE -Wall -Wextra -Wpedantic)

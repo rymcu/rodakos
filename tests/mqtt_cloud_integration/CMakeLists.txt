@@ -71,7 +71,7 @@ target_include_directories(mqtt_cloud_integration_tests BEFORE PRIVATE
     "${RODAK_MQTT_SOURCE_ROOT}" ${_rodak_inc_MAIN})
 target_compile_features(mqtt_cloud_integration_tests PRIVATE cxx_std_20)
 target_compile_definitions(mqtt_cloud_integration_tests PRIVATE
-    RODAK_MQTT_REAL_CLOUD=1 TEST_CA_PATH="${TRUST}/test-ca.pem")
+    RODAK_MQTT_REAL_CLOUD=1 RODAKOS_CLOUD_STREAM_PEERS=1 TEST_CA_PATH="${TRUST}/test-ca.pem")
 target_compile_options(mqtt_cloud_integration_tests PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(mqtt_cloud_integration_tests PRIVATE
     Threads::Threads "${MBEDCRYPTO_LIBRARY}" "${MBEDX509_LIBRARY}")
