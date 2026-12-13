@@ -49,6 +49,18 @@ HEADLESS_BOARDS = {
 }
 
 ALL_BOARDS = ('rymcu_bigsmart', *HEADLESS_BOARDS.keys())
+# Components project() resolves for every RodakOS board, which the root post-project gate requires.
+ROOT_CORE_COMPONENTS = (
+    'rodakos_core', 'rodakos_cloud', 'rodak_ota_state', 'rodakos_hal_boards', 'esp_board_manager',
+    'gen_bmgr_codes', 'main',
+)
+
+
+def kconfgen_cmake(values):
+    """sdkconfig.cmake in kconfgen's write_cmake form: bool n is "", an invisible symbol is absent."""
+    lines = [f'set({name} "{value}")' for name, value in values.items()]
+    lines.append('set(CONFIGS_LIST ' + ';'.join(values) + ')')
+    return '\n'.join(lines) + '\n'
 
 
 def load_board_manager():
@@ -526,13 +538,21 @@ function(idf_build_get_property out_var prop)
         set(${out_var} "python3" PARENT_SCOPE)
     elseif(prop STREQUAL "BUILD_COMPONENTS")
         set(${out_var} "${FAKE_BUILD_COMPONENTS}" PARENT_SCOPE)
+    elseif(prop STREQUAL "SDKCONFIG_CMAKE")
+        set(${out_var} "${FAKE_SDKCONFIG_CMAKE}" PARENT_SCOPE)
     endif()
 endfunction()
 function(idf_component_get_property out_var comp prop)
-    set(${out_var} "${comp}_${prop}" PARENT_SCOPE)
+    if(comp STREQUAL "gen_bmgr_codes" AND prop STREQUAL "COMPONENT_DIR")
+        set(${out_var} "${PROJECT_ROOT}/components/gen_bmgr_codes" PARENT_SCOPE)
+    else()
+        set(${out_var} "${comp}_${prop}" PARENT_SCOPE)
+    endif()
 endfunction()
 function(target_compile_definitions target scope def)
     file(APPEND "${REPORT}" "compile_def|${target}|${def}\n")
+endfunction()
+function(target_compile_options)
 endfunction()
 ''',
             encoding='utf-8',
@@ -585,13 +605,17 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
         env = os.environ.copy()
         env['IDF_PATH'] = fake_idf.as_posix()
 
-        def run_case(build_components):
+        def run_case(build_components, sdkconfig):
+            sdkconfig_cmake = self.root / 'sdkconfig.cmake'
+            sdkconfig_cmake.write_text(kconfgen_cmake(sdkconfig), encoding='utf-8')
+            build_components = ';'.join((*ROOT_CORE_COMPONENTS, build_components))
             result = subprocess.run(
                 [
                     cmake,
                     f'-DPROJECT_ROOT={self.root.as_posix()}',
                     f'-DREPORT={report.as_posix()}',
                     f'-DFAKE_BUILD_COMPONENTS={build_components}',
+                    f'-DFAKE_SDKCONFIG_CMAKE={sdkconfig_cmake.as_posix()}',
                     '-P',
                     str(runner),
                 ],
@@ -607,12 +631,27 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
 
         # 1. Default (no rodakos_selected_board.cmake): BigSmart preserves all overlays. Every
         # optional-module component is in BUILD_COMPONENTS, so the Stage A gate must still see the
-        # full feature list after project() re-exports build properties as variables.
+        # full feature list after project() re-exports build properties as variables. This recipe
+        # reads the BigSmart battery ADC, so Board Manager first writes its real metadata.
+        self.generate(full_parse=True)
+        self.generator.write_board_metadata(
+            'rymcu_bigsmart',
+            self.generator.get_chip_name_from_board_path(str(self.board)),
+            str(self.generated / 'gen_board_metadata.yaml'),
+        )
+        (self.generated / '.rodakos_amend_hash').write_text('none\n', encoding='utf-8')
         bigsmart_lines = run_case(
             'espressif__mqtt;espressif__cjson;lvgl__lvgl;espressif__esp_lvgl_port;rodakos_ui;'
             'rodak_appearance;rodakos_fonts;espressif__esp-sr;rodakos_voice;espressif__esp_video;'
             'rodakos_camera;quirc;esp_peer;espressif__esp_libsrtp;rodakos_rtc;espressif__esp_tinyusb;'
-            'espressif__tinyusb;rodakos_usb_msc'
+            'espressif__tinyusb;rodakos_usb_msc;rodakos_storage;rodakos_jpeg_alloc;rodakos_audio;'
+            'rodakos_apps',
+            {
+                'CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT': 'y',
+                'CONFIG_RODAKOS_BATTERY_ADC': 'y',
+                'CONFIG_RODAKOS_UI_CJK_FONT': 'y',
+                'CONFIG_RODAKOS_WAKE_AEC': 'y',
+            },
         )
         self.assertIn(
             'build_prop|RODAKOS_FEATURES_CSV|'
@@ -640,7 +679,16 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
                 ')\n',
                 encoding='utf-8',
             )
-            with_ws = run_case('espressif__mqtt;espressif__cjson;espressif__esp_websocket_client')
+            headless_config = {
+                'CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT': '',
+                'CONFIG_RODAKOS_IOT_DRIVER_AHT20': 'y',
+                'CONFIG_RODAKOS_IOT_DRIVER_SHT3X': 'y',
+                'CONFIG_RODAKOS_IOT_DRIVER_RELAY': 'y',
+            }
+            with_ws = run_case(
+                'espressif__mqtt;espressif__cjson;espressif__esp_websocket_client;rodakos_iot_kit',
+                headless_config,
+            )
             self.assertEqual(
                 [line.split('|')[1] for line in with_ws if line.startswith('overlay|')],
                 ['mqtt_event_patch.cmake', 'websocket_redirect_patch.cmake', 'cjson_patch.cmake'],
@@ -653,7 +701,7 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
             self.assertIn('sdkconfig.defaults.headless', project_line)
             self.assertNotIn(f'{self.root.as_posix()}/sdkconfig.defaults;', project_line)
 
-            without_ws = run_case('espressif__mqtt;espressif__cjson')
+            without_ws = run_case('espressif__mqtt;espressif__cjson;rodakos_iot_kit', headless_config)
             self.assertEqual(
                 [line.split('|')[1] for line in without_ws if line.startswith('overlay|')],
                 ['mqtt_event_patch.cmake', 'cjson_patch.cmake'],
@@ -770,7 +818,9 @@ function(idf_build_get_property out_var prop)
     if(prop STREQUAL "PYTHON")
         set(${out_var} "python3" PARENT_SCOPE)
     elseif(prop STREQUAL "BUILD_COMPONENTS")
-        set(${out_var} "espressif__mqtt;espressif__cjson" PARENT_SCOPE)
+        set(${out_var} "${FAKE_BUILD_COMPONENTS}" PARENT_SCOPE)
+    elseif(prop STREQUAL "SDKCONFIG_CMAKE")
+        set(${out_var} "${FAKE_SDKCONFIG_CMAKE}" PARENT_SCOPE)
     endif()
 endfunction()
 function(idf_component_get_property out_var comp prop)
@@ -810,6 +860,16 @@ endfunction()
             encoding='utf-8',
         )
         report = self.root / 'isolated_report.txt'
+        sdkconfig_cmake = build_dir / 'config' / 'sdkconfig.cmake'
+        sdkconfig_cmake.parent.mkdir(parents=True)
+        sdkconfig_cmake.write_text(kconfgen_cmake({
+            'CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT': '',
+            'CONFIG_RODAKOS_IOT_DRIVER_AHT20': 'y',
+            'CONFIG_RODAKOS_IOT_DRIVER_SHT3X': 'y',
+            'CONFIG_RODAKOS_IOT_DRIVER_RELAY': 'y',
+        }), encoding='utf-8')
+        build_components = ';'.join(
+            (*ROOT_CORE_COMPONENTS, 'espressif__mqtt', 'espressif__cjson', 'rodakos_iot_kit'))
         env = os.environ.copy()
         env['IDF_PATH'] = fake_idf.as_posix()
         result = subprocess.run(
@@ -817,6 +877,8 @@ endfunction()
                 cmake,
                 f'-DPROJECT_ROOT={self.root.as_posix()}',
                 f'-DREPORT={report.as_posix()}',
+                f'-DFAKE_BUILD_COMPONENTS={build_components}',
+                f'-DFAKE_SDKCONFIG_CMAKE={sdkconfig_cmake.as_posix()}',
                 '-P',
                 str(runner),
             ],

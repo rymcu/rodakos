@@ -25,6 +25,7 @@ ENV_PRODUCT = ROOT / "products" / "env_display_node"
 FULL = ("storage", "usb_msc", "jpeg_alloc", "ui", "appearance", "motion", "audio", "voice",
         "camera", "rtc", "apps")
 EXPECTED_FORBIDDEN = {
+    "iot_kit": ("rodakos_iot_kit",),
     "ui": ("lvgl__lvgl", "espressif__esp_lvgl_port", "rodakos_ui", "rodak_appearance", "rodakos_fonts"),
     "appearance": ("rodak_appearance",),
     "jpeg_alloc": ("espressif__esp_new_jpeg", "rodakos_jpeg_alloc"),
@@ -36,6 +37,7 @@ EXPECTED_FORBIDDEN = {
 # A valid feature set lacking each key; dependants are dropped so only the forbidden
 # component, never the set itself, can make the gate fail.
 WITHOUT = {
+    "iot_kit": FULL,
     "ui": ("storage", "usb_msc", "jpeg_alloc", "audio", "voice", "camera", "rtc"),
     "appearance": tuple(f for f in FULL if f != "appearance"),
     "jpeg_alloc": ("storage", "usb_msc", "ui", "appearance", "motion", "audio", "voice", "camera", "apps"),
@@ -59,10 +61,14 @@ FEATURE_COMPONENTS = {
     "audio": ("rodakos_audio",),
     "apps": ("rodakos_apps",),
 }
-CORE_COMPONENTS = ("rodakos_core", "rodakos_cloud", "rodak_ota_state", "esp_board_manager",
-                   "espressif__mqtt", "espressif__cjson", "main")
+CORE_COMPONENTS = ("rodakos_core", "rodakos_cloud", "rodak_ota_state", "rodakos_hal_boards",
+                   "esp_board_manager", "gen_bmgr_codes", "espressif__mqtt", "espressif__cjson", "main")
 # Boards whose Board Manager declares the battery ADC peripherals.
 ADC_BOARDS = ("rymcu_bigsmart", "review_bigsmart_clone")
+# gen_board_metadata.yaml peripherals in Board Manager's form for the BigSmart battery ADC channels.
+BATTERY_METADATA = (
+    "\n  adc_battery_charge:\n    type: adc\n    role: oneshot\n    io:\n      channel_id: 3\n"
+    "\n  adc_battery_voltage:\n    type: adc\n    role: oneshot\n    io:\n      channel_id: 11\n")
 
 # rodakos_ui sources at the pre-split baseline; the BigSmart recipe must still compile them all.
 BASELINE_UI_SOURCES = {
@@ -133,7 +139,11 @@ function(idf_build_get_property out_var prop)
     endif()
 endfunction()
 function(idf_component_get_property out_var comp prop)
-    set(${out_var} "${comp}_${prop}" PARENT_SCOPE)
+    if(comp STREQUAL "gen_bmgr_codes" AND prop STREQUAL "COMPONENT_DIR")
+        set(${out_var} "${FAKE_BMGR_DIR}" PARENT_SCOPE)
+    else()
+        set(${out_var} "${comp}_${prop}" PARENT_SCOPE)
+    endif()
 endfunction()
 function(target_compile_definitions)
 endfunction()
@@ -248,10 +258,15 @@ class Harness:
             sdkconfig = resolved_sdkconfig(build_components, board, product_json)
         sdkconfig_cmake = self.work / "sdkconfig.cmake"
         sdkconfig_cmake.write_text(sdkconfig_cmake_text(sdkconfig), encoding="utf-8")
+        bmgr_dir = self.work / "gen_bmgr_codes"
+        bmgr_dir.mkdir(exist_ok=True)
+        (bmgr_dir / "gen_board_metadata.yaml").write_text(board_metadata(board, product_json), encoding="utf-8")
+        (bmgr_dir / ".rodakos_amend_hash").write_text("none\n", encoding="utf-8")
         definitions = {
             "PROJECT_ROOT": self.project.as_posix(), "REPORT": self.report.as_posix(),
             "FAKE_BUILD_COMPONENTS": ";".join(build_components),
             "FAKE_SDKCONFIG_CMAKE": sdkconfig_cmake.as_posix(),
+            "FAKE_BMGR_DIR": bmgr_dir.as_posix(),
         }
         if board is not None:
             definitions["RODAKOS_BOARD"] = board
@@ -286,6 +301,21 @@ def sdkconfig_cmake_text(values):
     lines = [f'set({name} "{value}")' for name, value in values.items()]
     lines.append(f'set(CONFIGS_LIST {";".join(values)})')
     return "\n".join(lines) + "\n"
+
+
+def board_metadata(board, product_json=None):
+    """gen_board_metadata.yaml as Board Manager generates it for the selected board."""
+    if product_json is not None:
+        board = json.loads(Path(product_json).read_text(encoding="utf-8"))["board"]
+    board = board or "rymcu_bigsmart"
+    chip = "esp32s3"
+    for board_json in (ROOT / "components" / "rodakos_hal_boards" / "boards").glob("*/*/board.json"):
+        data = json.loads(board_json.read_text(encoding="utf-8"))
+        if data["board"] == board:
+            chip = data["chip"]
+    text = (f"version: 1\nboard: {board}\nchip: {chip}\n\ndevices:\n  boot_button:\n    type: button\n"
+            "\nperipherals:\n  gpio_boot_button:\n    type: gpio\n    role: io\n")
+    return text + (BATTERY_METADATA if board in ADC_BOARDS else "")
 
 
 def resolved_sdkconfig(build_components, board, product_json=None):

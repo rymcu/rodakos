@@ -157,6 +157,23 @@ if(NOT DEFINED RODAKOS_FEATURES OR RODAKOS_FEATURES STREQUAL "")
     endif()
 endif()
 string(REPLACE "," ";" RODAKOS_FEATURES "${RODAKOS_FEATURES}")
+# tools/generate_product_compose.py derives the product's capabilities from the manifest
+# 'features', so an explicit list may only restate them; a different set would build a graph the
+# generated ComposeStandard does not describe.
+if(NOT rodak_selected_product_json STREQUAL "")
+    set(_rodak_override_sorted ${RODAKOS_FEATURES})
+    set(_rodak_manifest_sorted ${rodak_product_features})
+    list(SORT _rodak_override_sorted)
+    list(SORT _rodak_manifest_sorted)
+    if(NOT "${_rodak_override_sorted}" STREQUAL "${_rodak_manifest_sorted}")
+        string(REPLACE ";" "," _rodak_override_text "${RODAKOS_FEATURES}")
+        string(REPLACE ";" "," _rodak_manifest_text "${rodak_product_features}")
+        message(FATAL_ERROR
+            "RODAKOS_FEATURES '${_rodak_override_text}' conflicts with product '${RODAKOS_PRODUCT}' "
+            "features '${_rodak_manifest_text}'; edit product.json instead")
+    endif()
+    set(RODAKOS_FEATURES "${rodak_product_features}")
+endif()
 # 'appearance' and 'motion' split out of 'ui' after the BigSmart board.json recipe was written.
 # Only that exact default recipe keeps the former full 'ui' meaning; every other board, product
 # and explicit RODAKOS_FEATURES list is taken exactly as written.
@@ -317,6 +334,7 @@ idf_build_get_property(rodak_build_components BUILD_COMPONENTS)
 # Components within a rule are '|'-separated: a ';' would split the rule into separate list
 # items and leave every component after the first unchecked.
 set(_rodak_forbidden_when_disabled
+    "iot_kit:rodakos_iot_kit"
     "ui:lvgl__lvgl|espressif__esp_lvgl_port|rodakos_ui|rodak_appearance|rodakos_fonts"
     "appearance:rodak_appearance"
     "jpeg_alloc:espressif__esp_new_jpeg|rodakos_jpeg_alloc"
@@ -376,7 +394,7 @@ endif()
 
 # Every enabled Stage A feature must have resolved its own modules, besides the mandatory core.
 set(_rodak_required_when_enabled
-    ":rodakos_core|rodakos_cloud|rodak_ota_state|esp_board_manager|main"
+    ":rodakos_core|rodakos_cloud|rodak_ota_state|rodakos_hal_boards|esp_board_manager|main"
     "iot_kit:rodakos_iot_kit"
     "storage:rodakos_storage"
     "usb_msc:rodakos_usb_msc"
@@ -583,6 +601,103 @@ if("battery" IN_LIST rodak_claimed_capabilities AND NOT rodak_selected_product_j
     message(FATAL_ERROR
         "Post-project violation on ${rodak_gate_subject}: capability 'battery' has no provider "
         "on profile 'headless-aiot'")
+endif()
+# Without an injected provider, BatteryMonitor reads the oneshot ADC peripheral named
+# adc_battery_voltage (and adc_battery_charge when declared), so generic ADC support proves
+# nothing. The metadata Board Manager generated for the resolved gen_bmgr_codes, after
+# amendments, must describe this board and declare that peripheral.
+if("battery" IN_LIST rodak_claimed_capabilities)
+    if(NOT "gen_bmgr_codes" IN_LIST rodak_build_components)
+        message(FATAL_ERROR
+            "Post-project violation on ${rodak_gate_subject}: capability 'battery' needs the "
+            "generated Board Manager component 'gen_bmgr_codes' in BUILD_COMPONENTS")
+    endif()
+    idf_component_get_property(_rodak_bmgr_dir gen_bmgr_codes COMPONENT_DIR)
+    set(_rodak_bmgr_metadata "${_rodak_bmgr_dir}/gen_board_metadata.yaml")
+    if(NOT EXISTS "${_rodak_bmgr_metadata}")
+        message(FATAL_ERROR
+            "Post-project violation on ${rodak_gate_subject}: capability 'battery' needs the "
+            "generated Board Manager metadata, '${_rodak_bmgr_metadata}' does not exist")
+    endif()
+    # generate_board_config.ps1 records the amendment it generated with in .rodakos_amend_hash
+    # ('none' without one) and pins the same value as RODAKOS_AMEND_HASH. A product's own
+    # amend_dir, or its absence, must be what the metadata was generated from.
+    set(_rodak_expected_amend "")
+    if(NOT rodak_selected_product_json STREQUAL "")
+        string(JSON _rodak_pj_amend ERROR_VARIABLE _rodak_pj_amend_err GET "${_rodak_pj_text}" "amend_dir")
+        if(_rodak_pj_amend_err OR _rodak_pj_amend STREQUAL "")
+            set(_rodak_expected_amend "none")
+        elseif(NOT DEFINED RODAKOS_AMEND_HASH OR RODAKOS_AMEND_HASH STREQUAL ""
+                OR RODAKOS_AMEND_HASH STREQUAL "none")
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: capability 'battery' cannot tell "
+                "whether amendment '${_rodak_pj_amend}' generated the Board Manager metadata "
+                "(RODAKOS_AMEND_HASH='${RODAKOS_AMEND_HASH}')")
+        endif()
+    endif()
+    if(DEFINED RODAKOS_AMEND_HASH AND NOT RODAKOS_AMEND_HASH STREQUAL "")
+        if(NOT _rodak_expected_amend STREQUAL "" AND NOT _rodak_expected_amend STREQUAL RODAKOS_AMEND_HASH)
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: product declares no amend_dir but "
+                "RODAKOS_AMEND_HASH is '${RODAKOS_AMEND_HASH}'")
+        endif()
+        set(_rodak_expected_amend "${RODAKOS_AMEND_HASH}")
+    endif()
+    if(NOT _rodak_expected_amend STREQUAL "")
+        set(_rodak_bmgr_stamp "")
+        if(EXISTS "${_rodak_bmgr_dir}/.rodakos_amend_hash")
+            file(READ "${_rodak_bmgr_dir}/.rodakos_amend_hash" _rodak_bmgr_stamp)
+            string(STRIP "${_rodak_bmgr_stamp}" _rodak_bmgr_stamp)
+        endif()
+        if(NOT _rodak_bmgr_stamp STREQUAL _rodak_expected_amend)
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: Board Manager metadata was "
+                "generated with amendment '${_rodak_bmgr_stamp}', expected '${_rodak_expected_amend}'")
+        endif()
+    endif()
+    file(STRINGS "${_rodak_bmgr_metadata}" _rodak_bmgr_lines)
+    set(_rodak_bmgr_fields "")
+    set(_rodak_bmgr_section "")
+    set(_rodak_bmgr_entry "")
+    foreach(_line IN LISTS _rodak_bmgr_lines)
+        # Only plain words are recorded, so a value can never carry a ';' into the field list.
+        if(_line MATCHES "^([a-z_]+):[ ]*([A-Za-z0-9_]*)[ ]*$")
+            set(_rodak_bmgr_section "${CMAKE_MATCH_1}")
+            set(_rodak_bmgr_entry "")
+            if(NOT CMAKE_MATCH_2 STREQUAL "")
+                list(APPEND _rodak_bmgr_fields "${CMAKE_MATCH_1}=${CMAKE_MATCH_2}")
+            endif()
+        elseif(_line MATCHES "^[^ ]")
+            set(_rodak_bmgr_section "")
+            set(_rodak_bmgr_entry "")
+        elseif(_rodak_bmgr_section STREQUAL "peripherals" AND _line MATCHES "^  ([A-Za-z0-9_]+):[ ]*$")
+            set(_rodak_bmgr_entry "${CMAKE_MATCH_1}")
+            list(APPEND _rodak_bmgr_fields "periph=${_rodak_bmgr_entry}")
+        elseif(_line MATCHES "^  [^ ]")
+            set(_rodak_bmgr_entry "")
+        elseif(NOT _rodak_bmgr_entry STREQUAL "" AND _line MATCHES "^    (type|role): ([A-Za-z0-9_-]+)[ ]*$")
+            list(APPEND _rodak_bmgr_fields "${_rodak_bmgr_entry}.${CMAKE_MATCH_1}=${CMAKE_MATCH_2}")
+        endif()
+    endforeach()
+    foreach(_expected IN ITEMS "version=1" "board=${RODAKOS_BOARD}" "chip=${rodak_selected_target}")
+        if(NOT _expected IN_LIST _rodak_bmgr_fields)
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: Board Manager metadata "
+                "'${_rodak_bmgr_metadata}' does not declare '${_expected}'")
+        endif()
+    endforeach()
+    foreach(_periph IN ITEMS adc_battery_voltage adc_battery_charge)
+        if(_periph STREQUAL "adc_battery_charge" AND NOT "periph=${_periph}" IN_LIST _rodak_bmgr_fields)
+            continue()
+        endif()
+        foreach(_expected IN ITEMS "periph=${_periph}" "${_periph}.type=adc" "${_periph}.role=oneshot")
+            if(NOT _expected IN_LIST _rodak_bmgr_fields)
+                message(FATAL_ERROR
+                    "Post-project violation on ${rodak_gate_subject}: capability 'battery' needs "
+                    "Board Manager peripheral '${_periph}' as a oneshot ADC, metadata lacks '${_expected}'")
+            endif()
+        endforeach()
+    endforeach()
 endif()
 
 if("espressif__esp-dsp" IN_LIST rodak_build_components)

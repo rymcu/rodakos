@@ -1,18 +1,26 @@
 """Drive the root CMakeLists.txt post-project consistency gate in CMake script mode.
 
 The unmodified root file runs against a stand-in project.cmake that hands back an exact
-BUILD_COMPONENTS list and an SDKCONFIG_CMAKE written in kconfgen's write_cmake form (bool n is
-"", a symbol whose dependencies are unmet is not written). Every case therefore checks what the
-gate reads after project(), not the features asked for or a Kconfig default.
+BUILD_COMPONENTS list, an SDKCONFIG_CMAKE written in kconfgen's write_cmake form (bool n is
+"", a symbol whose dependencies are unmet is not written) and a gen_bmgr_codes COMPONENT_DIR
+holding gen_board_metadata.yaml in the form Board Manager's BoardMetadataGenerator writes. Every
+case therefore checks what the gate reads after project(), not the features asked for or a
+Kconfig default. When PyYAML is importable, the Board Manager and product generators themselves
+also produce the inputs for the review cases.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
+import importlib
+import io
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,9 +30,10 @@ CMAKE = shutil.which("cmake") or "cmake"
 BOARDS = ROOT / "components" / "rodakos_hal_boards" / "boards"
 ENV_PRODUCT = ROOT / "products" / "env_display_node"
 PSRAM_PRODUCT = ROOT / "products" / "esp32s3_devkitc_psram_node"
+BMGR_ROOT = ROOT / "components" / "esp_board_manager"
 
 CORE = ("rodakos_core", "rodakos_cloud", "rodak_ota_state", "rodakos_hal_boards", "esp_board_manager",
-        "espressif__mqtt", "espressif__cjson", "esp_adc", "main")
+        "gen_bmgr_codes", "espressif__mqtt", "espressif__cjson", "esp_adc", "main")
 FEATURE_COMPONENTS = {
     "iot_kit": ("rodakos_iot_kit",),
     "storage": ("rodakos_storage",),
@@ -41,7 +50,7 @@ FEATURE_COMPONENTS = {
 }
 # The components the gate requires for each feature; a subset of what the feature resolves.
 REQUIRED = {
-    "": ("rodakos_core", "rodakos_cloud", "rodak_ota_state", "esp_board_manager", "main"),
+    "": ("rodakos_core", "rodakos_cloud", "rodak_ota_state", "rodakos_hal_boards", "esp_board_manager", "main"),
     "iot_kit": ("rodakos_iot_kit",),
     "storage": ("rodakos_storage",),
     "usb_msc": ("rodakos_usb_msc",),
@@ -58,6 +67,12 @@ REQUIRED = {
 BIGSMART_FULL = ("storage", "usb_msc", "jpeg_alloc", "ui", "appearance", "motion", "audio", "voice",
                  "camera", "rtc", "apps")
 HEADLESS_BOARDS = ("rymcu_esp32_devkitc", "rymcu_esp32c3_devkitm_1", "rymcu_esp32s3_devkitc_1")
+BOARD_CHIPS = {json.loads(path.read_text(encoding="utf-8"))["board"]:
+               json.loads(path.read_text(encoding="utf-8"))["chip"] for path in BOARDS.glob("*/*/board.json")}
+# BigSmart's board_peripherals.yaml battery ADC channels, as Board Manager metadata lists them.
+BATTERY_PERIPHERALS = (("adc_battery_charge", "adc", "oneshot"), ("adc_battery_voltage", "adc", "oneshot"))
+GENERIC_ADC = (("adc_light_sensor", "adc", "oneshot"),)
+DEFAULT = object()
 
 FAKE_PROJECT = r'''
 set(PROJECT_DIR "${CMAKE_CURRENT_LIST_DIR}")
@@ -75,7 +90,11 @@ function(idf_build_get_property out_var prop)
     endif()
 endfunction()
 function(idf_component_get_property out_var comp prop)
-    set(${out_var} "${comp}_${prop}" PARENT_SCOPE)
+    if(comp STREQUAL "gen_bmgr_codes" AND prop STREQUAL "COMPONENT_DIR")
+        set(${out_var} "${FAKE_BMGR_DIR}" PARENT_SCOPE)
+    else()
+        set(${out_var} "${comp}_${prop}" PARENT_SCOPE)
+    endif()
 endfunction()
 function(target_compile_definitions)
 endfunction()
@@ -132,6 +151,59 @@ def flat(text):
     return " ".join(text.split())
 
 
+def metadata_text(board, peripherals=(), *, chip=None, version="1"):
+    """gen_board_metadata.yaml as BoardMetadataGenerator writes it: devices first, then each
+    peripheral with its type, role and io."""
+    lines = [f"version: {version}", f"board: {board}", f"chip: {chip or BOARD_CHIPS[board]}", "",
+             "devices:", "  boot_button:", "    type: button", "    sub_type: gpio", "    peripherals:",
+             "    - gpio_boot_button", "", "peripherals:", "  gpio_boot_button:", "    type: gpio",
+             "    role: io", "    io:", "      pin: 0"]
+    for channel, (name, kind, role) in enumerate(peripherals):
+        lines += ["", f"  {name}:", f"    type: {kind}", f"    role: {role}", "    io:",
+                  f"      channel_id: {channel + 3}"]
+    return "\n".join(lines) + "\n"
+
+
+def board_metadata(board):
+    return metadata_text(board, BATTERY_PERIPHERALS if board == "rymcu_bigsmart" else ())
+
+
+def load_generators():
+    """The Board Manager metadata generator and the product compose loader, unmodified."""
+    try:
+        importlib.import_module("yaml")
+    except ImportError:
+        return None
+    for path in (BMGR_ROOT, ROOT / "tools"):
+        if str(path) not in sys.path:
+            sys.path.insert(0, str(path))
+    bmgr = importlib.import_module("gen_bmgr_config_codes")
+    compose = importlib.import_module("generate_product_compose")
+    return bmgr.BoardConfigGenerator, compose.load_and_validate_product
+
+
+def generate_board_metadata(board, amend_dir=None):
+    """Run Board Manager's own peripheral/device parsing and metadata writer for a board and an
+    optional amendment, as `idf.py bmgr -b <board> [-a <amend>]` does before writing the file."""
+    generator_class, _ = load_generators()
+    board_dir = next(BOARDS.glob(f"*/{board}"))
+    with tempfile.TemporaryDirectory(prefix="rodak-bmgr-meta-") as work, \
+            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        logging.disable(logging.CRITICAL)
+        try:
+            generator = generator_class(BMGR_ROOT, project_dir=work,
+                                        amend_dir=str(amend_dir) if amend_dir else None)
+            if not generator.resolve_amend_path(str(board_dir)):
+                raise AssertionError(f"Board Manager rejected amendment {amend_dir}")
+            peripherals, names, _ = generator.process_peripherals(str(board_dir / "board_peripherals.yaml"))
+            generator.process_devices(str(board_dir / "board_devices.yaml"), peripherals, names)
+            output = Path(work) / "gen_board_metadata.yaml"
+            generator.write_board_metadata(board, BOARD_CHIPS[board], str(output))
+            return output.read_text(encoding="utf-8")
+        finally:
+            logging.disable(logging.NOTSET)
+
+
 class Harness:
     def __init__(self, work: Path, root_cmake: Path):
         self.work = work
@@ -178,16 +250,32 @@ class Harness:
         return path, manifest
 
     def run(self, *, components, config, board=None, features=None, product=None,
-            sdkconfig_text=None, sdkconfig_path=None):
+            sdkconfig_text=None, sdkconfig_path=None, metadata=DEFAULT, amend_stamp="none", amend_hash=None):
+        """metadata is the generated gen_board_metadata.yaml text (None: not generated); by default
+        the selected board's own. amend_stamp is gen_bmgr_codes/.rodakos_amend_hash (None: absent)."""
         self.count += 1
         sdkconfig = self.work / f"sdkconfig-{self.count}.cmake"
         sdkconfig.write_text(sdkconfig_text if sdkconfig_text is not None else sdkconfig_cmake_text(config),
                              encoding="utf-8")
+        bmgr_dir = self.work / f"gen_bmgr_codes-{self.count}"
+        bmgr_dir.mkdir()
+        if metadata is DEFAULT:
+            selected = board or "rymcu_bigsmart"
+            if product is not None:
+                selected = json.loads(Path(product).read_text(encoding="utf-8"))["board"]
+            metadata = board_metadata(selected)
+        if metadata is not None:
+            (bmgr_dir / "gen_board_metadata.yaml").write_text(metadata, encoding="utf-8")
+        if amend_stamp is not None:
+            (bmgr_dir / ".rodakos_amend_hash").write_text(amend_stamp + "\n", encoding="utf-8")
         definitions = {
             "PROJECT_ROOT": self.project.as_posix(),
             "FAKE_BUILD_COMPONENTS": ";".join(components),
             "FAKE_SDKCONFIG_CMAKE": sdkconfig_path if sdkconfig_path is not None else sdkconfig.as_posix(),
+            "FAKE_BMGR_DIR": bmgr_dir.as_posix(),
         }
+        if amend_hash is not None:
+            definitions["RODAKOS_AMEND_HASH"] = amend_hash
         if board is not None:
             definitions["RODAKOS_BOARD"] = board
         if features is not None:
@@ -407,6 +495,213 @@ class PostProjectGateTests(unittest.TestCase):
         self.assert_rejected("capability 'battery' must be a JSON boolean, got STRING",
                              product=path, components=components,
                              config=resolved_config(components, adc=False))
+
+    # ---- product features: one effective set ----------------------------------------------
+
+    def review_product(self, name, **changes):
+        """The reviewed manifest: iot_kit+ui and only compact_display declared, so the generator
+        derives status_led and temp_humidity_sensor from 'iot_kit'."""
+        return self.harness.product(name, features=["iot_kit", "ui"],
+                                    capabilities={"compact_display": True}, **changes)
+
+    def test_product_feature_override_cannot_mask_manifest_capabilities(self):
+        path, _ = self.review_product("override-ui-only")
+        ui_only = components_for(("ui",))
+        self.assert_rejected("RODAKOS_FEATURES 'ui' conflicts with product 'env_display_node' features "
+                             "'iot_kit,ui'; edit product.json instead",
+                             product=path, features=("ui",), components=ui_only,
+                             config=resolved_config(ui_only, adc=False))
+        # A superset is just as different from what the generated ComposeStandard describes.
+        full = components_for(("iot_kit", "ui", "storage"))
+        self.assert_rejected("conflicts with product 'env_display_node' features 'iot_kit,ui'",
+                             product=path, features=("iot_kit", "ui", "storage"), components=full,
+                             config=resolved_config(full, adc=False))
+        # Without the override the manifest's own iot_kit must resolve, so a ui-only graph fails.
+        self.assert_rejected("feature 'iot_kit' did not resolve required component 'rodakos_iot_kit'",
+                             product=path, components=ui_only, config=resolved_config(ui_only, adc=False))
+
+    def test_equivalent_product_feature_override_passes(self):
+        path, _ = self.review_product("override-same-set")
+        components = components_for(("iot_kit", "ui"))
+        for features in (("iot_kit", "ui"), ("ui", "iot_kit")):
+            with self.subTest(features=features):
+                self.assert_passes(product=path, features=features, components=components,
+                                   config=resolved_config(components, adc=False))
+
+    def test_generator_derives_the_capabilities_the_gate_checks(self):
+        generators = load_generators()
+        if generators is None:
+            self.skipTest("PyYAML is required to run tools/generate_product_compose.py")
+        _, load_product = generators
+        path, _ = self.review_product("generator-review")
+        spec = load_product(path, repo_root=ROOT)
+        self.assertEqual(spec["features"], ["iot_kit", "ui"])
+        self.assertTrue(spec["capabilities"]["status_led"])
+        self.assertTrue(spec["capabilities"]["temp_humidity_sensor"])
+        self.assertTrue(spec["capabilities"]["compact_display"])
+        # The derived sensor claim is checked against the resolved drivers of that same set.
+        components = components_for(spec["features"])
+        self.assert_rejected("capability 'temp_humidity_sensor' requires at least one resolved",
+                             product=path, components=components,
+                             config=resolved_config(components, adc=False,
+                                                    CONFIG_RODAKOS_IOT_DRIVER_AHT20="",
+                                                    CONFIG_RODAKOS_IOT_DRIVER_SHT3X=""))
+        self.assert_passes(product=path, components=components, config=resolved_config(components, adc=False))
+
+    # ---- battery: the exact Board Manager peripheral BatteryMonitor reads --------------------
+
+    BATTERY_CAPS = {"status_led": True, "temp_humidity_sensor": True, "board_buttons": True,
+                    "compact_display": True, "battery": True}
+
+    def test_battery_needs_the_voltage_adc_peripheral_not_generic_adc(self):
+        # Hybrid product on the S3 DevKitC with a generic oneshot ADC: Kconfig resolves Board
+        # Manager ADC and the battery leaf to y, yet BatteryMonitor finds no adc_battery_voltage.
+        path, _ = self.harness.product("generic-adc", capabilities=self.BATTERY_CAPS)
+        components = components_for(("iot_kit", "ui"))
+        config = resolved_config(components, adc=True)
+        self.assert_rejected("capability 'battery' needs Board Manager peripheral 'adc_battery_voltage' "
+                             "as a oneshot ADC, metadata lacks 'periph=adc_battery_voltage'",
+                             product=path, components=components, config=config,
+                             metadata=metadata_text("rymcu_esp32s3_devkitc_1", GENERIC_ADC))
+
+    def test_battery_peripheral_shape_is_exact(self):
+        path, _ = self.harness.product("battery-shape", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
+        components = components_for(("iot_kit", "ui"))
+        config = resolved_config(components, adc=True)
+        voltage_continuous = (("adc_battery_voltage", "adc", "continuous"),)
+        charge_gpio = (("adc_battery_charge", "gpio", "io"), ("adc_battery_voltage", "adc", "oneshot"))
+        cases = (
+            ("adc_battery_voltage.role=oneshot", metadata_text("rymcu_bigsmart", voltage_continuous)),
+            ("adc_battery_charge.type=adc", metadata_text("rymcu_bigsmart", charge_gpio)),
+            # Indented under another section, the name is not a Board Manager peripheral.
+            ("periph=adc_battery_voltage",
+             metadata_text("rymcu_bigsmart").replace(
+                 "devices:\n", "devices:\n  adc_battery_voltage:\n    type: adc\n    role: oneshot\n", 1)),
+        )
+        for missing, metadata in cases:
+            with self.subTest(missing=missing):
+                self.assert_rejected(f"metadata lacks '{missing}'", product=path, components=components,
+                                     config=config, metadata=metadata)
+        # Charge reporting is optional: voltage alone is a supported recipe.
+        self.assert_passes(product=path, components=components, config=config,
+                           metadata=metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS[1:]))
+
+    def test_battery_metadata_must_describe_the_effective_board(self):
+        path, _ = self.harness.product("battery-identity", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
+        components = components_for(("iot_kit", "ui"))
+        config = resolved_config(components, adc=True)
+        cases = (
+            ("does not declare 'board=rymcu_bigsmart'",
+             metadata_text("rymcu_esp32s3_devkitc_1", BATTERY_PERIPHERALS)),
+            ("does not declare 'chip=esp32s3'", metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS, chip="esp32c3")),
+            ("does not declare 'version=1'", metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS, version="2")),
+            # A ';' in a value must not split into a matching list item.
+            ("does not declare 'board=rymcu_bigsmart'",
+             metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS).replace(
+                 "board: rymcu_bigsmart", "board: other;board=rymcu_bigsmart")),
+        )
+        for fragment, metadata in cases:
+            with self.subTest(fragment=fragment):
+                self.assert_rejected(fragment, product=path, components=components, config=config,
+                                     metadata=metadata)
+
+    def test_battery_metadata_input_must_exist(self):
+        path, _ = self.harness.product("battery-input", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
+        components = components_for(("iot_kit", "ui"))
+        config = resolved_config(components, adc=True)
+        self.assert_rejected("needs the generated Board Manager metadata", product=path, components=components,
+                             config=config, metadata=None)
+        no_gen = components_for(("iot_kit", "ui"), drop=("gen_bmgr_codes",))
+        self.assert_rejected("needs the generated Board Manager component 'gen_bmgr_codes' in BUILD_COMPONENTS",
+                             product=path, components=no_gen, config=resolved_config(no_gen, adc=True))
+        # The full BigSmart recipe claims battery without a product manifest.
+        full = components_for(BIGSMART_FULL)
+        self.assert_rejected("needs the generated Board Manager metadata", board="rymcu_bigsmart",
+                             components=full, config=resolved_config(full, adc=True), metadata=None)
+
+    def test_battery_metadata_must_come_from_the_product_amendment(self):
+        components = components_for(("iot_kit", "ui"))
+        config = resolved_config(components, adc=True)
+        metadata = metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS)
+        plain, _ = self.harness.product("battery-no-amend", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
+        # Metadata generated with some amendment does not describe a product that declares none.
+        self.assert_rejected("generated with amendment 'abc123', expected 'none'", product=plain,
+                             components=components, config=config, metadata=metadata, amend_stamp="abc123")
+        self.assert_rejected("generated with amendment '', expected 'none'", product=plain,
+                             components=components, config=config, metadata=metadata, amend_stamp=None)
+        self.assert_rejected("product declares no amend_dir but RODAKOS_AMEND_HASH is 'abc123'", product=plain,
+                             components=components, config=config, metadata=metadata,
+                             amend_stamp="abc123", amend_hash="abc123")
+        amended, _ = self.harness.product("battery-amend", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS,
+                                          amend_dir="products/battery/amend")
+        for amend_hash in (None, "none"):
+            with self.subTest(amend_hash=amend_hash):
+                self.assert_rejected("cannot tell whether amendment 'products/battery/amend' generated",
+                                     product=amended, components=components, config=config, metadata=metadata,
+                                     amend_stamp="none", amend_hash=amend_hash)
+        self.assert_rejected("generated with amendment 'old', expected 'new'", product=amended,
+                             components=components, config=config, metadata=metadata,
+                             amend_stamp="old", amend_hash="new")
+        self.assert_passes(product=amended, components=components, config=config, metadata=metadata,
+                           amend_stamp="new", amend_hash="new")
+
+    def test_generated_metadata_decides_battery_support(self):
+        generators = load_generators()
+        if generators is None:
+            self.skipTest("PyYAML is required to run Board Manager's metadata generator")
+        components = components_for(("iot_kit", "ui"))
+        config = resolved_config(components, adc=True)
+        # Supported recipe: BigSmart's own board_peripherals.yaml, as Board Manager generates it.
+        bigsmart = generate_board_metadata("rymcu_bigsmart")
+        path, _ = self.harness.product("generated-bigsmart", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
+        self.assert_passes(product=path, components=components, config=config, metadata=bigsmart)
+        # The Env amendment plus a generic oneshot ADC, generated through the same amend plan.
+        with tempfile.TemporaryDirectory(prefix="rodak-generic-adc-amend-") as work:
+            amend = Path(work) / "amend"
+            shutil.copytree(ENV_PRODUCT / "amend", amend)
+            with (amend / "peripherals_amend.yaml").open("a", encoding="utf-8") as handle:
+                handle.write("\n  - name: adc_light_sensor\n    type: adc\n    role: oneshot\n    config:\n"
+                             "      unit_id: ADC_UNIT_1\n      atten: ADC_ATTEN_DB_12\n"
+                             "      bit_width: ADC_BITWIDTH_DEFAULT\n      channel_id: 3\n"
+                             "      clk_src: ADC_RTC_CLK_SRC_DEFAULT\n      ulp_mode: ADC_ULP_MODE_DISABLE\n")
+            generic = generate_board_metadata("rymcu_esp32s3_devkitc_1", amend)
+        self.assertIn("  adc_light_sensor:\n    type: adc\n    role: oneshot\n", generic)
+        self.assertNotIn("adc_battery_voltage", generic)
+        hybrid, _ = self.harness.product("generated-generic-adc", capabilities=self.BATTERY_CAPS,
+                                         amend_dir="products/env_display_node/amend")
+        self.assert_rejected("needs Board Manager peripheral 'adc_battery_voltage'", product=hybrid,
+                             components=components, config=config, metadata=generic,
+                             amend_stamp="env", amend_hash="env")
+        # The unmodified Env amendment declares no ADC at all.
+        self.assertNotIn("type: adc", generate_board_metadata("rymcu_esp32s3_devkitc_1", ENV_PRODUCT / "amend"))
+
+    # ---- mandatory core and forbidden IoT module ------------------------------------------
+
+    def test_missing_mandatory_hal_component_is_rejected(self):
+        components = components_for(("iot_kit",), drop=("rodakos_hal_boards",))
+        self.assert_rejected("feature '' did not resolve required component 'rodakos_hal_boards'",
+                             board="rymcu_esp32s3_devkitc_1", components=components,
+                             config=resolved_config(components, adc=False))
+
+    def test_iot_kit_from_extra_component_dirs_is_rejected(self):
+        caps = {"status_led": False, "temp_humidity_sensor": False, "board_buttons": True,
+                "compact_display": True, "battery": False}
+        path, _ = self.harness.product("ui-extra-iot", features=["ui"], capabilities=caps,
+                                       extra_component_dirs=[(ROOT / "rodakos_modules" / "rodakos_iot_kit").as_posix()])
+        components = components_for(("ui",), add=("rodakos_iot_kit",))
+        self.assert_rejected("disabled feature 'iot_kit' still pulled component 'rodakos_iot_kit' into BUILD_COMPONENTS",
+                             product=path, components=components, config=resolved_config(components, adc=False))
+        ui_only = components_for(("ui",))
+        self.assert_passes(product=path, components=ui_only, config=resolved_config(ui_only, adc=False))
+
+    def test_legal_transitive_components_pass(self):
+        # voice and camera reach rodakos_audio, usb_msc reaches rodakos_storage; neither is forbidden.
+        for features, extra in ((("voice",), ("rodakos_audio",)), (("camera",), ("rodakos_audio",)),
+                                (("usb_msc",), ("rodakos_storage",))):
+            with self.subTest(features=features):
+                components = components_for(features, add=extra)
+                self.assert_passes(board="rymcu_bigsmart", features=features, components=components,
+                                   config=resolved_config(components, adc=True))
 
     # ---- resolved Stage B symbols against components ---------------------------------------
 
