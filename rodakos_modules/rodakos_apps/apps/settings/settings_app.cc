@@ -140,16 +140,20 @@ bool SettingsApp::OnThemeChanged(PhoneAppContext& context) {
 }
 
 void SettingsApp::DestroyUi() {
+#if RODAKOS_SETTINGS_USB_DISK
     CloseUsbDiskDialog();
+#endif
     CloseFactoryResetDialog();
     CloseFactoryResetHoldPage();
     ClosePasswordDialog();
     CloseForgetWiFiDialog();
     CloseButtonActionDialog();
+#if RODAKOS_SETTINGS_USB_DISK
     if (usb_disk_hint_page_ != nullptr && lv_obj_is_valid(usb_disk_hint_page_)) {
         lv_obj_delete(usb_disk_hint_page_);
     }
     usb_disk_hint_page_ = nullptr;
+#endif
     CloseNtpServerDialog();
     CloseCloudProvisioningUrlDialog();
     CloseDeviceCloudUnbindDialog();
@@ -161,8 +165,10 @@ void SettingsApp::DestroyUi() {
         lv_obj_delete(lan_onboarding_overlay_);
     }
     lan_onboarding_overlay_ = nullptr;
+#if RODAKOS_SETTINGS_SETUP_QR
     // Leaving Settings mid-scan must release the camera and drop a parsed WiFi password.
     if (setup_qr_overlay_ != nullptr) TeardownSetupQr();
+#endif
     if (time_sync_timer_ != nullptr) {
         lv_timer_delete(time_sync_timer_);
         time_sync_timer_ = nullptr;
@@ -200,16 +206,20 @@ void SettingsApp::ResetUiPointers() {
     home_wifi_value_ = nullptr;
     home_cloud_value_ = nullptr;
     home_time_zone_value_ = nullptr;
+#if RODAKOS_SETTINGS_WEB_FILES
     home_web_files_value_ = nullptr;
+#endif
+#if RODAKOS_SETTINGS_USB_DISK
     usb_disk_dialog_ = nullptr;
     usb_disk_sd_label_ = nullptr;
     usb_disk_enter_button_ = nullptr;
     usb_disk_sd_ready_ = false;
+    usb_disk_hint_page_ = nullptr;
+#endif
     factory_reset_dialog_ = nullptr;
     factory_reset_hold_page_ = nullptr;
     factory_reset_hold_timer_ = nullptr;
     button_action_dialog_ = nullptr;
-    usb_disk_hint_page_ = nullptr;
     header_title_label_ = nullptr;
     timezone_dropdown_ = nullptr;
     ntp_dropdown_ = nullptr;
@@ -254,6 +264,7 @@ void SettingsApp::ResetUiPointers() {
     lan_onboarding_countdown_ = nullptr;
     lan_onboarding_timer_ = nullptr;
     lan_onboarding_servers_.clear();
+#if RODAKOS_SETTINGS_SETUP_QR
     setup_qr_overlay_ = nullptr;
     setup_qr_body_ = nullptr;
     setup_qr_progress_ = nullptr;
@@ -262,9 +273,12 @@ void SettingsApp::ResetUiPointers() {
     setup_qr_timer_ = nullptr;
     setup_qr_preview_image_ = nullptr;
     setup_qr_preview_placeholder_ = nullptr;
+#endif
     cloud_pairing_error_.clear();
     cloud_pairing_code_.clear();
+#if RODAKOS_SETTINGS_WEB_FILES
     web_files_page_.Reset();
+#endif
     wifi_status_label_ = nullptr;
     wifi_list_container_ = nullptr;
     detail_ssid_label_ = nullptr;
@@ -310,7 +324,9 @@ void SettingsApp::ShowPage(SettingsPage page) {
     if (device_cloud_body_ != nullptr) {
         lv_obj_add_flag(device_cloud_body_, LV_OBJ_FLAG_HIDDEN);
     }
+#if RODAKOS_SETTINGS_WEB_FILES
     web_files_page_.Hide();
+#endif
 
     // 显示目标页面
     switch (page) {
@@ -390,6 +406,7 @@ void SettingsApp::ShowPage(SettingsPage page) {
             UpdateDeviceCloudPage();
             break;
 
+#if RODAKOS_SETTINGS_WEB_FILES
         case SettingsPage::kWebFiles:
             web_files_page_.Create(main_body_, *context_, *ui_);
             web_files_page_.Show();
@@ -398,6 +415,7 @@ void SettingsApp::ShowPage(SettingsPage page) {
             }
             web_files_page_.Update();
             break;
+#endif
     }
 }
 
@@ -414,8 +432,11 @@ void SettingsApp::NavigateBack() {
         current_page_ == SettingsPage::kDateTime ||
         current_page_ == SettingsPage::kSystemShell ||
         current_page_ == SettingsPage::kButtons ||
-        current_page_ == SettingsPage::kDeviceCloud ||
-        current_page_ == SettingsPage::kWebFiles) {
+        current_page_ == SettingsPage::kDeviceCloud
+#if RODAKOS_SETTINGS_WEB_FILES
+        || current_page_ == SettingsPage::kWebFiles
+#endif
+        ) {
         if (opened_for_page_) {
             opened_for_page_ = false;
             lv_async_call(DeferReturnToCaller, context_);
@@ -428,10 +449,12 @@ void SettingsApp::NavigateBack() {
 }
 
 bool SettingsApp::OnBackRequested() {
+#if RODAKOS_SETTINGS_SETUP_QR
     if (setup_qr_overlay_ != nullptr) {
         CloseSetupQr();
         return true;
     }
+#endif
     if (lan_onboarding_overlay_ != nullptr) {
         CloseLanOnboarding();
         return true;
