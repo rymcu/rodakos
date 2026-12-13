@@ -30,6 +30,12 @@
 #define RODAKOS_STANDARD_HAS_IOT_KIT 0
 #endif
 
+#if RODAK_STANDARD_HAS_COMPACT_DISPLAY
+#include <dev_display_lcd.h>
+#include <esp_board_manager.h>
+#include <esp_lvgl_port.h>
+#endif
+
 #include <driver/gpio.h>
 #include <esp_err.h>
 #include <esp_heap_caps.h>
@@ -723,7 +729,99 @@ bool StartStandardStage(ProductContext& boot_ctx) {
     return true;
 }
 
+#if RODAK_STANDARD_HAS_COMPACT_DISPLAY
+constexpr const char* kCompactDisplayTag = "CompactDisplay";
+
+// Owned by the esp_lvgl_port global context for the rest of the boot. A failed add_disp leaves the
+// port task running exactly as before: esp_lvgl_port 2.8 deinit only requests task exit and its init
+// resets the global context, so neither is a safe rollback here.
+void* OpenEspLvglCompactDisplay(void*, const CompactDisplayConfig& config) {
+    dev_display_lcd_config_t* lcd_cfg = nullptr;
+    void* raw_lcd_handle = nullptr;
+    if (esp_board_manager_get_device_config("display_lcd",
+                                            reinterpret_cast<void**>(&lcd_cfg)) != ESP_OK ||
+        lcd_cfg == nullptr ||
+        esp_board_manager_get_device_handle("display_lcd", &raw_lcd_handle) != ESP_OK ||
+        raw_lcd_handle == nullptr) {
+        ESP_LOGW(kCompactDisplayTag,
+                 "Compact SPI display_lcd unavailable; continuing in headless-compatible mode");
+        return nullptr;
+    }
+
+    const auto* lcd_handles = static_cast<const dev_display_lcd_handles_t*>(raw_lcd_handle);
+    lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+    lvgl_cfg.task_priority = config.task_priority;
+    lvgl_cfg.task_stack = config.task_stack;
+#if CONFIG_SOC_CPU_CORES_NUM > 1
+    lvgl_cfg.task_affinity = config.task_core;
+#endif
+    if (lvgl_port_init(&lvgl_cfg) != ESP_OK) {
+        ESP_LOGW(kCompactDisplayTag, "lvgl_port_init failed; continuing without compact display");
+        return nullptr;
+    }
+
+    const lvgl_port_display_cfg_t disp_cfg = {
+        .io_handle = lcd_handles->io_handle,
+        .panel_handle = lcd_handles->panel_handle,
+        .control_handle = nullptr,
+        .buffer_size = static_cast<uint32_t>(lcd_cfg->lcd_width) * config.draw_buffer_rows,
+        .double_buffer = true,
+        .trans_size = 0,
+        .hres = lcd_cfg->lcd_width,
+        .vres = lcd_cfg->lcd_height,
+        .monochrome = false,
+        .rotation = {
+            .swap_xy = static_cast<bool>(lcd_cfg->swap_xy),
+            .mirror_x = static_cast<bool>(lcd_cfg->mirror_x),
+            .mirror_y = static_cast<bool>(lcd_cfg->mirror_y),
+        },
+        .rounder_cb = nullptr,
+        .color_format = LV_COLOR_FORMAT_RGB565,
+        .flags = {
+            .buff_dma = true,
+            .buff_spiram = false,
+            .sw_rotate = false,
+            .swap_bytes = true,
+            .full_refresh = false,
+            .direct_mode = false,
+        },
+    };
+    lv_display_t* disp = lvgl_port_add_disp(&disp_cfg);
+    if (disp == nullptr) {
+        ESP_LOGW(kCompactDisplayTag,
+                 "lvgl_port_add_disp returned null; continuing without compact display");
+        return nullptr;
+    }
+    ESP_LOGI(kCompactDisplayTag, "Compact SPI display registered (%ux%u, DMA=%u B)",
+             static_cast<unsigned>(lcd_cfg->lcd_width),
+             static_cast<unsigned>(lcd_cfg->lcd_height),
+             static_cast<unsigned>(disp_cfg.buffer_size * sizeof(uint16_t) * 2));
+    return disp;
+}
+
+bool LockEspLvglCompactDisplay(void*, uint32_t timeout_ms) {
+    return lvgl_port_lock(timeout_ms);
+}
+
+void UnlockEspLvglCompactDisplay(void*) {
+    lvgl_port_unlock();
+}
+
+constexpr CompactDisplayPortOps kEspLvglCompactDisplayPortOps{
+    .context = nullptr,
+    .open = OpenEspLvglCompactDisplay,
+    .lock = LockEspLvglCompactDisplay,
+    .unlock = UnlockEspLvglCompactDisplay,
+};
+#endif
+
 }  // namespace
+
+#if RODAK_STANDARD_HAS_COMPACT_DISPLAY
+const CompactDisplayPortOps& EspLvglCompactDisplayPortOps() {
+    return kEspLvglCompactDisplayPortOps;
+}
+#endif
 
 int RunStandardProduct(const UserAppDescriptor& descriptor,
                        void* user_state,
