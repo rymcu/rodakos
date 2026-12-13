@@ -403,223 +403,102 @@ function(rodak_load_resolved_sdkconfig path out_names)
 endfunction()
 rodak_load_resolved_sdkconfig("${rodak_sdkconfig_cmake}" rodak_resolved_configs)
 
-# The hashes generate_board_config.ps1 Get-AmendDirectoryHash can give a product's amend_dir:
-# every file under it, sorted by full path, as "<relative '/' name>:<lowercase file SHA-256>"
-# lines each ended by Environment.NewLine, then SHA-256 of that UTF-8 text. The newline and
-# Sort-Object's culture-aware order depend on the host running the script. PowerShell 7 with ICU
-# ranks '_' < '-' < '.' < separator before digits and letters; Windows PowerShell 5.1 (NLS)
-# ignores '-' and ranks '.' < separator < '_'; .NET invariant globalization compares upper-cased
-# ordinals with '\' (Windows) or '/' as separator. All are case-insensitive. Each order is paired
-# with the NewLine of the hosts that sort that way: CRLF on Windows, LF elsewhere, either for ICU.
-# Every candidate is computed from the directory's current bytes, so another directory cannot
-# match any of them.
-function(rodak_amend_directory_hashes repo_root raw_dir out_var)
-    if(IS_ABSOLUTE "${raw_dir}")
-        set(_dir "${raw_dir}")
-    else()
-        set(_dir "${repo_root}/${raw_dir}")
-    endif()
-    if(NOT IS_DIRECTORY "${_dir}" OR NOT EXISTS "${_dir}/board_amend.yaml"
-            OR IS_DIRECTORY "${_dir}/board_amend.yaml")
-        message(FATAL_ERROR
-            "Product amend_dir '${raw_dir}' is not a Board Manager amendment directory with "
-            "board_amend.yaml ('${_dir}')")
-    endif()
-    file(GLOB_RECURSE _files LIST_DIRECTORIES false RELATIVE "${_dir}" "${_dir}/*")
-    set(_orders icu nls inv_win inv_posix)
-    foreach(_order IN LISTS _orders)
-        set(_${_order}_keys "")
-        set(_${_order}_entries "")
-    endforeach()
-    foreach(_rel IN LISTS _files)
-        # A leading '.' is hidden from Get-ChildItem on Linux but not on Windows.
-        if(NOT _rel MATCHES "^[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$")
-            message(FATAL_ERROR
-                "Product amend_dir '${raw_dir}' holds '${_rel}'; only [A-Za-z0-9_.-] names not "
-                "starting with '.' have a known generate_board_config.ps1 hash")
-        endif()
-        file(SHA256 "${_dir}/${_rel}" _file_hash)
-        # Stand-ins keep each collation's order under CMake's byte-wise list(SORT).
-        string(TOLOWER "${_rel}" _icu_key)
-        string(REPLACE "_" "(" _icu_key "${_icu_key}")
-        string(REPLACE "-" ")" _icu_key "${_icu_key}")
-        string(REPLACE "." "*" _icu_key "${_icu_key}")
-        string(REPLACE "/" "+" _icu_key "${_icu_key}")
-        string(TOLOWER "${_rel}" _nls_key)
-        string(REPLACE "-" "" _nls_key "${_nls_key}")
-        string(REPLACE "." "(" _nls_key "${_nls_key}")
-        string(REPLACE "/" ")" _nls_key "${_nls_key}")
-        string(REPLACE "_" "*" _nls_key "${_nls_key}")
-        string(TOUPPER "${_rel}" _inv_posix_key)
-        # '^' sorts between 'Z' and '_' as '\' does.
-        string(REPLACE "/" "^" _inv_win_key "${_inv_posix_key}")
-        foreach(_order IN LISTS _orders)
-            list(APPEND _${_order}_keys "${_${_order}_key}")
-            list(APPEND _${_order}_entries "${_${_order}_key} ${_rel}:${_file_hash}")
-        endforeach()
-    endforeach()
-    set(_hashes "")
-    foreach(_order IN LISTS _orders)
-        # Equal keys leave the order to tie-breaks this model does not reproduce.
-        set(_keys ${_${_order}_keys})
-        list(LENGTH _keys _key_count)
-        list(REMOVE_DUPLICATES _keys)
-        list(LENGTH _keys _unique_count)
-        if(NOT _key_count EQUAL _unique_count)
-            continue()
-        endif()
-        set(_entries ${_${_order}_entries})
-        list(SORT _entries)
-        set(_newlines "\r\n")
-        if(_order STREQUAL "icu")
-            set(_newlines "\r\n" "\n")
-        elseif(_order STREQUAL "inv_posix")
-            set(_newlines "\n")
-        endif()
-        foreach(_newline IN LISTS _newlines)
-            set(_text "")
-            foreach(_entry IN LISTS _entries)
-                string(REGEX REPLACE "^[^ ]* " "" _line "${_entry}")
-                string(APPEND _text "${_line}${_newline}")
-            endforeach()
-            string(SHA256 _hash "${_text}")
-            list(APPEND _hashes "${_hash}")
-        endforeach()
-    endforeach()
-    list(REMOVE_DUPLICATES _hashes)
-    if(NOT _hashes)
-        message(FATAL_ERROR
-            "Product amend_dir '${raw_dir}' has file names whose generate_board_config.ps1 hash "
-            "order is ambiguous")
-    endif()
-    set(${out_var} "${_hashes}" PARENT_SCOPE)
-endfunction()
+# Board Manager writes gen_board_metadata.yaml with PyYAML's SafeDumper. The build's PYTHON reads
+# it back with a structured safe loader rather than a CMake subset of YAML: PyYAML when it is
+# importable, as idf.py bmgr needs it, otherwise ruamel.yaml, which idf-component-manager depends
+# on. The backend is chosen by import alone, and a parse error is never retried with the other.
+# Both refuse a key repeated in a mapping, which YAML would read as its last value and a dumped
+# dict never holds, and a merge key, which can override a field the same way. The reader prints
+# the identity fields and the two battery peripherals as JSON, so no value is split as a CMake list.
+set(_rodak_bmgr_reader [=[
+import json
+import sys
 
-# Reads gen_board_metadata.yaml in the exact block form BoardMetadataGenerator writes and returns
-# version=, board=, chip=, periph=<name>, <name>.type= and <name>.role= records. Anything YAML
-# could read differently fails: a repeated key at any level (YAML keeps the last), tabs, comments,
-# anchors, quoted or explicit keys, multi-line or flow scalars, and other indentation.
-function(rodak_read_board_metadata path out_var)
-    # file(READ) already turns CRLF, as Windows writes the file, into LF; a lone CR is a YAML
-    # line break this reader would not see.
-    file(READ "${path}" _text)
-    string(ASCII 13 _cr)
-    string(FIND "${_text}" "${_cr}" _cr_at)
-    string(REGEX MATCH "[^\n -~]" _bad_char "${_text}")
-    string(FIND "${_text}" "\\" _backslash_at)
-    if(NOT _cr_at EQUAL -1 OR NOT _bad_char STREQUAL "" OR NOT _backslash_at EQUAL -1)
-        message(FATAL_ERROR
-            "Board Manager metadata '${path}' holds a character outside printable ASCII lines, or a '\\'")
+try:
+    import yaml
+except ImportError:
+    yaml = None
+    try:
+        from ruamel.yaml import YAML
+    except ImportError:
+        sys.stderr.write('neither PyYAML nor ruamel.yaml is importable')
+        sys.exit(1)
+
+
+def load_pyyaml(text):
+    class Loader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            seen = set()
+            for key_node, _ in node.value:
+                if key_node.tag == 'tag:yaml.org,2002:merge':
+                    raise ValueError('merge key at %s' % key_node.start_mark)
+                key = self.construct_object(key_node, deep=True)
+                if key in seen:
+                    raise ValueError('repeats %r, which YAML would read as its last value, at %s'
+                                     % (key, key_node.start_mark))
+                seen.add(key)
+            return super().construct_mapping(node, deep)
+
+    return yaml.load(text, Loader=Loader)
+
+
+def load_ruamel(text):
+    parser = YAML(typ='safe')
+    parser.allow_duplicate_keys = False
+    pending = [parser.compose(text)]
+    visited = set()
+    while pending:
+        node = pending.pop()
+        if node is None or id(node) in visited:
+            continue
+        visited.add(id(node))
+        if isinstance(node.value, list):
+            for item in node.value:
+                if isinstance(item, tuple):
+                    if item[0].tag == 'tag:yaml.org,2002:merge':
+                        raise ValueError('merge key at %s' % item[0].start_mark)
+                    pending.extend(item)
+                else:
+                    pending.append(item)
+    try:
+        return parser.load(text)
+    except Exception as error:
+        if type(error).__name__ == 'DuplicateKeyError':
+            raise ValueError('repeats a key, which YAML would read as its last value: %s' % error)
+        raise
+
+
+try:
+    with open(sys.argv[1], encoding='utf-8') as stream:
+        text = stream.read()
+    data = load_pyyaml(text) if yaml is not None else load_ruamel(text)
+    if not isinstance(data, dict):
+        raise ValueError('the document is not a mapping')
+    fields = {key: data[key] for key in ('version', 'board', 'chip') if key in data}
+    peripherals = data.get('peripherals') or {}
+    if not isinstance(peripherals, dict):
+        raise ValueError("'peripherals' is not a mapping")
+    fields['peripherals'] = {}
+    for name in ('adc_battery_voltage', 'adc_battery_charge'):
+        if name in peripherals:
+            entry = peripherals[name]
+            if isinstance(entry, dict):
+                entry = {key: entry[key] for key in ('type', 'role') if key in entry}
+            fields['peripherals'][name] = entry
+    sys.stdout.write(json.dumps(fields, default=repr, allow_nan=False))
+except Exception as error:
+    sys.stderr.write('%s: %s' % ('PyYAML' if yaml is not None else 'ruamel.yaml', error))
+    sys.exit(1)
+]=])
+# Sets out_var to "<JSON type>=<value>" for the reader's field at the given path, or to "".
+function(rodak_metadata_field json out_var)
+    string(JSON _type ERROR_VARIABLE _type_err TYPE "${json}" ${ARGN})
+    if(_type_err)
+        set(${out_var} "" PARENT_SCOPE)
+        return()
     endif()
-    # ';' would split a line, and '[' ']' or a trailing '\\' would join lines, in a CMake list.
-    string(REPLACE ";" "<semicolon>" _text "${_text}")
-    string(REPLACE "[" "<" _text "${_text}")
-    string(REPLACE "]" ">" _text "${_text}")
-    string(REPLACE "\n" ";" _lines "${_text}")
-    set(_fields "")
-    set(_seen "")
-    set(_stack_keys "")
-    set(_stack_indents "")
-    set(_stack_kinds "")
-    set(_line_no 0)
-    foreach(_line IN LISTS _lines)
-        math(EXPR _line_no "${_line_no} + 1")
-        if(_line MATCHES "^ *$")
-            continue()
-        endif()
-        if(_line MATCHES "^( *)- (.*)$")
-            set(_is_item ON)
-            set(_value "${CMAKE_MATCH_2}")
-        elseif(_line MATCHES "^( *)([A-Za-z0-9_./-]+):( (.*))?$")
-            set(_is_item OFF)
-            set(_key "${CMAKE_MATCH_2}")
-            set(_value "${CMAKE_MATCH_4}")
-        else()
-            message(FATAL_ERROR "Board Manager metadata '${path}' line ${_line_no} is not in generated form: '${_line}'")
-        endif()
-        string(LENGTH "${CMAKE_MATCH_1}" _indent)
-        math(EXPR _odd "${_indent} % 2")
-        # Pop to the parent: a key's parent is indented 2 less, an indentless item's equally.
-        list(LENGTH _stack_indents _depth)
-        while(_depth GREATER 0)
-            math(EXPR _top "${_depth} - 1")
-            list(GET _stack_indents ${_top} _top_indent)
-            if(_top_indent LESS _indent OR (_is_item AND _top_indent EQUAL _indent))
-                break()
-            endif()
-            list(REMOVE_AT _stack_keys ${_top})
-            list(REMOVE_AT _stack_indents ${_top})
-            list(REMOVE_AT _stack_kinds ${_top})
-            math(EXPR _depth "${_depth} - 1")
-        endwhile()
-        set(_parent_ok OFF)
-        if(_depth EQUAL 0)
-            if(_indent EQUAL 0 AND NOT _is_item)
-                set(_parent_ok ON)
-            endif()
-        else()
-            math(EXPR _top "${_depth} - 1")
-            list(GET _stack_indents ${_top} _top_indent)
-            list(GET _stack_kinds ${_top} _top_kind)
-            set(_want_kind "map")
-            set(_want_indent "${_indent}")
-            if(_is_item)
-                set(_want_kind "seq")
-            else()
-                math(EXPR _want_indent "${_indent} - 2")
-            endif()
-            if(_odd EQUAL 0 AND _top_indent EQUAL _want_indent
-                    AND (_top_kind STREQUAL "open" OR _top_kind STREQUAL _want_kind))
-                set(_parent_ok ON)
-                list(REMOVE_AT _stack_kinds ${_top})
-                list(INSERT _stack_kinds ${_top} "${_want_kind}")
-            endif()
-        endif()
-        if(NOT _parent_ok)
-            message(FATAL_ERROR "Board Manager metadata '${path}' line ${_line_no} is not in generated form: '${_line}'")
-        endif()
-        # Only single-line scalars: plain, single-quoted, or a closed flow list of plain words.
-        set(_identity OFF)
-        if(NOT _is_item AND _depth EQUAL 0 AND _key MATCHES "^(version|board|chip)$")
-            set(_identity ON)
-        endif()
-        # A bracket argument keeps the literal '${}' of override_path values such as ${BOARD_PATH}.
-        if(NOT _value STREQUAL "" AND NOT _identity
-                AND NOT _value MATCHES [=[^(-?[0-9][0-9.]*|[A-Za-z0-9_$][A-Za-z0-9_${}./+-]*|'[^']*'|<[A-Za-z0-9_., -]*>)$]=])
-            message(FATAL_ERROR "Board Manager metadata '${path}' line ${_line_no} is not in generated form: '${_line}'")
-        endif()
-        if(_is_item)
-            if(_value STREQUAL "")
-                message(FATAL_ERROR "Board Manager metadata '${path}' line ${_line_no} is not in generated form: '${_line}'")
-            endif()
-            continue()
-        endif()
-        if(_depth EQUAL 0 AND NOT _key MATCHES "^(version|board|chip|devices|peripherals)$")
-            message(FATAL_ERROR "Board Manager metadata '${path}' line ${_line_no} has unknown top-level key '${_key}'")
-        endif()
-        string(JOIN ":" _path ${_stack_keys} "${_key}")
-        if(_path IN_LIST _seen)
-            message(FATAL_ERROR
-                "Board Manager metadata '${path}' line ${_line_no} repeats '${_path}', which YAML "
-                "would read as its last value")
-        endif()
-        list(APPEND _seen "${_path}")
-        if(_value STREQUAL "")
-            list(APPEND _stack_keys "${_key}")
-            list(APPEND _stack_indents "${_indent}")
-            list(APPEND _stack_kinds "open")
-        endif()
-        if(_identity)
-            if(NOT _value STREQUAL "")
-                list(APPEND _fields "${_key}=${_value}")
-            endif()
-        elseif(_path MATCHES "^peripherals:([^:]+)$")
-            list(APPEND _fields "periph=${CMAKE_MATCH_1}")
-        elseif(_path MATCHES "^peripherals:([^:]+):(type|role)$" AND NOT _value STREQUAL "")
-            list(APPEND _fields "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}=${_value}")
-        endif()
-    endforeach()
-    set(${out_var} "${_fields}" PARENT_SCOPE)
+    string(JSON _value GET "${json}" ${ARGN})
+    set(${out_var} "${_type}=${_value}" PARENT_SCOPE)
 endfunction()
 set(rodak_gate_subject "board '${RODAKOS_BOARD}'")
 if(NOT rodak_selected_product_json STREQUAL "")
@@ -853,54 +732,28 @@ if("battery" IN_LIST rodak_claimed_capabilities)
             "Post-project violation on ${rodak_gate_subject}: capability 'battery' needs the "
             "generated Board Manager metadata, '${_rodak_bmgr_metadata}' does not exist")
     endif()
-    # generate_board_config.ps1 generates with the product's amend_dir unless -Amend replaces it,
-    # then writes the hash of the directory it used to .rodakos_amend_hash and RODAKOS_AMEND_HASH.
-    # Those two only agree with each other, so the expected hash is recomputed here from the
-    # manifest's amend_dir and its current bytes, the way the script's Get-AmendDirectoryHash does.
+    # generate_board_config.ps1 records the amendment it generated with in .rodakos_amend_hash and
+    # pins the same value as RODAKOS_AMEND_HASH, 'none' without one. A hash of the amendment
+    # directory cannot show every file Board Manager's amend plan reads, so a product claims
+    # battery only when neither its manifest nor the generation used an amendment. The default
+    # BigSmart recipe only needs the two records to agree.
     set(_rodak_expected_amend "")
     if(NOT rodak_selected_product_json STREQUAL "")
-        string(JSON _rodak_pj_amend_type ERROR_VARIABLE _rodak_pj_amend_err TYPE "${_rodak_pj_text}" "amend_dir")
-        set(_rodak_pj_amend "")
-        if(NOT _rodak_pj_amend_err AND NOT _rodak_pj_amend_type STREQUAL "NULL")
-            if(NOT _rodak_pj_amend_type STREQUAL "STRING")
-                message(FATAL_ERROR
-                    "Product '${RODAKOS_PRODUCT}' amend_dir must be a JSON string, got ${_rodak_pj_amend_type}")
-            endif()
-            string(JSON _rodak_pj_amend GET "${_rodak_pj_text}" "amend_dir")
-        endif()
-        # The script treats a blank amend_dir as none and uses any other value verbatim.
-        string(STRIP "${_rodak_pj_amend}" _rodak_pj_amend_stripped)
-        if(NOT _rodak_pj_amend STREQUAL _rodak_pj_amend_stripped AND NOT _rodak_pj_amend_stripped STREQUAL "")
+        string(JSON _rodak_pj_amend ERROR_VARIABLE _rodak_pj_amend_err GET "${_rodak_pj_text}" "amend_dir")
+        if(NOT _rodak_pj_amend_err)
             message(FATAL_ERROR
-                "Product '${RODAKOS_PRODUCT}' amend_dir '${_rodak_pj_amend}' has surrounding whitespace")
+                "Post-project violation on ${rodak_gate_subject}: capability 'battery' is supported "
+                "only without a Board Manager amendment, but the product declares amend_dir "
+                "'${_rodak_pj_amend}'")
         endif()
-        if(_rodak_pj_amend_stripped STREQUAL "")
-            set(_rodak_expected_amend "none")
-        elseif(NOT DEFINED RODAKOS_AMEND_HASH OR RODAKOS_AMEND_HASH STREQUAL ""
-                OR RODAKOS_AMEND_HASH STREQUAL "none")
+        if(NOT "${RODAKOS_AMEND_HASH}" STREQUAL "none")
             message(FATAL_ERROR
-                "Post-project violation on ${rodak_gate_subject}: capability 'battery' cannot tell "
-                "whether amendment '${_rodak_pj_amend}' generated the Board Manager metadata "
-                "(RODAKOS_AMEND_HASH='${RODAKOS_AMEND_HASH}')")
-        else()
-            rodak_amend_directory_hashes("${CMAKE_CURRENT_LIST_DIR}" "${_rodak_pj_amend}"
-                _rodak_amend_candidates)
-            if(NOT RODAKOS_AMEND_HASH IN_LIST _rodak_amend_candidates)
-                string(REPLACE ";" "' or '" _rodak_amend_candidate_text "${_rodak_amend_candidates}")
-                message(FATAL_ERROR
-                    "Post-project violation on ${rodak_gate_subject}: product amend_dir "
-                    "'${_rodak_pj_amend}' hashes to '${_rodak_amend_candidate_text}', but the Board "
-                    "Manager metadata was generated with RODAKOS_AMEND_HASH '${RODAKOS_AMEND_HASH}'")
-            endif()
-            set(_rodak_expected_amend "${RODAKOS_AMEND_HASH}")
+                "Post-project violation on ${rodak_gate_subject}: capability 'battery' is supported "
+                "only without a Board Manager amendment, but RODAKOS_AMEND_HASH is "
+                "'${RODAKOS_AMEND_HASH}', not 'none'")
         endif()
-    endif()
-    if(DEFINED RODAKOS_AMEND_HASH AND NOT RODAKOS_AMEND_HASH STREQUAL "")
-        if(NOT _rodak_expected_amend STREQUAL "" AND NOT _rodak_expected_amend STREQUAL RODAKOS_AMEND_HASH)
-            message(FATAL_ERROR
-                "Post-project violation on ${rodak_gate_subject}: product declares no amend_dir but "
-                "RODAKOS_AMEND_HASH is '${RODAKOS_AMEND_HASH}'")
-        endif()
+        set(_rodak_expected_amend "none")
+    elseif(DEFINED RODAKOS_AMEND_HASH AND NOT RODAKOS_AMEND_HASH STREQUAL "")
         set(_rodak_expected_amend "${RODAKOS_AMEND_HASH}")
     endif()
     if(NOT _rodak_expected_amend STREQUAL "")
@@ -915,23 +768,63 @@ if("battery" IN_LIST rodak_claimed_capabilities)
                 "generated with amendment '${_rodak_bmgr_stamp}', expected '${_rodak_expected_amend}'")
         endif()
     endif()
-    rodak_read_board_metadata("${_rodak_bmgr_metadata}" _rodak_bmgr_fields)
-    foreach(_expected IN ITEMS "version=1" "board=${RODAKOS_BOARD}" "chip=${rodak_selected_target}")
-        if(NOT _expected IN_LIST _rodak_bmgr_fields)
+    idf_build_get_property(_rodak_bmgr_python PYTHON)
+    if(NOT _rodak_bmgr_python)
+        message(FATAL_ERROR
+            "Post-project violation on ${rodak_gate_subject}: capability 'battery' needs the build "
+            "PYTHON to read the Board Manager metadata")
+    endif()
+    execute_process(
+        COMMAND "${_rodak_bmgr_python}" -I -c "${_rodak_bmgr_reader}" "${_rodak_bmgr_metadata}"
+        RESULT_VARIABLE _rodak_bmgr_result
+        OUTPUT_VARIABLE _rodak_bmgr_json
+        ERROR_VARIABLE _rodak_bmgr_error)
+    if(NOT _rodak_bmgr_result EQUAL 0)
+        string(STRIP "${_rodak_bmgr_error}" _rodak_bmgr_error)
+        message(FATAL_ERROR
+            "Post-project violation on ${rodak_gate_subject}: Board Manager metadata "
+            "'${_rodak_bmgr_metadata}' was rejected by '${_rodak_bmgr_python}' "
+            "(${_rodak_bmgr_result}): ${_rodak_bmgr_error}")
+    endif()
+    foreach(_rodak_identity IN ITEMS version board chip)
+        if(_rodak_identity STREQUAL "version")
+            set(_rodak_identity_want "NUMBER=1")
+            set(_rodak_identity_text "version=1")
+        elseif(_rodak_identity STREQUAL "board")
+            set(_rodak_identity_want "STRING=${RODAKOS_BOARD}")
+            set(_rodak_identity_text "board=${RODAKOS_BOARD}")
+        else()
+            set(_rodak_identity_want "STRING=${rodak_selected_target}")
+            set(_rodak_identity_text "chip=${rodak_selected_target}")
+        endif()
+        rodak_metadata_field("${_rodak_bmgr_json}" _rodak_identity_got "${_rodak_identity}")
+        if(NOT _rodak_identity_got STREQUAL _rodak_identity_want)
             message(FATAL_ERROR
                 "Post-project violation on ${rodak_gate_subject}: Board Manager metadata "
-                "'${_rodak_bmgr_metadata}' does not declare '${_expected}'")
+                "'${_rodak_bmgr_metadata}' does not declare '${_rodak_identity_text}'")
         endif()
     endforeach()
     foreach(_periph IN ITEMS adc_battery_voltage adc_battery_charge)
-        if(_periph STREQUAL "adc_battery_charge" AND NOT "periph=${_periph}" IN_LIST _rodak_bmgr_fields)
+        rodak_metadata_field("${_rodak_bmgr_json}" _rodak_periph_got peripherals "${_periph}")
+        if(_periph STREQUAL "adc_battery_charge" AND _rodak_periph_got STREQUAL "")
             continue()
         endif()
-        foreach(_expected IN ITEMS "periph=${_periph}" "${_periph}.type=adc" "${_periph}.role=oneshot")
-            if(NOT _expected IN_LIST _rodak_bmgr_fields)
+        if(_rodak_periph_got STREQUAL "")
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: capability 'battery' needs "
+                "Board Manager peripheral '${_periph}' as a oneshot ADC, metadata lacks 'periph=${_periph}'")
+        endif()
+        foreach(_rodak_periph_field IN ITEMS "type=adc" "role=oneshot")
+            string(REPLACE "=" ";" _rodak_periph_pair "${_rodak_periph_field}")
+            list(GET _rodak_periph_pair 0 _rodak_periph_key)
+            list(GET _rodak_periph_pair 1 _rodak_periph_value)
+            rodak_metadata_field("${_rodak_bmgr_json}" _rodak_periph_got peripherals "${_periph}"
+                "${_rodak_periph_key}")
+            if(NOT _rodak_periph_got STREQUAL "STRING=${_rodak_periph_value}")
                 message(FATAL_ERROR
                     "Post-project violation on ${rodak_gate_subject}: capability 'battery' needs "
-                    "Board Manager peripheral '${_periph}' as a oneshot ADC, metadata lacks '${_expected}'")
+                    "Board Manager peripheral '${_periph}' as a oneshot ADC, metadata lacks "
+                    "'${_periph}.${_rodak_periph_field}'")
             endif()
         endforeach()
     endforeach()

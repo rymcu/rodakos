@@ -535,7 +535,7 @@ macro(project name)
 endmacro()
 function(idf_build_get_property out_var prop)
     if(prop STREQUAL "PYTHON")
-        set(${out_var} "python3" PARENT_SCOPE)
+        set(${out_var} "${FAKE_PYTHON}" PARENT_SCOPE)
     elseif(prop STREQUAL "BUILD_COMPONENTS")
         set(${out_var} "${FAKE_BUILD_COMPONENTS}" PARENT_SCOPE)
     elseif(prop STREQUAL "SDKCONFIG_CMAKE")
@@ -616,6 +616,8 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
                     f'-DREPORT={report.as_posix()}',
                     f'-DFAKE_BUILD_COMPONENTS={build_components}',
                     f'-DFAKE_SDKCONFIG_CMAKE={sdkconfig_cmake.as_posix()}',
+                    # The gate reads the BigSmart battery metadata with the build's PYTHON.
+                    f'-DFAKE_PYTHON={Path(sys.executable).as_posix()}',
                     '-P',
                     str(runner),
                 ],

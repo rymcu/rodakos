@@ -140,7 +140,7 @@ function(idf_build_get_property out_var prop)
         endforeach()
         set(${out_var} "${_rodak_resolved}" PARENT_SCOPE)
     elseif(prop STREQUAL "PYTHON")
-        set(${out_var} "python3" PARENT_SCOPE)
+        set(${out_var} "${FAKE_PYTHON}" PARENT_SCOPE)
     elseif(prop STREQUAL "SDKCONFIG_CMAKE")
         set(${out_var} "${FAKE_SDKCONFIG_CMAKE}" PARENT_SCOPE)
     endif()
@@ -274,6 +274,8 @@ class Harness:
             "FAKE_BUILD_COMPONENTS": ";".join(build_components),
             "FAKE_SDKCONFIG_CMAKE": sdkconfig_cmake.as_posix(),
             "FAKE_BMGR_DIR": bmgr_dir.as_posix(),
+            # The gate reads the battery metadata with the build's PYTHON.
+            "FAKE_PYTHON": Path(sys.executable).as_posix(),
         }
         if board is not None:
             definitions["RODAKOS_BOARD"] = board

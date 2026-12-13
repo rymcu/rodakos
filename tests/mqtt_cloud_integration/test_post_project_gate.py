@@ -5,14 +5,14 @@ BUILD_COMPONENTS list, an SDKCONFIG_CMAKE written in kconfgen's write_cmake form
 "", a symbol whose dependencies are unmet is not written) and a gen_bmgr_codes COMPONENT_DIR
 holding gen_board_metadata.yaml in the form Board Manager's BoardMetadataGenerator writes. Every
 case therefore checks what the gate reads after project(), not the features asked for or a
-Kconfig default. When PyYAML is importable, the Board Manager and product generators themselves
-also produce the inputs for the review cases.
+Kconfig default. The gate reads that metadata with the build's PYTHON, here this interpreter,
+which must provide PyYAML or ruamel.yaml. When PyYAML is importable, the Board Manager and product
+generators themselves also produce the inputs for the review cases.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
-import hashlib
 import importlib
 import io
 import json
@@ -87,7 +87,7 @@ function(idf_build_get_property out_var prop)
     elseif(prop STREQUAL "SDKCONFIG_CMAKE")
         set(${out_var} "${FAKE_SDKCONFIG_CMAKE}" PARENT_SCOPE)
     elseif(prop STREQUAL "PYTHON")
-        set(${out_var} "python3" PARENT_SCOPE)
+        set(${out_var} "${FAKE_PYTHON}" PARENT_SCOPE)
     endif()
 endfunction()
 function(idf_component_get_property out_var comp prop)
@@ -205,70 +205,6 @@ def generate_board_metadata(board, amend_dir=None):
             logging.disable(logging.NOTSET)
 
 
-PRODUCER = ROOT / "generate_board_config.ps1"
-
-
-def producer_hash_function():
-    """generate_board_config.ps1's own Get-AmendDirectoryHash, cut out byte-for-byte."""
-    text = PRODUCER.read_text(encoding="utf-8-sig")
-    match = re.search(r"^function Get-AmendDirectoryHash \{\n.*?^\}\n", text.replace("\r\n", "\n"), re.S | re.M)
-    if match is None:
-        raise AssertionError("generate_board_config.ps1 no longer defines Get-AmendDirectoryHash")
-    return match.group(0)
-
-
-def powershell_hosts():
-    """Every PowerShell this machine can run the producer with: (label, argv prefix, env)."""
-    hosts = []
-    for name in ("pwsh", "powershell"):
-        exe = shutil.which(name)
-        if exe is None:
-            continue
-        hosts.append((name, [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"], {}))
-        if name == "pwsh":
-            hosts.append(("pwsh-invariant", hosts[-1][1], {"DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": "1"}))
-    return hosts
-
-
-def producer_amend_hashes(directory, hosts=None):
-    """{host label: the hash the real producer function gives directory on that host}."""
-    hosts = powershell_hosts() if hosts is None else hosts
-    results = {}
-    with tempfile.TemporaryDirectory(prefix="rodak-amend-hash-") as work:
-        script = Path(work) / "amend_hash.ps1"
-        script.write_text("param([string]$Raw)\n$ErrorActionPreference = 'Stop'\n" + producer_hash_function()
-                          + "$path = (Resolve-Path -LiteralPath $Raw).Path\n"
-                          "[Console]::Out.Write((Get-AmendDirectoryHash -AmendDirPath $path))\n",
-                          encoding="utf-8-sig")
-        for label, argv, extra_env in hosts:
-            result = subprocess.run([*argv, str(script), "-Raw", str(directory)], capture_output=True, text=True,
-                                    timeout=120, env=dict(os.environ, **extra_env))
-            if result.returncode != 0:
-                raise AssertionError(f"{label} Get-AmendDirectoryHash failed:\n{result.stdout}{result.stderr}")
-            results[label] = result.stdout.strip()
-    return results
-
-
-def model_amend_hash(directory):
-    """Get-AmendDirectoryHash as PowerShell 7 on Windows computes it, for hosts without PowerShell:
-    case-insensitive ICU order ('_' < '-' < '.' < separator), CRLF-ended lines."""
-    directory = Path(directory)
-    rank = str.maketrans({"_": "\x01", "-": "\x02", ".": "\x03", "/": "\x04"})
-    names = sorted((item.relative_to(directory).as_posix() for item in directory.rglob("*") if item.is_file()),
-                   key=lambda name: name.lower().translate(rank))
-    lines = "".join(f"{name}:{hashlib.sha256((directory / name).read_bytes()).hexdigest()}\r\n" for name in names)
-    return hashlib.sha256(lines.encode("utf-8")).hexdigest()
-
-
-def amend_hash(directory):
-    """The hash generate_board_config.ps1 records for directory: the real producer's when a
-    PowerShell host is available, else the Windows PowerShell 7 model."""
-    hosts = powershell_hosts()
-    if hosts:
-        return producer_amend_hashes(directory, hosts[:1])[hosts[0][0]]
-    return model_amend_hash(directory)
-
-
 def make_amend(parent, name, peripheral=None, *, base=ENV_PRODUCT / "amend"):
     """A copy of the Env amendment, optionally adding a oneshot ADC peripheral as the review did."""
     target = Path(parent) / name
@@ -328,9 +264,12 @@ class Harness:
         return path, manifest
 
     def run(self, *, components, config, board=None, features=None, product=None,
-            sdkconfig_text=None, sdkconfig_path=None, metadata=DEFAULT, amend_stamp="none", amend_hash=None):
+            sdkconfig_text=None, sdkconfig_path=None, metadata=DEFAULT, amend_stamp="none", amend_hash="none",
+            extra=None):
         """metadata is the generated gen_board_metadata.yaml text (None: not generated); by default
-        the selected board's own. amend_stamp is gen_bmgr_codes/.rodakos_amend_hash (None: absent)."""
+        the selected board's own. amend_stamp is gen_bmgr_codes/.rodakos_amend_hash and amend_hash
+        the RODAKOS_AMEND_HASH that generate_board_config.ps1 pins, both 'none' without an
+        amendment (None: absent)."""
         self.count += 1
         sdkconfig = self.work / f"sdkconfig-{self.count}.cmake"
         sdkconfig.write_text(sdkconfig_text if sdkconfig_text is not None else sdkconfig_cmake_text(config),
@@ -351,9 +290,11 @@ class Harness:
             "FAKE_BUILD_COMPONENTS": ";".join(components),
             "FAKE_SDKCONFIG_CMAKE": sdkconfig_path if sdkconfig_path is not None else sdkconfig.as_posix(),
             "FAKE_BMGR_DIR": bmgr_dir.as_posix(),
+            "FAKE_PYTHON": Path(sys.executable).as_posix(),
         }
         if amend_hash is not None:
             definitions["RODAKOS_AMEND_HASH"] = amend_hash
+        definitions.update(extra or {})
         if board is not None:
             definitions["RODAKOS_BOARD"] = board
         if features is not None:
@@ -386,9 +327,7 @@ class PostProjectGateTests(unittest.TestCase):
             shutil.copyfile(PSRAM_PRODUCT / name, psram_copy / name)
         cls.env_json = env_copy / "product.json"
         cls.psram_json = psram_copy / "product.json"
-        cls.env_amend = env_copy / "amend"
-        shutil.copytree(ENV_PRODUCT / "amend", cls.env_amend)
-        cls.env_amend_hash = amend_hash(cls.env_amend)
+        shutil.copytree(ENV_PRODUCT / "amend", env_copy / "amend")
 
     @classmethod
     def tearDownClass(cls):
@@ -676,6 +615,8 @@ class PostProjectGateTests(unittest.TestCase):
              metadata_text("rymcu_esp32s3_devkitc_1", BATTERY_PERIPHERALS)),
             ("does not declare 'chip=esp32s3'", metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS, chip="esp32c3")),
             ("does not declare 'version=1'", metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS, version="2")),
+            # A quoted '1' is a string, not the version number the generator writes.
+            ("does not declare 'version=1'", metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS, version="'1'")),
             # A ';' in a value must not split into a matching list item.
             ("does not declare 'board=rymcu_bigsmart'",
              metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS).replace(
@@ -714,28 +655,53 @@ class PostProjectGateTests(unittest.TestCase):
             with self.subTest(case=name):
                 self.assert_rejected("which YAML would read as its last value", product=path, components=components,
                                      config=config, metadata=metadata)
-        # Structures a YAML parser reads differently from a line scan.
-        structural = {
+        # A quoted key spells the same key, so it repeats as well.
+        self.assert_rejected("which YAML would read as its last value", product=path, components=components,
+                             config=config, metadata=base.replace(
+                                 "chip: esp32s3\n", "chip: esp32s3\n'chip': esp32c3\n", 1))
+        # A merge key can override a field without repeating it, and invalid YAML cannot be read.
+        invalid = {
+            "merge key": base.replace(voltage, "  adc_battery_voltage:\n    <<: {type: gpio}\n    role: oneshot\n", 1),
             "tab indentation": base.replace(voltage, voltage.replace("    type: adc", "\ttype: adc"), 1),
-            "comment after value": base.replace("chip: esp32s3\n", "chip: esp32s3 # esp32c3\n", 1),
-            "quoted key": base.replace("  adc_battery_voltage:\n", "  'adc_battery_voltage':\n", 1),
-            "flow mapping": base.replace(voltage, "  adc_battery_voltage: {type: adc, role: oneshot}\n", 1),
-            "three-space entry": base.replace(voltage, "   adc_battery_voltage:\n     type: adc\n     role: oneshot\n", 1),
-            "anchor": base.replace(voltage, voltage.replace("type: adc", "type: &t adc"), 1),
-            "alias": base.replace(voltage, voltage.replace("type: adc", "type: *t"), 1),
-            "document end": base + "...\nchip: esp32c3\n",
-            "unknown top-level key": base + "extra: 1\n",
-            # YAML breaks lines at a lone CR too; CRLF is one break to both, as Windows writes it.
-            "lone carriage return": base.replace("chip: esp32s3\n", "chip: esp32c3\rchip: esp32s3\n", 1),
-            "block scalar": base.replace("chip: esp32s3\n", "chip: |\n  esp32s3\n", 1),
+            "undefined alias": base.replace(voltage, voltage.replace("type: adc", "type: *t"), 1),
+            "second document": base + "...\nchip: esp32c3\n",
         }
-        for name, metadata in structural.items():
+        for name, metadata in invalid.items():
             with self.subTest(case=name):
-                code, output = self.harness.run(product=path, components=components, config=config, metadata=metadata)
-                self.assertNotEqual(code, 0, f"{name} accepted:\n{output}")
-                self.assertNotIn(PASS_MARKER, output)
-                self.assertIn("Board Manager metadata", flat(output))
+                self.assert_rejected("Board Manager metadata", product=path, components=components, config=config,
+                                     metadata=metadata)
         self.assert_passes(product=path, components=components, config=config, metadata=base)
+
+    def test_valid_yaml_spellings_of_generated_metadata_pass(self):
+        """SafeDumper quotes a key or scalar that would otherwise read as another type, and a YAML
+        reader gives each spelling the same value, so the gate must accept them all."""
+        path, _ = self.harness.product("battery-spellings", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
+        components = components_for(("iot_kit", "ui"))
+        config = resolved_config(components, adc=True)
+        base = metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS)
+        voltage = "  adc_battery_voltage:\n    type: adc\n    role: oneshot\n"
+        self.assertIn(voltage + "    io:\n      channel_id: 4\n", base)
+        spellings = {
+            "quoted identity": base.replace("board: rymcu_bigsmart\n", "'board': 'rymcu_bigsmart'\n", 1).replace(
+                "chip: esp32s3\n", '"chip": "esp32s3"\n', 1),
+            "quoted peripheral keys": base.replace(voltage, "  'adc_battery_voltage':\n    'type': \"adc\"\n"
+                                                   "    role: 'oneshot'\n", 1),
+            "quoted other values": base.replace("      pin: 0\n", "      pin: '0'\n      label: '*'\n", 1),
+            "flow mapping": base.replace(voltage + "    io:\n      channel_id: 4\n",
+                                         "  adc_battery_voltage: {type: adc, role: oneshot, io: {channel_id: 4}}\n", 1),
+            "comment": base.replace("chip: esp32s3\n", "chip: esp32s3 # generated\n", 1),
+            "CRLF line ends": base.replace("\n", "\r\n"),
+        }
+        for name, metadata in spellings.items():
+            with self.subTest(case=name):
+                self.assert_passes(product=path, components=components, config=config, metadata=metadata)
+        # A value spelled differently is still a different value.
+        self.assert_rejected("does not declare 'chip=esp32s3'", product=path, components=components,
+                             config=config, metadata=base.replace("chip: esp32s3\n", "chip: 'esp32c3'\n", 1))
+        self.assert_rejected("metadata lacks 'adc_battery_voltage.role=oneshot'", product=path,
+                             components=components, config=config,
+                             metadata=base.replace(voltage + "    io:\n      channel_id: 4\n",
+                                                   "  'adc_battery_voltage': {type: adc, role: io}\n", 1))
 
     def test_generated_metadata_with_repeated_fields_is_rejected(self):
         generators = load_generators()
@@ -759,6 +725,22 @@ class PostProjectGateTests(unittest.TestCase):
                 self.assert_rejected("which YAML would read as its last value", product=path,
                                      components=components, config=config, metadata=metadata)
 
+    def test_battery_metadata_needs_a_structured_reader(self):
+        """The build's PYTHON without PyYAML or ruamel.yaml cannot read the metadata, so the claim
+        fails instead of falling back to a weaker reader."""
+        path, _ = self.harness.product("battery-no-reader", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
+        components = components_for(("iot_kit", "ui"))
+        bare = self.harness.work / "bare-python"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(bare)], check=True,
+                       capture_output=True, timeout=120)
+        python = next(p for p in (bare / "Scripts" / "python.exe", bare / "bin" / "python") if p.exists())
+        definitions = {"FAKE_PYTHON": python.as_posix()}
+        self.assert_rejected("neither PyYAML nor ruamel.yaml is importable", product=path, components=components,
+                             config=resolved_config(components, adc=True), extra=definitions)
+        self.assert_rejected("needs the build PYTHON to read the Board Manager metadata", product=path,
+                             components=components, config=resolved_config(components, adc=True),
+                             extra={"FAKE_PYTHON": ""})
+
     def test_battery_metadata_input_must_exist(self):
         path, _ = self.harness.product("battery-input", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
         components = components_for(("iot_kit", "ui"))
@@ -773,109 +755,56 @@ class PostProjectGateTests(unittest.TestCase):
         self.assert_rejected("needs the generated Board Manager metadata", board="rymcu_bigsmart",
                              components=full, config=resolved_config(full, adc=True), metadata=None)
 
-    def test_battery_metadata_must_come_from_the_product_amendment(self):
+    def test_declarative_battery_is_supported_only_without_an_amendment(self):
+        """A hash of an amendment directory does not cover every file Board Manager's amend plan
+        reads, so a product claims battery only with no amend_dir and explicit 'none' records."""
         components = components_for(("iot_kit", "ui"))
         config = resolved_config(components, adc=True)
         metadata = metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS)
         plain, _ = self.harness.product("battery-no-amend", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
-        # Metadata generated with some amendment does not describe a product that declares none.
-        self.assert_rejected("generated with amendment 'abc123', expected 'none'", product=plain,
-                             components=components, config=config, metadata=metadata, amend_stamp="abc123")
-        self.assert_rejected("generated with amendment '', expected 'none'", product=plain,
-                             components=components, config=config, metadata=metadata, amend_stamp=None)
-        self.assert_rejected("product declares no amend_dir but RODAKOS_AMEND_HASH is 'abc123'", product=plain,
-                             components=components, config=config, metadata=metadata,
-                             amend_stamp="abc123", amend_hash="abc123")
-        amended, _ = self.harness.product("battery-amend", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS,
-                                          amend_dir="products/env_display_node/amend")
-        real = self.env_amend_hash
-        for cache_hash in (None, "none"):
+        self.assert_passes(product=plain, components=components, config=config, metadata=metadata,
+                           amend_stamp="none", amend_hash="none")
+        # The generation used an amendment, or its 'none' proof is missing or blank.
+        for cache_hash in ("abc123", None, ""):
             with self.subTest(amend_hash=cache_hash):
-                self.assert_rejected("cannot tell whether amendment 'products/env_display_node/amend' generated",
-                                     product=amended, components=components, config=config, metadata=metadata,
+                self.assert_rejected(f"RODAKOS_AMEND_HASH is '{cache_hash or ''}', not 'none'", product=plain,
+                                     components=components, config=config, metadata=metadata,
                                      amend_stamp="none", amend_hash=cache_hash)
-        self.assert_rejected(f"generated with amendment 'old', expected '{real}'", product=amended,
-                             components=components, config=config, metadata=metadata,
-                             amend_stamp="old", amend_hash=real)
-        # Cache and stamp agreeing with each other prove nothing about the manifest's directory.
-        self.assert_rejected("product amend_dir 'products/env_display_node/amend' hashes to", product=amended,
-                             components=components, config=config, metadata=metadata,
-                             amend_stamp="new", amend_hash="new")
-        self.assert_passes(product=amended, components=components, config=config, metadata=metadata,
-                           amend_stamp=real, amend_hash=real)
-        missing, _ = self.harness.product("battery-amend-missing", board="rymcu_bigsmart",
-                                          capabilities=self.BATTERY_CAPS, amend_dir="products/battery/amend")
-        self.assert_rejected("amend_dir 'products/battery/amend' is not a Board Manager amendment directory",
-                             product=missing, components=components, config=config, metadata=metadata,
-                             amend_stamp="new", amend_hash="new")
-        for bad_amend, fragment in ((7, "amend_dir must be a JSON string, got NUMBER"),
-                                    (" products/env_display_node/amend", "has surrounding whitespace")):
-            with self.subTest(amend_dir=bad_amend):
-                bad, _ = self.harness.product("battery-amend-bad", board="rymcu_bigsmart",
-                                              capabilities=self.BATTERY_CAPS, amend_dir=bad_amend)
-                self.assert_rejected(fragment, product=bad, components=components, config=config,
-                                     metadata=metadata, amend_stamp=real, amend_hash=real)
+        for stamp in ("abc123", None, ""):
+            with self.subTest(amend_stamp=stamp):
+                self.assert_rejected(f"generated with amendment '{stamp or ''}', expected 'none'", product=plain,
+                                     components=components, config=config, metadata=metadata,
+                                     amend_stamp=stamp, amend_hash="none")
+        # The manifest declares an amendment, whatever the records say, including a blank or a
+        # non-string value.
+        for amend_dir in ("products/env_display_node/amend", "", " ", None, 7):
+            with self.subTest(amend_dir=amend_dir):
+                amended, _ = self.harness.product("battery-amend", board="rymcu_bigsmart",
+                                                  capabilities=self.BATTERY_CAPS, amend_dir=amend_dir)
+                self.assert_rejected("capability 'battery' is supported only without a Board Manager amendment, "
+                                     "but the product declares amend_dir", product=amended, components=components,
+                                     config=config, metadata=metadata, amend_stamp="none", amend_hash="none")
+        # The shipped BigSmart recipe has no manifest; its two records only have to agree.
+        full = components_for(BIGSMART_FULL)
+        self.assert_passes(board="rymcu_bigsmart", components=full, config=resolved_config(full, adc=True),
+                           amend_stamp="none", amend_hash=None)
+        self.assert_rejected("generated with amendment 'abc123', expected 'none'", board="rymcu_bigsmart",
+                             components=full, config=resolved_config(full, adc=True), amend_stamp="abc123",
+                             amend_hash="none")
 
-    def test_amendment_bytes_and_names_decide_the_hash(self):
-        components = components_for(("iot_kit", "ui"))
-        config = resolved_config(components, adc=True)
-        metadata = metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS)
-        work = Path(tempfile.mkdtemp(prefix="amend-bytes-", dir=self.harness.work))
-        amend = make_amend(work, "amend")
-        before = amend_hash(amend)
-        path, _ = self.harness.product("amend-bytes", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS,
-                                       amend_dir=amend.as_posix())
-        self.assert_passes(product=path, components=components, config=config, metadata=metadata,
-                           amend_stamp=before, amend_hash=before)
-        # Metadata generated before the directory changed no longer matches its current bytes.
-        with (amend / "devices_amend.yaml").open("a", encoding="utf-8", newline="\n") as out:
-            out.write("\n")
-        self.assertNotEqual(amend_hash(amend), before)
-        self.assert_rejected("hashes to", product=path, components=components, config=config,
-                             metadata=metadata, amend_stamp=before, amend_hash=before)
-        # A renamed file changes the hashed name even with identical bytes.
-        (amend / "devices_amend.yaml").write_bytes((ENV_PRODUCT / "amend" / "devices_amend.yaml").read_bytes())
-        self.assertEqual(amend_hash(amend), before)
-        (amend / "setup_panel.c").rename(amend / "setup_panel2.c")
-        self.assert_rejected("hashes to", product=path, components=components, config=config,
-                             metadata=metadata, amend_stamp=before, amend_hash=before)
-        # Names whose producer order is unknown fail rather than guess.
-        (amend / "setup_panel2.c").rename(amend / ".setup_panel.c")
-        self.assert_rejected("only [A-Za-z0-9_.-] names not starting with '.'", product=path,
-                             components=components, config=config, metadata=metadata,
-                             amend_stamp=before, amend_hash=before)
-        (amend / ".setup_panel.c").rename(amend / "setup panel.c")
-        self.assert_rejected("only [A-Za-z0-9_.-] names", product=path, components=components, config=config,
-                             metadata=metadata, amend_stamp=before, amend_hash=before)
-
-    def test_gate_reproduces_every_available_producer_host(self):
-        hosts = powershell_hosts()
-        if not hosts:
-            self.skipTest("no PowerShell host to run generate_board_config.ps1 Get-AmendDirectoryHash")
-        components = components_for(("iot_kit", "ui"))
-        config = resolved_config(components, adc=True)
-        metadata = metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS)
-        work = Path(tempfile.mkdtemp(prefix="amend-hosts-", dir=self.harness.work))
-        # Names on which the ICU, NLS and invariant orders all disagree, plus a nested directory.
-        stress = make_amend(work, "stress")
-        for name in ("a_b.yaml", "a-c.yaml", "a.d.yaml", "aB.yaml", "A0.yaml", "sub_x.c", "sub-y.c",
-                     "sub.z.c", "sub/x.c", "Sub2/y.c", "zz.c", "9.c"):
-            (stress / name).parent.mkdir(parents=True, exist_ok=True)
-            (stress / name).write_text(name + "\n", encoding="utf-8", newline="\n")
-        for directory in (ENV_PRODUCT / "amend", stress):
-            produced = producer_amend_hashes(directory, hosts)
-            if "pwsh" in produced and os.name == "nt":
-                # The model hosts without PowerShell use is the Windows PowerShell 7 result.
-                self.assertEqual(model_amend_hash(directory), produced["pwsh"])
-            if directory == stress:
-                # The stress set really does sort differently between at least two hosts.
-                self.assertGreater(len(set(produced.values())), 1 if len(hosts) > 1 else 0, produced)
-            path, _ = self.harness.product(f"amend-host-{directory.name}", board="rymcu_bigsmart",
-                                           capabilities=self.BATTERY_CAPS, amend_dir=directory.as_posix())
-            for label, value in produced.items():
-                with self.subTest(directory=directory.name, host=label):
-                    self.assert_passes(product=path, components=components, config=config, metadata=metadata,
-                                       amend_stamp=value, amend_hash=value)
+    def test_amended_products_without_battery_keep_their_amendment(self):
+        """Env's normal amendment stays valid: the support limit applies to a battery claim only."""
+        env_components = components_for(("iot_kit", "ui"))
+        env_config = resolved_config(env_components, adc=False, CONFIG_RODAKOS_UI_CJK_FONT="")
+        for stamp in ("none", "0123abcd", None):
+            with self.subTest(amend_record=stamp):
+                self.assert_passes(product=self.env_json, components=env_components, config=env_config,
+                                   amend_stamp=stamp, amend_hash=stamp)
+        # The same amendment with an ADC board and resolved leaf, but no battery claim.
+        path, _ = self.harness.product("amended-adc-no-battery", board="rymcu_bigsmart",
+                                       amend_dir="products/env_display_node/amend")
+        self.assert_passes(product=path, components=env_components, config=resolved_config(env_components, adc=True),
+                           amend_stamp="0123abcd", amend_hash="0123abcd")
 
     def test_generated_metadata_decides_battery_support(self):
         generators = load_generators()
@@ -887,83 +816,49 @@ class PostProjectGateTests(unittest.TestCase):
         bigsmart = generate_board_metadata("rymcu_bigsmart")
         path, _ = self.harness.product("generated-bigsmart", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
         self.assert_passes(product=path, components=components, config=config, metadata=bigsmart)
-        # The Env amendment plus a generic oneshot ADC, generated through the same amend plan.
+        # The Env amendment plus a generic oneshot ADC, generated through the same amend plan, still
+        # names no battery peripheral; the product may not claim battery with an amendment at all.
         work = Path(tempfile.mkdtemp(prefix="generic-adc-", dir=self.harness.work))
-        amend = make_amend(work, "amend")
-        with (amend / "peripherals_amend.yaml").open("a", encoding="utf-8") as handle:
-            handle.write("\n  - name: adc_light_sensor\n    type: adc\n    role: oneshot\n    config:\n"
-                         "      unit_id: ADC_UNIT_1\n      atten: ADC_ATTEN_DB_12\n"
-                         "      bit_width: ADC_BITWIDTH_DEFAULT\n      channel_id: 3\n"
-                         "      clk_src: ADC_RTC_CLK_SRC_DEFAULT\n      ulp_mode: ADC_ULP_MODE_DISABLE\n")
+        amend = make_amend(work, "amend", "adc_light_sensor")
         generic = generate_board_metadata("rymcu_esp32s3_devkitc_1", amend)
         self.assertIn("  adc_light_sensor:\n    type: adc\n    role: oneshot\n", generic)
         self.assertNotIn("adc_battery_voltage", generic)
         hybrid, _ = self.harness.product("generated-generic-adc", capabilities=self.BATTERY_CAPS,
                                          amend_dir=amend.as_posix())
-        generic_hash = amend_hash(amend)
-        self.assert_rejected("needs Board Manager peripheral 'adc_battery_voltage'", product=hybrid,
+        self.assert_rejected("supported only without a Board Manager amendment", product=hybrid,
                              components=components, config=config, metadata=generic,
-                             amend_stamp=generic_hash, amend_hash=generic_hash)
-        # Every real generated metadata passes the strict reader: each board reaches the
-        # peripheral check, not a structure error.
+                             amend_stamp="0123abcd", amend_hash="0123abcd")
+        # An amendment that adds adc_battery_voltage is outside the supported boundary too.
+        battery_amend = make_amend(work, "battery-amend", "adc_battery_voltage")
+        amended = generate_board_metadata("rymcu_esp32s3_devkitc_1", battery_amend)
+        self.assertIn("  adc_battery_voltage:\n    type: adc\n    role: oneshot\n", amended)
+        amended_product, _ = self.harness.product("generated-battery-amend", capabilities=self.BATTERY_CAPS,
+                                                  amend_dir=battery_amend.as_posix())
+        self.assert_rejected("supported only without a Board Manager amendment", product=amended_product,
+                             components=components, config=config, metadata=amended,
+                             amend_stamp="0123abcd", amend_hash="0123abcd")
+        # Generated with that amendment while the manifest declares none: the records give it away.
+        undeclared, _ = self.harness.product("generated-undeclared-amend", capabilities=self.BATTERY_CAPS)
+        self.assert_rejected("RODAKOS_AMEND_HASH is '0123abcd', not 'none'", product=undeclared,
+                             components=components, config=config, metadata=amended,
+                             amend_stamp="0123abcd", amend_hash="0123abcd")
+        self.assert_rejected("generated with amendment '0123abcd', expected 'none'", product=undeclared,
+                             components=components, config=config, metadata=amended,
+                             amend_stamp="0123abcd", amend_hash="none")
+        # Every real generated metadata passes the reader: each board without an amendment reaches
+        # the peripheral check, not a structure error.
         for board in BOARD_CHIPS:
-            for board_amend in ((None, ENV_PRODUCT / "amend") if board == "rymcu_esp32s3_devkitc_1" else (None,)):
-                with self.subTest(board=board, amend=board_amend):
-                    real_metadata = generate_board_metadata(board, board_amend)
-                    stamp = amend_hash(board_amend) if board_amend else "none"
-                    product, _ = self.harness.product(
-                        f"generated-{board}", board=board, capabilities=self.BATTERY_CAPS,
-                        **({"amend_dir": board_amend.as_posix()} if board_amend else {}))
-                    if board == "rymcu_bigsmart":
-                        self.assert_passes(product=product, components=components, config=config,
-                                           metadata=real_metadata)
-                    else:
-                        self.assert_rejected("needs Board Manager peripheral 'adc_battery_voltage'",
-                                             product=product, components=components, config=config,
-                                             metadata=real_metadata, amend_stamp=stamp,
-                                             amend_hash=stamp if board_amend else None)
-
-    def test_alternate_amendment_cannot_stand_in_for_the_manifest(self):
-        """The review's replay: real metadata from a same-board, same-chip alternate directory with a
-        valid voltage ADC and matching cache and stamp, while the manifest names another directory."""
-        generators = load_generators()
-        if generators is None:
-            self.skipTest("PyYAML is required to run Board Manager's metadata generator")
-        _, load_product = generators
-        components = components_for(("iot_kit", "ui"))
-        config = resolved_config(components, adc=True)
-        work = Path(tempfile.mkdtemp(prefix="alternate-amend-", dir=self.harness.work))
-        declared = make_amend(work, "manifest-amend", "adc_light")
-        actual = make_amend(work, "explicit-amend", "adc_battery_voltage")
-        declared_hash, actual_hash = amend_hash(declared), amend_hash(actual)
-        self.assertNotEqual(declared_hash, actual_hash)
-        declared_meta = generate_board_metadata("rymcu_esp32s3_devkitc_1", declared)
-        actual_meta = generate_board_metadata("rymcu_esp32s3_devkitc_1", actual)
-        self.assertNotIn("adc_battery_voltage", declared_meta)
-        self.assertIn("  adc_battery_voltage:\n    type: adc\n    role: oneshot\n", actual_meta)
-        caps = {"battery": True, "compact_display": True}
-        path, _ = self.harness.product("alternate-declared", features=["iot_kit", "ui"], capabilities=caps,
-                                       amend_dir=declared.as_posix())
-        spec = load_product(path, repo_root=ROOT)
-        self.assertTrue(spec["capabilities"]["battery"])
-        self.assert_rejected("needs Board Manager peripheral 'adc_battery_voltage'", product=path,
-                             components=components, config=config, metadata=declared_meta,
-                             amend_stamp=declared_hash, amend_hash=declared_hash)
-        self.assert_rejected(f"product amend_dir '{declared.as_posix()}' hashes to '{declared_hash}'",
-                             product=path, components=components, config=config, metadata=actual_meta,
-                             amend_stamp=actual_hash, amend_hash=actual_hash)
-        self.assert_rejected(f"generated with amendment '{actual_hash}', expected '{declared_hash}'", product=path,
-                             components=components, config=config, metadata=actual_meta,
-                             amend_stamp=actual_hash, amend_hash=declared_hash)
-        good, _ = self.harness.product("alternate-exact", features=["iot_kit", "ui"], capabilities=caps,
-                                       amend_dir=actual.as_posix())
-        self.assert_passes(product=good, components=components, config=config, metadata=actual_meta,
-                           amend_stamp=actual_hash, amend_hash=actual_hash)
-        # A product without amend_dir keeps the legacy 'none' provenance.
-        legacy, _ = self.harness.product("alternate-legacy", board="rymcu_bigsmart",
-                                         capabilities=self.BATTERY_CAPS)
-        self.assert_passes(product=legacy, components=components, config=config,
-                           metadata=generate_board_metadata("rymcu_bigsmart"), amend_stamp="none", amend_hash="none")
+            with self.subTest(board=board):
+                real_metadata = generate_board_metadata(board)
+                product, _ = self.harness.product(f"generated-{board}", board=board,
+                                                  capabilities=self.BATTERY_CAPS)
+                if board == "rymcu_bigsmart":
+                    self.assert_passes(product=product, components=components, config=config,
+                                       metadata=real_metadata)
+                else:
+                    self.assert_rejected("needs Board Manager peripheral 'adc_battery_voltage'",
+                                         product=product, components=components, config=config,
+                                         metadata=real_metadata)
         # The unmodified Env amendment declares no ADC at all.
         self.assertNotIn("type: adc", generate_board_metadata("rymcu_esp32s3_devkitc_1", ENV_PRODUCT / "amend"))
 
@@ -1133,36 +1028,39 @@ class MutationControls(unittest.TestCase):
                                        config=resolved_config(components, adc=True))
             self.assertEqual(code, 0, output)
 
-    def mutated_harness(self, work, before, after):
+    def mutated_harness(self, work, before, after, *more):
         text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertEqual(text.count(before), 1, before)
+        pairs = [(before, after), *zip(more[::2], more[1::2])]
+        for old, new in pairs:
+            self.assertEqual(text.count(old), 1, old)
+            text = text.replace(old, new, 1)
         mutated = Path(work) / "CMakeLists.txt"
-        mutated.write_text(text.replace(before, after, 1), encoding="utf-8")
+        mutated.write_text(text, encoding="utf-8")
         return Harness(Path(work) / "h", mutated)
 
-    def test_gate_without_manifest_hash_accepts_the_alternate_amendment(self):
-        # The pre-review gate: cache and stamp only compared with each other.
+    def test_gate_without_amend_dir_check_accepts_an_amended_battery_product(self):
+        # Without the manifest check, records that claim 'none' would stand in for the amendment.
         with tempfile.TemporaryDirectory(prefix="rodak-pp-amend-") as work:
-            harness = self.mutated_harness(work, "if(NOT RODAKOS_AMEND_HASH IN_LIST _rodak_amend_candidates)",
-                                           "if(FALSE)")
-            declared = make_amend(work, "manifest-amend", "adc_light")
-            alternate = make_amend(work, "explicit-amend", "adc_battery_voltage")
-            alternate_hash = amend_hash(alternate)
-            path, _ = harness.product("mutated-amend", board="rymcu_bigsmart", amend_dir=declared.as_posix(),
+            harness = self.mutated_harness(work, "        if(NOT _rodak_pj_amend_err)\n", "        if(FALSE)\n")
+            amend = make_amend(work, "battery-amend", "adc_battery_voltage")
+            path, _ = harness.product("mutated-amend", board="rymcu_bigsmart", amend_dir=amend.as_posix(),
                                       capabilities={"battery": True, "compact_display": True})
             components = components_for(("iot_kit", "ui"))
             code, output = harness.run(product=path, components=components,
                                        config=resolved_config(components, adc=True),
-                                       metadata=metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS),
-                                       amend_stamp=alternate_hash, amend_hash=alternate_hash)
+                                       metadata=metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS))
             self.assertEqual(code, 0, output)
 
-    def test_gate_without_repeat_check_accepts_a_later_chip(self):
+    def test_gate_without_repeat_check_accepts_a_repeated_chip(self):
         with tempfile.TemporaryDirectory(prefix="rodak-pp-repeat-") as work:
-            harness = self.mutated_harness(work, "if(_path IN_LIST _seen)", "if(FALSE)")
+            # Off in both backends, so the control holds whichever one this interpreter selects.
+            harness = self.mutated_harness(work, "            if key in seen:\n", "            if False:\n",
+                                           "    parser.allow_duplicate_keys = False\n",
+                                           "    parser.allow_duplicate_keys = True\n")
             components = components_for(BIGSMART_FULL)
+            # The same value twice: whichever repeat a backend keeps, only the repeat check refuses it.
             metadata = metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS).replace(
-                "chip: esp32s3\n", "chip: esp32s3\nchip: esp32c3\n", 1)
+                "chip: esp32s3\n", "chip: esp32s3\nchip: esp32s3\n", 1)
             code, output = harness.run(board="rymcu_bigsmart", components=components,
                                        config=resolved_config(components, adc=True), metadata=metadata)
             self.assertEqual(code, 0, output)
