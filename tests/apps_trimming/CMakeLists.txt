@@ -116,6 +116,31 @@ add_features_compile_fail(out_of_range "must be 0 or 1"
     RODAKOS_APP_HAS_STORAGE=2 RODAKOS_APP_HAS_USB_MSC=0 RODAKOS_APP_HAS_JPEG_ALLOC=0
     RODAKOS_APP_HAS_AUDIO=0 RODAKOS_APP_HAS_VOICE=0 RODAKOS_APP_HAS_CAMERA=0
     RODAKOS_APP_HAS_APPEARANCE=0 RODAKOS_APP_HAS_MOTION=0)
+# A numeric #if reads an undefined identifier as 0; the check must still refuse it, on the host
+# and with ESP_PLATFORM, and whichever macro carries it.
+set(_bit_defs RODAKOS_APP_HAS_USB_MSC=0 RODAKOS_APP_HAS_JPEG_ALLOC=0 RODAKOS_APP_HAS_AUDIO=0
+    RODAKOS_APP_HAS_VOICE=0 RODAKOS_APP_HAS_CAMERA=0 RODAKOS_APP_HAS_APPEARANCE=0)
+add_features_compile_fail(identifier "must be 0 or 1"
+    RODAKOS_APP_HAS_STORAGE=invalid_token ${_bit_defs} RODAKOS_APP_HAS_MOTION=0)
+add_features_compile_fail(identifier_firmware "must be 0 or 1" ESP_PLATFORM=1
+    RODAKOS_APP_HAS_STORAGE=invalid_token ${_bit_defs} RODAKOS_APP_HAS_MOTION=0)
+add_features_compile_fail(identifier_last "must be 0 or 1" ESP_PLATFORM=1
+    RODAKOS_APP_HAS_STORAGE=1 ${_bit_defs} RODAKOS_APP_HAS_MOTION=true)
+add_features_compile_fail(expression "must be 0 or 1"
+    RODAKOS_APP_HAS_STORAGE=1-1 ${_bit_defs} RODAKOS_APP_HAS_MOTION=0)
+# The accepted spellings compile in firmware mode too.
+foreach(_bit 0 1)
+    set(_src "${CMAKE_CURRENT_BINARY_DIR}/features_firmware_${_bit}.cc")
+    file(WRITE "${_src}" "#include \"apps/app_features.h\"\n"
+        "int main() { return RODAKOS_APP_THEMES == ${_bit} && RODAKOS_APP_CAMERA == ${_bit} ? 0 : 1; }\n")
+    add_executable(features_firmware_${_bit} "${_src}")
+    target_include_directories(features_firmware_${_bit} PRIVATE "${_real_dir}")
+    target_compile_definitions(features_firmware_${_bit} PRIVATE ESP_PLATFORM=1)
+    foreach(_macro IN LISTS _macro_names)
+        target_compile_definitions(features_firmware_${_bit} PRIVATE RODAKOS_APP_HAS_${_macro}=${_bit})
+    endforeach()
+    add_test(NAME apps_features_firmware_${_bit} COMMAND features_firmware_${_bit})
+endforeach()
 
 # ---- 4. Production Settings and System Info with trimmed features on real LVGL ----
 if(NOT TARGET lvgl)
@@ -192,4 +217,48 @@ foreach(_config IN LISTS _ui_configs)
         $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
     add_test(NAME apps_trimmed_system_info_${_name} COMMAND apps_trimmed_system_info_${_name})
     set_tests_properties(apps_trimmed_system_info_${_name} PROPERTIES TIMEOUT 60)
+
+    # The same System Info program, size-optimised with unused sections dropped: a removed
+    # feature must not leave its worker, slot or gate in the linked image.
+    add_executable(apps_linked_system_info_${_name}
+        trimmed_system_info_ui_test.cc
+        "${RODAKOS_ROOT}/tests/home_ui/test_main.cc"
+        "${_rodak_system_info_src}" ${_rodak_ui_srcs})
+    target_include_directories(apps_linked_system_info_${_name} BEFORE PRIVATE
+        "${RODAKOS_ROOT}/tests/system_info_ui/fakes" "${RODAKOS_ROOT}/tests/themes_ui/fakes"
+        "${RODAKOS_ROOT}/tests/home_ui/fakes" "${RODAKOS_ROOT}/tests/home_ui"
+        ${_rodak_inc_MAIN} ${_rodak_inc_FONTS})
+    target_compile_definitions(apps_linked_system_info_${_name} PRIVATE ${_defs})
+    target_link_libraries(apps_linked_system_info_${_name} PRIVATE lvgl Threads::Threads m)
+    target_compile_options(apps_linked_system_info_${_name} PRIVATE
+        -Os -ffunction-sections -fdata-sections)
+    target_link_options(apps_linked_system_info_${_name} PRIVATE -Wl,--gc-sections)
+endforeach()
+
+# Probe symbols, demangled. Storage off must link none of them; storage on must link all, so the
+# check cannot pass on a pattern that matches nothing.
+set(_linked_check "${CMAKE_CURRENT_BINARY_DIR}/linked_symbols_check.cmake")
+file(WRITE "${_linked_check}" [=[
+execute_process(COMMAND "${NM}" -C "${EXE}" OUTPUT_VARIABLE _symbols RESULT_VARIABLE _rc)
+if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "nm failed on ${EXE}")
+endif()
+foreach(_symbol g_storage_probe g_sd_probe_gate ProbeTask SystemInfoApp::RequestStorageProbe
+        SystemInfoApp::OnStorageProbed)
+    string(FIND "${_symbols}" "${_symbol}" _at)
+    if(EXPECT STREQUAL "absent" AND NOT _at EQUAL -1)
+        message(FATAL_ERROR "${EXE} still links ${_symbol}")
+    elseif(EXPECT STREQUAL "present" AND _at EQUAL -1)
+        message(FATAL_ERROR "${EXE} lost ${_symbol}")
+    endif()
+endforeach()
+message(STATUS "${EXE}: storage probe symbols ${EXPECT}")
+]=])
+foreach(_pair "basic:absent" "storage_voice:present")
+    string(REPLACE ":" ";" _pair "${_pair}")
+    list(GET _pair 0 _name)
+    list(GET _pair 1 _expect)
+    add_test(NAME apps_linked_system_info_${_name}
+        COMMAND "${CMAKE_COMMAND}" -DNM=${CMAKE_NM} -DEXPECT=${_expect}
+                -DEXE=$<TARGET_FILE:apps_linked_system_info_${_name}> -P "${_linked_check}")
 endforeach()

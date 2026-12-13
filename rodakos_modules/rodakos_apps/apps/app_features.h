@@ -30,16 +30,26 @@
 #error "rodakos_apps needs every RODAKOS_APP_HAS_* macro; a partial set is a misconfigured trim"
 #endif
 
-#if (RODAKOS_APP_HAS_STORAGE != 0 && RODAKOS_APP_HAS_STORAGE != 1) ||           \
-    (RODAKOS_APP_HAS_USB_MSC != 0 && RODAKOS_APP_HAS_USB_MSC != 1) ||           \
-    (RODAKOS_APP_HAS_JPEG_ALLOC != 0 && RODAKOS_APP_HAS_JPEG_ALLOC != 1) ||     \
-    (RODAKOS_APP_HAS_AUDIO != 0 && RODAKOS_APP_HAS_AUDIO != 1) ||               \
-    (RODAKOS_APP_HAS_VOICE != 0 && RODAKOS_APP_HAS_VOICE != 1) ||               \
-    (RODAKOS_APP_HAS_CAMERA != 0 && RODAKOS_APP_HAS_CAMERA != 1) ||             \
-    (RODAKOS_APP_HAS_APPEARANCE != 0 && RODAKOS_APP_HAS_APPEARANCE != 1) ||     \
-    (RODAKOS_APP_HAS_MOTION != 0 && RODAKOS_APP_HAS_MOTION != 1)
+// A numeric #if reads an unknown identifier as 0, so comparing values would accept a typo as a
+// disabled feature. Pasting the value onto a prefix keeps only the literal tokens 0 and 1.
+#define RODAKOS_APP_FEATURE_BIT_0 1
+#define RODAKOS_APP_FEATURE_BIT_1 1
+#define RODAKOS_APP_FEATURE_BIT_PASTE(value) RODAKOS_APP_FEATURE_BIT_##value
+#define RODAKOS_APP_FEATURE_IS_BIT(value) RODAKOS_APP_FEATURE_BIT_PASTE(value)
+#if !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_STORAGE) ||                     \
+    !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_USB_MSC) ||                     \
+    !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_JPEG_ALLOC) ||                  \
+    !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_AUDIO) ||                       \
+    !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_VOICE) ||                       \
+    !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_CAMERA) ||                      \
+    !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_APPEARANCE) ||                  \
+    !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_MOTION)
 #error "RODAKOS_APP_HAS_* macros must be 0 or 1"
 #endif
+#undef RODAKOS_APP_FEATURE_IS_BIT
+#undef RODAKOS_APP_FEATURE_BIT_PASTE
+#undef RODAKOS_APP_FEATURE_BIT_1
+#undef RODAKOS_APP_FEATURE_BIT_0
 
 // Photos and Files read the card and decode JPEG thumbnails.
 #define RODAKOS_APP_PHOTOS (RODAKOS_APP_HAS_STORAGE && RODAKOS_APP_HAS_JPEG_ALLOC)

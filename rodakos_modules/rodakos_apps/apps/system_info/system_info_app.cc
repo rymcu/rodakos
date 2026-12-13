@@ -1,7 +1,9 @@
 #include "apps/system_info/system_info_app.h"
 
 #include "apps/app_features.h"
+#if RODAKOS_SYSINFO_STORAGE
 #include "apps/sd_probe_slot.h"
+#endif
 #if RODAKOS_SYSINFO_AUDIO
 #include "phone_os/audio_focus_service.h"
 #include "phone_os/audio_output_service.h"
@@ -194,6 +196,7 @@ const char* AppName(PhoneAppContext* context, const std::string& id) {
     return app != nullptr ? app->title.c_str() : id.c_str();
 }
 
+#if RODAKOS_SYSINFO_STORAGE
 struct StorageProbe {
     struct Request {
         bool allow_mount = false;
@@ -221,6 +224,7 @@ struct StorageProbe {
 using StorageProbeSlot = rodakos_apps::SdProbeSlot<StorageProbe>;
 static_assert(std::is_trivially_destructible_v<StorageProbeSlot>);
 constinit RODAKOS_SD_PROBE_SLOT_ATTR StorageProbeSlot g_storage_probe{};
+#endif
 
 #if RODAKOS_SYSINFO_AUDIO
 const char* FocusGainText(rodakos::AudioFocusGain gain) {
@@ -239,9 +243,11 @@ bool SystemInfoApp::OnCreate(PhoneAppContext& context) {
     BindServices(context);
     PhoneUiLock lock(*ui_);
     if (!lock.locked()) return false;
+#if RODAKOS_SYSINFO_STORAGE
     // Before drawing; the card may take a while to mount and report free space.
     storage_mount_wanted_ = true;
     RequestStorageProbe(true);
+#endif
     CreateUi();
     Refresh();
     refresh_timer_ = lv_timer_create(RefreshTimerCallback, kRefreshMs, this);
@@ -252,10 +258,12 @@ bool SystemInfoApp::OnCreate(PhoneAppContext& context) {
 void SystemInfoApp::OnDestroy() {
     if (ui_ != nullptr) {
         PhoneUiLock lock(*ui_);
+#if RODAKOS_SYSINFO_STORAGE
         // A request exists only after BindServices set |ui_|. The reaper delivers under the same
         // lock, so it is not inside OnStorageProbed for this instance now, and never will be again.
         g_storage_probe.Cancel(storage_probe_generation_);
         storage_probe_generation_ = 0;
+#endif
         if (lock.locked()) DestroyUi();
     }
     storage_mount_wanted_ = false;
@@ -567,10 +575,7 @@ void SystemInfoApp::RefreshResources() {
          heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     show(psram_, heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
          heap_caps_get_total_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-#if !RODAKOS_SYSINFO_STORAGE
-    return;
-#endif
-
+#if RODAKOS_SYSINFO_STORAGE
     // Free space changes slowly; refresh it every 10 s instead of on every 2 s tick.
     if (esp_timer_get_time() / 1000 - storage_updated_ms_ > 10000) RequestStorageProbe(false);
     const bool checked = storage_checked_;
@@ -583,6 +588,7 @@ void SystemInfoApp::RefreshResources() {
     lv_label_set_text(storage_.value, mounted ? "无法读取" : checked ? "未插入" : "正在读取…");
     lv_obj_set_style_text_color(storage_.value, rodakos_theme_text_tertiary(), 0);
     lv_bar_set_value(storage_.bar, 0, LV_ANIM_OFF);
+#endif
 }
 
 void SystemInfoApp::RefreshNetworkPower() {
@@ -1004,6 +1010,8 @@ void SystemInfoApp::RefreshDetail() {
     lv_label_set_text(detail_raw_, raw.c_str());
 }
 
+#if RODAKOS_SYSINFO_STORAGE
+// Without storage neither exists, so a trimmed build links no card worker, slot or gate.
 void SystemInfoApp::RequestStorageProbe(bool allow_mount) {
     if (file_service_ == nullptr) {
         storage_checked_ = true;
@@ -1028,6 +1036,7 @@ void SystemInfoApp::OnStorageProbed(uint32_t generation, bool mounted,
     storage_updated_ms_ = esp_timer_get_time() / 1000;
     if (body_ != nullptr) RefreshResources();
 }
+#endif
 
 bool SystemInfoApp::OnBackRequested() {
     NavigateBack();
