@@ -1,56 +1,50 @@
 # RodakOS Architecture
 
-RodakOS is split into three practical layers: board/HAL integration, Phone OS services, and LVGL-facing UI/apps.
+RodakOS separates an immutable multi-target system core (`components/rodakos_core`, `components/rodakos_cloud`), opt-in feature modules (`rodakos_modules/*` selected before `project()` via Stage A and trimmed intra-module via Stage B Kconfig), and a declarative product/user layer (`products/<product>/` + `main/`), as specified in the [Architecture V2 Blueprint](architecture-v2-blueprint.md) and [Modular AIoT Design](modular-aiot-design.md). Both Tier 2 flagship devices (`rymcu_bigsmart` Phone OS) and Tier 1 standard AIoT nodes (`rodak::RunStandardProduct`, headless DevKits, and hybrid compact-display nodes) execute through the same fixed boot stage runner `rodak::Run(...)`.
 
 ```mermaid
 flowchart TD
-  "app_main" --> "NVS"
-  "app_main" --> "Factory reset gate"
-  "app_main" --> "USB MSC boot gate"
-  "app_main" --> "esp_board_manager"
-  "esp_board_manager" --> "display_lcd"
-  "esp_board_manager" --> "lcd_touch"
-  "esp_board_manager" --> "audio_dac/audio_adc"
-  "esp_board_manager" --> "fs_sdcard"
-  "esp_board_manager" --> "camera"
-  "app_main" --> "LVGL port"
-  "LVGL port" --> "PhoneUi"
-  "app_main" --> "PhoneServices"
-  "PhoneServices" --> "Backlight/WiFi/FileService"
-  "PhoneServices" --> "Audio/Music/Voice"
-  "PhoneServices" --> "Camera/WebFiles/Time/Buttons/Lights/Motion/Wake-on-LAN"
-  "PhoneServices" --> "WebRTC Camera/Display peers"
-  "PhoneServices" --> "Unified MQTT/SD OTA"
-  "Unified MQTT/SD OTA" --> "Factory Recovery"
-  "PhoneUi" --> "PhoneSystem"
-  "PhoneSystem" --> "PhoneAppRegistry"
-  "PhoneSystem" --> "PhoneAppHost"
-  "PhoneSystem" --> "PhoneNavigation"
-  "PhoneSystem" --> "PhoneShell"
-  "PhoneShell" --> "Lock Screen overlay"
-  "PhoneShell" --> "Control Center overlay"
-  "PhoneAppRegistry" --> "Built-in Apps"
+  "app_main (rodak::Run / RunStandardProduct)" --> "NVS + Factory reset gate"
+  "app_main (rodak::Run / RunStandardProduct)" --> "Optional USB MSC boot gate (rodakos_usb_msc)"
+  "app_main (rodak::Run / RunStandardProduct)" --> "esp_board_manager (rodakos_hal_boards)"
+  "esp_board_manager (rodakos_hal_boards)" --> "display_lcd / lcd_touch / board_rgb / buttons / i2c_master"
+  "esp_board_manager (rodakos_hal_boards)" --> "audio_dac / audio_adc / fs_sdcard / camera"
+  "app_main (rodak::Run / RunStandardProduct)" --> "Tier 2 Phone OS (rodakos_ui + rodakos_apps)"
+  "app_main (rodak::Run / RunStandardProduct)" --> "Tier 1 Standard Product (UserApp + AppActorLoop + rodakos_iot_kit)"
+  "Tier 2 Phone OS (rodakos_ui + rodakos_apps)" --> "PhoneUi / PhoneSystem / PhoneShell / Built-in Apps"
+  "Tier 2 Phone OS (rodakos_ui + rodakos_apps)" --> "PhoneServices (Audio/Voice/Camera/WebRTC/Storage/Inbox)"
+  "Tier 1 Standard Product (UserApp + AppActorLoop + rodakos_iot_kit)" --> "SensorHubService / ActuatorHub / HeadlessStatusLed"
+  "PhoneServices (Audio/Voice/Camera/WebRTC/Storage/Inbox)" --> "rodakos_cloud (UnifiedMqtt + Provisioning + OTA)"
+  "Tier 1 Standard Product (UserApp + AppActorLoop + rodakos_iot_kit)" --> "rodakos_cloud (UnifiedMqtt + Provisioning + OTA)"
+  "rodakos_cloud (UnifiedMqtt + Provisioning + OTA)" --> "SD Recovery (ota_0) or Direct A/B (ota_ab)"
 ```
 
-## Board And HAL
+## Board, HAL, And Product Layer
 
 The board layer combines the RodakOS-owned `rodakos_hal_boards` component with Espressif Board
 Manager and its generated code. Board definitions and setup hooks stay in the board component.
-Runtime adaptation stays in `main/rodakos_adapters/`. There is no parallel `main/board/` implementation.
+Runtime adaptation lives in `components/rodakos_core/rodakos_adapters/` and domain modules under
+`rodakos_modules/*/rodakos_adapters/`. There is no parallel `main/board/` implementation.
 
-- Board YAML, board defaults, setup hooks and the local PCA9557 driver live under
-  `components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart/`.
-- Only the RYMCU BigSmart board is retained and supported today. Future vendors and boards use
-  `boards/<vendor>/<board>/`. Each port needs explicit build selection and hardware acceptance.
-- `generate_board_config.ps1` owns Board Manager generation, including cold-bootstrap passes,
-  generated-path normalization, and reconfiguration.
-- `rodakos_hal_boards` compiles the BigSmart `setup_device.c` once. The generated component
-  depends on it and compiles only generated tables, without compiling the setup hooks again.
-- Board Manager owns the generated device/peripheral tables and device lifecycle. Device handles
-  are acquired through `esp_board_manager_get_device_handle()` and wrapped by the existing
-  RodakOS adapters before injection into services.
-- The board-component migration preserves `rymcu_bigsmart`, device names, pins and configuration.
-  Recovery has its own build and depends on `rodak_ota_state`, not this board component.
+- Four boards are supported under `components/rodakos_hal_boards/boards/rymcu/`: the default
+  flagship `rymcu_bigsmart` (`esp32s3`, 16 MiB Flash, 8 MiB PSRAM, `phone-os`) and three 4 MiB
+  Direct A/B DevKit targets (`rymcu_esp32_devkitc`, `rymcu_esp32c3_devkitm_1`,
+  `rymcu_esp32s3_devkitc_1`). Each board directory carries a single-truth `board.json` manifest
+  alongside `board_info.yaml`, `board_peripherals.yaml`, `board_devices.yaml`, and
+  `sdkconfig.defaults.board`.
+- Declarative products live under `products/<product>/` (`esp32s3_devkitc_psram_node`,
+  `env_display_node`) with a `product.json` manifest, an optional native Board Manager amendment
+  (`amend/board_amend.yaml` passed via `-a/--amend`), optional `sdkconfig.defaults.user`, and a
+  minimal `main/app_main.cc` calling `rodak::RunStandardProduct(...)` against configure-generated
+  `rodakos_compose_generated.{h,cc}` (`tools/generate_product_compose.py`). Standalone headless
+  board builds (`RunHeadlessRodakOs()` in `main/headless_runtime.cc`) delegate to the exact same
+  `RunStandardProduct` runtime.
+- `generate_board_config.ps1` and `build_rodakos.ps1` own Board Manager generation (`-Board` and
+  `-Product`), amend-hash dirty detection, per-target `build/<target>/` + `SDKCONFIG` +
+  `DEPENDENCIES_LOCK` isolation, and generated-path normalization.
+- `rodakos_hal_boards` compiles BigSmart `setup_device.c` once. The generated component depends on
+  it and compiles only generated tables. Recovery has its own standalone build depending only on
+  `rodak_ota_state`.
 
 ## Phone OS
 
@@ -153,18 +147,19 @@ gates. The host suite validates Home behavior and object lifetime but cannot rep
 - `PhoneUi` and `PhoneUiLock` centralize LVGL access.
 - `rodakos_theme` defines dark/light/blue/green theme tokens.
 - `rodakos_layout` provides fixed-screen helpers for header/body/footer, grids, and flex rows.
-- `phone_fonts` initializes the RodakOS-owned CJK and icon font subset. UI icons are `ICON_*`
-  macros from `rodakos_icons.h`, generated from `components/rodakos_fonts/icons.json` by
+- `phone_fonts` initializes the RodakOS-owned CJK (`CONFIG_RODAKOS_UI_CJK_FONT`, Stage B trimmable
+  for 4 MiB compact displays) and icon font subset. UI icons are `ICON_*` macros from
+  `rodakos_icons.h`, generated from `rodakos_modules/rodakos_fonts/icons.json` by
   `tools/generate_icon_fonts.py`.
 - `BootAnimation` renders the built-in EDIX fallback or compiled appearance units with elapsed LVGL
   ticks. `PhoneUi` retains a shared RGB565 Home wallpaper and follows the global theme colors.
 - `image_library` scans and loads JPG/PNG/BMP images from FileService-backed storage, preferring SPIRAM.
 
-`InputRouter` (`main/phone_os/input_router.{h,cc}`) owns the GT911 cached polling bridge (PSRAM stack, I2C outside the LVGL lock) and merges `RemoteInputController` events into LVGL, delegating the `"远程控制中"` status indicator to `PhoneShell`. `PhoneUi` retains the primary LVGL input device so system gestures can observe LVGL events without accessing GT911 or I2C. `voice_serial_diagnostics.{h,cc}` handles always-present USB voice diagnostic routing, while `release_test_wiring.{h,cc}` is compiled only under `RODAKOS_RELEASE_TESTS=ON`.
+`InputRouter` (`rodakos_modules/rodakos_ui/phone_os/input_router.{h,cc}`) owns the GT911 cached polling bridge when `CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT` is present (PSRAM stack, I2C outside the LVGL lock; returns `nullptr` cleanly on touchless compact displays) and merges `RemoteInputController` events into LVGL, delegating the `"远程控制中"` status indicator to `PhoneShell`. `PhoneUi` retains the primary LVGL input device so system gestures can observe LVGL events without accessing GT911 or I2C. `voice_serial_diagnostics.{h,cc}` (`rodakos_voice`) handles USB voice diagnostic routing, while `release_test_wiring.{h,cc}` (`rodakos_release_diag`) is compiled only under `RODAKOS_RELEASE_TESTS=ON`.
 
 ## Built-In Apps
 
-`main/apps/built_in_apps.cc` registers the built-in apps:
+`rodakos_modules/rodakos_apps/apps/built_in_apps.cc` registers the built-in apps:
 
 - Home: phone desktop, status area, paged app grid, folders and page indicators.
 - Settings: WiFi, brightness, USB disk mode, web/cloud file tools, time sync, factory reset, and
@@ -219,7 +214,8 @@ gates. The host suite validates Home behavior and object lifetime but cannot rep
 
 ## Service Notes
 
-- Appearance resources use `components/rodak_appearance` for metadata/signature/revision policy and
+- Standard AIoT products (`UserApp` + `AppActorLoop` in `components/rodakos_cloud/phone_os/`) run all user command (`CmdResult::kDone` / move-only `DeferredReply` backed by `MqttCommandLedger` `in-flight` tracking), declarative shadow, telemetry, and local sensor/button event callbacks serially on the existing 8 KiB `app_main` task with zero extra task stacks, prioritizing `PumpInternalWork()` on every wakeup. Optional `rodakos_modules/rodakos_iot_kit/` provides hot-plug `SensorHubService` (`AHT20`/`SHT3x`), zero-heap `ActuatorHub` + pre-latched `GpioRelayDriver` (mechanical-chatter cooldown, timed auto-off pulses, emergency shutoff), `HeadlessStatusLed`, and Stage B Kconfig driver switches (`CONFIG_RODAKOS_IOT_DRIVER_AHT20`, `CONFIG_RODAKOS_IOT_DRIVER_SHT3X`, `CONFIG_RODAKOS_IOT_DRIVER_RELAY`).
+- Appearance resources use `rodakos_modules/rodak_appearance` for metadata/signature/revision policy and
   `/rodakos/appearance/` on SD for two verified slots. A background loader overlaps display setup.
   Only results accepted within the total 1500 ms budget may enter the boot UI. The device requires
   physical touch to pin a publisher key/origin. Runtime downloads defer during media/voice/OTA and

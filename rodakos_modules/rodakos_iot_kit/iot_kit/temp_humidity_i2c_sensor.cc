@@ -1,5 +1,6 @@
 #include "iot_kit/temp_humidity_i2c_sensor.h"
 
+#include "iot_kit/iot_kit_config.h"
 #include "rodakos_adapters/i2c_bus_guard.h"
 
 #include <esp_board_manager.h>
@@ -19,12 +20,16 @@ constexpr uint32_t kI2cClockHz = 100000;
 constexpr int kI2cTimeoutMs = 100;
 constexpr int kI2cRemoveMaxAttempts = 5;
 constexpr int kI2cRemoveRetryDelayMs = 5;
+#if RODAKOS_IOT_ENABLE_DRIVER_SHT3X
 constexpr uint32_t kSht3xResetDelayMs = 5;
 constexpr uint32_t kSht3xMeasureDelayMs = 20;
+#endif
+#if RODAKOS_IOT_ENABLE_DRIVER_AHT20
 constexpr uint32_t kAht20InitDelayMs = 10;
 constexpr uint32_t kAht20MeasureDelayMs = 80;
 constexpr uint32_t kAht20BusyRetryDelayMs = 20;
 constexpr int kAht20MaxBusyRetries = 2;
+#endif
 constexpr uint8_t kMaxConsecutiveFailuresBeforeReinit = 3;
 
 }  // namespace
@@ -149,6 +154,7 @@ void TempHumidityI2cSensor::CopyModel(char (&dest)[16], const char* model) noexc
 }
 
 TempHumidityI2cSensor::ReadOutcome TempHumidityI2cSensor::ReadSht3x(DecodedTempHumidity& decoded) {
+#if RODAKOS_IOT_ENABLE_DRIVER_SHT3X
     if (i2c_dev_ == nullptr) {
         return ReadOutcome::kBusError;
     }
@@ -165,9 +171,14 @@ TempHumidityI2cSensor::ReadOutcome TempHumidityI2cSensor::ReadSht3x(DecodedTempH
     return ParseSht3xFrame(frame, sizeof(frame), decoded) == TempHumidityParseStatus::kOk
                ? ReadOutcome::kOk
                : ReadOutcome::kDataError;
+#else
+    (void)decoded;
+    return ReadOutcome::kBusError;
+#endif
 }
 
 TempHumidityI2cSensor::ReadOutcome TempHumidityI2cSensor::ReadAht20(DecodedTempHumidity& decoded) {
+#if RODAKOS_IOT_ENABLE_DRIVER_AHT20
     if (i2c_dev_ == nullptr) {
         return ReadOutcome::kBusError;
     }
@@ -209,12 +220,17 @@ TempHumidityI2cSensor::ReadOutcome TempHumidityI2cSensor::ReadAht20(DecodedTempH
         return ReadOutcome::kDataError;
     }
     return ReadOutcome::kDataError;
+#else
+    (void)decoded;
+    return ReadOutcome::kBusError;
+#endif
 }
 
 bool TempHumidityI2cSensor::TryProbeSht3x(uint8_t address,
                                           DecodedTempHumidity& decoded,
                                           bool& acked) {
     acked = false;
+#if RODAKOS_IOT_ENABLE_DRIVER_SHT3X
     if (i2c_master_probe(i2c_bus_, address, kI2cTimeoutMs) != ESP_OK) {
         return false;
     }
@@ -236,10 +252,16 @@ bool TempHumidityI2cSensor::TryProbeSht3x(uint8_t address,
     active_address_ = address;
     consecutive_failures_ = 0;
     return true;
+#else
+    (void)address;
+    (void)decoded;
+    return false;
+#endif
 }
 
 bool TempHumidityI2cSensor::TryProbeAht20(DecodedTempHumidity& decoded, bool& acked) {
     acked = false;
+#if RODAKOS_IOT_ENABLE_DRIVER_AHT20
     if (i2c_master_probe(i2c_bus_, kAht20I2cAddress, kI2cTimeoutMs) != ESP_OK) {
         return false;
     }
@@ -269,6 +291,10 @@ bool TempHumidityI2cSensor::TryProbeAht20(DecodedTempHumidity& decoded, bool& ac
     active_address_ = kAht20I2cAddress;
     consecutive_failures_ = 0;
     return true;
+#else
+    (void)decoded;
+    return false;
+#endif
 }
 
 SensorReadStatus TempHumidityI2cSensor::ProbeAndSample(TempHumiditySnapshot& out, int64_t now_ms) {
@@ -365,10 +391,12 @@ SensorReadStatus TempHumidityI2cSensor::Sample(TempHumiditySnapshot& out, int64_
     CopyModel(out.model, ModelForKind(current_kind));
     out.i2c_address = current_address;
     if (consecutive_failures_ >= kMaxConsecutiveFailuresBeforeReinit) {
+#if RODAKOS_IOT_ENABLE_DRIVER_AHT20
         if (current_kind == ActiveKind::kAht20 && i2c_dev_ != nullptr) {
             const auto reset_cmd = BuildAht20SoftResetCommand();
             i2c_master_transmit(i2c_dev_, reset_cmd.data(), reset_cmd.size(), kI2cTimeoutMs);
         }
+#endif
         DetachDevice();
     }
     LogTransition(out);

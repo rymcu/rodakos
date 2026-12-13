@@ -1,0 +1,42 @@
+menu "RodakOS IoT Kit"
+
+config RODAKOS_IOT_DRIVER_AHT20
+    bool "Enable AHT20 I2C temperature/humidity driver (0x38)"
+    default y
+    help
+        Compiles AHT20 (0x38) auto-probe and measurement support into
+        TempHumidityI2cSensor. Disable when a product strictly targets
+        SHT3x or requires zero AHT20 bus probes.
+
+config RODAKOS_IOT_DRIVER_SHT3X
+    bool "Enable SHT3x I2C temperature/humidity driver (0x44 / 0x45)"
+    default y
+    help
+        Compiles SHT30/SHT31/SHT35 (0x44, 0x45) auto-probe and measurement
+        support into TempHumidityI2cSensor. Disable when a product strictly
+        targets AHT20 or requires zero SHT3x bus probes.
+
+config RODAKOS_IOT_DRIVER_RELAY
+    bool "Enable GPIO Relay actuator driver"
+    default y
+    help
+        Compiles GpioRelayDriver into rodakos_iot_kit for active-high or
+        active-low GPIO relay channels registered with ActuatorHub.
+
+config RODAKOS_IOT_SENSOR_POLL_INTERVAL_MS
+    int "Default SensorHub polling interval (ms)"
+    range 500 3600000
+    default 10000
+    help
+        Default periodic sensor polling interval used by SensorHubConfig
+        when a product does not override poll_interval_ms explicitly.
+
+config RODAKOS_IOT_SENSOR_MIN_NOTIFY_INTERVAL_MS
+    int "Minimum SensorHub delta notification interval (ms)"
+    range 100 600000
+    default 2000
+    help
+        Default rate-limit window between consecutive significant-change
+        notifications emitted by SensorHubService.
+
+endmenu

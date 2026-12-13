@@ -1,5 +1,6 @@
 #pragma once
 
+#include "iot_kit/iot_kit_config.h"
 #include "iot_kit/thing_capability.h"
 
 #include <freertos/FreeRTOS.h>
@@ -14,8 +15,8 @@
 namespace rodakos {
 
 struct SensorHubConfig {
-    uint32_t poll_interval_ms = 10000;
-    uint32_t min_notify_interval_ms = 2000;
+    uint32_t poll_interval_ms = RODAKOS_IOT_DEFAULT_SENSOR_POLL_INTERVAL_MS;
+    uint32_t min_notify_interval_ms = RODAKOS_IOT_DEFAULT_SENSOR_MIN_NOTIFY_INTERVAL_MS;
     float temp_delta_threshold_c = 0.2f;
     float humidity_delta_threshold_rh = 1.0f;
 };
