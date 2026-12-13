@@ -41,6 +41,7 @@ set(_rodak_ui_requires
     rodakos_fonts
     esp_board_manager
 )
+set(_rodak_ui_priv_requires "")
 
 if(_rodak_ui_appearance)
     list(APPEND _rodak_ui_srcs
@@ -56,7 +57,9 @@ if(_rodak_ui_motion)
         "rodakos_adapters/qmi8658_motion_sensor.cc"
         "phone_os/motion_service.cc"
     )
-    list(APPEND _rodak_ui_requires esp_driver_i2c)
+    # Only the QMI8658 adapter calls the I2C master driver; its header's driver include resolves
+    # through esp_board_manager's own public esp_driver_i2c edge.
+    list(APPEND _rodak_ui_priv_requires esp_driver_i2c)
 endif()
 
 if(_rodak_ui_shell)
@@ -96,6 +99,7 @@ idf_component_register(
     SRCS ${_rodak_ui_srcs}
     INCLUDE_DIRS "." "rodakos_adapters" "phone_os" "phone_ui"
     REQUIRES ${_rodak_ui_requires}
+    PRIV_REQUIRES ${_rodak_ui_priv_requires}
 )
 
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)

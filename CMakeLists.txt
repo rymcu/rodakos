@@ -154,21 +154,15 @@ if(NOT DEFINED RODAKOS_FEATURES OR RODAKOS_FEATURES STREQUAL "")
         set(RODAKOS_FEATURES "iot_kit")
     else()
         set(RODAKOS_FEATURES "storage;usb_msc;jpeg_alloc;ui;audio;voice;camera;rtc;apps")
-        set(rodak_features_from_board_recipe ON)
     endif()
 endif()
 string(REPLACE "," ";" RODAKOS_FEATURES "${RODAKOS_FEATURES}")
-# 'appearance' and 'motion' split out of 'ui' after board.json recipes were written. A board's
-# own non-product recipe keeps the full former 'ui' meaning; products and explicit
-# RODAKOS_FEATURES must name them.
-if(rodak_features_from_board_recipe AND "ui" IN_LIST RODAKOS_FEATURES)
-    list(FIND RODAKOS_FEATURES "ui" _rodak_ui_index)
-    math(EXPR _rodak_ui_index "${_rodak_ui_index} + 1")
-    foreach(_rodak_ui_split_feat IN ITEMS motion appearance)
-        if(NOT _rodak_ui_split_feat IN_LIST RODAKOS_FEATURES)
-            list(INSERT RODAKOS_FEATURES ${_rodak_ui_index} "${_rodak_ui_split_feat}")
-        endif()
-    endforeach()
+# 'appearance' and 'motion' split out of 'ui' after the BigSmart board.json recipe was written.
+# Only that exact default recipe keeps the former full 'ui' meaning; every other board, product
+# and explicit RODAKOS_FEATURES list is taken exactly as written.
+if(rodak_features_from_board_recipe AND RODAKOS_BOARD STREQUAL "rymcu_bigsmart"
+        AND RODAKOS_FEATURES STREQUAL "storage;usb_msc;jpeg_alloc;ui;audio;voice;camera;rtc;apps")
+    set(RODAKOS_FEATURES "storage;usb_msc;jpeg_alloc;ui;appearance;motion;audio;voice;camera;rtc;apps")
 endif()
 
 set(rodak_feature_module_dirs "")

@@ -2,7 +2,8 @@
 
 Every case evaluates unmodified copies of the root, rodakos_ui and rodakos_rtc CMakeLists.txt in
 CMake script mode against a minimal ESP-IDF stand-in, so the FATAL_ERROR paths checked here are
-the same ones a firmware configure runs.
+the same ones a firmware configure runs. rodakos_ui is additionally expanded by ESP-IDF 6.0.2's own
+component_get_requirements.cmake to check the REQUIRES/PRIV_REQUIRES the build graph is made from.
 """
 from __future__ import annotations
 
@@ -69,10 +70,22 @@ BASELINE_UI_SOURCES = {
     "phone_os/remote_input_controller.cc", "phone_os/voice_overlay_model.cc",
     "phone_ui/image_library.cc", "phone_ui/jpg/jpeg_to_image.c", "phone_os/display_service.cc",
 }
+# Pre-split rodakos_ui REQUIRES. The split keeps the union of public and private edges; only the
+# QMI8658 I2C driver edge moves to PRIV_REQUIRES.
 BASELINE_UI_REQUIRES = {
     "rodakos_core", "rodakos_cloud", "lvgl", "esp_lvgl_port", "esp_lcd", "rodak_appearance",
     "rodakos_fonts", "esp_board_manager", "esp_driver_i2c", "rodakos_jpeg_alloc", "esp_new_jpeg",
     "esp_psram",
+}
+UI_MOTION_PRIV_REQUIRES = {"esp_driver_i2c"}
+BIGSMART_RECIPE = ("storage", "usb_msc", "jpeg_alloc", "ui", "audio", "voice", "camera", "rtc", "apps")
+# Module directories each Stage A feature must add to EXTRA_COMPONENT_DIRS.
+FEATURE_MODULE_DIRS = {
+    "iot_kit": ("rodakos_iot_kit",), "storage": ("rodakos_storage",), "usb_msc": ("rodakos_usb_msc",),
+    "jpeg_alloc": ("rodakos_jpeg_alloc",), "ui": ("rodakos_fonts", "rodakos_ui"),
+    "appearance": ("rodak_appearance",), "motion": (), "audio": ("rodakos_audio",),
+    "voice": ("rodakos_voice",), "camera": ("quirc", "rodakos_camera"), "rtc": ("esp_peer", "rodakos_rtc"),
+    "apps": ("rodakos_apps",),
 }
 APPEARANCE_SOURCES = {"phone_ui/boot_animation.cc", "phone_ui/theme_presets.cc", "phone_os/appearance_service.cc"}
 MOTION_SOURCES = {"rodakos_adapters/qmi8658_motion_sensor.cc", "phone_os/motion_service.cc"}
@@ -86,6 +99,9 @@ JPEG_SOURCES = {"phone_ui/image_library.cc", "phone_ui/jpg/jpeg_to_image.c", "ph
 
 FAKE_PROJECT = r'''
 set(PROJECT_DIR "${CMAKE_CURRENT_LIST_DIR}")
+string(REPLACE ";" "," _rodak_extra_dirs "${EXTRA_COMPONENT_DIRS}")
+string(REPLACE ";" "," _rodak_excluded "${EXCLUDE_COMPONENTS}")
+file(APPEND "${REPORT}" "extra_dirs|${_rodak_extra_dirs}\nexclude|${_rodak_excluded}\n")
 function(idf_build_set_property prop val)
     file(APPEND "${REPORT}" "build_prop|${prop}|${val}\n")
 endfunction()
@@ -130,7 +146,8 @@ function(idf_component_register)
     cmake_parse_arguments(ARG "" "" "SRCS;INCLUDE_DIRS;REQUIRES;PRIV_REQUIRES" ${ARGN})
     string(REPLACE ";" "," srcs "${ARG_SRCS}")
     string(REPLACE ";" "," reqs "${ARG_REQUIRES}")
-    file(APPEND "${REPORT}" "srcs|${srcs}\nrequires|${reqs}\n")
+    string(REPLACE ";" "," priv "${ARG_PRIV_REQUIRES}")
+    file(APPEND "${REPORT}" "srcs|${srcs}\nrequires|${reqs}\npriv_requires|${priv}\n")
     set(COMPONENT_LIB "__idf_${COMPONENT_NAME}" PARENT_SCOPE)
 endfunction()
 function(target_link_libraries target scope)
@@ -164,6 +181,10 @@ class Harness:
             target = self.project / board_json.relative_to(ROOT)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(board_json, target)
+        # Empty stand-ins: the root only tests IS_DIRECTORY and an optional sdkconfig.defaults.
+        for module in (ROOT / "rodakos_modules").iterdir():
+            if module.is_dir():
+                (self.project / "rodakos_modules" / module.name).mkdir(parents=True)
         cmake_dir = self.project / "cmake"
         cmake_dir.mkdir()
         for overlay in (ROOT / "cmake").glob("*.cmake"):
@@ -191,12 +212,26 @@ class Harness:
         result = subprocess.run(command, cwd=self.project, capture_output=True, text=True, timeout=60, env=env)
         return result.returncode, result.stdout + result.stderr
 
-    def root(self, board, features, build_components):
+    def add_board(self, template, name, features):
+        """Clone a real board.json under a new name with its own feature recipe."""
+        source = ROOT / "components" / "rodakos_hal_boards" / "boards" / "rymcu" / template / "board.json"
+        data = json.loads(source.read_text(encoding="utf-8"))
+        data["board"] = name
+        data["features"] = list(features)
+        target = self.project / "components" / "rodakos_hal_boards" / "boards" / "review" / name / "board.json"
+        target.parent.mkdir(parents=True)
+        target.write_text(json.dumps(data), encoding="utf-8")
+
+    def root(self, board, features, build_components, product_json=None):
         env = dict(os.environ, IDF_PATH=self.idf_path.as_posix())
         definitions = {
             "PROJECT_ROOT": self.project.as_posix(), "REPORT": self.report.as_posix(),
-            "RODAKOS_BOARD": board, "FAKE_BUILD_COMPONENTS": ";".join(build_components),
+            "FAKE_BUILD_COMPONENTS": ";".join(build_components),
         }
+        if board is not None:
+            definitions["RODAKOS_BOARD"] = board
+        if product_json is not None:
+            definitions["RODAKOS_PRODUCT_JSON"] = Path(product_json).as_posix()
         if features is not None:
             definitions["RODAKOS_FEATURES"] = ",".join(features)
         code, output = self._cmake(definitions, self.runner, env)
@@ -210,11 +245,11 @@ class Harness:
             "LV_CUSTOM_MALLOC": "1" if custom_malloc else "0",
         }
         code, output = self._cmake(definitions, self.component_runner)
-        record = {"srcs": set(), "requires": set(), "link": []}
+        record = {"srcs": set(), "requires": set(), "priv_requires": set(), "link": []}
         if code == 0:
             for line in self.report.read_text(encoding="utf-8").splitlines():
                 kind, _, value = line.partition("|")
-                if kind in ("srcs", "requires"):
+                if kind in ("srcs", "requires", "priv_requires"):
                     record[kind] = {item for item in value.split(",") if item}
                 elif kind == "link":
                     record["link"].append(value)
@@ -277,6 +312,76 @@ def root_cases(harness, results, first_only=False):
     return missed
 
 
+def report_value(lines, kind):
+    values = [line[len(kind) + 1:] for line in lines if line.startswith(kind + "|")]
+    check(len(values) == 1, f"expected one '{kind}' record: {lines}")
+    return [item for item in values[0].split(",") if item]
+
+
+def check_discovery(harness, lines, features, extra=()):
+    """EXTRA_COMPONENT_DIRS as the root hands it to project(), in feature order."""
+    expected = []
+    for feature in features:
+        for module in FEATURE_MODULE_DIRS[feature]:
+            path = (harness.project / "rodakos_modules" / module).as_posix()
+            if path not in expected:
+                expected.append(path)
+    expected.extend(Path(item).as_posix() for item in extra)
+    actual = report_value(lines, "extra_dirs")
+    check(actual == expected, f"EXTRA_COMPONENT_DIRS for {features}:\n  {actual}\n  expected {expected}")
+
+
+def run_recipe_scope(harness, results):
+    """appearance/motion are added only to the exact BigSmart default non-product recipe."""
+    light = ("iot_kit", "ui")
+    harness.add_board("rymcu_esp32s3_devkitc_1", "review_s3_ui_recipe", light)
+    harness.add_board("rymcu_bigsmart", "review_bigsmart_clone", BIGSMART_RECIPE)
+    cases = (
+        ("non-bigsmart-default-recipe-light", "review_s3_ui_recipe", None, None, light),
+        ("bigsmart-recipe-clone-exact", "review_bigsmart_clone", None, None, BIGSMART_RECIPE),
+        ("bigsmart-explicit-override-exact", "rymcu_bigsmart", BIGSMART_RECIPE, None, BIGSMART_RECIPE),
+        ("bigsmart-explicit-light-exact", "rymcu_bigsmart", ("jpeg_alloc", "ui"), None, ("jpeg_alloc", "ui")),
+    )
+    for name, board, features, product, expected in cases:
+        code, output, lines = harness.root(board, features, components_for(expected), product)
+        check(code == 0, f"{name}:\n{output}")
+        check(report_value(lines, "build_prop|RODAKOS_FEATURES_CSV") == list(expected),
+              f"{name} was not kept exact: {lines}")
+        check_discovery(harness, lines, expected)
+        results.append({"case": name})
+
+    product_dir = harness.work / "products"
+    for name, features in (("product-ui-exact", light), ("product-bigsmart-recipe-exact", BIGSMART_RECIPE)):
+        directory = product_dir / name
+        directory.mkdir(parents=True)
+        manifest = json.loads((ENV_PRODUCT / "product.json").read_text(encoding="utf-8"))
+        manifest.pop("sdkconfig_defaults_user", None)
+        manifest["features"] = list(features)
+        if features == BIGSMART_RECIPE:
+            manifest["board"] = "rymcu_bigsmart"
+        (directory / "product.json").write_text(json.dumps(manifest), encoding="utf-8")
+        code, output, lines = harness.root(None, None, components_for(features), directory / "product.json")
+        check(code == 0, f"{name}:\n{output}")
+        check(report_value(lines, "build_prop|RODAKOS_FEATURES_CSV") == list(features),
+              f"{name} was not kept exact: {lines}")
+        check_discovery(harness, lines, features)
+        excluded = report_value(lines, "exclude")
+        check("rodak_appearance" in excluded, f"{name} does not exclude rodak_appearance: {excluded}")
+        results.append({"case": name})
+
+    # The real Env product manifest stays light and never discovers rodak_appearance. Its
+    # sdkconfig_defaults_user path is repository-relative, so it is placed at the same location.
+    env_copy = harness.project / "products" / ENV_PRODUCT.name
+    env_copy.mkdir(parents=True)
+    for name in ("product.json", "sdkconfig.defaults.user"):
+        shutil.copyfile(ENV_PRODUCT / name, env_copy / name)
+    code, output, lines = harness.root(None, None, components_for(light), env_copy / "product.json")
+    check(code == 0, output)
+    check(report_value(lines, "build_prop|RODAKOS_FEATURES_CSV") == list(light), f"Env: {lines}")
+    check_discovery(harness, lines, light)
+    results.append({"case": "env-product-exact"})
+
+
 def run_root_gate(harness, results):
     rules = parse_root_rules((harness.project / "CMakeLists.txt").read_text(encoding="utf-8"))
     check(rules == EXPECTED_FORBIDDEN, f"root forbidden table drifted: {rules}")
@@ -285,7 +390,9 @@ def run_root_gate(harness, results):
     code, output, lines = harness.root("rymcu_bigsmart", None, components_for(FULL))
     check(code == 0, output)
     check("build_prop|RODAKOS_FEATURES_CSV|" + ",".join(FULL) in lines, f"BigSmart recipe: {lines}")
+    check_discovery(harness, lines, FULL)
     results.append({"case": "bigsmart-recipe-normalized"})
+    run_recipe_scope(harness, results)
 
     # A valid state with neither UI nor camera, and no rtc transport to resolve.
     for board, features in (("rymcu_esp32s3_devkitc_1", None), ("rymcu_bigsmart", ("storage", "audio"))):
@@ -321,43 +428,57 @@ def run_root_gate(harness, results):
         results.append({"case": "invalid-combination-negative", "features": list(features)})
 
 
-def run_ui_component(harness, results):
-    code, output, full = harness.component(UI_DIR, "rodakos_ui", FULL)
+def run_ui_component(harness, results, ui_dir=UI_DIR):
+    code, output, full = harness.component(ui_dir, "rodakos_ui", FULL)
     check(code == 0, output)
     check(full["srcs"] == BASELINE_UI_SOURCES, f"BigSmart ui sources drifted: {full['srcs'] ^ BASELINE_UI_SOURCES}")
-    check(full["requires"] == BASELINE_UI_REQUIRES,
-          f"BigSmart ui requires drifted: {full['requires'] ^ BASELINE_UI_REQUIRES}")
-    results.append({"case": "ui-bigsmart-equivalent"})
+    for early in (True, False):
+        code, output, full = harness.component(ui_dir, "rodakos_ui", FULL, early=early)
+        check(code == 0, output)
+        check(full["srcs"] == BASELINE_UI_SOURCES, f"BigSmart ui sources drifted (early={early})")
+        check(full["requires"] == BASELINE_UI_REQUIRES - UI_MOTION_PRIV_REQUIRES,
+              f"BigSmart ui public requires (early={early}): {full['requires'] ^ BASELINE_UI_REQUIRES}")
+        check(full["priv_requires"] == UI_MOTION_PRIV_REQUIRES,
+              f"BigSmart ui private requires (early={early}): {full['priv_requires']}")
+        check(full["requires"] | full["priv_requires"] == BASELINE_UI_REQUIRES,
+              f"BigSmart ui link graph drifted (early={early})")
+        results.append({"case": "ui-bigsmart-equivalent", "early": early})
 
     light_features = ("iot_kit", "ui")
     for early in (True, False):
-        code, output, light = harness.component(UI_DIR, "rodakos_ui", light_features, early=early)
+        code, output, light = harness.component(ui_dir, "rodakos_ui", light_features, early=early)
         check(code == 0, output)
         heavy = APPEARANCE_SOURCES | MOTION_SOURCES | SHELL_SOURCES | JPEG_SOURCES
         check(not light["srcs"] & heavy, f"light ui compiles {light['srcs'] & heavy}")
         check(light["srcs"] == BASELINE_UI_SOURCES - heavy, f"light ui sources: {light['srcs']}")
         for forbidden in ("rodak_appearance", "esp_driver_i2c", "rodakos_jpeg_alloc", "esp_new_jpeg"):
             check(forbidden not in light["requires"], f"light ui requires {forbidden}")
+        check(not light["priv_requires"], f"light ui private requires {light['priv_requires']}")
         for required in ("lvgl", "esp_lvgl_port", "rodakos_fonts", "esp_lcd", "esp_board_manager"):
             check(required in light["requires"], f"light ui lost {required}")
         check(any(entry.endswith("|INTERFACE|-u lv_mem_init") for entry in light["link"]),
               f"light ui lost the lv_mem_init pull: {light['link']}")
         results.append({"case": "ui-light-layer", "early": early})
-    code, output, _ = harness.component(UI_DIR, "rodakos_ui", light_features, early=False, custom_malloc=False)
+    code, output, _ = harness.component(ui_dir, "rodakos_ui", light_features, early=False, custom_malloc=False)
     check(code != 0 and "requires CONFIG_LV_USE_CUSTOM_MALLOC=y" in flat(output),
           f"light ui accepted a build without the custom LVGL allocator:\n{output}")
     results.append({"case": "ui-custom-malloc-negative"})
 
-    for extra, sources, requirement, absent in (
-            ("motion", MOTION_SOURCES, "esp_driver_i2c", "rodak_appearance"),
-            ("appearance", APPEARANCE_SOURCES, "rodak_appearance", "esp_driver_i2c")):
-        code, output, record = harness.component(UI_DIR, "rodakos_ui", ("ui", extra))
-        check(code == 0, output)
-        check(sources <= record["srcs"] and requirement in record["requires"], f"{extra}: {record}")
-        check(absent not in record["requires"], f"{extra} pulled {absent}")
-        check(not record["srcs"] & ((MOTION_SOURCES | APPEARANCE_SOURCES) - sources),
-              f"{extra} compiled the other layer")
-        results.append({"case": f"ui-{extra}-layer"})
+    for extra, sources, public, private in (
+            ("motion", MOTION_SOURCES, set(), UI_MOTION_PRIV_REQUIRES),
+            ("appearance", APPEARANCE_SOURCES, {"rodak_appearance"}, set())):
+        for early in (True, False):
+            code, output, record = harness.component(ui_dir, "rodakos_ui", ("ui", extra), early=early)
+            check(code == 0, output)
+            check(sources <= record["srcs"], f"{extra}: {record}")
+            extra_public = record["requires"] - (BASELINE_UI_REQUIRES - {"rodak_appearance", "esp_driver_i2c",
+                                                                         "rodakos_jpeg_alloc", "esp_new_jpeg"})
+            check(extra_public == public, f"{extra} public requires (early={early}): {record['requires']}")
+            check(record["priv_requires"] == private,
+                  f"{extra} private requires (early={early}): {record['priv_requires']}")
+            check(not record["srcs"] & ((MOTION_SOURCES | APPEARANCE_SOURCES) - sources),
+                  f"{extra} compiled the other layer")
+            results.append({"case": f"ui-{extra}-layer", "early": early})
 
     # Each rodakos_ui header the Env product includes must have its implementation in the light set.
     light = BASELINE_UI_SOURCES - (APPEARANCE_SOURCES | MOTION_SOURCES | SHELL_SOURCES | JPEG_SOURCES)
@@ -412,6 +533,67 @@ def run_rtc_component(harness, results):
         results.append({"case": "rtc-invalid-negative", "features": list(features)})
 
 
+IDF_EARLY_PROPERTIES = r'''
+set(IDF_PATH "@IDF_PATH@")
+set(IDF_TARGET "esp32s3")
+set(RODAKOS_FEATURES_CSV "@FEATURES@")
+set(__COMPONENT_REQUIRES_COMMON "")
+set(__COMPONENT_TARGETS "___rodakos_ui")
+'''
+IDF_EARLY_COMPONENT = r'''
+set(__component____rodakos_ui_COMPONENT_DIR "@DIR@")
+set(__component____rodakos_ui_COMPONENT_NAME "rodakos_ui")
+set(__component____rodakos_ui_COMPONENT_ALIAS "idf::rodakos_ui")
+set(__component____rodakos_ui_COMPONENT_SOURCE "project_extra_components")
+'''
+
+
+def run_idf_early_expansion(work, idf_path, results, ui_dir=UI_DIR, name="idf-early", runs=None):
+    """Run ESP-IDF's own component_get_requirements.cmake, which writes the real REQUIRES and
+    PRIV_REQUIRES that the build graph is created from before Kconfig exists.
+
+    Returns a one-item list counting the script runs, so a run cut short by a failure still counts.
+    """
+    script = Path(idf_path) / "tools" / "cmake" / "scripts" / "component_get_requirements.cmake"
+    check(script.is_file(), f"ESP-IDF early-expansion script not found: {script}")
+    directory = work / name
+    directory.mkdir()
+    cases = {
+        FULL: (BASELINE_UI_REQUIRES - UI_MOTION_PRIV_REQUIRES, UI_MOTION_PRIV_REQUIRES),
+        ("iot_kit", "ui"): (BASELINE_UI_REQUIRES - {"rodak_appearance", "esp_driver_i2c", "rodakos_jpeg_alloc",
+                                                    "esp_new_jpeg"}, set()),
+        ("iot_kit", "ui", "motion"): (BASELINE_UI_REQUIRES - {"rodak_appearance", "esp_driver_i2c",
+                                                              "rodakos_jpeg_alloc", "esp_new_jpeg"},
+                                      UI_MOTION_PRIV_REQUIRES),
+    }
+    runs = runs if runs is not None else [0]
+    for index, (features, (public, private)) in enumerate(cases.items()):
+        runs[0] += 1
+        build_props = directory / f"build_{index}.cmake"
+        component_props = directory / f"component_{index}.cmake"
+        output_file = directory / f"requires_{index}.cmake"
+        build_props.write_text(IDF_EARLY_PROPERTIES.replace("@IDF_PATH@", Path(idf_path).as_posix())
+                               .replace("@FEATURES@", ",".join(features)), encoding="utf-8")
+        component_props.write_text(IDF_EARLY_COMPONENT.replace("@DIR@", ui_dir.as_posix()), encoding="utf-8")
+        result = subprocess.run(
+            ["cmake", f"-DBUILD_PROPERTIES_FILE={build_props.as_posix()}",
+             f"-DCOMPONENT_PROPERTIES_FILE={component_props.as_posix()}",
+             f"-DCOMPONENT_REQUIRES_FILE={output_file.as_posix()}", "-P", str(script)],
+            cwd=directory, capture_output=True, text=True, timeout=60)
+        check(result.returncode == 0, f"ESP-IDF early expansion {features}:\n{result.stdout}{result.stderr}")
+        text = output_file.read_text(encoding="utf-8")
+        found = {}
+        for kind in ("REQUIRES", "PRIV_REQUIRES"):
+            match = re.search(rf'__component_set_property\(___rodakos_ui {kind} "([^"]*)"\)', text)
+            check(match is not None, f"ESP-IDF early expansion wrote no {kind}:\n{text}")
+            found[kind] = {item for item in match.group(1).split(";") if item}
+        check(found["REQUIRES"] == public, f"ESP-IDF REQUIRES {features}: {found['REQUIRES'] ^ public}")
+        check(found["PRIV_REQUIRES"] == private, f"ESP-IDF PRIV_REQUIRES {features}: {found['PRIV_REQUIRES']}")
+        results.append({"case": "idf-early-expansion-ui", "features": list(features),
+                        "requires": sorted(found["REQUIRES"]), "privRequires": sorted(found["PRIV_REQUIRES"])})
+    return runs
+
+
 def mutated_harness(work, name, before, after):
     text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
     check(text.count(before) == 1, f"mutation boundary drifted: {name}")
@@ -422,7 +604,7 @@ def mutated_harness(work, name, before, after):
     return Harness(directory, source)
 
 
-def run_mutation_controls(work, results):
+def run_mutation_controls(work, idf_path, results):
     # 1. The original defect: rule components joined with ';'. The table guard must reject it
     # before any gate runs, even for a valid feature set.
     text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
@@ -445,13 +627,74 @@ def run_mutation_controls(work, results):
                        for component in components[1:]]
     check(missed == expected_missed, f"first-only mutation coverage: {missed}")
     results.append({"case": "first-component-only-mutation-detected", "missedByMutation": missed})
-    return count + harness.count
+    count += harness.count
+
+    # 3. The reviewed compatibility rule that extended every board's default recipe containing 'ui'.
+    harness = mutated_harness(work, "any-board-recipe", BIGSMART_ONLY_RULE, ANY_BOARD_RULE)
+    expect_failure(lambda: run_recipe_scope(harness, []), "non-bigsmart-default-recipe-light was not kept exact",
+                   "any-board recipe mutation")
+    results.append({"case": "any-board-recipe-mutation-detected"})
+    count += harness.count
+
+    # 4. 'appearance' still accepted but no longer adds the rodak_appearance directory.
+    harness = mutated_harness(work, "appearance-dir-dropped", APPEARANCE_DIR_RULE, APPEARANCE_DIR_DROPPED)
+    expect_failure(lambda: run_root_gate(harness, []), "EXTRA_COMPONENT_DIRS for", "dropped appearance directory")
+    results.append({"case": "appearance-discovery-mutation-detected"})
+    count += harness.count
+
+    # 5. The reviewed rodakos_ui that put the motion I2C edge in public REQUIRES.
+    ui_text = (UI_DIR / "CMakeLists.txt").read_text(encoding="utf-8")
+    check(ui_text.count(UI_PRIVATE_I2C) == 1, "rodakos_ui motion I2C edge drifted")
+    mutated_ui = work / "ui-public-i2c" / "rodakos_ui"
+    mutated_ui.mkdir(parents=True)
+    (mutated_ui / "CMakeLists.txt").write_text(ui_text.replace(UI_PRIVATE_I2C, UI_PUBLIC_I2C), encoding="utf-8")
+    harness = Harness(work / "ui-public-i2c", ROOT / "CMakeLists.txt")
+    expect_failure(lambda: run_ui_component(harness, [], mutated_ui), "BigSmart ui public requires",
+                   "public motion I2C mutation (component pass)")
+    idf_runs = [0]
+    expect_failure(lambda: run_idf_early_expansion(work, idf_path, [], mutated_ui, "idf-early-public-i2c", idf_runs),
+                   "ESP-IDF REQUIRES", "public motion I2C mutation (ESP-IDF early expansion)")
+    results.append({"case": "ui-public-i2c-mutation-detected"})
+    return count + harness.count + idf_runs[0]
+
+
+BIGSMART_ONLY_RULE = (
+    'if(rodak_features_from_board_recipe AND RODAKOS_BOARD STREQUAL "rymcu_bigsmart"\n'
+    '        AND RODAKOS_FEATURES STREQUAL "storage;usb_msc;jpeg_alloc;ui;audio;voice;camera;rtc;apps")\n'
+    '    set(RODAKOS_FEATURES "storage;usb_msc;jpeg_alloc;ui;appearance;motion;audio;voice;camera;rtc;apps")\n'
+    'endif()')
+ANY_BOARD_RULE = (
+    'if(rodak_features_from_board_recipe AND "ui" IN_LIST RODAKOS_FEATURES)\n'
+    '    list(FIND RODAKOS_FEATURES "ui" _rodak_ui_index)\n'
+    '    math(EXPR _rodak_ui_index "${_rodak_ui_index} + 1")\n'
+    '    foreach(_rodak_ui_split_feat IN ITEMS motion appearance)\n'
+    '        if(NOT _rodak_ui_split_feat IN_LIST RODAKOS_FEATURES)\n'
+    '            list(INSERT RODAKOS_FEATURES ${_rodak_ui_index} "${_rodak_ui_split_feat}")\n'
+    '        endif()\n'
+    '    endforeach()\n'
+    'endif()')
+APPEARANCE_DIR_RULE = '        list(APPEND rodak_feature_module_dirs "rodak_appearance")\n'
+APPEARANCE_DIR_DROPPED = '        set(_rodak_appearance_selected ON)\n'
+UI_PRIVATE_I2C = "    list(APPEND _rodak_ui_priv_requires esp_driver_i2c)"
+UI_PUBLIC_I2C = "    list(APPEND _rodak_ui_requires esp_driver_i2c)"
+
+
+def expect_failure(action, fragment, name):
+    try:
+        action()
+    except GateFailure as error:
+        check(fragment in str(error), f"{name} failed for an unexpected reason: {error}")
+        return
+    raise GateFailure(f"{name} was not detected")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--idf-path", default=os.environ.get("RODAKOS_IDF_PATH") or os.environ.get("IDF_PATH"),
+                        help="ESP-IDF 6.0.2 tree whose early-expansion script is driven directly")
     args = parser.parse_args()
+    check(args.idf_path, "an ESP-IDF 6.0.2 tree is required (--idf-path or RODAKOS_IDF_PATH)")
     check(shutil.which("cmake") is not None, "cmake is required")
     results = []
     with tempfile.TemporaryDirectory(prefix="rodak-stage-a-gate-") as temporary:
@@ -461,7 +704,8 @@ def main():
         run_root_gate(harness, results)
         run_ui_component(harness, results)
         run_rtc_component(harness, results)
-        invocations = harness.count + run_mutation_controls(work, results)
+        idf_runs = run_idf_early_expansion(work, args.idf_path, results)[0]
+        invocations = harness.count + idf_runs + run_mutation_controls(work, args.idf_path, results)
     if args.output:
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "stage-a-gate-results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
