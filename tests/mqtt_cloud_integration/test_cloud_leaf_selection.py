@@ -25,7 +25,9 @@ INBOX_WOL = (
     "phone_os/wake_on_lan_service.cc",
 )
 VOICE = ("phone_os/voice_assistant_transport.cc",)
-LEAVES = INBOX_WOL + VOICE
+# Native stream peer control; the protocol half in mqtt_stream_handler.cc is always built.
+STREAM_PEERS = ("phone_os/mqtt_stream_peer_commands.cc",)
+LEAVES = INBOX_WOL + VOICE + STREAM_PEERS
 # Non-voice cloud code includes the transport header for its types, so the contract stays built.
 ALWAYS = (
     "phone_os/realtime_voice_contract.cc",
@@ -117,7 +119,8 @@ class CloudLeafSelectionTests(unittest.TestCase):
         srcs = out.read_text(encoding="utf-8").split("\n--\n", 1)[0].split()
         return srcs, result
 
-    def assert_selection(self, srcs: list[str], *, inbox_wol: bool, voice: bool):
+    def assert_selection(self, srcs: list[str], *, inbox_wol: bool, voice: bool,
+                         stream_peers: bool = False):
         self.assertTrue(srcs, "rodakos_cloud registered no sources")
         self.assertEqual(len(srcs), len(set(srcs)), srcs)
         for source in ALWAYS:
@@ -126,6 +129,8 @@ class CloudLeafSelectionTests(unittest.TestCase):
             (self.assertIn if inbox_wol else self.assertNotIn)(source, srcs)
         for source in VOICE:
             (self.assertIn if voice else self.assertNotIn)(source, srcs)
+        for source in STREAM_PEERS:
+            (self.assertIn if stream_peers else self.assertNotIn)(source, srcs)
         for source in srcs:
             self.assertTrue((ROOT / "components/rodakos_cloud" / source).is_file(), source)
 
@@ -135,13 +140,13 @@ class CloudLeafSelectionTests(unittest.TestCase):
         on_disk = sorted(p.relative_to(ROOT / "components/rodakos_cloud").as_posix()
                          for p in (ROOT / "components/rodakos_cloud/phone_os").glob("*.cc"))
         self.assertEqual(sorted(srcs), on_disk)
-        self.assert_selection(srcs, inbox_wol=True, voice=True)
+        self.assert_selection(srcs, inbox_wol=True, voice=True, stream_peers=True)
 
     def test_full_bigsmart_wiring_keeps_leaves_without_apps_or_voice(self):
         # Non-product, non-headless builds compile main.cc, which wires Inbox, WOL and voice.
         srcs, result = self.select(board=BIGSMART, features=["ui"], headless=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_selection(srcs, inbox_wol=True, voice=True)
+        self.assert_selection(srcs, inbox_wol=True, voice=True, stream_peers=True)
 
     def test_headless_boards_drop_all_leaves(self):
         for target, board in HEADLESS_BOARDS:
@@ -161,23 +166,26 @@ class CloudLeafSelectionTests(unittest.TestCase):
 
     def test_trimmed_recipes_select_only_their_consumers(self):
         cases = (
-            (["ui", "apps"], True, False),
-            (["iot_kit", "ui", "apps"], True, False),
-            (["ui", "audio", "voice"], False, True),
-            (["ui", "audio", "voice", "apps"], True, True),
-            (["iot_kit"], False, False),
-            (["ui"], False, False),
+            (["ui", "apps"], True, False, False),
+            (["iot_kit", "ui", "apps"], True, False, False),
+            (["ui", "audio", "voice"], False, True, False),
+            (["ui", "audio", "voice", "apps"], True, True, False),
+            (["iot_kit"], False, False, False),
+            (["ui"], False, False, False),
+            (["ui", "jpeg_alloc", "rtc"], False, False, True),
+            (["jpeg_alloc", "camera", "rtc"], False, False, True),
         )
-        for features, inbox_wol, voice in cases:
+        for features, inbox_wol, voice, stream_peers in cases:
             for headless, product in ((True, None), (False, "env_display_node")):
                 with self.subTest(features=features, headless=headless, product=product):
                     srcs, result = self.select(board=HEADLESS_BOARDS[2][1], features=features,
                                                headless=headless, product=product)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assert_selection(srcs, inbox_wol=inbox_wol, voice=voice)
+                    self.assert_selection(srcs, inbox_wol=inbox_wol, voice=voice,
+                                          stream_peers=stream_peers)
 
     def test_feature_names_match_whole_entries(self):
-        for csv in ("apps_extra,voiceless", "ui,app", "ui,voice_wake"):
+        for csv in ("apps_extra,voiceless", "ui,app", "ui,voice_wake", "ui,rtc_extra,webrtc"):
             with self.subTest(csv=csv):
                 srcs, result = self.select(board=HEADLESS_BOARDS[2][1], features=[],
                                            features_csv=csv, headless=True)
@@ -199,6 +207,11 @@ class CloudLeafSelectionTests(unittest.TestCase):
                                     r"FormatWakeOnLanMac|NormalizeWakeOnLanIpv4|BuildWakeOnLanPacket)\b"),
             "voice": re.compile(r"\b(VoiceTransportFailureArbiter|ClassifyVoiceWebsocket\w+Failure|"
                                 r"NoopVoiceAssistantTransport)\b"),
+            # Peer injection links only against the peer unit.
+            "stream_peers": re.compile(r"\b(SetWebRtcCameraService|SetWebRtcDisplayService|"
+                                       r"SetWebRtcDisplayControlCallback|SetCameraPeer|"
+                                       r"SetDisplayPeer|SetDisplayControlCallback|"
+                                       r"ExecutePeerCommand)\b"),
         }
         allowed = {
             "inbox_wol": ("rodakos_modules/rodakos_apps/", "main/main.cc",
@@ -206,6 +219,10 @@ class CloudLeafSelectionTests(unittest.TestCase):
                           "components/rodakos_cloud/phone_os/wake_on_lan_"),
             "voice": ("rodakos_modules/rodakos_voice/", "main/main.cc",
                       "components/rodakos_cloud/phone_os/voice_assistant_transport."),
+            "stream_peers": ("main/main.cc",
+                             "components/rodakos_cloud/phone_os/mqtt_stream_peer_commands.cc",
+                             "components/rodakos_cloud/phone_os/mqtt_stream_handler.",
+                             "components/rodakos_cloud/phone_os/unified_mqtt_service.h"),
         }
         # Forward declarations and pointer accessors link nothing.
         declaration_only = {"rodakos_modules/rodakos_ui/phone_os/phone_services.h"}

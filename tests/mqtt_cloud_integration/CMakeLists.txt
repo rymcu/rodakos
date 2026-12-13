@@ -60,6 +60,7 @@ add_executable(mqtt_cloud_integration_tests
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_ota_appearance_handler.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_shadow_effects_handler.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_stream_handler.cc"
+    "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_stream_peer_commands.cc"
     "${RODAK_CLOUD_SOURCE}"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_credential_refresh_policy.cc"
     ${_cloud_extra_sources})
@@ -90,6 +91,7 @@ foreach(source IN ITEMS "${RODAK_MQTT_SOURCE_ROOT}/phone_os/unified_mqtt_service
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_shadow_effects_handler.h"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_stream_handler.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_stream_handler.h"
+    "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_stream_peer_commands.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_credential_refresh_policy.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_credential_refresh_policy.h"
     "${RODAK_CLOUD_SOURCE}"
