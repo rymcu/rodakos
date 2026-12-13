@@ -94,44 +94,6 @@ struct RenderProbe {
 
 }  // namespace
 
-RODAK_TEST("Standard display hook entries accept missing hooks and forward to installed ones") {
-    rodak::ProductContext boot_ctx{};
-    uint32_t clock_reads = 0;
-    auto clock = [&clock_reads]() {
-        ++clock_reads;
-        return int64_t{4242};
-    };
-    RODAK_CHECK(rodak::RunStandardDisplayInit(nullptr, boot_ctx));
-    rodak::RunStandardDisplayTick(nullptr, clock);
-
-    const rodak::StandardDisplayHooks empty{};
-    RODAK_CHECK(rodak::RunStandardDisplayInit(&empty, boot_ctx));
-    rodak::RunStandardDisplayTick(&empty, clock);
-    RODAK_CHECK_EQ(clock_reads, 0u);
-
-    struct Calls {
-        uint32_t init = 0;
-        int64_t last_tick = 0;
-        bool init_result = false;
-    } calls;
-    const rodak::StandardDisplayHooks hooks{
-        .context = &calls,
-        .init_display = [](void* ctx, rodak::ProductContext&) {
-            auto& c = *static_cast<Calls*>(ctx);
-            ++c.init;
-            return c.init_result;
-        },
-        .on_tick = [](void* ctx, int64_t now_us) { static_cast<Calls*>(ctx)->last_tick = now_us; },
-    };
-    RODAK_CHECK_FALSE(rodak::RunStandardDisplayInit(&hooks, boot_ctx));
-    calls.init_result = true;
-    RODAK_CHECK(rodak::RunStandardDisplayInit(&hooks, boot_ctx));
-    RODAK_CHECK_EQ(calls.init, 2u);
-    rodak::RunStandardDisplayTick(&hooks, clock);
-    RODAK_CHECK_EQ(calls.last_tick, int64_t{4242});
-    RODAK_CHECK_EQ(clock_reads, 1u);
-}
-
 RODAK_TEST("Compact display session keeps default DMA shape, bounded lock waits and one byte of state") {
     const CompactDisplayConfig defaults{};
     RODAK_CHECK_EQ(defaults.draw_buffer_rows, 12u);

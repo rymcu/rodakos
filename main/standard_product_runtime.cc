@@ -274,7 +274,9 @@ void OnStandardSystemSignals(void* ctx, uint32_t signal_bits, AppCtx& app_ctx) {
         }
     }
 #endif
-    RunStandardDisplayTick(state.display_hooks, [] { return esp_timer_get_time(); });
+    if (state.display_hooks != nullptr && state.display_hooks->on_tick != nullptr) {
+        state.display_hooks->on_tick(state.display_hooks->context, esp_timer_get_time());
+    }
 }
 
 void OnStandardLedTick(void* ctx, int64_t now_us) {
@@ -339,7 +341,9 @@ void OnStandardLedTick(void* ctx, int64_t now_us) {
     }
 #endif
 
-    RunStandardDisplayTick(state.display_hooks, [now_us] { return now_us; });
+    if (state.display_hooks != nullptr && state.display_hooks->on_tick != nullptr) {
+        state.display_hooks->on_tick(state.display_hooks->context, now_us);
+    }
 }
 
 void OnStandardHealthTick(void* ctx, int64_t, uint32_t lowest_stack_free) {
@@ -623,8 +627,11 @@ void ShapeStandardHeap(void*) {
 }
 
 bool DisplayStandard(ProductContext& boot_ctx) {
-    const auto& state = *static_cast<StandardRuntimeState*>(boot_ctx.user_state);
-    return RunStandardDisplayInit(state.display_hooks, boot_ctx);
+    auto& state = *static_cast<StandardRuntimeState*>(boot_ctx.user_state);
+    if (state.display_hooks == nullptr || state.display_hooks->init_display == nullptr) {
+        return true;
+    }
+    return state.display_hooks->init_display(state.display_hooks->context, boot_ctx);
 }
 
 void AutoConnectStandardWifi(void* raw_state) {

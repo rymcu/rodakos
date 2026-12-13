@@ -23,23 +23,6 @@ int RunStandardProduct(const UserAppDescriptor& descriptor,
                        const StandardProductSpec& spec,
                        const StandardDisplayHooks* display_hooks = nullptr);
 
-// A product without hooks (or with an empty init hook) boots exactly like a headless product.
-inline bool RunStandardDisplayInit(const StandardDisplayHooks* hooks, ProductContext& boot_ctx) {
-    if (hooks == nullptr || hooks->init_display == nullptr) {
-        return true;
-    }
-    return hooks->init_display(hooks->context, boot_ctx);
-}
-
-// The clock is read only when a tick hook is installed, so headless products never pay for it.
-template <typename NowFn>
-inline void RunStandardDisplayTick(const StandardDisplayHooks* hooks, NowFn&& now_us) {
-    if (hooks == nullptr || hooks->on_tick == nullptr) {
-        return;
-    }
-    hooks->on_tick(hooks->context, now_us());
-}
-
 // esp_lvgl_port 2.8 treats a lock timeout of 0 as portMAX_DELAY, and refreshes run inside app_main
 // actor callbacks that must return within 50 ms, so the refresh wait keeps half of that budget for
 // rendering.
