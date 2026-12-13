@@ -60,6 +60,7 @@ add_executable(mqtt_cloud_integration_tests
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_ota_appearance_handler.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_shadow_effects_handler.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_stream_handler.cc"
+    "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_stream_peer_commands.cc"
     "${RODAK_CLOUD_SOURCE}"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_credential_refresh_policy.cc"
     ${_cloud_extra_sources})
@@ -70,7 +71,7 @@ target_include_directories(mqtt_cloud_integration_tests BEFORE PRIVATE
     "${RODAK_MQTT_SOURCE_ROOT}" ${_rodak_inc_MAIN})
 target_compile_features(mqtt_cloud_integration_tests PRIVATE cxx_std_20)
 target_compile_definitions(mqtt_cloud_integration_tests PRIVATE
-    RODAK_MQTT_REAL_CLOUD=1 TEST_CA_PATH="${TRUST}/test-ca.pem")
+    RODAK_MQTT_REAL_CLOUD=1 RODAKOS_CLOUD_STREAM_PEERS=1 TEST_CA_PATH="${TRUST}/test-ca.pem")
 target_compile_options(mqtt_cloud_integration_tests PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(mqtt_cloud_integration_tests PRIVATE
     Threads::Threads "${MBEDCRYPTO_LIBRARY}" "${MBEDX509_LIBRARY}")
@@ -90,6 +91,7 @@ foreach(source IN ITEMS "${RODAK_MQTT_SOURCE_ROOT}/phone_os/unified_mqtt_service
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_shadow_effects_handler.h"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_stream_handler.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_stream_handler.h"
+    "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_stream_peer_commands.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_credential_refresh_policy.cc"
     "${RODAK_MQTT_SOURCE_ROOT}/phone_os/mqtt_credential_refresh_policy.h"
     "${RODAK_CLOUD_SOURCE}"

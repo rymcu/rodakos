@@ -180,6 +180,7 @@ class HeaderIsolationTests(unittest.TestCase):
             "phone_os/mqtt_ota_appearance_handler.cc",
             "phone_os/mqtt_shadow_effects_handler.cc",
             "phone_os/mqtt_stream_handler.cc",
+            "phone_os/mqtt_stream_peer_commands.cc",
             "phone_os/mqtt_volume_effect.cc",
             "phone_os/mqtt_light_effect.cc",
             "phone_os/mqtt_command_ledger.cc",

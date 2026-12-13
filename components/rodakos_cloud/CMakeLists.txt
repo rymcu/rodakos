@@ -38,6 +38,8 @@ if(NOT IDF_TARGET STREQUAL "esp32" AND NOT _rodak_chip STREQUAL "esp32" AND NOT 
     list(APPEND _rodak_cloud_requires esp_driver_usb_serial_jtag)
 endif()
 
+# The MQTT parser, routing, ledger, authority, stream lease scope and the volume and light effect
+# protocol stay built in every recipe; device outputs reach them through injected bindings.
 set(_rodak_cloud_srcs
     "phone_os/cloud_binding_coordinator.cc"
     "phone_os/device_cloud_config.cc"
@@ -85,9 +87,22 @@ endif()
 if(_rodak_cloud_full_wiring OR "voice" IN_LIST _rodak_cloud_features)
     list(APPEND _rodak_cloud_srcs "phone_os/voice_assistant_transport.cc")
 endif()
+# Native camera/display peer control. Only the full main.cc binds stream peers; 'rtc' keeps it for
+# any recipe that ships the peers. Without it the stream commands still run their scope, ledger
+# and replay checks and answer *_stream_unavailable, and a peer injection fails to link. The same
+# predicate selects the direct call into the unit, so the handler layout is one for every recipe.
+set(_rodak_cloud_stream_peers OFF)
+if(_rodak_cloud_full_wiring OR "rtc" IN_LIST _rodak_cloud_features)
+    set(_rodak_cloud_stream_peers ON)
+    list(APPEND _rodak_cloud_srcs "phone_os/mqtt_stream_peer_commands.cc")
+endif()
 
 idf_component_register(
     SRCS ${_rodak_cloud_srcs}
     INCLUDE_DIRS "." "phone_os"
     REQUIRES ${_rodak_cloud_requires}
 )
+
+if(_rodak_cloud_stream_peers)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE RODAKOS_CLOUD_STREAM_PEERS=1)
+endif()

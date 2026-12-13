@@ -19,6 +19,7 @@ rodak_resolve_source(_mv_src_11 "phone_os/audio_output_service.cc")
 rodak_resolve_source(_mv_src_12 "phone_os/realtime_voice_contract.cc")
 rodak_resolve_source(_mv_src_13 "phone_os/voice_identity.cc")
 rodak_resolve_source(_mv_src_14 "rodakos_adapters/audio_codec_output.cc")
+rodak_resolve_source(_mv_src_peer "phone_os/mqtt_stream_peer_commands.cc")
 rodak_resolve_source(_default_mqtt_service_src "phone_os/unified_mqtt_service.cc")
 rodak_resolve_source(_default_mqtt_policy_src "phone_os/mqtt_credential_refresh_policy.cc")
 rodak_resolve_source(_default_mqtt_service_hdr "phone_os/unified_mqtt_service.h")
@@ -40,7 +41,7 @@ file(SHA256 "${RODAK_MQTT_SERVICE_HEADER}" header_sha)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/production-sources.json"
     "{\n  \"mode\": \"complete-service-translation-unit\",\n  \"unified_mqtt_service.cc\": \"${service_sha}\",\n  \"unified_mqtt_service.h\": \"${header_sha}\"\n}\n")
 
-add_library(mqtt_volume_host STATIC
+set(_mv_host_sources
     host_runtime.cc
     diagnostics_support.cc
     ../light_service/host_driver.cc
@@ -62,7 +63,12 @@ add_library(mqtt_volume_host STATIC
     "${_mv_src_13}"
     "${_mv_src_14}"
 )
-target_include_directories(mqtt_volume_host BEFORE PUBLIC
+# rodakos_cloud drops the native stream peer unit from recipes without peers. The trimmed host
+# compiles the same service without it, so the peerless replies and the link fence are tested.
+add_library(mqtt_volume_host STATIC ${_mv_host_sources} "${_mv_src_peer}")
+add_library(mqtt_volume_host_trimmed STATIC ${_mv_host_sources})
+foreach(_mv_host IN ITEMS mqtt_volume_host mqtt_volume_host_trimmed)
+target_include_directories(${_mv_host} BEFORE PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/fakes"
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${RODAK_MQTT_INCLUDE_ROOT}"
@@ -73,11 +79,14 @@ target_include_directories(mqtt_volume_host BEFORE PUBLIC
     "${RODAK_THIRD_PARTY_CJSON_DIR}"
     ${_rodak_inc_MAIN}
 )
-target_compile_features(mqtt_volume_host PUBLIC cxx_std_20)
-target_link_libraries(mqtt_volume_host PUBLIC Threads::Threads ${MBEDCRYPTO_LIBRARY})
+target_compile_features(${_mv_host} PUBLIC cxx_std_20)
+target_link_libraries(${_mv_host} PUBLIC Threads::Threads ${MBEDCRYPTO_LIBRARY})
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(mqtt_volume_host PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(${_mv_host} PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+endforeach()
+# rodakos_cloud defines this exactly when it registers the peer unit.
+target_compile_definitions(mqtt_volume_host PRIVATE RODAKOS_CLOUD_STREAM_PEERS=1)
 # The pure-value collaborators must stay C++17 and need no SDK fakes.
 add_executable(rodakos_mqtt_outbound_backoff_unit_tests
     mqtt_outbound_backoff_unit_test.cc "${APP_MODEL}/test_main.cc")
@@ -109,6 +118,45 @@ add_executable(rodakos_mqtt_command_service_tests mqtt_command_service_test.cc m
 target_link_libraries(rodakos_mqtt_command_service_tests PRIVATE mqtt_volume_host)
 add_test(NAME rodakos_mqtt_command_service COMMAND rodakos_mqtt_command_service_tests)
 set_tests_properties(rodakos_mqtt_command_service PROPERTIES TIMEOUT 40)
+
+# Suites that never bind a stream peer run unchanged on the trimmed service, beside the trimmed
+# stream contract.
+add_executable(rodakos_mqtt_trimmed_stream_tests
+    mqtt_stream_trimmed_test.cc mqtt_command_service_test.cc mqtt_command_ledger_test.cc
+    mqtt_volume_service_test.cc mqtt_light_service_test.cc mqtt_voice_identity_test.cc
+    "${APP_MODEL}/test_main.cc")
+target_link_libraries(rodakos_mqtt_trimmed_stream_tests PRIVATE mqtt_volume_host_trimmed)
+add_test(NAME rodakos_mqtt_trimmed_stream COMMAND rodakos_mqtt_trimmed_stream_tests)
+set_tests_properties(rodakos_mqtt_trimmed_stream PROPERTIES TIMEOUT 120)
+
+# A peer injection must not build without the peer unit: the trimmed service would otherwise
+# answer stream_unavailable for a peer the caller believes it bound.
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/trimmed_peer_injection.cc" [=[
+#include "service_fixture.h"
+int main() {
+    mqtt_host::Fixture fixture;
+    rodakos::WebRtcCameraService camera;
+    fixture.service.SetWebRtcCameraService(&camera);
+    return 0;
+}
+]=])
+foreach(_mv_link IN ITEMS trimmed full)
+    add_executable(rodakos_mqtt_${_mv_link}_peer_injection
+        "${CMAKE_CURRENT_BINARY_DIR}/trimmed_peer_injection.cc")
+    set_target_properties(rodakos_mqtt_${_mv_link}_peer_injection PROPERTIES
+        EXCLUDE_FROM_ALL ON EXCLUDE_FROM_DEFAULT_BUILD ON)
+    add_test(NAME rodakos_mqtt_${_mv_link}_peer_injection_link
+        COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+                --target rodakos_mqtt_${_mv_link}_peer_injection)
+    set_tests_properties(rodakos_mqtt_${_mv_link}_peer_injection_link PROPERTIES TIMEOUT 240)
+endforeach()
+target_link_libraries(rodakos_mqtt_trimmed_peer_injection PRIVATE mqtt_volume_host_trimmed)
+target_link_libraries(rodakos_mqtt_full_peer_injection PRIVATE mqtt_volume_host)
+# The full link is the positive control: the same program links once the peer unit is present.
+set_tests_properties(rodakos_mqtt_trimmed_peer_injection_link PROPERTIES
+    PASS_REGULAR_EXPRESSION "MqttStreamHandler::SetCameraPeer")
+set_tests_properties(rodakos_mqtt_full_peer_injection_link PROPERTIES
+    FAIL_REGULAR_EXPRESSION "undefined reference")
 
 add_executable(rodakos_mqtt_voice_identity_tests mqtt_voice_identity_test.cc "${APP_MODEL}/test_main.cc")
 target_link_libraries(rodakos_mqtt_voice_identity_tests PRIVATE mqtt_volume_host)

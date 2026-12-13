@@ -25,7 +25,9 @@ INBOX_WOL = (
     "phone_os/wake_on_lan_service.cc",
 )
 VOICE = ("phone_os/voice_assistant_transport.cc",)
-LEAVES = INBOX_WOL + VOICE
+# Native stream peer control; the protocol half in mqtt_stream_handler.cc is always built.
+STREAM_PEERS = ("phone_os/mqtt_stream_peer_commands.cc",)
+LEAVES = INBOX_WOL + VOICE + STREAM_PEERS
 # Non-voice cloud code includes the transport header for its types, so the contract stays built.
 ALWAYS = (
     "phone_os/realtime_voice_contract.cc",
@@ -64,7 +66,19 @@ function(idf_component_register)
     cmake_parse_arguments(ARG "" "" "SRCS;INCLUDE_DIRS;REQUIRES;PRIV_REQUIRES" ${ARGN})
     string(REPLACE ";" "\n" _srcs "${ARG_SRCS}")
     string(REPLACE ";" "\n" _reqs "${ARG_REQUIRES}")
-    file(WRITE "${RODAK_TEST_OUT}" "${_srcs}\n--\n${_reqs}\n")
+    file(WRITE "${RODAK_TEST_OUT}" "${_srcs}\n--\n${_reqs}\n--\n")
+    set(COMPONENT_LIB "__idf_rodakos_cloud" PARENT_SCOPE)
+endfunction()
+function(target_compile_definitions target)
+    if(NOT target STREQUAL "__idf_rodakos_cloud")
+        message(FATAL_ERROR "unexpected target ${target}")
+    endif()
+    cmake_parse_arguments(ARG "" "" "PUBLIC;PRIVATE;INTERFACE" ${ARGN})
+    foreach(_scope IN ITEMS PUBLIC PRIVATE INTERFACE)
+        foreach(_definition IN LISTS ARG_${_scope})
+            file(APPEND "${RODAK_TEST_OUT}" "${_scope}:${_definition}\n")
+        endforeach()
+    endforeach()
 endfunction()
 include("${RODAK_TEST_COMPONENT}")
 """
@@ -94,7 +108,8 @@ class CloudLeafSelectionTests(unittest.TestCase):
 
     def select(self, *, board: str, features: list[str], headless: bool,
                product: str | None = None, target: str = "esp32s3",
-               features_csv: str | None = None) -> tuple[list[str], subprocess.CompletedProcess]:
+               features_csv: str | None = None
+               ) -> tuple[list[str], subprocess.CompletedProcess, list[str]]:
         out = Path(self.temporary.name) / "selection.txt"
         out.unlink(missing_ok=True)
         csv = ",".join(features) if features_csv is None else features_csv
@@ -113,12 +128,16 @@ class CloudLeafSelectionTests(unittest.TestCase):
                    "-P", self.harness.as_posix()]
         result = subprocess.run(command, capture_output=True, text=True, timeout=60)
         if result.returncode != 0 or not out.exists():
-            return [], result
-        srcs = out.read_text(encoding="utf-8").split("\n--\n", 1)[0].split()
-        return srcs, result
+            return [], result, []
+        srcs, _, definitions = out.read_text(encoding="utf-8").split("\n--\n", 2)
+        return srcs.split(), result, definitions.split()
 
-    def assert_selection(self, srcs: list[str], *, inbox_wol: bool, voice: bool):
+    def assert_selection(self, srcs: list[str], definitions: list[str], *, inbox_wol: bool,
+                         voice: bool, stream_peers: bool = False):
         self.assertTrue(srcs, "rodakos_cloud registered no sources")
+        # The handler calls into the peer unit only under the same predicate that links it.
+        self.assertEqual(definitions,
+                         ["PRIVATE:RODAKOS_CLOUD_STREAM_PEERS=1"] if stream_peers else [])
         self.assertEqual(len(srcs), len(set(srcs)), srcs)
         for source in ALWAYS:
             self.assertIn(source, srcs)
@@ -126,67 +145,75 @@ class CloudLeafSelectionTests(unittest.TestCase):
             (self.assertIn if inbox_wol else self.assertNotIn)(source, srcs)
         for source in VOICE:
             (self.assertIn if voice else self.assertNotIn)(source, srcs)
+        for source in STREAM_PEERS:
+            (self.assertIn if stream_peers else self.assertNotIn)(source, srcs)
         for source in srcs:
             self.assertTrue((ROOT / "components/rodakos_cloud" / source).is_file(), source)
 
     def test_every_cloud_source_is_registered_in_the_full_recipe(self):
-        srcs, result = self.select(board=BIGSMART, features=board_features(BIGSMART), headless=False)
+        srcs, result, definitions = self.select(board=BIGSMART, features=board_features(BIGSMART),
+                                                headless=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         on_disk = sorted(p.relative_to(ROOT / "components/rodakos_cloud").as_posix()
                          for p in (ROOT / "components/rodakos_cloud/phone_os").glob("*.cc"))
         self.assertEqual(sorted(srcs), on_disk)
-        self.assert_selection(srcs, inbox_wol=True, voice=True)
+        self.assert_selection(srcs, definitions, inbox_wol=True, voice=True, stream_peers=True)
 
     def test_full_bigsmart_wiring_keeps_leaves_without_apps_or_voice(self):
         # Non-product, non-headless builds compile main.cc, which wires Inbox, WOL and voice.
-        srcs, result = self.select(board=BIGSMART, features=["ui"], headless=False)
+        srcs, result, definitions = self.select(board=BIGSMART, features=["ui"], headless=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_selection(srcs, inbox_wol=True, voice=True)
+        self.assert_selection(srcs, definitions, inbox_wol=True, voice=True, stream_peers=True)
 
     def test_headless_boards_drop_all_leaves(self):
         for target, board in HEADLESS_BOARDS:
             with self.subTest(board=board):
-                srcs, result = self.select(board=board, features=board_features(board),
-                                           headless=True, target=target)
+                srcs, result, definitions = self.select(
+                    board=board, features=board_features(board), headless=True, target=target)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assert_selection(srcs, inbox_wol=False, voice=False)
+                self.assert_selection(srcs, definitions, inbox_wol=False, voice=False)
 
     def test_products_follow_their_feature_lists(self):
         for product in ("env_display_node", "esp32s3_devkitc_psram_node"):
             with self.subTest(product=product):
-                srcs, result = self.select(board=HEADLESS_BOARDS[2][1], product=product,
-                                           features=product_features(product), headless=False)
+                srcs, result, definitions = self.select(
+                    board=HEADLESS_BOARDS[2][1], product=product,
+                    features=product_features(product), headless=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assert_selection(srcs, inbox_wol=False, voice=False)
+                self.assert_selection(srcs, definitions, inbox_wol=False, voice=False)
 
     def test_trimmed_recipes_select_only_their_consumers(self):
         cases = (
-            (["ui", "apps"], True, False),
-            (["iot_kit", "ui", "apps"], True, False),
-            (["ui", "audio", "voice"], False, True),
-            (["ui", "audio", "voice", "apps"], True, True),
-            (["iot_kit"], False, False),
-            (["ui"], False, False),
+            (["ui", "apps"], True, False, False),
+            (["iot_kit", "ui", "apps"], True, False, False),
+            (["ui", "audio", "voice"], False, True, False),
+            (["ui", "audio", "voice", "apps"], True, True, False),
+            (["iot_kit"], False, False, False),
+            (["ui"], False, False, False),
+            (["ui", "jpeg_alloc", "rtc"], False, False, True),
+            (["jpeg_alloc", "camera", "rtc"], False, False, True),
         )
-        for features, inbox_wol, voice in cases:
+        for features, inbox_wol, voice, stream_peers in cases:
             for headless, product in ((True, None), (False, "env_display_node")):
                 with self.subTest(features=features, headless=headless, product=product):
-                    srcs, result = self.select(board=HEADLESS_BOARDS[2][1], features=features,
-                                               headless=headless, product=product)
+                    srcs, result, definitions = self.select(
+                        board=HEADLESS_BOARDS[2][1], features=features, headless=headless,
+                        product=product)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assert_selection(srcs, inbox_wol=inbox_wol, voice=voice)
+                    self.assert_selection(srcs, definitions, inbox_wol=inbox_wol, voice=voice,
+                                          stream_peers=stream_peers)
 
     def test_feature_names_match_whole_entries(self):
-        for csv in ("apps_extra,voiceless", "ui,app", "ui,voice_wake"):
+        for csv in ("apps_extra,voiceless", "ui,app", "ui,voice_wake", "ui,rtc_extra,webrtc"):
             with self.subTest(csv=csv):
-                srcs, result = self.select(board=HEADLESS_BOARDS[2][1], features=[],
-                                           features_csv=csv, headless=True)
+                srcs, result, definitions = self.select(
+                    board=HEADLESS_BOARDS[2][1], features=[], features_csv=csv, headless=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assert_selection(srcs, inbox_wol=False, voice=False)
+                self.assert_selection(srcs, definitions, inbox_wol=False, voice=False)
 
     def test_missing_feature_property_is_fatal(self):
-        _, result = self.select(board=HEADLESS_BOARDS[2][1], features=[], features_csv="",
-                                headless=True)
+        _, result, _ = self.select(board=HEADLESS_BOARDS[2][1], features=[], features_csv="",
+                                   headless=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("RODAKOS_FEATURES_CSV", result.stderr)
 
@@ -199,6 +226,11 @@ class CloudLeafSelectionTests(unittest.TestCase):
                                     r"FormatWakeOnLanMac|NormalizeWakeOnLanIpv4|BuildWakeOnLanPacket)\b"),
             "voice": re.compile(r"\b(VoiceTransportFailureArbiter|ClassifyVoiceWebsocket\w+Failure|"
                                 r"NoopVoiceAssistantTransport)\b"),
+            # Peer injection links only against the peer unit.
+            "stream_peers": re.compile(r"\b(SetWebRtcCameraService|SetWebRtcDisplayService|"
+                                       r"SetWebRtcDisplayControlCallback|SetCameraPeer|"
+                                       r"SetDisplayPeer|SetDisplayControlCallback|"
+                                       r"ExecutePeerCommand)\b"),
         }
         allowed = {
             "inbox_wol": ("rodakos_modules/rodakos_apps/", "main/main.cc",
@@ -206,6 +238,10 @@ class CloudLeafSelectionTests(unittest.TestCase):
                           "components/rodakos_cloud/phone_os/wake_on_lan_"),
             "voice": ("rodakos_modules/rodakos_voice/", "main/main.cc",
                       "components/rodakos_cloud/phone_os/voice_assistant_transport."),
+            "stream_peers": ("main/main.cc",
+                             "components/rodakos_cloud/phone_os/mqtt_stream_peer_commands.cc",
+                             "components/rodakos_cloud/phone_os/mqtt_stream_handler.",
+                             "components/rodakos_cloud/phone_os/unified_mqtt_service.h"),
         }
         # Forward declarations and pointer accessors link nothing.
         declaration_only = {"rodakos_modules/rodakos_ui/phone_os/phone_services.h"}
