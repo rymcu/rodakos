@@ -1,5 +1,10 @@
 #include "phone_os/user_app_runtime.h"
 
+#ifdef ESP_PLATFORM
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#endif
+
 #include <cJSON.h>
 #include <esp_log.h>
 
@@ -159,8 +164,18 @@ int64_t UserAppRuntime::NowUs() const {
     return std::chrono::duration_cast<std::chrono::microseconds>(now).count();
 }
 
+UserAppRuntime::ActorThreadId UserAppRuntime::CurrentActorThreadId() {
+#ifdef ESP_PLATFORM
+    // ESP-IDF's pthread_self() asserts on FreeRTOS tasks not created via pthread_create()
+    // (including app_main and xTaskCreate* workers).
+    return static_cast<void*>(xTaskGetCurrentTaskHandle());
+#else
+    return std::this_thread::get_id();
+#endif
+}
+
 void UserAppRuntime::BindActorThread() {
-    const auto current = std::this_thread::get_id();
+    const auto current = CurrentActorThreadId();
     std::lock_guard<std::mutex> lock(deferred_mutex_);
     actor_thread_id_ = current;
     actor_thread_bound_ = true;
@@ -524,7 +539,7 @@ bool UserAppRuntime::CompleteDeferredFromApp(const std::weak_ptr<void>& lifetime
         std::lock_guard<std::mutex> lock(self->deferred_mutex_);
         self->ClearActiveDeferredLocked(authority, sequence);
         on_actor_thread = (self->actor_thread_bound_ &&
-                           std::this_thread::get_id() == self->actor_thread_id_);
+                           CurrentActorThreadId() == self->actor_thread_id_);
     }
     if (on_actor_thread) {
         self->RefreshSnapshotsOnAppMain();

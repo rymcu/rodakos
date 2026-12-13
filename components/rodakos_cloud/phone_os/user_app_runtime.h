@@ -14,7 +14,9 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#ifndef ESP_PLATFORM
 #include <thread>
+#endif
 
 namespace rodak {
 
@@ -165,7 +167,13 @@ private:
     std::array<ActiveDeferredSlot, rodakos::UnifiedMqttService::kMaxUserInFlightCommands>
         active_deferred_{};
     int64_t deferred_timeout_us_ = static_cast<int64_t>(kDefaultDeferredTimeoutMs) * 1000;
-    std::thread::id actor_thread_id_{};
+#ifdef ESP_PLATFORM
+    using ActorThreadId = void*;
+#else
+    using ActorThreadId = std::thread::id;
+#endif
+    static ActorThreadId CurrentActorThreadId();
+    ActorThreadId actor_thread_id_{};
     bool actor_thread_bound_ = false;
     std::atomic<bool> off_thread_completion_pending_{false};
 
