@@ -1,6 +1,6 @@
 # RodakOS Roadmap
 
-Updated 2026-12-08. This page lists the current baseline and the open work.
+Updated 2026-12-13. This page lists the current baseline and the open work.
 [OTA release readiness](ota-release-readiness.md) and the feature documents linked below keep
 the dated candidate evidence (packages, hashes, serial windows). The
 [documentation archive](archive/README.md) keeps earlier versions of this page.
@@ -30,9 +30,13 @@ gates are local tests, local builds, package verification and recorded device wi
 
 ## Current baseline
 
-- **Platform**: ESP32-S3 BigSmart, 16 MiB flash, 8 MiB PSRAM, ESP-IDF 6.0.2, LVGL 9.3,
-  `esp_lvgl_port` 2.8, `rodakos_hal_boards` + Board Manager, pinned dependency graph with
-  source-verified build overlays ([dependency maintenance](dependency-maintenance.md)).
+- **Platform**: flagship ESP32-S3 BigSmart (16 MiB flash, 8 MiB PSRAM, `phone-os` with LVGL 9.3
+  and `esp_lvgl_port` 2.8) plus 4 MiB no-PSRAM `rymcu/ESP32-Open` boards (`rymcu_esp32_devkitc`,
+  `rymcu_esp32c3_devkitm_1`, `rymcu_esp32s3_devkitc_1`) and declarative `products/*` targets on
+  ESP-IDF 6.0.2, `rodakos_hal_boards` + Board Manager, and a pinned dependency graph with
+  source-verified build overlays ([dependency maintenance](dependency-maintenance.md),
+  [Architecture V2 blueprint](architecture-v2-blueprint.md),
+  [modular AIoT design](modular-aiot-design.md)).
 - **OTA**: immutable Recovery, isolated A/B journal, SD-staged `ota_0` updates, per-task RSA
   manifests attached in Rodak, offline production signing tools
   ([production signing](production-signing.md)). End-to-end Rodak OTA (098/099) passes on
@@ -210,6 +214,27 @@ gates are local tests, local builds, package verification and recorded device wi
   (`software-smoke-observed`, `failures: []`, `error: 0`, `105/135/117 ms` first frames, `0`
   `VS-ISR OVF`/`E:RX`, `internal_heap_median_drop=0.0 B`, `supervisor_stack_min_free=6,000 B >=
   4,096 B`) ([OTA release readiness](ota-release-readiness.md)); existing release gates remain open.
+- **Architecture V2 modularization and multi-target closure (Phases 0–4)** (implemented and
+  host-verified; no hardware run recorded; [#90](https://github.com/rymcu/rodakos/pull/90)–[#94](https://github.com/rymcu/rodakos/pull/94),
+  `1899ed2` to `4b7c433`): splits the repository into an always-discovered system core under
+  `components/` (`rodakos_core`, `rodakos_cloud`, `rodak_ota_state`, `rodakos_hal_boards`,
+  `esp_board_manager`) with machine-enforced header isolation (`rodakos_core ⊬ rodakos_cloud`,
+  `rodakos_cloud ⊬ UI/media`) and opt-in feature modules under `rodakos_modules/*` selected before
+  `project()` (Stage A) from `board.json` / `product.json` into isolated per-target
+  `build/<target>/` and `dependencies.lock` directories. Unifies boot execution behind
+  `rodak::Run(...)` and `rodak::RunStandardProduct(...)`, converges `main/headless_runtime.cc` onto
+  `RunStandardProduct`, and adds declarative `UserApp` / `UserAppRuntime`, the zero-extra-stack
+  `AppActorLoop` on `app_main`, `MqttCommandLedger` `in-flight` tracking, 4-layer
+  `SDKCONFIG_DEFAULTS`, Board Manager `-a/--amend` (`board_amend.yaml`) dirty checks, Direct A/B
+  OTA (`partitions_4m_ab.csv`, `rodakos-ota-v2`), `SerialConsoleTransport` (`UART0`/`CH343P`,
+  USB Serial/JTAG, and dual S3), Stage B Kconfig leaf-driver trimming
+  (`CONFIG_RODAKOS_IOT_DRIVER_AHT20/SHT3X/RELAY`, `CONFIG_RODAKOS_UI_CJK_FONT`), zero-heap
+  `ActuatorHub` + pre-latched `GpioRelayDriver`, and the first 4 MiB no-PSRAM hybrid display
+  product `products/env_display_node` (`ST7789` 240x240 + `AHT20`/`SHT3x`). All 4 boards and
+  `products/env_display_node` build in ESP-IDF 6.0.2 CI with headless builds excluding LVGL,
+  ESP-SR, WebRTC, camera, and TinyUSB; physical device bring-up and BigSmart V2 regression remain
+  open ([Architecture V2 blueprint](architecture-v2-blueprint.md),
+  [modular AIoT design](modular-aiot-design.md)).
 
 ## Open work
 
@@ -218,6 +243,9 @@ gates are local tests, local builds, package verification and recorded device wi
 | Production release | Generate and deploy the production key. Do a wired Recovery migration with readback. Run an offline-signed Rodak OTA. | [Production signing](production-signing.md), [#30](https://github.com/rymcu/rodakos/issues/30) |
 | Power interruption | Build a controlled power fixture. Cut power during download, FAT flush/rename, flash erase/write and NVS writes. | [OTA release readiness](ota-release-readiness.md#interruption-matrix), [#29](https://github.com/rymcu/rodakos/issues/29) |
 | Qualification soak | Run the eight-hour soak on an ordinary build with the 8 KiB gate for closed Camera. Set the open-Camera threshold from a TLS/MQTT/screen test during Camera. | [OTA release readiness](ota-release-readiness.md#resource-failures-and-soak), [#28](https://github.com/rymcu/rodakos/issues/28) |
+| Architecture V2 BigSmart regression | Post-V2 incremental flash on BigSmart confirming the 9-marker boot log, 3-boot `Main health` internal-heap variance, `internal_largest >= 8,192 B`, and Camera/voice smoke with no regression against Wave 7. | [Architecture V2 blueprint](architecture-v2-blueprint.md#6-empirical-measurements--closure-notes), [OTA release readiness](ota-release-readiness.md) |
+| Multi-target AIoT and hybrid products | Physical bring-up of the 3 `ESP32-Open` 4 MiB DevKits (`UART0`/USB provisioning, MQTT command/shadow, Direct A/B OTA and bootloader rollback, 5 s factory reset, `app_main` `stack_min_free` watermark), physical `GpioRelayDriver` / `ActuatorHub` switching, and a 24 h soak of `products/env_display_node` (`ST7789` + `AHT20`/`SHT3x`) on 4 MiB no-PSRAM hardware. | [Modular AIoT design](modular-aiot-design.md), [Architecture V2 blueprint](architecture-v2-blueprint.md#6-empirical-measurements--closure-notes) |
+| Smart "My Home" | Implement household-wide Rodak device display and 6-primitive control over pinned HTTPS with a shared `CloudSyncWorker` and PSRAM Slab storage (Phase 0 contract/schema, Phase 1 Rodak server, Phase 2 firmware service, Phase 3A–3C UI and BigSmart 8 KiB DMA gate). | [Smart Home design](smart-home-design.md), [#84](https://github.com/rymcu/rodakos/issues/84) |
 | Resource failures | DMA/IRQ/cache-off failures, physical SD removal and slow cards. Voice during the local Camera app is not tested. By design, Camera audio focus blocks it. | [Camera diagnostics](camera-teardown-diagnostics.md), [#28](https://github.com/rymcu/rodakos/issues/28) |
 | Camera image | Physical color, exposure and optics with a test chart. Camera supply rails. | [Camera diagnostics](camera-teardown-diagnostics.md) |
 | Trusted server recovery | New-address and single-interface roaming, stale DNS caches, AP isolation, unknown SSIDs, damaged/missing trust recovery | [Trusted server discovery](trusted-server-discovery.md), [#33](https://github.com/rymcu/rodakos/issues/33) |
