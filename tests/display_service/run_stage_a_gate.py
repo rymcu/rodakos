@@ -33,6 +33,10 @@ EXPECTED_FORBIDDEN = {
     "camera": ("espressif__esp_video", "rodakos_camera", "quirc"),
     "rtc": ("esp_peer", "espressif__esp_libsrtp", "rodakos_rtc"),
     "usb_msc": ("espressif__esp_tinyusb", "espressif__tinyusb", "rodakos_usb_msc"),
+    "apps": ("rodakos_apps",),
+    # Allowed while any of the listed features consumes the module.
+    "audio|voice|camera": ("rodakos_audio",),
+    "storage|usb_msc": ("rodakos_storage",),
 }
 # A valid feature set lacking each key; dependants are dropped so only the forbidden
 # component, never the set itself, can make the gate fail.
@@ -45,6 +49,9 @@ WITHOUT = {
     "camera": tuple(f for f in FULL if f != "camera"),
     "rtc": tuple(f for f in FULL if f != "rtc"),
     "usb_msc": tuple(f for f in FULL if f != "usb_msc"),
+    "apps": tuple(f for f in FULL if f != "apps"),
+    "audio|voice|camera": tuple(f for f in FULL if f not in ("audio", "voice", "camera")),
+    "storage|usb_msc": tuple(f for f in FULL if f not in ("storage", "usb_msc")),
 }
 # Components each Stage A feature legitimately adds to BUILD_COMPONENTS.
 FEATURE_COMPONENTS = {
