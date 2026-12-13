@@ -53,8 +53,16 @@ FEATURE_COMPONENTS = {
     "camera": ("espressif__esp_video", "rodakos_camera", "quirc"),
     "rtc": ("esp_peer", "espressif__esp_libsrtp", "rodakos_rtc"),
     "usb_msc": ("espressif__esp_tinyusb", "espressif__tinyusb", "rodakos_usb_msc"),
+    # The root post-project gate requires each enabled feature's own module to be resolved.
+    "iot_kit": ("rodakos_iot_kit",),
+    "storage": ("rodakos_storage",),
+    "audio": ("rodakos_audio",),
+    "apps": ("rodakos_apps",),
 }
-CORE_COMPONENTS = ("rodakos_core", "rodakos_cloud", "espressif__mqtt", "espressif__cjson", "main")
+CORE_COMPONENTS = ("rodakos_core", "rodakos_cloud", "rodak_ota_state", "esp_board_manager",
+                   "espressif__mqtt", "espressif__cjson", "main")
+# Boards whose Board Manager declares the battery ADC peripherals.
+ADC_BOARDS = ("rymcu_bigsmart", "review_bigsmart_clone")
 
 # rodakos_ui sources at the pre-split baseline; the BigSmart recipe must still compile them all.
 BASELINE_UI_SOURCES = {
@@ -109,9 +117,19 @@ macro(project name)
 endmacro()
 function(idf_build_get_property out_var prop)
     if(prop STREQUAL "BUILD_COMPONENTS")
-        set(${out_var} "${FAKE_BUILD_COMPONENTS}" PARENT_SCOPE)
+        # project() also builds each module the root discovered, as main requires them.
+        set(_rodak_resolved "${FAKE_BUILD_COMPONENTS}")
+        foreach(_rodak_dir IN LISTS EXTRA_COMPONENT_DIRS)
+            get_filename_component(_rodak_module "${_rodak_dir}" NAME)
+            if(NOT _rodak_module IN_LIST _rodak_resolved)
+                list(APPEND _rodak_resolved "${_rodak_module}")
+            endif()
+        endforeach()
+        set(${out_var} "${_rodak_resolved}" PARENT_SCOPE)
     elseif(prop STREQUAL "PYTHON")
         set(${out_var} "python3" PARENT_SCOPE)
+    elseif(prop STREQUAL "SDKCONFIG_CMAKE")
+        set(${out_var} "${FAKE_SDKCONFIG_CMAKE}" PARENT_SCOPE)
     endif()
 endfunction()
 function(idf_component_get_property out_var comp prop)
@@ -222,11 +240,18 @@ class Harness:
         target.parent.mkdir(parents=True)
         target.write_text(json.dumps(data), encoding="utf-8")
 
-    def root(self, board, features, build_components, product_json=None):
+    def root(self, board, features, build_components, product_json=None, sdkconfig=None):
+        """sdkconfig maps CONFIG_* names to resolved values; by default it is what Kconfig resolves
+        for the given components, board ADC peripherals and product sdkconfig_defaults_user."""
         env = dict(os.environ, IDF_PATH=self.idf_path.as_posix())
+        if sdkconfig is None:
+            sdkconfig = resolved_sdkconfig(build_components, board, product_json)
+        sdkconfig_cmake = self.work / "sdkconfig.cmake"
+        sdkconfig_cmake.write_text(sdkconfig_cmake_text(sdkconfig), encoding="utf-8")
         definitions = {
             "PROJECT_ROOT": self.project.as_posix(), "REPORT": self.report.as_posix(),
             "FAKE_BUILD_COMPONENTS": ";".join(build_components),
+            "FAKE_SDKCONFIG_CMAKE": sdkconfig_cmake.as_posix(),
         }
         if board is not None:
             definitions["RODAKOS_BOARD"] = board
@@ -254,6 +279,40 @@ class Harness:
                 elif kind == "link":
                     record["link"].append(value)
         return code, output, record
+
+
+def sdkconfig_cmake_text(values):
+    """The kconfgen write_cmake form: bool n is "", and an invisible symbol is not written."""
+    lines = [f'set({name} "{value}")' for name, value in values.items()]
+    lines.append(f'set(CONFIGS_LIST {";".join(values)})')
+    return "\n".join(lines) + "\n"
+
+
+def resolved_sdkconfig(build_components, board, product_json=None):
+    manifest = None
+    if product_json is not None:
+        manifest = json.loads(Path(product_json).read_text(encoding="utf-8"))
+        board = manifest["board"]
+    adc = board in ADC_BOARDS
+    values = {"CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT": "y" if adc else ""}
+    if adc:
+        values["CONFIG_RODAKOS_BATTERY_ADC"] = "y"
+    if "rodakos_iot_kit" in build_components:
+        for driver in ("AHT20", "SHT3X", "RELAY"):
+            values[f"CONFIG_RODAKOS_IOT_DRIVER_{driver}"] = "y"
+    if "rodakos_ui" in build_components:
+        values["CONFIG_RODAKOS_UI_CJK_FONT"] = "y"
+    if "rodakos_voice" in build_components:
+        for option in ("AEC", "AGC", "CHIME"):
+            values[f"CONFIG_RODAKOS_WAKE_{option}"] = "y"
+    user = manifest.get("sdkconfig_defaults_user") if manifest else None
+    path = Path(product_json).parent / Path(user).name if user else None
+    if path is not None and path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            match = re.match(r"^(CONFIG_[A-Z0-9_]+)=([yn])$", line.strip())
+            if match and match.group(1) in values:
+                values[match.group(1)] = "y" if match.group(2) == "y" else ""
+    return values
 
 
 def components_for(features):
@@ -357,6 +416,9 @@ def run_recipe_scope(harness, results):
         manifest = json.loads((ENV_PRODUCT / "product.json").read_text(encoding="utf-8"))
         manifest.pop("sdkconfig_defaults_user", None)
         manifest["features"] = list(features)
+        if "iot_kit" not in features:
+            # A product cannot claim the iot_kit LED and sensor it does not build.
+            manifest["capabilities"].update(status_led=False, temp_humidity_sensor=False)
         if features == BIGSMART_RECIPE:
             manifest["board"] = "rymcu_bigsmart"
         (directory / "product.json").write_text(json.dumps(manifest), encoding="utf-8")

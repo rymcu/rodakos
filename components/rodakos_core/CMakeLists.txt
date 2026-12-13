@@ -1,24 +1,36 @@
+set(_rodak_core_srcs
+    "settings.cc"
+    "factory_reset.cc"
+    "rodakos_adapters/board_device_adapter.cc"
+    "rodakos_adapters/wifi_adapter.cc"
+    "rodakos_adapters/wifi_config.cc"
+    "rodakos_adapters/wifi_connection_policy.cc"
+    "phone_os/app_actor_loop.cc"
+    "phone_os/battery_monitor.cc"
+    "phone_os/internal_work_slot.cc"
+    "phone_os/light_service.cc"
+    "phone_os/product_stage_runner.cc"
+    "phone_os/task-retirement.cc"
+    "phone_os/time_service.cc"
+)
+# The resolved Stage B leaf, not a Kconfig default: the early requirements pass has no sdkconfig,
+# and only its REQUIRES are used, so the source choice is made in the configured pass.
+# BatteryMonitor and BatteryStateProvider stay in every recipe; only the ADC reader and its
+# discharge-curve model are hardware leaves.
+if(CONFIG_RODAKOS_BATTERY_ADC)
+    list(APPEND _rodak_core_srcs "phone_os/battery_level_model.cc")
+endif()
+
+# esp_adc is included only by battery_monitor.cc, never by a public header. It cannot follow the
+# leaf because REQUIRES are read before Kconfig exists; esp_board_manager requires it anyway.
 idf_component_register(
-    SRCS
-        "settings.cc"
-        "factory_reset.cc"
-        "rodakos_adapters/board_device_adapter.cc"
-        "rodakos_adapters/wifi_adapter.cc"
-        "rodakos_adapters/wifi_config.cc"
-        "rodakos_adapters/wifi_connection_policy.cc"
-        "phone_os/app_actor_loop.cc"
-        "phone_os/battery_level_model.cc"
-        "phone_os/battery_monitor.cc"
-        "phone_os/internal_work_slot.cc"
-        "phone_os/light_service.cc"
-        "phone_os/product_stage_runner.cc"
-        "phone_os/task-retirement.cc"
-        "phone_os/time_service.cc"
+    SRCS ${_rodak_core_srcs}
     INCLUDE_DIRS "." "rodakos_adapters" "phone_os"
+    PRIV_REQUIRES
+        esp_adc
     REQUIRES
         nvs_flash
         esp_wifi
-        esp_adc
         esp_netif
         lwip
         esp_board_manager

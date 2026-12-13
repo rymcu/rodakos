@@ -1,0 +1,13 @@
+menu "RodakOS Core"
+
+config RODAKOS_BATTERY_ADC
+    bool "Read the battery divider and charge-detect ADCs declared by the board"
+    depends on ESP_BOARD_PERIPH_ADC_SUPPORT
+    default y
+    help
+        Compiles the BatteryMonitor ADC fallback and its discharge-curve model. Boards without
+        Board Manager ADC peripherals resolve this to off; BatteryMonitor then reads no value,
+        so the cloud payload omits battery and charging, and an injected BatteryStateProvider
+        is still used. A product that declares the battery capability needs this enabled.
+
+endmenu

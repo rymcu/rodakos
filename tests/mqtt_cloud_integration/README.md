@@ -34,6 +34,13 @@ ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
 记录实际编译的 MQTT、Cloud 及 policy 源文件哈希；`negative-controls/`
 保存变体、编译日志、指定断言与结果。发布 host runner 和 CI 均执行本目标。
 
+电池 Stage B 叶 `CONFIG_RODAKOS_BATTERY_ADC` 用同一 `battery_leaf_test.cc` 编译三次：叶开、叶关
+（`sdkconfig.h` 不含该符号，与 kconfgen 对关闭或依赖不满足的 bool 一致）和叶关负对照。三者都编译
+真实 `battery_monitor.cc` 与 `MqttShadowEffectsHandler`，ADC 经 `battery_fakes/` 的 Board Manager
+替身读取。叶关时省略 `battery`/`charging`，已注入的 provider 仍上报；负对照把叶关读取改成上报 0，
+必须且只能由省略 battery 的断言拒绝。`mqtt_cloud_post_project_gate` 以 `cmake -P` 运行未修改的根
+`CMakeLists.txt`，按每例给出的 `BUILD_COMPONENTS` 与 write_cmake 格式 `sdkconfig.cmake` 检查后置门禁。
+
 此处验证服务之间的并发与持久化合同，不证明真实 NVS commit、物理网络、设备内存容量
 或 Camera 清理恢复。SDK 停止等待没有硬超时；成功停止也不保证 FreeRTOS idle
 已回收旧任务栈。硬件、完整 SDK 和固件构建仍需各自的证据。

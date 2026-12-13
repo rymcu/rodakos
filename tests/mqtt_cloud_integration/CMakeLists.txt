@@ -77,6 +77,73 @@ target_link_libraries(mqtt_cloud_integration_tests PRIVATE
     Threads::Threads "${MBEDCRYPTO_LIBRARY}" "${MBEDX509_LIBRARY}")
 add_test(NAME mqtt_cloud_integration COMMAND mqtt_cloud_integration_tests)
 set_tests_properties(mqtt_cloud_integration PROPERTIES TIMEOUT 60)
+
+# Battery Stage B leaf: the production BatteryMonitor and shadow handler built with the resolved
+# leaf on, with it off (no CONFIG_RODAKOS_BATTERY_ADC in sdkconfig.h, as kconfgen writes an off or
+# unmet bool), and a leaf-off negative control whose monitor reports a guessed zero battery.
+rodak_resolve_source(_battery_monitor_cc "phone_os/battery_monitor.cc")
+rodak_resolve_source(_battery_level_model_cc "phone_os/battery_level_model.cc")
+rodak_resolve_sources(_battery_shadow_sources
+    "phone_os/mqtt_shadow_effects_handler.cc"
+    "phone_os/mqtt_ota_appearance_handler.cc"
+    "phone_os/mqtt_volume_effect.cc"
+    "phone_os/mqtt_light_effect.cc"
+    "phone_os/realtime_voice_contract.cc"
+    "phone_os/light_service.cc"
+    "rodakos_adapters/board_device_adapter.cc")
+set(_battery_generated "${CMAKE_CURRENT_BINARY_DIR}/battery_leaf")
+foreach(_battery_header IN ITEMS esp_adc/adc_cali.h esp_adc/adc_cali_scheme.h)
+    file(WRITE "${_battery_generated}/fakes/${_battery_header}"
+        "#pragma once\n#include \"esp_board_manager_includes.h\"\n")
+endforeach()
+file(READ "${_battery_monitor_cc}" _battery_monitor_text)
+set(_battery_off_read "BatterySnapshot BatteryMonitor::Read() {\n    std::lock_guard<std::mutex> lock(mutex_);\n    return BatterySnapshot{};\n}")
+string(FIND "${_battery_monitor_text}" "${_battery_off_read}" _battery_off_at)
+if(_battery_off_at LESS 0)
+    message(FATAL_ERROR "Battery leaf-off Read() boundary drifted; update the negative control")
+endif()
+string(REPLACE "${_battery_off_read}"
+    "BatterySnapshot BatteryMonitor::Read() {\n    std::lock_guard<std::mutex> lock(mutex_);\n    BatterySnapshot guessed;\n    guessed.level_percent = 0;\n    return guessed;\n}"
+    _battery_guessed_text "${_battery_monitor_text}")
+file(WRITE "${_battery_generated}/guessed_zero/battery_monitor.cc" "${_battery_guessed_text}")
+function(rodak_add_battery_leaf_test name monitor_source)
+    set(_leaf_sources "${monitor_source}")
+    set(_leaf_sdkconfig "${_battery_generated}/${name}/sdkconfig.h")
+    if(name STREQUAL "on")
+        list(APPEND _leaf_sources "${_battery_level_model_cc}")
+        file(WRITE "${_leaf_sdkconfig}"
+            "#pragma once\n#define CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT 1\n#define CONFIG_RODAKOS_BATTERY_ADC 1\n")
+    else()
+        file(WRITE "${_leaf_sdkconfig}" "#pragma once\n")
+    endif()
+    add_executable(battery_leaf_${name}_tests
+        battery_leaf_test.cc "${APP_MODEL}/test_main.cc" "${MQTT}/diagnostics_support.cc"
+        ../light_service/host_driver.cc "${RODAK_THIRD_PARTY_CJSON_SOURCE}"
+        ${_leaf_sources} ${_battery_shadow_sources})
+    target_include_directories(battery_leaf_${name}_tests BEFORE PRIVATE
+        "${_battery_generated}/${name}" battery_fakes "${_battery_generated}/fakes"
+        "${MQTT}/fakes" ../light_service/fakes ../light_service "${MQTT}" "${APP_MODEL}"
+        "${RODAK_THIRD_PARTY_CJSON_DIR}" ${_rodak_inc_MAIN})
+    target_compile_features(battery_leaf_${name}_tests PRIVATE cxx_std_20)
+    if(name STREQUAL "on")
+        target_compile_definitions(battery_leaf_${name}_tests PRIVATE RODAK_TEST_BATTERY_LEAF_ON=1)
+    endif()
+    target_compile_options(battery_leaf_${name}_tests PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(battery_leaf_${name}_tests PRIVATE Threads::Threads)
+endfunction()
+rodak_add_battery_leaf_test(on "${_battery_monitor_cc}")
+rodak_add_battery_leaf_test(off "${_battery_monitor_cc}")
+rodak_add_battery_leaf_test(guessed_zero "${_battery_generated}/guessed_zero/battery_monitor.cc")
+add_test(NAME mqtt_cloud_battery_leaf_on COMMAND battery_leaf_on_tests)
+add_test(NAME mqtt_cloud_battery_leaf_off COMMAND battery_leaf_off_tests)
+# The mutated leaf-off monitor must compile and fail exactly the omitted-battery wire assertion;
+# a crash, a sanitizer report or any other failing case does not count as detection.
+add_test(NAME mqtt_cloud_battery_leaf_guessed_zero_negative COMMAND battery_leaf_guessed_zero_tests)
+set_tests_properties(mqtt_cloud_battery_leaf_guessed_zero_negative PROPERTIES
+    PASS_REGULAR_EXPRESSION "\\[FAIL\\] Leaf off: BatteryMonitor reads no ADC[^\n]*check failed: !\\(fields\\.has_battery\\)"
+    FAIL_REGULAR_EXPRESSION "AddressSanitizer;LeakSanitizer;ThreadSanitizer;runtime error:;\\[FAIL\\] (An|A) ")
+set_tests_properties(mqtt_cloud_battery_leaf_on mqtt_cloud_battery_leaf_off
+    mqtt_cloud_battery_leaf_guessed_zero_negative PROPERTIES TIMEOUT 30)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/production-sources.json"
     "{\n  \"mode\": \"complete-mqtt-and-cloud-translation-units\"")
 foreach(source IN ITEMS "${RODAK_MQTT_SOURCE_ROOT}/phone_os/unified_mqtt_service.cc"
@@ -118,6 +185,10 @@ if(selected_cloud STREQUAL production_cloud AND selected_mqtt STREQUAL productio
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_cloud_leaf_selection.py"
         --cmake "${CMAKE_COMMAND}")
     set_tests_properties(mqtt_cloud_leaf_selection PROPERTIES TIMEOUT 120)
+    add_test(NAME mqtt_cloud_post_project_gate
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_post_project_gate.py"
+        --cmake "${CMAKE_COMMAND}")
+    set_tests_properties(mqtt_cloud_post_project_gate PROPERTIES TIMEOUT 120)
     add_test(NAME mqtt_cloud_fence_negative_controls
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_negative.py"
         --output "${CMAKE_CURRENT_BINARY_DIR}/negative-controls"

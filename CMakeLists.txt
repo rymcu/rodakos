@@ -341,6 +341,250 @@ foreach(_rule IN LISTS _rodak_forbidden_when_disabled)
         endforeach()
     endif()
 endforeach()
+
+# Post-project consistency. Everything below reads what project() resolved: BUILD_COMPONENTS
+# and the sdkconfig.cmake it generated. Neither intended features nor Kconfig defaults count, and
+# missing resolved input fails rather than skipping a check. Records keep the '|' / ':' form of
+# the table above so a ';' can never split one into unchecked list items.
+idf_build_get_property(rodak_sdkconfig_cmake SDKCONFIG_CMAKE)
+if(NOT rodak_sdkconfig_cmake OR NOT EXISTS "${rodak_sdkconfig_cmake}")
+    message(FATAL_ERROR
+        "Post-project gate needs the resolved SDKCONFIG_CMAKE, got '${rodak_sdkconfig_cmake}'")
+endif()
+function(rodak_load_resolved_sdkconfig path out_names)
+    # The function-local unset() keeps a CONFIGS_LIST left in the caller from being read when
+    # the file does not set one.
+    unset(CONFIGS_LIST)
+    include("${path}")
+    if(NOT DEFINED CONFIGS_LIST OR CONFIGS_LIST STREQUAL "")
+        message(FATAL_ERROR "Resolved sdkconfig '${path}' declares no CONFIGS_LIST")
+    endif()
+    set(_names "")
+    foreach(_name IN LISTS CONFIGS_LIST)
+        if(_name MATCHES "^CONFIG_(RODAKOS_[A-Z0-9_]+|ESP_BOARD_PERIPH_ADC_SUPPORT)$")
+            list(APPEND _names "${_name}")
+            set(rodak_resolved_${_name} "${${_name}}" PARENT_SCOPE)
+        endif()
+    endforeach()
+    set(${out_names} "${_names}" PARENT_SCOPE)
+endfunction()
+rodak_load_resolved_sdkconfig("${rodak_sdkconfig_cmake}" rodak_resolved_configs)
+set(rodak_gate_subject "board '${RODAKOS_BOARD}'")
+if(NOT rodak_selected_product_json STREQUAL "")
+    set(rodak_gate_subject "product '${RODAKOS_PRODUCT}' on board '${RODAKOS_BOARD}'")
+endif()
+
+# Every enabled Stage A feature must have resolved its own modules, besides the mandatory core.
+set(_rodak_required_when_enabled
+    ":rodakos_core|rodakos_cloud|rodak_ota_state|esp_board_manager|main"
+    "iot_kit:rodakos_iot_kit"
+    "storage:rodakos_storage"
+    "usb_msc:rodakos_usb_msc"
+    "jpeg_alloc:rodakos_jpeg_alloc"
+    "ui:rodakos_ui|rodakos_fonts|lvgl__lvgl|espressif__esp_lvgl_port"
+    "appearance:rodak_appearance"
+    "motion:rodakos_ui"
+    "audio:rodakos_audio"
+    "voice:rodakos_voice"
+    "camera:rodakos_camera|quirc"
+    "rtc:rodakos_rtc|esp_peer"
+    "apps:rodakos_apps"
+)
+set(_rodak_required_features "")
+foreach(_rule IN LISTS _rodak_required_when_enabled)
+    if(NOT _rule MATCHES "^([a-z_]*):([^:;]+)$")
+        message(FATAL_ERROR "Malformed Stage A required-component rule '${_rule}'")
+    endif()
+    set(_rule_feat "${CMAKE_MATCH_1}")
+    string(REPLACE "|" ";" _required_parts "${CMAKE_MATCH_2}")
+    list(APPEND _rodak_required_features "${_rule_feat}")
+    if(_rule_feat STREQUAL "" OR _rule_feat IN_LIST RODAKOS_FEATURES)
+        foreach(_required_comp IN LISTS _required_parts)
+            if(NOT _required_comp IN_LIST rodak_build_components)
+                message(FATAL_ERROR
+                    "Post-project violation on ${rodak_gate_subject}: feature '${_rule_feat}' "
+                    "did not resolve required component '${_required_comp}' into BUILD_COMPONENTS")
+            endif()
+        endforeach()
+    endif()
+endforeach()
+foreach(_rodak_feat IN LISTS RODAKOS_FEATURES)
+    if(NOT _rodak_feat IN_LIST _rodak_required_features)
+        message(FATAL_ERROR "Stage A feature '${_rodak_feat}' has no required-component rule")
+    endif()
+endforeach()
+
+# Stage B symbols exist only when their owning component was resolved, so a symbol of an absent
+# component (CJK without rodakos_ui) is stale, and a present component must have resolved the
+# listed symbols. CONFIG_RODAKOS_BATTERY_ADC is absent whenever Board Manager ADC is off.
+set(_rodak_kconfig_owners
+    "CONFIG_RODAKOS_IOT_:rodakos_iot_kit:CONFIG_RODAKOS_IOT_DRIVER_AHT20|CONFIG_RODAKOS_IOT_DRIVER_SHT3X|CONFIG_RODAKOS_IOT_DRIVER_RELAY"
+    "CONFIG_RODAKOS_UI_:rodakos_ui:CONFIG_RODAKOS_UI_CJK_FONT"
+    "CONFIG_RODAKOS_BATTERY_:rodakos_core:"
+    "CONFIG_RODAKOS_WAKE_:rodakos_voice:"
+    "CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT:esp_board_manager:CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT"
+)
+set(_rodak_owned_configs "")
+foreach(_rule IN LISTS _rodak_kconfig_owners)
+    if(NOT _rule MATCHES "^(CONFIG_[A-Z0-9_]+):([a-z0-9_]+):([^:;]*)$")
+        message(FATAL_ERROR "Malformed Stage B Kconfig owner rule '${_rule}'")
+    endif()
+    set(_owner_prefix "${CMAKE_MATCH_1}")
+    set(_owner_comp "${CMAKE_MATCH_2}")
+    string(REPLACE "|" ";" _owner_symbols "${CMAKE_MATCH_3}")
+    foreach(_symbol IN LISTS rodak_resolved_configs)
+        string(FIND "${_symbol}" "${_owner_prefix}" _owner_at)
+        if(_owner_at EQUAL 0)
+            list(APPEND _rodak_owned_configs "${_symbol}")
+        endif()
+    endforeach()
+    if(_owner_comp IN_LIST rodak_build_components)
+        foreach(_symbol IN LISTS _owner_symbols)
+            if(NOT _symbol IN_LIST rodak_resolved_configs)
+                message(FATAL_ERROR
+                    "Post-project violation on ${rodak_gate_subject}: component '${_owner_comp}' "
+                    "is built but '${_symbol}' is not in the resolved sdkconfig")
+            endif()
+        endforeach()
+    else()
+        foreach(_symbol IN LISTS rodak_resolved_configs)
+            string(FIND "${_symbol}" "${_owner_prefix}" _owner_at)
+            if(_owner_at EQUAL 0)
+                message(FATAL_ERROR
+                    "Post-project violation on ${rodak_gate_subject}: '${_symbol}' is resolved "
+                    "but its component '${_owner_comp}' is not in BUILD_COMPONENTS")
+            endif()
+        endforeach()
+    endif()
+endforeach()
+foreach(_symbol IN LISTS rodak_resolved_configs)
+    if(NOT _symbol IN_LIST _rodak_owned_configs)
+        message(FATAL_ERROR "Resolved '${_symbol}' has no Stage B Kconfig owner rule")
+    endif()
+endforeach()
+# With Board Manager ADC on, the battery leaf is visible and must have been resolved either way.
+if("${rodak_resolved_CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT}" STREQUAL "y"
+        AND NOT "CONFIG_RODAKOS_BATTERY_ADC" IN_LIST rodak_resolved_configs)
+    message(FATAL_ERROR
+        "Post-project violation on ${rodak_gate_subject}: Board Manager ADC is on but "
+        "CONFIG_RODAKOS_BATTERY_ADC is not in the resolved sdkconfig")
+endif()
+if("${rodak_resolved_CONFIG_RODAKOS_BATTERY_ADC}" STREQUAL "y"
+        AND NOT "${rodak_resolved_CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT}" STREQUAL "y")
+    message(FATAL_ERROR
+        "Post-project violation on ${rodak_gate_subject}: CONFIG_RODAKOS_BATTERY_ADC is resolved "
+        "on without CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT")
+endif()
+
+# The capabilities the firmware will claim. Products declare them, with the same defaults as
+# tools/generate_product_compose.py; the other recipes claim what their fixed spec claims.
+set(rodak_capability_keys
+    status_led temp_humidity_sensor board_buttons compact_display battery relay_actuator)
+set(rodak_claimed_capabilities "")
+file(READ "${rodak_selected_board_json}" _rodak_gate_board_text)
+string(JSON rodak_claim_profile ERROR_VARIABLE _rodak_profile_err GET "${_rodak_gate_board_text}" "profile")
+if(_rodak_profile_err)
+    set(rodak_claim_profile "headless-aiot")
+endif()
+if(NOT rodak_selected_product_json STREQUAL "")
+    foreach(_cap IN LISTS rodak_capability_keys)
+        set(_cap_on OFF)
+        if(_cap STREQUAL "board_buttons")
+            set(_cap_on ON)
+        elseif((_cap STREQUAL "status_led" OR _cap STREQUAL "temp_humidity_sensor")
+                AND "iot_kit" IN_LIST RODAKOS_FEATURES)
+            set(_cap_on ON)
+        endif()
+        string(JSON _cap_type ERROR_VARIABLE _cap_err TYPE "${_rodak_pj_text}" "capabilities" "${_cap}")
+        if(NOT _cap_err)
+            if(NOT _cap_type STREQUAL "BOOLEAN")
+                message(FATAL_ERROR
+                    "Product '${RODAKOS_PRODUCT}' capability '${_cap}' must be a JSON boolean, got ${_cap_type}")
+            endif()
+            string(JSON _cap_on GET "${_rodak_pj_text}" "capabilities" "${_cap}")
+        endif()
+        if(_cap_on)
+            list(APPEND rodak_claimed_capabilities "${_cap}")
+        endif()
+    endforeach()
+    string(JSON _rodak_pj_profile ERROR_VARIABLE _rodak_pj_profile_err GET "${_rodak_pj_text}" "profile")
+    if(NOT _rodak_pj_profile_err AND NOT _rodak_pj_profile STREQUAL "")
+        set(rodak_claim_profile "${_rodak_pj_profile}")
+    endif()
+elseif(rodak_is_headless)
+    # main/headless_runtime.cc kDefaultHeadlessSpec.
+    set(rodak_claimed_capabilities status_led temp_humidity_sensor board_buttons)
+    set(rodak_claim_profile "headless-aiot")
+else()
+    # main/main.cc reads the injected BatteryMonitor for the status bar and the cloud.
+    set(rodak_claimed_capabilities battery)
+endif()
+
+# capability:components:Stage B symbols:any|all. A claimed capability needs every component and
+# the symbols resolved to y (all of them, or at least one). An unclaimed capability checks nothing,
+# so a product may deliberately resolve a leaf off.
+set(_rodak_capability_requirements
+    "status_led:rodakos_iot_kit::all"
+    "temp_humidity_sensor:rodakos_iot_kit:CONFIG_RODAKOS_IOT_DRIVER_AHT20|CONFIG_RODAKOS_IOT_DRIVER_SHT3X:any"
+    "board_buttons:rodakos_core::all"
+    "compact_display:rodakos_ui|rodakos_fonts|lvgl__lvgl::all"
+    "battery:rodakos_core:CONFIG_RODAKOS_BATTERY_ADC:all"
+    "relay_actuator:rodakos_iot_kit:CONFIG_RODAKOS_IOT_DRIVER_RELAY:all"
+)
+set(_rodak_capability_rule_keys "")
+foreach(_rule IN LISTS _rodak_capability_requirements)
+    if(NOT _rule MATCHES "^([a-z_]+):([^:;]+):([^:;]*):(any|all)$")
+        message(FATAL_ERROR "Malformed product capability rule '${_rule}'")
+    endif()
+    set(_cap "${CMAKE_MATCH_1}")
+    string(REPLACE "|" ";" _cap_comps "${CMAKE_MATCH_2}")
+    string(REPLACE "|" ";" _cap_symbols "${CMAKE_MATCH_3}")
+    set(_cap_mode "${CMAKE_MATCH_4}")
+    if(_cap IN_LIST _rodak_capability_rule_keys)
+        message(FATAL_ERROR "Duplicate product capability rule for '${_cap}'")
+    endif()
+    list(APPEND _rodak_capability_rule_keys "${_cap}")
+    if(NOT _cap IN_LIST rodak_claimed_capabilities)
+        continue()
+    endif()
+    foreach(_cap_comp IN LISTS _cap_comps)
+        if(NOT _cap_comp IN_LIST rodak_build_components)
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: capability '${_cap}' "
+                "requires component '${_cap_comp}' in BUILD_COMPONENTS")
+        endif()
+    endforeach()
+    set(_cap_enabled "")
+    foreach(_symbol IN LISTS _cap_symbols)
+        if(_symbol IN_LIST rodak_resolved_configs AND "${rodak_resolved_${_symbol}}" STREQUAL "y")
+            list(APPEND _cap_enabled "${_symbol}")
+        elseif(_cap_mode STREQUAL "all")
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: capability '${_cap}' "
+                "requires resolved ${_symbol}=y")
+        endif()
+    endforeach()
+    if(_cap_mode STREQUAL "any" AND NOT _cap_enabled)
+        string(REPLACE ";" " or " _cap_symbol_text "${_cap_symbols}")
+        message(FATAL_ERROR
+            "Post-project violation on ${rodak_gate_subject}: capability '${_cap}' "
+            "requires at least one resolved ${_cap_symbol_text}=y")
+    endif()
+endforeach()
+foreach(_cap IN LISTS rodak_capability_keys)
+    if(NOT _cap IN_LIST _rodak_capability_rule_keys)
+        message(FATAL_ERROR "Product capability '${_cap}' has no post-project rule")
+    endif()
+endforeach()
+# The Standard runtime injects no battery provider, and the shadow handler never falls back to
+# BatteryMonitor on a headless-aiot node, so the claim would never reach the wire.
+if("battery" IN_LIST rodak_claimed_capabilities AND NOT rodak_selected_product_json STREQUAL ""
+        AND rodak_claim_profile STREQUAL "headless-aiot")
+    message(FATAL_ERROR
+        "Post-project violation on ${rodak_gate_subject}: capability 'battery' has no provider "
+        "on profile 'headless-aiot'")
+endif()
+
 if("espressif__esp-dsp" IN_LIST rodak_build_components)
     # esp-dsp 1.6.0 EKF headers include <math.h> and call std::sin/cos/atan; picolibc.specs
     # places picolibc/include ahead of libstdc++, bypassing C++'s <math.h> std:: wrapper.
