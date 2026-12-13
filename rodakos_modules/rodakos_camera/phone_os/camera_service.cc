@@ -154,18 +154,25 @@ void RotateRgb565Frame180(CameraFrame& frame) {
         return;
     }
 
-    std::vector<uint8_t> rotated(frame_size);
-    for (int y = 0; y < frame.height; ++y) {
-        const auto* src_row = frame.rgb565.data() + static_cast<size_t>(y) * frame.stride;
-        auto* dst_row = rotated.data() + static_cast<size_t>(frame.height - 1 - y) * frame.stride;
+    for (int y = 0; y < frame.height / 2; ++y) {
+        auto* top = frame.rgb565.data() + static_cast<size_t>(y) * frame.stride;
+        auto* bottom = frame.rgb565.data() + static_cast<size_t>(frame.height - 1 - y) * frame.stride;
         for (int x = 0; x < frame.width; ++x) {
-            const auto* src = src_row + x * 2;
-            auto* dst = dst_row + (frame.width - 1 - x) * 2;
-            dst[0] = src[0];
-            dst[1] = src[1];
+            const size_t left_offset = static_cast<size_t>(x) * 2;
+            const size_t right_offset = static_cast<size_t>(frame.width - 1 - x) * 2;
+            std::swap(top[left_offset], bottom[right_offset]);
+            std::swap(top[left_offset + 1], bottom[right_offset + 1]);
         }
     }
-    frame.rgb565 = std::move(rotated);
+    if ((frame.height % 2) != 0) {
+        auto* mid = frame.rgb565.data() + static_cast<size_t>(frame.height / 2) * frame.stride;
+        for (int x = 0, rx = frame.width - 1; x < rx; ++x, --rx) {
+            const size_t left_offset = static_cast<size_t>(x) * 2;
+            const size_t right_offset = static_cast<size_t>(rx) * 2;
+            std::swap(mid[left_offset], mid[right_offset]);
+            std::swap(mid[left_offset + 1], mid[right_offset + 1]);
+        }
+    }
 }
 
 uint8_t* AllocAlignedJpegInput(size_t size) {
@@ -656,14 +663,21 @@ std::string CameraService::last_error() const {
         return fail(Stage::kJpegEncoderOpen, native_error, "Failed to open JPEG encoder");
     }
 
-    HeapBuffer encoded(AllocAlignedJpegInput(kJpegOutputCapacity));
-    if (!encoded) {
+    HeapBuffer local_encoded;
+    uint8_t* encoded = nullptr;
+    if (jpeg_encode_gate_ != nullptr && jpeg_encode_gate_->IsHeldByCurrentTask()) {
+        encoded = jpeg_encode_gate_->AcquireOutputBufferForCurrentOwner(kJpegOutputCapacity);
+    } else {
+        local_encoded.reset(AllocAlignedJpegInput(kJpegOutputCapacity));
+        encoded = local_encoded.get();
+    }
+    if (encoded == nullptr) {
         return fail(Stage::kJpegOutputAlloc, ENOMEM, "Not enough memory for JPEG output");
     }
     int out_len = 0;
     const jpeg_error_t enc_ret = jpeg_enc_process(encoder, aligned_input,
                                                   static_cast<int>(rgb888_size),
-                                                  encoded.get(),
+                                                  encoded,
                                                   static_cast<int>(kJpegOutputCapacity),
                                                   &out_len);
     if (enc_ret != JPEG_ERR_OK || out_len <= 0 ||
@@ -674,7 +688,7 @@ std::string CameraService::last_error() const {
     owned_encoder.reset();
     local_input.reset();
     try {
-        jpeg.assign(encoded.get(), encoded.get() + out_len);
+        jpeg.assign(encoded, encoded + out_len);
     } catch (const std::bad_alloc&) {
         return fail(Stage::kJpegCompactAlloc, ENOMEM, kAllocationError);
     }
@@ -971,48 +985,51 @@ void CameraService::PreviewTask() {
             buf.index < buffers_.size() &&
             buffers_[buf.index].data != nullptr &&
             buffers_[buf.index].length >= frame_size &&
-            buf.bytesused >= frame_size) {
-            CameraFrame frame;
-            frame.width = active_width_;
-            frame.height = active_height_;
-            frame.stride = active_stride_;
-            frame.timestamp_us = esp_timer_get_time();
+            buf.bytesused >= frame_size &&
+            mutex_ != nullptr) {
+            const int64_t captured_at_us = esp_timer_get_time();
             try {
-                CopyRgb565Frame(buffers_[buf.index].data, buffers_[buf.index].length,
-                                active_stride_, active_height_, active_pixelformat_, frame.rgb565);
-                RotateRgb565Frame180(frame);
-
-                if (mutex_ != nullptr) {
-                    xSemaphoreTake(mutex_, portMAX_DELAY);
-                    frame.sequence = latest_frame_.sequence + 1;
-                    latest_frame_ = std::move(frame);
+                uint32_t published_count = 0;
+                {
+                    SemaphoreLock lock(mutex_);
+                    // Reuse latest_frame_.rgb565 in place across frames so PreviewTask does not
+                    // allocate a second 150 KiB contiguous PSRAM buffer on every V4L2 frame.
+                    CopyRgb565Frame(buffers_[buf.index].data, buffers_[buf.index].length,
+                                    active_stride_, active_height_, active_pixelformat_,
+                                    latest_frame_.rgb565);
+                    latest_frame_.width = active_width_;
+                    latest_frame_.height = active_height_;
+                    latest_frame_.stride = active_stride_;
+                    RotateRgb565Frame180(latest_frame_);
+                    latest_frame_.timestamp_us = captured_at_us;
+                    latest_frame_.sequence += 1;
                     has_frame_ = true;
-                    frame_count_++;
-                    xSemaphoreGive(mutex_);
-                    if (!received_frame) {
-                        ESP_LOGI(TAG, "Camera first frame ready: %dx%d stride=%d elapsed_ms=%" PRId64,
-                                 active_width_, active_height_, active_stride_,
-                                 (esp_timer_get_time() - started_at_us) / 1000);
-                        // Stream start may reload the sensor table; make sure orientation holds.
-                        ApplyOrientation();
-#ifdef RODAKOS_CAMERA_SENSOR_DIAGNOSTICS
-                        LogGc0308RegisterSnapshot(fd_, "first-frame");
-#endif
-#ifdef RODAKOS_CAMERA_SIGNAL_DIAGNOSTICS
-                        signal_diagnostics_.Sample("first-frame");
-#endif
-                    }
-#ifdef RODAKOS_CAMERA_SENSOR_DIAGNOSTICS
-                    if (frame_count_ == 60) {
-                        LogGc0308RegisterSnapshot(fd_, "settled");
-                    }
-#endif
-#ifdef RODAKOS_CAMERA_SIGNAL_DIAGNOSTICS
-                    if (frame_count_ == 60) signal_diagnostics_.Sample("settled");
-#endif
-                    received_frame = true;
-                    last_frame_at_us = esp_timer_get_time();
+                    published_count = ++frame_count_;
                 }
+                if (!received_frame) {
+                    ESP_LOGI(TAG, "Camera first frame ready: %dx%d stride=%d elapsed_ms=%" PRId64,
+                             active_width_, active_height_, active_stride_,
+                             (esp_timer_get_time() - started_at_us) / 1000);
+                    // Stream start may reload the sensor table; make sure orientation holds.
+                    ApplyOrientation();
+#ifdef RODAKOS_CAMERA_SENSOR_DIAGNOSTICS
+                    LogGc0308RegisterSnapshot(fd_, "first-frame");
+#endif
+#ifdef RODAKOS_CAMERA_SIGNAL_DIAGNOSTICS
+                    signal_diagnostics_.Sample("first-frame");
+#endif
+                }
+#ifdef RODAKOS_CAMERA_SENSOR_DIAGNOSTICS
+                if (published_count == 60) {
+                    LogGc0308RegisterSnapshot(fd_, "settled");
+                }
+#endif
+#ifdef RODAKOS_CAMERA_SIGNAL_DIAGNOSTICS
+                if (published_count == 60) signal_diagnostics_.Sample("settled");
+#endif
+                (void)published_count;
+                received_frame = true;
+                last_frame_at_us = esp_timer_get_time();
             } catch (const std::bad_alloc&) {
                 // Requeue the driver buffer and retain published frames/owners.
                 // A later frame can recover without reopening the device.

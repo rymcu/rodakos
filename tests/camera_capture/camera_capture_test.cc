@@ -726,17 +726,17 @@ RODAK_TEST("sequence-aware preview copies reuse storage and preserve the previou
 }
 
 RODAK_TEST("a preview allocation failure cannot replace an earlier shutter outcome") {
-    Fixture f; f.Preview();
-    camera_host::fail_write = true;
+    Fixture f;
+    camera_host::FailNew(8, 1, SIZE_MAX, AllocationThread::kPreview);
+    RODAK_CHECK(f.camera->StartPreview());
     std::string path;
     const auto shutter = f.camera->CapturePhotoWithOutcome(path);
-    camera_host::FailNew(8, 1, SIZE_MAX, AllocationThread::kPreview);
     const bool preview_oom = WaitFor([&] { return f.camera->last_error() == "Camera OOM"; });
     camera_host::ClearNewFailures();
     RODAK_CHECK(preview_oom);
     RODAK_CHECK_FALSE(shutter.ok);
-    RODAK_CHECK(shutter.stage == Stage::kWriteFailed);
-    RODAK_CHECK_EQ(shutter.native_error, ENOSPC);
+    RODAK_CHECK(shutter.stage == Stage::kNoFrame);
+    RODAK_CHECK_EQ(shutter.native_error, 0);
     RODAK_CHECK(path.empty());
 }
 
@@ -791,21 +791,21 @@ RODAK_TEST("camera gate timeout skips encoding and permits recover before the SD
 
     bool gate_free_during_write = false;
     camera_host::write_hook = [&]() {
-        // Output scratch and encoder are freed before the SD write; the single shared
-        // RGB888 input buffer stays leased while preview is active.
+        // Encoder is closed before the SD write; the shared RGB888 input and JPEG output
+        // scratch buffers stay leased while preview is active.
         gate_free_during_write = static_cast<bool>(f.jpeg_gate.TryAcquireStream()) &&
-                                 camera_host::aligned_buffers == 1 && camera_host::encoder_handles == 0;
+                                 camera_host::aligned_buffers == 2 && camera_host::encoder_handles == 0;
     };
     RODAK_CHECK(f.camera->CapturePhotoWithOutcome(path).ok);
     camera_host::write_hook = {};
     RODAK_CHECK(gate_free_during_write);
     RODAK_CHECK_FALSE(path.empty());
 
-    // Subsequent shutter reuses the shared RGB888 input buffer without allocating it again.
-    camera_host::fail_aligned_size = 2 * 2 * 3;
+    // Subsequent shutter reuses both the shared RGB888 input and JPEG output buffers.
+    camera_host::fail_allocation = true;
     std::string second_path;
     RODAK_CHECK(f.camera->CapturePhotoWithOutcome(second_path).ok);
-    camera_host::fail_aligned_size = 0;
+    camera_host::fail_allocation = false;
     RODAK_CHECK_FALSE(second_path.empty());
     f.camera->StopPreview();
     RODAK_CHECK_EQ(camera_host::aligned_buffers.load(), 0u);
@@ -819,7 +819,7 @@ RODAK_TEST("camera JPEG stream skips a held gate and releases it before callback
     std::atomic<bool> permit_available{false};
     RODAK_CHECK(f.camera->StartJpegStream(30, [&](Bytes&&, uint32_t, int64_t) {
         permit_available = static_cast<bool>(f.jpeg_gate.TryAcquireStream()) &&
-                           camera_host::aligned_buffers == 1 && camera_host::encoder_handles == 0;
+                           camera_host::aligned_buffers == 2 && camera_host::encoder_handles == 0;
         ++delivered;
     }));
     std::this_thread::sleep_for(std::chrono::milliseconds(75));
@@ -835,21 +835,26 @@ RODAK_TEST("camera JPEG stream skips a held gate and releases it before callback
 }
 
 RODAK_TEST("preview allocation failures requeue buffers and recover without revoking owners") {
-    Fixture f; f.Preview();
-    RODAK_CHECK(f.camera->StartPreview(CameraService::PreviewOwner::kRemote, 2, 2));
-    CameraFrame held;
-    RODAK_CHECK(f.camera->GetLatestFrame(held));
-    const auto original = held.rgb565;
+    Fixture f;
     camera_host::FailNew(8, 1, SIZE_MAX, AllocationThread::kPreview);
+    RODAK_CHECK(f.camera->StartPreview(CameraService::PreviewOwner::kLocal, 2, 2));
+    RODAK_CHECK(f.camera->StartPreview(CameraService::PreviewOwner::kRemote, 2, 2));
     RODAK_CHECK(WaitFor([] { return camera_host::new_failures >= 3; }));
     RODAK_CHECK(f.camera->GetState().preview_running);
-    RODAK_CHECK(f.camera->GetState().has_frame);
+    RODAK_CHECK_FALSE(f.camera->GetState().has_frame);
     RODAK_CHECK_EQ(f.camera->last_error(), "Camera OOM");
     f.camera->StopPreview(CameraService::PreviewOwner::kLocal);
     RODAK_CHECK(f.camera->GetState().preview_running);
     camera_host::ClearNewFailures();
+    RODAK_CHECK(WaitFor([&] { return f.camera->GetState().has_frame; }));
+    CameraFrame held;
+    RODAK_CHECK(f.camera->GetLatestFrame(held));
+    const auto original = held.rgb565;
+    // Steady-state preview frames reuse latest_frame_.rgb565 in place without new allocations.
+    camera_host::FailNew(8, 1, SIZE_MAX, AllocationThread::kPreview);
     const auto count = f.camera->GetState().frame_count;
-    RODAK_CHECK(WaitFor([&] { return f.camera->GetState().frame_count > count; }));
+    RODAK_CHECK(WaitFor([&] { return f.camera->GetState().frame_count >= count + 3; }));
+    camera_host::ClearNewFailures();
     f.camera->StopPreview(CameraService::PreviewOwner::kRemote);
     camera_host::JoinTasks();
     RODAK_CHECK_EQ(held.rgb565, original);

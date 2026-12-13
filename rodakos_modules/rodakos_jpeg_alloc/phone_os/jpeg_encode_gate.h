@@ -69,6 +69,12 @@ public:
             return gate_ != nullptr ? gate_->AcquireInputBufferForCurrentOwner(bytes) : nullptr;
         }
 
+        // Borrows a 16-byte aligned PSRAM JPEG output buffer owned by the gate with the same
+        // ScratchLease lifetime as the input buffer.
+        uint8_t* AcquireOutputBuffer(size_t bytes) {
+            return gate_ != nullptr ? gate_->AcquireOutputBufferForCurrentOwner(bytes) : nullptr;
+        }
+
     private:
         friend class JpegEncodeGate;
         explicit Permit(JpegEncodeGate* gate) : gate_(gate) {}
@@ -82,6 +88,11 @@ public:
             heap_caps_free(shared_input_);
             shared_input_ = nullptr;
             shared_input_capacity_ = 0;
+        }
+        if (shared_output_ != nullptr) {
+            heap_caps_free(shared_output_);
+            shared_output_ = nullptr;
+            shared_output_capacity_ = 0;
         }
     }
 
@@ -123,23 +134,32 @@ public:
     }
 
     uint8_t* AcquireInputBufferForCurrentOwner(size_t bytes) {
+        return AcquireSharedBufferForCurrentOwner(shared_input_, shared_input_capacity_, bytes);
+    }
+
+    uint8_t* AcquireOutputBufferForCurrentOwner(size_t bytes) {
+        return AcquireSharedBufferForCurrentOwner(shared_output_, shared_output_capacity_, bytes);
+    }
+
+private:
+    uint8_t* AcquireSharedBufferForCurrentOwner(uint8_t*& slot, size_t& capacity, size_t bytes) {
         if (bytes == 0) return nullptr;
         uint8_t* existing = nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!active_ || active_owner_ != CurrentOwner()) return nullptr;
-            if (shared_input_ != nullptr && shared_input_capacity_ >= bytes) {
-                return shared_input_;
+            if (slot != nullptr && capacity >= bytes) {
+                return slot;
             }
-            existing = shared_input_;
+            existing = slot;
         }
-        // While active_ is true, only this permit holder can read, replace, or free shared_input_.
+        // While active_ is true, only this permit holder can read, replace, or free slot.
         uint8_t* replacement = AllocAligned(bytes);
         if (replacement == nullptr && existing != nullptr) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                shared_input_ = nullptr;
-                shared_input_capacity_ = 0;
+                slot = nullptr;
+                capacity = 0;
             }
             heap_caps_free(existing);
             existing = nullptr;
@@ -148,14 +168,12 @@ public:
         if (replacement == nullptr) return nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            shared_input_ = replacement;
-            shared_input_capacity_ = bytes;
+            slot = replacement;
+            capacity = bytes;
         }
         if (existing != nullptr) heap_caps_free(existing);
         return replacement;
     }
-
-private:
 #ifdef ESP_PLATFORM
     using OwnerId = TaskHandle_t;
     static OwnerId CurrentOwner() { return xTaskGetCurrentTaskHandle(); }
@@ -176,32 +194,38 @@ private:
     }
 
     void ReleaseScratchLease() {
-        uint8_t* to_free = nullptr;
+        uint8_t* input_to_free = nullptr;
+        uint8_t* output_to_free = nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (scratch_leases_ > 0) --scratch_leases_;
-            if (scratch_leases_ == 0 && !active_ && shared_input_ != nullptr) {
-                to_free = shared_input_;
-                shared_input_ = nullptr;
+            if (scratch_leases_ == 0 && !active_) {
+                input_to_free = std::exchange(shared_input_, nullptr);
                 shared_input_capacity_ = 0;
+                output_to_free = std::exchange(shared_output_, nullptr);
+                shared_output_capacity_ = 0;
             }
         }
-        if (to_free != nullptr) heap_caps_free(to_free);
+        if (input_to_free != nullptr) heap_caps_free(input_to_free);
+        if (output_to_free != nullptr) heap_caps_free(output_to_free);
     }
 
     void Release() {
-        uint8_t* to_free = nullptr;
+        uint8_t* input_to_free = nullptr;
+        uint8_t* output_to_free = nullptr;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             active_ = false;
             active_owner_ = EmptyOwner();
-            if (scratch_leases_ == 0 && shared_input_ != nullptr) {
-                to_free = shared_input_;
-                shared_input_ = nullptr;
+            if (scratch_leases_ == 0) {
+                input_to_free = std::exchange(shared_input_, nullptr);
                 shared_input_capacity_ = 0;
+                output_to_free = std::exchange(shared_output_, nullptr);
+                shared_output_capacity_ = 0;
             }
         }
-        if (to_free != nullptr) heap_caps_free(to_free);
+        if (input_to_free != nullptr) heap_caps_free(input_to_free);
+        if (output_to_free != nullptr) heap_caps_free(output_to_free);
         ready_.notify_all();
     }
 
@@ -213,6 +237,8 @@ private:
     OwnerId active_owner_ = EmptyOwner();
     uint8_t* shared_input_ = nullptr;
     size_t shared_input_capacity_ = 0;
+    uint8_t* shared_output_ = nullptr;
+    size_t shared_output_capacity_ = 0;
 };
 
 }  // namespace rodakos

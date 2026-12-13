@@ -421,13 +421,13 @@ RODAK_TEST("uncontended Display encode releases gate and scratch before delivery
             auto shutter = gate.AcquirePriority(0);
             permit_available = static_cast<bool>(shutter);
             const auto state = host::Snapshot();
-            // Output scratch and encoder are freed before delivery; the single shared
-            // RGB888 input buffer stays leased while the stream is active.
-            scratch_released = state.bytes == host::kRgbBytes && state.buffers == 1 &&
-                               state.encoders == 0;
+            // Encoder is closed before delivery; the shared RGB888 input and JPEG output scratch
+            // buffers stay leased while the stream is active so frames never churn 100 KiB blocks.
+            scratch_released = state.bytes == host::kRgbBytes + host::kJpegScratchBytes &&
+                               state.buffers == 2 && state.encoders == 0;
             callback_bytes = frame.size();
-            // Rejecting future RGB888 allocations proves frame 2 reuses the shared buffer.
-            host::FailHeap(host::kRgbBytes);
+            // Rejecting future RGB888 and JPEG output allocations proves frame 2 reuses both.
+            host::FailHeap(host::kJpegScratchBytes);
             finished = true;
         }
     }));
