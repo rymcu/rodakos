@@ -615,7 +615,8 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
             'espressif__tinyusb;rodakos_usb_msc'
         )
         self.assertIn(
-            'build_prop|RODAKOS_FEATURES_CSV|storage,usb_msc,jpeg_alloc,ui,audio,voice,camera,rtc,apps',
+            'build_prop|RODAKOS_FEATURES_CSV|'
+            'storage,usb_msc,jpeg_alloc,ui,appearance,motion,audio,voice,camera,rtc,apps',
             bigsmart_lines,
         )
         bigsmart_overlays = [line.split('|')[1] for line in bigsmart_lines if line.startswith('overlay|')]

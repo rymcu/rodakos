@@ -3,8 +3,22 @@ if(_rodak_ui_features)
     string(REPLACE "," ";" _rodak_ui_features "${_rodak_ui_features}")
 endif()
 
+# Requirements are expanded before Kconfig is generated, so every layer below is selected from
+# the Stage A feature list in both the early-expansion and the real component pass.
+macro(_rodak_ui_feature_enabled out_var feature)
+    if(NOT _rodak_ui_features OR "${feature}" IN_LIST _rodak_ui_features)
+        set(${out_var} ON)
+    else()
+        set(${out_var} OFF)
+    endif()
+endmacro()
+_rodak_ui_feature_enabled(_rodak_ui_appearance appearance)
+_rodak_ui_feature_enabled(_rodak_ui_motion motion)
+_rodak_ui_feature_enabled(_rodak_ui_jpeg jpeg_alloc)
+_rodak_ui_feature_enabled(_rodak_ui_shell apps)
+
+# Light layer: LVGL heap, fonts, base theme/layout widgets and the backlight adapter.
 set(_rodak_ui_srcs
-    "phone_ui/boot_animation.cc"
     "phone_ui/lvgl_psram_alloc.c"
     "phone_ui/phone_components.cc"
     "phone_ui/phone_fonts.cc"
@@ -15,22 +29,7 @@ set(_rodak_ui_srcs
     "phone_ui/rodakos_list.cc"
     "phone_ui/rodakos_theme.cc"
     "phone_ui/soft_keyboard.cc"
-    "phone_ui/theme_presets.cc"
     "rodakos_adapters/backlight_adapter.cc"
-    "rodakos_adapters/qmi8658_motion_sensor.cc"
-    "phone_os/appearance_service.cc"
-    "phone_os/button_binding_service.cc"
-    "phone_os/deferred_navigation.cc"
-    "phone_os/input_router.cc"
-    "phone_os/lunar_calendar.cc"
-    "phone_os/motion_service.cc"
-    "phone_os/phone_app_host.cc"
-    "phone_os/phone_app_registry.cc"
-    "phone_os/phone_navigation.cc"
-    "phone_os/phone_shell.cc"
-    "phone_os/phone_system.cc"
-    "phone_os/remote_input_controller.cc"
-    "phone_os/voice_overlay_model.cc"
 )
 
 set(_rodak_ui_requires
@@ -39,13 +38,44 @@ set(_rodak_ui_requires
     lvgl
     esp_lvgl_port
     esp_lcd
-    rodak_appearance
     rodakos_fonts
     esp_board_manager
-    esp_driver_i2c
 )
 
-if(NOT _rodak_ui_features OR "jpeg_alloc" IN_LIST _rodak_ui_features)
+if(_rodak_ui_appearance)
+    list(APPEND _rodak_ui_srcs
+        "phone_ui/boot_animation.cc"
+        "phone_ui/theme_presets.cc"
+        "phone_os/appearance_service.cc"
+    )
+    list(APPEND _rodak_ui_requires rodak_appearance)
+endif()
+
+if(_rodak_ui_motion)
+    list(APPEND _rodak_ui_srcs
+        "rodakos_adapters/qmi8658_motion_sensor.cc"
+        "phone_os/motion_service.cc"
+    )
+    list(APPEND _rodak_ui_requires esp_driver_i2c)
+endif()
+
+if(_rodak_ui_shell)
+    list(APPEND _rodak_ui_srcs
+        "phone_os/button_binding_service.cc"
+        "phone_os/deferred_navigation.cc"
+        "phone_os/input_router.cc"
+        "phone_os/lunar_calendar.cc"
+        "phone_os/phone_app_host.cc"
+        "phone_os/phone_app_registry.cc"
+        "phone_os/phone_navigation.cc"
+        "phone_os/phone_shell.cc"
+        "phone_os/phone_system.cc"
+        "phone_os/remote_input_controller.cc"
+        "phone_os/voice_overlay_model.cc"
+    )
+endif()
+
+if(_rodak_ui_jpeg)
     list(APPEND _rodak_ui_srcs
         "phone_ui/image_library.cc"
         "phone_ui/jpg/jpeg_to_image.c"

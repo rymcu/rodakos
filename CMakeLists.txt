@@ -143,18 +143,33 @@ if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL 
     set(DEPENDENCIES_LOCK "${RODAKOS_DEPENDENCIES_LOCK}")
 endif()
 
+set(rodak_features_from_board_recipe OFF)
 if(NOT DEFINED RODAKOS_FEATURES OR RODAKOS_FEATURES STREQUAL "")
     if(NOT rodak_selected_product_json STREQUAL "")
         set(RODAKOS_FEATURES "${rodak_product_features}")
     elseif(rodak_board_features)
         set(RODAKOS_FEATURES "${rodak_board_features}")
+        set(rodak_features_from_board_recipe ON)
     elseif(rodak_is_headless)
         set(RODAKOS_FEATURES "iot_kit")
     else()
         set(RODAKOS_FEATURES "storage;usb_msc;jpeg_alloc;ui;audio;voice;camera;rtc;apps")
+        set(rodak_features_from_board_recipe ON)
     endif()
 endif()
 string(REPLACE "," ";" RODAKOS_FEATURES "${RODAKOS_FEATURES}")
+# 'appearance' and 'motion' split out of 'ui' after board.json recipes were written. A board's
+# own non-product recipe keeps the full former 'ui' meaning; products and explicit
+# RODAKOS_FEATURES must name them.
+if(rodak_features_from_board_recipe AND "ui" IN_LIST RODAKOS_FEATURES)
+    list(FIND RODAKOS_FEATURES "ui" _rodak_ui_index)
+    math(EXPR _rodak_ui_index "${_rodak_ui_index} + 1")
+    foreach(_rodak_ui_split_feat IN ITEMS motion appearance)
+        if(NOT _rodak_ui_split_feat IN_LIST RODAKOS_FEATURES)
+            list(INSERT RODAKOS_FEATURES ${_rodak_ui_index} "${_rodak_ui_split_feat}")
+        endif()
+    endforeach()
+endif()
 
 set(rodak_feature_module_dirs "")
 foreach(_rodak_feat IN LISTS RODAKOS_FEATURES)
@@ -167,7 +182,11 @@ foreach(_rodak_feat IN LISTS RODAKOS_FEATURES)
     elseif(_rodak_feat STREQUAL "jpeg_alloc")
         list(APPEND rodak_feature_module_dirs "rodakos_jpeg_alloc")
     elseif(_rodak_feat STREQUAL "ui")
-        list(APPEND rodak_feature_module_dirs "rodak_appearance" "rodakos_fonts" "rodakos_ui")
+        list(APPEND rodak_feature_module_dirs "rodakos_fonts" "rodakos_ui")
+    elseif(_rodak_feat STREQUAL "appearance")
+        list(APPEND rodak_feature_module_dirs "rodak_appearance")
+    elseif(_rodak_feat STREQUAL "motion")
+        # Compiled inside rodakos_ui; selects its QMI8658 sources and I2C edge.
     elseif(_rodak_feat STREQUAL "audio")
         list(APPEND rodak_feature_module_dirs "rodakos_audio")
     elseif(_rodak_feat STREQUAL "voice")
@@ -182,6 +201,22 @@ foreach(_rodak_feat IN LISTS RODAKOS_FEATURES)
         message(FATAL_ERROR "Unknown RodakOS Stage A feature '${_rodak_feat}'")
     endif()
 endforeach()
+foreach(_rodak_ui_child IN ITEMS appearance motion apps)
+    if(_rodak_ui_child IN_LIST RODAKOS_FEATURES AND NOT "ui" IN_LIST RODAKOS_FEATURES)
+        message(FATAL_ERROR "RodakOS Stage A feature '${_rodak_ui_child}' requires 'ui'")
+    endif()
+endforeach()
+if("rtc" IN_LIST RODAKOS_FEATURES)
+    if("ui" IN_LIST RODAKOS_FEATURES AND NOT "jpeg_alloc" IN_LIST RODAKOS_FEATURES)
+        message(FATAL_ERROR
+            "RodakOS Stage A features 'ui' and 'rtc' select the display peer, which requires 'jpeg_alloc'")
+    endif()
+    if(NOT "camera" IN_LIST RODAKOS_FEATURES AND NOT "ui" IN_LIST RODAKOS_FEATURES)
+        message(FATAL_ERROR
+            "RodakOS Stage A feature 'rtc' has no transport: add 'camera' for the camera peer "
+            "or 'ui' and 'jpeg_alloc' for the display peer")
+    endif()
+endif()
 if(RODAKOS_RELEASE_TESTS)
     list(APPEND rodak_feature_module_dirs "rodakos_release_diag")
 endif()
@@ -254,7 +289,10 @@ if(rodak_is_headless OR NOT rodak_selected_product_json STREQUAL "")
         list(APPEND EXCLUDE_COMPONENTS quirc)
     endif()
     if(NOT "ui" IN_LIST RODAKOS_FEATURES)
-        list(APPEND EXCLUDE_COMPONENTS rodak_appearance rodakos_fonts)
+        list(APPEND EXCLUDE_COMPONENTS rodakos_fonts)
+    endif()
+    if(NOT "appearance" IN_LIST RODAKOS_FEATURES)
+        list(APPEND EXCLUDE_COMPONENTS rodak_appearance)
     endif()
     if(DEFINED EXCLUDE_COMPONENTS)
         list(REMOVE_DUPLICATES EXCLUDE_COMPONENTS)
@@ -282,18 +320,23 @@ project(rodakos)
 
 idf_build_get_property(rodak_build_components BUILD_COMPONENTS)
 
+# Components within a rule are '|'-separated: a ';' would split the rule into separate list
+# items and leave every component after the first unchecked.
 set(_rodak_forbidden_when_disabled
-    "ui:lvgl__lvgl;espressif__esp_lvgl_port;rodakos_ui;rodak_appearance;rodakos_fonts"
-    "jpeg_alloc:espressif__esp_new_jpeg;rodakos_jpeg_alloc"
-    "voice:espressif__esp-sr;rodakos_voice"
-    "camera:espressif__esp_video;rodakos_camera;quirc"
-    "rtc:esp_peer;espressif__esp_libsrtp;rodakos_rtc"
-    "usb_msc:espressif__esp_tinyusb;espressif__tinyusb;rodakos_usb_msc"
+    "ui:lvgl__lvgl|espressif__esp_lvgl_port|rodakos_ui|rodak_appearance|rodakos_fonts"
+    "appearance:rodak_appearance"
+    "jpeg_alloc:espressif__esp_new_jpeg|rodakos_jpeg_alloc"
+    "voice:espressif__esp-sr|rodakos_voice"
+    "camera:espressif__esp_video|rodakos_camera|quirc"
+    "rtc:esp_peer|espressif__esp_libsrtp|rodakos_rtc"
+    "usb_msc:espressif__esp_tinyusb|espressif__tinyusb|rodakos_usb_msc"
 )
 foreach(_rule IN LISTS _rodak_forbidden_when_disabled)
-    string(REPLACE ":" ";" _rule_parts "${_rule}")
-    list(GET _rule_parts 0 _rule_feat)
-    list(REMOVE_AT _rule_parts 0)
+    if(NOT _rule MATCHES "^([a-z_]+):([^:;]+)$")
+        message(FATAL_ERROR "Malformed Stage A forbidden-component rule '${_rule}'")
+    endif()
+    set(_rule_feat "${CMAKE_MATCH_1}")
+    string(REPLACE "|" ";" _rule_parts "${CMAKE_MATCH_2}")
     if(NOT _rule_feat IN_LIST RODAKOS_FEATURES)
         foreach(_forbidden_comp IN LISTS _rule_parts)
             if(_forbidden_comp IN_LIST rodak_build_components)

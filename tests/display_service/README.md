@@ -80,3 +80,26 @@ ctest --test-dir "$HOME/.cache/rodakos-display-service-asan" --output-on-failure
 这些测试不读取串口、NVS、真实 SD 或生产密钥，不证明 Photos/PNG 与屏幕并发时的
 实机容量、持续帧率或物理设备恢复。真实 LVGL partial-flush 镜像一致性仍由已有
 `tests/home_ui/display_capture_test.cc` 覆盖；设备和资源门禁保持独立。
+
+## Stage A 选择门禁（`rodakos_display_stage_a_gate`）
+
+`run_stage_a_gate.py` 以 CMake 脚本模式执行未改动的根 `CMakeLists.txt`、`rodakos_ui` 与
+`rodakos_rtc` 组件文件（仅 ESP-IDF `project.cmake`/注册函数为最小替身），检查：
+
+- 禁入表逐项负控：对每个禁用 feature 的每一个禁入组件单独注入 `BUILD_COMPONENTS`，要求
+  根配置同一检查以该组件名 `FATAL_ERROR`；同一 feature 集不注入时通过（正控）。
+- 两个变异对照：禁入表退回 `;` 连接时被格式守卫拒绝；门禁只查首个组件时，逐项负控恰好
+  漏检每条规则第 2 个及之后的组件。
+- BigSmart 非产品配方规范化为 `…,ui,appearance,motion,…`，`rodakos_ui` 源与 REQUIRES 与拆分前
+  完全一致；仅 `ui` 时不编 appearance、QMI8658/motion、PhoneShell、JPEG 源，也不依赖
+  `rodak_appearance`、`esp_driver_i2c`，并保留 `-u lv_mem_init` 与自定义 LVGL allocator 守卫。
+- Env 产品源码引用的 `rodakos_ui` 头文件实现及 `PhoneFontsInit`、`BacklightAdapter` 定义均在轻层。
+- RTC：`camera+rtc` 只编摄像 peer，`ui+rtc+jpeg_alloc` 只编显示 peer（无相机正控）；
+  `ui+rtc` 缺 `jpeg_alloc`、`rtc` 无传输路径、`appearance/motion/apps` 缺 `ui` 均明确失败；
+  无 UI、无相机的有效状态（无头 `iot_kit`、`storage,audio`）通过。
+
+```bash
+python3 tests/display_service/run_stage_a_gate.py --output /tmp/stage-a-gate
+```
+
+它只证明 CMake 选择与禁入逻辑，不替代 ESP-IDF 全目标构建或裁剪 ELF 链接审计。
