@@ -3,11 +3,7 @@
 #include "phone_ui/phone_fonts.h"
 #include "rodakos_adapters/backlight_adapter.h"
 
-#include <dev_display_lcd.h>
-#include <esp_board_manager.h>
-#include <esp_err.h>
 #include <esp_log.h>
-#include <esp_lvgl_port.h>
 #include <lvgl.h>
 
 #include <cstdio>
@@ -16,9 +12,6 @@ namespace rodak::env_display {
 namespace {
 
 constexpr const char* TAG = "EnvDisplayUI";
-// Two 12-row RGB565 DMA bounce buffers on a 240 px panel consume only 11.5 KiB of internal DMA RAM,
-// leaving ample contiguous internal SRAM for Wi-Fi, TLS/MQTT, and Direct A/B OTA on no-PSRAM chips.
-constexpr uint32_t kCompactDrawBufferRows = 12;
 
 struct DashboardWidgets {
     lv_obj_t* cloud_label = nullptr;
@@ -64,6 +57,11 @@ void BuildDashboardWidgets(lv_display_t* disp) {
     lv_obj_set_style_text_color(s_widgets.status_label, lv_color_hex(0x22C55E), 0);
     lv_label_set_text(s_widgets.status_label, "Waiting for sensor...");
     lv_obj_align(s_widgets.status_label, LV_ALIGN_BOTTOM_MID, 0, -12);
+}
+
+bool BuildDashboardThunk(void*, void* display) {
+    BuildDashboardWidgets(static_cast<lv_display_t*>(display));
+    return true;
 }
 
 void RenderSnapshotLocked(const EnvDisplayViewSnapshot& snap) {
@@ -122,61 +120,14 @@ void RenderSnapshotLocked(const EnvDisplayViewSnapshot& snap) {
     }
 }
 
+void RenderSnapshotThunk(void* snap) {
+    RenderSnapshotLocked(*static_cast<const EnvDisplayViewSnapshot*>(snap));
+}
+
 }  // namespace
 
 bool EnvDisplayUiController::InitStage(ProductContext&) {
-    dev_display_lcd_config_t* lcd_cfg = nullptr;
-    void* raw_lcd_handle = nullptr;
-    if (esp_board_manager_get_device_config("display_lcd",
-                                            reinterpret_cast<void**>(&lcd_cfg)) != ESP_OK ||
-        lcd_cfg == nullptr ||
-        esp_board_manager_get_device_handle("display_lcd", &raw_lcd_handle) != ESP_OK ||
-        raw_lcd_handle == nullptr) {
-        ESP_LOGW(TAG, "Compact SPI display_lcd unavailable; continuing in headless-compatible mode");
-        return true;
-    }
-
-    auto* lcd_handles = static_cast<dev_display_lcd_handles_t*>(raw_lcd_handle);
-    lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
-    lvgl_cfg.task_priority = 1;
-    lvgl_cfg.task_stack = 6144;
-#if CONFIG_SOC_CPU_CORES_NUM > 1
-    lvgl_cfg.task_affinity = 1;
-#endif
-    if (lvgl_port_init(&lvgl_cfg) != ESP_OK) {
-        ESP_LOGW(TAG, "lvgl_port_init failed; continuing without compact display");
-        return true;
-    }
-
-    const lvgl_port_display_cfg_t disp_cfg = {
-        .io_handle = lcd_handles->io_handle,
-        .panel_handle = lcd_handles->panel_handle,
-        .control_handle = nullptr,
-        .buffer_size = static_cast<uint32_t>(lcd_cfg->lcd_width) * kCompactDrawBufferRows,
-        .double_buffer = true,
-        .trans_size = 0,
-        .hres = lcd_cfg->lcd_width,
-        .vres = lcd_cfg->lcd_height,
-        .monochrome = false,
-        .rotation = {
-            .swap_xy = static_cast<bool>(lcd_cfg->swap_xy),
-            .mirror_x = static_cast<bool>(lcd_cfg->mirror_x),
-            .mirror_y = static_cast<bool>(lcd_cfg->mirror_y),
-        },
-        .rounder_cb = nullptr,
-        .color_format = LV_COLOR_FORMAT_RGB565,
-        .flags = {
-            .buff_dma = true,
-            .buff_spiram = false,
-            .sw_rotate = false,
-            .swap_bytes = true,
-            .full_refresh = false,
-            .direct_mode = false,
-        },
-    };
-    lv_display_t* disp = lvgl_port_add_disp(&disp_cfg);
-    if (disp == nullptr) {
-        ESP_LOGW(TAG, "lvgl_port_add_disp returned null; continuing without compact display");
+    if (!session_.Open(EspLvglCompactDisplayPortOps(), CompactDisplayConfig{})) {
         return true;
     }
 
@@ -186,33 +137,31 @@ bool EnvDisplayUiController::InitStage(ProductContext&) {
         applied_backlight_percent_ = app_state_.backlight_percent;
     }
 
-    if (lvgl_port_lock(200)) {
-        BuildDashboardWidgets(disp);
-        lvgl_port_unlock();
+    if (!session_.Publish(BuildDashboardThunk, nullptr)) {
+        ESP_LOGW(TAG, "Dashboard build lock timed out; continuing without compact display");
+        return true;
     }
-    display_ready_ = true;
-    ESP_LOGI(TAG, "Compact SPI ST7789 dashboard ready (%ux%u, DMA=%u B)",
-             static_cast<unsigned>(lcd_cfg->lcd_width),
-             static_cast<unsigned>(lcd_cfg->lcd_height),
-             static_cast<unsigned>(disp_cfg.buffer_size * sizeof(uint16_t) * 2));
+    ESP_LOGI(TAG, "Compact SPI ST7789 dashboard ready");
     return true;
 }
 
 void EnvDisplayUiController::OnTick(int64_t) {
-    if (!display_ready_) {
+    if (!session_.ready()) {
         return;
     }
+    // A busy LVGL lock skips this frame; the revision only advances once rendered, so the next tick
+    // re-reads the latest snapshot instead of dropping it.
+    uint32_t seen_revision = last_rendered_revision_;
     EnvDisplayViewSnapshot snap{};
-    if (!app_state_.view_mailbox.ReadIfChanged(last_rendered_revision_, snap)) {
+    if (!app_state_.view_mailbox.ReadIfChanged(seen_revision, snap)) {
         return;
     }
     if (snap.backlight_percent != applied_backlight_percent_) {
         s_backlight.SetBrightness(snap.backlight_percent, false);
         applied_backlight_percent_ = snap.backlight_percent;
     }
-    if (lvgl_port_lock(20)) {
-        RenderSnapshotLocked(snap);
-        lvgl_port_unlock();
+    if (session_.Refresh(RenderSnapshotThunk, &snap) == CompactDisplayRefresh::kRendered) {
+        last_rendered_revision_ = seen_revision;
     }
 }
 

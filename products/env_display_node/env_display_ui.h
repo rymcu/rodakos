@@ -2,6 +2,7 @@
 
 #include "env_display_app.h"
 #include "phone_os/standard_product_runner.h"
+#include "standard_product_runtime.h"
 
 namespace rodak::env_display {
 
@@ -21,7 +22,7 @@ public:
 
 private:
     EnvDisplayAppState& app_state_;
-    bool display_ready_ = false;
+    CompactDisplaySession session_;
     uint32_t last_rendered_revision_ = 0;
     uint8_t applied_backlight_percent_ = 0;
 };

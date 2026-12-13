@@ -34,6 +34,7 @@ rodak_resolve_include_dirs(_rodak_inc_OTA_STATE OTA_STATE)
 
 add_executable(rodakos_env_display_node_tests
     env_display_app_test.cc
+    compact_display_session_test.cc
     "${ENV_PROD}/env_display_app.cc"
     "${APP_MODEL}/test_main.cc"
     "${MQTT}/host_runtime.cc"
