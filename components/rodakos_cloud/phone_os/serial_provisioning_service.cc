@@ -44,10 +44,10 @@ constexpr size_t kMaxSsidBytes = 32;
 // silently truncating a value in wifi_config_t.
 constexpr size_t kMaxPasswordBytes = 63;
 constexpr size_t kMaxBootstrapUrlBytes = kSerialProvisioningMaxBootstrapUrlBytes;
-// USB trust validation includes NVS decoding and the SDK's nested X.509/PSA
-// public-key import. The old 4 KiB budget overflowed on repeated provisioning.
-// The 8 KiB COM3 probe used 4216 bytes; retain 1928 bytes of measured margin.
-constexpr uint32_t kProvisioningTaskStackBytes = 6144;
+// USB trust validation includes NVS decoding, ServerAuthority encoding, and the SDK's
+// nested X.509/PSA public-key import. 6144 bytes overflowed on ESP32 (rymcu_esp32_devkitc)
+// during fresh server_trust provisioning; 8192 bytes leaves headroom across Xtensa/RISC-V.
+constexpr uint32_t kProvisioningTaskStackBytes = 8192;
 constexpr TickType_t kPollIntervalTicks = pdMS_TO_TICKS(20);
 constexpr int64_t kReadyIntervalUs = 5000000;
 constexpr size_t kMaxDrainBytesPerPoll = 512;
