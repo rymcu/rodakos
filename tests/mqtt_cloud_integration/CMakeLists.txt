@@ -112,6 +112,10 @@ if(selected_cloud STREQUAL production_cloud AND selected_mqtt STREQUAL productio
         --compiler "${CMAKE_CXX_COMPILER}"
         --negative-evidence "${CMAKE_CURRENT_BINARY_DIR}/header-isolation-negative")
     set_tests_properties(mqtt_cloud_header_isolation PROPERTIES TIMEOUT 120)
+    add_test(NAME mqtt_cloud_leaf_selection
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_cloud_leaf_selection.py"
+        --cmake "${CMAKE_COMMAND}")
+    set_tests_properties(mqtt_cloud_leaf_selection PROPERTIES TIMEOUT 120)
     add_test(NAME mqtt_cloud_fence_negative_controls
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_negative.py"
         --output "${CMAKE_CURRENT_BINARY_DIR}/negative-controls"
