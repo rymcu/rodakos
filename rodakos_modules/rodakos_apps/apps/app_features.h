@@ -30,26 +30,27 @@
 #error "rodakos_apps needs every RODAKOS_APP_HAS_* macro; a partial set is a misconfigured trim"
 #endif
 
-// A numeric #if reads an unknown identifier as 0, so comparing values would accept a typo as a
-// disabled feature. Pasting the value onto a prefix keeps only the literal tokens 0 and 1.
-#define RODAKOS_APP_FEATURE_BIT_0 1
-#define RODAKOS_APP_FEATURE_BIT_1 1
-#define RODAKOS_APP_FEATURE_BIT_PASTE(value) RODAKOS_APP_FEATURE_BIT_##value
-#define RODAKOS_APP_FEATURE_IS_BIT(value) RODAKOS_APP_FEATURE_BIT_PASTE(value)
-#if !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_STORAGE) ||                     \
-    !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_USB_MSC) ||                     \
-    !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_JPEG_ALLOC) ||                  \
-    !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_AUDIO) ||                       \
-    !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_VOICE) ||                       \
-    !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_CAMERA) ||                      \
-    !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_APPEARANCE) ||                  \
-    !RODAKOS_APP_FEATURE_IS_BIT(RODAKOS_APP_HAS_MOTION)
-#error "RODAKOS_APP_HAS_* macros must be 0 or 1"
-#endif
-#undef RODAKOS_APP_FEATURE_IS_BIT
-#undef RODAKOS_APP_FEATURE_BIT_PASTE
-#undef RODAKOS_APP_FEATURE_BIT_1
-#undef RODAKOS_APP_FEATURE_BIT_0
+// The feature gates are evaluated by #if, which reads an unknown identifier as 0 and folds an
+// expression such as 1*0, so any spelling other than a lone 0 or 1 could silently disable a
+// feature. Stringifying the fully expanded value checks its whole spelling, not its value.
+#define RODAKOS_APP_FEATURE_SPELLING_(...) #__VA_ARGS__
+#define RODAKOS_APP_FEATURE_SPELLING(...) RODAKOS_APP_FEATURE_SPELLING_(__VA_ARGS__)
+#define RODAKOS_APP_FEATURE_REQUIRE_BIT(name)                                    \
+    static_assert(sizeof(RODAKOS_APP_FEATURE_SPELLING(name)) == 2 &&             \
+                      (RODAKOS_APP_FEATURE_SPELLING(name)[0] == '0' ||           \
+                       RODAKOS_APP_FEATURE_SPELLING(name)[0] == '1'),            \
+                  #name " must be 0 or 1")
+RODAKOS_APP_FEATURE_REQUIRE_BIT(RODAKOS_APP_HAS_STORAGE);
+RODAKOS_APP_FEATURE_REQUIRE_BIT(RODAKOS_APP_HAS_USB_MSC);
+RODAKOS_APP_FEATURE_REQUIRE_BIT(RODAKOS_APP_HAS_JPEG_ALLOC);
+RODAKOS_APP_FEATURE_REQUIRE_BIT(RODAKOS_APP_HAS_AUDIO);
+RODAKOS_APP_FEATURE_REQUIRE_BIT(RODAKOS_APP_HAS_VOICE);
+RODAKOS_APP_FEATURE_REQUIRE_BIT(RODAKOS_APP_HAS_CAMERA);
+RODAKOS_APP_FEATURE_REQUIRE_BIT(RODAKOS_APP_HAS_APPEARANCE);
+RODAKOS_APP_FEATURE_REQUIRE_BIT(RODAKOS_APP_HAS_MOTION);
+#undef RODAKOS_APP_FEATURE_REQUIRE_BIT
+#undef RODAKOS_APP_FEATURE_SPELLING
+#undef RODAKOS_APP_FEATURE_SPELLING_
 
 // Photos and Files read the card and decode JPEG thumbnails.
 #define RODAKOS_APP_PHOTOS (RODAKOS_APP_HAS_STORAGE && RODAKOS_APP_HAS_JPEG_ALLOC)

@@ -128,6 +128,20 @@ add_features_compile_fail(identifier_last "must be 0 or 1" ESP_PLATFORM=1
     RODAKOS_APP_HAS_STORAGE=1 ${_bit_defs} RODAKOS_APP_HAS_MOTION=true)
 add_features_compile_fail(expression "must be 0 or 1"
     RODAKOS_APP_HAS_STORAGE=1-1 ${_bit_defs} RODAKOS_APP_HAS_MOTION=0)
+# A spelling that starts with a valid bit but folds to another value under #if: 1*0 reads as a
+# disabled feature, so only the whole expanded spelling may decide.
+add_features_compile_fail(product "RODAKOS_APP_HAS_STORAGE must be 0 or 1"
+    RODAKOS_APP_HAS_STORAGE=1*0 ${_bit_defs} RODAKOS_APP_HAS_MOTION=0)
+add_features_compile_fail(product_firmware "RODAKOS_APP_HAS_STORAGE must be 0 or 1" ESP_PLATFORM=1
+    RODAKOS_APP_HAS_STORAGE=1*0 ${_bit_defs} RODAKOS_APP_HAS_MOTION=0)
+add_features_compile_fail(sum "RODAKOS_APP_HAS_STORAGE must be 0 or 1"
+    RODAKOS_APP_HAS_STORAGE=0+0 ${_bit_defs} RODAKOS_APP_HAS_MOTION=0)
+add_features_compile_fail(parenthesized "RODAKOS_APP_HAS_MOTION must be 0 or 1" ESP_PLATFORM=1
+    RODAKOS_APP_HAS_STORAGE=0 ${_bit_defs} "RODAKOS_APP_HAS_MOTION=(1)")
+add_features_compile_fail(suffixed "RODAKOS_APP_HAS_MOTION must be 0 or 1"
+    RODAKOS_APP_HAS_STORAGE=0 ${_bit_defs} RODAKOS_APP_HAS_MOTION=1u)
+add_features_compile_fail(empty "RODAKOS_APP_HAS_STORAGE must be 0 or 1" ESP_PLATFORM=1
+    RODAKOS_APP_HAS_STORAGE= ${_bit_defs} RODAKOS_APP_HAS_MOTION=0)
 # The accepted spellings compile in firmware mode too.
 foreach(_bit 0 1)
     set(_src "${CMAKE_CURRENT_BINARY_DIR}/features_firmware_${_bit}.cc")
