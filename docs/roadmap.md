@@ -1,6 +1,6 @@
 # RodakOS Roadmap
 
-Updated 2026-12-13. This page lists the current baseline and the open work.
+Updated 2026-12-14. This page lists the current baseline and the open work.
 [OTA release readiness](ota-release-readiness.md) and the feature documents linked below keep
 the dated candidate evidence (packages, hashes, serial windows). The
 [documentation archive](archive/README.md) keeps earlier versions of this page.
@@ -235,6 +235,61 @@ gates are local tests, local builds, package verification and recorded device wi
   ESP-SR, WebRTC, camera, and TinyUSB; physical device bring-up and BigSmart V2 regression remain
   open ([Architecture V2 blueprint](architecture-v2-blueprint.md),
   [modular AIoT design](modular-aiot-design.md)).
+- **Architecture V2.1 trimming closure** (implemented and host-verified; static builds only; no
+  hardware run recorded; `394cd489` to `da745f21`): see
+  [Architecture V2.1 trimming closure](#architecture-v21-trimming-closure).
+
+## Architecture V2.1 trimming closure
+
+V2.1 makes Stage A feature recipes and Stage B resolved configuration fail closed. The rules,
+the valid and rejected recipes, the two CI-only link probes and the recorded `esp_lvgl_port`
+boundary are in [Architecture V2 blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b).
+The declarative `battery` rule is in
+[modular AIoT design](modular-aiot-design.md#declarative-product-features-capabilities-and-the-battery-boundary).
+
+**Verification boundary**: this closure has only software, Host and local ESP-IDF 6.0.2 static
+build evidence. Hosted GitHub Actions did not run for it. No device was flashed and no physical
+acceptance was done.
+
+Static builds at candidate `da745f21` (ESP-IDF 6.0.2). The deltas compare with the original
+baseline `394cd489`. Every production image has the same size as at D2 `4aef2cc4` (delta 0 B). Remaining space = slot capacity − image size. All 4 MiB targets use the same value
+for `ota_0` and `ota_1`.
+
+| Target | Image (B) | Δ vs `394cd489` | Slot (capacity B) | Remaining (B) | Internal SRAM `394cd489` -> `da745f21` | `.dram0.data` / `.dram0.bss` (B) | Build components |
+| --- | ---: | ---: | --- | ---: | --- | --- | ---: |
+| `rymcu_bigsmart` | 7,631,504 | −1,152 | `ota_0` (13,959,168) | 6,327,664 | DIRAM 170,181 -> 170,165; IRAM 16,384 | 46,406 / 17,800 -> 17,784 | 187 |
+| Recovery | 338,864 | 0 | `factory` (2,621,440) | 2,282,576 | DIRAM 45,888; IRAM 16,384 (no change) | 12,601 / 2,944 | 66 |
+| `rymcu_esp32_devkitc` | 1,486,048 | −11,392 | `ota_0`/`ota_1` (1,900,544) | 414,496 | IRAM 69,587 (no change); DRAM 61,271 -> 61,263 | 36,495 / 24,776 -> 24,768 | 152 |
+| `rymcu_esp32c3_devkitm_1` | 1,622,336 | −12,928 | `ota_0`/`ota_1` (1,900,544) | 278,208 | DRAM 118,314 -> 118,306 | 32,236 / 24,800 -> 24,792 | 151 |
+| `rymcu_esp32s3_devkitc_1` | 1,498,816 | −11,248 | `ota_0`/`ota_1` (1,900,544) | 401,728 | DIRAM 119,345; IRAM 16,384 (no change) | 39,730 / 23,176 | 156 |
+| `env_display_node` | 1,743,664 | −7,088 | `ota_0`/`ota_1` (1,900,544) | 156,880 | DIRAM 120,764 -> 120,748; IRAM 16,384 | 39,953 / 24,008 -> 23,992 | 160 |
+| `esp32s3_devkitc_psram_node` | 1,509,920 | −11,184 | `ota_0`/`ota_1` (1,900,544) | 390,624 | DIRAM 127,465 -> 127,449; IRAM 16,384 | 40,882 / 23,416 -> 23,400 | 156 |
+| `ci_mid_ui_apps_probe` (CI only) | 1,126,912 | — | `ota_0`/`ota_1` (1,900,544) | 773,632 | — | — | — |
+| `ci_rtc_display_probe` (CI only) | 313,072 | — | `ota_0`/`ota_1` (1,900,544) | 1,587,472 | — | — | — |
+
+- **BigSmart**: no component was added or removed compared with the baseline. The built-in app
+  set and the 11-step boot order did not change. `screen-jpeg-linked.json` (scope `full`,
+  `allocator_link_verified=true`, bound to the SHA-256 of the current ELF) and
+  `camera-teardown-linked.json` both report `success=true`.
+- **`env_display_node`**: compared with the baseline, `rodak_appearance` is removed. The build
+  no longer compiles `appearance_service.cc`, `phone_shell.cc` or `qmi8658_motion_sensor.cc`.
+  No other target added or removed a component.
+- **D3 CI trimming audit** on the real build graph, compiled sources and ELF: all C-family
+  objects are `VALID` (1,515 for `env_display_node`, 1,542 for `ci_mid_ui_apps_probe` and 1,533
+  for `ci_rtc_display_probe`). All 6 cross-recipe controls are rejected. All 6 Stage A negative
+  controls are rejected by real ESP-IDF CMake.
+- **Host and Python**: on a WSL Debian ext4 clone, `tools/run_release_host_checks.sh` passed
+  completely, including `ruff check` (all checks passed) and 100% of the CTest suites.
+  `tools/check_aiot_contract.py` passed. Board generation passed 18 tests and
+  `test_firmware_ci.py` passed 97 tests (LF checkout). On a Windows CRLF checkout,
+  `test_firmware_ci.py` passed 97 tests and board generation passed 18 tests.
+- **Device acceptance still required** (not done in this closure):
+  - COM7 Direct A/B OTA, bootloader rollback, 5 s long-press factory reset, and AHT20/SHT3x/Relay
+    on hardware.
+  - C3 and S3 DevKit boot on hardware.
+  - 24 h soak of `env_display_node`.
+  - BigSmart 3-boot `Main health` heap variance.
+  - Device observation of the recorded `esp_lvgl_port 2.8.0~1` partial DMA allocation boundary.
 
 ## Open work
 
@@ -245,6 +300,7 @@ gates are local tests, local builds, package verification and recorded device wi
 | Qualification soak | Run the eight-hour soak on an ordinary build with the 8 KiB gate for closed Camera. Set the open-Camera threshold from a TLS/MQTT/screen test during Camera. | [OTA release readiness](ota-release-readiness.md#resource-failures-and-soak), [#28](https://github.com/rymcu/rodakos/issues/28) |
 | Architecture V2 BigSmart regression | Post-V2 incremental flash on BigSmart confirming the 9-marker boot log, 3-boot `Main health` internal-heap variance, `internal_largest >= 8,192 B`, and Camera/voice smoke with no regression against Wave 7. | [Architecture V2 blueprint](architecture-v2-blueprint.md#6-empirical-measurements--closure-notes), [OTA release readiness](ota-release-readiness.md) |
 | Multi-target AIoT and hybrid products | Physical bring-up of the 3 `ESP32-Open` 4 MiB DevKits (`UART0`/USB provisioning, MQTT command/shadow, Direct A/B OTA and bootloader rollback, 5 s factory reset, `app_main` `stack_min_free` watermark), physical `GpioRelayDriver` / `ActuatorHub` switching, and a 24 h soak of `products/env_display_node` (`ST7789` + `AHT20`/`SHT3x`) on 4 MiB no-PSRAM hardware. | [Modular AIoT design](modular-aiot-design.md), [Architecture V2 blueprint](architecture-v2-blueprint.md#6-empirical-measurements--closure-notes) |
+| Architecture V2.1 device acceptance | COM7 Direct A/B OTA, rollback, 5 s reset and AHT20/SHT3x/Relay; C3/S3 boot; `env_display_node` 24 h soak; BigSmart 3-boot heap variance; `esp_lvgl_port` 2.8.0~1 partial DMA allocation boundary. Only static builds exist. | [V2.1 trimming closure](#architecture-v21-trimming-closure), [Architecture V2 blueprint](architecture-v2-blueprint.md#74-recorded-sdk-boundary-not-fixed) |
 | Smart "My Home" | Implement household-wide Rodak device display and 6-primitive control over pinned HTTPS with a shared `CloudSyncWorker` and PSRAM Slab storage (Phase 0 contract/schema, Phase 1 Rodak server, Phase 2 firmware service, Phase 3A–3C UI and BigSmart 8 KiB DMA gate). | [Smart Home design](smart-home-design.md), [#84](https://github.com/rymcu/rodakos/issues/84) |
 | Resource failures | DMA/IRQ/cache-off failures, physical SD removal and slow cards. Voice during the local Camera app is not tested. By design, Camera audio focus blocks it. | [Camera diagnostics](camera-teardown-diagnostics.md), [#28](https://github.com/rymcu/rodakos/issues/28) |
 | Camera image | Physical color, exposure and optics with a test chart. Camera supply rails. | [Camera diagnostics](camera-teardown-diagnostics.md) |

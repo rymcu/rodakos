@@ -207,3 +207,56 @@ The following items are tracked with real build/hardware measurements rather tha
    - Because ESP-IDF Kconfig omits disabled `bool` options (`#undef`) from `sdkconfig.h` rather than defining them to `0`, Stage B headers (`iot_kit_config.h`, `phone_fonts.cc`) check `defined(CONFIG_X) && CONFIG_X` under `ESP_PLATFORM` / strict-sdkconfig tests.
 4. **Remaining physical hardware gates**:
    - Hardware-measured `stack_min_free` on the 8 KiB `app_main` stack under concurrent OTA + credential refresh + user command load, 24 h soak of `products/env_display_node` on physical ST7789 + AHT20/SHT3x wiring, and BigSmart 3-boot `Main health` heap variance remain physical device acceptance gates.
+5. **V2.1 trimming closure**: Section 7 records the Stage A/Stage B rules as implemented. The static build results and the open device gates are in the [roadmap](roadmap.md#architecture-v21-trimming-closure).
+
+---
+
+## 7. V2.1 Feature Recipe Rules (Stage A) & Resolved Configuration Rules (Stage B)
+
+V2.1 makes the two stages fail closed. Each rule below is in the root `CMakeLists.txt` (configure time, before `project()`), in `tools/generate_product_compose.py` (product manifests) or in the post-`project()` assertion. Verification is software and static build only (ESP-IDF 6.0.2). Nothing in this section is hardware-verified.
+
+### 7.1 Stage A Features And Prerequisites
+
+Stage A has 12 feature names, in this canonical order: `iot_kit`, `storage`, `usb_msc`, `jpeg_alloc`, `ui`, `appearance`, `motion`, `audio`, `voice`, `camera`, `rtc`, `apps`. `appearance` (`rodak_appearance`) and `motion` (QMI8658 sources inside `rodakos_ui`) are now separate from `ui`. Only the default BigSmart `board.json` recipe keeps the earlier full meaning of `ui`: the root `CMakeLists.txt` expands exactly that recipe to include `appearance` and `motion`. Every other board, product and explicit `RODAKOS_FEATURES` list is used exactly as written. A product's explicit `RODAKOS_FEATURES` may only repeat its `product.json` `features`. Any other set is a configure error.
+
+| Rule | Enforced by | Configure-time result |
+| --- | --- | --- |
+| Feature name not in the 12 above | Root `CMakeLists.txt`, product generator | `Unknown RodakOS Stage A feature` |
+| `appearance`, `motion` or `apps` without `ui` | Root `CMakeLists.txt`, product generator | `feature '<x>' requires 'ui'` |
+| `ui` + `rtc` without `jpeg_alloc` (display peer) | Root `CMakeLists.txt`, product generator | `select the display peer, which requires 'jpeg_alloc'` |
+| `rtc` without `camera` and without `ui` | Root `CMakeLists.txt`, product generator | `feature 'rtc' has no transport` |
+| `usb_msc` without `storage`; `voice` without `audio`; `camera` without `audio` + `jpeg_alloc` | Product generator (`FEATURE_PREREQUISITES`) | Manifest rejected before CMake |
+| Product capability needs a feature it does not select (`status_led` / `temp_humidity_sensor` / `relay_actuator` need `iot_kit`; `compact_display` needs `ui`) | Product generator | Manifest rejected |
+
+The six negative controls below ran against real ESP-IDF 6.0.2 CMake at `da745f21`. All six exited with status 2 and the expected root gate message: `apps_without_ui` (`apps`), `appearance_without_ui` (`iot_kit,appearance`), `motion_without_ui` (`iot_kit,motion`), `rtc_display_without_jpeg` (`ui,rtc`), `rtc_without_transport` (`jpeg_alloc,rtc`) and `unknown_feature` (`ui,display`).
+
+### 7.2 Built And Audited Recipes
+
+| Target | Class | Stage A features | Deployable |
+| --- | --- | --- | --- |
+| `rymcu_esp32_devkitc`, `rymcu_esp32c3_devkitm_1`, `rymcu_esp32s3_devkitc_1` | 4 MiB headless board (`board.json`) | `iot_kit` | Yes |
+| `esp32s3_devkitc_psram_node` | Declarative product, headless | `iot_kit` | Yes |
+| `env_display_node` | Declarative product, hybrid | `iot_kit`, `ui` (no `appearance`, no `motion`) | Yes |
+| `rymcu_bigsmart` | Flagship (`board.json`, Advanced tier) | `storage`, `usb_msc`, `jpeg_alloc`, `ui`, `appearance`, `motion`, `audio`, `voice`, `camera`, `rtc`, `apps` | Yes |
+| `recovery/` | Separate factory project | None (Stage A does not apply) | Yes |
+| `ci_mid_ui_apps_probe` (`tests/product_compose/fixtures/mid_ui_apps_probe`) | CI-only link probe | `ui`, `apps` (no PSRAM) | **No**: test fixture, not a SKU |
+| `ci_rtc_display_probe` (`tests/product_compose/fixtures/rtc_display_probe`) | CI-only link probe | `jpeg_alloc`, `ui`, `rtc` (no `camera`) | **No**: test fixture, not a SKU |
+
+`firmware_ci.py` `TRIM_TARGETS` audits `env_display_node` and the two probes on their real build graph, compiled sources and linked ELF:
+
+- **`ci_mid_ui_apps_probe`**: the linked ELF registers exactly 8 built-in apps: Calendar, Clock, Home, Messages, Settings, Smart, SystemInfo and Wol. `rodakos_audio`, `rodakos_voice`, `rodakos_camera`, `rodakos_rtc`, `rodakos_storage`, `rodakos_usb_msc`, `rodakos_jpeg_alloc`, `rodak_appearance`, `esp_peer`, `esp-sr`, `esp_codec_dev`, `esp_video`, `esp_websocket_client` and TinyUSB are absent from the build graph.
+- **`ci_rtc_display_probe`**: the real `DisplayService` and `WebRtcDisplayService` link without Camera. The probe uses a display-encoder-only JPEG allocator audit (`scope_context=display-encoder`). This audit is separate from the BigSmart production audit. The BigSmart audit still runs in scope `full`, and the probe does not relax it.
+- **Cross-recipe controls**: the audit also checks each target's evidence against the expectations of the other targets. All 6 cross-recipe pairings are rejected, so one recipe's evidence cannot satisfy another recipe's audit.
+
+At `da745f21`, all C-family objects are `VALID` (each object is tied to its own build path and Ninja dependency record): 1,515 for `env_display_node`, 1,542 for `ci_mid_ui_apps_probe` and 1,533 for `ci_rtc_display_probe`.
+
+### 7.3 Stage B Resolved-Configuration Rules
+
+- After `project()`, the assertion compares the resolved `sdkconfig` with `BUILD_COMPONENTS` and `product.json`. A `CONFIG_RODAKOS_IOT_*`, `CONFIG_RODAKOS_UI_*`, `CONFIG_RODAKOS_BATTERY_*` or `CONFIG_RODAKOS_WAKE_*` symbol is valid only while its owning component (`rodakos_iot_kit`, `rodakos_ui`, `rodakos_core`, `rodakos_voice`) is built. A built owner must have resolved its listed leaves. A resolved `CONFIG_RODAKOS_*` symbol without an owner rule is a configure error.
+- Each claimed product capability needs its components and Stage B leaves resolved to `y`. For example, `temp_humidity_sensor` needs AHT20 or SHT3x, `relay_actuator` needs `CONFIG_RODAKOS_IOT_DRIVER_RELAY` and `battery` needs `CONFIG_RODAKOS_BATTERY_ADC`. Unclaimed capabilities check nothing, so a product may turn a leaf off on purpose.
+- Disabled Kconfig `bool` options are `#undef` in `sdkconfig.h`, never `0`. Stage B headers keep the `defined(CONFIG_X) && CONFIG_X` form.
+- The declarative `battery=true` rules are in [Modular AIoT Design §2](modular-aiot-design.md#declarative-product-features-capabilities-and-the-battery-boundary).
+
+### 7.4 Recorded SDK Boundary (Not Fixed)
+
+With the locked `esp_lvgl_port 2.8.0~1`, if the second display DMA buffer allocation fails, the first buffer (5,760 B) can remain allocated. This boundary is in the existing SDK. V2.1 records it and does not fix it. The device check is in the roadmap's open work.
