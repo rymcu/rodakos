@@ -120,6 +120,10 @@ def _path_key(path):
     return os.path.normcase(str(path))
 
 
+def _is_link(path):
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
 def resolve_scope_context(repo, name, product_json):
     name = "full" if name is None else name
     require(name in SCOPE_CONTEXTS, f"unknown JPEG scope context: {name}")
@@ -136,16 +140,25 @@ def resolve_scope_context(repo, name, product_json):
     relative = Path(DISPLAY_PROBE_MANIFEST)
     for depth in range(1, len(relative.parts) + 1):
         part = root.joinpath(*relative.parts[:depth])
-        require(not part.is_symlink() and not (hasattr(part, "is_junction") and part.is_junction()),
-                f"{name} JPEG scope context manifest path is a link: {part}")
-    for source in DISPLAY_PROBE_SOURCES:
-        source_path = canonical.parent / source
-        require(not source_path.is_symlink() and source_path.is_file(),
-                f"{name} JPEG scope context probe source is a link or missing: {source_path}")
-    expected = root.resolve(strict=True) / DISPLAY_PROBE_MANIFEST
+        require(not _is_link(part), f"{name} JPEG scope context manifest path is a link: {part}")
+    real_root = root.resolve(strict=True)
+    expected = real_root / DISPLAY_PROBE_MANIFEST
     for spelled in (canonical, Path(product_json)):
         require(_path_key(spelled.resolve(strict=True)) == _path_key(expected),
                 f"{name} JPEG scope context manifest is redirected: {spelled}")
+    # main/CMakeLists.txt compiles `sources` from the product directory, so every level from the
+    # fixture down to each source must be the repository's own, not only the manifest.
+    for source in DISPLAY_PROBE_SOURCES:
+        source_relative = relative.parent / source
+        for depth in range(len(relative.parent.parts) + 1, len(source_relative.parts) + 1):
+            part = root.joinpath(*source_relative.parts[:depth])
+            require(not _is_link(part), f"{name} JPEG scope context probe source path is a link: {part}")
+            require(part.exists(), f"{name} JPEG scope context probe source path is missing: {part}")
+            require(_path_key(part.resolve(strict=True)) ==
+                    _path_key(real_root.joinpath(*source_relative.parts[:depth])),
+                    f"{name} JPEG scope context probe source path is redirected: {part}")
+        require((root / source_relative).is_file(),
+                f"{name} JPEG scope context probe source is not a file: {root / source_relative}")
     manifest = json.loads(canonical.read_text(encoding="utf-8"), object_pairs_hook=_unique_object,
                           parse_constant=_reject_constant)
     require(isinstance(manifest, dict), "display probe manifest is not a JSON object")

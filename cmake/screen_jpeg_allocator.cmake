@@ -49,6 +49,60 @@ set(jpeg_display_probe_forbidden
     rodakos_camera rodakos_apps rodak_appearance rodakos_audio rodakos_voice rodakos_storage
     rodakos_usb_msc rodakos_iot_kit quirc esp_video esp_cam_sensor esp_sccb_intf usb_host_uvc
     esp32-camera)
+# The probe's whole resolved graph is closed, not only the required subset: every member must be
+# one the standard ESP-IDF 6.0.2 RTC probe configure actually resolved, from the same place. A name
+# absent from both lists (an extra EXTRA_COMPONENT_DIRS entry, another repo module) fails, as does
+# a reviewed name resolved anywhere else. SDK members sit at the build's real IDF components/<name>;
+# the rest at the listed repository directory. Production `full` builds are not restricted here.
+set(jpeg_display_probe_sdk_components
+    app_trace app_update bootloader bootloader_support bt cmock console cxx driver efuse esp-tls
+    esp_adc esp_app_format esp_blockdev esp_blockdev_util esp_bootloader_format esp_coex esp_common
+    esp_driver_ana_cmpr esp_driver_bitscrambler esp_driver_cam esp_driver_dac esp_driver_dma
+    esp_driver_gpio esp_driver_gptimer esp_driver_i2c esp_driver_i2s esp_driver_i3c esp_driver_isp
+    esp_driver_jpeg esp_driver_ledc esp_driver_mcpwm esp_driver_parlio esp_driver_pcnt
+    esp_driver_ppa esp_driver_rmt esp_driver_sd_intf esp_driver_sdio esp_driver_sdm esp_driver_sdmmc
+    esp_driver_sdspi esp_driver_spi esp_driver_touch_sens esp_driver_tsens esp_driver_twai
+    esp_driver_uart esp_driver_usb_serial_jtag esp_eth esp_event esp_gdbstub esp_hal_ana_cmpr
+    esp_hal_ana_conv esp_hal_cam esp_hal_clock esp_hal_dma esp_hal_gpio esp_hal_gpspi esp_hal_i2c
+    esp_hal_i2s esp_hal_ieee802154 esp_hal_jpeg esp_hal_lcd esp_hal_ledc esp_hal_mcpwm esp_hal_mspi
+    esp_hal_parlio esp_hal_pcnt esp_hal_pmu esp_hal_ppa esp_hal_rmt esp_hal_rtc_timer esp_hal_sd
+    esp_hal_security esp_hal_timg esp_hal_touch_sens esp_hal_twai esp_hal_uart esp_hal_usb
+    esp_hal_wdt esp_hid esp_http_client esp_http_server esp_https_ota esp_https_server
+    esp_hw_support esp_lcd esp_libc esp_local_ctrl esp_mm esp_netif esp_netif_stack esp_partition
+    esp_phy esp_pm esp_psram esp_ringbuf esp_rom esp_security esp_stdio esp_system esp_timer
+    esp_trace esp_usb_cdc_rom_console esp_wifi espcoredump esptool_py fatfs freertos hal heap
+    http_parser idf_test ieee802154 log lwip mbedtls nvs_flash nvs_sec_provider openthread
+    partition_table perfmon protobuf-c protocomm pthread rt sdmmc soc spi_flash spiffs tcp_transport
+    ulp unity vfs wear_levelling wpa_supplicant xtensa)
+set(jpeg_display_probe_project_components
+    cmake_utilities=components/cmake_utilities
+    esp_board_manager=components/esp_board_manager
+    esp_io_expander_pca9557=components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart/components/esp_io_expander_pca9557
+    esp_peer=rodakos_modules/esp_peer
+    espressif__button=managed_components/espressif__button
+    espressif__cjson=managed_components/espressif__cjson
+    espressif__esp_io_expander=managed_components/espressif__esp_io_expander
+    espressif__esp_lcd_touch=managed_components/espressif__esp_lcd_touch
+    espressif__esp_lcd_touch_gt911=managed_components/espressif__esp_lcd_touch_gt911
+    espressif__esp_libsrtp=managed_components/espressif__esp_libsrtp
+    espressif__esp_lvgl_port=managed_components/espressif__esp_lvgl_port
+    espressif__esp_new_jpeg=managed_components/espressif__esp_new_jpeg
+    espressif__led_strip=managed_components/espressif__led_strip
+    espressif__mdns=managed_components/espressif__mdns
+    espressif__mqtt=managed_components/espressif__mqtt
+    gen_bmgr_codes=components/gen_bmgr_codes
+    json=components/json
+    lvgl__lvgl=managed_components/lvgl__lvgl
+    main=main
+    rodak_ota_state=components/rodak_ota_state
+    rodakos_cloud=components/rodakos_cloud
+    rodakos_core=components/rodakos_core
+    rodakos_fonts=rodakos_modules/rodakos_fonts
+    rodakos_hal_boards=components/rodakos_hal_boards
+    rodakos_jpeg_alloc=rodakos_modules/rodakos_jpeg_alloc
+    rodakos_rtc=rodakos_modules/rodakos_rtc
+    rodakos_ui=rodakos_modules/rodakos_ui)
+idf_build_get_property(jpeg_audit_idf_path IDF_PATH)
 idf_build_get_property(jpeg_audit_product_json RODAKOS_PRODUCT_JSON)
 idf_build_get_property(jpeg_audit_product_dir RODAKOS_PRODUCT_DIR)
 idf_build_get_property(jpeg_audit_product RODAKOS_PRODUCT)
@@ -211,6 +265,54 @@ if(jpeg_audit_claims_probe)
                 jpeg_audit_refuse("CI display probe resolved '${jpeg_audit_spelling}' into BUILD_COMPONENTS")
             endif()
         endforeach()
+    endforeach()
+    if(jpeg_audit_idf_path STREQUAL "")
+        jpeg_audit_refuse("CI display probe has no resolved IDF_PATH to place SDK components")
+    endif()
+    get_filename_component(jpeg_audit_idf_real "${jpeg_audit_idf_path}" REALPATH)
+    set(jpeg_audit_project_names "")
+    foreach(jpeg_audit_pair IN LISTS jpeg_display_probe_project_components)
+        string(REPLACE "=" ";" jpeg_audit_pair "${jpeg_audit_pair}")
+        list(GET jpeg_audit_pair 0 jpeg_audit_name)
+        list(APPEND jpeg_audit_project_names "${jpeg_audit_name}")
+    endforeach()
+    list(LENGTH jpeg_audit_components jpeg_audit_component_count)
+    list(LENGTH jpeg_audit_component_aliases jpeg_audit_alias_count)
+    set(jpeg_audit_unique_components ${jpeg_audit_components})
+    list(REMOVE_DUPLICATES jpeg_audit_unique_components)
+    list(LENGTH jpeg_audit_unique_components jpeg_audit_unique_count)
+    if(NOT jpeg_audit_unique_count EQUAL jpeg_audit_component_count OR
+            NOT jpeg_audit_alias_count EQUAL jpeg_audit_component_count)
+        jpeg_audit_refuse("CI display probe BUILD_COMPONENTS (${jpeg_audit_component_count}) has duplicates "
+            "or does not pair with BUILD_COMPONENT_ALIASES (${jpeg_audit_alias_count})")
+    endif()
+    foreach(jpeg_audit_alias IN LISTS jpeg_audit_component_aliases)
+        string(REGEX REPLACE "^idf::" "" jpeg_audit_alias_name "${jpeg_audit_alias}")
+        if(NOT jpeg_audit_alias STREQUAL "idf::${jpeg_audit_alias_name}" OR
+                NOT jpeg_audit_alias_name IN_LIST jpeg_audit_components)
+            jpeg_audit_refuse("CI display probe alias '${jpeg_audit_alias}' names no resolved component")
+        endif()
+    endforeach()
+    foreach(jpeg_audit_name IN LISTS jpeg_audit_components)
+        list(FIND jpeg_audit_project_names "${jpeg_audit_name}" jpeg_audit_index)
+        if(jpeg_audit_index GREATER_EQUAL 0)
+            list(GET jpeg_display_probe_project_components ${jpeg_audit_index} jpeg_audit_pair)
+            string(REPLACE "=" ";" jpeg_audit_pair "${jpeg_audit_pair}")
+            list(GET jpeg_audit_pair 1 jpeg_audit_relative)
+            jpeg_audit_lexical_key(jpeg_audit_expected "${jpeg_audit_project_real}/${jpeg_audit_relative}")
+        elseif(jpeg_audit_name IN_LIST jpeg_display_probe_sdk_components)
+            set(jpeg_audit_relative "IDF components/${jpeg_audit_name}")
+            jpeg_audit_lexical_key(jpeg_audit_expected "${jpeg_audit_idf_real}/components/${jpeg_audit_name}")
+        else()
+            jpeg_audit_refuse("CI display probe resolved unreviewed component '${jpeg_audit_name}' "
+                "into BUILD_COMPONENTS")
+        endif()
+        idf_component_get_property(jpeg_audit_component_dir "${jpeg_audit_name}" COMPONENT_DIR)
+        jpeg_audit_real_key(jpeg_audit_actual "${jpeg_audit_component_dir}")
+        if(jpeg_audit_component_dir STREQUAL "" OR NOT jpeg_audit_actual STREQUAL jpeg_audit_expected)
+            jpeg_audit_refuse("CI display probe component '${jpeg_audit_name}' resolves to "
+                "'${jpeg_audit_component_dir}', not its reviewed source '${jpeg_audit_relative}'")
+        endif()
     endforeach()
     list(APPEND jpeg_audit_inputs "${jpeg_display_probe_manifest}")
     set(jpeg_audit_context_args

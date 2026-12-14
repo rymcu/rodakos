@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,6 +20,22 @@ CAMERA = check.SCOPE_CALLERS[1][1]
 IMAGE = check.SCOPE_CALLERS[2][1]
 TEST_OUTPUT = Path(tempfile.gettempdir()) / "rodakos-jpeg-allocator-unittest"
 TEST_OUTPUT.mkdir(parents=True, exist_ok=True)
+
+
+def link_directory(link, target):
+    """Point `link` at `target` the way a user could: a junction on Windows, a symlink elsewhere."""
+    if os.name == "nt":
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                       check=True, capture_output=True, text=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def probe_fixture_copy(root):
+    """A complete copy of the real probe fixture (manifest and source) under root."""
+    fixture = root / check.DISPLAY_PROBE_MANIFEST
+    shutil.copytree((REPO / check.DISPLAY_PROBE_MANIFEST).parent, fixture.parent)
+    return fixture
 
 
 class AuditTests(unittest.TestCase):
@@ -612,6 +629,82 @@ RELOCATION RECORDS FOR [.text.jpeg_enc_open]:
                 with self.subTest(case=case), self.assertRaisesRegex(ValueError, "outside|link|redirected"):
                     check.resolve_scope_context(repo, "display-encoder", product)
 
+    def redirected_source_fixture(self, root):
+        """The complete fixture with only main/ moved out and linked back, source bytes unchanged."""
+        fixture = probe_fixture_copy(root / "repo")
+        outside = root / "outside-main"
+        shutil.move(str(fixture.parent / "main"), outside)
+        try:
+            link_directory(fixture.parent / "main", outside)
+        except (OSError, subprocess.CalledProcessError) as error:
+            self.skipTest(f"directory links unavailable: {error}")
+        self.assertTrue((fixture.parent / "main/app_main.cc").is_file())
+        self.assertEqual((fixture.parent / "main/app_main.cc").read_bytes(),
+                         (REPO / check.DISPLAY_PROBE_MANIFEST).parent.joinpath("main/app_main.cc").read_bytes())
+        return root / "repo", fixture
+
+    def test_scope_context_binds_every_source_level_to_the_repository(self):
+        with tempfile.TemporaryDirectory(dir=TEST_OUTPUT) as directory:
+            root = Path(directory)
+            repo = root / "intact"
+            fixture = probe_fixture_copy(repo)
+            self.assertEqual(check.resolve_scope_context(repo, "display-encoder", fixture)[0], "display-encoder")
+            repo, fixture = self.redirected_source_fixture(root / "main-linked")
+            with self.assertRaisesRegex(ValueError, "probe source path is a link: .*main$"):
+                check.resolve_scope_context(repo, "display-encoder", fixture)
+            repo = root / "main-missing"
+            fixture = probe_fixture_copy(repo)
+            shutil.rmtree(fixture.parent / "main")
+            with self.assertRaisesRegex(ValueError, "probe source path is missing: .*main$"):
+                check.resolve_scope_context(repo, "display-encoder", fixture)
+            repo = root / "source-directory"
+            fixture = probe_fixture_copy(repo)
+            (fixture.parent / "main/app_main.cc").unlink()
+            (fixture.parent / "main/app_main.cc").mkdir()
+            with self.assertRaisesRegex(ValueError, "probe source is not a file"):
+                check.resolve_scope_context(repo, "display-encoder", fixture)
+            repo = root / "source-file-linked"
+            fixture = probe_fixture_copy(repo)
+            outside = root / "outside-app_main.cc"
+            shutil.move(str(fixture.parent / "main/app_main.cc"), outside)
+            try:
+                (fixture.parent / "main/app_main.cc").symlink_to(outside)
+            except OSError as error:
+                self.skipTest(f"file symlinks unavailable: {error}")
+            with self.assertRaisesRegex(ValueError, "probe source path is a link: .*app_main.cc$"):
+                check.resolve_scope_context(repo, "display-encoder", fixture)
+
+    def test_source_level_realpath_must_stay_inside_the_repository(self):
+        with tempfile.TemporaryDirectory(dir=TEST_OUTPUT) as directory:
+            repo = Path(directory) / "repo"
+            fixture = probe_fixture_copy(repo)
+            main = fixture.parent / "main"
+            real_resolve = Path.resolve
+
+            def drifted(self, strict=False):
+                resolved = real_resolve(self, strict=strict)
+                return Path(directory) / "elsewhere/main" if self == main else resolved
+
+            with patch.object(Path, "resolve", drifted), \
+                    self.assertRaisesRegex(ValueError, "probe source path is redirected: .*main$"):
+                check.resolve_scope_context(repo, "display-encoder", fixture)
+
+    def test_cli_rejects_a_redirected_probe_source_before_any_audit(self):
+        with tempfile.TemporaryDirectory(dir=TEST_OUTPUT) as directory:
+            repo, fixture = self.redirected_source_fixture(Path(directory))
+            for extra in ([], ["--elf", str(repo / "absent.elf"), "--map", str(repo / "absent.map")]):
+                with self.subTest(linked=bool(extra)):
+                    result = subprocess.run(
+                        [sys.executable, "-I", str(REPO / "tools/check_screen_jpeg_allocator.py"),
+                         "--repo", str(repo), "--tool-prefix", "missing-", "--target", "esp32s3",
+                         "--idf-version", "6.0.2", "--scope-context", "display-encoder",
+                         "--scope-product-json", str(fixture), *extra],
+                        capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertFalse(report["success"])
+                    self.assertRegex(report["error"], "probe source path is a link: .*main$")
+
     def test_cli_rejects_unknown_or_unbound_context_before_any_audit(self):
         for extra in (["--scope-context", "bogus"], ["--scope-context", "display-encoder"],
                       ["--scope-context", "display-encoder", "--scope-product-json",
@@ -674,11 +767,24 @@ PROBE_COMPONENT_DIRS = {
 }
 
 
+def _cmake_list(name):
+    text = (REPO / "cmake/screen_jpeg_allocator.cmake").read_text(encoding="utf-8")
+    start = text.index(f"set({name}\n") + len(f"set({name}\n")
+    return text[start:text.index(")", start)].split()
+
+
+# The closed graph of the standard ESP-IDF 6.0.2 RTC probe configure (its project_description.json):
+# 136 SDK members at IDF components/<name> and 27 repository, generated or managed members.
+STANDARD_SDK_COMPONENTS = _cmake_list("jpeg_display_probe_sdk_components")
+STANDARD_PROJECT_DIRS = dict(item.split("=", 1) for item in _cmake_list("jpeg_display_probe_project_components"))
+STANDARD_COMPONENTS = sorted(STANDARD_SDK_COMPONENTS + list(STANDARD_PROJECT_DIRS))
+
+
 class CMakeContextTests(unittest.TestCase):
     """Run the unmodified cmake/screen_jpeg_allocator.cmake in script mode with the resolved build
     properties a real project() would publish, and read the audit command it would execute."""
 
-    BASE_COMPONENTS = list(PROBE_COMPONENT_DIRS) + ["freertos", "esp_lcd", "espressif__esp_lvgl_port"]
+    BASE_COMPONENTS = STANDARD_COMPONENTS
     PROBE = "ci_rtc_display_probe"
     BOARD = "rymcu_esp32s3_devkitc_1"
     RECIPE = "jpeg_alloc,ui,rtc"
@@ -688,16 +794,24 @@ class CMakeContextTests(unittest.TestCase):
         if self.cmake is None:
             self.skipTest("cmake is required to run the JPEG audit context derivation")
 
+    IDF = TEST_OUTPUT / "esp-idf-6.0.2"
+
+    def standard_dirs(self, root):
+        dirs = {name: f"{self.IDF.as_posix()}/components/{name}" for name in STANDARD_SDK_COMPONENTS}
+        dirs.update({name: f"{root.as_posix()}/{relative}" for name, relative in STANDARD_PROJECT_DIRS.items()})
+        return dirs
+
     def configure(self, project, *, product_json="", product="", features="", components=None,
                   aliases=None, product_dir=None, board="rymcu_bigsmart", component_root=None,
-                  component_dirs=None):
+                  component_dirs=None, idf_path=None):
         script = Path(tempfile.mkdtemp(dir=TEST_OUTPUT)) / "run.cmake"
         script.write_text(CMAKE_STUBS, encoding="utf-8")
         if product_dir is None:
             product_dir = Path(product_json).parent.as_posix() if product_json else ""
-        root = (component_root or project).as_posix()
-        dirs = component_dirs if component_dirs is not None else {
-            name: f"{root}/{relative}" for name, relative in PROBE_COMPONENT_DIRS.items()}
+        dirs = component_dirs if component_dirs is not None else self.standard_dirs(component_root or project)
+        components = self.BASE_COMPONENTS if components is None else components
+        if aliases is None:
+            aliases = [f"idf::{name}" for name in components]
         values = {
             "PROJECT_DIR": project.as_posix(), "CMAKE_BINARY_DIR": (project / "build").as_posix(),
             "JPEG_TEST_SCRIPT": (REPO / "cmake/screen_jpeg_allocator.cmake").as_posix(),
@@ -705,8 +819,9 @@ class CMakeContextTests(unittest.TestCase):
             "JPEG_TEST_SDKCONFIG": (project / "sdkconfig").as_posix(),
             "JPEG_TEST_RODAKOS_PRODUCT_JSON": product_json, "JPEG_TEST_RODAKOS_PRODUCT": product,
             "JPEG_TEST_RODAKOS_FEATURES_CSV": features,
-            "JPEG_TEST_BUILD_COMPONENTS": ";".join(self.BASE_COMPONENTS if components is None else components),
-            "JPEG_TEST_BUILD_COMPONENT_ALIASES": ";".join(aliases or []),
+            "JPEG_TEST_BUILD_COMPONENTS": ";".join(components),
+            "JPEG_TEST_BUILD_COMPONENT_ALIASES": ";".join(aliases),
+            "JPEG_TEST_IDF_PATH": (self.IDF.as_posix() if idf_path is None else idf_path),
             "JPEG_TEST_RODAKOS_PRODUCT_DIR": product_dir,
             "JPEG_TEST_RODAKOS_BOARD": board,
             "JPEG_TEST_COMPONENT_DIRS": ";".join(f"{key}={value}" for key, value in dirs.items()),
@@ -788,7 +903,7 @@ class CMakeContextTests(unittest.TestCase):
             cases[f"graph-{component}"] = (dict(components=self.BASE_COMPONENTS + [component]), component)
         for alias in ("idf::rodakos_camera", "idf::rodakos_apps", "idf::espressif__esp_video",
                       "espressif::esp_cam_sensor"):
-            cases[f"alias-{alias}"] = (dict(aliases=[alias]), alias)
+            cases[f"alias-{alias}"] = (dict(aliases=[f"idf::{c}" for c in self.BASE_COMPONENTS] + [alias]), alias)
         for name, (change, reason) in cases.items():
             with self.subTest(case=name):
                 self.assertRefused(*self.configure(REPO, **self.probe_args(**change)), reason)
@@ -798,13 +913,66 @@ class CMakeContextTests(unittest.TestCase):
             elsewhere = Path(directory)
             for component in ("rodakos_ui", "rodakos_rtc", "rodakos_jpeg_alloc", "espressif__esp_new_jpeg"):
                 with self.subTest(component=component):
-                    dirs = {name: (REPO / relative).as_posix() for name, relative in PROBE_COMPONENT_DIRS.items()}
+                    dirs = self.standard_dirs(REPO)
                     dirs[component] = (elsewhere / component).as_posix()
                     self.assertRefused(*self.configure(REPO, **self.probe_args(component_dirs=dirs)), component)
             with self.subTest(component="unresolved"):
-                dirs = {name: (REPO / relative).as_posix() for name, relative in PROBE_COMPONENT_DIRS.items()}
+                dirs = self.standard_dirs(REPO)
                 del dirs["rodakos_rtc"]
                 self.assertRefused(*self.configure(REPO, **self.probe_args(component_dirs=dirs)), "rodakos_rtc")
+
+    def test_probe_graph_is_closed_over_reviewed_members_and_sources(self):
+        self.assertEqual((len(STANDARD_SDK_COMPONENTS), len(STANDARD_PROJECT_DIRS)), (136, 27))
+        self.assertFalse(set(STANDARD_SDK_COMPONENTS) & set(STANDARD_PROJECT_DIRS))
+        for name, relative in PROBE_COMPONENT_DIRS.items():
+            self.assertEqual(STANDARD_PROJECT_DIRS[name], relative)
+        with tempfile.TemporaryDirectory(dir=TEST_OUTPUT) as directory:
+            elsewhere = Path(directory)
+            unlisted = {
+                "external-library": ("unreviewed_ci_component", (elsewhere / "unreviewed_ci_component").as_posix()),
+                "repo-release-diag": ("rodakos_release_diag", (REPO / "rodakos_modules/rodakos_release_diag").as_posix()),
+                "repo-board-member": ("esp_lcd_touch_ft5x06", (
+                    REPO / "components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart/components/x").as_posix()),
+                "sdk-unlisted": ("esp_driver_usb_host", f"{self.IDF.as_posix()}/components/esp_driver_usb_host"),
+            }
+            for case, (name, path) in unlisted.items():
+                with self.subTest(case=case):
+                    dirs = dict(self.standard_dirs(REPO), **{name: path})
+                    self.assertRefused(*self.configure(REPO, **self.probe_args(
+                        components=self.BASE_COMPONENTS + [name], component_dirs=dirs)),
+                        f"unreviewed component '{name}'")
+            misplaced = {
+                "repo-json-external": ("json", (elsewhere / "json").as_posix()),
+                "generated-elsewhere": ("gen_bmgr_codes", (elsewhere / "gen_bmgr_codes").as_posix()),
+                "managed-in-repo-components": ("espressif__mqtt", (REPO / "components/espressif__mqtt").as_posix()),
+                "pca9557-other-board": ("esp_io_expander_pca9557", (
+                    REPO / "components/rodakos_hal_boards/boards/rymcu/rymcu_esp32s3_devkitc_1/components/"
+                    "esp_io_expander_pca9557").as_posix()),
+                "sdk-in-repo": ("freertos", (REPO / "components/freertos").as_posix()),
+                "sdk-other-idf": ("esp_lcd", (elsewhere / "esp-idf/components/esp_lcd").as_posix()),
+                "sdk-nested": ("lwip", f"{self.IDF.as_posix()}/components/bt/lwip"),
+                "project-under-sdk": ("rodakos_core", f"{self.IDF.as_posix()}/components/rodakos_core"),
+                "unresolved-sdk": ("heap", ""),
+            }
+            for case, (name, path) in misplaced.items():
+                with self.subTest(case=case):
+                    dirs = dict(self.standard_dirs(REPO), **{name: path})
+                    self.assertRefused(*self.configure(REPO, **self.probe_args(component_dirs=dirs)),
+                                       f"component '{name}' resolves to")
+            for case, change, reason in (
+                    ("no-idf-path", dict(idf_path=""), "IDF_PATH"),
+                    ("duplicate-member", dict(components=self.BASE_COMPONENTS + ["freertos"]), "duplicates"),
+                    ("alias-short", dict(aliases=[f"idf::{c}" for c in self.BASE_COMPONENTS[1:]]), "pair"),
+                    ("alias-foreign", dict(aliases=[f"idf::{c}" for c in self.BASE_COMPONENTS[1:]] +
+                                           ["idf::unreviewed_ci_component"]), "names no resolved"),
+                    ("alias-prefix", dict(aliases=[f"other::{c}" for c in self.BASE_COMPONENTS]), "names no resolved")):
+                with self.subTest(case=case):
+                    self.assertRefused(*self.configure(REPO, **self.probe_args(**change)), reason)
+
+    def test_closed_graph_applies_only_to_the_probe(self):
+        components = self.BASE_COMPONENTS + ["unreviewed_ci_component", "rodakos_camera", "rodakos_apps"]
+        self.assertFullContext(*self.configure(REPO, features="storage,usb_msc,jpeg_alloc,ui,audio,voice,camera,rtc,apps",
+                                               components=components, component_dirs={}, idf_path=""))
 
     def test_probe_identity_without_manifest_is_refused_not_downgraded(self):
         for name, change in {"name-only": dict(product_json="", product_dir=""),
