@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import shlex
+import struct
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -415,6 +417,30 @@ SAMPLE_SYMBOLS = {
           for suffix in ("", "_inner", "_align", "_align_inner"))),
 }
 SDK_SAMPLE = ("freertos", "fatfs", "esp_driver_jpeg", "esp_hal_jpeg", "mbedtls", "esp_psram")
+PARTITION_TYPES = {"app": 0, "data": 1}
+PARTITION_SUBTYPES = {"nvs": 0x02, "ota": 0x00, "phy": 0x01, "coredump": 0x03, "ota_0": 0x10, "ota_1": 0x11}
+
+
+def partition_rows_from_csv():
+    rows = []
+    for line in (firmware_ci.ROOT / "partitions_4m_ab.csv").read_text(encoding="utf-8").splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            name, kind, subtype, offset, size = [field.strip() for field in line.split(",")[:5]]
+            rows.append((name, PARTITION_TYPES[kind], PARTITION_SUBTYPES[subtype], int(offset, 16), int(size, 16)))
+    return rows
+
+
+PARTITIONS_4M = partition_rows_from_csv()
+
+
+def partition_table(rows):
+    table = b"".join(struct.pack("<HBBII16sI", 0x50AA, kind, subtype, offset, size, name.encode(), 0)
+                     for name, kind, subtype, offset, size in rows)
+    return table + b"\xff" * 32
+
+
+def app_records(rows):
+    return firmware_ci.app_partition_records(partition_table(rows))
 
 
 def trim_facts(target):
@@ -449,9 +475,13 @@ def trim_facts(target):
         "components": components, "aliases": {name: f"idf::{name}" for name in components},
         "lock_names": ["idf", "espressif/cjson", "lvgl/lvgl"], "lock_services": {}, "root_lock_services": {},
         "sdkconfig": config, "sources": sources,
-        "header_deps": ["/w/rodakos_modules/rodakos_ui/phone_ui/phone_ui.h", "/idf/components/fatfs/src/ff.h"],
+        "header_deps": [*sources, "/w/rodakos_modules/rodakos_ui/phone_ui/phone_ui.h",
+                        "/idf/components/fatfs/src/ff.h"],
+        "objects": [{"output": f"esp-idf/x/CMakeFiles/__idf_x.dir/{source}.obj", "source": source,
+                     "deps": 3, "first_dep": source} for source in sources],
+        "dep_record_count": len(sources), "dep_malformed": [],
         "symbols": {name: "T" for name in SAMPLE_SYMBOLS[target]},
-        "slots": {"ota_0": (0x20000, 0x1D0000), "ota_1": (0x1F0000, 0x1D0000)},
+        "app_partitions": app_records(PARTITIONS_4M),
         "image_bytes": 1_126_912, "elf_sha256": elf_sha, "jpeg_receipt": receipt,
     }
 
@@ -528,12 +558,83 @@ class TrimAuditTests(unittest.TestCase):
                  "/w/tests/themes_ui/fakes/phone_os/appearance_service.h",
                  "/w/rodakos_modules/rodakos_ui/rodakos_adapters/qmi8658_motion_sensor.h",
                  "/w/rodakos_modules/rodak_appearance/include/theme_package.h",
-                 "/w/rodakos_modules/rodakos_camera/phone_os/camera_service.h")
+                 "/w/rodakos_modules/rodakos_camera/phone_os/camera_service.h",
+                 # Reproduced by the independent review on real Env facts.
+                 "alias/staging/remote_input_controller.h", "alias/staging/jpeg_to_image.h",
+                 "build/generated/qmi8658_motion_sensor.cc")
         for leak in leaks:
             with self.subTest(leak=leak):
                 facts = trim_facts("env_display_node")
                 facts["header_deps"].append(leak)
                 self.assert_trim_error("env_display_node", facts, "disabled headers in compiled dependencies")
+
+    def test_every_gated_header_of_a_disabled_gate_is_reported_under_an_alias_directory(self):
+        for gate, units, headers in firmware_ci.GATED_TRANSLATION_UNITS:
+            if not set(gate) & {"apps", "appearance", "motion", "jpeg_alloc"}:
+                continue
+            for name in (*headers, *(unit.rsplit("/", 1)[-1] for unit in units)):
+                with self.subTest(gate=gate, name=name):
+                    facts = trim_facts("env_display_node")
+                    facts["header_deps"].append("/w/alias/staging/" + name.upper())
+                    self.assert_trim_error("env_display_node", facts, "disabled headers in compiled dependencies")
+
+    def test_gated_header_lists_cover_every_header_only_their_sources_include(self):
+        # Shell-only headers reached by the real mid probe's Ninja deps and absent from the Env graph.
+        shell = next(headers for gate, _, headers in firmware_ci.GATED_TRANSLATION_UNITS if gate == ("ui", "apps"))
+        for name in ("remote_input_controller.h", "phone_services.h", "phone_app.h", "phone_app_context.h",
+                     "touch_pointer_state.h", "lunar_calendar_data.inc", "voice_overlay_model.h",
+                     "button_binding_service.h", "deferred_navigation.h", "lunar_calendar.h"):
+            self.assertIn(name, shell)
+        jpeg = next(headers for gate, _, headers in firmware_ci.GATED_TRANSLATION_UNITS
+                    if gate == ("ui", "jpeg_alloc"))
+        self.assertIn("jpeg_to_image.h", jpeg)
+        for _, units, headers in firmware_ci.GATED_TRANSLATION_UNITS:
+            for unit in units:
+                stem = unit.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+                header = (firmware_ci.ROOT / unit).with_suffix(".h")
+                if header.is_file():
+                    self.assertIn(stem + ".h", headers, unit)
+
+    def test_light_ui_headers_are_not_overmatched(self):
+        facts = trim_facts("env_display_node")
+        facts["header_deps"] += ["/w/rodakos_modules/rodakos_ui/phone_ui/phone_screen.h",
+                                 "/w/rodakos_modules/rodakos_ui/phone_ui/rodakos_theme.h",
+                                 "/w/rodakos_modules/rodakos_ui/rodakos_adapters/backlight_adapter.h",
+                                 "/idf/components/esp_driver_jpeg/include/driver/jpeg_decode.h",
+                                 "/w/products/env_display_node/my_phone_shell_notes.h"]
+        firmware_ci.verify_trim_facts("env_display_node", firmware_ci.TRIM_TARGETS["env_display_node"], facts)
+
+    def test_disabled_units_are_reported_at_any_path_and_enabled_ones_only_at_their_own(self):
+        for unit in ("build/generated/qmi8658_motion_sensor.cc", "alias/PHONE_SHELL.CC",
+                     "products/x/appearance_service.cc", "alias/jpg/jpeg_to_image.c"):
+            with self.subTest(unit=unit):
+                facts = trim_facts("env_display_node")
+                facts["sources"].append(unit)
+                self.assert_trim_error("env_display_node", facts, "compiled 1 times, expected 0")
+        facts = trim_facts("ci_mid_ui_apps_probe")
+        index = facts["sources"].index("rodakos_modules/rodakos_ui/phone_os/phone_shell.cc")
+        facts["sources"][index] = "alias/phone_os/phone_shell.cc"
+        self.assert_trim_error("ci_mid_ui_apps_probe", facts, "compiled from alias/phone_os/phone_shell.cc")
+
+    def test_ninja_deps_must_cover_every_compiled_c_family_object(self):
+        cases = {
+            "ninja deps log has no dependency records": lambda f: f.update(header_deps=[], dep_record_count=0),
+            "C/C++ objects have no ninja deps record": lambda f: f["objects"][0].update(deps=0, first_dep=None),
+            "do not start at their compiled source": lambda f: f["objects"][0].update(first_dep="other.c"),
+            "ninja deps log is malformed": lambda f: f.update(dep_malformed=["x.obj lists 1 of #deps 2"]),
+            "has no C/C++ objects": lambda f: f.update(objects=[]),
+        }
+        for fragment, mutate in cases.items():
+            with self.subTest(fragment=fragment):
+                facts = trim_facts("env_display_node")
+                mutate(facts)
+                self.assert_trim_error("env_display_node", facts, fragment)
+
+    def test_assembly_objects_without_a_depfile_are_accepted(self):
+        facts = trim_facts("env_display_node")
+        facts["objects"].append({"output": "esp-idf/xtensa/CMakeFiles/__idf_xtensa.dir/xtensa_vectors.S.obj",
+                                 "source": "/idf/components/xtensa/xtensa_vectors.S", "deps": 0, "first_dep": None})
+        firmware_ci.verify_trim_facts("env_display_node", firmware_ci.TRIM_TARGETS["env_display_node"], facts)
 
     def test_elf_definitions_of_disabled_features_are_rejected(self):
         cases = (("env_display_node", "rodakos::AppearanceService::Start()"),
@@ -579,9 +680,35 @@ class TrimAuditTests(unittest.TestCase):
         facts = trim_facts("env_display_node")
         facts["image_bytes"] = firmware_ci.PARTITION_4M_OTA0_MAX_BYTES + 1
         self.assert_trim_error("env_display_node", facts, "exceeds ota_0")
+        self.assert_trim_error("env_display_node", facts, "exceeds ota_1")
+
+    def test_app_partition_set_must_be_exactly_the_approved_pair(self):
+        rows = [row for row in PARTITIONS_4M]
+        cases = {
+            "unapproved app partition ota_2": rows + [("ota_2", 0, 0x12, 0x3D0000, 0x10000)],
+            "unapproved app partition factory": rows + [("factory", 0, 0x00, 0x3D0000, 0x10000)],
+            "unapproved app partition test": rows + [("test", 0, 0x20, 0x3D0000, 0x10000)],
+            "unapproved app partition app_0x05": rows + [("odd", 0, 0x05, 0x3D0000, 0x10000)],
+            "app partition ota_0 appears 2 times": rows + [("other", 0, 0x10, 0x3D0000, 0x1D0000)],
+            "partition ota_1 is missing": [row for row in rows if row[0] != "ota_1"],
+            "partition ota_0 is missing": [row for row in rows if row[0] != "ota_0"],
+            "partition ota_0 is ota_0@0x30000": [(*row[:3], 0x30000, row[4]) if row[0] == "ota_0" else row
+                                                 for row in rows],
+            "partition ota_1 is ota_1@0x1f0000/0x1c0000": [(*row[:4], 0x1C0000) if row[0] == "ota_1" else row
+                                                           for row in rows],
+            "partition ota_1 is renamed@0x1f0000": [("renamed", *row[1:]) if row[0] == "ota_1" else row
+                                                    for row in rows],
+        }
+        for fragment, table_rows in cases.items():
+            with self.subTest(fragment=fragment):
+                facts = trim_facts("env_display_node")
+                facts["app_partitions"] = app_records(table_rows)
+                self.assert_trim_error("env_display_node", facts, fragment)
+
+    def test_non_app_partitions_keep_their_existing_handling(self):
         facts = trim_facts("env_display_node")
-        del facts["slots"]["ota_1"]
-        self.assert_trim_error("env_display_node", facts, "partition ota_1 is None")
+        facts["app_partitions"] = app_records(PARTITIONS_4M + [("extra", 1, 0x81, 0x3D0000, 0x10000)])
+        firmware_ci.verify_trim_facts("env_display_node", firmware_ci.TRIM_TARGETS["env_display_node"], facts)
 
     def test_jpeg_receipt_must_be_the_display_context_for_this_elf(self):
         for key, value in (("scope_context", "full"), ("success", False), ("elf_sha256", "0" * 64),
@@ -656,14 +783,28 @@ class TrimInputParsingTests(unittest.TestCase):
             "a.obj: #deps 2, deps mtime 1 (VALID)\n    src/a.cc\n    inc/a.h\n\nb.obj: #deps 1\n    b.c\n")
         self.assertEqual(deps, ["src/a.cc", "inc/a.h", "b.c"])
 
-    def test_partition_slots_come_from_the_binary_table(self):
-        import struct
-        table = b"".join(struct.pack("<HBBII16sI", 0x50AA, kind, subtype, offset, size, b"", 0)
-                         for kind, subtype, offset, size in ((1, 2, 0x9000, 0x6000), (0, 0x10, 0x20000, 0x1D0000),
-                                                             (0, 0x11, 0x1F0000, 0x1D0000)))
-        table += b"\xff" * 32
-        self.assertEqual(firmware_ci.app_partition_slots(table),
-                         {"ota_0": (0x20000, 0x1D0000), "ota_1": (0x1F0000, 0x1D0000)})
+    def test_ninja_dep_records_keep_objects_and_flag_inconsistent_listings(self):
+        # Header shape copied from real Ninja 1.12.1 `-t deps` output of the IDF 6.0.2 Env build.
+        text = ("esp-idf/main/CMakeFiles/__idf_main.dir/__/products/env_display_node/main/app_main.cc.obj: "
+                "#deps 2, deps mtime 8189046870539145 (STALE)\n    C:/w/products/env_display_node/main/app_main.cc\n"
+                "    C:/w/components/rodakos_cloud/phone_os/user_app.h\n\n")
+        records, malformed = firmware_ci.parse_ninja_dep_records(text)
+        self.assertEqual(list(records), ["esp-idf/main/CMakeFiles/__idf_main.dir/__/products/env_display_node/"
+                                         "main/app_main.cc.obj"])
+        self.assertEqual(malformed, [])
+        for broken in (text.replace("#deps 2", "#deps 3"), "    orphan.h\n" + text, text + text,
+                       "garbage line\n    x.h\n"):
+            with self.subTest(broken=broken[:30]):
+                self.assertTrue(firmware_ci.parse_ninja_dep_records(broken)[1])
+        self.assertEqual(firmware_ci.parse_ninja_dep_records(""), ({}, []))
+
+    def test_partition_records_keep_every_app_entry_from_the_real_csv(self):
+        records = app_records(PARTITIONS_4M)
+        self.assertEqual(records, [{"subtype": "ota_0", "label": "ota_0", "offset": 0x20000, "size": 0x1D0000},
+                                   {"subtype": "ota_1", "label": "ota_1", "offset": 0x1F0000, "size": 0x1D0000}])
+        self.assertEqual(firmware_ci.app_partition_problems(records, 1_743_664), [])
+        duplicated = app_records(PARTITIONS_4M + [("ota_0", 0, 0x10, 0x3D0000, 0x1D0000)])
+        self.assertEqual(len(duplicated), 3)
 
     def test_amend_hash_matches_generate_board_config_on_windows_line_endings(self):
         # 8f1f... is the RODAKOS_AMEND_HASH the Windows generate_board_config.ps1 pinned for Env.
@@ -689,6 +830,223 @@ class TrimInputParsingTests(unittest.TestCase):
             failure = json.loads((Path(directory) / "failure.json").read_text())
             self.assertEqual(failure["stage"], "probe x: build")
             self.assertIn("boom", failure["error"])
+
+
+class BuildEntryTests(unittest.TestCase):
+    """Drive the real build() entry in its CI order; only IDF commands and the heavy BigSmart,
+    package and headless inspectors are replaced, so stage order, the Env hybrid gate followed by
+    the trim audit, failure records and worktree hygiene all run as in Actions."""
+
+    COPIED = ("dependencies.lock", ".gitignore", "sdkconfig", "recovery/sdkconfig",
+              "products/env_display_node/product.json", "products/esp32s3_devkitc_psram_node/product.json",
+              "tests/product_compose/fixtures/mid_ui_apps_probe/product.json",
+              "tests/product_compose/fixtures/rtc_display_probe/product.json",
+              *(f"components/rodakos_hal_boards/boards/rymcu/{board}/board.json"
+                for board, _ in firmware_ci.HEADLESS_CI_BOARDS))
+
+    def setUp(self):
+        checkout = tempfile.TemporaryDirectory(prefix="firmware ci entry ")
+        self.addCleanup(checkout.cleanup)
+        tools = tempfile.TemporaryDirectory(prefix="firmware ci runner ")
+        self.addCleanup(tools.cleanup)
+        self.root = Path(checkout.name).resolve()
+        for name in self.COPIED:
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_bytes((firmware_ci.ROOT / name).read_bytes())
+        git = ["git", "-C", str(self.root), "-c", "user.name=ci", "-c", "user.email=ci@example.invalid",
+               "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"]
+        for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "fixture"]):
+            subprocess.run(git + command, check=True, stdout=subprocess.DEVNULL)
+        runner = Path(tools.name)
+        (runner / "idf").mkdir()
+        self.output = self.root / "firmware-ci-results"
+        self.commands, self.fail_when, self.env_extra = [], (lambda command: False), []
+        previous = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, previous)
+        environment = patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "IDF_PATH": str(runner / "idf"),
+                                              "RUNNER_TEMP": str(runner)})
+        for patcher in (
+                environment, patch.object(firmware_ci, "ROOT", self.root),
+                patch.object(firmware_ci, "run", self.fake_run),
+                patch.object(firmware_ci, "environment", lambda idf: {"sourceCommit": "c" * 40}),
+                patch.object(firmware_ci, "locked_components", lambda lock, download=True: None),
+                patch.object(firmware_ci, "normalize_board_paths", lambda root, expected_board=None: None),
+                patch.object(firmware_ci, "generate_board", lambda board, chip, amend=None: "none"),
+                patch.object(firmware_ci, "inspect_builds", lambda idf, output: "1.0.0"),
+                patch.object(firmware_ci, "package", self.fake_package),
+                patch.object(firmware_ci, "inspect_headless_build", lambda *args: {}),
+                patch.object(firmware_ci, "collect_trim_facts", self.fake_trim_facts),
+                patch.object(firmware_ci, "stage_a_negative_controls", lambda output: {}),
+                patch("builtins.print")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fake_package(self, output, keys, version, suffix, baseline=None):
+        return output / ("development-" + suffix), {"fileSize": 1, "checksumValue": "0" * 64}
+
+    def idf_builds(self):
+        names = []
+        for command in self.commands:
+            if command[:1] == ["idf.py"] and command[-1] in ("build", "reconfigure"):
+                names.append(Path(command[command.index("-B") + 1]).name if "-B" in command
+                             else "recovery" if "-C" in command else command[-1])
+        return names
+
+    def project(self, build_dir, config_file):
+        target = build_dir.name
+        components = trim_facts(target)["components"] if target in firmware_ci.TRIM_TARGETS else ["main"]
+        if target == "env_display_node":
+            components = [*components, *self.env_extra]
+        return {"target": "esp32s3", "build_components": components, "config_file": str(config_file),
+                "build_component_info": {name: {"alias": f"idf::{name}"} for name in components}}
+
+    def write_build(self, build_dir, config_file):
+        build_dir.mkdir(parents=True, exist_ok=True)
+        firmware_ci.write_json(build_dir / "project_description.json", self.project(build_dir, config_file))
+        config = {"CONFIG_IDF_TARGET": '"esp32s3"', "CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE": "y"}
+        if build_dir.name == "esp32s3_devkitc_psram_node":
+            config.update({"CONFIG_SPIRAM": "y", "CONFIG_SPIRAM_MODE_OCT": "y",
+                           "CONFIG_ESP_BOARD_NAME": f'"{firmware_ci.PROBE_BOARD}"',
+                           "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME": '"partitions_4m_ab.csv"'})
+        elif build_dir.name in firmware_ci.TRIM_TARGETS:
+            config.update(firmware_ci.TRIM_TARGETS[build_dir.name]["config_on"])
+        config_file.write_text("".join(f"{key}={value}\n" for key, value in config.items()), encoding="utf-8")
+        (build_dir / "CMakeCache.txt").write_text(
+            "RODAKOS_HOME_HARDWARE_TEST_POPULATION:BOOL=OFF\nRODAKOS_RELEASE_TESTS:BOOL=OFF\n"
+            "RODAK_OTA_FAULT_INJECTION_PHASE:STRING=\nRODAKOS_BOARD:STRING=fixture\n", encoding="utf-8")
+        (build_dir / "partition_table").mkdir(exist_ok=True)
+        (build_dir / "partition_table/partition-table.bin").write_bytes(partition_table(PARTITIONS_4M))
+        (build_dir / "rodakos.bin").write_bytes(b"\xe9 fixture image")
+        if build_dir.name == "ci_rtc_display_probe":
+            firmware_ci.write_json(build_dir / "screen-jpeg-preflight.json", {"success": True})
+            firmware_ci.write_json(build_dir / "screen-jpeg-linked.json", {"success": True})
+
+    def fake_run(self, *args, cwd=None, capture=False):
+        command = [str(arg) for arg in args]
+        self.commands.append(command)
+        if command[:1] == ["idf.py"] and command[-1] in ("build", "reconfigure"):
+            if "-B" in command:
+                build_dir = Path(command[command.index("-B") + 1])
+                self.write_build(build_dir, build_dir / "sdkconfig")
+            elif "-C" in command:
+                self.write_build(self.root / "recovery/build", self.root / "recovery/sdkconfig")
+            else:
+                self.write_build(self.root / "build", self.root / "sdkconfig")
+        if self.fail_when(command):
+            raise subprocess.CalledProcessError(2, command)
+        return "" if capture else None
+
+    def fake_trim_facts(self, build_dir, target, spec, *, iso_lock, root_lock):
+        facts = trim_facts(target)
+        project = json.loads((Path(build_dir) / "project_description.json").read_text(encoding="utf-8"))
+        extra = [name for name in project["build_components"] if name not in facts["components"]]
+        facts["components"] += extra
+        facts["aliases"].update({name: f"idf::{name}" for name in extra})
+        facts.update(symbols_text="", empty_component_entries=0, image_sha256="0" * 64)
+        return facts
+
+    def build(self):
+        firmware_ci.build()
+
+    def test_success_keeps_the_serial_target_order_hygiene_and_result(self):
+        self.env_extra = ["fatfs", "esp_driver_jpeg", "vendor__tinyusb_transport_metrics"]
+        self.build()
+        self.assertEqual(self.idf_builds(), ["reconfigure", "build", "recovery", *(b for b, _ in
+                         firmware_ci.HEADLESS_CI_BOARDS), "esp32s3_devkitc_psram_node", "env_display_node",
+                         "ci_mid_ui_apps_probe", "ci_rtc_display_probe"])
+        result = json.loads((self.output / "result.json").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(result["trimmedTargets"]), sorted(firmware_ci.TRIM_TARGETS))
+        self.assertEqual(len(result["negativeControls"]["crossRecipe"]), 6)
+        hygiene = json.loads((self.output / "worktree-hygiene.json").read_text(encoding="utf-8"))
+        self.assertEqual(hygiene["unexpected"], [])
+        self.assertFalse((self.output / "failure-evidence.json").exists())
+        self.assertFalse((self.output / "failure.json").exists())
+
+    def test_env_entry_chain_uses_exact_component_names(self):
+        self.env_extra = ["espressif__tinyusb"]
+        with self.assertRaisesRegex(RuntimeError, r"pulled forbidden .*espressif__tinyusb"):
+            self.build()
+        failure = json.loads((self.output / "failure.json").read_text(encoding="utf-8"))
+        self.assertEqual(failure["stage"], "hybrid env_display_node: audit")
+        self.assertNotIn("ci_mid_ui_apps_probe", self.idf_builds())
+
+    def assert_failure(self, fail_when, stage, target, evidence):
+        self.fail_when = fail_when
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            self.build()
+        self.assertEqual(caught.exception.returncode, 2)
+        failure = json.loads((self.output / "failure.json").read_text(encoding="utf-8"))
+        self.assertEqual(failure["stage"], stage)
+        self.assertIn("CalledProcessError", failure["error"])
+        report = json.loads((self.output / "failure-evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual((report["stage"], report["target"]), (stage, target))
+        self.assertEqual(report["worktreeHygiene"], "clean")
+        self.assertEqual(report["evidenceErrors"], [])
+        self.assertEqual(sorted(report["targetEvidence"]), sorted(evidence))
+        for name in evidence:
+            self.assertTrue((self.output / name).is_file(), name)
+        self.assertTrue((self.output / "worktree-hygiene.json").is_file())
+        for path in self.output.rglob("*"):
+            self.assertNotIn(path.suffix, (".bin", ".pem", ".key"), path)
+            if path.is_file():
+                self.assertNotIn(b"PRIVATE KEY", path.read_bytes(), path)
+        return report
+
+    def test_early_bigsmart_reconfigure_failure_keeps_its_stage_target_and_hygiene(self):
+        report = self.assert_failure(lambda c: c[-1] == "reconfigure", "BigSmart: reconfigure", "build",
+                                     ["failed-build-project_description.json", "failed-build-sdkconfig.txt"])
+        self.assertEqual(report["cache"]["RODAKOS_RELEASE_TESTS"], "OFF")
+
+    def test_bigsmart_build_and_recovery_failures_are_recorded(self):
+        self.assert_failure(lambda c: c == ["idf.py", "build"], "BigSmart: build", "build",
+                            ["failed-build-project_description.json", "failed-build-sdkconfig.txt"])
+
+    def test_recovery_failure_is_recorded(self):
+        self.assert_failure(lambda c: "-C" in c, "Recovery: build", "recovery-build",
+                            ["failed-recovery-build-project_description.json",
+                             "failed-recovery-build-sdkconfig.txt"])
+
+    def test_board_manager_failure_names_the_target_without_a_build_directory(self):
+        board = firmware_ci.HEADLESS_CI_BOARDS[0][0]
+        self.assert_failure(lambda c: c[:2] == ["idf.py", "bmgr"] and board in c,
+                            f"headless {board}: Board Manager", None, [])
+
+    def test_probe_post_build_failure_exports_that_probe_diagnostics(self):
+        probe = "ci_rtc_display_probe"
+        label = f"build-{probe}"
+        self.assert_failure(lambda c: c[:1] == ["idf.py"] and "-B" in c and Path(c[c.index("-B") + 1]).name == probe,
+                            f"probe {probe}: build", label,
+                            [f"failed-{label}-project_description.json", f"failed-{label}-sdkconfig.txt",
+                             f"failed-{label}-screen-jpeg-preflight.json",
+                             f"failed-{label}-screen-jpeg-linked.json"])
+        self.assertNotIn("ci_rtc_display_probe-trim-audit.json", os.listdir(self.output))
+
+    def test_probe_compile_failure_before_any_receipt_exports_what_exists(self):
+        probe = "ci_mid_ui_apps_probe"
+        label = f"build-{probe}"
+        self.assert_failure(lambda c: c[:1] == ["idf.py"] and "-B" in c and Path(c[c.index("-B") + 1]).name == probe,
+                            f"probe {probe}: build", label,
+                            [f"failed-{label}-project_description.json", f"failed-{label}-sdkconfig.txt"])
+
+    def test_evidence_problems_never_replace_the_original_failure(self):
+        self.fail_when = lambda c: c[-1] == "reconfigure"
+        with patch.object(firmware_ci, "worktree_hygiene", side_effect=OSError("git missing")), \
+                patch.object(firmware_ci.shutil, "copyfile", side_effect=PermissionError("denied")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.build()
+        report = json.loads((self.output / "failure-evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["worktreeHygiene"], "OSError: git missing")
+        self.assertTrue(report["evidenceErrors"])
+        self.assertEqual(json.loads((self.output / "failure.json").read_text())["stage"], "BigSmart: reconfigure")
+
+    def test_stale_checkout_fails_in_a_named_stage(self):
+        (self.root / "build").mkdir()
+        with self.assertRaisesRegex(RuntimeError, "Fresh build required"):
+            self.build()
+        report = json.loads((self.output / "failure-evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["stage"], "fresh checkout")
+        self.assertEqual(report["worktreeHygiene"], "clean")
 
 
 class D2FixtureCompatibilityTests(unittest.TestCase):
