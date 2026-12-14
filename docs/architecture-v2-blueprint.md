@@ -29,7 +29,7 @@ Because of steps 1–3, placing optional heavy modules inside auto-discovered `c
 
 | Stage | Timing | Source of Truth | Responsibility |
 | --- | --- | --- | --- |
-| **Stage A: Module & Dependency Selection** | Before `project()` | `board.json` + `products/<product>/product.json` | Adds only required module paths from `rodakos_modules/` to `EXTRA_COMPONENT_DIRS`; sets `idf_build_set_property(RODAKOS_FEATURES ...)` for conditional `REQUIRES`; isolates per-product `build/<product>/`, `SDKCONFIG`, and `DEPENDENCIES_LOCK`. |
+| **Stage A: Module & Dependency Selection** | Before `project()` | `board.json` + `products/<product>/product.json` | Adds only required module paths from `rodakos_modules/` to `EXTRA_COMPONENT_DIRS`; sets `idf_build_set_property(RODAKOS_FEATURES_CSV ...)` for conditional `REQUIRES`; isolates per-product `build/<product>/`, `SDKCONFIG`, and `DEPENDENCIES_LOCK`. |
 | **Stage B: Intra-Module Drivers & Policy** | During Kconfig & `add_subdirectory()` | Layered `SDKCONFIG_DEFAULTS` + Kconfig | Enables/disables leaf drivers (`DRIVER_AHT20`, `DRIVER_SHT3X`, `DRIVER_RELAY`), selects `choice` policies (`OTA_DIRECT_AB` vs `OTA_SD_RECOVERY`, `CONSOLE_UART` vs `DUAL_UART_USB_JTAG`), and tunes parameters (telemetry period, route capacities). |
 
 A post-`project()` CMake assertion verifies that `product.json` features, the resolved component closure, and Kconfig values agree; any mismatch fails fast with `FATAL_ERROR`.
@@ -41,6 +41,8 @@ A post-`project()` CMake assertion verifies that `product.json` features, the re
 **Boundary rule**: *One optional heavy external dependency defines one component boundary.*
 
 Optional modules (along with existing `esp_peer`, `quirc`, `rodak_appearance`, and `rodakos_fonts`) live under **`rodakos_modules/`** outside the auto-discovered `components/` directory. Only `rodak_ota_state` (shared with `recovery/`), `rodakos_hal_boards`, `esp_board_manager`, and the two mandatory core components remain in the always-discovered path.
+
+The graph below shows the full BigSmart recipe. In other recipes, the module edges come from the Stage A features (see [§7](#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b)): `rodakos_ui` requires `rodak_appearance` only with `appearance` and `rodakos_jpeg_alloc` only with `jpeg_alloc`; `rodakos_rtc` requires `rodakos_camera` only with `camera` (camera peer) and `rodakos_ui` only with `ui` + `jpeg_alloc` (display peer).
 
 ```mermaid
 flowchart TD
@@ -72,7 +74,7 @@ flowchart TD
   PROD --> APPS & IOT & CLOUD & BASE
   APPS --> UI & CLOUD
   VOICE --> AUDIO & CLOUD
-  RTC --> CAM & CLOUD
+  RTC --> CAM & UI & CLOUD
   UI --> JPEG & BASE
   CAM --> JPEG & BASE
   AUDIO --> CLOUD & BASE
@@ -92,11 +94,11 @@ flowchart TD
 | `rodakos_iot_kit` | Optional Module | `rodakos_modules/` | `ThingCapability`, `SensorHubService`, `ActuatorHub`, AHT20/SHT3x/Relay drivers, `HeadlessStatusLed` | `esp_driver_i2c`, `esp_driver_gpio`, `esp_driver_ledc` |
 | `rodakos_storage` | Optional Module | `rodakos_modules/` | `file_*`, SD-staging `OtaStagingBackend`, `WebFileSystemService` | `fatfs`, `sdmmc`, `esp_http_server` |
 | `rodakos_usb_msc` | Optional Module | `rodakos_modules/` | `usb_msc_mode` early-boot gate | `esp_tinyusb` |
-| `rodakos_ui` | Optional Module | `rodakos_modules/` | `phone_ui/*`, `phone_shell`, `phone_navigation`, `input_router`, `display_service`, `appearance_service`, `backlight_adapter`, `PhoneServices`, `lvgl_psram_alloc` | `lvgl`, `esp_lvgl_port`, `gt911`, `rodak_appearance`, `rodakos_fonts` |
+| `rodakos_ui` | Optional Module | `rodakos_modules/` | Always: `phone_ui/*` base widgets, `backlight_adapter`, `PhoneServices`, `lvgl_psram_alloc`. By Stage A feature: `phone_shell`, `phone_navigation`, `input_router` (`apps`); `display_service` (`jpeg_alloc`); `appearance_service` (`appearance`); QMI8658 `motion_service` (`motion`) | `lvgl`, `esp_lvgl_port`, `gt911`, `rodakos_fonts`; `rodak_appearance` only with `appearance` |
 | `rodakos_audio` | Optional Module | `rodakos_modules/` | Codec input/output, `audio_*`, `music_player`, `recording`, volume shadow contributor | `esp_codec_dev`, `esp-libhelix-mp3` |
 | `rodakos_voice` | Optional Module | `rodakos_modules/` | `voice_*`, `realtime_voice_*`, voice-identity shadow contributor, `srmodels.bin` packing, `--defsym=_ctype_` | `esp-sr`, `esp-opus`, `esp-opus-encoder`, `esp_websocket_client` |
 | `rodakos_camera` | Optional Module | `rodakos_modules/` | `camera_*`, `setup_qr_*`, `quirc` (moved from `components/`) | `esp_video`, `esp_sccb_intf`, `usb_host_uvc`, `quirc` |
-| `rodakos_rtc` | Optional Module | `rodakos_modules/` | `webrtc_*`, `mqtt_stream_handler`, `stream_lease`, `esp_peer` (moved from `components/`); optional screen-share via `RODAKOS_FEATURES` | `esp_peer`, `esp_libsrtp` |
+| `rodakos_rtc` | Optional Module | `rodakos_modules/` | `webrtc_*`, `mqtt_stream_handler`, `stream_lease`, `esp_peer` (moved from `components/`); camera peer (`camera`) and display peer (`ui` + `jpeg_alloc`) selected from `RODAKOS_FEATURES_CSV` | `esp_peer`, `esp_libsrtp` |
 | `rodakos_apps` | Optional Module | `rodakos_modules/` | Built-in `PhoneApp` implementations, conditionally enabled by product features | Depends on `rodakos_ui` + enabled feature modules |
 | `rodakos_jpeg_alloc` | Linker Shim | `rodakos_modules/` | `screen_jpeg_allocation.cc`, `--wrap=jpeg_calloc*` (`WHOLE_ARCHIVE`) | Owns `esp_new_jpeg` pin (shared by `ui`, `camera`, `display`) |
 | `rodakos_release_diag` | Test-Only Module | `rodakos_modules/` | `release_test_wiring`, `lvgl_alloc_failure` (`--wrap=heap_caps_*_default`), `voice_feed_progress.lf` | Included only when `RODAKOS_RELEASE_TESTS=ON` |
@@ -213,20 +215,26 @@ The following items are tracked with real build/hardware measurements rather tha
 
 ## 7. V2.1 Feature Recipe Rules (Stage A) & Resolved Configuration Rules (Stage B)
 
-V2.1 makes the two stages fail closed. Each rule below is in the root `CMakeLists.txt` (configure time, before `project()`), in `tools/generate_product_compose.py` (product manifests) or in the post-`project()` assertion. Verification is software and static build only (ESP-IDF 6.0.2). Nothing in this section is hardware-verified.
+V2.1 makes the two stages fail closed. Each rule below is in the root `CMakeLists.txt` (before `project()`), in `tools/generate_product_compose.py` (product manifests; `main/CMakeLists.txt` runs it during `project()` and stops with `FATAL_ERROR` when it exits non-zero) or in the post-`project()` assertion. All three reject a recipe in the CMake configure stage, before any source is compiled. Verification is software and static build only (ESP-IDF 6.0.2). Nothing in this section is hardware-verified.
 
 ### 7.1 Stage A Features And Prerequisites
 
-Stage A has 12 feature names, in this canonical order: `iot_kit`, `storage`, `usb_msc`, `jpeg_alloc`, `ui`, `appearance`, `motion`, `audio`, `voice`, `camera`, `rtc`, `apps`. `appearance` (`rodak_appearance`) and `motion` (QMI8658 sources inside `rodakos_ui`) are now separate from `ui`. Only the default BigSmart `board.json` recipe keeps the earlier full meaning of `ui`: the root `CMakeLists.txt` expands exactly that recipe to include `appearance` and `motion`. Every other board, product and explicit `RODAKOS_FEATURES` list is used exactly as written. A product's explicit `RODAKOS_FEATURES` may only repeat its `product.json` `features`. Any other set is a configure error.
+Stage A has 12 feature names, in this canonical order: `iot_kit`, `storage`, `usb_msc`, `jpeg_alloc`, `ui`, `appearance`, `motion`, `audio`, `voice`, `camera`, `rtc`, `apps`. `appearance` (`rodak_appearance`) and `motion` (QMI8658 sources inside `rodakos_ui`) are now separate from `ui`. Only the default BigSmart `board.json` recipe keeps the earlier full meaning of `ui`: the root `CMakeLists.txt` expands exactly that recipe to include `appearance` and `motion`. Every other board, product and explicit `-DRODAKOS_FEATURES` list is used exactly as written; the root file then publishes the list to components as the `RODAKOS_FEATURES_CSV` build property. A product's explicit `-DRODAKOS_FEATURES` may only repeat its `product.json` `features`. Any other set is a configure error.
 
-| Rule | Enforced by | Configure-time result |
-| --- | --- | --- |
-| Feature name not in the 12 above | Root `CMakeLists.txt`, product generator | `Unknown RodakOS Stage A feature` |
-| `appearance`, `motion` or `apps` without `ui` | Root `CMakeLists.txt`, product generator | `feature '<x>' requires 'ui'` |
-| `ui` + `rtc` without `jpeg_alloc` (display peer) | Root `CMakeLists.txt`, product generator | `select the display peer, which requires 'jpeg_alloc'` |
-| `rtc` without `camera` and without `ui` | Root `CMakeLists.txt`, product generator | `feature 'rtc' has no transport` |
-| `usb_msc` without `storage`; `voice` without `audio`; `camera` without `audio` + `jpeg_alloc` | Product generator (`FEATURE_PREREQUISITES`) | Manifest rejected before CMake |
-| Product capability needs a feature it does not select (`status_led` / `temp_humidity_sensor` / `relay_actuator` need `iot_kit`; `compact_display` needs `ui`) | Product generator | Manifest rejected |
+The root `CMakeLists.txt` gate applies to every board, product and explicit list. The quoted text is the root CMake diagnostic:
+
+| Rule | Root CMake diagnostic (configure stage) |
+| --- | --- |
+| Feature name not in the 12 above | `Unknown RodakOS Stage A feature '<x>'` |
+| `appearance`, `motion` or `apps` without `ui` | `RodakOS Stage A feature '<x>' requires 'ui'` |
+| `ui` + `rtc` without `jpeg_alloc` (display peer) | `RodakOS Stage A features 'ui' and 'rtc' select the display peer, which requires 'jpeg_alloc'` |
+| `rtc` without `camera` and without `ui` | `RodakOS Stage A feature 'rtc' has no transport: ...` |
+
+For product manifests, `tools/generate_product_compose.py` also rejects the recipe in the configure stage, with its own messages:
+
+- Unknown names (`unknown Stage A features [...]`), duplicate entries (`duplicate entries in 'features'`) and an empty list.
+- A missing prerequisite, reported as `Stage A feature '<x>' requires [<missing>]`, from `FEATURE_PREREQUISITES`: `usb_msc` -> `storage`, `appearance`/`motion`/`apps` -> `ui`, `voice` -> `audio`, `camera` -> `audio` + `jpeg_alloc`. It repeats the two `rtc` transport rules.
+- A claimed capability whose feature is not selected (`capability '<c>' requires Stage A feature '<f>'`): `status_led`, `temp_humidity_sensor` and `relay_actuator` need `iot_kit`; `compact_display` needs `ui`.
 
 The six negative controls below ran against real ESP-IDF 6.0.2 CMake at `da745f21`. All six exited with status 2 and the expected root gate message: `apps_without_ui` (`apps`), `appearance_without_ui` (`iot_kit,appearance`), `motion_without_ui` (`iot_kit,motion`), `rtc_display_without_jpeg` (`ui,rtc`), `rtc_without_transport` (`jpeg_alloc,rtc`) and `unknown_feature` (`ui,display`).
 
@@ -259,4 +267,4 @@ At `da745f21`, all C-family objects are `VALID` (each object is tied to its own 
 
 ### 7.4 Recorded SDK Boundary (Not Fixed)
 
-With the locked `esp_lvgl_port 2.8.0~1`, if the second display DMA buffer allocation fails, the first buffer (5,760 B) can remain allocated. This boundary is in the existing SDK. V2.1 records it and does not fix it. The device check is in the roadmap's open work.
+With the locked `esp_lvgl_port 2.8.0~1`, if the second display DMA buffer allocation fails, the first buffer can remain allocated. Its size depends on the display configuration. For the `env_display_node` compact display recipe reviewed at Gate 3 (240 pixels × 12 rows × RGB565, two internal DMA buffers, 11,520 B together), that is one 5,760 B buffer. This boundary is in the existing SDK. V2.1 records it and does not fix it. The device check is in the roadmap's open work.

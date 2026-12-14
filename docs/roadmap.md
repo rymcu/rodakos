@@ -253,19 +253,21 @@ acceptance was done.
 
 Static builds at candidate `da745f21` (ESP-IDF 6.0.2). The deltas compare with the original
 baseline `394cd489`. Every production image has the same size as at D2 `4aef2cc4` (delta 0 B). Remaining space = slot capacity − image size. All 4 MiB targets use the same value
-for `ota_0` and `ota_1`.
+for `ota_0` and `ota_1`. "Named components" counts the non-empty entries of `build_components`
+in `project_description.json`. Each production list also has one empty entry, so its raw list
+length is one higher (187/66/152/151/156/160/156 in table order).
 
-| Target | Image (B) | Δ vs `394cd489` | Slot (capacity B) | Remaining (B) | Internal SRAM `394cd489` -> `da745f21` | `.dram0.data` / `.dram0.bss` (B) | Build components |
+| Target | Image (B) | Δ vs `394cd489` | Slot (capacity B) | Remaining (B) | Internal SRAM `394cd489` -> `da745f21` | `.dram0.data` / `.dram0.bss` (B) | Named components |
 | --- | ---: | ---: | --- | ---: | --- | --- | ---: |
-| `rymcu_bigsmart` | 7,631,504 | −1,152 | `ota_0` (13,959,168) | 6,327,664 | DIRAM 170,181 -> 170,165; IRAM 16,384 | 46,406 / 17,800 -> 17,784 | 187 |
-| Recovery | 338,864 | 0 | `factory` (2,621,440) | 2,282,576 | DIRAM 45,888; IRAM 16,384 (no change) | 12,601 / 2,944 | 66 |
-| `rymcu_esp32_devkitc` | 1,486,048 | −11,392 | `ota_0`/`ota_1` (1,900,544) | 414,496 | IRAM 69,587 (no change); DRAM 61,271 -> 61,263 | 36,495 / 24,776 -> 24,768 | 152 |
-| `rymcu_esp32c3_devkitm_1` | 1,622,336 | −12,928 | `ota_0`/`ota_1` (1,900,544) | 278,208 | DRAM 118,314 -> 118,306 | 32,236 / 24,800 -> 24,792 | 151 |
-| `rymcu_esp32s3_devkitc_1` | 1,498,816 | −11,248 | `ota_0`/`ota_1` (1,900,544) | 401,728 | DIRAM 119,345; IRAM 16,384 (no change) | 39,730 / 23,176 | 156 |
-| `env_display_node` | 1,743,664 | −7,088 | `ota_0`/`ota_1` (1,900,544) | 156,880 | DIRAM 120,764 -> 120,748; IRAM 16,384 | 39,953 / 24,008 -> 23,992 | 160 |
-| `esp32s3_devkitc_psram_node` | 1,509,920 | −11,184 | `ota_0`/`ota_1` (1,900,544) | 390,624 | DIRAM 127,465 -> 127,449; IRAM 16,384 | 40,882 / 23,416 -> 23,400 | 156 |
-| `ci_mid_ui_apps_probe` (CI only) | 1,126,912 | — | `ota_0`/`ota_1` (1,900,544) | 773,632 | — | — | — |
-| `ci_rtc_display_probe` (CI only) | 313,072 | — | `ota_0`/`ota_1` (1,900,544) | 1,587,472 | — | — | — |
+| `rymcu_bigsmart` | 7,631,504 | −1,152 | `ota_0` (13,959,168) | 6,327,664 | DIRAM 170,181 -> 170,165; IRAM 16,384 | 46,406 / 17,800 -> 17,784 | 186 |
+| Recovery | 338,864 | 0 | `factory` (2,621,440) | 2,282,576 | DIRAM 45,888; IRAM 16,384 (no change) | 12,601 / 2,944 | 65 |
+| `rymcu_esp32_devkitc` | 1,486,048 | −11,392 | `ota_0`/`ota_1` (1,900,544) | 414,496 | IRAM 69,587 (no change); DRAM 61,271 -> 61,263 | 36,495 / 24,776 -> 24,768 | 151 |
+| `rymcu_esp32c3_devkitm_1` | 1,622,336 | −12,928 | `ota_0`/`ota_1` (1,900,544) | 278,208 | DRAM 118,314 -> 118,306 | 32,236 / 24,800 -> 24,792 | 150 |
+| `rymcu_esp32s3_devkitc_1` | 1,498,816 | −11,248 | `ota_0`/`ota_1` (1,900,544) | 401,728 | DIRAM 119,345; IRAM 16,384 (no change) | 39,730 / 23,176 | 155 |
+| `env_display_node` | 1,743,664 | −7,088 | `ota_0`/`ota_1` (1,900,544) | 156,880 | DIRAM 120,764 -> 120,748; IRAM 16,384 | 39,953 / 24,008 -> 23,992 | 159 |
+| `esp32s3_devkitc_psram_node` | 1,509,920 | −11,184 | `ota_0`/`ota_1` (1,900,544) | 390,624 | DIRAM 127,465 -> 127,449; IRAM 16,384 | 40,882 / 23,416 -> 23,400 | 155 |
+| `ci_mid_ui_apps_probe` (CI only) | 1,126,912 | — | `ota_0`/`ota_1` (1,900,544) | 773,632 | — | — | 159 |
+| `ci_rtc_display_probe` (CI only) | 313,072 | — | `ota_0`/`ota_1` (1,900,544) | 1,587,472 | — | — | 163 |
 
 - **BigSmart**: no component was added or removed compared with the baseline. The built-in app
   set and the 11-step boot order did not change. `screen-jpeg-linked.json` (scope `full`,
@@ -274,13 +276,16 @@ for `ota_0` and `ota_1`.
 - **`env_display_node`**: compared with the baseline, `rodak_appearance` is removed. The build
   no longer compiles `appearance_service.cc`, `phone_shell.cc` or `qmi8658_motion_sensor.cc`.
   No other target added or removed a component.
-- **D3 CI trimming audit** on the real build graph, compiled sources and ELF: all C-family
-  objects are `VALID` (1,515 for `env_display_node`, 1,542 for `ci_mid_ui_apps_probe` and 1,533
-  for `ci_rtc_display_probe`). All 6 cross-recipe controls are rejected. All 6 Stage A negative
+- **D3 CI trimming audit** on the real build graph, compiled sources and ELF. This was a local
+  audit of the candidate builds with the Board Manager output captured at that time
+  (`evidenceMode` `coordinator-candidate-build-with-captured-board-generation`), not a hosted
+  GitHub Actions run. All C-family objects are `VALID` (1,515 for `env_display_node`, 1,542 for
+  `ci_mid_ui_apps_probe` and 1,533 for `ci_rtc_display_probe`). All 6 cross-recipe controls are rejected. All 6 Stage A negative
   controls are rejected by real ESP-IDF CMake.
 - **Host and Python**: on a WSL Debian ext4 clone, `tools/run_release_host_checks.sh` passed
   completely, including `ruff check` (all checks passed) and 100% of the CTest suites.
-  `tools/check_aiot_contract.py` passed. Board generation passed 18 tests and
+  `tools/check_aiot_contract.py` passed. Board generation ran 18 tests: 16 passed and 2 were
+  skipped, because the ESP-IDF source that ADC metadata extraction needs was not found.
   `test_firmware_ci.py` passed 97 tests (LF checkout). On a Windows CRLF checkout,
   `test_firmware_ci.py` passed 97 tests and board generation passed 18 tests.
 - **Device acceptance still required** (not done in this closure):

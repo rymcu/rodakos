@@ -79,17 +79,17 @@ control plane so 4 MiB no-PSRAM targets link only the components and overlays th
 | `FEAT_AUDIO_CODEC` | `rodakos_modules/rodakos_audio` (`ES8311`/`ES7210`, `AudioOutputService`, `AudioService`, MP3/WAV, `RecordingService`) | ON | OFF | Skips `esp_codec_dev` and Helix MP3 on headless nodes. |
 | `FEAT_VOICE_ASSISTANT` | `rodakos_modules/rodakos_voice` (ESP-SR `MultiNet`, wake AEC/AGC, `VoiceAssistantService`, `rodak-realtime-voice/v1`) | ON | OFF | Saves multi-megabyte embedded speech model flash and PSRAM audio rings. |
 | `FEAT_CAMERA_WEBRTC` | `rodakos_modules/rodakos_camera` + `rodakos_rtc` + `rodakos_jpeg_alloc` (`GC0308` DVP, `esp_peer` WebRTC, JPEG shim) | ON | OFF | Skips DVP, LodePNG, screen-JPEG, and S3 AES-DMA overlays when excluded. |
-| `FEAT_MOTION_IMU` | `MotionService` + `QMI8658` I2C adapter (`rodakos_core`) | ON | OFF | Used by `GyroApp` on BigSmart. |
+| `FEAT_MOTION_IMU` | `MotionService` + `QMI8658` I2C adapter (`rodakos_ui`, Stage A `motion` feature) | ON | OFF | Used by `GyroApp` on BigSmart. |
 | `FEAT_APPEARANCE` | `AppearanceService` (`rodakos_modules/rodak_appearance`, signed RAP1 SD packages) | ON | OFF | Coupled to LVGL boot logo, wallpaper, and themes. |
 | `FEAT_INBOX` | `InboxService` (`inbox/changed` + pinned HTTPS RAM cache) | ON | OFF | Coupled to `MessagesApp`, Home unread dot, and Lock Screen counter. |
 
 ### Declarative Product Features, Capabilities, And The Battery Boundary
 
-The `FEAT_*` rows describe subsystems. A declarative product selects modules through the Stage A `features` list in `product.json`, and `tools/generate_product_compose.py` validates the list before CMake runs. The full feature list, prerequisite rules and the rejected recipes are in [Architecture V2 Blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b). These product-side rules apply:
+The `FEAT_*` rows describe subsystems. A declarative product selects modules through the Stage A `features` list in `product.json`, and `tools/generate_product_compose.py` validates the list. `main/CMakeLists.txt` runs the generator during CMake configure, so a rejected manifest stops configure with `FATAL_ERROR` before any source is compiled. The full feature list, prerequisite rules and the rejected recipes are in [Architecture V2 Blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b). These product-side rules apply:
 
 - `features` must be a non-empty list of known Stage A names. It is put in canonical order, and each prerequisite must be present (`apps`/`appearance`/`motion` -> `ui`, `usb_msc` -> `storage`, `voice` -> `audio`, `camera` -> `audio` + `jpeg_alloc`, and the `rtc` transport rules).
 - `capabilities` keys are `status_led`, `temp_humidity_sensor`, `board_buttons`, `compact_display`, `battery` and `relay_actuator`. `status_led`, `temp_humidity_sensor` and `relay_actuator` need `iot_kit`. `compact_display` needs `ui`. After `project()`, each claimed capability must also have its components and Stage B leaves resolved.
-- `motion` and `appearance` are separate from `ui`. `env_display_node` (`iot_kit`, `ui`) no longer builds `rodak_appearance`, `appearance_service.cc`, `phone_shell.cc` or `qmi8658_motion_sensor.cc`. BigSmart's default recipe still builds all three files.
+- `motion` and `appearance` are separate from `ui`. Inside `rodakos_ui`, `appearance` selects `appearance_service.cc` and the `rodak_appearance` dependency, `motion` selects the QMI8658 sources, and `apps` selects the shell sources, including `phone_shell.cc`. `env_display_node` (`iot_kit`, `ui`) therefore no longer builds `rodak_appearance`, `appearance_service.cc`, `phone_shell.cc` or `qmi8658_motion_sensor.cc`. BigSmart's default recipe still builds all three files.
 
 **Battery boundary (Gate 6 decision).** A declarative product may claim `battery=true` only if all of these are true:
 
