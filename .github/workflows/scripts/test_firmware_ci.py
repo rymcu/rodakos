@@ -8,10 +8,12 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -1054,6 +1056,129 @@ class RealNinjaObjectTests(unittest.TestCase):
         self.assertEqual(facts["objects"][1]["output"], "obj/a.c.obj")
         self.assertTrue(any("compiles several sources into one object: [\"obj/a.c.obj <- ['a.c', 'b.cc']\"]" in p
                             for p in problems), problems)
+
+
+class ObjectPathTypeAndIdentityTests(unittest.TestCase):
+    """Plain directories, regular files and hand-written Ninja records only: the compile directory
+    and every entry a path steps into or back over must be a real directory, and one physical object
+    has one compile entry and one record whichever spelling names it."""
+
+    RECORDS = (("obj/a.c.obj", "a.c"), ("obj/b.cc.obj", "b.cc"))
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="rodakos object identity ")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(os.path.realpath(directory.name))
+        self.build = self.root / "build"
+        (self.build / "obj").mkdir(parents=True)
+        (self.build / "sub").mkdir()
+        for name in ("a.c", "b.cc"):
+            (self.root / name).write_text("/* source */\n", encoding="utf-8")
+            (self.build / "obj" / f"{name}.obj").write_text("object\n", encoding="utf-8")
+        self.builds = [self.build]
+        self.commands = [{"directory": self.build.as_posix(), "file": (self.root / name).as_posix(),
+                          "output": f"obj/{name}.obj"} for name in ("a.c", "b.cc")]
+
+    def problems(self, commands=None, records=RECORDS):
+        text = "".join(f"{name}: #deps 1, deps mtime 1 (VALID)\n    {(self.root / source).as_posix()}\n"
+                       for name, source in records)
+        facts = firmware_ci.compiled_object_facts(self.build, commands or self.commands, text, self.root)
+        return firmware_ci.dependency_coverage_problems(facts), facts
+
+    def test_plain_objects_in_real_directories_are_accepted(self):
+        problems, facts = self.problems()
+        self.assertEqual(problems, [])
+        self.assertEqual([(o["object"], o["dep_state"]) for o in facts["objects"]],
+                         [("present", "VALID"), ("present", "VALID")])
+        commands = copy.deepcopy(self.commands)
+        commands[0]["output"] = (self.build / "obj" / "a.c.obj").as_posix()
+        commands[1]["directory"] = (self.build / "sub").as_posix() + "/"
+        commands[1]["output"] = "../obj/b.cc.obj"
+        problems, facts = self.problems(commands)
+        self.assertEqual(problems, [])
+        self.assertEqual([o["output"] for o in facts["objects"]], ["obj/a.c.obj", "obj/b.cc.obj"])
+
+    def test_paths_need_directories_wherever_they_step_into_or_back_over_an_entry(self):
+        member = firmware_ci.build_member
+        self.assertEqual(member("sub/../obj/a.c.obj", self.build, self.builds), ("obj/a.c.obj", None))
+        self.assertEqual(member("obj/", self.build, self.builds), ("obj", None))
+        self.assertEqual(member(self.build / "obj", None, self.builds, directory=True), ("obj", None))
+        for spelling in ("obj/a.c.obj/../a.c.obj", "obj/a.c.obj/", "obj/a.c.obj/.", "obj/a.c.obj/x"):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(member(spelling, self.build, self.builds), (None, "not a directory"))
+        self.assertEqual(member(self.build / "obj" / "a.c.obj", None, self.builds, directory=True),
+                         (None, "not a directory"))
+
+    def test_compile_directory_must_be_a_directory_even_for_absolute_outputs(self):
+        commands = copy.deepcopy(self.commands)
+        commands[0]["directory"] = (self.build / "obj" / "a.c.obj").as_posix()
+        commands[0]["output"] = (self.build / "obj" / "a.c.obj").as_posix()
+        commands[1]["directory"] = (self.build / "obj" / "a.c.obj").as_posix() + "/.."
+        problems, facts = self.problems(commands)
+        self.assertEqual([(o["object"], o["deps"]) for o in facts["objects"]],
+                         [("directory not a directory", 0), ("directory not a directory", 0)])
+        self.assertTrue(any(p.startswith("2 C/C++ objects are not files of this build directory")
+                            and p.count("(directory not a directory)") == 2 for p in problems), problems)
+
+    def test_object_outputs_with_directory_endings_are_refused(self):
+        commands = copy.deepcopy(self.commands)
+        commands[0]["output"] = "obj/a.c.obj/"
+        commands[1]["output"] = (self.build / "obj" / "b.cc.obj").as_posix() + "/."
+        problems, facts = self.problems(commands)
+        self.assertEqual([(o["object"], o["deps"]) for o in facts["objects"]],
+                         [("not a directory", 0), ("not a directory", 0)])
+        self.assertTrue(any("(not a directory)" in p for p in problems), problems)
+
+    def test_object_identity_is_the_physical_file_or_fails_closed(self):
+        def status(mode, dev=7, ino=9):
+            return SimpleNamespace(st_mode=mode, st_dev=dev, st_ino=ino, st_file_attributes=0)
+
+        identity = firmware_ci.object_identity
+        regular, folder, link = stat.S_IFREG | 0o644, stat.S_IFDIR | 0o755, stat.S_IFLNK | 0o777
+        self.assertEqual(identity("obj/a.obj", status(regular)), ("file", 7, 9))
+        self.assertEqual(identity("obj/a.obj", None), ("path", os.path.normcase("obj/a.obj")))
+        for unconfirmed in (status(regular, ino=0), status(regular, dev=0), status(folder), status(link)):
+            with self.subTest(status=unconfirmed):
+                self.assertIsNone(identity("obj/a.obj", unconfirmed))
+        relative = identity("obj/a.c.obj", os.lstat(self.build / "obj" / "a.c.obj"))
+        self.assertEqual(relative[0], "file")
+        self.assertEqual(relative, identity("obj/a.c.obj", os.lstat((self.build / "obj" / "a.c.obj").as_posix())))
+        self.assertNotEqual(relative, identity("obj/b.cc.obj", os.lstat(self.build / "obj" / "b.cc.obj")))
+
+    def same_object(self, key, status):
+        """Stand-in identity: both objects are two spellings of one physical file."""
+        return ("file", "one object") if status is not None else ("path", key)
+
+    def test_two_spellings_of_one_object_cannot_hold_two_compile_entries(self):
+        with patch.object(firmware_ci, "object_identity", self.same_object):
+            problems, facts = self.problems(records=self.RECORDS[:1])
+        self.assertEqual(facts["duplicate_objects"], ["obj/a.c.obj <- ['a.c', 'b.cc']"])
+        self.assertTrue(any("compiles several sources into one object" in p for p in problems), problems)
+
+    def test_two_spellings_of_one_object_cannot_hold_two_ninja_records(self):
+        with patch.object(firmware_ci, "object_identity", self.same_object):
+            problems, facts = self.problems(commands=self.commands[:1])
+        self.assertEqual(facts["objects"][0]["deps"], 0)
+        self.assertIn("2 ninja records name one object: ['obj/a.c.obj', 'obj/b.cc.obj']",
+                      facts["dep_malformed"])
+        self.assertTrue(any("no ninja deps record: ['obj/a.c.obj']" in p for p in problems), problems)
+
+    def test_an_object_without_a_confirmable_identity_is_refused(self):
+        with patch.object(firmware_ci, "object_identity", lambda key, status: None):
+            problems, facts = self.problems()
+        self.assertEqual([(o["object"], o["deps"]) for o in facts["objects"]],
+                         [("identity unconfirmed", 0), ("identity unconfirmed", 0)])
+        self.assertIn("ninja record obj/a.c.obj names no confirmable object file", facts["dep_malformed"])
+        self.assertTrue(any("(identity unconfirmed)" in p for p in problems), problems)
+
+    def test_missing_objects_keep_their_build_path_diagnostic(self):
+        (self.build / "obj" / "a.c.obj").unlink()
+        commands = copy.deepcopy(self.commands)
+        commands[0]["output"] = (self.build / "obj" / "a.c.obj").as_posix()
+        problems, facts = self.problems(commands)
+        self.assertEqual((facts["objects"][0]["output"], facts["objects"][0]["object"]), ("obj/a.c.obj", "missing"))
+        self.assertEqual(problems, ["1 C/C++ objects are not files of this build directory: "
+                                    "['obj/a.c.obj (missing)']"])
 
 
 class BuildEntryTests(unittest.TestCase):

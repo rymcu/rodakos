@@ -403,16 +403,20 @@ def _redirects(status):
                                                 & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def build_member(path, base, builds):
+def build_member(path, base, builds, directory=False):
     """Place `path` (relative to `base` unless absolute) inside the target build, walking its raw
     components as the OS resolves them, before any `..` is folded away.
 
     `builds` are the build directory's own spellings; only their components may be links. Any other
-    link or junction on the way, `..` stepping back over a link or a missing entry, a non-directory
-    in the middle, or a final path outside the build makes the path unusable. Returns (key, problem):
-    `key` is the path relative to the build with `/` separators ("" for the build itself), and
-    `problem` is None, "missing" (the path or a directory on it does not exist) or why there is no key.
+    link or junction on the way, `..` stepping back over a link, a missing entry or a non-directory,
+    a non-directory in the middle, or a final path outside the build makes the path unusable. The
+    final entry must be a directory when `directory` is set or when the raw text itself ends in a
+    separator, `.` or `..`. Returns (key, problem): `key` is the path relative to the build with `/`
+    separators ("" for the build itself), and `problem` is None, "missing" (the path or a directory
+    on it does not exist) or why there is no key.
     """
+    separators = os.sep + (os.altsep or "")
+    directory = directory or re.split(f"[{re.escape(separators)}]", str(path))[-1] in ("", ".", "..")
     path = Path(path)
     if not path.is_absolute() and base is not None:
         path = Path(base) / path
@@ -425,10 +429,13 @@ def build_member(path, base, builds):
             if absent or len(current) == 1:
                 return None, "unresolvable"
             try:
-                if _redirects(os.lstat(Path(*current))):
-                    return None, "redirected"
+                status = os.lstat(Path(*current))
             except OSError:
                 return None, "unresolvable"
+            if _redirects(status):
+                return None, "redirected"
+            if not stat.S_ISDIR(status.st_mode):
+                return None, "not a directory"
             current.pop()
             continue
         if absent:
@@ -436,7 +443,7 @@ def build_member(path, base, builds):
             continue
         # Every component already walked is a trusted build spelling or no link, so follow it here.
         if not os.path.isdir(Path(*current)):
-            return None, "unresolvable"
+            return None, "not a directory"
         current.append(part)
         spelled = tuple(os.path.normcase(part) for part in current)
         if any(build[:len(spelled)] == spelled for build in trusted):
@@ -448,11 +455,26 @@ def build_member(path, base, builds):
             absent = True
         except OSError:
             return None, "unresolvable"
+    if directory and not absent and not os.path.isdir(Path(*current)):
+        return None, "not a directory"
     spelled = tuple(os.path.normcase(part) for part in current)
     for build in trusted:
         if spelled[:len(build)] == build:
             return "/".join(current[len(build):]), "missing" if absent else None
     return None, "outside build"
+
+
+def object_identity(key, status):
+    """What one object of this build is, whichever legal spelling names it, once `key` has passed
+    build_member: the (st_dev, st_ino) of an existing regular, unlinked file, or its build-relative
+    path while it does not exist (`status` None). None when the entry exists but is not such a file
+    or the OS reports no usable identity for it, so no spelling of it can be keyed at all."""
+    if status is None:
+        return ("path", os.path.normcase(key))
+    if _redirects(status) or not stat.S_ISREG(status.st_mode):
+        return None
+    identity = (status.st_dev, status.st_ino)
+    return ("file", *identity) if all(identity) else None
 
 
 def compiled_object_facts(build_dir, commands, deps_text, root):
@@ -465,15 +487,31 @@ def compiled_object_facts(build_dir, commands, deps_text, root):
         path = Path(path) if Path(path).is_absolute() else Path(base) / path
         return relative_to_root(Path(os.path.normpath(path)), root)
 
+    def member_status(key, problem):
+        """(lstat or None, problem) of a build member that build_member placed."""
+        if problem:
+            return None, problem
+        try:
+            return os.lstat(Path(builds[0], key)), None
+        except FileNotFoundError:
+            return None, "missing"
+        except OSError:
+            return None, "unresolvable"
+
     raw_records, malformed = parse_ninja_dep_records(deps_text)
     raw_states = parse_ninja_dep_states(deps_text)
     # Ninja keys a record by its node path, relative to the directory it ran in or absolute; fold both
-    # to the object's place in this build, and refuse several records folding onto one object.
+    # to the physical object in this build, and refuse several records folding onto one object.
     spellings = {}
     for name in raw_records:
         key, problem = build_member(name, builds[0], builds)
         if key and problem in (None, "missing"):
-            spellings.setdefault(os.path.normcase(key), []).append(name)
+            status, problem = member_status(key, problem)
+            identity = object_identity(key, status) if problem in (None, "missing") else None
+            if identity is None:
+                malformed.append(f"ninja record {name} names no confirmable object file")
+            else:
+                spellings.setdefault(identity, []).append(name)
     malformed += [f"{len(names)} ninja records name one object: {sorted(names)}"
                   for names in spellings.values() if len(names) > 1]
     keyed = {identity: names[0] for identity, names in spellings.items() if len(names) == 1}
@@ -484,7 +522,8 @@ def compiled_object_facts(build_dir, commands, deps_text, root):
         source = source if source.is_absolute() else Path(command["directory"]) / source
         sources.append(relative_to_root(source.resolve(), root))
         output, located, record = command.get("output"), "unassociated", None
-        directory, problem = build_member(command["directory"], None, builds)
+        # The compile directory is checked in its own right, even when the output is absolute.
+        directory, problem = build_member(command["directory"], None, builds, directory=True)
         if directory is None or problem:
             located = f"directory {problem}"
         elif output:
@@ -492,18 +531,18 @@ def compiled_object_facts(build_dir, commands, deps_text, root):
             if not output:
                 located, output = problem or "not a file", command["output"]
             else:
-                try:
-                    status = None if problem else os.lstat(Path(builds[0], output))
-                except FileNotFoundError:
-                    problem = "missing"
+                status, problem = member_status(output, problem)
                 # The object must be this build's own regular file: no link, and no second name
                 # that another build or a copied tree could share.
                 located = (problem or ("redirected" if _redirects(status) else "not a file"
                                        if not stat.S_ISREG(status.st_mode) else "hard-linked"
                                        if status.st_nlink > 1 else "present"))
-                claimed.setdefault(os.path.normcase(output), (output, []))[1].append(
-                    rooted(source, command["directory"]))
-                record = keyed.get(os.path.normcase(output))
+                identity = object_identity(output, status) if problem in (None, "missing") else None
+                if identity is None:
+                    located = "identity unconfirmed" if located in ("present", "hard-linked") else located
+                else:
+                    claimed.setdefault(identity, (output, []))[1].append(rooted(source, command["directory"]))
+                    record = keyed.get(identity)
         deps = records[record] if record else []
         # Ninja records the compiler's own spelling of the source, so compare it unresolved.
         objects.append({"output": output, "source": rooted(source, command["directory"]), "deps": len(deps),
