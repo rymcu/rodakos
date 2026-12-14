@@ -1,0 +1,23 @@
+{
+  "product": "ci_rtc_display_probe",
+  "tier": "standard",
+  "board": "rymcu_bigsmart",
+  "product_key": "rodakos-ci-rtc-display-probe",
+  "device_name": "RodakOS CI link probe, not a product",
+  "features": [
+    "jpeg_alloc",
+    "ui",
+    "rtc"
+  ],
+  "sources": [
+    "main/app_main.cc"
+  ],
+  "capabilities": {
+    "status_led": false,
+    "temp_humidity_sensor": false,
+    "board_buttons": false,
+    "compact_display": false,
+    "battery": false,
+    "relay_actuator": false
+  }
+}

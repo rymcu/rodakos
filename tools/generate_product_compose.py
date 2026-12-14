@@ -25,12 +25,25 @@ CANONICAL_STAGE_A_FEATURES = (
     "usb_msc",
     "jpeg_alloc",
     "ui",
+    "appearance",
+    "motion",
     "audio",
     "voice",
     "camera",
     "rtc",
     "apps",
 )
+# A selected module REQUIRES these modules, which only exist in EXTRA_COMPONENT_DIRS when their
+# own feature is selected, so the recipe would otherwise fail later inside ESP-IDF. The 'ui'
+# children mirror the root CMakeLists.txt Stage A gate.
+FEATURE_PREREQUISITES = {
+    "usb_msc": ("storage",),
+    "appearance": ("ui",),
+    "motion": ("ui",),
+    "voice": ("audio",),
+    "camera": ("audio", "jpeg_alloc"),
+    "apps": ("ui",),
+}
 CAPABILITY_REQUIRED_FEATURE = {
     "status_led": "iot_kit",
     "temp_humidity_sensor": "iot_kit",
@@ -51,6 +64,52 @@ def _c_escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"repeats key {key!r}, which JSON readers resolve differently")
+        result[key] = value
+    return result
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
+def _load_manifest_json(product_json_path: Path) -> Any:
+    try:
+        return json.loads(
+            product_json_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_constant,
+        )
+    except ValueError as error:
+        raise ValueError(f"{product_json_path}: {error}") from error
+
+
+def _validate_feature_recipe(product_json_path: Path, features: list[str]) -> None:
+    for feature in features:
+        missing = [req for req in FEATURE_PREREQUISITES.get(feature, ()) if req not in features]
+        if missing:
+            raise ValueError(
+                f"{product_json_path}: Stage A feature '{feature}' requires {missing} "
+                f"(got {features})"
+            )
+    # The two WebRTC peers, as root CMakeLists.txt and rodakos_rtc select them.
+    if "rtc" in features:
+        if "ui" in features and "jpeg_alloc" not in features:
+            raise ValueError(
+                f"{product_json_path}: Stage A features 'ui' and 'rtc' select the display peer, "
+                f"which requires 'jpeg_alloc' (got {features})"
+            )
+        if "camera" not in features and "ui" not in features:
+            raise ValueError(
+                f"{product_json_path}: Stage A feature 'rtc' has no transport; add 'camera' or "
+                f"'ui' with 'jpeg_alloc' (got {features})"
+            )
+
+
 def load_and_validate_product(
     product_json_path: Path,
     *,
@@ -61,7 +120,7 @@ def load_and_validate_product(
     if not product_json_path.is_file():
         raise FileNotFoundError(f"Missing product manifest: {product_json_path}")
 
-    raw = json.loads(product_json_path.read_text(encoding="utf-8"))
+    raw = _load_manifest_json(product_json_path)
     if not isinstance(raw, dict):
         raise ValueError(f"{product_json_path}: root must be a JSON object")
 
@@ -93,9 +152,13 @@ def load_and_validate_product(
         )
     if len(set(raw_features)) != len(raw_features):
         raise ValueError(f"{product_json_path}: duplicate entries in 'features': {raw_features}")
+    # main/CMakeLists.txt fails configure on an empty RODAKOS_FEATURES_CSV.
+    if not raw_features:
+        raise ValueError(f"{product_json_path}: 'features' must select at least one Stage A feature")
 
     # Canonicalize features into deterministic Stage A topological order.
     ordered_features = [f for f in CANONICAL_STAGE_A_FEATURES if f in raw_features]
+    _validate_feature_recipe(product_json_path, ordered_features)
 
     raw_caps = raw.get("capabilities", {})
     if not isinstance(raw_caps, dict):
@@ -106,14 +169,23 @@ def load_and_validate_product(
             f"{product_json_path}: unknown capability keys {unknown_caps}; valid={CAPABILITY_KEYS}"
         )
 
-    capabilities = {
-        "status_led": bool(raw_caps.get("status_led", "iot_kit" in ordered_features)),
-        "temp_humidity_sensor": bool(raw_caps.get("temp_humidity_sensor", "iot_kit" in ordered_features)),
-        "board_buttons": bool(raw_caps.get("board_buttons", True)),
-        "compact_display": bool(raw_caps.get("compact_display", False)),
-        "battery": bool(raw_caps.get("battery", False)),
-        "relay_actuator": bool(raw_caps.get("relay_actuator", False)),
+    # bool("false") is True, so only a JSON boolean is a declaration; root CMakeLists.txt rejects
+    # any other JSON type the same way.
+    non_boolean = [k for k, v in raw_caps.items() if type(v) is not bool]
+    if non_boolean:
+        raise ValueError(
+            f"{product_json_path}: capabilities {non_boolean} must be JSON booleans"
+        )
+    # Undeclared capabilities take the same defaults as the root CMakeLists.txt capability claim.
+    capability_defaults = {
+        "status_led": "iot_kit" in ordered_features,
+        "temp_humidity_sensor": "iot_kit" in ordered_features,
+        "board_buttons": True,
+        "compact_display": False,
+        "battery": False,
+        "relay_actuator": False,
     }
+    capabilities = {key: raw_caps.get(key, capability_defaults[key]) for key in CAPABILITY_KEYS}
     for cap_name, req_feat in CAPABILITY_REQUIRED_FEATURE.items():
         if capabilities[cap_name] and req_feat not in ordered_features:
             raise ValueError(

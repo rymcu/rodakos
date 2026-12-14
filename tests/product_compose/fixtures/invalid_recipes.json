@@ -1,0 +1,21 @@
+[
+  {"name": "apps_without_ui", "features": ["apps"], "error": "'apps' requires ['ui']", "root_gate": "RodakOS Stage A feature 'apps' requires 'ui'"},
+  {"name": "appearance_without_ui", "features": ["iot_kit", "appearance"], "error": "'appearance' requires ['ui']", "root_gate": "RodakOS Stage A feature 'appearance' requires 'ui'"},
+  {"name": "motion_without_ui", "features": ["iot_kit", "motion"], "error": "'motion' requires ['ui']", "root_gate": "RodakOS Stage A feature 'motion' requires 'ui'"},
+  {"name": "voice_without_audio", "features": ["voice"], "error": "'voice' requires ['audio']"},
+  {"name": "camera_without_audio_or_jpeg", "features": ["camera"], "error": "'camera' requires ['audio', 'jpeg_alloc']"},
+  {"name": "camera_without_jpeg", "features": ["audio", "camera"], "error": "'camera' requires ['jpeg_alloc']"},
+  {"name": "usb_msc_without_storage", "features": ["usb_msc"], "error": "'usb_msc' requires ['storage']"},
+  {"name": "rtc_display_without_jpeg", "features": ["ui", "rtc"], "error": "select the display peer, which requires 'jpeg_alloc'", "root_gate": "select the display peer, which requires 'jpeg_alloc'"},
+  {"name": "rtc_without_transport", "features": ["jpeg_alloc", "rtc"], "error": "'rtc' has no transport", "root_gate": "RodakOS Stage A feature 'rtc' has no transport"},
+  {"name": "unknown_feature", "features": ["ui", "display"], "error": "unknown Stage A features ['display']", "root_gate": "Unknown RodakOS Stage A feature 'display'"},
+  {"name": "duplicate_feature", "features": ["ui", "apps", "ui"], "error": "duplicate entries in 'features'"},
+  {"name": "empty_features", "features": [], "error": "must select at least one Stage A feature"},
+  {"name": "non_string_feature", "features": ["ui", 1], "error": "'features' must be a list of Stage A feature names"},
+  {"name": "string_capability", "features": ["iot_kit"], "capabilities": {"battery": "false"}, "error": "capabilities ['battery'] must be JSON booleans", "root_gate": "capability 'battery' must be a JSON boolean, got STRING"},
+  {"name": "integer_capability", "features": ["iot_kit"], "capabilities": {"status_led": 1}, "error": "capabilities ['status_led'] must be JSON booleans", "root_gate": "capability 'status_led' must be a JSON boolean, got NUMBER"},
+  {"name": "null_capability", "features": ["iot_kit"], "capabilities": {"board_buttons": null}, "error": "capabilities ['board_buttons'] must be JSON booleans", "root_gate": "capability 'board_buttons' must be a JSON boolean, got NULL"},
+  {"name": "unknown_capability", "features": ["iot_kit"], "capabilities": {"camera": true}, "error": "unknown capability keys ['camera']"},
+  {"name": "display_without_ui", "features": ["iot_kit"], "capabilities": {"compact_display": true}, "error": "'compact_display' requires Stage A feature 'ui'"},
+  {"name": "relay_without_iot_kit", "features": ["ui"], "capabilities": {"relay_actuator": true}, "error": "'relay_actuator' requires Stage A feature 'iot_kit'"}
+]
