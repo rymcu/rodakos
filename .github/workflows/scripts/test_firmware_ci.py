@@ -821,11 +821,44 @@ class TrimInputParsingTests(unittest.TestCase):
         duplicated = app_records(PARTITIONS_4M + [("ota_0", 0, 0x10, 0x3D0000, 0x1D0000)])
         self.assertEqual(len(duplicated), 3)
 
-    def test_amend_hash_matches_generate_board_config_on_windows_line_endings(self):
-        # 8f1f... is the RODAKOS_AMEND_HASH the Windows generate_board_config.ps1 pinned for Env.
-        with patch.object(firmware_ci.os, "linesep", "\r\n"):
-            self.assertEqual(firmware_ci.amend_hash(firmware_ci.ROOT / "products/env_display_node/amend"),
-                             "8f1f393d32d9043ee03b6bfddb4be1f88d75fcbe6c7ff968d7a1e864bceaf445")
+    # Env amendment digests keyed by (file bytes, listing line terminator), computed outside amend_hash
+    # with sha256sum over printf'd "name:sha256" listings. ("crlf", "\r\n") 8f1f... is the
+    # RODAKOS_AMEND_HASH the Windows generate_board_config.ps1 pinned for Env on a w/crlf checkout.
+    ENV_AMEND_HASHES = {
+        ("lf", "\n"): "c20c19082fc635546aa0ac124e6b52f5f07892fab903952015e5eacbd4739d0a",
+        ("lf", "\r\n"): "2d4f0009d5228fa9608e3a3d4b730a00d106e71a38cb0d4bdd67b131f99241fa",
+        ("crlf", "\n"): "01085835a5344c46a523ea2c8f09ca4d2e1bfc839104ebaa80df48379d5dc8d7",
+        ("crlf", "\r\n"): "8f1f393d32d9043ee03b6bfddb4be1f88d75fcbe6c7ff968d7a1e864bceaf445",
+    }
+
+    def test_amend_hash_matches_generate_board_config_for_lf_and_crlf_checkouts(self):
+        source = firmware_ci.ROOT / "products/env_display_node/amend"
+        names = sorted(path.name for path in source.iterdir() if path.is_file())
+        self.assertEqual(names, ["board_amend.yaml", "devices_amend.yaml", "peripherals_amend.yaml", "setup_panel.c"])
+        lf_bytes = {name: (source / name).read_bytes().replace(b"\r\n", b"\n") for name in names}
+        variants = {"lf": lf_bytes, "crlf": {name: data.replace(b"\n", b"\r\n") for name, data in lf_bytes.items()}}
+        with tempfile.TemporaryDirectory() as directory:
+            for eol, files in variants.items():
+                (Path(directory) / eol).mkdir()
+                for name, data in files.items():
+                    (Path(directory) / eol / name).write_bytes(data)
+            for (eol, linesep), expected in self.ENV_AMEND_HASHES.items():
+                with self.subTest(eol=eol, linesep=linesep), patch.object(firmware_ci.os, "linesep", linesep):
+                    self.assertEqual(firmware_ci.amend_hash(Path(directory) / eol), expected)
+            # The digest covers raw bytes: one changed byte in one file moves it.
+            edited = Path(directory) / "crlf" / "setup_panel.c"
+            edited.write_bytes(edited.read_bytes() + b" ")
+            with patch.object(firmware_ci.os, "linesep", "\r\n"):
+                self.assertNotEqual(firmware_ci.amend_hash(edited.parent), self.ENV_AMEND_HASHES[("crlf", "\r\n")])
+        # The real checkout, whichever line endings Git wrote, hashes to its own pinned digest on this host.
+        raw = [(source / name).read_bytes() for name in names]
+        if all(b"\r\n" in data for data in raw):
+            checkout_eol = "crlf"
+        elif not any(b"\r" in data for data in raw):
+            checkout_eol = "lf"
+        else:
+            self.fail("Env amendment checkout mixes LF and CRLF files")
+        self.assertEqual(firmware_ci.amend_hash(source), self.ENV_AMEND_HASHES[(checkout_eol, os.linesep)])
         self.assertEqual(firmware_ci.amend_hash(None), "none")
 
     def test_worktree_hygiene_allows_only_regenerated_configs_and_results(self):
