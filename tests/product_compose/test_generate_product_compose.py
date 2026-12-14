@@ -775,6 +775,9 @@ class CiLinkProbeFixtureTests(unittest.TestCase):
                 "rodakos::WebRtcDisplayService::~WebRtcDisplayService()",
                 "rodakos::WebRtcDisplayService::HandleRemoteMessage(",
                 "rodakos::WebRtcDisplayService::ObserveLifecycle() const",
+                # The public screen encoder entry keeps EncodeJpeg, jpeg_enc_open and the wrapped
+                # allocators in the ELF, so the post-build allocator audit has real code to check.
+                "rodakos::DisplayService::CaptureJpeg(",
             ),
         },
     }
@@ -845,6 +848,25 @@ class CiLinkProbeFixtureTests(unittest.TestCase):
                 text = (FIXTURES / name / "main/app_main.cc").read_text(encoding="utf-8")
                 self.assertIsNone(banned.search(text), banned.search(text))
                 self.assertIn('extern "C" void app_main(void)', text)
+
+    def test_rtc_probe_capture_takes_the_idle_early_return(self):
+        # The probe never starts capture, so CaptureJpeg reaches EncodeLatestJpeg's first guard and
+        # returns before any buffer, permit or encoder; EncodeJpeg stays only as a linked callee.
+        source = (REPO_ROOT / "rodakos_modules/rodakos_ui/phone_os/display_service.cc").read_text(encoding="utf-8")
+        capture = source[source.index("bool DisplayService::CaptureJpeg("):]
+        self.assertIn("EncodeLatestJpeg(0, jpeg,", capture[: capture.index("\n}\n")])
+        latest = source[source.index("DisplayService::EncodeStatus DisplayService::EncodeLatestJpeg("):]
+        guard = latest.index("if (!capture_running_ || !has_frame_")
+        self.assertLess(guard, latest.index("TryAcquireStream"))
+        self.assertLess(guard, latest.index("EncodeJpeg(aligned_rgb888"))
+        probe = (FIXTURES / "rtc_display_probe/main/app_main.cc").read_text(encoding="utf-8")
+        self.assertIn("rodakos::DisplayService display(nullptr);", probe)
+        self.assertIn("display.CaptureJpeg(jpeg)", probe)
+        self.assertNotIn("EncodeJpeg", probe.split("extern \"C\"", 1)[1])
+        self.assertNotIn("__attribute__", probe)
+        self.assertNotIn("[[gnu::used]]", probe)
+        audit = (REPO_ROOT / "cmake/screen_jpeg_allocator.cmake").read_text(encoding="utf-8")
+        self.assertIn('"${PROJECT_DIR}/tests/product_compose/fixtures/rtc_display_probe/product.json"', audit)
 
     def _probe_include_roots(self, features: list[str], shim: Path) -> list[Path]:
         # SDK-only host fakes (FreeRTOS, LVGL, heap, timer); none of them stands in for a RodakOS

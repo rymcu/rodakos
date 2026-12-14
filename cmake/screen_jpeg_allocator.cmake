@@ -21,6 +21,57 @@ set(jpeg_audit_inputs
     "${jpeg_audit_component}/include/esp_jpeg_enc.h"
     "${jpeg_audit_component}/idf_component.yml"
 )
+# Every build audits the full scope caller set. Only the CI display-only RTC link probe, at its
+# canonical manifest path with exactly ui+rtc+jpeg_alloc and no camera or Apps component in the
+# resolved graph, is audited for the screen encoder alone. There is no cache or env override.
+set(jpeg_display_probe_manifest "${PROJECT_DIR}/tests/product_compose/fixtures/rtc_display_probe/product.json")
+idf_build_get_property(jpeg_audit_product_json RODAKOS_PRODUCT_JSON)
+idf_build_get_property(jpeg_audit_product RODAKOS_PRODUCT)
+idf_build_get_property(jpeg_audit_features_csv RODAKOS_FEATURES_CSV)
+idf_build_get_property(jpeg_audit_components BUILD_COMPONENTS)
+set(jpeg_audit_context_args "")
+set(jpeg_audit_is_display_probe OFF)
+if(NOT jpeg_audit_product_json STREQUAL "")
+    get_filename_component(jpeg_audit_selected "${jpeg_audit_product_json}" REALPATH)
+    set(jpeg_audit_canonical "")
+    if(EXISTS "${jpeg_display_probe_manifest}")
+        get_filename_component(jpeg_audit_canonical "${jpeg_display_probe_manifest}" REALPATH)
+    endif()
+    if(CMAKE_HOST_WIN32)
+        string(TOLOWER "${jpeg_audit_selected}" jpeg_audit_selected)
+        string(TOLOWER "${jpeg_audit_canonical}" jpeg_audit_canonical)
+    endif()
+    if(NOT jpeg_audit_canonical STREQUAL "" AND jpeg_audit_selected STREQUAL jpeg_audit_canonical)
+        set(jpeg_audit_is_display_probe ON)
+    else()
+        get_filename_component(jpeg_audit_parent "${jpeg_audit_selected}" DIRECTORY)
+        get_filename_component(jpeg_audit_parent "${jpeg_audit_parent}" NAME)
+        if(jpeg_audit_product STREQUAL "ci_rtc_display_probe" OR jpeg_audit_parent STREQUAL "rtc_display_probe")
+            message(FATAL_ERROR "JPEG audit context refused: '${jpeg_audit_product_json}' imitates the "
+                "CI display probe outside '${jpeg_display_probe_manifest}'")
+        endif()
+    endif()
+endif()
+if(jpeg_audit_is_display_probe)
+    string(REPLACE "," ";" jpeg_audit_features "${jpeg_audit_features_csv}")
+    list(SORT jpeg_audit_features)
+    if(NOT jpeg_audit_product STREQUAL "ci_rtc_display_probe" OR
+            NOT jpeg_audit_features STREQUAL "jpeg_alloc;rtc;ui")
+        message(FATAL_ERROR "JPEG audit context refused: CI display probe '${jpeg_audit_product}' "
+            "recipe '${jpeg_audit_features_csv}' is not exactly ui+rtc+jpeg_alloc")
+    endif()
+    foreach(jpeg_audit_forbidden IN ITEMS rodakos_camera rodakos_apps espressif__esp_video
+            espressif__esp_cam_sensor espressif__esp_sccb_intf espressif__usb_host_uvc
+            espressif__esp32-camera quirc)
+        if(jpeg_audit_forbidden IN_LIST jpeg_audit_components)
+            message(FATAL_ERROR "JPEG audit context refused: CI display probe resolved "
+                "'${jpeg_audit_forbidden}' into BUILD_COMPONENTS")
+        endif()
+    endforeach()
+    list(APPEND jpeg_audit_inputs "${jpeg_display_probe_manifest}")
+    set(jpeg_audit_context_args
+        --scope-context display-encoder --scope-product-json "${jpeg_display_probe_manifest}")
+endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${jpeg_audit_inputs})
 string(REGEX REPLACE "objdump(\\.exe)?$" "" jpeg_audit_prefix "${CMAKE_OBJDUMP}")
 if(jpeg_audit_prefix STREQUAL CMAKE_OBJDUMP)
@@ -33,6 +84,7 @@ set(jpeg_audit_command
     --idf-version "${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH}"
     --sdkconfig "${jpeg_audit_sdkconfig}"
     --project-manifest "${jpeg_project_manifest}"
+    ${jpeg_audit_context_args}
 )
 execute_process(COMMAND ${jpeg_audit_command} --output "${CMAKE_BINARY_DIR}/screen-jpeg-preflight.json"
     RESULT_VARIABLE jpeg_audit_result OUTPUT_VARIABLE jpeg_audit_output ERROR_VARIABLE jpeg_audit_error)

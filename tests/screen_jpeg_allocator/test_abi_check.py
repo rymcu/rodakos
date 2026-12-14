@@ -1,4 +1,7 @@
+import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import struct
 from types import SimpleNamespace
@@ -9,6 +12,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import check_screen_jpeg_allocator as check
 
+REPO = Path(__file__).resolve().parents[2]
 TEST_OUTPUT = Path(tempfile.gettempdir()) / "rodakos-jpeg-allocator-unittest"
 TEST_OUTPUT.mkdir(parents=True, exist_ok=True)
 
@@ -260,6 +264,14 @@ RELOCATION RECORDS FOR [.text.jpeg_enc_open]:
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 check.verify_map(mutation, symbols, self.expected(), owners, archive)
 
+    def test_map_rejects_allocators_removed_from_the_final_elf(self):
+        # Actual RTC probe ELF without a screen encoder reference: --gc-sections dropped every
+        # allocator and wrapper, which must fail as a named missing function.
+        archive, symbols, owners, text = self.map_fixture()
+        del symbols["jpeg_calloc"]
+        with self.assertRaisesRegex(ValueError, "missing linked JPEG allocator/codec function: jpeg_calloc"):
+            check.verify_map(text, symbols, {}, owners, archive)
+
     def scope_fixture(self):
         symbols = {
             "g_screen_jpeg_scope_active": {"type": 6, "size": 1, "address": 0, "section": 1},
@@ -414,6 +426,227 @@ RELOCATION RECORDS FOR [.text.jpeg_enc_open]:
                         config.write('CONFIG_HEAP_ABORT_WHEN_ALLOCATION_FAILS=y\n')
                 with patch.object(check, "PINS", pins), self.assertRaises(ValueError):
                     check.check_identity(root, target, idf)
+
+    def display_fixture(self):
+        elf, edges = self.scope_fixture()
+        elf.symbols["_ZN7rodakos14DisplayService10EncodeJpegEv"] = {"type": 2, "address": 0x7000, "size": 0x40}
+        return elf, edges[:2]
+
+    def test_display_context_requires_only_the_screen_encoder_scope(self):
+        elf, edges = self.display_fixture()
+        callers = check.SCOPE_CONTEXTS["display-encoder"]
+        self.assertEqual(check.verify_scope(elf, edges, callers)["per_task_aligned_bytes"], 16)
+        # The default full context keeps demanding Camera and ImageLibrary on the same ELF.
+        with self.assertRaisesRegex(ValueError, "CameraService::CaptureJpeg"):
+            check.verify_scope(elf, edges)
+
+    def test_display_context_rejects_missing_or_extra_scope_callers(self):
+        callers = check.SCOPE_CONTEXTS["display-encoder"]
+        for mutation in ("missing-enter", "missing-exit", "camera-edge", "camera-symbol",
+                         "image-symbol", "photos-edge", "global-flag"):
+            with self.subTest(mutation=mutation):
+                elf, edges = self.display_fixture()
+                if mutation == "missing-enter":
+                    edges = edges[1:]
+                elif mutation == "missing-exit":
+                    edges = edges[:1]
+                elif mutation == "camera-edge":
+                    edges.append({"caller": "_ZN7rodakos13CameraService11CaptureJpegEv",
+                                  "address": 0x7100, "target": 0x6000})
+                elif mutation == "camera-symbol":
+                    elf.symbols["_ZN7rodakos13CameraService11CaptureJpegEv"] = {
+                        "type": 2, "address": 0x7100, "size": 0x20}
+                elif mutation == "image-symbol":
+                    elf.symbols["_ZN7rodakos12ImageLibrary12_GLOBAL__N_115LoadMemoryImageEv"] = {
+                        "type": 2, "address": 0x7200, "size": 0x20}
+                elif mutation == "photos-edge":
+                    edges.append({"caller": "_ZN7rodakos9PhotosApp6UpdateEv", "address": 0x7400,
+                                  "target": 0x6100})
+                else:
+                    elf.symbols["g_screen_jpeg_scope_active"]["type"] = 1
+                with self.assertRaises(ValueError):
+                    check.verify_scope(elf, edges, callers)
+
+    def test_display_context_keeps_wrapper_and_encoder_checks(self):
+        # The context narrows only scope callers: all four originals, wrappers, exact heap calls
+        # and jpeg_enc_open stay mandatory.
+        with self.assertRaisesRegex(ValueError, "open allocation caller was not verified"):
+            check.verify_edges(self.symbols(), {}, [e for e in self.edges() if e["caller"] != "jpeg_enc_open"], [])
+        symbols = self.symbols()
+        del symbols["jpeg_calloc_align"]
+        with self.assertRaisesRegex(ValueError, "missing linked"):
+            check.verify_edges(symbols, self.expected(), self.edges(), [])
+
+    def test_scope_context_resolution_is_explicit_and_bound_to_the_probe_manifest(self):
+        canonical = REPO / check.DISPLAY_PROBE_MANIFEST
+        self.assertEqual(check.resolve_scope_context(REPO, None, None), ("full", check.SCOPE_CALLERS))
+        self.assertEqual(check.resolve_scope_context(REPO, "full", None)[1], check.SCOPE_CALLERS)
+        self.assertEqual(check.resolve_scope_context(REPO, "display-encoder", canonical),
+                         ("display-encoder", (("DisplayService", "EncodeJpeg"),)))
+        manifest = json.loads(canonical.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory(dir=TEST_OUTPUT) as directory:
+            root = Path(directory)
+            copy = root / "tests/product_compose/fixtures/rtc_display_probe/product.json"
+            copy.parent.mkdir(parents=True)
+            copy.write_text(json.dumps(manifest), encoding="utf-8")
+            cases = {
+                "unknown": ("camera-only", canonical, REPO),
+                "camera-free-name": ("display", canonical, REPO),
+                "missing-manifest": ("display-encoder", None, REPO),
+                "full-with-manifest": ("full", canonical, REPO),
+                "same-name-elsewhere": ("display-encoder", copy, REPO),
+                "nonexistent": ("display-encoder", root / "absent.json", REPO),
+            }
+            for name, (context, product, repo) in cases.items():
+                with self.subTest(case=name), self.assertRaises((ValueError, OSError)):
+                    check.resolve_scope_context(repo, context, product)
+            for name, change in (("camera", {"features": ["jpeg_alloc", "ui", "rtc", "camera"]}),
+                                 ("apps", {"features": ["jpeg_alloc", "ui", "rtc", "apps"]}),
+                                 ("short", {"features": ["ui", "rtc"]}),
+                                 ("product", {"product": "ci_other"})):
+                with self.subTest(recipe=name):
+                    copy.write_text(json.dumps(dict(manifest, **change)), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        check.resolve_scope_context(root, "display-encoder", copy)
+            copy.write_text(json.dumps(manifest)[:-1] + ', "features": ["ui"]}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "repeats"):
+                check.resolve_scope_context(root, "display-encoder", copy)
+
+    def test_cli_rejects_unknown_or_unbound_context_before_any_audit(self):
+        for extra in (["--scope-context", "bogus"], ["--scope-context", "display-encoder"],
+                      ["--scope-context", "display-encoder", "--scope-product-json",
+                       str(REPO / "products/env_display_node/product.json")]):
+            with self.subTest(extra=extra):
+                result = subprocess.run(
+                    [sys.executable, "-I", str(REPO / "tools/check_screen_jpeg_allocator.py"),
+                     "--repo", str(REPO), "--tool-prefix", "missing-", "--target", "esp32s3",
+                     "--idf-version", "6.0.2", *extra], capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                report = json.loads(result.stdout)
+                self.assertFalse(report["success"])
+                self.assertIn("scope context", report["error"])
+
+
+CMAKE_STUBS = r"""
+cmake_minimum_required(VERSION 3.16)
+set(PROJECT_NAME rodakos)
+set(CMAKE_OBJDUMP "/toolchain/xtensa-esp32s3-elf-objdump")
+set(IDF_TARGET esp32s3)
+set(IDF_VERSION_MAJOR 6)
+set(IDF_VERSION_MINOR 0)
+set(IDF_VERSION_PATCH 2)
+function(idf_build_get_property var name)
+    set(${var} "${JPEG_TEST_${name}}" PARENT_SCOPE)
+endfunction()
+function(set_property)
+endfunction()
+function(execute_process)
+    cmake_parse_arguments(EP "" "RESULT_VARIABLE;OUTPUT_VARIABLE;ERROR_VARIABLE" "COMMAND" ${ARGN})
+    string(REPLACE ";" "|" joined "${EP_COMMAND}")
+    message(STATUS "AUDIT_COMMAND=${joined}")
+    set(${EP_RESULT_VARIABLE} 0 PARENT_SCOPE)
+endfunction()
+function(add_custom_command)
+endfunction()
+include("${JPEG_TEST_SCRIPT}")
+message(STATUS "AUDIT_CONFIGURED")
+"""
+
+
+class CMakeContextTests(unittest.TestCase):
+    """Run the unmodified cmake/screen_jpeg_allocator.cmake in script mode with the resolved build
+    properties a real project() would publish, and read the audit command it would execute."""
+
+    BASE_COMPONENTS = ["main", "rodakos_ui", "rodakos_rtc", "rodakos_jpeg_alloc", "esp_peer",
+                       "espressif__esp_new_jpeg", "lvgl__lvgl"]
+
+    def setUp(self):
+        self.cmake = shutil.which("cmake")
+        if self.cmake is None:
+            self.skipTest("cmake is required to run the JPEG audit context derivation")
+
+    def configure(self, project, *, product_json="", product="", features="", components=None):
+        script = Path(tempfile.mkdtemp(dir=TEST_OUTPUT)) / "run.cmake"
+        script.write_text(CMAKE_STUBS, encoding="utf-8")
+        values = {
+            "PROJECT_DIR": project.as_posix(), "CMAKE_BINARY_DIR": (project / "build").as_posix(),
+            "JPEG_TEST_SCRIPT": (REPO / "cmake/screen_jpeg_allocator.cmake").as_posix(),
+            "JPEG_TEST_PYTHON": "python", "JPEG_TEST_EXECUTABLE": "rodakos.elf",
+            "JPEG_TEST_SDKCONFIG": (project / "sdkconfig").as_posix(),
+            "JPEG_TEST_RODAKOS_PRODUCT_JSON": product_json, "JPEG_TEST_RODAKOS_PRODUCT": product,
+            "JPEG_TEST_RODAKOS_FEATURES_CSV": features,
+            "JPEG_TEST_BUILD_COMPONENTS": ";".join(components or self.BASE_COMPONENTS),
+        }
+        command = [self.cmake, *[f"-D{key}={value}" for key, value in values.items()], "-P", str(script)]
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        output = result.stdout + result.stderr
+        audits = [line.split("AUDIT_COMMAND=", 1)[1].split("|") for line in output.splitlines()
+                  if "AUDIT_COMMAND=" in line]
+        return result.returncode, output, audits
+
+    def probe(self):
+        return (REPO / check.DISPLAY_PROBE_MANIFEST).as_posix()
+
+    def assertFullContext(self, code, output, audits):
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(audits), 1, output)
+        self.assertFalse([arg for arg in audits[0] if arg.startswith("--scope")], audits[0])
+
+    def test_bigsmart_and_products_keep_the_full_context(self):
+        self.assertFullContext(*self.configure(REPO, features="storage,usb_msc,jpeg_alloc,ui,audio,voice,camera,rtc,apps"))
+        self.assertFullContext(*self.configure(
+            REPO, product_json=(REPO / "products/env_display_node/product.json").as_posix(),
+            product="env_display_node", features="iot_kit,ui"))
+
+    def test_only_the_canonical_probe_selects_the_display_context(self):
+        code, output, audits = self.configure(REPO, product_json=self.probe(),
+                                              product="ci_rtc_display_probe", features="jpeg_alloc,ui,rtc")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(len(audits), 1, output)
+        index = audits[0].index("--scope-context")
+        self.assertEqual(audits[0][index:index + 4],
+                         ["--scope-context", "display-encoder", "--scope-product-json", self.probe()])
+
+    def test_probe_recipe_or_graph_mismatch_fails_configure(self):
+        cases = {
+            "camera-feature": dict(features="jpeg_alloc,ui,rtc,camera"),
+            "apps-feature": dict(features="jpeg_alloc,ui,rtc,apps"),
+            "short-recipe": dict(features="ui,rtc"),
+            "product-name": dict(product="ci_other_probe"),
+        }
+        for component in ("rodakos_camera", "rodakos_apps", "espressif__esp_video",
+                          "espressif__esp_cam_sensor", "espressif__esp_sccb_intf",
+                          "espressif__usb_host_uvc", "quirc"):
+            cases[f"graph-{component}"] = dict(components=self.BASE_COMPONENTS + [component])
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                arguments = dict(product_json=self.probe(), product="ci_rtc_display_probe",
+                                 features="jpeg_alloc,ui,rtc")
+                arguments.update(change)
+                code, output, audits = self.configure(REPO, **arguments)
+                self.assertNotEqual(code, 0, output)
+                self.assertIn("JPEG audit context refused", output)
+                self.assertEqual(audits, [])
+
+    def test_same_named_probe_elsewhere_is_refused_not_downgraded(self):
+        with tempfile.TemporaryDirectory(dir=TEST_OUTPUT) as directory:
+            fake = Path(directory) / "rtc_display_probe/product.json"
+            fake.parent.mkdir()
+            shutil.copyfile(REPO / check.DISPLAY_PROBE_MANIFEST, fake)
+            for product in ("ci_rtc_display_probe", "ci_other"):
+                with self.subTest(product=product):
+                    code, output, audits = self.configure(REPO, product_json=fake.as_posix(),
+                                                          product=product, features="jpeg_alloc,ui,rtc")
+                    self.assertNotEqual(code, 0, output)
+                    self.assertIn("imitates the CI display probe", output)
+                    self.assertEqual(audits, [])
+
+    def test_no_cache_or_environment_override_exists(self):
+        text = (REPO / "cmake/screen_jpeg_allocator.cmake").read_text(encoding="utf-8")
+        context = text[text.index("jpeg_display_probe_manifest"):]
+        self.assertNotIn("CACHE", context[: context.index("set(jpeg_audit_command")])
+        self.assertNotIn("$ENV{", text)
+        self.assertEqual(text.count("--scope-context"), 1)
 
 
 if __name__ == "__main__":

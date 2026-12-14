@@ -9,6 +9,7 @@ import argparse
 from collections import Counter, defaultdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -37,6 +38,17 @@ SCOPE_CALLERS = (
     ("CameraService", "CaptureJpeg"),
     ("ImageLibrary", "LoadMemoryImage"),
 )
+# The audit context names the scope callers a build must contain. Every product build uses the
+# full set. Only the CI display-only RTC link probe (no camera, no Apps) uses the screen encoder
+# alone; CMake selects it from the canonical fixture manifest and the resolved component graph,
+# and the expected callers never come from whichever symbols survive in the ELF.
+SCOPE_CONTEXTS = {
+    "full": SCOPE_CALLERS,
+    "display-encoder": (("DisplayService", "EncodeJpeg"),),
+}
+DISPLAY_PROBE_MANIFEST = "tests/product_compose/fixtures/rtc_display_probe/product.json"
+DISPLAY_PROBE_PRODUCT = "ci_rtc_display_probe"
+DISPLAY_PROBE_FEATURES = ("jpeg_alloc", "rtc", "ui")
 # Instructions present in the pinned allocator-calling codec functions, plus
 # direct calls produced by linker relaxation. Unreviewed opcodes fail closed.
 CODEC_OPCODES = frozenset("""
@@ -76,6 +88,32 @@ def resolve_jpeg_manifest(repo, project_manifest=None):
         if candidate.is_file():
             return candidate
     return root / "rodakos_modules/rodakos_jpeg_alloc/idf_component.yml"
+
+
+def _unique_object(pairs):
+    keys = [key for key, _ in pairs]
+    require(len(keys) == len(set(keys)), "display probe manifest repeats a key")
+    return dict(pairs)
+
+
+def resolve_scope_context(repo, name, product_json):
+    name = "full" if name is None else name
+    require(name in SCOPE_CONTEXTS, f"unknown JPEG scope context: {name}")
+    if name == "full":
+        require(product_json is None, "full JPEG scope context takes no product manifest")
+        return name, SCOPE_CONTEXTS[name]
+    require(product_json is not None, f"{name} JPEG scope context requires the CI probe manifest")
+    canonical = (Path(repo) / DISPLAY_PROBE_MANIFEST).resolve(strict=True)
+    selected = Path(product_json).resolve(strict=True)
+    require(os.path.normcase(str(selected)) == os.path.normcase(str(canonical)),
+            f"{name} JPEG scope context outside the CI probe manifest: {selected}")
+    manifest = json.loads(canonical.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
+    require(manifest.get("product") == DISPLAY_PROBE_PRODUCT, "display probe manifest product drift")
+    features = manifest.get("features")
+    require(isinstance(features, list) and all(isinstance(item, str) for item in features) and
+            sorted(features) == list(DISPLAY_PROBE_FEATURES),
+            f"display probe manifest recipe drift: {features}")
+    return name, SCOPE_CONTEXTS[name]
 
 
 def check_identity(repo, target, idf_version, sdkconfig=None, project_manifest=None):
@@ -197,7 +235,8 @@ def verify_map(text, symbols, retained, owners, archive):
         entries[match[1]].append((int(match[2], 16), int(match[3], 16), match[4].strip()))
     expected_archive = str(archive.resolve()).replace("\\", "/").casefold()
     selected = {}
-    for name in set(retained) | set(ALLOCATORS):
+    for name in sorted(set(retained) | set(ALLOCATORS)):
+        require(name in symbols, f"missing linked JPEG allocator/codec function: {name}")
         matches = [entry for entry in entries[name] if entry[0] == symbols[name]["address"] and
                    entry[1] == symbols[name]["size"]]
         require(len(matches) == 1, f"map/ELF function address or size mismatch: {name}")
@@ -441,9 +480,9 @@ def audited_scope_calls(args, elf):
     return required, edges, unresolved
 
 
-def reviewed_scope_callers(symbols):
-    return {name for name, info in symbols.items() if info["type"] == 2 and info["size"] and
-            any(owner in name and function in name for owner, function in SCOPE_CALLERS)}
+def reviewed_scope_callers(symbols, callers=SCOPE_CALLERS):
+    return {name for name, info in symbols.items() if info.get("type") == 2 and info.get("size") and
+            any(owner in name and function in name for owner, function in callers)}
 
 
 def audited_scope_caller_calls(args, elf):
@@ -503,7 +542,9 @@ def verify_edges(symbols, expected, edges, unresolved):
     return retained
 
 
-def verify_scope(elf, edges):
+def verify_scope(elf, edges, callers=SCOPE_CALLERS):
+    unauthorized = reviewed_scope_callers(elf.symbols) - reviewed_scope_callers(elf.symbols, callers)
+    require(not unauthorized, f"JPEG scope caller outside the audit context: {sorted(unauthorized)}")
     tls = {name: info for name, info in elf.symbols.items() if "g_screen_jpeg_scope_active" in name}
     require(len(tls) == 1 and next(iter(tls.values()))["type"] == 6 and
             next(iter(tls.values()))["size"] == 1, "scope flag is not one-byte native TLS")
@@ -516,10 +557,10 @@ def verify_scope(elf, edges):
     require(enters and leaves, "no screen codec scope lifetime calls")
     for edge in enters + leaves:
         require(any(owner in edge["caller"] and function in edge["caller"]
-                    for owner, function in SCOPE_CALLERS),
+                    for owner, function in callers),
                 f"scope used outside reviewed JPEG codec callers: {edge['caller']}")
     # Exception-path exits may live in a separate .cold symbol, so match by name only.
-    for owner, function in SCOPE_CALLERS:
+    for owner, function in callers:
         def matches(edge):
             return owner in edge["caller"] and function in edge["caller"]
 
@@ -614,9 +655,14 @@ def main():
     parser.add_argument("--map", type=Path)
     parser.add_argument("--baseline-elf", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--scope-context")
+    parser.add_argument("--scope-product-json", type=Path)
     args = parser.parse_args()
     try:
+        context, scope_callers = resolve_scope_context(args.repo, args.scope_context, args.scope_product_json)
         report = preflight(args)
+        report["scope_context"] = context
+        report["scope_callers"] = ["::".join(caller) for caller in scope_callers]
         if args.elf:
             require(args.map is not None, "linked verification requires the matching linker map")
             elf = Elf32(args.elf)
@@ -636,7 +682,7 @@ def main():
             edges = [edge for edge in edges if edge["caller"] not in callers] + caller_edges
             unresolved = [edge for edge in unresolved if edge["caller"] not in callers] + caller_unknown
             verify_edges(elf.symbols, report["expected_callers"], edges, unresolved)
-            scope = verify_scope(elf, edges)
+            scope = verify_scope(elf, edges, scope_callers)
             scope["native_thread_pointer_functions"] = verify_native_tls(elf, disassembly, unresolved)
             report.update(mode="linked-elf", allocator_link_verified=True, elf_sha256=digest(args.elf),
                           retained_callers=retained, scope=scope,
