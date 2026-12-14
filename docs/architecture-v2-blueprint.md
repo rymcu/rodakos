@@ -42,7 +42,7 @@ A post-`project()` CMake assertion verifies that `product.json` features, the re
 
 Optional modules (along with existing `esp_peer`, `quirc`, `rodak_appearance`, and `rodakos_fonts`) live under **`rodakos_modules/`** outside the auto-discovered `components/` directory. Only `rodak_ota_state` (shared with `recovery/`), `rodakos_hal_boards`, `esp_board_manager`, and the two mandatory core components remain in the always-discovered path.
 
-The graph below shows the full BigSmart recipe. In other recipes, the module edges come from the Stage A features (see [§7](#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b)): `rodakos_ui` requires `rodak_appearance` only with `appearance` and `rodakos_jpeg_alloc` only with `jpeg_alloc`; `rodakos_rtc` requires `rodakos_camera` only with `camera` (camera peer) and `rodakos_ui` only with `ui` + `jpeg_alloc` (display peer).
+The graph below is a cross-target module relationship sketch (the union of modules across targets), not the recipe of any single target. The `products/<product>/` entry applies to declarative products; BigSmart enters through `app_main` in `main/main.cc`, which calls `rodak::Run(kBigSmartHooks)`. `rodakos_iot_kit` belongs only to targets that select `iot_kit` (the BigSmart `board.json` does not). In each recipe, the module edges come from the Stage A features (see [§7](#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b)): `rodakos_ui` requires `rodak_appearance` only with `appearance` and `rodakos_jpeg_alloc` only with `jpeg_alloc`; `rodakos_rtc` requires `rodakos_camera` only with `camera` (camera peer) and `rodakos_ui` only with `ui` + `jpeg_alloc` (display peer).
 
 ```mermaid
 flowchart TD
@@ -90,7 +90,7 @@ flowchart TD
 | Component | Tier | Location | Owned Scope | Exclusive Heavy Dependencies |
 | --- | --- | --- | --- | --- |
 | `rodakos_core` | Mandatory Core | `components/` | `rodakos_platform.h`, generated `board_identity`, `settings`, `factory_reset`, `task-retirement`, `internal_work_slot`, fixed boot stage runner, `board_device_adapter`, `wifi_*`, `time`, `light`, `battery_*` | `nvs_flash`, `esp_wifi`, `esp_board_manager`, `led_strip`, `button` |
-| `rodakos_cloud` | Mandatory Core | `components/` | `server_trust*`, `device_cloud_*`, pairing, serial & LAN onboarding, OTA core + Direct A/B, `UnifiedMqtt` core, `CommandLedger`, shadow & dispatch extension points | `mqtt`, `mdns`, `cjson`, `protocomm`, `rodak_ota_state` |
+| `rodakos_cloud` | Mandatory Core | `components/` | `server_trust*`, `device_cloud_*`, pairing, serial & LAN onboarding, OTA core + Direct A/B, `UnifiedMqtt` core, `CommandLedger`, shadow & dispatch extension points, MQTT stream routing and leases (`mqtt_stream_handler`, `stream_lease`) | `mqtt`, `mdns`, `cjson`, `protocomm`, `rodak_ota_state` |
 | `rodakos_iot_kit` | Optional Module | `rodakos_modules/` | `ThingCapability`, `SensorHubService`, `ActuatorHub`, AHT20/SHT3x/Relay drivers, `HeadlessStatusLed` | `esp_driver_i2c`, `esp_driver_gpio`, `esp_driver_ledc` |
 | `rodakos_storage` | Optional Module | `rodakos_modules/` | `file_*`, SD-staging `OtaStagingBackend`, `WebFileSystemService` | `fatfs`, `sdmmc`, `esp_http_server` |
 | `rodakos_usb_msc` | Optional Module | `rodakos_modules/` | `usb_msc_mode` early-boot gate | `esp_tinyusb` |
@@ -98,7 +98,7 @@ flowchart TD
 | `rodakos_audio` | Optional Module | `rodakos_modules/` | Codec input/output, `audio_*`, `music_player`, `recording`, volume shadow contributor | `esp_codec_dev`, `esp-libhelix-mp3` |
 | `rodakos_voice` | Optional Module | `rodakos_modules/` | `voice_*`, `realtime_voice_*`, voice-identity shadow contributor, `srmodels.bin` packing, `--defsym=_ctype_` | `esp-sr`, `esp-opus`, `esp-opus-encoder`, `esp_websocket_client` |
 | `rodakos_camera` | Optional Module | `rodakos_modules/` | `camera_*`, `setup_qr_*`, `quirc` (moved from `components/`) | `esp_video`, `esp_sccb_intf`, `usb_host_uvc`, `quirc` |
-| `rodakos_rtc` | Optional Module | `rodakos_modules/` | `webrtc_*`, `mqtt_stream_handler`, `stream_lease`, `esp_peer` (moved from `components/`); camera peer (`camera`) and display peer (`ui` + `jpeg_alloc`) selected from `RODAKOS_FEATURES_CSV` | `esp_peer`, `esp_libsrtp` |
+| `rodakos_rtc` | Optional Module | `rodakos_modules/` | `webrtc_*`, `esp_peer` (moved from `components/`); camera peer (`camera`) and display peer (`ui` + `jpeg_alloc`) selected from `RODAKOS_FEATURES_CSV` | `esp_peer`, `esp_libsrtp` |
 | `rodakos_apps` | Optional Module | `rodakos_modules/` | Built-in `PhoneApp` implementations, conditionally enabled by product features | Depends on `rodakos_ui` + enabled feature modules |
 | `rodakos_jpeg_alloc` | Linker Shim | `rodakos_modules/` | `screen_jpeg_allocation.cc`, `--wrap=jpeg_calloc*` (`WHOLE_ARCHIVE`) | Owns `esp_new_jpeg` pin (shared by `ui`, `camera`, `display`) |
 | `rodakos_release_diag` | Test-Only Module | `rodakos_modules/` | `release_test_wiring`, `lvgl_alloc_failure` (`--wrap=heap_caps_*_default`), `voice_feed_progress.lf` | Included only when `RODAKOS_RELEASE_TESTS=ON` |
@@ -240,7 +240,7 @@ The six negative controls below ran against real ESP-IDF 6.0.2 CMake at `da745f2
 
 ### 7.2 Built And Audited Recipes
 
-| Target | Class | Stage A features | Deployable |
+| Target | Class | Stage A features | Production build target |
 | --- | --- | --- | --- |
 | `rymcu_esp32_devkitc`, `rymcu_esp32c3_devkitm_1`, `rymcu_esp32s3_devkitc_1` | 4 MiB headless board (`board.json`) | `iot_kit` | Yes |
 | `esp32s3_devkitc_psram_node` | Declarative product, headless | `iot_kit` | Yes |
