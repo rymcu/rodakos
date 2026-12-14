@@ -482,7 +482,7 @@ def trim_facts(target):
         "objects": [{"output": f"esp-idf/x/CMakeFiles/__idf_x.dir/{source}.obj", "source": source,
                      "deps": 3, "first_dep": source, "object": "present", "dep_state": "VALID"}
                     for source in sources],
-        "dep_record_count": len(sources), "dep_malformed": [],
+        "dep_record_count": len(sources), "dep_malformed": [], "duplicate_objects": [],
         "symbols": {name: "T" for name in SAMPLE_SYMBOLS[target]},
         "app_partitions": app_records(PARTITIONS_4M),
         "image_bytes": 1_126_912, "elf_sha256": elf_sha, "jpeg_receipt": receipt,
@@ -631,6 +631,8 @@ class TrimAuditTests(unittest.TestCase):
             "(unassociated)": lambda f: f["objects"][0].update(object="unassociated"),
             "records are not VALID for this build": lambda f: f["objects"][0].update(dep_state="STALE"),
             "(None)": lambda f: f["objects"][0].update(dep_state=None),
+            "compiles several sources into one object":
+                lambda f: f.update(duplicate_objects=["esp-idf/x/a.c.obj <- ['a.c', 'b.c']"]),
         }
         for fragment, mutate in cases.items():
             with self.subTest(fragment=fragment):
@@ -847,7 +849,7 @@ FAKE_COMPILER = """import sys
 source, obj, depfile, header = sys.argv[1:5]
 open(obj, "w").write("object of " + source)
 deps = [source] + ([header] if header != "-" else [])
-open(depfile, "w").write(obj + ": " + " ".join(d.replace(" ", "\\\\ ") for d in deps) + "\\n")
+open(depfile, "w").write(" ".join(d.replace(" ", "\\\\ ") for d in [obj + ":"] + deps) + "\\n")
 """
 
 
@@ -917,6 +919,7 @@ class RealNinjaObjectTests(unittest.TestCase):
         commands = copy.deepcopy(self.commands)
         commands[0]["file"] = os.path.relpath(commands[0]["file"], self.build)
         commands[1]["output"] = (self.build / commands[1]["output"]).as_posix()
+        (self.build / "sub").mkdir()
         commands[2]["output"] = str(self.build / "sub" / ".." / commands[2]["output"])
         problems, facts, _ = self.problems(commands)
         self.assertEqual(problems, [])
@@ -957,8 +960,100 @@ class RealNinjaObjectTests(unittest.TestCase):
         if make_link(self.build / "obj", other / "obj") is None:
             self.skipTest("neither directory symlinks nor junctions are available")
         problems, facts, _ = self.problems()
-        self.assertEqual(facts["objects"][0]["object"], "outside build")
-        self.assertTrue(any("(outside build)" in p for p in problems), problems)
+        self.assertEqual(facts["objects"][0]["object"], "redirected")
+        self.assertTrue(any("(redirected)" in p for p in problems), problems)
+
+    def test_object_hard_linked_to_another_build_is_rejected(self):
+        other = self.root / "other-build"
+        other.mkdir()
+        obj = self.build / "obj/a.c.obj"
+        shutil.copy2(obj, other / "a.c.obj")
+        obj.unlink()
+        os.link(other / "a.c.obj", obj)
+        problems, facts, text = self.problems()
+        self.assertEqual(text.count("(VALID)"), 2)
+        self.assertEqual(facts["objects"][0]["object"], "hard-linked")
+        self.assertEqual(problems, ["1 C/C++ objects are not files of this build directory: "
+                                    "['obj/a.c.obj (hard-linked)']"])
+
+    def test_parent_step_over_a_link_to_another_build_is_rejected(self):
+        # `jump/..` folds lexically to the build itself, but the OS leaves through the link first.
+        other = self.root / "elsewhere" / "other-build"
+        (other.parent / "obj").mkdir(parents=True)
+        other.mkdir()
+        shutil.copy2(self.build / "obj/a.c.obj", other.parent / "obj/a.c.obj")
+        if make_link(self.build / "jump", other) is None:
+            self.skipTest("neither directory symlinks nor junctions are available")
+        commands = copy.deepcopy(self.commands)
+        commands[0]["output"] = "jump/../obj/a.c.obj"
+        commands[1]["output"] = "missing/../obj/b.cc.obj"
+        problems, facts, text = self.problems(commands)
+        self.assertEqual(text.count("(VALID)"), 2)
+        self.assertEqual([o["object"] for o in facts["objects"][:2]], ["redirected", "unresolvable"])
+        self.assertEqual([o["deps"] for o in facts["objects"][:2]], [0, 0])
+        self.assertTrue(any("(redirected)" in p and "(unresolvable)" in p for p in problems), problems)
+
+    def test_compile_directory_reached_through_a_link_is_rejected(self):
+        if make_link(self.root / "aliased-build", self.build) is None:
+            self.skipTest("neither directory symlinks nor junctions are available")
+        commands = copy.deepcopy(self.commands)
+        commands[0]["directory"] = (self.root / "aliased-build").as_posix()
+        commands[1]["directory"] = (self.build / "obj").as_posix()
+        commands[1]["output"] = "b.cc.obj"
+        problems, facts, _ = self.problems(commands)
+        self.assertEqual([o["object"] for o in facts["objects"][:2]], ["directory redirected", "present"])
+        self.assertEqual(problems, ["1 C/C++ objects have no ninja deps record: ['obj/a.c.obj']",
+                                    "1 C/C++ objects are not files of this build directory: "
+                                    "['obj/a.c.obj (directory redirected)']"])
+
+    def add_edges(self, *edges):
+        """Append build edges for c.c to the real project and let Ninja build them."""
+        (self.root / "c.c").write_text("/* source */\n", encoding="utf-8")
+        def escape(path):
+            return Path(path).as_posix().replace(":", "$:").replace(" ", "$ ")
+
+        with (self.build / "build.ninja").open("a", encoding="utf-8") as ninja:
+            for output, source in edges:
+                ninja.write(f"build {escape(output)}: cc {escape(source)}\n  header = -\n")
+        subprocess.run([self.ninja(), "-C", str(self.build), "-j", "1"], check=True, capture_output=True)
+
+    def test_absolute_ninja_output_nodes_are_matched_to_their_object(self):
+        absolute = self.build / "obj" / "c.c.obj"
+        self.add_edges((absolute, self.root / "c.c"))
+        commands = [*self.commands, {"directory": self.build.as_posix(), "file": (self.root / "c.c").as_posix(),
+                                     "output": "obj/c.c.obj"}]
+        problems, facts, text = self.problems(commands)
+        self.assertIn(f"{absolute.as_posix()}: #deps 1", text.replace("\\", "/"))
+        self.assertEqual(problems, [])
+        self.assertEqual(facts["objects"][3], {"output": "obj/c.c.obj", "source": "c.c", "deps": 1,
+                                               "first_dep": "c.c", "object": "present", "dep_state": "VALID"})
+        commands[3]["output"] = absolute.as_posix()
+        self.assertEqual(self.problems(commands)[0], [])
+
+    def test_ninja_records_folding_onto_one_object_are_rejected(self):
+        # The same logical object as a relative and an absolute node, from one source and from two.
+        for second_source in ("c.c", "b.cc"):
+            with self.subTest(second_source=second_source):
+                self.setUp()
+                self.add_edges(("obj/c.c.obj", self.root / "c.c"),
+                               (self.build / "obj" / "c.c.obj", self.root / second_source))
+                commands = [*self.commands, {"directory": self.build.as_posix(),
+                                             "file": (self.root / "c.c").as_posix(), "output": "obj/c.c.obj"}]
+                problems, facts, text = self.problems(commands)
+                # Ninja keeps both records; the later build of the shared file leaves the first STALE.
+                self.assertIn("obj/c.c.obj: #deps 1", text)
+                self.assertIn(f"{(self.build / 'obj' / 'c.c.obj').as_posix()}: #deps 1", text.replace("\\", "/"))
+                self.assertEqual(facts["objects"][3]["deps"], 0)
+                self.assertTrue(any("2 ninja records name one object" in p for p in problems), problems)
+                self.assertTrue(any("no ninja deps record: ['obj/c.c.obj']" in p for p in problems), problems)
+
+    def test_two_compile_commands_for_one_object_are_rejected(self):
+        commands = copy.deepcopy(self.commands)
+        commands[1]["output"] = (self.build / "obj" / "a.c.obj").as_posix()
+        problems, facts, _ = self.problems(commands)
+        self.assertEqual(facts["objects"][1]["output"], "obj/a.c.obj")
+        self.assertTrue(any("compiles several sources into one object: [\"obj/a.c.obj <- ['a.c', 'b.cc']\"]" in p
+                            for p in problems), problems)
 
 
 class BuildEntryTests(unittest.TestCase):

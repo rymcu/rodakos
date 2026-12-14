@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -396,50 +397,122 @@ def parse_ninja_dep_states(text):
             for line in text.splitlines() if (match := NINJA_DEPS_HEADER.match(line))}
 
 
+def _redirects(status):
+    """A symlink, or any Windows reparse point such as a junction or mount point."""
+    return stat.S_ISLNK(status.st_mode) or bool(getattr(status, "st_file_attributes", 0)
+                                                & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def build_member(path, base, builds):
+    """Place `path` (relative to `base` unless absolute) inside the target build, walking its raw
+    components as the OS resolves them, before any `..` is folded away.
+
+    `builds` are the build directory's own spellings; only their components may be links. Any other
+    link or junction on the way, `..` stepping back over a link or a missing entry, a non-directory
+    in the middle, or a final path outside the build makes the path unusable. Returns (key, problem):
+    `key` is the path relative to the build with `/` separators ("" for the build itself), and
+    `problem` is None, "missing" (the path or a directory on it does not exist) or why there is no key.
+    """
+    path = Path(path)
+    if not path.is_absolute() and base is not None:
+        path = Path(base) / path
+    if not path.is_absolute():
+        return None, "outside build"
+    trusted = [tuple(os.path.normcase(part) for part in build.parts) for build in builds]
+    current, absent = [path.parts[0]], False
+    for part in path.parts[1:]:
+        if part == "..":
+            if absent or len(current) == 1:
+                return None, "unresolvable"
+            try:
+                if _redirects(os.lstat(Path(*current))):
+                    return None, "redirected"
+            except OSError:
+                return None, "unresolvable"
+            current.pop()
+            continue
+        if absent:
+            current.append(part)
+            continue
+        # Every component already walked is a trusted build spelling or no link, so follow it here.
+        if not os.path.isdir(Path(*current)):
+            return None, "unresolvable"
+        current.append(part)
+        spelled = tuple(os.path.normcase(part) for part in current)
+        if any(build[:len(spelled)] == spelled for build in trusted):
+            continue
+        try:
+            if _redirects(os.lstat(Path(*current))):
+                return None, "redirected"
+        except FileNotFoundError:
+            absent = True
+        except OSError:
+            return None, "unresolvable"
+    spelled = tuple(os.path.normcase(part) for part in current)
+    for build in trusted:
+        if spelled[:len(build)] == build:
+            return "/".join(current[len(build):]), "missing" if absent else None
+    return None, "outside build"
+
+
 def compiled_object_facts(build_dir, commands, deps_text, root):
-    """Tie every compile_commands entry to its object file in this build and to Ninja's record."""
-    build_dir = Path(build_dir).resolve()
+    """Tie every compile_commands entry to its own object file in this build and to the one Ninja
+    record of that object, whichever relative or absolute spelling either side uses."""
+    builds = list(dict.fromkeys((Path(build_dir).absolute(), Path(os.path.realpath(build_dir)))))
+    build_dir = builds[-1]
 
     def rooted(path, base):
         path = Path(path) if Path(path).is_absolute() else Path(base) / path
         return relative_to_root(Path(os.path.normpath(path)), root)
 
-    records, malformed = parse_ninja_dep_records(deps_text)
-    states = parse_ninja_dep_states(deps_text)
-    records = {name: [rooted(dep, build_dir) for dep in deps] for name, deps in records.items()}
-    sources, objects = [], []
+    raw_records, malformed = parse_ninja_dep_records(deps_text)
+    raw_states = parse_ninja_dep_states(deps_text)
+    # Ninja keys a record by its node path, relative to the directory it ran in or absolute; fold both
+    # to the object's place in this build, and refuse several records folding onto one object.
+    spellings = {}
+    for name in raw_records:
+        key, problem = build_member(name, builds[0], builds)
+        if key and problem in (None, "missing"):
+            spellings.setdefault(os.path.normcase(key), []).append(name)
+    malformed += [f"{len(names)} ninja records name one object: {sorted(names)}"
+                  for names in spellings.values() if len(names) > 1]
+    keyed = {identity: names[0] for identity, names in spellings.items() if len(names) == 1}
+    records = {name: [rooted(dep, build_dir) for dep in deps] for name, deps in raw_records.items()}
+    sources, objects, claimed = [], [], {}
     for command in commands:
         source = Path(command["file"])
         source = source if source.is_absolute() else Path(command["directory"]) / source
         sources.append(relative_to_root(source.resolve(), root))
-        output, located = command.get("output"), "unassociated"
-        if output:
-            # `output` is relative to the command directory unless absolute; Ninja keys its records
-            # by the path relative to the directory it ran in, the target build directory.
-            lexical = os.path.normpath(Path(os.path.realpath(command["directory"])) / output)
-            try:
-                relative = os.path.relpath(lexical, build_dir)
-            except ValueError:
-                relative = None
-            if relative is None or relative == ".." or relative.startswith(".." + os.sep):
-                located = "outside build"
+        output, located, record = command.get("output"), "unassociated", None
+        directory, problem = build_member(command["directory"], None, builds)
+        if directory is None or problem:
+            located = f"directory {problem}"
+        elif output:
+            output, problem = build_member(output, command["directory"], builds)
+            if not output:
+                located, output = problem or "not a file", command["output"]
             else:
-                output = relative.replace("\\", "/")
-                if not os.path.lexists(lexical):
-                    located = "missing"
-                else:
-                    real = Path(os.path.realpath(lexical))
-                    located = ("present" if real.is_file() and real.is_relative_to(build_dir)
-                               and os.path.normcase(real) == os.path.normcase(lexical) else "outside build")
-        else:
-            output = None
-        deps = records.get(output, []) if located != "outside build" else []
+                try:
+                    status = None if problem else os.lstat(Path(builds[0], output))
+                except FileNotFoundError:
+                    problem = "missing"
+                # The object must be this build's own regular file: no link, and no second name
+                # that another build or a copied tree could share.
+                located = (problem or ("redirected" if _redirects(status) else "not a file"
+                                       if not stat.S_ISREG(status.st_mode) else "hard-linked"
+                                       if status.st_nlink > 1 else "present"))
+                claimed.setdefault(os.path.normcase(output), (output, []))[1].append(
+                    rooted(source, command["directory"]))
+                record = keyed.get(os.path.normcase(output))
+        deps = records[record] if record else []
         # Ninja records the compiler's own spelling of the source, so compare it unresolved.
         objects.append({"output": output, "source": rooted(source, command["directory"]), "deps": len(deps),
                         "first_dep": deps[0] if deps else None, "object": located,
-                        "dep_state": states.get(output) if deps else None})
+                        "dep_state": raw_states.get(record) if deps else None})
     return {"sources": sources, "objects": objects, "header_deps": [dep for deps in records.values() for dep in deps],
-            "dep_record_count": len(records), "dep_malformed": malformed}
+            "dep_record_count": len(records), "dep_malformed": malformed,
+            "duplicate_objects": sorted(f"{output} <- {sorted(names)}"
+                                        for output, names in claimed.values() if len(names) > 1)}
 
 
 def app_partition_records(table):
@@ -527,6 +600,9 @@ def dependency_coverage_problems(facts):
                    if obj["deps"] and obj.get("dep_state") != "VALID")
     if stale:
         problems.append(f"{len(stale)} C/C++ ninja deps records are not VALID for this build: {stale[:6]}")
+    if facts["duplicate_objects"]:
+        problems.append(f"compile_commands.json compiles several sources into one object: "
+                        f"{facts['duplicate_objects'][:4]}")
     foreign = sorted(f"{obj['output']} <- {obj['first_dep']}" for obj in objects
                      if obj["deps"] and path_parts(obj["first_dep"]) != path_parts(obj["source"]))
     if foreign:
