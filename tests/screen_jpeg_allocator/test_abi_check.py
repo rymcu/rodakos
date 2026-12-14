@@ -13,6 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import check_screen_jpeg_allocator as check
 
 REPO = Path(__file__).resolve().parents[2]
+# Exact identities from the ESP-IDF 6.0.2 BigSmart and RTC probe ELFs.
+DISPLAY = check.SCOPE_CALLERS[0][1]
+CAMERA = check.SCOPE_CALLERS[1][1]
+IMAGE = check.SCOPE_CALLERS[2][1]
 TEST_OUTPUT = Path(tempfile.gettempdir()) / "rodakos-jpeg-allocator-unittest"
 TEST_OUTPUT.mkdir(parents=True, exist_ok=True)
 
@@ -284,9 +288,7 @@ RELOCATION RECORDS FOR [.text.jpeg_enc_open]:
         elf = SimpleNamespace(symbols=symbols, sections=[{}, {
             "flags": 0x403, "type": 8, "address": 0x3c000000, "size": 1}])
         edges = []
-        for index, caller in enumerate(("_ZN7rodakos14DisplayService10EncodeJpegEv",
-                                        "_ZN7rodakos13CameraService11CaptureJpegEv",
-                                        "_ZN7rodakos12ImageLibrary12_GLOBAL__N_115LoadMemoryImageEv")):
+        for index, caller in enumerate((DISPLAY, CAMERA, IMAGE)):
             edges.append({"caller": caller, "address": 0x7000 + index * 0x100, "target": 0x6000})
             edges.append({"caller": caller, "address": 0x7050 + index * 0x100, "target": 0x6100})
         return elf, edges
@@ -295,20 +297,21 @@ RELOCATION RECORDS FOR [.text.jpeg_enc_open]:
         # Actual final ELF after unrelated code moved LoadMemoryImage: the full linear
         # objdump printed its bytes as raw words, so the scope lifetime looked missing.
         symbols = {
-            "_ZN7rodakos12ImageLibrary12_GLOBAL__N_1L15LoadMemoryImageEv":
-                {"type": 2, "address": 0x7000, "size": 0x20},
-            "_ZN7rodakos13CameraService11CaptureJpegEv": {"type": 2, "address": 0x7100, "size": 0x20},
-            "_ZN7rodakos14DisplayService10EncodeJpegEv": {"type": 2, "address": 0x7200, "size": 0x20},
+            IMAGE: {"type": 2, "address": 0x7000, "size": 0x20},
+            CAMERA: {"type": 2, "address": 0x7100, "size": 0x20},
+            DISPLAY: {"type": 2, "address": 0x7200, "size": 0x20},
             "_ZN7rodakos9PhotosApp6UpdateEv": {"type": 2, "address": 0x7300, "size": 0x20},
             "_ZN7rodakos12ImageLibrary16IsSupportedImageEv": {"type": 2, "address": 0x7400, "size": 0x20},
-            "_ZN7rodakos14DisplayService10EncodeJpegEv.cold": {"type": 2, "address": 0x7500, "size": 0},
+            DISPLAY + ".cold": {"type": 2, "address": 0x7500, "size": 0},
+            # Similar owners, methods, signatures and unreviewed splits are not callers.
+            "_ZN7rodakos19OtherDisplayService19EncodeJpegLookalikeEv": {"type": 2, "address": 0x7600, "size": 0x20},
+            "_ZN7rodakos14DisplayService10EncodeJpegEv": {"type": 2, "address": 0x7700, "size": 0x20},
+            DISPLAY + ".part.0": {"type": 2, "address": 0x7800, "size": 0x20},
+            "_ZZN7rodakos14DisplayService10EncodeJpegEPKhjiiRSt6vectorIhSaIhEEPNS0_13EncodeMetricsEENKUlvE_clEv":
+                {"type": 2, "address": 0x7900, "size": 0x20},
         }
-        self.assertEqual(check.reviewed_scope_callers(symbols), {
-            "_ZN7rodakos12ImageLibrary12_GLOBAL__N_1L15LoadMemoryImageEv",
-            "_ZN7rodakos13CameraService11CaptureJpegEv",
-            "_ZN7rodakos14DisplayService10EncodeJpegEv",
-        })
-        name = "_ZN7rodakos12ImageLibrary12_GLOBAL__N_1L15LoadMemoryImageEv"
+        self.assertEqual(check.reviewed_scope_callers(symbols), {IMAGE, CAMERA, DISPLAY})
+        name = IMAGE
         text = f"""00007000 <{name}>:
     7000: 004136 entry a1, 32
     7003: 000081 l32r a8, 3c001000 <literal>
@@ -429,8 +432,50 @@ RELOCATION RECORDS FOR [.text.jpeg_enc_open]:
 
     def display_fixture(self):
         elf, edges = self.scope_fixture()
-        elf.symbols["_ZN7rodakos14DisplayService10EncodeJpegEv"] = {"type": 2, "address": 0x7000, "size": 0x40}
+        elf.symbols[DISPLAY] = {"type": 2, "address": 0x7000, "size": 0x40}
         return elf, edges[:2]
+
+    def test_lookalike_callers_cannot_stand_in_for_the_real_encoder(self):
+        # Reviewer repro: two lifetime edges from a lookalike symbol and no real EncodeJpeg caller.
+        lookalikes = {
+            "similar-owner": "_ZN7rodakos19OtherDisplayService10EncodeJpegEPKhjiiRSt6vectorIhSaIhEEPNS0_13EncodeMetricsE",
+            "similar-method": "_ZN7rodakos14DisplayService19EncodeJpegLookalikeEv",
+            "both-similar": "_ZN7rodakos19OtherDisplayService19EncodeJpegLookalikeEv",
+            "other-signature": "_ZN7rodakos14DisplayService10EncodeJpegEv",
+            "other-namespace": "_ZN5other14DisplayService10EncodeJpegEPKhjiiRSt6vectorIhSaIhEEPNS0_13EncodeMetricsE",
+            "unreviewed-split": DISPLAY + ".part.0",
+            "cold-split": DISPLAY + ".cold",
+            "lambda-inside": "_ZZN7rodakos14DisplayService10EncodeJpegEPKhjiiRSt6vectorIhSaIhEEPNS0_13EncodeMetricsEENKUlvE_clEv",
+            "camera-lookalike": "_ZN7rodakos16WebCameraService11CaptureJpegERSt6vectorIhSaIhEEPmPxPNS_20CameraCaptureOutcomeE",
+        }
+        for context in ("display-encoder", "full"):
+            callers = check.SCOPE_CONTEXTS[context]
+            for case, name in lookalikes.items():
+                with self.subTest(context=context, case=case):
+                    elf, edges = self.scope_fixture() if context == "full" else self.display_fixture()
+                    elf.symbols.pop(DISPLAY, None)
+                    elf.symbols[name] = {"type": 2, "size": 0x80, "address": 0x7000}
+                    edges = [dict(edge, caller=name) if edge["caller"] == DISPLAY else edge for edge in edges]
+                    self.assertNotIn(name, check.reviewed_scope_callers(elf.symbols, callers))
+                    with self.assertRaisesRegex(ValueError, "outside reviewed JPEG codec callers"):
+                        check.verify_scope(elf, edges, callers)
+            with self.subTest(context=context, case="lookalike-beside-real"):
+                elf, edges = self.scope_fixture() if context == "full" else self.display_fixture()
+                edges.append(dict(edges[0], caller=lookalikes["similar-owner"], address=0x7500))
+                with self.assertRaisesRegex(ValueError, "outside reviewed JPEG codec callers"):
+                    check.verify_scope(elf, edges, callers)
+
+    def test_caller_identity_has_no_dynamic_widening(self):
+        self.assertEqual(check.REVIEWED_CALLER_SUFFIXES, ())
+        self.assertEqual(check.SCOPE_CONTEXTS["display-encoder"], (("DisplayService::EncodeJpeg", DISPLAY),))
+        self.assertEqual(check.SCOPE_CONTEXTS["full"], check.SCOPE_CALLERS)
+        self.assertEqual(len({identity for _, identity in check.SCOPE_CALLERS}), 3)
+        self.assertEqual(check.scope_caller_label(DISPLAY), "DisplayService::EncodeJpeg")
+        self.assertIsNone(check.scope_caller_label(DISPLAY, check.SCOPE_CONTEXTS["display-encoder"][:0]))
+        self.assertIsNone(check.scope_caller_label(CAMERA, check.SCOPE_CONTEXTS["display-encoder"]))
+        with patch.object(check, "REVIEWED_CALLER_SUFFIXES", (".cold",)):
+            self.assertEqual(check.scope_caller_label(DISPLAY + ".cold"), "DisplayService::EncodeJpeg")
+            self.assertIsNone(check.scope_caller_label(DISPLAY + ".cold.1"))
 
     def test_display_context_requires_only_the_screen_encoder_scope(self):
         elf, edges = self.display_fixture()
@@ -451,14 +496,11 @@ RELOCATION RECORDS FOR [.text.jpeg_enc_open]:
                 elif mutation == "missing-exit":
                     edges = edges[:1]
                 elif mutation == "camera-edge":
-                    edges.append({"caller": "_ZN7rodakos13CameraService11CaptureJpegEv",
-                                  "address": 0x7100, "target": 0x6000})
+                    edges.append({"caller": CAMERA, "address": 0x7100, "target": 0x6000})
                 elif mutation == "camera-symbol":
-                    elf.symbols["_ZN7rodakos13CameraService11CaptureJpegEv"] = {
-                        "type": 2, "address": 0x7100, "size": 0x20}
+                    elf.symbols[CAMERA] = {"type": 2, "address": 0x7100, "size": 0x20}
                 elif mutation == "image-symbol":
-                    elf.symbols["_ZN7rodakos12ImageLibrary12_GLOBAL__N_115LoadMemoryImageEv"] = {
-                        "type": 2, "address": 0x7200, "size": 0x20}
+                    elf.symbols[IMAGE] = {"type": 2, "address": 0x7200, "size": 0x20}
                 elif mutation == "photos-edge":
                     edges.append({"caller": "_ZN7rodakos9PhotosApp6UpdateEv", "address": 0x7400,
                                   "target": 0x6100})
@@ -482,7 +524,7 @@ RELOCATION RECORDS FOR [.text.jpeg_enc_open]:
         self.assertEqual(check.resolve_scope_context(REPO, None, None), ("full", check.SCOPE_CALLERS))
         self.assertEqual(check.resolve_scope_context(REPO, "full", None)[1], check.SCOPE_CALLERS)
         self.assertEqual(check.resolve_scope_context(REPO, "display-encoder", canonical),
-                         ("display-encoder", (("DisplayService", "EncodeJpeg"),)))
+                         ("display-encoder", (("DisplayService::EncodeJpeg", DISPLAY),)))
         manifest = json.loads(canonical.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory(dir=TEST_OUTPUT) as directory:
             root = Path(directory)
@@ -503,14 +545,72 @@ RELOCATION RECORDS FOR [.text.jpeg_enc_open]:
             for name, change in (("camera", {"features": ["jpeg_alloc", "ui", "rtc", "camera"]}),
                                  ("apps", {"features": ["jpeg_alloc", "ui", "rtc", "apps"]}),
                                  ("short", {"features": ["ui", "rtc"]}),
-                                 ("product", {"product": "ci_other"})):
+                                 ("duplicate", {"features": ["jpeg_alloc", "ui", "rtc", "ui"]}),
+                                 ("product", {"product": "ci_other"}),
+                                 ("bigsmart-board", {"board": "rymcu_bigsmart"}),
+                                 ("other-board", {"board": "rymcu_esp32_devkitc"}),
+                                 ("missing-board", {"board": None}),
+                                 ("sources", {"sources": ["main/other.cc"]}),
+                                 ("absolute-sources", {"sources": [str(REPO / "main/main.cc")]})):
                 with self.subTest(recipe=name):
                     copy.write_text(json.dumps(dict(manifest, **change)), encoding="utf-8")
                     with self.assertRaises(ValueError):
                         check.resolve_scope_context(root, "display-encoder", copy)
+            (copy.parent / "main").mkdir()
+            (copy.parent / "main/app_main.cc").write_text("// probe\n", encoding="utf-8")
+            copy.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(check.resolve_scope_context(root, "display-encoder", copy)[0], "display-encoder")
             copy.write_text(json.dumps(manifest)[:-1] + ', "features": ["ui"]}', encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "repeats"):
                 check.resolve_scope_context(root, "display-encoder", copy)
+            copy.write_text(json.dumps(manifest)[:-1] + ', "extra": NaN}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "non-JSON"):
+                check.resolve_scope_context(root, "display-encoder", copy)
+            copy.write_text(json.dumps(manifest), encoding="utf-8")
+            (copy.parent / "main/app_main.cc").unlink()
+            with self.assertRaisesRegex(ValueError, "probe source"):
+                check.resolve_scope_context(root, "display-encoder", copy)
+
+    def test_scope_context_rejects_aliases_and_redirected_fixture(self):
+        canonical = REPO / check.DISPLAY_PROBE_MANIFEST
+        manifest = canonical.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(dir=TEST_OUTPUT) as directory:
+            root = Path(directory)
+            spelled = {
+                "dotted": REPO / "tests/product_compose/fixtures/../fixtures/rtc_display_probe/product.json",
+                "directory": canonical.parent,
+                "sibling": REPO / "tests/product_compose/fixtures/mid_ui_apps_probe/product.json",
+            }
+            for case, product in spelled.items():
+                with self.subTest(case=case), self.assertRaises((ValueError, OSError)):
+                    check.resolve_scope_context(REPO, "display-encoder", product)
+            fake = root / "outside/rtc_display_probe/product.json"
+            fake.parent.mkdir(parents=True)
+            fake.write_text(manifest, encoding="utf-8")
+            (fake.parent / "main").mkdir()
+            (fake.parent / "main/app_main.cc").write_text("// probe\n", encoding="utf-8")
+            try:
+                (root / "alias.json").symlink_to(canonical)
+                relocated = root / "relocated" / check.DISPLAY_PROBE_MANIFEST
+                relocated.parent.mkdir(parents=True)
+                (relocated.parent / "main").mkdir()
+                (relocated.parent / "main/app_main.cc").write_text("// probe\n", encoding="utf-8")
+                relocated.symlink_to(fake)
+                linked_root = root / "linked"
+                (linked_root / "tests/product_compose/fixtures").mkdir(parents=True)
+                (linked_root / "tests/product_compose/fixtures/rtc_display_probe").symlink_to(
+                    fake.parent, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"symlinks unavailable: {error}")
+            cases = {
+                "selected-alias": (REPO, root / "alias.json"),
+                "canonical-file-redirected": (root / "relocated", relocated),
+                "canonical-directory-redirected": (
+                    linked_root, linked_root / check.DISPLAY_PROBE_MANIFEST),
+            }
+            for case, (repo, product) in cases.items():
+                with self.subTest(case=case), self.assertRaisesRegex(ValueError, "outside|link|redirected"):
+                    check.resolve_scope_context(repo, "display-encoder", product)
 
     def test_cli_rejects_unknown_or_unbound_context_before_any_audit(self):
         for extra in (["--scope-context", "bogus"], ["--scope-context", "display-encoder"],
@@ -538,6 +638,18 @@ set(IDF_VERSION_PATCH 2)
 function(idf_build_get_property var name)
     set(${var} "${JPEG_TEST_${name}}" PARENT_SCOPE)
 endfunction()
+function(idf_component_get_property var component name)
+    set(dirs ${JPEG_TEST_COMPONENT_DIRS})
+    set(value "")
+    foreach(pair IN LISTS dirs)
+        string(REPLACE "=" ";" pair "${pair}")
+        list(GET pair 0 key)
+        if(key STREQUAL component)
+            list(GET pair 1 value)
+        endif()
+    endforeach()
+    set(${var} "${value}" PARENT_SCOPE)
+endfunction()
 function(set_property)
 endfunction()
 function(execute_process)
@@ -552,22 +664,40 @@ include("${JPEG_TEST_SCRIPT}")
 message(STATUS "AUDIT_CONFIGURED")
 """
 
+# Component directories as the real RTC probe's project_description.json resolved them.
+PROBE_COMPONENT_DIRS = {
+    "main": "main", "rodakos_core": "components/rodakos_core", "rodakos_ui": "rodakos_modules/rodakos_ui",
+    "rodakos_fonts": "rodakos_modules/rodakos_fonts", "rodakos_rtc": "rodakos_modules/rodakos_rtc",
+    "esp_peer": "rodakos_modules/esp_peer", "rodakos_jpeg_alloc": "rodakos_modules/rodakos_jpeg_alloc",
+    "espressif__esp_new_jpeg": "managed_components/espressif__esp_new_jpeg",
+    "lvgl__lvgl": "managed_components/lvgl__lvgl",
+}
+
 
 class CMakeContextTests(unittest.TestCase):
     """Run the unmodified cmake/screen_jpeg_allocator.cmake in script mode with the resolved build
     properties a real project() would publish, and read the audit command it would execute."""
 
-    BASE_COMPONENTS = ["main", "rodakos_ui", "rodakos_rtc", "rodakos_jpeg_alloc", "esp_peer",
-                       "espressif__esp_new_jpeg", "lvgl__lvgl"]
+    BASE_COMPONENTS = list(PROBE_COMPONENT_DIRS) + ["freertos", "esp_lcd", "espressif__esp_lvgl_port"]
+    PROBE = "ci_rtc_display_probe"
+    BOARD = "rymcu_esp32s3_devkitc_1"
+    RECIPE = "jpeg_alloc,ui,rtc"
 
     def setUp(self):
         self.cmake = shutil.which("cmake")
         if self.cmake is None:
             self.skipTest("cmake is required to run the JPEG audit context derivation")
 
-    def configure(self, project, *, product_json="", product="", features="", components=None):
+    def configure(self, project, *, product_json="", product="", features="", components=None,
+                  aliases=None, product_dir=None, board="rymcu_bigsmart", component_root=None,
+                  component_dirs=None):
         script = Path(tempfile.mkdtemp(dir=TEST_OUTPUT)) / "run.cmake"
         script.write_text(CMAKE_STUBS, encoding="utf-8")
+        if product_dir is None:
+            product_dir = Path(product_json).parent.as_posix() if product_json else ""
+        root = (component_root or project).as_posix()
+        dirs = component_dirs if component_dirs is not None else {
+            name: f"{root}/{relative}" for name, relative in PROBE_COMPONENT_DIRS.items()}
         values = {
             "PROJECT_DIR": project.as_posix(), "CMAKE_BINARY_DIR": (project / "build").as_posix(),
             "JPEG_TEST_SCRIPT": (REPO / "cmake/screen_jpeg_allocator.cmake").as_posix(),
@@ -575,7 +705,11 @@ class CMakeContextTests(unittest.TestCase):
             "JPEG_TEST_SDKCONFIG": (project / "sdkconfig").as_posix(),
             "JPEG_TEST_RODAKOS_PRODUCT_JSON": product_json, "JPEG_TEST_RODAKOS_PRODUCT": product,
             "JPEG_TEST_RODAKOS_FEATURES_CSV": features,
-            "JPEG_TEST_BUILD_COMPONENTS": ";".join(components or self.BASE_COMPONENTS),
+            "JPEG_TEST_BUILD_COMPONENTS": ";".join(self.BASE_COMPONENTS if components is None else components),
+            "JPEG_TEST_BUILD_COMPONENT_ALIASES": ";".join(aliases or []),
+            "JPEG_TEST_RODAKOS_PRODUCT_DIR": product_dir,
+            "JPEG_TEST_RODAKOS_BOARD": board,
+            "JPEG_TEST_COMPONENT_DIRS": ";".join(f"{key}={value}" for key, value in dirs.items()),
         }
         command = [self.cmake, *[f"-D{key}={value}" for key, value in values.items()], "-P", str(script)]
         result = subprocess.run(command, capture_output=True, text=True, check=False)
@@ -584,62 +718,191 @@ class CMakeContextTests(unittest.TestCase):
                   if "AUDIT_COMMAND=" in line]
         return result.returncode, output, audits
 
-    def probe(self):
-        return (REPO / check.DISPLAY_PROBE_MANIFEST).as_posix()
+    def probe(self, root=REPO):
+        return (root / check.DISPLAY_PROBE_MANIFEST).as_posix()
+
+    def probe_args(self, root=REPO, **changes):
+        arguments = dict(product_json=self.probe(root), product=self.PROBE, features=self.RECIPE,
+                         board=self.BOARD)
+        arguments.update(changes)
+        return arguments
 
     def assertFullContext(self, code, output, audits):
         self.assertEqual(code, 0, output)
         self.assertEqual(len(audits), 1, output)
         self.assertFalse([arg for arg in audits[0] if arg.startswith("--scope")], audits[0])
 
-    def test_bigsmart_and_products_keep_the_full_context(self):
-        self.assertFullContext(*self.configure(REPO, features="storage,usb_msc,jpeg_alloc,ui,audio,voice,camera,rtc,apps"))
-        self.assertFullContext(*self.configure(
-            REPO, product_json=(REPO / "products/env_display_node/product.json").as_posix(),
-            product="env_display_node", features="iot_kit,ui"))
-
-    def test_only_the_canonical_probe_selects_the_display_context(self):
-        code, output, audits = self.configure(REPO, product_json=self.probe(),
-                                              product="ci_rtc_display_probe", features="jpeg_alloc,ui,rtc")
+    def assertDisplayContext(self, code, output, audits, root=REPO):
         self.assertEqual(code, 0, output)
         self.assertEqual(len(audits), 1, output)
         index = audits[0].index("--scope-context")
         self.assertEqual(audits[0][index:index + 4],
-                         ["--scope-context", "display-encoder", "--scope-product-json", self.probe()])
+                         ["--scope-context", "display-encoder", "--scope-product-json", self.probe(root)])
 
-    def test_probe_recipe_or_graph_mismatch_fails_configure(self):
+    def assertRefused(self, code, output, audits, reason=""):
+        self.assertNotEqual(code, 0, output)
+        self.assertIn("JPEG audit context refused", output)
+        self.assertIn(reason, " ".join(output.split()))
+        self.assertEqual(audits, [])
+
+    def test_bigsmart_and_products_keep_the_full_context(self):
+        self.assertFullContext(*self.configure(REPO, features="storage,usb_msc,jpeg_alloc,ui,audio,voice,camera,rtc,apps"))
+        self.assertFullContext(*self.configure(
+            REPO, product_json=(REPO / "products/env_display_node/product.json").as_posix(),
+            product="env_display_node", features="iot_kit,ui", board=self.BOARD))
+        self.assertFullContext(*self.configure(
+            REPO, product_json=(REPO / "tests/product_compose/fixtures/mid_ui_apps_probe/product.json").as_posix(),
+            product="ci_mid_ui_apps_probe", features="ui,apps", board=self.BOARD))
+
+    def test_only_the_canonical_probe_selects_the_display_context(self):
+        self.assertDisplayContext(*self.configure(REPO, **self.probe_args()))
+        # The same build properties the real RTC probe cache recorded, with Windows drive casing.
+        if sys.platform == "win32":
+            upper = self.probe().replace(self.probe()[0], self.probe()[0].upper(), 1)
+            self.assertDisplayContext(*self.configure(REPO, **self.probe_args(product_json=upper)))
+
+    def test_probe_recipe_board_or_graph_mismatch_fails_configure(self):
         cases = {
-            "camera-feature": dict(features="jpeg_alloc,ui,rtc,camera"),
-            "apps-feature": dict(features="jpeg_alloc,ui,rtc,apps"),
-            "short-recipe": dict(features="ui,rtc"),
-            "product-name": dict(product="ci_other_probe"),
+            "camera-feature": (dict(features="jpeg_alloc,ui,rtc,camera"), "recipe"),
+            "apps-feature": (dict(features="jpeg_alloc,ui,rtc,apps"), "recipe"),
+            "short-recipe": (dict(features="ui,rtc"), "recipe"),
+            "duplicate-feature": (dict(features="jpeg_alloc,ui,rtc,ui"), "recipe"),
+            "empty-feature": (dict(features="jpeg_alloc,ui,,rtc"), "recipe"),
+            "product-name": (dict(product="ci_other_probe"), "product"),
+            "bigsmart-board": (dict(board="rymcu_bigsmart"), "board"),
+            "other-board": (dict(board="rymcu_esp32_devkitc"), "board"),
+            "empty-board": (dict(board=""), "board"),
+            "empty-graph": (dict(components=[]), "empty resolved"),
+            "no-product-dir": (dict(product_dir=""), "manifest and product directory"),
+            "foreign-product-dir": (dict(product_dir=(REPO / "products/env_display_node").as_posix()), "imitates"),
+            "sibling-product-dir": (dict(product_dir=(
+                REPO / "tests/product_compose/fixtures/mid_ui_apps_probe").as_posix()), "imitates"),
         }
-        for component in ("rodakos_camera", "rodakos_apps", "espressif__esp_video",
-                          "espressif__esp_cam_sensor", "espressif__esp_sccb_intf",
-                          "espressif__usb_host_uvc", "quirc"):
-            cases[f"graph-{component}"] = dict(components=self.BASE_COMPONENTS + [component])
-        for name, change in cases.items():
+        for component in PROBE_COMPONENT_DIRS:
+            cases[f"graph-lacks-{component}"] = (
+                dict(components=[c for c in self.BASE_COMPONENTS if c != component]), "lacks")
+        for component in ("rodakos_camera", "rodakos_apps", "rodak_appearance", "rodakos_audio",
+                          "rodakos_voice", "rodakos_storage", "rodakos_usb_msc", "rodakos_iot_kit",
+                          "espressif__esp_video", "espressif__esp_cam_sensor", "espressif__esp_sccb_intf",
+                          "espressif__usb_host_uvc", "espressif__esp32-camera", "quirc", "esp_video"):
+            cases[f"graph-{component}"] = (dict(components=self.BASE_COMPONENTS + [component]), component)
+        for alias in ("idf::rodakos_camera", "idf::rodakos_apps", "idf::espressif__esp_video",
+                      "espressif::esp_cam_sensor"):
+            cases[f"alias-{alias}"] = (dict(aliases=[alias]), alias)
+        for name, (change, reason) in cases.items():
             with self.subTest(case=name):
-                arguments = dict(product_json=self.probe(), product="ci_rtc_display_probe",
-                                 features="jpeg_alloc,ui,rtc")
-                arguments.update(change)
-                code, output, audits = self.configure(REPO, **arguments)
-                self.assertNotEqual(code, 0, output)
-                self.assertIn("JPEG audit context refused", output)
-                self.assertEqual(audits, [])
+                self.assertRefused(*self.configure(REPO, **self.probe_args(**change)), reason)
+
+    def test_resolved_components_must_be_the_real_modules(self):
+        with tempfile.TemporaryDirectory(dir=TEST_OUTPUT) as directory:
+            elsewhere = Path(directory)
+            for component in ("rodakos_ui", "rodakos_rtc", "rodakos_jpeg_alloc", "espressif__esp_new_jpeg"):
+                with self.subTest(component=component):
+                    dirs = {name: (REPO / relative).as_posix() for name, relative in PROBE_COMPONENT_DIRS.items()}
+                    dirs[component] = (elsewhere / component).as_posix()
+                    self.assertRefused(*self.configure(REPO, **self.probe_args(component_dirs=dirs)), component)
+            with self.subTest(component="unresolved"):
+                dirs = {name: (REPO / relative).as_posix() for name, relative in PROBE_COMPONENT_DIRS.items()}
+                del dirs["rodakos_rtc"]
+                self.assertRefused(*self.configure(REPO, **self.probe_args(component_dirs=dirs)), "rodakos_rtc")
+
+    def test_probe_identity_without_manifest_is_refused_not_downgraded(self):
+        for name, change in {"name-only": dict(product_json="", product_dir=""),
+                             "dir-only": dict(product_json="", product="ci_other",
+                                              product_dir=self.probe().rsplit("/", 1)[0]),
+                             "json-only": dict(product="ci_other", product_dir="")}.items():
+            with self.subTest(case=name):
+                code, output, audits = self.configure(REPO, **self.probe_args(**change))
+                self.assertRefused(code, output, audits)
+
+    def test_lexical_aliases_of_the_probe_are_refused(self):
+        aliases = {
+            "dotted": (REPO / "tests/product_compose/fixtures/../fixtures/rtc_display_probe/product.json").as_posix(),
+            "sibling": (REPO / "tests/product_compose/fixtures/mid_ui_apps_probe/../rtc_display_probe/"
+                        "product.json").as_posix(),
+        }
+        for name, spelled in aliases.items():
+            with self.subTest(case=name):
+                self.assertRefused(*self.configure(REPO, **self.probe_args(
+                    product_json=spelled, product_dir=self.probe().rsplit("/", 1)[0])), "imitates")
+        with self.subTest(case="dotted-dir"):
+            self.assertRefused(*self.configure(REPO, **self.probe_args(product_dir=(
+                REPO / "tests/product_compose/fixtures/../fixtures/rtc_display_probe").as_posix())), "imitates")
 
     def test_same_named_probe_elsewhere_is_refused_not_downgraded(self):
         with tempfile.TemporaryDirectory(dir=TEST_OUTPUT) as directory:
             fake = Path(directory) / "rtc_display_probe/product.json"
             fake.parent.mkdir()
             shutil.copyfile(REPO / check.DISPLAY_PROBE_MANIFEST, fake)
-            for product in ("ci_rtc_display_probe", "ci_other"):
+            for product in (self.PROBE, "ci_other"):
                 with self.subTest(product=product):
-                    code, output, audits = self.configure(REPO, product_json=fake.as_posix(),
-                                                          product=product, features="jpeg_alloc,ui,rtc")
-                    self.assertNotEqual(code, 0, output)
-                    self.assertIn("imitates the CI display probe", output)
-                    self.assertEqual(audits, [])
+                    self.assertRefused(*self.configure(
+                        REPO, product_json=fake.as_posix(), product=product, features=self.RECIPE,
+                        board=self.BOARD), "imitates")
+            with self.subTest(case="canonical-json-foreign-dir"):
+                self.assertRefused(*self.configure(REPO, **self.probe_args(
+                    product_dir=fake.parent.as_posix())), "imitates")
+
+    def copied_project(self, root, manifest_change=None):
+        fixture = root / "project/tests/product_compose/fixtures/rtc_display_probe"
+        (fixture / "main").mkdir(parents=True)
+        manifest = json.loads((REPO / check.DISPLAY_PROBE_MANIFEST).read_text(encoding="utf-8"))
+        manifest.update(manifest_change or {})
+        (fixture / "product.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (fixture / "main/app_main.cc").write_text("// probe\n", encoding="utf-8")
+        return root / "project"
+
+    def test_manifest_board_and_fields_are_checked_in_cmake(self):
+        with tempfile.TemporaryDirectory(dir=TEST_OUTPUT) as directory:
+            project = self.copied_project(Path(directory))
+            self.assertDisplayContext(*self.configure(project, **self.probe_args(project)), root=project)
+            cases = {
+                "manifest-bigsmart": ({"board": "rymcu_bigsmart"}, self.BOARD, "board"),
+                "both-bigsmart": ({"board": "rymcu_bigsmart"}, "rymcu_bigsmart", "board"),
+                "both-other-devkit": ({"board": "rymcu_esp32_devkitc"}, "rymcu_esp32_devkitc", "board"),
+                "manifest-product": ({"product": "ci_other"}, self.BOARD, "product"),
+                "manifest-recipe": ({"features": ["jpeg_alloc", "ui", "rtc", "camera"]}, self.BOARD, "recipe"),
+                "manifest-sources": ({"sources": ["main/other.cc"]}, self.BOARD, "sources"),
+                "manifest-two-sources": ({"sources": ["main/app_main.cc", "main/x.cc"]}, self.BOARD, "sources"),
+            }
+            for name, (change, board, reason) in cases.items():
+                with self.subTest(case=name):
+                    project = self.copied_project(Path(directory) / name, change)
+                    self.assertRefused(*self.configure(project, **self.probe_args(project, board=board)), reason)
+
+    def test_redirected_fixture_paths_are_refused(self):
+        canonical = REPO / check.DISPLAY_PROBE_MANIFEST
+        with tempfile.TemporaryDirectory(dir=TEST_OUTPUT) as directory:
+            root = Path(directory)
+            outside = self.copied_project(root / "outside")
+            outside_fixture = outside / "tests/product_compose/fixtures/rtc_display_probe"
+            relocated = root / "relocated"
+            (relocated / "tests/product_compose/fixtures/rtc_display_probe").mkdir(parents=True)
+            linked = root / "linked"
+            (linked / "tests/product_compose/fixtures").mkdir(parents=True)
+            try:
+                (root / "alias.json").symlink_to(canonical)
+                (root / "alias-dir").symlink_to(canonical.parent, target_is_directory=True)
+                (relocated / check.DISPLAY_PROBE_MANIFEST).symlink_to(outside_fixture / "product.json")
+                (relocated / "tests/product_compose/fixtures/rtc_display_probe/main").symlink_to(
+                    outside_fixture / "main", target_is_directory=True)
+                (linked / "tests/product_compose/fixtures/rtc_display_probe").symlink_to(
+                    outside_fixture, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"symlinks unavailable: {error}")
+            cases = {
+                "selected-alias": (REPO, dict(product_json=(root / "alias.json").as_posix(),
+                                              product_dir=canonical.parent.as_posix())),
+                "selected-dir-alias": (REPO, dict(product_dir=(root / "alias-dir").as_posix())),
+                "both-aliased": (REPO, dict(product_json=(root / "alias-dir/product.json").as_posix())),
+                "canonical-file-redirected": (relocated, {}),
+                "canonical-directory-redirected": (linked, {}),
+            }
+            for name, (project, change) in cases.items():
+                with self.subTest(case=name):
+                    code, output, audits = self.configure(project, **self.probe_args(project, **change),
+                                                          component_root=REPO)
+                    self.assertRefused(code, output, audits)
 
     def test_no_cache_or_environment_override_exists(self):
         text = (REPO / "cmake/screen_jpeg_allocator.cmake").read_text(encoding="utf-8")
