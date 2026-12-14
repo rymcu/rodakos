@@ -259,6 +259,26 @@ $buildBoardChanged = ($cmakeBoard -and $cmakeBoard -ne $Board) -or
 $genBoardChanged = ($genBoard -and $genBoard -ne $Board) -or
                    ($recordedGenAmendHash -and $recordedGenAmendHash -ne $amendHash)
 
+# Read-only diagnostic: name each recorded fact that triggers the cleanup below, so a reused
+# build directory or shared gen_bmgr_codes can be traced. It does not change any condition.
+if ($buildBoardChanged -or $genBoardChanged) {
+    $guardFacts = @(
+        @("selected_board.cmake RODAKOS_BOARD", $cmakeBoard, $Board),
+        @("selected_board.cmake RODAKOS_AMEND_HASH", $cmakeAmendHash, $amendHash),
+        @("selected_board.cmake RODAKOS_PRODUCT", $(if ($cmakeBoard) { $recordedProduct } else { $null }), $expectedProduct),
+        @("sdkconfig CONFIG_ESP_BOARD_NAME", $sdkconfigBoard, $Board),
+        @("sdkconfig CONFIG_IDF_TARGET", $sdkconfigTarget, $boardMeta.Chip),
+        @("sdkconfig CONFIG_PARTITION_TABLE_CUSTOM_FILENAME", $sdkconfigPartition, $boardMeta.PartitionFile),
+        @("gen_bmgr_codes gen_board_info.c board", $genBoard, $Board),
+        @("gen_bmgr_codes .rodakos_amend_hash", $recordedGenAmendHash, $amendHash)
+    )
+    foreach ($fact in $guardFacts) {
+        if ($fact[1] -and $fact[1] -ne $fact[2]) {
+            Write-Host "Board Manager guard: $($fact[0]) recorded '$($fact[1])', selected '$($fact[2])'" -ForegroundColor Yellow
+        }
+    }
+}
+
 if ($isIsolated) {
     if ($genBoardChanged) {
         Write-Host "检测到 Board Manager 板型或 amend 变更 -> $Board (amend=$amendHash)，清理 components/gen_bmgr_codes..." -ForegroundColor Yellow

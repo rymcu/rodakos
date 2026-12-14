@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import tempfile
 import unittest
@@ -389,6 +390,384 @@ class HeadlessComponentExclusionTests(unittest.TestCase):
                         firmware_ci.verify_headless_build_components(
                             [*self.VALID_COMPONENTS, forbidden], board_name
                         )
+
+
+FIXTURES = firmware_ci.ROOT / "tests/product_compose/fixtures"
+# Symbol spellings taken from the demangled real ESP-IDF 6.0.2 probe and Env ELFs.
+SAMPLE_SYMBOLS = {
+    "env_display_node": (
+        "lv_init", "rodakos::ParseAht20Frame(unsigned char const*, unsigned int, rodakos::DecodedTempHumidity&)",
+        "rodakos::ParseSht3xFrame(unsigned char const*, unsigned int, rodakos::DecodedTempHumidity&)"),
+    "ci_mid_ui_apps_probe": (
+        "RegisterRodakBuiltInApps(PhoneAppRegistry&)", "PhoneAppRegistry::Finalize()",
+        "PhoneShell::RequestMode(PhoneShellMode)", "PhoneSystem::Start()",
+        *(f"Register{name}App(PhoneAppRegistry&)" for name in firmware_ci.RETAINED_MID_APPS)),
+    "ci_rtc_display_probe": (
+        "rodakos::DisplayService::DisplayService(_lv_display_t*, rodakos::JpegEncodeGate*)",
+        "rodakos::DisplayService::~DisplayService()",
+        "rodakos::DisplayService::CaptureJpeg(std::vector<unsigned char, std::allocator<unsigned char> >&)",
+        "rodakos::DisplayService::EncodeJpeg(unsigned char const*, unsigned int, int, int, "
+        "std::vector<unsigned char, std::allocator<unsigned char> >&, rodakos::DisplayService::EncodeMetrics*)",
+        "jpeg_enc_open", "rodakos::WebRtcDisplayService::WebRtcDisplayService(rodakos::DisplayService*)",
+        "rodakos::WebRtcDisplayService::~WebRtcDisplayService()",
+        "rodakos::WebRtcDisplayService::HandleRemoteMessage(esp_peer_msg_type_t, unsigned char const*, unsigned int)",
+        *(f"{prefix}jpeg_calloc{suffix}" for prefix in ("", "__wrap_")
+          for suffix in ("", "_inner", "_align", "_align_inner"))),
+}
+SDK_SAMPLE = ("freertos", "fatfs", "esp_driver_jpeg", "esp_hal_jpeg", "mbedtls", "esp_psram")
+
+
+def trim_facts(target):
+    """Facts shaped like collect_trim_facts output for a passing build of `target`."""
+    spec = firmware_ci.TRIM_TARGETS[target]
+    features = set(spec["features"])
+    components = [*firmware_ci.TRIM_CORE_COMPONENTS, *SDK_SAMPLE]
+    for feature in features:
+        components.extend(firmware_ci.TRIM_REQUIRED_COMPONENTS.get(feature, ()))
+    components = sorted(set(components))
+    sources = [spec["source"], "components/rodakos_core/phone_os/time_service.cc"]
+    for gate, units, _ in firmware_ci.GATED_TRANSLATION_UNITS:
+        if all(feature in features for feature in gate):
+            sources.extend(units)
+    cache = {"RODAKOS_BOARD": firmware_ci.PROBE_BOARD, "RODAKOS_AMEND_HASH": "none",
+             "RODAKOS_RELEASE_TESTS": "OFF"}
+    config = dict(spec["config_on"])
+    config.update({key: "n" for key in spec["config_off"]})
+    elf_sha = "e" * 64
+    receipt = None
+    if spec["jpeg_context"]:
+        context, callers = spec["jpeg_context"]
+        receipt = {"success": True, "allocator_link_verified": True, "mode": "linked-elf", "target": "esp32s3",
+                   "idf_version_assertion": "6.0.2", "scope_context": context, "scope_callers": list(callers),
+                   "elf_sha256": elf_sha, "retained_callers": {"jpeg_enc_open": {"jpeg_calloc_inner": 1}}}
+    return {
+        "manifest": json.loads((firmware_ci.ROOT / spec["manifest"]).read_text(encoding="utf-8")),
+        "cache": dict(cache), "expected_cache": dict(cache),
+        "gen_board": firmware_ci.PROBE_BOARD, "amend_stamp": "none",
+        "config_defaults": ["/w/components/gen_bmgr_codes/board_manager.defaults",
+                            "/w/sdkconfig.defaults.headless", "/w/" + spec["user_defaults"]],
+        "components": components, "aliases": {name: f"idf::{name}" for name in components},
+        "lock_names": ["idf", "espressif/cjson", "lvgl/lvgl"], "lock_services": {}, "root_lock_services": {},
+        "sdkconfig": config, "sources": sources,
+        "header_deps": ["/w/rodakos_modules/rodakos_ui/phone_ui/phone_ui.h", "/idf/components/fatfs/src/ff.h"],
+        "symbols": {name: "T" for name in SAMPLE_SYMBOLS[target]},
+        "slots": {"ota_0": (0x20000, 0x1D0000), "ota_1": (0x1F0000, 0x1D0000)},
+        "image_bytes": 1_126_912, "elf_sha256": elf_sha, "jpeg_receipt": receipt,
+    }
+
+
+class TrimAuditTests(unittest.TestCase):
+    def assert_trim_error(self, target, facts, fragment):
+        with self.assertRaises(RuntimeError) as caught:
+            firmware_ci.verify_trim_facts(target, firmware_ci.TRIM_TARGETS[target], facts)
+        self.assertTrue(str(caught.exception).startswith(f"Trim audit {target}: "), caught.exception)
+        self.assertIn(fragment, str(caught.exception))
+
+    def test_passing_facts_are_accepted_for_every_trimmed_target(self):
+        for target in firmware_ci.TRIM_TARGETS:
+            with self.subTest(target=target):
+                firmware_ci.verify_trim_facts(target, firmware_ci.TRIM_TARGETS[target], trim_facts(target))
+
+    def test_sdk_transitive_fatfs_and_jpeg_driver_are_not_rodakos_storage_or_jpeg(self):
+        for target, spec in firmware_ci.TRIM_TARGETS.items():
+            forbidden = firmware_ci.forbidden_components(spec["features"])
+            for name in SDK_SAMPLE:
+                self.assertNotIn(name, forbidden)
+            self.assertIn("rodakos_storage", forbidden)
+            self.assertIn("rodak_appearance", forbidden)
+
+    def test_forbidden_components_match_exact_names_and_known_aliases_only(self):
+        spellings = (("rodakos_rtc", "rodakos_rtc"), ("espressif__esp_new_jpeg", "espressif/esp_new_jpeg"),
+                     ("espressif__esp_new_jpeg", "idf::espressif__esp_new_jpeg"),
+                     ("espressif__esp-sr", "esp-sr"), ("rodak_appearance", "idf::rodak_appearance"))
+        for name, spelling in spellings:
+            with self.subTest(spelling=spelling):
+                facts = trim_facts("ci_mid_ui_apps_probe")
+                if "/" in spelling:
+                    facts["lock_names"].append(spelling)
+                elif spelling.startswith("idf::"):
+                    facts["aliases"]["main"] = spelling
+                else:
+                    facts["components"].append(spelling)
+                self.assert_trim_error("ci_mid_ui_apps_probe", facts, f"forbidden component {name}")
+        facts = trim_facts("ci_mid_ui_apps_probe")
+        facts["components"] += ["rodakos_rtc_extra", "my_esp_peer_helper"]
+        firmware_ci.verify_trim_facts("ci_mid_ui_apps_probe", firmware_ci.TRIM_TARGETS["ci_mid_ui_apps_probe"], facts)
+
+    def test_required_components_and_unexpected_aliases_are_reported(self):
+        facts = trim_facts("ci_rtc_display_probe")
+        facts["components"].remove("esp_peer")
+        self.assert_trim_error("ci_rtc_display_probe", facts, "BUILD_COMPONENTS lacks ['esp_peer']")
+        facts = trim_facts("env_display_node")
+        facts["aliases"]["rodakos_ui"] = "idf::rodakos_ui_shadow"
+        self.assert_trim_error("env_display_node", facts, "unexpected aliases ['rodakos_ui']")
+
+    def test_light_ui_rejects_appearance_qmi_and_phone_shell_units(self):
+        for unit in ("rodakos_modules/rodakos_ui/phone_os/appearance_service.cc",
+                     "rodakos_modules/rodakos_ui/rodakos_adapters/qmi8658_motion_sensor.cc",
+                     "rodakos_modules/rodakos_ui/phone_os/phone_shell.cc"):
+            for target in ("env_display_node", "ci_rtc_display_probe"):
+                with self.subTest(unit=unit, target=target):
+                    facts = trim_facts(target)
+                    facts["sources"].append(unit)
+                    self.assert_trim_error(target, facts, f"{unit} compiled 1 times, expected 0")
+
+    def test_enabled_gate_units_must_compile_exactly_once(self):
+        facts = trim_facts("ci_mid_ui_apps_probe")
+        facts["sources"].remove("rodakos_modules/rodakos_ui/phone_os/phone_app_registry.cc")
+        self.assert_trim_error("ci_mid_ui_apps_probe", facts, "phone_app_registry.cc compiled 0 times, expected 1")
+        facts = trim_facts("ci_rtc_display_probe")
+        facts["sources"].append("rodakos_modules/rodakos_ui/phone_os/display_service.cc")
+        self.assert_trim_error("ci_rtc_display_probe", facts, "display_service.cc compiled 2 times, expected 1")
+        facts = trim_facts("env_display_node")
+        facts["sources"].append(facts["sources"][0])
+        self.assert_trim_error("env_display_node", facts, "app_main.cc compiled 2 times, expected once")
+
+    def test_header_aliases_and_disabled_module_paths_are_not_missed(self):
+        leaks = ("C:\\w\\tests\\app_model\\fakes\\phone_os\\PHONE_SHELL.H",
+                 "/w/tests/themes_ui/fakes/phone_os/appearance_service.h",
+                 "/w/rodakos_modules/rodakos_ui/rodakos_adapters/qmi8658_motion_sensor.h",
+                 "/w/rodakos_modules/rodak_appearance/include/theme_package.h",
+                 "/w/rodakos_modules/rodakos_camera/phone_os/camera_service.h")
+        for leak in leaks:
+            with self.subTest(leak=leak):
+                facts = trim_facts("env_display_node")
+                facts["header_deps"].append(leak)
+                self.assert_trim_error("env_display_node", facts, "disabled headers in compiled dependencies")
+
+    def test_elf_definitions_of_disabled_features_are_rejected(self):
+        cases = (("env_display_node", "rodakos::AppearanceService::Start()"),
+                 ("env_display_node", "rodakos::Qmi8658MotionSensor::Read()"),
+                 ("env_display_node", "PhoneShell::RequestMode(PhoneShellMode)"),
+                 ("ci_mid_ui_apps_probe", "rodakos::WebRtcDisplayService::Stop()"),
+                 ("ci_mid_ui_apps_probe", "jpeg_enc_open"),
+                 ("ci_mid_ui_apps_probe", "esp_psram_get_size"),
+                 ("ci_rtc_display_probe", "RegisterRodakBuiltInApps(PhoneAppRegistry&)"),
+                 ("ci_rtc_display_probe", "rodakos::WebRtcCameraService::Start()"))
+        for target, symbol in cases:
+            with self.subTest(target=target, symbol=symbol):
+                facts = trim_facts(target)
+                facts["symbols"][symbol] = "T"
+                self.assert_trim_error(target, facts, "ELF defines forbidden")
+
+    def test_required_definitions_and_exact_app_set(self):
+        facts = trim_facts("ci_rtc_display_probe")
+        del facts["symbols"]["rodakos::WebRtcDisplayService::~WebRtcDisplayService()"]
+        self.assert_trim_error("ci_rtc_display_probe", facts, "ELF lacks a definition")
+        facts = trim_facts("ci_mid_ui_apps_probe")
+        del facts["symbols"]["RegisterWolApp(PhoneAppRegistry&)"]
+        self.assert_trim_error("ci_mid_ui_apps_probe", facts, "registered apps")
+        facts = trim_facts("ci_mid_ui_apps_probe")
+        facts["symbols"]["RegisterThemesApp(PhoneAppRegistry&)"] = "T"
+        self.assert_trim_error("ci_mid_ui_apps_probe", facts, "RegisterThemesApp")
+
+    def test_sdkconfig_recipe_is_enforced(self):
+        cases = (("ci_mid_ui_apps_probe", "CONFIG_SPIRAM", "y", "must be off"),
+                 ("env_display_node", "CONFIG_RODAKOS_UI_CJK_FONT", "y", "must be off"),
+                 ("ci_mid_ui_apps_probe", "CONFIG_MBEDTLS_SSL_DTLS_SRTP", "y", "must be off"),
+                 ("ci_rtc_display_probe", "CONFIG_MBEDTLS_X509_CREATE_C", "n", "expected 'y'"),
+                 ("env_display_node", "CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT", "n", "expected 'y'"),
+                 ("ci_rtc_display_probe", "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME", '"partitions_16m.csv"',
+                  "expected"))
+        for target, key, value, fragment in cases:
+            with self.subTest(target=target, key=key):
+                facts = trim_facts(target)
+                facts["sdkconfig"][key] = value
+                self.assert_trim_error(target, facts, fragment)
+
+    def test_both_4m_slots_are_checked_against_the_real_partition_capacity(self):
+        facts = trim_facts("env_display_node")
+        facts["image_bytes"] = firmware_ci.PARTITION_4M_OTA0_MAX_BYTES + 1
+        self.assert_trim_error("env_display_node", facts, "exceeds ota_0")
+        facts = trim_facts("env_display_node")
+        del facts["slots"]["ota_1"]
+        self.assert_trim_error("env_display_node", facts, "partition ota_1 is None")
+
+    def test_jpeg_receipt_must_be_the_display_context_for_this_elf(self):
+        for key, value in (("scope_context", "full"), ("success", False), ("elf_sha256", "0" * 64),
+                           ("scope_callers", ["DisplayService::EncodeJpeg", "CameraService::CaptureJpeg"]),
+                           ("retained_callers", {})):
+            with self.subTest(key=key):
+                facts = trim_facts("ci_rtc_display_probe")
+                facts["jpeg_receipt"][key] = value
+                self.assert_trim_error("ci_rtc_display_probe", facts, "POST_BUILD JPEG receipt")
+        facts = trim_facts("ci_rtc_display_probe")
+        facts["jpeg_receipt"] = None
+        self.assert_trim_error("ci_rtc_display_probe", facts, "POST_BUILD JPEG receipt")
+        facts = trim_facts("env_display_node")
+        facts["jpeg_receipt"] = {"success": True}
+        self.assert_trim_error("env_display_node", facts, "without jpeg_alloc")
+
+    def test_identity_and_isolation_drift_is_reported(self):
+        facts = trim_facts("ci_rtc_display_probe")
+        facts["cache"]["RODAKOS_RELEASE_TESTS"] = "ON"
+        self.assert_trim_error("ci_rtc_display_probe", facts, "CMakeCache RODAKOS_RELEASE_TESTS")
+        facts = trim_facts("ci_rtc_display_probe")
+        facts["amend_stamp"] = "8f1f"
+        self.assert_trim_error("ci_rtc_display_probe", facts, "Board Manager generated")
+        facts = trim_facts("ci_mid_ui_apps_probe")
+        facts["config_defaults"].append("/w/products/env_display_node/other.defaults")
+        self.assert_trim_error("ci_mid_ui_apps_probe", facts, "last sdkconfig defaults layer")
+        facts = trim_facts("ci_mid_ui_apps_probe")
+        facts["lock_services"] = {"espressif/cjson": ("1.7.19", "a")}
+        facts["root_lock_services"] = {"espressif/cjson": ("1.7.19", "b")}
+        self.assert_trim_error("ci_mid_ui_apps_probe", facts, "differs from the tracked lock")
+
+    def test_every_problem_is_reported_in_one_error(self):
+        facts = trim_facts("ci_mid_ui_apps_probe")
+        facts["components"].append("rodakos_rtc")
+        facts["sdkconfig"]["CONFIG_SPIRAM"] = "y"
+        facts["symbols"]["jpeg_enc_open"] = "T"
+        with self.assertRaises(RuntimeError) as caught:
+            firmware_ci.verify_trim_facts("ci_mid_ui_apps_probe",
+                                          firmware_ci.TRIM_TARGETS["ci_mid_ui_apps_probe"], facts)
+        for fragment in ("forbidden component rodakos_rtc", "CONFIG_SPIRAM", "jpeg_enc_open"):
+            self.assertIn(fragment, str(caught.exception))
+
+    def test_cross_recipe_negative_controls_need_content_failures(self):
+        facts = {target: trim_facts(target) for target in firmware_ci.TRIM_TARGETS}
+        results = firmware_ci.cross_negative_controls(facts)
+        self.assertEqual(len(results), 6)
+        same = {target: trim_facts("ci_mid_ui_apps_probe") for target in ("ci_mid_ui_apps_probe", "copy")}
+        with patch.dict(firmware_ci.TRIM_TARGETS, {"copy": firmware_ci.TRIM_TARGETS["ci_mid_ui_apps_probe"]}):
+            with self.assertRaisesRegex(RuntimeError, "passed the"):
+                firmware_ci.cross_negative_controls(same)
+
+
+class TrimInputParsingTests(unittest.TestCase):
+    def test_sdkconfig_parses_set_and_unset_options(self):
+        values = firmware_ci.parse_sdkconfig('CONFIG_A=y\n# CONFIG_B is not set\nCONFIG_C="x"\n# comment\n')
+        self.assertEqual(values, {"CONFIG_A": "y", "CONFIG_B": "n", "CONFIG_C": '"x"'})
+
+    def test_cmake_cache_keeps_empty_values(self):
+        cache = firmware_ci.parse_cmake_cache("RODAK_OTA_FAULT_INJECTION_PHASE:STRING=\nA:BOOL=OFF\n//x\n")
+        self.assertEqual(cache, {"RODAK_OTA_FAULT_INJECTION_PHASE": "", "A": "OFF"})
+
+    def test_nm_parser_keeps_weak_definitions_and_drops_undefined(self):
+        symbols = firmware_ci.parse_defined_symbols(
+            "4200c0f4 T jpeg_calloc\n4200c0f8 W RegisterHomeApp(PhoneAppRegistry&)\n"
+            "         U esp_psram_get_size\n00000010 a .callsz\n")
+        self.assertEqual(symbols["RegisterHomeApp(PhoneAppRegistry&)"], "W")
+        self.assertIn("jpeg_calloc", symbols)
+        self.assertNotIn("esp_psram_get_size", symbols)
+
+    def test_ninja_deps_lists_every_dependency(self):
+        deps = firmware_ci.parse_ninja_deps(
+            "a.obj: #deps 2, deps mtime 1 (VALID)\n    src/a.cc\n    inc/a.h\n\nb.obj: #deps 1\n    b.c\n")
+        self.assertEqual(deps, ["src/a.cc", "inc/a.h", "b.c"])
+
+    def test_partition_slots_come_from_the_binary_table(self):
+        import struct
+        table = b"".join(struct.pack("<HBBII16sI", 0x50AA, kind, subtype, offset, size, b"", 0)
+                         for kind, subtype, offset, size in ((1, 2, 0x9000, 0x6000), (0, 0x10, 0x20000, 0x1D0000),
+                                                             (0, 0x11, 0x1F0000, 0x1D0000)))
+        table += b"\xff" * 32
+        self.assertEqual(firmware_ci.app_partition_slots(table),
+                         {"ota_0": (0x20000, 0x1D0000), "ota_1": (0x1F0000, 0x1D0000)})
+
+    def test_amend_hash_matches_generate_board_config_on_windows_line_endings(self):
+        # 8f1f... is the RODAKOS_AMEND_HASH the Windows generate_board_config.ps1 pinned for Env.
+        with patch.object(firmware_ci.os, "linesep", "\r\n"):
+            self.assertEqual(firmware_ci.amend_hash(firmware_ci.ROOT / "products/env_display_node/amend"),
+                             "8f1f393d32d9043ee03b6bfddb4be1f88d75fcbe6c7ff968d7a1e864bceaf445")
+        self.assertEqual(firmware_ci.amend_hash(None), "none")
+
+    def test_worktree_hygiene_allows_only_regenerated_configs_and_results(self):
+        allowed, unexpected = firmware_ci.classify_worktree_status([
+            " D sdkconfig", " M recovery/sdkconfig", " M dependencies.lock",
+            "?? firmware-ci-results/build.log", " M CMakeLists.txt", "?? managed_components_x/a",
+            " M partitions_4m_ab.csv", "?? products/new/product.json", "R  sdkconfig"])
+        self.assertEqual(allowed, [" D sdkconfig", " M recovery/sdkconfig", " M dependencies.lock",
+                                   "?? firmware-ci-results/build.log"])
+        self.assertEqual(len(unexpected), 5)
+
+    def test_stage_records_the_failing_step(self):
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.print"):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with firmware_ci.stage(directory, "probe x: build"):
+                    raise RuntimeError("boom")
+            failure = json.loads((Path(directory) / "failure.json").read_text())
+            self.assertEqual(failure["stage"], "probe x: build")
+            self.assertIn("boom", failure["error"])
+
+
+class D2FixtureCompatibilityTests(unittest.TestCase):
+    """The CI recipes restate the canonical D2 fixtures and root CMake; they never widen them."""
+
+    def test_trim_targets_match_canonical_manifests(self):
+        for target, spec in firmware_ci.TRIM_TARGETS.items():
+            with self.subTest(target=target):
+                manifest = json.loads((firmware_ci.ROOT / spec["manifest"]).read_text(encoding="utf-8"))
+                self.assertEqual(manifest["product"], target)
+                self.assertEqual(manifest["board"], firmware_ci.PROBE_BOARD)
+                self.assertEqual(sorted(manifest["features"]), sorted(spec["features"]))
+                self.assertEqual(manifest["sdkconfig_defaults_user"], spec["user_defaults"])
+                self.assertEqual(manifest.get("amend_dir"), spec["amend"])
+                self.assertTrue((firmware_ci.ROOT / spec["source"]).is_file())
+        self.assertEqual([name for name, _ in firmware_ci.CI_PROBES],
+                         [t for t in firmware_ci.TRIM_TARGETS if t.startswith("ci_")])
+
+    def test_rtc_probe_mbedtls_options_are_its_fixture_defaults(self):
+        text = (FIXTURES / "rtc_display_probe/sdkconfig.defaults.user").read_text(encoding="utf-8")
+        for option in firmware_ci.RTC_MBEDTLS_OPTIONS:
+            self.assertIn(f"{option}=y", text.splitlines())
+
+    def test_component_rules_cover_the_root_cmake_forbidden_table(self):
+        root = (firmware_ci.ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        table = root[root.index("set(_rodak_forbidden_when_disabled"):]
+        table = table[: table.index("\n)\n")]
+        rules = {member: set(owners) for owners, members in firmware_ci.STAGE_A_COMPONENT_RULES for member in members}
+        for features, members in re.findall(r'"([a-z_|]+):([^"]+)"', table):
+            for member in members.split("|"):
+                with self.subTest(member=member):
+                    self.assertIn(member, rules)
+                    self.assertTrue(rules[member] <= set(features.split("|")) or member in (
+                        "rodakos_fonts", "rodak_appearance"), (member, rules[member], features))
+
+    def test_gated_units_exist_and_sit_inside_their_module_gate(self):
+        for gate, units, headers in firmware_ci.GATED_TRANSLATION_UNITS:
+            for unit in units:
+                with self.subTest(unit=unit):
+                    path = firmware_ci.ROOT / unit
+                    self.assertTrue(path.is_file())
+                    cmake = (firmware_ci.ROOT / "/".join(unit.split("/")[:2]) / "CMakeLists.txt").read_text(
+                        encoding="utf-8")
+                    self.assertIn('"' + "/".join(unit.split("/")[2:]) + '"', cmake)
+            for header in headers:
+                self.assertTrue(list(firmware_ci.ROOT.glob(f"rodakos_modules/**/{header}")), header)
+
+    def test_pre_project_negative_recipes_keep_their_stable_root_gate(self):
+        cases = {case["name"]: case for case in json.loads(
+            (FIXTURES / "invalid_recipes.json").read_text(encoding="utf-8"))}
+        root = " ".join((firmware_ci.ROOT / "CMakeLists.txt").read_text(encoding="utf-8").split())
+        self.assertIn("rtc_display_without_jpeg", firmware_ci.PRE_PROJECT_NEGATIVE_CASES)
+        self.assertEqual(sorted(cases["rtc_display_without_jpeg"]["features"]), ["rtc", "ui"])
+        for name in firmware_ci.PRE_PROJECT_NEGATIVE_CASES:
+            with self.subTest(case=name):
+                gate = cases[name]["root_gate"]
+                # CMake substitutes the quoted feature names; the fixed text around them is stable.
+                for fragment in re.split(r"'[^']*'", gate):
+                    fragment = " ".join(fragment.split())
+                    if fragment:
+                        self.assertIn(fragment, root)
+
+    def test_board_config_diagnostic_does_not_change_cleanup_conditions(self):
+        script = (firmware_ci.ROOT / "generate_board_config.ps1").read_text(encoding="utf-8")
+        start = script.index("\n# Read-only diagnostic")
+        end = script.index("\nif ($isIsolated) {\n    if ($genBoardChanged)")
+        diagnostic = script[start:end]
+        for token in ("Remove-Item", "$buildBoardChanged =", "$genBoardChanged =", "$isIsolated =", "idf.py"):
+            self.assertNotIn(token, diagnostic)
+        self.assertIn("Board Manager guard:", diagnostic)
+        # Without the diagnostic block the script keeps every selection, generation and cleanup line.
+        rest = script[:start] + script[end:]
+        self.assertEqual(rest.count("Remove-Item"), 5)
+        for condition in ("$buildBoardChanged = ($cmakeBoard -and $cmakeBoard -ne $Board) -or",
+                          "$genBoardChanged = ($genBoard -and $genBoard -ne $Board) -or",
+                          "if ($genBoardChanged) {", "if ($buildBoardChanged) {",
+                          "} elseif ($buildBoardChanged -or $genBoardChanged) {"):
+            self.assertEqual(rest.count(condition), 1, condition)
+
 
 if __name__ == "__main__":
     unittest.main()
