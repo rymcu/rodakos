@@ -358,7 +358,7 @@ def parse_defined_symbols(text):
     return symbols
 
 
-NINJA_DEPS_HEADER = re.compile(r"^(\S.*?): #deps (\d+)\b")
+NINJA_DEPS_HEADER = re.compile(r"^(\S.*?): #deps (\d+)\b(?:.*\((VALID|STALE)\)\s*$)?")
 
 
 def parse_ninja_dep_records(text):
@@ -387,6 +387,59 @@ def parse_ninja_dep_records(text):
 
 def parse_ninja_deps(text):
     return [dep for deps in parse_ninja_dep_records(text)[0].values() for dep in deps]
+
+
+def parse_ninja_dep_states(text):
+    """Ninja's own verdict per record: VALID only while the object exists and is no newer than the
+    dependencies it recorded; a deleted or rebuilt-elsewhere object keeps its old listing as STALE."""
+    return {match.group(1).replace("\\", "/"): match.group(3)
+            for line in text.splitlines() if (match := NINJA_DEPS_HEADER.match(line))}
+
+
+def compiled_object_facts(build_dir, commands, deps_text, root):
+    """Tie every compile_commands entry to its object file in this build and to Ninja's record."""
+    build_dir = Path(build_dir).resolve()
+
+    def rooted(path, base):
+        path = Path(path) if Path(path).is_absolute() else Path(base) / path
+        return relative_to_root(Path(os.path.normpath(path)), root)
+
+    records, malformed = parse_ninja_dep_records(deps_text)
+    states = parse_ninja_dep_states(deps_text)
+    records = {name: [rooted(dep, build_dir) for dep in deps] for name, deps in records.items()}
+    sources, objects = [], []
+    for command in commands:
+        source = Path(command["file"])
+        source = source if source.is_absolute() else Path(command["directory"]) / source
+        sources.append(relative_to_root(source.resolve(), root))
+        output, located = command.get("output"), "unassociated"
+        if output:
+            # `output` is relative to the command directory unless absolute; Ninja keys its records
+            # by the path relative to the directory it ran in, the target build directory.
+            lexical = os.path.normpath(Path(os.path.realpath(command["directory"])) / output)
+            try:
+                relative = os.path.relpath(lexical, build_dir)
+            except ValueError:
+                relative = None
+            if relative is None or relative == ".." or relative.startswith(".." + os.sep):
+                located = "outside build"
+            else:
+                output = relative.replace("\\", "/")
+                if not os.path.lexists(lexical):
+                    located = "missing"
+                else:
+                    real = Path(os.path.realpath(lexical))
+                    located = ("present" if real.is_file() and real.is_relative_to(build_dir)
+                               and os.path.normcase(real) == os.path.normcase(lexical) else "outside build")
+        else:
+            output = None
+        deps = records.get(output, []) if located != "outside build" else []
+        # Ninja records the compiler's own spelling of the source, so compare it unresolved.
+        objects.append({"output": output, "source": rooted(source, command["directory"]), "deps": len(deps),
+                        "first_dep": deps[0] if deps else None, "object": located,
+                        "dep_state": states.get(output) if deps else None})
+    return {"sources": sources, "objects": objects, "header_deps": [dep for deps in records.values() for dep in deps],
+            "dep_record_count": len(records), "dep_malformed": malformed}
 
 
 def app_partition_records(table):
@@ -452,8 +505,9 @@ def amend_hash(directory):
 
 
 def dependency_coverage_problems(facts):
-    """Ninja's deps log must hold a non-empty record, led by its own source, for every compiled
-    C/C++ object; assembly objects may legitimately have no depfile and are not required."""
+    """Ninja's deps log must hold a non-empty VALID record, led by its own source, for every compiled
+    C/C++ object, and that object must exist inside this target's build directory; assembly objects
+    may legitimately have no depfile and are not required."""
     problems = []
     if facts["dep_malformed"]:
         problems.append(f"ninja deps log is malformed: {facts['dep_malformed'][:4]}")
@@ -465,6 +519,14 @@ def dependency_coverage_problems(facts):
     missing = sorted(obj["output"] or obj["source"] for obj in objects if not obj["deps"])
     if missing:
         problems.append(f"{len(missing)} C/C++ objects have no ninja deps record: {missing[:6]}")
+    absent = sorted(f"{obj['output'] or obj['source']} ({obj.get('object')})" for obj in objects
+                    if obj.get("object") != "present")
+    if absent:
+        problems.append(f"{len(absent)} C/C++ objects are not files of this build directory: {absent[:6]}")
+    stale = sorted(f"{obj['output']} ({obj.get('dep_state')})" for obj in objects
+                   if obj["deps"] and obj.get("dep_state") != "VALID")
+    if stale:
+        problems.append(f"{len(stale)} C/C++ ninja deps records are not VALID for this build: {stale[:6]}")
     foreign = sorted(f"{obj['output']} <- {obj['first_dep']}" for obj in objects
                      if obj["deps"] and path_parts(obj["first_dep"]) != path_parts(obj["source"]))
     if foreign:
@@ -589,30 +651,8 @@ def collect_trim_facts(build_dir, target, spec, *, iso_lock, root_lock):
     commands = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
     ninja = shutil.which("ninja")
     require(ninja is not None, "ninja is required for the header-dependency audit")
-    root = ROOT.resolve()
-
-    def rooted(path, base):
-        path = Path(path) if Path(path).is_absolute() else Path(base) / path
-        return relative_to_root(Path(os.path.normpath(path)), root)
-
-    records, malformed = parse_ninja_dep_records(run(ninja, "-C", build_dir, "-t", "deps", capture=True))
-    records = {name: [rooted(dep, build_dir) for dep in deps] for name, deps in records.items()}
-    sources, objects = [], []
-    for command in commands:
-        source = Path(command["file"])
-        source = source if source.is_absolute() else Path(command["directory"]) / source
-        sources.append(relative_to_root(source.resolve(), root))
-        # IDF writes `output` relative to the command directory (the build directory), which is the
-        # base `ninja -t deps` keys its records by.
-        output = command.get("output")
-        if output is not None:
-            output = (os.path.relpath(output, command["directory"]) if os.path.isabs(output)
-                      else os.path.normpath(output)).replace("\\", "/")
-        deps = records.get(output, [])
-        # Ninja records the compiler's own spelling of the source, so compare it unresolved.
-        objects.append({"output": output, "source": rooted(source, command["directory"]), "deps": len(deps),
-                        "first_dep": deps[0] if deps else None})
-    header_deps = [dep for deps in records.values() for dep in deps]
+    compiled = compiled_object_facts(build_dir, commands, run(ninja, "-C", build_dir, "-t", "deps", capture=True),
+                                     ROOT.resolve())
     elf = build_dir / "rodakos.elf"
     nm_text = run(project["monitor_toolprefix"] + "nm", "-C", "--defined-only", elf, capture=True)
     lock = json.loads(json.dumps(_load_yaml(iso_lock)))
@@ -655,8 +695,7 @@ def collect_trim_facts(build_dir, target, spec, *, iso_lock, root_lock):
                                for name, entry in root_lock["dependencies"].items()
                                if entry["source"]["type"] == "service"},
         "sdkconfig": parse_sdkconfig((build_dir / "sdkconfig").read_text(encoding="utf-8")),
-        "sources": sources, "header_deps": header_deps, "objects": objects,
-        "dep_record_count": len(records), "dep_malformed": malformed,
+        **compiled,
         "symbols": parse_defined_symbols(nm_text), "symbols_text": nm_text,
         "app_partitions": app_partition_records((build_dir / "partition_table/partition-table.bin").read_bytes()),
         "image_bytes": image.stat().st_size, "image_sha256": digest(image), "elf_sha256": digest(elf),
@@ -679,6 +718,8 @@ def audit_trimmed_target(build_dir, target, *, iso_lock, root_lock, output):
         shutil.copy2(Path(build_dir) / "screen-jpeg-linked.json", output / f"{target}-screen-jpeg-linked.json")
     verify_trim_facts(target, spec, facts)
     evidence = {
+        # Facts collected from this run's own build directory; there is no replay or exemption path.
+        "evidenceMode": "candidate-build",
         "target": target, "features": sorted(spec["features"]), "board": PROBE_BOARD,
         "amendHash": facts["expected_cache"]["RODAKOS_AMEND_HASH"],
         "buildComponentCount": len(facts["components"]), "emptyComponentEntries": facts["empty_component_entries"],
@@ -687,6 +728,8 @@ def audit_trimmed_target(build_dir, target, *, iso_lock, root_lock, output):
                                     if name in facts["components"]),
         "compiledSources": len(facts["sources"]), "headerDependencies": len(facts["header_deps"]),
         "ninjaDepRecords": facts["dep_record_count"],
+        "validCompiledObjects": sum(1 for obj in facts["objects"]
+                                    if obj["object"] == "present" and obj["dep_state"] == "VALID"),
         "objectsWithoutDeps": sorted(obj["source"] for obj in facts["objects"] if not obj["deps"]),
         "registeredApps": sorted(spec["apps"]), "imageBytes": facts["image_bytes"],
         "imageSha256": facts["image_sha256"], "elfSha256": facts["elf_sha256"],
@@ -1233,17 +1276,55 @@ class StageRecorder:
 
 # Public diagnostics a failed target may already have produced: project description, resolved
 # sdkconfig and the JPEG/camera POST_BUILD receipts, plus a CMakeCache identity summary. Never
-# images, packages, signing inputs or the full cache.
-FAILURE_TARGET_EVIDENCE = (
-    ("project_description.json", "project_description.json"), ("sdkconfig", "sdkconfig.txt"),
-    ("screen-jpeg-preflight.json", "screen-jpeg-preflight.json"),
-    ("screen-jpeg-linked.json", "screen-jpeg-linked.json"),
-    ("camera-teardown-linked.json", "camera-teardown-linked.json"),
-)
+# images, packages, signing inputs or the full cache. Each source is a fixed path of the target
+# chosen by the stage, never one named inside a build output such as `config_file`.
+JPEG_RECEIPTS = ("screen-jpeg-preflight.json", "screen-jpeg-linked.json")
 FAILURE_CACHE_KEYS = ("RODAKOS_BOARD", "RODAKOS_PRODUCT", "RODAKOS_PRODUCT_JSON", "IDF_TARGET",
                       "RODAKOS_AMEND_HASH", "RODAKOS_DEPENDENCIES_LOCK", "SDKCONFIG",
                       "RODAKOS_HOME_HARDWARE_TEST_POPULATION", "RODAKOS_RELEASE_TESTS",
                       "RODAK_OTA_FAULT_INJECTION_PHASE")
+
+
+def failure_evidence_schema(build_dir):
+    """The fixed evidence sources of a CI target, as {evidence name: path relative to ROOT}, or None
+    for a directory that is not one of this pipeline's targets."""
+    try:
+        relative = Path(build_dir).relative_to(ROOT).as_posix()
+    except ValueError:
+        return None
+    if relative == "build":
+        # BigSmart: IDF resolves its sdkconfig beside the project; jpeg_alloc and camera are selected.
+        return {"project_description.json": "build/project_description.json", "sdkconfig.txt": "sdkconfig",
+                **{name: f"build/{name}" for name in (*JPEG_RECEIPTS, "camera-teardown-linked.json")}}
+    if relative == "recovery/build":
+        return {"project_description.json": "recovery/build/project_description.json",
+                "sdkconfig.txt": "recovery/sdkconfig"}
+    isolated = {name for name, _ in HEADLESS_CI_BOARDS} | {name for name, *_ in HEADLESS_CI_PRODUCTS} | {
+        name for name, *_ in HYBRID_CI_PRODUCTS} | {name for name, _ in CI_PROBES}
+    name = relative.removeprefix("build/")
+    if relative.startswith("build/") and name in isolated:
+        schema = {"project_description.json": f"{relative}/project_description.json",
+                  "sdkconfig.txt": f"{relative}/sdkconfig"}
+        if "jpeg_alloc" in TRIM_TARGETS.get(name, {}).get("features", ()):
+            schema.update({receipt: f"{relative}/{receipt}" for receipt in JPEG_RECEIPTS})
+        return schema
+    return None
+
+
+def fixed_evidence_file(relative):
+    """The regular file at ROOT/relative, or None when absent; a symlink, junction or other
+    redirection anywhere below ROOT is refused rather than followed."""
+    root = Path(os.path.realpath(ROOT))
+    expected = root.joinpath(*relative.split("/"))
+    if not os.path.lexists(expected):
+        return None
+    if os.path.islink(expected) or os.path.normcase(os.path.realpath(expected)) != os.path.normcase(expected):
+        raise PermissionError(f"{relative} resolves to {os.path.realpath(expected)}, outside its fixed path")
+    if not expected.is_file():
+        raise PermissionError(f"{relative} is not a regular file")
+    if os.stat(expected).st_nlink != 1:
+        raise PermissionError(f"{relative} is a hard link shared with another path")
+    return expected
 
 
 def collect_failure_evidence(output, stage_name, target, error, original_lock):
@@ -1257,28 +1338,23 @@ def collect_failure_evidence(output, stage_name, target, error, original_lock):
         label = build_dir.relative_to(ROOT).as_posix().replace("/", "-") if build_dir.is_relative_to(ROOT) \
             else build_dir.name
         report["target"] = label
-        sources = {source_name: build_dir / source_name for source_name, _ in FAILURE_TARGET_EVIDENCE}
-        try:
-            # BigSmart and Recovery resolve their sdkconfig beside the project, not in the build dir.
-            description = build_dir / "project_description.json"
-            if not sources["sdkconfig"].is_file() and description.is_file():
-                config = Path(json.loads(description.read_text(encoding="utf-8")).get("config_file") or "")
-                if config.is_file() and config.resolve().is_relative_to(ROOT.resolve()):
-                    sources["sdkconfig"] = config
-        except Exception as problem:  # noqa: BLE001
-            report["evidenceErrors"].append(f"config_file: {type(problem).__name__}: {problem}")
-        for source_name, destination_name in FAILURE_TARGET_EVIDENCE:
-            source = sources[source_name]
+        schema = failure_evidence_schema(build_dir)
+        if schema is None:
+            report["evidenceErrors"].append(f"{label} has no fixed failure evidence schema")
+            schema = {}
+        for destination_name, relative in schema.items():
             try:
-                if source.is_file():
+                source = fixed_evidence_file(relative)
+                if source is not None:
                     destination = output / f"failed-{label}-{destination_name}"
                     shutil.copyfile(source, destination)
                     report["targetEvidence"].append(destination.name)
             except Exception as problem:  # noqa: BLE001 - evidence must not replace the failure
-                report["evidenceErrors"].append(f"{source_name}: {type(problem).__name__}: {problem}")
+                report["evidenceErrors"].append(f"{relative}: {type(problem).__name__}: {problem}")
         try:
-            cache_path = build_dir / "CMakeCache.txt"
-            if cache_path.is_file():
+            cache_path = fixed_evidence_file(f"{build_dir.relative_to(ROOT).as_posix()}/CMakeCache.txt") \
+                if schema else None
+            if cache_path is not None:
                 cache = parse_cmake_cache(cache_path.read_text(encoding="utf-8", errors="replace"))
                 report["cache"] = {key: cache[key] for key in FAILURE_CACHE_KEYS if key in cache}
         except Exception as problem:  # noqa: BLE001

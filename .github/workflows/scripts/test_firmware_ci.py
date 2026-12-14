@@ -7,8 +7,10 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -478,7 +480,8 @@ def trim_facts(target):
         "header_deps": [*sources, "/w/rodakos_modules/rodakos_ui/phone_ui/phone_ui.h",
                         "/idf/components/fatfs/src/ff.h"],
         "objects": [{"output": f"esp-idf/x/CMakeFiles/__idf_x.dir/{source}.obj", "source": source,
-                     "deps": 3, "first_dep": source} for source in sources],
+                     "deps": 3, "first_dep": source, "object": "present", "dep_state": "VALID"}
+                    for source in sources],
         "dep_record_count": len(sources), "dep_malformed": [],
         "symbols": {name: "T" for name in SAMPLE_SYMBOLS[target]},
         "app_partitions": app_records(PARTITIONS_4M),
@@ -623,6 +626,11 @@ class TrimAuditTests(unittest.TestCase):
             "do not start at their compiled source": lambda f: f["objects"][0].update(first_dep="other.c"),
             "ninja deps log is malformed": lambda f: f.update(dep_malformed=["x.obj lists 1 of #deps 2"]),
             "has no C/C++ objects": lambda f: f.update(objects=[]),
+            "not files of this build directory: ['esp-idf": lambda f: f["objects"][0].update(object="missing"),
+            "(outside build)": lambda f: f["objects"][0].update(object="outside build"),
+            "(unassociated)": lambda f: f["objects"][0].update(object="unassociated"),
+            "records are not VALID for this build": lambda f: f["objects"][0].update(dep_state="STALE"),
+            "(None)": lambda f: f["objects"][0].update(dep_state=None),
         }
         for fragment, mutate in cases.items():
             with self.subTest(fragment=fragment):
@@ -633,7 +641,8 @@ class TrimAuditTests(unittest.TestCase):
     def test_assembly_objects_without_a_depfile_are_accepted(self):
         facts = trim_facts("env_display_node")
         facts["objects"].append({"output": "esp-idf/xtensa/CMakeFiles/__idf_xtensa.dir/xtensa_vectors.S.obj",
-                                 "source": "/idf/components/xtensa/xtensa_vectors.S", "deps": 0, "first_dep": None})
+                                 "source": "/idf/components/xtensa/xtensa_vectors.S", "deps": 0, "first_dep": None,
+                                 "object": "present", "dep_state": None})
         firmware_ci.verify_trim_facts("env_display_node", firmware_ci.TRIM_TARGETS["env_display_node"], facts)
 
     def test_elf_definitions_of_disabled_features_are_rejected(self):
@@ -797,6 +806,8 @@ class TrimInputParsingTests(unittest.TestCase):
             with self.subTest(broken=broken[:30]):
                 self.assertTrue(firmware_ci.parse_ninja_dep_records(broken)[1])
         self.assertEqual(firmware_ci.parse_ninja_dep_records(""), ({}, []))
+        self.assertEqual(firmware_ci.parse_ninja_dep_states(text), {
+            "esp-idf/main/CMakeFiles/__idf_main.dir/__/products/env_display_node/main/app_main.cc.obj": "STALE"})
 
     def test_partition_records_keep_every_app_entry_from_the_real_csv(self):
         records = app_records(PARTITIONS_4M)
@@ -832,6 +843,124 @@ class TrimInputParsingTests(unittest.TestCase):
             self.assertIn("boom", failure["error"])
 
 
+FAKE_COMPILER = """import sys
+source, obj, depfile, header = sys.argv[1:5]
+open(obj, "w").write("object of " + source)
+deps = [source] + ([header] if header != "-" else [])
+open(depfile, "w").write(obj + ": " + " ".join(d.replace(" ", "\\\\ ") for d in deps) + "\\n")
+"""
+
+
+def make_link(link, target):
+    """A directory symlink, or a Windows junction where symlinks need privileges; None if neither."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return link
+    except OSError:
+        if os.name != "nt":
+            return None
+    import _winapi
+    try:
+        _winapi.CreateJunction(str(target), str(link))
+    except OSError:
+        return None
+    return link
+
+
+@unittest.skipUnless(shutil.which("ninja") or os.environ.get("GITHUB_ACTIONS") == "true",
+                     "ninja is not on PATH (CI always has it after export.sh)")
+class RealNinjaObjectTests(unittest.TestCase):
+    """Run a real Ninja project whose depfiles come from a stand-in compiler, then read its own
+    `ninja -t deps` verdicts through the same association code the CI audit uses."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="rodakos ninja objects ")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(os.path.realpath(directory.name))
+        self.build = self.root / "build"
+        self.build.mkdir()
+        (self.root / "cc.py").write_text(FAKE_COMPILER, encoding="utf-8")
+        (self.root / "header.h").write_text("#define MARKER 1\n", encoding="utf-8")
+        for name in ("a.c", "b.cc", "vectors.S"):
+            (self.root / name).write_text("/* source */\n", encoding="utf-8")
+        python = Path(sys.executable).as_posix()
+        root = self.root.as_posix().replace(":", "$:").replace(" ", "$ ")
+        (self.build / "build.ninja").write_text(
+            f"rule cc\n  command = \"{python}\" ../cc.py $in $out $out.d $header\n"
+            "  depfile = $out.d\n  deps = gcc\n"
+            f"rule asm\n  command = \"{python}\" ../cc.py $in $out $out.d -\n"
+            f"build obj/a.c.obj: cc {root}/a.c\n  header = ../header.h\n"
+            f"build obj/b.cc.obj: cc {root}/b.cc\n  header = -\n"
+            f"build obj/vectors.S.obj: asm {root}/vectors.S\n", encoding="utf-8")
+        subprocess.run([self.ninja(), "-C", str(self.build), "-j", "1"], check=True, capture_output=True)
+        self.commands = [{"directory": self.build.as_posix(), "file": (self.root / name).as_posix(),
+                          "output": f"obj/{name}.obj"} for name in ("a.c", "b.cc", "vectors.S")]
+
+    def ninja(self):
+        return shutil.which("ninja")
+
+    def problems(self, commands=None):
+        text = subprocess.run([self.ninja(), "-C", str(self.build), "-t", "deps"], check=True,
+                              capture_output=True, text=True).stdout
+        facts = firmware_ci.compiled_object_facts(self.build, commands or self.commands, text, self.root)
+        return firmware_ci.dependency_coverage_problems(facts), facts, text
+
+    def test_built_objects_with_valid_records_are_accepted(self):
+        problems, facts, text = self.problems()
+        self.assertEqual(problems, [])
+        self.assertEqual(text.count("(VALID)"), 2)
+        self.assertEqual([(o["object"], o["dep_state"], o["deps"]) for o in facts["objects"]],
+                         [("present", "VALID", 2), ("present", "VALID", 1), ("present", None, 0)])
+        self.assertIn("header.h", [Path(dep).name for dep in facts["header_deps"]])
+
+    def test_relative_sources_and_absolute_outputs_keep_their_association(self):
+        commands = copy.deepcopy(self.commands)
+        commands[0]["file"] = os.path.relpath(commands[0]["file"], self.build)
+        commands[1]["output"] = (self.build / commands[1]["output"]).as_posix()
+        commands[2]["output"] = str(self.build / "sub" / ".." / commands[2]["output"])
+        problems, facts, _ = self.problems(commands)
+        self.assertEqual(problems, [])
+        self.assertEqual(facts["objects"][1]["output"], "obj/b.cc.obj")
+
+    def test_deleting_only_the_object_is_rejected(self):
+        (self.build / "obj/a.c.obj").unlink()
+        problems, facts, text = self.problems()
+        self.assertIn("(STALE)", text)
+        self.assertEqual(facts["objects"][0]["object"], "missing")
+        self.assertTrue(any("not files of this build directory: ['obj/a.c.obj (missing)']" in p for p in problems))
+        self.assertTrue(any("not VALID for this build: ['obj/a.c.obj (STALE)']" in p for p in problems))
+
+    def test_making_only_the_record_stale_is_rejected(self):
+        future = (self.build / "obj/b.cc.obj").stat().st_mtime_ns + 3_600 * 10**9
+        os.utime(self.build / "obj/b.cc.obj", ns=(future, future))
+        problems, facts, _ = self.problems()
+        self.assertEqual(facts["objects"][1]["object"], "present")
+        self.assertEqual(problems, ["1 C/C++ ninja deps records are not VALID for this build: "
+                                    "['obj/b.cc.obj (STALE)']"])
+
+    def test_objects_outside_this_build_or_without_output_are_rejected(self):
+        other = self.root / "other"
+        other.mkdir()
+        (other / "a.c.obj").write_text("foreign object", encoding="utf-8")
+        commands = copy.deepcopy(self.commands)
+        commands[0]["output"] = "../other/a.c.obj"
+        del commands[1]["output"]
+        problems, facts, _ = self.problems(commands)
+        self.assertEqual([o["object"] for o in facts["objects"][:2]], ["outside build", "unassociated"])
+        self.assertTrue(any("(outside build)" in p and "(unassociated)" in p for p in problems), problems)
+
+    def test_object_reached_through_a_link_to_another_build_is_rejected(self):
+        other = self.root / "other-build"
+        (other / "obj").mkdir(parents=True)
+        shutil.copy2(self.build / "obj/a.c.obj", other / "obj/a.c.obj")
+        shutil.rmtree(self.build / "obj")
+        if make_link(self.build / "obj", other / "obj") is None:
+            self.skipTest("neither directory symlinks nor junctions are available")
+        problems, facts, _ = self.problems()
+        self.assertEqual(facts["objects"][0]["object"], "outside build")
+        self.assertTrue(any("(outside build)" in p for p in problems), problems)
+
+
 class BuildEntryTests(unittest.TestCase):
     """Drive the real build() entry in its CI order; only IDF commands and the heavy BigSmart,
     package and headless inspectors are replaced, so stage order, the Env hybrid gate followed by
@@ -855,6 +984,7 @@ class BuildEntryTests(unittest.TestCase):
             (self.root / name).write_bytes((firmware_ci.ROOT / name).read_bytes())
         git = ["git", "-C", str(self.root), "-c", "user.name=ci", "-c", "user.email=ci@example.invalid",
                "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"]
+        self.git = git
         for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "fixture"]):
             subprocess.run(git + command, check=True, stdout=subprocess.DEVNULL)
         runner = Path(tools.name)
@@ -1047,6 +1177,139 @@ class BuildEntryTests(unittest.TestCase):
         report = json.loads((self.output / "failure-evidence.json").read_text(encoding="utf-8"))
         self.assertEqual(report["stage"], "fresh checkout")
         self.assertEqual(report["worktreeHygiene"], "clean")
+
+    def fail_after_kconfig(self, build_dir, config_file, failing):
+        """IDF's Kconfig step writes the sdkconfig and the cache before CMake generates
+        project_description.json; fail the configure in between."""
+        def run(*args, cwd=None, capture=False):
+            command = [str(arg) for arg in args]
+            if not failing(command):
+                return self.fake_run(*args, cwd=cwd, capture=capture)
+            self.commands.append(command)
+            build_dir.mkdir(parents=True, exist_ok=True)
+            config_file.write_text("CONFIG_IDF_TARGET=\"esp32s3\"\n", encoding="utf-8")
+            (build_dir / "CMakeCache.txt").write_text(
+                f"SDKCONFIG:FILEPATH={config_file.as_posix()}\nRODAKOS_RELEASE_TESTS:BOOL=OFF\n",
+                encoding="utf-8")
+            raise subprocess.CalledProcessError(2, command)
+        return run
+
+    def test_early_bigsmart_and_recovery_configs_are_collected_without_a_project_description(self):
+        cases = (("build", self.root / "build", self.root / "sdkconfig", lambda c: c[-1] == "reconfigure",
+                  "BigSmart: reconfigure"),
+                 ("recovery-build", self.root / "recovery/build", self.root / "recovery/sdkconfig",
+                  lambda c: "-C" in c, "Recovery: build"))
+        for label, build_dir, config_file, failing, stage in cases:
+            with self.subTest(target=label):
+                with patch.object(firmware_ci, "run", self.fail_after_kconfig(build_dir, config_file, failing)):
+                    report = self.assert_failure(lambda c: False, stage, label, [f"failed-{label}-sdkconfig.txt"])
+                self.assertFalse((build_dir / "project_description.json").exists())
+                self.assertEqual(report["cache"]["SDKCONFIG"], config_file.as_posix())
+                self.assertEqual((self.output / f"failed-{label}-sdkconfig.txt").read_text(encoding="utf-8"),
+                                 "CONFIG_IDF_TARGET=\"esp32s3\"\n")
+                shutil.rmtree(self.output)
+                for path in (self.root / "build", self.root / "recovery/build"):
+                    shutil.rmtree(path, ignore_errors=True)
+                subprocess.run(["git", "-C", str(self.root), "checkout", "-q", "--", "."], check=True)
+
+    def plant_sentinel(self):
+        """A tracked public checkout file that is not on any target's evidence list; BigSmart's
+        build then fails after a full configure, so its project description already exists."""
+        self.fail_when = lambda c: c == ["idf.py", "build"]
+        sentinel = self.root / "README.md"
+        sentinel.write_text("NOT-A-DIAGNOSTIC-SENTINEL\n", encoding="utf-8")
+        subprocess.run(self.git + ["add", "README.md"], check=True)
+        subprocess.run(self.git + ["commit", "-q", "-m", "sentinel"], check=True, stdout=subprocess.DEVNULL)
+        return sentinel
+
+    def assert_no_sentinel(self):
+        for path in self.output.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"NOT-A-DIAGNOSTIC-SENTINEL", path.read_bytes(), path)
+
+    def test_project_description_config_file_cannot_select_another_file(self):
+        sentinel = self.plant_sentinel()
+        original = self.write_build
+
+        def write_build(build_dir, config_file):
+            original(build_dir, config_file)
+            if build_dir == self.root / "build":
+                (self.root / "sdkconfig").unlink()
+                firmware_ci.write_json(build_dir / "project_description.json", self.project(build_dir, sentinel))
+        self.write_build = write_build
+        report = self.assert_failure(self.fail_when, "BigSmart: build", "build",
+                                     ["failed-build-project_description.json"])
+        description = json.loads((self.output / "failed-build-project_description.json").read_text())
+        self.assertEqual(Path(description["config_file"]), sentinel)
+        self.assert_no_sentinel()
+        self.assertNotIn("failed-build-sdkconfig.txt", report["targetEvidence"])
+
+    def test_redirected_fixed_sources_are_refused_and_recorded(self):
+        sentinel = self.plant_sentinel()
+        outside = tempfile.TemporaryDirectory(prefix="rodakos outside ")
+        self.addCleanup(outside.cleanup)
+        outside_file = Path(outside.name) / "receipt.json"
+        outside_file.write_text("NOT-A-DIAGNOSTIC-SENTINEL\n", encoding="utf-8")
+        original, self.symlinked = self.write_build, False
+
+        def write_build(build_dir, config_file):
+            original(build_dir, config_file)
+            if build_dir == self.root / "build":
+                hard = build_dir / "camera-teardown-linked.json"
+                hard.unlink(missing_ok=True)
+                os.link(sentinel, hard)
+                soft = build_dir / "screen-jpeg-linked.json"
+                soft.unlink(missing_ok=True)
+                try:
+                    os.symlink(outside_file, soft)
+                    self.symlinked = True
+                except OSError:
+                    pass
+        self.write_build = write_build
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.build()
+        report = json.loads((self.output / "failure-evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual((report["stage"], report["worktreeHygiene"]), ("BigSmart: build", "clean"))
+        refused = sorted(error.split(":")[0] for error in report["evidenceErrors"])
+        self.assertEqual(refused, ["build/camera-teardown-linked.json",
+                                   *(["build/screen-jpeg-linked.json"] if self.symlinked else [])])
+        self.assertTrue(all("PermissionError" in error for error in report["evidenceErrors"]))
+        self.assert_no_sentinel()
+        self.assertEqual(sorted(report["targetEvidence"]),
+                         ["failed-build-project_description.json", "failed-build-sdkconfig.txt"])
+
+    def test_fixed_evidence_file_refuses_links_and_redirection(self):
+        with tempfile.TemporaryDirectory(prefix="rodakos outside ") as outside:
+            target = Path(outside) / "secret.txt"
+            target.write_text("NOT-A-DIAGNOSTIC-SENTINEL\n", encoding="utf-8")
+            (self.root / "build").mkdir()
+            (self.root / "build/sdkconfig").write_text("CONFIG_X=y\n", encoding="utf-8")
+            self.assertEqual(firmware_ci.fixed_evidence_file("build/sdkconfig"),
+                             Path(os.path.realpath(self.root)) / "build" / "sdkconfig")
+            self.assertIsNone(firmware_ci.fixed_evidence_file("build/absent.json"))
+            junction = make_link(self.root / "build" / "env_display_node", Path(outside))
+            if junction is None:
+                self.skipTest("neither directory symlinks nor junctions are available")
+            (Path(outside) / "sdkconfig").write_text("NOT-A-DIAGNOSTIC-SENTINEL\n", encoding="utf-8")
+            with self.assertRaisesRegex(PermissionError, "outside its fixed path"):
+                firmware_ci.fixed_evidence_file("build/env_display_node/sdkconfig")
+
+    def test_evidence_schema_is_fixed_per_target(self):
+        schema = firmware_ci.failure_evidence_schema
+        self.assertEqual(schema(self.root / "build")["sdkconfig.txt"], "sdkconfig")
+        self.assertIn("camera-teardown-linked.json", schema(self.root / "build"))
+        self.assertEqual(schema(self.root / "recovery/build"),
+                         {"project_description.json": "recovery/build/project_description.json",
+                          "sdkconfig.txt": "recovery/sdkconfig"})
+        self.assertIn("screen-jpeg-linked.json", schema(self.root / "build/ci_rtc_display_probe"))
+        self.assertNotIn("screen-jpeg-linked.json", schema(self.root / "build/ci_mid_ui_apps_probe"))
+        self.assertEqual(schema(self.root / "build/env_display_node")["sdkconfig.txt"],
+                         "build/env_display_node/sdkconfig")
+        for name, _ in firmware_ci.HEADLESS_CI_BOARDS:
+            self.assertEqual(set(schema(self.root / "build" / name)),
+                             {"project_description.json", "sdkconfig.txt"})
+        for unknown in (self.root / "build/other", self.root / "products", self.root.parent / "build"):
+            self.assertIsNone(schema(unknown))
 
 
 class D2FixtureCompatibilityTests(unittest.TestCase):
