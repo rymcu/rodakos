@@ -1,6 +1,7 @@
 """Offline regressions for firmware CI input validation."""
 
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -850,15 +851,13 @@ class TrimInputParsingTests(unittest.TestCase):
             edited.write_bytes(edited.read_bytes() + b" ")
             with patch.object(firmware_ci.os, "linesep", "\r\n"):
                 self.assertNotEqual(firmware_ci.amend_hash(edited.parent), self.ENV_AMEND_HASHES[("crlf", "\r\n")])
-        # The real checkout, whichever line endings Git wrote, hashes to its own pinned digest on this host.
-        raw = [(source / name).read_bytes() for name in names]
-        if all(b"\r\n" in data for data in raw):
-            checkout_eol = "crlf"
-        elif not any(b"\r" in data for data in raw):
-            checkout_eol = "lf"
-        else:
-            self.fail("Env amendment checkout mixes LF and CRLF files")
-        self.assertEqual(firmware_ci.amend_hash(source), self.ENV_AMEND_HASHES[(checkout_eol, os.linesep)])
+        # The real checkout may hold any mix of line endings Git legitimately wrote per file. Its expected
+        # digest is rebuilt here from each file's raw bytes, the fixed name order above and this host's
+        # listing terminator, without amend_hash or firmware_ci.digest.
+        listing = "".join(f"{name}:{hashlib.sha256((source / name).read_bytes()).hexdigest()}{os.linesep}"
+                          for name in names)
+        expected = hashlib.sha256(listing.encode("utf-8")).hexdigest()
+        self.assertEqual(firmware_ci.amend_hash(source), expected)
         self.assertEqual(firmware_ci.amend_hash(None), "none")
 
     def test_worktree_hygiene_allows_only_regenerated_configs_and_results(self):
