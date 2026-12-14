@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -434,6 +437,31 @@ def _host_compiler() -> str | None:
     return shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
 
 
+# The probes reuse the existing compact Env display product defaults (CJK font off, size
+# optimisation) by repository path; the Env Board Manager amendment is not imported.
+PROBE_BOARD = "rymcu_esp32s3_devkitc_1"
+PROBE_USER_DEFAULTS = "products/env_display_node/sdkconfig.defaults.user"
+
+
+def _probe_gate_harness(gate, work: Path):
+    """The post-project gate harness with the repository-relative user defaults the probes name,
+    so the unmodified root CMakeLists.txt resolves them as it does in the real tree."""
+    harness = gate.Harness(work, REPO_ROOT / "CMakeLists.txt")
+    target = harness.project / PROBE_USER_DEFAULTS
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(REPO_ROOT / PROBE_USER_DEFAULTS, target)
+    return harness
+
+
+def _import_post_project_gate():
+    gate_dir = REPO_ROOT / "tests" / "mqtt_cloud_integration"
+    if str(gate_dir) not in sys.path:
+        sys.path.insert(0, str(gate_dir))
+    import test_post_project_gate as gate  # noqa: PLC0415
+
+    return gate
+
+
 class StageARecipeValidationTests(unittest.TestCase):
     def test_canonical_features_match_root_cmake_stage_a_table(self):
         root = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
@@ -592,16 +620,13 @@ class StageARecipeValidationTests(unittest.TestCase):
         cmake = shutil.which("cmake")
         if cmake is None:
             self.skipTest("cmake is required to run the root Stage A gate")
-        gate_dir = REPO_ROOT / "tests" / "mqtt_cloud_integration"
-        if str(gate_dir) not in sys.path:
-            sys.path.insert(0, str(gate_dir))
-        import test_post_project_gate as gate  # noqa: PLC0415
+        gate = _import_post_project_gate()
 
         cases = [c for c in json.loads((FIXTURES / "invalid_recipes.json").read_text(encoding="utf-8"))
                  if "root_gate" in c]
         self.assertGreaterEqual(len(cases), 9)
         with tempfile.TemporaryDirectory(prefix="rodak-root-gate-") as tmp:
-            harness = gate.Harness(Path(tmp) / "root", REPO_ROOT / "CMakeLists.txt")
+            harness = _probe_gate_harness(gate, Path(tmp) / "root")
             manifests = Path(tmp) / "manifests"
             manifests.mkdir()
             known = generate_product_compose.CANONICAL_STAGE_A_FEATURES
@@ -730,7 +755,13 @@ class CiLinkProbeFixtureTests(unittest.TestCase):
                 self.assertTrue(manifest["product"].startswith("ci_"))
                 self.assertIn("not a product", manifest["device_name"])
                 self.assertNotIn("amend_dir", manifest)
-                self.assertNotIn("sdkconfig_defaults_user", manifest)
+                # A headless board without camera, codec or SD card devices, sized with the
+                # existing compact product defaults rather than a defaults file of its own.
+                self.assertEqual(manifest["board"], PROBE_BOARD)
+                self.assertEqual(manifest["sdkconfig_defaults_user"], PROBE_USER_DEFAULTS)
+                defaults = (REPO_ROOT / PROBE_USER_DEFAULTS).read_text(encoding="utf-8").splitlines()
+                self.assertIn("CONFIG_RODAKOS_UI_CJK_FONT=n", defaults)
+                self.assertIn("CONFIG_COMPILER_OPTIMIZATION_SIZE=y", defaults)
                 self.assertEqual(manifest["features"], expected["features"])
                 for feature in self.ABSENT:
                     self.assertNotIn(feature, manifest["features"])
@@ -881,6 +912,227 @@ class CiLinkProbeFixtureTests(unittest.TestCase):
                             cmd.insert(6, f"-I{hb_inc}")
                     subprocess.run(cmd, check=True)
                     subprocess.run([str(binary)], check=True)
+
+
+def _generate_board_manager_inputs(gate, board: str) -> tuple[set[str], dict]:
+    """Run Board Manager 0.5.15's own parsers and board_manager.defaults writer offline for an
+    unamended board, as `idf.py bmgr -b <board>` does, in a scratch project. Returns the
+    CONFIG_ESP_BOARD_* symbols it enables (without the CONFIG_ prefix) and the device-level
+    dependencies it writes into gen_bmgr_codes/idf_component.yml."""
+    generators = gate.load_generators()
+    if generators is None:
+        raise unittest.SkipTest("PyYAML is required to run Board Manager's generator")
+    generator_class, _ = generators
+    board_dir = next(gate.BOARDS.glob(f"*/{board}"))
+    with tempfile.TemporaryDirectory(prefix="rodak-bmgr-deps-") as work, \
+            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        logging.disable(logging.CRITICAL)
+        try:
+            generator = generator_class(gate.BMGR_ROOT, project_dir=work, amend_dir=None)
+            if not generator.resolve_amend_path(str(board_dir)):
+                raise AssertionError(f"Board Manager rejected board {board}")
+            peripherals, names, peripheral_types = generator.process_peripherals(
+                str(board_dir / "board_peripherals.yaml"))
+            device_types, device_subtypes = generator.process_devices(
+                str(board_dir / "board_devices.yaml"), peripherals, names, str(board_dir))
+            defaults = Path(work) / "board_manager.defaults"
+            generator.sdkconfig_manager.generate_board_manager_defaults(
+                board_path=str(board_dir), project_path=work, board_name=board,
+                chip_name=gate.BOARD_CHIPS[board], output_file=str(defaults),
+                device_types=device_types, peripheral_types=peripheral_types,
+                device_subtypes=device_subtypes)
+            symbols = {line[len("CONFIG_"):-len("=y")] for line in defaults.read_text(encoding="utf-8").splitlines()
+                       if line.startswith("CONFIG_ESP_BOARD_") and line.endswith("=y")}
+            device_dependencies = generator.dependency_manager.extract_device_dependencies(
+                str(board_dir / "board_devices.yaml"))
+        finally:
+            logging.disable(logging.NOTSET)
+    return symbols, device_dependencies
+
+
+_RULE_TARGET_EQ = re.compile(r'^target == "?([a-z0-9]+)"?$')
+_RULE_TARGET_IN = re.compile(r"^target (not in|in) \[([^\]]*)\]$")
+_RULE_CONFIG = re.compile(r"^\$CONFIG\{([A-Z0-9_]+)\} == True$")
+_RULE_IDF_AT_LEAST = re.compile(r"^idf_version >=(\d+)\.(\d+)$")
+IDF_VERSION = (6, 0)
+
+
+def _rule_holds(expression: str, target: str, configs: set[str]) -> bool:
+    """The component manager rule forms the build's manifests and lock use. Any other form fails
+    rather than being guessed, so a new conditional dependency cannot slip past the model."""
+    expression = expression.strip().strip('"')
+    if match := _RULE_TARGET_EQ.match(expression):
+        return target == match.group(1)
+    if match := _RULE_TARGET_IN.match(expression):
+        listed = {t.strip().strip('"') for t in match.group(2).split(",")}
+        return (target in listed) == (match.group(1) == "in")
+    if match := _RULE_CONFIG.match(expression):
+        return match.group(1) in configs
+    if match := _RULE_IDF_AT_LEAST.match(expression):
+        return IDF_VERSION >= (int(match.group(1)), int(match.group(2)))
+    raise AssertionError(f"unmodelled component manager rule '{expression}'")
+
+
+def _dependency_selected(spec, target: str, configs: set[str]) -> bool:
+    # 'rules' must all hold; 'matches' selects the dependency when any of them holds.
+    if not isinstance(spec, dict):
+        return True
+    rules = [r["if"] for r in spec.get("rules", [])]
+    matches = [m["if"] for m in spec.get("matches", [])]
+    if not all(_rule_holds(r, target, configs) for r in rules):
+        return False
+    return not matches or any(_rule_holds(m, target, configs) for m in matches)
+
+
+def _resolved_component_closure(features: list[str], board_configs: set[str],
+                                device_dependencies: dict, target: str) -> set[str]:
+    """Build components that the root project discovers for a recipe, closed over every local
+    manifest and the pinned dependencies.lock, with each conditional dependency evaluated against
+    the selected board's generated Board Manager configuration."""
+    import yaml  # noqa: PLC0415
+
+    lock = yaml.safe_load((REPO_ROOT / "dependencies.lock").read_text(encoding="utf-8"))["dependencies"]
+
+    def lock_key(name: str) -> str:
+        for candidate in (name, f"espressif/{name}", name.split("/")[-1]):
+            if candidate in lock:
+                return candidate
+        raise AssertionError(f"dependency '{name}' is not pinned in dependencies.lock")
+
+    def component_name(key: str) -> str:
+        return key if lock[key]["source"]["type"] == "local" else key.replace("/", "__")
+
+    roots = [path for path in (REPO_ROOT / "components").iterdir() if (path / "CMakeLists.txt").is_file()]
+    for feature in features:
+        roots.extend(REPO_ROOT / "rodakos_modules" / module for module in STAGE_A_MODULE_DIRS[feature])
+    selected = {path.name for path in roots} | {"gen_bmgr_codes", "main"}
+    pending: list[tuple[str, object]] = list(device_dependencies.items())
+    for root in roots:
+        manifest = root / "idf_component.yml"
+        if manifest.is_file():
+            pending.extend((yaml.safe_load(manifest.read_text(encoding="utf-8")) or {}).get("dependencies", {}).items())
+    visited: set[str] = set()
+    while pending:
+        name, spec = pending.pop()
+        if name == "idf" or not _dependency_selected(spec, target, board_configs):
+            continue
+        key = lock_key(name)
+        if key in visited:
+            continue
+        visited.add(key)
+        selected.add(component_name(key))
+        pending.extend((dep["name"], dep) for dep in lock[key].get("dependencies", []))
+    return selected
+
+
+class BoardBackedProbeDependencyTests(unittest.TestCase):
+    """The probes' BUILD_COMPONENTS come from the board too: Board Manager turns each declared
+    device into CONFIG_ESP_BOARD_DEV_*_SUPPORT, and esp_board_manager's manifest pulls managed
+    components on those symbols whether or not the device is initialised. This regression feeds
+    that real generation through the pinned dependency graph into the unmodified root gate."""
+
+    BOARD_MEDIA = ("ESP_BOARD_DEV_CAMERA_SUPPORT", "ESP_BOARD_DEV_AUDIO_CODEC_SUPPORT",
+                   "ESP_BOARD_DEV_FS_FAT_SUPPORT")
+    MEDIA_COMPONENTS = ("espressif__esp_video", "espressif__esp_codec_dev", "espressif__esp_cam_sensor",
+                        "espressif__usb_host_uvc", "espressif__esp-sr", "espressif__esp_tinyusb",
+                        "rodakos_audio", "rodakos_camera", "rodakos_storage", "rodakos_voice", "quirc")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.gate = _import_post_project_gate()
+        cls.generated = {}
+
+    def generation(self, board: str) -> tuple[set[str], dict]:
+        if board not in self.generated:
+            self.generated[board] = _generate_board_manager_inputs(self.gate, board)
+        return self.generated[board]
+
+    def closure(self, features: list[str], board: str) -> list[str]:
+        configs, device_dependencies = self.generation(board)
+        resolved = _resolved_component_closure(features, configs, device_dependencies,
+                                               self.gate.BOARD_CHIPS[board])
+        return sorted(resolved | set(self.gate.CORE))
+
+    def run_gate(self, harness, product: Path, board: str, components: list[str]):
+        config = self.gate.resolved_config(
+            components, adc="ESP_BOARD_PERIPH_ADC_SUPPORT" in self.generation(board)[0],
+            # Both probes take the compact product defaults, which resolve the CJK leaf off.
+            CONFIG_RODAKOS_UI_CJK_FONT="")
+        return harness.run(product=product, components=components, config=config,
+                           metadata=self.gate.generate_board_metadata(board))
+
+    def test_probe_board_generates_no_media_devices(self):
+        configs, device_dependencies = self.generation(PROBE_BOARD)
+        self.assertIn("ESP_BOARD_DEV_BUTTON_SUPPORT", configs)
+        self.assertIn("ESP_BOARD_DEV_LED_STRIP_SUPPORT", configs)
+        for symbol in self.BOARD_MEDIA:
+            self.assertNotIn(symbol, configs)
+        self.assertEqual(device_dependencies, {})
+        # The board that used to back the probes declares all three, init_skip notwithstanding.
+        bigsmart, bigsmart_dependencies = self.generation("rymcu_bigsmart")
+        for symbol in self.BOARD_MEDIA:
+            self.assertIn(symbol, bigsmart)
+        self.assertIn("esp_io_expander_pca9557", bigsmart_dependencies)
+
+    def test_board_manager_manifest_pulls_media_on_generated_symbols(self):
+        manifest = (REPO_ROOT / "components/esp_board_manager/idf_component.yml").read_text(encoding="utf-8")
+        for package, symbol in (("espressif/esp_video", "ESP_BOARD_DEV_CAMERA_SUPPORT"),
+                                ("espressif/esp_codec_dev", "ESP_BOARD_DEV_AUDIO_CODEC_SUPPORT")):
+            with self.subTest(package=package):
+                block = manifest[manifest.index(f"  {package}:"):]
+                self.assertIn(f"$CONFIG{{{symbol}}} == True", block[: block.index("version:")])
+
+    def test_probe_recipes_resolve_no_media_and_pass_the_root_gate(self):
+        if shutil.which("cmake") is None:
+            self.skipTest("cmake is required to run the root Stage A gate")
+        with tempfile.TemporaryDirectory(prefix="rodak-probe-board-") as tmp:
+            harness = _probe_gate_harness(self.gate, Path(tmp) / "root")
+            for name, expected in CiLinkProbeFixtureTests.PROBES.items():
+                with self.subTest(probe=name):
+                    # Generated for the board and features the fixture itself names.
+                    path = FIXTURES / name / "product.json"
+                    manifest = json.loads(path.read_text(encoding="utf-8"))
+                    spec = generate_product_compose.load_and_validate_product(path, repo_root=REPO_ROOT)
+                    components = self.closure(spec["features"], manifest["board"])
+                    for component in self.gate.components_for(expected["features"]):
+                        self.assertIn(component, components)
+                    for component in self.MEDIA_COMPONENTS:
+                        self.assertNotIn(component, components)
+                    self.assertIn("espressif__button", components)
+                    self.assertIn("espressif__led_strip", components)
+                    code, output = self.run_gate(harness, path, manifest["board"], components)
+                    self.assertEqual(code, 0, output)
+                    self.assertIn(self.gate.PASS_MARKER, output)
+
+    def test_same_recipes_on_bigsmart_are_rejected_for_board_media(self):
+        if shutil.which("cmake") is None:
+            self.skipTest("cmake is required to run the root Stage A gate")
+        with tempfile.TemporaryDirectory(prefix="rodak-probe-bigsmart-") as tmp:
+            harness = _probe_gate_harness(self.gate, Path(tmp) / "root")
+            for name, expected in CiLinkProbeFixtureTests.PROBES.items():
+                with self.subTest(probe=name):
+                    manifest = json.loads((FIXTURES / name / "product.json").read_text(encoding="utf-8"))
+                    manifest["board"] = "rymcu_bigsmart"
+                    path = _write_manifest(Path(tmp), name, manifest)
+                    components = self.closure(expected["features"], "rymcu_bigsmart")
+                    for component in ("espressif__esp_video", "espressif__esp_codec_dev",
+                                      "esp_io_expander_pca9557"):
+                        self.assertIn(component, components)
+                    # A features-only graph misses exactly what the board adds.
+                    self.assertNotIn("espressif__esp_video", self.gate.components_for(expected["features"]))
+                    code, output = self.run_gate(harness, path, "rymcu_bigsmart", components)
+                    self.assertNotEqual(code, 0, output)
+                    self.assertNotIn(self.gate.PASS_MARKER, output)
+                    self.assertIn("disabled feature 'camera' still pulled component 'espressif__esp_video' "
+                                  "into BUILD_COMPONENTS", self.gate.flat(output))
+
+    def test_unmodelled_rule_forms_fail_closed(self):
+        self.assertTrue(_rule_holds('"target == esp32s3"', "esp32s3", set()))
+        self.assertFalse(_rule_holds('target not in ["linux", "esp32s3"]', "esp32s3", set()))
+        self.assertTrue(_rule_holds("$CONFIG{ESP_BOARD_DEV_CAMERA_SUPPORT} == True", "esp32s3",
+                                    {"ESP_BOARD_DEV_CAMERA_SUPPORT"}))
+        with self.assertRaisesRegex(AssertionError, "unmodelled component manager rule"):
+            _rule_holds("$CONFIG{ESP_BOARD_DEV_CAMERA_SUPPORT} != False", "esp32s3", set())
 
 
 if __name__ == "__main__":
