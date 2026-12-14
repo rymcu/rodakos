@@ -43,7 +43,6 @@
 #include <esp_flash.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
-#include <esp_psram.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 
@@ -53,6 +52,19 @@
 #include <new>
 #include <string>
 #include <type_traits>
+
+// The esp_psram component builds esp_psram_get_size() only with CONFIG_SPIRAM, so firmware reads
+// the chip size only when the SDK configuration enables PSRAM; a no-PSRAM image reports Flash
+// alone. Host suites keep the full N16R8 specification through their fake.
+#if defined(ESP_PLATFORM)
+#include <sdkconfig.h>
+#endif
+#if !defined(ESP_PLATFORM) || defined(CONFIG_SPIRAM)
+#include <esp_psram.h>
+#define RODAKOS_SYSINFO_PSRAM_SIZE 1
+#else
+#define RODAKOS_SYSINFO_PSRAM_SIZE 0
+#endif
 
 using namespace rodakos_ui;
 
@@ -530,7 +542,11 @@ void SystemInfoApp::CreateMainList() {
     add_fact(3, "芯片", text);
     // Chip specification. The 资源 group shows only the heap: with SPIRAM_FETCH_INSTRUCTIONS
     // the firmware code is copied into PSRAM at boot, so the PSRAM heap is smaller than the chip.
+#if RODAKOS_SYSINFO_PSRAM_SIZE
     const size_t psram_size = esp_psram_get_size();
+#else
+    const size_t psram_size = 0;
+#endif
     if (psram_size > 0) {
         std::snprintf(text, sizeof(text), "%u MB Flash · %u MB PSRAM",
                       static_cast<unsigned>(flash_size / (1024U * 1024U)),

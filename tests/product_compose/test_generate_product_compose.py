@@ -437,20 +437,49 @@ def _host_compiler() -> str | None:
     return shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
 
 
-# The probes reuse the existing compact Env display product defaults (CJK font off, size
-# optimisation) by repository path; the Env Board Manager amendment is not imported.
+# Both probes take the compact no-PSRAM Env display recipe (CJK font off, size optimisation)
+# by repository path; the Env Board Manager amendment is not imported. The RTC probe's own copy
+# adds only the mbedTLS options that esp_peer's DTLS-SRTP transport compiles against.
 PROBE_BOARD = "rymcu_esp32s3_devkitc_1"
-PROBE_USER_DEFAULTS = "products/env_display_node/sdkconfig.defaults.user"
+ENV_USER_DEFAULTS = "products/env_display_node/sdkconfig.defaults.user"
+RTC_USER_DEFAULTS = "tests/product_compose/fixtures/rtc_display_probe/sdkconfig.defaults.user"
+PROBE_USER_DEFAULTS = {"mid_ui_apps_probe": ENV_USER_DEFAULTS, "rtc_display_probe": RTC_USER_DEFAULTS}
+RTC_MBEDTLS_DEFAULTS = ("CONFIG_MBEDTLS_SSL_PROTO_DTLS=y", "CONFIG_MBEDTLS_SSL_DTLS_SRTP=y",
+                        "CONFIG_MBEDTLS_X509_CREATE_C=y")
+PROBE_DEFAULTS_MARKER = "RODAK_PROBE_LAYERED_DEFAULTS="
+
+
+def _defaults_settings(relative: str) -> list[str]:
+    """The non-comment lines of a defaults file, plus the explicit 'is not set' entries."""
+    lines = (REPO_ROOT / relative).read_text(encoding="utf-8").splitlines()
+    return [line.strip() for line in lines
+            if line.strip() and (not line.startswith("#") or line.endswith(" is not set"))]
 
 
 def _probe_gate_harness(gate, work: Path):
     """The post-project gate harness with the repository-relative user defaults the probes name,
     so the unmodified root CMakeLists.txt resolves them as it does in the real tree."""
     harness = gate.Harness(work, REPO_ROOT / "CMakeLists.txt")
-    target = harness.project / PROBE_USER_DEFAULTS
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(REPO_ROOT / PROBE_USER_DEFAULTS, target)
+    for relative in sorted(set(PROBE_USER_DEFAULTS.values())):
+        target = harness.project / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO_ROOT / relative, target)
+    # Echo the layered defaults the root CMakeLists.txt hands to ESP-IDF, after it has run.
+    runner = harness.runner.read_text(encoding="utf-8")
+    marker = f'message(STATUS "{gate.PASS_MARKER}")'
+    if marker not in runner:
+        raise AssertionError("post-project gate runner changed; update the defaults echo")
+    harness.runner.write_text(runner.replace(
+        marker, f'message(STATUS "{PROBE_DEFAULTS_MARKER}${{SDKCONFIG_DEFAULTS}}|")\n{marker}'),
+        encoding="utf-8")
     return harness
+
+
+def _layered_defaults(output: str) -> list[str]:
+    found = re.findall(re.escape(PROBE_DEFAULTS_MARKER) + r"([^|]*)\|", output)
+    if len(found) != 1:
+        raise AssertionError(f"expected one layered defaults echo, found {len(found)}:\n{output}")
+    return [entry for entry in found[0].split(";") if entry]
 
 
 def _import_post_project_gate():
@@ -652,6 +681,12 @@ class StageARecipeValidationTests(unittest.TestCase):
                                                config=gate.resolved_config(components, adc=True))
                     self.assertEqual(code, 0, output)
                     self.assertIn(gate.PASS_MARKER, output)
+                    # The root CMakeLists.txt layers the probe's own recipe last, from the
+                    # repository path the manifest names, so it wins over every other layer.
+                    layered = _layered_defaults(output)
+                    expected = (harness.project / PROBE_USER_DEFAULTS[probe]).as_posix()
+                    self.assertEqual(Path(layered[-1]).as_posix(), expected)
+                    self.assertEqual([e for e in layered if e.endswith("sdkconfig.defaults.user")], [layered[-1]])
 
 
 class ShippedAndFixtureOutputTests(unittest.TestCase):
@@ -756,12 +791,9 @@ class CiLinkProbeFixtureTests(unittest.TestCase):
                 self.assertIn("not a product", manifest["device_name"])
                 self.assertNotIn("amend_dir", manifest)
                 # A headless board without camera, codec or SD card devices, sized with the
-                # existing compact product defaults rather than a defaults file of its own.
+                # compact no-PSRAM product recipe.
                 self.assertEqual(manifest["board"], PROBE_BOARD)
-                self.assertEqual(manifest["sdkconfig_defaults_user"], PROBE_USER_DEFAULTS)
-                defaults = (REPO_ROOT / PROBE_USER_DEFAULTS).read_text(encoding="utf-8").splitlines()
-                self.assertIn("CONFIG_RODAKOS_UI_CJK_FONT=n", defaults)
-                self.assertIn("CONFIG_COMPILER_OPTIMIZATION_SIZE=y", defaults)
+                self.assertEqual(manifest["sdkconfig_defaults_user"], PROBE_USER_DEFAULTS[name])
                 self.assertEqual(manifest["features"], expected["features"])
                 for feature in self.ABSENT:
                     self.assertNotIn(feature, manifest["features"])
@@ -772,6 +804,35 @@ class CiLinkProbeFixtureTests(unittest.TestCase):
                 self.assertFalse(any(spec["capabilities"].values()))
         shipped = sorted(p.parent.name for p in (REPO_ROOT / "products").glob("*/product.json"))
         self.assertEqual(shipped, sorted(SHIPPED_PRODUCTS))
+
+    def test_probe_defaults_are_the_compact_recipe_and_only_rtc_adds_mbedtls(self):
+        env = _defaults_settings(ENV_USER_DEFAULTS)
+        for setting in ("# CONFIG_SPIRAM is not set", "CONFIG_RODAKOS_UI_CJK_FONT=n",
+                        "CONFIG_COMPILER_OPTIMIZATION_SIZE=y"):
+            self.assertIn(setting, env)
+        root = _defaults_settings("sdkconfig.defaults")
+        for name, relative in PROBE_USER_DEFAULTS.items():
+            with self.subTest(probe=name):
+                settings = _defaults_settings(relative)
+                self.assertEqual(len(settings), len(set(settings)))
+                # No line may turn PSRAM, the CJK font or another optimisation level back on.
+                self.assertFalse([s for s in settings if s.startswith("CONFIG_SPIRAM")])
+                self.assertFalse([s for s in settings
+                                  if s.startswith("CONFIG_COMPILER_OPTIMIZATION_") and not s.endswith("_SIZE=y")])
+                added = [s for s in settings if s not in env]
+                self.assertEqual([s for s in env if s not in settings], [])
+                if name == "rtc_display_probe":
+                    self.assertTrue((FIXTURES / name / "sdkconfig.defaults.user").is_file())
+                    self.assertEqual(added, list(RTC_MBEDTLS_DEFAULTS))
+                    # The same values the BigSmart root defaults already set.
+                    for setting in RTC_MBEDTLS_DEFAULTS:
+                        self.assertIn(setting, root)
+                else:
+                    self.assertEqual(added, [])
+                    self.assertFalse([s for s in settings if s.startswith("CONFIG_MBEDTLS_")])
+        # The fixture copy names no product and the shipped Env recipe is unchanged.
+        self.assertFalse([s for s in env if s.startswith("CONFIG_MBEDTLS_")])
+        self.assertFalse((FIXTURES / "mid_ui_apps_probe" / "sdkconfig.defaults.user").exists())
 
     def test_probe_sources_perform_no_device_actions(self):
         banned = re.compile(

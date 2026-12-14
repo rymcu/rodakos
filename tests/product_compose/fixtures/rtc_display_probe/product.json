@@ -4,7 +4,7 @@
   "board": "rymcu_esp32s3_devkitc_1",
   "product_key": "rodakos-ci-rtc-display-probe",
   "device_name": "RodakOS CI link probe, not a product",
-  "sdkconfig_defaults_user": "products/env_display_node/sdkconfig.defaults.user",
+  "sdkconfig_defaults_user": "tests/product_compose/fixtures/rtc_display_probe/sdkconfig.defaults.user",
   "features": [
     "jpeg_alloc",
     "ui",
