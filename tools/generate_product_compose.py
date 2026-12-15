@@ -45,6 +45,18 @@ FEATURE_PREREQUISITES = {
     "camera": ("audio", "jpeg_alloc"),
     "apps": ("ui",),
 }
+# ESP-IDF 6.0.2 soc_caps.h SOC_USB_OTG_SUPPORTED / SOC_SPIRAM_SUPPORTED chips, as the root
+# CMakeLists.txt Stage A gate lists them. Only modules with no internal-RAM fallback are gated; a
+# PSRAM-capable chip whose board fits no PSRAM is still accepted.
+USB_OTG_TARGETS = ("esp32s2", "esp32s3", "esp32p4", "esp32h4")
+PSRAM_TARGETS = ("esp32", "esp32s2", "esp32s3", "esp32p4")
+FEATURE_CHIP_TARGETS = {
+    "usb_msc": ("USB OTG", USB_OTG_TARGETS),
+    "jpeg_alloc": ("PSRAM", PSRAM_TARGETS),
+    "voice": ("PSRAM", PSRAM_TARGETS),
+    "camera": ("PSRAM", PSRAM_TARGETS),
+    "rtc": ("PSRAM", PSRAM_TARGETS),
+}
 CAPABILITY_REQUIRED_FEATURE = {
     "status_led": "iot_kit",
     "temp_humidity_sensor": "iot_kit",
@@ -107,13 +119,12 @@ def _load_manifest_json(product_json_path: Path) -> Any:
 
 
 def _validate_feature_recipe(product_json_path: Path, features: list[str]) -> None:
-    for feature in features:
-        missing = [req for req in FEATURE_PREREQUISITES.get(feature, ()) if req not in features]
-        if missing:
-            raise ValueError(
-                f"{product_json_path}: Stage A feature '{feature}' requires {missing} "
-                f"(got {features})"
-            )
+    # Same order as the root CMakeLists.txt: the 'ui' children, then the rtc peers, then the
+    # module prerequisites, so a recipe that breaks several rules names the same one in both.
+    ui_children = [f for f in features if FEATURE_PREREQUISITES.get(f) == ("ui",)]
+    module_owners = [f for f in features if f in FEATURE_PREREQUISITES and f not in ui_children]
+    for feature in ui_children:
+        _require_prerequisites(product_json_path, features, feature)
     # The two WebRTC peers, as root CMakeLists.txt and rodakos_rtc select them.
     if "rtc" in features:
         if "ui" in features and "jpeg_alloc" not in features:
@@ -125,6 +136,29 @@ def _validate_feature_recipe(product_json_path: Path, features: list[str]) -> No
             raise ValueError(
                 f"{product_json_path}: Stage A feature 'rtc' has no transport; add 'camera' or "
                 f"'ui' with 'jpeg_alloc' (got {features})"
+            )
+    for feature in module_owners:
+        _require_prerequisites(product_json_path, features, feature)
+
+
+def _require_prerequisites(product_json_path: Path, features: list[str], feature: str) -> None:
+    missing = [req for req in FEATURE_PREREQUISITES[feature] if req not in features]
+    if missing:
+        raise ValueError(
+            f"{product_json_path}: Stage A feature '{feature}' requires {missing} "
+            f"(got {features})"
+        )
+
+
+def _validate_feature_chip(product_json_path: Path, features: list[str], chip: str) -> None:
+    for feature in features:
+        if feature not in FEATURE_CHIP_TARGETS:
+            continue
+        capability, targets = FEATURE_CHIP_TARGETS[feature]
+        if chip not in targets:
+            raise ValueError(
+                f"{product_json_path}: Stage A feature '{feature}' requires a chip with "
+                f"{capability}; board chip '{chip}' has none (supported: {list(targets)})"
             )
 
 
@@ -177,6 +211,7 @@ def load_and_validate_product(
     # Canonicalize features into deterministic Stage A topological order.
     ordered_features = [f for f in CANONICAL_STAGE_A_FEATURES if f in raw_features]
     _validate_feature_recipe(product_json_path, ordered_features)
+    _validate_feature_chip(product_json_path, ordered_features, str(board_meta["chip"]))
 
     raw_caps = raw.get("capabilities", {})
     if not isinstance(raw_caps, dict):

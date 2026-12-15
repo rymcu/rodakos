@@ -1,3 +1,20 @@
+set(_rodak_camera_requires
+    rodakos_core
+    rodakos_cloud
+    rodakos_jpeg_alloc
+    rodakos_audio
+    quirc
+    esp_http_server
+    esp_driver_pcnt
+    esp_driver_i2c
+    esp_board_manager
+)
+set(_rodak_psram_targets esp32 esp32s2 esp32s3 esp32p4)
+if(NOT DEFINED IDF_TARGET OR IDF_TARGET STREQUAL "" OR IDF_TARGET IN_LIST _rodak_psram_targets)
+    list(APPEND _rodak_camera_requires esp_psram)
+endif()
+list(APPEND _rodak_camera_requires esp_new_jpeg)
+
 idf_component_register(
     SRCS
         "rodakos_adapters/camera_device.cc"
@@ -12,18 +29,7 @@ idf_component_register(
         "phone_os/setup_qr_provisioning_store.cc"
         "phone_os/setup_qr_scan_service.cc"
     INCLUDE_DIRS "." "rodakos_adapters" "phone_os"
-    REQUIRES
-        rodakos_core
-        rodakos_cloud
-        rodakos_jpeg_alloc
-        rodakos_audio
-        quirc
-        esp_http_server
-        esp_driver_pcnt
-        esp_driver_i2c
-        esp_board_manager
-        esp_psram
-        esp_new_jpeg
+    REQUIRES ${_rodak_camera_requires}
 )
 
 if(RODAKOS_CAMERA_TEST_PATTERN)

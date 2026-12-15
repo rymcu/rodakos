@@ -398,7 +398,7 @@ class PostProjectGateTests(unittest.TestCase):
                            config=resolved_config(components, adc=True))
 
     def test_trimmed_bigsmart_recipes_pass(self):
-        for features in (("jpeg_alloc", "ui"), ("jpeg_alloc", "ui", "rtc"), ("camera", "rtc"),
+        for features in (("jpeg_alloc", "ui"), ("jpeg_alloc", "ui", "rtc"), ("jpeg_alloc", "audio", "camera", "rtc"),
                          ("storage", "audio")):
             with self.subTest(features=features):
                 components = components_for(features)
@@ -910,9 +910,11 @@ class PostProjectGateTests(unittest.TestCase):
                                      config=resolved_config(components, adc=True))
 
     def test_legal_transitive_components_pass(self):
-        # voice and camera reach rodakos_audio, usb_msc reaches rodakos_storage; neither is forbidden.
-        for features, extra in ((("voice",), ("rodakos_audio",)), (("camera",), ("rodakos_audio",)),
-                                (("usb_msc",), ("rodakos_storage",)), (("audio",), ()), (("storage",), ()),
+        # The root Stage A gate now rejects voice, camera and usb_msc without their prerequisite
+        # features, so these sets name them explicitly; the shared modules are still not forbidden.
+        for features, extra in ((("audio", "voice"), ("rodakos_audio",)),
+                                (("jpeg_alloc", "audio", "camera"), ("rodakos_audio",)),
+                                (("storage", "usb_msc"), ("rodakos_storage",)), (("audio",), ()), (("storage",), ()),
                                 (("ui", "apps"), ()), (("storage", "ui", "apps", "audio"), ())):
             with self.subTest(features=features):
                 components = components_for(features, add=extra)

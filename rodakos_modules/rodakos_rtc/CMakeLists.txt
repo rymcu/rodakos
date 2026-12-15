@@ -35,8 +35,11 @@ set(_rodak_rtc_requires
     rodakos_core
     rodakos_cloud
     esp_peer
-    esp_psram
 )
+set(_rodak_psram_targets esp32 esp32s2 esp32s3 esp32p4)
+if(NOT DEFINED IDF_TARGET OR IDF_TARGET STREQUAL "" OR IDF_TARGET IN_LIST _rodak_psram_targets)
+    list(APPEND _rodak_rtc_requires esp_psram)
+endif()
 
 if(_rodak_rtc_camera_peer)
     list(APPEND _rodak_rtc_srcs "phone_os/webrtc_camera_service.cc")

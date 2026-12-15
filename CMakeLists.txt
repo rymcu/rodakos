@@ -228,6 +228,42 @@ if("rtc" IN_LIST RODAKOS_FEATURES)
             "or 'ui' and 'jpeg_alloc' for the display peer")
     endif()
 endif()
+# Each module REQUIRES these modules unconditionally (tools/generate_product_compose.py
+# FEATURE_PREREQUISITES). They come after the rtc rules so an rtc recipe keeps its own diagnostic.
+foreach(_rodak_prereq_rule IN ITEMS "usb_msc:storage" "voice:audio" "camera:audio,jpeg_alloc")
+    string(REGEX MATCH "^([a-z_]+):(.+)$" _rodak_prereq_match "${_rodak_prereq_rule}")
+    set(_rodak_prereq_owner "${CMAKE_MATCH_1}")
+    string(REPLACE "," ";" _rodak_prereq_needed "${CMAKE_MATCH_2}")
+    if(_rodak_prereq_owner IN_LIST RODAKOS_FEATURES)
+        set(_rodak_prereq_missing "")
+        foreach(_rodak_prereq IN LISTS _rodak_prereq_needed)
+            if(NOT _rodak_prereq IN_LIST RODAKOS_FEATURES)
+                list(APPEND _rodak_prereq_missing "'${_rodak_prereq}'")
+            endif()
+        endforeach()
+        if(_rodak_prereq_missing)
+            list(JOIN _rodak_prereq_missing " and " _rodak_prereq_text)
+            message(FATAL_ERROR
+                "RodakOS Stage A feature '${_rodak_prereq_owner}' requires ${_rodak_prereq_text}")
+        endif()
+    endif()
+endforeach()
+# Chip limits from ESP-IDF 6.0.2 soc_caps.h (SOC_USB_OTG_SUPPORTED, SOC_SPIRAM_SUPPORTED). Only
+# modules with no internal-RAM fallback are listed; a PSRAM-capable chip on a board without PSRAM
+# still configures, as the no-PSRAM CI probes do. The PSRAM list matches rodakos_ui's.
+set(_rodak_usb_otg_targets esp32s2 esp32s3 esp32p4 esp32h4)
+set(_rodak_psram_targets esp32 esp32s2 esp32s3 esp32p4)
+if("usb_msc" IN_LIST RODAKOS_FEATURES AND NOT IDF_TARGET IN_LIST _rodak_usb_otg_targets)
+    message(FATAL_ERROR
+        "RodakOS Stage A feature 'usb_msc' requires a chip with USB OTG; '${IDF_TARGET}' has none")
+endif()
+foreach(_rodak_psram_feat IN ITEMS jpeg_alloc voice camera rtc)
+    if(_rodak_psram_feat IN_LIST RODAKOS_FEATURES AND NOT IDF_TARGET IN_LIST _rodak_psram_targets)
+        message(FATAL_ERROR
+            "RodakOS Stage A feature '${_rodak_psram_feat}' requires a chip that supports PSRAM; "
+            "'${IDF_TARGET}' has none")
+    endif()
+endforeach()
 if(RODAKOS_RELEASE_TESTS)
     list(APPEND rodak_feature_module_dirs "rodakos_release_diag")
 endif()

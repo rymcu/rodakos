@@ -528,6 +528,23 @@ def _layered_defaults(output: str) -> list[str]:
     return [entry for entry in found[0].split(";") if entry]
 
 
+def _unconditional_requires(module: str) -> str:
+    """The module's REQUIRES list, or the requirement list variable it registers with."""
+    text = (REPO_ROOT / "rodakos_modules" / module / "CMakeLists.txt").read_text(encoding="utf-8")
+    listed = re.search(r"set\(_rodak_[a-z_]+_requires\n(.*?)\n\)", text, re.S)
+    if listed is not None:
+        return listed.group(1)
+    block = text[text.index("REQUIRES"):]
+    return block[: block.index(")")]
+
+
+def _cmake_list(text: str, name: str) -> tuple[str, ...]:
+    found = re.findall(rf"set\({name} ([a-z0-9 ]+)\)", text)
+    if len(found) != 1:
+        raise AssertionError(f"expected one set({name} ...), found {found}")
+    return tuple(found[0].split())
+
+
 def _import_post_project_gate():
     gate_dir = REPO_ROOT / "tests" / "mqtt_cloud_integration"
     if str(gate_dir) not in sys.path:
@@ -559,13 +576,19 @@ class StageARecipeValidationTests(unittest.TestCase):
         }
         for feature, (module, needed) in requires.items():
             with self.subTest(feature=feature):
-                text = (REPO_ROOT / "rodakos_modules" / module / "CMakeLists.txt").read_text(encoding="utf-8")
-                block = text[text.index("REQUIRES"):]
-                self.assertIn(needed, block[: block.index(")")])
-        camera_cmake = (REPO_ROOT / "rodakos_modules/rodakos_camera/CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertIn("rodakos_jpeg_alloc", camera_cmake)
+                self.assertIn(needed, _unconditional_requires(module))
+        self.assertIn("rodakos_jpeg_alloc", _unconditional_requires("rodakos_camera"))
         root = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("foreach(_rodak_ui_child IN ITEMS appearance motion apps)", root)
+        rules = re.search(r"foreach\(_rodak_prereq_rule IN ITEMS ([^)]*)\)", root)
+        self.assertIsNotNone(rules, "root module-prerequisite rule table not found")
+        root_rules = {}
+        for entry in re.findall(r'"([a-z_]+):([a-z_,]+)"', rules.group(1)):
+            root_rules[entry[0]] = tuple(entry[1].split(","))
+        self.assertEqual(
+            root_rules,
+            {f: r for f, r in generate_product_compose.FEATURE_PREREQUISITES.items() if r != ("ui",)},
+        )
         self.assertEqual(
             generate_product_compose.FEATURE_PREREQUISITES,
             {
@@ -669,6 +692,83 @@ class StageARecipeValidationTests(unittest.TestCase):
                         [f for f in generate_product_compose.CANONICAL_STAGE_A_FEATURES if f in features],
                     )
 
+    def test_chip_gates_follow_soc_caps_and_root_cmake(self):
+        # ESP-IDF 6.0.2 soc_caps.h: esp32 has SPIRAM and no USB OTG, esp32s3 has both, esp32c3
+        # has neither. The root CMakeLists.txt and rodakos_ui name the same chip lists.
+        self.assertEqual(
+            {f: c for f, (_, c) in generate_product_compose.FEATURE_CHIP_TARGETS.items()},
+            {"usb_msc": generate_product_compose.USB_OTG_TARGETS,
+             **{f: generate_product_compose.PSRAM_TARGETS for f in ("jpeg_alloc", "voice", "camera", "rtc")}},
+        )
+        root = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertEqual(_cmake_list(root, "_rodak_usb_otg_targets"), generate_product_compose.USB_OTG_TARGETS)
+        self.assertEqual(_cmake_list(root, "_rodak_psram_targets"), generate_product_compose.PSRAM_TARGETS)
+        gated = re.search(r"foreach\(_rodak_psram_feat IN ITEMS ([a-z_ ]+)\)", root)
+        self.assertEqual(tuple(gated.group(1).split()), ("jpeg_alloc", "voice", "camera", "rtc"))
+        for module in ("rodakos_ui", "rodakos_audio", "rodakos_voice", "rodakos_camera", "rodakos_rtc",
+                       "rodakos_jpeg_alloc"):
+            with self.subTest(module=module):
+                text = (REPO_ROOT / "rodakos_modules" / module / "CMakeLists.txt").read_text(encoding="utf-8")
+                self.assertEqual(_cmake_list(text, "_rodak_psram_targets"), generate_product_compose.PSRAM_TARGETS)
+                self.assertNotIn("esp_psram", _unconditional_requires(module))
+        for chip in ("esp32", "esp32s3"):
+            self.assertIn(chip, generate_product_compose.PSRAM_TARGETS)
+        self.assertIn("esp32s3", generate_product_compose.USB_OTG_TARGETS)
+        for chip in ("esp32", "esp32c3"):
+            self.assertNotIn(chip, generate_product_compose.USB_OTG_TARGETS)
+        self.assertNotIn("esp32c3", generate_product_compose.PSRAM_TARGETS)
+
+    def test_chip_limits_reject_only_proven_hard_requirements(self):
+        cases = (
+            ("rymcu_esp32_devkitc", ["storage", "usb_msc"], "'usb_msc' requires a chip with USB OTG"),
+            ("rymcu_esp32c3_devkitm_1", ["storage", "usb_msc"], "'usb_msc' requires a chip with USB OTG"),
+            ("rymcu_esp32c3_devkitm_1", ["jpeg_alloc"], "'jpeg_alloc' requires a chip with PSRAM"),
+            ("rymcu_esp32c3_devkitm_1", ["audio", "voice"], "'voice' requires a chip with PSRAM"),
+            ("rymcu_esp32c3_devkitm_1", ["jpeg_alloc", "audio", "camera"], "'jpeg_alloc' requires a chip with PSRAM"),
+            ("rymcu_esp32c3_devkitm_1", ["iot_kit", "audio", "camera", "rtc"],
+             "'camera' requires ['jpeg_alloc']"),
+        )
+        legal = (
+            # No PSRAM is fitted on these boards; the chip supports it, so they stay valid.
+            ("rymcu_esp32_devkitc", ["audio", "voice"]),
+            ("rymcu_esp32_devkitc", ["jpeg_alloc", "audio", "camera", "rtc"]),
+            ("rymcu_esp32s3_devkitc_1", ["storage", "usb_msc"]),
+            ("rymcu_esp32s3_devkitc_1", ["jpeg_alloc", "ui", "rtc"]),
+            # Modules with an internal-RAM fallback are not chip-gated.
+            ("rymcu_esp32c3_devkitm_1", ["iot_kit", "storage", "audio"]),
+        )
+        with tempfile.TemporaryDirectory(prefix="rodak-chip-gate-") as tmp:
+            for index, (board, features, fragment) in enumerate(cases):
+                with self.subTest(board=board, features=features):
+                    path = _write_manifest(Path(tmp), f"chip-bad-{index}", {
+                        "product": "ci_chip_gate", "board": board, "features": features})
+                    with self.assertRaisesRegex(ValueError, re.escape(fragment)):
+                        generate_product_compose.load_and_validate_product(path, repo_root=REPO_ROOT)
+            for index, (board, features) in enumerate(legal):
+                with self.subTest(board=board, features=features):
+                    path = _write_manifest(Path(tmp), f"chip-ok-{index}", {
+                        "product": "ci_chip_gate", "board": board, "features": features})
+                    spec = generate_product_compose.load_and_validate_product(path, repo_root=REPO_ROOT)
+                    self.assertEqual(spec["features"], features)
+
+    def test_recipe_diagnostic_priority_matches_root_cmake(self):
+        # A recipe breaking several rules names the 'ui' child first, then the rtc peer rule, and
+        # only then a module prerequisite, as the root CMakeLists.txt does.
+        cases = (
+            (["apps", "voice"], "'apps' requires ['ui']"),
+            (["ui", "camera", "rtc"], "select the display peer, which requires 'jpeg_alloc'"),
+            (["usb_msc", "rtc"], "'rtc' has no transport"),
+            (["usb_msc", "voice"], "'usb_msc' requires ['storage']"),
+            (["voice", "camera"], "'voice' requires ['audio']"),
+        )
+        with tempfile.TemporaryDirectory(prefix="rodak-recipe-priority-") as tmp:
+            for index, (features, fragment) in enumerate(cases):
+                with self.subTest(features=features):
+                    path = _write_manifest(Path(tmp), f"priority-{index}", {
+                        "product": "ci_priority", "board": "rymcu_bigsmart", "features": features})
+                    with self.assertRaisesRegex(ValueError, re.escape(fragment)):
+                        generate_product_compose.load_and_validate_product(path, repo_root=REPO_ROOT)
+
     def test_undeclared_capabilities_keep_their_original_defaults(self):
         with tempfile.TemporaryDirectory(prefix="rodak-cap-defaults-") as tmp:
             tmp_dir = Path(tmp)
@@ -700,6 +800,18 @@ class StageARecipeValidationTests(unittest.TestCase):
         cases = [c for c in json.loads((FIXTURES / "invalid_recipes.json").read_text(encoding="utf-8"))
                  if "root_gate" in c]
         self.assertGreaterEqual(len(cases), 9)
+        # The module prerequisites now fail before project() too; firmware_ci.py keeps its six
+        # PRE_PROJECT_NEGATIVE_CASES, so these root texts live here rather than in the fixture.
+        prerequisite_root_gates = {
+            "voice_without_audio": "RodakOS Stage A feature 'voice' requires 'audio'",
+            "camera_without_audio_or_jpeg": "RodakOS Stage A feature 'camera' requires 'audio' and 'jpeg_alloc'",
+            "camera_without_jpeg": "RodakOS Stage A feature 'camera' requires 'jpeg_alloc'",
+            "usb_msc_without_storage": "RodakOS Stage A feature 'usb_msc' requires 'storage'",
+        }
+        fixture = {c["name"]: c for c in json.loads((FIXTURES / "invalid_recipes.json").read_text(encoding="utf-8"))}
+        for name, root_gate in prerequisite_root_gates.items():
+            self.assertNotIn("root_gate", fixture[name])
+            cases.append(dict(fixture[name], root_gate=root_gate))
         with tempfile.TemporaryDirectory(prefix="rodak-root-gate-") as tmp:
             harness = _probe_gate_harness(gate, Path(tmp) / "root")
             manifests = Path(tmp) / "manifests"
