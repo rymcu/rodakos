@@ -171,7 +171,7 @@ const LEVELS = [
     id: 'L4',
     tZh: '硬件观测',
     tEn: 'Hardware observation',
-    pZh: '物理效果（如独立传感器或实测闭环）。',
+    pZh: '通过独立传感器或现场测量确认实际效果。',
     pEn: 'Observed physical effect.',
     nZh: '—',
     nEn: '—',

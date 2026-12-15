@@ -16,8 +16,8 @@ const enclosureImgSrc = computed(() => withBase('hardware/enclosure-exploded.web
       :title="copy.hardware.title"
       :description="copy.hardware.description"
       :ui="{
-        container: 'pt-16 pb-10 sm:pt-24 sm:pb-12',
-        title: 'text-2xl sm:text-4xl'
+        container: 'pt-12 pb-8 sm:pt-16 sm:pb-10 lg:pt-20 lg:pb-12 gap-8 sm:gap-10',
+        title: 'text-2xl sm:text-4xl lg:text-4xl'
       }"
     >
       <div class="grid gap-5 lg:grid-cols-2">
@@ -93,7 +93,7 @@ const enclosureImgSrc = computed(() => withBase('hardware/enclosure-exploded.web
         }
       ]"
       :ui="{
-        container: 'pt-8 pb-16 sm:pt-12 sm:pb-24',
+        container: 'pt-8 pb-12 sm:pt-12 sm:pb-16 lg:pt-12 lg:pb-20 gap-8 sm:gap-10',
         title: 'text-2xl sm:text-3xl'
       }"
     >

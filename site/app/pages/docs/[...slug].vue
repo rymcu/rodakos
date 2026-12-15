@@ -1,12 +1,18 @@
 <script setup lang="ts">
 definePageMeta({
-  layout: 'docs'
+  layout: 'docs',
+  middleware: (to) => {
+    // Pages appends a slash to directory URLs. Content links use paths without it.
+    if (to.path.endsWith('/')) {
+      return navigateTo({ path: to.path.replace(/\/+$/, ''), query: to.query, hash: to.hash }, { replace: true })
+    }
+  }
 })
 
-const route = useRoute()
+const path = useRoute().path
 
-const { data: page } = await useAsyncData(`docs-page-${route.path}`, () =>
-  queryCollection('docs').path(route.path).first()
+const { data: page } = await useAsyncData(`docs-page-${path}`, () =>
+  queryCollection('docs').path(path).first()
 )
 
 if (!page.value) {
@@ -16,8 +22,8 @@ if (!page.value) {
   })
 }
 
-const { data: surround } = await useAsyncData(`docs-surround-${route.path}`, () =>
-  queryCollectionItemSurroundings('docs', route.path, {
+const { data: surround } = await useAsyncData(`docs-surround-${path}`, () =>
+  queryCollectionItemSurroundings('docs', path, {
     fields: ['description']
   })
 )
@@ -84,7 +90,7 @@ useSeoMeta({
       </template>
     </UPageHeader>
 
-    <UPageBody>
+    <UPageBody class="[&_:not(pre)>code]:max-w-full [&_:not(pre)>code]:[overflow-wrap:anywhere]">
       <ContentRenderer :value="page" />
 
       <USeparator class="my-8" />

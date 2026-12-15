@@ -67,6 +67,8 @@ jobs:
           test -f site/.output/public/.nojekyll
           test -f site/.output/public/index.html
           test -f site/.output/public/docs/getting-started/index.html
+          test -f site/.output/public/docs/architecture/feature-selection/index.html
+          test -f site/.output/public/docs/hardware/custom-peripherals/index.html
           test -f site/.output/public/docs/protocols/onboarding-index/index.html
           test -f site/.output/public/docs/aiot-protocol/binding-auth-and-security/index.html
           test -f site/.output/public/docs/realtime-voice/audio-rav1-vad-and-announce/index.html

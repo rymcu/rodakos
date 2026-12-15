@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import type { ContentNavigationItem } from '@nuxt/content'
 import type { NavigationMenuItem } from '@nuxt/ui'
 import { SITE_LINKS } from '~/config/links'
 
 const route = useRoute()
+const docs = inject<Ref<ContentNavigationItem[] | null>>('docs-navigation')
 const { copy, toggleLocale } = useLandingCopy()
 
 const navItems = computed<NavigationMenuItem[]>(() => [
@@ -44,7 +46,7 @@ const navItems = computed<NavigationMenuItem[]>(() => [
         variant="ghost"
         color="neutral"
         size="sm"
-        class="hidden sm:inline-flex"
+        class="hidden sm:inline-flex lg:hidden xl:inline-flex"
       />
 
       <UButton
@@ -67,13 +69,17 @@ const navItems = computed<NavigationMenuItem[]>(() => [
         color="primary"
         variant="soft"
         size="sm"
-        class="hidden md:inline-flex"
+        class="hidden md:inline-flex lg:hidden xl:inline-flex"
       />
     </template>
 
     <template #body>
       <div class="space-y-4 py-2">
         <UNavigationMenu :items="navItems" orientation="vertical" class="-mx-2.5" />
+        <template v-if="route.path.startsWith('/docs') && docs?.length">
+          <USeparator />
+          <UContentNavigation :navigation="docs" highlight default-open />
+        </template>
         <USeparator />
         <UButton
           :label="copy.nav.githubCta"

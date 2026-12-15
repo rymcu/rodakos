@@ -43,12 +43,11 @@ export interface SiteNavLink {
   hash?: string
 }
 
-export interface HighlightCardItem {
-  id: string
-  icon: string
+export type BuildProfile = 'headless' | 'oled' | 'display' | 'bigsmart'
+
+export interface ProfileCopy {
   title: string
   description: string
-  badge: string
 }
 
 export interface ScreenGalleryItem {
@@ -94,7 +93,7 @@ export interface BuiltinAppEntry {
   icon: string
   slotColor: string
   summary: string
-  offline: boolean
+  access: 'local' | 'lan' | 'rodak'
 }
 
 export interface AppCategoryGroup {
@@ -209,14 +208,23 @@ export interface LandingCopy {
     headline: string
     title: string
     description: string
-    items: readonly HighlightCardItem[]
+    profiles: Record<BuildProfile, ProfileCopy>
+    board: string
+    used: string
+    free: string
+    stageA: string
+    stageB: string
+    guide: string
+    evidence: string
+    peripherals: string
+    warning: string
+    bigsmartWarning: string
   }
   appsShell: {
     headline: string
     title: string
     description: string
-    offlineBadge: string
-    cloudBadge: string
+    access: Record<BuiltinAppEntry['access'], string>
     features: readonly ShellFeatureItem[]
     categories: readonly AppCategoryGroup[]
   }

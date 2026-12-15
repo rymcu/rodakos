@@ -4,13 +4,7 @@ import type { Ref } from 'vue'
 
 const navigation = inject<Ref<ContentNavigationItem[] | null>>('docs-navigation')
 
-const sidebarNavigation = computed<ContentNavigationItem[]>(() => {
-  const items = navigation?.value ?? []
-  if (items.length === 1 && items[0]?.path === '/docs' && items[0].children?.length) {
-    return items[0].children
-  }
-  return items
-})
+const route = useRoute()
 </script>
 
 <template>
@@ -19,8 +13,9 @@ const sidebarNavigation = computed<ContentNavigationItem[]>(() => {
       <template #left>
         <UPageAside :ui="{ root: 'lg:pr-6' }">
           <UContentNavigation
-            :navigation="sidebarNavigation"
+            :navigation="navigation ?? []"
             highlight
+            :key="route.path.split('/')[2]"
             default-open
           />
         </UPageAside>

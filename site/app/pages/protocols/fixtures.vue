@@ -11,7 +11,7 @@ useSeoMeta({
   title: () => `${t('契约示例 Fixtures · 协议实验室', 'Contract Fixtures · Protocol Lab')} · RodakOS`,
   description: () =>
     t(
-      '浏览并检索 contracts/ 下自动生成的全部正反例 JSON 与 RAV1 测试夹具。',
+      '浏览并检索 contracts/ 下自动生成的全部正反例 JSON 与 RAV1 测试样例。',
       'Browse and filter all auto-generated valid and invalid JSON & RAV1 fixtures from contracts/.'
     )
 })
@@ -136,8 +136,8 @@ onMounted(() => {
         <span>
           {{
             loaded
-              ? t(`显示 ${filtered.length} / ${items.length} 条夹具`, `Showing ${filtered.length} of ${items.length} fixtures`)
-              : t('正在加载契约夹具...', 'Loading contract fixtures...')
+              ? t(`显示 ${filtered.length} / ${items.length} 条样例`, `Showing ${filtered.length} of ${items.length} fixtures`)
+              : t('正在加载协议样例...', 'Loading contract fixtures...')
           }}
         </span>
         <UButton
@@ -163,7 +163,7 @@ onMounted(() => {
 
     <UAlert v-if="loadError" color="error" variant="subtle" :description="loadError" />
 
-    <!-- 夹具卡片网格 -->
+    <!-- 样例卡片网格 -->
     <div class="grid gap-4 md:grid-cols-2">
       <UCard
         v-for="item in filtered"
@@ -180,7 +180,7 @@ onMounted(() => {
             color="neutral"
             variant="ghost"
             size="xs"
-            aria-label="复制夹具内容"
+            aria-label="复制样例内容"
             @click="copyText(item.filename, formatBody(item.content))"
           />
         </div>

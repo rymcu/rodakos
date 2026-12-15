@@ -626,7 +626,7 @@ settle them. The first terminal result is frozen.
 | `stream_instance_capacity_exceeded` | Instance nonces are exhausted. |
 | `stream_lease_expired`, `command_scope_expired` | The connection epoch or authority changed during the command. |
 | `voice_unavailable` | Build has no voice announce handler. |
-| `busy` | `voice.announce` while the assistant is busy, or the actor command queue / concurrent user in-flight limit is full. Stored in the device replay ledger as a final failure for that `commandNo` (redelivering the same `commandNo` replays `busy` without running the command); retrying requires a new `commandNo`. Rodak records an ordinary failed command and does not retry it automatically. |
+| `busy` | The device cannot admit the announcement, the actor queue is full, or the user command limit is reached. The device caches this failure for the same `commandNo`. A retry needs a new `commandNo`. Rodak does not retry automatically. |
 | `command_timeout`, `command_abandoned` | Deferred user command exceeded its deadline or was dropped before completion. Stored as a final failure for that `commandNo`. |
 | `command_conflict` | Same `commandNo`, different payload bytes. |
 | `command_result_unavailable` | Same `commandNo`, but the cached reply was not retained. The original may have been applied. |
@@ -658,12 +658,16 @@ Device side:
 - Validation runs before the handler check: an invalid `announceSeq` returns `invalid_payload`
   even on a build without voice (`voice_unavailable`).
 - Only the exact string `"urgent"` is urgent. Any other value, or no value, means `normal`.
-- The device accepts only when the voice assistant is idle: no interaction, start, audio focus,
-  transport or audio task is in progress. A `normal` announce also requires local music to be
-  stopped. An urgent announce pauses music and resumes it afterwards.
-- On acceptance the device queues the session open and replies `{"status":"ok"}`. If the open
-  fails later, the device logs the stage and sends no second ACK. Rodak's 30-second claim window
-  covers this case.
+- While local music plays, the device rejects a `normal` announcement with `busy`.
+  An urgent announcement can pause the music during playback and resume it afterwards.
+- If the assistant is idle, the device queues a request to open the session.
+  During an interaction, the assistant can keep one deferred request. A newer request replaces it.
+  If the device cannot accept the request, it returns `busy`.
+- The device sends one `{"status":"ok"}` ACK when it queues or defers the request.
+  This confirms acceptance only. A later failure to open the session produces no second ACK.
+- The local 30-second window starts at acceptance. The device discards an unclaimed request
+  when this window expires. A new binding cannot claim an old request. The server checks its
+  own registration window separately. See [announce admission](architecture.md#server-initiated-announce-admission).
 
 ### 8.5 Replay summary
 
@@ -953,7 +957,8 @@ Other verification anchors:
   `realtime_voice_contract_test.cc`, `tests/mqtt_volume_service/`.
 - Rodak server tests cover pairing, token refresh, MQTT, shadow, commands, announce and OTA, and
   validate real responses against `contracts/`.
-- The firmware `voice.announce` path has no host test. It needs device validation.
+- Host tests in `tests/voice_volume_service/` cover announcement admission, deferral and expiry.
+  Playback on a device still needs validation.
 - Device workflow: [serial provisioning](serial-provisioning.md) and the Recovery-safe
   `flash_and_test.ps1` path.
 

@@ -123,7 +123,8 @@ of these conditions hold:
 
 If any condition fails, configure stops with `FATAL_ERROR`. BigSmart is not a declarative product.
 It keeps its injected `BatteryMonitor`, and its default recipe only requires the amendment records
-to agree. The two current products (`env_display_node`, `esp32s3_devkitc_psram_node`) declare
+to agree. All three examples (`env_display_node`, `esp32s3_devkitc_psram_node` and
+`esp32_oled_button_node`) declare
 `battery=false`, so this rule does not affect them. Battery readings on hardware remain an open
 device gate.
 
@@ -180,6 +181,7 @@ inside the target build directory so later `idf.py build` calls retain `RODAKOS_
 
 # Declarative product builds (isolated into build/<product>/)
 .\build_rodakos.ps1 -Product env_display_node
+.\build_rodakos.ps1 -Product esp32_oled_button_node
 .\build_rodakos.ps1 -Product esp32s3_devkitc_psram_node
 ```
 

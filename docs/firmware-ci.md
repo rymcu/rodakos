@@ -1,6 +1,6 @@
 # RodakOS 固件构建 CI
 
-当前基线（`main` `efa154b`，Architecture V2.1 裁剪收口）：[固件工作流](../.github/workflows/firmware-build.yml) 独立于主机测试，在 PR、`main` push 及手动触发时运行 `test_firmware_ci.py`（97 项离线回归）和 9 目标 ESP-IDF 6.0.2 冷构建与静态审计（4 款板型、Recovery、2 款声明式产品、2 个 CI 专用链接探针），并生成明确标记的 BigSmart 开发签名包。
+[固件工作流](../.github/workflows/firmware-build.yml) 在 PR、推送到 `main` 和手动触发时独立运行。它先执行离线回归，再用 ESP-IDF 6.0.2 构建并检查 10 个目标，包括 4 款开发板、3 个示例产品、Recovery 和 2 个 CI 专用链接测试。工作流还会生成带有开发签名标记的 BigSmart 固件包。
 Actions 是回归信号，不是交付门禁：固件以[本地构建与打包入口](firmware-download.md)验证源码、依赖、最终 ELF、签名包和产物摘要，再按对应门禁取实机证据；Actions 不可用不阻塞交付。
 Architecture V2.1 裁剪收口合入前候选（`da745f21` / PR #98）仅取得本地 ESP-IDF 6.0.2 静态构建与本地审计证据；合入 `main`（`efa154b`）后，云端 [固件 Actions 49438043250](https://github.com/rymcu/rodakos/actions/runs/49438043250) 与 [主机检查 49438043267](https://github.com/rymcu/rodakos/actions/runs/49438043267) 均已通过。后续上板验收使用 `efa154b` 的合并产物，不再使用之前的 PR 构建；目前仍未刷写实机。
 
@@ -28,7 +28,7 @@ sdkconfig、CMake build tree、固件或签名密钥。
 原有完整依赖图比较，仅允许 `manifest_hash` 变化。无论比较是否成功，都先保存原/新
 lock；失败时输出逐项 diff，不能把版本、路径或来源变化当作平台差异忽略。
 
-## 现有流程的 Linux 编排与 9 目标矩阵
+## Linux 构建流程与目标清单
 
 工作流（`timeout-minutes: 120`）在构建前先运行离线单元测试：
 
@@ -36,7 +36,7 @@ lock；失败时输出逐项 diff，不能把版本、路径或来源变化当�
 python -m unittest discover -s .github/workflows/scripts -p 'test_firmware_ci.py'
 ```
 
-[test_firmware_ci.py](../.github/workflows/scripts/test_firmware_ci.py) 包含 97 项离线回归，覆盖 Registry URL 校验、27 个锁定服务约束与依赖图漂移拒绝、Camera 卸载诊断编译与链接报告校验、无屏板型组件排除、`TRIM_TARGETS` 裁剪审计、Ninja `VALID` 对象与头文件依赖校验、4 MiB A/B 分区边界、跨配方负对照、工作区卫生检查与失败证据采集。
+[test_firmware_ci.py](../.github/workflows/scripts/test_firmware_ci.py) 的离线测试覆盖 Registry URL 校验、27 个锁定服务约束与依赖图漂移拒绝、Camera 卸载诊断编译与链接报告校验、无屏板型组件排除、`TRIM_TARGETS` 裁剪审计、Ninja `VALID` 对象与头文件依赖校验、4 MiB A/B 分区边界、跨配方负对照、工作区卫生检查与失败证据采集。
 
 随后执行 [firmware_ci.py](../.github/workflows/scripts/firmware_ci.py) `build`，对应现有本地入口：
 
@@ -49,7 +49,7 @@ python -m unittest discover -s .github/workflows/scripts -p 'test_firmware_ci.py
 | `build_ota_bundle.ps1` | 对 BigSmart 执行同分区、flash 设置、rollback、journal v1、flavor、容量和 16 MiB merged 区段一致性检查 |
 | `tools/ota_security.py` | 原工具生成编译期 trust anchor、签名、验签和 `verify-package`，不在 CI 重写密码学实现 |
 
-### 9 个构建目标
+### 10 个构建目标
 
 | 目标 | 类别 | 芯片与分区布局 | 隔离构建目录 | 审计重点 |
 | --- | --- | --- | --- | --- |
@@ -59,6 +59,7 @@ python -m unittest discover -s .github/workflows/scripts -p 'test_firmware_ci.py
 | `rymcu_esp32c3_devkitm_1` | 4 MiB 无屏板型 | `esp32c3`，`partitions_4m_ab.csv` | `build/rymcu_esp32c3_devkitm_1/` | 同上 |
 | `rymcu_esp32s3_devkitc_1` | 4 MiB 无屏板型 | `esp32s3`，`partitions_4m_ab.csv` | `build/rymcu_esp32s3_devkitc_1/` | 同上 |
 | `esp32s3_devkitc_psram_node` | 声明式无屏产品 | `esp32s3`，`partitions_4m_ab.csv` | `build/esp32s3_devkitc_psram_node/` | 无屏组件排除、`CONFIG_SPIRAM=y`、`CONFIG_SPIRAM_MODE_OCT=y` |
+| `esp32_oled_button_node` | OLED 按键产品 | `esp32`，`partitions_4m_ab.csv` | `build/esp32_oled_button_node/` | 按 `headless-aiot` 检查，不引入 LVGL。确认未启用 PSRAM 和继电器驱动，并核对生成的 OLED 和外接按键配置 |
 | `env_display_node` | 声明式混合显示产品 | `esp32s3`，`partitions_4m_ab.csv` | `build/env_display_node/` | 含 `products/env_display_node/amend`、`CONFIG_SPIRAM` 与 `CONFIG_RODAKOS_UI_CJK_FONT` 关闭、`iot_kit` + `ui`、`TRIM_TARGETS` 完整审计 |
 | `ci_mid_ui_apps_probe` | CI 专用链接探针（非产品 SKU） | `esp32s3`，`partitions_4m_ab.csv` | `build/ci_mid_ui_apps_probe/` | `tests/product_compose/fixtures/mid_ui_apps_probe/product.json`（`ui` + `apps`），验证恰好注册 8 个内置 App，不含媒体/存储/外观/运动/RTC/JPEG 模块，`TRIM_TARGETS` 完整审计 |
 | `ci_rtc_display_probe` | CI 专用链接探针（非产品 SKU） | `esp32s3`，`partitions_4m_ab.csv` | `build/ci_rtc_display_probe/` | `tests/product_compose/fixtures/rtc_display_probe/product.json`（`jpeg_alloc` + `rtc` + `ui`），无 Camera 链接真实 `DisplayService` 与 `WebRtcDisplayService`，校验 `screen-jpeg-linked.json`（`scope_context=display-encoder`），`TRIM_TARGETS` 完整审计 |

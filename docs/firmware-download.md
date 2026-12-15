@@ -13,6 +13,7 @@ RodakOS builds two partition layouts under ESP-IDF 6.0.2:
 | `rymcu_esp32c3_devkitm_1` | Headless board (`board.json`) | `esp32c3` (`riscv32-esp-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/` (use `-Isolated` for `build/<board>/`) |
 | `rymcu_esp32s3_devkitc_1` | Headless board (`board.json`) | `esp32s3` (`xtensa-esp32s3-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/` (use `-Isolated` for `build/<board>/`) |
 | `esp32s3_devkitc_psram_node` | Declarative product (`products/*/product.json`) | `esp32s3` (`xtensa-esp32s3-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/esp32s3_devkitc_psram_node/` (always isolated) |
+| `esp32_oled_button_node` | OLED and button product | `esp32` (`xtensa-esp32-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/esp32_oled_button_node/` (isolated) |
 | `env_display_node` | Declarative hybrid product (`products/*/product.json`) | `esp32s3` (`xtensa-esp32s3-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/env_display_node/` (always isolated) |
 
 Layout comparison:
@@ -69,9 +70,20 @@ Build a declarative product in its isolated `build/<product>/` directory:
 ```powershell
 .\build_rodakos.ps1 -Product esp32s3_devkitc_psram_node
 .\build_rodakos.ps1 -Product env_display_node
+.\build_rodakos.ps1 -Product esp32_oled_button_node
 ```
 
-`build_rodakos.ps1` accepts `-Board`, `-Product`, `-Amend`, `-BuildDir`, and `-Isolated`. Passing `-Product`, `-BuildDir`, or `-Isolated` enables isolated mode. Isolated mode writes `build/<target>/sdkconfig` and passes `RODAKOS_DEPENDENCIES_LOCK=build/<target>/dependencies.lock`, so it leaves the tracked root `dependencies.lock` and root `sdkconfig` untouched.
+Use `-Isolated` for a board build or `-Product` for a product build. Each target gets its own
+`sdkconfig` and `dependencies.lock` in `build/<target>/`. Use `-BuildDir` to choose another
+isolated directory. The root `dependencies.lock` stays unchanged.
+
+**Save local changes to the root `sdkconfig` before switching boards.** Board Manager can move
+that file to `components/gen_bmgr_codes/sdkconfig.bmgr_board.old`. Later generation can clear
+that shared directory. Build one target at a time in each checkout.
+
+Each clean build removes its output directory first. The default BigSmart build clears all
+of `build/`, including other targets under it. Use `-Board rymcu_bigsmart -Isolated` to keep
+those outputs. The packaging examples below use the default BigSmart directory.
 
 The build script runs five steps:
 
@@ -123,7 +135,9 @@ idf.py -B build/env_display_node `
   -DRODAKOS_PRODUCT=env_display_node build
 ```
 
-Flash an isolated 4 MiB Direct A/B target over USB/UART:
+Flash the 4 MiB Direct A/B target over USB or UART immediately after the build.
+If you built another target in between, run `build_rodakos.ps1` again for the intended target.
+The flash command can rebuild sources from the shared Board Manager directory.
 
 ```powershell
 idf.py -B build/env_display_node -p COM7 flash monitor
@@ -143,7 +157,7 @@ key material never enters the firmware or package:
   -SigningKeyPath C:\secure\ota-dev-private.pem `
   -VerificationKeyPath C:\secure\ota-dev-public.pem `
   -SigningTaskNo ota-20260928-001 `
-  -SigningVersion 0.1.2-dev.1
+  -SigningVersion 0.1.7 -DevelopmentPackage
 ```
 
 For the production root, the private key stays on an offline host: package with
@@ -198,6 +212,9 @@ idf.py build
 ```
 
 ## Flash And Monitor (BigSmart 16 MiB)
+
+The examples in this section assume a standard signed package. For the development package above,
+add `-AllowDevelopmentPackage` to each `flash_and_test.ps1` command, including `-VerifyOnly`.
 
 Before changing device state, check whether the installed partition table and immutable Recovery
 match the latest package:

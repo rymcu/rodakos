@@ -60,21 +60,21 @@ export default defineNuxtConfig({
 
   app: {
     head: {
-      title: 'RodakOS — 面向 ESP32-S3 的开源本地优先掌上 “Phone OS”',
+      title: 'RodakOS — 可按需裁剪的 ESP32 开源固件',
       meta: [
         { charset: 'utf-8' },
         { name: 'viewport', content: 'width=device-width, initial-scale=1' },
         {
           name: 'description',
           content:
-            '基于 ESP-IDF 6.0.2 与 LVGL 9.3 打造的开源 ESP32-S3 终端固件。在 320×240 触控屏上提供 16 款原生应用、离线 MultiNet 唤醒与逐帧语音字幕、免 USB 的 LAN SRP6a 配网及不可变 Recovery 签名 OTA。'
+            '为 ESP32、ESP32-C3 和 ESP32-S3 选择功能。比较无屏节点、温湿度小屏和 BigSmart 触控终端的构建配置。'
         },
         { property: 'og:type', content: 'website' },
-        { property: 'og:title', content: 'RodakOS — 面向 ESP32-S3 的开源本地优先掌上 “Phone OS”' },
+        { property: 'og:title', content: 'RodakOS — 可按需裁剪的 ESP32 开源固件' },
         {
           property: 'og:description',
           content:
-            '开源 ESP32-S3 触控终端固件与开放 AIoT 协议，原生适配 RYMCU BigSmart-Open 硬件并协同 Rodak 本地工作台。'
+            '为 ESP32、ESP32-C3 和 ESP32-S3 选择功能。比较无屏节点、温湿度小屏和 BigSmart 触控终端的构建配置。'
         },
         { name: 'theme-color', content: '#070c11' }
       ]
