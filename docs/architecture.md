@@ -33,19 +33,45 @@ Manager and its generated code. Board definitions and setup hooks stay in the bo
 Runtime adaptation lives in `components/rodakos_core/rodakos_adapters/` and domain modules under
 `rodakos_modules/*/rodakos_adapters/`. There is no parallel `main/board/` implementation.
 
+Two orthogonal concepts govern how targets are organized and built:
+
+1. **`Board` (physical hardware base) vs. `Product` (declarative product assembly)**:
+   - A **`Board`** under `components/rodakos_hal_boards/boards/<vendor>/<board>/` models an
+     immutable PCB baseline (SoC architecture, flash/PSRAM capacity, partition layout, OTA mode,
+     and hardwired buses/peripherals) via `board.json`, board YAML files, and
+     `sdkconfig.defaults.board`. One board base serves many products without being mutated or
+     duplicated (for example, `rymcu_esp32s3_devkitc_1` backs both `env_display_node` and
+     `esp32s3_devkitc_psram_node`, and `rymcu_esp32_devkitc` backs `esp32_oled_button_node`).
+   - A **`Product`** under `products/<product>/` layers Stage A `features`, optional native Board
+     Manager hardware amendments (`amend/board_amend.yaml` via `-a/--amend`), Stage B
+     `sdkconfig.defaults.user`, and `UserApp` logic on top of a base board, always building into an
+     isolated `build/<product>/` directory with its own `sdkconfig` and `dependencies.lock`.
+2. **Tier 1 Standard vs. Tier 2 Advanced runtime models** (both sharing the fixed 12-stage runner
+   `rodak::Run(...)`; see [Architecture V2 Blueprint §4.2](architecture-v2-blueprint.md#42-two-tier-product-integration)):
+   - **Tier 1 Standard (`rodak::RunStandardProduct`)** serves headless AIoT nodes and compact
+     hybrid displays on the zero-extra-stack `app_main` `AppActorLoop` with 4 MiB Direct A/B OTA.
+     Both declarative `-Product <product>` targets (using configure-generated
+     `ComposeStandard(StandardCtx&)` from `tools/generate_product_compose.py`) and standalone core
+     board `-Board <board>` targets (`RunHeadlessRodakOs()` in `main/headless_runtime.cc`, which
+     wraps an empty default `kHeadlessDefaultApp` for bare-board bring-up and cross-SoC trimming
+     baselines) converge onto this same runtime.
+   - **Tier 2 Advanced (`rodak::Run(kBigSmartHooks)`)** serves multi-subsystem interactive devices
+     requiring explicit 11-step boot orchestration, internal DMA SRAM shaping, cross-domain resource
+     arbitration, LVGL `PhoneSystem` / built-in `PhoneApp`s, voice/camera/WebRTC, and 16 MiB SD +
+     immutable `recovery/` OTA. `rymcu_bigsmart` is the default root target anchoring `build/`,
+     tracked root `dependencies.lock`, and the Recovery bundle/flash scripts;
+     `generate_product_compose.py` also reserves `tier: "advanced"` for future multi-subsystem
+     products.
+
+Concrete layout and tooling boundaries:
+
 - Four boards are supported under `components/rodakos_hal_boards/boards/rymcu/`: the default
   flagship `rymcu_bigsmart` (`esp32s3`, 16 MiB Flash, 8 MiB PSRAM, `phone-os`) and three 4 MiB
   Direct A/B DevKit targets (`rymcu_esp32_devkitc`, `rymcu_esp32c3_devkitm_1`,
-  `rymcu_esp32s3_devkitc_1`). Each board directory carries a single-truth `board.json` manifest
-  alongside `board_info.yaml`, `board_peripherals.yaml`, `board_devices.yaml`, and
-  `sdkconfig.defaults.board`.
+  `rymcu_esp32s3_devkitc_1`).
 - Declarative products live under `products/<product>/` (`esp32s3_devkitc_psram_node`,
-  `env_display_node`) with a `product.json` manifest, an optional native Board Manager amendment
-  (`amend/board_amend.yaml` passed via `-a/--amend`), optional `sdkconfig.defaults.user`, and a
-  minimal `main/app_main.cc` calling `rodak::RunStandardProduct(...)` against configure-generated
-  `rodakos_compose_generated.{h,cc}` (`tools/generate_product_compose.py`). Standalone headless
-  board builds (`RunHeadlessRodakOs()` in `main/headless_runtime.cc`) delegate to the exact same
-  `RunStandardProduct` runtime.
+  `env_display_node`, `esp32_oled_button_node`), each with `product.json`, optional `amend/` and
+  `sdkconfig.defaults.user`, and a minimal `main/app_main.cc` calling `rodak::RunStandardProduct(...)`.
 - `generate_board_config.ps1` and `build_rodakos.ps1` own Board Manager generation (`-Board` and
   `-Product`), amend-hash dirty detection, per-target `build/<target>/` + `SDKCONFIG` +
   `DEPENDENCIES_LOCK` isolation, and generated-path normalization.
