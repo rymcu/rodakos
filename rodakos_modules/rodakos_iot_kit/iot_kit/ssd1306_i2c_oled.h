@@ -25,6 +25,9 @@ struct Ssd1306I2cConfig {
     bool flip_vertical = false;
     uint32_t scl_speed_hz = 400000;
     uint32_t reprobe_interval_ms = 5000;
+    // Periodic non-destructive register + full-GDDRAM sync interval (0 disables). Because SSD1306
+    // I2C is write-only, this recovers panels that reset silently between writes while still ACKing.
+    uint32_t panel_sync_interval_ms = 30000;
 };
 
 // Extracts an Ssd1306I2cConfig from any Board Manager `dev_custom_<name>_config_t` C struct
@@ -75,6 +78,11 @@ constexpr Ssd1306I2cConfig ExtractSsd1306ConfigFromBoardCustom(
             out.reprobe_interval_ms = static_cast<uint32_t>(raw.reprobe_interval_ms);
         }
     }
+    if constexpr (requires { raw.panel_sync_interval_ms; }) {
+        if (raw.panel_sync_interval_ms >= 0) {
+            out.panel_sync_interval_ms = static_cast<uint32_t>(raw.panel_sync_interval_ms);
+        }
+    }
     return out;
 }
 
@@ -103,7 +111,9 @@ inline Ssd1306I2cConfig LoadSsd1306BoardDeviceConfig(
     })
 
 // Lightweight I2C SSD1306 / SH1106 driver sharing a Board Manager I2C master peripheral without
-// LVGL. Missing or unplugged panels degrade gracefully to offline mode and recover on hot-plug.
+// LVGL. Missing or unplugged panels degrade gracefully to offline mode and recover on boot probe,
+// after observed I2C write failures (`reprobe_interval_ms`), or after silent panel resets via
+// non-destructive periodic register + GDDRAM sync (`panel_sync_interval_ms`).
 class Ssd1306I2cOled {
 public:
     Ssd1306I2cOled() = default;
@@ -114,6 +124,7 @@ public:
 
     bool Configure(const Ssd1306I2cConfig& config = {}) noexcept;
     bool ProbeAndInit(int64_t now_ms);
+    bool NeedsPeriodicSync(int64_t now_ms) const noexcept;
     bool Flush(Ssd1306OledCanvas& canvas, int64_t now_ms);
     bool SetDisplayEnabled(bool enabled);
     bool SetContrast(uint8_t contrast);
@@ -142,8 +153,10 @@ private:
     i2c_master_dev_handle_t i2c_dev_ = nullptr;
     bool holds_periph_ref_ = false;
     bool online_ = false;
+    bool display_enabled_ = true;
     bool logged_offline_ = false;
     int64_t last_probe_ms_ = -1;
+    int64_t last_sync_ms_ = -1;
 };
 
 // Zero-glue StandardDisplayHooks binder for Tier 1 declarative products (`RunStandardProduct`).

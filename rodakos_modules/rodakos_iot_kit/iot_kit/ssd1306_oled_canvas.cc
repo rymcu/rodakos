@@ -106,11 +106,11 @@ constexpr uint8_t kFont5x7[95][5] = {
 
 }  // namespace
 
-size_t BuildSsd1306InitCommandStream(uint8_t height,
-                                     uint8_t contrast,
-                                     bool flip_horizontal,
-                                     bool flip_vertical,
-                                     std::span<uint8_t> out) noexcept {
+size_t BuildSsd1306ConfigCommandStream(uint8_t height,
+                                       uint8_t contrast,
+                                       bool flip_horizontal,
+                                       bool flip_vertical,
+                                       std::span<uint8_t> out) noexcept {
     if (height != kSsd1306MaxHeight && height != kSsd1306MinHeight) {
         return 0;
     }
@@ -120,7 +120,6 @@ size_t BuildSsd1306InitCommandStream(uint8_t height,
 
     const uint8_t seq[] = {
         kSsd1306ControlCommandStream,
-        0xAEu,                                // Display OFF
         0x20u, 0x02u,                         // Page Addressing Mode (SSD1306 & SH1106 compatible)
         0x40u,                                // Display start line = 0
         seg_remap,                            // Segment remap
@@ -136,13 +135,30 @@ size_t BuildSsd1306InitCommandStream(uint8_t height,
         0xA6u,                                // Normal (non-inverted) display
         0x2Eu,                                // Deactivate scroll
         0x8Du, 0x14u,                         // Enable internal DC-DC charge pump
-        0xAFu,                                // Display ON
     };
     if (out.size() < sizeof(seq)) {
         return 0;
     }
     std::copy_n(seq, sizeof(seq), out.data());
     return sizeof(seq);
+}
+
+size_t BuildSsd1306InitCommandStream(uint8_t height,
+                                     uint8_t contrast,
+                                     bool flip_horizontal,
+                                     bool flip_vertical,
+                                     std::span<uint8_t> out) noexcept {
+    std::array<uint8_t, kSsd1306InitSequenceMaxBytes> cfg{};
+    const size_t cfg_len =
+        BuildSsd1306ConfigCommandStream(height, contrast, flip_horizontal, flip_vertical, cfg);
+    if (cfg_len < 2u || out.size() < cfg_len + 2u) {
+        return 0;
+    }
+    out[0] = kSsd1306ControlCommandStream;
+    out[1] = 0xAEu;  // Display OFF
+    std::copy_n(cfg.data() + 1, cfg_len - 1u, out.data() + 2);
+    out[cfg_len + 1u] = 0xAFu;  // Display ON
+    return cfg_len + 2u;
 }
 
 std::array<uint8_t, 4> BuildSsd1306PageSelectCommand(uint8_t page,

@@ -22,14 +22,25 @@ inline constexpr uint8_t kSsd1306ControlCommandStream = 0x00;
 inline constexpr uint8_t kSsd1306ControlDataStream = 0x40;
 inline constexpr size_t kSsd1306InitSequenceMaxBytes = 32;
 
-// Builds the SSD1306 / SH1106 I2C command stream (prefixed with 0x00 control byte) using Page
-// Addressing Mode so dirty 8-row pages can be flushed individually with an optional column offset.
+// Builds the SSD1306 / SH1106 cold-init I2C command stream (prefixed with 0x00 control byte),
+// bracketing configuration with Display OFF (0xAE) and Display ON (0xAF) in Page Addressing Mode
+// so dirty 8-row pages can be flushed individually with an optional column offset.
 // Returns the number of bytes written to `out` (0 if parameters or buffer capacity are invalid).
 size_t BuildSsd1306InitCommandStream(uint8_t height,
                                      uint8_t contrast,
                                      bool flip_horizontal,
                                      bool flip_vertical,
                                      std::span<uint8_t> out) noexcept;
+
+// Builds the non-destructive SSD1306 / SH1106 register-configuration stream without 0xAE/0xAF.
+// Used during periodic sync so an already-healthy panel does not flicker while a silently-reset
+// panel regains addressing mode, geometry, contrast, and charge-pump enable before GDDRAM refresh
+// and a trailing Display ON (0xAF).
+size_t BuildSsd1306ConfigCommandStream(uint8_t height,
+                                       uint8_t contrast,
+                                       bool flip_horizontal,
+                                       bool flip_vertical,
+                                       std::span<uint8_t> out) noexcept;
 
 // Builds the 4-byte I2C command stream {0x00, 0xB0|page, low_col, high_col} selecting `page` and
 // starting at `column_offset`.

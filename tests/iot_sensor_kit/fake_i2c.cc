@@ -155,6 +155,19 @@ void SetSsd1306FailWrites(uint8_t address, bool fail) {
     }
 }
 
+void ResetSsd1306Panel(uint8_t address) {
+    std::lock_guard<std::mutex> lock(g_i2c_mutex);
+    auto it = g_endpoints.find(address);
+    if (it != g_endpoints.end() && it->second.chip == SimulatedChip::kSsd1306) {
+        it->second.ssd1306_display_on = false;
+        it->second.ssd1306_charge_pump_on = false;
+        it->second.ssd1306_contrast = 0x7F;
+        it->second.ssd1306_active_page = 0;
+        it->second.ssd1306_active_col = 0;
+        it->second.ssd1306_gddram.fill(0);
+    }
+}
+
 void DetachAddress(uint8_t address) {
     std::lock_guard<std::mutex> lock(g_i2c_mutex);
     g_endpoints.erase(address);
@@ -355,11 +368,15 @@ esp_err_t i2c_master_transmit(i2c_master_dev_handle_t i2c_dev,
                 const uint8_t cmd = write_buffer[i];
                 if (cmd == 0xAE) {
                     ep.ssd1306_display_on = false;
+                    ++ep.ssd1306_display_off_commands;
                 } else if (cmd == 0xAF) {
                     ep.ssd1306_display_on = true;
                 } else if (cmd == 0x8D && i + 1 < write_size) {
                     if (write_buffer[i + 1] == 0x14) {
+                        ep.ssd1306_charge_pump_on = true;
                         ++ep.init_commands;
+                    } else if (write_buffer[i + 1] == 0x10) {
+                        ep.ssd1306_charge_pump_on = false;
                     }
                     ++i;
                 } else if (cmd == 0x81 && i + 1 < write_size) {

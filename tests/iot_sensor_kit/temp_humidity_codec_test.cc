@@ -356,7 +356,17 @@ RODAK_TEST("Ssd1306OledCanvas draws ASCII, badges, and progress bars with exact 
     const size_t len_64 = BuildSsd1306InitCommandStream(64, 0xCF, false, false, init_64);
     RODAK_CHECK(len_64 > 10u);
     RODAK_CHECK_EQ(init_64[0], kSsd1306ControlCommandStream);
+    RODAK_CHECK_EQ(init_64[1], 0xAEu);
     RODAK_CHECK_EQ(init_64[len_64 - 1], 0xAFu);
+
+    std::array<uint8_t, kSsd1306InitSequenceMaxBytes> cfg_64{};
+    const size_t cfg_len = BuildSsd1306ConfigCommandStream(64, 0xCF, false, false, cfg_64);
+    RODAK_CHECK_EQ(cfg_len + 2u, len_64);
+    RODAK_CHECK_EQ(cfg_64[0], kSsd1306ControlCommandStream);
+    for (size_t i = 1; i < cfg_len; ++i) {
+        RODAK_CHECK(cfg_64[i] != 0xAEu);
+        RODAK_CHECK(cfg_64[i] != 0xAFu);
+    }
 
     std::array<uint8_t, 4> too_small{};
     RODAK_CHECK_EQ(BuildSsd1306InitCommandStream(64, 0xCF, false, false, too_small), 0u);

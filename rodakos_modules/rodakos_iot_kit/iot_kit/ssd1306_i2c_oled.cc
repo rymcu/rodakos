@@ -40,7 +40,9 @@ bool Ssd1306I2cOled::Configure(const Ssd1306I2cConfig& config) noexcept {
         config_.i2c_peripheral_name = ESP_BOARD_PERIPH_NAME_I2C_MASTER;
     }
     logged_offline_ = false;
+    display_enabled_ = true;
     last_probe_ms_ = -1;
+    last_sync_ms_ = -1;
     return true;
 }
 
@@ -137,6 +139,7 @@ void Ssd1306I2cOled::DetachDevice() {
         i2c_dev_ = nullptr;
     }
     online_ = false;
+    last_sync_ms_ = -1;
 }
 
 bool Ssd1306I2cOled::TransmitBytes(const uint8_t* data, size_t len) {
@@ -202,7 +205,9 @@ bool Ssd1306I2cOled::ProbeAndInit(int64_t now_ms) {
     }
 
     online_ = true;
+    display_enabled_ = true;
     logged_offline_ = false;
+    last_sync_ms_ = now_ms;
     ESP_LOGI(TAG, "SSD1306 OLED online on '%s' at 0x%02x (%ux%u, %u Hz)",
              EffectivePeriphName(),
              static_cast<unsigned>(config_.i2c_address),
@@ -210,6 +215,17 @@ bool Ssd1306I2cOled::ProbeAndInit(int64_t now_ms) {
              static_cast<unsigned>(config_.height),
              static_cast<unsigned>(config_.scl_speed_hz));
     return true;
+}
+
+bool Ssd1306I2cOled::NeedsPeriodicSync(int64_t now_ms) const noexcept {
+    if (!online_ || config_.panel_sync_interval_ms == 0) {
+        return false;
+    }
+    if (last_sync_ms_ < 0) {
+        return true;
+    }
+    return now_ms >= last_sync_ms_ &&
+           static_cast<uint64_t>(now_ms - last_sync_ms_) >= config_.panel_sync_interval_ms;
 }
 
 bool Ssd1306I2cOled::Flush(Ssd1306OledCanvas& canvas, int64_t now_ms) {
@@ -225,7 +241,25 @@ bool Ssd1306I2cOled::Flush(Ssd1306OledCanvas& canvas, int64_t now_ms) {
         canvas.MarkAllDirty();
     }
 
-    if (canvas.dirty_pages() == 0) {
+    const bool do_periodic_sync = NeedsPeriodicSync(now_ms);
+    if (do_periodic_sync) {
+        // Re-assert non-destructive controller settings without 0xAE so a healthy panel never
+        // flickers, while a silently-reset panel restores geometry and charge-pump enable before
+        // full GDDRAM rewrite and a trailing 0xAF/0xAE assertion.
+        std::array<uint8_t, kSsd1306InitSequenceMaxBytes> cfg_stream{};
+        const size_t cfg_len = BuildSsd1306ConfigCommandStream(
+            config_.height, config_.contrast, config_.flip_horizontal, config_.flip_vertical,
+            cfg_stream);
+        if (cfg_len == 0 || !TransmitBytes(cfg_stream.data(), cfg_len)) {
+            ESP_LOGW(TAG, "SSD1306 periodic sync failed at 0x%02x; entering offline re-probe mode",
+                     static_cast<unsigned>(config_.i2c_address));
+            DetachDevice();
+            return false;
+        }
+        canvas.MarkAllDirty();
+    }
+
+    if (canvas.dirty_pages() == 0 && !do_periodic_sync) {
         return true;
     }
 
@@ -251,6 +285,20 @@ bool Ssd1306I2cOled::Flush(Ssd1306OledCanvas& canvas, int64_t now_ms) {
         }
         canvas.ClearDirtyPage(page);
     }
+
+    if (do_periodic_sync) {
+        const uint8_t power_cmd[2] = {
+            kSsd1306ControlCommandStream,
+            static_cast<uint8_t>(display_enabled_ ? 0xAFu : 0xAEu),
+        };
+        if (!TransmitBytes(power_cmd, sizeof(power_cmd))) {
+            ESP_LOGW(TAG, "SSD1306 periodic display-enable failed at 0x%02x; entering offline re-probe mode",
+                     static_cast<unsigned>(config_.i2c_address));
+            DetachDevice();
+            return false;
+        }
+        last_sync_ms_ = now_ms;
+    }
     return true;
 }
 
@@ -262,7 +310,11 @@ bool Ssd1306I2cOled::SetDisplayEnabled(bool enabled) {
         kSsd1306ControlCommandStream,
         static_cast<uint8_t>(enabled ? 0xAFu : 0xAEu),
     };
-    return TransmitBytes(cmd, sizeof(cmd));
+    if (!TransmitBytes(cmd, sizeof(cmd))) {
+        return false;
+    }
+    display_enabled_ = enabled;
+    return true;
 }
 
 bool Ssd1306I2cOled::SetContrast(uint8_t contrast) {
@@ -330,7 +382,8 @@ void Ssd1306DisplaySession::Tick(int64_t now_us) {
         has_rendered_once_ = true;
         force_render_ = false;
     }
-    if (need_render || canvas_.dirty_pages() != 0 || !oled_.is_online()) {
+    if (need_render || canvas_.dirty_pages() != 0 || !oled_.is_online() ||
+        oled_.NeedsPeriodicSync(now_ms)) {
         (void)oled_.Flush(canvas_, now_ms);
     }
 }
