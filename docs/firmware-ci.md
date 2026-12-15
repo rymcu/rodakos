@@ -2,7 +2,7 @@
 
 当前基线（`main` `efa154b`，Architecture V2.1 裁剪收口）：[固件工作流](../.github/workflows/firmware-build.yml) 独立于主机测试，在 PR、`main` push 及手动触发时运行 `test_firmware_ci.py`（97 项离线回归）和 9 目标 ESP-IDF 6.0.2 冷构建与静态审计（4 款板型、Recovery、2 款声明式产品、2 个 CI 专用链接探针），并生成明确标记的 BigSmart 开发签名包。
 Actions 是回归信号，不是交付门禁：固件以[本地构建与打包入口](firmware-download.md)验证源码、依赖、最终 ELF、签名包和产物摘要，再按对应门禁取实机证据；Actions 不可用不阻塞交付。
-Architecture V2.1 裁剪收口（`da745f21` / PR #98）仅取得本地 ESP-IDF 6.0.2 静态构建与本地审计证据，未在云端 Actions 运行，也未刷写实机。
+Architecture V2.1 裁剪收口合入前候选（`da745f21` / PR #98）仅取得本地 ESP-IDF 6.0.2 静态构建与本地审计证据；合入 `main`（`efa154b`）后，云端 [固件 Actions 49438043250](https://github.com/rymcu/rodakos/actions/runs/49438043250) 与 [主机检查 49438043267](https://github.com/rymcu/rodakos/actions/runs/49438043267) 均已通过。后续上板验收使用 `efa154b` 的合并产物，不再使用之前的 PR 构建；目前仍未刷写实机。
 
 历史状态（2026-10-14）：板级组件迁移到 `rodakos_hal_boards` 后 firmware-build 曾因旧板级路径失败，已由 `b57375c` 修复，`main` 上 [Actions 38524039928](https://github.com/rymcu/rodakos/actions/runs/38524039928) 通过。
 下文带日期与 SHA 的记录及其失败/修复结果保留为历史基线。已取得的 main/PR 精确 Actions 和下载工件核验由 [#26](https://github.com/rymcu/rodakos/issues/26) 汇总；当前设备运行的原开发根具名包见 [025 发布记录](ota-release-readiness.md#2026-10-07-mqtt-credential-client-replacement-025)。CI 临时根包不等于设备已刷包；当前不再要求配置 required checks，生产发布门禁仍独立。

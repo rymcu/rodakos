@@ -243,13 +243,13 @@ gates are local tests, local builds, package verification and recorded device wi
   during fresh `server_trust` provisioning) and raises `CONFIG_ESP_MAIN_TASK_STACK_SIZE` in
   `sdkconfig.defaults.headless` from `8,192 B` to `10,240 B` after observing an `884 B` watermark
   on the headless `app_main` loop.
-- **Camera capture PSRAM peak and churn reduction** (implemented and host-verified, no device run
-  recorded, [#97](https://github.com/rymcu/rodakos/pull/97), `394cd48`): trims `esp_peer`
-  data-channel caches in `webrtc-peer-config.h` from `400 KiB`/`400 KiB` to `160 KiB` send /
-  `64 KiB` recv (`+576 KiB` contiguous PSRAM), reuses `latest_frame_.rgb565` with in-place
-  180-degree rotation in `CameraService::PreviewTask` (`-150 KiB` peak, zero per-frame churn), and
-  shares one aligned JPEG output scratch buffer on `JpegEncodeGate` across `DisplayService` and
-  `CameraService::CaptureJpeg`.
+- **Camera capture PSRAM peak and churn reduction** (implemented and host-verified, no COM6 run
+  recorded, [#97](https://github.com/rymcu/rodakos/pull/97), `394cd48`): lowers `esp_peer` SCTP
+  send/recv cache config in `webrtc-peer-config.h` from `800 KiB` (`400 KiB` / `400 KiB`) to
+  `224 KiB` (`160 KiB` send / `64 KiB` recv). The actual change in the largest contiguous PSRAM
+  block awaits COM6 measurement. `CameraService::PreviewTask` reuses `latest_frame_.rgb565` with
+  in-place 180-degree rotation (`-150 KiB` peak, zero per-frame churn), and `JpegEncodeGate` shares
+  one aligned JPEG output scratch buffer across `DisplayService` and `CameraService::CaptureJpeg`.
 - **Architecture V2.1 trimming closure** (implemented and host-verified, static builds only, no
   hardware run recorded, [#98](https://github.com/rymcu/rodakos/pull/98), `394cd489` to `da745f21`
   merged as `efa154b`): see
@@ -263,9 +263,12 @@ boundary live in [Architecture V2 blueprint §7](architecture-v2-blueprint.md#7-
 The declarative `battery` rule lives in
 [modular AIoT design](modular-aiot-design.md#declarative-product-features-capabilities-and-the-battery-boundary).
 
-**Verification boundary**: this closure has only software, Host, and local ESP-IDF 6.0.2 static
-build evidence. Hosted GitHub Actions did not run for it. We flashed no device and ran no physical
-acceptance.
+**Verification boundary**: pre-merge candidate `da745f21` had only software, Host, and local
+ESP-IDF 6.0.2 static build evidence. After merge, hosted GitHub Actions passed on `efa154b`
+([firmware build 49438043250](https://github.com/rymcu/rodakos/actions/runs/49438043250),
+[host checks 49438043267](https://github.com/rymcu/rodakos/actions/runs/49438043267)). Future
+hardware acceptance uses merged `efa154b` artifacts, not earlier PR builds. We flashed no device
+and ran no physical acceptance.
 
 Static builds at candidate `da745f21` (ESP-IDF 6.0.2). The deltas compare with the original
 baseline `394cd489`. Every production image has the same size as at D2 `4aef2cc4` (delta 0 B).

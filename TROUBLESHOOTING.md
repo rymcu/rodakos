@@ -282,10 +282,11 @@ Check `Main health` (`internal_largest`, `dma_largest`) before and after Camera 
   `stack_min_free=1,944 B` on COM7). `sdkconfig.defaults.headless` sets
   `CONFIG_ESP_MAIN_TASK_STACK_SIZE=10240` (raised from `8,192 B` after observing `884 B` watermark
   on the headless `app_main` loop). BigSmart keeps `CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192`.
-- Camera capture PSRAM peak during remote screen control (PR #97): `webrtc-peer-config.h` trims
-  `esp_peer` data-channel caches to `160 KiB` send / `64 KiB` recv (down from `400 KiB` /
-  `400 KiB`, freeing `576 KiB` contiguous PSRAM). `CameraService::PreviewTask` reuses
-  `latest_frame_.rgb565` and rotates 180 degrees in place, removing `150 KiB` per-frame churn.
+- Camera capture PSRAM peak during remote screen control (PR #97): `webrtc-peer-config.h` lowers
+  `esp_peer` SCTP send/recv cache config from `800 KiB` (`400 KiB` / `400 KiB`) to `224 KiB`
+  (`160 KiB` send / `64 KiB` recv). The actual change in the largest contiguous PSRAM block awaits
+  COM6 measurement. `CameraService::PreviewTask` reuses `latest_frame_.rgb565` and rotates 180
+  degrees in place, removing `150 KiB` per-frame churn.
   `JpegEncodeGate` (`rodakos_modules/rodakos_jpeg_alloc/phone_os/jpeg_encode_gate.h`) shares one
   aligned JPEG output scratch buffer across `DisplayService` and `CameraService::CaptureJpeg`.
 - A WithCaps task that exits must use the shared task retirement path.

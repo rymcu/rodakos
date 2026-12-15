@@ -253,8 +253,9 @@ the 8 base apps: Calendar, Clock, Home, Messages, Settings, Smart, System, and W
   `mqtt_stream_peer_commands.cc` (`RODAKOS_CLOUD_STREAM_PEERS=1`) compiles with `rtc` (or BigSmart
   full wiring).
 - Camera capture and remote screen control share PSRAM tightly on BigSmart (PR #97).
-  `rodakos_modules/rodakos_rtc/phone_os/webrtc-peer-config.h` trims `esp_peer` data-channel caches
-  to `160 KiB` send and `64 KiB` recv (freeing `576 KiB` contiguous PSRAM).
+  `rodakos_modules/rodakos_rtc/phone_os/webrtc-peer-config.h` lowers `esp_peer` SCTP send/recv
+  cache config from `800 KiB` (`400 KiB` / `400 KiB`) to `224 KiB` (`160 KiB` send and `64 KiB`
+  recv). The actual change in the largest contiguous PSRAM block awaits COM6 measurement.
   `CameraService::PreviewTask` reuses `latest_frame_.rgb565` and rotates 180 degrees in place.
   `JpegEncodeGate` (`rodakos_modules/rodakos_jpeg_alloc/phone_os/jpeg_encode_gate.h`) shares one
   aligned JPEG output scratch buffer across `DisplayService` and `CameraService::CaptureJpeg`.

@@ -678,7 +678,7 @@ SD 异常：当前所有 SD 调用方先 `IsMounted()`/`Init()`，缺卡时各�
 
 - **模块位置**：Camera 诊断与服务代码现位于 `rodakos_modules/rodakos_camera/phone_os/`（`camera-teardown-diagnostics.{h,cc}`、`camera_service.{h,cc}`），共享 JPEG 门禁与作用域分配器位于 `rodakos_modules/rodakos_jpeg_alloc/phone_os/`（`jpeg_encode_gate.h`、`screen_jpeg_allocation.{h,cc}`），WebRTC 传输与配置位于 `rodakos_modules/rodakos_rtc/phone_os/` 与 `rodakos_modules/esp_peer/`，Display 编码位于 `rodakos_modules/rodakos_ui/phone_os/display_service.cc`。
 - **PR #97（远程屏幕控制期间相机抓拍 PSRAM 峰值与碎片收敛）**：
-  - `rodakos_modules/rodakos_rtc/phone_os/webrtc-peer-config.h` 将 WebRTC DataChannel 缓存由 400 KiB / 400 KiB 调整为 160 KiB 发送 / 64 KiB 接收，腾出 576 KiB 连续 PSRAM 余量。
+  - `rodakos_modules/rodakos_rtc/phone_os/webrtc-peer-config.h` 将 WebRTC DataChannel 的 SCTP 收发缓存配置由 `800 KiB`（`400 KiB / 400 KiB`）降至 `224 KiB`（`160 KiB` 发送 / `64 KiB` 接收）；最大连续 PSRAM 块的实际变化待 COM6 实测。
   - `rodakos_modules/rodakos_camera/phone_os/camera_service.cc` 在 `CameraService::PreviewTask` 中复用 `latest_frame_.rgb565` 并原地执行 180 度旋转，消除每帧 150 KiB 的临时分配与峰值叠加。
   - `rodakos_modules/rodakos_jpeg_alloc/phone_os/jpeg_encode_gate.h` 在 `ScratchLease` 生命周期内同时复用 16 字节对齐的 PSRAM 输入与输出缓冲，`DisplayService::EncodeJpeg` 与 `CameraService::CaptureJpeg` 共享同一输出缓冲，避免每帧 100 KiB 分配抖动及快门时重新申请。宿主回归覆盖于 `tests/camera_capture/`、`tests/display_service/` 与 `tests/display_control_ack_service/`。
 - **PR #98（Architecture V2.1 JPEG 分配器审计作用域与 Stage A 门禁）**：
