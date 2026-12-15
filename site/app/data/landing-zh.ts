@@ -10,7 +10,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
     links: [
       { label: '应用', to: '/#apps-shell', hash: '#apps-shell' },
       { label: '语音', to: '/#voice', hash: '#voice' },
-      { label: '更多开发板', to: '/#highlights', hash: '#highlights' },
+      { label: '选块开发板', to: '/#highlights', hash: '#highlights' },
       { label: '硬件', to: '/#hardware', hash: '#hardware' },
       { label: '上手', to: '/#build-flash', hash: '#build-flash' }
     ],
@@ -113,8 +113,8 @@ export const LANDING_COPY_ZH: LandingCopy = {
     }
   },
   highlights: {
-    headline: '更多开发板',
-    title: '核心板也能装',
+    headline: '选块开发板',
+    title: '手边的 ESP32 也能装',
     description: '同一套系统可以按板子精简。没有屏幕就做传感器，加一块小屏就做显示器。',
     profiles: {
       headless: {

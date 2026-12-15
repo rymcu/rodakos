@@ -11,7 +11,7 @@ export const LANDING_COPY_EN: LandingCopy = {
     links: [
       { label: 'Apps', to: '/#apps-shell', hash: '#apps-shell' },
       { label: 'Voice', to: '/#voice', hash: '#voice' },
-      { label: 'More boards', to: '/#highlights', hash: '#highlights' },
+      { label: 'Choose a board', to: '/#highlights', hash: '#highlights' },
       { label: 'Hardware', to: '/#hardware', hash: '#hardware' },
       { label: 'Get started', to: '/#build-flash', hash: '#build-flash' }
     ],
@@ -115,8 +115,8 @@ export const LANDING_COPY_EN: LandingCopy = {
     }
   },
   highlights: {
-    headline: 'More boards',
-    title: 'Bring RodakOS to a development board',
+    headline: 'Choose a board',
+    title: 'Use the ESP32 you already have',
     description:
       'Build just the features your board needs. Start with a sensor or add a small display to see readings at a glance.',
     profiles: {
