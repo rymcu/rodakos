@@ -7,7 +7,9 @@
 #include "phone_os/device_pairing_policy.h"
 #include "phone_os/phone_app_context.h"
 #include "phone_os/phone_services.h"
+#if RODAKOS_SETTINGS_WEB_FILES
 #include "phone_os/web_file_system_service.h"
+#endif
 #include "phone_ui/phone_fonts.h"
 #include "phone_ui/phone_ui.h"
 #include "rodakos_adapters/wifi_adapter.h"
@@ -30,7 +32,9 @@ using namespace rodakos_settings;
 
 constexpr const char* TAG = "SettingsFactoryReset";
 constexpr const char* kConfirmButtonId = "io10_key_button";
+#if RODAKOS_SETTINGS_WEB_FILES
 constexpr uint32_t kUploadDrainPolls = 50;
+#endif
 constexpr uint32_t kRestartDelayMs = 1500;
 // Remote control can open the hold page. A short window keeps a later, unrelated IO10 long press
 // (its default action is Lock) from confirming a reset the person at the device never saw.
@@ -47,7 +51,9 @@ FactoryResetProgress g_progress;
 
 struct FactoryResetArgs {
     rodakos::DeviceCloudConfigService* device_cloud = nullptr;
+#if RODAKOS_SETTINGS_WEB_FILES
     rodakos::WebFileSystemService* web_files = nullptr;
+#endif
     bool network_up = false;
 };
 
@@ -102,12 +108,14 @@ bool TryServerUnbind(rodakos::DeviceCloudConfigService& device_cloud, bool netwo
 
 void FactoryResetTask(void* arg) {
     std::unique_ptr<FactoryResetArgs> args(static_cast<FactoryResetArgs*>(arg));
+#if RODAKOS_SETTINGS_WEB_FILES
     if (args->web_files != nullptr && args->web_files->IsRunning()) {
         for (uint32_t poll = 0; poll < kUploadDrainPolls && args->web_files->GetState().busy; ++poll) {
             vTaskDelay(pdMS_TO_TICKS(100));
         }
         args->web_files->Stop();
     }
+#endif
 
     const bool unbound = args->device_cloud == nullptr ||
                          TryServerUnbind(*args->device_cloud, args->network_up);
@@ -272,7 +280,9 @@ void SettingsApp::StartFactoryReset() {
     auto* args = new (std::nothrow) FactoryResetArgs;
     if (args != nullptr) {
         args->device_cloud = services.device_cloud();
+#if RODAKOS_SETTINGS_WEB_FILES
         args->web_files = services.web_files();
+#endif
         auto* wifi = services.wifi();
         args->network_up = wifi != nullptr && wifi->GetStatus() == WiFiStatus::kConnected;
     }

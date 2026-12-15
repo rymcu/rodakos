@@ -21,12 +21,14 @@ void DeferReturnToCaller(void* user_data) {
     if (context != nullptr) context->navigation().ReturnToCaller();
 }
 
+#if RODAKOS_SETTINGS_THEMES
 void DeferOpenThemes(void* user_data) {
     auto* context = static_cast<PhoneAppContext*>(user_data);
     if (context != nullptr) {
         context->navigation().LaunchFrom("themes", "settings");
     }
 }
+#endif
 
 std::string TrimServerName(const char* text) {
     if (text == nullptr) {

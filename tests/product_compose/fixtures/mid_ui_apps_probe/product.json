@@ -1,0 +1,23 @@
+{
+  "product": "ci_mid_ui_apps_probe",
+  "tier": "standard",
+  "board": "rymcu_esp32s3_devkitc_1",
+  "product_key": "rodakos-ci-mid-ui-apps-probe",
+  "device_name": "RodakOS CI link probe, not a product",
+  "sdkconfig_defaults_user": "products/env_display_node/sdkconfig.defaults.user",
+  "features": [
+    "ui",
+    "apps"
+  ],
+  "sources": [
+    "main/app_main.cc"
+  ],
+  "capabilities": {
+    "status_led": false,
+    "temp_humidity_sensor": false,
+    "board_buttons": false,
+    "compact_display": false,
+    "battery": false,
+    "relay_actuator": false
+  }
+}

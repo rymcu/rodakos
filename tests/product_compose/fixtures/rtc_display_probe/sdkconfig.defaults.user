@@ -1,0 +1,10 @@
+# CI link probe only, not a product: the compact no-PSRAM recipe of
+# products/env_display_node/sdkconfig.defaults.user plus the mbedTLS options esp_peer needs.
+# CONFIG_SPIRAM is not set
+CONFIG_RODAKOS_UI_CJK_FONT=n
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+# rodakos_rtc links esp_peer, whose DTLS-SRTP transport compiles against these declarations;
+# the root defaults that BigSmart takes enable the same three.
+CONFIG_MBEDTLS_SSL_PROTO_DTLS=y
+CONFIG_MBEDTLS_SSL_DTLS_SRTP=y
+CONFIG_MBEDTLS_X509_CREATE_C=y

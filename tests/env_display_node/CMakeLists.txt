@@ -31,9 +31,13 @@ rodak_resolve_source(_rodak_src_voice_id "phone_os/voice_identity.cc")
 rodak_resolve_source(_rodak_src_codec_out "rodakos_adapters/audio_codec_output.cc")
 rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 rodak_resolve_include_dirs(_rodak_inc_OTA_STATE OTA_STATE)
+rodak_resolve_include_dirs(_rodak_inc_FONTS FONTS)
 
 add_executable(rodakos_env_display_node_tests
     env_display_app_test.cc
+    compact_display_session_test.cc
+    env_display_ui_test.cc
+    "${ENV_PROD}/env_display_ui.cc"
     "${ENV_PROD}/env_display_app.cc"
     "${APP_MODEL}/test_main.cc"
     "${MQTT}/host_runtime.cc"
@@ -62,9 +66,10 @@ add_executable(rodakos_env_display_node_tests
 )
 target_include_directories(rodakos_env_display_node_tests BEFORE PRIVATE
     "${ENV_PROD}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/fakes"
     "${MQTT}/fakes" "${MQTT}" "${LIGHT}/fakes" "${LIGHT}"
     "${APP_MODEL}/fakes" "${APP_MODEL}" "${RODAK_THIRD_PARTY_CJSON_DIR}"
-    ${_rodak_inc_MAIN} ${_rodak_inc_OTA_STATE}
+    ${_rodak_inc_MAIN} ${_rodak_inc_OTA_STATE} ${_rodak_inc_FONTS}
 )
 target_compile_features(rodakos_env_display_node_tests PRIVATE cxx_std_20)
 target_link_libraries(rodakos_env_display_node_tests PRIVATE Threads::Threads ${MBEDCRYPTO_LIBRARY})

@@ -143,11 +143,13 @@ if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL 
     set(DEPENDENCIES_LOCK "${RODAKOS_DEPENDENCIES_LOCK}")
 endif()
 
+set(rodak_features_from_board_recipe OFF)
 if(NOT DEFINED RODAKOS_FEATURES OR RODAKOS_FEATURES STREQUAL "")
     if(NOT rodak_selected_product_json STREQUAL "")
         set(RODAKOS_FEATURES "${rodak_product_features}")
     elseif(rodak_board_features)
         set(RODAKOS_FEATURES "${rodak_board_features}")
+        set(rodak_features_from_board_recipe ON)
     elseif(rodak_is_headless)
         set(RODAKOS_FEATURES "iot_kit")
     else()
@@ -155,6 +157,30 @@ if(NOT DEFINED RODAKOS_FEATURES OR RODAKOS_FEATURES STREQUAL "")
     endif()
 endif()
 string(REPLACE "," ";" RODAKOS_FEATURES "${RODAKOS_FEATURES}")
+# tools/generate_product_compose.py derives the product's capabilities from the manifest
+# 'features', so an explicit list may only restate them; a different set would build a graph the
+# generated ComposeStandard does not describe.
+if(NOT rodak_selected_product_json STREQUAL "")
+    set(_rodak_override_sorted ${RODAKOS_FEATURES})
+    set(_rodak_manifest_sorted ${rodak_product_features})
+    list(SORT _rodak_override_sorted)
+    list(SORT _rodak_manifest_sorted)
+    if(NOT "${_rodak_override_sorted}" STREQUAL "${_rodak_manifest_sorted}")
+        string(REPLACE ";" "," _rodak_override_text "${RODAKOS_FEATURES}")
+        string(REPLACE ";" "," _rodak_manifest_text "${rodak_product_features}")
+        message(FATAL_ERROR
+            "RODAKOS_FEATURES '${_rodak_override_text}' conflicts with product '${RODAKOS_PRODUCT}' "
+            "features '${_rodak_manifest_text}'; edit product.json instead")
+    endif()
+    set(RODAKOS_FEATURES "${rodak_product_features}")
+endif()
+# 'appearance' and 'motion' split out of 'ui' after the BigSmart board.json recipe was written.
+# Only that exact default recipe keeps the former full 'ui' meaning; every other board, product
+# and explicit RODAKOS_FEATURES list is taken exactly as written.
+if(rodak_features_from_board_recipe AND RODAKOS_BOARD STREQUAL "rymcu_bigsmart"
+        AND RODAKOS_FEATURES STREQUAL "storage;usb_msc;jpeg_alloc;ui;audio;voice;camera;rtc;apps")
+    set(RODAKOS_FEATURES "storage;usb_msc;jpeg_alloc;ui;appearance;motion;audio;voice;camera;rtc;apps")
+endif()
 
 set(rodak_feature_module_dirs "")
 foreach(_rodak_feat IN LISTS RODAKOS_FEATURES)
@@ -167,7 +193,11 @@ foreach(_rodak_feat IN LISTS RODAKOS_FEATURES)
     elseif(_rodak_feat STREQUAL "jpeg_alloc")
         list(APPEND rodak_feature_module_dirs "rodakos_jpeg_alloc")
     elseif(_rodak_feat STREQUAL "ui")
-        list(APPEND rodak_feature_module_dirs "rodak_appearance" "rodakos_fonts" "rodakos_ui")
+        list(APPEND rodak_feature_module_dirs "rodakos_fonts" "rodakos_ui")
+    elseif(_rodak_feat STREQUAL "appearance")
+        list(APPEND rodak_feature_module_dirs "rodak_appearance")
+    elseif(_rodak_feat STREQUAL "motion")
+        # Compiled inside rodakos_ui; selects its QMI8658 sources and I2C edge.
     elseif(_rodak_feat STREQUAL "audio")
         list(APPEND rodak_feature_module_dirs "rodakos_audio")
     elseif(_rodak_feat STREQUAL "voice")
@@ -182,6 +212,22 @@ foreach(_rodak_feat IN LISTS RODAKOS_FEATURES)
         message(FATAL_ERROR "Unknown RodakOS Stage A feature '${_rodak_feat}'")
     endif()
 endforeach()
+foreach(_rodak_ui_child IN ITEMS appearance motion apps)
+    if(_rodak_ui_child IN_LIST RODAKOS_FEATURES AND NOT "ui" IN_LIST RODAKOS_FEATURES)
+        message(FATAL_ERROR "RodakOS Stage A feature '${_rodak_ui_child}' requires 'ui'")
+    endif()
+endforeach()
+if("rtc" IN_LIST RODAKOS_FEATURES)
+    if("ui" IN_LIST RODAKOS_FEATURES AND NOT "jpeg_alloc" IN_LIST RODAKOS_FEATURES)
+        message(FATAL_ERROR
+            "RodakOS Stage A features 'ui' and 'rtc' select the display peer, which requires 'jpeg_alloc'")
+    endif()
+    if(NOT "camera" IN_LIST RODAKOS_FEATURES AND NOT "ui" IN_LIST RODAKOS_FEATURES)
+        message(FATAL_ERROR
+            "RodakOS Stage A feature 'rtc' has no transport: add 'camera' for the camera peer "
+            "or 'ui' and 'jpeg_alloc' for the display peer")
+    endif()
+endif()
 if(RODAKOS_RELEASE_TESTS)
     list(APPEND rodak_feature_module_dirs "rodakos_release_diag")
 endif()
@@ -254,7 +300,10 @@ if(rodak_is_headless OR NOT rodak_selected_product_json STREQUAL "")
         list(APPEND EXCLUDE_COMPONENTS quirc)
     endif()
     if(NOT "ui" IN_LIST RODAKOS_FEATURES)
-        list(APPEND EXCLUDE_COMPONENTS rodak_appearance rodakos_fonts)
+        list(APPEND EXCLUDE_COMPONENTS rodakos_fonts)
+    endif()
+    if(NOT "appearance" IN_LIST RODAKOS_FEATURES)
+        list(APPEND EXCLUDE_COMPONENTS rodak_appearance)
     endif()
     if(DEFINED EXCLUDE_COMPONENTS)
         list(REMOVE_DUPLICATES EXCLUDE_COMPONENTS)
@@ -282,19 +331,40 @@ project(rodakos)
 
 idf_build_get_property(rodak_build_components BUILD_COMPONENTS)
 
+# Components within a rule are '|'-separated: a ';' would split the rule into separate list
+# items and leave every component after the first unchecked. A rule's components are allowed
+# while any of its '|'-separated features is enabled: rodakos_audio is also a dependency of voice
+# and camera, and rodakos_storage of usb_msc.
 set(_rodak_forbidden_when_disabled
-    "ui:lvgl__lvgl;espressif__esp_lvgl_port;rodakos_ui;rodak_appearance;rodakos_fonts"
-    "jpeg_alloc:espressif__esp_new_jpeg;rodakos_jpeg_alloc"
-    "voice:espressif__esp-sr;rodakos_voice"
-    "camera:espressif__esp_video;rodakos_camera;quirc"
-    "rtc:esp_peer;espressif__esp_libsrtp;rodakos_rtc"
-    "usb_msc:espressif__esp_tinyusb;espressif__tinyusb;rodakos_usb_msc"
+    "iot_kit:rodakos_iot_kit"
+    "ui:lvgl__lvgl|espressif__esp_lvgl_port|rodakos_ui|rodak_appearance|rodakos_fonts"
+    "appearance:rodak_appearance"
+    "jpeg_alloc:espressif__esp_new_jpeg|rodakos_jpeg_alloc"
+    "voice:espressif__esp-sr|rodakos_voice"
+    "camera:espressif__esp_video|rodakos_camera|quirc"
+    "rtc:esp_peer|espressif__esp_libsrtp|rodakos_rtc"
+    "usb_msc:espressif__esp_tinyusb|espressif__tinyusb|rodakos_usb_msc"
+    "apps:rodakos_apps"
+    "audio|voice|camera:rodakos_audio"
+    "storage|usb_msc:rodakos_storage"
 )
 foreach(_rule IN LISTS _rodak_forbidden_when_disabled)
-    string(REPLACE ":" ";" _rule_parts "${_rule}")
-    list(GET _rule_parts 0 _rule_feat)
-    list(REMOVE_AT _rule_parts 0)
-    if(NOT _rule_feat IN_LIST RODAKOS_FEATURES)
+    if(_rule MATCHES "^\\||\\|\\||\\|:")
+        message(FATAL_ERROR "Malformed Stage A forbidden-component rule '${_rule}'")
+    endif()
+    if(NOT _rule MATCHES "^([a-z_|]+):([^:;]+)$")
+        message(FATAL_ERROR "Malformed Stage A forbidden-component rule '${_rule}'")
+    endif()
+    set(_rule_feat "${CMAKE_MATCH_1}")
+    string(REPLACE "|" ";" _rule_parts "${CMAKE_MATCH_2}")
+    string(REPLACE "|" ";" _rule_feats "${_rule_feat}")
+    set(_rule_enabled OFF)
+    foreach(_rule_one_feat IN LISTS _rule_feats)
+        if(_rule_one_feat IN_LIST RODAKOS_FEATURES)
+            set(_rule_enabled ON)
+        endif()
+    endforeach()
+    if(NOT _rule_enabled)
         foreach(_forbidden_comp IN LISTS _rule_parts)
             if(_forbidden_comp IN_LIST rodak_build_components)
                 message(FATAL_ERROR
@@ -304,6 +374,462 @@ foreach(_rule IN LISTS _rodak_forbidden_when_disabled)
         endforeach()
     endif()
 endforeach()
+
+# Post-project consistency. Everything below reads what project() resolved: BUILD_COMPONENTS
+# and the sdkconfig.cmake it generated. Neither intended features nor Kconfig defaults count, and
+# missing resolved input fails rather than skipping a check. Records keep the '|' / ':' form of
+# the table above so a ';' can never split one into unchecked list items.
+idf_build_get_property(rodak_sdkconfig_cmake SDKCONFIG_CMAKE)
+if(NOT rodak_sdkconfig_cmake OR NOT EXISTS "${rodak_sdkconfig_cmake}")
+    message(FATAL_ERROR
+        "Post-project gate needs the resolved SDKCONFIG_CMAKE, got '${rodak_sdkconfig_cmake}'")
+endif()
+function(rodak_load_resolved_sdkconfig path out_names)
+    # The function-local unset() keeps a CONFIGS_LIST left in the caller from being read when
+    # the file does not set one.
+    unset(CONFIGS_LIST)
+    include("${path}")
+    if(NOT DEFINED CONFIGS_LIST OR CONFIGS_LIST STREQUAL "")
+        message(FATAL_ERROR "Resolved sdkconfig '${path}' declares no CONFIGS_LIST")
+    endif()
+    set(_names "")
+    foreach(_name IN LISTS CONFIGS_LIST)
+        if(_name MATCHES "^CONFIG_(RODAKOS_[A-Z0-9_]+|ESP_BOARD_PERIPH_ADC_SUPPORT)$")
+            list(APPEND _names "${_name}")
+            set(rodak_resolved_${_name} "${${_name}}" PARENT_SCOPE)
+        endif()
+    endforeach()
+    set(${out_names} "${_names}" PARENT_SCOPE)
+endfunction()
+rodak_load_resolved_sdkconfig("${rodak_sdkconfig_cmake}" rodak_resolved_configs)
+
+# Board Manager writes gen_board_metadata.yaml with PyYAML's SafeDumper. The build's PYTHON reads
+# it back with a structured safe loader rather than a CMake subset of YAML: PyYAML when it is
+# importable, as idf.py bmgr needs it, otherwise ruamel.yaml, which idf-component-manager depends
+# on. The backend is chosen by import alone, and a parse error is never retried with the other.
+# Both refuse a key repeated in a mapping, which YAML would read as its last value and a dumped
+# dict never holds, and a merge key, which can override a field the same way. The reader prints
+# the identity fields and the two battery peripherals as JSON, so no value is split as a CMake list.
+set(_rodak_bmgr_reader [=[
+import json
+import sys
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
+    try:
+        from ruamel.yaml import YAML
+    except ImportError:
+        sys.stderr.write('neither PyYAML nor ruamel.yaml is importable')
+        sys.exit(1)
+
+
+def load_pyyaml(text):
+    class Loader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            seen = set()
+            for key_node, _ in node.value:
+                if key_node.tag == 'tag:yaml.org,2002:merge':
+                    raise ValueError('merge key at %s' % key_node.start_mark)
+                key = self.construct_object(key_node, deep=True)
+                if key in seen:
+                    raise ValueError('repeats %r, which YAML would read as its last value, at %s'
+                                     % (key, key_node.start_mark))
+                seen.add(key)
+            return super().construct_mapping(node, deep)
+
+    return yaml.load(text, Loader=Loader)
+
+
+def load_ruamel(text):
+    parser = YAML(typ='safe')
+    parser.allow_duplicate_keys = False
+    pending = [parser.compose(text)]
+    visited = set()
+    while pending:
+        node = pending.pop()
+        if node is None or id(node) in visited:
+            continue
+        visited.add(id(node))
+        if isinstance(node.value, list):
+            for item in node.value:
+                if isinstance(item, tuple):
+                    if item[0].tag == 'tag:yaml.org,2002:merge':
+                        raise ValueError('merge key at %s' % item[0].start_mark)
+                    pending.extend(item)
+                else:
+                    pending.append(item)
+    try:
+        return parser.load(text)
+    except Exception as error:
+        if type(error).__name__ == 'DuplicateKeyError':
+            raise ValueError('repeats a key, which YAML would read as its last value: %s' % error)
+        raise
+
+
+try:
+    with open(sys.argv[1], encoding='utf-8') as stream:
+        text = stream.read()
+    data = load_pyyaml(text) if yaml is not None else load_ruamel(text)
+    if not isinstance(data, dict):
+        raise ValueError('the document is not a mapping')
+    fields = {key: data[key] for key in ('version', 'board', 'chip') if key in data}
+    peripherals = data.get('peripherals') or {}
+    if not isinstance(peripherals, dict):
+        raise ValueError("'peripherals' is not a mapping")
+    fields['peripherals'] = {}
+    for name in ('adc_battery_voltage', 'adc_battery_charge'):
+        if name in peripherals:
+            entry = peripherals[name]
+            if isinstance(entry, dict):
+                entry = {key: entry[key] for key in ('type', 'role') if key in entry}
+            fields['peripherals'][name] = entry
+    sys.stdout.write(json.dumps(fields, default=repr, allow_nan=False))
+except Exception as error:
+    sys.stderr.write('%s: %s' % ('PyYAML' if yaml is not None else 'ruamel.yaml', error))
+    sys.exit(1)
+]=])
+# Sets out_var to "<JSON type>=<value>" for the reader's field at the given path, or to "".
+function(rodak_metadata_field json out_var)
+    string(JSON _type ERROR_VARIABLE _type_err TYPE "${json}" ${ARGN})
+    if(_type_err)
+        set(${out_var} "" PARENT_SCOPE)
+        return()
+    endif()
+    string(JSON _value GET "${json}" ${ARGN})
+    set(${out_var} "${_type}=${_value}" PARENT_SCOPE)
+endfunction()
+set(rodak_gate_subject "board '${RODAKOS_BOARD}'")
+if(NOT rodak_selected_product_json STREQUAL "")
+    set(rodak_gate_subject "product '${RODAKOS_PRODUCT}' on board '${RODAKOS_BOARD}'")
+endif()
+
+# Every enabled Stage A feature must have resolved its own modules, besides the mandatory core.
+set(_rodak_required_when_enabled
+    ":rodakos_core|rodakos_cloud|rodak_ota_state|rodakos_hal_boards|esp_board_manager|main"
+    "iot_kit:rodakos_iot_kit"
+    "storage:rodakos_storage"
+    "usb_msc:rodakos_usb_msc"
+    "jpeg_alloc:rodakos_jpeg_alloc"
+    "ui:rodakos_ui|rodakos_fonts|lvgl__lvgl|espressif__esp_lvgl_port"
+    "appearance:rodak_appearance"
+    "motion:rodakos_ui"
+    "audio:rodakos_audio"
+    "voice:rodakos_voice"
+    "camera:rodakos_camera|quirc"
+    "rtc:rodakos_rtc|esp_peer"
+    "apps:rodakos_apps"
+)
+set(_rodak_required_features "")
+foreach(_rule IN LISTS _rodak_required_when_enabled)
+    if(NOT _rule MATCHES "^([a-z_]*):([^:;]+)$")
+        message(FATAL_ERROR "Malformed Stage A required-component rule '${_rule}'")
+    endif()
+    set(_rule_feat "${CMAKE_MATCH_1}")
+    string(REPLACE "|" ";" _required_parts "${CMAKE_MATCH_2}")
+    list(APPEND _rodak_required_features "${_rule_feat}")
+    if(_rule_feat STREQUAL "" OR _rule_feat IN_LIST RODAKOS_FEATURES)
+        foreach(_required_comp IN LISTS _required_parts)
+            if(NOT _required_comp IN_LIST rodak_build_components)
+                message(FATAL_ERROR
+                    "Post-project violation on ${rodak_gate_subject}: feature '${_rule_feat}' "
+                    "did not resolve required component '${_required_comp}' into BUILD_COMPONENTS")
+            endif()
+        endforeach()
+    endif()
+endforeach()
+foreach(_rodak_feat IN LISTS RODAKOS_FEATURES)
+    if(NOT _rodak_feat IN_LIST _rodak_required_features)
+        message(FATAL_ERROR "Stage A feature '${_rodak_feat}' has no required-component rule")
+    endif()
+endforeach()
+
+# Stage B symbols exist only when their owning component was resolved, so a symbol of an absent
+# component (CJK without rodakos_ui) is stale, and a present component must have resolved the
+# listed symbols. CONFIG_RODAKOS_BATTERY_ADC is absent whenever Board Manager ADC is off.
+set(_rodak_kconfig_owners
+    "CONFIG_RODAKOS_IOT_:rodakos_iot_kit:CONFIG_RODAKOS_IOT_DRIVER_AHT20|CONFIG_RODAKOS_IOT_DRIVER_SHT3X|CONFIG_RODAKOS_IOT_DRIVER_RELAY"
+    "CONFIG_RODAKOS_UI_:rodakos_ui:CONFIG_RODAKOS_UI_CJK_FONT"
+    "CONFIG_RODAKOS_BATTERY_:rodakos_core:"
+    "CONFIG_RODAKOS_WAKE_:rodakos_voice:"
+    "CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT:esp_board_manager:CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT"
+)
+set(_rodak_owned_configs "")
+foreach(_rule IN LISTS _rodak_kconfig_owners)
+    if(NOT _rule MATCHES "^(CONFIG_[A-Z0-9_]+):([a-z0-9_]+):([^:;]*)$")
+        message(FATAL_ERROR "Malformed Stage B Kconfig owner rule '${_rule}'")
+    endif()
+    set(_owner_prefix "${CMAKE_MATCH_1}")
+    set(_owner_comp "${CMAKE_MATCH_2}")
+    string(REPLACE "|" ";" _owner_symbols "${CMAKE_MATCH_3}")
+    foreach(_symbol IN LISTS rodak_resolved_configs)
+        string(FIND "${_symbol}" "${_owner_prefix}" _owner_at)
+        if(_owner_at EQUAL 0)
+            list(APPEND _rodak_owned_configs "${_symbol}")
+        endif()
+    endforeach()
+    if(_owner_comp IN_LIST rodak_build_components)
+        foreach(_symbol IN LISTS _owner_symbols)
+            if(NOT _symbol IN_LIST rodak_resolved_configs)
+                message(FATAL_ERROR
+                    "Post-project violation on ${rodak_gate_subject}: component '${_owner_comp}' "
+                    "is built but '${_symbol}' is not in the resolved sdkconfig")
+            endif()
+        endforeach()
+    else()
+        foreach(_symbol IN LISTS rodak_resolved_configs)
+            string(FIND "${_symbol}" "${_owner_prefix}" _owner_at)
+            if(_owner_at EQUAL 0)
+                message(FATAL_ERROR
+                    "Post-project violation on ${rodak_gate_subject}: '${_symbol}' is resolved "
+                    "but its component '${_owner_comp}' is not in BUILD_COMPONENTS")
+            endif()
+        endforeach()
+    endif()
+endforeach()
+foreach(_symbol IN LISTS rodak_resolved_configs)
+    if(NOT _symbol IN_LIST _rodak_owned_configs)
+        message(FATAL_ERROR "Resolved '${_symbol}' has no Stage B Kconfig owner rule")
+    endif()
+endforeach()
+# With Board Manager ADC on, the battery leaf is visible and must have been resolved either way.
+if("${rodak_resolved_CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT}" STREQUAL "y"
+        AND NOT "CONFIG_RODAKOS_BATTERY_ADC" IN_LIST rodak_resolved_configs)
+    message(FATAL_ERROR
+        "Post-project violation on ${rodak_gate_subject}: Board Manager ADC is on but "
+        "CONFIG_RODAKOS_BATTERY_ADC is not in the resolved sdkconfig")
+endif()
+if("${rodak_resolved_CONFIG_RODAKOS_BATTERY_ADC}" STREQUAL "y"
+        AND NOT "${rodak_resolved_CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT}" STREQUAL "y")
+    message(FATAL_ERROR
+        "Post-project violation on ${rodak_gate_subject}: CONFIG_RODAKOS_BATTERY_ADC is resolved "
+        "on without CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT")
+endif()
+
+# The capabilities the firmware will claim. Products declare them, with the same defaults as
+# tools/generate_product_compose.py; the other recipes claim what their fixed spec claims.
+set(rodak_capability_keys
+    status_led temp_humidity_sensor board_buttons compact_display battery relay_actuator)
+set(rodak_claimed_capabilities "")
+file(READ "${rodak_selected_board_json}" _rodak_gate_board_text)
+string(JSON rodak_claim_profile ERROR_VARIABLE _rodak_profile_err GET "${_rodak_gate_board_text}" "profile")
+if(_rodak_profile_err)
+    set(rodak_claim_profile "headless-aiot")
+endif()
+if(NOT rodak_selected_product_json STREQUAL "")
+    foreach(_cap IN LISTS rodak_capability_keys)
+        set(_cap_on OFF)
+        if(_cap STREQUAL "board_buttons")
+            set(_cap_on ON)
+        elseif((_cap STREQUAL "status_led" OR _cap STREQUAL "temp_humidity_sensor")
+                AND "iot_kit" IN_LIST RODAKOS_FEATURES)
+            set(_cap_on ON)
+        endif()
+        string(JSON _cap_type ERROR_VARIABLE _cap_err TYPE "${_rodak_pj_text}" "capabilities" "${_cap}")
+        if(NOT _cap_err)
+            if(NOT _cap_type STREQUAL "BOOLEAN")
+                message(FATAL_ERROR
+                    "Product '${RODAKOS_PRODUCT}' capability '${_cap}' must be a JSON boolean, got ${_cap_type}")
+            endif()
+            string(JSON _cap_on GET "${_rodak_pj_text}" "capabilities" "${_cap}")
+        endif()
+        if(_cap_on)
+            list(APPEND rodak_claimed_capabilities "${_cap}")
+        endif()
+    endforeach()
+    string(JSON _rodak_pj_profile ERROR_VARIABLE _rodak_pj_profile_err GET "${_rodak_pj_text}" "profile")
+    if(NOT _rodak_pj_profile_err AND NOT _rodak_pj_profile STREQUAL "")
+        set(rodak_claim_profile "${_rodak_pj_profile}")
+    endif()
+elseif(rodak_is_headless)
+    # main/headless_runtime.cc kDefaultHeadlessSpec.
+    set(rodak_claimed_capabilities status_led temp_humidity_sensor board_buttons)
+    set(rodak_claim_profile "headless-aiot")
+else()
+    # main/main.cc reads the injected BatteryMonitor for the status bar and the cloud.
+    set(rodak_claimed_capabilities battery)
+endif()
+
+# capability:components:Stage B symbols:any|all. A claimed capability needs every component and
+# the symbols resolved to y (all of them, or at least one). An unclaimed capability checks nothing,
+# so a product may deliberately resolve a leaf off.
+set(_rodak_capability_requirements
+    "status_led:rodakos_iot_kit::all"
+    "temp_humidity_sensor:rodakos_iot_kit:CONFIG_RODAKOS_IOT_DRIVER_AHT20|CONFIG_RODAKOS_IOT_DRIVER_SHT3X:any"
+    "board_buttons:rodakos_core::all"
+    "compact_display:rodakos_ui|rodakos_fonts|lvgl__lvgl::all"
+    "battery:rodakos_core:CONFIG_RODAKOS_BATTERY_ADC:all"
+    "relay_actuator:rodakos_iot_kit:CONFIG_RODAKOS_IOT_DRIVER_RELAY:all"
+)
+set(_rodak_capability_rule_keys "")
+foreach(_rule IN LISTS _rodak_capability_requirements)
+    if(NOT _rule MATCHES "^([a-z_]+):([^:;]+):([^:;]*):(any|all)$")
+        message(FATAL_ERROR "Malformed product capability rule '${_rule}'")
+    endif()
+    set(_cap "${CMAKE_MATCH_1}")
+    string(REPLACE "|" ";" _cap_comps "${CMAKE_MATCH_2}")
+    string(REPLACE "|" ";" _cap_symbols "${CMAKE_MATCH_3}")
+    set(_cap_mode "${CMAKE_MATCH_4}")
+    if(_cap IN_LIST _rodak_capability_rule_keys)
+        message(FATAL_ERROR "Duplicate product capability rule for '${_cap}'")
+    endif()
+    list(APPEND _rodak_capability_rule_keys "${_cap}")
+    if(NOT _cap IN_LIST rodak_claimed_capabilities)
+        continue()
+    endif()
+    foreach(_cap_comp IN LISTS _cap_comps)
+        if(NOT _cap_comp IN_LIST rodak_build_components)
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: capability '${_cap}' "
+                "requires component '${_cap_comp}' in BUILD_COMPONENTS")
+        endif()
+    endforeach()
+    set(_cap_enabled "")
+    foreach(_symbol IN LISTS _cap_symbols)
+        if(_symbol IN_LIST rodak_resolved_configs AND "${rodak_resolved_${_symbol}}" STREQUAL "y")
+            list(APPEND _cap_enabled "${_symbol}")
+        elseif(_cap_mode STREQUAL "all")
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: capability '${_cap}' "
+                "requires resolved ${_symbol}=y")
+        endif()
+    endforeach()
+    if(_cap_mode STREQUAL "any" AND NOT _cap_enabled)
+        string(REPLACE ";" " or " _cap_symbol_text "${_cap_symbols}")
+        message(FATAL_ERROR
+            "Post-project violation on ${rodak_gate_subject}: capability '${_cap}' "
+            "requires at least one resolved ${_cap_symbol_text}=y")
+    endif()
+endforeach()
+foreach(_cap IN LISTS rodak_capability_keys)
+    if(NOT _cap IN_LIST _rodak_capability_rule_keys)
+        message(FATAL_ERROR "Product capability '${_cap}' has no post-project rule")
+    endif()
+endforeach()
+# The Standard runtime injects no battery provider, and the shadow handler never falls back to
+# BatteryMonitor on a headless-aiot node, so the claim would never reach the wire.
+if("battery" IN_LIST rodak_claimed_capabilities AND NOT rodak_selected_product_json STREQUAL ""
+        AND rodak_claim_profile STREQUAL "headless-aiot")
+    message(FATAL_ERROR
+        "Post-project violation on ${rodak_gate_subject}: capability 'battery' has no provider "
+        "on profile 'headless-aiot'")
+endif()
+# Without an injected provider, BatteryMonitor reads the oneshot ADC peripheral named
+# adc_battery_voltage (and adc_battery_charge when declared), so generic ADC support proves
+# nothing. The metadata Board Manager generated for the resolved gen_bmgr_codes, after
+# amendments, must describe this board and declare that peripheral.
+if("battery" IN_LIST rodak_claimed_capabilities)
+    if(NOT "gen_bmgr_codes" IN_LIST rodak_build_components)
+        message(FATAL_ERROR
+            "Post-project violation on ${rodak_gate_subject}: capability 'battery' needs the "
+            "generated Board Manager component 'gen_bmgr_codes' in BUILD_COMPONENTS")
+    endif()
+    idf_component_get_property(_rodak_bmgr_dir gen_bmgr_codes COMPONENT_DIR)
+    set(_rodak_bmgr_metadata "${_rodak_bmgr_dir}/gen_board_metadata.yaml")
+    if(NOT EXISTS "${_rodak_bmgr_metadata}")
+        message(FATAL_ERROR
+            "Post-project violation on ${rodak_gate_subject}: capability 'battery' needs the "
+            "generated Board Manager metadata, '${_rodak_bmgr_metadata}' does not exist")
+    endif()
+    # generate_board_config.ps1 records the amendment it generated with in .rodakos_amend_hash and
+    # pins the same value as RODAKOS_AMEND_HASH, 'none' without one. A hash of the amendment
+    # directory cannot show every file Board Manager's amend plan reads, so a product claims
+    # battery only when neither its manifest nor the generation used an amendment. The default
+    # BigSmart recipe only needs the two records to agree.
+    set(_rodak_expected_amend "")
+    if(NOT rodak_selected_product_json STREQUAL "")
+        string(JSON _rodak_pj_amend ERROR_VARIABLE _rodak_pj_amend_err GET "${_rodak_pj_text}" "amend_dir")
+        if(NOT _rodak_pj_amend_err)
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: capability 'battery' is supported "
+                "only without a Board Manager amendment, but the product declares amend_dir "
+                "'${_rodak_pj_amend}'")
+        endif()
+        if(NOT "${RODAKOS_AMEND_HASH}" STREQUAL "none")
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: capability 'battery' is supported "
+                "only without a Board Manager amendment, but RODAKOS_AMEND_HASH is "
+                "'${RODAKOS_AMEND_HASH}', not 'none'")
+        endif()
+        set(_rodak_expected_amend "none")
+    elseif(DEFINED RODAKOS_AMEND_HASH AND NOT RODAKOS_AMEND_HASH STREQUAL "")
+        set(_rodak_expected_amend "${RODAKOS_AMEND_HASH}")
+    endif()
+    if(NOT _rodak_expected_amend STREQUAL "")
+        set(_rodak_bmgr_stamp "")
+        if(EXISTS "${_rodak_bmgr_dir}/.rodakos_amend_hash")
+            file(READ "${_rodak_bmgr_dir}/.rodakos_amend_hash" _rodak_bmgr_stamp)
+            string(STRIP "${_rodak_bmgr_stamp}" _rodak_bmgr_stamp)
+        endif()
+        if(NOT _rodak_bmgr_stamp STREQUAL _rodak_expected_amend)
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: Board Manager metadata was "
+                "generated with amendment '${_rodak_bmgr_stamp}', expected '${_rodak_expected_amend}'")
+        endif()
+    endif()
+    idf_build_get_property(_rodak_bmgr_python PYTHON)
+    if(NOT _rodak_bmgr_python)
+        message(FATAL_ERROR
+            "Post-project violation on ${rodak_gate_subject}: capability 'battery' needs the build "
+            "PYTHON to read the Board Manager metadata")
+    endif()
+    execute_process(
+        COMMAND "${_rodak_bmgr_python}" -I -c "${_rodak_bmgr_reader}" "${_rodak_bmgr_metadata}"
+        RESULT_VARIABLE _rodak_bmgr_result
+        OUTPUT_VARIABLE _rodak_bmgr_json
+        ERROR_VARIABLE _rodak_bmgr_error)
+    if(NOT _rodak_bmgr_result EQUAL 0)
+        string(STRIP "${_rodak_bmgr_error}" _rodak_bmgr_error)
+        message(FATAL_ERROR
+            "Post-project violation on ${rodak_gate_subject}: Board Manager metadata "
+            "'${_rodak_bmgr_metadata}' was rejected by '${_rodak_bmgr_python}' "
+            "(${_rodak_bmgr_result}): ${_rodak_bmgr_error}")
+    endif()
+    foreach(_rodak_identity IN ITEMS version board chip)
+        if(_rodak_identity STREQUAL "version")
+            set(_rodak_identity_want "NUMBER=1")
+            set(_rodak_identity_text "version=1")
+        elseif(_rodak_identity STREQUAL "board")
+            set(_rodak_identity_want "STRING=${RODAKOS_BOARD}")
+            set(_rodak_identity_text "board=${RODAKOS_BOARD}")
+        else()
+            set(_rodak_identity_want "STRING=${rodak_selected_target}")
+            set(_rodak_identity_text "chip=${rodak_selected_target}")
+        endif()
+        rodak_metadata_field("${_rodak_bmgr_json}" _rodak_identity_got "${_rodak_identity}")
+        if(NOT _rodak_identity_got STREQUAL _rodak_identity_want)
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: Board Manager metadata "
+                "'${_rodak_bmgr_metadata}' does not declare '${_rodak_identity_text}'")
+        endif()
+    endforeach()
+    foreach(_periph IN ITEMS adc_battery_voltage adc_battery_charge)
+        rodak_metadata_field("${_rodak_bmgr_json}" _rodak_periph_got peripherals "${_periph}")
+        if(_periph STREQUAL "adc_battery_charge" AND _rodak_periph_got STREQUAL "")
+            continue()
+        endif()
+        if(_rodak_periph_got STREQUAL "")
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: capability 'battery' needs "
+                "Board Manager peripheral '${_periph}' as a oneshot ADC, metadata lacks 'periph=${_periph}'")
+        endif()
+        foreach(_rodak_periph_field IN ITEMS "type=adc" "role=oneshot")
+            string(REPLACE "=" ";" _rodak_periph_pair "${_rodak_periph_field}")
+            list(GET _rodak_periph_pair 0 _rodak_periph_key)
+            list(GET _rodak_periph_pair 1 _rodak_periph_value)
+            rodak_metadata_field("${_rodak_bmgr_json}" _rodak_periph_got peripherals "${_periph}"
+                "${_rodak_periph_key}")
+            if(NOT _rodak_periph_got STREQUAL "STRING=${_rodak_periph_value}")
+                message(FATAL_ERROR
+                    "Post-project violation on ${rodak_gate_subject}: capability 'battery' needs "
+                    "Board Manager peripheral '${_periph}' as a oneshot ADC, metadata lacks "
+                    "'${_periph}.${_rodak_periph_field}'")
+            endif()
+        endforeach()
+    endforeach()
+endif()
+
 if("espressif__esp-dsp" IN_LIST rodak_build_components)
     # esp-dsp 1.6.0 EKF headers include <math.h> and call std::sin/cos/atan; picolibc.specs
     # places picolibc/include ahead of libstdc++, bypassing C++'s <math.h> std:: wrapper.

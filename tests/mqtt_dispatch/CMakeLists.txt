@@ -23,6 +23,7 @@ rodak_resolve_source(_rodak_src_13_audio_output_service "phone_os/audio_output_s
 rodak_resolve_source(_rodak_src_14_realtime_voice_contract "phone_os/realtime_voice_contract.cc")
 rodak_resolve_source(_rodak_src_15_voice_identity "phone_os/voice_identity.cc")
 rodak_resolve_source(_rodak_src_16_audio_codec_output "rodakos_adapters/audio_codec_output.cc")
+rodak_resolve_source(_rodak_src_17_mqtt_stream_peer_commands "phone_os/mqtt_stream_peer_commands.cc")
 rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 rodak_resolve_include_dirs(_rodak_inc_OTA_STATE OTA_STATE)
 
@@ -49,12 +50,14 @@ add_executable(rodakos_mqtt_dispatch_tests
     "${_rodak_src_13_audio_output_service}"
     "${_rodak_src_14_realtime_voice_contract}"
     "${_rodak_src_15_voice_identity}"
-    "${_rodak_src_16_audio_codec_output}")
+    "${_rodak_src_16_audio_codec_output}"
+    "${_rodak_src_17_mqtt_stream_peer_commands}")
 target_include_directories(rodakos_mqtt_dispatch_tests BEFORE PRIVATE
     "${MQTT}/fakes" "${MQTT}" "${LIGHT}/fakes" "${LIGHT}"
     "${APP_MODEL}/fakes" "${APP_MODEL}" "${RODAK_THIRD_PARTY_CJSON_DIR}"
     ${_rodak_inc_MAIN} ${_rodak_inc_OTA_STATE})
 target_compile_features(rodakos_mqtt_dispatch_tests PRIVATE cxx_std_20)
+target_compile_definitions(rodakos_mqtt_dispatch_tests PRIVATE RODAKOS_CLOUD_STREAM_PEERS=1)
 target_link_libraries(rodakos_mqtt_dispatch_tests PRIVATE Threads::Threads ${MBEDCRYPTO_LIBRARY})
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(rodakos_mqtt_dispatch_tests PRIVATE -Wall -Wextra -Wpedantic)

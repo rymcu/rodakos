@@ -1,6 +1,7 @@
 """Linux CI orchestration for the existing Board Manager and signed OTA contracts."""
 
 import argparse
+import contextlib
 import difflib
 import hashlib
 import json
@@ -9,9 +10,12 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import traceback
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -129,6 +133,9 @@ HEADLESS_FORBIDDEN_COMPONENT_TOKENS = (
 HYBRID_CI_PRODUCTS = (
     ("env_display_node", "rymcu_esp32s3_devkitc_1", "esp32s3"),
 )
+HEADLESS_CI_PRODUCTS = (
+    ("esp32s3_devkitc_psram_node", "rymcu_esp32s3_devkitc_1", "esp32s3"),
+)
 HYBRID_ENV_DISPLAY_REQUIRED_COMPONENTS = (
     "rodakos_core",
     "rodakos_cloud",
@@ -137,23 +144,825 @@ HYBRID_ENV_DISPLAY_REQUIRED_COMPONENTS = (
     "lvgl__lvgl",
     "main",
 )
-HYBRID_ENV_DISPLAY_FORBIDDEN_TOKENS = (
-    "esp-sr",
-    "rodakos_voice",
-    "esp_peer",
-    "rodakos_rtc",
-    "esp_video",
-    "rodakos_camera",
-    "tinyusb",
-    "rodakos_usb_msc",
-    "rodakos_storage",
-    "esp_new_jpeg",
-    "rodakos_jpeg_alloc",
-    "esp_codec_dev",
-    "rodakos_audio",
-    "rodakos_apps",
-)
 PARTITION_4M_OTA0_MAX_BYTES = 0x1D0000
+# The complete app-partition set of partitions_4m_ab.csv: exactly these two slots, nothing else.
+APPROVED_4M_APP_SLOTS = (("ota_0", 0x20000, 0x1D0000), ("ota_1", 0x1F0000, 0x1D0000))
+
+# Trimmed-target audit. Every rule names complete ESP-IDF component names (managed components in
+# their resolved `namespace__name` form), never substrings: SDK transitive members such as fatfs or
+# esp_driver_jpeg are not RodakOS Stage A modules. A rule's members are allowed while any of its
+# features is enabled, mirroring the root CMakeLists.txt forbidden table.
+STAGE_A_COMPONENT_RULES = (
+    (("iot_kit",), ("rodakos_iot_kit",)),
+    (("ui",), ("lvgl__lvgl", "espressif__esp_lvgl_port", "rodakos_ui", "rodakos_fonts")),
+    (("appearance",), ("rodak_appearance",)),
+    (("jpeg_alloc",), ("espressif__esp_new_jpeg", "rodakos_jpeg_alloc")),
+    (("voice",), ("espressif__esp-sr", "rodakos_voice", "espressif__esp_websocket_client")),
+    (("camera",), ("espressif__esp_video", "rodakos_camera", "quirc", "espressif__esp_cam_sensor",
+                   "espressif__esp_sccb_intf", "espressif__usb_host_uvc")),
+    (("rtc",), ("esp_peer", "espressif__esp_libsrtp", "rodakos_rtc")),
+    (("usb_msc",), ("espressif__esp_tinyusb", "espressif__tinyusb", "rodakos_usb_msc")),
+    (("camera", "usb_msc"), ("espressif__usb",)),
+    (("apps",), ("rodakos_apps",)),
+    (("audio",), ("78__esp-opus", "78__esp-opus-encoder", "chmorgan__esp-libhelix-mp3")),
+    (("audio", "voice", "camera"), ("rodakos_audio", "espressif__esp_codec_dev")),
+    (("storage", "usb_msc"), ("rodakos_storage",)),
+)
+TRIM_CORE_COMPONENTS = ("rodakos_core", "rodakos_cloud", "rodak_ota_state", "rodakos_hal_boards",
+                        "esp_board_manager", "gen_bmgr_codes", "main")
+TRIM_REQUIRED_COMPONENTS = {
+    "iot_kit": ("rodakos_iot_kit",),
+    "ui": ("rodakos_ui", "rodakos_fonts", "lvgl__lvgl", "espressif__esp_lvgl_port"),
+    "jpeg_alloc": ("rodakos_jpeg_alloc", "espressif__esp_new_jpeg"),
+    "rtc": ("rodakos_rtc", "esp_peer"),
+    "apps": ("rodakos_apps",),
+}
+# Stage A module directories, matched as path components of compiled sources and header deps.
+STAGE_A_MODULE_DIRS = {
+    "iot_kit": ("rodakos_iot_kit",), "storage": ("rodakos_storage",), "usb_msc": ("rodakos_usb_msc",),
+    "jpeg_alloc": ("rodakos_jpeg_alloc",), "ui": ("rodakos_fonts", "rodakos_ui"),
+    "appearance": ("rodak_appearance",), "motion": (), "audio": ("rodakos_audio",),
+    "voice": ("rodakos_voice",), "camera": ("quirc", "rodakos_camera"), "rtc": ("esp_peer", "rodakos_rtc"),
+    "apps": ("rodakos_apps",),
+}
+# Sources a recipe adds inside an enabled module, from the rodakos_ui and rodakos_rtc
+# CMakeLists.txt gates: (features that must all be on, translation units, header basenames).
+# A unit's exact basename identifies it under any directory: it must compile exactly once, at its
+# canonical path, when the gate is on and nowhere when it is off. The header list is every header
+# only that gate's files include; header and unit basenames of a disabled gate are matched exactly
+# (case-insensitively) on every dependency path, so a copy behind another include root or alias
+# directory is reported too.
+GATED_TRANSLATION_UNITS = (
+    (("ui", "appearance"), ("rodakos_modules/rodakos_ui/phone_ui/boot_animation.cc",
+                            "rodakos_modules/rodakos_ui/phone_ui/theme_presets.cc",
+                            "rodakos_modules/rodakos_ui/phone_os/appearance_service.cc"),
+     ("boot_animation.h", "theme_presets.h", "appearance_service.h")),
+    (("ui", "motion"), ("rodakos_modules/rodakos_ui/rodakos_adapters/qmi8658_motion_sensor.cc",
+                        "rodakos_modules/rodakos_ui/phone_os/motion_service.cc"),
+     ("qmi8658_motion_sensor.h", "motion_service.h")),
+    (("ui", "apps"), tuple("rodakos_modules/rodakos_ui/phone_os/" + name for name in (
+        "button_binding_service.cc", "deferred_navigation.cc", "input_router.cc", "lunar_calendar.cc",
+        "phone_app_host.cc", "phone_app_registry.cc", "phone_navigation.cc", "phone_shell.cc",
+        "phone_system.cc", "remote_input_controller.cc", "voice_overlay_model.cc")),
+     ("button_binding_service.h", "deferred_navigation.h", "input_router.h", "lunar_calendar.h",
+      "lunar_calendar_data.inc", "phone_app_host.h", "phone_app_registry.h", "phone_navigation.h",
+      "phone_shell.h", "phone_system.h", "remote_input_controller.h", "voice_overlay_model.h",
+      "phone_app.h", "phone_app_context.h", "phone_services.h", "touch_pointer_state.h",
+      "remote_text_input.h")),
+    (("ui", "jpeg_alloc"), ("rodakos_modules/rodakos_ui/phone_ui/image_library.cc",
+                            "rodakos_modules/rodakos_ui/phone_ui/jpg/jpeg_to_image.c",
+                            "rodakos_modules/rodakos_ui/phone_os/display_service.cc"),
+     ("display_service.h", "image_library.h", "jpeg_to_image.h")),
+    (("rtc", "ui", "jpeg_alloc"), ("rodakos_modules/rodakos_rtc/phone_os/webrtc_display_service.cc",),
+     ("webrtc_display_service.h",)),
+    (("rtc", "camera"), ("rodakos_modules/rodakos_rtc/phone_os/webrtc_camera_service.cc",),
+     ("webrtc_camera_service.h",)),
+    (("camera",), (), ("camera_service.h",)),
+)
+# Problems that only restate a target's identity; a cross-recipe negative control must also fail
+# on content (graph, sources, headers, ELF), so these alone never count.
+TRIM_IDENTITY_PROBLEMS = ("manifest identity", "CMakeCache ", "Board Manager generated", "last sdkconfig defaults")
+# Demangled definitions that only a feature's own module provides.
+FORBIDDEN_FEATURE_SYMBOLS = {
+    "appearance": (r"\brodakos::AppearanceService::", r"\bDecodeAppearancePackage\b", r"\bRegisterThemesApp\b"),
+    "motion": (r"\brodakos::MotionService::", r"\brodakos::Qmi8658MotionSensor::", r"\bRegisterGyroApp\b"),
+    "apps": (r"\bPhoneShell::", r"\bPhoneSystem::", r"\bPhoneAppRegistry::", r"\bRegisterRodakBuiltInApps\b"),
+    "jpeg_alloc": (r"^jpeg_enc_open$", r"^__wrap_jpeg_calloc", r"\brodakos::DisplayService::",
+                   r"\brodakos::ImageLibrary"),
+    "rtc": (r"\brodakos::WebRtcDisplayService::", r"\brodakos::WebRtcCameraService::", r"^esp_peer_"),
+    "camera": (r"\brodakos::CameraService::", r"\brodakos::WebRtcCameraService::", r"^quirc_"),
+    "audio": (r"\brodakos::AudioService::", r"\brodakos::AudioOutputService::"),
+    "voice": (r"\brodakos::VoiceAssistantService::",),
+    "storage": (r"\brodakos::FileService::", r"\brodakos::WebFileSystemService::"),
+    "usb_msc": (r"^EnterUsbMscMode\b", r"^CheckMscButtonAtStartup\b"),
+}
+STAGE_A_FEATURES = tuple(STAGE_A_MODULE_DIRS)
+APP_REGISTRATION = re.compile(r"^Register(\w+)App\(PhoneAppRegistry&\)$")
+RETAINED_MID_APPS = ("Calendar", "Clock", "Home", "Messages", "Settings", "Smart", "SystemInfo", "Wol")
+RTC_MBEDTLS_OPTIONS = ("CONFIG_MBEDTLS_SSL_PROTO_DTLS", "CONFIG_MBEDTLS_SSL_DTLS_SRTP",
+                       "CONFIG_MBEDTLS_X509_CREATE_C")
+PROBE_BOARD = "rymcu_esp32s3_devkitc_1"
+PROBE_FIXTURES = "tests/product_compose/fixtures"
+ENV_USER_DEFAULTS = "products/env_display_node/sdkconfig.defaults.user"
+COMPACT_4M_CONFIG = {
+    "CONFIG_IDF_TARGET": '"esp32s3"', "CONFIG_ESP_BOARD_NAME": f'"{PROBE_BOARD}"',
+    "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME": '"partitions_4m_ab.csv"',
+    "CONFIG_COMPILER_OPTIMIZATION_SIZE": "y", "CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE": "y",
+}
+TRIM_TARGETS = {
+    "env_display_node": {
+        "manifest": "products/env_display_node/product.json", "features": ("iot_kit", "ui"),
+        "amend": "products/env_display_node/amend", "user_defaults": ENV_USER_DEFAULTS,
+        "source": "products/env_display_node/main/app_main.cc",
+        "config_on": {**COMPACT_4M_CONFIG, "CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT": "y",
+                      "CONFIG_RODAKOS_IOT_DRIVER_AHT20": "y", "CONFIG_RODAKOS_IOT_DRIVER_SHT3X": "y"},
+        "config_off": ("CONFIG_SPIRAM", "CONFIG_RODAKOS_UI_CJK_FONT"),
+        "symbols": (r"^lv_init$", r"^rodakos::ParseAht20Frame\(", r"^rodakos::ParseSht3xFrame\("),
+        "apps": (), "jpeg_context": None,
+    },
+    "ci_mid_ui_apps_probe": {
+        "manifest": f"{PROBE_FIXTURES}/mid_ui_apps_probe/product.json", "features": ("ui", "apps"),
+        "amend": None, "user_defaults": ENV_USER_DEFAULTS,
+        "source": f"{PROBE_FIXTURES}/mid_ui_apps_probe/main/app_main.cc",
+        "config_on": dict(COMPACT_4M_CONFIG),
+        "config_off": ("CONFIG_SPIRAM", "CONFIG_RODAKOS_UI_CJK_FONT", *RTC_MBEDTLS_OPTIONS),
+        "symbols": (r"^RegisterRodakBuiltInApps\(PhoneAppRegistry&\)$", r"^PhoneAppRegistry::Finalize\(\)$"),
+        "apps": RETAINED_MID_APPS, "jpeg_context": None,
+    },
+    "ci_rtc_display_probe": {
+        "manifest": f"{PROBE_FIXTURES}/rtc_display_probe/product.json", "features": ("jpeg_alloc", "rtc", "ui"),
+        "amend": None, "user_defaults": f"{PROBE_FIXTURES}/rtc_display_probe/sdkconfig.defaults.user",
+        "source": f"{PROBE_FIXTURES}/rtc_display_probe/main/app_main.cc",
+        "config_on": {**COMPACT_4M_CONFIG, **{option: "y" for option in RTC_MBEDTLS_OPTIONS}},
+        "config_off": ("CONFIG_SPIRAM", "CONFIG_RODAKOS_UI_CJK_FONT"),
+        "symbols": (
+            r"^rodakos::DisplayService::DisplayService\(", r"^rodakos::DisplayService::~DisplayService\(\)$",
+            r"^rodakos::DisplayService::CaptureJpeg\(", r"^rodakos::DisplayService::EncodeJpeg\(",
+            r"^jpeg_enc_open$",
+            r"^rodakos::WebRtcDisplayService::WebRtcDisplayService\(rodakos::DisplayService\*\)$",
+            r"^rodakos::WebRtcDisplayService::~WebRtcDisplayService\(\)$",
+            r"^rodakos::WebRtcDisplayService::HandleRemoteMessage\(",
+            *(rf"^{prefix}jpeg_calloc{suffix}$" for prefix in ("", "__wrap_")
+              for suffix in ("", "_inner", "_align", "_align_inner")),
+        ),
+        "apps": (), "jpeg_context": ("display-encoder", ["DisplayService::EncodeJpeg"]),
+    },
+}
+CI_PROBES = (("ci_mid_ui_apps_probe", "mid_ui_apps_probe"), ("ci_rtc_display_probe", "rtc_display_probe"))
+# Root-gate recipes the real root CMakeLists.txt refuses before project(); each must still be in
+# the D2 fixture with its stable root_gate text.
+PRE_PROJECT_NEGATIVE_CASES = ("apps_without_ui", "appearance_without_ui", "motion_without_ui",
+                              "rtc_display_without_jpeg", "rtc_without_transport", "unknown_feature")
+# Paths a CI build may leave changed: the tracked configs are moved to evidence and regenerated,
+# and the root lock may only change its manifest_hash (checked separately).
+HYGIENE_REGENERATED = ("sdkconfig", "recovery/sdkconfig", "dependencies.lock")
+HYGIENE_UNTRACKED_PREFIXES = ("firmware-ci-results/",)
+
+
+def trim_fail(target, problems):
+    require(not problems, f"Trim audit {target}: " + "; ".join(problems))
+
+
+def forbidden_components(features):
+    names = []
+    for owners, members in STAGE_A_COMPONENT_RULES:
+        if not any(feature in features for feature in owners):
+            names.extend(members)
+    return tuple(sorted(set(names)))
+
+
+def component_spellings(name):
+    """Every exact spelling under which the build graph or lock can name a component."""
+    spellings = {name, f"idf::{name}"}
+    if "__" in name:
+        namespace, short = name.split("__", 1)
+        spellings |= {f"{namespace}/{short}", short, f"idf::{short}"}
+    return spellings
+
+
+def forbidden_component_hits(features, names):
+    """Map each component a recipe forbids to its exact spellings among `names`."""
+    names = set(names)
+    return {name: hits for name in forbidden_components(features)
+            if (hits := sorted(component_spellings(name) & names))}
+
+
+def is_c_family_source(path):
+    return Path(str(path)).suffix.lower() in (".c", ".cc", ".cpp", ".cxx", ".c++")
+
+
+def basename(path):
+    return path_parts(path)[-1] if path_parts(path) else ""
+
+
+def parse_sdkconfig(text):
+    values = {}
+    for line in text.splitlines():
+        if match := re.fullmatch(r"(CONFIG_[A-Za-z0-9_]+)=(.*)", line):
+            values[match.group(1)] = match.group(2)
+        elif match := re.fullmatch(r"# (CONFIG_[A-Za-z0-9_]+) is not set", line):
+            values[match.group(1)] = "n"
+    return values
+
+
+def parse_cmake_cache(text):
+    return {match.group(1): match.group(2)
+            for match in re.finditer(r"^([A-Za-z0-9_]+):[A-Z]+=(.*)$", text, re.M)}
+
+
+def parse_defined_symbols(text):
+    symbols = {}
+    for line in text.splitlines():
+        parts = line.split(maxsplit=2)
+        if len(parts) == 3 and re.fullmatch(r"[0-9a-fA-F]+", parts[0]) and parts[1] != "U":
+            symbols.setdefault(parts[2], parts[1])
+    return symbols
+
+
+NINJA_DEPS_HEADER = re.compile(r"^(\S.*?): #deps (\d+)\b(?:.*\((VALID|STALE)\)\s*$)?")
+
+
+def parse_ninja_dep_records(text):
+    """`ninja -t deps` as {object: [dependencies]}, plus records whose listing disagrees with #deps."""
+    records, declared, current, malformed = {}, {}, None, []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if line[0].isspace():
+            if current is None:
+                malformed.append(f"dependency line outside a record: {line.strip()}")
+            else:
+                records[current].append(line.strip())
+        elif match := NINJA_DEPS_HEADER.match(line):
+            current = match.group(1).replace("\\", "/")
+            if current in records:
+                malformed.append(f"duplicate record {current}")
+            records[current], declared[current] = [], int(match.group(2))
+        else:
+            current = None
+            malformed.append(f"unrecognised record header: {line.strip()}")
+    malformed += [f"{name} lists {len(deps)} of #deps {declared[name]}"
+                  for name, deps in records.items() if len(deps) != declared[name]]
+    return records, malformed
+
+
+def parse_ninja_deps(text):
+    return [dep for deps in parse_ninja_dep_records(text)[0].values() for dep in deps]
+
+
+def parse_ninja_dep_states(text):
+    """Ninja's own verdict per record: VALID only while the object exists and is no newer than the
+    dependencies it recorded; a deleted or rebuilt-elsewhere object keeps its old listing as STALE."""
+    return {match.group(1).replace("\\", "/"): match.group(3)
+            for line in text.splitlines() if (match := NINJA_DEPS_HEADER.match(line))}
+
+
+def _redirects(status):
+    """A symlink, or any Windows reparse point such as a junction or mount point."""
+    return stat.S_ISLNK(status.st_mode) or bool(getattr(status, "st_file_attributes", 0)
+                                                & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def build_member(path, base, builds, directory=False):
+    """Place `path` (relative to `base` unless absolute) inside the target build, walking its raw
+    components as the OS resolves them, before any `..` is folded away.
+
+    `builds` are the build directory's own spellings; only their components may be links. Any other
+    link or junction on the way, `..` stepping back over a link, a missing entry or a non-directory,
+    a non-directory in the middle, or a final path outside the build makes the path unusable. The
+    final entry must be a directory when `directory` is set or when the raw text itself ends in a
+    separator, `.` or `..`. Returns (key, problem): `key` is the path relative to the build with `/`
+    separators ("" for the build itself), and `problem` is None, "missing" (the path or a directory
+    on it does not exist) or why there is no key.
+    """
+    separators = os.sep + (os.altsep or "")
+    directory = directory or re.split(f"[{re.escape(separators)}]", str(path))[-1] in ("", ".", "..")
+    path = Path(path)
+    if not path.is_absolute() and base is not None:
+        path = Path(base) / path
+    if not path.is_absolute():
+        return None, "outside build"
+    trusted = [tuple(os.path.normcase(part) for part in build.parts) for build in builds]
+    current, absent = [path.parts[0]], False
+    for part in path.parts[1:]:
+        if part == "..":
+            if absent or len(current) == 1:
+                return None, "unresolvable"
+            try:
+                status = os.lstat(Path(*current))
+            except OSError:
+                return None, "unresolvable"
+            if _redirects(status):
+                return None, "redirected"
+            if not stat.S_ISDIR(status.st_mode):
+                return None, "not a directory"
+            current.pop()
+            continue
+        if absent:
+            current.append(part)
+            continue
+        # Every component already walked is a trusted build spelling or no link, so follow it here.
+        if not os.path.isdir(Path(*current)):
+            return None, "not a directory"
+        current.append(part)
+        spelled = tuple(os.path.normcase(part) for part in current)
+        if any(build[:len(spelled)] == spelled for build in trusted):
+            continue
+        try:
+            if _redirects(os.lstat(Path(*current))):
+                return None, "redirected"
+        except FileNotFoundError:
+            absent = True
+        except OSError:
+            return None, "unresolvable"
+    if directory and not absent and not os.path.isdir(Path(*current)):
+        return None, "not a directory"
+    spelled = tuple(os.path.normcase(part) for part in current)
+    for build in trusted:
+        if spelled[:len(build)] == build:
+            return "/".join(current[len(build):]), "missing" if absent else None
+    return None, "outside build"
+
+
+def object_identity(key, status):
+    """What one object of this build is, whichever legal spelling names it, once `key` has passed
+    build_member: the (st_dev, st_ino) of an existing regular, unlinked file, or its build-relative
+    path while it does not exist (`status` None). None when the entry exists but is not such a file
+    or the OS reports no usable identity for it, so no spelling of it can be keyed at all."""
+    if status is None:
+        return ("path", os.path.normcase(key))
+    if _redirects(status) or not stat.S_ISREG(status.st_mode):
+        return None
+    identity = (status.st_dev, status.st_ino)
+    return ("file", *identity) if all(identity) else None
+
+
+def compiled_object_facts(build_dir, commands, deps_text, root):
+    """Tie every compile_commands entry to its own object file in this build and to the one Ninja
+    record of that object, whichever relative or absolute spelling either side uses."""
+    builds = list(dict.fromkeys((Path(build_dir).absolute(), Path(os.path.realpath(build_dir)))))
+    build_dir = builds[-1]
+
+    def rooted(path, base):
+        path = Path(path) if Path(path).is_absolute() else Path(base) / path
+        return relative_to_root(Path(os.path.normpath(path)), root)
+
+    def member_status(key, problem):
+        """(lstat or None, problem) of a build member that build_member placed."""
+        if problem:
+            return None, problem
+        try:
+            return os.lstat(Path(builds[0], key)), None
+        except FileNotFoundError:
+            return None, "missing"
+        except OSError:
+            return None, "unresolvable"
+
+    raw_records, malformed = parse_ninja_dep_records(deps_text)
+    raw_states = parse_ninja_dep_states(deps_text)
+    # Ninja keys a record by its node path, relative to the directory it ran in or absolute; fold both
+    # to the physical object in this build, and refuse several records folding onto one object.
+    spellings = {}
+    for name in raw_records:
+        key, problem = build_member(name, builds[0], builds)
+        if key and problem in (None, "missing"):
+            status, problem = member_status(key, problem)
+            identity = object_identity(key, status) if problem in (None, "missing") else None
+            if identity is None:
+                malformed.append(f"ninja record {name} names no confirmable object file")
+            else:
+                spellings.setdefault(identity, []).append(name)
+    malformed += [f"{len(names)} ninja records name one object: {sorted(names)}"
+                  for names in spellings.values() if len(names) > 1]
+    keyed = {identity: names[0] for identity, names in spellings.items() if len(names) == 1}
+    records = {name: [rooted(dep, build_dir) for dep in deps] for name, deps in raw_records.items()}
+    sources, objects, claimed = [], [], {}
+    for command in commands:
+        source = Path(command["file"])
+        source = source if source.is_absolute() else Path(command["directory"]) / source
+        sources.append(relative_to_root(source.resolve(), root))
+        output, located, record = command.get("output"), "unassociated", None
+        # The compile directory is checked in its own right, even when the output is absolute.
+        directory, problem = build_member(command["directory"], None, builds, directory=True)
+        if directory is None or problem:
+            located = f"directory {problem}"
+        elif output:
+            output, problem = build_member(output, command["directory"], builds)
+            if not output:
+                located, output = problem or "not a file", command["output"]
+            else:
+                status, problem = member_status(output, problem)
+                # The object must be this build's own regular file: no link, and no second name
+                # that another build or a copied tree could share.
+                located = (problem or ("redirected" if _redirects(status) else "not a file"
+                                       if not stat.S_ISREG(status.st_mode) else "hard-linked"
+                                       if status.st_nlink > 1 else "present"))
+                identity = object_identity(output, status) if problem in (None, "missing") else None
+                if identity is None:
+                    located = "identity unconfirmed" if located in ("present", "hard-linked") else located
+                else:
+                    claimed.setdefault(identity, (output, []))[1].append(rooted(source, command["directory"]))
+                    record = keyed.get(identity)
+        deps = records[record] if record else []
+        # Ninja records the compiler's own spelling of the source, so compare it unresolved.
+        objects.append({"output": output, "source": rooted(source, command["directory"]), "deps": len(deps),
+                        "first_dep": deps[0] if deps else None, "object": located,
+                        "dep_state": raw_states.get(record) if deps else None})
+    return {"sources": sources, "objects": objects, "header_deps": [dep for deps in records.values() for dep in deps],
+            "dep_record_count": len(records), "dep_malformed": malformed,
+            "duplicate_objects": sorted(f"{output} <- {sorted(names)}"
+                                        for output, names in claimed.values() if len(names) > 1)}
+
+
+def app_partition_records(table):
+    """Every app-type entry of a binary ESP partition table, in table order, never merged."""
+    records = []
+    for index in range(0, len(table) - 31, 32):
+        magic, kind, subtype, offset, size, label = struct.unpack_from("<HBBII16s", table, index)
+        if magic != 0x50AA:
+            break
+        if kind != 0:
+            continue
+        name = ("factory" if subtype == 0x00 else f"ota_{subtype - 0x10}" if 0x10 <= subtype <= 0x1F
+                else "test" if subtype == 0x20 else f"app_{subtype:#04x}")
+        records.append({"subtype": name, "label": label.split(b"\0", 1)[0].decode("ascii", "replace"),
+                        "offset": offset, "size": size})
+    return records
+
+
+def app_partition_problems(records, image_bytes):
+    """The app set must be exactly the approved ota_0/ota_1 pair; the image must fit each slot."""
+    problems = []
+    approved = {name: (offset, size) for name, offset, size in APPROVED_4M_APP_SLOTS}
+    by_subtype = {}
+    for record in records:
+        by_subtype.setdefault(record["subtype"], []).append(record)
+    for name, found in sorted(by_subtype.items()):
+        if name not in approved:
+            problems.append(f"unapproved app partition {name} at {[hex(r['offset']) for r in found]}")
+        elif len(found) > 1:
+            problems.append(f"app partition {name} appears {len(found)} times")
+    for name, (offset, size) in approved.items():
+        found = by_subtype.get(name, [])
+        if not found:
+            problems.append(f"partition {name} is missing, not the approved {offset:#x}/{size:#x} slot")
+            continue
+        for record in found:
+            if (record["offset"], record["size"], record["label"]) != (offset, size, name):
+                problems.append(f"partition {name} is {record['label']}@{record['offset']:#x}/{record['size']:#x}, "
+                                f"not {name}@{offset:#x}/{size:#x}")
+            elif image_bytes > record["size"]:
+                problems.append(f"image {image_bytes} B exceeds {name} {record['size']} B")
+    return problems
+
+
+def path_parts(path):
+    return [part.lower() for part in re.split(r"[\\/]+", str(path)) if part]
+
+
+def relative_to_root(path, root):
+    text = str(path).replace("\\", "/")
+    base = str(root).replace("\\", "/").rstrip("/") + "/"
+    return text[len(base):] if text.lower().startswith(base.lower()) else text
+
+
+def amend_hash(directory):
+    """generate_board_config.ps1 Get-AmendDirectoryHash, with this host's line terminator."""
+    if directory is None:
+        return "none"
+    directory = Path(directory).resolve()
+    files = sorted((path for path in directory.rglob("*") if path.is_file()), key=lambda p: str(p).casefold())
+    listing = "".join(f"{path.relative_to(directory).as_posix()}:{digest(path)}{os.linesep}" for path in files)
+    return hashlib.sha256(listing.encode("utf-8")).hexdigest()
+
+
+def dependency_coverage_problems(facts):
+    """Ninja's deps log must hold a non-empty VALID record, led by its own source, for every compiled
+    C/C++ object, and that object must exist inside this target's build directory; assembly objects
+    may legitimately have no depfile and are not required."""
+    problems = []
+    if facts["dep_malformed"]:
+        problems.append(f"ninja deps log is malformed: {facts['dep_malformed'][:4]}")
+    if not facts["dep_record_count"] or not facts["header_deps"]:
+        problems.append("ninja deps log has no dependency records")
+    objects = [obj for obj in facts["objects"] if is_c_family_source(obj["source"])]
+    if not objects:
+        problems.append("compile_commands.json has no C/C++ objects")
+    missing = sorted(obj["output"] or obj["source"] for obj in objects if not obj["deps"])
+    if missing:
+        problems.append(f"{len(missing)} C/C++ objects have no ninja deps record: {missing[:6]}")
+    absent = sorted(f"{obj['output'] or obj['source']} ({obj.get('object')})" for obj in objects
+                    if obj.get("object") != "present")
+    if absent:
+        problems.append(f"{len(absent)} C/C++ objects are not files of this build directory: {absent[:6]}")
+    stale = sorted(f"{obj['output']} ({obj.get('dep_state')})" for obj in objects
+                   if obj["deps"] and obj.get("dep_state") != "VALID")
+    if stale:
+        problems.append(f"{len(stale)} C/C++ ninja deps records are not VALID for this build: {stale[:6]}")
+    if facts["duplicate_objects"]:
+        problems.append(f"compile_commands.json compiles several sources into one object: "
+                        f"{facts['duplicate_objects'][:4]}")
+    foreign = sorted(f"{obj['output']} <- {obj['first_dep']}" for obj in objects
+                     if obj["deps"] and path_parts(obj["first_dep"]) != path_parts(obj["source"]))
+    if foreign:
+        problems.append(f"ninja deps records do not start at their compiled source: {foreign[:4]}")
+    return problems
+
+
+def verify_trim_facts(target, spec, facts):
+    """Check one trimmed build's collected facts against its recipe; report every violation."""
+    features = set(spec["features"])
+    disabled = [feature for feature in STAGE_A_FEATURES if feature not in features]
+    problems = []
+    manifest = facts["manifest"]
+    if manifest.get("product") != target or sorted(manifest.get("features", [])) != sorted(features):
+        problems.append(f"manifest identity {manifest.get('product')}/{manifest.get('features')} "
+                        f"is not {target}/{sorted(features)}")
+    for key, expected in facts["expected_cache"].items():
+        if facts["cache"].get(key) != expected:
+            problems.append(f"CMakeCache {key}={facts['cache'].get(key)!r}, expected {expected!r}")
+    if facts["gen_board"] != PROBE_BOARD or facts["amend_stamp"] != facts["expected_cache"]["RODAKOS_AMEND_HASH"]:
+        problems.append(f"Board Manager generated {facts['gen_board']!r} with amend stamp "
+                        f"{facts['amend_stamp']!r}, not {PROBE_BOARD!r}/"
+                        f"{facts['expected_cache']['RODAKOS_AMEND_HASH']!r}")
+    defaults = facts["config_defaults"]
+    if not defaults or not defaults[-1].lower().endswith(spec["user_defaults"].lower()):
+        problems.append(f"last sdkconfig defaults layer {defaults[-1] if defaults else None!r} "
+                        f"is not {spec['user_defaults']}")
+
+    components = facts["components"]
+    present = set(components) | {alias.removeprefix("idf::") for alias in facts["aliases"].values()}
+    lock_names = set(facts["lock_names"])
+    required = set(TRIM_CORE_COMPONENTS)
+    for feature in features:
+        required.update(TRIM_REQUIRED_COMPONENTS.get(feature, ()))
+    missing = sorted(required - set(components))
+    if missing:
+        problems.append(f"BUILD_COMPONENTS lacks {missing}")
+    for name, hits in forbidden_component_hits(features, present | lock_names).items():
+        problems.append(f"forbidden component {name} resolved as {hits}")
+    bad_aliases = sorted(name for name, alias in facts["aliases"].items() if alias != f"idf::{name}")
+    if bad_aliases:
+        problems.append(f"components with unexpected aliases {bad_aliases}")
+    for name, (version, component_hash) in facts["lock_services"].items():
+        if facts["root_lock_services"].get(name) != (version, component_hash):
+            problems.append(f"isolated lock {name}@{version} differs from the tracked lock")
+
+    config = facts["sdkconfig"]
+    for key, expected in spec["config_on"].items():
+        if config.get(key) != expected:
+            problems.append(f"sdkconfig {key}={config.get(key)!r}, expected {expected!r}")
+    for key in spec["config_off"]:
+        if config.get(key, "n") != "n":
+            problems.append(f"sdkconfig {key}={config[key]!r} must be off")
+
+    sources = facts["sources"]
+    if sources.count(spec["source"]) != 1:
+        problems.append(f"{spec['source']} compiled {sources.count(spec['source'])} times, expected once")
+    forbidden_dirs = {module for feature in disabled for module in STAGE_A_MODULE_DIRS[feature]}
+    forbidden_names = set()
+    for gate, units, headers in GATED_TRANSLATION_UNITS:
+        enabled = all(feature in features for feature in gate)
+        for unit in units:
+            hits = [source for source in sources if basename(source) == basename(unit)]
+            if len(hits) != (1 if enabled else 0):
+                problems.append(f"{'+'.join(gate)} translation unit {unit} compiled {len(hits)} times, "
+                                f"expected {1 if enabled else 0}" + (f" (at {sorted(hits)[:4]})" if hits else ""))
+            elif hits and path_parts(hits[0]) != path_parts(unit):
+                problems.append(f"{'+'.join(gate)} translation unit {unit} compiled from {hits[0]}")
+        if not enabled:
+            forbidden_names.update(basename(unit) for unit in units)
+            forbidden_names.update(header.lower() for header in headers)
+    leaked_units = sorted({source for source in sources if set(path_parts(source)) & forbidden_dirs})
+    if leaked_units:
+        problems.append(f"sources from disabled modules compiled: {leaked_units[:8]}")
+    problems.extend(dependency_coverage_problems(facts))
+    leaked_headers = sorted({dep for dep in facts["header_deps"]
+                             if basename(dep) in forbidden_names or set(path_parts(dep)) & forbidden_dirs})
+    if leaked_headers:
+        problems.append(f"disabled headers in compiled dependencies: {leaked_headers[:8]}")
+
+    symbols = facts["symbols"]
+    for pattern in spec["symbols"]:
+        if not any(re.search(pattern, name) for name in symbols):
+            problems.append(f"ELF lacks a definition matching {pattern}")
+    patterns = [pattern for feature in disabled for pattern in FORBIDDEN_FEATURE_SYMBOLS.get(feature, ())]
+    patterns.append(r"^esp_psram_get_size$")
+    for pattern in patterns:
+        hits = sorted(name for name in symbols if re.search(pattern, name))
+        if hits:
+            problems.append(f"ELF defines forbidden {pattern}: {hits[:4]}")
+    apps = sorted(match.group(1) for name, kind in symbols.items()
+                  if kind in "TtWw" and (match := APP_REGISTRATION.match(name)))
+    if apps != sorted(spec["apps"]):
+        problems.append(f"registered apps {apps} are not {sorted(spec['apps'])}")
+
+    problems.extend(app_partition_problems(facts["app_partitions"], facts["image_bytes"]))
+
+    receipt = facts["jpeg_receipt"]
+    if spec["jpeg_context"] is None:
+        if receipt is not None:
+            problems.append("screen-jpeg-linked.json exists without jpeg_alloc")
+    else:
+        context, callers = spec["jpeg_context"]
+        receipt = receipt or {}
+        retained = receipt.get("retained_callers")
+        if not (receipt.get("success") is True and receipt.get("allocator_link_verified") is True
+                and receipt.get("mode") == "linked-elf" and receipt.get("target") == "esp32s3"
+                and receipt.get("idf_version_assertion") == "6.0.2"
+                and receipt.get("scope_context") == context and receipt.get("scope_callers") == callers
+                and receipt.get("elf_sha256") == facts["elf_sha256"]
+                and isinstance(retained, dict) and "jpeg_enc_open" in retained):
+            problems.append(f"POST_BUILD JPEG receipt is not a verified {context} audit of this ELF: "
+                            f"{ {key: receipt.get(key) for key in ('success', 'scope_context', 'scope_callers', 'error')} }")
+    trim_fail(target, problems)
+
+
+def collect_trim_facts(build_dir, target, spec, *, iso_lock, root_lock):
+    build_dir = Path(build_dir).resolve()
+    project = json.loads((build_dir / "project_description.json").read_text(encoding="utf-8"))
+    info = project.get("build_component_info", {})
+    components = [name for name in project.get("build_components", []) if name]
+    commands = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
+    ninja = shutil.which("ninja")
+    require(ninja is not None, "ninja is required for the header-dependency audit")
+    compiled = compiled_object_facts(build_dir, commands, run(ninja, "-C", build_dir, "-t", "deps", capture=True),
+                                     ROOT.resolve())
+    elf = build_dir / "rodakos.elf"
+    nm_text = run(project["monitor_toolprefix"] + "nm", "-C", "--defined-only", elf, capture=True)
+    lock = json.loads(json.dumps(_load_yaml(iso_lock)))
+    services = {name: (entry["version"], entry["component_hash"])
+                for name, entry in lock["dependencies"].items() if entry["source"]["type"] == "service"}
+    for name, entry in lock["dependencies"].items():
+        if entry["source"]["type"] == "service":
+            validate_registry_source(name, entry["source"])
+    receipt_path = build_dir / "screen-jpeg-linked.json"
+    generated = ROOT / "components/gen_bmgr_codes"
+    stamp = generated / ".rodakos_amend_hash"
+    board_info = generated / "gen_board_info.c"
+    board_match = re.search(r'\.name\s*=\s*"([^"]+)"', board_info.read_text(encoding="utf-8")) \
+        if board_info.is_file() else None
+    manifest_path = (ROOT / spec["manifest"]).resolve()
+    expected_cache = {
+        "RODAKOS_BOARD": PROBE_BOARD, "IDF_TARGET": "esp32s3", "RODAKOS_PRODUCT": target,
+        "RODAKOS_AMEND_HASH": amend_hash(ROOT / spec["amend"] if spec["amend"] else None),
+        "RODAKOS_DEPENDENCIES_LOCK": Path(iso_lock).as_posix(),
+        "RODAKOS_HOME_HARDWARE_TEST_POPULATION": "OFF", "RODAKOS_RELEASE_TESTS": "OFF",
+        "RODAKOS_CAMERA_TEST_PATTERN": "OFF", "RODAKOS_CAMERA_SENSOR_DIAGNOSTICS": "OFF",
+        "RODAKOS_CAMERA_SIGNAL_DIAGNOSTICS": "OFF", "RODAK_OTA_FAULT_INJECTION_PHASE": "",
+    }
+    cache = parse_cmake_cache((build_dir / "CMakeCache.txt").read_text(encoding="utf-8"))
+    if "RODAKOS_PRODUCT_JSON" in cache or spec["manifest"].startswith(PROBE_FIXTURES + "/"):
+        expected_cache["RODAKOS_PRODUCT_JSON"] = manifest_path.as_posix()
+        if "RODAKOS_PRODUCT_JSON" in cache:
+            cache["RODAKOS_PRODUCT_JSON"] = Path(cache["RODAKOS_PRODUCT_JSON"]).resolve().as_posix()
+    image = build_dir / "rodakos.bin"
+    return {
+        "manifest": json.loads(manifest_path.read_text(encoding="utf-8")),
+        "cache": cache, "expected_cache": expected_cache,
+        "gen_board": board_match.group(1) if board_match else None,
+        "amend_stamp": stamp.read_text(encoding="utf-8").strip() if stamp.is_file() else None,
+        "config_defaults": [entry.replace("\\", "/") for entry in project.get("config_defaults", "").split(";") if entry],
+        "components": components, "empty_component_entries": project.get("build_components", []).count(""),
+        "aliases": {name: info.get(name, {}).get("alias") for name in components},
+        "lock_names": list(lock["dependencies"]), "lock_services": services,
+        "root_lock_services": {name: (entry["version"], entry["component_hash"])
+                               for name, entry in root_lock["dependencies"].items()
+                               if entry["source"]["type"] == "service"},
+        "sdkconfig": parse_sdkconfig((build_dir / "sdkconfig").read_text(encoding="utf-8")),
+        **compiled,
+        "symbols": parse_defined_symbols(nm_text), "symbols_text": nm_text,
+        "app_partitions": app_partition_records((build_dir / "partition_table/partition-table.bin").read_bytes()),
+        "image_bytes": image.stat().st_size, "image_sha256": digest(image), "elf_sha256": digest(elf),
+        "jpeg_receipt": json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path.is_file() else None,
+    }
+
+
+def _load_yaml(path):
+    from ruamel.yaml import YAML
+    return YAML(typ="safe").load(Path(path).read_text(encoding="utf-8"))
+
+
+def audit_trimmed_target(build_dir, target, *, iso_lock, root_lock, output):
+    spec = TRIM_TARGETS[target]
+    facts = collect_trim_facts(build_dir, target, spec, iso_lock=iso_lock, root_lock=root_lock)
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    (output / f"{target}-symbols.txt").write_text(facts["symbols_text"] + "\n", encoding="utf-8")
+    if facts["jpeg_receipt"] is not None:
+        shutil.copy2(Path(build_dir) / "screen-jpeg-linked.json", output / f"{target}-screen-jpeg-linked.json")
+    verify_trim_facts(target, spec, facts)
+    evidence = {
+        # Facts collected from this run's own build directory; there is no replay or exemption path.
+        "evidenceMode": "candidate-build",
+        "target": target, "features": sorted(spec["features"]), "board": PROBE_BOARD,
+        "amendHash": facts["expected_cache"]["RODAKOS_AMEND_HASH"],
+        "buildComponentCount": len(facts["components"]), "emptyComponentEntries": facts["empty_component_entries"],
+        "checkedForbiddenComponents": list(forbidden_components(spec["features"])),
+        "sdkTransitiveKept": sorted(name for name in ("fatfs", "esp_driver_jpeg", "esp_hal_jpeg")
+                                    if name in facts["components"]),
+        "compiledSources": len(facts["sources"]), "headerDependencies": len(facts["header_deps"]),
+        "ninjaDepRecords": facts["dep_record_count"],
+        "validCompiledObjects": sum(1 for obj in facts["objects"]
+                                    if obj["object"] == "present" and obj["dep_state"] == "VALID"),
+        "objectsWithoutDeps": sorted(obj["source"] for obj in facts["objects"] if not obj["deps"]),
+        "registeredApps": sorted(spec["apps"]), "imageBytes": facts["image_bytes"],
+        "imageSha256": facts["image_sha256"], "elfSha256": facts["elf_sha256"],
+        "appPartitions": [{**record, "free": record["size"] - facts["image_bytes"]}
+                          for record in facts["app_partitions"]],
+        "jpegContext": spec["jpeg_context"][0] if spec["jpeg_context"] else None,
+    }
+    write_json(output / f"{target}-trim-audit.json", evidence)
+    return evidence, facts
+
+
+def cross_negative_controls(facts_by_target):
+    """Each target's real artifacts must fail every other recipe's audit on content, not identity."""
+    results = {}
+    for spec_name, spec in TRIM_TARGETS.items():
+        for facts_name, facts in facts_by_target.items():
+            if spec_name == facts_name:
+                continue
+            try:
+                verify_trim_facts(spec_name, spec, facts)
+            except RuntimeError as error:
+                message = str(error)
+                require(message.startswith(f"Trim audit {spec_name}: "), f"Unstable negative error: {message}")
+                content = [problem for problem in message.split(": ", 1)[1].split("; ")
+                           if not problem.startswith(TRIM_IDENTITY_PROBLEMS)]
+                require(content, f"Negative control {facts_name} as {spec_name} failed only on identity")
+                results[f"{spec_name}<-{facts_name}"] = content[:6]
+                continue
+            raise RuntimeError(f"Negative control: {facts_name} artifacts passed the {spec_name} audit")
+    require(results, "No cross-target negative control ran")
+    return results
+
+
+def stage_a_negative_controls(output):
+    """The real root CMakeLists.txt refuses each illegal recipe with its stable D2 message."""
+    cases = {case["name"]: case for case in json.loads(
+        (ROOT / PROBE_FIXTURES / "invalid_recipes.json").read_text(encoding="utf-8"))}
+    results = {}
+    for name in PRE_PROJECT_NEGATIVE_CASES:
+        require(name in cases and cases[name].get("root_gate"), f"D2 invalid recipe {name} lost its root_gate")
+        case = cases[name]
+        work = ROOT / "build/stage-a-negative" / name
+        if work.exists():
+            shutil.rmtree(work)
+        (work / "build").mkdir(parents=True)
+        manifest = work / "product.json"
+        write_json(manifest, {"product": "ci_invalid_recipe", "board": PROBE_BOARD,
+                              "features": case["features"], "sources": ["main/app_main.cc"]})
+        build_dir = (work / "build").as_posix()
+        command = ["idf.py", "-B", build_dir, f"-DSDKCONFIG={build_dir}/sdkconfig",
+                   f"-DRODAKOS_DEPENDENCIES_LOCK={build_dir}/dependencies.lock",
+                   f"-DRODAKOS_PRODUCT_JSON={manifest.as_posix()}", "reconfigure"]
+        print("+ " + " ".join(command), flush=True)
+        result = subprocess.run(command, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        (output / f"stage-a-negative-{name}.log").write_text(result.stdout, encoding="utf-8")
+        flat = " ".join(result.stdout.split())
+        require(result.returncode != 0 and " ".join(case["root_gate"].split()) in flat,
+                f"Stage A negative {name} did not fail with '{case['root_gate']}' (exit {result.returncode}); "
+                f"see stage-a-negative-{name}.log")
+        results[name] = {"features": case["features"], "exit": result.returncode, "rootGate": case["root_gate"]}
+    return results
+
+
+def classify_worktree_status(entries):
+    """Split `git status --porcelain=v1 -z` entries into allowed and unexpected changes."""
+    allowed, unexpected = [], []
+    for entry in entries:
+        code, path = entry[:2], entry[3:]
+        if code == "??":
+            (allowed if path.startswith(HYGIENE_UNTRACKED_PREFIXES) else unexpected).append(entry)
+        elif code.strip() in ("M", "D") and path in HYGIENE_REGENERATED:
+            allowed.append(entry)
+        else:
+            unexpected.append(entry)
+    return allowed, unexpected
+
+
+def worktree_hygiene(original_lock, output):
+    raw = subprocess.run(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=ROOT,
+                         check=True, stdout=subprocess.PIPE).stdout.decode("utf-8", "replace")
+    entries = [entry for entry in raw.split("\0") if entry]
+    allowed, unexpected = classify_worktree_status(entries)
+    lock_path = ROOT / "dependencies.lock"
+    if any(entry[3:] == "dependencies.lock" for entry in allowed):
+        current = _load_yaml(lock_path) if lock_path.is_file() else {}
+        if {k: v for k, v in current.items() if k != "manifest_hash"} != \
+                {k: v for k, v in original_lock.items() if k != "manifest_hash"}:
+            unexpected.append(" M dependencies.lock (graph changed beyond manifest_hash)")
+    report = {"allowed": allowed, "unexpected": unexpected,
+              "regeneratedPolicy": list(HYGIENE_REGENERATED), "untrackedPolicy": list(HYGIENE_UNTRACKED_PREFIXES)}
+    write_json(output / "worktree-hygiene.json", report)
+    for entry in allowed:
+        if entry[3:] in ("sdkconfig", "recovery/sdkconfig") and entry[:2].strip() == "M":
+            diff = subprocess.run(["git", "diff", "--", entry[3:]], cwd=ROOT, check=True, text=True,
+                                  stdout=subprocess.PIPE).stdout
+            (output / ("transient-" + entry[3:].replace("/", "-") + ".diff")).write_text(diff, encoding="utf-8")
+    print("Worktree hygiene: allowed=" + json.dumps(allowed) + " unexpected=" + json.dumps(unexpected), flush=True)
+    require(not unexpected, f"Worktree hygiene failed; unexpected changes: {unexpected}")
+    return report
+
+
+def generate_board(board_name, chip, amend_dir=None):
+    """Regenerate the checkout-shared gen_bmgr_codes for one target, as generate_board_config.ps1."""
+    board_dir = ROOT / BOARD_COMPONENT / "boards/rymcu" / board_name
+    gen_dir = ROOT / "components/gen_bmgr_codes"
+    if gen_dir.exists():
+        shutil.rmtree(gen_dir)
+    os.environ["IDF_EXTRA_ACTIONS_PATH"] = str(ROOT / "components/esp_board_manager")
+    os.environ["IDF_TARGET"] = chip
+    command = ["idf.py", "bmgr", "-b", board_name, "-c", board_dir]
+    if amend_dir:
+        command.extend(["-a", ROOT / amend_dir])
+    for _ in range(2):
+        run(*command)
+        normalize_board_paths(ROOT, expected_board=board_name)
+    stamp = amend_hash(ROOT / amend_dir if amend_dir else None)
+    (gen_dir / ".rodakos_amend_hash").write_text(stamp + "\n", encoding="utf-8", newline="\n")
+    return stamp
 
 
 def verify_headless_build_components(build_components, board_name):
@@ -219,10 +1028,11 @@ def inspect_hybrid_product_build(build_dir, product_name, board_name, expected_c
     for required in HYBRID_ENV_DISPLAY_REQUIRED_COMPONENTS:
         require(required in build_components,
                 f"Hybrid product {product_name} is missing required component {required}")
-    offending = [
-        comp for comp in build_components
-        if any(token in comp.lower() for token in HYBRID_ENV_DISPLAY_FORBIDDEN_TOKENS)
-    ]
+    # Same exact-name rules as the trim audit: an SDK member or an unrelated name that merely
+    # contains a module's text is not that module.
+    info = project.get("build_component_info", {})
+    names = set(build_components) | {info.get(name, {}).get("alias") for name in build_components} - {None}
+    offending = forbidden_component_hits(TRIM_TARGETS[product_name]["features"], names)
     require(not offending,
             f"Hybrid product {product_name} pulled forbidden media/voice/storage components: {offending}")
 
@@ -563,147 +1373,404 @@ def package(output, keys, version, suffix, baseline=None):
     return directory, verified
 
 
+class StageRecorder:
+    """Track the running CI stage and the build directory it writes, for failure evidence."""
+
+    def __init__(self, output):
+        self.output = Path(output)
+        self.current = None
+        self.target = None
+
+    @contextlib.contextmanager
+    def __call__(self, name, target=None):
+        self.current, self.target = name, target
+        with stage(self.output, name):
+            yield
+        self.current = self.target = None
+
+
+# Public diagnostics a failed target may already have produced: project description, resolved
+# sdkconfig and the JPEG/camera POST_BUILD receipts, plus a CMakeCache identity summary. Never
+# images, packages, signing inputs or the full cache. Each source is a fixed path of the target
+# chosen by the stage, never one named inside a build output such as `config_file`.
+JPEG_RECEIPTS = ("screen-jpeg-preflight.json", "screen-jpeg-linked.json")
+FAILURE_CACHE_KEYS = ("RODAKOS_BOARD", "RODAKOS_PRODUCT", "RODAKOS_PRODUCT_JSON", "IDF_TARGET",
+                      "RODAKOS_AMEND_HASH", "RODAKOS_DEPENDENCIES_LOCK", "SDKCONFIG",
+                      "RODAKOS_HOME_HARDWARE_TEST_POPULATION", "RODAKOS_RELEASE_TESTS",
+                      "RODAK_OTA_FAULT_INJECTION_PHASE")
+
+
+def failure_evidence_schema(build_dir):
+    """The fixed evidence sources of a CI target, as {evidence name: path relative to ROOT}, or None
+    for a directory that is not one of this pipeline's targets."""
+    try:
+        relative = Path(build_dir).relative_to(ROOT).as_posix()
+    except ValueError:
+        return None
+    if relative == "build":
+        # BigSmart: IDF resolves its sdkconfig beside the project; jpeg_alloc and camera are selected.
+        return {"project_description.json": "build/project_description.json", "sdkconfig.txt": "sdkconfig",
+                **{name: f"build/{name}" for name in (*JPEG_RECEIPTS, "camera-teardown-linked.json")}}
+    if relative == "recovery/build":
+        return {"project_description.json": "recovery/build/project_description.json",
+                "sdkconfig.txt": "recovery/sdkconfig"}
+    isolated = {name for name, _ in HEADLESS_CI_BOARDS} | {name for name, *_ in HEADLESS_CI_PRODUCTS} | {
+        name for name, *_ in HYBRID_CI_PRODUCTS} | {name for name, _ in CI_PROBES}
+    name = relative.removeprefix("build/")
+    if relative.startswith("build/") and name in isolated:
+        schema = {"project_description.json": f"{relative}/project_description.json",
+                  "sdkconfig.txt": f"{relative}/sdkconfig"}
+        if "jpeg_alloc" in TRIM_TARGETS.get(name, {}).get("features", ()):
+            schema.update({receipt: f"{relative}/{receipt}" for receipt in JPEG_RECEIPTS})
+        return schema
+    return None
+
+
+def fixed_evidence_file(relative):
+    """The regular file at ROOT/relative, or None when absent; a symlink, junction or other
+    redirection anywhere below ROOT is refused rather than followed."""
+    root = Path(os.path.realpath(ROOT))
+    expected = root.joinpath(*relative.split("/"))
+    if not os.path.lexists(expected):
+        return None
+    if os.path.islink(expected) or os.path.normcase(os.path.realpath(expected)) != os.path.normcase(expected):
+        raise PermissionError(f"{relative} resolves to {os.path.realpath(expected)}, outside its fixed path")
+    if not expected.is_file():
+        raise PermissionError(f"{relative} is not a regular file")
+    if os.stat(expected).st_nlink != 1:
+        raise PermissionError(f"{relative} is a hard link shared with another path")
+    return expected
+
+
+def collect_failure_evidence(output, stage_name, target, error, original_lock):
+    """Best-effort evidence after a failed stage. Never raises, so the original failure stays the
+    reported one; problems collecting evidence are recorded beside it."""
+    output = Path(output)
+    report = {"stage": stage_name, "error": f"{type(error).__name__}: {error}", "target": None,
+              "targetEvidence": [], "evidenceErrors": []}
+    if target is not None:
+        build_dir = Path(target)
+        label = build_dir.relative_to(ROOT).as_posix().replace("/", "-") if build_dir.is_relative_to(ROOT) \
+            else build_dir.name
+        report["target"] = label
+        schema = failure_evidence_schema(build_dir)
+        if schema is None:
+            report["evidenceErrors"].append(f"{label} has no fixed failure evidence schema")
+            schema = {}
+        for destination_name, relative in schema.items():
+            try:
+                source = fixed_evidence_file(relative)
+                if source is not None:
+                    destination = output / f"failed-{label}-{destination_name}"
+                    shutil.copyfile(source, destination)
+                    report["targetEvidence"].append(destination.name)
+            except Exception as problem:  # noqa: BLE001 - evidence must not replace the failure
+                report["evidenceErrors"].append(f"{relative}: {type(problem).__name__}: {problem}")
+        try:
+            cache_path = fixed_evidence_file(f"{build_dir.relative_to(ROOT).as_posix()}/CMakeCache.txt") \
+                if schema else None
+            if cache_path is not None:
+                cache = parse_cmake_cache(cache_path.read_text(encoding="utf-8", errors="replace"))
+                report["cache"] = {key: cache[key] for key in FAILURE_CACHE_KEYS if key in cache}
+        except Exception as problem:  # noqa: BLE001
+            report["evidenceErrors"].append(f"cache summary: {type(problem).__name__}: {problem}")
+    try:
+        if stage_name == "worktree hygiene":
+            report["worktreeHygiene"] = "failed in its own stage; see worktree-hygiene.json"
+        elif original_lock is not None:
+            worktree_hygiene(original_lock, output)
+            report["worktreeHygiene"] = "clean"
+        else:
+            report["worktreeHygiene"] = "not checked: tracked lock not loaded"
+    except Exception as problem:  # noqa: BLE001
+        report["worktreeHygiene"] = f"{type(problem).__name__}: {problem}"
+    try:
+        write_json(output / "failure-evidence.json", report)
+    except Exception as problem:  # noqa: BLE001
+        print(f"=== failure evidence could not be written: {problem}", flush=True)
+    print("=== failure evidence: " + json.dumps(report, ensure_ascii=False), flush=True)
+    return report
+
+
 def build():
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
     from ruamel.yaml import YAML
     require(os.environ.get("GITHUB_ACTIONS") == "true", "Build mode is restricted to an ephemeral Actions checkout")
     require(ROOT == Path.cwd().resolve(), "Run from the checked-out RodakOS root")
-    for path in ("build", "recovery/build", "components/gen_bmgr_codes"):
-        require(not (ROOT / path).exists(), f"Fresh build required; refusing existing {path}")
-    idf = Path(os.environ["IDF_PATH"]).resolve()
     output = ROOT / "firmware-ci-results"
     output.mkdir(exist_ok=True)
-    identity = environment(idf)
-    identity["pythonPackages"] = run(sys.executable, "-m", "pip", "freeze", capture=True)
-    write_json(output / "identity.json", identity)
-    original_lock = YAML(typ="safe").load((ROOT / "dependencies.lock").read_text())
-    constraints = output / "component-constraints.txt"
-    constraints.write_text(locked_component_constraints(original_lock), encoding="utf-8")
-    os.environ["IDF_COMPONENT_CONSTRAINT_FILES"] = str(constraints)
-    os.environ.pop("IDF_COMPONENT_CONSTRAINTS", None)
-    locked_components(original_lock)
-    # Board Manager owns regeneration; saved tracked configs are evidence, never build inputs.
-    for path, name in ((ROOT / "sdkconfig", "source-main-sdkconfig.txt"),
-                       (ROOT / "recovery/sdkconfig", "source-recovery-sdkconfig.txt")):
-        if path.exists():
-            path.replace(output / name)
+    stages = StageRecorder(output)
+    state = {"original_lock": None}
+    try:
+        with stages("fresh checkout"):
+            state["original_lock"] = YAML(typ="safe").load((ROOT / "dependencies.lock").read_text())
+            for path in ("build", "recovery/build", "components/gen_bmgr_codes"):
+                require(not (ROOT / path).exists(), f"Fresh build required; refusing existing {path}")
+        build_stages(stages, state, output, serialization, rsa, YAML)
+    except BaseException as error:
+        collect_failure_evidence(output, stages.current or "unstaged", stages.target, error,
+                                 state["original_lock"])
+        raise
+
+
+def build_stages(stage_at, state, output, serialization, rsa, YAML):
+    with stage_at("environment"):
+        idf = Path(os.environ["IDF_PATH"]).resolve()
+        identity = environment(idf)
+        identity["pythonPackages"] = run(sys.executable, "-m", "pip", "freeze", capture=True)
+        write_json(output / "identity.json", identity)
+    with stage_at("locked components"):
+        original_lock = state["original_lock"]
+        constraints = output / "component-constraints.txt"
+        constraints.write_text(locked_component_constraints(original_lock), encoding="utf-8")
+        os.environ["IDF_COMPONENT_CONSTRAINT_FILES"] = str(constraints)
+        os.environ.pop("IDF_COMPONENT_CONSTRAINTS", None)
+        locked_components(original_lock)
+        # Board Manager owns regeneration; saved tracked configs are evidence, never build inputs.
+        for path, name in ((ROOT / "sdkconfig", "source-main-sdkconfig.txt"),
+                           (ROOT / "recovery/sdkconfig", "source-recovery-sdkconfig.txt")):
+            if path.exists():
+                path.replace(output / name)
     os.environ["IDF_EXTRA_ACTIONS_PATH"] = str(ROOT / "components/esp_board_manager")
     os.environ["IDF_TARGET"] = "esp32s3"
     with tempfile.TemporaryDirectory(prefix="rodakos-ci-keys-", dir=os.environ["RUNNER_TEMP"]) as temporary:
         keys = Path(temporary)
-        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        private = keys / "ota-private.pem"
-        with os.fdopen(os.open(private, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as secret:
-            secret.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                           serialization.NoEncryption()))
-        public = keys / "ota-public.pem"
-        public.write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM,
-                                                        serialization.PublicFormat.SubjectPublicKeyInfo))
-        for _ in range(2):
-            run("idf.py", "bmgr", "-b", "rymcu_bigsmart", "-c",
-                ROOT / BOARD_COMPONENT / "boards/rymcu/rymcu_bigsmart")
-            normalize_board_paths(ROOT)
+        with stage_at("development signing key"):
+            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            private = keys / "ota-private.pem"
+            with os.fdopen(os.open(private, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as secret:
+                secret.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                               serialization.NoEncryption()))
+            public = keys / "ota-public.pem"
+            public.write_bytes(key.public_key().public_bytes(serialization.Encoding.PEM,
+                                                            serialization.PublicFormat.SubjectPublicKeyInfo))
+        main_build, recovery_build = ROOT / "build", ROOT / "recovery/build"
+        with stage_at("BigSmart: Board Manager"):
+            for _ in range(2):
+                run("idf.py", "bmgr", "-b", "rymcu_bigsmart", "-c",
+                    ROOT / BOARD_COMPONENT / "boards/rymcu/rymcu_bigsmart")
+                normalize_board_paths(ROOT)
         flags = [f"-DRODAK_OTA_PUBLIC_KEY={public}", "-DRODAK_OTA_FAULT_INJECTION_PHASE="]
-        run("idf.py", *flags, "-DRODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF", "-DRODAKOS_RELEASE_TESTS=OFF", "reconfigure")
-        verify_dependency_graph(original_lock,
-            YAML(typ="safe").load((ROOT / "dependencies.lock").read_text()), output)
-        run("idf.py", "build")
+        with stage_at("BigSmart: reconfigure", main_build):
+            run("idf.py", *flags, "-DRODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF", "-DRODAKOS_RELEASE_TESTS=OFF",
+                "reconfigure")
+            verify_dependency_graph(original_lock,
+                YAML(typ="safe").load((ROOT / "dependencies.lock").read_text()), output)
+        with stage_at("BigSmart: build", main_build):
+            run("idf.py", "build")
         # Do not inject the main application's board extension into minimal Recovery.
         del os.environ["IDF_EXTRA_ACTIONS_PATH"]
-        run("idf.py", "-C", "recovery", *flags, "build")
-        current_lock = YAML(typ="safe").load((ROOT / "dependencies.lock").read_text())
-        verify_dependency_graph(original_lock, current_lock, output)
-        locked_components(current_lock, download=False)
-        version = inspect_builds(idf, output)
-        baseline, _ = package(output, keys, version, "baseline")
-        _, manifest = package(output, keys, version, "refresh", baseline)
+        with stage_at("Recovery: build", recovery_build):
+            run("idf.py", "-C", "recovery", *flags, "build")
+        with stage_at("BigSmart/Recovery: dependency graph"):
+            current_lock = YAML(typ="safe").load((ROOT / "dependencies.lock").read_text())
+            verify_dependency_graph(original_lock, current_lock, output)
+            locked_components(current_lock, download=False)
+        with stage_at("BigSmart/Recovery: audit", main_build):
+            version = inspect_builds(idf, output)
+        with stage_at("development packages"):
+            baseline, _ = package(output, keys, version, "baseline")
+            _, manifest = package(output, keys, version, "refresh", baseline)
         headless_evidence = {}
         tracked_lock_bytes = (ROOT / "dependencies.lock").read_bytes()
         for board_name, chip in HEADLESS_CI_BOARDS:
             board_dir = ROOT / BOARD_COMPONENT / "boards/rymcu" / board_name
-            board_meta = json.loads((board_dir / "board.json").read_text(encoding="utf-8"))
             headless_build = ROOT / "build" / board_name
-            gen_dir = ROOT / "components/gen_bmgr_codes"
-            if gen_dir.exists():
-                shutil.rmtree(gen_dir)
-            os.environ["IDF_EXTRA_ACTIONS_PATH"] = str(ROOT / "components/esp_board_manager")
-            os.environ["IDF_TARGET"] = chip
-            for _ in range(2):
-                run("idf.py", "bmgr", "-b", board_name, "-c", board_dir)
-                normalize_board_paths(ROOT, expected_board=board_name)
-            headless_build.mkdir(parents=True, exist_ok=True)
-            iso_lock = (headless_build / "dependencies.lock").as_posix()
-            iso_sdkconfig = (headless_build / "sdkconfig").as_posix()
-            defaults_cmake = "\n".join(
-                f'    "${{CMAKE_SOURCE_DIR}}/{rel}"' for rel in board_meta["sdkconfig_defaults"]
-            )
-            (headless_build / "rodakos_selected_board.cmake").write_text(
-                f'set(RODAKOS_BOARD "{board_name}" CACHE STRING "" FORCE)\n'
-                f'set(IDF_TARGET "{chip}" CACHE STRING "" FORCE)\n'
-                f'set(RODAKOS_DEPENDENCIES_LOCK "{iso_lock}" CACHE FILEPATH "" FORCE)\n'
-                f"set(RODAKOS_SELECTED_SDKCONFIG_DEFAULTS\n{defaults_cmake}\n)\n",
-                encoding="utf-8",
-            )
-            run("idf.py", "-B", headless_build,
-                f"-DSDKCONFIG={iso_sdkconfig}",
-                f"-DRODAKOS_BOARD={board_name}",
-                f"-DRODAKOS_DEPENDENCIES_LOCK={iso_lock}",
-                *flags,
-                "-DRODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF",
-                "-DRODAKOS_RELEASE_TESTS=OFF",
-                "build")
-            require((ROOT / "dependencies.lock").read_bytes() == tracked_lock_bytes,
-                    f"Headless build {board_name} mutated tracked root dependencies.lock")
-            headless_evidence[board_name] = inspect_headless_build(
-                headless_build, board_name, chip, idf, output)
+            with stage_at(f"headless {board_name}: Board Manager"):
+                board_meta = json.loads((board_dir / "board.json").read_text(encoding="utf-8"))
+                gen_dir = ROOT / "components/gen_bmgr_codes"
+                if gen_dir.exists():
+                    shutil.rmtree(gen_dir)
+                os.environ["IDF_EXTRA_ACTIONS_PATH"] = str(ROOT / "components/esp_board_manager")
+                os.environ["IDF_TARGET"] = chip
+                for _ in range(2):
+                    run("idf.py", "bmgr", "-b", board_name, "-c", board_dir)
+                    normalize_board_paths(ROOT, expected_board=board_name)
+            with stage_at(f"headless {board_name}: build", headless_build):
+                headless_build.mkdir(parents=True, exist_ok=True)
+                iso_lock = (headless_build / "dependencies.lock").as_posix()
+                iso_sdkconfig = (headless_build / "sdkconfig").as_posix()
+                defaults_cmake = "\n".join(
+                    f'    "${{CMAKE_SOURCE_DIR}}/{rel}"' for rel in board_meta["sdkconfig_defaults"]
+                )
+                (headless_build / "rodakos_selected_board.cmake").write_text(
+                    f'set(RODAKOS_BOARD "{board_name}" CACHE STRING "" FORCE)\n'
+                    f'set(IDF_TARGET "{chip}" CACHE STRING "" FORCE)\n'
+                    f'set(RODAKOS_DEPENDENCIES_LOCK "{iso_lock}" CACHE FILEPATH "" FORCE)\n'
+                    f"set(RODAKOS_SELECTED_SDKCONFIG_DEFAULTS\n{defaults_cmake}\n)\n",
+                    encoding="utf-8",
+                )
+                run("idf.py", "-B", headless_build,
+                    f"-DSDKCONFIG={iso_sdkconfig}",
+                    f"-DRODAKOS_BOARD={board_name}",
+                    f"-DRODAKOS_DEPENDENCIES_LOCK={iso_lock}",
+                    *flags,
+                    "-DRODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF",
+                    "-DRODAKOS_RELEASE_TESTS=OFF",
+                    "build")
+                require((ROOT / "dependencies.lock").read_bytes() == tracked_lock_bytes,
+                        f"Headless build {board_name} mutated tracked root dependencies.lock")
+            with stage_at(f"headless {board_name}: audit", headless_build):
+                headless_evidence[board_name] = inspect_headless_build(
+                    headless_build, board_name, chip, idf, output)
+
+        for product_name, board_name, chip in HEADLESS_CI_PRODUCTS:
+            product_build = ROOT / "build" / product_name
+            with stage_at(f"headless product {product_name}: Board Manager"):
+                product_meta = json.loads((ROOT / "products" / product_name / "product.json").read_text(
+                    encoding="utf-8"))
+                require(product_meta.get("board") == board_name and "amend_dir" not in product_meta,
+                        f"Headless product {product_name} no longer targets {board_name} without an amendment")
+                amend = generate_board(board_name, chip)
+            with stage_at(f"headless product {product_name}: build", product_build):
+                product_build.mkdir(parents=True, exist_ok=True)
+                iso_lock = (product_build / "dependencies.lock").as_posix()
+                iso_sdkconfig = (product_build / "sdkconfig").as_posix()
+                (product_build / "rodakos_selected_board.cmake").write_text(
+                    f'set(RODAKOS_PRODUCT "{product_name}" CACHE STRING "" FORCE)\n'
+                    f'set(RODAKOS_BOARD "{board_name}" CACHE STRING "" FORCE)\n'
+                    f'set(IDF_TARGET "{chip}" CACHE STRING "" FORCE)\n'
+                    f'set(RODAKOS_AMEND_HASH "{amend}" CACHE STRING "" FORCE)\n'
+                    f'set(RODAKOS_DEPENDENCIES_LOCK "{iso_lock}" CACHE FILEPATH "" FORCE)\n',
+                    encoding="utf-8",
+                )
+                run("idf.py", "-B", product_build,
+                    f"-DSDKCONFIG={iso_sdkconfig}",
+                    f"-DRODAKOS_PRODUCT={product_name}",
+                    f"-DRODAKOS_DEPENDENCIES_LOCK={iso_lock}",
+                    *flags,
+                    "-DRODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF",
+                    "-DRODAKOS_RELEASE_TESTS=OFF",
+                    "build")
+                require((ROOT / "dependencies.lock").read_bytes() == tracked_lock_bytes,
+                        f"Headless product build {product_name} mutated tracked root dependencies.lock")
+            with stage_at(f"headless product {product_name}: audit", product_build):
+                evidence = inspect_headless_build(product_build, product_name, chip, idf, output)
+                config = parse_sdkconfig((product_build / "sdkconfig").read_text(encoding="utf-8"))
+                require(config.get("CONFIG_SPIRAM") == "y" and config.get("CONFIG_SPIRAM_MODE_OCT") == "y"
+                        and config.get("CONFIG_ESP_BOARD_NAME") == f'"{board_name}"'
+                        and config.get("CONFIG_PARTITION_TABLE_CUSTOM_FILENAME") == '"partitions_4m_ab.csv"',
+                        f"Headless product {product_name} lost its Octal PSRAM 4 MiB A/B configuration")
+                shutil.copy2(product_build / "sdkconfig", output / f"{product_name}-sdkconfig.txt")
+                headless_evidence[product_name] = {**evidence, "product": product_name, "board": board_name}
 
         hybrid_evidence = {}
+        trim_evidence, trim_facts = {}, {}
         for product_name, board_name, chip in HYBRID_CI_PRODUCTS:
-            product_dir = ROOT / "products" / product_name
-            product_meta = json.loads((product_dir / "product.json").read_text(encoding="utf-8"))
-            board_dir = ROOT / BOARD_COMPONENT / "boards/rymcu" / board_name
             hybrid_build = ROOT / "build" / product_name
-            gen_dir = ROOT / "components/gen_bmgr_codes"
-            if gen_dir.exists():
-                shutil.rmtree(gen_dir)
-            os.environ["IDF_EXTRA_ACTIONS_PATH"] = str(ROOT / "components/esp_board_manager")
-            os.environ["IDF_TARGET"] = chip
-            bmgr_cmd = ["idf.py", "bmgr", "-b", board_name, "-c", board_dir]
-            amend_rel = product_meta.get("amend_dir", "")
-            if amend_rel:
-                bmgr_cmd.extend(["-a", ROOT / amend_rel])
-            for _ in range(2):
-                run(*bmgr_cmd)
-                normalize_board_paths(ROOT, expected_board=board_name)
-            hybrid_build.mkdir(parents=True, exist_ok=True)
-            iso_lock = (hybrid_build / "dependencies.lock").as_posix()
-            iso_sdkconfig = (hybrid_build / "sdkconfig").as_posix()
-            (hybrid_build / "rodakos_selected_board.cmake").write_text(
-                f'set(RODAKOS_PRODUCT "{product_name}" CACHE STRING "" FORCE)\n'
-                f'set(RODAKOS_BOARD "{board_name}" CACHE STRING "" FORCE)\n'
-                f'set(IDF_TARGET "{chip}" CACHE STRING "" FORCE)\n'
-                f'set(RODAKOS_DEPENDENCIES_LOCK "{iso_lock}" CACHE FILEPATH "" FORCE)\n',
-                encoding="utf-8",
-            )
-            run("idf.py", "-B", hybrid_build,
-                f"-DSDKCONFIG={iso_sdkconfig}",
-                f"-DRODAKOS_PRODUCT={product_name}",
-                f"-DRODAKOS_DEPENDENCIES_LOCK={iso_lock}",
-                *flags,
-                "-DRODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF",
-                "-DRODAKOS_RELEASE_TESTS=OFF",
-                "build")
-            require((ROOT / "dependencies.lock").read_bytes() == tracked_lock_bytes,
-                    f"Hybrid product build {product_name} mutated tracked root dependencies.lock")
-            hybrid_evidence[product_name] = inspect_hybrid_product_build(
-                hybrid_build, product_name, board_name, chip, idf, output)
+            with stage_at(f"hybrid {product_name}: Board Manager"):
+                product_meta = json.loads((ROOT / "products" / product_name / "product.json").read_text(
+                    encoding="utf-8"))
+                amend = generate_board(board_name, chip, product_meta.get("amend_dir") or None)
+            with stage_at(f"hybrid {product_name}: build", hybrid_build):
+                hybrid_build.mkdir(parents=True, exist_ok=True)
+                iso_lock = (hybrid_build / "dependencies.lock").as_posix()
+                iso_sdkconfig = (hybrid_build / "sdkconfig").as_posix()
+                (hybrid_build / "rodakos_selected_board.cmake").write_text(
+                    f'set(RODAKOS_PRODUCT "{product_name}" CACHE STRING "" FORCE)\n'
+                    f'set(RODAKOS_BOARD "{board_name}" CACHE STRING "" FORCE)\n'
+                    f'set(IDF_TARGET "{chip}" CACHE STRING "" FORCE)\n'
+                    f'set(RODAKOS_AMEND_HASH "{amend}" CACHE STRING "" FORCE)\n'
+                    f'set(RODAKOS_DEPENDENCIES_LOCK "{iso_lock}" CACHE FILEPATH "" FORCE)\n',
+                    encoding="utf-8",
+                )
+                run("idf.py", "-B", hybrid_build,
+                    f"-DSDKCONFIG={iso_sdkconfig}",
+                    f"-DRODAKOS_PRODUCT={product_name}",
+                    f"-DRODAKOS_DEPENDENCIES_LOCK={iso_lock}",
+                    *flags,
+                    "-DRODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF",
+                    "-DRODAKOS_RELEASE_TESTS=OFF",
+                    "build")
+                require((ROOT / "dependencies.lock").read_bytes() == tracked_lock_bytes,
+                        f"Hybrid product build {product_name} mutated tracked root dependencies.lock")
+            with stage_at(f"hybrid {product_name}: audit", hybrid_build):
+                hybrid_evidence[product_name] = inspect_hybrid_product_build(
+                    hybrid_build, product_name, board_name, chip, idf, output)
+                trim_evidence[product_name], trim_facts[product_name] = audit_trimmed_target(
+                    hybrid_build, product_name, iso_lock=iso_lock, root_lock=original_lock, output=output)
+
+        # CI-only D2 link probes: canonical fixture manifests through the real root CMake, each
+        # with its own Board Manager selection, amend stamp, sdkconfig, lock and build directory.
+        for product_name, fixture in CI_PROBES:
+            spec = TRIM_TARGETS[product_name]
+            probe_manifest = (ROOT / spec["manifest"]).resolve()
+            probe_build = ROOT / "build" / product_name
+            with stage_at(f"probe {product_name}: Board Manager"):
+                meta = json.loads(probe_manifest.read_text(encoding="utf-8"))
+                require(meta.get("product") == product_name and meta.get("board") == PROBE_BOARD
+                        and "amend_dir" not in meta
+                        and spec["manifest"].startswith(PROBE_FIXTURES + "/" + fixture + "/"),
+                        f"D2 fixture manifest {spec['manifest']} drifted from {product_name} on {PROBE_BOARD}")
+                require(not probe_build.exists(), f"Fresh probe build required; refusing existing {probe_build}")
+                amend = generate_board(PROBE_BOARD, "esp32s3")
+            with stage_at(f"probe {product_name}: build", probe_build):
+                probe_build.mkdir(parents=True)
+                iso_lock = (probe_build / "dependencies.lock").as_posix()
+                iso_sdkconfig = (probe_build / "sdkconfig").as_posix()
+                (probe_build / "rodakos_selected_board.cmake").write_text(
+                    f'set(RODAKOS_BOARD "{PROBE_BOARD}" CACHE STRING "" FORCE)\n'
+                    f'set(IDF_TARGET "esp32s3" CACHE STRING "" FORCE)\n'
+                    f'set(RODAKOS_AMEND_HASH "{amend}" CACHE STRING "" FORCE)\n'
+                    f'set(RODAKOS_PRODUCT "{product_name}" CACHE STRING "" FORCE)\n'
+                    f'set(RODAKOS_PRODUCT_JSON "{probe_manifest.as_posix()}" CACHE FILEPATH "" FORCE)\n'
+                    f'set(RODAKOS_DEPENDENCIES_LOCK "{iso_lock}" CACHE FILEPATH "" FORCE)\n',
+                    encoding="utf-8",
+                )
+                run("idf.py", "-B", probe_build,
+                    f"-DSDKCONFIG={iso_sdkconfig}",
+                    f"-DRODAKOS_PRODUCT_JSON={probe_manifest.as_posix()}",
+                    f"-DRODAKOS_DEPENDENCIES_LOCK={iso_lock}",
+                    *flags,
+                    "-DRODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF",
+                    "-DRODAKOS_RELEASE_TESTS=OFF",
+                    "-DRODAKOS_CAMERA_TEST_PATTERN=OFF",
+                    "-DRODAKOS_CAMERA_SENSOR_DIAGNOSTICS=OFF",
+                    "-DRODAKOS_CAMERA_SIGNAL_DIAGNOSTICS=OFF",
+                    "build")
+                require((ROOT / "dependencies.lock").read_bytes() == tracked_lock_bytes,
+                        f"Probe build {product_name} mutated tracked root dependencies.lock")
+            with stage_at(f"probe {product_name}: audit", probe_build):
+                normal_flavor(probe_build, main=True)
+                trim_evidence[product_name], trim_facts[product_name] = audit_trimmed_target(
+                    probe_build, product_name, iso_lock=iso_lock, root_lock=original_lock, output=output)
+                shutil.copy2(probe_build / "project_description.json",
+                             output / f"{product_name}-project_description.json")
+                shutil.copy2(probe_build / "sdkconfig", output / f"{product_name}-sdkconfig.txt")
+
         del os.environ["IDF_EXTRA_ACTIONS_PATH"]
+        with stage_at("negative controls"):
+            negatives = {"crossRecipe": cross_negative_controls(trim_facts),
+                         "stageA": stage_a_negative_controls(output)}
+            write_json(output / "negative-controls.json", negatives)
+        with stage_at("worktree hygiene"):
+            worktree_hygiene(original_lock, output)
         write_json(output / "result.json", {"sourceCommit": identity["sourceCommit"], "version": version,
                    "developmentPackage": True, "immutableRecoveryPreserved": True,
                    "main": {"bytes": manifest["fileSize"], "sha256": manifest["checksumValue"]},
                    "headless": headless_evidence,
-                   "hybridProducts": hybrid_evidence})
+                   "hybridProducts": hybrid_evidence,
+                   "trimmedTargets": trim_evidence,
+                   "negativeControls": {"crossRecipe": sorted(negatives["crossRecipe"]),
+                                        "stageA": sorted(negatives["stageA"])}})
+
+
+@contextlib.contextmanager
+def stage(output, name):
+    """Name the failing CI stage in failure.json and the log instead of only a traceback."""
+    print(f"=== CI stage: {name}", flush=True)
+    try:
+        yield
+    except BaseException as error:
+        try:
+            write_json(Path(output) / "failure.json", {
+                "stage": name, "error": f"{type(error).__name__}: {error}",
+                "traceback": traceback.format_exc().splitlines()[-12:]})
+        except Exception as problem:  # noqa: BLE001 - never replace the stage's own failure
+            print(f"=== failure.json could not be written: {problem}", flush=True)
+        print(f"=== CI stage failed: {name}: {error}", flush=True)
+        raise
 
 
 def main():

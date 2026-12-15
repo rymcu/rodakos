@@ -1,5 +1,17 @@
 #include "phone_os/battery_monitor.h"
 
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+
+// The resolved Stage B leaf; Kconfig makes it depend on Board Manager ADC support.
+#if defined(CONFIG_RODAKOS_BATTERY_ADC) && CONFIG_RODAKOS_BATTERY_ADC
+#define RODAKOS_BATTERY_ADC_LEAF 1
+#else
+#define RODAKOS_BATTERY_ADC_LEAF 0
+#endif
+
+#if RODAKOS_BATTERY_ADC_LEAF
 #include "phone_os/battery_level_model.h"
 
 #include <algorithm>
@@ -9,8 +21,10 @@
 #include <esp_adc/adc_cali.h>
 #include <esp_adc/adc_cali_scheme.h>
 #include <esp_board_manager_includes.h>
+#endif
 
 namespace rodakos {
+#if RODAKOS_BATTERY_ADC_LEAF
 namespace {
 constexpr const char* TAG = "BatteryMonitor";
 constexpr const char* kChargeAdcPeripheral = "adc_battery_charge";
@@ -36,7 +50,6 @@ void SortSamples(int* samples, int count) {
 }  // namespace
 
 BatteryMonitor::~BatteryMonitor() {
-#if defined(CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT) && CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT
 #if ADC_CALI_SCHEME_CURVE_FITTING_SUPPORTED
     if (charge_calibration_handle_ != nullptr) {
         adc_cali_delete_scheme_curve_fitting(
@@ -56,20 +69,12 @@ BatteryMonitor::~BatteryMonitor() {
             static_cast<adc_cali_handle_t>(voltage_calibration_handle_));
     }
 #endif
-#endif
 }
 
 bool BatteryMonitor::ReadAveragedMillivolts(const char* peripheral_name,
                                             void*& calibration_handle,
                                             bool& calibration_attempted,
                                             int& millivolts) {
-#if !(defined(CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT) && CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT)
-    (void)peripheral_name;
-    (void)calibration_handle;
-    (void)calibration_attempted;
-    (void)millivolts;
-    return false;
-#else
     if (peripheral_name == nullptr || !esp_board_manager_check_name(peripheral_name)) {
         return false;
     }
@@ -158,7 +163,6 @@ bool BatteryMonitor::ReadAveragedMillivolts(const char* peripheral_name,
     }
     millivolts = static_cast<int>(sum / count);
     return true;
-#endif
 }
 
 int BatteryMonitor::StabilizeBatteryLevel(float estimated_level) {
@@ -213,5 +217,18 @@ BatterySnapshot BatteryMonitor::Read() {
     }
     return snapshot;
 }
+
+#else
+
+// Without the leaf no calibration handle is ever created, and every read is unverified, so the
+// cloud payload omits battery and charging exactly as a failed ADC read does.
+BatteryMonitor::~BatteryMonitor() = default;
+
+BatterySnapshot BatteryMonitor::Read() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return BatterySnapshot{};
+}
+
+#endif
 
 }  // namespace rodakos

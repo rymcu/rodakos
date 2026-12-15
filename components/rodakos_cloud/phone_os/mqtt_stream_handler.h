@@ -8,7 +8,6 @@
 #include <functional>
 #include <mutex>
 #include <string>
-#include <utility>
 
 struct cJSON;
 
@@ -89,12 +88,12 @@ public:
     MqttStreamHandler(const MqttStreamHandler&) = delete;
     MqttStreamHandler& operator=(const MqttStreamHandler&) = delete;
 
-    // Set before Start(); command and cleanup paths read the bindings without a lock.
-    void SetCameraPeer(MqttCameraStreamPeerBinding peer) { camera_peer_ = peer; }
-    void SetDisplayPeer(MqttDisplayStreamPeerBinding peer) { display_peer_ = peer; }
-    void SetDisplayControlCallback(DisplayControlCallback callback) {
-        display_control_callback_ = std::move(callback);
-    }
+    // Set before Start(); command and cleanup paths read the bindings without a lock. Defined
+    // only when rodakos_cloud is built with stream peers, so a build without them fails to link
+    // a peer injection instead of answering as if no peer had been bound.
+    void SetCameraPeer(MqttCameraStreamPeerBinding peer);
+    void SetDisplayPeer(MqttDisplayStreamPeerBinding peer);
+    void SetDisplayControlCallback(DisplayControlCallback callback);
 
     static Request ParseRequest(const std::string& command, const cJSON* request);
     static void HandlePcStatus(const std::string& payload);
@@ -128,6 +127,14 @@ public:
     bool TakeControlGateTimingLocked(ControlGateTiming& timing);
 
 private:
+    // The rest of an admitted command once its scope is current and its peer is bound. Defined
+    // with the peer setters; Execute() calls it only when rodakos_cloud defines
+    // RODAKOS_CLOUD_STREAM_PEERS for the same recipes, so the class layout never depends on it.
+    bool ExecutePeerCommand(const Request& request, const std::string& command,
+                            const std::string& command_no, const std::string& payload,
+                            const cJSON* json, const MqttCommandContext& context, cJSON* result,
+                            std::string& error_code,
+                            MqttCommandLedger::CompletionScope& completion_scope);
     void RevokeStreamLease(const StreamLeasePtr& lease);
     StreamLeasePtr FindClosedStreamLocked(bool display, const std::string& session_id,
                                           const std::string& start_command_no) const;

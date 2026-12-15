@@ -2,6 +2,7 @@
 
 #include "env_display_app.h"
 #include "phone_os/standard_product_runner.h"
+#include "standard_product_runtime.h"
 
 namespace rodak::env_display {
 
@@ -19,10 +20,13 @@ public:
         static_cast<EnvDisplayUiController*>(ctx)->OnTick(now_us);
     }
 
+    CompactDisplayState display_state() const { return session_.state(); }
+
 private:
+    // Ordered so the static controller packs into 12 B on 32-bit targets.
     EnvDisplayAppState& app_state_;
-    bool display_ready_ = false;
     uint32_t last_rendered_revision_ = 0;
+    CompactDisplaySession session_;
     uint8_t applied_backlight_percent_ = 0;
 };
 

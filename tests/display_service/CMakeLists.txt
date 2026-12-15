@@ -61,3 +61,9 @@ if(NOT RODAK_SERVICE_BASELINE_INCLUDE AND DISPLAY_SERVICE_SOURCE STREQUAL "${_de
         --cxx-flags=${CMAKE_CXX_FLAGS} --link-flags=${CMAKE_EXE_LINKER_FLAGS})
     set_tests_properties(rodakos_display_retirement_negative_controls PROPERTIES TIMEOUT 300)
 endif()
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME rodakos_display_stage_a_gate
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_stage_a_gate.py"
+    --output "${CMAKE_CURRENT_BINARY_DIR}/stage-a-gate")
+set_tests_properties(rodakos_display_stage_a_gate PROPERTIES TIMEOUT 300
+    ENVIRONMENT "RODAKOS_IDF_PATH=${RODAKOS_IDF_PATH}")

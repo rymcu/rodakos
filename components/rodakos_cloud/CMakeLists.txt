@@ -6,6 +6,20 @@ file(READ "${_rodak_board_json}" _rodak_bj_text)
 string(JSON _rodak_chip GET "${_rodak_bj_text}" "chip")
 string(JSON _rodak_console GET "${_rodak_bj_text}" "console")
 
+idf_build_get_property(_rodak_cloud_features RODAKOS_FEATURES_CSV)
+if(NOT _rodak_cloud_features)
+    message(FATAL_ERROR "rodakos_cloud needs the RODAKOS_FEATURES_CSV build property")
+endif()
+string(REPLACE "," ";" _rodak_cloud_features "${_rodak_cloud_features}")
+idf_build_get_property(_rodak_cloud_headless RODAKOS_HEADLESS)
+idf_build_get_property(_rodak_cloud_product_json RODAKOS_PRODUCT_JSON)
+# Mirrors main/CMakeLists.txt: only the non-product, non-headless main.cc wires Inbox, WOL and voice.
+set(_rodak_cloud_full_wiring OFF)
+if(NOT (_rodak_cloud_product_json AND NOT _rodak_cloud_product_json STREQUAL "NOTFOUND")
+        AND NOT _rodak_cloud_headless)
+    set(_rodak_cloud_full_wiring ON)
+endif()
+
 set(_rodak_cloud_requires
     rodakos_core
     rodak_ota_state
@@ -24,45 +38,71 @@ if(NOT IDF_TARGET STREQUAL "esp32" AND NOT _rodak_chip STREQUAL "esp32" AND NOT 
     list(APPEND _rodak_cloud_requires esp_driver_usb_serial_jtag)
 endif()
 
-idf_component_register(
-    SRCS
-        "phone_os/cloud_binding_coordinator.cc"
-        "phone_os/device_cloud_config.cc"
-        "phone_os/device_cloud_http.cc"
-        "phone_os/device_cloud_json.cc"
-        "phone_os/device_cloud_nvs.cc"
-        "phone_os/device_cloud_transactions.cc"
-        "phone_os/device_pairing_protocol.cc"
+# The MQTT parser, routing, ledger, authority, stream lease scope and the volume and light effect
+# protocol stay built in every recipe; device outputs reach them through injected bindings.
+set(_rodak_cloud_srcs
+    "phone_os/cloud_binding_coordinator.cc"
+    "phone_os/device_cloud_config.cc"
+    "phone_os/device_cloud_http.cc"
+    "phone_os/device_cloud_json.cc"
+    "phone_os/device_cloud_nvs.cc"
+    "phone_os/device_cloud_transactions.cc"
+    "phone_os/device_pairing_protocol.cc"
+    "phone_os/lan_onboarding_service.cc"
+    "phone_os/mqtt_command_ledger.cc"
+    "phone_os/mqtt_credential_refresh_policy.cc"
+    "phone_os/mqtt_dispatch_handler.cc"
+    "phone_os/mqtt_light_effect.cc"
+    "phone_os/mqtt_ota_appearance_handler.cc"
+    "phone_os/mqtt_shadow_effects_handler.cc"
+    "phone_os/mqtt_stream_handler.cc"
+    "phone_os/mqtt_volume_effect.cc"
+    "phone_os/ota_direct_ab.cc"
+    "phone_os/ota_update_service.cc"
+    "phone_os/realtime_voice_contract.cc"
+    "phone_os/serial_console_transport.cc"
+    "phone_os/serial_provisioning_binding.cc"
+    "phone_os/serial_provisioning_protocol.cc"
+    "phone_os/serial_provisioning_service.cc"
+    "phone_os/server_trust.cc"
+    "phone_os/server_trust_discovery.cc"
+    "phone_os/server_trust_route.cc"
+    "phone_os/server_trust_transport.cc"
+    "phone_os/trust_setup_protocol.cc"
+    "phone_os/trust_setup_transport.cc"
+    "phone_os/unified_mqtt_service.cc"
+    "phone_os/user_app.cc"
+    "phone_os/user_app_runtime.cc"
+)
+# Leaf services whose only consumers are rodakos_apps, rodakos_voice or the full BigSmart main.cc.
+# Their headers stay public; realtime_voice_contract.cc uses only the transport header's types.
+if(_rodak_cloud_full_wiring OR "apps" IN_LIST _rodak_cloud_features)
+    list(APPEND _rodak_cloud_srcs
         "phone_os/inbox_model.cc"
         "phone_os/inbox_service.cc"
-        "phone_os/lan_onboarding_service.cc"
-        "phone_os/mqtt_command_ledger.cc"
-        "phone_os/mqtt_credential_refresh_policy.cc"
-        "phone_os/mqtt_dispatch_handler.cc"
-        "phone_os/mqtt_light_effect.cc"
-        "phone_os/mqtt_ota_appearance_handler.cc"
-        "phone_os/mqtt_shadow_effects_handler.cc"
-        "phone_os/mqtt_stream_handler.cc"
-        "phone_os/mqtt_volume_effect.cc"
-        "phone_os/ota_direct_ab.cc"
-        "phone_os/ota_update_service.cc"
-        "phone_os/realtime_voice_contract.cc"
-        "phone_os/serial_console_transport.cc"
-        "phone_os/serial_provisioning_binding.cc"
-        "phone_os/serial_provisioning_protocol.cc"
-        "phone_os/serial_provisioning_service.cc"
-        "phone_os/server_trust.cc"
-        "phone_os/server_trust_discovery.cc"
-        "phone_os/server_trust_route.cc"
-        "phone_os/server_trust_transport.cc"
-        "phone_os/trust_setup_protocol.cc"
-        "phone_os/trust_setup_transport.cc"
-        "phone_os/unified_mqtt_service.cc"
-        "phone_os/user_app.cc"
-        "phone_os/user_app_runtime.cc"
-        "phone_os/voice_assistant_transport.cc"
         "phone_os/wake_on_lan_packet.cc"
         "phone_os/wake_on_lan_service.cc"
+    )
+endif()
+if(_rodak_cloud_full_wiring OR "voice" IN_LIST _rodak_cloud_features)
+    list(APPEND _rodak_cloud_srcs "phone_os/voice_assistant_transport.cc")
+endif()
+# Native camera/display peer control. Only the full main.cc binds stream peers; 'rtc' keeps it for
+# any recipe that ships the peers. Without it the stream commands still run their scope, ledger
+# and replay checks and answer *_stream_unavailable, and a peer injection fails to link. The same
+# predicate selects the direct call into the unit, so the handler layout is one for every recipe.
+set(_rodak_cloud_stream_peers OFF)
+if(_rodak_cloud_full_wiring OR "rtc" IN_LIST _rodak_cloud_features)
+    set(_rodak_cloud_stream_peers ON)
+    list(APPEND _rodak_cloud_srcs "phone_os/mqtt_stream_peer_commands.cc")
+endif()
+
+idf_component_register(
+    SRCS ${_rodak_cloud_srcs}
     INCLUDE_DIRS "." "phone_os"
     REQUIRES ${_rodak_cloud_requires}
 )
+
+if(_rodak_cloud_stream_peers)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE RODAKOS_CLOUD_STREAM_PEERS=1)
+endif()

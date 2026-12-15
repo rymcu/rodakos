@@ -1,21 +1,34 @@
 #include "apps/system_info/system_info_app.h"
 
+#include "apps/app_features.h"
+#if RODAKOS_SYSINFO_STORAGE
 #include "apps/sd_probe_slot.h"
+#endif
+#if RODAKOS_SYSINFO_AUDIO
 #include "phone_os/audio_focus_service.h"
 #include "phone_os/audio_output_service.h"
 #include "phone_os/audio_service.h"
+#include "phone_os/music_player_service.h"
+#endif
 #include "phone_os/battery_monitor.h"
 #include "phone_os/button_binding_service.h"
+#if RODAKOS_SYSINFO_CAMERA
 #include "phone_os/camera_service.h"
+#endif
+#if RODAKOS_SYSINFO_MOTION
 #include "phone_os/motion_service.h"
-#include "phone_os/music_player_service.h"
+#endif
 #include "phone_os/phone_app_context.h"
 #include "phone_os/phone_app_registry.h"
 #include "phone_os/phone_navigation.h"
 #include "phone_os/phone_services.h"
+#if RODAKOS_SYSINFO_VOICE
 #include "phone_os/voice_assistant_service.h"
 #include "phone_os/voice_wake_service.h"
+#endif
+#if RODAKOS_SYSINFO_WEB_FILES
 #include "phone_os/web_file_system_service.h"
+#endif
 #include "phone_ui/phone_components.h"
 #include "phone_ui/phone_fonts.h"
 #include "phone_ui/phone_ui.h"
@@ -30,7 +43,6 @@
 #include <esp_flash.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
-#include <esp_psram.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 
@@ -40,6 +52,19 @@
 #include <new>
 #include <string>
 #include <type_traits>
+
+// The esp_psram component builds esp_psram_get_size() only with CONFIG_SPIRAM, so firmware reads
+// the chip size only when the SDK configuration enables PSRAM; a no-PSRAM image reports Flash
+// alone. Host suites keep the full N16R8 specification through their fake.
+#if defined(ESP_PLATFORM)
+#include <sdkconfig.h>
+#endif
+#if !defined(ESP_PLATFORM) || defined(CONFIG_SPIRAM)
+#include <esp_psram.h>
+#define RODAKOS_SYSINFO_PSRAM_SIZE 1
+#else
+#define RODAKOS_SYSINFO_PSRAM_SIZE 0
+#endif
 
 using namespace rodakos_ui;
 
@@ -53,6 +78,8 @@ constexpr lv_coord_t kIdentityHeight = 52;
 constexpr lv_coord_t kResourceRowHeight = 40;
 constexpr lv_coord_t kWiFiRowHeight = 48;
 constexpr lv_coord_t kDetailRowHeight = 28;
+// The SD 卡 row exists only with the storage module; without it there is no card to report.
+constexpr int kResourceRows = RODAKOS_SYSINFO_STORAGE ? 3 : 2;
 // Used share above which a resource bar turns to the warning colour.
 constexpr int kResourceWarnPercent = 85;
 constexpr int kBatteryLowPercent = 20;
@@ -65,14 +92,25 @@ struct ServiceRowSpec {
     // components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart/board_devices.yaml.
     const char* hardware;
 };
+// Only services compiled into this build get a row, so a trimmed page shows no dead entries.
 constexpr ServiceRowSpec kServiceRows[] = {
+#if RODAKOS_SYSINFO_CAMERA
     {SystemInfoApp::Service::kCamera, ICON_CAMERA, "相机", "GC0308 · DVP"},
+#endif
+#if RODAKOS_SYSINFO_AUDIO
     {SystemInfoApp::Service::kAudio, ICON_VOLUME, "音频", "ES8311 扬声器"},
+#endif
+#if RODAKOS_SYSINFO_VOICE
     {SystemInfoApp::Service::kWake, ICON_MICROPHONE, "语音唤醒", nullptr},
     {SystemInfoApp::Service::kAssistant, ICON_ASSISTANT, "语音助手", "实时语音"},
+#endif
+#if RODAKOS_SYSINFO_MOTION
     {SystemInfoApp::Service::kMotion, ICON_COMPASS, "运动传感器", nullptr},
+#endif
     {SystemInfoApp::Service::kButtons, ICON_KEY, "按键", "板载按键"},
+#if RODAKOS_SYSINFO_WEB_FILES
     {SystemInfoApp::Service::kWebFiles, ICON_FOLDER, "网页传文件", "局域网 HTTP"},
+#endif
 };
 constexpr ServiceRowSpec kDeveloperRow = {SystemInfoApp::Service::kDeveloper, ICON_CHIP, "开发信息",
                                           "运行时与总线"};
@@ -170,6 +208,7 @@ const char* AppName(PhoneAppContext* context, const std::string& id) {
     return app != nullptr ? app->title.c_str() : id.c_str();
 }
 
+#if RODAKOS_SYSINFO_STORAGE
 struct StorageProbe {
     struct Request {
         bool allow_mount = false;
@@ -197,7 +236,9 @@ struct StorageProbe {
 using StorageProbeSlot = rodakos_apps::SdProbeSlot<StorageProbe>;
 static_assert(std::is_trivially_destructible_v<StorageProbeSlot>);
 constinit RODAKOS_SD_PROBE_SLOT_ATTR StorageProbeSlot g_storage_probe{};
+#endif
 
+#if RODAKOS_SYSINFO_AUDIO
 const char* FocusGainText(rodakos::AudioFocusGain gain) {
     switch (gain) {
         case rodakos::AudioFocusGain::kDuck: return "duck";
@@ -206,6 +247,7 @@ const char* FocusGainText(rodakos::AudioFocusGain gain) {
         default: return "pause";
     }
 }
+#endif
 
 }  // namespace
 
@@ -213,9 +255,11 @@ bool SystemInfoApp::OnCreate(PhoneAppContext& context) {
     BindServices(context);
     PhoneUiLock lock(*ui_);
     if (!lock.locked()) return false;
+#if RODAKOS_SYSINFO_STORAGE
     // Before drawing; the card may take a while to mount and report free space.
     storage_mount_wanted_ = true;
     RequestStorageProbe(true);
+#endif
     CreateUi();
     Refresh();
     refresh_timer_ = lv_timer_create(RefreshTimerCallback, kRefreshMs, this);
@@ -226,10 +270,12 @@ bool SystemInfoApp::OnCreate(PhoneAppContext& context) {
 void SystemInfoApp::OnDestroy() {
     if (ui_ != nullptr) {
         PhoneUiLock lock(*ui_);
+#if RODAKOS_SYSINFO_STORAGE
         // A request exists only after BindServices set |ui_|. The reaper delivers under the same
         // lock, so it is not inside OnStorageProbed for this instance now, and never will be again.
         g_storage_probe.Cancel(storage_probe_generation_);
         storage_probe_generation_ = 0;
+#endif
         if (lock.locked()) DestroyUi();
     }
     storage_mount_wanted_ = false;
@@ -276,18 +322,30 @@ void SystemInfoApp::BindServices(PhoneAppContext& context) {
     context_ = &context;
     ui_ = &context.ui();
     auto& services = context.services();
+#if RODAKOS_SYSINFO_STORAGE
     file_service_ = services.file_service();
+#endif
+    battery_ = services.battery();
+    button_service_ = services.buttons();
+#if RODAKOS_SYSINFO_AUDIO
     audio_focus_service_ = services.audio_focus();
     audio_output_service_ = services.audio_output();
     audio_service_ = services.audio();
-    battery_ = services.battery();
-    button_service_ = services.buttons();
-    camera_service_ = services.camera();
-    motion_service_ = services.motion();
     music_player_service_ = services.music_player();
+#endif
+#if RODAKOS_SYSINFO_CAMERA
+    camera_service_ = services.camera();
+#endif
+#if RODAKOS_SYSINFO_MOTION
+    motion_service_ = services.motion();
+#endif
+#if RODAKOS_SYSINFO_VOICE
     voice_assistant_service_ = services.voice_assistant();
     voice_wake_service_ = services.voice_wake();
+#endif
+#if RODAKOS_SYSINFO_WEB_FILES
     web_files_service_ = services.web_files();
+#endif
 }
 
 void SystemInfoApp::DestroyUi() {
@@ -375,7 +433,7 @@ void SystemInfoApp::CreateMainList() {
 
     // ===== 资源 =====
     CreateGroupCaption(body_, "资源", y);
-    auto* resources = CreateGroupList(body_, kGridX, y, kGridWidth, kResourceRowHeight * 3);
+    auto* resources = CreateGroupList(body_, kGridX, y, kGridWidth, kResourceRowHeight * kResourceRows);
     const struct {
         const char* icon;
         const char* title;
@@ -383,7 +441,9 @@ void SystemInfoApp::CreateMainList() {
     } resource_rows[] = {
         {ICON_CHIP, "内存", &sram_},
         {ICON_CHIP, "PSRAM", &psram_},
+#if RODAKOS_SYSINFO_STORAGE
         {ICON_STORAGE, "SD 卡", &storage_},
+#endif
     };
     int index = 0;
     for (const auto& spec : resource_rows) {
@@ -402,7 +462,7 @@ void SystemInfoApp::CreateMainList() {
         lv_obj_set_style_bg_color(spec.out->bar, rodakos_theme_bg_tertiary(), LV_PART_MAIN);
         lv_obj_set_style_bg_color(spec.out->bar, rodakos_theme_primary(), LV_PART_INDICATOR);
     }
-    y += kResourceRowHeight * 3 + kGroupGap;
+    y += kResourceRowHeight * kResourceRows + kGroupGap;
 
     // ===== 网络与电源 =====
     CreateGroupCaption(body_, "网络与电源", y);
@@ -482,7 +542,11 @@ void SystemInfoApp::CreateMainList() {
     add_fact(3, "芯片", text);
     // Chip specification. The 资源 group shows only the heap: with SPIRAM_FETCH_INSTRUCTIONS
     // the firmware code is copied into PSRAM at boot, so the PSRAM heap is smaller than the chip.
+#if RODAKOS_SYSINFO_PSRAM_SIZE
     const size_t psram_size = esp_psram_get_size();
+#else
+    const size_t psram_size = 0;
+#endif
     if (psram_size > 0) {
         std::snprintf(text, sizeof(text), "%u MB Flash · %u MB PSRAM",
                       static_cast<unsigned>(flash_size / (1024U * 1024U)),
@@ -527,7 +591,7 @@ void SystemInfoApp::RefreshResources() {
          heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     show(psram_, heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
          heap_caps_get_total_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-
+#if RODAKOS_SYSINFO_STORAGE
     // Free space changes slowly; refresh it every 10 s instead of on every 2 s tick.
     if (esp_timer_get_time() / 1000 - storage_updated_ms_ > 10000) RequestStorageProbe(false);
     const bool checked = storage_checked_;
@@ -540,6 +604,7 @@ void SystemInfoApp::RefreshResources() {
     lv_label_set_text(storage_.value, mounted ? "无法读取" : checked ? "未插入" : "正在读取…");
     lv_obj_set_style_text_color(storage_.value, rodakos_theme_text_tertiary(), 0);
     lv_bar_set_value(storage_.bar, 0, LV_ANIM_OFF);
+#endif
 }
 
 void SystemInfoApp::RefreshNetworkPower() {
@@ -592,13 +657,18 @@ void SystemInfoApp::RefreshNetworkPower() {
 SystemInfoApp::Status SystemInfoApp::ServiceStatus(Service service) {
     switch (service) {
         case Service::kCamera: {
+#if RODAKOS_SYSINFO_CAMERA
             if (camera_service_ == nullptr) return {"不可用", Tone::kOff};
             const auto state = camera_service_->GetState();
             if (!state.last_error.empty()) return {"出错", Tone::kError};
             if (state.preview_running) return {"使用中", Tone::kActive};
             return {"空闲", Tone::kIdle};
+#else
+            return {"不可用", Tone::kOff};
+#endif
         }
         case Service::kAudio: {
+#if RODAKOS_SYSINFO_AUDIO
             if (audio_service_ == nullptr) return {"不可用", Tone::kOff};
             switch (audio_service_->GetState().status) {
                 case rodakos::AudioPlaybackStatus::kPlaying: return {"播放中", Tone::kActive};
@@ -607,8 +677,12 @@ SystemInfoApp::Status SystemInfoApp::ServiceStatus(Service service) {
                 case rodakos::AudioPlaybackStatus::kError: return {"出错", Tone::kError};
                 default: return {"空闲", Tone::kIdle};
             }
+#else
+            return {"不可用", Tone::kOff};
+#endif
         }
         case Service::kWake: {
+#if RODAKOS_SYSINFO_VOICE
             if (voice_wake_service_ == nullptr) return {"不可用", Tone::kOff};
             const auto state = voice_wake_service_->GetState();
             switch (state.status) {
@@ -620,8 +694,12 @@ SystemInfoApp::Status SystemInfoApp::ServiceStatus(Service service) {
                 default:
                     return state.enabled ? Status{"已暂停", Tone::kIdle} : Status{"已关闭", Tone::kOff};
             }
+#else
+            return {"不可用", Tone::kOff};
+#endif
         }
         case Service::kAssistant: {
+#if RODAKOS_SYSINFO_VOICE
             if (voice_assistant_service_ == nullptr) return {"不可用", Tone::kOff};
             switch (voice_assistant_service_->GetState().phase) {
                 case rodakos::VoiceAssistantPhase::kConnecting: return {"连接中", Tone::kActive};
@@ -630,13 +708,20 @@ SystemInfoApp::Status SystemInfoApp::ServiceStatus(Service service) {
                 case rodakos::VoiceAssistantPhase::kError: return {"出错", Tone::kError};
                 default: return {"空闲", Tone::kIdle};
             }
+#else
+            return {"不可用", Tone::kOff};
+#endif
         }
         case Service::kMotion: {
+#if RODAKOS_SYSINFO_MOTION
             if (motion_service_ == nullptr) return {"不可用", Tone::kOff};
             const auto state = motion_service_->GetState();
             if (!state.last_error.empty()) return {"出错", Tone::kError};
             if (!state.backend_configured) return {"未配置", Tone::kOff};
             return state.active ? Status{"使用中", Tone::kActive} : Status{"空闲", Tone::kIdle};
+#else
+            return {"不可用", Tone::kOff};
+#endif
         }
         case Service::kButtons: {
             if (button_service_ == nullptr || button_service_->ListButtons().empty()) {
@@ -645,10 +730,14 @@ SystemInfoApp::Status SystemInfoApp::ServiceStatus(Service service) {
             return {nullptr, Tone::kActive};  // Text is the button count; see RefreshServices.
         }
         case Service::kWebFiles: {
+#if RODAKOS_SYSINFO_WEB_FILES
             if (web_files_service_ == nullptr) return {"不可用", Tone::kOff};
             const auto state = web_files_service_->GetState();
             if (!state.running) return {"已关闭", Tone::kOff};
             return state.busy ? Status{"上传中", Tone::kActive} : Status{"运行中", Tone::kActive};
+#else
+            return {"不可用", Tone::kOff};
+#endif
         }
         case Service::kDeveloper:
         case Service::kCount:
@@ -778,6 +867,7 @@ void SystemInfoApp::RefreshDetail() {
 
     switch (detail_service_) {
         case Service::kCamera: {
+#if RODAKOS_SYSINFO_CAMERA
             const auto state = camera_service_ != nullptr ? camera_service_->GetState() : rodakos::CameraState{};
             status_text += state.preview_running ? "，正在预览" : "";
             if (state.width > 0) std::snprintf(a, sizeof(a), "%d × %d", state.width, state.height);
@@ -790,9 +880,11 @@ void SystemInfoApp::RefreshDetail() {
             std::snprintf(a, sizeof(a), "available=%d preview=%d frames=%u", state.available ? 1 : 0,
                           state.preview_running ? 1 : 0, static_cast<unsigned>(state.frame_count));
             raw = a;
+#endif
             break;
         }
         case Service::kAudio: {
+#if RODAKOS_SYSINFO_AUDIO
             const auto state = audio_service_ != nullptr ? audio_service_->GetState() : rodakos::AudioPlaybackState{};
             const auto focus = audio_focus_service_ != nullptr ? audio_focus_service_->GetState()
                                                                : rodakos::AudioFocusState{};
@@ -812,9 +904,11 @@ void SystemInfoApp::RefreshDetail() {
             std::snprintf(a, sizeof(a), "out=%s focus=%s:%s vol=%d", out_open ? "open" : "closed",
                           focus.active ? focus.owner.c_str() : "none", FocusGainText(focus.gain), state.volume);
             raw = a;
+#endif
             break;
         }
         case Service::kWake: {
+#if RODAKOS_SYSINFO_VOICE
             const auto state = voice_wake_service_ != nullptr ? voice_wake_service_->GetState()
                                                               : rodakos::VoiceWakeState{};
             const auto assistant = voice_assistant_service_ != nullptr ? voice_assistant_service_->GetState()
@@ -830,9 +924,11 @@ void SystemInfoApp::RefreshDetail() {
             SetDetailRow(3, "最近错误", failed ? state.message.c_str() : "无", failed);
             raw = "enabled=" + std::string(state.enabled ? "1" : "0") +
                   " listening=" + (state.listening ? "1" : "0") + " msg=" + state.message;
+#endif
             break;
         }
         case Service::kAssistant: {
+#if RODAKOS_SYSINFO_VOICE
             const auto state = voice_assistant_service_ != nullptr ? voice_assistant_service_->GetState()
                                                                    : rodakos::VoiceAssistantState{};
             const char* trigger = state.trigger == rodakos::VoiceAssistantTrigger::kWakeWord ? "唤醒词"
@@ -844,9 +940,11 @@ void SystemInfoApp::RefreshDetail() {
             SetDetailRow(3, "最近错误", failed ? state.message.c_str() : "无", failed);
             raw = "transport=" + std::string(state.transport_active ? "1" : "0") +
                   " recorder=" + (state.recorder_active ? "1" : "0") + " msg=" + state.message;
+#endif
             break;
         }
         case Service::kMotion: {
+#if RODAKOS_SYSINFO_MOTION
             const auto state = motion_service_ != nullptr ? motion_service_->GetState()
                                                           : rodakos::MotionServiceState{};
             if (!state.sensor_name.empty()) lv_label_set_text(detail_heading_, state.sensor_name.c_str());
@@ -859,6 +957,7 @@ void SystemInfoApp::RefreshDetail() {
             std::snprintf(a, sizeof(a), "active=%d clients=%u", state.active ? 1 : 0,
                           static_cast<unsigned>(state.active_clients));
             raw = a;
+#endif
             break;
         }
         case Service::kButtons: {
@@ -884,6 +983,7 @@ void SystemInfoApp::RefreshDetail() {
             break;
         }
         case Service::kWebFiles: {
+#if RODAKOS_SYSINFO_WEB_FILES
             const auto state = web_files_service_ != nullptr ? web_files_service_->GetState()
                                                              : rodakos::WebFileSystemServiceState{};
             SetDetailRow(0, "地址", state.running ? state.url.c_str() : "—");
@@ -894,6 +994,7 @@ void SystemInfoApp::RefreshDetail() {
             SetDetailRow(3, "状态信息", state.message.c_str());
             std::snprintf(a, sizeof(a), "running=%d busy=%d", state.running ? 1 : 0, state.busy ? 1 : 0);
             raw = a;
+#endif
             break;
         }
         case Service::kDeveloper: {
@@ -925,6 +1026,8 @@ void SystemInfoApp::RefreshDetail() {
     lv_label_set_text(detail_raw_, raw.c_str());
 }
 
+#if RODAKOS_SYSINFO_STORAGE
+// Without storage neither exists, so a trimmed build links no card worker, slot or gate.
 void SystemInfoApp::RequestStorageProbe(bool allow_mount) {
     if (file_service_ == nullptr) {
         storage_checked_ = true;
@@ -949,6 +1052,7 @@ void SystemInfoApp::OnStorageProbed(uint32_t generation, bool mounted,
     storage_updated_ms_ = esp_timer_get_time() / 1000;
     if (body_ != nullptr) RefreshResources();
 }
+#endif
 
 bool SystemInfoApp::OnBackRequested() {
     NavigateBack();

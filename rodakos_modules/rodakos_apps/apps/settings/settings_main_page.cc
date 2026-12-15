@@ -7,8 +7,12 @@
 #include "phone_os/phone_navigation.h"
 #include "phone_os/phone_services.h"
 #include "phone_os/time_service.h"
+#if RODAKOS_SETTINGS_VOICE_LIGHT
 #include "phone_os/voice_status_light_service.h"
+#endif
+#if RODAKOS_SETTINGS_WEB_FILES
 #include "phone_os/web_file_system_service.h"
+#endif
 #include "phone_ui/phone_fonts.h"
 #include "phone_ui/phone_ui.h"
 #include "rodakos_adapters/backlight_adapter.h"
@@ -30,6 +34,9 @@ namespace {
 using namespace rodakos_settings;
 
 constexpr lv_coord_t kValueWidth = 128;
+// Rows the 显示 and 文件传输 groups get in this build; a trimmed page has no dead rows.
+constexpr int kDisplayRows = 1 + (RODAKOS_SETTINGS_THEMES ? 1 : 0);
+constexpr int kFileRows = (RODAKOS_SETTINGS_WEB_FILES ? 1 : 0) + (RODAKOS_SETTINGS_USB_DISK ? 1 : 0);
 
 lv_obj_t* CreateGroup(lv_obj_t* parent, const char* label, lv_coord_t& y, int rows) {
     if (label != nullptr) CreateGroupCaption(parent, label, y);
@@ -172,7 +179,7 @@ void SettingsApp::CreateMainPage() {
     }, LV_EVENT_CLICKED, this);
 
     // ===== 显示 =====
-    auto* display = CreateGroup(main_body_, "显示", y, 2);
+    auto* display = CreateGroup(main_body_, "显示", y, kDisplayRows);
     auto* brightness_row = CreateRow(display, 0, ICON_BRIGHTNESS, nullptr, false, nullptr);
     brightness_label_ = CreateSettingLabel(brightness_row, "", true);
     lv_obj_set_width(brightness_label_, 40);
@@ -230,16 +237,22 @@ void SettingsApp::CreateMainPage() {
         }
     }, 500, this);
 
+#if RODAKOS_SETTINGS_THEMES
     auto* theme_row = CreateRow(display, 1, ICON_PALETTE, "主题", true, nullptr);
     lv_obj_add_event_cb(theme_row, [](lv_event_t* e) {
         auto* self = static_cast<SettingsApp*>(lv_event_get_user_data(e));
         RememberScroll(self->main_body_);
         lv_async_call(DeferOpenThemes, self->context_);
     }, LV_EVENT_CLICKED, this);
+#endif
 
     // ===== 设备 =====
+#if RODAKOS_SETTINGS_VOICE_LIGHT
     auto* status_light = context_->services().voice_status_light();
     auto* device = CreateGroup(main_body_, "设备", y, status_light != nullptr ? 5 : 3);
+#else
+    auto* device = CreateGroup(main_body_, "设备", y, 3);
+#endif
     auto* datetime_row = CreateRow(device, 0, ICON_CLOCK, "日期与时间", true, &home_time_zone_value_);
     lv_obj_add_event_cb(datetime_row, [](lv_event_t* e) {
         static_cast<SettingsApp*>(lv_event_get_user_data(e))->ShowPage(SettingsPage::kDateTime);
@@ -252,21 +265,30 @@ void SettingsApp::CreateMainPage() {
     lv_obj_add_event_cb(shell_row, [](lv_event_t* e) {
         static_cast<SettingsApp*>(lv_event_get_user_data(e))->ShowPage(SettingsPage::kSystemShell);
     }, LV_EVENT_CLICKED, this);
+#if RODAKOS_SETTINGS_VOICE_LIGHT
     if (status_light != nullptr) CreateVoiceStatusLightRows(device, *status_light);
+#endif
 
+#if RODAKOS_SETTINGS_WEB_FILES || RODAKOS_SETTINGS_USB_DISK
     // ===== 文件传输 =====
-    auto* files = CreateGroup(main_body_, "文件传输", y, 2);
-    auto* web_row = CreateRow(files, 0, ICON_FOLDER, "网页传文件", true, &home_web_files_value_);
+    auto* files = CreateGroup(main_body_, "文件传输", y, kFileRows);
+    [[maybe_unused]] int file_row = 0;
+#endif
+#if RODAKOS_SETTINGS_WEB_FILES
+    auto* web_row = CreateRow(files, file_row++, ICON_FOLDER, "网页传文件", true, &home_web_files_value_);
     lv_obj_add_event_cb(web_row, [](lv_event_t* e) {
         static_cast<SettingsApp*>(lv_event_get_user_data(e))->ShowPage(SettingsPage::kWebFiles);
     }, LV_EVENT_CLICKED, this);
+#endif
+#if RODAKOS_SETTINGS_USB_DISK
     lv_obj_t* usb_value = nullptr;
-    auto* usb_row = CreateRow(files, 1, ICON_STORAGE, "USB 磁盘模式", true, &usb_value);
+    auto* usb_row = CreateRow(files, file_row++, ICON_STORAGE, "USB 磁盘模式", true, &usb_value);
     // A note about what entering does, not a fault: keep it in the normal value colour.
     lv_label_set_text(usb_value, "需重启");
     lv_obj_add_event_cb(usb_row, [](lv_event_t* e) {
         static_cast<SettingsApp*>(lv_event_get_user_data(e))->ShowUsbDiskDialog();
     }, LV_EVENT_CLICKED, this);
+#endif
 
     // ===== 关于本机 =====
     y += kGroupGap;
@@ -305,11 +327,13 @@ void SettingsApp::UpdateMainPageStatus() {
         lv_obj_set_style_text_color(home_wifi_value_,
                                     connected ? rodakos_theme_text_secondary() : rodakos_theme_warning(), 0);
     }
+#if RODAKOS_SETTINGS_WEB_FILES
     if (home_web_files_value_ != nullptr) {
         auto* web_files = context_->services().web_files();
         lv_label_set_text(home_web_files_value_,
                           web_files != nullptr && web_files->IsRunning() ? "运行中" : "已关闭");
     }
+#endif
     if (home_time_zone_value_ != nullptr) {
         lv_label_set_text(home_time_zone_value_, home_time_zone_label_.c_str());
     }
@@ -368,6 +392,7 @@ void SettingsApp::PaintCloudSummary() {
     lv_obj_set_style_text_color(home_cloud_value_, color, 0);
 }
 
+#if RODAKOS_SETTINGS_VOICE_LIGHT
 void SettingsApp::CreateVoiceStatusLightRows(lv_obj_t* list,
                                              rodakos::VoiceStatusLightService& light) {
     const auto current = light.settings();
@@ -429,3 +454,4 @@ void SettingsApp::CreateVoiceStatusLightRows(lv_obj_t* list,
         if (!light->SetSettings(next)) self->ui_->ShowToastUnlocked("保存失败");
     }, LV_EVENT_RELEASED, this);
 }
+#endif

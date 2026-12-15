@@ -18,7 +18,7 @@ jobs:
     name: ESP-IDF 6.0.2 development package
     runs-on: ubuntu-24.04
     container: espressif/idf:v6.0.2
-    timeout-minutes: 75
+    timeout-minutes: 120
     env:
       IDF_CCACHE_ENABLE: '1'
       CCACHE_DIR: /root/.cache/rodakos-firmware-ccache
@@ -64,6 +64,7 @@ jobs:
             firmware-ci-results/*.log
             firmware-ci-results/*.json
             firmware-ci-results/*.txt
+            firmware-ci-results/*.diff
             firmware-ci-results/generated-board/
             firmware-ci-results/camera-generated/
             firmware-ci-results/development-baseline/
