@@ -17,24 +17,24 @@ const board = shallowRef(nodes[0]!.value)
 const node = computed(() => nodes.find(item => item.value === board.value)!)
 const profiles = computed(() => [
   {
-    id: 'headless', icon: 'i-lucide-cpu', hardware: node.value.label + ' · 4 MiB · Direct A/B',
-    features: 'iot_kit', bytes: node.value.bytes, capacity: 1900544,
+    id: 'headless', icon: 'i-lucide-cpu', hardware: node.value.label + ' · 4 MB',
+    bytes: node.value.bytes, capacity: 1900544,
     args: board.value === 'esp32s3_devkitc_psram_node'
       ? `-Product ${board.value}` : `-Board ${board.value} -Isolated`
   },
   {
-    id: 'oled', icon: 'i-lucide-monitor', hardware: 'ESP32 · 4 MiB · Direct A/B',
-    features: 'iot_kit', bytes: 1370176, capacity: 1900544,
+    id: 'oled', icon: 'i-lucide-monitor', hardware: 'ESP32 · 4 MB',
+    bytes: 1370176, capacity: 1900544,
     args: '-Product esp32_oled_button_node'
   },
   {
-    id: 'display', icon: 'i-lucide-thermometer', hardware: 'ESP32-S3 · 4 MiB · Direct A/B',
-    features: 'iot_kit + ui', bytes: 1744800, capacity: 1900544,
+    id: 'display', icon: 'i-lucide-thermometer', hardware: 'ESP32-S3 · 4 MB',
+    bytes: 1744800, capacity: 1900544,
     args: '-Product env_display_node'
   },
   {
-    id: 'bigsmart', icon: 'i-lucide-smartphone', hardware: 'ESP32-S3 · 16 MiB · SD + Recovery',
-    features: 'ui + apps + voice + …', bytes: 7630992, capacity: 13959168,
+    id: 'bigsmart', icon: 'i-lucide-smartphone', hardware: 'ESP32-S3 · 16 MB',
+    bytes: 7630992, capacity: 13959168,
     args: '-Board rymcu_bigsmart'
   }
 ] as const)
@@ -52,12 +52,14 @@ function revealCommand() {
   requestAnimationFrame(() => commandPanel.value?.scrollIntoView({ block: 'nearest' }))
 }
 
-const format = (bytes: number) => bytes.toLocaleString('en-US') + ' B'
+const megabytes = (bytes: number) => (bytes / 1024 ** 2).toFixed(2) + ' MB'
+const remaining = (bytes: number) => bytes >= 1024 ** 2 ? megabytes(bytes) : Math.floor(bytes / 1024) + ' KB'
 </script>
 
 <template>
   <UPageSection
     id="highlights"
+    class="border-t border-muted"
     :headline="labels.headline"
     :title="labels.title"
     :description="labels.description"
@@ -96,15 +98,12 @@ const format = (bytes: number) => bytes.toLocaleString('en-US') + ' B'
           <span class="my-4 grow text-sm leading-relaxed text-toned">
             {{ labels.profiles[profile.id].description }}
           </span>
-          <code class="text-sm text-primary">{{ profile.features }}</code>
-          <span class="mt-5 flex w-full flex-wrap justify-between gap-1 text-xs text-muted">
-            <span>{{ labels.used }} <b class="font-mono text-highlighted">{{ format(profile.bytes) }}</b></span>
-            <span class="font-mono">{{ (100 * profile.bytes / profile.capacity).toFixed(1) }}%</span>
+          <span class="mt-2 text-sm tabular-nums text-toned">
+            {{ labels.used }} {{ megabytes(profile.bytes) }} · {{ labels.free }} {{ remaining(profile.capacity - profile.bytes) }}
           </span>
           <span class="my-2 h-1.5 w-full overflow-hidden rounded-full bg-accented" aria-hidden="true">
             <span class="block h-full rounded-full bg-primary" :style="{ width: `${100 * profile.bytes / profile.capacity}%` }" />
           </span>
-          <span class="text-xs text-muted">{{ labels.free }} {{ format(profile.capacity - profile.bytes) }}</span>
         </label>
       </fieldset>
 
@@ -133,10 +132,6 @@ const format = (bytes: number) => bytes.toLocaleString('en-US') + ' B'
         <p class="mt-3 text-xs leading-relaxed text-muted">{{ selected === 'bigsmart' ? labels.bigsmartWarning : labels.warning }}</p>
       </div>
 
-      <div class="grid gap-3 text-sm leading-relaxed text-muted md:grid-cols-2 md:gap-8">
-        <p><strong class="mr-2 text-primary">Stage A</strong>{{ labels.stageA }}</p>
-        <p><strong class="mr-2 text-primary">Stage B</strong>{{ labels.stageB }}</p>
-      </div>
       <div class="flex flex-wrap items-center justify-between gap-3">
         <UButton :to="SITE_LINKS.docsTrimming" :label="labels.guide" trailing-icon="i-lucide-arrow-right" />
         <UButton

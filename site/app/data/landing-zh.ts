@@ -3,17 +3,16 @@ import type { LandingCopy } from '~/types/landing'
 
 export const LANDING_COPY_ZH: LandingCopy = {
   meta: {
-    title: 'RodakOS — 可按需裁剪的 ESP32 开源固件',
-    description:
-      '用同一套源码构建 ESP32、ESP32-C3 和 ESP32-S3 固件。从 4 MiB 无屏传感器、温湿度小屏到带语音和相机的 BigSmart，按设备选择功能，比较镜像大小，复制构建命令。'
+    title: 'RodakOS — 让 ESP32 用起来像手机',
+    description: '开源 ESP32 系统。滑动桌面、控制中心、语音助手和 16 款应用，刷进 BigSmart 开机就能用。'
   },
   nav: {
     links: [
-      { label: '功能裁剪', to: '/#highlights', hash: '#highlights' },
       { label: '应用', to: '/#apps-shell', hash: '#apps-shell' },
       { label: '语音', to: '/#voice', hash: '#voice' },
+      { label: '更多开发板', to: '/#highlights', hash: '#highlights' },
       { label: '硬件', to: '/#hardware', hash: '#hardware' },
-      { label: '构建', to: '/#build-flash', hash: '#build-flash' }
+      { label: '上手', to: '/#build-flash', hash: '#build-flash' }
     ],
     docsLabel: '开发文档',
     protocolsLabel: '协议实验室',
@@ -22,14 +21,14 @@ export const LANDING_COPY_ZH: LandingCopy = {
     localeToggleLabel: 'EN'
   },
   hero: {
-    badge: 'ESP32 · ESP32-C3 · ESP32-S3',
-    titleLine1: '一套 ESP32 固件',
-    titleLine2: '按设备裁剪功能',
-    description: '用 RodakOS 做一个无屏节点，给温湿度计加一块小屏，或在 BigSmart 上运行触控桌面、语音助手和相机。选好板卡，只编译需要的模块。',
-    primaryCta: '对比固件配置',
-    secondaryCta: '查看源码',
+    badge: '固件开源 · ESP32-S3 · BigSmart',
+    titleLine1: '给 ESP32',
+    titleLine2: '装一个像手机的系统',
+    description: '滑动桌面、下拉控制中心、语音助手、16 款应用。刷进 BigSmart，开机就能用。',
+    primaryCta: '看看内置应用',
+    secondaryCta: 'GitHub',
     docsCta: '快速上手',
-    hint: '开源固件 · ESP-IDF 6.0.2 · 4 款开发板 · 3 个示例产品',
+    hint: '也支持 ESP32 / C3 / S3 核心板',
     previewTabs: [
       {
         id: 'home',
@@ -37,7 +36,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
         icon: 'i-lucide-layout-grid',
         title: 'BigSmart 触控桌面',
         alt: 'RodakOS 模拟的 320×240 Home 桌面，展示 Ionicons 分类渐变圆角图标、顶部状态栏与多页指示器。',
-        caption: '左右滑动翻页，点图标打开应用。按 BOOT 返回桌面。',
+        caption: '左右滑翻页，长按整理图标。',
         darkSrc: 'screenshots/home-dark.webp',
         lightSrc: 'screenshots/home-light.webp',
         supportsFirmwareThemes: true
@@ -48,7 +47,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
         icon: 'i-lucide-captions',
         title: '语音字幕',
         alt: 'RodakOS 模拟的 Home 桌面与 Shell 顶部层磨砂质感语音字幕浮层。',
-        caption: '回复播放时，屏幕底部会显示字幕。共享屏幕时字幕自动隐藏。',
+        caption: '助手说话时，底部同步显示字幕。',
         darkSrc: 'screenshots/voice-caption-dark.webp',
         lightSrc: 'screenshots/voice-caption-light.webp'
       },
@@ -58,7 +57,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
         icon: 'i-lucide-calendar-days',
         title: '离线日历',
         alt: 'RodakOS 模拟的 320×240 月历界面，每个日期格内排布公历与 12px 农历/节气小字。',
-        caption: '左右滑动切换月份，点日期查看农历、节气和节日。',
+        caption: '农历、节气、节日，离线可查。',
         darkSrc: 'screenshots/calendar-dark.webp',
         lightSrc: 'screenshots/calendar-light.webp'
       },
@@ -68,7 +67,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
         icon: 'i-lucide-compass',
         title: '气泡水平仪',
         alt: 'RodakOS 模拟的 Gyro 水平仪界面，左侧为 154×154 圆形气泡画布，右侧显示滚转、俯仰、偏航角度以及归零和定格按钮。',
-        caption: '放平设备后点“归零”，再测量相对倾角。点“定格”保留读数。',
+        caption: '放平后归零，就能测倾角。',
         darkSrc: 'screenshots/gyro-dark.webp',
         lightSrc: 'screenshots/gyro-light.webp'
       },
@@ -78,7 +77,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
         icon: 'i-lucide-lightbulb',
         title: '板载灯光',
         alt: 'RodakOS 模拟的 Smart 智能灯控总览界面，显示多盏灯光卡片、亮度与开关状态。',
-        caption: '拖动滑块调亮度。关灯时也能预选下次亮灯的颜色。',
+        caption: '滑动调亮度，点选换颜色。',
         darkSrc: 'screenshots/smart-dark.webp',
         lightSrc: 'screenshots/smart-light.webp'
       },
@@ -88,14 +87,14 @@ export const LANDING_COPY_ZH: LandingCopy = {
         icon: 'i-lucide-palette',
         title: '主题和壁纸',
         alt: 'RodakOS 模拟的 Themes 外观设置界面，展示主题配色、外观包状态与物理确认发布者信任入口。',
-        caption: '试试四套内置配色。安装外观包前，需在设备上确认发布者。',
+        caption: '四套配色，一键切换。',
         darkSrc: 'screenshots/themes-dark.webp',
         lightSrc: 'screenshots/themes-light.webp'
       }
     ],
     showcase: {
       realRenderBadge: '交互演示',
-      demoDataNote: '这是 BigSmart 的网页模拟。可以试用触摸和按键，读数为示例数据。',
+      demoDataNote: '点屏幕试试，顶部下滑打开控制中心。',
       themeLabel: '配色',
       themeNames: {
         dark: '深色',
@@ -114,58 +113,56 @@ export const LANDING_COPY_ZH: LandingCopy = {
     }
   },
   highlights: {
-    headline: '编译时裁剪',
-    title: '从无屏传感器到触控终端',
-    description: '同样是显示温湿度，单色 OLED 可以用 1 KiB 缓冲区直接绘制，ST7789 彩屏则用 LVGL 排版。选择配置，比较固件大小和升级空间。',
+    headline: '更多开发板',
+    title: '核心板也能装',
+    description: '同一套系统可以按板子精简。没有屏幕就做传感器，加一块小屏就做显示器。',
     profiles: {
       headless: {
-        title: '无屏传感器',
-        description: '用 AHT20 或 SHT3x 采集温湿度，通过 MQTT 上报。固件省去 LVGL、语音识别、相机和 WebRTC。'
+        title: '联网温湿度计',
+        description: '接上传感器，数据自动上传。'
       },
       oled: {
-        title: 'OLED 按键节点',
-        description: '用 1 KiB 缓冲区驱动 128×64 的 SSD1306 单色屏，无需 LVGL。按键翻页、切换温度单位或清零计数。'
+        title: 'OLED 小屏',
+        description: '黑白小屏显示读数，按键翻页。'
       },
       display: {
-        title: '温湿度彩屏',
-        description: '在 240×240 的 ST7789 上显示温湿度和联网状态。保留 LVGL，去掉桌面、主题包、运动传感器和中文字库，无需 PSRAM。'
+        title: '彩屏温湿度计',
+        description: '240×240 彩屏显示温湿度和网络状态。'
       },
       bigsmart: {
-        title: 'BigSmart 触控终端',
-        description: '320×240 触控桌面内置 16 款应用，支持本地唤醒、拍照和远程投屏。升级包暂存到 SD 卡，主程序独享一个大分区。'
+        title: 'BigSmart',
+        description: '完整的手机式系统。'
       }
     },
     board: '选择无屏开发板或产品',
-    used: '主程序',
-    free: '单个应用分区剩余',
-    stageA: '在 board.json 或 product.json 的 features 中选模块。单色屏示例只选 iot_kit，彩屏示例再加 ui。两者都能省去桌面、语音和相机。',
-    stageB: '再用 Kconfig 选择驱动和字库。只接 AHT20 时，可以关闭 SHT3x 驱动。如果声明了温湿度功能却关闭两种驱动，构建会在配置时停止。',
-    guide: '查看 12 项可选特性和依赖',
-    evidence: '查看 7 个目标的构建记录 · 真机验收待完成',
-    peripherals: '查看外设接线和按键示例',
+    used: '固件',
+    free: '剩余',
+    guide: '只编译用得到的功能。怎么选',
+    evidence: '查看固件大小与测试记录',
+    peripherals: '小屏接线指南',
     warning: '在仓库根目录用 PowerShell 运行。脚本会清理目标构建目录，切换板卡前请另存根目录 sdkconfig。命令只编译，不刷机。',
     bigsmartWarning: '在仓库根目录用 PowerShell 运行。此命令会清空整个 build/，包括其他目标和历史固件包。请先备份所需文件和根目录 sdkconfig。此步只编译，不刷机。'
   },
   appsShell: {
-    headline: 'BigSmart · 触控桌面',
-    title: '16 款应用，按场景试用',
-    description: '不联网也能看日历、拍照、录音或听歌。连接 Rodak 后，可以语音对话、查看通知和处理待办。',
-    access: { local: '本地可用', lan: '需局域网', rodak: '需 Rodak' },
+    headline: 'BigSmart · 内置应用',
+    title: '16 款应用，像手机一样用',
+    description: '日历、时钟、水平仪开机即用。插上 SD 卡，就能拍照、录音、听歌。',
+    access: { local: '离线可用', lan: '需 Wi-Fi', rodak: '需 Rodak' },
     features: [
       {
         icon: 'i-lucide-panels-top-left',
-        title: '长按图标整理桌面',
-        description: '最多可建 8 页桌面。只加载当前页和相邻页的控件，其他应用可在“全部应用”中找到。'
+        title: '桌面',
+        description: '长按整理图标，可建文件夹，最多 8 页。'
       },
       {
         icon: 'i-lucide-hand',
-        title: '下滑打开控制中心',
-        description: '从屏幕顶部下滑就能调亮度或锁屏。关掉控制中心，继续使用刚才的应用。'
+        title: '控制中心',
+        description: '从顶部下滑，调亮度或锁屏。'
       },
       {
         icon: 'i-lucide-sliders-horizontal',
-        title: '自定义 IO10 侧键',
-        description: '默认单击打开控制中心，双击进入灯控，长按锁屏。可在设置中更改。'
+        title: '侧键',
+        description: '单击打开控制中心，双击打开灯控，长按锁屏。'
       }
     ],
     categories: [
@@ -353,160 +350,123 @@ export const LANDING_COPY_ZH: LandingCopy = {
     ]
   },
   voice: {
-    headline: 'BigSmart · 语音和协议',
-    title: '一句“你好达克”之后，设备做了什么？',
-    description: 'BigSmart 在本机识别唤醒词。对话时，Rodak 通过加密连接接收音频、生成回复并发回语音和字幕。',
-    diagramBadge: '实时语音 v1',
-    diagramNote: '主动播报由 Rodak 单独发起。设备待机时不保持语音连接。',
+    headline: '语音助手',
+    title: '喊一声“你好达克”',
+    description: '唤醒词在本机识别。聊天时可以随时打断，回答带字幕。',
+    diagramNote: '语音对话和提醒需要连接 Rodak。',
     labCta: '打开协议实验室',
     handbookCta: '阅读协议手册',
     stages: [
       {
         id: 'wake',
         step: '01',
-        title: '本地唤醒',
-        engine: 'ESP-SR MultiNet',
-        metric: '本机识别',
+        title: '唤醒',
         icon: 'i-lucide-ear',
-        summary: '启用语音唤醒后，设备在本地识别“你好达克”。听到提示音就可以说话。',
-        highlights: [
-          '本地回声消除和自动增益帮助识别唤醒词。',
-          '在语音助手中查看唤醒状态和连接提示。'
-        ]
+        summary: '听到“叮”一声就开口。'
       },
       {
         id: 'connect',
         step: '02',
-        title: '连接 Rodak',
-        engine: 'WSS',
-        metric: '验证服务端',
+        title: '连接',
         icon: 'i-lucide-lock',
-        summary: '设备检查访问令牌，确认服务端身份后开启语音会话。',
-        highlights: [
-          '令牌过期时，先向已绑定的服务端申请续期。',
-          '远程相机正在推流时，设备先停止推流。'
-        ]
+        summary: '先确认是你的服务器，再加密传语音。'
       },
       {
         id: 'duplex',
         step: '03',
         title: '插话',
-        engine: 'RAV1',
-        metric: '独立播放任务',
         icon: 'i-lucide-audio-waveform',
-        summary: '播放回复时，麦克风仍能采集声音。想换个问题，可以直接开口打断。',
-        highlights: [
-          '播放和收发分开运行，扬声器写入不会阻塞上传。',
-          '同一会话可以连续追问，说“再见”即可结束。'
-        ]
+        summary: '它说话时，你可以随时打断。'
       },
       {
         id: 'caption',
         step: '04',
-        title: '回复字幕',
-        engine: 'output.caption',
-        metric: '跟随播放进度',
+        title: '字幕',
         icon: 'i-lucide-captions',
-        summary: '屏幕底部先显示处理进度，再按写入的音频帧切换字幕。',
-        highlights: [
-          '无需切换到语音助手应用。',
-          '锁屏、打开软键盘或共享屏幕时隐藏字幕。'
-        ]
+        summary: '回答时，屏幕底部同步显示文字。'
       },
       {
         id: 'announce',
         step: '05',
-        title: '主动播报',
-        engine: 'MQTT · voice.announce',
-        metric: '已通过主机测试',
+        title: '提醒',
         icon: 'i-lucide-megaphone',
-        summary: 'Rodak 可单独发起一段播报。设备收到请求后先回复是否接收，实际播放情况还需真机验证。',
-        highlights: [
-          '只播放音频，不打开麦克风，也不等待追问。',
-          '助手忙时只保留最新请求，30 秒内未开始处理就丢弃。'
-        ]
+        summary: '服务器可以主动播报语音提醒（真机待测）。'
       }
     ],
     cards: [
       {
         icon: 'i-lucide-network',
-        title: '三种协议各管一件事',
-        description: 'HTTPS 用于配对、续期和下载。MQTTS 传递状态和命令。WSS 传输实时音频。'
+        title: '三条通道',
+        description: 'HTTPS 负责配对和下载，MQTT 收发命令，WebSocket 传语音。'
       },
       {
         icon: 'i-lucide-history',
-        title: '重复命令如何处理',
-        description: '同一服务端身份下，设备最多记住最近 64 条命令的结果。重启或记录被覆盖后，旧命令可能再次执行。'
+        title: '命令不重复执行',
+        description: '设备会记住最近 64 条命令，同一条命令重发时不会再执行一遍。重启或记录被覆盖后除外。'
       },
       {
         icon: 'i-lucide-file-code-2',
-        title: '用浏览器测试协议',
-        description: '查看消息示例，拆解 RAV1 音频帧，或验证 OTA 签名。无需连接开发板。'
+        title: '浏览器里试协议',
+        description: '不接开发板，也能查看消息、解析音频、验证签名。'
       }
     ]
   },
   hardware: {
-    headline: 'BigSmart · 硬件与配套软件',
-    title: '从电路板到桌面终端',
-    description: '查看硬件设计，打印外壳，再把设备连接到自己的电脑或 NAS。',
+    headline: '开发板与配套工具',
+    title: '硬件也开源',
+    description: '原理图、PCB 工程和 3D 外壳都能下载。',
     projects: [
       {
         id: 'hardware',
         badge: '开源硬件',
         repoLabel: 'rymcu/BigSmart-Open',
-        title: 'BigSmart-Open 开发板',
-        description: 'ESP32-S3 搭配触控屏、双麦克风、扬声器和相机。板上还集成了六轴传感器和 RGB 灯。',
+        title: 'BigSmart 开发板',
+        description: '2.8 寸触屏、双麦克风、喇叭、摄像头，全部集成在一台设备上。',
         icon: 'i-lucide-circuit-board',
         to: SITE_LINKS.hardware,
-        specs: [
-          'ESP32-S3 · 16 MiB Flash / 8 MiB PSRAM',
-          '320×240 ST7789 + GT911 触控',
-          'ES8311 + ES7210 双麦与扬声器',
-          'GC0308 DVP + QMI8658 + SDMMC'
-        ],
         ctaLabel: '访问 BigSmart-Open 仓库'
+      },
+      {
+        id: 'esp32-open',
+        badge: '开源硬件',
+        repoLabel: 'rymcu/ESP32-Open',
+        title: 'ESP32-Open 核心板',
+        description: 'ESP32、C3、S3 三款入门板，附立创 EDA 工程和引脚图。',
+        icon: 'i-lucide-cpu',
+        to: SITE_LINKS.esp32Open,
+        ctaLabel: '访问 ESP32-Open 仓库'
       },
       {
         id: 'rodak',
         badge: '配套软件',
         repoLabel: 'rymcu/rodak-releases',
-        title: 'Rodak 桌面端与 NAS 服务',
-        description: '通过 USB 给 BigSmart 刷机和配网。连接 Rodak 服务后，可以使用语音对话、外观工坊和远程投屏。',
+        title: 'Rodak 桌面端',
+        description: '用 USB 刷机、配网，开启语音对话和远程看屏。',
         icon: 'i-lucide-monitor',
         to: SITE_LINKS.rodakReleases,
-        specs: [
-          'Windows 桌面 + NAS Docker',
-          'USB 可信配网与可视化烧录',
-          '320×240 外观工坊与签名下发',
-          'WebRTC 屏幕同传与远程触控'
-        ],
         ctaLabel: '前往 Rodak Releases'
       }
     ],
-    enclosureHeadline: 'BigSmart · 外壳与存储',
-    enclosureTitle: '打印外壳，了解内部布局',
-    enclosureDescription: '转动下方的 3D 模型查看装配方式。硬件仓库提供参数化源码、STL 和 STEP 文件。',
+    enclosureHeadline: 'BigSmart · 3D 外壳',
+    enclosureTitle: '打印一个外壳',
+    enclosureDescription: '6 个零件，19 颗螺丝即可装好。',
     enclosureCta: '查看硬件与 3D 外壳指南',
     enclosureFeatures: [
       {
         icon: 'i-lucide-box',
-        title: '6 个打印件和 15° 底座',
-        description: '机身尺寸为 106 × 86 × 33.2 mm。外壳为两个麦克风和扬声器分别留出声道。'
+        title: '可拆卸的桌面底座',
+        description: '装上底座，屏幕倾斜 15°，放在桌上抬眼就能看。'
       },
       {
         icon: 'i-lucide-wrench',
-        title: '两种螺丝即可组装',
-        description: '整机使用 19 颗 M2 和 M3 自攻螺丝。可以在 params.py 中修改尺寸，再导出模型。'
-      },
-      {
-        icon: 'i-lucide-hard-drive',
-        title: '适配其他板卡',
-        description: '板卡定义集中在 rodakos_hal_boards。给现有板卡外接屏幕，可在产品目录中用 board_amend.yaml 补充接线。'
+        title: '两种常用螺丝',
+        description: '准备 11 颗 M2×5 和 8 颗 M3×6 自攻螺丝。'
       }
     ],
-    partitionTitle: 'BigSmart 的 Flash 分区示意',
-    partitionBadge: '16 MiB · SD 暂存',
-    partitionSummary: '升级包先存到 SD 卡，验证通过后由 Recovery 写入主分区。图中小分区已放大，实际容量以标注为准。',
+    partitionTitle: '升级失败也能恢复',
+    partitionBadge: 'BigSmart · 系统更新',
+    partitionSummary: '升级包先存到 SD 卡，校验通过后才写入。新版本起不来时，自动恢复旧版本。',
+    partitionNote: '恢复需要 SD 卡上有可用的备份。已测试软件重启，断电测试尚未完成。分区示意图未按比例绘制。',
     partitions: [
       {
         name: 'sys',
@@ -550,16 +510,16 @@ export const LANDING_COPY_ZH: LandingCopy = {
     enclosureImageAlt: 'RodakOS build123d 全参数化 3D 打印外壳爆炸装配图与 15 度桌面底座渲染图。'
   },
   buildFlash: {
-    headline: '构建与刷机',
-    title: '从哪里开始？',
-    description: '已有 BigSmart 固件包，可以用 Rodak 刷机。要改功能或编译其他板卡，请用 ESP-IDF 6.0.2。',
+    headline: '快速上手',
+    title: '两种上手方式',
+    description: '有固件包就用 Rodak。想改功能或换一块板子，可以从源码编译。',
     quickstart: {
       badge: '已有固件包',
-      title: '给 BigSmart 刷机和配网',
-      description: '在 Rodak 桌面端选择串口和对应的固件包。首次迁移到 Recovery 布局会清空设备数据，请先备份。',
+      title: '直接刷机',
+      description: '在 Rodak 里选好固件包，插上 USB 一键刷入。',
       icon: 'i-lucide-usb',
       highlights: [
-        '首次迁移使用合并镜像，日常 OTA 只上传主应用。',
+        '首次迁移到恢复分区会清空设备数据，请先备份。',
         '通过 USB 配置 Wi-Fi 和可信服务端。',
         '已联网的 BigSmart 也可用屏幕上的六位码首次连接 Rodak。'
       ],
@@ -571,12 +531,12 @@ export const LANDING_COPY_ZH: LandingCopy = {
     },
     developer: {
       badge: '开发环境',
-      title: '从源码构建',
-      description: '在仓库根目录运行命令。BigSmart 使用独立 Recovery，切勿在根目录运行 idf.py flash 或 idf.py app-flash。',
+      title: '自己编译',
+      description: '装好 ESP-IDF 6.0.2，一条命令编译任意板子。',
       icon: 'i-lucide-terminal',
       highlights: [
         '构建脚本会清理所选输出目录。',
-        '4 MiB 目标使用 Direct A/B 双分区。'
+        'BigSmart 请用专用刷机脚本，避免写错恢复分区。'
       ],
       primaryLabel: '构建和刷机指南',
       primaryTo: SITE_LINKS.docsFlash,
@@ -599,70 +559,65 @@ ctest --test-dir ~/.cache/rodakos-app-model --output-on-failure`,
     },
     copyLabel: '复制命令',
     copiedLabel: '已复制',
-    readinessTitle: '发布前还需要完成的验证',
-    readinessBadge: '暂未达到量产要求 · NO_GO',
-    readinessDesc: 'V2.1 已通过主机测试和固件构建。各板卡的真机验证仍在进行，过去的 BigSmart 记录只适用于当时测试的固件包。',
+    readinessTitle: '仍在测试',
+    readinessBadge: 'NO_GO',
+    readinessDesc: '适合开发和尝鲜，暂不建议量产。还差三项验证：',
     readinessGates: [
       {
         issue: '#30',
         url: SITE_LINKS.issueSigning,
-        label: '部署生产签名密钥并完成一次正式签名的 OTA 升级'
+        label: '正式签名升级'
       },
       {
         issue: '#29',
         url: SITE_LINKS.issuePowerCut,
-        label: '在下载、写卡和写入 Flash 或 NVS 时进行真实断电测试'
+        label: '断电测试'
       },
       {
         issue: '#28',
         url: SITE_LINKS.issueSoak,
-        label: '用正式配置连续运行 8 小时，检查内存余量'
+        label: '连续运行 8 小时'
       }
     ],
     readinessCta: '查看历次真机记录'
   },
   faq: {
-    headline: '常见问题',
-    title: '选板、裁剪和升级',
-    description: '先看硬件和联网需求，再决定要编译哪些功能。',
+    title: '常见问题',
     items: [
       {
-        label: 'BigSmart 不联网能用哪些功能？',
+        label: '不联网能用吗？',
         icon: 'i-lucide-wifi-off',
-        content: '可以查看日历、设置主题和调节板载灯。插入 FAT 格式的 SD 卡后还可以拍照、录音和听歌。唤醒电脑需要局域网，语音对话、消息同步和远程投屏需要连接 Rodak。'
+        content: '日历、时钟、主题、灯控离线可用，插 SD 卡还能拍照、听歌。语音和消息需要 Rodak。'
       },
       {
-        label: '4 MiB Flash 能做带屏设备吗？',
-        icon: 'i-lucide-clipboard-check',
-        content:
-          '可以参考 env_display_node。它用 ESP32-S3 驱动 240×240 的 ST7789，显示温湿度。编译时只选 iot_kit 和 ui，关闭中文字库，保留两个 OTA 分区。24 小时真机测试尚未完成。'
+        label: '能装新应用吗？',
+        icon: 'i-lucide-package',
+        content: '不能在线安装。应用随固件一起编译，加应用需要重新刷机。'
       },
       {
-        label: 'BigSmart 为什么要用专用刷机脚本？',
-        icon: 'i-lucide-shield-alert',
-        content:
-          'BigSmart 的 factory 分区只有 2.5 MiB，专供 Recovery 使用。日常刷新时，flash_and_test.ps1 会先核对分区表和 Recovery，再写入 otadata 和 ota_0。'
-      },
-      {
-        label: '能从 SD 卡安装应用吗？',
-        icon: 'i-lucide-package-x',
-        content: '不能。应用在编译时选定并链接到固件中。添加应用后需要重新构建固件。SD 卡可存放媒体、外观包和升级文件。'
-      },
-      {
-        label: '支持哪些开发板？',
+        label: '没有 BigSmart 能用吗？',
         icon: 'i-lucide-circuit-board',
-        content:
-          '仓库提供 BigSmart、ESP32-DevKitC、ESP32-C3-DevKitM-1 和 ESP32-S3-DevKitC-1 四款板卡配置。先选手中的开发板，再按屏幕接口、接线和 PSRAM 规格选择产品。'
+        content: '可以。ESP32、C3、S3 核心板能做传感器和小屏设备。'
+      },
+      {
+        label: '为什么 BigSmart 要用专用刷机脚本？',
+        icon: 'i-lucide-shield-alert',
+        content: '它保留了一个恢复分区，普通刷机命令会写错位置。'
+      },
+      {
+        label: '4 MB 的小板能带屏吗？',
+        icon: 'i-lucide-monitor',
+        content: '能。彩屏温湿度计示例就跑在 4 MB 的 S3 核心板上。'
       }
     ],
-    ctaTitle: '从一块开发板开始',
-    ctaDescription: '查看配置示例，或在浏览器中试用设备与 Rodak 的通信协议。',
+    ctaTitle: '拿起开发板，试试看',
+    ctaDescription: '看源码、读文档，或在浏览器里试协议。',
     primaryCta: '访问 GitHub 仓库',
     secondaryCta: '阅读开发文档',
     tertiaryCta: '打开协议实验室'
   },
   footer: {
-    tagline: '可按需裁剪的 ESP32 开源固件，适用于无屏传感器、小屏设备和 BigSmart 触控终端。',
+    tagline: '开源 ESP32 系统，让开发板用起来像手机。',
     copyright: 'Copyright © 2026 RYMCU · RodakOS',
     columns: [
       {

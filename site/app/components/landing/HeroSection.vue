@@ -7,8 +7,8 @@ const { copy } = useLandingCopy()
 const heroLinks = computed<ButtonProps[]>(() => [
   {
     label: copy.value.hero.primaryCta,
-    icon: 'i-lucide-sliders-horizontal',
-    to: '/#highlights',
+    icon: 'i-lucide-layout-grid',
+    to: '/#apps-shell',
     color: 'primary',
     variant: 'solid',
     size: 'lg'
@@ -25,7 +25,7 @@ const heroLinks = computed<ButtonProps[]>(() => [
   {
     label: copy.value.hero.docsCta,
     trailingIcon: 'i-lucide-arrow-right',
-    to: SITE_LINKS.docsStart,
+    to: '/#build-flash',
     color: 'neutral',
     variant: 'ghost',
     size: 'lg'
@@ -47,7 +47,7 @@ const heroLinks = computed<ButtonProps[]>(() => [
         headline: 'justify-center lg:justify-start',
         footer: 'mt-7',
         title: 'text-3xl sm:text-5xl lg:text-[2.8rem] xl:text-[3.35rem] leading-[1.18]',
-        description: 'max-w-xl mx-auto lg:mx-0 text-base sm:text-lg leading-relaxed'
+        description: 'max-w-xl mx-auto lg:mx-0 text-balance text-base sm:text-lg leading-relaxed'
       }"
     >
       <template #headline>

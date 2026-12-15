@@ -12,9 +12,9 @@ useSeoMeta({
 <template>
   <div>
     <LandingHeroSection />
-    <LandingHighlightsSection />
     <LandingAppsShellSection />
     <LandingVoiceProtocolSection />
+    <LandingHighlightsSection />
     <LandingHardwareEcosystemSection />
     <LandingBuildFlashSection />
     <LandingFaqCtaSection />

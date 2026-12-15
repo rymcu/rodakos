@@ -60,21 +60,21 @@ export default defineNuxtConfig({
 
   app: {
     head: {
-      title: 'RodakOS — 可按需裁剪的 ESP32 开源固件',
+      title: 'RodakOS — 让 ESP32 用起来像手机',
       meta: [
         { charset: 'utf-8' },
         { name: 'viewport', content: 'width=device-width, initial-scale=1' },
         {
           name: 'description',
           content:
-            '为 ESP32、ESP32-C3 和 ESP32-S3 选择功能。比较无屏节点、温湿度小屏和 BigSmart 触控终端的构建配置。'
+            '开源 ESP32 系统。滑动桌面、控制中心、语音助手和 16 款应用，刷进 BigSmart 开机就能用。'
         },
         { property: 'og:type', content: 'website' },
-        { property: 'og:title', content: 'RodakOS — 可按需裁剪的 ESP32 开源固件' },
+        { property: 'og:title', content: 'RodakOS — 让 ESP32 用起来像手机' },
         {
           property: 'og:description',
           content:
-            '为 ESP32、ESP32-C3 和 ESP32-S3 选择功能。比较无屏节点、温湿度小屏和 BigSmart 触控终端的构建配置。'
+            '开源 ESP32 系统。滑动桌面、控制中心、语音助手和 16 款应用，刷进 BigSmart 开机就能用。'
         },
         { name: 'theme-color', content: '#070c11' }
       ]

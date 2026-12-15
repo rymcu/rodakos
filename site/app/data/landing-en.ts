@@ -3,17 +3,17 @@ import type { LandingCopy } from '~/types/landing'
 
 export const LANDING_COPY_EN: LandingCopy = {
   meta: {
-    title: 'RodakOS — Open-source ESP32 firmware you can tailor to your board',
+    title: 'RodakOS — Give your ESP32 a phone-like OS',
     description:
-      'Build sensor nodes, compact displays and the BigSmart touchscreen from one codebase. Compare firmware sizes and build commands for ESP32, ESP32-C3 and ESP32-S3.'
+      'An open-source OS for BigSmart with swipeable home screens, Control Center, a voice assistant and 16 apps. Also available for ESP32, C3 and S3 boards.'
   },
   nav: {
     links: [
-      { label: 'Features', to: '/#highlights', hash: '#highlights' },
       { label: 'Apps', to: '/#apps-shell', hash: '#apps-shell' },
       { label: 'Voice', to: '/#voice', hash: '#voice' },
+      { label: 'More boards', to: '/#highlights', hash: '#highlights' },
       { label: 'Hardware', to: '/#hardware', hash: '#hardware' },
-      { label: 'Build', to: '/#build-flash', hash: '#build-flash' }
+      { label: 'Get started', to: '/#build-flash', hash: '#build-flash' }
     ],
     docsLabel: 'Docs',
     protocolsLabel: 'Protocol Lab',
@@ -22,15 +22,15 @@ export const LANDING_COPY_EN: LandingCopy = {
     localeToggleLabel: '中文'
   },
   hero: {
-    badge: 'ESP32 · ESP32-C3 · ESP32-S3',
-    titleLine1: 'One codebase.',
-    titleLine2: 'Build for your board.',
+    badge: 'Open-source firmware · ESP32-S3 · BigSmart',
+    titleLine1: 'Give your ESP32',
+    titleLine2: 'a phone-like OS',
     description:
-      'Start with a sensor node, add a small display or build a BigSmart touchscreen with voice and camera support. RodakOS compiles the features you choose for each device.',
-    primaryCta: 'Compare builds',
+      'Swipe home screens, pull down Control Center, talk to a voice assistant and run 16 apps. Flash BigSmart and it\'s ready.',
+    primaryCta: 'Explore the apps',
     secondaryCta: 'GitHub',
     docsCta: 'Quick start',
-    hint: 'Open source · ESP-IDF 6.0.2 · 4 boards · 3 sample products',
+    hint: 'Also available for ESP32, C3 and S3 boards',
     previewTabs: [
       {
         id: 'home',
@@ -38,7 +38,7 @@ export const LANDING_COPY_EN: LandingCopy = {
         icon: 'i-lucide-layout-grid',
         title: 'BigSmart home screen',
         alt: 'Simulated 320×240 render of the RodakOS Home screen showing category-gradient Ionicons tiles, top status bar, and page dots.',
-        caption: 'Swipe between pages, tap an app and press BOOT to return home.',
+        caption: 'Swipe between pages. Press and hold to organize icons.',
         darkSrc: 'screenshots/home-dark.webp',
         lightSrc: 'screenshots/home-light.webp',
         supportsFirmwareThemes: true
@@ -49,7 +49,7 @@ export const LANDING_COPY_EN: LandingCopy = {
         icon: 'i-lucide-captions',
         title: 'Voice captions',
         alt: 'Simulated 320×240 render of the RodakOS Home screen with the Shell-owned smoked-glass bottom voice caption bar on lv_layer_top().',
-        caption: 'Captions follow the reply. Screen sharing hides them.',
+        caption: 'Captions appear at the bottom as the assistant speaks.',
         darkSrc: 'screenshots/voice-caption-dark.webp',
         lightSrc: 'screenshots/voice-caption-light.webp'
       },
@@ -59,7 +59,7 @@ export const LANDING_COPY_EN: LandingCopy = {
         icon: 'i-lucide-calendar-days',
         title: 'Offline calendar',
         alt: 'Simulated 320×240 render of the RodakOS month calendar showing Gregorian dates paired with 12 px lunar dates in every cell.',
-        caption: 'Swipe to change months. Tap a date for lunar dates and holidays.',
+        caption: 'Check lunar dates, solar terms and holidays offline.',
         darkSrc: 'screenshots/calendar-dark.webp',
         lightSrc: 'screenshots/calendar-light.webp'
       },
@@ -69,7 +69,7 @@ export const LANDING_COPY_EN: LandingCopy = {
         icon: 'i-lucide-compass',
         title: 'Bubble level',
         alt: 'Simulated 320×240 render of the RodakOS Gyro app with a circular bubble canvas on the left and roll, pitch, yaw readouts plus zero and freeze controls on the right.',
-        caption: 'Set a reference angle, then freeze the reading to compare surfaces.',
+        caption: 'Set zero on a flat surface, then measure the angle.',
         darkSrc: 'screenshots/gyro-dark.webp',
         lightSrc: 'screenshots/gyro-light.webp'
       },
@@ -79,7 +79,7 @@ export const LANDING_COPY_EN: LandingCopy = {
         icon: 'i-lucide-lightbulb',
         title: 'Onboard lights',
         alt: 'Simulated 320×240 render of the RodakOS Smart lighting overview showing multiple room lights, brightness, and toggles.',
-        caption: 'Drag to dim the light. Choose the next color while the light is off.',
+        caption: 'Slide to adjust brightness. Tap to pick a color.',
         darkSrc: 'screenshots/smart-dark.webp',
         lightSrc: 'screenshots/smart-light.webp'
       },
@@ -89,14 +89,14 @@ export const LANDING_COPY_EN: LandingCopy = {
         icon: 'i-lucide-palette',
         title: 'Themes and wallpaper',
         alt: 'Simulated 320×240 render of the RodakOS Themes app displaying built-in presets, appearance pack status, and publisher trust controls.',
-        caption: 'Try four color presets. Confirm the publisher on the device before installing a package.',
+        caption: 'Switch between four color themes with a tap.',
         darkSrc: 'screenshots/themes-dark.webp',
         lightSrc: 'screenshots/themes-light.webp'
       }
     ],
     showcase: {
       realRenderBadge: 'Demo',
-      demoDataNote: 'Try the BigSmart controls in your browser. The demo uses sample data.',
+      demoDataNote: 'Tap the screen to try it. Swipe down from the top for Control Center.',
       themeLabel: 'Theme',
       themeNames: {
         dark: 'Dark',
@@ -115,61 +115,58 @@ export const LANDING_COPY_EN: LandingCopy = {
     }
   },
   highlights: {
-    headline: 'Compile-time feature selection',
-    title: 'From a sensor node to a touchscreen',
-    description: 'Show the same readings on a monochrome OLED with a small buffer or on a color ST7789 with LVGL widgets. Select a configuration to compare image sizes and OTA space.',
+    headline: 'More boards',
+    title: 'Bring RodakOS to a development board',
+    description:
+      'Build just the features your board needs. Start with a sensor or add a small display to see readings at a glance.',
     profiles: {
       headless: {
-        title: 'Sensor node',
-        description: 'Report temperature and humidity over MQTT with an AHT20 or SHT3x. Skip LVGL, speech recognition, camera and WebRTC.'
+        title: 'Connected sensor',
+        description: 'Connect a temperature and humidity sensor to send readings automatically.'
       },
       oled: {
-        title: 'OLED and button',
-        description: 'Drive a 128×64 SSD1306 with a 1 KiB framebuffer and no LVGL. Press the button to change pages, switch units or reset the counter.'
+        title: 'OLED display',
+        description: 'View readings in black and white. Press the button to turn the page.'
       },
       display: {
         title: 'Color display',
-        description: 'Show readings and connection status on a 240×240 ST7789. Keep LVGL and omit the launcher, themes, motion sensor and CJK font. No PSRAM required.'
+        description: 'Check temperature, humidity and connection status on a 240×240 display.'
       },
       bigsmart: {
         title: 'BigSmart',
-        description: 'Run 16 apps on a 320×240 touchscreen with local wake, camera and screen sharing. Staging updates on SD leaves room for one large app slot.'
+        description: 'The full phone-like experience.'
       }
     },
     board: 'Choose a sensor board or product',
-    used: 'Image',
-    free: 'Free per app slot',
-    stageA: 'Choose features in board.json or product.json. The OLED example uses iot_kit alone. The color display adds ui. Both omit the launcher, voice and camera.',
-    stageB: 'Choose drivers and fonts in Kconfig. If you only use AHT20, disable SHT3x. Configuration stops if a product claims a sensor but disables both drivers.',
-    guide: 'Explore all 12 features (中文)',
-    evidence: 'Build results for all 7 targets · Hardware checks pending',
-    peripherals: 'Wiring and button examples (中文)',
+    used: 'Firmware',
+    free: 'Free',
+    guide: 'Choose which features to build',
+    evidence: 'Firmware sizes and test results',
+    peripherals: 'Display wiring guide',
     warning: 'Run in PowerShell at the repo root. The script clears the target build directory. Save a copy of the root sdkconfig before switching boards. These commands only build firmware.',
     bigsmartWarning: 'Run in PowerShell at the repository root. This clears all of build/, including other targets and packages. Back up any files you need and the root sdkconfig first. This command only builds firmware.'
   },
   appsShell: {
-    headline: 'BigSmart · Touchscreen',
-    title: 'Explore 16 built-in apps',
+    headline: 'BigSmart · Built-in apps',
+    title: '16 apps, familiar gestures',
     description:
-      'Check the calendar, take photos, record audio and play music offline. Connect to Rodak for voice chat, notices and reminders.',
-    access: { local: 'Local', lan: 'LAN', rodak: 'Rodak' },
+      'The calendar, clock and level work right away. Insert an SD card to take photos, record audio and play music.',
+    access: { local: 'Offline', lan: 'Wi-Fi required', rodak: 'Rodak required' },
     features: [
       {
         icon: 'i-lucide-panels-top-left',
-        title: 'Organize the home screen',
-        description:
-          'Arrange apps in folders across up to eight pages. Only the current page and its neighbors keep their widgets.'
+        title: 'Home screen',
+        description: 'Press and hold to organize icons in folders across up to eight pages.'
       },
       {
         icon: 'i-lucide-hand',
-        title: 'Swipe down for controls',
-        description: 'Adjust brightness or lock the screen. Close Control Center to return to the same app.'
+        title: 'Control Center',
+        description: 'Swipe down from the top to adjust brightness or lock the screen.'
       },
       {
         icon: 'i-lucide-sliders-horizontal',
-        title: 'Customize the IO10 key',
-        description:
-          'Press once for Control Center, twice for lights or hold to lock. Change these shortcuts in Settings.'
+        title: 'Side button',
+        description: 'Press once for Control Center, twice for lights or hold to lock.'
       }
     ],
     categories: [
@@ -358,12 +355,11 @@ export const LANDING_COPY_EN: LandingCopy = {
     ]
   },
   voice: {
-    headline: 'BigSmart · Voice and protocols',
-    title: 'What happens after the wake word?',
+    headline: 'Voice assistant',
+    title: 'Just say “你好达克”',
     description:
-      'BigSmart recognizes the wake word locally. During a conversation, Rodak receives audio and sends back speech and captions over an encrypted connection.',
-    diagramBadge: 'Realtime voice v1',
-    diagramNote: 'Rodak can also start a separate announcement. The voice socket stays closed while idle.',
+      'BigSmart recognizes the wake word locally. Interrupt at any time and follow the reply with captions.',
+    diagramNote: 'Connect to Rodak for voice chat and reminders.',
     labCta: 'Try the lab',
     handbookCta: 'Protocol guide',
     stages: [
@@ -371,157 +367,113 @@ export const LANDING_COPY_EN: LandingCopy = {
         id: 'wake',
         step: '01',
         title: 'Wake',
-        engine: 'ESP-SR MultiNet',
-        metric: 'On device',
         icon: 'i-lucide-ear',
-        summary: 'Enable local wake. Say “你好达克” and listen for the chime.',
-        highlights: [
-          'Echo cancellation and automatic gain control help detect the wake word.',
-          'Open Assistant to check wake and connection status.'
-        ]
+        summary: 'Start speaking when you hear the chime.'
       },
       {
         id: 'connect',
         step: '02',
         title: 'Connect',
-        engine: 'WSS',
-        metric: 'Server identity',
         icon: 'i-lucide-lock',
-        summary: 'The device checks its token and verifies the server before opening a voice session.',
-        highlights: [
-          'The paired server can renew an expired token.',
-          'The device stops any remote camera stream first.'
-        ]
+        summary: 'BigSmart verifies your server and sends audio over an encrypted connection.'
       },
       {
         id: 'duplex',
         step: '03',
         title: 'Interrupt',
-        engine: 'RAV1',
-        metric: 'Playback task',
         icon: 'i-lucide-audio-waveform',
-        summary: 'The microphone keeps listening during playback so you can interrupt a reply.',
-        highlights: [
-          'A separate playback task keeps speaker writes off the uplink path.',
-          'Ask a follow-up question or say “再见” to finish.'
-        ]
+        summary: 'Start talking to interrupt a reply.'
       },
       {
         id: 'caption',
         step: '04',
         title: 'Captions',
-        engine: 'output.caption',
-        metric: 'Audio frames',
         icon: 'i-lucide-captions',
-        summary: 'A bar shows progress, then advances captions as the device writes audio frames.',
-        highlights: [
-          'Read replies without leaving the current app.',
-          'Locking, typing and screen sharing hide the captions.'
-        ]
+        summary: 'Read along at the bottom of the screen.'
       },
       {
         id: 'announce',
         step: '05',
-        title: 'Announce',
-        engine: 'MQTT · voice.announce',
-        metric: 'Host tested',
+        title: 'Reminders',
         icon: 'i-lucide-megaphone',
-        summary:
-          'Rodak can request playback without starting a conversation. The device acknowledges admission. Playback still needs a hardware test.',
-        highlights: [
-          'The session plays audio without opening the mic or waiting for a reply.',
-          'A busy assistant keeps the newest request. Unclaimed requests expire after 30 seconds.'
-        ]
+        summary: 'Rodak can send spoken reminders. Hardware testing is pending.'
       }
     ],
     cards: [
       {
         icon: 'i-lucide-network',
         title: 'Three channels',
-        description:
-          'HTTPS handles pairing, renewal and downloads. MQTTS carries commands and state. WSS streams audio.'
+        description: 'HTTPS handles pairing and downloads. MQTT carries commands. WebSocket streams audio.'
       },
       {
         icon: 'i-lucide-history',
-        title: 'Repeated commands',
+        title: 'No duplicate actions',
         description:
-          'The device remembers up to 64 recent command results per server identity. A reboot or eviction can allow a command to run again.'
+          'The device remembers up to 64 recent commands and replays their results. This protection ends after a reboot or eviction.'
       },
       {
         icon: 'i-lucide-file-code-2',
-        title: 'Try the protocols',
-        description:
-          'Inspect messages, decode RAV1 audio frames and verify an OTA signature in your browser. No board required.'
+        title: 'Try it in your browser',
+        description: 'Inspect messages, decode audio and verify signatures without a board.'
       }
     ]
   },
   hardware: {
-    headline: 'BigSmart · Hardware and software',
-    title: 'From board to desktop device',
-    description: 'Explore the board, print the enclosure and connect the device to your computer or NAS.',
+    headline: 'Boards and tools',
+    title: 'Open hardware, too',
+    description: 'Download the schematics, PCB projects and printable enclosure.',
     projects: [
       {
         id: 'hardware',
-        badge: 'Open Hardware',
+        badge: 'Open hardware',
         repoLabel: 'rymcu/BigSmart-Open',
-        title: 'BigSmart-Open board',
-        description:
-          'The ESP32-S3 board combines a touchscreen, two microphones, a speaker, a camera, a motion sensor and an RGB light.',
+        title: 'BigSmart board',
+        description: 'A 2.8-inch touchscreen, two microphones, a speaker and a camera in one device.',
         icon: 'i-lucide-circuit-board',
         to: SITE_LINKS.hardware,
-        specs: [
-          'ESP32-S3 · 16 MiB Flash / 8 MiB PSRAM',
-          '320×240 ST7789 + GT911 Touch',
-          'ES8311 + ES7210 Dual Mic & Speaker',
-          'GC0308 DVP + QMI8658 + SDMMC'
-        ],
         ctaLabel: 'Visit BigSmart-Open Repo'
       },
       {
+        id: 'esp32-open',
+        badge: 'Open hardware',
+        repoLabel: 'rymcu/ESP32-Open',
+        title: 'ESP32-Open boards',
+        description: 'Three starter boards for ESP32, C3 and S3, with EasyEDA projects and pinout diagrams.',
+        icon: 'i-lucide-cpu',
+        to: SITE_LINKS.esp32Open,
+        ctaLabel: 'Visit ESP32-Open'
+      },
+      {
         id: 'rodak',
-        badge: 'Companion Workbench',
+        badge: 'Companion app',
         repoLabel: 'rymcu/rodak-releases',
-        title: 'Rodak for desktop and NAS',
-        description:
-          'Use USB to flash and provision BigSmart. Connect to Rodak for voice chat, appearance packages and remote display.',
+        title: 'Rodak desktop app',
+        description: 'Flash over USB, set up Wi-Fi, chat by voice and view the screen remotely.',
         icon: 'i-lucide-monitor',
         to: SITE_LINKS.rodakReleases,
-        specs: [
-          'Windows Desktop + NAS Docker',
-          'Visual USB Flashing & Trust Setup',
-          '320×240 Appearance Studio',
-          'WebRTC Screen Mirror & Touch'
-        ],
         ctaLabel: 'Open Rodak Releases'
       }
     ],
-    enclosureHeadline: 'BigSmart · Case and storage',
-    enclosureTitle: 'Explore the enclosure and flash layout',
-    enclosureDescription:
-      'Rotate the 3D model to see how the parts fit. The hardware repository includes parametric source, STL and STEP files.',
+    enclosureHeadline: 'BigSmart · 3D enclosure',
+    enclosureTitle: 'Print your own case',
+    enclosureDescription: 'Six parts and 19 screws complete the enclosure.',
     enclosureCta: 'Read Hardware & Enclosure Guide',
     enclosureFeatures: [
       {
         icon: 'i-lucide-box',
-        title: 'Six printed parts and a 15° stand',
-        description: 'The 106 × 86 × 33.2 mm case separates the microphone and speaker paths.'
+        title: 'Removable desktop stand',
+        description: 'Tilt the screen by 15° for an easier view from your desk.'
       },
       {
         icon: 'i-lucide-wrench',
         title: 'Two screw sizes',
-        description: 'Use 19 M2 and M3 screws. Edit params.py to adjust the model and export new files.'
-      },
-      {
-        icon: 'i-lucide-hard-drive',
-        title: 'Adapting another board',
-        description:
-          'Board definitions live in rodakos_hal_boards. Add a display to an existing board with board_amend.yaml in your product.'
+        description: 'Use 11 M2×5 and 8 M3×6 self-tapping screws.'
       }
     ],
-    partitionTitle: 'BigSmart flash layout',
-    partitionBadge: '16 MiB · SD-Staged OTA',
-    partitionSummary:
-      'Recovery checks the update staged on SD before writing the app slot. Small partitions are enlarged for clarity.',
+    partitionTitle: 'Recover from a failed update',
+    partitionBadge: 'BigSmart · System updates',
+    partitionSummary: 'BigSmart saves the update to the SD card and verifies it before writing. If the new version fails to start, Recovery restores the previous version.',
+    partitionNote: 'Recovery needs a valid backup on the SD card. Software resets have been tested. Power cut tests are pending. Partitions are shown out of scale.',
     partitions: [
       {
         name: 'sys',
@@ -566,18 +518,16 @@ export const LANDING_COPY_EN: LandingCopy = {
       'Exploded assembly and 15-degree desktop cradle render of the parametric build123d RodakOS enclosure.'
   },
   buildFlash: {
-    headline: 'Build and flash',
-    title: 'Choose your starting point',
-    description:
-      'Use Rodak with a matching BigSmart package. Use ESP-IDF 6.0.2 to change features or build for another board.',
+    headline: 'Get started',
+    title: 'Two ways to get started',
+    description: 'Use Rodak with a ready-made package or build from source to customize your board.',
     quickstart: {
       badge: 'Existing package',
-      title: 'Set up BigSmart with Rodak',
-      description:
-        'Choose the serial port and firmware package in Rodak. Back up your data before the first migration to Recovery. It erases device settings.',
+      title: 'Flash a package',
+      description: 'Choose a firmware package in Rodak, connect over USB and click to flash.',
       icon: 'i-lucide-usb',
       highlights: [
-        'Use the merged image for migration. Upload only the main app for later OTA updates.',
+        'Back up your data before migrating to Recovery. The first migration erases device settings.',
         'Configure Wi-Fi and server trust over USB.',
         'A connected BigSmart can also pair over the LAN with a six-digit code.'
       ],
@@ -589,13 +539,12 @@ export const LANDING_COPY_EN: LandingCopy = {
     },
     developer: {
       badge: 'Developer tools',
-      title: 'Build from source',
-      description:
-        'Run from the repository root. BigSmart reserves the factory slot for Recovery. Never run root idf.py flash or idf.py app-flash for this layout.',
+      title: 'Build it yourself',
+      description: 'Install ESP-IDF 6.0.2 and build for any supported board with one command.',
       icon: 'i-lucide-terminal',
       highlights: [
         'A clean build clears its output directory.',
-        '4 MiB targets use Direct A/B updates.'
+        'Use the BigSmart flash script to protect the Recovery partition.'
       ],
       primaryLabel: 'Read Build & Flash Guide',
       primaryTo: SITE_LINKS.docsFlash,
@@ -620,73 +569,65 @@ ctest --test-dir ~/.cache/rodakos-app-model --output-on-failure`,
     },
     copyLabel: 'Copy',
     copiedLabel: 'Copied',
-    readinessTitle: 'Before production release',
-    readinessBadge: 'Production release · NO_GO',
-    readinessDesc:
-      'V2.1 passed host tests and firmware builds. Hardware checks remain open. Earlier BigSmart results apply only to the packages tested.',
+    readinessTitle: 'Still in testing',
+    readinessBadge: 'NO_GO',
+    readinessDesc: 'Ready for experiments and development. Three checks remain before production.',
     readinessGates: [
       {
         issue: '#30',
         url: SITE_LINKS.issueSigning,
-        label: 'Deploy the production signing root and test a signed OTA update'
+        label: 'Production-signed update'
       },
       {
         issue: '#29',
         url: SITE_LINKS.issuePowerCut,
-        label: 'Cut power during download, SD writes and flash or NVS writes'
+        label: 'Power cut tests'
       },
       {
         issue: '#28',
         url: SITE_LINKS.issueSoak,
-        label: 'Run a standard build for eight hours and check memory headroom'
+        label: 'Eight hours of continuous operation'
       }
     ],
     readinessCta: 'View hardware results'
   },
   faq: {
-    headline: 'FAQ',
-    title: 'Boards, features and updates',
-    description: 'Check hardware and network requirements before choosing a build.',
+    title: 'Frequently asked questions',
     items: [
       {
-        label: 'What works offline on BigSmart?',
+        label: 'What works offline?',
         icon: 'i-lucide-wifi-off',
-        content:
-          'The calendar, themes and onboard light work offline. Insert a FAT-formatted SD card for photos, recordings and music. Wake-on-LAN requires a local network. Voice chat, messages and screen sharing need Rodak.'
+        content: 'Use the calendar, clock, themes and light controls offline. Add an SD card for photos and music. Voice chat and messages need Rodak.'
       },
       {
-        label: 'Can a 4 MiB device have a screen?',
-        icon: 'i-lucide-clipboard-check',
-        content:
-          'Yes. The env_display_node example drives a 240×240 ST7789 with an ESP32-S3. It enables iot_kit and ui, omits the CJK font and keeps two OTA slots. A 24-hour device run is pending.'
+        label: 'Can I install new apps?',
+        icon: 'i-lucide-package',
+        content: 'Apps are compiled into the firmware. Rebuild and flash the firmware to add an app.'
       },
       {
-        label: 'Why use the BigSmart flash script?',
-        icon: 'i-lucide-shield-alert',
-        content:
-          'The 2.5 MiB factory slot holds Recovery. For a routine update, flash_and_test.ps1 verifies the partition table and Recovery before writing otadata and ota_0.'
-      },
-      {
-        label: 'Can I install apps from SD?',
-        icon: 'i-lucide-package-x',
-        content:
-          'No. The build links apps into the firmware. Rebuild to add an app. Use SD for media, appearance packages and update files.'
-      },
-      {
-        label: 'Which boards can I build for?',
+        label: 'Can I use RodakOS without BigSmart?',
         icon: 'i-lucide-circuit-board',
-        content:
-          'The repository includes BigSmart, ESP32-DevKitC, ESP32-C3-DevKitM-1 and ESP32-S3-DevKitC-1. Match the product to your board, display interface, wiring and PSRAM.'
+        content: 'Yes. ESP32, C3 and S3 boards can run sensor nodes and small displays.'
+      },
+      {
+        label: 'Why does BigSmart need its own flash script?',
+        icon: 'i-lucide-shield-alert',
+        content: 'BigSmart reserves a partition for Recovery. The default flash command targets that partition.'
+      },
+      {
+        label: 'Can a 4 MB board drive a screen?',
+        icon: 'i-lucide-monitor',
+        content: 'Yes. The color temperature and humidity display runs on a 4 MB S3 board.'
       }
     ],
-    ctaTitle: 'Start with a board',
-    ctaDescription: 'Explore the sample builds or try the Rodak protocols in your browser.',
+    ctaTitle: 'Grab a board and try it',
+    ctaDescription: 'Explore the source, read the docs or try the protocols in your browser.',
     primaryCta: 'Explore on GitHub',
     secondaryCta: 'Read Documentation',
     tertiaryCta: 'Open Protocol Lab'
   },
   footer: {
-    tagline: 'Open-source ESP32 firmware for sensor nodes, small displays and BigSmart.',
+    tagline: 'An open-source ESP32 system that makes a development board feel like a phone.',
     copyright: 'Copyright © 2026 RYMCU · RodakOS',
     columns: [
       {

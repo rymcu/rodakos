@@ -5,6 +5,7 @@ export const SITE_LINKS = {
   github: 'https://github.com/rymcu/rodakos',
   releases: 'https://github.com/rymcu/rodakos/releases',
   rodakReleases: 'https://github.com/rymcu/rodak-releases',
+  esp32Open: 'https://github.com/rymcu/ESP32-Open',
   hardware: 'https://github.com/rymcu/BigSmart-Open',
   contracts: 'https://github.com/rymcu/rodakos/tree/main/contracts',
   enclosure: 'https://github.com/rymcu/BigSmart-Open/tree/main/enclosure/v6_parametric',

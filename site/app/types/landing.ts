@@ -114,22 +114,18 @@ export interface VoicePipelineStage {
   id: VoiceStageId
   step: string
   title: string
-  engine: string
-  metric: string
   icon: string
   summary: string
-  highlights: readonly string[]
 }
 
 export interface EcosystemProjectCard {
-  id: 'hardware' | 'rodak'
+  id: 'hardware' | 'esp32-open' | 'rodak'
   badge: string
   repoLabel: string
   title: string
   description: string
   icon: string
   to: string
-  specs: readonly string[]
   ctaLabel: string
 }
 
@@ -212,8 +208,6 @@ export interface LandingCopy {
     board: string
     used: string
     free: string
-    stageA: string
-    stageB: string
     guide: string
     evidence: string
     peripherals: string
@@ -232,7 +226,6 @@ export interface LandingCopy {
     headline: string
     title: string
     description: string
-    diagramBadge: string
     diagramNote: string
     labCta: string
     handbookCta: string
@@ -256,6 +249,7 @@ export interface LandingCopy {
     partitionTitle: string
     partitionBadge: string
     partitionSummary: string
+    partitionNote: string
     partitions: readonly PartitionSegment[]
     enclosureImageCaption: string
     enclosureImageAlt: string
@@ -285,9 +279,7 @@ export interface LandingCopy {
     readinessCta: string
   }
   faq: {
-    headline: string
     title: string
-    description: string
     items: readonly FaqAccordionItem[]
     ctaTitle: string
     ctaDescription: string

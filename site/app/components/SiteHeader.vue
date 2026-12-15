@@ -7,23 +7,28 @@ const route = useRoute()
 const docs = inject<Ref<ContentNavigationItem[] | null>>('docs-navigation')
 const { copy, toggleLocale } = useLandingCopy()
 
-const navItems = computed<NavigationMenuItem[]>(() => [
-  ...copy.value.nav.links.map((item) => ({
+const navItems = computed<NavigationMenuItem[]>(() => {
+  const sections = copy.value.nav.links.map(item => ({
     label: item.label,
     to: item.to,
-    active: Boolean(item.hash) && route.path === '/' && route.hash === item.hash
-  })),
-  {
-    label: copy.value.nav.docsLabel,
-    to: SITE_LINKS.docsStart,
-    active: route.path.startsWith('/docs')
-  },
-  {
-    label: copy.value.nav.protocolsLabel,
-    to: SITE_LINKS.protocolsLabPath,
-    active: route.path.startsWith('/protocols')
-  }
-])
+    active: route.path === '/' && route.hash === item.hash
+  }))
+
+  if (route.path === '/') return sections
+  return [
+    ...sections,
+    {
+      label: copy.value.nav.docsLabel,
+      to: SITE_LINKS.docsStart,
+      active: route.path.startsWith('/docs')
+    },
+    {
+      label: copy.value.nav.protocolsLabel,
+      to: SITE_LINKS.protocolsLabPath,
+      active: route.path.startsWith('/protocols')
+    }
+  ]
+})
 </script>
 
 <template>

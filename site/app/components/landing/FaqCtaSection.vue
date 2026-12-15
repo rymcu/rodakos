@@ -44,9 +44,7 @@ const ctaLinks = computed<ButtonProps[]>(() => [
 <template>
   <div class="border-t border-muted bg-elevated/20">
     <UPageSection
-      :headline="copy.faq.headline"
       :title="copy.faq.title"
-      :description="copy.faq.description"
       :ui="{
         container: 'pt-12 pb-10 sm:pt-16 sm:pb-12 lg:pt-20 lg:pb-16 gap-8 sm:gap-10',
         title: 'text-2xl sm:text-4xl lg:text-4xl'
