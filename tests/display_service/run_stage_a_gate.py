@@ -258,10 +258,16 @@ class Harness:
         target.parent.mkdir(parents=True)
         target.write_text(json.dumps(data), encoding="utf-8")
 
-    def root(self, board, features, build_components, product_json=None, sdkconfig=None):
+    def root(self, board, features, build_components, product_json=None, sdkconfig=None,
+             idf_target=None, env_target=None):
         """sdkconfig maps CONFIG_* names to resolved values; by default it is what Kconfig resolves
-        for the given components, board ADC peripherals and product sdkconfig_defaults_user."""
+        for the given components, board ADC peripherals and product sdkconfig_defaults_user.
+        idf_target is an IDF_TARGET already in the CMake cache and env_target one exported by the
+        shell, as a build directory or terminal left on another board would carry them."""
         env = dict(os.environ, IDF_PATH=self.idf_path.as_posix())
+        env.pop("IDF_TARGET", None)
+        if env_target is not None:
+            env["IDF_TARGET"] = env_target
         if sdkconfig is None:
             sdkconfig = resolved_sdkconfig(build_components, board, product_json)
         sdkconfig_cmake = self.work / "sdkconfig.cmake"
@@ -284,6 +290,8 @@ class Harness:
             definitions["RODAKOS_PRODUCT_JSON"] = Path(product_json).as_posix()
         if features is not None:
             definitions["RODAKOS_FEATURES"] = ",".join(features)
+        if idf_target is not None:
+            definitions["IDF_TARGET"] = idf_target
         code, output = self._cmake(definitions, self.runner, env)
         lines = self.report.read_text(encoding="utf-8").splitlines() if self.report.exists() else []
         return code, output, lines
@@ -544,24 +552,51 @@ def run_root_gate(harness, results):
 
 
 # ESP-IDF 6.0.2 soc_caps.h: esp32 has SPIRAM and no USB OTG, esp32s3 has both, esp32c3 neither.
+# The hardware rule comes first; a chip that passes it is still refused unless it is esp32s3,
+# because every gated module's idf_component.yml resolves its managed components only there and
+# screen_jpeg_allocation.cc rejects any other target with #error.
 CHIP_NEGATIVES = (
     ("rymcu_esp32_devkitc", ("storage", "usb_msc"), "'usb_msc' requires a chip with USB OTG; 'esp32'"),
     ("rymcu_esp32c3_devkitm_1", ("storage", "usb_msc"), "'usb_msc' requires a chip with USB OTG; 'esp32c3'"),
     ("rymcu_esp32c3_devkitm_1", ("jpeg_alloc",), "'jpeg_alloc' requires a chip that supports PSRAM; 'esp32c3'"),
-    ("rymcu_esp32c3_devkitm_1", ("audio", "voice"), "'voice' requires a chip that supports PSRAM; 'esp32c3'"),
+    # audio is gated before voice; voice cannot be selected without it.
+    ("rymcu_esp32c3_devkitm_1", ("audio", "voice"), "'audio' requires a chip that supports PSRAM; 'esp32c3'"),
+    ("rymcu_esp32c3_devkitm_1", ("iot_kit", "storage", "audio"),
+     "'audio' requires a chip that supports PSRAM; 'esp32c3'"),
     ("rymcu_esp32c3_devkitm_1", ("jpeg_alloc", "audio", "camera", "rtc"),
      "'jpeg_alloc' requires a chip that supports PSRAM; 'esp32c3'"),
+    # PSRAM-capable esp32: its managed components and the JPEG allocator ABI are esp32s3-only.
+    ("rymcu_esp32_devkitc", ("jpeg_alloc",), "'jpeg_alloc' is restricted to esp32s3"),
+    ("rymcu_esp32_devkitc", ("iot_kit", "audio"), "'audio' is restricted to esp32s3"),
+    ("rymcu_esp32_devkitc", ("iot_kit", "audio", "voice"), "'audio' is restricted to esp32s3"),
+    ("rymcu_esp32_devkitc", ("iot_kit", "jpeg_alloc", "audio", "camera", "rtc"),
+     "'jpeg_alloc' is restricted to esp32s3"),
+    ("rymcu_esp32_devkitc", ("jpeg_alloc", "ui", "rtc"), "'jpeg_alloc' is restricted to esp32s3"),
     # The recipe rules are reported before a chip limit.
     ("rymcu_esp32c3_devkitm_1", ("usb_msc",), "'usb_msc' requires 'storage'"),
     ("rymcu_esp32c3_devkitm_1", ("ui", "rtc"), "select the display peer, which requires 'jpeg_alloc'"),
+    ("rymcu_esp32_devkitc", ("voice",), "'voice' requires 'audio'"),
 )
-# A PSRAM-capable chip whose board fits none, and modules with an internal-RAM fallback.
+# esp32s3 boards without PSRAM still configure every gated module, as the no-PSRAM CI probes do;
+# fitted PSRAM is a resolved sdkconfig fact, not a chip limit. storage stays legal on every chip.
 CHIP_POSITIVES = (
-    ("rymcu_esp32_devkitc", ("iot_kit", "audio", "voice")),
-    ("rymcu_esp32_devkitc", ("iot_kit", "jpeg_alloc", "audio", "camera", "rtc")),
     ("rymcu_esp32s3_devkitc_1", ("iot_kit", "storage", "usb_msc")),
-    ("rymcu_esp32c3_devkitm_1", ("iot_kit", "storage", "audio")),
+    ("rymcu_esp32s3_devkitc_1", ("iot_kit", "jpeg_alloc", "ui", "rtc")),
+    ("rymcu_esp32s3_devkitc_1", ("iot_kit", "jpeg_alloc", "audio", "camera", "rtc")),
+    ("rymcu_esp32s3_devkitc_1", ("iot_kit", "audio", "voice")),
+    ("rymcu_esp32_devkitc", ("iot_kit", "storage")),
+    ("rymcu_esp32c3_devkitm_1", ("iot_kit", "storage")),
 )
+# The six frozen PRE_PROJECT_NEGATIVE_CASES of firmware_ci.py with their root diagnostics.
+FROZEN_DIAGNOSTICS = (
+    (("apps",), "RodakOS Stage A feature 'apps' requires 'ui'"),
+    (("iot_kit", "appearance"), "RodakOS Stage A feature 'appearance' requires 'ui'"),
+    (("iot_kit", "motion"), "RodakOS Stage A feature 'motion' requires 'ui'"),
+    (("ui", "rtc"), "RodakOS Stage A features 'ui' and 'rtc' select the display peer, which requires 'jpeg_alloc'"),
+    (("jpeg_alloc", "rtc"), "RodakOS Stage A feature 'rtc' has no transport"),
+    (("ui", "display"), "Unknown RodakOS Stage A feature 'display'"),
+)
+TARGET_MISMATCH = "does not match board"
 
 
 def run_chip_gate(harness, results):
@@ -575,6 +610,62 @@ def run_chip_gate(harness, results):
         check(code == 0, f"{board} {features} was rejected:\n{output}")
         check(report_value(lines, "build_prop|RODAKOS_FEATURES_CSV") == list(features), f"{board}: {lines}")
         results.append({"case": "chip-gate-positive", "board": board, "features": list(features)})
+    run_stale_target(harness, results)
+
+
+def run_stale_target(harness, results):
+    """The chip rules read the board's chip; a cached or exported IDF_TARGET from another board is
+    refused, but only after every recipe and chip diagnostic."""
+    c3, s3 = "rymcu_esp32c3_devkitm_1", "rymcu_esp32s3_devkitc_1"
+    negatives = (
+        # A stale esp32s3 cache must not let a C3 board take usb_msc, jpeg_alloc or audio.
+        ("c3-board-s3-cache-usb", c3, ("storage", "usb_msc"), {"idf_target": "esp32s3"},
+         "'usb_msc' requires a chip with USB OTG; 'esp32c3'"),
+        ("c3-board-s3-cache-media", c3, ("jpeg_alloc", "audio", "camera", "rtc"), {"idf_target": "esp32s3"},
+         "'jpeg_alloc' requires a chip that supports PSRAM; 'esp32c3'"),
+        ("c3-board-s3-env-audio", c3, ("iot_kit", "audio"), {"env_target": "esp32s3"},
+         "'audio' requires a chip that supports PSRAM; 'esp32c3'"),
+        ("esp32-board-s3-cache-voice", "rymcu_esp32_devkitc", ("iot_kit", "audio", "voice"),
+         {"idf_target": "esp32s3"}, "'audio' is restricted to esp32s3"),
+        # A recipe that is legal on the board is still refused for the wrong chip.
+        ("c3-board-s3-cache-legal", c3, ("iot_kit",), {"idf_target": "esp32s3"},
+         "IDF_TARGET 'esp32s3' from the CMake cache does not match board 'rymcu_esp32c3_devkitm_1' chip 'esp32c3'"),
+        ("s3-board-c3-cache-usb", s3, ("iot_kit", "storage", "usb_msc"), {"idf_target": "esp32c3"},
+         "IDF_TARGET 'esp32c3' from the CMake cache does not match board 'rymcu_esp32s3_devkitc_1' chip 'esp32s3'"),
+        ("bigsmart-c3-cache-recipe", "rymcu_bigsmart", None, {"idf_target": "esp32c3"},
+         "IDF_TARGET 'esp32c3' from the CMake cache does not match board 'rymcu_bigsmart' chip 'esp32s3'"),
+        ("s3-board-c3-env", s3, ("iot_kit",), {"env_target": "esp32c3"},
+         "IDF_TARGET 'esp32c3' from the environment does not match board 'rymcu_esp32s3_devkitc_1' chip 'esp32s3'"),
+        ("c3-board-s3-env", c3, ("iot_kit",), {"env_target": "esp32s3"},
+         "IDF_TARGET 'esp32s3' from the environment does not match board 'rymcu_esp32c3_devkitm_1' chip 'esp32c3'"),
+    )
+    # The six frozen diagnostics keep their priority over a stale target in both directions.
+    for board, target in ((c3, "esp32s3"), (s3, "esp32c3")):
+        for features, message in FROZEN_DIAGNOSTICS:
+            for targets in ({"idf_target": target}, {"env_target": target}):
+                code, output, _ = harness.root(board, features, list(CORE_COMPONENTS), **targets)
+                check(code != 0 and message in flat(output) and TARGET_MISMATCH not in flat(output),
+                      f"frozen diagnostic lost priority to a stale target {board} {targets} {features}:\n{output}")
+        results.append({"case": "stale-target-priority", "board": board})
+    for name, board, features, targets, message in negatives:
+        code, output, _ = harness.root(board, features, list(CORE_COMPONENTS), **targets)
+        check(code != 0 and message in flat(output), f"stale target {name} was not rejected with '{message}':\n{output}")
+        if TARGET_MISMATCH not in message:
+            check(TARGET_MISMATCH not in flat(output), f"stale target {name} skipped the chip rule:\n{output}")
+        results.append({"case": "stale-target-negative", "name": name})
+    positives = (
+        (c3, ("iot_kit",), {"idf_target": "esp32c3"}),
+        (c3, ("iot_kit", "storage"), {"env_target": "esp32c3"}),
+        (s3, ("iot_kit", "storage", "usb_msc"), {"idf_target": "esp32s3", "env_target": "esp32s3"}),
+        ("rymcu_esp32_devkitc", ("iot_kit",), {"idf_target": "esp32"}),
+        ("rymcu_bigsmart", None, {"idf_target": "esp32s3"}),
+    )
+    for board, features, targets in positives:
+        expected = features or FULL
+        code, output, lines = harness.root(board, features, components_for(expected), **targets)
+        check(code == 0, f"matching target {board} {targets} was rejected:\n{output}")
+        check(report_value(lines, "build_prop|RODAKOS_FEATURES_CSV") == list(expected), f"{board}: {lines}")
+        results.append({"case": "matching-target-positive", "board": board, "targets": sorted(targets)})
 
 
 def run_ui_component(harness, results, ui_dir=UI_DIR):
@@ -878,6 +969,25 @@ def run_mutation_controls(work, idf_path, results):
     expect_failure(lambda: run_psram_edges(work, idf_path, [], mutated_modules, "idf-psram-mutated", idf_runs),
                    "on esp32c3 REQUIRES", "unconditional esp_psram mutation")
     results.append({"case": "psram-unconditional-mutation-detected"})
+
+    # 8. The reviewed gate that read a possibly stale IDF_TARGET instead of the board's chip, a
+    # gate that accepts a stale cached target, one that checks it ahead of the frozen
+    # diagnostics, and one that lets esp32 take the esp32s3-only modules again.
+    text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    chip_loop = text[text.index(CHIP_LOOP_START):text.index(CACHE_MISMATCH_BLOCK)]
+    for mutation, before, after, drop, action, fragment in (
+            ("chip-from-cached-target", chip_loop, chip_loop.replace("rodak_selected_target", "IDF_TARGET"),
+             None, run_stale_target, "stale target c3-board-s3-cache-usb was not rejected"),
+            ("stale-cache-accepted", CACHE_MISMATCH_BLOCK, "", None, run_stale_target,
+             "stale target c3-board-s3-cache-legal was not rejected"),
+            ("stale-target-first", UI_CHILD_GATE_START, CACHE_MISMATCH_BLOCK + UI_CHILD_GATE_START,
+             CACHE_MISMATCH_BLOCK, run_stale_target, "frozen diagnostic lost priority"),
+            ("esp32-media-accepted", S3_ONLY_RULE, "    if(0)\n", None, run_chip_gate,
+             "is restricted to esp32s3")):
+        harness = mutated_harness(work, mutation, before, after, drop=drop)
+        expect_failure(lambda: action(harness, []), fragment, mutation)
+        results.append({"case": f"{mutation}-mutation-detected"})
+        count += harness.count
     return count + idf_runs[0]
 
 
@@ -898,6 +1008,17 @@ ANY_BOARD_RULE = (
     'endif()')
 APPEARANCE_DIR_RULE = '        list(APPEND rodak_feature_module_dirs "rodak_appearance")\n'
 APPEARANCE_DIR_DROPPED = '        set(_rodak_appearance_selected ON)\n'
+CHIP_LOOP_START = "foreach(_rodak_chip_feat IN LISTS _rodak_esp32s3_only_features)\n"
+CACHE_MISMATCH_BLOCK = (
+    'if(DEFINED IDF_TARGET AND NOT IDF_TARGET STREQUAL ""\n'
+    '        AND NOT IDF_TARGET STREQUAL rodak_selected_target)\n'
+    '    message(FATAL_ERROR\n'
+    '        "IDF_TARGET \'${IDF_TARGET}\' from the CMake cache does not match board \'${RODAKOS_BOARD}\' "\n'
+    '        "chip \'${rodak_selected_target}\'; clear the build directory and sdkconfig, or select the "\n'
+    '        "board\'s chip")\n'
+    'endif()\n')
+UI_CHILD_GATE_START = "foreach(_rodak_ui_child IN ITEMS appearance motion apps)\n"
+S3_ONLY_RULE = '    if(NOT rodak_selected_target STREQUAL "esp32s3")\n'
 PSRAM_CONDITION = 'if(NOT DEFINED IDF_TARGET OR IDF_TARGET STREQUAL "" OR IDF_TARGET IN_LIST _rodak_psram_targets)'
 RTC_GATE_START = 'if("rtc" IN_LIST RODAKOS_FEATURES)\n    if("ui" IN_LIST RODAKOS_FEATURES AND NOT "jpeg_alloc"'
 PREREQ_TABLE_LINE = 'foreach(_rodak_prereq_rule IN ITEMS "usb_msc:storage" "voice:audio" "camera:audio,jpeg_alloc")'

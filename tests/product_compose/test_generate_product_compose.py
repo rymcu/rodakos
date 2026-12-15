@@ -698,13 +698,22 @@ class StageARecipeValidationTests(unittest.TestCase):
         self.assertEqual(
             {f: c for f, (_, c) in generate_product_compose.FEATURE_CHIP_TARGETS.items()},
             {"usb_msc": generate_product_compose.USB_OTG_TARGETS,
-             **{f: generate_product_compose.PSRAM_TARGETS for f in ("jpeg_alloc", "voice", "camera", "rtc")}},
+             **{f: generate_product_compose.PSRAM_TARGETS
+                for f in ("jpeg_alloc", "audio", "voice", "camera", "rtc")}},
         )
+        self.assertEqual(generate_product_compose.MANAGED_COMPONENT_TARGETS, ("esp32s3",))
         root = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertEqual(_cmake_list(root, "_rodak_usb_otg_targets"), generate_product_compose.USB_OTG_TARGETS)
         self.assertEqual(_cmake_list(root, "_rodak_psram_targets"), generate_product_compose.PSRAM_TARGETS)
-        gated = re.search(r"foreach\(_rodak_psram_feat IN ITEMS ([a-z_ ]+)\)", root)
-        self.assertEqual(tuple(gated.group(1).split()), ("jpeg_alloc", "voice", "camera", "rtc"))
+        gated = re.findall(r"set\(_rodak_esp32s3_only_features ([a-z_ ]+)\)", root)
+        self.assertEqual(len(gated), 1, gated)
+        self.assertEqual(tuple(gated[0].split()), tuple(generate_product_compose.FEATURE_CHIP_TARGETS))
+        self.assertIn('if(NOT rodak_selected_target STREQUAL "esp32s3")', root)
+        # The chip rules read the board's chip; IDF_TARGET is only compared with it afterwards.
+        chip_rules = root[root.index("foreach(_rodak_chip_feat IN LISTS _rodak_esp32s3_only_features)"):
+                          root.index("if(DEFINED IDF_TARGET AND NOT IDF_TARGET STREQUAL")]
+        self.assertNotIn("IDF_TARGET}", chip_rules)
+        self.assertNotIn("IDF_TARGET IN_LIST", chip_rules)
         for module in ("rodakos_ui", "rodakos_audio", "rodakos_voice", "rodakos_camera", "rodakos_rtc",
                        "rodakos_jpeg_alloc"):
             with self.subTest(module=module):
@@ -718,24 +727,52 @@ class StageARecipeValidationTests(unittest.TestCase):
             self.assertNotIn(chip, generate_product_compose.USB_OTG_TARGETS)
         self.assertNotIn("esp32c3", generate_product_compose.PSRAM_TARGETS)
 
+    def test_gated_modules_are_esp32s3_only_in_their_manifests_and_abi(self):
+        # Every managed component these modules need resolves only for esp32s3, so the
+        # esp32s3-only rule follows the manifests rather than a policy choice.
+        gated = {"usb_msc": "rodakos_usb_msc", "jpeg_alloc": "rodakos_jpeg_alloc", "audio": "rodakos_audio",
+                 "voice": "rodakos_voice", "camera": "rodakos_camera", "rtc": "esp_peer"}
+        self.assertEqual(set(gated), set(generate_product_compose.FEATURE_CHIP_TARGETS))
+        for feature, module in gated.items():
+            with self.subTest(feature=feature):
+                manifest = (REPO_ROOT / "rodakos_modules" / module / "idf_component.yml").read_text(encoding="utf-8")
+                managed = [name for name in re.findall(r"^  ([\w./-]+):\s*$", manifest, re.M) if name != "idf"]
+                self.assertTrue(managed, module)
+                self.assertEqual(manifest.count('- if: "target == esp32s3"'), len(managed), module)
+        allocator = (REPO_ROOT / "rodakos_modules/rodakos_jpeg_alloc/phone_os/screen_jpeg_allocation.cc").read_text(
+            encoding="utf-8")
+        self.assertIn("#if !defined(CONFIG_IDF_TARGET_ESP32S3) || !CONFIG_IDF_TARGET_ESP32S3\n#error", allocator)
+        playback = (REPO_ROOT / "rodakos_modules/rodakos_audio/rodakos_adapters/audio_codec_output.cc").read_text(
+            encoding="utf-8")
+        self.assertIn("MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT", playback)
+
     def test_chip_limits_reject_only_proven_hard_requirements(self):
         cases = (
             ("rymcu_esp32_devkitc", ["storage", "usb_msc"], "'usb_msc' requires a chip with USB OTG"),
             ("rymcu_esp32c3_devkitm_1", ["storage", "usb_msc"], "'usb_msc' requires a chip with USB OTG"),
             ("rymcu_esp32c3_devkitm_1", ["jpeg_alloc"], "'jpeg_alloc' requires a chip with PSRAM"),
-            ("rymcu_esp32c3_devkitm_1", ["audio", "voice"], "'voice' requires a chip with PSRAM"),
+            ("rymcu_esp32c3_devkitm_1", ["audio", "voice"], "'audio' requires a chip with PSRAM"),
             ("rymcu_esp32c3_devkitm_1", ["jpeg_alloc", "audio", "camera"], "'jpeg_alloc' requires a chip with PSRAM"),
             ("rymcu_esp32c3_devkitm_1", ["iot_kit", "audio", "camera", "rtc"],
              "'camera' requires ['jpeg_alloc']"),
+            ("rymcu_esp32c3_devkitm_1", ["iot_kit", "storage", "audio"], "'audio' requires a chip with PSRAM"),
+            # esp32 supports PSRAM, but these modules' managed components and ABI are esp32s3-only.
+            ("rymcu_esp32_devkitc", ["audio", "voice"], "'audio' is restricted to ['esp32s3']"),
+            ("rymcu_esp32_devkitc", ["iot_kit", "audio"], "'audio' is restricted to ['esp32s3']"),
+            ("rymcu_esp32_devkitc", ["jpeg_alloc", "audio", "camera", "rtc"],
+             "'jpeg_alloc' is restricted to ['esp32s3']"),
+            ("rymcu_esp32_devkitc", ["jpeg_alloc"], "'jpeg_alloc' is restricted to ['esp32s3']"),
+            ("rymcu_esp32_devkitc", ["jpeg_alloc", "ui", "rtc"], "'jpeg_alloc' is restricted to ['esp32s3']"),
         )
         legal = (
-            # No PSRAM is fitted on these boards; the chip supports it, so they stay valid.
-            ("rymcu_esp32_devkitc", ["audio", "voice"]),
-            ("rymcu_esp32_devkitc", ["jpeg_alloc", "audio", "camera", "rtc"]),
+            # The S3 DevKitC fits no PSRAM; the chip supports it, so they stay valid.
             ("rymcu_esp32s3_devkitc_1", ["storage", "usb_msc"]),
             ("rymcu_esp32s3_devkitc_1", ["jpeg_alloc", "ui", "rtc"]),
-            # Modules with an internal-RAM fallback are not chip-gated.
-            ("rymcu_esp32c3_devkitm_1", ["iot_kit", "storage", "audio"]),
+            ("rymcu_esp32s3_devkitc_1", ["jpeg_alloc", "audio", "camera", "rtc"]),
+            ("rymcu_esp32s3_devkitc_1", ["audio", "voice"]),
+            # storage has no chip limit.
+            ("rymcu_esp32_devkitc", ["iot_kit", "storage"]),
+            ("rymcu_esp32c3_devkitm_1", ["iot_kit", "storage"]),
         )
         with tempfile.TemporaryDirectory(prefix="rodak-chip-gate-") as tmp:
             for index, (board, features, fragment) in enumerate(cases):
@@ -750,6 +787,51 @@ class StageARecipeValidationTests(unittest.TestCase):
                         "product": "ci_chip_gate", "board": board, "features": features})
                     spec = generate_product_compose.load_and_validate_product(path, repo_root=REPO_ROOT)
                     self.assertEqual(spec["features"], features)
+
+    def test_stale_idf_target_is_rejected_after_recipe_and_chip_rules(self):
+        c3, s3 = "rymcu_esp32c3_devkitm_1", "rymcu_esp32s3_devkitc_1"
+        cases = (
+            # The board's chip decides; a stale esp32s3 target never opens a C3 recipe.
+            (c3, ["storage", "usb_msc"], "esp32s3", "'usb_msc' requires a chip with USB OTG"),
+            (c3, ["iot_kit", "audio"], "esp32s3", "'audio' requires a chip with PSRAM"),
+            ("rymcu_esp32_devkitc", ["audio", "voice"], "esp32s3", "'audio' is restricted to ['esp32s3']"),
+            (c3, ["iot_kit"], "esp32s3", "IDF_TARGET 'esp32s3' does not match board 'rymcu_esp32c3_devkitm_1' "
+                                         "chip 'esp32c3'"),
+            (s3, ["storage", "usb_msc"], "esp32c3", "IDF_TARGET 'esp32c3' does not match board "
+                                                    "'rymcu_esp32s3_devkitc_1' chip 'esp32s3'"),
+            # Recipe rules keep priority over a stale target.
+            (c3, ["apps"], "esp32s3", "'apps' requires ['ui']"),
+            (s3, ["ui", "rtc"], "esp32c3", "select the display peer, which requires 'jpeg_alloc'"),
+            (s3, ["jpeg_alloc", "rtc"], "esp32c3", "'rtc' has no transport"),
+            (s3, ["voice"], "esp32c3", "'voice' requires ['audio']"),
+        )
+        with tempfile.TemporaryDirectory(prefix="rodak-stale-target-") as tmp:
+            for index, (board, features, target, fragment) in enumerate(cases):
+                with self.subTest(board=board, features=features, target=target):
+                    path = _write_manifest(Path(tmp), f"stale-{index}", {
+                        "product": "ci_stale_target", "board": board, "features": features})
+                    with self.assertRaisesRegex(ValueError, re.escape(fragment)):
+                        generate_product_compose.load_and_validate_product(
+                            path, repo_root=REPO_ROOT, idf_target=target)
+            for index, (board, features, target) in enumerate((
+                    (c3, ["iot_kit"], "esp32c3"), (s3, ["storage", "usb_msc"], "esp32s3"),
+                    (s3, ["iot_kit"], None), (s3, ["iot_kit"], ""))):
+                with self.subTest(board=board, target=target):
+                    path = _write_manifest(Path(tmp), f"match-{index}", {
+                        "product": "ci_stale_target", "board": board, "features": features})
+                    spec = generate_product_compose.load_and_validate_product(
+                        path, repo_root=REPO_ROOT, idf_target=target)
+                    self.assertEqual(spec["chip"], "esp32c3" if board == c3 else "esp32s3")
+            path = _write_manifest(Path(tmp), "cli", {
+                "product": "ci_stale_target", "board": c3, "features": ["iot_kit"]})
+            result = subprocess.run(
+                [sys.executable, "-I", str(REPO_ROOT / "tools/generate_product_compose.py"),
+                 "--product-json", str(path), "--output-dir", str(Path(tmp) / "out"), "--idf-target", "esp32s3"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("IDF_TARGET 'esp32s3' does not match board", result.stderr)
+            self.assertFalse((Path(tmp) / "out").exists())
 
     def test_recipe_diagnostic_priority_matches_root_cmake(self):
         # A recipe breaking several rules names the 'ui' child first, then the rtc peer rule, and

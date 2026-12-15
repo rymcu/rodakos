@@ -135,10 +135,6 @@ if(NOT rodak_board_found)
     message(FATAL_ERROR "Unsupported RODAKOS_BOARD '${RODAKOS_BOARD}'")
 endif()
 
-if(NOT DEFINED IDF_TARGET OR IDF_TARGET STREQUAL "")
-    set(IDF_TARGET "${rodak_selected_target}" CACHE STRING "IDF Build Target")
-endif()
-
 if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL "")
     set(DEPENDENCIES_LOCK "${RODAKOS_DEPENDENCIES_LOCK}")
 endif()
@@ -248,22 +244,57 @@ foreach(_rodak_prereq_rule IN ITEMS "usb_msc:storage" "voice:audio" "camera:audi
         endif()
     endif()
 endforeach()
-# Chip limits from ESP-IDF 6.0.2 soc_caps.h (SOC_USB_OTG_SUPPORTED, SOC_SPIRAM_SUPPORTED). Only
-# modules with no internal-RAM fallback are listed; a PSRAM-capable chip on a board without PSRAM
-# still configures, as the no-PSRAM CI probes do. The PSRAM list matches rodakos_ui's.
+# Chip limits follow the selected board's chip, never a cached or exported IDF_TARGET, which may
+# belong to the previous board. The hardware comes first, from ESP-IDF 6.0.2 soc_caps.h
+# (SOC_USB_OTG_SUPPORTED, SOC_SPIRAM_SUPPORTED): usb_msc needs USB OTG, and the media modules
+# allocate MALLOC_CAP_SPIRAM buffers (audio_codec_output.cc playback frames) with no internal-RAM
+# fallback. Whether a board fits PSRAM is a resolved sdkconfig fact, so a PSRAM-capable chip without
+# it still configures, as the no-PSRAM CI probes do. The PSRAM list matches rodakos_ui's. Then each
+# module's idf_component.yml resolves its managed components only for esp32s3 (rtc through esp_peer's
+# esp_libsrtp), and screen_jpeg_allocation.cc rejects any other target with #error.
 set(_rodak_usb_otg_targets esp32s2 esp32s3 esp32p4 esp32h4)
 set(_rodak_psram_targets esp32 esp32s2 esp32s3 esp32p4)
-if("usb_msc" IN_LIST RODAKOS_FEATURES AND NOT IDF_TARGET IN_LIST _rodak_usb_otg_targets)
-    message(FATAL_ERROR
-        "RodakOS Stage A feature 'usb_msc' requires a chip with USB OTG; '${IDF_TARGET}' has none")
-endif()
-foreach(_rodak_psram_feat IN ITEMS jpeg_alloc voice camera rtc)
-    if(_rodak_psram_feat IN_LIST RODAKOS_FEATURES AND NOT IDF_TARGET IN_LIST _rodak_psram_targets)
+set(_rodak_esp32s3_only_features usb_msc jpeg_alloc audio voice camera rtc)
+foreach(_rodak_chip_feat IN LISTS _rodak_esp32s3_only_features)
+    if(NOT _rodak_chip_feat IN_LIST RODAKOS_FEATURES)
+        continue()
+    endif()
+    if(_rodak_chip_feat STREQUAL "usb_msc")
+        if(NOT rodak_selected_target IN_LIST _rodak_usb_otg_targets)
+            message(FATAL_ERROR
+                "RodakOS Stage A feature 'usb_msc' requires a chip with USB OTG; "
+                "'${rodak_selected_target}' has none")
+        endif()
+    elseif(NOT rodak_selected_target IN_LIST _rodak_psram_targets)
         message(FATAL_ERROR
-            "RodakOS Stage A feature '${_rodak_psram_feat}' requires a chip that supports PSRAM; "
-            "'${IDF_TARGET}' has none")
+            "RodakOS Stage A feature '${_rodak_chip_feat}' requires a chip that supports PSRAM; "
+            "'${rodak_selected_target}' has none")
+    endif()
+    if(NOT rodak_selected_target STREQUAL "esp32s3")
+        message(FATAL_ERROR
+            "RodakOS Stage A feature '${_rodak_chip_feat}' is restricted to esp32s3, the only target "
+            "its managed components and ABI resolve for; board '${RODAKOS_BOARD}' chip "
+            "'${rodak_selected_target}' is not supported")
     endif()
 endforeach()
+# A build directory or shell left on another board keeps its IDF_TARGET, and project() would build
+# this board's recipe for that chip. Checked after every recipe and chip rule so they keep priority.
+if(DEFINED IDF_TARGET AND NOT IDF_TARGET STREQUAL ""
+        AND NOT IDF_TARGET STREQUAL rodak_selected_target)
+    message(FATAL_ERROR
+        "IDF_TARGET '${IDF_TARGET}' from the CMake cache does not match board '${RODAKOS_BOARD}' "
+        "chip '${rodak_selected_target}'; clear the build directory and sdkconfig, or select the "
+        "board's chip")
+endif()
+if(DEFINED ENV{IDF_TARGET} AND NOT "$ENV{IDF_TARGET}" STREQUAL ""
+        AND NOT "$ENV{IDF_TARGET}" STREQUAL rodak_selected_target)
+    message(FATAL_ERROR
+        "IDF_TARGET '$ENV{IDF_TARGET}' from the environment does not match board '${RODAKOS_BOARD}' "
+        "chip '${rodak_selected_target}'; unset it or select the board's chip")
+endif()
+if(NOT DEFINED IDF_TARGET OR IDF_TARGET STREQUAL "")
+    set(IDF_TARGET "${rodak_selected_target}" CACHE STRING "IDF Build Target")
+endif()
 if(RODAKOS_RELEASE_TESTS)
     list(APPEND rodak_feature_module_dirs "rodakos_release_diag")
 endif()
