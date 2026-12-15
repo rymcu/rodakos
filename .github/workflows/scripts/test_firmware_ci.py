@@ -1220,6 +1220,7 @@ class BuildEntryTests(unittest.TestCase):
 
     COPIED = ("dependencies.lock", ".gitignore", "sdkconfig", "recovery/sdkconfig",
               "products/env_display_node/product.json", "products/esp32s3_devkitc_psram_node/product.json",
+              "products/esp32_oled_button_node/product.json",
               "tests/product_compose/fixtures/mid_ui_apps_probe/product.json",
               "tests/product_compose/fixtures/rtc_display_probe/product.json",
               *(f"components/rodakos_hal_boards/boards/rymcu/{board}/board.json"
@@ -1243,6 +1244,8 @@ class BuildEntryTests(unittest.TestCase):
         (runner / "idf").mkdir()
         self.output = self.root / "firmware-ci-results"
         self.commands, self.fail_when, self.env_extra = [], (lambda command: False), []
+        self.oled_bindings_valid = True
+        self.oled_extra_config = {}
         previous = os.getcwd()
         os.chdir(self.root)
         self.addCleanup(os.chdir, previous)
@@ -1254,7 +1257,7 @@ class BuildEntryTests(unittest.TestCase):
                 patch.object(firmware_ci, "environment", lambda idf: {"sourceCommit": "c" * 40}),
                 patch.object(firmware_ci, "locked_components", lambda lock, download=True: None),
                 patch.object(firmware_ci, "normalize_board_paths", lambda root, expected_board=None: None),
-                patch.object(firmware_ci, "generate_board", lambda board, chip, amend=None: "none"),
+                patch.object(firmware_ci, "generate_board", self.fake_generate_board),
                 patch.object(firmware_ci, "inspect_builds", lambda idf, output: "1.0.0"),
                 patch.object(firmware_ci, "package", self.fake_package),
                 patch.object(firmware_ci, "inspect_headless_build", lambda *args: {}),
@@ -1263,6 +1266,21 @@ class BuildEntryTests(unittest.TestCase):
                 patch("builtins.print")):
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def fake_generate_board(self, board, chip, amend=None):
+        gen_dir = self.root / "components/gen_bmgr_codes"
+        gen_dir.mkdir(parents=True, exist_ok=True)
+        if amend == "products/esp32_oled_button_node/amend":
+            custom_h = ("typedef struct { int8_t i2c_addr; } dev_custom_oled_display_config_t;\n"
+                        if self.oled_bindings_valid else "/* missing custom oled struct */\n")
+            (gen_dir / "gen_board_device_custom.h").write_text(custom_h, encoding="utf-8")
+            (gen_dir / "gen_board_device_config.c").write_text(
+                "const static dev_custom_oled_display_config_t esp_bmgr_oled_display_cfg = {0};\n"
+                "const static dev_button_config_t esp_bmgr_user_button_cfg = {0};\n",
+                encoding="utf-8",
+            )
+            return "a" * 64
+        return "none"
 
     def fake_package(self, output, keys, version, suffix, baseline=None):
         return output / ("development-" + suffix), {"fileSize": 1, "checksumValue": "0" * 64}
@@ -1291,6 +1309,11 @@ class BuildEntryTests(unittest.TestCase):
             config.update({"CONFIG_SPIRAM": "y", "CONFIG_SPIRAM_MODE_OCT": "y",
                            "CONFIG_ESP_BOARD_NAME": f'"{firmware_ci.PROBE_BOARD}"',
                            "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME": '"partitions_4m_ab.csv"'})
+        elif build_dir.name == "esp32_oled_button_node":
+            config.update({"CONFIG_IDF_TARGET": '"esp32"',
+                           "CONFIG_ESP_BOARD_NAME": '"rymcu_esp32_devkitc"',
+                           "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME": '"partitions_4m_ab.csv"',
+                           **self.oled_extra_config})
         elif build_dir.name in firmware_ci.TRIM_TARGETS:
             config.update(firmware_ci.TRIM_TARGETS[build_dir.name]["config_on"])
         config_file.write_text("".join(f"{key}={value}\n" for key, value in config.items()), encoding="utf-8")
@@ -1335,15 +1358,35 @@ class BuildEntryTests(unittest.TestCase):
         self.env_extra = ["fatfs", "esp_driver_jpeg", "vendor__tinyusb_transport_metrics"]
         self.build()
         self.assertEqual(self.idf_builds(), ["reconfigure", "build", "recovery", *(b for b, _ in
-                         firmware_ci.HEADLESS_CI_BOARDS), "esp32s3_devkitc_psram_node", "env_display_node",
+                         firmware_ci.HEADLESS_CI_BOARDS), "esp32s3_devkitc_psram_node",
+                         "esp32_oled_button_node", "env_display_node",
                          "ci_mid_ui_apps_probe", "ci_rtc_display_probe"])
         result = json.loads((self.output / "result.json").read_text(encoding="utf-8"))
         self.assertEqual(sorted(result["trimmedTargets"]), sorted(firmware_ci.TRIM_TARGETS))
+        self.assertEqual(result["headless"]["esp32_oled_button_node"]["verifiedBindings"],
+                         ["gen_board_device_custom.h", "gen_board_device_config.c"])
+        self.assertTrue((self.output / "esp32_oled_button_node-gen_board_device_custom.txt").is_file())
         self.assertEqual(len(result["negativeControls"]["crossRecipe"]), 6)
         hygiene = json.loads((self.output / "worktree-hygiene.json").read_text(encoding="utf-8"))
         self.assertEqual(hygiene["unexpected"], [])
         self.assertFalse((self.output / "failure-evidence.json").exists())
         self.assertFalse((self.output / "failure.json").exists())
+
+    def test_oled_product_rejects_missing_custom_binding_header_struct(self):
+        self.oled_bindings_valid = False
+        with self.assertRaisesRegex(RuntimeError, r"dev_custom_oled_display_config_t"):
+            self.build()
+        failure = json.loads((self.output / "failure.json").read_text(encoding="utf-8"))
+        self.assertEqual(failure["stage"], "headless product esp32_oled_button_node: Board Manager")
+        self.assertNotIn("esp32_oled_button_node", self.idf_builds())
+
+    def test_oled_product_rejects_unexpected_relay_driver_enablement(self):
+        self.oled_extra_config = {"CONFIG_RODAKOS_IOT_DRIVER_RELAY": "y"}
+        with self.assertRaisesRegex(RuntimeError, r"unexpectedly enabled CONFIG_RODAKOS_IOT_DRIVER_RELAY=y"):
+            self.build()
+        failure = json.loads((self.output / "failure.json").read_text(encoding="utf-8"))
+        self.assertEqual(failure["stage"], "headless product esp32_oled_button_node: audit")
+        self.assertNotIn("env_display_node", self.idf_builds())
 
     def test_env_entry_chain_uses_exact_component_names(self):
         self.env_extra = ["espressif__tinyusb"]
@@ -1560,6 +1603,9 @@ class BuildEntryTests(unittest.TestCase):
         for name, _ in firmware_ci.HEADLESS_CI_BOARDS:
             self.assertEqual(set(schema(self.root / "build" / name)),
                              {"project_description.json", "sdkconfig.txt"})
+        for name, *_ in firmware_ci.HEADLESS_CI_PRODUCTS:
+            self.assertEqual(set(schema(self.root / "build" / name)),
+                             {"project_description.json", "sdkconfig.txt"})
         for unknown in (self.root / "build/other", self.root / "products", self.root.parent / "build"):
             self.assertIsNone(schema(unknown))
 
@@ -1640,6 +1686,45 @@ class D2FixtureCompatibilityTests(unittest.TestCase):
                           "if ($genBoardChanged) {", "if ($buildBoardChanged) {",
                           "} elseif ($buildBoardChanged -or $genBoardChanged) {"):
             self.assertEqual(rest.count(condition), 1, condition)
+
+    def test_headless_ci_products_match_manifests_and_enforce_4m_ota0_limit(self):
+        for product_name, board_name, chip in firmware_ci.HEADLESS_CI_PRODUCTS:
+            with self.subTest(product=product_name):
+                manifest = json.loads(
+                    (firmware_ci.ROOT / "products" / product_name / "product.json").read_text(encoding="utf-8")
+                )
+                spec = firmware_ci.HEADLESS_PRODUCT_AUDITS[product_name]
+                self.assertEqual(manifest["product"], product_name)
+                self.assertEqual(manifest["board"], board_name)
+                self.assertEqual(manifest.get("amend_dir") or None, spec["amend_dir"])
+                if spec["amend_dir"]:
+                    self.assertTrue((firmware_ci.ROOT / spec["amend_dir"] / "board_amend.yaml").is_file())
+                board_meta = json.loads(
+                    (firmware_ci.ROOT / "components/rodakos_hal_boards/boards/rymcu" / board_name / "board.json"
+                     ).read_text(encoding="utf-8")
+                )
+                self.assertEqual(board_meta["chip"], chip)
+        with tempfile.TemporaryDirectory(prefix="headless-4m-limit-") as tmp:
+            build_dir = Path(tmp) / "esp32_oled_button_node"
+            output_dir = Path(tmp) / "out"
+            build_dir.mkdir(parents=True)
+            firmware_ci.write_json(build_dir / "project_description.json", {
+                "target": "esp32",
+                "build_components": ["rodakos_core", "rodakos_cloud", "rodakos_iot_kit", "main"],
+            })
+            (build_dir / "CMakeCache.txt").write_text(
+                "RODAKOS_HOME_HARDWARE_TEST_POPULATION:BOOL=OFF\nRODAKOS_RELEASE_TESTS:BOOL=OFF\n"
+                "RODAK_OTA_FAULT_INJECTION_PHASE:STRING=\n",
+                encoding="utf-8",
+            )
+            (build_dir / "partition_table").mkdir()
+            (build_dir / "partition_table/partition-table.bin").write_bytes(partition_table(PARTITIONS_4M))
+            (build_dir / "rodakos.bin").write_bytes(b"\xe9" * (firmware_ci.PARTITION_4M_OTA0_MAX_BYTES + 1))
+            with patch.object(firmware_ci, "run", lambda *args, **kwargs: None):
+                with self.assertRaisesRegex(RuntimeError, r"exceeds 4 MiB ota_0 slot"):
+                    firmware_ci.inspect_headless_build(
+                        build_dir, "esp32_oled_button_node", "esp32", Path(tmp), output_dir
+                    )
 
 
 if __name__ == "__main__":

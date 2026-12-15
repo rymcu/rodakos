@@ -140,6 +140,34 @@ void AttachAht20(float temperature_c,
     g_endpoints[rodakos::kAht20I2cAddress] = ep;
 }
 
+void AttachSsd1306(uint8_t address) {
+    std::lock_guard<std::mutex> lock(g_i2c_mutex);
+    SimulatedEndpoint ep;
+    ep.chip = SimulatedChip::kSsd1306;
+    g_endpoints[address] = ep;
+}
+
+void SetSsd1306FailWrites(uint8_t address, bool fail) {
+    std::lock_guard<std::mutex> lock(g_i2c_mutex);
+    auto it = g_endpoints.find(address);
+    if (it != g_endpoints.end()) {
+        it->second.ssd1306_fail_writes = fail;
+    }
+}
+
+void ResetSsd1306Panel(uint8_t address) {
+    std::lock_guard<std::mutex> lock(g_i2c_mutex);
+    auto it = g_endpoints.find(address);
+    if (it != g_endpoints.end() && it->second.chip == SimulatedChip::kSsd1306) {
+        it->second.ssd1306_display_on = false;
+        it->second.ssd1306_charge_pump_on = false;
+        it->second.ssd1306_contrast = 0x7F;
+        it->second.ssd1306_active_page = 0;
+        it->second.ssd1306_active_col = 0;
+        it->second.ssd1306_gddram.fill(0);
+    }
+}
+
 void DetachAddress(uint8_t address) {
     std::lock_guard<std::mutex> lock(g_i2c_mutex);
     g_endpoints.erase(address);
@@ -326,6 +354,59 @@ esp_err_t i2c_master_transmit(i2c_master_dev_handle_t i2c_dev,
         if (write_size == 1 && write_buffer[0] == 0xBA) {
             ++ep.soft_reset_commands;
             i2c_dev->awaiting_measurement_read = false;
+            return ESP_OK;
+        }
+        return ESP_FAIL;
+    }
+
+    if (ep.chip == fake_i2c::SimulatedChip::kSsd1306) {
+        if (ep.ssd1306_fail_writes) {
+            return ESP_FAIL;
+        }
+        if (write_buffer[0] == 0x00) {
+            for (size_t i = 1; i < write_size; ++i) {
+                const uint8_t cmd = write_buffer[i];
+                if (cmd == 0xAE) {
+                    ep.ssd1306_display_on = false;
+                    ++ep.ssd1306_display_off_commands;
+                } else if (cmd == 0xAF) {
+                    ep.ssd1306_display_on = true;
+                } else if (cmd == 0x8D && i + 1 < write_size) {
+                    if (write_buffer[i + 1] == 0x14) {
+                        ep.ssd1306_charge_pump_on = true;
+                        ++ep.init_commands;
+                    } else if (write_buffer[i + 1] == 0x10) {
+                        ep.ssd1306_charge_pump_on = false;
+                    }
+                    ++i;
+                } else if (cmd == 0x81 && i + 1 < write_size) {
+                    ep.ssd1306_contrast = write_buffer[i + 1];
+                    ++i;
+                } else if ((cmd & 0xF8u) == 0xB0u) {
+                    ep.ssd1306_active_page = static_cast<uint8_t>(cmd & 0x07u);
+                } else if (cmd <= 0x0Fu) {
+                    ep.ssd1306_active_col =
+                        static_cast<uint8_t>((ep.ssd1306_active_col & 0xF0u) | cmd);
+                } else if ((cmd & 0xF0u) == 0x10u) {
+                    ep.ssd1306_active_col =
+                        static_cast<uint8_t>(((cmd & 0x0Fu) << 4u) | (ep.ssd1306_active_col & 0x0Fu));
+                } else if (cmd == 0x20 || cmd == 0xA8 || cmd == 0xD3 || cmd == 0xDA ||
+                           cmd == 0xD5 || cmd == 0xD9 || cmd == 0xDB) {
+                    ++i;
+                }
+            }
+            return ESP_OK;
+        }
+        if (write_buffer[0] == 0x40 && write_size > 1) {
+            const size_t data_len = write_size - 1;
+            const size_t page_base = static_cast<size_t>(ep.ssd1306_active_page) * 128u;
+            for (size_t i = 0; i < data_len; ++i) {
+                const size_t col = static_cast<size_t>(ep.ssd1306_active_col) + i;
+                if (col < 128u && page_base + col < ep.ssd1306_gddram.size()) {
+                    ep.ssd1306_gddram[page_base + col] = write_buffer[1 + i];
+                }
+            }
+            ++ep.ssd1306_page_writes;
             return ESP_OK;
         }
         return ESP_FAIL;

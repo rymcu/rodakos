@@ -33,6 +33,10 @@ struct UserAppRuntimeHooks {
     // Optional callback for system-owned coalesced bits (e.g., sensor update / boot button) so
     // Standard products translate hardware signals into UserApp Events on app_main.
     void (*on_system_signals)(void* context, uint32_t signal_bits, AppCtx& app_ctx) = nullptr;
+    // Optional post-dispatch hook invoked on app_main immediately after any command, event,
+    // user timer, or coalesced signal turn finishes so compact displays refresh without waiting
+    // for the next 100 ms LED tick.
+    void (*on_after_dispatch)(void* context, int64_t now_us) = nullptr;
 };
 
 // System-layer bridge binding a declarative UserAppDescriptor to UnifiedMqttService and the

@@ -1,5 +1,7 @@
 #include "service_fixture.h"
+#include "oled_button_app.h"
 #include "phone_os/app_actor_loop.h"
+#include "phone_os/standard_button_router.h"
 #include "phone_os/user_app.h"
 #include "phone_os/user_app_runtime.h"
 
@@ -597,6 +599,125 @@ RODAK_TEST("UserAppRuntime executes all UserApp callbacks on app_main thread, ha
     runtime.RequestStop();
     actor_thread.join();
     RODAK_CHECK_FALSE(app_state.thread_violation.load());
+}
+
+RODAK_TEST("StandardButtonRouter isolates custom buttons from boot factory reset and drives esp32_oled_button_node passthrough") {
+    const std::vector<rodakos::BoardButtonDevice> buttons{
+        {.id = "boot_button", .device_name = "boot_button", .physical_index = 0},
+        {.id = "user_button", .device_name = "user_button", .physical_index = 0},
+        {.id = "aux_button", .device_name = "aux_button", .physical_index = 0},
+    };
+
+    RODAK_CHECK_EQ(rodak::ResolveStandardButtonSourceId(buttons, "boot_button").value_or(99), 0u);
+    RODAK_CHECK_EQ(rodak::ResolveStandardButtonSourceId(buttons, "user_button").value_or(99), 1u);
+    RODAK_CHECK_EQ(rodak::ResolveStandardButtonSourceId(buttons, "aux_button").value_or(99), 2u);
+    RODAK_CHECK_FALSE(rodak::ResolveStandardButtonSourceId(buttons, "missing").has_value());
+    RODAK_CHECK_EQ(std::string(rodak::FindStandardButtonIdBySourceId(buttons, 0)), "boot_button");
+    RODAK_CHECK_EQ(std::string(rodak::FindStandardButtonIdBySourceId(buttons, 1)), "user_button");
+    RODAK_CHECK_EQ(std::string(rodak::FindStandardButtonIdBySourceId(buttons, 2)), "aux_button");
+
+    // boot_button long-press triggers factory reset, while custom user_button long-press posts Event(source_id=1).
+    const auto boot_lp = rodak::ClassifyStandardButtonEvent(
+        buttons, "boot_button", rodakos::BoardButtonEvent::kLongPressStart, 1);
+    RODAK_CHECK(boot_lp.action == rodak::StandardButtonActionKind::kBootFactoryReset);
+
+    const auto user_lp = rodak::ClassifyStandardButtonEvent(
+        buttons, "user_button", rodakos::BoardButtonEvent::kLongPressStart, 2);
+    RODAK_CHECK(user_lp.action == rodak::StandardButtonActionKind::kPostButtonEvent);
+    RODAK_CHECK_EQ(user_lp.event.source_id, 1u);
+    RODAK_CHECK_EQ(user_lp.event.subkind,
+                   static_cast<uint8_t>(rodakos::BoardButtonEvent::kLongPressStart));
+
+    // Exercise esp32_oled_button_node end-to-end over UserAppRuntime + UnifiedMqttService + Ssd1306OledCanvas.
+    Fixture fixture;
+    rodak::oled_button::OledButtonAppState oled_state{};
+    rodakos::Ssd1306OledCanvas canvas(64);
+    std::atomic<uint32_t> after_dispatch_ticks{0};
+
+    rodak::StdThreadDoorbell doorbell;
+    rodak::ActorPlatformOps platform{
+        .context = &doorbell,
+        .now_us = nullptr,
+        .wait_doorbell = rodak::StdThreadDoorbell::WaitThunk,
+        .ring_doorbell = rodak::StdThreadDoorbell::RingThunk,
+    };
+    struct AfterDispatchCtx {
+        rodak::oled_button::OledButtonAppState* state = nullptr;
+        rodakos::Ssd1306OledCanvas* canvas = nullptr;
+        std::atomic<uint32_t>* ticks = nullptr;
+    } hook_ctx{&oled_state, &canvas, &after_dispatch_ticks};
+
+    rodak::UserAppRuntimeHooks hooks{
+        .context = &hook_ctx,
+        .on_after_dispatch = [](void* raw, int64_t) {
+            auto* self = static_cast<AfterDispatchCtx*>(raw);
+            rodak::oled_button::RenderOledButtonScreen(*self->state, *self->canvas);
+            self->ticks->fetch_add(1, std::memory_order_relaxed);
+        },
+    };
+
+    rodak::UserAppRuntime runtime(
+        rodak::oled_button::kOledButtonAppDescriptor, &oled_state, &fixture.service, platform, hooks);
+    RODAK_CHECK(runtime.AttachToMqtt());
+
+    std::thread actor_thread([&]() {
+        runtime.StartOnAppMain();
+        runtime.RunLoop();
+    });
+
+    fixture.Start();
+    fixture.Barrier();
+
+    // GPIO4 user_button single-click switches page 0 -> 1, increments pulse_counter, and publishes
+    // custom `oled_node` passthrough telemetry + reported shadow immediately.
+    const size_t before_click = Publications().size();
+    const auto user_click = rodak::ClassifyStandardButtonEvent(
+        buttons, "user_button", rodakos::BoardButtonEvent::kSingleClick, 10);
+    RODAK_CHECK(runtime.PostToApp(user_click.event));
+
+    RODAK_CHECK(WaitUntil([&]() {
+        const auto tele = TopicPayloadsSince("devices/test-device/telemetry", before_click);
+        if (tele.empty()) {
+            return false;
+        }
+        const auto doc = Parse(tele.back());
+        const cJSON* node = Get(doc.get(), "oled_node");
+        const cJSON* page = Get(node, "active_page");
+        const cJSON* pulse = Get(node, "pulse_counter");
+        return cJSON_IsNumber(page) && page->valueint == 1 &&
+               cJSON_IsNumber(pulse) && pulse->valueint == 1;
+    }));
+    RODAK_CHECK(after_dispatch_ticks.load() >= 2u);
+
+    // Cloud command `oled.set_note` updates OLED banner and echoes shadow; `oled.get_state` returns snapshot.
+    Message("devices/test-device/commands/c-note-1",
+            R"({"command":"oled.set_note","text":"HELLO SSD1306"})");
+    const std::string note_ack = WaitForCommandAck("c-note-1");
+    RODAK_CHECK_EQ(JsonStringField(note_ack, "status"), "ok");
+
+    Message("devices/test-device/commands/c-state-1", R"({"command":"oled.get_state"})");
+    const std::string state_ack = WaitForCommandAck("c-state-1");
+    RODAK_CHECK_EQ(JsonStringField(state_ack, "status"), "ok");
+    {
+        const auto doc = Parse(state_ack);
+        const cJSON* res = Get(doc.get(), "result");
+        RODAK_CHECK_EQ(std::string(cJSON_GetStringValue(Get(res, "custom_note"))), "HELLO SSD1306");
+        RODAK_CHECK_EQ(Get(res, "active_page")->valueint, 1);
+    }
+
+    // GPIO4 long-press resets pulse_counter to 0 without triggering factory reset.
+    RODAK_CHECK(runtime.PostToApp(user_lp.event));
+    Message("devices/test-device/commands/c-state-2", R"({"command":"oled.get_state"})");
+    const std::string state_ack2 = WaitForCommandAck("c-state-2");
+    {
+        const auto doc = Parse(state_ack2);
+        const cJSON* res = Get(doc.get(), "result");
+        RODAK_CHECK_EQ(Get(res, "pulse_counter")->valueint, 0);
+        RODAK_CHECK_EQ(Get(res, "user_long_presses")->valueint, 1);
+    }
+
+    runtime.RequestStop();
+    actor_thread.join();
 }
 
 RODAK_TEST("UserAppRuntime deferred command timeout wakes AppActorLoop even when led_tick_period_us is zero") {

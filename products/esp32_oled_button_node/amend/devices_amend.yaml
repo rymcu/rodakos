@@ -1,0 +1,39 @@
+devices:
+  - name: oled_display
+    chip: ssd1306
+    type: custom
+    init_skip: true
+    config:
+      i2c_addr: 0x3C
+      width: 128
+      height: 64
+      column_offset: 0
+      contrast: 0xCF
+      flip_horizontal: false
+      flip_vertical: false
+      scl_speed_hz: 400000
+      reprobe_interval_ms: 5000
+    peripherals:
+      - name: i2c_master
+
+  - name: user_button
+    type: button
+    sub_type: gpio
+    config:
+      active_level: 0
+      long_press_time: 1500
+      short_press_time: 180
+      events_cfg:
+        press_down: true
+        press_up: true
+        single_click: true
+        double_click: true
+        multi_click: false
+        long_press_start: true
+        long_press_up: true
+        long_press_hold: false
+        press_repeat: false
+        press_repeat_done: false
+        press_end: false
+    peripherals:
+      - name: gpio_user_button

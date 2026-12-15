@@ -17,6 +17,7 @@ if str(REPO_ROOT / "tools") not in sys.path:
 import rodak_paths  # noqa: E402
 
 PRODUCT_ID_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+COMPONENT_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*$")
 VALID_TIERS = ("standard", "advanced")
 # Canonical Stage A topological module order.
 CANONICAL_STAGE_A_FEATURES = (
@@ -57,6 +58,23 @@ CAPABILITY_KEYS = (
     "compact_display",
     "battery",
     "relay_actuator",
+)
+# Stage A modules and exclusive managed dependencies that may enter main REQUIRES only when at
+# least one owning Stage A feature is enabled in product.json.
+STAGE_A_GUARDED_REQUIRES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("iot_kit",), ("rodakos_iot_kit",)),
+    (("ui",), ("rodakos_ui", "rodakos_fonts", "lvgl", "lvgl__lvgl", "esp_lvgl_port",
+               "espressif__esp_lvgl_port", "rodak_appearance")),
+    (("appearance",), ("rodak_appearance",)),
+    (("jpeg_alloc",), ("rodakos_jpeg_alloc", "esp_new_jpeg", "espressif__esp_new_jpeg")),
+    (("voice",), ("rodakos_voice", "esp-sr", "espressif__esp-sr")),
+    (("camera",), ("rodakos_camera", "quirc", "esp_video", "espressif__esp_video")),
+    (("rtc",), ("rodakos_rtc", "esp_peer", "esp_libsrtp", "espressif__esp_libsrtp")),
+    (("usb_msc",), ("rodakos_usb_msc", "esp_tinyusb", "espressif__esp_tinyusb", "tinyusb",
+                    "espressif__tinyusb")),
+    (("apps",), ("rodakos_apps",)),
+    (("audio", "voice", "camera"), ("rodakos_audio", "esp_codec_dev", "espressif__esp_codec_dev")),
+    (("storage", "usb_msc"), ("rodakos_storage",)),
 )
 
 
@@ -235,6 +253,31 @@ def load_and_validate_product(
     ):
         raise ValueError(f"{product_json_path}: 'extra_component_dirs' must be a list of paths")
 
+    requires = raw.get("requires", [])
+    if not isinstance(requires, list) or not all(isinstance(r, str) for r in requires):
+        raise ValueError(f"{product_json_path}: 'requires' must be a list of component names")
+    invalid_requires = [r for r in requires if not COMPONENT_NAME_RE.match(r)]
+    if invalid_requires:
+        raise ValueError(
+            f"{product_json_path}: invalid component names in 'requires': {invalid_requires}"
+        )
+    if len(set(requires)) != len(requires):
+        raise ValueError(f"{product_json_path}: duplicate entries in 'requires': {requires}")
+    if "rodakos_release_diag" in requires:
+        raise ValueError(
+            f"{product_json_path}: 'rodakos_release_diag' is gated by RODAKOS_RELEASE_TESTS and "
+            "cannot be listed in 'requires'"
+        )
+    for owner_features, guarded_components in STAGE_A_GUARDED_REQUIRES:
+        if not any(feat in ordered_features for feat in owner_features):
+            for req_comp in requires:
+                if req_comp in guarded_components:
+                    owners_text = " or ".join(f"'{f}'" for f in owner_features)
+                    raise ValueError(
+                        f"{product_json_path}: 'requires' component '{req_comp}' requires Stage A "
+                        f"feature {owners_text} in 'features' (got {ordered_features})"
+                    )
+
     return {
         "product": product,
         "tier": tier,
@@ -250,6 +293,7 @@ def load_and_validate_product(
         "sdkconfig_defaults_user": user_defaults,
         "sources": sources,
         "extra_component_dirs": extra_component_dirs,
+        "requires": requires,
     }
 
 

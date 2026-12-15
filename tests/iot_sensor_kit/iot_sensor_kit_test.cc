@@ -8,6 +8,7 @@
 #include "iot_kit/relay_gpio_driver.h"
 #include "iot_kit/sensor_hub_mqtt_provider.h"
 #include "iot_kit/sensor_hub_service.h"
+#include "iot_kit/ssd1306_i2c_oled.h"
 #include "iot_kit/temp_humidity_i2c_sensor.h"
 #include "phone_os/mqtt_ota_appearance_handler.h"
 #include "phone_os/mqtt_shadow_effects_handler.h"
@@ -520,4 +521,214 @@ RODAK_TEST("GpioRelayDriver pre-latches inactive output level before gpio_config
     RODAK_CHECK_FALSE(pin4.configured_output);
     RODAK_CHECK_EQ(pin4.level, 1u);
     RODAK_CHECK_EQ(pin4.reset_calls, 1u);
+}
+
+RODAK_TEST("Ssd1306I2cOled and Ssd1306DisplaySession degrade headless when unplugged, hot-plug cleanly, and flush only dirty pages") {
+    fake_i2c::Reset();
+
+    uint32_t app_rev = 1;
+    uint32_t render_calls = 0;
+    struct OledTestCtx {
+        uint32_t* rev = nullptr;
+        uint32_t* renders = nullptr;
+        const char* footer = "READY";
+    } ctx{&app_rev, &render_calls, "READY"};
+
+    Ssd1306DisplaySession session(
+        Ssd1306I2cConfig{.i2c_address = 0x3C, .height = 64, .reprobe_interval_ms = 5000},
+        &ctx,
+        [](void* raw) -> uint32_t { return *static_cast<OledTestCtx*>(raw)->rev; },
+        [](void* raw, Ssd1306OledCanvas& c) {
+            auto* self = static_cast<OledTestCtx*>(raw);
+            ++(*self->renders);
+            c.DrawText(0, 56, self->footer, 1);
+        });
+
+    // 1. Unplugged breadboard boot returns true (never blocks boot/OTA) and stays offline.
+    RODAK_CHECK(session.InitOnBoot(1000));
+    RODAK_CHECK_FALSE(session.is_online());
+    RODAK_CHECK_EQ(render_calls, 1u);
+
+    // 2. Idle ticks inside 5000 ms reprobe window do zero re-renders and zero re-probes.
+    fake_i2c::AttachSsd1306(0x3C);
+    session.Tick(3'000'000);  // 3000 ms < 1000 + 5000 ms
+    RODAK_CHECK_FALSE(session.is_online());
+    RODAK_CHECK_EQ(render_calls, 1u);
+
+    // 3. Once reprobe window elapses (6000 ms), hot-plug attaches 0x3C and flushes all 8 pages.
+    session.Tick(6'000'000);
+    RODAK_CHECK(session.is_online());
+    const auto after_attach = fake_i2c::EndpointState(0x3C);
+    RODAK_CHECK(after_attach.ssd1306_display_on);
+    RODAK_CHECK_EQ(after_attach.init_commands, 1u);
+    // 8 zero-clear pages during ProbeAndInit + 8 dirty canvas pages after hot-plug = 16 page writes.
+    RODAK_CHECK_EQ(after_attach.ssd1306_page_writes, 16u);
+    RODAK_CHECK_EQ(std::memcmp(after_attach.ssd1306_gddram.data(),
+                               session.canvas().Buffer().data(),
+                               1024),
+                   0);
+
+    // 4. Subsequent idle ticks with unchanged revision perform ZERO renders and ZERO I2C page writes.
+    session.Tick(6'100'000);
+    session.Tick(6'200'000);
+    RODAK_CHECK_EQ(render_calls, 1u);
+    RODAK_CHECK_EQ(fake_i2c::EndpointState(0x3C).ssd1306_page_writes, 16u);
+
+    // 5. Updating only the bottom row (page 7) and bumping revision flushes ONLY 1 page (128 B).
+    ctx.footer = "PAGE 2!";
+    ++app_rev;
+    session.Tick(6'300'000);
+    RODAK_CHECK_EQ(render_calls, 2u);
+    const auto after_delta = fake_i2c::EndpointState(0x3C);
+    RODAK_CHECK_EQ(after_delta.ssd1306_page_writes, 17u);
+    RODAK_CHECK_EQ(std::memcmp(after_delta.ssd1306_gddram.data(),
+                               session.canvas().Buffer().data(),
+                               1024),
+                   0);
+
+    // 6. Bus error detaches cleanly without crashing and recovers when bus clears.
+    fake_i2c::SetSsd1306FailWrites(0x3C, true);
+    ctx.footer = "RECOVER";
+    ++app_rev;
+    session.Tick(7'000'000);
+    RODAK_CHECK_FALSE(session.is_online());
+
+    fake_i2c::SetSsd1306FailWrites(0x3C, false);
+    session.Tick(13'000'000);
+    RODAK_CHECK(session.is_online());
+    RODAK_CHECK_EQ(std::memcmp(fake_i2c::EndpointState(0x3C).ssd1306_gddram.data(),
+                               session.canvas().Buffer().data(),
+                               1024),
+                   0);
+
+    // 7. Board Manager dev_custom generated struct binding resolves YAML fields and peripheral name lazily.
+    struct FakeGeneratedOledCustomConfig {
+        const char* name = "oled_display";
+        const char* type = "custom";
+        const char* chip = "ssd1306";
+        int8_t i2c_addr = 0x3D;
+        uint8_t width = 128;
+        int8_t height = 32;
+        int8_t column_offset = 2;
+        uint8_t contrast = 0xA0;
+        bool flip_horizontal = true;
+        bool flip_vertical = false;
+        int32_t scl_speed_hz = 100000;
+        int16_t reprobe_interval_ms = 2500;
+        uint8_t peripheral_count = 1;
+        const char* peripheral_name = "i2c_master";
+    };
+    constexpr FakeGeneratedOledCustomConfig kYamlGenerated{};
+    const Ssd1306I2cConfig extracted = ExtractSsd1306ConfigFromBoardCustom(kYamlGenerated);
+    RODAK_CHECK_EQ(std::string(extracted.i2c_peripheral_name), "i2c_master");
+    RODAK_CHECK_EQ(extracted.i2c_address, 0x3Du);
+    RODAK_CHECK_EQ(extracted.height, 32u);
+    RODAK_CHECK_EQ(extracted.column_offset, 2u);
+    RODAK_CHECK_EQ(extracted.contrast, 0xA0u);
+    RODAK_CHECK(extracted.flip_horizontal);
+    RODAK_CHECK_FALSE(extracted.flip_vertical);
+    RODAK_CHECK_EQ(extracted.scl_speed_hz, 100000u);
+    RODAK_CHECK_EQ(extracted.reprobe_interval_ms, 2500u);
+
+    fake_i2c::AttachSsd1306(0x3D);
+    Ssd1306DisplaySession yaml_bound_session(
+        +[]() noexcept -> Ssd1306I2cConfig {
+            constexpr FakeGeneratedOledCustomConfig kRaw{};
+            return ExtractSsd1306ConfigFromBoardCustom(kRaw);
+        },
+        &ctx,
+        [](void* raw) -> uint32_t { return *static_cast<OledTestCtx*>(raw)->rev; },
+        [](void*, Ssd1306OledCanvas& c) { c.DrawText(0, 0, "YAML 128x32", 1); });
+    RODAK_CHECK(yaml_bound_session.InitOnBoot(20000));
+    RODAK_CHECK(yaml_bound_session.is_online());
+    RODAK_CHECK_EQ(yaml_bound_session.canvas().height(), 32u);
+    RODAK_CHECK_EQ(yaml_bound_session.driver().i2c_address(), 0x3Du);
+    RODAK_CHECK_EQ(fake_i2c::EndpointState(0x3D).ssd1306_contrast, 0xA0u);
+}
+
+RODAK_TEST("Ssd1306DisplaySession recovers controller state and full GDDRAM after silent panel reset while I2C writes still ACK") {
+    fake_i2c::Reset();
+    fake_i2c::AttachSsd1306(0x3C);
+
+    uint32_t app_rev = 1;
+    const char* header = "RODAKOS";
+    const char* footer = "ONLINE";
+    struct SilentResetCtx {
+        uint32_t* rev = nullptr;
+        const char** header = nullptr;
+        const char** footer = nullptr;
+    } ctx{&app_rev, &header, &footer};
+
+    Ssd1306DisplaySession session(
+        Ssd1306I2cConfig{
+            .i2c_address = 0x3C,
+            .height = 64,
+            .contrast = 0xCF,
+            .reprobe_interval_ms = 5000,
+            .panel_sync_interval_ms = 30000,
+        },
+        &ctx,
+        [](void* raw) -> uint32_t { return *static_cast<SilentResetCtx*>(raw)->rev; },
+        [](void* raw, Ssd1306OledCanvas& c) {
+            auto* self = static_cast<SilentResetCtx*>(raw);
+            // Draw header on page 0 without clearing it on delta updates so only page 7 becomes
+            // dirty when footer changes, proving periodic sync restores untouched pages too.
+            c.DrawText(0, 0, *self->header, 1);
+            c.FillRect(0, 56, kSsd1306Width, 8, false);
+            c.DrawText(0, 56, *self->footer, 1);
+        });
+
+    // 1. Online boot initializes panel and writes full 1024-byte framebuffer.
+    RODAK_CHECK(session.InitOnBoot(1000));
+    RODAK_CHECK(session.is_online());
+    const auto booted = fake_i2c::EndpointState(0x3C);
+    RODAK_CHECK(booted.ssd1306_display_on);
+    RODAK_CHECK(booted.ssd1306_charge_pump_on);
+    RODAK_CHECK_EQ(booted.ssd1306_contrast, 0xCFu);
+    RODAK_CHECK_EQ(std::memcmp(booted.ssd1306_gddram.data(),
+                               session.canvas().Buffer().data(),
+                               1024),
+                   0);
+
+    // 2. Panel undergoes a silent power-on reset (blank, display OFF, charge pump OFF, POR contrast),
+    //    yet continues to ACK all subsequent I2C transfers.
+    fake_i2c::ResetSsd1306Panel(0x3C);
+    const auto after_reset = fake_i2c::EndpointState(0x3C);
+    RODAK_CHECK_FALSE(after_reset.ssd1306_display_on);
+    RODAK_CHECK_FALSE(after_reset.ssd1306_charge_pump_on);
+    RODAK_CHECK_EQ(after_reset.ssd1306_contrast, 0x7Fu);
+
+    // 3. Normal delta update inside the 30 s sync window ACKs and keeps session online, while page 0
+    //    stays blank and display stays OFF because SSD1306 I2C has no status readback.
+    footer = "DELTA!";
+    ++app_rev;
+    session.Tick(10'000'000);  // 10,000 ms < 1,000 + 30,000 ms
+    RODAK_CHECK(session.is_online());
+    const auto after_delta = fake_i2c::EndpointState(0x3C);
+    RODAK_CHECK_FALSE(after_delta.ssd1306_display_on);
+    RODAK_CHECK(std::memcmp(after_delta.ssd1306_gddram.data(),
+                            session.canvas().Buffer().data(),
+                            1024) != 0);
+
+    // 4. Once panel_sync_interval_ms elapses (even on an idle tick with unchanged revision),
+    //    periodic sync restores controller registers, charge pump, full 8-page GDDRAM, and Display ON
+    //    WITHOUT issuing 0xAE (so healthy panels never flicker).
+    const unsigned off_cmds_before_sync = after_delta.ssd1306_display_off_commands;
+    session.Tick(31'000'000);  // 31,000 ms >= 1,000 + 30,000 ms
+    RODAK_CHECK(session.is_online());
+    const auto recovered = fake_i2c::EndpointState(0x3C);
+    RODAK_CHECK(recovered.ssd1306_display_on);
+    RODAK_CHECK(recovered.ssd1306_charge_pump_on);
+    RODAK_CHECK_EQ(recovered.ssd1306_contrast, 0xCFu);
+    RODAK_CHECK_EQ(recovered.ssd1306_display_off_commands, off_cmds_before_sync);
+    RODAK_CHECK_EQ(std::memcmp(recovered.ssd1306_gddram.data(),
+                               session.canvas().Buffer().data(),
+                               1024),
+                   0);
+
+    // 5. Intentional SetDisplayEnabled(false) must NOT be overridden back to ON by a later periodic sync.
+    RODAK_CHECK(session.driver().SetDisplayEnabled(false));
+    RODAK_CHECK_FALSE(fake_i2c::EndpointState(0x3C).ssd1306_display_on);
+    session.Tick(62'000'000);
+    RODAK_CHECK_FALSE(fake_i2c::EndpointState(0x3C).ssd1306_display_on);
 }

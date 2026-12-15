@@ -1,0 +1,5 @@
+version: "1.0"
+description: "128x64 I2C SSD1306 OLED (0x3C on SDA=GPIO21, SCL=GPIO22) and active-low GPIO4 user button on rymcu_esp32_devkitc"
+apply:
+  - peripherals_amend.yaml
+  - devices_amend.yaml

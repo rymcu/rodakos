@@ -1,0 +1,25 @@
+{
+  "product": "esp32_oled_button_node",
+  "tier": "standard",
+  "board": "rymcu_esp32_devkitc",
+  "profile": "headless-aiot",
+  "product_key": "rymcu-esp32-oled-button-node",
+  "device_name": "RodakOS ESP32 OLED Button Node",
+  "features": [
+    "iot_kit"
+  ],
+  "amend_dir": "products/esp32_oled_button_node/amend",
+  "sdkconfig_defaults_user": "products/esp32_oled_button_node/sdkconfig.defaults.user",
+  "sources": [
+    "oled_button_app.cc",
+    "main/app_main.cc"
+  ],
+  "capabilities": {
+    "status_led": true,
+    "temp_humidity_sensor": true,
+    "board_buttons": true,
+    "compact_display": false,
+    "battery": false,
+    "relay_actuator": false
+  }
+}

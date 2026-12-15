@@ -174,10 +174,14 @@ class CloudLeafSelectionTests(unittest.TestCase):
                 self.assert_selection(srcs, definitions, inbox_wol=False, voice=False)
 
     def test_products_follow_their_feature_lists(self):
-        for product in ("env_display_node", "esp32s3_devkitc_psram_node"):
+        for product, board_json in (
+            ("env_display_node", HEADLESS_BOARDS[2][1]),
+            ("esp32_oled_button_node", HEADLESS_BOARDS[0][1]),
+            ("esp32s3_devkitc_psram_node", HEADLESS_BOARDS[2][1]),
+        ):
             with self.subTest(product=product):
                 srcs, result, definitions = self.select(
-                    board=HEADLESS_BOARDS[2][1], product=product,
+                    board=board_json, product=product,
                     features=product_features(product), headless=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assert_selection(srcs, definitions, inbox_wol=False, voice=False)

@@ -30,6 +30,8 @@ rodak_resolve_source(_rodak_src_19_voice_identity "phone_os/voice_identity.cc")
 rodak_resolve_source(_rodak_src_20_audio_codec_output "rodakos_adapters/audio_codec_output.cc")
 rodak_resolve_source(_rodak_src_21_actuator_hub "iot_kit/actuator_hub.cc")
 rodak_resolve_source(_rodak_src_22_relay_gpio_driver "iot_kit/relay_gpio_driver.cc")
+rodak_resolve_source(_rodak_src_23_ssd1306_canvas "iot_kit/ssd1306_oled_canvas.cc")
+rodak_resolve_source(_rodak_src_24_ssd1306_i2c "iot_kit/ssd1306_i2c_oled.cc")
 rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 rodak_resolve_include_dirs(_rodak_inc_OTA_STATE OTA_STATE)
 
@@ -40,6 +42,7 @@ add_executable(rodakos_temp_humidity_codec_unit_tests
     "${APP_MODEL}/test_main.cc"
     "${_rodak_src_1_temp_humidity_codec}"
     "${_rodak_src_21_actuator_hub}"
+    "${_rodak_src_23_ssd1306_canvas}"
 )
 target_include_directories(rodakos_temp_humidity_codec_unit_tests PRIVATE
     "${APP_MODEL}"
@@ -93,6 +96,8 @@ add_executable(rodakos_iot_sensor_kit_tests
     "${_rodak_src_20_audio_codec_output}"
     "${_rodak_src_21_actuator_hub}"
     "${_rodak_src_22_relay_gpio_driver}"
+    "${_rodak_src_23_ssd1306_canvas}"
+    "${_rodak_src_24_ssd1306_i2c}"
 )
 target_include_directories(rodakos_iot_sensor_kit_tests BEFORE PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/fakes"
