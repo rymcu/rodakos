@@ -5,6 +5,25 @@ BigSmart board (ESP32-S3, 320x240 touch Phone OS). The same repository also buil
 and compact-display AIoT nodes across ESP32, ESP32-C3, and ESP32-S3 through two-stage compile-time
 trimming. It uses ESP-IDF 6.0.2, LVGL 9.3, and Espressif Board Manager.
 
+## Choose a build
+
+| Device | Board or product | Features | Update layout |
+| --- | --- | --- | --- |
+| Sensor node | ESP32, ESP32-C3 or ESP32-S3 DevKit | `iot_kit` | 4 MiB Direct A/B |
+| Sensor node with Octal PSRAM | `esp32s3_devkitc_psram_node` | `iot_kit` | 4 MiB Direct A/B |
+| 128×64 OLED and button | [`esp32_oled_button_node`](products/esp32_oled_button_node) | `iot_kit` | 4 MiB Direct A/B |
+| 240×240 sensor display | `env_display_node` | `iot_kit` and `ui` | 4 MiB Direct A/B |
+| 320×240 touchscreen | `rymcu_bigsmart` | Phone OS, voice, camera and media | 16 MiB with SD and Recovery |
+
+Select modules in `board.json` or `product.json`. Then select drivers and fonts in Kconfig.
+For example, the [display product](products/env_display_node/product.json) uses LVGL without
+the desktop, motion service or appearance packages. Its [defaults](products/env_display_node/sdkconfig.defaults.user)
+omit the CJK font. See [build sizes and pending hardware tests](docs/roadmap.md#architecture-v21-trimming-closure).
+
+The [OLED product](products/esp32_oled_button_node/product.json) uses a 1 KiB framebuffer
+and runs without LVGL. The [peripheral guide](site/content/docs/3.hardware/2.custom-peripherals.md)
+covers wiring, button events and telemetry.
+
 ## Features
 
 - **Phone OS shell**: static app registry, single lifecycle host, navigation, and a Shell-owned
@@ -63,7 +82,8 @@ keeps the dated device evidence.
   LEDC backlight.
 - `rymcu/ESP32-Open` 4 MiB boards: `rymcu_esp32_devkitc` (ESP32), `rymcu_esp32c3_devkitm_1`
   (ESP32-C3), and `rymcu_esp32s3_devkitc_1` (ESP32-S3), plus declarative products
-  `env_display_node` (compact ST7789 + AHT20/SHT3x) and `esp32s3_devkitc_psram_node`.
+  `env_display_node` (ST7789 + AHT20/SHT3x), `esp32_oled_button_node` (SSD1306 + button),
+  and `esp32s3_devkitc_psram_node`.
 - ESP-IDF 6.0.2 with its recommended Xtensa and RISC-V GCC toolchains, LVGL 9.3,
   `esp_lvgl_port` 2.8, Espressif Board Manager, and `rodakos_hal_boards`.
 
@@ -74,6 +94,9 @@ scripts reject other IDF versions. You do not need a global PowerShell profile.
 [Firmware build and flash](docs/firmware-download.md) gives the full procedure.
 
 ```powershell
+# Choose one target per build. Save local edits to the root sdkconfig before switching boards.
+# The default BigSmart build clears build/, including isolated subdirectories.
+
 # Activate ESP-IDF. The script prefers the installed 6.0.2. -List shows all installed versions.
 . .\activate_idf.ps1
 . .\activate_idf.ps1 -Version v6.0.2
@@ -88,6 +111,7 @@ scripts reject other IDF versions. You do not need a global PowerShell profile.
 
 # Build declarative products into isolated build/<product>/ directories
 .\build_rodakos.ps1 -Product env_display_node
+.\build_rodakos.ps1 -Product esp32_oled_button_node
 .\build_rodakos.ps1 -Product esp32s3_devkitc_psram_node
 
 # Daily incremental build of the BigSmart ota_0 application
@@ -161,8 +185,9 @@ main/
 └── CMakeLists.txt             # Product/board entry wiring and generate_product_compose hook
 
 products/
+├── esp32_oled_button_node/    # ESP32-DevKitC with an I2C OLED and a GPIO button
 ├── env_display_node/          # Hybrid 4 MiB compact ST7789 + AHT20/SHT3x product
-└── esp32s3_devkitc_psram_node/# Headless ESP32-S3 PSRAM product
+└── esp32s3_devkitc_psram_node/ # Headless ESP32-S3 PSRAM product
 
 recovery/                      # Immutable Recovery (factory) application
 
@@ -206,7 +231,7 @@ site/                          # Nuxt documentation site
 Board configuration lives under `components/rodakos_hal_boards/boards/rymcu/<board>/`. For
 `rymcu_bigsmart`:
 
-- `board.json`: single-truth board metadata, Stage A features, partition file, and defaults.
+- `board.json`: board metadata, Stage A features, partition file, and defaults.
 - `board_devices.yaml`: LCD, touch, audio codecs, SD card, camera, buttons, and RGB light.
 - `board_peripherals.yaml`: GPIO, I2C, SPI, SDMMC, ADC, DVP, and LEDC/RMT pins.
 - `board_info.yaml` and `sdkconfig.defaults.board`: board identity and build defaults.
@@ -217,8 +242,7 @@ BigSmart is the default full Phone OS board (`16 MiB` flash, `partitions_16m.csv
 OTA). Headless AIoT node boards (`rymcu_esp32_devkitc`, `rymcu_esp32c3_devkitm_1`,
 `rymcu_esp32s3_devkitc_1`) live alongside it using `4 MiB` Direct A/B flash
 (`partitions_4m_ab.csv`), UART0 (`CH343P`) or USB provisioning, WS2812 status RGB, and `AHT20` or
-`SHT3x` I2C temperature-humidity reporting. Declarative products (`env_display_node`,
-`esp32s3_devkitc_psram_node`) live in `products/`. See
+`SHT3x` I2C temperature-humidity reporting. The [products](products/) directory contains three example configurations. See
 [modular AIoT design](docs/modular-aiot-design.md). Board schematics live in `images/`. The
 open-source 3D parametric enclosure (`build123d`, STL/STEP, and assembly guide) lives in
 [BigSmart-Open (`enclosure/v6_parametric`)](https://github.com/rymcu/BigSmart-Open/tree/main/enclosure/v6_parametric).

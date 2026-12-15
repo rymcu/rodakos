@@ -22,19 +22,19 @@ function handleSyncActive(id: ScreenSceneId): void {
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-4xl space-y-4">
-    <div class="flex max-w-full justify-start overflow-x-auto pb-1 sm:justify-center sm:pb-0">
+  <div class="mx-auto w-full min-w-0 max-w-xl space-y-3">
+    <div class="min-w-0">
       <UTabs
         v-model="activeTab"
         :items="tabItems"
         :content="false"
-        size="sm"
+        size="xs"
         color="primary"
         variant="pill"
         :ui="{
-          root: 'w-max shrink-0',
-          list: 'w-max flex-nowrap',
-          trigger: 'shrink-0 whitespace-nowrap'
+          list: 'grid grid-cols-3 sm:flex sm:flex-wrap sm:justify-center',
+          indicator: 'hidden',
+          trigger: 'min-w-0 px-1.5 py-2 sm:px-2 data-[state=active]:bg-primary'
         }"
       />
     </div>
@@ -42,11 +42,12 @@ function handleSyncActive(id: ScreenSceneId): void {
     <LandingRealScreenFrame
       :items="copy.hero.previewTabs"
       :active-id="activeTab"
+      compact
       eager
       @update:active-id="handleSyncActive"
     />
 
-    <p class="text-center text-xs text-dimmed">
+    <p class="text-center text-xs text-muted">
       {{ copy.hero.showcase.demoDataNote }}
     </p>
   </div>

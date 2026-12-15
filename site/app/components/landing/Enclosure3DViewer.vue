@@ -583,7 +583,7 @@ onMounted(async () => {
     renderer.toneMappingExposure = 1.08
     renderer.outputColorSpace = THREE_MOD.SRGBColorSpace
     renderer.shadowMap.enabled = true
-    renderer.shadowMap.type = THREE_MOD.PCFSoftShadowMap
+    renderer.shadowMap.type = THREE_MOD.PCFShadowMap
     renderer.domElement.style.display = 'block'
     host.appendChild(renderer.domElement)
 

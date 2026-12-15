@@ -13,7 +13,7 @@ const { compact = false } = defineProps<{
       color="primary"
       variant="subtle"
       size="xs"
-      class="font-mono"
+      class="hidden min-[360px]:inline-flex font-mono"
     />
   </span>
 </template>

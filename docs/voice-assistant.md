@@ -356,12 +356,14 @@ follow-up window. Session end, reconnect and cleanup clear the queue and join th
 before they close the output and release audio focus. A failed speaker write ends the session
 through the I/O task.
 
-The MQTT command `voice.announce` starts a playback-only session for a server-triggered
-announcement. The device does not open the microphone and does not start a follow-up turn. It
+The MQTT command `voice.announce` requests a playback-only session. If a conversation is in
+progress, the assistant can defer the latest request. An `ok` ACK confirms acceptance only.
+The device does not open the microphone and does not start a follow-up turn. It
 does not reconnect. A local wake word ends the announcement. See
 [realtime voice §8](rodak-realtime-voice-contract-v1.md#8-server-initiated-announce) for the
 sequence and the [AIoT contract](rodak-aiot-contract-v1.md) for the command and its `busy` rules.
-The announce state machine has no host test and no recorded hardware run.
+Host tests in `tests/voice_volume_service/` exercise the state machine and
+[admission rules](architecture.md#server-initiated-announce-admission). No hardware run is recorded.
 
 The follow-up window is 30 seconds and is re-armed when capture restarts. A new
 `output.start` proves the next turn progressed and clears that deadline. `turn.accepted`

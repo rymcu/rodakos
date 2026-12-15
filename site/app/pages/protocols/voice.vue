@@ -199,8 +199,8 @@ const ANNOUNCE_BRANCHES = computed(() => [
       ['MQTT', 'ACK {"status":"error","errorCode":"busy"}']
     ],
     note: t(
-      '语音助手不空闲，或 normal 播报时本地音乐在播，或命令队列已满。Rodak 记为普通失败命令，不重试。只有精确字符串 "urgent" 能暂停音乐后播报。',
-      'Assistant is busy, local music plays during a normal announce, or command queue is full. Rodak records a normal failed command without retry. Only exact "urgent" pauses music.'
+      '本地音乐正在播放时，普通播报返回 busy。设备无法接收请求时也会返回 busy。对话中可以暂存最新一条请求，此时回 ok。只有 "urgent" 能暂停音乐。',
+      'Normal requests during music playback or failed admission return busy. An active assistant can defer the newest request and reply ok. Only "urgent" can pause music.'
     )
   },
   {
@@ -209,14 +209,14 @@ const ANNOUNCE_BRANCHES = computed(() => [
     flow: [
       ['MQTT', 'voice.announce {announceSeq: 19}'],
       ['MQTT', 'ACK {"status":"ok"}'],
-      ['WS', t('（超过 30 秒才连上）', '(connects after more than 30 s)')],
+      ['WS', t('（服务端登记已过期）', '(server registration expired)')],
       ['WS', 'session.open {features: {announce: true, announceSeq: 19}}'],
       ['WS', 'session.ready'],
       ['WS', 'session.end {reason: "announce-expired"}']
     ],
     note: t(
-      'Rodak 只把播报文字登记 30 秒。迟到或未知的 announceSeq 立即返回 announce-expired，没有音频。ACK 后建连失败不会发第二个 ACK，由该窗口兜底。',
-      'Rodak retains announce text for 30 s only. Late or unknown announceSeq returns announce-expired immediately with no audio.'
+      'Rodak 从登记内容起保留 30 秒，编号过期或未知时返回 announce-expired。设备从接受请求起另计 30 秒，超时未开始会话即丢弃，不再发送回执。',
+      'Rodak expires the text 30 seconds after registration. Late or unknown IDs return announce-expired. The device separately drops unclaimed requests 30 seconds after admission without a second ACK.'
     )
   },
   {

@@ -43,12 +43,11 @@ export interface SiteNavLink {
   hash?: string
 }
 
-export interface HighlightCardItem {
-  id: string
-  icon: string
+export type BuildProfile = 'headless' | 'oled' | 'display' | 'bigsmart'
+
+export interface ProfileCopy {
   title: string
   description: string
-  badge: string
 }
 
 export interface ScreenGalleryItem {
@@ -94,7 +93,7 @@ export interface BuiltinAppEntry {
   icon: string
   slotColor: string
   summary: string
-  offline: boolean
+  access: 'local' | 'lan' | 'rodak'
 }
 
 export interface AppCategoryGroup {
@@ -115,22 +114,18 @@ export interface VoicePipelineStage {
   id: VoiceStageId
   step: string
   title: string
-  engine: string
-  metric: string
   icon: string
   summary: string
-  highlights: readonly string[]
 }
 
 export interface EcosystemProjectCard {
-  id: 'hardware' | 'rodak'
+  id: 'hardware' | 'esp32-open' | 'rodak'
   badge: string
   repoLabel: string
   title: string
   description: string
   icon: string
   to: string
-  specs: readonly string[]
   ctaLabel: string
 }
 
@@ -209,14 +204,21 @@ export interface LandingCopy {
     headline: string
     title: string
     description: string
-    items: readonly HighlightCardItem[]
+    profiles: Record<BuildProfile, ProfileCopy>
+    board: string
+    used: string
+    free: string
+    guide: string
+    evidence: string
+    peripherals: string
+    warning: string
+    bigsmartWarning: string
   }
   appsShell: {
     headline: string
     title: string
     description: string
-    offlineBadge: string
-    cloudBadge: string
+    access: Record<BuiltinAppEntry['access'], string>
     features: readonly ShellFeatureItem[]
     categories: readonly AppCategoryGroup[]
   }
@@ -224,7 +226,6 @@ export interface LandingCopy {
     headline: string
     title: string
     description: string
-    diagramBadge: string
     diagramNote: string
     labCta: string
     handbookCta: string
@@ -248,6 +249,7 @@ export interface LandingCopy {
     partitionTitle: string
     partitionBadge: string
     partitionSummary: string
+    partitionNote: string
     partitions: readonly PartitionSegment[]
     enclosureImageCaption: string
     enclosureImageAlt: string
@@ -277,9 +279,7 @@ export interface LandingCopy {
     readinessCta: string
   }
   faq: {
-    headline: string
     title: string
-    description: string
     items: readonly FaqAccordionItem[]
     ctaTitle: string
     ctaDescription: string

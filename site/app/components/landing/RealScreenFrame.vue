@@ -60,12 +60,12 @@ const SCENE_LABELS_ZH: Record<ScreenSceneId, string> = {
   gyro: 'Gyro 陀螺仪气泡水平仪',
   smart: 'Smart 智能灯控（同步 LED1）',
   themes: 'Themes 主题预设',
-  'themes-trust': 'Themes 发布端物理触摸信任',
+  'themes-trust': 'Themes 确认发布者',
   assistant: 'Assistant 语音助手',
   recorder: 'Recorder 20 柱实时录音',
   wol: 'Wake 局域网唤醒',
   clock: 'Clock 本地时钟与 SNTP',
-  settings: 'Settings 系统设置（含按键与壳层设置）',
+  settings: 'Settings 系统设置（按键和界面偏好）',
   system: '关于本机 · 硬件与内存状态',
   music: 'Music 本地音频播放',
   files: 'Files SD 卡文件管理',
@@ -110,8 +110,8 @@ const displayIcon = computed(() => matchedGalleryItem.value?.icon ?? 'i-lucide-s
 const displayCaption = computed(() => {
   if (matchedGalleryItem.value) return matchedGalleryItem.value.caption
   return isEn.value
-    ? 'Matches real BigSmart gestures & keys: swipe down from top for Control Center, swipe Home horizontally, IO0 BOOT returns Home, IO10 single/double/long press opens Control Center / Smart / Lock.'
-    : '还原真机交互：顶部下滑打开控制中心、桌面/日历左右滑动翻页；下方按键对应 POWER（息屏）、IO0 BOOT（单击回桌面）、IO10（单击控制中心 / 双击 Smart / 长按锁屏）。'
+    ? 'Swipe down for Control Center. Press BOOT to return home.'
+    : '从屏幕顶部下滑打开控制中心，按 BOOT 键返回桌面。'
 })
 
 function handleSceneChange(next: ScreenSceneId): void {
@@ -248,10 +248,10 @@ const physicalSwitches = computed(() => [
   <div class="overflow-hidden rounded-2xl border border-default bg-elevated/45 shadow-2xl">
     <!-- 严格按 3d/enclosure/params.py (106 x 86 mm, R=8 mm) 还原的可交互真机正面外壳舞台 -->
     <div
-      class="relative flex flex-col items-center justify-center bg-gradient-to-b from-elevated/60 to-default/90 px-4 py-6 sm:px-8 sm:py-8"
-      :class="compact ? 'py-5 sm:py-6' : ''"
+      class="relative flex flex-col items-center justify-center bg-gradient-to-b from-elevated/60 to-default/90 px-3 py-5 sm:px-6 sm:py-6"
+      :class="{ 'py-4 sm:py-5': compact }"
     >
-      <div class="relative w-full" :class="compact ? 'max-w-[460px]' : 'max-w-[580px]'">
+      <div class="relative w-full" :class="compact ? 'max-w-[414px]' : 'max-w-[580px]'">
         <!-- 真实 106.0 x 86.0 mm front_shell 外壳轮廓 -->
         <div
           class="relative aspect-[106/86] w-full overflow-hidden rounded-[7.55%/9.30%] border border-slate-600/80 bg-gradient-to-b from-[#334155] via-[#273449] to-[#1e293b] shadow-[0_28px_64px_-18px_rgba(2,6,23,0.9),inset_0_1px_0_rgba(255,255,255,0.16),inset_0_-2px_6px_rgba(0,0,0,0.45)]"
@@ -262,7 +262,7 @@ const physicalSwitches = computed(() => [
           >
             <span class="font-edix text-[10px] tracking-[0.18em] text-slate-300">RODAKOS</span>
             <span class="font-mono text-[9px] tracking-wider text-slate-300">
-              106×86 mm · LIVE 320×240
+              BIGSMART · 320×240
             </span>
           </div>
 
@@ -367,7 +367,7 @@ const physicalSwitches = computed(() => [
           </div>
         </div>
 
-        <div class="hidden items-center gap-1.5 text-[11px] text-dimmed sm:inline-flex">
+        <div v-if="!eager" class="hidden items-center gap-1.5 text-[11px] text-muted sm:inline-flex">
           <UIcon name="i-lucide-hand" class="size-3.5 text-primary" />
           <span>
             {{

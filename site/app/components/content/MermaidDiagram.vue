@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { parseFlowchart, type FlowGroup } from '~/utils/flowchart'
+
 const props = defineProps<{
   code: string
   title?: string
@@ -49,7 +51,8 @@ interface StateTransition {
 }
 
 interface ParsedDiagram {
-  kind: 'sequence' | 'state' | 'unknown'
+  kind: 'sequence' | 'state' | 'flow' | 'unknown'
+  groups?: FlowGroup[]
   actors: Actor[]
   seqItems: SeqItem[]
   states: string[]
@@ -217,6 +220,18 @@ const parsed = computed<ParsedDiagram>(() => {
     }
   }
 
+  const groups = parseFlowchart(lines)
+  if (groups) {
+    const transitions = groups.flatMap(group => group.columns.flatMap(column => column.incoming))
+      .map(({ from, to }, index) => ({
+        step: index + 1,
+        from: from.id,
+        to: to.id,
+        label: [from.label, to.label].map(label => label.split('\n')[0]).join(' → ')
+      }))
+    return { kind: 'flow', groups, transitions, actors: [], seqItems: [], states: [] }
+  }
+
   return { kind: 'unknown', actors: [], seqItems: [], states: [], transitions: [] }
 })
 
@@ -224,6 +239,7 @@ const diagramKindLabel = computed(() => {
   if (props.title) return props.title
   if (parsed.value.kind === 'sequence') return '交互时序图 · Sequence Diagram'
   if (parsed.value.kind === 'state') return '状态机流转图 · State Diagram'
+  if (parsed.value.kind === 'flow') return '流程图 · Flowchart'
   return 'Mermaid 图示'
 })
 
@@ -546,7 +562,7 @@ const markerId = useId()
         <span>{{ diagramKindLabel }}</span>
         <UBadge
           v-if="stepCount > 0"
-          :label="`${stepCount} 步`"
+          :label="parsed.groups ? `${stepCount} 条连线` : `${stepCount} 步`"
           color="primary"
           variant="subtle"
           size="xs"
@@ -578,7 +594,7 @@ const markerId = useId()
             "
             @click="activeTab = 'table'"
           >
-            步骤表
+            {{ parsed.groups ? '关系表' : '步骤表' }}
           </button>
           <button
             type="button"
@@ -1031,6 +1047,8 @@ const markerId = useId()
         </div>
       </div>
 
+      <MermaidFlowchart v-else-if="parsed.groups" :groups="parsed.groups" />
+
       <pre v-else class="overflow-x-auto text-xs text-muted">{{ code }}</pre>
     </div>
 
@@ -1040,8 +1058,8 @@ const markerId = useId()
         <thead>
           <tr class="border-b border-default bg-elevated/60 text-muted">
             <th class="w-16 px-3 py-2 font-mono font-semibold">序号</th>
-            <th class="w-56 px-3 py-2 font-semibold">方向 / 阶段</th>
-            <th class="px-3 py-2 font-semibold">交互内容</th>
+            <th class="w-56 px-3 py-2 font-semibold">{{ parsed.groups ? '节点' : '方向 / 阶段' }}</th>
+            <th class="px-3 py-2 font-semibold">{{ parsed.groups ? '连接关系' : '交互内容' }}</th>
           </tr>
         </thead>
         <tbody>

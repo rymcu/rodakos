@@ -1,27 +1,33 @@
 <script setup lang="ts">
+import type { ContentNavigationItem } from '@nuxt/content'
 import type { NavigationMenuItem } from '@nuxt/ui'
 import { SITE_LINKS } from '~/config/links'
 
 const route = useRoute()
+const docs = inject<Ref<ContentNavigationItem[] | null>>('docs-navigation')
 const { copy, toggleLocale } = useLandingCopy()
 
-const navItems = computed<NavigationMenuItem[]>(() => [
-  ...copy.value.nav.links.map((item) => ({
+const navItems = computed<NavigationMenuItem[]>(() => {
+  const sections = copy.value.nav.links.map(item => ({
     label: item.label,
     to: item.to,
-    active: Boolean(item.hash) && route.path === '/' && route.hash === item.hash
-  })),
-  {
-    label: copy.value.nav.docsLabel,
-    to: SITE_LINKS.docsStart,
-    active: route.path.startsWith('/docs')
-  },
-  {
-    label: copy.value.nav.protocolsLabel,
-    to: SITE_LINKS.protocolsLabPath,
-    active: route.path.startsWith('/protocols')
-  }
-])
+    active: route.path === '/' && route.hash === item.hash
+  }))
+
+  return [
+    ...sections,
+    {
+      label: copy.value.nav.docsLabel,
+      to: SITE_LINKS.docsStart,
+      active: route.path.startsWith('/docs')
+    },
+    {
+      label: copy.value.nav.protocolsLabel,
+      to: SITE_LINKS.protocolsLabPath,
+      active: route.path.startsWith('/protocols')
+    }
+  ]
+})
 </script>
 
 <template>
@@ -44,7 +50,7 @@ const navItems = computed<NavigationMenuItem[]>(() => [
         variant="ghost"
         color="neutral"
         size="sm"
-        class="hidden sm:inline-flex"
+        class="hidden sm:inline-flex lg:hidden xl:inline-flex"
       />
 
       <UButton
@@ -67,13 +73,17 @@ const navItems = computed<NavigationMenuItem[]>(() => [
         color="primary"
         variant="soft"
         size="sm"
-        class="hidden md:inline-flex"
+        class="hidden md:inline-flex lg:hidden xl:inline-flex"
       />
     </template>
 
     <template #body>
       <div class="space-y-4 py-2">
         <UNavigationMenu :items="navItems" orientation="vertical" class="-mx-2.5" />
+        <template v-if="route.path.startsWith('/docs') && docs?.length">
+          <USeparator />
+          <UContentNavigation :navigation="docs" highlight default-open />
+        </template>
         <USeparator />
         <UButton
           :label="copy.nav.githubCta"

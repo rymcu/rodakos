@@ -61,6 +61,34 @@
     "contract": "rodak-aiot/v1",
     "kind": "valid",
     "schema": "binding-request.schema.json",
+    "filename": "binding-request.esp32c3-devkitm-1.json",
+    "content": {
+      "protocol": "rodak-aiot",
+      "protocolVersion": 1,
+      "productKey": "rymcu-esp32c3-devkitm-1",
+      "product_key": "rymcu-esp32c3-devkitm-1",
+      "deviceCode": "aa:bb:cc:dd:ee:ff",
+      "deviceKey": "aa:bb:cc:dd:ee:ff",
+      "deviceSecret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "credentialSecret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "deviceName": "RodakOS RY-ESP32-C3-DevKitM-1",
+      "clientId": "3f2b8c1e-9a4d-4f6b-8e2a-1c5d7b9e0f12",
+      "firmwareVersion": "1.5.0",
+      "hardwareVersion": "rymcu_esp32c3_devkitm_1",
+      "application": {
+        "name": "rodakos",
+        "version": "1.5.0"
+      },
+      "board": {
+        "type": "rymcu_esp32c3_devkitm_1",
+        "productKey": "rymcu-esp32c3-devkitm-1"
+      }
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "valid",
+    "schema": "binding-request.schema.json",
     "filename": "binding-request.rodakos.json",
     "content": {
       "protocol": "rodak-aiot",
@@ -368,6 +396,21 @@
     "contract": "rodak-aiot/v1",
     "kind": "valid",
     "schema": "binding-status.schema.json",
+    "filename": "binding-status.pending-esp32-devkitc.json",
+    "content": {
+      "requestId": "4a9d1e2f3b8c4d7a9e0f1a2b3c4d5e6f",
+      "deviceKey": "aa:bb:cc:dd:ee:ff",
+      "deviceName": "RodakOS RY-ESP32-DevKitC",
+      "productKey": "rymcu-esp32-devkitc",
+      "requestedAt": "2026-12-08T08:00:00.000Z",
+      "expiresAt": "2026-12-08T08:10:00.000Z",
+      "status": "pending"
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "valid",
+    "schema": "binding-status.schema.json",
     "filename": "binding-status.pending.json",
     "content": {
       "requestId": "3f2b8c1e9a4d4f6b8e2a1c5d7b9e0f12",
@@ -392,6 +435,113 @@
       "requestedAt": "2026-11-20T08:00:00.000Z",
       "expiresAt": "2026-11-20T08:10:00.000Z",
       "status": "revoked"
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "valid",
+    "schema": "bootstrap.schema.json",
+    "filename": "bootstrap.esp32c3-devkitm-1.json",
+    "content": {
+      "module": "aiot",
+      "protocol": "rodak-aiot",
+      "protocolVersion": 1,
+      "productKey": "rymcu-esp32c3-devkitm-1",
+      "productKeys": [
+        "rymcu-bigsmart",
+        "rymcu-esp32-devkitc",
+        "rymcu-esp32c3-devkitm-1",
+        "rymcu-esp32s3-devkitc-1"
+      ],
+      "protocols": [
+        "http",
+        "mqtt"
+      ],
+      "productTypes": [
+        "device_model"
+      ],
+      "capabilities": [
+        "manual-pairing",
+        "device-jwt-after-pairing",
+        "shadow",
+        "telemetry",
+        "command-pull",
+        "command-ack",
+        "thing-model",
+        "ota",
+        "realtime-voice"
+      ],
+      "heartbeatTimeout": 180,
+      "deviceTokenTtl": 86400,
+      "mqttPort": 1883,
+      "mqttGatewayEnabled": true,
+      "realtimeVoice": {
+        "schema": "rodak-realtime-voice/v1",
+        "protocol": "rodak-realtime-voice",
+        "protocolVersion": 1,
+        "transport": "websocket",
+        "endpoint": "ws://rodak.local:9080/api/v1/aiot/devices/realtime-voice",
+        "authMode": "device-token",
+        "uplink": {
+          "codec": "opus",
+          "sampleRateHz": 16000,
+          "channels": 1,
+          "frameDurationMs": 60
+        },
+        "downlink": {
+          "codec": "opus",
+          "sampleRateHz": 24000,
+          "channels": 1,
+          "frameDurationMs": 60
+        },
+        "limits": {
+          "maxAudioFrameBytes": 8192,
+          "maxControlBytes": 65536
+        },
+        "features": [],
+        "capabilities": [
+          "session",
+          "audio-input",
+          "audio-output",
+          "speech-boundaries",
+          "interrupt",
+          "assistant-events",
+          "mcp"
+        ],
+        "events": [
+          "session.open",
+          "session.ready",
+          "input.start",
+          "input.stop",
+          "wake.detected",
+          "playback.abort",
+          "vad",
+          "output.start",
+          "output.stop",
+          "session.end",
+          "mcp",
+          "error"
+        ],
+        "vadStrategies": [
+          "device-authoritative",
+          "server-authoritative",
+          "hybrid-fallback"
+        ],
+        "preferredVadStrategy": "hybrid-fallback"
+      },
+      "endpoints": {
+        "httpBaseUrl": "http://rodak.local:9080",
+        "mqttEndpoint": "mqtt://rodak.local:1883",
+        "bindingRequest": "/api/v1/aiot/devices/binding/request",
+        "bindingStatus": "/api/v1/aiot/devices/binding/requests/{requestId}/status",
+        "bindingUnbind": "/api/v1/aiot/devices/binding/unbind",
+        "heartbeat": "/api/v1/aiot/devices/heartbeat",
+        "telemetry": "/api/v1/aiot/devices/telemetry",
+        "shadowReport": "/api/v1/aiot/devices/shadow/report",
+        "shadowDesired": "/api/v1/aiot/devices/shadow/desired",
+        "commandsPull": "/api/v1/aiot/devices/commands/pull",
+        "otaCheck": "/api/v1/ota/check"
+      }
     }
   },
   {
@@ -1557,6 +1707,72 @@
   {
     "contract": "rodak-aiot/v1",
     "kind": "valid",
+    "schema": "shadow-report.schema.json",
+    "filename": "shadow-report.headless-sensor-offline.json",
+    "content": {
+      "firmware": "1.5.0",
+      "sensors": {
+        "temp_humidity": {
+          "status": "offline"
+        }
+      },
+      "capabilities": {
+        "profile": "headless-aiot",
+        "ota_mode": "direct-ab",
+        "features": [
+          "light",
+          "button",
+          "sensor.temp_humidity"
+        ]
+      }
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "valid",
+    "schema": "shadow-report.schema.json",
+    "filename": "shadow-report.headless-sensor-ok.json",
+    "content": {
+      "firmware": "1.5.0",
+      "light": {
+        "id": "board_rgb",
+        "available": true,
+        "last_error": 0,
+        "configurationRevision": 1,
+        "application": "driver-applied",
+        "enabled": false,
+        "brightness": 25,
+        "color": {
+          "r": 0,
+          "g": 128,
+          "b": 255
+        }
+      },
+      "sensors": {
+        "temperature_c": 23.8,
+        "humidity_rh": 48.5,
+        "temp_humidity": {
+          "status": "ok",
+          "model": "sht3x",
+          "address": "0x44",
+          "temperature_c": 23.8,
+          "humidity_rh": 48.5
+        }
+      },
+      "capabilities": {
+        "profile": "headless-aiot",
+        "ota_mode": "direct-ab",
+        "features": [
+          "light",
+          "button",
+          "sensor.temp_humidity"
+        ]
+      }
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "valid",
     "schema": "telemetry.schema.json",
     "filename": "telemetry.full.json",
     "content": {
@@ -1569,6 +1785,31 @@
       "minimum_free_heap_size": 120112,
       "uptime_ms": 3600000,
       "ota_slot": "ota_0"
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "valid",
+    "schema": "telemetry.schema.json",
+    "filename": "telemetry.headless-sensor.json",
+    "content": {
+      "firmware": "1.5.0",
+      "wifi_rssi": -49,
+      "free_heap": 194560,
+      "minimum_free_heap_size": 152400,
+      "uptime_ms": 120000,
+      "ota_slot": "ota_0",
+      "sensors": {
+        "temperature_c": 24.6,
+        "humidity_rh": 53.2,
+        "temp_humidity": {
+          "status": "ok",
+          "model": "aht20",
+          "address": "0x38",
+          "temperature_c": 24.6,
+          "humidity_rh": 53.2
+        }
+      }
     }
   },
   {
@@ -1588,12 +1829,174 @@
     "contract": "rodak-aiot/v1",
     "kind": "valid",
     "schema": "token-refresh-request.schema.json",
+    "filename": "token-refresh-request.custom-product.json",
+    "content": {
+      "protocol": "rodak-aiot",
+      "productKey": "acme-env-node-v1",
+      "deviceKey": "aa:bb:cc:dd:ee:ff",
+      "credentialSecret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "valid",
+    "schema": "token-refresh-request.schema.json",
+    "filename": "token-refresh-request.esp32s3-devkitc-1.json",
+    "content": {
+      "protocol": "rodak-aiot",
+      "productKey": "rymcu-esp32s3-devkitc-1",
+      "deviceKey": "aa:bb:cc:dd:ee:ff",
+      "credentialSecret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "valid",
+    "schema": "token-refresh-request.schema.json",
     "filename": "token-refresh-request.rodakos.json",
     "content": {
       "protocol": "rodak-aiot",
       "productKey": "rymcu-bigsmart",
       "deviceKey": "aa:bb:cc:dd:ee:ff",
       "credentialSecret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "valid",
+    "schema": "token-response.schema.json",
+    "filename": "token-response.esp32c3-devkitm-1.json",
+    "content": {
+      "deviceId": "6f1c2b9a-3d4e-4f5a-8b7c-9d0e1f2a3b4c",
+      "deviceCode": "aa:bb:cc:dd:ee:ff",
+      "deviceKey": "aa:bb:cc:dd:ee:ff",
+      "productKey": "rymcu-esp32c3-devkitm-1",
+      "credentialKey": "rymcu-esp32c3-devkitm-1",
+      "deviceToken": "eyJhbGciOiJIUzI1NiJ9.eyJkaWQiOiI2ZjFjMmI5YS0zZDRlLTRmNWEtOGI3Yy05ZDBlMWYyYTNiNGMiLCJkayI6ImFhOmJiOmNjOmRkOmVlOmZmIiwicGsiOiJyeW1jdS1lc3AzMmMzLWRldmtpdG0tMSIsInR2IjozLCJleHAiOjE3OTUyNDgwNzJ9.1q1UAiQ1B1xJfdXosjxxwJVGbMV4GHLcYEEhQ00dHKw",
+      "token": "eyJhbGciOiJIUzI1NiJ9.eyJkaWQiOiI2ZjFjMmI5YS0zZDRlLTRmNWEtOGI3Yy05ZDBlMWYyYTNiNGMiLCJkayI6ImFhOmJiOmNjOmRkOmVlOmZmIiwicGsiOiJyeW1jdS1lc3AzMmMzLWRldmtpdG0tMSIsInR2IjozLCJleHAiOjE3OTUyNDgwNzJ9.1q1UAiQ1B1xJfdXosjxxwJVGbMV4GHLcYEEhQ00dHKw",
+      "accessToken": "eyJhbGciOiJIUzI1NiJ9.eyJkaWQiOiI2ZjFjMmI5YS0zZDRlLTRmNWEtOGI3Yy05ZDBlMWYyYTNiNGMiLCJkayI6ImFhOmJiOmNjOmRkOmVlOmZmIiwicGsiOiJyeW1jdS1lc3AzMmMzLWRldmtpdG0tMSIsInR2IjozLCJleHAiOjE3OTUyNDgwNzJ9.1q1UAiQ1B1xJfdXosjxxwJVGbMV4GHLcYEEhQ00dHKw",
+      "tokenType": "Bearer",
+      "expiresIn": 86400,
+      "expiresAt": 1795248072,
+      "expires_at": 1795248072,
+      "tokenTtlSeconds": 86400,
+      "activationStatus": 1,
+      "activationRequired": false,
+      "realtimeVoice": {
+        "schema": "rodak-realtime-voice/v1",
+        "protocol": "rodak-realtime-voice",
+        "protocolVersion": 1,
+        "transport": "websocket",
+        "endpoint": "ws://rodak.local:9080/api/v1/aiot/devices/realtime-voice",
+        "authMode": "device-token",
+        "uplink": {
+          "codec": "opus",
+          "sampleRateHz": 16000,
+          "channels": 1,
+          "frameDurationMs": 60
+        },
+        "downlink": {
+          "codec": "opus",
+          "sampleRateHz": 24000,
+          "channels": 1,
+          "frameDurationMs": 60
+        },
+        "limits": {
+          "maxAudioFrameBytes": 8192,
+          "maxControlBytes": 65536
+        },
+        "features": [],
+        "capabilities": [
+          "session",
+          "audio-input",
+          "audio-output",
+          "speech-boundaries",
+          "interrupt",
+          "assistant-events",
+          "mcp"
+        ],
+        "events": [
+          "session.open",
+          "session.ready",
+          "input.start",
+          "input.stop",
+          "wake.detected",
+          "playback.abort",
+          "vad",
+          "output.start",
+          "output.stop",
+          "session.end",
+          "mcp",
+          "error"
+        ],
+        "vadStrategies": [
+          "device-authoritative",
+          "server-authoritative",
+          "hybrid-fallback"
+        ],
+        "preferredVadStrategy": "hybrid-fallback"
+      },
+      "mqttConnectInfo": {
+        "endpoint": "mqtt://rodak.local:1883",
+        "sslEndpoint": "",
+        "wsEndpoint": "",
+        "clientId": "aa:bb:cc:dd:ee:ff",
+        "username": "aa:bb:cc:dd:ee:ff",
+        "password": "eyJhbGciOiJIUzI1NiJ9.eyJkaWQiOiI2ZjFjMmI5YS0zZDRlLTRmNWEtOGI3Yy05ZDBlMWYyYTNiNGMiLCJkayI6ImFhOmJiOmNjOmRkOmVlOmZmIiwicGsiOiJyeW1jdS1lc3AzMmMzLWRldmtpdG0tMSIsInR2IjozLCJleHAiOjE3OTUyNDgwNzJ9.1q1UAiQ1B1xJfdXosjxxwJVGbMV4GHLcYEEhQ00dHKw",
+        "deviceKey": "aa:bb:cc:dd:ee:ff",
+        "brokerAddress": "rodak.local",
+        "brokerPort": 1883,
+        "httpBaseUrl": "http://rodak.local:9080",
+        "httpBearerToken": "eyJhbGciOiJIUzI1NiJ9.eyJkaWQiOiI2ZjFjMmI5YS0zZDRlLTRmNWEtOGI3Yy05ZDBlMWYyYTNiNGMiLCJkayI6ImFhOmJiOmNjOmRkOmVlOmZmIiwicGsiOiJyeW1jdS1lc3AzMmMzLWRldmtpdG0tMSIsInR2IjozLCJleHAiOjE3OTUyNDgwNzJ9.1q1UAiQ1B1xJfdXosjxxwJVGbMV4GHLcYEEhQ00dHKw",
+        "protocolVersion": 2,
+        "homeEnabled": 0,
+        "topics": {
+          "telemetry": "devices/aa:bb:cc:dd:ee:ff/telemetry",
+          "shadowReport": "devices/aa:bb:cc:dd:ee:ff/shadow/report",
+          "shadowDesired": "devices/aa:bb:cc:dd:ee:ff/shadow/desired",
+          "otaNotify": "devices/aa:bb:cc:dd:ee:ff/ota/notify",
+          "otaProgress": "devices/aa:bb:cc:dd:ee:ff/ota/progress",
+          "commands": "devices/aa:bb:cc:dd:ee:ff/commands/+",
+          "pcStatus": "devices/aa:bb:cc:dd:ee:ff/pc_status",
+          "homePrefix": "rymcu/home/v1"
+        },
+        "subscribeTopics": [
+          "devices/aa:bb:cc:dd:ee:ff/shadow/desired",
+          "devices/aa:bb:cc:dd:ee:ff/commands/+",
+          "devices/aa:bb:cc:dd:ee:ff/ota/notify",
+          "devices/aa:bb:cc:dd:ee:ff/pc_status"
+        ],
+        "publishTopics": [
+          "devices/aa:bb:cc:dd:ee:ff/telemetry",
+          "devices/aa:bb:cc:dd:ee:ff/shadow/report",
+          "devices/aa:bb:cc:dd:ee:ff/commands/+/ack",
+          "devices/aa:bb:cc:dd:ee:ff/ota/progress"
+        ],
+        "vendorType": "rodak-local",
+        "authMode": "device-jwt"
+      },
+      "unifiedMqtt": {
+        "protocol_version": 2,
+        "broker_address": "rodak.local",
+        "broker_port": 1883,
+        "username": "aa:bb:cc:dd:ee:ff",
+        "password": "eyJhbGciOiJIUzI1NiJ9.eyJkaWQiOiI2ZjFjMmI5YS0zZDRlLTRmNWEtOGI3Yy05ZDBlMWYyYTNiNGMiLCJkayI6ImFhOmJiOmNjOmRkOmVlOmZmIiwicGsiOiJyeW1jdS1lc3AzMmMzLWRldmtpdG0tMSIsInR2IjozLCJleHAiOjE3OTUyNDgwNzJ9.1q1UAiQ1B1xJfdXosjxxwJVGbMV4GHLcYEEhQ00dHKw",
+        "http_base_url": "http://rodak.local:9080",
+        "http_bearer_token": "eyJhbGciOiJIUzI1NiJ9.eyJkaWQiOiI2ZjFjMmI5YS0zZDRlLTRmNWEtOGI3Yy05ZDBlMWYyYTNiNGMiLCJkayI6ImFhOmJiOmNjOmRkOmVlOmZmIiwicGsiOiJyeW1jdS1lc3AzMmMzLWRldmtpdG0tMSIsInR2IjozLCJleHAiOjE3OTUyNDgwNzJ9.1q1UAiQ1B1xJfdXosjxxwJVGbMV4GHLcYEEhQ00dHKw",
+        "keepalive": 240,
+        "device_key": "aa:bb:cc:dd:ee:ff",
+        "home_enabled": 0,
+        "topics": {
+          "telemetry": "devices/aa:bb:cc:dd:ee:ff/telemetry",
+          "shadow_report": "devices/aa:bb:cc:dd:ee:ff/shadow/report",
+          "shadow_desired": "devices/aa:bb:cc:dd:ee:ff/shadow/desired",
+          "ota_notify": "devices/aa:bb:cc:dd:ee:ff/ota/notify",
+          "ota_progress": "devices/aa:bb:cc:dd:ee:ff/ota/progress",
+          "commands": "devices/aa:bb:cc:dd:ee:ff/commands/+",
+          "pc_status": "devices/aa:bb:cc:dd:ee:ff/pc_status",
+          "home_prefix": "rymcu/home/v1"
+        }
+      }
     }
   },
   {
@@ -2187,6 +2590,22 @@
     "contract": "rodak-aiot/v1",
     "kind": "invalid",
     "schema": "binding-request.schema.json",
+    "filename": "binding-request.malformed-product-key.json",
+    "content": {
+      "protocol": "rodak-aiot",
+      "protocolVersion": 1,
+      "productKey": "singleword",
+      "product_key": "singleword",
+      "deviceCode": "aa:bb:cc:dd:ee:ff",
+      "deviceKey": "aa:bb:cc:dd:ee:ff",
+      "deviceSecret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "credentialSecret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "invalid",
+    "schema": "binding-request.schema.json",
     "filename": "binding-request.no-secret.json",
     "content": {
       "protocol": "rodak-aiot",
@@ -2207,6 +2626,19 @@
         "type": "rymcu_bigsmart",
         "productKey": "rymcu-bigsmart"
       }
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "invalid",
+    "schema": "binding-request.schema.json",
+    "filename": "binding-request.product-key-over-64.json",
+    "content": {
+      "protocol": "rodak-aiot",
+      "protocolVersion": 1,
+      "productKey": "rymcu-esp32c3-devkitm-1-custom-product-key-that-exceeds-64-chars-x",
+      "deviceKey": "aa:bb:cc:dd:ee:ff",
+      "deviceSecret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     }
   },
   {
@@ -2356,6 +2788,125 @@
       "deviceId": "6f1c2b9a-3d4e-4f5a-8b7c-9d0e1f2a3b4c",
       "status": "confirmed",
       "confirmedAt": "2026-11-20T08:01:12.345Z"
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "invalid",
+    "schema": "binding-status.schema.json",
+    "filename": "binding-status.malformed-product-key.json",
+    "content": {
+      "requestId": "4a9d1e2f3b8c4d7a9e0f1a2b3c4d5e6f",
+      "deviceKey": "aa:bb:cc:dd:ee:ff",
+      "deviceName": "RodakOS RY-ESP32-C3-DevKitM-1",
+      "productKey": "rymcu--esp32c3",
+      "requestedAt": "2026-12-08T08:00:00.000Z",
+      "expiresAt": "2026-12-08T08:10:00.000Z",
+      "status": "pending"
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "invalid",
+    "schema": "bootstrap.schema.json",
+    "filename": "bootstrap.malformed-product-key.json",
+    "content": {
+      "module": "aiot",
+      "protocol": "rodak-aiot",
+      "protocolVersion": 1,
+      "productKey": "RYMCU_ESP32C3",
+      "productKeys": [
+        "RYMCU_ESP32C3"
+      ],
+      "protocols": [
+        "http",
+        "mqtt"
+      ],
+      "productTypes": [
+        "device_model"
+      ],
+      "capabilities": [
+        "manual-pairing",
+        "device-jwt-after-pairing",
+        "shadow",
+        "telemetry",
+        "command-pull",
+        "command-ack",
+        "thing-model",
+        "ota",
+        "realtime-voice"
+      ],
+      "heartbeatTimeout": 180,
+      "deviceTokenTtl": 86400,
+      "mqttPort": 1883,
+      "mqttGatewayEnabled": true,
+      "realtimeVoice": {
+        "schema": "rodak-realtime-voice/v1",
+        "protocol": "rodak-realtime-voice",
+        "protocolVersion": 1,
+        "transport": "websocket",
+        "endpoint": "ws://rodak.local:9080/api/v1/aiot/devices/realtime-voice",
+        "authMode": "device-token",
+        "uplink": {
+          "codec": "opus",
+          "sampleRateHz": 16000,
+          "channels": 1,
+          "frameDurationMs": 60
+        },
+        "downlink": {
+          "codec": "opus",
+          "sampleRateHz": 24000,
+          "channels": 1,
+          "frameDurationMs": 60
+        },
+        "limits": {
+          "maxAudioFrameBytes": 8192,
+          "maxControlBytes": 65536
+        },
+        "features": [],
+        "capabilities": [
+          "session",
+          "audio-input",
+          "audio-output",
+          "speech-boundaries",
+          "interrupt",
+          "assistant-events",
+          "mcp"
+        ],
+        "events": [
+          "session.open",
+          "session.ready",
+          "input.start",
+          "input.stop",
+          "wake.detected",
+          "playback.abort",
+          "vad",
+          "output.start",
+          "output.stop",
+          "session.end",
+          "mcp",
+          "error"
+        ],
+        "vadStrategies": [
+          "device-authoritative",
+          "server-authoritative",
+          "hybrid-fallback"
+        ],
+        "preferredVadStrategy": "hybrid-fallback"
+      },
+      "endpoints": {
+        "httpBaseUrl": "http://rodak.local:9080",
+        "mqttEndpoint": "mqtt://rodak.local:1883",
+        "bindingRequest": "/api/v1/aiot/devices/binding/request",
+        "bindingStatus": "/api/v1/aiot/devices/binding/requests/{requestId}/status",
+        "bindingUnbind": "/api/v1/aiot/devices/binding/unbind",
+        "heartbeat": "/api/v1/aiot/devices/heartbeat",
+        "telemetry": "/api/v1/aiot/devices/telemetry",
+        "shadowReport": "/api/v1/aiot/devices/shadow/report",
+        "shadowDesired": "/api/v1/aiot/devices/shadow/desired",
+        "commandsPull": "/api/v1/aiot/devices/commands/pull",
+        "otaCheck": "/api/v1/ota/check"
+      }
     }
   },
   {
@@ -3713,6 +4264,56 @@
     "contract": "rodak-aiot/v1",
     "kind": "invalid",
     "schema": "shadow-report.schema.json",
+    "filename": "shadow-report.blank-capability-feature.json",
+    "content": {
+      "firmware": "1.5.0",
+      "capabilities": {
+        "profile": "headless-aiot",
+        "ota_mode": "direct-ab",
+        "features": [
+          "light",
+          "   "
+        ]
+      }
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "invalid",
+    "schema": "shadow-report.schema.json",
+    "filename": "shadow-report.error-sensor-guessed-values.json",
+    "content": {
+      "firmware": "1.5.0",
+      "sensors": {
+        "temperature_c": 0.0,
+        "temp_humidity": {
+          "status": "error",
+          "model": "sht3x",
+          "address": "0x44"
+        }
+      }
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "invalid",
+    "schema": "shadow-report.schema.json",
+    "filename": "shadow-report.invalid-ota-mode.json",
+    "content": {
+      "firmware": "1.5.0",
+      "capabilities": {
+        "profile": "headless-aiot",
+        "ota_mode": "usb-dfu",
+        "features": [
+          "light"
+        ]
+      }
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "invalid",
+    "schema": "shadow-report.schema.json",
     "filename": "shadow-report.unknown-identity-status.json",
     "content": {
       "firmware": "1.4.0",
@@ -3733,6 +4334,54 @@
       "minimum_free_heap_size": 1,
       "uptime_ms": 1,
       "ota_slot": "ota_0"
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "invalid",
+    "schema": "telemetry.schema.json",
+    "filename": "telemetry.offline-sensor-guessed-temp.json",
+    "content": {
+      "firmware": "1.5.0",
+      "free_heap": 194560,
+      "minimum_free_heap_size": 152400,
+      "uptime_ms": 120000,
+      "ota_slot": "ota_0",
+      "sensors": {
+        "temp_humidity": {
+          "status": "offline",
+          "temperature_c": 25.0
+        }
+      }
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "invalid",
+    "schema": "telemetry.schema.json",
+    "filename": "telemetry.sensor-out-of-range.json",
+    "content": {
+      "firmware": "1.5.0",
+      "free_heap": 194560,
+      "minimum_free_heap_size": 152400,
+      "uptime_ms": 120000,
+      "ota_slot": "ota_0",
+      "sensors": {
+        "temperature_c": 135.0,
+        "humidity_rh": 105.0
+      }
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "invalid",
+    "schema": "token-refresh-request.schema.json",
+    "filename": "token-refresh-request.malformed-product-key.json",
+    "content": {
+      "protocol": "rodak-aiot",
+      "productKey": "rymcu_esp32_devkitc",
+      "deviceKey": "aa:bb:cc:dd:ee:ff",
+      "credentialSecret": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     }
   },
   {
@@ -3900,6 +4549,144 @@
       "tokenType": "Bearer",
       "expiresIn": 86400,
       "expiresAt": "2026-11-21T08:01:12.000Z",
+      "expires_at": 1795248072,
+      "tokenTtlSeconds": 86400,
+      "activationStatus": 1,
+      "activationRequired": false,
+      "realtimeVoice": {
+        "schema": "rodak-realtime-voice/v1",
+        "protocol": "rodak-realtime-voice",
+        "protocolVersion": 1,
+        "transport": "websocket",
+        "endpoint": "ws://rodak.local:9080/api/v1/aiot/devices/realtime-voice",
+        "authMode": "device-token",
+        "uplink": {
+          "codec": "opus",
+          "sampleRateHz": 16000,
+          "channels": 1,
+          "frameDurationMs": 60
+        },
+        "downlink": {
+          "codec": "opus",
+          "sampleRateHz": 24000,
+          "channels": 1,
+          "frameDurationMs": 60
+        },
+        "limits": {
+          "maxAudioFrameBytes": 8192,
+          "maxControlBytes": 65536
+        },
+        "features": [],
+        "capabilities": [
+          "session",
+          "audio-input",
+          "audio-output",
+          "speech-boundaries",
+          "interrupt",
+          "assistant-events",
+          "mcp"
+        ],
+        "events": [
+          "session.open",
+          "session.ready",
+          "input.start",
+          "input.stop",
+          "wake.detected",
+          "playback.abort",
+          "vad",
+          "output.start",
+          "output.stop",
+          "session.end",
+          "mcp",
+          "error"
+        ],
+        "vadStrategies": [
+          "device-authoritative",
+          "server-authoritative",
+          "hybrid-fallback"
+        ],
+        "preferredVadStrategy": "hybrid-fallback"
+      },
+      "mqttConnectInfo": {
+        "endpoint": "mqtt://rodak.local:1883",
+        "sslEndpoint": "",
+        "wsEndpoint": "",
+        "clientId": "aa:bb:cc:dd:ee:ff",
+        "username": "aa:bb:cc:dd:ee:ff",
+        "password": "eyJhbGciOiJIUzI1NiJ9.eyJkaWQiOiI2ZjFjMmI5YS0zZDRlLTRmNWEtOGI3Yy05ZDBlMWYyYTNiNGMiLCJkayI6ImFhOmJiOmNjOmRkOmVlOmZmIiwicGsiOiJyeW1jdS1iaWdzbWFydCIsInR2IjozLCJleHAiOjE3OTUyNDgwNzJ9.bKjuOT1ME8ZBq6JA1evG98Yqw8ebLkvWmPV4YQgvxHE",
+        "deviceKey": "aa:bb:cc:dd:ee:ff",
+        "brokerAddress": "rodak.local",
+        "brokerPort": 1883,
+        "httpBaseUrl": "http://rodak.local:9080",
+        "httpBearerToken": "eyJhbGciOiJIUzI1NiJ9.eyJkaWQiOiI2ZjFjMmI5YS0zZDRlLTRmNWEtOGI3Yy05ZDBlMWYyYTNiNGMiLCJkayI6ImFhOmJiOmNjOmRkOmVlOmZmIiwicGsiOiJyeW1jdS1iaWdzbWFydCIsInR2IjozLCJleHAiOjE3OTUyNDgwNzJ9.bKjuOT1ME8ZBq6JA1evG98Yqw8ebLkvWmPV4YQgvxHE",
+        "protocolVersion": 2,
+        "homeEnabled": 0,
+        "topics": {
+          "telemetry": "devices/aa:bb:cc:dd:ee:ff/telemetry",
+          "shadowReport": "devices/aa:bb:cc:dd:ee:ff/shadow/report",
+          "shadowDesired": "devices/aa:bb:cc:dd:ee:ff/shadow/desired",
+          "otaNotify": "devices/aa:bb:cc:dd:ee:ff/ota/notify",
+          "otaProgress": "devices/aa:bb:cc:dd:ee:ff/ota/progress",
+          "commands": "devices/aa:bb:cc:dd:ee:ff/commands/+",
+          "pcStatus": "devices/aa:bb:cc:dd:ee:ff/pc_status",
+          "homePrefix": "rymcu/home/v1"
+        },
+        "subscribeTopics": [
+          "devices/aa:bb:cc:dd:ee:ff/shadow/desired",
+          "devices/aa:bb:cc:dd:ee:ff/commands/+",
+          "devices/aa:bb:cc:dd:ee:ff/ota/notify",
+          "devices/aa:bb:cc:dd:ee:ff/pc_status"
+        ],
+        "publishTopics": [
+          "devices/aa:bb:cc:dd:ee:ff/telemetry",
+          "devices/aa:bb:cc:dd:ee:ff/shadow/report",
+          "devices/aa:bb:cc:dd:ee:ff/commands/+/ack",
+          "devices/aa:bb:cc:dd:ee:ff/ota/progress"
+        ],
+        "vendorType": "rodak-local",
+        "authMode": "device-jwt"
+      },
+      "unifiedMqtt": {
+        "protocol_version": 2,
+        "broker_address": "rodak.local",
+        "broker_port": 1883,
+        "username": "aa:bb:cc:dd:ee:ff",
+        "password": "eyJhbGciOiJIUzI1NiJ9.eyJkaWQiOiI2ZjFjMmI5YS0zZDRlLTRmNWEtOGI3Yy05ZDBlMWYyYTNiNGMiLCJkayI6ImFhOmJiOmNjOmRkOmVlOmZmIiwicGsiOiJyeW1jdS1iaWdzbWFydCIsInR2IjozLCJleHAiOjE3OTUyNDgwNzJ9.bKjuOT1ME8ZBq6JA1evG98Yqw8ebLkvWmPV4YQgvxHE",
+        "http_base_url": "http://rodak.local:9080",
+        "http_bearer_token": "eyJhbGciOiJIUzI1NiJ9.eyJkaWQiOiI2ZjFjMmI5YS0zZDRlLTRmNWEtOGI3Yy05ZDBlMWYyYTNiNGMiLCJkayI6ImFhOmJiOmNjOmRkOmVlOmZmIiwicGsiOiJyeW1jdS1iaWdzbWFydCIsInR2IjozLCJleHAiOjE3OTUyNDgwNzJ9.bKjuOT1ME8ZBq6JA1evG98Yqw8ebLkvWmPV4YQgvxHE",
+        "keepalive": 240,
+        "device_key": "aa:bb:cc:dd:ee:ff",
+        "home_enabled": 0,
+        "topics": {
+          "telemetry": "devices/aa:bb:cc:dd:ee:ff/telemetry",
+          "shadow_report": "devices/aa:bb:cc:dd:ee:ff/shadow/report",
+          "shadow_desired": "devices/aa:bb:cc:dd:ee:ff/shadow/desired",
+          "ota_notify": "devices/aa:bb:cc:dd:ee:ff/ota/notify",
+          "ota_progress": "devices/aa:bb:cc:dd:ee:ff/ota/progress",
+          "commands": "devices/aa:bb:cc:dd:ee:ff/commands/+",
+          "pc_status": "devices/aa:bb:cc:dd:ee:ff/pc_status",
+          "home_prefix": "rymcu/home/v1"
+        }
+      }
+    }
+  },
+  {
+    "contract": "rodak-aiot/v1",
+    "kind": "invalid",
+    "schema": "token-response.schema.json",
+    "filename": "token-response.malformed-product-key.json",
+    "content": {
+      "deviceId": "6f1c2b9a-3d4e-4f5a-8b7c-9d0e1f2a3b4c",
+      "deviceCode": "aa:bb:cc:dd:ee:ff",
+      "deviceKey": "aa:bb:cc:dd:ee:ff",
+      "productKey": "rymcu_bigsmart",
+      "credentialKey": "rymcu_bigsmart",
+      "deviceToken": "eyJhbGciOiJIUzI1NiJ9.eyJkaWQiOiI2ZjFjMmI5YS0zZDRlLTRmNWEtOGI3Yy05ZDBlMWYyYTNiNGMiLCJkayI6ImFhOmJiOmNjOmRkOmVlOmZmIiwicGsiOiJyeW1jdS1iaWdzbWFydCIsInR2IjozLCJleHAiOjE3OTUyNDgwNzJ9.bKjuOT1ME8ZBq6JA1evG98Yqw8ebLkvWmPV4YQgvxHE",
+      "token": "eyJhbGciOiJIUzI1NiJ9.eyJkaWQiOiI2ZjFjMmI5YS0zZDRlLTRmNWEtOGI3Yy05ZDBlMWYyYTNiNGMiLCJkayI6ImFhOmJiOmNjOmRkOmVlOmZmIiwicGsiOiJyeW1jdS1iaWdzbWFydCIsInR2IjozLCJleHAiOjE3OTUyNDgwNzJ9.bKjuOT1ME8ZBq6JA1evG98Yqw8ebLkvWmPV4YQgvxHE",
+      "accessToken": "eyJhbGciOiJIUzI1NiJ9.eyJkaWQiOiI2ZjFjMmI5YS0zZDRlLTRmNWEtOGI3Yy05ZDBlMWYyYTNiNGMiLCJkayI6ImFhOmJiOmNjOmRkOmVlOmZmIiwicGsiOiJyeW1jdS1iaWdzbWFydCIsInR2IjozLCJleHAiOjE3OTUyNDgwNzJ9.bKjuOT1ME8ZBq6JA1evG98Yqw8ebLkvWmPV4YQgvxHE",
+      "tokenType": "Bearer",
+      "expiresIn": 86400,
+      "expiresAt": 1795248072,
       "expires_at": 1795248072,
       "tokenTtlSeconds": 86400,
       "activationStatus": 1,

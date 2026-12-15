@@ -47,8 +47,8 @@ const activeCommandNote = computed(() =>
     :title="copy.buildFlash.title"
     :description="copy.buildFlash.description"
     :ui="{
-      container: 'py-16 sm:py-24',
-      title: 'text-2xl sm:text-4xl'
+      container: 'py-12 sm:py-16 lg:py-20 gap-8 sm:gap-10',
+      title: 'text-2xl sm:text-4xl lg:text-4xl'
     }"
   >
     <div class="space-y-6">

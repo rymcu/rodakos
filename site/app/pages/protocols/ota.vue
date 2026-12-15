@@ -23,9 +23,9 @@ const FLOW_ROWS = computed(() => [
   ['HTTP', 'POST /api/v1/ota/download-ticket {taskNo}', t('返回 ticketId（UUID），600 秒有效。', 'Returns a ticketId (UUID), valid for 600 s.')],
   ['HTTP', 'GET /api/v1/ota/manifest/{taskNo}?ticketId=…', t('只安装 manifestVersion: 2。错误是业务码：403 票据无效，404 无此任务，409 已终结或缺签名。', 'Install only manifestVersion: 2. Business errors: 403 bad ticket, 404 no task, 409 terminal or unsigned.')],
   ['HTTP', 'GET manifest.url', t('200 整包，或 206 对应 Range。非 2xx 的 body 绝不能写入。', '200 full image, or 206 for Range. Never write a non-2xx body.')],
-  ['MQTT', 'ota/progress: check → prepare → download → staged', t('QoS 0；RodakOS 对 staged 用 QoS 1。进度只是进度。', 'QoS 0; RodakOS uses QoS 1 for staged. Progress never completes a task.')],
+  ['MQTT', 'ota/progress: check → prepare → download → staged', t('只有 staged 使用 QoS 1，其他阶段使用 QoS 0。进度消息不能决定任务结果。', 'QoS 0; RodakOS uses QoS 1 for staged. Progress never completes a task.')],
   ['—', t('重启进入 Recovery，写入 ota_0', 'Reboot into Recovery, write ota_0'), t('写入前已验证大小、SHA-256、签名。', 'Size, SHA-256 and signature are verified before writing.')],
-  ['HTTP', 'POST /api/v1/ota/tasks/{taskNo}/result {success, detail}', t('唯一能记成功或失败的调用。success 必须是布尔值。', 'The only call recording success or failure. success must be a JSON boolean.')],
+  ['HTTP', 'POST /api/v1/ota/tasks/{taskNo}/result {success, detail}', t('服务端根据此请求记录结果。success 必须是布尔值。', 'The only call recording success or failure. success must be a JSON boolean.')],
   ['MQTT', 'ota/progress: success | failed | result_rejected', t('结果之后的终态进度，只是通知；任务状态以 HTTP result 为准。', 'Terminal progress after result, informational only; HTTP result is authoritative.')]
 ])
 
@@ -143,11 +143,11 @@ onMounted(() => {
   <div class="space-y-8">
     <UPageHeader
       headline="AIoT v1 · §12"
-      :title="t('OTA 协同流程与 RSA-2048 浏览器验签', 'OTA Flow & Browser RSA-2048 Signature Check')"
+      :title="t('BigSmart OTA 升级与浏览器验签', 'BigSmart OTA and RSA-2048 verification')"
       :description="
         t(
-          'MQTT 只负责通知，下载和结果都走 HTTP（带 access token）。设备自己验证大小、SHA-256 和 RSA 签名，再交给不可变 Recovery 写入 ota_0。',
-          'MQTT only notifies; downloads and results travel over HTTP with the access token. The device verifies size, SHA-256 and RSA signature itself before immutable Recovery writes ota_0.'
+          '下方演示 BigSmart 的 SD 暂存和 Recovery 写入流程。MQTT 传递通知和进度，HTTP 用于下载和上报结果。4 MiB 设备使用 Direct A/B，写入未运行的应用分区。',
+          'BigSmart stages updates on SD for Recovery. MQTT carries notifications and progress. HTTP handles downloads and results. The 4 MiB targets use Direct A/B and write to the inactive slot.'
         )
       "
     />
@@ -296,8 +296,8 @@ onMounted(() => {
       <p class="text-xs leading-relaxed text-muted">
         {{
           t(
-            '真实设备上，签名校验与 SHA-256、文件大小检查全部在主应用侧完成，通过后才重启移交 Recovery。下载路由出错时 HTTP 状态等于业务码（403/404/409）且 body 为 JSON 信封，绝不可写入固件。',
-            'On hardware, signature, size, and SHA-256 verification complete before Recovery runs. Non-2xx artifact responses contain JSON error envelopes and must never be flashed.'
+            'BigSmart 主程序核对签名、文件大小和 SHA-256 后重启，Recovery 写入前会再次校验。下载失败时返回的 JSON 错误信息不能写入固件。',
+            'BigSmart checks the signature, size and SHA-256 before rebooting. Recovery checks the image again before writing it. Non-2xx artifact responses contain JSON error envelopes and must never be flashed.'
           )
         }}
       </p>

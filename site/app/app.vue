@@ -12,7 +12,11 @@ const { data: files } = useLazyAsyncData(
   { server: false }
 )
 
-provide('docs-navigation', navigation)
+provide('docs-navigation', computed(() => {
+  const items = navigation.value ?? []
+  const root = items.length === 1 ? items[0] : undefined
+  return root?.path === '/docs' && root.children?.length ? root.children : items
+}))
 
 onMounted(() => {
   hydrateLocale()
