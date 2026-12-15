@@ -10,9 +10,9 @@ export const LANDING_COPY_ZH: LandingCopy = {
     links: [
       { label: '应用', to: '/#apps-shell', hash: '#apps-shell' },
       { label: '语音', to: '/#voice', hash: '#voice' },
-      { label: '选块开发板', to: '/#highlights', hash: '#highlights' },
-      { label: '硬件', to: '/#hardware', hash: '#hardware' },
-      { label: '上手', to: '/#build-flash', hash: '#build-flash' }
+      { label: '适用硬件', to: '/#highlights', hash: '#highlights' },
+      { label: '开源生态', to: '/#hardware', hash: '#hardware' },
+      { label: '快速上手', to: '/#build-flash', hash: '#build-flash' }
     ],
     docsLabel: '开发文档',
     protocolsLabel: '协议实验室',
@@ -113,7 +113,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
     }
   },
   highlights: {
-    headline: '选块开发板',
+    headline: '适用硬件',
     title: '手边的 ESP32 也能装',
     description: '同一套系统可以按板子精简。没有屏幕就做传感器，加一块小屏就做显示器。',
     profiles: {
@@ -412,9 +412,9 @@ export const LANDING_COPY_ZH: LandingCopy = {
     ]
   },
   hardware: {
-    headline: '开发板与配套工具',
-    title: '硬件也开源',
-    description: '原理图、PCB 工程和 3D 外壳都能下载。',
+    headline: '开源生态',
+    title: '从硬件到软件，一起探索',
+    description: '下载原理图、PCB 工程和 3D 外壳，用 Rodak 桌面端刷机、配网。',
     projects: [
       {
         id: 'hardware',

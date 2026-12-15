@@ -14,7 +14,6 @@ const navItems = computed<NavigationMenuItem[]>(() => {
     active: route.path === '/' && route.hash === item.hash
   }))
 
-  if (route.path === '/') return sections
   return [
     ...sections,
     {

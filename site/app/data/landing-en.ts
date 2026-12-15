@@ -11,8 +11,8 @@ export const LANDING_COPY_EN: LandingCopy = {
     links: [
       { label: 'Apps', to: '/#apps-shell', hash: '#apps-shell' },
       { label: 'Voice', to: '/#voice', hash: '#voice' },
-      { label: 'Choose a board', to: '/#highlights', hash: '#highlights' },
-      { label: 'Hardware', to: '/#hardware', hash: '#hardware' },
+      { label: 'Supported boards', to: '/#highlights', hash: '#highlights' },
+      { label: 'Open ecosystem', to: '/#hardware', hash: '#hardware' },
       { label: 'Get started', to: '/#build-flash', hash: '#build-flash' }
     ],
     docsLabel: 'Docs',
@@ -115,7 +115,7 @@ export const LANDING_COPY_EN: LandingCopy = {
     }
   },
   highlights: {
-    headline: 'Choose a board',
+    headline: 'Supported boards',
     title: 'Use the ESP32 you already have',
     description:
       'Build just the features your board needs. Start with a sensor or add a small display to see readings at a glance.',
@@ -419,9 +419,9 @@ export const LANDING_COPY_EN: LandingCopy = {
     ]
   },
   hardware: {
-    headline: 'Boards and tools',
-    title: 'Open hardware, too',
-    description: 'Download the schematics, PCB projects and printable enclosure.',
+    headline: 'Open ecosystem',
+    title: 'Explore the hardware and software',
+    description: 'Download schematics, PCB projects and a printable case. Use Rodak Desktop to flash your board and set up Wi-Fi.',
     projects: [
       {
         id: 'hardware',
