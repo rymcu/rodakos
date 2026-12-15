@@ -180,7 +180,7 @@ WIFI:T:WPA;S:HomeNet;P:s3cret-pass;;
 
 ## 扫码服务与设置页
 
-`main/phone_os/setup_qr_scan_service.cc` 用一个 PSRAM 栈（12 KiB）的后台任务完成整个扫码：
+`rodakos_modules/rodakos_camera/phone_os/setup_qr_scan_service.cc` 用一个 PSRAM 栈（12 KiB）的后台任务完成整个扫码：
 
 1. 申请独占音频焦点并释放编解码器，与 Camera 应用相同，为 DVP 驱动留出 DMA 空间。
 2. 以 `kLocal` 身份开 320×240 预览。相机已被 Camera 应用或远程画面占用时返回
@@ -195,7 +195,7 @@ WIFI:T:WPA;S:HomeNet;P:s3cret-pass;;
    `UnifiedMqttService::RequestCredentialRefresh()` 重启设备，与 USB 配网相同。
 7. 取消、离开设置或返回键都会让后台任务在一个轮询周期内停相机，并清除已解析的载荷。
 
-设置页（`main/apps/settings/settings_setup_qr_page.cc`）在“连接 Rodak”页底部提供“扫码配置
+设置页（`rodakos_modules/rodakos_apps/apps/settings/settings_setup_qr_page.cc`，仅在启用 `camera` Stage A 特性时由 `rodakos_apps` 编译）在“连接 Rodak”页底部提供“扫码配置
 Wi-Fi 与服务器”入口；服务器证书已固定或信任记录不可读时隐藏入口。全屏页按快照显示
 “打开相机 → 扫码（显示已检查帧数）→ 确认 → 保存 → 结果”，每个错误码对应一条中文提示；
 `qr_server_pinned` 和 `qr_state_uncertain` 不提供“重新扫码”。
@@ -244,14 +244,14 @@ Wi-Fi 与服务器”入口；服务器证书已固定或信任记录不可读�
 
 ## 解码器与 quirc
 
-`components/quirc/` 是 ESP-IDF 组件注册表 `espressif/quirc` 1.2.0（上游
+`rodakos_modules/quirc/`（随 `camera` Stage A 特性按需加入构建）是 ESP-IDF 组件注册表 `espressif/quirc` 1.2.0（上游
 [dlbeer/quirc](https://github.com/dlbeer/quirc)，ISC 许可）中的 `lib/` 源码与许可证，未作
 改动。没有通过 `idf_component.yml` 引入：注册表依赖会改变 `dependencies.lock`，而 Camera
 overlay 会拒绝未审阅的依赖图。来源、归档哈希与各文件 LF 归一化 SHA-256 见
-`components/quirc/provenance.json`。编译选项与上游组件相同：`QUIRC_FLOAT_TYPE=float`、
+`rodakos_modules/quirc/provenance.json`。编译选项与上游组件相同：`QUIRC_FLOAT_TYPE=float`、
 `QUIRC_USE_TGMATH`。
 
-`main/phone_os/setup_qr_decoder.cc` 封装 quirc：
+`rodakos_modules/rodakos_camera/phone_os/setup_qr_decoder.cc` 封装 quirc：
 
 - RGB565（小端，`stride` 以字节计）按 BT.601 转为 8 位亮度，白色映射为 255。
 - 返回第一个能解码的码，镜像码翻转后再试一次。超过 512 字节的载荷不返回。

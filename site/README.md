@@ -28,8 +28,8 @@ pnpm generate
 ## 内容与结构
 
 - `app/config/links.ts`：集中管理 GitHub 仓库、Rodak 发布页、BigSmart-Open 硬件仓与站内路由链接
-- `app/pages/index.vue`：基于 Nuxt UI 4 官方 Landing 组件（`UPageHero` / `UPageSection` / `UPageCard` / `UTabs` / `UAccordion` / `UPageCTA`）构建的落地页
+- `app/pages/index.vue`：组合 `app/components/landing/*` 落地页区块（基于 Nuxt UI 4 组件）
 - `app/pages/docs/[...slug].vue`：在线文档站（含侧栏导航、全文搜索与目录 TOC）
-- `content/docs/`：快速上手、架构与刷机、硬件与 3D 外壳、协议导读的 Markdown 文档
+- `content/docs/`：快速上手、架构与刷机、硬件与 3D 外壳、开放协议与进阶开发指南的 Markdown 文档
 - `public/screenshots/`：由真实 LVGL 9.3 主机显存导出的 320×240 界面渲染图（3× 锐利放大 WebP）
 - `public/protocols/data/`：协议实验室（`app/pages/protocols/`：绑定状态机、Envelope、RAV1 拆帧、MQTT 重放、OTA 浏览器验签）使用的静态数据，由 `tools/build_site_data.py` 从 `contracts/` 生成

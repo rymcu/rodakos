@@ -49,7 +49,7 @@ resource return. Native joins keep their existing blocking limits. No hard timeo
 
 Each stream kind retains at most one volatile completed-cleanup proof. It is created only after
 native Stop returns, for the captured owner of a successful Start. Revocation or a terminal callback
-alone is insufficient. Failed/synchronously terminated starts cannot create a successful proof.
+alone is insufficient. Failed or synchronously stopped starts cannot create a successful proof.
 A replacement Start invalidates the previous proof for that stream kind, while epoch/authority
 changes clear both. Late cleanup cannot repopulate a newer scope. Unknown sessions, wrong
 `startCommandNo`, the other stream kind and stale proofs return the existing `_stream_not_found`
@@ -89,16 +89,20 @@ signaling does not settle the command, and later callbacks do not replace the fi
 For `closed`, `disconnected` and `failed`, Rodak uses the topic's command number to find a persisted
 start request, then matches its session ID, the live session's device and stream kind. Closed stops
 that preview. Disconnected/failed fail it. New previews use new session IDs, so old-session events
-cannot terminate them. The desktop session does not separately bind a unique starting command number.
+cannot stop them. The desktop session does not separately bind a unique starting command number.
 
 ## Replay ledger
 
 The firmware keeps a volatile window of the latest 64 admitted command numbers within the same
-authority. Identical raw payload bytes (SHA-256) replay the original final ACK without re-entering
+authority (`components/rodakos_cloud/phone_os/mqtt_command_ledger.{h,cc}`). Each entry starts in
+`EntryState::kInFlight` (`Disposition::kInFlight` on duplicate delivery, queryable via
+`IsInFlight(Ticket)`) and transitions to `EntryState::kCompleted` once a final ACK is recorded.
+Identical raw payload bytes (SHA-256) replay the original final ACK without re-entering
 the handler. Changed bytes return `command_conflict`, including JSON whitespace changes. An
 in-flight duplicate neither executes nor emits an additional result. The original request completes.
 Completed records are immutable, including failure outcomes such as `busy` (for example when the
-actor command queue or the user in-flight command cap is saturated) and `command_timeout`:
+actor command queue or the user in-flight command cap in `UserAppRuntime` is saturated) and
+`command_timeout`:
 redelivering the same `commandNo` replays that stored `busy` or `command_timeout` ACK rather than
 re-running the command, so an application-level retry MUST allocate a fresh `commandNo`. Reconnects,
 ordinary token refresh and Stop/Start on the same service object retain the window. Authority
@@ -146,6 +150,16 @@ Signal publication requires the current active lease. Same-epoch terminal events
 cleanup only while their instance nonce is still the latest for that resource. Replacement drops
 old terminal events. Data-channel close/disconnect map to the existing `closed` / `disconnected`
 wire states.
+
+### Compile-time stream peer dispatch
+
+*Informative.* `components/rodakos_cloud/CMakeLists.txt` compiles native peer command dispatch
+(`components/rodakos_cloud/phone_os/mqtt_stream_peer_commands.cc`, defining
+`RODAKOS_CLOUD_STREAM_PEERS=1`) only for full BigSmart wiring or recipes that include the `rtc`
+Stage A feature. In recipes without stream peers,
+`components/rodakos_cloud/phone_os/mqtt_stream_handler.cc` still runs scope, ledger, and replay
+checks and returns `camera_stream_unavailable` or `display_stream_unavailable`. Peer setter
+injection fails to link in those builds so a trimmed build cannot bind a peer silently.
 
 ### Remote input grants
 

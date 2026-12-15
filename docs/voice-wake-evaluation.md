@@ -48,7 +48,7 @@ All results below were measured on 2026-10-22/23 on one BigSmart board, with a d
 | `hai da ke` | 9/9, 9/9, 1/9 | 嗨大哥 3/3 (0.41–0.61), **海达科技 3/3 (0.98–0.99)** |
 
 Thresholds 0.10, 0.14 and 0.20 gave the same recall within one trial. Matched probabilities on
-correct phrases were mostly above 0.9.
+target phrases were mostly above 0.9.
 
 The two phrases have the same recall on clean speech. `hai da ke` is worse on false accepts: a
 common word that contains it (海达科技) scores as high as the wake phrase itself, so no threshold can
@@ -59,7 +59,7 @@ tests show false wakes. **RodakOS keeps 你好达克.**
 ### Detection window
 
 MultiNet times out `kDetectionDurationMs` (3 s) after `clean()` and discards its buffered audio.
-With the previous fixed window, a phrase that began 2 s into the window matched 1/9 times, against
+With the previous static window, a phrase that began 2 s into the window matched 1/9 times, against
 9/9 at 0 s and 1 s. A phrase that starts at a random time therefore failed about one time in three
 on top of every acoustic loss. The window now restarts after 400 ms of silence once it is at least
 1 s old, so a phrase onset is always within the first second. The silence floor follows the
@@ -92,17 +92,18 @@ moves that edge down by a few dB.
 | `mn7_cn` | 13/27 (threshold 0.14), 15/27 (0.10) | 0.10–0.66 | 2.10 MB |
 
 Espressif publishes Chinese benchmarks for MultiNet5 and MultiNet6 only. MultiNet7 recognised the
-correct text on this set but with low confidence, and missed whole clips at every threshold. It
+target text on this set but with low confidence, and missed whole clips at every threshold. It
 also costs about 0.54 MB more PSRAM and 0.47 MB more image. **RodakOS stays on `mn5q8_cn`.** The
-frontend accepts both models because their command-table ownership was verified (see
-[frontend identity tests](../tests/voice_audio_frontend_identity/README.md)), so a later model change
-is a configuration change plus this evaluation.
+frontend (`rodakos_modules/rodakos_voice/phone_os/voice_audio_frontend.cc`) accepts both models
+because host tests checked their command-table ownership (see
+[frontend identity tests](../tests/voice_audio_frontend_identity/README.md)), so a later model
+change is a configuration change plus this evaluation.
 
 ### Wake frontend: AEC and AGC
 
-`VoiceWakeFrontend` runs ESP-SR echo cancellation and WebRTC gain control on the capture task, in
-front of MultiNet. It is synchronous: no extra task, ring buffer or AFE output contract. The
-conversation AFE is unchanged.
+`VoiceWakeFrontend` (`rodakos_modules/rodakos_voice/phone_os/voice_wake_frontend.cc`) runs ESP-SR
+echo cancellation and WebRTC gain control on the capture task, in front of MultiNet. It is
+synchronous: no extra task, ring buffer, or AFE output contract. The conversation AFE is unchanged.
 
 - **AEC** (`afe_aec_create("MR", 4, AFE_TYPE_SR, AFE_MODE_LOW_COST)`) uses the selected microphone
   and the ES8311 loopback in TDM slot 1. Wake capture now opens the ADC with the conversation's
@@ -112,8 +113,9 @@ conversation AFE is unchanged.
   through too, so the timeline is never broken.
 - **AGC** (`esp_agc_open(AGC_MODE_2)`, 9 dB compression gain, −3 dBFS target, limiter on) runs on
   every 10 ms block and costs about 1% of one core.
-- `CONFIG_RODAKOS_WAKE_AEC` and `CONFIG_RODAKOS_WAKE_AGC` switch each stage off. A stage that fails
-  to create is skipped and logged, not fatal.
+- `CONFIG_RODAKOS_WAKE_AEC` and `CONFIG_RODAKOS_WAKE_AGC`
+  (`rodakos_modules/rodakos_voice/Kconfig.projbuild`) switch each stage off. A stage that fails to
+  create is skipped and logged, not fatal.
 
 `wake_eval +...` sends a clip through this frontend. `wake_echo <seconds> <attenuation_db>` plays
 speech-band noise through the speaker. It fails if the speaker is already owned, and a real wake
@@ -201,23 +203,24 @@ The development-signed trial package was `20261125-155310`, app SHA-256
 The original 0.1.5 package was `20261125-094038`, app SHA-256
 `02ee07947cf4606702092ae3fc2d4a966e98926585e357e465851360f8191f8f`.
 The original app matched flash before the experiment. After the trials the guarded
-incremental flash restored that package, verified the write, and confirmed Recovery
-handoff, Home startup and local OTA boot confirmation.
+incremental flash restored that package, checked the write, and checked Recovery
+handoff, Home startup, and local OTA boot confirmation.
 
 ## Not done yet
 
 - **A trained WakeNet model** for 你好达克 through Espressif's TTS training service (esp-sr issue
-  #88). This is the long-term option with the best published far-field figures. It fixes the wake
+  #88). This is the long-term option with the best published far-field figures. It locks the wake
   phrase in the model, so Rodak identity changes would still need MultiNet.
-- **Acoustic acceptance**: speakers, distances, noise and false accepts per hour, as listed in the
+- **Acoustic acceptance**: speakers, distances, noise, and false accepts per hour, as listed in the
   identity validation gates.
 
 ## Wake confirmation
 
 When the wake word is accepted, the assistant plays a 120 ms two-tone chime after audio focus is
-granted and before the WebSocket opens. Before this, nothing confirmed the wake until the cloud
+granted and before the WebSocket opens. Before this, nothing signalled the wake until the cloud
 session answered, 0.9–1.9 s later, so users repeated the phrase. `CONFIG_RODAKOS_WAKE_CHIME`
-disables it. The recorder keeps running and the device AEC removes the chime from the uplink.
+(`rodakos_modules/rodakos_voice/Kconfig.projbuild`) disables it. The recorder keeps running and the
+device AEC removes the chime from the uplink.
 
 The chime opens the speaker at 16 kHz, waits for its frames to play and closes the speaker again,
 so the first TTS reply still opens it at the negotiated downlink rate. On the device this took

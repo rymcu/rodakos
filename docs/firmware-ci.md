@@ -1,20 +1,11 @@
 # RodakOS 固件构建 CI
 
-当前状态（2026-10-14）：板级组件迁移到 `rodakos_hal_boards` 后 firmware-build 每次失败
-（`firmware_ci.py` 仍用旧板级路径），已由 `b57375c` 修复，`main` 上
-[Actions 38524039928](https://github.com/rymcu/rodakos/actions/runs/38524039928) 通过。
-Actions 是回归信号，不是交付门禁：固件以[本地构建与打包入口](firmware-download.md)验证源码、
-依赖、最终 ELF、签名包和产物摘要，再按对应门禁取实机证据；Actions 不可用不阻塞交付。
-下述日期记录及其失败/修复结果保留为历史。
+当前基线（`main` `efa154b`，Architecture V2.1 裁剪收口）：[固件工作流](../.github/workflows/firmware-build.yml) 独立于主机测试，在 PR、`main` push 及手动触发时运行 `test_firmware_ci.py`（97 项离线回归）和 9 目标 ESP-IDF 6.0.2 冷构建与静态审计（4 款板型、Recovery、2 款声明式产品、2 个 CI 专用链接探针），并生成明确标记的 BigSmart 开发签名包。
+Actions 是回归信号，不是交付门禁：固件以[本地构建与打包入口](firmware-download.md)验证源码、依赖、最终 ELF、签名包和产物摘要，再按对应门禁取实机证据；Actions 不可用不阻塞交付。
+Architecture V2.1 裁剪收口（`da745f21` / PR #98）仅取得本地 ESP-IDF 6.0.2 静态构建与本地审计证据，未在云端 Actions 运行，也未刷写实机。
 
-本文带 SHA 的结果保留为历史基线。已取得的 main/PR 精确 Actions 和下载工件核验由
-[#26](https://github.com/rymcu/rodakos/issues/26) 汇总；当前设备运行的原开发根具名包见
-[025 发布记录](ota-release-readiness.md#2026-10-07-mqtt-credential-client-replacement-025)。CI 临时根包不等于设备已刷包。
-
-[固件工作流](../.github/workflows/firmware-build.yml) 独立于主机测试，在 PR、`main` push
-及手动触发时构建普通功能 flavor 的主应用和 Recovery，生成明确标记的开发签名包。
-它属于 [#26](https://github.com/rymcu/rodakos/issues/26) 的固件构建阶段；已通过的候选、
-远端运行及下载包复核见下文；当前不再要求配置 required checks，生产发布门禁仍独立。
+历史状态（2026-10-14）：板级组件迁移到 `rodakos_hal_boards` 后 firmware-build 曾因旧板级路径失败，已由 `b57375c` 修复，`main` 上 [Actions 38524039928](https://github.com/rymcu/rodakos/actions/runs/38524039928) 通过。
+下文带日期与 SHA 的记录及其失败/修复结果保留为历史基线。已取得的 main/PR 精确 Actions 和下载工件核验由 [#26](https://github.com/rymcu/rodakos/issues/26) 汇总；当前设备运行的原开发根具名包见 [025 发布记录](ota-release-readiness.md#2026-10-07-mqtt-credential-client-replacement-025)。CI 临时根包不等于设备已刷包；当前不再要求配置 required checks，生产发布门禁仍独立。
 
 ## 固定输入与环境
 
@@ -37,39 +28,72 @@ sdkconfig、CMake build tree、固件或签名密钥。
 原有完整依赖图比较，仅允许 `manifest_hash` 变化。无论比较是否成功，都先保存原/新
 lock；失败时输出逐项 diff，不能把版本、路径或来源变化当作平台差异忽略。
 
-## 现有流程的 Linux 编排
+## 现有流程的 Linux 编排与 9 目标矩阵
 
-[CI 脚本](../.github/workflows/scripts/firmware_ci.py) 对应现有入口：
+工作流（`timeout-minutes: 120`）在构建前先运行离线单元测试：
+
+```bash
+python -m unittest discover -s .github/workflows/scripts -p 'test_firmware_ci.py'
+```
+
+[test_firmware_ci.py](../.github/workflows/scripts/test_firmware_ci.py) 包含 97 项离线回归，覆盖 Registry URL 校验、27 个锁定服务约束与依赖图漂移拒绝、Camera 卸载诊断编译与链接报告校验、无屏板型组件排除、`TRIM_TARGETS` 裁剪审计、Ninja `VALID` 对象与头文件依赖校验、4 MiB A/B 分区边界、跨配方负对照、工作区卫生检查与失败证据采集。
+
+随后执行 [firmware_ci.py](../.github/workflows/scripts/firmware_ci.py) `build`，对应现有本地入口：
 
 | 现有来源 | CI 使用方式 |
 | --- | --- |
-| `assert_idf6_environment.ps1` | 同样核验 6.0.2 和推荐 GCC；适配官方 Linux 的 `IDF_TOOLS_PATH/tools/...`，不伪造 Windows EIM 路径 |
-| `generate_board_config.ps1` | 复用仓库 `idf.py bmgr -b rymcu_bigsmart -c <精确 board 目录>`，冷生成两遍再 reconfigure |
-| `fix_gen_paths.ps1` | 同规则规范化两个生成文件的本地 board 路径，并拒绝绝对工作区路径和旧 managed board 引用 |
-| 根 CMake 的 codec / MQTT / WebSocket overlay | 原样执行来源、版本及源码哈希门禁；不改 managed 源码或其 hash 文件 |
-| `build_ota_bundle.ps1` | 同分区、flash 设置、rollback、journal v1、flavor、容量和区段一致性检查 |
+| `assert_idf6_environment.ps1` | 同样核验 6.0.2 和推荐 Xtensa GCC。适配官方 Linux 的 `IDF_TOOLS_PATH/tools/...`，不伪造 Windows EIM 路径 |
+| `generate_board_config.ps1` | 复用仓库 `idf.py bmgr -b <board> -c <board 目录>`（支持 `-a <amend 目录>`），冷生成两遍、写入 `.rodakos_amend_hash` 再配置构建 |
+| `fix_gen_paths.ps1` | 同规则规范化生成文件的本地 board 路径，拒绝绝对工作区路径和旧 `brookesia_hal_boards` 引用 |
+| 根 CMake 受控 overlay 与链接审计 | 原样执行来源、版本及源码哈希门禁，以及 `screen-jpeg-linked.json` 与 `camera-teardown-linked.json` 最终 ELF 审计，不改 managed 源码 |
+| `build_ota_bundle.ps1` | 对 BigSmart 执行同分区、flash 设置、rollback、journal v1、flavor、容量和 16 MiB merged 区段一致性检查 |
 | `tools/ota_security.py` | 原工具生成编译期 trust anchor、签名、验签和 `verify-package`，不在 CI 重写密码学实现 |
 
-CI 必须从无 build/generated 目录的 checkout 启动；已有 sdkconfig 移为证据，由 Board
-Manager 与项目 defaults 重新生成。实际 `compile_commands.json` 必须包含生成的设备、
-外设源码和仓库本地 BigSmart `setup_device.c`，ELF 必须包含两个 board 表符号。
-同一编译清单还须使用四个受检 overlay 源文件，不能同时编译对应未修补源。
-语音模型的 ELF 起止符号跨度必须与新生成的 `srmodels.bin` 大小一致，不能只检查文件存在。
+### 9 个构建目标
 
-主应用和 Recovery 使用同一次临时 RSA-2048 开发公钥构建。检查普通 flavor 的 CMake
-开关关闭，以及二进制中没有 Home 测试人口和 release fault marker；两份分区表一致，
-rollback 打开，main 位于 13.3125 MiB 的 `ota_0`、Recovery 不超过 2.5 MiB factory。
-使用 IDF `parttool.py` / `check_sizes.py` 和 esptool 生成 16 MiB merged 镜像，逐一核对
-bootloader、分区表、otadata、Recovery、main 的精确区段。
+| 目标 | 类别 | 芯片与分区布局 | 隔离构建目录 | 审计重点 |
+| --- | --- | --- | --- | --- |
+| `rymcu_bigsmart` | 旗舰板型（`board.json`） | `esp32s3`，16 MiB `partitions_16m.csv` | `build/` | 完整依赖图、普通 flavor、board/voice 符号、6 个受检 overlay、`screen-jpeg-linked.json`（`scope_context=full`）、`camera-teardown-linked.json` |
+| `recovery/` | 独立 Factory 工程 | `esp32s3`，2.5 MiB `factory` | `recovery/build/` | 与主应用共用本次临时公钥、无 `IDF_EXTRA_ACTIONS_PATH`、不可变资产打包为 `development-baseline` 与 `development-refresh` |
+| `rymcu_esp32_devkitc` | 4 MiB 无屏板型 | `esp32`，`partitions_4m_ab.csv` | `build/rymcu_esp32_devkitc/` | 隔离 `sdkconfig` 与 `RODAKOS_DEPENDENCIES_LOCK`、`ota_0` 容量、保留 `rodakos_core`/`rodakos_cloud`/`rodakos_iot_kit`/`main`、排除 `lvgl`/`esp-sr`/`esp_peer`/`esp_video`/`tinyusb` |
+| `rymcu_esp32c3_devkitm_1` | 4 MiB 无屏板型 | `esp32c3`，`partitions_4m_ab.csv` | `build/rymcu_esp32c3_devkitm_1/` | 同上 |
+| `rymcu_esp32s3_devkitc_1` | 4 MiB 无屏板型 | `esp32s3`，`partitions_4m_ab.csv` | `build/rymcu_esp32s3_devkitc_1/` | 同上 |
+| `esp32s3_devkitc_psram_node` | 声明式无屏产品 | `esp32s3`，`partitions_4m_ab.csv` | `build/esp32s3_devkitc_psram_node/` | 无屏组件排除、`CONFIG_SPIRAM=y`、`CONFIG_SPIRAM_MODE_OCT=y` |
+| `env_display_node` | 声明式混合显示产品 | `esp32s3`，`partitions_4m_ab.csv` | `build/env_display_node/` | 含 `products/env_display_node/amend`、`CONFIG_SPIRAM` 与 `CONFIG_RODAKOS_UI_CJK_FONT` 关闭、`iot_kit` + `ui`、`TRIM_TARGETS` 完整审计 |
+| `ci_mid_ui_apps_probe` | CI 专用链接探针（非产品 SKU） | `esp32s3`，`partitions_4m_ab.csv` | `build/ci_mid_ui_apps_probe/` | `tests/product_compose/fixtures/mid_ui_apps_probe/product.json`（`ui` + `apps`），验证恰好注册 8 个内置 App，不含媒体/存储/外观/运动/RTC/JPEG 模块，`TRIM_TARGETS` 完整审计 |
+| `ci_rtc_display_probe` | CI 专用链接探针（非产品 SKU） | `esp32s3`，`partitions_4m_ab.csv` | `build/ci_rtc_display_probe/` | `tests/product_compose/fixtures/rtc_display_probe/product.json`（`jpeg_alloc` + `rtc` + `ui`），无 Camera 链接真实 `DisplayService` 与 `WebRtcDisplayService`，校验 `screen-jpeg-linked.json`（`scope_context=display-encoder`），`TRIM_TARGETS` 完整审计 |
 
-先构建本次 CI 的 `development-baseline`，再把其中不可变资产原样用于
-`development-refresh`；两个包均通过现有 `ota_security.py verify-package`，并核对
-`flash_and_test.ps1` 所需的普通 flavor/schema/分区与资产哈希字段。CI 不调用
-`flash_and_test.ps1 -VerifyOnly`，因为该模式仍会访问和复位真实设备。
+所有隔离构建均传入独立 `SDKCONFIG` 与 `RODAKOS_DEPENDENCIES_LOCK`，并校验跟踪的根目录 `dependencies.lock` 字节不变。
 
-这证明本次 CI 内的 Recovery 资产保留，不证明与任一已经安装的设备 Recovery 兼容。
-包中 `buildFlavor: production` 表示普通功能开关；`developmentPackage: true` 和
-`CI-DEVELOPMENT-ONLY.txt` 明确其使用临时信任根，不能当作生产发布。
+### BigSmart、Recovery 与底层链接审计
+
+CI 必须从无 `build/`、`recovery/build/` 和 `components/gen_bmgr_codes/` 的 checkout 启动。已有 `sdkconfig` 与 `recovery/sdkconfig` 先移存为证据，再由 Board Manager 与项目 defaults 重新生成。
+对 BigSmart `inspect_builds` 执行以下核验：
+
+- `compile_commands.json` 必须包含生成的 `gen_board_device_config.c`、`gen_board_periph_config.c` 和仓库本地 `components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart/setup_device.c`，ELF 必须包含 `g_esp_board_devices` 和 `g_esp_board_peripherals`。
+- 必须实际编译 6 个受检 overlay 生成文件（`esp_codec_dev/esp_codec_dev.c`、`esp_codec_dev/platform/audio_codec_data_i2s.c`、`esp_mqtt/mqtt_client.c`、`esp_websocket_client/esp_websocket_client.c`、`camera_teardown/esp_video_device_common.c`、`camera_teardown/esp_cam_ctlr_dvp_cam.c`），且不能编译对应原始 managed 源文件。
+- 语音模型的 ELF 起止符号跨度（`_binary_rodakos_voice_models_start` 到 `_binary_rodakos_voice_models_end`）必须等于新生成的 `srmodels.bin` 字节数。
+- **`screen-jpeg-linked.json` 审计**：BigSmart 始终在 `scope_context=full` 下审计全部 3 个审阅调用者（`DisplayService::EncodeJpeg`、`CameraService::CaptureJpeg`、`ImageLibrary::LoadMemoryImage`）。CI 专用探针 `ci_rtc_display_probe` 仅对其自身 ELF 使用 `scope_context=display-encoder`（仅 `DisplayService::EncodeJpeg`），不会放宽 BigSmart 或任何产品构建的 `full` 门禁。
+- **`camera-teardown-linked.json` 审计**（`inspect_camera_teardown`）：核验 `CONFIG_STDATOMIC_S32C1I_SPIRAM_WORKAROUND=y` 保持开启，仅 `rodakos_modules/rodakos_camera/phone_os/camera-teardown-diagnostics.cc` 以最终编译参数 `-mno-disable-hardware-atomics` 覆盖，其余 Camera 翻译单元保留 `-mdisable-hardware-atomics`（展开并校验构建目录内的响应文件）；核验 `camera-teardown-linked.json` 绑定当前 ELF 与 `sdkconfig` 的 SHA-256，DRAM 表大小为 536 B 且位于 `0x3FC88000..0x3FD00000`，IRAM 记录器位于 `0x40370000..0x403E0000`，`native_cas_count == 1`，无外部调用和后向分支。
+
+主应用和 Recovery 使用同一次临时 RSA-2048 开发公钥构建。检查普通 flavor 的 CMake 开关关闭，以及二进制中没有 Home 测试人口和 release fault marker。两份分区表必须一致，rollback 必须开启，main 位于 13.3125 MiB 的 `ota_0`，Recovery 不超过 2.5 MiB `factory`。
+使用 IDF `parttool.py` / `check_sizes.py` 和 esptool 生成 16 MiB merged 镜像，逐一核对 bootloader、分区表、otadata、Recovery、main 的精确区段。
+
+先构建本次 CI 的 `development-baseline`，再把其中不可变资产原样用于 `development-refresh`。两个包均通过现有 `ota_security.py verify-package`，并核对 `flash_and_test.ps1` 所需的普通 flavor、schema、分区与资产哈希字段。CI 不调用 `flash_and_test.ps1 -VerifyOnly`，因为该模式仍会访问和复位真实设备。
+
+这证明本次 CI 内的 Recovery 资产保留，不证明与任一已经安装的设备 Recovery 兼容。包中 `buildFlavor: production` 表示普通功能开关，`developmentPackage: true` 和 `CI-DEVELOPMENT-ONLY.txt` 明确其使用临时信任根，不能当作生产发布。
+
+### `TRIM_TARGETS` 裁剪审计、负对照与工作区卫生
+
+`audit_trimmed_target` 对 `env_display_node`、`ci_mid_ui_apps_probe` 和 `ci_rtc_display_probe` 三个裁剪目标执行同构静态审计，输出 `<target>-trim-audit.json` 与 `<target>-symbols.txt`：
+
+1. **配方与图一致性**：核对 manifest 身份、`CMakeCache.txt`、Board Manager `gen_board_info.c` 板名与 `.rodakos_amend_hash`、末尾 `sdkconfig` defaults 层、隔离 lock 与根 lock 的服务版本/哈希一致性、精确组件名与别名（允许 SDK 传递依赖如 `fatfs`、`esp_driver_jpeg`、`esp_hal_jpeg`，拒绝任何已禁用 Stage A 模块），以及 `sdkconfig` 必须开启/关闭的开关。
+2. **Ninja `VALID` 对象与头文件依赖审计**：运行 `ninja -C <build_dir> -t deps`，要求 `compile_commands.json` 中每个 C/C++ 编译对象都是该构建目录内真实存在的普通未硬链接文件，具有唯一且状态为 `VALID` 的非空 Ninja 依赖记录，依赖首项匹配其自身源文件，不出现重复目标文件（允许汇编 `.S` 目标无 depfile）。核验受门控翻译单元（`GATED_TRANSLATION_UNITS`）在启用时仅从规范路径编译一次、禁用时编译零次，且所有编译依赖中不出现禁用模块源码或禁用头文件（按 basename 大小写无关匹配，防止别名目录绕过）。
+3. **ELF 符号、App 集合与 4 MiB 分区槽**：用 `nm -C --defined-only` 检查必需符号存在、禁用特性符号与 `esp_psram_get_size` 缺失，并核对 `ci_mid_ui_apps_probe` 恰好注册 8 个内置 App（`Calendar`、`Clock`、`Home`、`Messages`、`Settings`、`Smart`、`SystemInfo`、`Wol`）。核验二进制分区表恰好只包含 `ota_0@0x20000/0x1d0000` 与 `ota_1@0x1f0000/0x1d0000`，且镜像大小不超过两个槽位上限。
+4. **JPEG 链接回执**：仅当配方包含 `jpeg_alloc`（即 `ci_rtc_display_probe`）时要求存在并校验 `screen-jpeg-linked.json`（`scope_context=display-encoder`），不含 `jpeg_alloc` 的目标必须不存在该回执。
+5. **跨配方负对照（`cross_negative_controls`）**：把 3 个目标的真实产物分别代入另外 2 个目标的审计规则（共 6 组交叉组合），要求每组均在内容层面（组件图、源码、头文件或 ELF）失败，不能只靠身份字段失败。
+6. **Stage A 负对照（`stage_a_negative_controls`）**：对 `tests/product_compose/fixtures/invalid_recipes.json` 中 6 个非法配方（`apps_without_ui`、`appearance_without_ui`、`motion_without_ui`、`rtc_display_without_jpeg`、`rtc_without_transport`、`unknown_feature`）执行真实根 `idf.py reconfigure`，要求全部以预期 `root_gate` 报错拒绝。
+7. **工作区卫生（`worktree_hygiene`）**：检查 `git status --porcelain=v1 -z`，除允许重生成的 `sdkconfig`、`recovery/sdkconfig`、`dependencies.lock`（仅允许 `manifest_hash` 变化）和 `firmware-ci-results/` 外，拒绝任何意外变更或未跟踪文件。
 
 ## 密钥与输出
 
@@ -78,9 +102,8 @@ artifact 路径只包含公开证据、ELF/map、生成 board 文件和两个 de
 runner 临时目录；包校验额外拒绝带 private-key PEM 的文件。公共 `ota-public.pem`
 随包保留，便于独立验证。CI 不接受生产密钥，不访问串口、不自动发布或刷写。
 
-结果保留 14 天：`identity.json`、`result.json`、工具/构建日志、原/新 lock、版本约束、sdkconfig、
-CMake/project/flash 元数据、ELF 符号表、生成 board 配置和两个开发签名包。
-失败时先查看 `build.log`；尚未生成的后续证据不会被假称已通过。
+结果保留 14 天：`identity.json`、`result.json`、`negative-controls.json`、`worktree-hygiene.json`、各目标 `*-trim-audit.json` 与 `*-symbols.txt`、工具/构建日志、原/新 lock、版本约束、sdkconfig、CMake/project/flash 元数据、ELF/map（`build/rodakos.{elf,map}`、`recovery/build/rodakos_recovery.{elf,map}`）、`build/screen-jpeg-preflight.json`、`build/screen-jpeg-linked.json`、`build/camera-teardown-linked.json`、生成 board 配置、`camera-generated/` 与两个开发签名包。
+失败时写入 `failure.json` 并按固定 schema 收集对应目标的公开诊断文件，先查看 `build.log` 与 `failure.json`；尚未生成的后续证据不会被假称已通过。
 
 仅验证一个已有的开发包可以运行：
 

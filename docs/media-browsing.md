@@ -36,6 +36,12 @@ PNG 完整读取后直接通过真实 `lodepng_decode32` 生成像素，并由 L
 
 `tests/file_manager_ui` 自 2026-11 改版起使用生产字体，截图显示真实中文和图标；`tests/photos_ui` 的截图仍为 host 替身。两者都不证明设备字体渲染或 GT911 实体触摸。软件工作由 [#35](https://github.com/rymcu/rodakos/issues/35) 跟踪；真实 SD 缺失/拔卡/慢卡、功能恢复、任意 OOM、并发和资源归还、八小时 soak 由 [#28](https://github.com/rymcu/rodakos/issues/28) 保留。正常读取关闭不证明掉电持久性；012–021 的历史软件、启动与有限设备证据分别见下节，022–024 的后续窗口见上方链接，均不关闭这些门禁。
 
+## 当前源码位置与 Stage A 裁剪（Architecture V2.1）
+
+- 应用与服务位置：Photos 与 Files 位于 `rodakos_modules/rodakos_apps/apps/photos/` 与 `rodakos_modules/rodakos_apps/apps/file_manager/`；图像解码与缩略图缓存位于 `rodakos_modules/rodakos_ui/phone_ui/image_library.{h,cc}`；SD 存储适配与目录读取位于 `rodakos_modules/rodakos_storage/rodakos_adapters/`；共享 JPEG 门禁与作用域分配器位于 `rodakos_modules/rodakos_jpeg_alloc/phone_os/`。
+- Stage A 裁剪边界：`rodakos_modules/rodakos_apps/apps/app_features.h` 通过 `RODAKOS_APP_PHOTOS` 和 `RODAKOS_APP_FILES` 将两个应用门控在 `storage` + `jpeg_alloc` 特性上，缺少任一特性时不编译也不注册；Settings 中的 Web Files 与 USB Disk 页面分别门控在 `storage` 与 `usb_msc` + `storage`。
+- JPEG 编码输出复用（PR #97）与审计作用域（PR #98）：`JpegEncodeGate`（`rodakos_modules/rodakos_jpeg_alloc/phone_os/jpeg_encode_gate.h`）在 `ScratchLease` 下向 `DisplayService::EncodeJpeg` 和 `CameraService::CaptureJpeg` 共享 16 字节对齐的 PSRAM 输出缓冲，避免 100 KiB 逐帧分配抖动。`cmake/screen_jpeg_allocator.cmake` 与 `tools/check_screen_jpeg_allocator.py` 在全部产品构建中继续按 `full` 上下文强制审计 `DisplayService::EncodeJpeg`、`CameraService::CaptureJpeg` 和 `ImageLibrary::LoadMemoryImage` 三个调用者，仅对 CI 专用 `rtc_display_probe`（`ui+rtc+jpeg_alloc`）开放 `display-encoder` 单调用者审计。
+
 ## 2026-10-07 初始软件验证
 
 源码提交：`8b0a03131549f2245dd7ce48ab1c3e91fa34b72c`。

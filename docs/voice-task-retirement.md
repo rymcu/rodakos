@@ -57,9 +57,11 @@ IDF 的自删除仍需创建清理任务；低内存时可能因创建失败而 
 
 | 服务 | 回收任务 | 保持的栈与调度设置 |
 | --- | --- | --- |
-| `VoiceAssistantService` | `assistant_io` | 49152 B PSRAM，优先级 4，双核时 core 1 |
+| `VoiceAssistantService` | `assistant_io` | 49152 B PSRAM，优先级 4，双核时 core 1（独立播放任务 `assistant_play` 为 6144 B PSRAM、优先级 5、core 1） |
 | `VoiceAudioFrontend` | `voice_frontend` | 8192 B PSRAM，优先级 4，双核时 core 0 |
 | `VoiceWakeService` | `voice_wake` | 8192 B PSRAM，优先级 2，双核时 core 0（Wave 7 由 6144 B 提升，`COM6` 实测冷启 6,592 B / 语音后 6,000 B） |
+
+当前 `main` 上，共享回收器位于 `components/rodakos_core/phone_os/task-retirement.{h,cc}`，上述三条语音服务位于 `rodakos_modules/rodakos_voice/phone_os/`，仅在 `RODAKOS_RELEASE_TESTS=ON` 编译的诊断观察器与命令（`voice_lifecycle_diagnostic`、`voice_tick_observer`、`voice_feed_progress_observer`、`voice_prepare_priority_observer`）位于 `rodakos_modules/rodakos_release_diag/phone_os/`。
 
 每个服务持有自己的 owner 与最近一代 ticket。创建前保留记录，保存 ticket，再通过共享
 入口创建任务并发布 handle；创建失败取消新记录并恢复上一张 ticket。业务 handle 只表达

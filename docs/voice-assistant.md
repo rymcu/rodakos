@@ -13,22 +13,24 @@ The normative wire details live in [Rodak realtime voice v1](rodak-realtime-voic
   the device-side state machine.
 - Rodak owns ASR, intent/agent execution, LLM generation, TTS, conversation state, and audit data.
 - Idle wake monitoring is local. It must not keep a WebSocket, ASR stream, or cloud session alive.
-- The Assistant app is a configuration and status surface. It is not a Talk/Stop interaction page.
-  It shows the confirmed wake word from `voice_identity`, the session phase and turn progress,
-  and the cloud diagnosis in the shared Chinese text (`CloudDiagnosticTitleZh`). A fix button
-  opens Settings on the right page: Wi-Fi when the link is down, 连接服务 for server,
-  credential, trust and voice-service problems, and none for low memory, refreshing or a
-  cancelled preparation. Settings opened this way returns to Assistant on back.
+- The Assistant app (`rodakos_modules/rodakos_apps/apps/assistant/`, gated by
+  `RODAKOS_APP_ASSISTANT` for `voice` + `audio` in
+  `rodakos_modules/rodakos_apps/apps/app_features.h`) is a configuration and status surface. It is
+  not a Talk/Stop interaction page. It shows the active wake word from `voice_identity`, the
+  session phase and turn progress, and the cloud diagnosis in the shared Chinese text
+  (`CloudDiagnosticTitleZh`). A fix button opens Settings on the right page: Wi-Fi when the link
+  is down, 连接服务 for server, credential, trust, and voice-service problems, and none for low
+  memory, refreshing, or a cancelled preparation. Settings opened this way returns to Assistant on
+  back.
 - If the `voice_wake/enabled` preference is missing, the device sets it to enabled and commits it
-  to NVS. A
-  subsequent explicit disable remains authoritative across app launches and device restarts.
+  to NVS. A subsequent explicit disable remains authoritative across app opens and device restarts.
 - Device Cloud, provisioning, WiFi, MQTT, and OTA remain system services consumed by the assistant.
-  the assistant does not duplicate their configuration or lifecycle.
+  The assistant does not duplicate their configuration or lifecycle.
 - Wake handling uses the canonical `realtimeVoice` descriptor and the AIoT device token from
-  Device Cloud. After microphone capture starts, a new wake verifies token freshness on the existing
+  Device Cloud. After microphone capture starts, a new wake checks token freshness on the existing
   internal-stack wake worker and refreshes expired or unverified credentials with the paired device
-  secret. A valid token is reused until shortly before its advertised `expiresIn`. Monotonic expiry
-  is kept only in RAM, so a reboot requires verification again. This does not create a new pairing.
+  secret. A valid token stays in use until shortly before its advertised `expiresIn`. Monotonic
+  expiry stays only in RAM, so a reboot requires a fresh check. This does not create a new pairing.
   Reconnect uses the prepared RAM snapshot without NVS access. An expired snapshot ends that
   interaction, and the next wake refreshes credentials. HTTP authentication rejection is not retried.
   MQTT also refreshes once before its first connection after boot so cached broker addresses can
@@ -43,13 +45,13 @@ The normative wire details live in [Rodak realtime voice v1](rodak-realtime-voic
   lifetime before expiry, between 60 s and 300 s, and never earlier than half the lifetime. A
   3600 s token renews 300 s early, before the 30 s margin at which a wake would refresh it. Renewal
   runs only while MQTT is connected, no voice session is active, and no MQTT recovery is pending. It
-  takes the refresh lock without waiting, so a wake, OTA or MQTT recovery that is already
+  takes the refresh lock without waiting, so a wake, OTA, or MQTT recovery that is already
   refreshing goes first. Renewal has a 20 s budget. If it fails on the network, the current token
   stays in use, the diagnosis and error shown before the renewal are restored, and renewal retries
   after 15 s, doubling to at most 8 minutes. A credential rejection or a configuration change stops
   renewal and keeps its diagnosis for the next wake. Rodak issues the renewed token with the same
   token version, so a session that uses the previous token is not revoked. The renewal timing is in
-  `main/phone_os/cloud_credential_renewal.h`.
+  `components/rodakos_cloud/phone_os/cloud_credential_renewal.h`.
 - A preparation can wait for the refresh lock while another refresh holds it. Appearance, for
   example, prepares credentials every 5 s, and a background renewal holds the lock for about 3.7 s
   on a hotspot. A preparation that waited for the lock does not write the shared diagnosis or error
@@ -67,8 +69,8 @@ not read NVS or parse certificates. Refresh failures remain visible across ordin
 reads, while a later successful refresh replaces them. Superseded configuration requests cannot
 publish a diagnosis for the new configuration. A shared RAM revision orders cloud and voice
 diagnoses even within one millisecond. Refresh, rejection and expiry each advance it. Diagnostic
-messages and recovery hints are fixed text. Server error bodies, tokens and device secrets are
-not displayed or included in failure logs.
+messages and recovery hints are fixed text. Server error bodies, tokens, and device secrets are
+not shown or included in failure logs.
 
 An idle or failed Assistant shows **Ready** only when the selected diagnosis is ready.
 credential preparation shows **Preparing**, and a remaining diagnosis shows **Needs attention**.
@@ -79,9 +81,9 @@ Re-enabling wake restores the ready guidance. Credential, network and trust diag
 priority over this disabled guidance.
 
 The bottom **Settings > Device Cloud** control opens the existing Settings app. Select its
-**连接与云服务** page to retry or repair provisioning. This is a two-step route, not a new provisioning
+**连接与云服务** page to retry or fix provisioning. This is a two-step route, not a new provisioning
 surface. A bound device keeps its binding when its token or voice capability needs attention. The
-page exposes **重试连接** separately from the existing confirmed-unbind action. Rejected
+page exposes **重试连接** separately from the existing explicit-unbind action. Rejected
 credentials on an already bound legacy server are also retried without creating a new pairing
 request. Initial enrollment still uses the existing explicit pairing flow. Missing voice
 capability does not invalidate working MQTT credentials or the shared credential preparation used
@@ -93,7 +95,7 @@ result could not be delivered to the page, even if the cloud operation itself su
 guidance and an enabled retry control remain visible across page navigation and theme rebuilding,
 until another explicit retry is admitted. These failures stop automatic pairing polling and do not
 overwrite the shared cloud diagnosis or clear the binding. They do not establish that concurrent
-display, voice and TLS resource pressure has been resolved. That remains a separate hardware gate
+screen, voice, and TLS resource pressure has been resolved. That remains a separate hardware gate
 under [RodakOS #28](https://github.com/rymcu/rodakos/issues/28).
 
 Opening these pages does not open a voice WebSocket. Local wake still owns voice startup and
@@ -182,14 +184,16 @@ Rules:
 - A patch that arrives during the overlay (Smart app or MQTT) is written to the driver, so its
   receipt stays `driver-applied`, and is covered again under the same lock. If writing the user
   setting back fails, the light reports `available: false` and `application: unverified`.
-- Settings > 设备 has a switch for the voice status light and its maximum brightness, 30 % by
-  default. Both are stored in NVS namespace `voice_light`.
+- Settings > 设备 has a switch for the voice status light and its maximum brightness (30 % by
+  default, gated by `RODAKOS_SETTINGS_VOICE_LIGHT` in
+  `rodakos_modules/rodakos_apps/apps/app_features.h`). Both are stored in NVS namespace
+  `voice_light`.
 
-Code: `main/phone_os/voice_status_light_model.*` (pure state-to-color model),
-`voice_status_light_service.*` (task and settings), `LightService::SetOverlay`, and
+Code: `rodakos_modules/rodakos_voice/phone_os/voice_status_light_model.*` (pure state-to-color
+model), `rodakos_modules/rodakos_voice/phone_os/voice_status_light_service.*` (task and settings),
+`LightService::SetOverlay` (`components/rodakos_core/phone_os/light_service.h`), and
 `VoiceAssistantService::GetStatusLightSnapshot`. Host tests:
-`tests/app_model/voice_status_light_model_test.cc` and the overlay cases in
-`tests/light_service`.
+`tests/app_model/voice_status_light_model_test.cc` and the overlay cases in `tests/light_service`.
 
 Risk to check on hardware: GPIO43 is also UART0 TXD. The console uses USB-Serial-JTAG, so there is
 no conflict at run time, but ROM boot output on UART0 can flash the LED at power-on. If it does,
@@ -197,11 +201,11 @@ disable the ROM boot log.
 
 ## Reply Captions and Turn Progress
 
-> Status: implemented. Progress needs a server that sends `turn.progress` (contract §6.1);
-> captions need `output.caption` (contract §6.2) or a short `output.start` `text`.
+> Status: implemented. Progress needs a server that sends `turn.progress` (contract §6.1).
+> Captions need `output.caption` (contract §6.2) or a short `output.start` `text`.
 
 One Shell bar at the bottom of the screen shows the voice turn in every app. Before the reply it is
-a one-line progress text; while the reply plays it is a caption of up to two lines. Both are centred
+a one-line progress text. While the reply plays it is a caption of up to two lines. Both are centred
 text on the same glass with no icon, so the bar only changes its words when the reply starts. It replaces the earlier progress label in the Home status bar,
 which now shows only a red unread dot after the clock.
 
@@ -223,13 +227,13 @@ Rules:
 
 - Progress shows 450 ms after `turn.accepted` and only while `VoiceConversationPolicy` waits for a
   reply. A fast reply (output.start within 450 ms) never shows it. The device gives up on the turn
-  after 130 s; an interrupt, an error or the end of the session hides it at once.
+  after 130 s. An interrupt, an error, or the end of the session hides it at once.
 - A caption shows without delay when the `assistant_play` task writes the first frame of its RAV1
   range to the codec, so the text follows the speaker, not the network. It stays until the next
   range starts and clears when the reply drains, on a barge-in, a local stop, an error or a
   reconnect. Every `ClearPlaybackLocked` clears it.
 - With a negotiated `output.caption` the device never shows `output.start` `text`. Without it, an
-  `output.start` `text` of at most 48 code points shows from the first written frame; a longer one
+  `output.start` `text` of at most 48 code points shows from the first written frame. A longer one
   is not shown.
 - The transport drops a `turn.progress` for another session or turn, with a `seq` that is not
   greater than the last one, before `turn.accepted` or after `output.start`. It drops a caption for
@@ -240,7 +244,7 @@ Rules:
   written frame and the text length only.
 - The bar yields, in this order, to the Lock Screen and Control Center, a soft keyboard, an app
   that asks for the bottom area (Camera, Home Arrange, an open Home folder), a visible toast, and
-  any WebRTC display share, and any other visible clickable `lv_layer_top()` surface such as an
+  any WebRTC screen share, and any other visible clickable `lv_layer_top()` surface such as an
   app's confirmation dialog. A share captures the composed screen including `lv_layer_top()`, so
   the bar hides for view-only and screen-control shares alike. When the blocker goes, only the
   current sentence returns.
@@ -251,17 +255,18 @@ Hardware evidence (2026-11-27, BigSmart on COM4, development package, Rodak with
 one injected-PCM turn produced a four-sentence reply of 180 frames. The serial log showed four
 caption switches at written frames 1, 28, 69 and 132 of epoch 1, no playback write failure and a
 passing session gate. Not measured yet: the audible offset between speech and text, barge-in
-clearing, a display share during a caption, and long streamed replies.
+clearing, a screen share during a caption, and long streamed replies.
 - The Shell reads `GetVoiceDisplayRevision()` on a 100 ms LVGL timer and copies the strings only
-  when the revision changed. The assistant bumps the revision on progress, captions and phase
-  changes; its own mutex is never held while the LVGL lock is taken.
+  when the revision changed. The assistant bumps the revision on progress, captions, and phase
+  changes. Its own mutex is never held while the LVGL lock is taken.
 - The Assistant app keeps its own status title from `VoiceAssistantState`.
 
 Code: `ParseRealtimeVoiceCaption`, `RealtimeVoiceSessionGate::AcceptCaption`,
-`VoiceCaptionTimeline` (`voice_caption_timeline.*`), `VoiceOverlayModel` (`voice_overlay_model.*`)
-and `PhoneShell::UpdateVoiceOverlay`. Host tests: `tests/app_model` (contract, gate, timeline and
-overlay cases), `tests/voice_volume_service` (captions through the real playback task) and
-`tests/home_ui`.
+`VoiceCaptionTimeline` (`rodakos_modules/rodakos_voice/phone_os/voice_caption_timeline.*`),
+`VoiceOverlayModel` (`rodakos_modules/rodakos_ui/phone_os/voice_overlay_model.*`), and
+`PhoneShell::UpdateVoiceOverlay` (`rodakos_modules/rodakos_ui/phone_os/phone_shell.cc`). Host
+tests: `tests/app_model` (contract, gate, timeline and overlay cases),
+`tests/voice_volume_service` (captions through the real playback task), and `tests/home_ui`.
 
 Hardware check (BigSmart, injected speech over USB serial, 2026-11-24):
 
@@ -271,7 +276,8 @@ Hardware check (BigSmart, injected speech over USB serial, 2026-11-24):
 - A device command and a server that plays a short sound right after acceptance: `output.start`
   arrives about 20 ms after `turn.accepted` and no progress is sent, so the Home line does not show.
 - The Home line itself was not inspected on the screen, and no `tool` step was observed. That
-  line no longer exists; the Shell bar that replaced it, and captions, have no hardware record yet.
+  line no longer exists. The Shell bar that replaced it, and captions, had no hardware record on
+  2026-11-24 (see the 2026-11-27 caption check above).
 
 ## Audio Ownership
 
@@ -287,7 +293,7 @@ Wake and conversation use distinct owners so a stale wake capture iteration cann
 conversation priority. A failed initial open rolls the frontend back to idle instead of retrying
 outside a valid session.
 
-Assistant playback requests exclusive focus. Active music reaches a confirmed pause boundary and
+Assistant playback requests exclusive focus. Active music reaches a clean pause boundary and
 releases the DAC. After TTS drains, music reopens its original format and resumes from its retained
 decode position. Recorder and camera requests intentionally keep their existing non-resuming focus
 policy.
@@ -299,7 +305,7 @@ quiet TTS source (low RMS) apart from a low device volume when a reply is hard t
 ## Wire behavior
 
 The device uses `rodak-realtime-voice/v1` over the endpoint supplied by the AIoT
-descriptor. It sends `session.open`, validates one matching `session.ready`, then
+descriptor. It sends `session.open`, checks one matching `session.ready`, then
 sends `wake.detected` and `input.start` before uploading RAV1-wrapped Opus. The
 uplink is fixed at 16 kHz mono/60 ms. The device and server negotiate the downlink format. Audio
 and control messages use the descriptor's negotiated limits, with defaults of 8 KiB and 64 KiB.
@@ -350,7 +356,7 @@ follow-up window. Session end, reconnect and cleanup clear the queue and join th
 before they close the output and release audio focus. A failed speaker write ends the session
 through the I/O task.
 
-The MQTT command `voice.announce` starts a playback-only session for a server-initiated
+The MQTT command `voice.announce` starts a playback-only session for a server-triggered
 announcement. The device does not open the microphone and does not start a follow-up turn. It
 does not reconnect. A local wake word ends the announcement. See
 [realtime voice §8](rodak-realtime-voice-contract-v1.md#8-server-initiated-announce) for the
@@ -378,7 +384,7 @@ Hardware check (BigSmart, injected speech over USB serial, 2026-11-23):
   the device did not reconnect, ended the session and re-armed local wake 2.1 s later. Silence,
 a terminal error, a connection/listening watchdog, or Rodak's explicit `session.end`
 ends the session and restores local wake monitoring. Active TTS playback is not
-terminated by that watchdog.
+stopped by that watchdog.
 
 A reply can also stop without ending. In the six-hour soak, Rodak once sent `output.start` and then
 no audio and no `output.stop`. The follow-up window does not run while a reply is active, so the
@@ -388,7 +394,7 @@ watchdog now covers this. `output.start` and every reply audio frame set a deadl
 session like a follow-up timeout. It measures the gap between frames, not the reply length: a
 reply of any length that keeps sending frames never trips it, and a reply that stops mid-way trips
 it 20 s after its last frame. Rodak's own turn timeout is 120 s. The timing is in
-`main/phone_os/voice_conversation_policy.h`.
+`rodakos_modules/rodakos_voice/phone_os/voice_conversation_policy.h`.
 
 Hardware check: Rodak was started with `RODAK_VOICE_FAULT_STALL_AFTER_OUTPUT_START=1`, which sends
 the first `output.start` of a session and then withholds its audio and `output.stop`. The device
@@ -427,10 +433,10 @@ queued inbound events, playback state, and the Opus decoder are discarded at the
 audio from the old session never crosses into the new one. Stop and deinitialization close the
 transport before waiting for the I/O task, which releases a blocked open attempt.
 
-The service also exposes a speaking-time interruption path for an AEC/VAD frontend. A confirmed
+The service also exposes a speaking-time interruption path for an AEC/VAD frontend. A detected
 barge-in sends `playback.abort` with `reason: "vad_detected"` on the existing session, closes local TTS output, and
 discards late audio until the next `output.start`. The wake service routes this detection to the
-existing interaction instead of opening a second session. This remains gated by validated echo
+existing interaction instead of opening a second session. This remains gated by tested echo
 cancellation or voice activity detection. The built-in wake runtime still runs only in normal
 listening mode.
 
@@ -444,13 +450,14 @@ RodakOS uses:
 
 - `espressif/esp-sr` 2.2.2
 - Chinese MultiNet5 quant8
-- custom command `ni hao da ke`, displayed and sent as `你好达克`
+- custom command `ni hao da ke`, shown and sent as `你好达克`
 - a detection window that restarts during silence, echo cancellation while the speaker plays,
   gain control, and a wake chime. See [wake word evaluation](voice-wake-evaluation.md)
 - `78/esp-opus-encoder` 2.4.1
 
 The Recovery partition table is immutable and has no model partition. During the build,
-ESP-SR's `movemodel.py` generates `build/srmodels/srmodels.bin`. CMake embeds it in
+ESP-SR's `movemodel.py` generates `<build_dir>/srmodels/srmodels.bin` (`build/srmodels/srmodels.bin`
+or `build/<target>/srmodels/srmodels.bin`). CMake embeds it in
 `rodakos.bin` as `_binary_rodakos_voice_models_start/end`. Model scripts and model data are explicit
 build dependencies, so component updates regenerate the bundle.
 
@@ -459,7 +466,8 @@ maps that name to IDF 6's managed `espressif__cjson` without editing `managed_co
 Its prebuilt FST library also references newlib's legacy `_ctype_` byte table. On IDF 6, the project
 defines that link symbol as picolibc's equivalent `_ctype_b + 127`. This is a link-time alias, not a
 runtime pointer object. ESP-DSP 1.6.0 receives `<cmath>` through a target-local compile option for
-the GCC 15 transition. Both compatibility fixes stay in `main/CMakeLists.txt`.
+the GCC 15 transition. Both compatibility fixes and model embedding live in
+`rodakos_modules/rodakos_voice/CMakeLists.txt`.
 
 ## Verification Gates
 
@@ -504,7 +512,7 @@ staging buffer only.
 The development-signed test used `e7f924c` with the measurement patch, package
 `20261125-170539`, app SHA-256
 `152eb9331df5fda7f6deb46c85947ced575c5569b76e3ed99cc735bd9f7a5537`.
-The board returned to its original 0.1.5 package `20261125-094038` with a verified write,
+The board returned to its original 0.1.5 package `20261125-094038` with a checked write,
 Home startup and local OTA confirmation. The server configuration for the board was restored.
 
 ### TEST 固件的准备阶段优先级快照
@@ -540,11 +548,11 @@ RODAK_RELEASE_TEST_V1 voice_prepare_take
 
 Before hardware testing:
 
-1. `idf.py build` succeeds with ESP-IDF 6.0.2.
-2. `build/srmodels/srmodels.bin` exists and the ELF contains
+1. `idf.py build` (or `.\build_rodakos.ps1 -Board rymcu_bigsmart`) succeeds with ESP-IDF 6.0.2.
+2. `srmodels/srmodels.bin` exists in the build directory and the ELF contains
    `_binary_rodakos_voice_models_start/end`.
-3. `build/rodakos.bin` fits `ota_0`. Do not use the Recovery size warning as the main-image target.
-4. `flash_and_test.ps1 -Port COM3 -VerifyOnly` confirms the installed partition table and immutable
+3. `rodakos.bin` fits `ota_0`. Do not use the Recovery size warning as the main-image target.
+4. `flash_and_test.ps1 -Port COM3 -VerifyOnly` checks the installed partition table and immutable
    Recovery hash before any write.
 5. Run app-model tests for the realtime contract, reconnect coordinator and audio stack.
    The separate `tests/voice_volume_service` target instantiates production
@@ -552,7 +560,7 @@ Before hardware testing:
    Real FreeRTOS/WebSocket timing, DNS/HTTP cancellation, decoder/audio behavior and hardware
    volume application still require firmware and device verification.
 
-On hardware, verify:
+On hardware, check:
 
 - idle startup has no realtime voice WebSocket connection.
 - enabling the switch loads MultiNet and opens the ADC locally.
@@ -572,15 +580,15 @@ On hardware, verify:
   retry, while close `1011`/`1012`/`1013` retries only after the interaction is established.
 - music pauses and resumes, while Recorder can temporarily preempt wake monitoring. Music
   playback itself releases wake capture, because the shared I2S bus cannot run 16 kHz capture and
-  44.1 kHz playback at once; wake re-arms when music pauses or stops (see
+  44.1 kHz playback at once. Wake re-arms when music pauses or stops (see
   [music playback](music-playback.md)).
 - disabling wake monitoring closes the ADC owner and does not reconnect to the cloud.
 
-Normal refresh must write only `otadata` and `ota_0` after `-VerifyOnly` passes. Never erase or
+Normal refresh must write only `otadata` and `ota_0` after `-VerifyOnly` passes. Never wipe or
 overwrite NVS, Recovery, the partition table, or the OTA journal during routine assistant testing.
 
 The synthetic USB helper `tools/run_serial_voice_test.py` owns its serial port. Do not run it
-alongside another capture or monitor. `--cycles` validates each upload/wake window separately:
+alongside another capture or monitor. `--cycles` checks each upload/wake window separately:
 session identity, matching focus token, non-empty playback, successful transport cleanup,
 interaction stop and wake rearm must belong to that cycle. Barge-in interruption, AFE confirmation
 and VAD-end counts must also match `--interruptions` in each cycle. Extra evidence in an earlier

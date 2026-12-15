@@ -26,8 +26,8 @@ install transaction design, not implementation architecture.
 | Framework | Arduino with PlatformIO | ESP-IDF 6.0.2 |
 | Display/input | ILI9341, TFT_eSPI, XPT2046 | ST7789, LVGL 9.3, cached GT911 bridge |
 | Memory assumption | No PSRAM required | 8 MiB PSRAM available |
-| App delivery | SD-hosted OSA scripts and bytecode | Statically linked native apps; future MiniApps separate |
-| Hardware access | Runtime builtins call WiFi, SD, Bluetooth, and backlight directly | Apps use PhoneServices; adapters own raw board APIs |
+| App delivery | SD-hosted OSA scripts and bytecode | Statically linked native apps. Future MiniApps stay separate |
+| Hardware access | Runtime builtins call WiFi, SD, Bluetooth, and backlight directly | Apps use PhoneServices. Adapters own raw board APIs |
 | Update layout | 3 MiB `huge_app.csv`, no OTA path | immutable Recovery, OTA journal, large `ota_0`, SD staging |
 | Bluetooth | Classic Bluetooth SPP | ESP32-S3 cannot use Classic Bluetooth |
 
@@ -35,7 +35,7 @@ OpenOS hardware and build facts are stated in its
 [README](https://github.com/openplace1/OpenOS/blob/9205751506fea3fca57ce2f16f0f4ccaff6745eb/README.md#L52-L63)
 and [PlatformIO configuration](https://github.com/openplace1/OpenOS/blob/9205751506fea3fca57ce2f16f0f4ccaff6745eb/platformio.ini#L11-L19).
 The framework package version is not pinned. During a prior PlatformIO 6.1.19 validation,
-`oplatform_packages` was reported as an ignored option, confirming that the misspelled toolchain
+PlatformIO reported `oplatform_packages` as an ignored option, indicating that the misspelled toolchain
 override does not apply.
 
 ## Runtime And Lifecycle
@@ -45,7 +45,7 @@ OpenOS routes four global states: `LOCKSCREEN`, `HOMESCREEN`, `IN_APP`, and `CON
 One reusable `OSAApp` instance is recycled between Home, Lock Screen, and normal apps. A second
 `OSAApp` is allocated on demand for Control Center
 ([overlay path](https://github.com/openplace1/OpenOS/blob/9205751506fea3fca57ce2f16f0f4ccaff6745eb/src/main.cpp#L564-L637)).
-Closing Control Center reruns setup for the underlying app; there is no native
+Closing Control Center reruns setup for the underlying app. There is no native
 Create/Resume/Pause/Destroy lifecycle
 ([`OSAApp`](https://github.com/openplace1/OpenOS/blob/9205751506fea3fca57ce2f16f0f4ccaff6745eb/src/Applications/OSAApp.cpp#L14-L90)).
 
@@ -59,7 +59,7 @@ RodakOS.
 RodakOS therefore uses these rules:
 
 - PhoneAppHost is the only owner of `OnCreate`, `OnResume`, `OnPause`, and `OnDestroy`.
-- Candidate app creation is transactional; failure keeps the current app alive.
+- Candidate app creation is transactional. Failure keeps the current app alive.
 - Lock Screen and Control Center are PhoneSystem-owned `lv_layer_top()` overlays, not PhoneApps.
 - Music, recording, synchronization, and other continuous behavior belongs to services, not
   retained background UI instances.
@@ -96,12 +96,12 @@ WiFi credentials and the lock code use fixed-key XOR obfuscation
 RodakOS native `PhoneCapability` values remain descriptive metadata. They must not be presented as
 an enforcement boundary. A future MiniApp implementation requires:
 
-- a capability broker between untrusted code and services;
-- separate storage roots and settings namespaces;
-- bounded memory, execution time, UI object count, and network use;
-- no raw `PhoneServices`, board handles, LVGL roots, or privileged navigation object;
-- signed manifests and packages rooted in an immutable verification key;
-- explicit policy for camera, microphone, network, notifications, and background work.
+- A capability broker between untrusted code and services.
+- Separate storage roots and settings namespaces.
+- Bounded memory, execution time, UI object count, and network use.
+- No raw `PhoneServices`, board handles, LVGL roots, or privileged navigation object.
+- Signed manifests and packages rooted in an immutable verification key.
+- Explicit policy for camera, microphone, network, notifications, and background work.
 
 The first RodakOS swipe Lock Screen is only a privacy cover and accidental-touch barrier. It is not
 authentication and does not protect the early USB MSC boot path, removable SD contents, flash, or
@@ -129,7 +129,7 @@ transport, signed metadata, signed payloads, rollback state, and an immutable tr
 ## Project Maturity And Reproducibility
 
 At review time, OpenOS had 23 commits, one star, no forks, no releases, no CI, and no tests. The
-repository was created in April 2026 and had undergone recent delete/re-upload restructuring. Its
+repository originated in April 2026 and had undergone recent removal and re-upload restructuring. Its
 controlled `sd_content/` no longer contains the required Lock Screen and Home scripts, while boot
 still requires those paths
 ([boot loading](https://github.com/openplace1/OpenOS/blob/9205751506fea3fca57ce2f16f0f4ccaff6745eb/src/main.cpp#L715-L725)).
@@ -138,7 +138,7 @@ screen and bootstrap OpenStore. This is consistent with the `1.0-alpha` tag and 
 design reference rather than a production dependency.
 
 A prior PlatformIO 6.1.19 validation built OpenOS successfully. The resulting `firmware.bin` was
-2,024,560 bytes; the link report used 100,780 of 327,680 bytes of RAM and 2,017,977 of 3,145,728
+2,024,560 bytes. The link report used 100,780 of 327,680 bytes of RAM and 2,017,977 of 3,145,728
 bytes of flash. The ignored `oplatform_packages` warning means that result does not prove the
 repository pins its intended toolchain. No CYD device was flashed or tested.
 
