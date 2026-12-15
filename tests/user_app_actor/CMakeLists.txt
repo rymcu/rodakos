@@ -7,6 +7,7 @@ find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
 set(APP_MODEL "${CMAKE_CURRENT_SOURCE_DIR}/../app_model")
 set(MQTT "${CMAKE_CURRENT_SOURCE_DIR}/../mqtt_volume_service")
 set(LIGHT "${CMAKE_CURRENT_SOURCE_DIR}/../light_service")
+set(OLED_PROD "${CMAKE_CURRENT_SOURCE_DIR}/../../products/esp32_oled_button_node")
 include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/rodak_sources.cmake")
 
 rodak_resolve_source(_rodak_src_actor "phone_os/app_actor_loop.cc")
@@ -28,11 +29,13 @@ rodak_resolve_source(_rodak_src_audio_out "phone_os/audio_output_service.cc")
 rodak_resolve_source(_rodak_src_voice_contract "phone_os/realtime_voice_contract.cc")
 rodak_resolve_source(_rodak_src_voice_id "phone_os/voice_identity.cc")
 rodak_resolve_source(_rodak_src_codec_out "rodakos_adapters/audio_codec_output.cc")
+rodak_resolve_source(_rodak_src_ssd1306_canvas "iot_kit/ssd1306_oled_canvas.cc")
 rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 rodak_resolve_include_dirs(_rodak_inc_OTA_STATE OTA_STATE)
 
 add_executable(rodakos_user_app_actor_tests
     user_app_actor_test.cc
+    "${OLED_PROD}/oled_button_app.cc"
     "${APP_MODEL}/test_main.cc"
     "${MQTT}/host_runtime.cc"
     "${MQTT}/diagnostics_support.cc"
@@ -57,8 +60,10 @@ add_executable(rodakos_user_app_actor_tests
     "${_rodak_src_voice_contract}"
     "${_rodak_src_voice_id}"
     "${_rodak_src_codec_out}"
+    "${_rodak_src_ssd1306_canvas}"
 )
 target_include_directories(rodakos_user_app_actor_tests BEFORE PRIVATE
+    "${OLED_PROD}"
     "${MQTT}/fakes" "${MQTT}" "${LIGHT}/fakes" "${LIGHT}"
     "${APP_MODEL}/fakes" "${APP_MODEL}" "${RODAK_THIRD_PARTY_CJSON_DIR}"
     ${_rodak_inc_MAIN} ${_rodak_inc_OTA_STATE}

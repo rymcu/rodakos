@@ -11,6 +11,7 @@
 #include "phone_os/product_stage_runner.h"
 #include "phone_os/rodakos_platform.h"
 #include "phone_os/serial_provisioning_service.h"
+#include "phone_os/standard_button_router.h"
 #include "phone_os/task-retirement.h"
 #include "phone_os/time_service.h"
 #include "phone_os/unified_mqtt_service.h"
@@ -47,9 +48,11 @@
 #include <freertos/task.h>
 #include <inttypes.h>
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -92,6 +95,10 @@ struct StandardRuntimeState {
     std::optional<UserAppRuntime> app_runtime;
     std::atomic<UserAppRuntime*> published_app_runtime{nullptr};
     std::atomic<uint32_t> pending_early_signals{0};
+    std::atomic<uint32_t> button_event_sequence{0};
+    std::mutex early_events_mutex;
+    std::array<Event, 8> pending_early_events{};
+    size_t pending_early_event_count = 0;
     StandardCtx compose_ctx{};
 
     std::atomic<bool> factory_reset_requested{false};
@@ -120,11 +127,34 @@ void SignalStandardActorBits(StandardRuntimeState& state, uint32_t bits) {
     }
 }
 
-bool IsBootButtonId(const char* button_id) {
-    if (button_id == nullptr || button_id[0] == '\0') {
-        return false;
+void PostStandardActorEvent(StandardRuntimeState& state, const Event& event) {
+    if (UserAppRuntime* rt = state.published_app_runtime.load(std::memory_order_acquire);
+        rt != nullptr) {
+        (void)rt->PostToApp(event);
+        return;
     }
-    return std::strcmp(button_id, "boot_button") == 0 || std::strcmp(button_id, "boot") == 0;
+    {
+        std::lock_guard<std::mutex> lock(state.early_events_mutex);
+        if (state.pending_early_event_count < state.pending_early_events.size()) {
+            state.pending_early_events[state.pending_early_event_count++] = event;
+        }
+    }
+    if (UserAppRuntime* rt = state.published_app_runtime.load(std::memory_order_acquire);
+        rt != nullptr) {
+        std::array<Event, 8> drained{};
+        size_t drained_count = 0;
+        {
+            std::lock_guard<std::mutex> lock(state.early_events_mutex);
+            drained = state.pending_early_events;
+            drained_count = state.pending_early_event_count;
+            state.pending_early_event_count = 0;
+        }
+        for (size_t i = 0; i < drained_count; ++i) {
+            (void)rt->PostToApp(drained[i]);
+        }
+    } else if (state.main_task != nullptr) {
+        xTaskNotifyGive(state.main_task);
+    }
 }
 
 bool IsLanOnboardingPairingActive(rodakos::LanOnboardingPhase phase) {
@@ -136,19 +166,34 @@ bool IsLanOnboardingPairingActive(rodakos::LanOnboardingPhase phase) {
 void OnStandardBoardButtonEvent(const char* button_id, rodakos::BoardButtonEvent event,
                                 void* user_data) {
     auto* state = static_cast<StandardRuntimeState*>(user_data);
-    if (state == nullptr || !IsBootButtonId(button_id)) {
+    if (state == nullptr || button_id == nullptr || button_id[0] == '\0') {
         return;
     }
-    if (event == rodakos::BoardButtonEvent::kSingleClick) {
-        SignalStandardActorBits(*state, ActorSignalBits::kButtonSingleClick);
-        return;
-    }
-    if (event == rodakos::BoardButtonEvent::kLongPressStart) {
-        bool expected = false;
-        if (state->factory_reset_requested.compare_exchange_strong(expected, true)) {
-            ESP_LOGW(TAG, "BOOT button long-press (5s): scheduling factory reset");
-            SignalStandardActorBits(*state, ActorSignalBits::kButtonLongPress);
+    const std::span<const rodakos::BoardButtonDevice> known_buttons =
+        state->board_buttons != nullptr
+            ? std::span<const rodakos::BoardButtonDevice>(*state->board_buttons)
+            : std::span<const rodakos::BoardButtonDevice>{};
+    const uint32_t seq =
+        state->button_event_sequence.fetch_add(1, std::memory_order_relaxed) + 1u;
+    const StandardButtonRouteDecision decision =
+        ClassifyStandardButtonEvent(known_buttons, button_id, event, seq);
+    switch (decision.action) {
+        case StandardButtonActionKind::kBootSingleClick:
+            SignalStandardActorBits(*state, ActorSignalBits::kButtonSingleClick);
+            return;
+        case StandardButtonActionKind::kBootFactoryReset: {
+            bool expected = false;
+            if (state->factory_reset_requested.compare_exchange_strong(expected, true)) {
+                ESP_LOGW(TAG, "BOOT button long-press (5s): scheduling factory reset");
+                SignalStandardActorBits(*state, ActorSignalBits::kButtonLongPress);
+            }
+            return;
         }
+        case StandardButtonActionKind::kPostButtonEvent:
+            PostStandardActorEvent(*state, decision.event);
+            return;
+        case StandardButtonActionKind::kIgnore:
+            return;
     }
 }
 
@@ -274,8 +319,12 @@ void OnStandardSystemSignals(void* ctx, uint32_t signal_bits, AppCtx& app_ctx) {
         }
     }
 #endif
+}
+
+void OnStandardAfterDispatch(void* ctx, int64_t now_us) {
+    auto& state = *static_cast<StandardRuntimeState*>(ctx);
     if (state.display_hooks != nullptr && state.display_hooks->on_tick != nullptr) {
-        state.display_hooks->on_tick(state.display_hooks->context, esp_timer_get_time());
+        state.display_hooks->on_tick(state.display_hooks->context, now_us);
     }
 }
 
@@ -500,6 +549,7 @@ bool StepInitBoardButtons(StandardCtx& ctx) {
     auto& state = *static_cast<StandardRuntimeState*>(ctx.runtime_state);
     static std::vector<rodakos::BoardButtonDevice> buttons = rodakos::DiscoverBoardButtons();
     state.board_buttons = &buttons;
+    ctx.RegisterService("board_buttons", &buttons);
     if (!buttons.empty() &&
         !rodakos::RegisterBoardButtonCallbacks(buttons, OnStandardBoardButtonEvent, &state)) {
         ESP_LOGW(TAG, "No board button callbacks were registered");
@@ -591,6 +641,7 @@ bool StepBindUserAppRuntime(StandardCtx& ctx) {
         .on_led_tick = OnStandardLedTick,
         .on_health_tick = OnStandardHealthTick,
         .on_system_signals = OnStandardSystemSignals,
+        .on_after_dispatch = OnStandardAfterDispatch,
     };
     state.app_runtime.emplace(*state.descriptor, state.user_app_state, state.unified_mqtt,
                               platform_ops, runtime_hooks, ctx.registered_services());
@@ -598,6 +649,19 @@ bool StepBindUserAppRuntime(StandardCtx& ctx) {
     if (const uint32_t early = state.pending_early_signals.exchange(0, std::memory_order_acq_rel);
         early != 0) {
         state.app_runtime->SignalSystemBits(early);
+    }
+    {
+        std::array<Event, 8> early_events{};
+        size_t early_count = 0;
+        {
+            std::lock_guard<std::mutex> lock(state.early_events_mutex);
+            early_events = state.pending_early_events;
+            early_count = state.pending_early_event_count;
+            state.pending_early_event_count = 0;
+        }
+        for (size_t i = 0; i < early_count; ++i) {
+            (void)state.app_runtime->PostToApp(early_events[i]);
+        }
     }
     return state.app_runtime->AttachToMqtt();
 }
@@ -831,6 +895,11 @@ int RunStandardProduct(const UserAppDescriptor& descriptor,
     RODAK_EXT_BSS static StandardRuntimeState state{};
     state.published_app_runtime.store(nullptr, std::memory_order_release);
     state.pending_early_signals.store(0, std::memory_order_release);
+    state.button_event_sequence.store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(state.early_events_mutex);
+        state.pending_early_event_count = 0;
+    }
     state.descriptor = &descriptor;
     state.user_app_state = user_state;
     state.compose_fn = compose_fn;

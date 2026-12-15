@@ -24,7 +24,11 @@ import generate_product_compose  # noqa: E402
 import rodak_paths  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
-SHIPPED_PRODUCTS = ("env_display_node", "esp32s3_devkitc_psram_node")
+SHIPPED_PRODUCTS = (
+    "env_display_node",
+    "esp32_oled_button_node",
+    "esp32s3_devkitc_psram_node",
+)
 # Root CMakeLists.txt Stage A feature -> rodakos_modules/ directories it adds.
 STAGE_A_MODULE_DIRS = {
     "iot_kit": ("rodakos_iot_kit",),
@@ -85,6 +89,48 @@ class GenerateProductComposeTests(unittest.TestCase):
             # Features must be canonicalized in Stage A topological order.
             self.assertEqual(spec["features"], ["iot_kit", "ui"])
             self.assertTrue(spec["capabilities"]["relay_actuator"])
+            self.assertEqual(spec["requires"], [])
+
+            # Optional 'requires' validates custom component names and rejects disabled Stage A modules.
+            req_json = pdir / "req_product.json"
+            req_json.write_text(
+                json.dumps(
+                    {
+                        "product": "req_prod",
+                        "tier": "standard",
+                        "board": "rymcu_esp32_devkitc",
+                        "features": ["iot_kit"],
+                        "requires": ["my_custom_sensor", "esp_adc"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            req_spec = generate_product_compose.load_and_validate_product(req_json, repo_root=REPO_ROOT)
+            self.assertEqual(req_spec["requires"], ["my_custom_sensor", "esp_adc"])
+
+            for bad_requires, pattern in (
+                (["rodakos_ui"], "requires Stage A feature 'ui'"),
+                (["rodakos_release_diag"], "RODAKOS_RELEASE_TESTS"),
+                (["dup_comp", "dup_comp"], "duplicate entries in 'requires'"),
+                (["../bad"], "invalid component names in 'requires'"),
+            ):
+                bad_req_json = pdir / "bad_req_product.json"
+                bad_req_json.write_text(
+                    json.dumps(
+                        {
+                            "product": "bad_req_prod",
+                            "tier": "standard",
+                            "board": "rymcu_esp32_devkitc",
+                            "features": ["iot_kit"],
+                            "requires": bad_requires,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, pattern):
+                    generate_product_compose.load_and_validate_product(
+                        bad_req_json, repo_root=REPO_ROOT
+                    )
 
             # Capability compact_display without 'ui' in Stage A features must fail fast.
             bad_json = pdir / "bad_product.json"
@@ -694,6 +740,7 @@ class ShippedAndFixtureOutputTests(unittest.TestCase):
     # before Stage A recipe validation was added; validation must not change shipped output.
     SHIPPED_DIGESTS = {
         "env_display_node": "10916c5733893e694e890058ed391577cadcbbc67b47883eb938cbf3e0b58f3e",
+        "esp32_oled_button_node": "cd2899bcac5090c43d03dff328bf7e60df6ad97140caeaf3fec314f9ac08459b",
         "esp32s3_devkitc_psram_node": "4522f4f2304aec854b20a97fe36da60ba4bd606e340c86c092d96e7301b0dab0",
     }
 

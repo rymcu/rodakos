@@ -311,6 +311,9 @@ void UserAppRuntime::StartOnAppMain() {
     }
     RefreshSnapshotsOnAppMain();
     FlushPendingPublishRequestsOnAppMain();
+    if (hooks_.on_after_dispatch != nullptr) {
+        hooks_.on_after_dispatch(hooks_.context, NowUs());
+    }
 }
 
 uint32_t UserAppRuntime::PollOnce() {
@@ -595,6 +598,9 @@ void UserAppRuntime::OnActorEventThunk(void* context, const Event& event) {
     }
     self->RefreshSnapshotsOnAppMain();
     self->FlushPendingPublishRequestsOnAppMain();
+    if (self->hooks_.on_after_dispatch != nullptr) {
+        self->hooks_.on_after_dispatch(self->hooks_.context, self->NowUs());
+    }
 }
 
 void UserAppRuntime::OnActorLedTickThunk(void* context, int64_t now_us) {
@@ -620,6 +626,9 @@ void UserAppRuntime::OnActorUserTimerThunk(void* context, int64_t now_us) {
     }
     self->RefreshSnapshotsOnAppMain();
     self->FlushPendingPublishRequestsOnAppMain();
+    if (self->hooks_.on_after_dispatch != nullptr) {
+        self->hooks_.on_after_dispatch(self->hooks_.context, self->NowUs());
+    }
 }
 
 void UserAppRuntime::OnActorHealthTickThunk(void* context, int64_t now_us,
@@ -675,6 +684,9 @@ void UserAppRuntime::HandleActorCommand(const ActorCommandItem& item) {
 
         RefreshSnapshotsOnAppMain();
         FlushPendingPublishRequestsOnAppMain();
+        if (hooks_.on_after_dispatch != nullptr) {
+            hooks_.on_after_dispatch(hooks_.context, NowUs());
+        }
 
         if (outcome == CmdResult::kDone) {
             deferred.Disarm();
@@ -734,6 +746,9 @@ void UserAppRuntime::HandleActorSignals(uint32_t signal_bits) {
     }
     RefreshSnapshotsOnAppMain();
     FlushPendingPublishRequestsOnAppMain();
+    if (hooks_.on_after_dispatch != nullptr) {
+        hooks_.on_after_dispatch(hooks_.context, NowUs());
+    }
 }
 
 void UserAppRuntime::ApplyPendingDesiredShadowOnAppMain() {
