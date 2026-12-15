@@ -34,7 +34,7 @@ App、蓝牙或电脑热点。
 
 不插线时，用户只能在设备上手动填 `http://` 地址。此时配对码、token 和 MQTT 凭据都是明文；
 设备没有固定证书，分辨不出冒充者；已实机验证的“换 Wi-Fi 后经 mDNS 找回服务器”也不生效，
-因为 `RefreshWithDiscovery` 在没有 `server_trust` 时直接返回（`device_cloud_config.cc`）。
+因为 `RefreshWithDiscovery` 在没有 `server_trust` 时直接返回（`components/rodakos_cloud/phone_os/device_cloud_config.cc`）。
 
 现有配对码不能直接当口令，因为它由 Rodak 生成、经网络传给设备。中间人可以原样转发设备的
 申请和 Rodak 返回的码：用户输入的码是正确的，绑定成功，但 token、MQTT 凭据和设备固定的
@@ -89,7 +89,8 @@ Rodak 只根据请求中是否带 `trustSetup` 区分两种模式。旧固件不
 `esp_srp` 只实现 SRP 的服务器一侧，因此**设备担任 SRP 服务器，Rodak 担任客户端**，与 ESP
 统一配网 Security 2 的角色一致。设备持有口令并生成 salt 和 verifier；verifier 只在内存中，
 不写入 NVS。`esp_srp` 随 `CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_2` 编译，头文件
-由 `protocomm` 导出，主程序 `REQUIRES protocomm` 即可复用。
+由 `protocomm` 导出，`components/rodakos_cloud/CMakeLists.txt` 通过 `REQUIRES protocomm` 复用。
+设备端实现位于 `components/rodakos_cloud/phone_os/`（`lan_onboarding_service.{h,cc}`、`trust_setup_protocol.{h,cc}`、`trust_setup_transport.{h,cc}`）。
 
 SRP 参数：username 固定为 `rodak-trust-setup/v1`；salt 16 字节，由设备随机生成；口令为
 6 位码去掉分隔符后的 ASCII。Rodak 端实现必须与 `esp_srp` 的 `k`、`u`、`M1`、`M2` 计算
@@ -250,7 +251,7 @@ Rodak（Node crypto）与本仓库主机测试（mbedTLS PSA）各自独立重�
   失败回滚和 cloud generation 的语义与 USB 完全一致。
 - mDNS：在 `DiscoverServerTrustRoutes` 旁新增“列出全部 `_rodak._tcp`”查询，供首次选择
   服务器用（现有函数只接受与已固定 `id` 匹配的记录）。
-- 界面：设置 → 设备云新增“连接到电脑上的 Rodak”，包括服务器列表和配对码页。配对码页复用
+- 界面：设置 → 设备云新增“连接到电脑上的 Rodak”（`rodakos_modules/rodakos_apps/apps/settings/settings_lan_onboarding_page.cc`），包括服务器列表和配对码页。配对码页复用
   现有配对码显示组件，增加倒计时。
 - 主机测试：SRP 与 Rodak 测试向量互通；`seen_spki` 不一致中止；码过期；单码单次；
   3 次锁定；已固定服务器时入口关闭；现有模式回归不变。
@@ -322,7 +323,7 @@ Rodak（Node crypto）与本仓库主机测试（mbedTLS PSA）各自独立重�
 2. **Rodak 端（已完成）**：绑定服务分支、`/trust` 路由、桌面端“首次接入”标记、6 位输码与
    “等待设备确认”状态。集成测试在真实 HTTPS 上用设备模拟器（已用 `esp_srp` 向量校验）跑通
    成功接入、码输错、TLS 中间人、HMAC 篡改与重放、明文端口拒绝、携带密钥拒绝和现有模式回归。
-3. **设备端**：申请分支、指纹记录、status 处理、信任事务，先主机测试再上实机。
+3. **设备端（已完成）**：申请分支、指纹记录、status 处理、信任事务，先主机测试再上实机。
 4. **实机验收**：
    - 全新 NVS 设备，在热点和路由器两种网络下各接入一次；
    - 同网段放一个伪造 `_rodak._tcp` 的响应者，确认设备拒绝；

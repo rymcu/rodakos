@@ -10,12 +10,12 @@ known defects. Release evidence for each firmware package is in
 | Item | Value |
 |---|---|
 | Repository | https://github.com/espressif/esp-webrtc-solution |
-| Path | `components/esp_peer` |
+| Path | `rodakos_modules/esp_peer` (opt-in via Stage A feature `rtc`) |
 | Version | `1.5.6` |
 | Target | ESP32-S3 |
 | Prebuilt library | `libs/esp32s3/libpeer_default.a` |
 | Library SHA-256 | `6b2f3856b9a1639b0480c011688c070c132b6399e9863a74d20d20a271dc7da3` |
-| License | Espressif Modified MIT, in `components/esp_peer/LICENSE` |
+| License | Espressif Modified MIT, in `rodakos_modules/esp_peer/LICENSE` |
 
 The license permits use only with Espressif products. BigSmart uses an ESP32-S3, so it meets this
 condition. The `esp_libsrtp` dependency uses its own component license.
@@ -25,7 +25,7 @@ chips. The build selects the library from `IDF_TARGET`.
 
 ## Local changes
 
-The files in `components/esp_peer/src/` are not identical to upstream. Keep these changes when you
+The files in `rodakos_modules/esp_peer/src/` are not identical to upstream. Keep these changes when you
 upgrade the component:
 
 1. The build selects `src/dtls_srtp_v6.c` for ESP-IDF 6.0 and later, and `src/dtls_srtp.c` for
@@ -55,17 +55,37 @@ small for the DTLS input buffer when voice wake and the DVP camera DMA run at th
 
 The `esp_peer` media allocations, the camera task, and the JPEG task also use PSRAM.
 
+## Stage A peer decoupling
+
+`rodakos_modules/rodakos_rtc/CMakeLists.txt` selects each WebRTC peer independently from
+`RODAKOS_FEATURES_CSV`:
+
+- `camera` compiles `webrtc_camera_service.cc` and requires `rodakos_camera`.
+- `ui` compiles `webrtc_display_service.cc` and requires `rodakos_ui`.
+- Enabling `ui` with `rtc` also requires `jpeg_alloc`. Configure fails with `FATAL_ERROR` when
+  `jpeg_alloc` is absent or when `rtc` selects neither peer.
+
+`components/rodakos_cloud/CMakeLists.txt` compiles `phone_os/mqtt_stream_peer_commands.cc` and
+defines `RODAKOS_CLOUD_STREAM_PEERS=1` only for full BigSmart wiring or recipes that include `rtc`.
+In recipes without stream peers, `phone_os/mqtt_stream_handler.cc` still runs scope, ledger, and
+replay checks, and answers `camera_stream_unavailable` or `display_stream_unavailable`.
+
+The CI-only probe `ci_rtc_display_probe`
+(`tests/product_compose/fixtures/rtc_display_probe/product.json`, features
+`["jpeg_alloc", "ui", "rtc"]` on `rymcu_esp32s3_devkitc_1`) verifies that a display-only
+`rodakos_rtc` build compiles and links without `camera`, `audio`, `storage`, `voice`, or `apps`.
+
 ## Peer configuration
 
-`main/phone_os/webrtc-peer-config.h` gives the shared settings for the Camera peer and the Display
+`rodakos_modules/rodakos_rtc/phone_os/webrtc-peer-config.h` gives the shared settings for the Camera peer and the Display
 peer:
 
 | Setting | Value |
 |---|---|
 | `max_candidates` | 32, set through `extra_cfg` |
 | Agent receive timeout | 50 ms |
-| Data channel send cache | 400 KiB |
-| Data channel receive cache | 400 KiB |
+| Data channel send cache | 160 KiB |
+| Data channel receive cache | 64 KiB |
 | Data channels | reliable, ordered |
 | IPv6 | off |
 | TCP candidates | off |

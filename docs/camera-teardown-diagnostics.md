@@ -30,7 +30,7 @@ pending/drop 或开始之前的失败会造成缺标记，不能将缺失直接�
 
 ## 构建与依赖
 
-`camera_teardown_patch.cmake` 只替换构建中的两份源文件：`esp_video` 的 common stop 与
+`cmake/camera_teardown_patch.cmake` 只替换构建中的两份源文件：`esp_video` 的 common stop 与
 实际 extended DVP 后端。生成前校验组件、源码/头、项目 manifest、完整依赖图和相关
 ESP-IDF 6.0.2 输入；依赖图只忽略平台生成的顶层 `manifest_hash`。managed 源文件保持原样。
 升级须重新审查这些调用边界，不能仅更新哈希。详见
@@ -41,7 +41,7 @@ ESP-IDF 为 PSRAM 原子操作启用 `CONFIG_STDATOMIC_S32C1I_SPIRAM_WORKAROUND`
 追加 `-mno-disable-hardware-atomics`；它的原子访问目标仅为上述 DRAM 对象，不能复制
 此选项到包含外部 RAM 原子状态的代码。编译期 lock-free 断言与最终 ELF 门禁同时保留。
 
-`camera_teardown_diagnostics.cmake` 强制核验同次最终 ELF：初始化对象大小/布局、内部
+`cmake/camera_teardown_diagnostics.cmake` 强制核验同次最终 ELF：初始化对象大小/布局、内部
 DRAM、IRAM recorder、真实指令字节、一次 CAS、无调用/循环/回跳，以及 literal 的实际
 RAM 地址。输出 `build/camera-teardown-linked.json`；对象文件或 host 通过不能替代它。
 该门禁范围限于记录器，不证明驱动关闭、IRQ 生命周期、cache 或硬件可读性。
@@ -528,9 +528,9 @@ Camera 由既有终止路径在 0.5 秒内完整关闭。内存失败可复现�
    `dtls_srtp_try_gen_cert` 先 seed 一次 `ctr_drbg`，首次连接无缓存证书时 `dtls_srtp_selfsign_cert`
    又对同一上下文 seed；`mbedtls_ctr_drbg_seed` 无条件初始化互斥量，第一个 84 B 队列被覆盖而泄漏
    （每次开机一次，后续连接复用缓存证书）。Mbed TLS 文档明确禁止未 free+init 就再次 seed。修复：
-   `components/esp_peer/src/dtls_srtp_v6.c` 在自签名路径前 `mbedtls_ctr_drbg_free` +
-   `mbedtls_ctr_drbg_init`。上游同一代码位于 `espressif/esp-webrtc-solution` 的
-   `components/esp_peer/src/dtls_srtp_v6.c`，应在该仓库报告（尚未报告）。
+   `rodakos_modules/esp_peer/src/dtls_srtp_v6.c` 在自签名路径前 `mbedtls_ctr_drbg_free` +
+   `mbedtls_ctr_drbg_init`。上游仓库 `espressif/esp-webrtc-solution` 中的对应源文件 `src/dtls_srtp_v6.c`
+   也存在同一问题，应在该仓库报告（尚未报告）。
 2. **392 B：GPIO ISR 服务表（091）**。开机时无驱动安装 GPIO ISR 服务（按键轮询、触摸中断脚未接），
    DVP 驱动在首次 `VIDIOC_STREAMON` 的 `esp_cam_new_dvp_ctlr_ext` 中调用
    `gpio_install_isr_service`，`GPIO_NUM_MAX × 8 = 392 B` 表从内部 RAM 分配且永不释放。完整 heap
@@ -671,3 +671,17 @@ Host remote_input、home_ui、serial_provisioning、camera_ui 在 Debug 与 ASan
 
 SD 异常：当前所有 SD 调用方先 `IsMounted()`/`Init()`，缺卡时各自进入错误路径；**挂载状态下物理拔卡与慢卡需要
 现场操作**，软件无法模拟，仍开放。DMA/IRQ/cache-off、TLS/OTA/NVS 并发失败尚未覆盖，发布继续 **NO_GO**。
+
+## Architecture V2 / V2.1 与 PR #97–#98 源码同步
+
+上述 021–097 历史测量和发布边界保持原记录不变；以下仅同步当前 `main` 上的源码位置与软件实现变更，不替代新的实机硬件验证或八小时长稳。
+
+- **模块位置**：Camera 诊断与服务代码现位于 `rodakos_modules/rodakos_camera/phone_os/`（`camera-teardown-diagnostics.{h,cc}`、`camera_service.{h,cc}`），共享 JPEG 门禁与作用域分配器位于 `rodakos_modules/rodakos_jpeg_alloc/phone_os/`（`jpeg_encode_gate.h`、`screen_jpeg_allocation.{h,cc}`），WebRTC 传输与配置位于 `rodakos_modules/rodakos_rtc/phone_os/` 与 `rodakos_modules/esp_peer/`，Display 编码位于 `rodakos_modules/rodakos_ui/phone_os/display_service.cc`。
+- **PR #97（远程屏幕控制期间相机抓拍 PSRAM 峰值与碎片收敛）**：
+  - `rodakos_modules/rodakos_rtc/phone_os/webrtc-peer-config.h` 将 WebRTC DataChannel 的 SCTP 收发缓存配置由 `800 KiB`（`400 KiB / 400 KiB`）降至 `224 KiB`（`160 KiB` 发送 / `64 KiB` 接收）；最大连续 PSRAM 块的实际变化待 COM6 实测。
+  - `rodakos_modules/rodakos_camera/phone_os/camera_service.cc` 在 `CameraService::PreviewTask` 中复用 `latest_frame_.rgb565` 并原地执行 180 度旋转，消除每帧 150 KiB 的临时分配与峰值叠加。
+  - `rodakos_modules/rodakos_jpeg_alloc/phone_os/jpeg_encode_gate.h` 在 `ScratchLease` 生命周期内同时复用 16 字节对齐的 PSRAM 输入与输出缓冲，`DisplayService::EncodeJpeg` 与 `CameraService::CaptureJpeg` 共享同一输出缓冲，避免每帧 100 KiB 分配抖动及快门时重新申请。宿主回归覆盖于 `tests/camera_capture/`、`tests/display_service/` 与 `tests/display_control_ack_service/`。
+- **PR #98（Architecture V2.1 JPEG 分配器审计作用域与 Stage A 门禁）**：
+  - `cmake/screen_jpeg_allocator.cmake` 与 `tools/check_screen_jpeg_allocator.py` 支持显式 `full` 与 `display-encoder` 两种审计上下文。所有产品构建默认执行 `full` 审计，强制校验 `DisplayService::EncodeJpeg`、`CameraService::CaptureJpeg` 与 `ImageLibrary::LoadMemoryImage` 三个带 `noinline` 边界的调用者。
+  - `display-encoder` 上下文仅审计 `DisplayService::EncodeJpeg`，且仅允许用于 CI 规范探针 `tests/product_compose/fixtures/rtc_display_probe/product.json`（目标板 `rymcu_esp32s3_devkitc_1`、配方 `ui+rtc+jpeg_alloc`），在 CMake 配置和最终 ELF 校验阶段对规范路径、符号链接和闭合组件图执行 fail-closed 检查。
+  - `rodakos_modules/rodakos_apps/apps/app_features.h` 按 Stage A 特性裁剪内置应用：Camera 应用需要 `camera` + `audio` + `storage` + `jpeg_alloc`，Settings 的扫码配网页需要 `camera`。

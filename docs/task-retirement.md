@@ -29,7 +29,7 @@ ESP-IDF 6.0.2 的 `vTaskDeleteWithCaps(nullptr)` 自删除路径会创建临时
 引用析构时，可以重入服务并启动替代流；只等待 active handle 变空会漏等旧局部对象，而反复读取
 当前 handle 又可能错误等待替代流。
 
-030 通过共享 `main/phone_os/task-retirement.{h,cc}` 为每代任务保留独立凭据：
+030 通过共享 `components/rodakos_core/phone_os/task-retirement.{h,cc}` 为每代任务保留独立凭据：
 
 ```mermaid
 stateDiagram-v2
@@ -70,10 +70,10 @@ stateDiagram-v2
 
 | 服务 | 030 路径 | 保留的业务边界 |
 | --- | --- | --- |
-| `CameraService` | Preview、JPEG 两个 worker | 本地/远端 preview lease；最后 owner 才请求停止；最终帧和 callback 生命周期 |
-| `DisplayService` | JPEG worker | 逐帧共享 callback；析构可启动 replacement；旧 Stop 只等待旧代 |
-| `WebRtcCameraService` | peer worker | SDK main loop 与 send/close 串行；原终态 callback |
-| `WebRtcDisplayService` | peer worker | 原 stream lease、ACK、控制撤销和 JPEG 所有权；cleanup 移动而非复制 control callback |
+| `CameraService`（`rodakos_modules/rodakos_camera`） | Preview、JPEG 两个 worker | 本地/远端 preview lease；最后 owner 才请求停止；最终帧和 callback 生命周期 |
+| `DisplayService`（`rodakos_modules/rodakos_ui`） | JPEG worker | 逐帧共享 callback；析构可启动 replacement；旧 Stop 只等待旧代 |
+| `WebRtcCameraService`（`rodakos_modules/rodakos_rtc`） | peer worker | SDK main loop 与 send/close 串行；原终态 callback |
+| `WebRtcDisplayService`（`rodakos_modules/rodakos_rtc`） | peer worker | 原 stream lease、ACK、控制撤销和 JPEG 所有权；cleanup 移动而非复制 control callback |
 
 两种 peer 自主发生 SDK 错误或断连后，即使没有下一次 Start/Stop，常驻 Pump 也会回收完成的任务。
 `stopped` 日志仍先于完整 body 返回，不能单凭该日志确认任务栈已释放。
@@ -87,7 +87,7 @@ stateDiagram-v2
 
 `PhoneSystem::Start()` 在接受媒体导航前建立 `DeferredNavigation`：4 个 pending 槽位的 PSRAM
 环形队列，以及一个周期为 30 ms 的 LVGL timer。一个请求出队执行时，其槽位可以再次使用，
-因此最多是 4 个待执行请求另加 1 个正在执行的请求。串口 app-launch callback 只在系统成功启动后注册，
+因此最多是 4 个待执行请求另加 1 个正在执行的请求。串口应用启动回调只在系统成功启动后注册，
 避免与注册表构建、初次 Home 创建重叠。
 
 `RequestLaunch` 以无临时字符串分配的比较解析已冻结注册表的 ID、标题和别名，保留既有归一化

@@ -1,99 +1,63 @@
 # RodakOS 主机测试 CI
 
-当前状态（2026-10-14）：host-checks 自 2026-10-07（`6666a3e`）起持续失败，已由 `c91f608`、
-`f3f8405` 修复（补齐稀疏检出的 IDF 目录与托管组件，负对照改为完整历史检出），`main` 上
-[Actions 38524039977](https://github.com/rymcu/rodakos/actions/runs/38524039977) 通过。
-Actions 是回归信号，不是交付门禁：软件验收以下述本地 runner、语法检查及源码/日志核验为准，
-Actions 不可用不阻塞交付，实际测试失败和硬件门禁独立处理。本文带日期的失败、修复和成功
-记录只属于各自历史候选。
+当前基线（`main` `efa154b`，Architecture V2.1）：[RodakOS host checks](../.github/workflows/host-checks.yml) 在所有 Pull Request、`main` push 和手动触发时运行。
 
-[RodakOS host checks](../.github/workflows/host-checks.yml) 在所有 Pull Request、
-`main` push 和手动触发时运行。这是 [#26](https://github.com/rymcu/rodakos/issues/26)
-的主机测试阶段；已验证的候选 SHA、Actions 与下载工件记录见下文。
+工作流包含 4 个 job：`host`（Debian 13 容器 ASan/UBSan/LSan + Ruff + 合约与负对照）、`cjson-tsan`（原生 Linux 严格 TSan）、`host-gate`（合并门禁，要求前两个 job 均通过）和 `powershell`（Windows PowerShell 7 语法解析）。
+Actions 是回归信号，不是交付门禁：软件验收以本地 runner、语法检查及源码/日志核验为准，Actions 不可用不阻塞交付，实际测试失败和硬件门禁独立处理。
 
-下文带 SHA 的早期记录保留为历史基线。025 的本地完整结果见[发布记录](ota-release-readiness.md#2026-10-07-mqtt-credential-client-replacement-025)；
-已取得的 main/PR 精确候选、Actions 与下载工件核验保留在 [#26](https://github.com/rymcu/rodakos/issues/26)，不能沿用旧候选绿灯，也不要求为后续候选补跑 Actions。
+历史状态（2026-10-14）：host-checks 自 2026-10-07（`6666a3e`）起曾因稀疏检出缺项失败，已由 `c91f608`、`f3f8405` 修复，`main` 上 [Actions 38524039977](https://github.com/rymcu/rodakos/actions/runs/38524039977) 通过。
+下文带日期与 SHA 的早期记录只属于各自历史候选。025 的本地完整结果见[发布记录](ota-release-readiness.md#2026-10-07-mqtt-credential-client-replacement-025)。已取得的 main/PR 精确候选、Actions 与下载工件核验保留在 [#26](https://github.com/rymcu/rodakos/issues/26)，不能沿用旧候选绿灯，也不要求为后续候选补跑 Actions。
 
 ## 环境与依赖
 
-- Linux job 使用 `ubuntu-24.04` runner 上的 `debian:13-slim` 容器，安装 Debian 的
-  GCC/G++、CMake、Ninja、`libmbedtls-dev`、Python 3、venv 和 `python3-cryptography`。
-  Debian 13 与当前 WSL 主机测试基线一致，使用 Mbed TLS 3.x。容器标签及 Debian 软件包会
-  接收更新，因此该 job 不声称位级可复现；实际版本写入 `identities.log`。
-- `idf-component-manager==3.0.3` 安装在隔离 venv 中。CI helper 使用该固定版本的
-  `SolvedComponent`、`ComponentFetcher` 和目录哈希校验 API；升级 manager 时须同时复验
-  [helper](../.github/workflows/scripts/prepare_host_dependencies.py)。
-- 从 `dependencies.lock` 读取并下载主机测试使用的 6 个 Registry 组件：
-  `chmorgan/esp-libhelix-mp3`、`espressif/cjson`、`espressif/esp_codec_dev`、
-  `espressif/esp_websocket_client`、`espressif/mqtt`、`lvgl/lvgl`。只接受 Espressif Registry 的锁定来源，下载后用
-  Component Manager 重新计算目录哈希并对比 lock 中的 `component_hash`，不能仅信任
-  `.component_hash` 文本。此步骤不重新求解依赖，也不改写 lock 或项目 manifest。
-- 按锁文件哈希缓存组件下载源；命中缓存后仍做哈希校验。测试构建目录、生成补丁及签名
-  fixture 每次重新生成，不从缓存恢复。
-- ESP-IDF 仅获取 `v6.0.2` 的源提交 `7101770dc6db2667b3c477cc31365dd1acd6db4e`，
-  用于传输 overlay 的来源核验、真实 NVS Storage 测试，以及 `esp_srp` 信任建立测试向量。主机 job 不安装 Xtensa 编译器，
-  不执行固件构建。
-- Actions 使用已核对的完整 commit SHA，工作流 token 只有 `contents: read`，checkout
-  不保留凭据；PR 检查不使用 `pull_request_target`。
-- 容器内通过运行时 `pwd -P` 确定真实 workspace，再写入 `GITHUB_ENV` 供后续步骤使用。
-  Git 仅信任当前仓库和嵌套 IDF checkout 的两个精确目录；artifact 使用 workspace
-  相对路径，避免宿主机 `/home/runner/work` 与容器 `/__w` 挂载路径混用。
+- `host` job 使用 `ubuntu-24.04` runner 上的 `debian:13-slim` 容器（`timeout-minutes: 45`），安装 Debian 的 GCC/G++、CMake、Ninja、`libmbedtls-dev`、Python 3、venv、`python3-cryptography` 和 `zstd`。Debian 13 与当前 WSL 主机测试基线一致，使用 Mbed TLS 3.x。容器标签及 Debian 软件包会接收更新，因此该 job 不声称位级可复现，实际版本写入 `identities.log`。
+- 隔离 venv `/opt/rodakos-host-python` 安装锁定的 `idf-component-manager==3.0.3` 与 `ruff==0.15.12`。CI helper 使用该固定版本的 `SolvedComponent`、`ComponentFetcher` 和目录哈希校验 API。升级 manager 时须同时复验 [prepare_host_dependencies.py](../.github/workflows/scripts/prepare_host_dependencies.py)。
+- 先运行 `python3 tools/check_dependency_pins.py`（核验 22 个单归属托管依赖 pin 与 `dependencies.lock` 一致），再运行 `prepare_host_dependencies.py` 从 `dependencies.lock` 下载并校验主机测试使用的 **10 个** Registry 组件：`chmorgan/esp-libhelix-mp3`、`espressif/cjson`、`espressif/esp-sr`、`espressif/esp_codec_dev`、`espressif/esp_cam_sensor`、`espressif/esp_sccb_intf`、`espressif/esp_video`、`espressif/esp_websocket_client`、`espressif/mqtt`、`lvgl/lvgl`。只接受锁定来源，下载后用 Component Manager 重新计算目录哈希并对比 lock 中的 `component_hash`，不改写 lock 或任何 `*idf_component.yml`。
+- 主仓库使用 `fetch-depth: 0` 完整历史检出，供负对照通过 `git show <commit>:<path>` 编译冻结基线。按锁文件与 helper 哈希缓存组件下载源，命中缓存后仍做哈希校验。测试构建目录、生成补丁及签名 fixture 每次重新生成，不从缓存恢复。
+- ESP-IDF 稀疏检出 `v6.0.2` 提交 `7101770dc6db2667b3c477cc31365dd1acd6db4e` 到 `.host-idf`，并初始化 `components/heap/tlsf` 子模块（供 `mqtt_event_patch` 编译原版 TLSF 堆）。检出目录覆盖 `esp_event`、`tcp_transport`、`esp_common/include`、`esp_driver_cam/dma/gpio`、`esp_hal_cam`、`esp_hw_support/include`、`xtensa/include`、`freertos`、`mbedtls/port`、`soc/esp32s3`、`tools/cmake`、`nvs_flash`、`esp_rom`、`protocomm/srp6a`、`heap`。主机 job 不安装 Xtensa 编译器，不执行固件构建。
+- `cjson-tsan` job 运行在原生 `ubuntu-24.04` 宿主机（`timeout-minutes: 20`），因为默认容器 seccomp 拒绝严格 TSan 所需的 `setarch -R`（`ADDR_NO_RANDOMIZE`）。`host-gate` job（`if: always()`，`needs: [host, cjson-tsan]`）要求 `host` 与 `cjson-tsan` 均成功。
+- Actions 使用已核对的完整 commit SHA，工作流 token 只有 `contents: read`，checkout 不保留凭据，PR 检查不使用 `pull_request_target`。
+- 容器内通过运行时 `pwd -P` 确定真实 workspace，再写入 `GITHUB_ENV` 供后续步骤使用。Git 仅信任当前仓库和嵌套 IDF checkout 的两个精确目录，artifact 使用 workspace 相对路径。
 
 ## 检查覆盖
 
-主入口直接运行 [release host runner](../tools/run_release_host_checks.sh)，包含 App/Home
-模型与 LVGL UI、OTA 签名/Recovery 状态机、codec/I2S 错误传播、MQTT event overlay 与
-真实服务 fixture、串口配网、服务器信任、唤醒/身份、文件读写及媒体/UI 回归，并运行
-OTA/采集器、codec 和 MQTT 补丁生成器的 Python 测试。
+### 1. Ruff 静态检查与 `run_release_host_checks.sh`
 
-媒体浏览新增 `photos_ui` 与 `file_manager_ui`：前者编译生产 Photos / ImageLibrary，
-后者编译生产 Files / PhoneAppHost，均使用真实 LVGL。图片解码、FileService 和硬件
-替身范围见各测试 README；界面/读取失败回归不代表真实 SD、触摸或 OOM 验收。
+Python 代码由根目录 [`ruff.toml`](../ruff.toml) 统一检查：仅用 `extend-exclude` 隔离 vendored、生成及 CI 检出目录，没有全局 `ignore`，也没有新增 `# noqa`。
+[release host runner](../tools/run_release_host_checks.sh) 以 `ruff check --config ruff.toml .` 作为强门禁（锁定 `ruff==0.15.12`），失败即中止。这是静态检查，不代表设备运行行为。
 
-025 新增完整 MQTT 与 DeviceCloud 的[组合测试](../tests/mqtt_cloud_integration/README.md)，
-验证真实语音刷新、精确凭据附着、USB 代次、持久化失败及 legacy MQTT-only 合同。
-MQTT suite 同时增加完整客户端替换、旧回调/outbox 隔离、外部 Stop 和失败重试测试。
-CI 保存 4 个凭据生命周期与 2 个 Cloud fence 完整源码负变体的源码、构建/断言日志及哈希。
-release runner 当前循环 44 个 suite（以 `tools/run_release_host_checks.sh` 为准，含 `themes_ui`）；工作流额外列表中的
-`voice_volume_service` 与之重复。各候选的实际结果与工件身份须绑定其 commit；历史统计不能替代新候选验证。
+`host` job 以 `RODAKOS_HOST_CHECK_SCOPE=container` 运行 `tools/run_release_host_checks.sh`，在 ASan/UBSan/LSan（`ASAN_OPTIONS=detect_leaks=1:halt_on_error=1`，`UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1`）下依次编译并运行 **55 个 CMake 套件**（加上独立套件 `tests/apps_trimming` 共 56 个 CMake 主机套件目录）：
 
-工作流额外编译并运行已有的 `voice_volume_service`、`remote_input`、
-`display_control_ack_service`、`light_service`、`appearance` 五个 CMake 测试目录。
-所有 C/C++ 主机测试启用 ASan/UBSan、栈帧指针和泄漏检查；UBSan 报错会使 job 失败。
-这不等于已运行桌面端跨仓库 conformance 调用或真实设备协议握手。
+- **共享 LVGL UI 聚合套件（`ui_shared_lvgl`）**：把共享 `tests/home_ui/lv_conf.h` 的 14 个 UI 套件（`home_ui`、`smart_ui`、`calendar_ui`、`gyro_ui`、`music_ui`、`navigation_ui`、`system_info_ui`、`themes_ui`、`wol_ui`、`camera_ui`、`file_manager_ui`、`recorder_ui`、`assistant_ui`、`remote_input`）链接到同一份 LVGL 静态库，同时校验各套件私有 fakes、linker `--wrap` 集合与 wrapper 触发用例不互相串扰。每个套件仍支持独立构建。`photos_ui` 与 `lodepng_decode` 保留各自 `lv_conf.h` 独立构建。
+- **云端、隔离与 Stage A/B 门禁（`mqtt_cloud_integration`、`display_service`、`env_display_node`、`user_app_actor`、`iot_sensor_kit`）**：
+  - `mqtt_cloud_integration` 覆盖真实语音刷新、凭据附着、USB 代次、持久化失败、legacy MQTT-only 合同、Battery Stage B leaf（on / off / guessed-zero 负控），以及 `mqtt_cloud_header_isolation`（`test_header_isolation.py` 强制 `rodakos_core ⊬ rodakos_cloud` 与 `rodakos_cloud ⊬ UI/media`）、`mqtt_cloud_leaf_selection`（`test_cloud_leaf_selection.py`）、`mqtt_cloud_post_project_gate`（`test_post_project_gate.py`）和 `mqtt_cloud_fence_negative_controls`（`run_negative.py`）。
+  - `display_service` 覆盖生产分配与生命周期、退场负控（`rodakos_display_retirement_negative_controls`）和 Stage A 门禁（`rodakos_display_stage_a_gate`，运行 `tests/display_service/run_stage_a_gate.py` 直接评估未修改的根/`rodakos_ui`/`rodakos_rtc` CMakeLists 与 ESP-IDF 6.0.2 `component_get_requirements.cmake`）。
+  - `user_app_actor`、`env_display_node`、`iot_sensor_kit`、`task_retirement`、`system_work_queue`、`resource_arbiter` 覆盖模块化 AIoT `UserApp`、`AppActorLoop`、混合显示节点与后台任务调度。
+  - **独立套件 `tests/apps_trimming`**：覆盖 `rodakos_apps` CMake 特性裁剪、`built_in_apps.cc` 注册矩阵、`app_features.h` 编译失败宏守卫、裁剪后的 `Settings`/`SystemInfo` LVGL UI 以及 `-Os --gc-sections` 符号裁剪验证。该套件目前独立于 `tools/run_release_host_checks.sh` 循环之外，可单独用 CMake/CTest 运行（与 runner 内 55 套件合计 56 个 ASan/UBSan 套件）。
+- **受控 overlay 与底层子系统套件**：覆盖 `ota_security`、`codec_volume`、`cjson_patch`、`mqtt_event_patch`（含原版 ESP-IDF 6.0.2 TLSF 堆任务栈布局回归）、`mqtt_volume_service`、`mqtt_dispatch`、`websocket_redirect_patch`、`serial_provisioning`、`setup_qr_decoder`、`camera_calibration`、`server_trust`、`server_trust_nvs_storage`（使用真实 IDF `nvs_flash` 源码与内存分区）、`lan_trust_setup`、`wifi_adapter`、9 个语音服务/诊断套件、文件与录音套件、`camera_*` 与 `board_periph_lifecycle`、`dvp_deinit`、`dvp_rcc`、`aes_dma_cleanup`、`display_control_ack_service`、`light_service`、`appearance`、`screen_jpeg_allocator`、`lodepng_decode`、`lunar_calendar`。
+- **语音负对照**：`tests/voice_volume_service/run_retirement_controls.py`（要求检出 6 个退场全 TU 变异）和 `run_capture_controls.py`（要求检出 5 个采集变异）。
+- **仓库静态脚本与 9 组 Python unittest**：runner 随后执行 `tools/check_dependency_pins.py`、`tools/check_ui_glyphs.py`，以及 9 组 `unittest`（`tests/ota_security`、`tests/codec_volume`、`tests/cjson_patch`、`tests/mqtt_event_patch`、`tests/websocket_redirect_patch`、`tests/camera_deinit_lifecycle`、`tests/voice_serial_tool`、`tests/camera_serial_tool`、`tests/product_compose`）。
 
-受控修补继续调用现有 generator：codec 校验锁/manifest/包身份和原始 codec/I2S 源码；
-MQTT 另校验已审核的 IDF `esp_event.c`。源码不匹配时配置直接失败，不跳过检查，也不
-修改 `managed_components` 的源文件。详见 [依赖维护](dependency-maintenance.md)。
+受控修补继续调用现有 generator：源码、锁文件、manifest 或 ESP-IDF 源文件不匹配时配置直接失败，不跳过检查，也不修改 `managed_components` 源文件。详见 [依赖维护](dependency-maintenance.md)。
 
-依赖准备也包含 `esp_websocket_client`，IDF 源码 checkout 包含 `tcp_transport` 和
-`esp_common/include`，供 `websocket_redirect_patch` 使用。本文验证的 `0ef848f` 基线
-release runner 未包含该 suite；带有受控 WebSocket 修补及测试入口的后续提交会自动
-运行它。下面的基线验证统计不包含该 suite。
+### 2. 合约校验、板级生成与 JPEG 分配器负对照
 
-`server_trust_nvs_storage` 使用同一 IDF 提交的 `nvs_flash` 源码及官方 Linux CRC，
-配合生产 authority 编码器和合成内存分区验证字符串容量、GC 与旧记录保留。checkout
-包含 NVS 源码、公共/私有头文件和 `esp_rom` Linux/include 目录；runner 通过
-`RODAKOS_IDF_PATH` 指定来源。测试不读取设备 NVS 备份，不包含真实设备凭据；RAM
-分区结果也不等于物理闪存掉电验收。下面的历史统计不包含此新增 suite。
+`host` job 在完成 `run_release_host_checks.sh` 后执行以下独立门禁：
 
-Python 代码由根目录 [`ruff.toml`](../ruff.toml) 统一检查：仅用 `extend-exclude` 隔离
-vendored、生成及 CI 检出目录，没有全局 `ignore`，也没有新增 `# noqa`。
-`tools/run_release_host_checks.sh` 运行 `ruff check --config ruff.toml .` 作为强门禁，失败即中止；
-`host-checks.yml` 安装锁定的 `ruff==0.15.12` 并调用该 runner。这是静态检查，不代表任何设备行为。
+- **机器可读合约校验**：在隔离 venv（`jsonschema==4.23.0`、`PyYAML==6.0.2`、`cryptography==44.0.0`）运行 `python -I tools/check_aiot_contract.py`，校验 `contracts/rodak-aiot/v1` 和 `contracts/rodak-realtime-voice/v1` 的 JSON Schema 2020-12、valid/invalid fixture、OpenAPI/AsyncAPI 引用、OTA 签名样例和公开文本边界。
+- **板级生成回归**：运行 `python -m unittest discover -s tests/board_generation -p 'test_*.py'`，覆盖 4 款受支持板型的 YAML 解析、条件补丁、4 MiB 分区表和路径归一化。
+- **屏幕 JPEG 分配器负对照**：运行 `python3 tests/screen_jpeg_allocator/run_negative.py --output "$RODAKOS_CHECKS/jpeg-negative"`，验证 5 类变异（全局 bool、scope bypass、INTERNAL fallback、删除 `EncodeJpeg` scope、删除 `CaptureJpeg` scope）均以显式测试失败被检出。
 
-独立 `windows-2025` job 用 PowerShell 7 parser 检查全部 Git 跟踪的 `.ps1` 文件语法，
-只解析、不执行脚本。该检查不验证 Windows 驱动、Board Manager 生成或刷写行为。
+### 3. 原生 Linux cJSON 严格 TSan 与 PowerShell 语法检查
 
-无论测试成功或失败，Linux job 均尝试上传 14 天保留期的 `rodakos-host-<候选 SHA>`
-artifact，包含候选/IDF SHA、工具与依赖版本、下载哈希、配置/构建日志、CTest 日志及
-runner 输出。配置失败优先查看对应 `<suite>.log`；测试失败查看
-`Testing/Temporary/LastTest.log`。CI 没有真实串口、设备凭据或生产签名密钥；签名用例
-使用现场生成的测试 fixture，不产生可发布的固件包。
+- **`cjson-tsan` job**：在原生 `ubuntu-24.04` 上以 `RODAKOS_HOST_CHECK_SCOPE=cjson-tsan` 调用 `tools/run_release_host_checks.sh`，使用 `setarch "$(uname -m)" -R` 和 `TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`。脚本先通过 `ctest --show-only=json-v1` 确认恰好注册 `rodakos_cjson_patch` 和 `rodakos_cjson_upstream_race_negative` 两项，再通过 JUnit XML 确认两项均实际运行且通过。
+- **`powershell` job**：独立 `windows-2025` job 用 PowerShell 7 parser 检查全部 Git 跟踪的 `.ps1` 文件语法，只解析、不执行脚本。该检查不验证 Windows 驱动、Board Manager 生成或刷写行为。
+
+无论测试成功或失败，`host` job 上传 14 天保留期的 `rodakos-host-<候选 SHA>` artifact（包含身份日志、依赖日志、CTest 日志、负对照源码/日志和 `production-sources.json`），`cjson-tsan` job 上传 `rodakos-cjson-tsan-<候选 SHA>`。配置失败先查看对应 `<suite>.log`，测试失败查看 `Testing/Temporary/LastTest.log`。CI 没有真实串口、设备凭据或生产签名密钥，签名用例使用现场生成的测试 fixture，不产生可发布固件包。这不等于已运行桌面端跨仓库 conformance 调用或真实设备协议握手。
 
 ## 本地复跑
 
-已有匹配 `managed_components` 和依赖的 Linux/WSL 环境可直接使用原 runner：
+已有匹配 `managed_components`、`ruff==0.15.12` 和依赖的原生 Linux/WSL 环境可直接运行完整 scope（`all`，包含 ASan/UBSan 55 套件 + 严格 TSan cJSON + 语音负对照 + 9 组 Python 回归）：
 
 ```bash
 export RODAKOS_IDF_PATH=/path/to/esp-idf-v6.0.2
@@ -101,10 +65,20 @@ export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
 bash tools/run_release_host_checks.sh "$HOME/.cache/rodakos-release"
 ```
 
-全新 checkout 应先按 workflow 安装依赖，在 manager 3.0.3 的 venv 内运行
-`python3 .github/workflows/scripts/prepare_host_dependencies.py`。其可选 `--destination`
-参数用于隔离验证下载，不会改变锁文件。额外五组测试的相同编译命令在工作流中，
-不需要开启 IDF shell。
+在禁用 `setarch -R` 的容器内运行主机检查时，传入 `RODAKOS_HOST_CHECK_SCOPE=container`，并在原生 Linux 宿主机补跑 `RODAKOS_HOST_CHECK_SCOPE=cjson-tsan`。
+全新 checkout 先在 manager 3.0.3 的 venv 内运行 `python3 tools/check_dependency_pins.py` 与 `python3 .github/workflows/scripts/prepare_host_dependencies.py`（其可选 `--destination` 参数用于隔离验证下载，不改写锁文件）。
+补充运行合约校验、板级生成、JPEG 负对照与独立 `apps_trimming` 套件：
+
+```bash
+python3 -I tools/check_aiot_contract.py
+python3 -m unittest discover -s tests/board_generation -p 'test_*.py'
+python3 tests/screen_jpeg_allocator/run_negative.py --output "$HOME/.cache/rodakos-jpeg-negative" --idf-path "$RODAKOS_IDF_PATH"
+cmake -S tests/apps_trimming -B "$HOME/.cache/rodakos-apps-trimming" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+  '-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer' \
+  '-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer'
+cmake --build "$HOME/.cache/rodakos-apps-trimming" -j 6
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 ctest --test-dir "$HOME/.cache/rodakos-apps-trimming" --output-on-failure
+```
 
 ### 2026-10-07 本地验证
 
@@ -160,9 +134,8 @@ ID `11436647432`，86,906 字节；GitHub 报告的归档 SHA-256 为
 
 ## 当前本地验证与发布边界
 
-主应用/Recovery 的独立 ESP-IDF job 已通过上述候选的完整冷构建与开发包校验，具体输入
-门禁、开发包边界及修复记录见 [固件 CI](firmware-ci.md)。
-本页主机依赖校验只覆盖前述六个组件。
+主应用、Recovery、4 MiB 板型、产品和 CI 探针的独立 ESP-IDF job 输入门禁、开发包边界及修复记录见 [固件 CI](firmware-ci.md)。
+本页主机依赖校验覆盖前述 10 个 Registry 组件，以及 `tools/check_dependency_pins.py` 的 22 个单归属托管 pin。
 
 后续候选继续记录本地 host、PowerShell 语法和固件构建/包校验的源码身份与实际结果；
 不再把 PR Actions 展示、required checks 或保护规则配置作为待完成门禁。既有治理提案

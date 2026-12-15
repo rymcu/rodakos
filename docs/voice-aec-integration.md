@@ -15,10 +15,11 @@ physical microphones as follows:
 - physical `MIC2` is `ADC_MIC1P/N`.
 - `MIC3` is the ES8311 speaker loopback and is the AEC reference.
 
-The conversation frontend reads the four-channel stream from `AudioCodecInput`,
-selects the active microphone and retains the loopback reference as `M/R`, then
-passes it to ESP-SR AFE with `AEC_MODE_VOIP_HIGH_PERF` and WebRTC VAD
-(`VAD_MODE_0`). Recorder uses its own input ownership and the default uniform
+The conversation frontend (`rodakos_modules/rodakos_voice/phone_os/voice_audio_frontend.cc`) reads
+the four-channel stream from `AudioCodecInput`
+(`rodakos_modules/rodakos_audio/rodakos_adapters/audio_codec_input.cc`), selects the active
+microphone and retains the loopback reference as `M/R`, then passes it to ESP-SR AFE with
+`AEC_MODE_VOIP_HIGH_PERF` and WebRTC VAD (`VAD_MODE_0`). Recorder uses its own input ownership and the default uniform
 gain profile. Conversation capture uses `InputGainProfile::kAecReference10Db`,
 keeping microphones at 30 dB while requesting 10 dB (9 dB after ES7210
 quantization) for the reference channel at normal levels. During conversation, four
@@ -42,7 +43,8 @@ clock, so in most sessions no frame could reach it.
 
 ## Interruption policy
 
-After actual playback begins, `VoiceBargeInPolicy` ignores the first 400 ms,
+After actual playback starts, `VoiceBargeInPolicy`
+(`rodakos_modules/rodakos_voice/phone_os/voice_barge_in_policy.h`) ignores the first 400 ms,
 while AEC is still adapting to the new reply. It then requires at least 180 ms
 of fresh silence, followed by at least 360 ms of continuous VAD speech. Inside
 the last 360 ms of that speech, frames totalling at least 180 ms must pass both
@@ -56,7 +58,7 @@ energy gates:
   as echo residual. A frame without input power (`input_power = 0`) skips this
   gate.
 
-Short noise, invalid VAD, missing frames and stale queued PCM do not confirm an
+Short noise, invalid VAD, missing frames, and stale queued PCM do not trigger an
 interruption. A VAD silence frame ends the run and clears the energy evidence.
 A speech frame that fails a gate does not end the run, because speech energy
 dips between syllables.
@@ -69,8 +71,8 @@ and `AFE VAD confirmed:` adds `input_power` and the same counters.
 
 These values come from serial tests on one BigSmart at volume 40, with the
 device speaker playing real TTS from a local Rodak. The tests used
-`tools/run_serial_voice_test.py`. Injected speech came from `--barge-in`;
-echo-only sessions came from `--live-mic-playback` with a quiet room. No human
+`tools/run_serial_voice_test.py`. Injected speech came from `--barge-in`.
+Echo-only sessions came from `--live-mic-playback` with a quiet room. No human
 spoke during the tests.
 
 | Signal after AEC+NS | Measured |
@@ -80,7 +82,7 @@ spoke during the tests.
 | Echo only, longest VAD speech run | 480 ms |
 | Echo only, frames passing both gates at −15 dB | at most 1 per run |
 
-| Rule on hardware | Injected interruptions confirmed | Echo-only false interruptions |
+| Rule on hardware | Injected interruptions detected | Echo-only false interruptions |
 | ---------------- | -------------------------------- | ----------------------------- |
 | Every frame passes, −9 dB (first #57 version) | 0 of 5 | 0 of 7 |
 | 180 ms in window, −12 dB | 6 of 9 | not run |
@@ -97,7 +99,7 @@ While the ES8311 loopback carries playback (mean square above 1024, about
 −60 dBFS) and for 1 s after it, `VoiceMicSelector` does not switch between MIC1
 and MIC2. A switch would change the echo path under a converged AEC.
 
-When the policy confirms speech, the service:
+When the policy detects speech, the service:
 
 1. sends `vad` with `state: "start"`, source `esp-sr`, a positive sequence, and
    the current playback epoch when the negotiated strategy permits device VAD.
@@ -161,7 +163,7 @@ audio_clear
 
 The fixture stores input in PSRAM, accepts at most 256 samples per sequential
 upload chunk, and is limited to ten seconds. It replaces only microphone input.
-the electrical reference remains connected. It verifies transport, lifecycle,
+the electrical reference remains connected. It checks transport, lifecycle,
 playback gating, repeated cleanup, and Rodak event correlation. It cannot prove
 real-person wake accuracy, echo attenuation, double-talk performance, or room
 noise rejection.
@@ -216,12 +218,12 @@ cases the server interrupted playback after its ASR recognized the transcript �
 Completed replies were checked against the number of TTS segments sent by Rodak
 and the number of packets received by the device.
 
-At volume 100, trial 3, the device confirmed local VAD at 3.65 s
+At volume 100, trial 3, the device detected local VAD at 3.65 s
 (`frame_age_ms=52`, `pcm_power=206001`, `input_power=182884`). At 3.72 s it
 logged `TTS interrupted`, `vad_sent=yes`, `abort_sent=yes`, `source=esp-sr`.
 Rodak recorded receipt of `playback.abort` with reason `vad_detected` for the same
 session. The harness sent its cleanup stop only after this event. Issue #63 used
-IntelliConnect and reported `vad_sent=suppressed`; both captures show a device
+IntelliConnect and reported `vad_sent=suppressed`. Both captures show a device
 abort. This sweep did not independently record room sound or isolate acoustic echo.
 The board's reported and desired volumes returned to 30 after the last trial.
 
@@ -250,11 +252,11 @@ It resets at session stop and AFE buffer resynchronization.
 
 The 14 physical-microphone trials used the same request as the stock sweep. Rodak's
 completed segment packet totals matched device reception, and the codec reported zero
-write failures. One volume-80 reply lasted only 2.76 s; four other volume-80 replies lasted
+write failures. One volume-80 reply lasted only 2.76 s. Four other volume-80 replies lasted
 39–47 s. At volume 100 the six trials lasted 29–70 s. The separate interruption trials
 injected speech during playback and checked local confirmation, `playback.abort`, VAD end,
-the next playback epoch and natural return to follow-up. An initial fixed 12 s observation
-ended before the next story finished; the table uses the later natural-completion checks.
+the next playback epoch, and natural return to follow-up. An initial fixed 12 s observation
+ended before the next story finished. The table uses the later natural-completion checks.
 Physical double-talk with a human and other rooms remains open.
 
 The board finished on the development-signed production-flavor package with reported and
@@ -268,7 +270,7 @@ audio rejection, PCM continuity across AFE fetch timeouts, and cleanup. The
 hardware gate must additionally demonstrate:
 
 - no false interruption during controlled silent playback.
-- correct microphone/reference gain and no reference clipping.
+- proper microphone/reference gain and no reference clipping.
 - complete speech capture after a barge-in, including the spoken tail.
 - repeated same-session interruptions without a second WebSocket or reset.
 - recovery to local wake monitoring after `session.end`, timeout, or error.

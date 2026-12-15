@@ -8,7 +8,7 @@
 
 录音 worker 在租约回调中完成排他创建、PCM 写入、最终 WAV 头、flush、close 和失败清理；Web 上传保留已有的替换写入语义，并在同一租约内完成接收、写入和清理。租约释放前不能有协作的 FileService 写操作替换文件，因此失败清理不会删除同一 FileService 协作路径上后来创建的同名文件；外部绕过 FileService 的裸文件操作不在保证范围内。录音遇到已有文件或活跃路径时最多尝试原名及 256 个后缀，全部占用则报告错误。
 
-固件的 `FileService` 和 `CameraService` 由 `main.cc` 持有静态实例，必须晚于所有使用它们的 worker 退出。路径租约本身不等待 `FileService::Deinit()`，也不宣称任意服务并发卸载安全。
+固件的 `FileService` 和 `CameraService` 由 `main/main.cc` 持有静态实例，必须晚于所有使用它们的 worker 退出。路径租约本身不等待 `FileService::Deinit()`，也不宣称任意服务并发卸载安全。源码位置现位于 `rodakos_modules/rodakos_storage/`（`FileService`、`WebFileSystemService`）、`rodakos_modules/rodakos_audio/`（`RecordingService`）、`rodakos_modules/rodakos_camera/`（`CameraService`）和 `rodakos_modules/rodakos_jpeg_alloc/`（`JpegEncodeGate`）。在 Architecture V2.1 中，`rodakos_modules/rodakos_apps/apps/app_features.h` 按 Stage A 特性裁剪对应入口：Camera 需要 `camera+audio+storage+jpeg_alloc`，Recorder 需要 `audio+storage`，Settings 的 Web Files 页面需要 `storage`。
 
 ## 录音
 
@@ -20,7 +20,7 @@ Recorder 页面把录音错误和列表错误分开显示：录音或收尾失�
 
 ## 相机与上传
 
-相机抓拍在 `WithIoLock` 短写锁内调用 `WriteNewFile`，只在文件写入、flush、close 成功后发布结果路径；失败会清理本次拥有的文件并保留之前已经成功的照片。它不使用长时 `WithWriteLease`。相机服务析构只排空已经进入 `CapturePhoto` 的调用，不能替代真实设备或存储卸载协调。
+相机抓拍在 `WithIoLock` 短写锁内调用 `WriteNewFile`，只在文件写入、flush、close 成功后发布结果路径；失败会清理本次拥有的文件并保留之前已经成功的照片。它不使用长时 `WithWriteLease`。相机服务析构只排空已经进入 `CapturePhoto` 的调用，不能替代真实设备或存储卸载协调。自 PR #97 起，`CameraService::PreviewTask` 复用 `latest_frame_.rgb565` 并原地执行 180 度旋转，`CameraService::CaptureJpeg` 在持有 `JpegEncodeGate` permit 时复用共享 16 字节对齐 PSRAM JPEG 输出缓冲，降低远程屏幕控制并发抓拍时的 PSRAM 峰值与碎片。
 
 相机页面在启动预览之前挂载 SD 卡。相机流会占用内部 DMA 内存；如果等到第一次拍照才挂载，SDMMC 描述符分配会失败（`no mem for dma descriptors`）。ESP-IDF 6.0.2 的 `sd_host_create_sdmmc_controller()` 在这条失败路径上不释放已经声明的 host 控制器，之后相册、音乐和相机的挂载都会报 `no available sd host controller`，只能重启恢复。预先挂载避开了这条路径；IDF 本身的控制器泄漏尚未修补，其他在内存紧张时首次挂载的入口仍可能触发。
 

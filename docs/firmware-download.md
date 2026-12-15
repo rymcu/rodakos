@@ -1,14 +1,30 @@
 # RodakOS Firmware Build And Flash
 
-This guide covers building RodakOS, flashing it to an ESP32-S3 RYMCU BigSmart, and checking serial logs.
+This guide explains how to build RodakOS for supported boards and products, flash firmware, and check serial logs.
+
+## Supported Targets And Partition Layouts
+
+RodakOS builds two partition layouts under ESP-IDF 6.0.2:
+
+| Target | Class | Chip & Toolchain | Flash Layout | Default Build Directory |
+| --- | --- | --- | --- | --- |
+| `rymcu_bigsmart` | Flagship board (`board.json`) | `esp32s3` (`xtensa-esp32s3-elf-gcc`) | 16 MiB Recovery (`partitions_16m.csv`) | `build/` (or `build/rymcu_bigsmart/` with `-Isolated`) |
+| `rymcu_esp32_devkitc` | Headless board (`board.json`) | `esp32` (`xtensa-esp32-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/` (use `-Isolated` for `build/<board>/`) |
+| `rymcu_esp32c3_devkitm_1` | Headless board (`board.json`) | `esp32c3` (`riscv32-esp-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/` (use `-Isolated` for `build/<board>/`) |
+| `rymcu_esp32s3_devkitc_1` | Headless board (`board.json`) | `esp32s3` (`xtensa-esp32s3-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/` (use `-Isolated` for `build/<board>/`) |
+| `esp32s3_devkitc_psram_node` | Declarative product (`products/*/product.json`) | `esp32s3` (`xtensa-esp32s3-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/esp32s3_devkitc_psram_node/` (always isolated) |
+| `env_display_node` | Declarative hybrid product (`products/*/product.json`) | `esp32s3` (`xtensa-esp32s3-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/env_display_node/` (always isolated) |
+
+Layout comparison:
+
+- **16 MiB Recovery (`partitions_16m.csv`, BigSmart)**: reserves immutable `recovery` (`factory`, `0x20000`, `0x280000`, 2.5 MiB) and isolated `ota_state` (`0x12000`, `0x6000`). It also reserves one `app` slot (`ota_0`, `0x2a0000`, `0xd50000`, 13.3125 MiB). Package and flash this layout with `build_ota_bundle.ps1` and `flash_and_test.ps1`. Do not run root `idf.py flash` or `idf.py app-flash` on this layout.
+- **4 MiB Direct A/B (`partitions_4m_ab.csv`, headless boards and 4 MiB products)**: reserves `nvs` (`0x9000`, `0x6000`), `otadata` (`0xf000`, `0x2000`), and `phy_init` (`0x11000`, `0x1000`). It also reserves symmetric `ota_0` (`0x20000`, `0x1d0000`, 1,900,544 B), `ota_1` (`0x1f0000`, `0x1d0000`, 1,900,544 B), and `coredump` (`0x3c0000`, `0x10000`). Direct A/B OTA uploads `build/<target>/rodakos.bin`.
 
 ## Environment
 
 - Project path: `D:\workspace\rodakos`
-- Target: `esp32s3`
-- Flash: 16MB
-- Default port: `COM3`
-- Current baseline: ESP-IDF 6.0.2 with its recommended Xtensa GCC toolchain
+- Default flagship target: `rymcu_bigsmart` (`esp32s3`, 16 MiB flash, default port `COM3`)
+- Baseline toolchain: ESP-IDF 6.0.2 with its recommended Xtensa and RISC-V GCC toolchains from `tools/tools.json`
 
 Activate the project-local script once per PowerShell session:
 
@@ -18,26 +34,21 @@ Activate the project-local script once per PowerShell session:
 . .\activate_idf.ps1 -List           # show what's installed
 ```
 
-The activator scans `C:\esp\<vX.Y.Z>\esp-idf\`, reads `C:\Espressif\tools\eim_idf.json`, and falls back to `$env:IDF_PATH`. It selects tool versions from the chosen IDF's `tools/tools.json`. After activation, `idf.py` is on PATH and the activator has set `$env:IDF_PATH`. The project scripts (`build_rodakos.ps1`, `flash_and_test.ps1`, etc.) then work directly without the official Microsoft `*PowerShell_profile.ps1`.
+The activator scans `C:\esp\<vX.Y.Z>\esp-idf\`, reads `C:\Espressif\tools\eim_idf.json`, and falls back to `$env:IDF_PATH`. It selects tool versions from the chosen IDF `tools/tools.json`. After activation, `idf.py` is on `PATH` and `$env:IDF_PATH` points to ESP-IDF 6.0.2. The project scripts (`build_rodakos.ps1`, `generate_board_config.ps1`, `build_ota_bundle.ps1`, `flash_and_test.ps1`) then work directly without the official Microsoft `*PowerShell_profile.ps1`.
 
-Verify the environment:
+Check the environment:
 
 ```powershell
 echo $env:IDF_PATH
 idf.py --version
 ```
 
-The project manifest pins the resolved direct component versions and the observed Board Manager
-button/camera drift points. Keep `dependencies.lock` under review as the authoritative complete
-resolved graph. Make dependency upgrades explicitly. A dependency upgrade must not be a side effect
-of board generation.
-The root CMake build also generates the pinned codec volume correction automatically after
-resolution. It validates source provenance and refuses unreviewed dependency drift. Do not patch
-`managed_components/` manually. See [dependency maintenance](dependency-maintenance.md).
-The MQTT event-queue correction uses the same checked build-copy approach, including ESP-IDF
-event-source verification. Unknown source drift fails configuration. Do not bypass the check.
+Owning component manifests (`components/*/idf_component.yml` and `rodakos_modules/*/idf_component.yml`) hold 22 single-owner managed pins enforced by `tools/check_dependency_pins.py`. Keep `dependencies.lock` under review as the authoritative resolved graph. Make dependency upgrades explicitly, never as a side effect of board generation.
+The root CMake build generates checked build-copy overlays for pinned components after dependency resolution. Each generator checks source provenance and rejects unreviewed dependency drift. Do not patch `managed_components/` manually. See [dependency maintenance](dependency-maintenance.md).
 
-## First Build Or Board Regeneration
+## First Build, Multi-Board, And Product Builds
+
+Build the default flagship BigSmart target in `build/`:
 
 ```powershell
 cd D:\workspace\rodakos
@@ -45,21 +56,42 @@ cd D:\workspace\rodakos
 .\build_rodakos.ps1
 ```
 
-The script:
+Build a 4 MiB headless board in an isolated `build/<board>/` directory:
 
-1. Verifies the ESP-IDF 6.0.2 environment and required files.
-2. Clears the main build directory.
-3. Calls `generate_board_config.ps1` for cold bootstrap, path normalization, and reconfiguration.
-4. Verifies the generated component and builds the project.
+```powershell
+.\build_rodakos.ps1 -Board rymcu_esp32_devkitc -Isolated
+.\build_rodakos.ps1 -Board rymcu_esp32c3_devkitm_1 -Isolated
+.\build_rodakos.ps1 -Board rymcu_esp32s3_devkitc_1 -Isolated
+```
 
-Board generation reads `components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart/`. This
-RodakOS-owned component retains the BigSmart YAML, board defaults, setup hooks and PCA9557 driver.
-Board Manager and the runtime adapters remain in use. After the component migration, regenerate
-the gitignored board component before building so its CMake and manifest use the current paths.
-This build entry supports only BigSmart. A new directory for another board does not enable or
-validate that target.
+Build a declarative product in its isolated `build/<product>/` directory:
 
-Manual equivalent:
+```powershell
+.\build_rodakos.ps1 -Product esp32s3_devkitc_psram_node
+.\build_rodakos.ps1 -Product env_display_node
+```
+
+`build_rodakos.ps1` accepts `-Board`, `-Product`, `-Amend`, `-BuildDir`, and `-Isolated`. Passing `-Product`, `-BuildDir`, or `-Isolated` enables isolated mode. Isolated mode writes `build/<target>/sdkconfig` and passes `RODAKOS_DEPENDENCIES_LOCK=build/<target>/dependencies.lock`, so it leaves the tracked root `dependencies.lock` and root `sdkconfig` untouched.
+
+The build script runs five steps:
+
+1. Check the ESP-IDF 6.0.2 environment, target compiler, partition file, and required defaults.
+2. Clear the target build directory.
+3. Run `generate_board_config.ps1` for Board Manager generation, path normalization, and reconfiguration.
+4. Check `components/gen_bmgr_codes/CMakeLists.txt` and `<buildDir>/rodakos_selected_board.cmake`.
+5. Run `idf.py build` for the selected target.
+
+### Board Manager Generation And Protection Diagnostics
+
+`generate_board_config.ps1` accepts `-Board`, `-Product`, `-Amend`, `-ValidateOnly`, `-BuildDir`, and `-Isolated`.
+
+- With `-Product`, the script reads `products/<product>/product.json` and loads its `board`, optional `amend_dir`, and optional `sdkconfig_defaults_user`.
+- With `-Amend <dir>` (or `amend_dir`), the script requires `<dir>/board_amend.yaml` and hashes every file in that directory with SHA-256 (`RODAKOS_AMEND_HASH`, or `none`). It then passes `-a <amendDir>` to `idf.py bmgr`.
+- Before regeneration, a read-only protection diagnostic ("Board Manager guard") checks eight recorded fields across three sources. It checks `rodakos_selected_board.cmake` (`RODAKOS_BOARD`, `RODAKOS_AMEND_HASH`, `RODAKOS_PRODUCT`), `sdkconfig` (`CONFIG_ESP_BOARD_NAME`, `CONFIG_IDF_TARGET`, `CONFIG_PARTITION_TABLE_CUSTOM_FILENAME`), and `components/gen_bmgr_codes/` (`gen_board_info.c` board name and `.rodakos_amend_hash`).
+- If any recorded value differs from the selected target, the script prints `Board Manager guard: <field> recorded '<old>', selected '<new>'`. It then clears the stale generated board directory or build directory before running Board Manager.
+- Run `.\generate_board_config.ps1 -Board <board> -ValidateOnly` (or `-Product <product> -ValidateOnly`) to check board metadata, defaults, and amendment paths without changing files or activating ESP-IDF.
+
+Manual equivalent for BigSmart:
 
 ```powershell
 cd D:\workspace\rodakos
@@ -68,9 +100,11 @@ cd D:\workspace\rodakos
 idf.py build
 ```
 
+For an isolated 4 MiB board or product, pass the same `-B`, `-DSDKCONFIG`, `-DRODAKOS_DEPENDENCIES_LOCK`, and `-DRODAKOS_PRODUCT` flags to `idf.py` that `generate_board_config.ps1` prints and writes to `build/<target>/rodakos_selected_board.cmake`.
+
 ## Daily Build
 
-For ordinary app or service changes:
+For ordinary BigSmart app or service changes after board generation:
 
 ```powershell
 cd D:\workspace\rodakos
@@ -78,10 +112,24 @@ cd D:\workspace\rodakos
 idf.py build
 ```
 
-This builds the main `ota_0` application. It is not a safe first-flash command for the Recovery
-partition layout.
+This builds the main `ota_0` application in `build/`. It is not a safe first-flash command for the 16 MiB Recovery partition layout.
 
-## Recovery And OTA Package
+For incremental rebuilds of an isolated 4 MiB product:
+
+```powershell
+idf.py -B build/env_display_node `
+  -DSDKCONFIG=build/env_display_node/sdkconfig `
+  -DRODAKOS_DEPENDENCIES_LOCK=build/env_display_node/dependencies.lock `
+  -DRODAKOS_PRODUCT=env_display_node build
+```
+
+Flash an isolated 4 MiB Direct A/B target over USB/UART:
+
+```powershell
+idf.py -B build/env_display_node -p COM7 flash monitor
+```
+
+## Recovery And OTA Package (BigSmart 16 MiB)
 
 Activate ESP-IDF 6.0.2, then build both images and create the handoff package with the signing
 arguments below.
@@ -125,8 +173,8 @@ shown above, with a new task number and the compiled version for this test build
 
 The production-off `RODAKOS_HOME_HARDWARE_TEST_POPULATION` CMake option adds isolated test tiles
 until Home has 25 visible apps. It uses the separate `home_hwtest` NVS namespace, so Arrange tests
-do not modify the production `home/layout` value. Test packages are marked in `manifest.json`, and
-`flash_and_test.ps1` refuses them unless the explicit allow switch is present.
+do not change the production `home/layout` value. The packaging script marks test packages in `manifest.json`, and
+`flash_and_test.ps1` refuses them unless you pass `-AllowHomeHardwareTestPopulation`.
 
 ```powershell
 idf.py -DRODAKOS_HOME_HARDWARE_TEST_POPULATION=ON reconfigure
@@ -149,9 +197,9 @@ idf.py build
 .\flash_and_test.ps1 -Port COM3 -NoMonitor
 ```
 
-## Flash And Monitor
+## Flash And Monitor (BigSmart 16 MiB)
 
-Before changing device state, verify whether the installed partition table and immutable Recovery
+Before changing device state, check whether the installed partition table and immutable Recovery
 match the latest package:
 
 ```powershell
@@ -167,10 +215,10 @@ cd D:\workspace\rodakos
 .\flash_and_test.ps1
 ```
 
-The default path is for a device that already has the current Recovery layout. It reads back and
-verifies the installed partition table and immutable Recovery, then writes only the packaged
-`ota_data_initial.bin` at `0xF000` and `rodakos.bin` at `0x2A0000`. Default NVS, the isolated OTA
-journal, Recovery, and coredump are not touched.
+The default path targets a device that already has the current Recovery layout. It reads and
+checks the installed partition table and immutable Recovery, then writes only the packaged
+`ota_data_initial.bin` at `0xF000` and `rodakos.bin` at `0x2A0000`. It does not touch default NVS,
+the isolated OTA journal, Recovery, or coredump.
 
 For the first Recovery-layout migration, explicitly erase and write the complete 16 MiB image:
 
@@ -179,11 +227,11 @@ For the first Recovery-layout migration, explicitly erase and write the complete
 ```
 
 Both paths flash with `--after no-reset`, open one serial connection before releasing reset, and
-validate the Recovery-to-main handoff. The script starts the interactive monitor only after all boot
-health markers and the local OTA confirmation marker are present. A failure or timeout exits
+check the Recovery-to-main handoff. The script starts the interactive monitor only after all boot
+health markers and the local OTA confirmation marker appear. A failure or timeout exits
 nonzero without causing a second reset.
 
-For automated validation without an interactive monitor:
+For automated checks without an interactive monitor:
 
 ```powershell
 .\flash_and_test.ps1 -Port COM3 -NoMonitor
@@ -197,7 +245,7 @@ Choose another port:
 .\flash_and_test.ps1 -Port COM5
 ```
 
-After a verified boot, attach the ESP-IDF monitor without resetting the device:
+After a checked boot, attach the ESP-IDF monitor without resetting the device:
 
 ```powershell
 idf.py -p COM3 monitor --no-reset
@@ -209,9 +257,9 @@ Exit monitor with:
 Ctrl+]
 ```
 
-## Expected Boot Signals
+## Expected Boot Signals (BigSmart)
 
-Healthy boot logs should include messages like:
+Healthy BigSmart boot logs should include messages like:
 
 ```text
 RodakOS: Starting RodakOS with Board Manager HAL
@@ -228,11 +276,11 @@ OtaUpdate: Local boot confirmation complete
 RodakOS: RodakOS started successfully
 ```
 
-`N` depends on which apps are registered in `main/apps/built_in_apps.cc`.
+`N` depends on which apps `rodakos_modules/rodakos_apps/apps/built_in_apps.cc` registers.
 
 ## Firmware Artifacts
 
-After a successful build:
+After a successful BigSmart build in `build/` (or an isolated build in `build/<target>/`):
 
 - `build\bootloader\bootloader.bin`
 - `build\partition_table\partition-table.bin`
@@ -241,10 +289,11 @@ After a successful build:
 
 Historical signed device package `20261001-234748` contains a 6,897,584-byte main image
 (about 6.58 MiB). See [appearance verification](appearance-verification.md). [OTA release
-readiness](ota-release-readiness.md) records the current source, package identities and
-deployment evidence. A later local build has its own size/hash
-and does not replace an earlier device observation. The main `ota_0` partition is 13.3125 MiB.
-The independently built Recovery must fit its 2.5 MiB factory partition.
+readiness](ota-release-readiness.md) records the current source, package identities, and
+deployment evidence. A later local build has its own size and hash
+and does not replace an earlier device observation. The BigSmart `ota_0` partition is 13.3125 MiB,
+and its Recovery image must fit the 2.5 MiB `factory` partition. Each 4 MiB Direct A/B target must
+fit its 1,900,544-byte (`0x1d0000`) `ota_0` and `ota_1` slots.
 
 ## Direct Esptool Flash
 
@@ -258,8 +307,8 @@ python -m esptool --chip esp32s3 -p COM3 -b 460800 `
 ```
 
 On an already migrated device, the equivalent settings-preserving refresh writes only the OTA
-selector and main slot after verifying the installed partition table and Recovery. Prefer
-`flash_and_test.ps1` because it performs those checks and captures the complete first boot.
+selector and main slot after checking the installed partition table and Recovery. Prefer
+`flash_and_test.ps1` because it runs those checks and captures the complete first boot.
 
 ## Resetting Device State
 

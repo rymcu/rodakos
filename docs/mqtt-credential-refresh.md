@@ -2,7 +2,7 @@
 
 025 将同一授权身份下的自动 MQTT 凭据刷新改为完整替换 SDK client。正常路径先撤销旧连接的应用准入，停止并销毁旧 SDK client，再使用当前已持久化凭据建立新 client；设备服务和整机继续运行。
 
-本文说明实现合同和验收方法。025 具名包已通过有效 token 短停、实际认证拒绝后的
+本文说明实现合同和验收方法（核心实现位于 `components/rodakos_cloud/phone_os/unified_mqtt_service.{h,cc}`、`mqtt_credential_refresh_policy.{h,cc}` 与 `device_cloud_config.cc`）。025 具名包已通过有效 token 短停、实际认证拒绝后的
 generation 1→3 替换、65 秒服务中断和后续屏幕观察；精确包、窗口及限制见
 [025 发布证据](ota-release-readiness.md#2026-10-07-mqtt-credential-client-replacement-025)。
 按 2026-10-07 用户决定，后续验收依赖精确候选的本地测试、构建/包核验及对应实机证据，

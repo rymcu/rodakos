@@ -1,6 +1,7 @@
 # Trusted server discovery
 
-The trusted LAN transport starts from the serial-binding baseline `7101282`.
+The trusted LAN transport starts from the serial-binding baseline `7101282` (implemented in
+`components/rodakos_cloud/phone_os/server_trust*.cc` and `device_cloud_*.cc`).
 It keeps one Rodak authority across changing laptop addresses. USB establishes the
 trust anchor. mDNS supplies routing candidates. TLS authenticates every credential
 destination. A MAC address, cleartext server ID, or signed HTTP nonce alone is not
@@ -25,7 +26,7 @@ must observe `server_trust:1` before sending this optional object in its ordinar
 
 The complete frame retains its 2048-byte limit. The certificate is bounded to
 1536 bytes. The other fields and JSON escaping must also fit the complete frame.
-The firmware parses one certificate, verifies its public-key digest, and requires
+The firmware parses one certificate, checks its public-key digest, and requires
 the exact deterministic TLS name. The private key never leaves Rodak.
 
 `bootstrap_url` uses the canonical stable hostname:
@@ -56,7 +57,7 @@ Cached MQTT and voice capabilities are disabled while a USB candidate is pending
 
 For an existing binding, a successful TLS `/auth/token` response and a complete,
 valid secure transport descriptor are required before promotion. Fresh devices may
-complete the existing owner-confirmed pairing flow on the pinned candidate. The
+complete the existing owner-approved pairing flow on the pinned candidate. The
 guarded credential transaction writes its pending barrier, MQTT/voice caches, the
 new authority record, and finally the completed identity. MQTT caches carry a
 server-ID/URL/route key. Mismatched or partially committed caches cannot become usable.
@@ -84,8 +85,8 @@ and storage-fault recovery are separate acceptance gates.
 The live cloud generation changes when USB stages an authority or authenticated
 discovery changes its endpoint or route. Existing voice, OTA, and Appearance snapshots
 must pass the current-generation check before further requests. Network discovery never
-changes the pin. Explicit server-confirmed unbinding clears device credentials while
-retaining the trusted server, allowing a new owner-confirmed pairing there.
+changes the pin. Explicit server-approved unbinding clears device credentials while
+retaining the trusted server, allowing a new owner-approved pairing there.
 
 ## Discovery and transport
 
@@ -95,9 +96,12 @@ query `_rodak._tcp` through the pinned `espressif/mdns` 1.14.0 component.
 The mDNS service starts with the WiFi adapter and stays up for the rest of uptime. Before the
 first connection it sets the STA DHCP hostname and registers the same mDNS host,
 `rodakos-<last three STA MAC bytes>.local`, with instance name `RodakOS`. The responder follows
-STA `GOT_IP`/`LOST_IP`. Discovery queries reuse the same instance. Its task stack and records are
-allocated from PSRAM (`CONFIG_MDNS_TASK_CREATE_FROM_SPIRAM`, `CONFIG_MDNS_MEMORY_ALLOC_SPIRAM`),
-so keeping it resident does not take about 5 KB of internal RAM needed by WebRTC/TLS. A failed
+STA `GOT_IP`/`LOST_IP`. Discovery queries reuse the same instance. On PSRAM boards such as
+BigSmart, its task stack and records allocate from PSRAM
+(`CONFIG_MDNS_TASK_CREATE_FROM_SPIRAM`, `CONFIG_MDNS_MEMORY_ALLOC_SPIRAM`), so keeping it
+resident does not take about 5 KB of internal RAM needed by WebRTC/TLS. On 4 MiB headless boards
+without PSRAM, `sdkconfig.defaults.headless` allocates them from internal RAM
+(`CONFIG_MDNS_TASK_CREATE_FROM_INTERNAL=y`, `CONFIG_MDNS_MEMORY_ALLOC_INTERNAL=y`). A failed
 mDNS start only logs a warning. WiFi and the stored route continue to work. The device hostname
 is not part of server trust and does not authenticate anything.
 The query has a 1500 ms timeout and at most
@@ -123,8 +127,8 @@ stale requests and commits. Unconfirmed pairing is not moved by discovery.
 
 | Channel | Pinned transport requirements |
 | --- | --- |
-| Bootstrap, token, pairing and unbind | HTTPS, installed certificate, fixed expected TLS name. Redirects disabled |
-| MQTT | `unifiedMqtt.transport: "mqtts"`, broker host equal to `tls_name`, validated port. Same TLS trust anchor/name |
+| Bootstrap, token, pairing and unbind | HTTPS, installed certificate, constant expected TLS name. Redirects disabled |
+| MQTT | `unifiedMqtt.transport: "mqtts"`, broker host equal to `tls_name`, checked port. Same TLS trust anchor/name |
 | Voice | WSS on the HTTPS origin. Same certificate/name before the Bearer handshake |
 | OTA API, ticket, manifest, artifact and result | HTTPS on the current logical origin. No cross-origin artifact or Bearer forwarding |
 | Appearance API and artifact | HTTPS on the current logical origin. Existing publisher trust remains a separate gate |
@@ -139,7 +143,7 @@ including client recreation and reboot. Stored capability URLs and origin checks
 remain logical URLs. Only the connection URI contains the numeric address. HTTP
 requests replace their single `Host` header with the logical hostname and port.
 The current ESP WebSocket transport generates its wire `Host` from the numeric
-connection URI. Fixed TLS SNI/name and the pin still authenticate Rodak, but this
+connection URI. Constant TLS SNI/name and the pin still authenticate Rodak, but this
 does not support arbitrary virtual-host routing. Its non-scoped IPv6 wire Host is
 also a compatibility boundary. No second `Host` header is appended. This boundary
 is accepted only for the private Rodak service and is not general WSS authority
@@ -176,7 +180,8 @@ The network migration never rewrites or grants publisher trust.
 ## Validation
 
 `tests/server_trust` compiles the production trust codec, HTTP TLS configuration,
-DNS-SD filtering and `DeviceCloudConfigService`. Its 54 Debug and ASan/UBSan tests
+DNS-SD filtering and `DeviceCloudConfigService`. Its 57 Debug and ASan/UBSan tests
+(54 in `server_trust_test.cc` plus 3 in `device_cloud_json_test.cc`)
 with leak detection cover public-key digest mismatch, URL confusion, downgrade,
 TLS-open failure before secret writes, successful existing-binding promotion,
 credential rejection without pairing, malicious MQTT descriptors, spoofed discovery
@@ -184,8 +189,8 @@ followed by a valid candidate, candidate exhaustion, reboot/repeat USB refresh,
 authority/identity and transaction-barrier read faults, write failure, missing-record
 downgrade rejection, same-port address failover, route persistence/reboot, v1/v2
 records, compact shared-trust migration with bounded writes, conflicting pins and
-ambiguous fields, fixed Host/SNI with numeric dialing, bounded address filtering and USB
-refresh serialization. The MQTT targets additionally verify numeric route client
+ambiguous fields, constant Host/SNI with numeric dialing, bounded address filtering and USB
+refresh serialization. The MQTT targets additionally check numeric route client
 recreation and restart isolation outside the pinned GOT_IP exception. Voice-identity integration remains
 green with the route source linked. The production WiFi adapter has 22 Debug and
 ASan/UBSan/leak host cases covering retry/cancellation/deadline and stale events.
@@ -196,20 +201,22 @@ real TLS handshake or prove physical flash power-loss behavior.
 codec with the reviewed ESP-IDF NVS Storage/Page/PageManager implementation and
 official CRC source. Its six Debug and ASan/UBSan/leak cases use synthetic six-page
 NOR storage and the public test certificate, never a device partition or secret.
-They reproduce an old-format write failing despite aggregate free space, verify
-the previous authority and unrelated sentry remain intact, then write the compact
+They reproduce an old-format write failing despite aggregate free space, check
+that the previous authority and unrelated sentry remain intact, then write the compact
 record successfully on the identical layout. Thirty pending/active cycles exercise
 60 updates, readback/reload and actual SDK garbage collection. SDK source drift is
 rejected before building. These tests establish the storage regression and repair.
 They do not retrospectively identify 007's unlogged hardware error or establish
 physical power-cut behavior.
 
-The numeric-route, redirect and continued WiFi-recovery changes are host-verified.
+The numeric-route, redirect and continued WiFi-recovery changes are host-checked.
 Compact-v3 package 009 additionally passed the bounded trusted USB/port/telemetry
 hardware gate, a separate 45-second known-hotspot recovery and a two-address
 same-port failure/success gate below. Wider candidate/AP/network failures remain open.
-The dated 006 evidence below predates these changes. Additional 006
-cross-network, MQTTS-negative and WSS observations are tracked in Rodak's
+The dated 006 evidence below predates these changes. On `main` (PR #96),
+`kProvisioningTaskStackBytes` was later raised from 6144 to 8192 bytes for multi-board
+Xtensa/RISC-V headroom (`components/rodakos_cloud/phone_os/serial_provisioning_service.cc`).
+Additional 006 cross-network, MQTTS-negative and WSS observations are tracked in Rodak's
 [network verification record](https://github.com/rymcu/rodak/blob/master/docs/trusted-network-verification.md).
 
 ```powershell
@@ -241,15 +248,15 @@ It does not assert that the package has been flashed or network-tested.
 
 | Artifact | Identity |
 | --- | --- |
-| Main image | 7,080,096 bytes; SHA-256 `22fa8544be031a2c39a574f2d97b1af644cc3e2e17dc5e71c11651571538de2c` |
-| Merged image | 16,777,216 bytes; SHA-256 `38179b2d7b6309d3768d333716616f4f4fe289e8b57c66046978b092f0694068` |
+| Main image | 7,080,096 bytes, SHA-256 `22fa8544be031a2c39a574f2d97b1af644cc3e2e17dc5e71c11651571538de2c` |
+| Merged image | 16,777,216 bytes, SHA-256 `38179b2d7b6309d3768d333716616f4f4fe289e8b57c66046978b092f0694068` |
 | Immutable Recovery | SHA-256 `ffa412ebe30c714c691bba73c8ab6e4efcaaab14fce5229f595707a8a08f75fd` |
-| Version / signing task | `0.1.2-dev.1` / `trusted-server-lan-001`; development RSA-2048/SHA-256 signature |
-| Flavor | Production app set; Home test population and release fault injection disabled |
+| Version / signing task | `0.1.2-dev.1` / `trusted-server-lan-001`, development RSA-2048/SHA-256 signature |
+| Flavor | Production app set, Home test population and release fault injection disabled |
 | `sdkconfig` | SHA-256 `d241f837ae97109b3b7cd10d8c74e9d81a59c4e176bd7a77df3362fda6ba41fc` |
 | `dependencies.lock` | SHA-256 `62261e93cf1d9df629c38af9ce54eae6a1b34e1318a1c8455d098059027f19b9` |
 
-The bundle verifies the main image against `ota_0` (49% free) and the immutable
+The bundle checks the main image against `ota_0` (49% free) and the immutable
 Recovery against its factory partition (87% free). The generic root-build warning
 that the main image exceeds the Recovery partition is not a valid flash target.
 Use only the supported signed-bundle preservation workflow.
@@ -272,7 +279,7 @@ The repeated serial failure resolves to FreeRTOS's stack-overflow hook. Its fina
 NVS frame already has a corrupted stack pointer and is not a reliable faulting call.
 
 Inspection found `app_main` polling `AppearanceService::OnNetworkReady` every five
-seconds once MQTT is connected. Before the fix, its persistent main frame was 720
+seconds once MQTT is connected. Before the repair, its persistent main frame was 720
 bytes, the stack-local cloud snapshot added an 816-byte frame, and the measured
 `Load`/authority decode/X.509/EC public-key-import chain was at least 2160 bytes before
 additional allocator/lock frames. This already exceeded the configured 3584-byte
@@ -302,8 +309,8 @@ the production app set, and disabled Home/fault-injection test modes.
 
 The new `sdkconfig` SHA-256 is
 `767b0e9a2a238a7e0557937c4b44ddaa940bcb5c1cab4775af37950b27f17077`.
-The dependency-lock hash is unchanged. Generated `sdkconfig.h` confirms the main stack
-constant and its compatibility alias both resolve to 8192. Disassembly confirms
+The dependency-lock hash is unchanged. Generated `sdkconfig.h` establishes that the main stack
+constant and its compatibility alias both resolve to 8192. Disassembly establishes that
 `OnNetworkReady` now reserves 48 bytes rather than 816. The 19 trust-service tests
 remain green under ASan/UBSan with leak detection. They do not establish the ESP task
 stack margin. Its hardware attempt below did not pass network acceptance.
@@ -384,7 +391,7 @@ itself repair an SDK path that proceeds after a failed DMA allocation.
 
 Package `20261007-004529`, signing task `trusted-server-serial-budget-004`, contains
 main's 8192-byte stack, serial provisioning's 6144-byte stack, no early reservation,
-and the MQTT lifecycle/admission fixes. It does not yet contain the separate codec
+and the MQTT lifecycle/admission repairs. It does not yet contain the separate codec
 DMA failure-handling repair. The three MQTT host targets passed again after removal,
 and ESP-IDF 6.0.2 incremental build and preserved-Recovery bundle verification passed.
 
@@ -418,7 +425,7 @@ Package `20261007-005456`, signing task `trusted-server-dma-budget-005`, combine
 actual ESP-IDF compile commands include both generated `esp_codec_dev.c` and
 `platform/audio_codec_data_i2s.c`. Its first compile rejected the obsolete
 `SOC_I2S_NUM` macro. The final overlay uses IDF 6's `I2S_LL_GET(INST_NUM)` and the host
-fake was corrected to expose that same interface. The final low-concurrency build
+fake was updated to expose that same interface. The final low-concurrency build
 and signed preserved-Recovery bundle verification passed.
 
 The main image is 7,080,224 bytes, SHA-256
@@ -564,10 +571,10 @@ compile commands include the generated WebSocket client and route source.
 
 | Artifact | Identity |
 | --- | --- |
-| Main image | 7,093,088 bytes; SHA-256 `8e0beefcc725dc7b9651e27f1cf82ec0b4b38011ff18724c05c4f175e7cf704c` |
+| Main image | 7,093,088 bytes, SHA-256 `8e0beefcc725dc7b9651e27f1cf82ec0b4b38011ff18724c05c4f175e7cf704c` |
 | Merged image | SHA-256 `d077e6e2bebed5ed9e8c3befdb93b84a19e9394de7aff4ce269299b7697bb80e` |
-| Retained ELF | `build/logs/trusted-network-route-seventh.elf`; SHA-256 `bb1f7c91abc82f0af0bb736ee5e0333ea9089f8af89050e57585b8b6be44c699` |
-| Immutable Recovery | Reused from `20260930-231358`; SHA-256 `ffa412ebe30c714c691bba73c8ab6e4efcaaab14fce5229f595707a8a08f75fd` |
+| Retained ELF | `build/logs/trusted-network-route-seventh.elf`, SHA-256 `bb1f7c91abc82f0af0bb736ee5e0333ea9089f8af89050e57585b8b6be44c699` |
+| Immutable Recovery | Reused from `20260930-231358`, SHA-256 `ffa412ebe30c714c691bba73c8ab6e4efcaaab14fce5229f595707a8a08f75fd` |
 
 Version remains `0.1.2-dev.1`, with development signing and the production app
 flavor. Home population and release fault injection are disabled. `sdkconfig`
@@ -588,7 +595,7 @@ with a v2-capable package preserving NVS. Do not use 006 as a network rollback.
 007 passed preserved-NVS Recovery/Home boot, but its first trusted USB refresh
 returned `nvs_state_uncertain`. It did not pass network acceptance. The failure
 branch is after successful authority encoding/roundtrip validation, during NVS
-pin/authority persistence. A protected read-only snapshot showed an intact v2
+pin/authority persistence. A protected read-only snapshot held an intact v2
 active authority with an empty route, so v1-to-v2 migration had already succeeded.
 The existing device ID and server token version 4 remained unchanged.
 
@@ -649,9 +656,9 @@ source commit. Full metadata is retained in `build/logs/trusted-network-compact-
 
 | Artifact | Identity |
 | --- | --- |
-| Main image | 7,095,392 bytes; SHA-256 `54454d01c01bd9682572b78b0f37d65eff6a7cae34ca42bd24fb281b655a1b38` |
+| Main image | 7,095,392 bytes, SHA-256 `54454d01c01bd9682572b78b0f37d65eff6a7cae34ca42bd24fb281b655a1b38` |
 | Merged image | SHA-256 `1a5f0d2c0cb078db375ca787ad408d952488f2f9fa5e02f7e742943b60b2b101` |
-| Retained ELF | `build/logs/trusted-network-compact-ninth.elf`; SHA-256 `7dee4ca8add14bfd7173ea15b341c5e16b377c193a11c29a0a73fd57069536e6` |
+| Retained ELF | `build/logs/trusted-network-compact-ninth.elf`, SHA-256 `7dee4ca8add14bfd7173ea15b341c5e16b377c193a11c29a0a73fd57069536e6` |
 
 SDK configuration, dependencies, immutable Recovery and development signing are
 unchanged. The production flavor disables Home population and fault injection.
@@ -678,7 +685,7 @@ MQTT worker 2812 and SDK MQTT 3132 bytes. These are bounded observations on the
 identified image, not a universal allocation margin or an eight-hour soak.
 
 Evidence is Rodak's `.codex-temp/trusted-network-ninth-hardware.log` and
-`.codex-temp/trusted-network-hardware-serial-1791311628082.log`. This run validates
+`.codex-temp/trusted-network-hardware-serial-1791311628082.log`. This run checks
 the compact authority's normal USB/refresh/restart path. It does not identify
 007's unlogged NVS failure or establish flash-error/power-cut recovery. The separate
 AP-loss, WSS and same-port two-address results follow as separate runs.
@@ -752,15 +759,15 @@ OTA/Appearance transfers still require their own evidence.
 ### MQTT client replacement and voice internal memory
 
 After a WiFi switch, the authenticated route migration replaces the MQTT client. On firmware
-`0.1.2-dev.1` before the fix, one switch from the hotspot back to the router (generation 1 → 3)
+`0.1.2-dev.1` before the repair, one switch from the hotspot back to the router (generation 1 → 3)
 changed the largest free internal block from 11,264 B to 5,888 B. It stayed at that size: the
-last voice wake before the fix, about 5.3 hours later, logged `internal_largest=5888`, failed
-`Error create websocket task` (`required_internal_stack=6144`) and showed "Device memory low".
+last voice wake before the repair, about 5.3 hours later, logged `internal_largest=5888`, failed
+`Error create websocket task` (`required_internal_stack=6144`) and reported "Device memory low".
 The heap map placed the replacement 6 KiB task stack inside the former 11.7 KiB free region and
 left the retired span split. `docs/dependency-maintenance.md` describes the cause and the
 `esp_mqtt` task-storage overlay.
 
-Hardware check of the fix (main app SHA-256
+Hardware check of the repair (main app SHA-256
 `c90f7b283324a10636d57f8a9c2a5bb524a854df116f171ee16ad93cd17ad8e6`, NVS kept): after reset
 and 150 s idle, six switches between the hotspot and the router each replaced the client
 (generations 1 → 13). After each switch, a heap map and a silent voice wake were taken:
@@ -775,7 +782,7 @@ No panic, `Device memory low`, task-creation or stack-size errors occurred. Seri
 `.codex-temp/gain-host/wifi-cycle-fixed.log`. This covers six replacements in about 13
 minutes.
 
-Six-hour soak on the committed fix (`ee656d4`, main app SHA-256
+Six-hour soak on the committed repair (`ee656d4`, main app SHA-256
 `2f6b3d64d3317d3c6b6d6e32dcd7cf46f242f05d12080a9ede3ba1b5adc2f909`, NVS kept): 75 rounds, each one
 spoken session that waits for the TTS reply plus two silent wakes, with a switch between the hotspot
 and the router every three rounds.
@@ -783,10 +790,10 @@ and the router every three rounds.
 | Result | Count |
 |---|---|
 | WiFi switches that replaced the MQTT client | 27 / 27 |
-| Wakes that reached WebSocket start | 184; largest internal block 8,192 B at every start |
+| Wakes that reached WebSocket start | 184 (largest internal block 8,192 B at every start) |
 | Spoken sessions with a TTS reply | 61 (34–389 packets) |
 | Wakes that failed in the 3 s credential preparation on the hotspot | 36 |
-| Session with no audio after `output.start` (round 74) | 1; blocked 5 later wakes |
+| Session with no audio after `output.start` (round 74) | 1 (blocked 5 later wakes) |
 
 Outside the stuck session, heap maps gave a largest internal block of 8,192 B, except one 4,608 B
 sample taken while a session was still releasing memory. Free internal memory stayed between about
@@ -801,7 +808,7 @@ background token renewal in `docs/voice-assistant.md` addresses this.
 In round 74 Rodak sent `output.start` and then sent no audio and no `output.stop`. The WebSocket
 stayed open for 17 min 45 s, and the device stayed in the session. While a session is active, the
 session itself holds internal RAM, so the largest block was 2,176 B during this time. Every one of
-the 184 sessions showed 2,048–2,432 B while active. The next WiFi switch broke the WebSocket. The
+the 184 sessions measured 2,048–2,432 B while active. The next WiFi switch broke the WebSocket. The
 session then closed normally, and memory returned to 24,983 B free with an 8,192 B largest block. The
 device had no timeout for a session that stops receiving audio after `output.start`. The reply-stall
 watchdog in `docs/voice-assistant.md` now ends such a session after 20 s.

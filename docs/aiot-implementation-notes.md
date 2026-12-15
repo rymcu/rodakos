@@ -4,13 +4,36 @@
 > [Rodak AIoT v1](rodak-aiot-contract-v1.md). It does not add wire requirements. A server
 > implementer can skip it. Firmware maintainers keep it in sync with the code.
 
+## Cloud component layout and leaf trimming
+
+`components/rodakos_cloud/CMakeLists.txt` always builds the core cloud protocol: MQTT parsing,
+routing, `MqttCommandLedger`, authority state, `MqttStreamHandler` common checks and leases,
+volume and light effect codecs, and `UserAppRuntime`
+(`components/rodakos_cloud/phone_os/user_app_runtime.{h,cc}`) for declarative `UserAppDescriptor`
+products.
+
+Feature-derived leaves in `rodakos_cloud` compile only when full BigSmart wiring or the owning
+Stage A feature is active (`RODAKOS_FEATURES_CSV`, gated by
+`tests/mqtt_cloud_integration/test_cloud_leaf_selection.py`):
+
+- `inbox_model.cc`, `inbox_service.cc`, `wake_on_lan_packet.cc`, and `wake_on_lan_service.cc`
+  compile for full BigSmart wiring or `apps`.
+- `voice_assistant_transport.cc` compiles for full BigSmart wiring or `voice`.
+- `mqtt_stream_peer_commands.cc` (`RODAKOS_CLOUD_STREAM_PEERS=1`) compiles for full BigSmart wiring
+  or `rtc`. Without it, `mqtt_stream_handler.cc` runs scope, ledger, and replay checks and returns
+  `camera_stream_unavailable` or `display_stream_unavailable`.
+
+Device outputs (`AudioOutputService` in `rodakos_modules/rodakos_audio`, `LightService` in
+`components/rodakos_core`, and `VoiceIdentity` in `rodakos_modules/rodakos_voice`) connect through
+injected bindings so `rodakos_cloud` never includes UI or media headers.
+
 ## Volume configuration and evidence
 
 Desired shadow accepts `volume` inside either root `desired` or `state.desired`
 and clamps it to 0–100. `AudioOutputService` reports its accepted runtime
 configuration. `AudioService` and playback/UI read this shared output configuration. If an
 already open codec returns an API error when setting volume, the previous shared configuration
-is retained. Ordinary MQTT shadow reports show that retained configuration.
+remains in place. Ordinary MQTT shadow reports carry that retained configuration.
 With the codec closed, setting volume accepts configuration without opening it.
 The next playback open applies that configuration. If the initial volume API call
 fails, the open attempt is closed and its format state is cleared for retry.
@@ -72,7 +95,7 @@ shadow. The highest accepted request is retained independently of the active ide
 expiry does not lower the watermark or allow an old request to reactivate. Same-revision content
 conflicts are rejected. A bounded schema-1 NVS record holds the complete persistent/active/accepted
 snapshot, and uncertain writes or failed runtime recovery stop identity-driven wake listening.
-`pending`, `pending_clock` and `recovery_failed` do not claim an active confirmed identity. State
+`pending`, `pending_clock` and `recovery_failed` do not claim `activeConfirmed=true`. State
 changes are reported proactively. Acoustic recognition and physical NVS power-loss acceptance remain
 separate. See [identity persistence and recovery](voice-identity-wake-word.md).
 
@@ -93,12 +116,16 @@ do not extend the volume/light or MCP gate, and do not prove real WebRTC or hard
 
 ### Current test scope
 
-Snapshot as of the 2026-11-20 split; re-check before you quote it:
+Snapshot as of the 2026-11-20 split. Re-check before you quote it:
 
 - `tests/mqtt_volume_service/mqtt_command_service_test.cc` and the command CLI: 55 command cases
   plus 31 effect cases. Debug and ASan/UBSan/leak runs pass.
 - Input-controller validation uses production code and real host LVGL in `tests/remote_input`.
-- No serial, flash, device NVS or physical hardware run was performed for this slice.
+- Additional Architecture V2/V2.1 host suites cover trimmed peerless stream replies
+  (`tests/mqtt_volume_service/mqtt_stream_trimmed_test.cc`), `rodakos_cloud` leaf selection
+  (`tests/mqtt_cloud_integration/test_cloud_leaf_selection.py`), and `UserAppRuntime` command/shadow
+  bridging (`tests/user_app_actor/`).
+- No serial, flash, device NVS or physical hardware run occurred for this slice.
 
 Use the frozen-input runner and [build evidence](ota-release-readiness.md) for the exact source
 identity of a release.
