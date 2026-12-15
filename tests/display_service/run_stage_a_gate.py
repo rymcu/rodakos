@@ -872,8 +872,9 @@ def run_mutation_controls(work, idf_path, results):
         text = (ROOT / "rodakos_modules" / module / "CMakeLists.txt").read_text(encoding="utf-8")
         check(text.count(PSRAM_CONDITION) == 1, f"{module} esp_psram condition drifted")
         (mutated_modules / module).mkdir(parents=True)
+        # ESP-IDF's early-expansion script leaves CMP0012 unset, so if(TRUE) would read a variable.
         (mutated_modules / module / "CMakeLists.txt").write_text(
-            text.replace(PSRAM_CONDITION, "if(TRUE)"), encoding="utf-8")
+            text.replace(PSRAM_CONDITION, "if(1)"), encoding="utf-8")
     expect_failure(lambda: run_psram_edges(work, idf_path, [], mutated_modules, "idf-psram-mutated", idf_runs),
                    "on esp32c3 REQUIRES", "unconditional esp_psram mutation")
     results.append({"case": "psram-unconditional-mutation-detected"})
