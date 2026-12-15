@@ -135,7 +135,33 @@ HYBRID_CI_PRODUCTS = (
 )
 HEADLESS_CI_PRODUCTS = (
     ("esp32s3_devkitc_psram_node", "rymcu_esp32s3_devkitc_1", "esp32s3"),
+    ("esp32_oled_button_node", "rymcu_esp32_devkitc", "esp32"),
 )
+HEADLESS_PRODUCT_AUDITS = {
+    "esp32s3_devkitc_psram_node": {
+        "amend_dir": None,
+        "config_on": {
+            "CONFIG_SPIRAM": "y",
+            "CONFIG_SPIRAM_MODE_OCT": "y",
+            "CONFIG_ESP_BOARD_NAME": '"rymcu_esp32s3_devkitc_1"',
+            "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME": '"partitions_4m_ab.csv"',
+        },
+        "config_off": (),
+        "generated_bindings": (),
+    },
+    "esp32_oled_button_node": {
+        "amend_dir": "products/esp32_oled_button_node/amend",
+        "config_on": {
+            "CONFIG_ESP_BOARD_NAME": '"rymcu_esp32_devkitc"',
+            "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME": '"partitions_4m_ab.csv"',
+        },
+        "config_off": ("CONFIG_SPIRAM", "CONFIG_RODAKOS_IOT_DRIVER_RELAY"),
+        "generated_bindings": (
+            ("gen_board_device_custom.h", ("dev_custom_oled_display_config_t",)),
+            ("gen_board_device_config.c", ("esp_bmgr_oled_display_cfg", "esp_bmgr_user_button_cfg")),
+        ),
+    },
+}
 HYBRID_ENV_DISPLAY_REQUIRED_COMPONENTS = (
     "rodakos_core",
     "rodakos_cloud",
@@ -993,6 +1019,9 @@ def inspect_headless_build(build_dir, board_name, expected_chip, idf, output):
     require(partition.is_file() and image.is_file(), f"Headless binary missing for {board_name}")
     run(sys.executable, idf / "components/partition_table/check_sizes.py", "partition",
         "--type", "app", "--subtype", "ota_0", partition, image)
+    image_size = image.stat().st_size
+    require(image_size <= PARTITION_4M_OTA0_MAX_BYTES,
+            f"Headless image {board_name} exceeds 4 MiB ota_0 slot: {image_size} > {PARTITION_4M_OTA0_MAX_BYTES}")
     require(HOME_MARKER not in image.read_bytes() and FAULT_MARKER not in image.read_bytes(),
             f"Test marker entered headless normal flavor for {board_name}")
     output.mkdir(parents=True, exist_ok=True)
@@ -1001,9 +1030,41 @@ def inspect_headless_build(build_dir, board_name, expected_chip, idf, output):
         "board": board_name,
         "target": expected_chip,
         "buildComponentCount": len(project["build_components"]),
-        "bytes": image.stat().st_size,
+        "bytes": image_size,
+        "ota0MaxBytes": PARTITION_4M_OTA0_MAX_BYTES,
         "sha256": digest(image),
     }
+
+
+def verify_generated_product_bindings(product_name, bindings, output):
+    if not bindings:
+        return []
+    gen_dir = ROOT / "components/gen_bmgr_codes"
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    verified = []
+    for filename, tokens in bindings:
+        path = gen_dir / filename
+        require(path.is_file(),
+                f"Product {product_name} missing generated Board Manager file: {filename}")
+        text = path.read_text(encoding="utf-8")
+        missing = [token for token in tokens if token not in text]
+        require(not missing,
+                f"Product {product_name} generated {filename} missing expected bindings: {missing}")
+        verified.append(filename)
+        if filename.endswith(".h"):
+            shutil.copy2(path, output / f"{product_name}-{path.stem}.txt")
+    return verified
+
+
+def audit_headless_product_sdkconfig(product_name, sdkconfig_path, spec):
+    config = parse_sdkconfig(Path(sdkconfig_path).read_text(encoding="utf-8"))
+    for key, expected in spec.get("config_on", {}).items():
+        require(config.get(key) == expected,
+                f"Headless product {product_name} expected {key}={expected}, got {config.get(key)!r}")
+    for key in spec.get("config_off", ()):
+        require(config.get(key) != "y",
+                f"Headless product {product_name} unexpectedly enabled {key}=y")
 
 
 def inspect_hybrid_product_build(build_dir, product_name, board_name, expected_chip, idf, output):
@@ -1617,12 +1678,17 @@ def build_stages(stage_at, state, output, serialization, rsa, YAML):
 
         for product_name, board_name, chip in HEADLESS_CI_PRODUCTS:
             product_build = ROOT / "build" / product_name
+            audit_spec = HEADLESS_PRODUCT_AUDITS[product_name]
+            expected_amend = audit_spec["amend_dir"]
             with stage_at(f"headless product {product_name}: Board Manager"):
                 product_meta = json.loads((ROOT / "products" / product_name / "product.json").read_text(
                     encoding="utf-8"))
-                require(product_meta.get("board") == board_name and "amend_dir" not in product_meta,
-                        f"Headless product {product_name} no longer targets {board_name} without an amendment")
-                amend = generate_board(board_name, chip)
+                actual_amend = product_meta.get("amend_dir") or None
+                require(product_meta.get("board") == board_name and actual_amend == expected_amend,
+                        f"Headless product {product_name} drifted from board={board_name} amend={expected_amend!r}")
+                amend = generate_board(board_name, chip, expected_amend)
+                verified_bindings = verify_generated_product_bindings(
+                    product_name, audit_spec["generated_bindings"], output)
             with stage_at(f"headless product {product_name}: build", product_build):
                 product_build.mkdir(parents=True, exist_ok=True)
                 iso_lock = (product_build / "dependencies.lock").as_posix()
@@ -1647,13 +1713,15 @@ def build_stages(stage_at, state, output, serialization, rsa, YAML):
                         f"Headless product build {product_name} mutated tracked root dependencies.lock")
             with stage_at(f"headless product {product_name}: audit", product_build):
                 evidence = inspect_headless_build(product_build, product_name, chip, idf, output)
-                config = parse_sdkconfig((product_build / "sdkconfig").read_text(encoding="utf-8"))
-                require(config.get("CONFIG_SPIRAM") == "y" and config.get("CONFIG_SPIRAM_MODE_OCT") == "y"
-                        and config.get("CONFIG_ESP_BOARD_NAME") == f'"{board_name}"'
-                        and config.get("CONFIG_PARTITION_TABLE_CUSTOM_FILENAME") == '"partitions_4m_ab.csv"',
-                        f"Headless product {product_name} lost its Octal PSRAM 4 MiB A/B configuration")
+                audit_headless_product_sdkconfig(product_name, product_build / "sdkconfig", audit_spec)
                 shutil.copy2(product_build / "sdkconfig", output / f"{product_name}-sdkconfig.txt")
-                headless_evidence[product_name] = {**evidence, "product": product_name, "board": board_name}
+                headless_evidence[product_name] = {
+                    **evidence,
+                    "product": product_name,
+                    "board": board_name,
+                    "amendHash": amend,
+                    "verifiedBindings": verified_bindings,
+                }
 
         hybrid_evidence = {}
         trim_evidence, trim_facts = {}, {}
