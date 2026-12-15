@@ -50,6 +50,22 @@ REVIEWED_OVERLAY_PINS = {
 }
 
 
+# Every Registry package the build resolves, direct or transitive, as dependencies.lock records it. A
+# manifest that gives one of these names, or a local name the component manager would put in its place, a
+# path, override_path, or git source swaps the reviewed package for unreviewed code, so the inventory holds
+# with or without a lock file; a lock that resolves any other package from the Registry needs review here.
+MANAGED_REGISTRY_IDENTITIES = frozenset({
+    "78/esp-opus", "78/esp-opus-encoder", "chmorgan/esp-libhelix-mp3", "espressif/button", "espressif/cjson",
+    "espressif/dl_fft", "espressif/esp-dsp", "espressif/esp-sr", "espressif/esp_cam_sensor",
+    "espressif/esp_codec_dev", "espressif/esp_io_expander", "espressif/esp_lcd_touch",
+    "espressif/esp_lcd_touch_gt911", "espressif/esp_libsrtp", "espressif/esp_lvgl_port", "espressif/esp_new_jpeg",
+    "espressif/esp_sccb_intf", "espressif/esp_tinyusb", "espressif/esp_video", "espressif/esp_websocket_client",
+    "espressif/led_strip", "espressif/mdns", "espressif/mqtt", "espressif/tinyusb", "espressif/usb",
+    "espressif/usb_host_uvc", "lvgl/lvgl",
+})
+SOURCE_KINDS = {"override:": "local override", "path:": "local path source", "git:": "git source"}
+
+
 def canonical_registry_name(dep_name: str, version: str = "") -> str:
     """The name the component manager resolves a dependency under.
 
@@ -83,6 +99,10 @@ def is_non_registry(version: str) -> bool:
     return version.startswith(NON_REGISTRY_PREFIXES)
 
 
+def source_kind(version: str) -> str:
+    return next(kind for prefix, kind in SOURCE_KINDS.items() if version.startswith(prefix))
+
+
 def local_root_key(dep_name: str) -> str:
     """The key VersionSolver records a root LocalSource under: its build_name (`/` becomes `__`)."""
     return dep_name.replace("/", "__").lower()
@@ -113,6 +133,44 @@ def parse_lock_versions(lock_path: Path) -> dict[str, str]:
         elif current is not None and line.startswith("    version:"):
             versions[current] = line.split(":", 1)[1].strip().strip("\"'")
     return versions
+
+
+def parse_lock_source_types(lock_path: Path) -> dict[str, str]:
+    """Map each top-level lock entry to its source.type, failing closed on entries without exactly one."""
+    text = lock_path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+    match = re.search(r"(?ms)^dependencies:\n(.*?)(?=^\S)", text)
+    if match is None:
+        raise ValueError(f"Missing dependencies map in {lock_path}")
+    types: dict[str, list[str]] = {}
+    current: str | None = None
+    in_source = False
+    for line in match.group(1).splitlines():
+        if re.match(r"^  \S", line):
+            entry = re.fullmatch(r"  ([^\s:'\"][^:]*):", line)
+            if entry is None or entry.group(1) in types:
+                raise ValueError(f"Unsupported or duplicate lock entry {line!r} in {lock_path}")
+            current = entry.group(1)
+            types[current] = []
+        elif re.match(r"^    \S", line):
+            in_source = line == "    source:"
+        elif in_source and line.startswith("      type:"):
+            types[current].append(line.split(":", 1)[1].strip().strip("\"'"))
+    for name, found in types.items():
+        if len(found) != 1:
+            raise ValueError(f"Lock entry '{name}' in {lock_path} has {len(found)} source types, expected 1")
+    return {name: found[0] for name, found in types.items()}
+
+
+def takes_registry_name(dep_name: str, identity: str) -> bool:
+    """Whether a non-Registry `dep_name` claims Registry `identity`, or the build_name, name, or short_name
+    VersionSolver and component REQUIRES resolve it by, compared case-insensitively."""
+    keys = registry_match_keys(identity)
+    return registry_identity(dep_name) == identity or local_root_key(dep_name) in keys or dep_name.lower() in keys
+
+
+def registry_substitutes(identity: str, entries: list[tuple[Path, str, str]]) -> list[tuple[Path, str, str]]:
+    """Non-Registry entries that would stand in for Registry `identity`, whatever their source kind."""
+    return [entry for entry in entries if is_non_registry(entry[2]) and takes_registry_name(entry[1], identity)]
 
 
 def parse_lock_direct_dependencies(lock_path: Path) -> set[str]:
@@ -198,12 +256,7 @@ def check_dependency_pins(repo_root: Path = REPO_ROOT, check_lock: bool = True) 
         resolved[dep_name] = (manifest, version)
         spelled[canonical] = dep_name
 
-    def substitutes(identity: str) -> list[tuple[Path, str, str]]:
-        """Non-Registry entries the component manager would use in place of Registry `identity`."""
-        keys = registry_match_keys(identity)
-        return [(manifest, dep_name, version) for dep_name, (manifest, version) in sorted(resolved.items())
-                if is_non_registry(version) and (registry_identity(dep_name) == identity
-                                                 or (is_local(version) and local_root_key(dep_name) in keys))]
+    declared = [(manifest, dep_name, version) for dep_name, (manifest, version) in sorted(resolved.items())]
 
     hal_manifest = (repo_root / HAL_BOARD_MANIFEST).resolve()
     hal_owned = sorted(
@@ -216,11 +269,9 @@ def check_dependency_pins(repo_root: Path = REPO_ROOT, check_lock: bool = True) 
             "Board Manager owned dependencies pinned in a RodakOS manifest: " + ", ".join(hal_owned)
         )
     for canonical, (owner_rel, expected_ver) in sorted(REVIEWED_HAL_PINS.items()):
-        for manifest, dep_name, version in substitutes(canonical):
-            kind = {"override:": "local override", "path:": "local path source", "git:": "git source"}[
-                next(prefix for prefix in NON_REGISTRY_PREFIXES if version.startswith(prefix))]
+        for manifest, dep_name, version in registry_substitutes(canonical, declared):
             raise ValueError(
-                f"Reviewed board dependency '{canonical}' is a {kind} '{dep_name}' in "
+                f"Reviewed board dependency '{canonical}' is a {source_kind(version)} '{dep_name}' in "
                 f"{manifest.relative_to(repo_root).as_posix()}, expected the Registry pin in {owner_rel}"
             )
         if canonical not in spelled:
@@ -234,6 +285,14 @@ def check_dependency_pins(repo_root: Path = REPO_ROOT, check_lock: bool = True) 
         if actual_ver != expected_ver:
             raise ValueError(
                 f"Reviewed board dependency '{canonical}' in {rel} has '{actual_ver}', expected '{expected_ver}'"
+            )
+
+    # A qualified name and a matching version do not make a declaration a Registry pin; only its source does.
+    for identity in sorted(MANAGED_REGISTRY_IDENTITIES):
+        for manifest, dep_name, version in registry_substitutes(identity, declared):
+            raise ValueError(
+                f"Registry-managed dependency '{identity}' is a {source_kind(version)} '{dep_name}' in "
+                f"{manifest.relative_to(repo_root).as_posix()} ({version}), expected a Registry version pin"
             )
 
     if check_lock:
@@ -255,6 +314,30 @@ def check_dependency_pins(repo_root: Path = REPO_ROOT, check_lock: bool = True) 
             raise ValueError(
                 f"Unlocked dependencies added to RodakOS manifests without lock update: {', '.join(unexpected)}"
             )
+
+        # Transitive packages count too: each managed identity must resolve from the Registry, and no local or
+        # git root the lock records may stand in for one under its build_name, name, or short_name.
+        lock_types = parse_lock_source_types(lock_path)
+        for name, kind in sorted(lock_types.items()):
+            identity = registry_identity(name)
+            if (name == "idf") != (kind == "idf"):
+                raise ValueError(f"Lock entry '{name}' has source type '{kind}', only idf is the IDF source")
+            if identity in MANAGED_REGISTRY_IDENTITIES and (kind != "service" or name != identity):
+                raise ValueError(f"Registry-managed dependency '{identity}' is locked as '{name}' with source "
+                                 f"type '{kind}', expected the Registry service")
+            if kind == "service" and identity not in MANAGED_REGISTRY_IDENTITIES:
+                raise ValueError(f"Lock resolves unreviewed Registry package '{name}'; review it and add it to "
+                                 "MANAGED_REGISTRY_IDENTITIES")
+            if kind != "service" and name != "idf":
+                replaced = sorted(identity for identity in MANAGED_REGISTRY_IDENTITIES
+                                  if takes_registry_name(name, identity))
+                if replaced:
+                    raise ValueError(f"Lock entry '{name}' with source type '{kind}' replaces Registry-managed "
+                                     f"dependency '{replaced[0]}'")
+        missing_service = sorted(MANAGED_REGISTRY_IDENTITIES - set(lock_types))
+        if missing_service:
+            raise ValueError("Registry-managed dependencies missing from dependencies.lock: "
+                             + ", ".join(missing_service))
 
         lock_versions = parse_lock_versions(lock_path)
         for canonical, (_, expected_ver) in sorted(REVIEWED_HAL_PINS.items()):

@@ -140,6 +140,25 @@ _DEPENDENCY_FIELDS = frozenset({
     "override_path", "require", "pre_release",
 })
 _CONTAINER_FIELDS = frozenset({"rules", "matches"})
+_NULL_SCALARS = ("~", "null", "Null", "NULL")
+# A plain scalar cannot start a flow collection, anchor, alias, tag, block scalar, directive, or quote.
+_INDICATOR_FIRST = re.compile(r"""^([\[\]{},#&*!|>'"%@`]|[-?:](\s|$))""")
+# YAML also breaks lines at NEL, LS, and PS, which a line-based reader would not see.
+_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ufeff]")
+# Plain scalars the YAML 1.1 resolvers PyYAML uses turn into null, bool, int, float, timestamp, merge, or
+# value nodes. As keys they would alias (`true` and `True`, `1` and `01`); as source or version text they
+# would reach the component manager as something other than the spelled string.
+_TYPED = re.compile(r"""~|null|Null|NULL|<<|=
+    |yes|Yes|YES|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF
+    |[-+]?(0b[01_]+|0x[0-9a-fA-F_]+|0[0-7_]*|[1-9][0-9_]*(:[0-5]?[0-9])*)
+    |[-+]?([0-9][0-9_]*)?\.[0-9_]*([eE][-+][0-9]+)?|[-+]?[0-9][0-9_]*(:[0-5]?[0-9])+\.[0-9_]*
+    |[-+]?\.(inf|Inf|INF)|\.(nan|NaN|NAN)|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}([Tt\x20].*)?""", re.X)
+# Dependency fields the component manager reads as strings; bool fields such as `public` may stay plain.
+_STRING_FIELDS = frozenset({"version", "path", "git", "override_path", "registry_url", "service_url", "require"})
+
+
+class _Plain(str):
+    """A plain (unquoted) scalar, which YAML may resolve to a non-string type."""
 
 
 def _quoted(text: str, where: str) -> tuple[str, int]:
@@ -162,45 +181,160 @@ def _quoted(text: str, where: str) -> tuple[str, int]:
         start = end + 2
 
 
-def _scalar(text: str, where: str) -> str | None:
-    """Read the scalar after a mapping key: None when only a comment or nothing follows."""
-    text = text.strip()
-    if not text or text.startswith("#"):
-        return None
+def _is_plain(text: str) -> bool:
+    """Whether `text` is one complete single-line plain scalar with no comment."""
+    return not _INDICATOR_FIRST.match(text) and not re.search(r":(\s|$)|\s#", text)
+
+
+def _scalar(text: str, where: str) -> tuple[str | None, bool]:
+    """Read the non-empty scalar text after a key or dash: its value, and whether a plain line may continue it."""
     if text[0] in "\"'":
         value, end = _quoted(text, where)
-        rest = text[end + 1:].strip()
-        if rest and not rest.startswith("#"):
+        rest = text[end + 1:]
+        if rest.strip() and not re.match(r"\s+#", rest):
             raise ValueError(f"Unexpected text after quoted scalar {text!r} in {where}")
-        return value
-    value = re.split(r"\s#", text, maxsplit=1)[0].strip()
-    if value[0] in "[]{},&*!|>%@`?" or value == "-" or value.startswith("- ") or re.search(r":(\s|$)", value):
-        raise ValueError(f"Unsupported YAML value {text!r} in {where}")
-    if value in ("~", "null", "Null", "NULL"):
+        return value, False
+    value = re.split(r"\s#", text, maxsplit=1)[0].rstrip()
+    if not _is_plain(value):
+        raise ValueError(f"Unsupported YAML value {text!r} in {where}: flow collections, anchors, aliases, tags, "
+                         "block scalars, and ': ' inside plain scalars are outside the manifest subset")
+    if value in ("<<", "="):
+        raise ValueError(f"Unsupported YAML merge or value indicator {text!r} in {where}")
+    return (None if value in _NULL_SCALARS else _Plain(value)), value == text
+
+
+def _split_key(text: str, where: str) -> tuple[str, str] | None:
+    """Split `key: rest` into the key and the text after the colon, or None when `text` is not a mapping entry."""
+    if text[0] in "\"'":
+        key, end = _quoted(text, where)
+        match = re.match(r" *:(?=\s|$)", text[end + 1:])
+        return (key, text[end + 1 + match.end():]) if match else None
+    match = re.search(r":(?=\s|$)", text)
+    if match is None or re.search(r"\s#", text[:match.start()]):
         return None
-    return value
+    key = text[:match.start()].rstrip()
+    if key != "<<" and (not key or not _is_plain(key) or _TYPED.fullmatch(key)):
+        raise ValueError(f"Unsupported YAML key {key!r} in {where}")
+    return key, text[match.end():]
 
 
-def _mapping_key(stripped: str, where: str) -> tuple[str, str] | None:
-    """Split a block-mapping line into its unquoted key and the text after the colon."""
-    if stripped[0] in "\"'":
-        key, end = _quoted(stripped, where)
-        rest = stripped[end + 1:].lstrip()
-        if not rest.startswith(":"):
-            raise ValueError(f"Quoted key without a mapping colon {stripped!r} in {where}")
-        rest = rest[1:]
-    else:
-        if stripped[0] in "-?[{&*!|>%@`":
-            return None
-        match = re.search(r":(?=\s|$)", stripped)
-        if match is None:
-            return None
-        key, rest = stripped[:match.start()].rstrip(), stripped[match.end():]
-        if re.search(r"\s#", key):
-            return None
-    if rest and not rest[0].isspace():
-        raise ValueError(f"Malformed mapping line {stripped!r} in {where}")
-    return key, rest
+def _context(path: tuple[Any, ...]) -> str:
+    if path[:1] == ("dependencies",):
+        return {1: "dependency", 2: "dependency field"}.get(len(path), "dependency rule")
+    return "YAML"
+
+
+class _BlockYaml:
+    """Recursive-descent reader for the block-YAML subset RodakOS manifests use.
+
+    Accepts block mappings with plain or quoted keys, block sequences (including compact `- key: value`
+    items), single-line plain and quoted scalars, plain scalars folded over directly following
+    more-indented lines, and comments. Everything else (flow collections, anchors, aliases, merges, tags,
+    block scalars, directives, document markers, explicit keys, tabs, duplicate keys, indentless sequences,
+    and non-mapping roots) raises ValueError, so no input is skipped or partly read.
+    """
+
+    def __init__(self, text: str, where: str):
+        if "\t" in text:
+            raise ValueError(f"Tab indentation or tab character in {where}")
+        if _CONTROL.search(text):
+            raise ValueError(f"Control character in {where}")
+        self.where = where
+        self.lines: list[tuple[int, int, str]] = []
+        for number, raw in enumerate(text.split("\n"), 1):
+            body = raw.lstrip(" ")
+            if body and not body.startswith("#"):
+                self.lines.append((number, len(raw) - len(body), body.rstrip(" ")))
+        self.index = 0
+
+    def document(self) -> dict[str, Any]:
+        if not self.lines or self.lines[0][1] != 0 or self.lines[0][2].startswith("-"):
+            raise ValueError(f"Manifest {self.where} is not a block mapping at column 0")
+        root = self.mapping(0, ())
+        if self.index != len(self.lines):
+            raise ValueError(f"Unconsumed manifest line {self.lines[self.index][2]!r} in {self.where}")
+        return root
+
+    def peek_indent(self) -> int:
+        return self.lines[self.index][1] if self.index < len(self.lines) else -1
+
+    def node(self, indent: int, path: tuple[Any, ...]) -> Any:
+        text = self.lines[self.index][2]
+        return self.sequence(indent, path) if text == "-" or text.startswith("- ") else self.mapping(indent, path)
+
+    def mapping(self, indent: int, path: tuple[Any, ...]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        while self.peek_indent() >= indent:
+            number, line_indent, text = self.lines[self.index]
+            if line_indent > indent:
+                raise ValueError(f"Inconsistent {_context(path + (next(reversed(result), None),))} indentation "
+                                 f"{text!r} at line {number} in {self.where}")
+            split = _split_key(text, self.where)
+            if split is None:
+                raise ValueError(f"Unsupported YAML line {text!r} at line {number} in {self.where}, "
+                                 "expected a block mapping entry")
+            key, rest = split
+            if key == "<<":
+                raise ValueError(f"Unsupported YAML merge key at line {number} in {self.where}")
+            if key in result:
+                raise ValueError(self.duplicate(path, key))
+            self.index += 1
+            result[key] = self.value(rest.strip(), indent, path + (key,))
+        return result
+
+    def sequence(self, indent: int, path: tuple[Any, ...]) -> list[Any]:
+        items: list[Any] = []
+        while self.peek_indent() >= indent:
+            number, line_indent, text = self.lines[self.index]
+            if line_indent > indent or not (text == "-" or text.startswith("- ")):
+                raise ValueError(f"Inconsistent {_context(path)} sequence line {text!r} at line {number} "
+                                 f"in {self.where}")
+            body = text[1:].lstrip(" ")
+            item_path = path + (len(items),)
+            if body and not body.startswith("#") and (body.startswith("- ") or _split_key(body, self.where)):
+                # A compact nested node starts at the column of its first character after the dash.
+                self.lines[self.index] = (number, indent + len(text) - len(body), body)
+                items.append(self.node(self.lines[self.index][1], item_path))
+            else:
+                self.index += 1
+                items.append(self.value(body, indent, item_path))
+        return items
+
+    def value(self, text: str, indent: int, path: tuple[Any, ...]) -> Any:
+        if not text or text.startswith("#"):
+            return self.node(self.peek_indent(), path) if self.peek_indent() > indent else None
+        value, continuable = _scalar(text, self.where)
+        previous = self.lines[self.index - 1][0]
+        while self.peek_indent() > indent:
+            number, _, line = self.lines[self.index]
+            if not continuable or value is None or number != previous + 1 or not _is_plain(line):
+                if path[:1] == ("dependencies",) and len(path) == 2:
+                    raise ValueError(f"Dependency '{path[1]}' in {self.where} mixes a scalar pin with nested lines")
+                raise ValueError(f"Unexpected nested line {line!r} under '{path[-1]}' in {self.where}")
+            value, previous = _Plain(f"{value} {line}"), number
+            self.index += 1
+        return value
+
+    def duplicate(self, path: tuple[Any, ...], key: str) -> str:
+        if path == () and key == "dependencies":
+            return f"Duplicate top-level 'dependencies' mapping in {self.where}"
+        if path == ("dependencies",):
+            return f"Duplicate dependency '{key}' in {self.where}"
+        if len(path) == 2 and path[0] == "dependencies":
+            return f"Duplicate field '{key}' for dependency '{path[1]}' in {self.where}"
+        return f"Duplicate key '{key}' under {'/'.join(map(str, path)) or 'the manifest root'} in {self.where}"
+
+
+def load_manifest(manifest_path: Path) -> dict[str, Any]:
+    """Read a whole idf_component.yml through the strict block-YAML subset, without requiring PyYAML."""
+    text = manifest_path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8-sig")
+    return _BlockYaml(text, str(manifest_path)).document()
+
+
+def _check_string(name: str, field: str, value: str | None, where: str) -> None:
+    if isinstance(value, _Plain) and _TYPED.fullmatch(value):
+        raise ValueError(f"Dependency '{name}' in {where} has a plain {field} {value!r} that YAML reads as a "
+                         "non-string scalar; quote it")
 
 
 def _dependency_value(name: str, scalar: str | None, fields: dict[str, str | None], where: str) -> str:
@@ -223,17 +357,42 @@ def _dependency_value(name: str, scalar: str | None, fields: dict[str, str | Non
                 if "override_path" in sources:
                     raise ValueError(f"Dependency '{name}' in {where} declares both git and override_path")
                 subpath = sources.get("path")
-                return "git:" + sources["git"] + (f"#path={subpath}" if subpath else "")
+                return f"git:{sources['git']}" + (f"#path={subpath}" if subpath else "")
             if "path" in sources and "override_path" in sources:
                 raise ValueError(f"Dependency '{name}' in {where} declares both path and override_path")
             if "override_path" in sources:
-                return "override:" + sources["override_path"]
+                return f"override:{sources['override_path']}"
             if "path" in sources:
-                return "path:" + sources["path"]
+                return f"path:{sources['path']}"
     if version.startswith(NON_REGISTRY_PREFIXES):
         raise ValueError(f"Dependency '{name}' in {where} has a version that names a non-Registry source: "
                          f"{version!r}")
-    return version
+    return str(version)
+
+
+def _dependency_fields(name: str, body: dict[str, Any], where: str) -> dict[str, str | None]:
+    """Validate one dependency's mapping and return its scalar fields."""
+    fields: dict[str, str | None] = {}
+    for field, value in body.items():
+        if field not in _DEPENDENCY_FIELDS:
+            raise ValueError(f"Unknown field '{field}' for dependency '{name}' in {where}")
+        if field not in _CONTAINER_FIELDS:
+            if not (value is None or isinstance(value, str)):
+                raise ValueError(f"Unsupported YAML value for field '{field}' of dependency '{name}' in {where}")
+            if field in _STRING_FIELDS:
+                _check_string(name, field, value, where)
+            fields[field] = value
+            continue
+        # A rule or match carrying its own version would make the pin depend on the build configuration.
+        if not isinstance(value, list) or not value:
+            raise ValueError(f"Field '{field}' of dependency '{name}' in {where} is not a block sequence")
+        for item in value:
+            if isinstance(item, dict) and "version" in item:
+                raise ValueError(f"Unsupported conditional version under '{name}' in {where}")
+            if not isinstance(item, dict) or set(item) != {"if"} or not isinstance(item["if"], str):
+                raise ValueError(f"Unsupported '{field}' item {item!r} under '{name}' in {where}")
+            _check_string(name, f"{field} condition", item["if"], where)
+    return fields
 
 
 def parse_manifest_dependencies(manifest_path: Path) -> dict[str, str]:
@@ -241,105 +400,28 @@ def parse_manifest_dependencies(manifest_path: Path) -> dict[str, str]:
 
     Returns each dependency's version pin; a git, path, or override_path source instead maps to
     `git:<url>[#path=<subpath>]`, `path:<path>`, or `override:<path>` with the path spelled exactly as
-    declared. Duplicate keys, ambiguous sources, and YAML forms this reader cannot interpret raise
-    ValueError rather than being read as something else.
+    declared. The whole manifest must fit the strict block-YAML subset of load_manifest; duplicate keys,
+    ambiguous sources, conditional versions, and forms outside that subset raise ValueError rather than
+    being skipped or read as something else.
     """
-    text = manifest_path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
     where = str(manifest_path)
+    root = load_manifest(manifest_path)
+    entries = root.get("dependencies")
+    if entries is None:
+        return {}
+    if isinstance(entries, str):
+        raise ValueError(f"Unsupported inline dependencies value in {where}")
+    if not isinstance(entries, dict):
+        raise ValueError(f"Unsupported dependency entry: the dependencies of {where} are not a block mapping")
     deps: dict[str, str] = {}
-    seen_dependencies = False
-    in_deps = False
-    key_indent: int | None = None
-    entry: dict[str, Any] | None = None
-
-    def finish() -> None:
-        nonlocal entry
-        if entry is not None:
-            deps[entry["name"]] = _dependency_value(entry["name"], entry["scalar"], entry["fields"], where)
-        entry = None
-
-    for raw_line in text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        body = raw_line.lstrip(" ")
-        indent = len(raw_line) - len(body)
-        if in_deps and body.startswith("\t"):
-            raise ValueError(f"Tab indentation in the dependencies of {where}")
-        if indent == 0:
-            finish()
-            in_deps = False
-            if stripped.startswith(("---", "...")):
-                continue
-            try:
-                split = _mapping_key(stripped, where)
-            except ValueError:
-                if "dependencies" in stripped:
-                    raise
-                continue
-            if split is None or split[0] != "dependencies":
-                continue
-            if seen_dependencies:
-                raise ValueError(f"Duplicate top-level 'dependencies' mapping in {where}")
-            seen_dependencies = True
-            if split[1].split("#", 1)[0].strip() == "{}":
-                continue
-            if _scalar(split[1], where) is not None:
-                raise ValueError(f"Unsupported inline dependencies value in {where}")
-            in_deps = True
-            key_indent = None
-            continue
-        if not in_deps:
-            continue
-        if key_indent is None:
-            key_indent = indent
-        if indent < key_indent:
-            raise ValueError(f"Inconsistent dependency indentation {raw_line!r} in {where}")
-        if indent == key_indent:
-            finish()
-            split = _mapping_key(stripped, where)
-            if split is None or not split[0]:
-                raise ValueError(f"Unsupported dependency entry {raw_line!r} in {where}")
-            name, rest = split
-            if name == "<<":
-                raise ValueError(f"Unsupported YAML merge key in the dependencies of {where}")
-            if name in deps:
-                raise ValueError(f"Duplicate dependency '{name}' in {where}")
-            entry = {"name": name, "scalar": _scalar(rest, where), "fields": {}, "indent": None, "last": None}
-            continue
-        if entry is None:
-            raise ValueError(f"Unexpected nested line {raw_line!r} in the dependencies of {where}")
-        if entry["scalar"] is not None:
-            raise ValueError(f"Dependency '{entry['name']}' in {where} mixes a scalar pin with nested lines")
-        if entry["indent"] is None:
-            entry["indent"] = indent
-        if indent < entry["indent"]:
-            raise ValueError(f"Inconsistent dependency field indentation {raw_line!r} in {where}")
-        last = entry["last"]
-        container = last is not None and last in _CONTAINER_FIELDS and entry["fields"][last] is None
-        if indent > entry["indent"] or stripped == "-" or stripped.startswith("- "):
-            if not container:
-                raise ValueError(f"Unexpected nested line {raw_line!r} under '{entry['name']}' in {where}")
-            item = stripped[1:].lstrip() if stripped.startswith("-") else stripped
-            split = _mapping_key(item, where) if item else None
-            if split is not None and split[0] == "version":
-                raise ValueError(f"Unsupported conditional version under '{entry['name']}' in {where}")
-            continue
-        split = _mapping_key(stripped, where)
-        if split is None:
-            raise ValueError(f"Unsupported dependency field {raw_line!r} under '{entry['name']}' in {where}")
-        field, rest = split
-        if field not in _DEPENDENCY_FIELDS:
-            raise ValueError(f"Unknown field '{field}' for dependency '{entry['name']}' in {where}")
-        if field in entry["fields"]:
-            raise ValueError(f"Duplicate field '{field}' for dependency '{entry['name']}' in {where}")
-        if field in _CONTAINER_FIELDS:
-            value = None if not rest.strip() or rest.strip().startswith("#") else rest.strip()
+    for name, body in entries.items():
+        if not name or isinstance(body, list):
+            raise ValueError(f"Unsupported dependency entry '{name}' in {where}")
+        if isinstance(body, dict):
+            deps[name] = _dependency_value(name, None, _dependency_fields(name, body, where), where)
         else:
-            value = _scalar(rest, where)
-        entry["fields"][field] = value
-        entry["last"] = field
-    finish()
+            _check_string(name, "version", body, where)
+            deps[name] = _dependency_value(name, body, {}, where)
     return deps
 
 

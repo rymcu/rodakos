@@ -354,7 +354,7 @@ class ManifestSourceParsingTests(unittest.TestCase):
     def test_accepted_forms_parse_exactly(self):
         text = ("# leading comment\n"
                 "version: 0.1.0\n"
-                "description: a: b\n"
+                'description: "a: b # c, [d] {e} &f *g"\n'
                 "dependencies:   # trailing\n"
                 "    # indented comment\n"
                 '    "espressif/led_strip": "3.0.3"  # pinned\n'
@@ -377,7 +377,9 @@ class ManifestSourceParsingTests(unittest.TestCase):
             "lvgl/lvgl": "9.3.0", "Local_Probe": "override:../Local Probe", "quoted'name": ">=1.0",
             "idf": ">=5.3"})
         self.assertEqual(self.parse("version: 1.0.0\n"), {})
-        self.assertEqual(self.parse("dependencies: {}\n"), {})
+        # A plain metadata value with ': ' is invalid YAML, and an empty flow mapping is outside the subset.
+        self.assert_parse_rejected("description: a: b\n", "Unsupported YAML value")
+        self.assert_parse_rejected("dependencies: {}\n", "Unsupported YAML value")
 
     def test_repeated_raw_dependency_names_are_rejected(self):
         for first, second in (("espressif/mqtt", "espressif/mqtt"), ("espressif/mqtt", '"espressif/mqtt"'),
@@ -559,6 +561,443 @@ class SourceSubstitutionTests(unittest.TestCase):
                     self.setUp()
                     self.replace(UI_MANIFEST, "  idf:\n", second + "  idf:\n")
                     self.assert_rejected(r"Duplicate dependency 'lvgl/lvgl' in .*rodakos_ui", check_lock=check_lock)
+
+
+class StrictManifestSubsetTests(unittest.TestCase):
+    """The whole manifest must fit the block-YAML subset; nothing outside it is skipped or partly read."""
+
+    setUp = ManifestSourceParsingTests.setUp
+    parse = ManifestSourceParsingTests.parse
+    assert_parse_rejected = ManifestSourceParsingTests.assert_parse_rejected
+
+    def test_real_manifest_shapes_parse_exactly(self):
+        text = ("description: RodakOS HAL boards component that provides\n"
+                "  board-specific device configurations.\n"
+                "version: \"1.5.6\"\n"
+                "url: \"https://example.invalid/tree/main/esp_peer\"\n"
+                "issues: https://example.invalid/issues#tracker\n"
+                "license: MIT\n"
+                "tags:\n   - \"WebRTC\"\n   - P2P\n"
+                "maintainers:\n  - Rodak <dev@example.invalid>\n"
+                "targets:\n  - esp32s3\n"
+                "files:\n  exclude:\n    - \"test/**\"\n    - docs\n"
+                "dependencies:\n"
+                "  espressif/esp_lcd_touch_gt911:\n"
+                "    version: \"1.2.0~3\"\n"
+                "    matches:\n"
+                "      - if: \"$CONFIG{ESP_BOARD_DEV_LCD_TOUCH_SUPPORT} == True\"\n"
+                "  esp_lvgl_port:\n"
+                "    version: \"2.8.0~1\"\n"
+                "    public: true\n"
+                "    require: private\n"
+                "    rules:\n"
+                "      - if: target in [esp32s3, esp32p4]\n"
+                "      - if: \"idf_version >=5.3\"  # comment\n"
+                "  idf: \">=5.3\"\n")
+        self.path.write_text(text, encoding="utf-8")
+        loaded = rodak_paths.load_manifest(self.path)
+        self.assertEqual(loaded["description"],
+                         "RodakOS HAL boards component that provides board-specific device configurations.")
+        self.assertEqual(loaded["tags"], ["WebRTC", "P2P"])
+        self.assertEqual(loaded["files"], {"exclude": ["test/**", "docs"]})
+        self.assertEqual(loaded["issues"], "https://example.invalid/issues#tracker")
+        self.assertEqual(loaded["dependencies"]["espressif/esp_lcd_touch_gt911"]["matches"],
+                         [{"if": "$CONFIG{ESP_BOARD_DEV_LCD_TOUCH_SUPPORT} == True"}])
+        self.assertEqual(self.parse(text), {"espressif/esp_lcd_touch_gt911": "1.2.0~3",
+                                            "esp_lvgl_port": "2.8.0~1", "idf": ">=5.3"})
+        self.path.write_bytes(b'\xef\xbb\xbfversion: 1.0.0\r\ndependencies:\r\n  a: "1"\r\n')
+        self.assertEqual(rodak_paths.parse_manifest_dependencies(self.path), {"a": "1"})
+        self.assertEqual(self.parse("dependencies:\n  # every pin moved elsewhere\nversion: 1.0.0\n"), {})
+
+    def test_flow_collections_are_rejected_at_any_depth(self):
+        cases = (
+            "{dependencies: {lvgl: {path: vendor/lvgl}}}\n",
+            "{}\n", "[]\n", "[dependencies]\n",
+            "version: 1.0.0\ntargets: [esp32s3]\n",
+            "files: {}\ndependencies:\n  a: \"1\"\n",
+            "dependencies:\n  a: \"1\"\nfiles:\n  exclude: [docs]\n",
+            "dependencies: []\n",
+            "dependencies:\n  lvgl: {path: vendor/lvgl}\n",
+            "dependencies:\n  a:\n    version: \"1\"\n    rules: []\n",
+            "dependencies:\n  a:\n    version: \"1\"\n    rules: [{if: \"target == esp32\", version: \"2\"}]\n",
+            "dependencies:\n  a:\n    version: \"1\"\n    matches:\n      - {if: \"target == esp32\", version: \"2\"}\n",
+            "dependencies:\n  a:\n    version: \"1\"\n    rules:\n      - {if: \"target == esp32\"}\n",
+            "dependencies:\n  a:\n    version: \"1\"\n    public: {}\n",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                self.assert_parse_rejected(text, r"Unsupported YAML (value|key|line)|not a block mapping")
+
+    def test_conditional_versions_are_rejected_in_every_form(self):
+        rule_items = (
+            '      - if: "target == esp32"\n        version: "2.0.0"\n',
+            '      - version: "2.0.0"\n        if: "target == esp32"\n',
+            '      - if: "target == esp32"\n        "version": "2.0.0"\n',
+            "      - 'version': \"2.0.0\"\n        if: \"target == esp32\"\n",
+            '      - if: "target == esp32"\n      - version: "2.0.0"\n',
+            '      -\n        if: "target == esp32"\n        version: "2.0.0"\n',
+        )
+        for field in ("rules", "matches"):
+            for item in rule_items:
+                for order in ("version_first", "rules_first"):
+                    with self.subTest(field=field, item=item, order=order):
+                        pin, cond = '    version: "1.0.0"\n', f"    {field}:\n{item}"
+                        body = pin + cond if order == "version_first" else cond + pin
+                        self.assert_parse_rejected(f"dependencies:\n  a:\n{body}", "Unsupported conditional version")
+        for item in ('      - if: "x"\n        public: true\n', "      - x\n", "      -\n",
+                     '      - if: "x"\n        if: "y"\n', "      - if: true\n"):
+            with self.subTest(item=item):
+                self.assert_parse_rejected(f'dependencies:\n  a:\n    version: "1"\n    rules:\n{item}',
+                                           r"Unsupported 'rules' item|Duplicate key 'if'|non-string scalar")
+
+    def test_anchors_aliases_merges_and_tags_are_rejected_anywhere(self):
+        cases = (
+            "targets: &t\n  - esp32s3\ndependencies:\n  a: \"1\"\n",
+            "version: &v 1.0.0\n",
+            "dependencies:\n  a: \"1\"\nother: *v\n",
+            "<<: {dependencies: {lvgl: {path: x}}}\n",
+            "base:\n  a: \"1\"\n<<:\n  dependencies: x\n",
+            "dependencies:\n  <<:\n    lvgl:\n      path: x\n",
+            "dependencies:\n  a:\n    <<:\n      path: x\n",
+            "dependencies:\n  a:\n    version: \"1\"\n    rules:\n      - <<:\n          version: \"2\"\n",
+            "dependencies:\n  a: !!str 1.0\n",
+            "!!map\ndependencies:\n  a: \"1\"\n",
+            "dependencies: !!map\n  a: \"1\"\n",
+            "description: &d x\n",
+            "dependencies:\n  &a lvgl:\n    path: x\n",
+            "dependencies:\n  a: =\n",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                self.assert_parse_rejected(text, r"Unsupported YAML|merge")
+
+    def test_duplicate_keys_are_rejected_at_every_level(self):
+        cases = (
+            ('version: 1.0.0\nversion: 2.0.0\n', "Duplicate key 'version' under the manifest root"),
+            ('version: 1.0.0\n"version": 2.0.0\n', "Duplicate key 'version' under the manifest root"),
+            ("files:\n  exclude: a\n  'exclude': b\n", "Duplicate key 'exclude' under files"),
+            ('dependencies:\n  a: "1"\n"dependencies":\n  b: "1"\n', "Duplicate top-level 'dependencies'"),
+            ('dependencies:\n  a:\n    path: x\n    "path": y\n', "Duplicate field 'path' for dependency 'a'"),
+            ('dependencies:\n  a:\n    version: "1"\n    rules:\n      - if: "x"\n        \'if\': "y"\n',
+             "Duplicate key 'if' under dependencies/a/rules/0"),
+            ("true: a\nTrue: b\n", "Unsupported YAML key"),
+            ("1: a\n01: b\n", "Unsupported YAML key"),
+        )
+        for text, pattern in cases:
+            with self.subTest(text=text):
+                self.assert_parse_rejected(text, pattern)
+
+    def test_non_mapping_roots_and_document_forms_are_rejected(self):
+        cases = (
+            ("", "not a block mapping"), ("# only a comment\n", "not a block mapping"),
+            ("- dependencies\n", "not a block mapping"), ('"dependencies"\n', "Unsupported YAML line"),
+            ("plain text\n", "Unsupported YAML line"), (" dependencies:\n  a: \"1\"\n", "not a block mapping"),
+            ("---\ndependencies:\n  a: \"1\"\n", "not a block mapping|Unsupported YAML"),
+            ("%YAML 1.2\n---\ndependencies: {}\n", "Unsupported YAML"),
+            ("dependencies:\n  a: \"1\"\n---\nversion: 2\n", "Unsupported YAML line"),
+            ("dependencies:\n  a: \"1\"\n...\n", "Unsupported YAML line"),
+            ("? dependencies\n: x\n", "Unsupported YAML line|not a block mapping"),
+        )
+        for text, pattern in cases:
+            with self.subTest(text=text):
+                self.assert_parse_rejected(text, pattern)
+
+    def test_unsupported_scalars_and_indentation_are_rejected_outside_dependencies(self):
+        cases = (
+            ("description: |\n  text\ndependencies:\n  a: \"1\"\n", "Unsupported YAML value"),
+            ("description: >-\n  text\n", "Unsupported YAML value"),
+            ('description: "multi\n  line"\n', "Unsupported double-quoted scalar"),
+            ("description: 'multi\n  line'\n", "Unterminated single-quoted scalar"),
+            ('description: "esc\\n"\n', "Unsupported double-quoted scalar"),
+            ("description: a: b\n", "Unsupported YAML value"),
+            ("description: text\n\n  after blank\n", "Unexpected nested line"),
+            ("description: text\n  # comment\n  after\n", "Unexpected nested line"),
+            ("tags:\n- a\n", "Unsupported YAML line"),
+            ("files:\n    exclude: a\n  include: b\n", "Inconsistent YAML indentation"),
+            ("files:\n  - a\n  b: c\n", "Inconsistent YAML sequence line"),
+            ("version: 1.0.0\n\tdependencies: {}\n", "Tab"),
+            ("description: a\x85b\n", "Control character"),
+            ("description: a\u2028b\n", "Control character"),
+            ("tags:\n  - a: b\n   c: d\n", "Inconsistent YAML sequence line"),
+            ("dependencies:\n  a: \"1\"\n  b:\n", "missing an explicit version|Unsupported"),
+            (": value\n", "Unsupported YAML key"),
+        )
+        for text, pattern in cases:
+            with self.subTest(text=text):
+                if "missing an explicit" in pattern:
+                    self.assertEqual(self.parse(text), {"a": "1", "b": ""})
+                    continue
+                self.assert_parse_rejected(text, pattern)
+
+    def test_plain_typed_source_and_version_scalars_must_be_quoted(self):
+        for text in ("dependencies:\n  a: 1.0\n", "dependencies:\n  a:\n    version: 2\n",
+                     "dependencies:\n  a:\n    override_path: true\n", "dependencies:\n  a:\n    path: 1\n",
+                     "dependencies:\n  a:\n    git: 2001-01-02\n"):
+            with self.subTest(text=text):
+                self.assert_parse_rejected(text, "non-string scalar; quote it")
+        self.assertEqual(self.parse('dependencies:\n  a: "1.0"\n  b: 1.2.0\n  c:\n    path: "1"\n'),
+                         {"a": "1.0", "b": "1.2.0", "c": "path:1"})
+
+
+class RegistrySourceInventoryTests(unittest.TestCase):
+    """Every Registry-managed identity must keep a Registry source, with and without a lock file."""
+
+    setUp = RepositoryManifestMutationTests.setUp
+    text = RepositoryManifestMutationTests.text
+    write = RepositoryManifestMutationTests.write
+    replace = RepositoryManifestMutationTests.replace
+    append_dependency = RepositoryManifestMutationTests.append_dependency
+    assert_rejected = RepositoryManifestMutationTests.assert_rejected
+
+    CORE = "components/rodakos_core/idf_component.yml"
+    CLOUD = "components/rodakos_cloud/idf_component.yml"
+    VOICE = "rodakos_modules/rodakos_voice/idf_component.yml"
+    SOURCES = (
+        ("path", "    path: vendor/x\n", "local path source", "path:vendor/x"),
+        ("override_path", "    override_path: vendor/x\n", "local override", "override:vendor/x"),
+        ("git", "    git: https://example.invalid/x.git\n", "git source", "git:https://example.invalid/x.git"),
+        ("git_subpath", "    git: https://example.invalid/m.git\n    path: x\n", "git source",
+         "git:https://example.invalid/m.git#path=x"),
+    )
+    # (owning manifest, exact real pin line, Registry identity, version).
+    PINS = (
+        (CORE, '  espressif/led_strip: "3.0.3"\n', "espressif/led_strip", "3.0.3"),
+        (CORE, '  espressif/button: "4.2.0"\n', "espressif/button", "4.2.0"),
+        (CORE, '  espressif/mdns: "1.14.0"\n', "espressif/mdns", "1.14.0"),
+        (CLOUD, '  espressif/mqtt: "1.0.0"\n', "espressif/mqtt", "1.0.0"),
+        (VOICE, '  78/esp-opus:\n    version: "1.0.5"\n    rules:\n      - if: "target == esp32s3"\n',
+         "78/esp-opus", "1.0.5"),
+    )
+
+    def modes(self):
+        """(label, check_lock, keep lock file) for locked, unlocked, and lock-less repositories."""
+        return (("lock", True, True), ("no_lock", False, True), ("no_lock_file", False, False))
+
+    def apply_mode(self, keep_lock):
+        if not keep_lock:
+            (self.root / "dependencies.lock").unlink()
+
+    def test_inventory_covers_every_locked_registry_package(self):
+        types = check_dependency_pins.parse_lock_source_types(REPO_ROOT / "dependencies.lock")
+        self.assertEqual({name for name, kind in types.items() if kind == "service"},
+                         set(check_dependency_pins.MANAGED_REGISTRY_IDENTITIES))
+        self.assertEqual(types["idf"], "idf")
+        self.assertEqual({types["cmake_utilities"], types["esp_io_expander_pca9557"]}, {"local"})
+        resolved = check_dependency_pins.check_dependency_pins(REPO_ROOT, check_lock=True)
+        self.assertEqual(len(resolved), 22)
+        # Transitive Registry packages stay locked-only; they are never demanded as direct pins.
+        for transitive in ("espressif/esp-dsp", "espressif/dl_fft", "espressif/esp_cam_sensor"):
+            self.assertNotIn(transitive, resolved)
+            self.assertNotIn(transitive, check_dependency_pins.parse_lock_direct_dependencies(
+                REPO_ROOT / "dependencies.lock"))
+
+    def test_ordinary_registry_pins_cannot_become_path_git_or_override_sources(self):
+        for rel, line, identity, version in self.PINS:
+            short = identity.rsplit("/", 1)[-1]
+            spellings = {identity, identity.upper(), identity.replace("/", "__")}
+            if identity.startswith("espressif/"):
+                spellings.add(short)
+            for spelled in sorted(spellings):
+                for label, source, kind, value in self.SOURCES:
+                    pin = f'    version: "{version}"\n'
+                    for order, body in (("version_first", pin + source), ("source_first", source + pin),
+                                        ("no_version", source)):
+                        for mode, check_lock, keep_lock in self.modes():
+                            with self.subTest(identity=identity, spelled=spelled, source=label, order=order,
+                                              mode=mode):
+                                self.setUp()
+                                self.apply_mode(keep_lock)
+                                self.replace(rel, line, f"  {spelled}:\n{body}")
+                                self.assert_rejected(
+                                    rf"^Registry-managed dependency '{re.escape(identity)}' is a {kind} "
+                                    rf"'{re.escape(spelled)}' in {re.escape(rel)} \({re.escape(value)}\)",
+                                    check_lock=check_lock)
+
+    def test_transitive_registry_packages_cannot_be_declared_from_another_source(self):
+        for spelled in ("espressif/esp-dsp", "esp-dsp", "ESP-DSP", "espressif__dl_fft", "espressif/esp_cam_sensor"):
+            for label, source, kind, _ in self.SOURCES:
+                for mode, check_lock, keep_lock in self.modes():
+                    with self.subTest(spelled=spelled, source=label, mode=mode):
+                        self.setUp()
+                        self.apply_mode(keep_lock)
+                        self.append_dependency(self.VOICE, f'  {spelled}:\n{source}    version: "1.0.0"\n')
+                        self.assert_rejected(rf"^Registry-managed dependency '[^']+' is a {kind} "
+                                             rf"'{re.escape(spelled)}'", check_lock=check_lock)
+
+    def test_overlay_and_unrelated_registry_pins_alike_reject_substitutes(self):
+        # Overlay pins (lvgl, mqtt) and pins outside every reviewed list get one rule.
+        for rel, line, spelled, identity in (
+                ("rodakos_modules/rodakos_usb_msc/idf_component.yml",
+                 '  espressif/tinyusb:\n    version: "0.21.0~1"\n', "espressif/tinyusb", "espressif/tinyusb"),
+                ("rodakos_modules/rodakos_camera/idf_component.yml",
+                 '  espressif/usb:\n    version: "1.5.0"\n', "usb", "espressif/usb"),
+                ("rodakos_modules/rodakos_audio/idf_component.yml",
+                 '  chmorgan/esp-libhelix-mp3:\n    version: "1.0.3"\n', "chmorgan/esp-libhelix-mp3",
+                 "chmorgan/esp-libhelix-mp3"),
+                ("rodakos_modules/esp_peer/idf_component.yml",
+                 '  espressif/esp_libsrtp:\n    version: "^1.0.0"\n', "espressif/esp_libsrtp",
+                 "espressif/esp_libsrtp")):
+            for mode, check_lock, keep_lock in self.modes():
+                with self.subTest(identity=identity, mode=mode):
+                    self.setUp()
+                    self.apply_mode(keep_lock)
+                    self.replace(rel, line, f"  {spelled}:\n    override_path: vendor/x\n")
+                    self.assert_rejected(rf"^Registry-managed dependency '{re.escape(identity)}' is a local "
+                                         rf"override '{re.escape(spelled)}'", check_lock=check_lock)
+
+    def test_unrelated_custom_locals_stay_accepted_in_every_mode(self):
+        locals_ = ("  rodak_board_probe:\n    override_path: boards/rymcu/rymcu_bigsmart/components/probe\n",
+                   '  Rodak_Path_Probe:\n    path: ../probe\n    version: "0.1.0"\n',
+                   "  acme/led_strip:\n    git: https://example.invalid/acme.git\n",
+                   "  led_strip_extra:\n    override_path: local/led_strip_extra\n")
+        for mode, check_lock, keep_lock in self.modes():
+            with self.subTest(mode=mode):
+                self.setUp()
+                self.apply_mode(keep_lock)
+                self.append_dependency(HAL_MANIFEST, locals_[0])
+                self.append_dependency(self.CORE, "".join(locals_[1:]))
+                if check_lock:
+                    # Locking the custom locals is all lock parity asks; none is mistaken for a Registry pin.
+                    lock = self.text("dependencies.lock").replace("  idf:\n", "".join(
+                        f"  {name}:\n    dependencies: []\n    source:\n      path: {path}\n      type: {kind}\n"
+                        f"    version: 0.1.0\n" for name, path, kind in (
+                            ("Rodak_Path_Probe", "probe", "local"), ("acme/led_strip", "x", "git"),
+                            ("led_strip_extra", "x", "local"), ("rodak_board_probe", "x", "local"))) + "  idf:\n")
+                    lock = lock.replace("- idf\n", "- Rodak_Path_Probe\n- acme/led_strip\n- idf\n"
+                                                   "- led_strip_extra\n- rodak_board_probe\n")
+                    self.write("dependencies.lock", lock)
+                resolved = check_dependency_pins.check_dependency_pins(self.root, check_lock=check_lock)
+                self.assertEqual(resolved["rodak_board_probe"],
+                                 (self.root / HAL_MANIFEST,
+                                  "override:boards/rymcu/rymcu_bigsmart/components/probe"))
+                self.assertEqual(resolved["Rodak_Path_Probe"][1], "path:../probe")
+                self.assertEqual(resolved["acme/led_strip"][1], "git:https://example.invalid/acme.git")
+                self.assertEqual(resolved["led_strip_extra"][1], "override:local/led_strip_extra")
+                self.assertEqual(resolved["espressif/led_strip"], (self.root / self.CORE, "3.0.3"))
+                self.assertEqual(resolved[GT911], (self.root / HAL_MANIFEST, "1.2.0~3"))
+
+    def test_unlocked_custom_local_fails_only_lock_parity(self):
+        self.append_dependency(HAL_MANIFEST, "  rodak_board_probe:\n    override_path: local/probe\n")
+        self.assert_rejected(r"^Unlocked dependencies added to RodakOS manifests without lock update: "
+                             r"rodak_board_probe$")
+
+    def test_no_lock_check_needs_no_lock_file(self):
+        (self.root / "dependencies.lock").unlink()
+        self.assertEqual(len(check_dependency_pins.check_dependency_pins(self.root, check_lock=False)), 22)
+        self.assert_rejected(r"Missing dependencies.lock")
+
+    def test_flow_root_cannot_hide_a_local_lvgl(self):
+        for rel in ("main/idf_component.yml", self.CORE):
+            for text in ("{dependencies: {lvgl: {path: vendor/lvgl}}}\n",
+                         "dependencies: {lvgl: {path: vendor/lvgl}}\n",
+                         "dependencies:\n  lvgl: {path: vendor/lvgl}\n",
+                         "version: 1.0.0\n{dependencies: {lvgl: {path: vendor/lvgl}}}: x\n"):
+                for mode, check_lock, keep_lock in self.modes():
+                    with self.subTest(rel=rel, text=text, mode=mode):
+                        self.setUp()
+                        self.apply_mode(keep_lock)
+                        (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+                        self.write(rel, text)
+                        self.assert_rejected(r"Unsupported YAML (value|key)", check_lock=check_lock)
+
+    def test_flow_and_block_conditional_versions_are_rejected_in_real_manifests(self):
+        old = '  lvgl/lvgl:\n    version: "9.3.0"\n    rules:\n      - if: "target == esp32s3"\n'
+        for rules in ('    rules: [{if: "target == esp32", version: "8.0.0"}]\n',
+                      '    rules:\n      - {if: "target == esp32", version: "8.0.0"}\n',
+                      '    rules:\n      - if: "target == esp32"\n        "version": "8.0.0"\n',
+                      '    matches:\n      - version: "8.0.0"\n        if: "target == esp32"\n'):
+            for mode, check_lock, keep_lock in self.modes():
+                with self.subTest(rules=rules, mode=mode):
+                    self.setUp()
+                    self.apply_mode(keep_lock)
+                    self.replace(UI_MANIFEST, old, '  lvgl/lvgl:\n    version: "9.3.0"\n' + rules)
+                    self.assert_rejected(r"Unsupported (YAML value|YAML key|conditional version)",
+                                         check_lock=check_lock)
+
+    def test_unsupported_syntax_outside_dependencies_fails_the_check(self):
+        for text in ("targets: &t\n  - esp32s3\n", "x: *t\n", "<<: {a: b}\n", "version: 1\nversion: 2\n",
+                     "description: |\n  x\n", "- item\n", "files:\n  exclude: [a]\n", "%TAG ! x\n"):
+            for mode, check_lock, keep_lock in self.modes():
+                with self.subTest(text=text, mode=mode):
+                    self.setUp()
+                    self.apply_mode(keep_lock)
+                    self.write(self.CLOUD, self.text(self.CLOUD) + text)
+                    self.assert_rejected(r"Unsupported YAML|Duplicate key|not a block mapping|Inconsistent",
+                                         check_lock=check_lock)
+                    self.setUp()
+                    self.apply_mode(keep_lock)
+                    self.write(self.CLOUD, text + self.text(self.CLOUD))
+                    self.assert_rejected(r"Unsupported YAML|Duplicate key|not a block mapping|Inconsistent",
+                                         check_lock=check_lock)
+
+
+class LockSourceTypeTests(unittest.TestCase):
+    """The lock must resolve every Registry-managed identity, transitive ones included, from the Registry."""
+
+    setUp = RepositoryManifestMutationTests.setUp
+    text = RepositoryManifestMutationTests.text
+    write = RepositoryManifestMutationTests.write
+    assert_rejected = RepositoryManifestMutationTests.assert_rejected
+
+    def lock_entry(self, name):
+        lock = self.text("dependencies.lock")
+        start = lock.index(f"  {name}:\n")
+        end = re.compile(r"^ {0,2}\S", re.M).search(lock, start + 3).start()
+        return lock, start, end
+
+    def set_source(self, name, source):
+        lock, start, end = self.lock_entry(name)
+        entry = re.sub(r"(?ms)^    source:\n(      .*\n)+", source, lock[start:end])
+        self.write("dependencies.lock", lock[:start] + entry + lock[end:])
+
+    def test_direct_and_transitive_entries_must_be_service_sources(self):
+        for name in ("espressif/led_strip", "espressif/esp-dsp", "espressif/dl_fft", "lvgl/lvgl",
+                     "espressif/esp_lcd_touch_gt911"):
+            for source in ("    source:\n      path: vendor/x\n      type: local\n",
+                           "    source:\n      git: https://example.invalid/x.git\n      type: git\n",
+                           "    source:\n      type: idf\n"):
+                with self.subTest(name=name, source=source.split("type: ")[1].strip()):
+                    self.setUp()
+                    self.set_source(name, source)
+                    check_dependency_pins.check_dependency_pins(self.root, check_lock=False)
+                    self.assert_rejected(rf"Registry-managed dependency '{re.escape(name)}' is locked as "
+                                         rf"'{re.escape(name)}' with source type '(local|git|idf)'|"
+                                         rf"Lock entry '{re.escape(name)}' has source type 'idf'")
+
+    def test_lock_roots_cannot_take_a_managed_name(self):
+        for name, kind in (("esp-dsp", "local"), ("espressif__esp-dsp", "local"), ("Espressif/Esp-Dsp", "service"),
+                           ("LVGL", "git"), ("led_strip", "local")):
+            with self.subTest(name=name, kind=kind):
+                self.setUp()
+                lock = self.text("dependencies.lock").replace(
+                    "  idf:\n", f"  {name}:\n    source:\n      path: x\n      type: {kind}\n    version: 1.0.0\n"
+                                "  idf:\n")
+                self.write("dependencies.lock", lock)
+                self.assert_rejected(rf"(replaces Registry-managed dependency|Registry-managed dependency '[^']+' "
+                                     rf"is locked as '{re.escape(name)}')")
+
+    def test_unreviewed_missing_and_malformed_lock_sources_fail_closed(self):
+        self.write("dependencies.lock", self.text("dependencies.lock").replace(
+            "  idf:\n", "  acme/new_pkg:\n    source:\n      registry_url: https://x\n      type: service\n"
+                        "    version: 1.0.0\n  idf:\n"))
+        self.assert_rejected(r"unreviewed Registry package 'acme/new_pkg'")
+        cases = (("drop", ""), ("twice", "    source:\n      type: service\n      type: local\n"),
+                 ("none", "    source:\n      path: x\n"))
+        for label, source in cases:
+            with self.subTest(label=label):
+                self.setUp()
+                if label == "drop":
+                    lock, start, end = self.lock_entry("espressif/esp-dsp")
+                    self.write("dependencies.lock", lock[:start] + lock[end:])
+                    self.assert_rejected(r"Registry-managed dependencies missing from dependencies.lock: "
+                                         r"espressif/esp-dsp$")
+                else:
+                    self.set_source("espressif/esp-dsp", source)
+                    self.assert_rejected(r"Lock entry 'espressif/esp-dsp' .* has [02] source types, expected 1")
+        self.setUp()
+        self.write("dependencies.lock", self.text("dependencies.lock").replace(
+            "  idf:\n", "  idf:\n    source:\n      type: idf\n    version: 6.0.2\n  idf:\n", 1))
+        self.assert_rejected(r"Unsupported or duplicate lock entry")
 
 
 if __name__ == "__main__":
