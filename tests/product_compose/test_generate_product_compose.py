@@ -1238,11 +1238,11 @@ class CiLinkProbeFixtureTests(unittest.TestCase):
                     subprocess.run([str(binary)], check=True)
 
 
-def _generate_board_manager_inputs(gate, board: str) -> tuple[set[str], dict]:
-    """Run Board Manager 0.5.15's own parsers and board_manager.defaults writer offline for an
-    unamended board, as `idf.py bmgr -b <board>` does, in a scratch project. Returns the
-    CONFIG_ESP_BOARD_* symbols it enables (without the CONFIG_ prefix) and the device-level
-    dependencies it writes into gen_bmgr_codes/idf_component.yml."""
+def _generate_board_manager_inputs(gate, board: str, amend_dir: Path | None = None) -> tuple[set[str], dict]:
+    """Run Board Manager 0.5.15's own parsers and board_manager.defaults writer offline for a
+    board and optional product amend, as `idf.py bmgr -b <board> [-a <amend>]` does, in a scratch
+    project. Returns the CONFIG_ESP_BOARD_* symbols it enables (without the CONFIG_ prefix) and
+    the device-level dependencies it writes into gen_bmgr_codes/idf_component.yml."""
     generators = gate.load_generators()
     if generators is None:
         raise unittest.SkipTest("PyYAML is required to run Board Manager's generator")
@@ -1252,7 +1252,8 @@ def _generate_board_manager_inputs(gate, board: str) -> tuple[set[str], dict]:
             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         logging.disable(logging.CRITICAL)
         try:
-            generator = generator_class(gate.BMGR_ROOT, project_dir=work, amend_dir=None)
+            generator = generator_class(gate.BMGR_ROOT, project_dir=work,
+                                        amend_dir=str(amend_dir) if amend_dir else None)
             if not generator.resolve_amend_path(str(board_dir)):
                 raise AssertionError(f"Board Manager rejected board {board}")
             peripherals, names, peripheral_types = generator.process_peripherals(
@@ -1268,7 +1269,7 @@ def _generate_board_manager_inputs(gate, board: str) -> tuple[set[str], dict]:
             symbols = {line[len("CONFIG_"):-len("=y")] for line in defaults.read_text(encoding="utf-8").splitlines()
                        if line.startswith("CONFIG_ESP_BOARD_") and line.endswith("=y")}
             device_dependencies = generator.dependency_manager.extract_device_dependencies(
-                str(board_dir / "board_devices.yaml"))
+                str(board_dir / "board_devices.yaml"), amend_plan=generator.amend_plan)
         finally:
             logging.disable(logging.NOTSET)
     return symbols, device_dependencies
@@ -1281,9 +1282,14 @@ _RULE_IDF_AT_LEAST = re.compile(r"^idf_version >=(\d+)\.(\d+)$")
 IDF_VERSION = (6, 0)
 
 
-def _rule_holds(expression: str, target: str, configs: set[str]) -> bool:
+class _MissingKconfig(Exception):
+    """Component Manager 3.0.3 if_parser: a $CONFIG key absent from sdkconfig.json."""
+
+
+def _rule_holds(expression: str, target: str, configs: set[str] | None) -> bool:
     """The component manager rule forms the build's manifests and lock use. Any other form fails
-    rather than being guessed, so a new conditional dependency cannot slip past the model."""
+    rather than being guessed, so a new conditional dependency cannot slip past the model.
+    `configs=None` is the cold first pass, before Kconfig has ever been generated."""
     expression = expression.strip().strip('"')
     if match := _RULE_TARGET_EQ.match(expression):
         return target == match.group(1)
@@ -1291,28 +1297,36 @@ def _rule_holds(expression: str, target: str, configs: set[str]) -> bool:
         listed = {t.strip().strip('"') for t in match.group(2).split(",")}
         return (target in listed) == (match.group(1) == "in")
     if match := _RULE_CONFIG.match(expression):
+        if configs is None:
+            raise _MissingKconfig(match.group(1))
         return match.group(1) in configs
     if match := _RULE_IDF_AT_LEAST.match(expression):
         return IDF_VERSION >= (int(match.group(1)), int(match.group(2)))
     raise AssertionError(f"unmodelled component manager rule '{expression}'")
 
 
-def _dependency_selected(spec, target: str, configs: set[str]) -> bool:
-    # 'rules' must all hold; 'matches' selects the dependency when any of them holds.
+def _dependency_selected(spec, target: str, configs: set[str] | None) -> bool:
+    # 'rules' must all hold; 'matches' selects the dependency when any of them holds. A missing
+    # Kconfig key skips the whole dependency for that pass (models.py meet_optional_dependencies).
     if not isinstance(spec, dict):
         return True
     rules = [r["if"] for r in spec.get("rules", [])]
     matches = [m["if"] for m in spec.get("matches", [])]
-    if not all(_rule_holds(r, target, configs) for r in rules):
+    try:
+        if not all(_rule_holds(r, target, configs) for r in rules):
+            return False
+        return not matches or any(_rule_holds(m, target, configs) for m in matches)
+    except _MissingKconfig:
         return False
-    return not matches or any(_rule_holds(m, target, configs) for m in matches)
 
 
-def _resolved_component_closure(features: list[str], board_configs: set[str],
-                                device_dependencies: dict, target: str) -> set[str]:
+def _resolved_component_closure(features: list[str], board_configs: set[str] | None,
+                                device_dependencies: dict, target: str,
+                                manifest_overrides: dict[str, str] | None = None) -> set[str]:
     """Build components that the root project discovers for a recipe, closed over every local
     manifest and the pinned dependencies.lock, with each conditional dependency evaluated against
-    the selected board's generated Board Manager configuration."""
+    the selected board's generated Board Manager configuration (None: the cold first pass).
+    `manifest_overrides` maps a component directory name to replacement manifest text."""
     import yaml  # noqa: PLC0415
 
     lock = yaml.safe_load((REPO_ROOT / "dependencies.lock").read_text(encoding="utf-8"))["dependencies"]
@@ -1333,8 +1347,13 @@ def _resolved_component_closure(features: list[str], board_configs: set[str],
     pending: list[tuple[str, object]] = list(device_dependencies.items())
     for root in roots:
         manifest = root / "idf_component.yml"
-        if manifest.is_file():
-            pending.extend((yaml.safe_load(manifest.read_text(encoding="utf-8")) or {}).get("dependencies", {}).items())
+        if manifest_overrides and root.name in manifest_overrides:
+            text = manifest_overrides[root.name]
+        elif manifest.is_file():
+            text = manifest.read_text(encoding="utf-8")
+        else:
+            continue
+        pending.extend((yaml.safe_load(text) or {}).get("dependencies", {}).items())
     visited: set[str] = set()
     while pending:
         name, spec = pending.pop()
@@ -1451,12 +1470,115 @@ class BoardBackedProbeDependencyTests(unittest.TestCase):
                                   "into BUILD_COMPONENTS", self.gate.flat(output))
 
     def test_unmodelled_rule_forms_fail_closed(self):
+        self.assertFalse(_dependency_selected(
+            {"matches": [{"if": "$CONFIG{ESP_BOARD_DEV_LCD_TOUCH_SUPPORT} == True"}]}, "esp32s3", None))
         self.assertTrue(_rule_holds('"target == esp32s3"', "esp32s3", set()))
         self.assertFalse(_rule_holds('target not in ["linux", "esp32s3"]', "esp32s3", set()))
         self.assertTrue(_rule_holds("$CONFIG{ESP_BOARD_DEV_CAMERA_SUPPORT} == True", "esp32s3",
                                     {"ESP_BOARD_DEV_CAMERA_SUPPORT"}))
         with self.assertRaisesRegex(AssertionError, "unmodelled component manager rule"):
             _rule_holds("$CONFIG{ESP_BOARD_DEV_CAMERA_SUPPORT} != False", "esp32s3", set())
+
+
+BOARD_DEVICE_COMPONENTS = ("esp_io_expander_pca9557", "espressif__esp_lcd_touch_gt911")
+
+
+class BoardDeviceDependencyGraphTests(unittest.TestCase):
+    """PCA9557 and GT911 follow the selected board's generated devices, on the cold first
+    component-manager pass and on the configured pass alike: BigSmart keeps both, while the
+    touch-free S3 boards, the PSRAM node, env_display_node and the CI probes resolve neither,
+    and neither is ever reached through the ui feature alone."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.gate = _import_post_project_gate()
+        cls.generated = {}
+
+    def generation(self, board: str, amend: str | None = None) -> tuple[set[str], dict]:
+        key = (board, amend)
+        if key not in self.generated:
+            self.generated[key] = _generate_board_manager_inputs(
+                self.gate, board, REPO_ROOT / amend if amend else None)
+        return self.generated[key]
+
+    def targets(self):
+        """(label, board, amend, features) for every target the firmware CI builds."""
+        targets = [("rymcu_bigsmart", "rymcu_bigsmart", None,
+                    rodak_paths.load_board_manifest("rymcu_bigsmart")["features"])]
+        for board in ("rymcu_esp32_devkitc", "rymcu_esp32c3_devkitm_1", "rymcu_esp32s3_devkitc_1"):
+            targets.append((board, board, None, rodak_paths.load_board_manifest(board)["features"]))
+        for product in ("esp32s3_devkitc_psram_node", "env_display_node"):
+            manifest = json.loads((REPO_ROOT / "products" / product / "product.json").read_text(encoding="utf-8"))
+            targets.append((product, manifest["board"], manifest.get("amend_dir"), manifest["features"]))
+        for name in CiLinkProbeFixtureTests.PROBES:
+            manifest = json.loads((FIXTURES / name / "product.json").read_text(encoding="utf-8"))
+            targets.append((name, manifest["board"], manifest.get("amend_dir"), manifest["features"]))
+        return targets
+
+    def closure(self, board, amend, features, *, cold=False, overrides=None):
+        configs, device_dependencies = self.generation(board, amend)
+        return _resolved_component_closure(features, None if cold else configs, device_dependencies,
+                                           self.gate.BOARD_CHIPS[board], manifest_overrides=overrides)
+
+    def test_board_devices_follow_the_board_on_cold_and_configured_passes(self):
+        for label, board, amend, features in self.targets():
+            for cold in (True, False):
+                with self.subTest(target=label, cold=cold):
+                    components = self.closure(board, amend, features, cold=cold)
+                    expected = BOARD_DEVICE_COMPONENTS if board == "rymcu_bigsmart" else ()
+                    for name in BOARD_DEVICE_COMPONENTS:
+                        self.assertEqual(name in components, name in expected, sorted(components))
+                    for name in ("rodakos_hal_boards", "esp_board_manager", "gen_bmgr_codes"):
+                        self.assertIn(name, components)
+
+    def test_generated_edges_alone_carry_bigsmart_through_the_cold_pass(self):
+        configs, device_dependencies = self.generation("rymcu_bigsmart")
+        self.assertIn("ESP_BOARD_DEV_LCD_TOUCH_SUPPORT", configs)
+        self.assertEqual(device_dependencies["espressif/esp_lcd_touch_gt911"], "*")
+        self.assertIn("override_path", device_dependencies["esp_io_expander_pca9557"])
+        features = rodak_paths.load_board_manifest("rymcu_bigsmart")["features"]
+        cold = _resolved_component_closure(features, None, device_dependencies, "esp32s3")
+        stripped = {name: spec for name, spec in device_dependencies.items()
+                    if name not in ("espressif/esp_lcd_touch_gt911", "esp_io_expander_pca9557")}
+        without = _resolved_component_closure(features, None, stripped, "esp32s3")
+        for name in BOARD_DEVICE_COMPONENTS:
+            self.assertIn(name, cold)
+            # The HAL pin is Kconfig-conditioned, so it never substitutes for the generated edge.
+            self.assertNotIn(name, without)
+
+    def test_ui_feature_alone_never_reaches_board_devices(self):
+        configs, device_dependencies = self.generation("rymcu_esp32s3_devkitc_1")
+        self.assertNotIn("ESP_BOARD_DEV_LCD_TOUCH_SUPPORT", configs)
+        for features in (["ui"], ["ui", "apps"], ["ui", "apps", "appearance", "motion", "jpeg_alloc", "rtc"]):
+            with self.subTest(features=features):
+                components = _resolved_component_closure(features, configs, device_dependencies, "esp32s3")
+                self.assertIn("lvgl__lvgl", components)
+                for name in BOARD_DEVICE_COMPONENTS:
+                    self.assertNotIn(name, components)
+
+    def test_reverted_manifests_leak_board_devices_into_touch_free_targets(self):
+        """The pre-A2 manifests are realistic negative controls: each reverted edge reappears."""
+        hal_ungated = ('dependencies:\n  espressif/esp_lcd_touch_gt911:\n    version: "1.2.0~3"\n'
+                       '    rules:\n      - if: "target == esp32s3"\n')
+        hal_pca = ('dependencies:\n  esp_io_expander_pca9557:\n    override_path: '
+                   'boards/rymcu/rymcu_bigsmart/components/esp_io_expander_pca9557\n'
+                   '    rules:\n      - if: "target == esp32s3"\n')
+        ui_gt911 = ((REPO_ROOT / "rodakos_modules/rodakos_ui/idf_component.yml").read_text(encoding="utf-8")
+                    .replace("dependencies:\n", 'dependencies:\n  espressif/esp_lcd_touch_gt911:\n'
+                             '    version: "1.2.0~3"\n    rules:\n      - if: "target == esp32s3"\n', 1))
+        cases = (
+            ("esp32s3_devkitc_psram_node", "rymcu_esp32s3_devkitc_1", None, ["iot_kit"],
+             {"rodakos_hal_boards": hal_ungated}, "espressif__esp_lcd_touch_gt911"),
+            ("env_display_node", "rymcu_esp32s3_devkitc_1", "products/env_display_node/amend", ["iot_kit", "ui"],
+             {"rodakos_ui": ui_gt911}, "espressif__esp_lcd_touch_gt911"),
+            ("rymcu_esp32s3_devkitc_1", "rymcu_esp32s3_devkitc_1", None, ["iot_kit"],
+             {"rodakos_hal_boards": hal_pca}, "esp_io_expander_pca9557"),
+        )
+        for label, board, amend, features, overrides, leaked in cases:
+            for cold in (True, False):
+                with self.subTest(target=label, cold=cold, leaked=leaked):
+                    self.assertNotIn(leaked, self.closure(board, amend, features, cold=cold))
+                    self.assertIn(leaked, self.closure(board, amend, features, cold=cold, overrides=overrides))
 
 
 if __name__ == "__main__":

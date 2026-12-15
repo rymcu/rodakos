@@ -1,14 +1,13 @@
 description: RodakOS HAL boards component that provides board-specific device
   configurations, peripheral mappings, and hardware setup hooks for esp_board_manager.
 dependencies:
-  esp_io_expander_pca9557:
-    override_path: boards/rymcu/rymcu_bigsmart/components/esp_io_expander_pca9557
-    rules:
-      - if: "target == esp32s3"
+  # Board Manager writes each board's own device edges (BigSmart's local PCA9557 override and a
+  # GT911 wildcard) into gen_bmgr_codes on every pass; this reviewed pin only fixes the GT911
+  # version, and only where the generated board configuration actually declares touch.
   espressif/esp_lcd_touch_gt911:
-    version: "^1.2.0"
-    rules:
-      - if: "target == esp32s3"
+    version: "1.2.0~3"
+    matches:
+      - if: "$CONFIG{ESP_BOARD_DEV_LCD_TOUCH_SUPPORT} == True"
 issues: https://github.com/rymcu/rodakos/issues
 repository: https://github.com/rymcu/rodakos.git
 url: https://github.com/rymcu/rodakos/tree/main/components/rodakos_hal_boards

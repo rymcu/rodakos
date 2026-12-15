@@ -14,12 +14,19 @@ from rodak_paths import (
     parse_manifest_dependencies,
 )
 
-# Direct dependencies in dependencies.lock owned exclusively by esp_board_manager / rodakos_hal_boards.
+# Direct dependencies in dependencies.lock that only Board Manager declares: esp_board_manager's own
+# manifest and the board_devices.yaml edges it generates into gen_bmgr_codes, never a RodakOS manifest.
 HAL_OWNED_DIRECT_DEPENDENCIES = frozenset({
     "esp_io_expander_pca9557",
     "espressif/esp_io_expander",
     "espressif/esp_lcd_touch",
 })
+
+# The board layer's own exact pins: canonical registry name -> (owning manifest, locked version).
+HAL_BOARD_MANIFEST = "components/rodakos_hal_boards/idf_component.yml"
+REVIEWED_HAL_PINS = {
+    "espressif/esp_lcd_touch_gt911": (HAL_BOARD_MANIFEST, "1.2.0~3"),
+}
 
 # Reviewed patch/audit overlays that require exact version pins.
 REVIEWED_OVERLAY_PINS = {
@@ -31,6 +38,29 @@ REVIEWED_OVERLAY_PINS = {
     "espressif/esp_websocket_client": "1.8.0",
     "espressif/esp_video": "2.3.0",
 }
+
+
+def canonical_registry_name(dep_name: str, version: str = "") -> str:
+    """The Registry name the component manager resolves: a bare name means the espressif namespace."""
+    if "/" not in dep_name and not version.startswith("override:") and dep_name != "idf":
+        return f"espressif/{dep_name}"
+    return dep_name
+
+
+def parse_lock_versions(lock_path: Path) -> dict[str, str]:
+    """Map each top-level lock entry to its resolved version using stdlib only."""
+    text = lock_path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+    match = re.search(r"(?ms)^dependencies:\n(.*?)(?=^\S)", text)
+    if match is None:
+        raise ValueError(f"Missing dependencies map in {lock_path}")
+    versions: dict[str, str] = {}
+    current: str | None = None
+    for line in match.group(1).splitlines():
+        if re.match(r"^  \S[^:]*:\s*$", line):
+            current = line.strip()[:-1].strip("\"'")
+        elif current is not None and line.startswith("    version:"):
+            versions[current] = line.split(":", 1)[1].strip().strip("\"'")
+    return versions
 
 
 def parse_lock_direct_dependencies(lock_path: Path) -> set[str]:
@@ -57,7 +87,9 @@ def check_dependency_pins(repo_root: Path = REPO_ROOT, check_lock: bool = True) 
     if not manifests:
         raise ValueError(f"No RodakOS idf_component.yml manifests found under {repo_root}")
 
-    owners: dict[str, list[tuple[Path, str]]] = {}
+    # Keyed by canonical Registry name, so `esp_lvgl_port` and `espressif/esp_lvgl_port` in two
+    # manifests are one dependency pinned twice, not two single-owner pins.
+    owners: dict[str, list[tuple[Path, str, str]]] = {}
     for manifest in manifests:
         deps = parse_manifest_dependencies(manifest)
         for dep_name, version in deps.items():
@@ -68,26 +100,48 @@ def check_dependency_pins(repo_root: Path = REPO_ROOT, check_lock: bool = True) 
             if not version:
                 rel = manifest.relative_to(repo_root).as_posix()
                 raise ValueError(f"Dependency '{dep_name}' in {rel} is missing an explicit version pin")
-            owners.setdefault(dep_name, []).append((manifest, version))
+            owners.setdefault(canonical_registry_name(dep_name, version), []).append(
+                (manifest, dep_name, version))
 
     duplicates: list[str] = []
     resolved: dict[str, tuple[Path, str]] = {}
-    for dep_name, entries in sorted(owners.items()):
+    spelled: dict[str, str] = {}
+    for canonical, entries in sorted(owners.items()):
         if len(entries) > 1:
             locs = ", ".join(
-                f"{m.relative_to(repo_root).as_posix()} ({ver})" for m, ver in entries
+                f"{m.relative_to(repo_root).as_posix()} ({name}: {ver})" for m, name, ver in entries
             )
-            duplicates.append(f"{dep_name}: pinned in {len(entries)} manifests [{locs}]")
+            duplicates.append(f"{canonical}: pinned in {len(entries)} manifests [{locs}]")
         else:
-            resolved[dep_name] = entries[0]
+            manifest, dep_name, version = entries[0]
+            resolved[dep_name] = (manifest, version)
+            spelled[canonical] = dep_name
 
     if duplicates:
         raise ValueError("Duplicate managed dependency pins detected:\n  " + "\n  ".join(duplicates))
 
-    def canonical_registry_name(dep_name: str, version: str) -> str:
-        if "/" not in dep_name and not version.startswith("override:") and dep_name != "idf":
-            return f"espressif/{dep_name}"
-        return dep_name
+    hal_manifest = (repo_root / HAL_BOARD_MANIFEST).resolve()
+    hal_owned = sorted(
+        canonical for canonical, dep_name in spelled.items()
+        if canonical in HAL_OWNED_DIRECT_DEPENDENCIES or dep_name in HAL_OWNED_DIRECT_DEPENDENCIES
+    )
+    if hal_owned:
+        raise ValueError(
+            "Board Manager owned dependencies pinned in a RodakOS manifest: " + ", ".join(hal_owned)
+        )
+    for canonical, (owner_rel, expected_ver) in sorted(REVIEWED_HAL_PINS.items()):
+        if canonical not in spelled:
+            if hal_manifest.is_file():
+                raise ValueError(f"Reviewed board dependency '{canonical}' is not pinned in {owner_rel}")
+            continue
+        manifest, actual_ver = resolved[spelled[canonical]]
+        rel = manifest.relative_to(repo_root).as_posix()
+        if rel != owner_rel:
+            raise ValueError(f"Reviewed board dependency '{canonical}' is pinned in {rel}, expected {owner_rel}")
+        if actual_ver != expected_ver:
+            raise ValueError(
+                f"Reviewed board dependency '{canonical}' in {rel} has '{actual_ver}', expected '{expected_ver}'"
+            )
 
     if check_lock:
         lock_path = repo_root / "dependencies.lock"
@@ -108,6 +162,14 @@ def check_dependency_pins(repo_root: Path = REPO_ROOT, check_lock: bool = True) 
             raise ValueError(
                 f"Unlocked dependencies added to RodakOS manifests without lock update: {', '.join(unexpected)}"
             )
+
+        lock_versions = parse_lock_versions(lock_path)
+        for canonical, (_, expected_ver) in sorted(REVIEWED_HAL_PINS.items()):
+            if lock_versions.get(canonical) != expected_ver:
+                raise ValueError(
+                    f"Reviewed board dependency '{canonical}' is locked at "
+                    f"'{lock_versions.get(canonical)}', expected '{expected_ver}'"
+                )
 
         for dep_name, expected_ver in sorted(REVIEWED_OVERLAY_PINS.items()):
             if dep_name not in resolved:

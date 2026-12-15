@@ -111,11 +111,12 @@ def resolve_source(logical_path: str, repo_root: Path = REPO_ROOT) -> Path:
 
 
 def iter_rodakos_manifests(repo_root: Path = REPO_ROOT) -> list[Path]:
-    """Return all RodakOS core, module, and app idf_component.yml files managed for single-pin ownership."""
+    """Return all RodakOS core, HAL, module, and app idf_component.yml files managed for single-pin ownership."""
     manifests: list[Path] = []
     for fixed in (
         repo_root / "components" / "rodakos_core" / "idf_component.yml",
         repo_root / "components" / "rodakos_cloud" / "idf_component.yml",
+        repo_root / "components" / "rodakos_hal_boards" / "idf_component.yml",
     ):
         if fixed.is_file():
             manifests.append(fixed)

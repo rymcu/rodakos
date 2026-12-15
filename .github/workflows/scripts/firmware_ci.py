@@ -123,6 +123,10 @@ HEADLESS_CI_BOARDS = (
     ("rymcu_esp32c3_devkitm_1", "esp32c3"),
     ("rymcu_esp32s3_devkitc_1", "esp32s3"),
 )
+# Board devices whose drivers only the board's own Board Manager generation may pull in: BigSmart's
+# board_devices.yaml declares both, so they follow the board, never a Stage A feature such as ui.
+BOARD_DEVICE_COMPONENTS = ("esp_io_expander_pca9557", "espressif__esp_lcd_touch_gt911")
+BOARDS_WITH_DEVICE_COMPONENTS = {"rymcu_bigsmart": BOARD_DEVICE_COMPONENTS}
 HEADLESS_FORBIDDEN_COMPONENT_TOKENS = (
     "lvgl",
     "esp-sr",
@@ -344,6 +348,17 @@ def component_spellings(name):
         namespace, short = name.split("__", 1)
         spellings |= {f"{namespace}/{short}", short, f"idf::{short}"}
     return spellings
+
+
+def board_device_problems(board, names):
+    """Board devices the selected board must keep, and those it must not resolve under any spelling."""
+    names = set(names)
+    kept = BOARDS_WITH_DEVICE_COMPONENTS.get(board, ())
+    problems = [f"board {board} lacks board device component {name}" for name in kept if name not in names]
+    problems.extend(f"board {board} resolved board device component {name} as {hits}"
+                    for name in BOARD_DEVICE_COMPONENTS
+                    if name not in kept and (hits := sorted(component_spellings(name) & names)))
+    return problems
 
 
 def forbidden_component_hits(features, names):
@@ -707,6 +722,7 @@ def verify_trim_facts(target, spec, facts):
         problems.append(f"BUILD_COMPONENTS lacks {missing}")
     for name, hits in forbidden_component_hits(features, present | lock_names).items():
         problems.append(f"forbidden component {name} resolved as {hits}")
+    problems.extend(board_device_problems(PROBE_BOARD, present | lock_names))
     bad_aliases = sorted(name for name, alias in facts["aliases"].items() if alias != f"idf::{name}")
     if bad_aliases:
         problems.append(f"components with unexpected aliases {bad_aliases}")
@@ -1000,6 +1016,8 @@ def verify_headless_build_components(build_components, board_name):
     ]
     require(not offending,
             f"Headless board {board_name} pulled forbidden heavy UI/media components: {offending}")
+    leaked = [name for name in BOARD_DEVICE_COMPONENTS if component_spellings(name) & set(build_components)]
+    require(not leaked, f"Headless board {board_name} pulled board device components: {leaked}")
     for required in ("rodakos_core", "rodakos_cloud", "rodakos_iot_kit", "main"):
         require(required in build_components,
                 f"Headless board {board_name} is missing mandatory component {required}")
@@ -1096,6 +1114,8 @@ def inspect_hybrid_product_build(build_dir, product_name, board_name, expected_c
     offending = forbidden_component_hits(TRIM_TARGETS[product_name]["features"], names)
     require(not offending,
             f"Hybrid product {product_name} pulled forbidden media/voice/storage components: {offending}")
+    devices = board_device_problems(board_name, names)
+    require(not devices, f"Hybrid product {product_name}: " + "; ".join(devices))
 
     partition = build_dir / "partition_table/partition-table.bin"
     image = build_dir / "rodakos.bin"
@@ -1274,6 +1294,8 @@ def inspect_builds(idf, output):
     projects = [json.loads((path / "project_description.json").read_text()) for path in (main, recovery)]
     flash = [json.loads((path / "flasher_args.json").read_text()) for path in (main, recovery)]
     require(all(project["target"] == "esp32s3" for project in projects), "Unexpected firmware target")
+    devices = board_device_problems("rymcu_bigsmart", projects[0].get("build_components", []))
+    require(not devices, "BigSmart: " + "; ".join(devices))
     require(flash[0]["flash_settings"] == flash[1]["flash_settings"], "Main/Recovery flash settings differ")
     require(flash[0]["flash_settings"]["flash_size"] == "16MB", "Flash size must be 16MB")
     for key, expected in (("bootloader", "0x0"), ("partition-table", "0x8000")):

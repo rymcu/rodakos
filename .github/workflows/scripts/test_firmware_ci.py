@@ -399,6 +399,38 @@ class HeadlessComponentExclusionTests(unittest.TestCase):
                         )
 
 
+class BoardDeviceComponentTests(unittest.TestCase):
+    """PCA9557 and GT911 belong to BigSmart's generated board devices, never to a Stage A feature."""
+
+    def test_headless_boards_reject_board_devices_under_every_spelling(self):
+        for board_name, _ in firmware_ci.HEADLESS_CI_BOARDS:
+            for leaked in ("esp_io_expander_pca9557", "espressif__esp_lcd_touch_gt911", "esp_lcd_touch_gt911",
+                           "idf::esp_io_expander_pca9557"):
+                with self.subTest(board=board_name, leaked=leaked):
+                    with self.assertRaisesRegex(RuntimeError, "pulled board device components"):
+                        firmware_ci.verify_headless_build_components(
+                            [*HeadlessComponentExclusionTests.VALID_COMPONENTS, leaked], board_name)
+
+    def test_bigsmart_keeps_both_devices_and_other_boards_resolve_neither(self):
+        names = ["rodakos_hal_boards", "esp_io_expander_pca9557", "espressif__esp_lcd_touch_gt911"]
+        self.assertEqual(firmware_ci.board_device_problems("rymcu_bigsmart", names), [])
+        self.assertEqual(firmware_ci.board_device_problems("rymcu_bigsmart", names[:2]),
+                         ["board rymcu_bigsmart lacks board device component espressif__esp_lcd_touch_gt911"])
+        self.assertEqual(firmware_ci.board_device_problems(firmware_ci.PROBE_BOARD, ["rodakos_hal_boards"]), [])
+        self.assertEqual(
+            firmware_ci.board_device_problems(firmware_ci.PROBE_BOARD, ["espressif/esp_lcd_touch_gt911"]),
+            [f"board {firmware_ci.PROBE_BOARD} resolved board device component espressif__esp_lcd_touch_gt911 "
+             "as ['espressif/esp_lcd_touch_gt911']"])
+
+    def test_board_devices_are_not_owned_by_any_stage_a_feature(self):
+        for _, members in firmware_ci.STAGE_A_COMPONENT_RULES:
+            for name in firmware_ci.BOARD_DEVICE_COMPONENTS:
+                self.assertNotIn(name, members)
+        for members in firmware_ci.TRIM_REQUIRED_COMPONENTS.values():
+            for name in firmware_ci.BOARD_DEVICE_COMPONENTS:
+                self.assertNotIn(name, members)
+
+
 FIXTURES = firmware_ci.ROOT / "tests/product_compose/fixtures"
 # Symbol spellings taken from the demangled real ESP-IDF 6.0.2 probe and Env ELFs.
 SAMPLE_SYMBOLS = {
@@ -764,6 +796,17 @@ class TrimAuditTests(unittest.TestCase):
                                           firmware_ci.TRIM_TARGETS["ci_mid_ui_apps_probe"], facts)
         for fragment in ("forbidden component rodakos_rtc", "CONFIG_SPIRAM", "jpeg_enc_open"):
             self.assertIn(fragment, str(caught.exception))
+
+    def test_board_device_components_fail_every_trimmed_target(self):
+        for target in firmware_ci.TRIM_TARGETS:
+            for leaked, field in (("espressif__esp_lcd_touch_gt911", "components"),
+                                  ("esp_io_expander_pca9557", "lock_names")):
+                with self.subTest(target=target, leaked=leaked):
+                    facts = trim_facts(target)
+                    facts[field] = [*facts[field], leaked]
+                    if field == "components":
+                        facts["aliases"][leaked] = f"idf::{leaked}"
+                    self.assert_trim_error(target, facts, f"resolved board device component {leaked}")
 
     def test_cross_recipe_negative_controls_need_content_failures(self):
         facts = {target: trim_facts(target) for target in firmware_ci.TRIM_TARGETS}
@@ -1387,6 +1430,14 @@ class BuildEntryTests(unittest.TestCase):
         failure = json.loads((self.output / "failure.json").read_text(encoding="utf-8"))
         self.assertEqual(failure["stage"], "headless product esp32_oled_button_node: audit")
         self.assertNotIn("env_display_node", self.idf_builds())
+
+    def test_env_hybrid_audit_rejects_board_device_components(self):
+        self.env_extra = ["espressif__esp_lcd_touch_gt911"]
+        with self.assertRaisesRegex(RuntimeError, r"Hybrid product env_display_node: board "
+                                                  r"rymcu_esp32s3_devkitc_1 resolved board device component"):
+            self.build()
+        failure = json.loads((self.output / "failure.json").read_text(encoding="utf-8"))
+        self.assertEqual(failure["stage"], "hybrid env_display_node: audit")
 
     def test_env_entry_chain_uses_exact_component_names(self):
         self.env_extra = ["espressif__tinyusb"]

@@ -328,6 +328,57 @@ endif()
         self.normalize_paths()
         self.assertEqual(first, self.portable_snapshot())
 
+    def generated_dependencies(self):
+        manifest = yaml.safe_load((self.generated / 'idf_component.yml').read_text(encoding='utf-8-sig'))
+        return manifest.get('dependencies') or {}
+
+    def test_board_device_edges_follow_each_boards_own_generation(self):
+        # The HAL manifest pins no board device itself: BigSmart's generated gen_bmgr_codes manifest
+        # carries the local PCA9557 override and the GT911 edge on every pass, cold or warm, while
+        # the touch-free boards generate neither edge nor the touch symbol the HAL pin matches on.
+        self.generate(selected_board='rymcu_bigsmart', full_parse=True)
+        dependencies = self.generated_dependencies()
+        override = dependencies['esp_io_expander_pca9557']['override_path']
+        self.assertEqual((self.generated / override.replace('\\', '/')).resolve(),
+                         (self.board / 'components' / 'esp_io_expander_pca9557').resolve())
+        self.assertEqual(dependencies['espressif/esp_lcd_touch_gt911'], '*')
+        for dependency in dependencies.values():
+            self.assertFalse(isinstance(dependency, dict) and ('rules' in dependency or 'matches' in dependency))
+        defaults = (self.generated / 'board_manager.defaults').read_text(encoding='utf-8')
+        self.assertIn('CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT=y', defaults)
+        self.assertIn('CONFIG_ESP_BOARD_DEV_GPIO_EXPANDER_SUPPORT=y', defaults)
+        for board_name in HEADLESS_BOARDS:
+            with self.subTest(board=board_name):
+                self.generate(board=self.board_dir(board_name), selected_board=board_name, full_parse=True)
+                generated = self.generated_dependencies()
+                self.assertFalse({'esp_io_expander_pca9557', 'espressif/esp_lcd_touch_gt911',
+                                  'esp_lcd_touch_gt911'} & set(generated), generated)
+                defaults = (self.generated / 'board_manager.defaults').read_text(encoding='utf-8')
+                self.assertNotIn('CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT=y', defaults)
+                self.assertNotIn('CONFIG_ESP_BOARD_DEV_GPIO_EXPANDER_SUPPORT=y', defaults)
+
+    def test_hal_manifest_pins_gt911_only_under_generated_touch_support(self):
+        hal = yaml.safe_load((REPO_ROOT / 'components' / BOARD_COMPONENT / 'idf_component.yml').read_text(
+            encoding='utf-8'))
+        self.assertEqual(set(hal['dependencies']), {'espressif/esp_lcd_touch_gt911'})
+        gt911 = hal['dependencies']['espressif/esp_lcd_touch_gt911']
+        self.assertEqual(gt911['version'], '1.2.0~3')
+        self.assertNotIn('rules', gt911)
+        self.assertEqual(gt911['matches'], [{'if': '$CONFIG{ESP_BOARD_DEV_LCD_TOUCH_SUPPORT} == True'}])
+        # The same key already selects esp_board_manager's esp_lcd_touch edge, so this adds no
+        # Kconfig lookup the first component-manager pass did not already make.
+        bmgr = yaml.safe_load((BMGR_ROOT / 'idf_component.yml').read_text(encoding='utf-8'))
+        self.assertIn(gt911['matches'][0], bmgr['dependencies']['espressif/esp_lcd_touch']['matches'])
+        ui = yaml.safe_load((REPO_ROOT / 'rodakos_modules' / 'rodakos_ui' / 'idf_component.yml').read_text(
+            encoding='utf-8'))
+        self.assertEqual(set(ui['dependencies']), {'lvgl/lvgl', 'esp_lvgl_port', 'idf'})
+        self.assertEqual(ui['dependencies']['lvgl/lvgl']['version'], '9.3.0')
+        self.assertEqual(ui['dependencies']['esp_lvgl_port']['version'], '2.8.0~1')
+        lock = yaml.safe_load((REPO_ROOT / 'dependencies.lock').read_text(encoding='utf-8'))
+        self.assertEqual(lock['dependencies']['espressif/esp_lcd_touch_gt911']['version'], gt911['version'])
+        for direct in ('esp_io_expander_pca9557', 'espressif/esp_lcd_touch_gt911'):
+            self.assertIn(direct, lock['direct_dependencies'])
+
     def test_all_headless_boards_parse_and_generate_expected_hardware_tables(self):
         for board_name, expected in HEADLESS_BOARDS.items():
             with self.subTest(board=board_name):
@@ -1129,6 +1180,10 @@ eval_comp(main "${REPO_ROOT}/main")
         self.assertIn('.name = "rgb_light"', device_c)
         self.assertIn('CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT=y', defaults_txt)
         self.assertIn('CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUB_SPI_SUPPORT=y', defaults_txt)
+        # The amended display adds no touch or expander, so the HAL GT911 pin stays unselected.
+        self.assertNotIn('CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT=y', defaults_txt)
+        self.assertNotIn('CONFIG_ESP_BOARD_DEV_GPIO_EXPANDER_SUPPORT=y', defaults_txt)
+        self.assertFalse({'esp_io_expander_pca9557', 'espressif/esp_lcd_touch_gt911'} & set(deps), deps)
 
         # Verify gen_skip: true removes a base board device cleanly.
         skip_amend = self.root / 'skip_amend'
