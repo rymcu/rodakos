@@ -21,6 +21,15 @@ HAL_OWNED_DIRECT_DEPENDENCIES = frozenset({
     "espressif/esp_io_expander",
     "espressif/esp_lcd_touch",
 })
+# Every manifest spelling that names BigSmart's local-only PCA9557 board device: the bare local name, and
+# the Registry package and build-component forms a manifest could use to pull a substitute for it.
+BOARD_ONLY_DEVICE_SPELLINGS = frozenset({
+    "esp_io_expander_pca9557",
+    "espressif/esp_io_expander_pca9557",
+    "espressif__esp_io_expander_pca9557",
+    "idf::esp_io_expander_pca9557",
+    "idf::espressif__esp_io_expander_pca9557",
+})
 
 # The board layer's own exact pins: canonical registry name -> (owning manifest, locked version).
 HAL_BOARD_MANIFEST = "components/rodakos_hal_boards/idf_component.yml"
@@ -49,9 +58,22 @@ def canonical_registry_name(dep_name: str, version: str = "") -> str:
     """
     if dep_name == "idf" or version.startswith("override:"):
         return dep_name
+    return registry_identity(dep_name)
+
+
+def registry_identity(dep_name: str) -> str:
+    """The Registry package a name denotes if read as a Registry dependency, local overrides included.
+
+    A local override sharing this identity with a Registry pin replaces that package for the whole
+    build, so the two are one dependency declared twice.
+    """
     if "/" not in dep_name:
         dep_name = f"espressif/{dep_name}"
     return dep_name.lower()
+
+
+def is_local(version: str) -> bool:
+    return version.startswith("override:")
 
 
 def parse_lock_versions(lock_path: Path) -> dict[str, str]:
@@ -110,33 +132,57 @@ def check_dependency_pins(repo_root: Path = REPO_ROOT, check_lock: bool = True) 
             owners.setdefault(canonical_registry_name(dep_name, version), []).append(
                 (manifest, dep_name, version))
 
+    # A local override whose name the component manager would read as an already pinned Registry
+    # package replaces it, so it joins that package's group before anything is indexed by raw name.
+    for canonical in [key for key, entries in owners.items() if all(is_local(ver) for _, _, ver in entries)]:
+        identity = registry_identity(canonical)
+        if identity != canonical and any(not is_local(ver) for _, _, ver in owners.get(identity, ())):
+            owners[identity].extend(owners.pop(canonical))
+
+    def location(entry: tuple[Path, str, str]) -> str:
+        manifest, name, ver = entry
+        return f"{manifest.relative_to(repo_root).as_posix()} ({name}: {ver})"
+
     duplicates: list[str] = []
-    resolved: dict[str, tuple[Path, str]] = {}
-    spelled: dict[str, str] = {}
+    by_name: dict[str, list[tuple[Path, str, str]]] = {}
     for canonical, entries in sorted(owners.items()):
         if len(entries) > 1:
-            locs = ", ".join(
-                f"{m.relative_to(repo_root).as_posix()} ({name}: {ver})" for m, name, ver in entries
-            )
-            duplicates.append(f"{canonical}: pinned in {len(entries)} manifests [{locs}]")
+            duplicates.append(
+                f"{canonical}: pinned in {len(entries)} manifests [{', '.join(map(location, entries))}]")
         else:
-            manifest, dep_name, version = entries[0]
-            resolved[dep_name] = (manifest, version)
-            spelled[canonical] = dep_name
+            by_name.setdefault(entries[0][1], []).append(entries[0])
+    duplicates.extend(f"{name}: pinned in {len(entries)} manifests [{', '.join(map(location, entries))}]"
+                      for name, entries in sorted(by_name.items()) if len(entries) > 1)
 
     if duplicates:
         raise ValueError("Duplicate managed dependency pins detected:\n  " + "\n  ".join(duplicates))
+
+    resolved: dict[str, tuple[Path, str]] = {}
+    spelled: dict[str, str] = {}
+    local_identities: dict[str, tuple[Path, str]] = {}
+    for canonical, [(manifest, dep_name, version)] in sorted(owners.items()):
+        resolved[dep_name] = (manifest, version)
+        spelled[canonical] = dep_name
+        if is_local(version):
+            local_identities[registry_identity(dep_name)] = (manifest, dep_name)
 
     hal_manifest = (repo_root / HAL_BOARD_MANIFEST).resolve()
     hal_owned = sorted(
         canonical for canonical, dep_name in spelled.items()
         if canonical in HAL_OWNED_DIRECT_DEPENDENCIES or dep_name in HAL_OWNED_DIRECT_DEPENDENCIES
+        or canonical in BOARD_ONLY_DEVICE_SPELLINGS or dep_name in BOARD_ONLY_DEVICE_SPELLINGS
     )
     if hal_owned:
         raise ValueError(
             "Board Manager owned dependencies pinned in a RodakOS manifest: " + ", ".join(hal_owned)
         )
     for canonical, (owner_rel, expected_ver) in sorted(REVIEWED_HAL_PINS.items()):
+        if canonical in local_identities:
+            manifest, dep_name = local_identities[canonical]
+            raise ValueError(
+                f"Reviewed board dependency '{canonical}' is a local override '{dep_name}' in "
+                f"{manifest.relative_to(repo_root).as_posix()}, expected the Registry pin in {owner_rel}"
+            )
         if canonical not in spelled:
             if hal_manifest.is_file():
                 raise ValueError(f"Reviewed board dependency '{canonical}' is not pinned in {owner_rel}")

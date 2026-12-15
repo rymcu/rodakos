@@ -127,6 +127,12 @@ HEADLESS_CI_BOARDS = (
 # board_devices.yaml declares both, so they follow the board, never a Stage A feature such as ui.
 BOARD_DEVICE_COMPONENTS = ("esp_io_expander_pca9557", "espressif__esp_lcd_touch_gt911")
 BOARDS_WITH_DEVICE_COMPONENTS = {"rymcu_bigsmart": BOARD_DEVICE_COMPONENTS}
+# BigSmart's PCA9557 is a local override; the same-named Registry package resolves under these forms,
+# and it is still that board device, never a replacement for the board's local edge.
+BOARD_DEVICE_REGISTRY_SUBSTITUTES = {
+    "esp_io_expander_pca9557": ("espressif/esp_io_expander_pca9557", "espressif__esp_io_expander_pca9557",
+                                "idf::espressif__esp_io_expander_pca9557"),
+}
 HEADLESS_FORBIDDEN_COMPONENT_TOKENS = (
     "lvgl",
     "esp-sr",
@@ -350,14 +356,22 @@ def component_spellings(name):
     return spellings
 
 
+def board_device_spellings(name):
+    """Every exact spelling of a board device, its Registry substitutes included."""
+    return component_spellings(name) | set(BOARD_DEVICE_REGISTRY_SUBSTITUTES.get(name, ()))
+
+
 def board_device_problems(board, names):
     """Board devices the selected board must keep, and those it must not resolve under any spelling."""
     names = set(names)
     kept = BOARDS_WITH_DEVICE_COMPONENTS.get(board, ())
     problems = [f"board {board} lacks board device component {name}" for name in kept if name not in names]
+    problems.extend(f"board {board} resolved a Registry substitute for local board device component {name} as {hits}"
+                    for name in kept
+                    if (hits := sorted(set(BOARD_DEVICE_REGISTRY_SUBSTITUTES.get(name, ())) & names)))
     problems.extend(f"board {board} resolved board device component {name} as {hits}"
                     for name in BOARD_DEVICE_COMPONENTS
-                    if name not in kept and (hits := sorted(component_spellings(name) & names)))
+                    if name not in kept and (hits := sorted(board_device_spellings(name) & names)))
     return problems
 
 
@@ -1022,7 +1036,7 @@ def verify_headless_build_components(build_components, board_name):
     ]
     require(not offending,
             f"Headless board {board_name} pulled forbidden heavy UI/media components: {offending}")
-    leaked = [name for name in BOARD_DEVICE_COMPONENTS if component_spellings(name) & set(build_components)]
+    leaked = [name for name in BOARD_DEVICE_COMPONENTS if board_device_spellings(name) & set(build_components)]
     require(not leaked, f"Headless board {board_name} pulled board device components: {leaked}")
     for required in ("rodakos_core", "rodakos_cloud", "rodakos_iot_kit", "main"):
         require(required in build_components,
@@ -1051,7 +1065,7 @@ def inspect_headless_build(build_dir, board_name, expected_chip, idf, output):
     iso_lock = build_dir / "dependencies.lock"
     require(iso_lock.is_file(), f"Headless isolated dependencies.lock missing for {board_name}")
     locked = locked_component_names(iso_lock)
-    leaked = sorted(hit for name in BOARD_DEVICE_COMPONENTS for hit in component_spellings(name) & locked)
+    leaked = sorted(hit for name in BOARD_DEVICE_COMPONENTS for hit in board_device_spellings(name) & locked)
     require(not leaked, f"Headless board {board_name} locked board device components: {leaked}")
     output.mkdir(parents=True, exist_ok=True)
     shutil.copy2(desc_path, output / f"{board_name}-project_description.json")

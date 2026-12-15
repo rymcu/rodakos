@@ -431,6 +431,57 @@ class BoardDeviceComponentTests(unittest.TestCase):
             [f"board {firmware_ci.PROBE_BOARD} resolved board device component espressif__esp_lcd_touch_gt911 "
              "as ['espressif/esp_lcd_touch_gt911']"])
 
+    PCA_REGISTRY_FORMS = ("espressif/esp_io_expander_pca9557", "espressif__esp_io_expander_pca9557",
+                          "idf::espressif__esp_io_expander_pca9557")
+    PCA_FORMS = ("esp_io_expander_pca9557", "idf::esp_io_expander_pca9557", *PCA_REGISTRY_FORMS)
+
+    def test_every_pca9557_form_is_a_board_device_off_bigsmart(self):
+        for leaked in self.PCA_FORMS:
+            with self.subTest(leaked=leaked):
+                self.assertEqual(
+                    firmware_ci.board_device_problems(firmware_ci.PROBE_BOARD, ["rodakos_hal_boards", leaked]),
+                    [f"board {firmware_ci.PROBE_BOARD} resolved board device component esp_io_expander_pca9557 "
+                     f"as ['{leaked}']"])
+                for board_name, _ in firmware_ci.HEADLESS_CI_BOARDS:
+                    with self.assertRaisesRegex(RuntimeError, r"pulled board device components: "
+                                                              r"\['esp_io_expander_pca9557'\]"):
+                        firmware_ci.verify_headless_build_components(
+                            [*HeadlessComponentExclusionTests.VALID_COMPONENTS, leaked], board_name)
+
+    def test_registry_pca9557_cannot_stand_in_for_bigsmart_local_edge(self):
+        gt911 = "espressif__esp_lcd_touch_gt911"
+        for substitute in self.PCA_REGISTRY_FORMS:
+            with self.subTest(substitute=substitute):
+                self.assertEqual(
+                    firmware_ci.board_device_problems("rymcu_bigsmart", ["rodakos_hal_boards", substitute, gt911]),
+                    ["board rymcu_bigsmart lacks board device component esp_io_expander_pca9557",
+                     "board rymcu_bigsmart resolved a Registry substitute for local board device component "
+                     f"esp_io_expander_pca9557 as ['{substitute}']"])
+                self.assertEqual(firmware_ci.board_device_problems(
+                    "rymcu_bigsmart", ["esp_io_expander_pca9557", substitute, gt911]),
+                    ["board rymcu_bigsmart resolved a Registry substitute for local board device component "
+                     f"esp_io_expander_pca9557 as ['{substitute}']"])
+
+    def test_unrelated_names_are_not_board_devices(self):
+        names = ["rodakos_hal_boards", "espressif__esp_io_expander", "espressif__esp_io_expander_pca9554",
+                 "esp_io_expander_pca9557x", "acme__esp_io_expander_pca9557", "espressif__esp_lcd_touch"]
+        self.assertEqual(firmware_ci.board_device_problems(firmware_ci.PROBE_BOARD, names), [])
+        self.assertEqual(firmware_ci.board_device_problems(
+            "rymcu_bigsmart", [*names, "esp_io_expander_pca9557", "espressif__esp_lcd_touch_gt911"]), [])
+        firmware_ci.verify_headless_build_components(
+            [*HeadlessComponentExclusionTests.VALID_COMPONENTS, *names[1:]], firmware_ci.HEADLESS_CI_BOARDS[0][0])
+
+    def test_tracked_lock_with_a_registry_pca9557_substitute_fails_bigsmart(self):
+        lock = yaml.safe_load((firmware_ci.ROOT / "dependencies.lock").read_bytes())
+        entry = lock["dependencies"].pop("esp_io_expander_pca9557")
+        lock["dependencies"]["espressif/esp_io_expander_pca9557"] = entry
+        with tempfile.TemporaryDirectory(prefix="bigsmart-pca-lock-") as tmp:
+            path = Path(tmp) / "dependencies.lock"
+            path.write_text(yaml.safe_dump(lock, sort_keys=False), encoding="utf-8")
+            problems = firmware_ci.board_device_problems("rymcu_bigsmart", firmware_ci.locked_component_names(path))
+        self.assertEqual(problems[0], "board rymcu_bigsmart lacks board device component esp_io_expander_pca9557")
+        self.assertIn("Registry substitute for local board device component esp_io_expander_pca9557", problems[1])
+
     def test_board_devices_are_not_owned_by_any_stage_a_feature(self):
         for _, members in firmware_ci.STAGE_A_COMPONENT_RULES:
             for name in firmware_ci.BOARD_DEVICE_COMPONENTS:
@@ -504,6 +555,19 @@ class HeadlessIsolatedLockTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, rf"Headless board {re.escape(name)} locked board "
                                                               rf"device components: .*'{re.escape(spelled)}'"):
                         self.inspect(build_dir, name, chip)
+
+    def test_registry_pca9557_in_the_isolated_lock_fails_every_headless_target(self):
+        for name, chip in self.targets():
+            with self.subTest(target=name):
+                build_dir = self.headless_build(f"{name}-registry-pca", chip, self.CLEAN_KEYS)
+                lock_path = build_dir / "dependencies.lock"
+                lock = yaml.safe_load(lock_path.read_bytes())
+                lock["dependencies"]["espressif/esp_io_expander_pca9557"] = {"source": {"type": "service"},
+                                                                             "version": "0.1.0"}
+                lock_path.write_text(yaml.safe_dump(lock, sort_keys=False), encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, rf"Headless board {re.escape(name)} locked board device "
+                                                          r"components: .*'espressif/esp_io_expander_pca9557'"):
+                    self.inspect(build_dir, name, chip)
 
     def test_missing_isolated_lock_fails_closed(self):
         name, chip = firmware_ci.HEADLESS_CI_BOARDS[0]
@@ -880,13 +944,16 @@ class TrimAuditTests(unittest.TestCase):
     def test_board_device_components_fail_every_trimmed_target(self):
         for target in firmware_ci.TRIM_TARGETS:
             for leaked, field in (("espressif__esp_lcd_touch_gt911", "components"),
-                                  ("esp_io_expander_pca9557", "lock_names")):
+                                  ("esp_io_expander_pca9557", "lock_names"),
+                                  ("espressif__esp_io_expander_pca9557", "components"),
+                                  ("espressif/esp_io_expander_pca9557", "lock_names")):
                 with self.subTest(target=target, leaked=leaked):
                     facts = trim_facts(target)
                     facts[field] = [*facts[field], leaked]
                     if field == "components":
                         facts["aliases"][leaked] = f"idf::{leaked}"
-                    self.assert_trim_error(target, facts, f"resolved board device component {leaked}")
+                    device = "espressif__esp_lcd_touch_gt911" if "gt911" in leaked else "esp_io_expander_pca9557"
+                    self.assert_trim_error(target, facts, f"resolved board device component {device}")
 
     def test_cross_recipe_negative_controls_need_content_failures(self):
         facts = {target: trim_facts(target) for target in firmware_ci.TRIM_TARGETS}
@@ -1515,6 +1582,14 @@ class BuildEntryTests(unittest.TestCase):
         self.env_extra = ["espressif__esp_lcd_touch_gt911"]
         with self.assertRaisesRegex(RuntimeError, r"Hybrid product env_display_node: board "
                                                   r"rymcu_esp32s3_devkitc_1 resolved board device component"):
+            self.build()
+        failure = json.loads((self.output / "failure.json").read_text(encoding="utf-8"))
+        self.assertEqual(failure["stage"], "hybrid env_display_node: audit")
+
+    def test_env_hybrid_audit_rejects_a_registry_pca9557(self):
+        self.env_extra = ["espressif__esp_io_expander_pca9557"]
+        with self.assertRaisesRegex(RuntimeError, r"Hybrid product env_display_node: board rymcu_esp32s3_devkitc_1 "
+                                                  r"resolved board device component esp_io_expander_pca9557"):
             self.build()
         failure = json.loads((self.output / "failure.json").read_text(encoding="utf-8"))
         self.assertEqual(failure["stage"], "hybrid env_display_node: audit")

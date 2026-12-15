@@ -138,6 +138,9 @@ def parse_manifest_dependencies(manifest_path: Path) -> dict[str, str]:
     in_deps = False
     deps: dict[str, str] = {}
     current_dep: str | None = None
+    # override_path makes the dependency a LocalSource whatever else it declares, so a version beside it,
+    # before or after, must not turn the entry back into a Registry pin.
+    local: set[str] = set()
 
     for raw_line in lines:
         stripped = raw_line.strip()
@@ -157,11 +160,13 @@ def parse_manifest_dependencies(manifest_path: Path) -> dict[str, str]:
             deps[dep_name] = val
             current_dep = dep_name if not val else None
         elif indent == 4 and current_dep is not None and stripped.startswith("version:"):
-            _, rest = stripped.split(":", 1)
-            deps[current_dep] = rest.split("#", 1)[0].strip().strip("\"'")
-        elif indent == 4 and current_dep is not None and stripped.startswith("override_path:") and not deps[current_dep]:
+            if current_dep not in local:
+                _, rest = stripped.split(":", 1)
+                deps[current_dep] = rest.split("#", 1)[0].strip().strip("\"'")
+        elif indent == 4 and current_dep is not None and stripped.startswith("override_path:"):
             _, rest = stripped.split(":", 1)
             deps[current_dep] = "override:" + rest.split("#", 1)[0].strip().strip("\"'")
+            local.add(current_dep)
     return deps
 
 
