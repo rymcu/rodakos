@@ -591,7 +591,7 @@ class StrictManifestSubsetTests(unittest.TestCase):
                 "    public: true\n"
                 "    require: private\n"
                 "    rules:\n"
-                "      - if: target in [esp32s3, esp32p4]\n"
+                "      - if: \"target in [esp32s3, esp32p4]\"\n"
                 "      - if: \"idf_version >=5.3\"  # comment\n"
                 "  idf: \">=5.3\"\n")
         self.path.write_text(text, encoding="utf-8")
@@ -608,6 +608,10 @@ class StrictManifestSubsetTests(unittest.TestCase):
         self.path.write_bytes(b'\xef\xbb\xbfversion: 1.0.0\r\ndependencies:\r\n  a: "1"\r\n')
         self.assertEqual(rodak_paths.parse_manifest_dependencies(self.path), {"a": "1"})
         self.assertEqual(self.parse("dependencies:\n  # every pin moved elsewhere\nversion: 1.0.0\n"), {})
+        # The plain spelling of the list condition above carries flow brackets outside any quotes, which the
+        # strict subset rejects anywhere; only its quoted counterpart stays accepted.
+        self.assert_parse_rejected(text.replace('"target in [esp32s3, esp32p4]"', "target in [esp32s3, esp32p4]"),
+                                   r"Unsupported YAML value 'target in \[esp32s3, esp32p4\]'.*flow collection")
 
     def test_flow_collections_are_rejected_at_any_depth(self):
         cases = (
@@ -694,8 +698,8 @@ class StrictManifestSubsetTests(unittest.TestCase):
             ("plain text\n", "Unsupported YAML line"), (" dependencies:\n  a: \"1\"\n", "not a block mapping"),
             ("---\ndependencies:\n  a: \"1\"\n", "not a block mapping|Unsupported YAML"),
             ("%YAML 1.2\n---\ndependencies: {}\n", "Unsupported YAML"),
-            ("dependencies:\n  a: \"1\"\n---\nversion: 2\n", "Unsupported YAML line"),
-            ("dependencies:\n  a: \"1\"\n...\n", "Unsupported YAML line"),
+            ("dependencies:\n  a: \"1\"\n---\nversion: 2\n", "Unsupported YAML document marker '---'"),
+            ("dependencies:\n  a: \"1\"\n...\n", "Unsupported YAML document marker '...'"),
             ("? dependencies\n: x\n", "Unsupported YAML line|not a block mapping"),
         )
         for text, pattern in cases:
@@ -929,6 +933,195 @@ class RegistrySourceInventoryTests(unittest.TestCase):
                     self.write(self.CLOUD, text + self.text(self.CLOUD))
                     self.assert_rejected(r"Unsupported YAML|Duplicate key|not a block mapping|Inconsistent",
                                          check_lock=check_lock)
+
+
+class LineLexingTests(unittest.TestCase):
+    """Every physical line is checked whole, before its indentation or key is read, in both lock modes."""
+
+    setUp = RepositoryManifestMutationTests.setUp
+    text = RepositoryManifestMutationTests.text
+    write = RepositoryManifestMutationTests.write
+    replace = RepositoryManifestMutationTests.replace
+    append_dependency = RepositoryManifestMutationTests.append_dependency
+    assert_rejected = RepositoryManifestMutationTests.assert_rejected
+
+    MAIN = "main/idf_component.yml"
+    CLOUD = "components/rodakos_cloud/idf_component.yml"
+    REPRODUCER = "version: 1.0.0\n--- {'dependencies':{'lvgl':{'path': vendor/lvgl}}}\n"
+    FLOW_LVGL = "{'dependencies':{'lvgl':{'path': vendor/lvgl}}}"
+
+    def assert_rejected_both_modes(self, rel, text, pattern, append=False):
+        for check_lock in (True, False):
+            with self.subTest(rel=rel, text=text, append=append, check_lock=check_lock):
+                self.setUp()
+                (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+                self.write(rel, self.text(rel) + text if append else text)
+                self.assert_rejected(pattern, check_lock=check_lock)
+
+    def test_multi_document_reproduction_in_a_scratch_main_manifest(self):
+        # A single-document YAML loader refuses this input; the line reader used to keep `version` and drop
+        # the second document, so a local lvgl passed both lock modes unseen.
+        self.assert_rejected_both_modes(
+            self.MAIN, self.REPRODUCER,
+            r"^Unsupported YAML document marker \"--- \{'dependencies'.*\" at line 2 in .*main")
+
+    def test_column_zero_document_markers_are_rejected_with_any_attached_text(self):
+        markers = ("---", "--- ", "---dependencies:", f"--- {self.FLOW_LVGL}", "--- dependencies:",
+                   "--- lvgl: {path: vendor/lvgl}", "--- !!map", "--- &a", "--- # comment",
+                   "...", "... ", "...dependencies:", f"... {self.FLOW_LVGL}", "... # comment", "----", "....")
+        for marker in markers:
+            for before, after in (("", "version: 1.0.0\n"), ("version: 1.0.0\n", ""),
+                                  ("version: 1.0.0\n", "description: x\n")):
+                self.assert_rejected_both_modes(self.MAIN, f"{before}{marker}\n{after}",
+                                                r"^Unsupported YAML document marker")
+            self.assert_rejected_both_modes(self.CLOUD, f"{marker}\n  lvgl:\n    path: vendor/lvgl\n",
+                                            r"^Unsupported YAML document marker", append=True)
+
+    def test_column_zero_directives_are_rejected(self):
+        for directive in ("%YAML 1.2", "%YAML 1.1", "%TAG ! tag:example.invalid,2026:", "%TAG !e! x",
+                          "%FOO bar", "%", "%dependencies: x"):
+            for before, after in (("", "---\ndependencies:\n  a: \"1\"\n"), ("", "version: 1.0.0\n"),
+                                  ("version: 1.0.0\n", "")):
+                self.assert_rejected_both_modes(self.MAIN, f"{before}{directive}\n{after}",
+                                                r"^Unsupported YAML directive")
+            self.assert_rejected_both_modes(self.CLOUD, directive + "\n", r"^Unsupported YAML directive",
+                                            append=True)
+
+    def test_keys_must_match_the_strict_plain_alphabet(self):
+        keys = ("a b", "lvgl lvgl/lvgl", "a\"b", "a'b", "a,b", "a;b", "a=b", "a+b", "a%b", "a$b", "a`b", "a|b",
+                "a>b", "a<b", "a\\b", "a~b", "a#b", "a...b", "a---b", "-a", ".a", "@a", "a:b")
+        for key in keys:
+            for template in ("{k}: 1.0.0\n", "dependencies:\n  {k}: \"1.0.0\"\n",
+                             "dependencies:\n  a:\n    {k}: x\n", "tags:\n  - {k}: x\n",
+                             "dependencies:\n  a:\n    version: \"1\"\n    rules:\n      - {k}: \"x\"\n"):
+                text = template.format(k=key)
+                self.assert_rejected_both_modes(self.MAIN, text, r"^Unsupported YAML (key|line)")
+
+    def test_forbidden_indicators_are_rejected_anywhere_outside_quotes_and_comments(self):
+        values = ("{}", "[]", "{a: b}", "[a]", "x{y}", "x]", "&a x", "x &a", "*a", "x*y", "!!str x", "x!", "? x",
+                  "x?y", "<<", "x<<y", "x\"{y}\"", "x'[y]'", "x '#' {", "https://x.invalid/?a=b", "a\"b\" &c")
+        for value in values:
+            for template in ("description: {v}\n", "dependencies:\n  a:\n    path: {v}\n",
+                             "tags:\n  - {v}\n", "tags:\n  - k: {v}\n", "files:\n  - - {v}\n",
+                             "description: first\n  {v}\n", "dependencies:\n  a:\n    version: \"1\"\n"
+                             "    rules:\n      - if: {v}\n"):
+                self.assert_rejected_both_modes(self.MAIN, template.format(v=value),
+                                                r"^Unsupported YAML (value|line|key)")
+        # Leading or concealed fragments in keys and dash prefixes are found before any colon is split.
+        for text in ("{a: 1}: x\n", "&a key: x\n", "*a : x\n", "!!str key: x\n", "? key\n", "<<: {a: b}\n",
+                     "key{x}: y\n", "k&a: y\n", "dependencies:\n  - &a lvgl: x\n", "dependencies:\n  - ? a\n",
+                     "tags:\n  - - &x a\n", "dependencies:\n  lvgl{: x\n", "x: 1\n<<: y\n"):
+            self.assert_rejected_both_modes(self.MAIN, text, r"^Unsupported YAML (key|line|value)")
+        for text in ("targets: &t\n  - esp32s3\n", "x: *t\n", "<<: {a: b}\n", "issues: https://x.invalid/?q\n",
+                     "description: first\n  then {x}\n"):
+            self.assert_rejected_both_modes(self.CLOUD, text, r"^Unsupported YAML (value|line|key)", append=True)
+
+    def test_comments_quotes_and_plain_text_are_tokenized_consistently(self):
+        # A `#` after a space starts a comment that may hold anything; a quote inside plain text is plain text.
+        cases = (
+            ("description: a #'{ [x] &y *z !t ?\n", {}, None),
+            ("description: x '#' {\n", None, "Unsupported YAML value"),
+            ("description: a\"b # {c}\n", {}, None),
+            ("description: a'b\" [\n", None, "Unsupported YAML value"),
+            ("description: \"a # {b}\" # 'c' [d]\n", {}, None),
+            ("description: 'it''s {fine} # here' # trailing\n", {}, None),
+            ("description: 'it''s' {not}\n", None, "Unexpected text after quoted scalar"),
+            ("description: x#{y}\n", None, "Unsupported YAML value"),
+        )
+        for text, expected, pattern in cases:
+            with self.subTest(text=text):
+                self.path.write_text(text, encoding="utf-8")
+                if pattern is None:
+                    self.assertEqual(rodak_paths.parse_manifest_dependencies(self.path), expected)
+                else:
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        rodak_paths.parse_manifest_dependencies(self.path)
+
+    def test_quoted_scalars_comments_and_supported_metadata_stay_accepted(self):
+        quoted = ("description: \"Board: {a} [b] &c *d !e ?f <<g # h\"  # comment {i}\n"
+                  "url: 'https://example.invalid/x?y=z#frag'\n"
+                  "issues: https://example.invalid/issues#tracker\n"
+                  "repository: https://example.invalid/r.git\n"
+                  "version: 0.1.0\n"
+                  "maintainers:\n  - 'O''Neil <dev@example.invalid>'\n  - Rodak <dev@example.invalid>\n"
+                  "tags:\n  - \"[tag]\"\n  - plain-tag_1.0\n"
+                  "dependencies:\n"
+                  "  'espressif/esp_lcd_touch_gt911':\n"
+                  "    version: \"1.2.0~3\"\n"
+                  "    matches:\n"
+                  "      - if: \"$CONFIG{ESP_BOARD_DEV_LCD_TOUCH_SUPPORT} == True\"  # '{x}'\n"
+                  "  \"weird key: {x}\": \"1.0.0\"\n"
+                  "  'a''b' :  'x''y'   # c\n")
+        self.path.write_text(quoted, encoding="utf-8")
+        loaded = rodak_paths.load_manifest(self.path)
+        self.assertEqual(loaded["description"], "Board: {a} [b] &c *d !e ?f <<g # h")
+        self.assertEqual(loaded["url"], "https://example.invalid/x?y=z#frag")
+        self.assertEqual(loaded["maintainers"], ["O'Neil <dev@example.invalid>", "Rodak <dev@example.invalid>"])
+        self.assertEqual(loaded["tags"], ["[tag]", "plain-tag_1.0"])
+        self.assertEqual(rodak_paths.parse_manifest_dependencies(self.path),
+                         {GT911: "1.2.0~3", "weird key: {x}": "1.0.0", "a'b": "x'y"})
+
+    def test_local_require_false_is_the_only_plain_bool_require(self):
+        for source in ("    path: ../probe\n", "    override_path: ../probe\n",
+                       '    override_path: ../probe\n    version: "1.0.0"\n'):
+            for require in ("    require: false\n", "    require: private\n",
+                            "    require: public\n", "    require: false  # c\n"):
+                with self.subTest(source=source, require=require):
+                    text = f"dependencies:\n  rodak_local:\n{source}{require}"
+                    self.path.write_text(text, encoding="utf-8")
+                    self.assertTrue(rodak_paths.parse_manifest_dependencies(self.path)["rodak_local"]
+                                    .startswith(("path:", "override:")))
+        rejected = (
+            ('    version: "1.0.0"\n', "    require: false\n"),
+            ("    git: https://example.invalid/a.git\n", "    require: false\n"),
+            ("    git: https://example.invalid/a.git\n    path: sub\n", "    require: false\n"),
+            ("    path: ../probe\n", "    require: no\n"),
+            ("    path: ../probe\n", "    require: False\n"),
+            ("    path: ../probe\n", "    require: true\n"),
+            ("    path: false\n", "    require: false\n"),
+            ("    override_path: ../probe\n    version: 1.0\n", "    require: false\n"),
+        )
+        for source, require in rejected:
+            with self.subTest(source=source, require=require):
+                self.path.write_text(f"dependencies:\n  rodak_local:\n{source}{require}", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "non-string scalar; quote it"):
+                    rodak_paths.parse_manifest_dependencies(self.path)
+
+    def test_local_require_false_passes_both_lock_modes_in_real_manifests(self):
+        block = "  rodak_board_probe:\n    override_path: local/probe\n    require: false\n"
+        self.append_dependency(HAL_MANIFEST, block)
+        resolved = check_dependency_pins.check_dependency_pins(self.root, check_lock=False)
+        self.assertEqual(resolved["rodak_board_probe"], (self.root / HAL_MANIFEST, "override:local/probe"))
+        self.assertEqual(len(resolved), 23)
+        self.assert_rejected(r"^Unlocked dependencies added to RodakOS manifests without lock update: "
+                             r"rodak_board_probe$")
+        lock = self.text("dependencies.lock").replace(
+            "  idf:\n", "  rodak_board_probe:\n    dependencies: []\n    source:\n      path: x\n      type: local\n"
+                        "    version: 0.1.0\n  idf:\n").replace("- idf\n", "- idf\n- rodak_board_probe\n")
+        self.write("dependencies.lock", lock)
+        self.assertEqual(len(check_dependency_pins.check_dependency_pins(self.root, check_lock=True)), 23)
+        # The same plain bool on a Registry or git entry stays a non-string scalar that must be quoted.
+        for body in ('  rodak_registry_probe:\n    version: "1.0.0"\n    require: false\n',
+                     "  rodak_git_probe:\n    git: https://example.invalid/p.git\n    require: false\n"):
+            for check_lock in (True, False):
+                with self.subTest(body=body, check_lock=check_lock):
+                    self.setUp()
+                    self.append_dependency(HAL_MANIFEST, body)
+                    self.assert_rejected("non-string scalar; quote it", check_lock=check_lock)
+
+    def test_real_manifests_keep_all_pins_and_service_identities(self):
+        for check_lock in (True, False):
+            with self.subTest(check_lock=check_lock):
+                self.assertEqual(len(check_dependency_pins.check_dependency_pins(REPO_ROOT, check_lock=check_lock)),
+                                 22)
+        self.assertEqual(len(check_dependency_pins.MANAGED_REGISTRY_IDENTITIES), 27)
+        for manifest in rodak_paths.iter_rodakos_manifests(REPO_ROOT):
+            with self.subTest(manifest=manifest.relative_to(REPO_ROOT).as_posix()):
+                self.assertIsInstance(rodak_paths.load_manifest(manifest), dict)
+
+    @property
+    def path(self):
+        return self.root / "probe.yml"
 
 
 class LockSourceTypeTests(unittest.TestCase):

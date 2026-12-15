@@ -155,6 +155,15 @@ _TYPED = re.compile(r"""~|null|Null|NULL|<<|=
     |[-+]?\.(inf|Inf|INF)|\.(nan|NaN|NAN)|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}([Tt\x20].*)?""", re.X)
 # Dependency fields the component manager reads as strings; bool fields such as `public` may stay plain.
 _STRING_FIELDS = frozenset({"version", "path", "git", "override_path", "registry_url", "service_url", "require"})
+# Outside quoted scalars and comments the subset has no flow collection, anchor, alias, tag, explicit key, or
+# merge key, so plain text carrying one of these indicators anywhere is rejected rather than read past.
+_FORBIDDEN = re.compile(r"<<|[{}\[\]&*!?]")
+_FORBIDDEN_KINDS = {"<<": "merge key", "&": "anchor", "*": "alias", "!": "tag", "?": "explicit key"}
+# Unquoted keys are Registry, local component, and manifest field names; a key starting with `-`, `.`, or `@`,
+# or holding whitespace, quotes, or a document marker, is a fragment of something the reader does not parse.
+_PLAIN_KEY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./@-]*")
+_PLAIN_KEY_END = re.compile(r" #|:(?= |$)")
+_COMMENT = re.compile(r" #")
 
 
 class _Plain(str):
@@ -203,6 +212,12 @@ def _scalar(text: str, where: str) -> tuple[str | None, bool]:
     return (None if value in _NULL_SCALARS else _Plain(value)), value == text
 
 
+def _plain_key(key: str, where: str) -> str:
+    if not _PLAIN_KEY.fullmatch(key) or "---" in key or "..." in key or _TYPED.fullmatch(key):
+        raise ValueError(f"Unsupported YAML key {key!r} in {where}")
+    return key
+
+
 def _split_key(text: str, where: str) -> tuple[str, str] | None:
     """Split `key: rest` into the key and the text after the colon, or None when `text` is not a mapping entry."""
     if text[0] in "\"'":
@@ -212,10 +227,48 @@ def _split_key(text: str, where: str) -> tuple[str, str] | None:
     match = re.search(r":(?=\s|$)", text)
     if match is None or re.search(r"\s#", text[:match.start()]):
         return None
-    key = text[:match.start()].rstrip()
-    if key != "<<" and (not key or not _is_plain(key) or _TYPED.fullmatch(key)):
-        raise ValueError(f"Unsupported YAML key {key!r} in {where}")
-    return key, text[match.end():]
+    return _plain_key(text[:match.start()].rstrip(), where), text[match.end():]
+
+
+def _scan_line(body: str, number: int, where: str) -> None:
+    """Check one physical line, indentation removed, token by token where the block reader splits it.
+
+    A quote opens a quoted scalar only where a key or value starts, as in _split_key and _scalar; anywhere
+    else it is plain text and cannot hide what follows it. Plain keys must match _PLAIN_KEY, and plain text
+    outside comments must not carry any _FORBIDDEN indicator.
+    """
+    pos, key_allowed = 0, True
+    while True:
+        while body.startswith(" ", pos):
+            pos += 1
+        if pos == len(body) or body[pos] == "#":
+            return
+        if key_allowed and body[pos] == "-" and body[pos + 1:pos + 2] in ("", " "):
+            pos += 1
+            continue
+        if body[pos] in "\"'":
+            _, end = _quoted(body[pos:], where)
+            pos += end + 1
+            separator = re.match(r" *:(?= |$)", body[pos:]) if key_allowed else None
+            if separator:
+                pos, key_allowed = pos + separator.end(), False
+                continue
+            if body[pos:].strip() and not re.match(r" +#", body[pos:]):
+                raise ValueError(f"Unexpected text after quoted scalar {body!r} at line {number} in {where}")
+            return
+        match = (_PLAIN_KEY_END if key_allowed else _COMMENT).search(body, pos)
+        token = body[pos:match.start() if match else len(body)]
+        is_key = key_allowed and match is not None and match.group() != " #"
+        bad = _FORBIDDEN.search(token)
+        if bad:
+            role = "key" if is_key else "line" if key_allowed else "value"
+            kind = _FORBIDDEN_KINDS.get(bad.group(), "flow collection")
+            raise ValueError(f"Unsupported YAML {role} {token!r} at line {number} in {where}: "
+                             f"{kind} indicator {bad.group()!r} is outside the manifest subset")
+        if not is_key:
+            return
+        _plain_key(token.rstrip(" "), where)
+        pos, key_allowed = match.end(), False
 
 
 def _context(path: tuple[Any, ...]) -> str:
@@ -231,7 +284,8 @@ class _BlockYaml:
     items), single-line plain and quoted scalars, plain scalars folded over directly following
     more-indented lines, and comments. Everything else (flow collections, anchors, aliases, merges, tags,
     block scalars, directives, document markers, explicit keys, tabs, duplicate keys, indentless sequences,
-    and non-mapping roots) raises ValueError, so no input is skipped or partly read.
+    and non-mapping roots) raises ValueError, so no input is skipped or partly read. Every physical line is
+    checked whole before any indentation or key is read from it.
     """
 
     def __init__(self, text: str, where: str):
@@ -242,9 +296,17 @@ class _BlockYaml:
         self.where = where
         self.lines: list[tuple[int, int, str]] = []
         for number, raw in enumerate(text.split("\n"), 1):
-            body = raw.lstrip(" ")
+            # A column-zero marker ends or starts a document whatever follows it, and text after `--- ` is
+            # a node of the next document, so the marker is rejected before the line could read as a key.
+            if raw.startswith(("---", "...")):
+                raise ValueError(f"Unsupported YAML document marker {raw!r} at line {number} in {where}")
+            if raw.startswith("%"):
+                raise ValueError(f"Unsupported YAML directive {raw!r} at line {number} in {where}")
+            body = raw.strip(" ")
+            if body:
+                _scan_line(body, number, where)
             if body and not body.startswith("#"):
-                self.lines.append((number, len(raw) - len(body), body.rstrip(" ")))
+                self.lines.append((number, len(raw) - len(raw.lstrip(" ")), body))
         self.index = 0
 
     def document(self) -> dict[str, Any]:
@@ -274,8 +336,6 @@ class _BlockYaml:
                 raise ValueError(f"Unsupported YAML line {text!r} at line {number} in {self.where}, "
                                  "expected a block mapping entry")
             key, rest = split
-            if key == "<<":
-                raise ValueError(f"Unsupported YAML merge key at line {number} in {self.where}")
             if key in result:
                 raise ValueError(self.duplicate(path, key))
             self.index += 1
@@ -379,7 +439,10 @@ def _dependency_fields(name: str, body: dict[str, Any], where: str) -> dict[str,
         if field not in _CONTAINER_FIELDS:
             if not (value is None or isinstance(value, str)):
                 raise ValueError(f"Unsupported YAML value for field '{field}' of dependency '{name}' in {where}")
-            if field in _STRING_FIELDS:
+            # idf-component-manager 3.0.3 also takes the bool `require: false` to keep a dependency out of
+            # REQUIRES. Only a local path or override_path component may spell it plain, and only as `false`.
+            local = "git" not in body and ("path" in body or "override_path" in body)
+            if field in _STRING_FIELDS and not (field == "require" and value == "false" and local):
                 _check_string(name, field, value, where)
             fields[field] = value
             continue
