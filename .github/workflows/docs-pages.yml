@@ -52,6 +52,7 @@ jobs:
         run: |
           python -I tools/build_site_data.py
           node site/tests/protocol-logic.test.mjs
+          node --test site/tests/flowchart.test.mjs
 
       - name: Install site dependencies and generate static Nuxt site
         working-directory: site
