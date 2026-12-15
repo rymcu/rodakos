@@ -316,5 +316,250 @@ class RepositoryManifestMutationTests(unittest.TestCase):
             )
 
 
+class ManifestSourceParsingTests(unittest.TestCase):
+    """Source identity per Source.from_dependency (idf-component-manager 3.0.3 sources/__init__.py:46-51)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="rodak-parse-")
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "idf_component.yml"
+
+    def parse(self, text):
+        self.path.write_text(text, encoding="utf-8")
+        return rodak_paths.parse_manifest_dependencies(self.path)
+
+    def assert_parse_rejected(self, text, pattern):
+        self.path.write_text(text, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, pattern):
+            rodak_paths.parse_manifest_dependencies(self.path)
+
+    def test_non_registry_sources_keep_their_identity_beside_a_version(self):
+        pin = '    version: "1.2.0~3"\n'
+        sources = (
+            ("override_path", "    override_path: ../Local_GT911\n", "override:../Local_GT911"),
+            ("path", "    path: ../Local_GT911\n", "path:../Local_GT911"),
+            ("git", "    git: https://example.invalid/gt911.git\n", "git:https://example.invalid/gt911.git"),
+            ("git_subpath", "    git: https://example.invalid/mono.git\n    path: components/gt911\n",
+             "git:https://example.invalid/mono.git#path=components/gt911"),
+            ("subpath_git", "    path: components/gt911\n    git: https://example.invalid/mono.git\n",
+             "git:https://example.invalid/mono.git#path=components/gt911"),
+        )
+        for label, source, expected in sources:
+            for order, body in (("version_first", pin + source), ("source_first", source + pin),
+                                ("no_version", source)):
+                with self.subTest(source=label, order=order):
+                    self.assertEqual(self.parse(f"dependencies:\n  espressif/esp_lcd_touch_gt911:\n{body}"),
+                                     {GT911: expected})
+
+    def test_accepted_forms_parse_exactly(self):
+        text = ("# leading comment\n"
+                "version: 0.1.0\n"
+                "description: a: b\n"
+                "dependencies:   # trailing\n"
+                "    # indented comment\n"
+                '    "espressif/led_strip": "3.0.3"  # pinned\n'
+                "    'espressif/button':   4.2.0\n"
+                "    espressif/mdns :   '1.14.0'\n"
+                "    lvgl/lvgl:\n"
+                '        version: "9.3.0"   # reviewed\n'
+                "        rules:\n"
+                '          - if: "target == esp32s3"\n'
+                "        public: true\n"
+                "    Local_Probe:\n"
+                "        override_path: \"../Local Probe\"\n"
+                "    'quoted''name':\n"
+                "        version: '>=1.0'\n"
+                "    idf:\n"
+                '        version: ">=5.3"\n'
+                "issues: https://example.invalid\n")
+        self.assertEqual(self.parse(text), {
+            "espressif/led_strip": "3.0.3", "espressif/button": "4.2.0", "espressif/mdns": "1.14.0",
+            "lvgl/lvgl": "9.3.0", "Local_Probe": "override:../Local Probe", "quoted'name": ">=1.0",
+            "idf": ">=5.3"})
+        self.assertEqual(self.parse("version: 1.0.0\n"), {})
+        self.assertEqual(self.parse("dependencies: {}\n"), {})
+
+    def test_repeated_raw_dependency_names_are_rejected(self):
+        for first, second in (("espressif/mqtt", "espressif/mqtt"), ("espressif/mqtt", '"espressif/mqtt"'),
+                              ("'espressif/mqtt'", '"espressif/mqtt"'), ("idf", "'idf'")):
+            for second_body in (' "1.0.0"\n', '\n    override_path: local/mqtt\n',
+                                '\n    git: https://example.invalid/mqtt.git\n'):
+                with self.subTest(first=first, second=second, second_body=second_body.strip()):
+                    self.assert_parse_rejected(f'dependencies:\n  {first}: "1.0.0"\n  {second}:{second_body}',
+                                               r"Duplicate dependency '(espressif/mqtt|idf)'")
+        self.assert_parse_rejected('dependencies:\n  a: "1"\ndependencies:\n  b: "1"\n',
+                                   "Duplicate top-level 'dependencies'")
+        self.assert_parse_rejected('dependencies:\n  a:\n    version: "1"\n    version: "2"\n',
+                                   "Duplicate field 'version'")
+        # Distinct names, including names only differing in case, are separate raw keys.
+        self.assertEqual(self.parse('dependencies:\n  ns/a: "1"\n  NS/A: "2"\n'), {"ns/a": "1", "NS/A": "2"})
+
+    def test_unsupported_or_ambiguous_declarations_fail_closed(self):
+        cases = (
+            ('dependencies:\n  a: {version: "1.0.0", override_path: x}\n', "Unsupported YAML value"),
+            ('dependencies:\n  a: &pin "1.0.0"\n', "Unsupported YAML value"),
+            ("dependencies:\n  a: *pin\n", "Unsupported YAML value"),
+            ("dependencies:\n  a: >=1.0\n", "Unsupported YAML value"),
+            ("dependencies:\n  a: |\n    1.0.0\n", "Unsupported YAML value"),
+            ('dependencies:\n  a: "1.0.0" extra\n', "Unexpected text after quoted scalar"),
+            ('dependencies:\n  a: "1.0\\u0030"\n', "Unsupported double-quoted scalar"),
+            ("dependencies:\n  a: 'unterminated\n", "Unterminated single-quoted scalar"),
+            ('dependencies: {a: "1.0.0"}\n', "Unsupported YAML value"),
+            ("dependencies: a\n", "Unsupported inline dependencies value"),
+            ('dependencies:\n  - a: "1.0.0"\n', "Unsupported dependency entry"),
+            ('dependencies:\n  <<: *base\n', "merge key"),
+            ('dependencies:\n\ta: "1.0.0"\n', "Tab indentation"),
+            ('dependencies:\n    a: "1.0.0"\n  b: "1.0.0"\n', "Inconsistent dependency indentation"),
+            ('dependencies:\n  a: "1.0.0"\n    version: "2.0.0"\n', "mixes a scalar pin"),
+            ('dependencies:\n  a:\n      version: "1.0.0"\n    path: x\n', "Inconsistent dependency field"),
+            ('dependencies:\n  a:\n    version: "1.0.0"\n      path: x\n', "Unexpected nested line"),
+            ('dependencies:\n  a:\n    versoin: "1.0.0"\n', "Unknown field 'versoin'"),
+            ('dependencies:\n  a:\n    rules:\n      - if: "target == esp32"\n        version: "2.0.0"\n',
+             "Unsupported conditional version"),
+            ("dependencies:\n  a:\n    path: x\n    override_path: y\n", "both path and override_path"),
+            ("dependencies:\n  a:\n    git: https://example.invalid/a.git\n    override_path: y\n",
+             "both git and override_path"),
+            ('dependencies:\n  a:\n    version: "1.0.0"\n    path: ""\n', "empty 'path' source"),
+            ("dependencies:\n  a:\n    git: ~\n", "empty 'git' source"),
+            ('dependencies:\n  a: "override:../a"\n', "names a non-Registry source"),
+            ('dependencies:\n  a:\n    version: "path:../a"\n', "names a non-Registry source"),
+            ("dependencies:\n  a: git:https://example.invalid/a.git\n", "names a non-Registry source"),
+        )
+        for text, pattern in cases:
+            with self.subTest(text=text):
+                self.assert_parse_rejected(text, pattern)
+
+    def test_idf_stays_the_idf_source(self):
+        self.assertEqual(self.parse('dependencies:\n  idf:\n    version: "6.0.2"\n'), {"idf": "6.0.2"})
+        self.assertEqual(self.parse('dependencies:\n  idf: ">=5.3"\n'), {"idf": ">=5.3"})
+
+
+class SourceSubstitutionTests(unittest.TestCase):
+    """Local and git declarations that would stand in for Registry pins, on copies of the real manifests."""
+
+    # Shares the copy-and-mutate fixture without inheriting, so the earlier mutation tests run once.
+    setUp = RepositoryManifestMutationTests.setUp
+    text = RepositoryManifestMutationTests.text
+    write = RepositoryManifestMutationTests.write
+    replace = RepositoryManifestMutationTests.replace
+    append_dependency = RepositoryManifestMutationTests.append_dependency
+    assert_rejected = RepositoryManifestMutationTests.assert_rejected
+
+    CORE = "components/rodakos_core/idf_component.yml"
+    VOICE = "rodakos_modules/rodakos_voice/idf_component.yml"
+
+    def test_gt911_path_and_git_impostors_cannot_satisfy_the_reviewed_pin(self):
+        pin = '    version: "1.2.0~3"\n'
+        impostors = (
+            ("path", "    path: local/gt911\n", "local path source"),
+            ("override_path", "    override_path: local/gt911\n", "local override"),
+            ("git", "    git: https://example.invalid/gt911.git\n", "git source"),
+            ("git_subpath", "    git: https://example.invalid/mono.git\n    path: gt911\n", "git source"),
+        )
+        for label, source, kind in impostors:
+            for order, body in (("version_first", pin + source), ("source_first", source + pin),
+                                ("no_version", source)):
+                for check_lock in (False, True):
+                    with self.subTest(source=label, order=order, check_lock=check_lock):
+                        self.setUp()
+                        self.replace(HAL_MANIFEST, pin, body)
+                        self.assert_rejected(rf"Reviewed board dependency 'espressif/esp_lcd_touch_gt911' is a "
+                                             rf"{kind} 'espressif/esp_lcd_touch_gt911' in "
+                                             rf"components/rodakos_hal_boards/idf_component.yml, expected the "
+                                             rf"Registry pin", check_lock=check_lock)
+
+    def test_path_and_git_gt911_beside_the_registry_pin_are_duplicates(self):
+        for spelled in ("esp_lcd_touch_gt911", "espressif/esp_lcd_touch_gt911", "ESPRESSIF/Esp_Lcd_Touch_GT911"):
+            for source in ("    path: local/gt911\n", "    git: https://example.invalid/gt911.git\n"):
+                for check_lock in (False, True):
+                    with self.subTest(spelled=spelled, source=source.strip(), check_lock=check_lock):
+                        self.setUp()
+                        self.append_dependency(UI_MANIFEST, f'  {spelled}:\n{source}    version: "1.2.0~3"\n')
+                        self.assert_rejected(rf"(?s)Duplicate managed dependency pins.*espressif/esp_lcd_touch_gt911:"
+                                             rf" pinned in 2 manifests.*{re.escape(spelled)}: (path|git):",
+                                             check_lock=check_lock)
+
+    def test_bare_local_short_name_replaces_a_namespaced_registry_pin(self):
+        # The UI manifest pins Registry lvgl/lvgl; rodakos_core is read before it, rodakos_voice after.
+        for owner in (self.CORE, self.VOICE):
+            for spelled in ("lvgl", "LVGL", "Lvgl", "lvgl__lvgl", "LVGL__lvgl", "lvgl/lvgl", "LVGL/LVGL"):
+                for source in ("    override_path: local/lvgl\n", '    path: local/lvgl\n    version: "9.3.0"\n',
+                               '    version: "9.3.0"\n    override_path: local/lvgl\n'):
+                    for check_lock in (False, True):
+                        with self.subTest(owner=owner, spelled=spelled, source=source, check_lock=check_lock):
+                            self.setUp()
+                            self.append_dependency(owner, f"  {spelled}:\n{source}")
+                            self.assert_rejected(
+                                rf"(?s)^Duplicate managed dependency pins detected:\n  lvgl/lvgl: pinned in 2 "
+                                rf"manifests.*\({re.escape(spelled)}: (override|path):local/lvgl\)",
+                                check_lock=check_lock)
+
+    def test_bare_local_short_name_conflicts_whichever_manifest_declares_the_registry_pin(self):
+        # Moving the Registry pin to the later manifest and the local short name to the earlier one.
+        self.replace(UI_MANIFEST, '  lvgl/lvgl:\n    version: "9.3.0"\n    rules:\n      - if: "target == esp32s3"\n',
+                     "  lvgl:\n    override_path: local/lvgl\n")
+        self.append_dependency(self.VOICE, '  lvgl/lvgl: "9.3.0"\n')
+        for check_lock in (False, True):
+            with self.subTest(check_lock=check_lock):
+                self.assert_rejected(r"(?s)^Duplicate managed dependency pins detected:\n  lvgl/lvgl: pinned in 2 "
+                                     r"manifests.*rodakos_ui/idf_component.yml \(lvgl: override:local/lvgl\)",
+                                     check_lock=check_lock)
+
+    def test_short_name_collision_in_one_manifest_is_a_conflict(self):
+        for order in ("local_first", "registry_first"):
+            for check_lock in (False, True):
+                with self.subTest(order=order, check_lock=check_lock):
+                    self.setUp()
+                    local = "  Lvgl:\n    override_path: local/lvgl\n"
+                    if order == "local_first":
+                        self.append_dependency(UI_MANIFEST, local)
+                    else:
+                        self.replace(UI_MANIFEST, "  idf:\n", local + "  idf:\n")
+                    self.assert_rejected(r"(?s)^Duplicate managed dependency pins detected:\n  lvgl/lvgl: pinned in 2",
+                                         check_lock=check_lock)
+
+    def test_distinct_qualified_namespaces_are_not_conflated(self):
+        self.append_dependency(self.CORE, '  ns1/foo: "1.0.0"\n  ns3/bar:\n    override_path: local/Ns3_Bar\n')
+        self.append_dependency(self.VOICE, '  ns2/foo:\n    version: "1.0.0"\n'
+                                           '  ns1/bar: "2.0.0"\n'
+                                           '  lvgl_extra:\n    override_path: local/lvgl_extra\n')
+        resolved = check_dependency_pins.check_dependency_pins(self.root, check_lock=False)
+        self.assertEqual(resolved["ns1/foo"], (self.root / self.CORE, "1.0.0"))
+        self.assertEqual(resolved["ns2/foo"], (self.root / self.VOICE, "1.0.0"))
+        self.assertEqual(resolved["ns1/bar"], (self.root / self.VOICE, "2.0.0"))
+        self.assertEqual(resolved["ns3/bar"], (self.root / self.CORE, "override:local/Ns3_Bar"))
+        self.assertEqual(resolved["lvgl_extra"][1], "override:local/lvgl_extra")
+        self.assertEqual(resolved["lvgl/lvgl"], (self.root / UI_MANIFEST, "9.3.0"))
+        self.assert_rejected(r"^Unlocked dependencies added to RodakOS manifests without lock update: "
+                             r"lvgl_extra, ns1/bar, ns1/foo, ns2/foo, ns3/bar$")
+
+    def test_bare_local_name_collides_with_a_qualified_registry_short_name(self):
+        self.append_dependency(self.CORE, '  ns1/foo: "1.0.0"\n')
+        self.append_dependency(self.VOICE, "  FOO:\n    override_path: local/foo\n")
+        for check_lock in (False, True):
+            with self.subTest(check_lock=check_lock):
+                self.assert_rejected(r"(?s)^Duplicate managed dependency pins detected:\n  ns1/foo: pinned in 2.*"
+                                     r"\(FOO: override:local/foo\)", check_lock=check_lock)
+
+    def test_local_path_spelling_is_preserved(self):
+        self.append_dependency(self.CORE, '  Rodak_Local_Probe:\n    path: "../Rodak Local/Probe_X"\n'
+                                          '    version: "1.0.0"\n')
+        resolved = check_dependency_pins.check_dependency_pins(self.root, check_lock=False)
+        self.assertEqual(resolved["Rodak_Local_Probe"], (self.root / self.CORE, "path:../Rodak Local/Probe_X"))
+        self.assertEqual(check_dependency_pins.canonical_registry_name("Rodak_Local_Probe", "path:x"),
+                         "Rodak_Local_Probe")
+        self.assertEqual(check_dependency_pins.canonical_registry_name("Rodak_Git", "git:https://x"), "Rodak_Git")
+        self.assert_rejected(r"^Unlocked dependencies added to RodakOS manifests without lock update: "
+                             r"Rodak_Local_Probe$")
+
+    def test_duplicate_raw_key_in_a_real_manifest_copy_is_rejected(self):
+        for second in ('  "lvgl/lvgl": "9.3.0"\n', "  'lvgl/lvgl':\n    path: local/lvgl\n"):
+            for check_lock in (False, True):
+                with self.subTest(second=second, check_lock=check_lock):
+                    self.setUp()
+                    self.replace(UI_MANIFEST, "  idf:\n", second + "  idf:\n")
+                    self.assert_rejected(r"Duplicate dependency 'lvgl/lvgl' in .*rodakos_ui", check_lock=check_lock)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ import re
 import sys
 
 from rodak_paths import (
+    NON_REGISTRY_PREFIXES,
     REPO_ROOT,
     iter_rodakos_manifests,
     parse_manifest_dependencies,
@@ -54,9 +55,10 @@ def canonical_registry_name(dep_name: str, version: str = "") -> str:
 
     Registry names follow WebServiceSource.normalized_name (idf-component-manager 3.0.3
     sources/web_service.py:275-279): a bare name takes the espressif namespace and the whole name is
-    lowercased. A local override keeps its own spelling (LocalSource), and `idf` is the IDF source.
+    lowercased. A local override, local path, or git source keeps its own spelling, and `idf` is the IDF
+    source.
     """
-    if dep_name == "idf" or version.startswith("override:"):
+    if dep_name == "idf" or is_non_registry(version):
         return dep_name
     return registry_identity(dep_name)
 
@@ -73,7 +75,28 @@ def registry_identity(dep_name: str) -> str:
 
 
 def is_local(version: str) -> bool:
-    return version.startswith("override:")
+    """Whether the parsed value is a LocalSource (override_path or path)."""
+    return version.startswith(("override:", "path:"))
+
+
+def is_non_registry(version: str) -> bool:
+    return version.startswith(NON_REGISTRY_PREFIXES)
+
+
+def local_root_key(dep_name: str) -> str:
+    """The key VersionSolver records a root LocalSource under: its build_name (`/` becomes `__`)."""
+    return dep_name.replace("/", "__").lower()
+
+
+def registry_match_keys(identity: str) -> set[str]:
+    """The names VersionSolver tries against local roots for a Registry dependency.
+
+    idf-component-manager 3.0.3 version_solver.py:325-335 replaces a dependency with a root local
+    component recorded under its build_name, name, or short_name, so a bare local `lvgl` takes the place
+    of Registry `lvgl/lvgl` although the default namespace differs. Compared case-insensitively to fail
+    closed on spellings that only differ in case.
+    """
+    return {identity.replace("/", "__"), identity, identity.rsplit("/", 1)[-1]}
 
 
 def parse_lock_versions(lock_path: Path) -> dict[str, str]:
@@ -132,12 +155,24 @@ def check_dependency_pins(repo_root: Path = REPO_ROOT, check_lock: bool = True) 
             owners.setdefault(canonical_registry_name(dep_name, version), []).append(
                 (manifest, dep_name, version))
 
-    # A local override whose name the component manager would read as an already pinned Registry
-    # package replaces it, so it joins that package's group before anything is indexed by raw name.
-    for canonical in [key for key, entries in owners.items() if all(is_local(ver) for _, _, ver in entries)]:
-        identity = registry_identity(canonical)
-        if identity != canonical and any(not is_local(ver) for _, _, ver in owners.get(identity, ())):
-            owners[identity].extend(owners.pop(canonical))
+    # A local or git source the component manager would put in place of an already pinned Registry package
+    # replaces it, so it joins that package's group before anything is indexed by raw name. A root
+    # LocalSource replaces a Registry dependency whose build_name, name, or short_name equals its own
+    # build_name, so bare local `lvgl` replaces Registry `lvgl/lvgl` although its default namespace differs.
+    registry_groups = {key: registry_match_keys(key) for key, entries in owners.items()
+                       if any(not is_non_registry(ver) for _, _, ver in entries)}
+    for canonical in sorted(key for key, entries in owners.items()
+                            if all(is_non_registry(ver) for _, _, ver in entries)):
+        entries = owners[canonical]
+        replaced = sorted(
+            identity for identity, keys in registry_groups.items()
+            if identity != canonical and (
+                registry_identity(canonical) == identity
+                or (all(is_local(ver) for _, _, ver in entries) and local_root_key(canonical) in keys)))
+        for identity in replaced:
+            owners[identity].extend(entries)
+        if replaced:
+            del owners[canonical]
 
     def location(entry: tuple[Path, str, str]) -> str:
         manifest, name, ver = entry
@@ -159,12 +194,16 @@ def check_dependency_pins(repo_root: Path = REPO_ROOT, check_lock: bool = True) 
 
     resolved: dict[str, tuple[Path, str]] = {}
     spelled: dict[str, str] = {}
-    local_identities: dict[str, tuple[Path, str]] = {}
     for canonical, [(manifest, dep_name, version)] in sorted(owners.items()):
         resolved[dep_name] = (manifest, version)
         spelled[canonical] = dep_name
-        if is_local(version):
-            local_identities[registry_identity(dep_name)] = (manifest, dep_name)
+
+    def substitutes(identity: str) -> list[tuple[Path, str, str]]:
+        """Non-Registry entries the component manager would use in place of Registry `identity`."""
+        keys = registry_match_keys(identity)
+        return [(manifest, dep_name, version) for dep_name, (manifest, version) in sorted(resolved.items())
+                if is_non_registry(version) and (registry_identity(dep_name) == identity
+                                                 or (is_local(version) and local_root_key(dep_name) in keys))]
 
     hal_manifest = (repo_root / HAL_BOARD_MANIFEST).resolve()
     hal_owned = sorted(
@@ -177,10 +216,11 @@ def check_dependency_pins(repo_root: Path = REPO_ROOT, check_lock: bool = True) 
             "Board Manager owned dependencies pinned in a RodakOS manifest: " + ", ".join(hal_owned)
         )
     for canonical, (owner_rel, expected_ver) in sorted(REVIEWED_HAL_PINS.items()):
-        if canonical in local_identities:
-            manifest, dep_name = local_identities[canonical]
+        for manifest, dep_name, version in substitutes(canonical):
+            kind = {"override:": "local override", "path:": "local path source", "git:": "git source"}[
+                next(prefix for prefix in NON_REGISTRY_PREFIXES if version.startswith(prefix))]
             raise ValueError(
-                f"Reviewed board dependency '{canonical}' is a local override '{dep_name}' in "
+                f"Reviewed board dependency '{canonical}' is a {kind} '{dep_name}' in "
                 f"{manifest.relative_to(repo_root).as_posix()}, expected the Registry pin in {owner_rel}"
             )
         if canonical not in spelled:
