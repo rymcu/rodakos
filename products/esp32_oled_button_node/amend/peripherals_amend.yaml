@@ -1,0 +1,24 @@
+peripherals:
+  # Explicit I2C bus pin binding for SSD1306 OLED (and optional co-wired AHT20/SHT3x sensors).
+  # Change sda/scl here (or add a second i2c_oled peripheral) if rewired on the breadboard.
+  - name: i2c_master
+    type: i2c
+    role: master
+    config:
+      port: 0
+      clk_source: I2C_CLK_SRC_DEFAULT
+      pins:
+        sda: 21
+        scl: 22
+      enable_internal_pullup: true
+
+  - name: gpio_user_button
+    type: gpio
+    role: io
+    config:
+      pin: 4
+      mode: GPIO_MODE_INPUT
+      pull_up: true
+      pull_down: false
+      intr_type: GPIO_INTR_DISABLE
+      default_level: 1
