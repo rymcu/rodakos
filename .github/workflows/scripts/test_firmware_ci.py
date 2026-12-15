@@ -399,6 +399,15 @@ class HeadlessComponentExclusionTests(unittest.TestCase):
                         )
 
 
+def write_lock_subset(directory, keys):
+    """The tracked lock reduced to `keys`, as the component manager writes an isolated build lock."""
+    lock = yaml.safe_load((firmware_ci.ROOT / "dependencies.lock").read_bytes())
+    lock["dependencies"] = {key: entry for key, entry in lock["dependencies"].items() if key in keys}
+    path = Path(directory) / "dependencies.lock"
+    path.write_text(yaml.safe_dump(lock, sort_keys=False), encoding="utf-8")
+    return path
+
+
 class BoardDeviceComponentTests(unittest.TestCase):
     """PCA9557 and GT911 belong to BigSmart's generated board devices, never to a Stage A feature."""
 
@@ -429,6 +438,77 @@ class BoardDeviceComponentTests(unittest.TestCase):
         for members in firmware_ci.TRIM_REQUIRED_COMPONENTS.values():
             for name in firmware_ci.BOARD_DEVICE_COMPONENTS:
                 self.assertNotIn(name, members)
+
+    def test_tracked_lock_holds_both_bigsmart_devices_and_stripping_either_is_reported(self):
+        tracked = firmware_ci.ROOT / "dependencies.lock"
+        names = firmware_ci.locked_component_names(tracked)
+        self.assertEqual(firmware_ci.board_device_problems("rymcu_bigsmart", names), [])
+        self.assertEqual(len(firmware_ci.board_device_problems(firmware_ci.PROBE_BOARD, names)), 2)
+        keys = set(yaml.safe_load(tracked.read_bytes())["dependencies"])
+        with tempfile.TemporaryDirectory(prefix="bigsmart-lock-") as tmp:
+            for stripped, missing in (("esp_io_expander_pca9557", "esp_io_expander_pca9557"),
+                                      ("espressif/esp_lcd_touch_gt911", "espressif__esp_lcd_touch_gt911")):
+                with self.subTest(stripped=stripped):
+                    path = write_lock_subset(tmp, keys - {stripped})
+                    self.assertEqual(
+                        firmware_ci.board_device_problems("rymcu_bigsmart", firmware_ci.locked_component_names(path)),
+                        [f"board rymcu_bigsmart lacks board device component {missing}"])
+
+
+class HeadlessIsolatedLockTests(unittest.TestCase):
+    """The headless audit reads the build's own isolated lock, not only BUILD_COMPONENTS: a board
+    device locked there was resolved by the component manager even if no target linked it."""
+
+    CLEAN_KEYS = {"espressif/mqtt", "espressif/cjson", "espressif/button", "espressif/led_strip", "idf"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="headless-iso-lock-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def headless_build(self, board_name, chip, lock_keys):
+        build_dir = self.tmp / board_name
+        build_dir.mkdir()
+        firmware_ci.write_json(build_dir / "project_description.json", {
+            "target": chip, "build_components": list(HeadlessComponentExclusionTests.VALID_COMPONENTS)})
+        (build_dir / "CMakeCache.txt").write_text(
+            "RODAKOS_HOME_HARDWARE_TEST_POPULATION:BOOL=OFF\nRODAKOS_RELEASE_TESTS:BOOL=OFF\n"
+            "RODAK_OTA_FAULT_INJECTION_PHASE:STRING=\n", encoding="utf-8")
+        (build_dir / "partition_table").mkdir()
+        (build_dir / "partition_table/partition-table.bin").write_bytes(partition_table(PARTITIONS_4M))
+        (build_dir / "rodakos.bin").write_bytes(b"\xe9 headless fixture image")
+        if lock_keys is not None:
+            write_lock_subset(build_dir, lock_keys)
+        return build_dir
+
+    def inspect(self, build_dir, board_name, chip):
+        with patch.object(firmware_ci, "run", lambda *args, **kwargs: None):
+            return firmware_ci.inspect_headless_build(build_dir, board_name, chip, self.tmp, self.tmp / "out")
+
+    def targets(self):
+        return [*firmware_ci.HEADLESS_CI_BOARDS, *((name, chip) for name, _, chip in firmware_ci.HEADLESS_CI_PRODUCTS)]
+
+    def test_clean_isolated_lock_passes_every_headless_target(self):
+        for name, chip in self.targets():
+            with self.subTest(target=name):
+                evidence = self.inspect(self.headless_build(name, chip, self.CLEAN_KEYS), name, chip)
+                self.assertEqual(evidence["board"], name)
+
+    def test_each_board_device_in_the_isolated_lock_fails_every_headless_target(self):
+        for name, chip in self.targets():
+            for leaked, spelled in (("esp_io_expander_pca9557", "esp_io_expander_pca9557"),
+                                    ("espressif/esp_lcd_touch_gt911", "espressif/esp_lcd_touch_gt911")):
+                with self.subTest(target=name, leaked=leaked):
+                    build_dir = self.headless_build(f"{name}-{leaked.replace('/', '_')}", chip,
+                                                    self.CLEAN_KEYS | {leaked})
+                    with self.assertRaisesRegex(RuntimeError, rf"Headless board {re.escape(name)} locked board "
+                                                              rf"device components: .*'{re.escape(spelled)}'"):
+                        self.inspect(build_dir, name, chip)
+
+    def test_missing_isolated_lock_fails_closed(self):
+        name, chip = firmware_ci.HEADLESS_CI_BOARDS[0]
+        with self.assertRaisesRegex(RuntimeError, f"Headless isolated dependencies.lock missing for {name}"):
+            self.inspect(self.headless_build(name, chip, None), name, chip)
 
 
 FIXTURES = firmware_ci.ROOT / "tests/product_compose/fixtures"

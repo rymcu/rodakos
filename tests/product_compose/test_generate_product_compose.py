@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "tools") not in sys.path:
@@ -1320,13 +1321,20 @@ def _dependency_selected(spec, target: str, configs: set[str] | None) -> bool:
         return False
 
 
+# Git-ignored Board Manager output. Its manifest on disk belongs to whichever board was generated
+# last, so the selected board's edges come only from the fresh `device_dependencies`.
+GENERATED_COMPONENT_DIRS = frozenset({"gen_bmgr_codes"})
+
+
 def _resolved_component_closure(features: list[str], board_configs: set[str] | None,
                                 device_dependencies: dict, target: str,
-                                manifest_overrides: dict[str, str] | None = None) -> set[str]:
+                                manifest_overrides: dict[str, str] | None = None,
+                                components_dir: Path | None = None) -> set[str]:
     """Build components that the root project discovers for a recipe, closed over every local
     manifest and the pinned dependencies.lock, with each conditional dependency evaluated against
     the selected board's generated Board Manager configuration (None: the cold first pass).
-    `manifest_overrides` maps a component directory name to replacement manifest text."""
+    `manifest_overrides` maps a component directory name to replacement manifest text, and
+    `components_dir` replaces the checkout's components/ directory."""
     import yaml  # noqa: PLC0415
 
     lock = yaml.safe_load((REPO_ROOT / "dependencies.lock").read_text(encoding="utf-8"))["dependencies"]
@@ -1340,7 +1348,8 @@ def _resolved_component_closure(features: list[str], board_configs: set[str] | N
     def component_name(key: str) -> str:
         return key if lock[key]["source"]["type"] == "local" else key.replace("/", "__")
 
-    roots = [path for path in (REPO_ROOT / "components").iterdir() if (path / "CMakeLists.txt").is_file()]
+    roots = [path for path in (components_dir or REPO_ROOT / "components").iterdir()
+             if (path / "CMakeLists.txt").is_file() and path.name not in GENERATED_COMPONENT_DIRS]
     for feature in features:
         roots.extend(REPO_ROOT / "rodakos_modules" / module for module in STAGE_A_MODULE_DIRS[feature])
     selected = {path.name for path in roots} | {"gen_bmgr_codes", "main"}
@@ -1507,7 +1516,7 @@ class BoardDeviceDependencyGraphTests(unittest.TestCase):
                     rodak_paths.load_board_manifest("rymcu_bigsmart")["features"])]
         for board in ("rymcu_esp32_devkitc", "rymcu_esp32c3_devkitm_1", "rymcu_esp32s3_devkitc_1"):
             targets.append((board, board, None, rodak_paths.load_board_manifest(board)["features"]))
-        for product in ("esp32s3_devkitc_psram_node", "env_display_node"):
+        for product in ("esp32s3_devkitc_psram_node", "esp32_oled_button_node", "env_display_node"):
             manifest = json.loads((REPO_ROOT / "products" / product / "product.json").read_text(encoding="utf-8"))
             targets.append((product, manifest["board"], manifest.get("amend_dir"), manifest["features"]))
         for name in CiLinkProbeFixtureTests.PROBES:
@@ -1515,10 +1524,61 @@ class BoardDeviceDependencyGraphTests(unittest.TestCase):
             targets.append((name, manifest["board"], manifest.get("amend_dir"), manifest["features"]))
         return targets
 
-    def closure(self, board, amend, features, *, cold=False, overrides=None):
+    def closure(self, board, amend, features, *, cold=False, overrides=None, components_dir=None):
         configs, device_dependencies = self.generation(board, amend)
         return _resolved_component_closure(features, None if cold else configs, device_dependencies,
-                                           self.gate.BOARD_CHIPS[board], manifest_overrides=overrides)
+                                           self.gate.BOARD_CHIPS[board], manifest_overrides=overrides,
+                                           components_dir=components_dir)
+
+    def stale_components(self, tmp: Path, board: str = "rymcu_bigsmart") -> Path:
+        """A copy of components/ whose git-ignored gen_bmgr_codes still holds `board`'s generated
+        CMakeLists.txt and idf_component.yml, as a checkout does after building that board."""
+        import yaml  # noqa: PLC0415
+
+        components = tmp / "components"
+        for source in (REPO_ROOT / "components").iterdir():
+            if source.name in GENERATED_COMPONENT_DIRS or not (source / "CMakeLists.txt").is_file():
+                continue
+            (components / source.name).mkdir(parents=True)
+            for name in ("CMakeLists.txt", "idf_component.yml"):
+                if (source / name).is_file():
+                    shutil.copyfile(source / name, components / source.name / name)
+        stale = components / "gen_bmgr_codes"
+        stale.mkdir()
+        (stale / "CMakeLists.txt").write_text(
+            'idf_component_register(SRCS "gen_board_info.c" INCLUDE_DIRS "." REQUIRES esp_board_manager)\n',
+            encoding="utf-8")
+        _, device_dependencies = self.generation(board)
+        (stale / "idf_component.yml").write_text(
+            yaml.dump({"dependencies": dict(device_dependencies)}, default_flow_style=False, sort_keys=False),
+            encoding="utf-8")
+        return components
+
+    def test_stale_bigsmart_generation_never_reaches_another_target(self):
+        import yaml  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory(prefix="rodak-stale-bmgr-") as tmp:
+            components = self.stale_components(Path(tmp))
+            stale = yaml.safe_load((components / "gen_bmgr_codes/idf_component.yml").read_text(encoding="utf-8"))
+            self.assertIn("esp_io_expander_pca9557", stale["dependencies"])
+            self.assertIn("espressif/esp_lcd_touch_gt911", stale["dependencies"])
+            labels = [label for label, *_ in self.targets()]
+            self.assertIn("esp32_oled_button_node", labels)
+            for label, board, amend, features in self.targets():
+                for cold in (True, False):
+                    with self.subTest(target=label, cold=cold):
+                        fresh = self.closure(board, amend, features, cold=cold)
+                        isolated = self.closure(board, amend, features, cold=cold, components_dir=components)
+                        self.assertEqual(isolated, fresh)
+                        self.assertIn("gen_bmgr_codes", isolated)
+                        if board != "rymcu_bigsmart":
+                            for name in BOARD_DEVICE_COMPONENTS:
+                                self.assertNotIn(name, isolated)
+                        # Control: reading the stale manifest as a root leaks BigSmart's devices.
+                        with mock.patch.dict(globals(), GENERATED_COMPONENT_DIRS=frozenset()):
+                            leaked = self.closure(board, amend, features, cold=cold, components_dir=components)
+                        for name in BOARD_DEVICE_COMPONENTS:
+                            self.assertIn(name, leaked)
 
     def test_board_devices_follow_the_board_on_cold_and_configured_passes(self):
         for label, board, amend, features in self.targets():
@@ -1537,14 +1597,21 @@ class BoardDeviceDependencyGraphTests(unittest.TestCase):
         self.assertEqual(device_dependencies["espressif/esp_lcd_touch_gt911"], "*")
         self.assertIn("override_path", device_dependencies["esp_io_expander_pca9557"])
         features = rodak_paths.load_board_manifest("rymcu_bigsmart")["features"]
-        cold = _resolved_component_closure(features, None, device_dependencies, "esp32s3")
         stripped = {name: spec for name, spec in device_dependencies.items()
                     if name not in ("espressif/esp_lcd_touch_gt911", "esp_io_expander_pca9557")}
-        without = _resolved_component_closure(features, None, stripped, "esp32s3")
-        for name in BOARD_DEVICE_COMPONENTS:
-            self.assertIn(name, cold)
-            # The HAL pin is Kconfig-conditioned, so it never substitutes for the generated edge.
-            self.assertNotIn(name, without)
+        with tempfile.TemporaryDirectory(prefix="rodak-stale-bmgr-") as tmp:
+            # A stale BigSmart gen_bmgr_codes on disk must not stand in for the stripped edges either.
+            for components_dir in (None, self.stale_components(Path(tmp))):
+                with self.subTest(stale=components_dir is not None):
+                    cold = _resolved_component_closure(features, None, device_dependencies, "esp32s3",
+                                                       components_dir=components_dir)
+                    without = _resolved_component_closure(features, None, stripped, "esp32s3",
+                                                          components_dir=components_dir)
+                    for name in BOARD_DEVICE_COMPONENTS:
+                        self.assertIn(name, cold)
+                        # The HAL pin is Kconfig-conditioned, so it never substitutes for the generated edge.
+                        self.assertNotIn(name, without)
+                    self.assertIn("gen_bmgr_codes", without)
 
     def test_ui_feature_alone_never_reaches_board_devices(self):
         configs, device_dependencies = self.generation("rymcu_esp32s3_devkitc_1")

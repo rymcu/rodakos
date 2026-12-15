@@ -361,6 +361,12 @@ def board_device_problems(board, names):
     return problems
 
 
+def locked_component_names(lock_path):
+    """Lock keys plus the build-component names the component manager gives them."""
+    keys = set((_load_yaml(lock_path) or {}).get("dependencies") or {})
+    return keys | {key.replace("/", "__") for key in keys}
+
+
 def forbidden_component_hits(features, names):
     """Map each component a recipe forbids to its exact spellings among `names`."""
     names = set(names)
@@ -1042,6 +1048,11 @@ def inspect_headless_build(build_dir, board_name, expected_chip, idf, output):
             f"Headless image {board_name} exceeds 4 MiB ota_0 slot: {image_size} > {PARTITION_4M_OTA0_MAX_BYTES}")
     require(HOME_MARKER not in image.read_bytes() and FAULT_MARKER not in image.read_bytes(),
             f"Test marker entered headless normal flavor for {board_name}")
+    iso_lock = build_dir / "dependencies.lock"
+    require(iso_lock.is_file(), f"Headless isolated dependencies.lock missing for {board_name}")
+    locked = locked_component_names(iso_lock)
+    leaked = sorted(hit for name in BOARD_DEVICE_COMPONENTS for hit in component_spellings(name) & locked)
+    require(not leaked, f"Headless board {board_name} locked board device components: {leaked}")
     output.mkdir(parents=True, exist_ok=True)
     shutil.copy2(desc_path, output / f"{board_name}-project_description.json")
     return {
@@ -1296,6 +1307,8 @@ def inspect_builds(idf, output):
     require(all(project["target"] == "esp32s3" for project in projects), "Unexpected firmware target")
     devices = board_device_problems("rymcu_bigsmart", projects[0].get("build_components", []))
     require(not devices, "BigSmart: " + "; ".join(devices))
+    locked = board_device_problems("rymcu_bigsmart", locked_component_names(ROOT / "dependencies.lock"))
+    require(not locked, "BigSmart dependencies.lock: " + "; ".join(locked))
     require(flash[0]["flash_settings"] == flash[1]["flash_settings"], "Main/Recovery flash settings differ")
     require(flash[0]["flash_settings"]["flash_size"] == "16MB", "Flash size must be 16MB")
     for key, expected in (("bootloader", "0x0"), ("partition-table", "0x8000")):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import sys
 import tempfile
@@ -53,6 +54,16 @@ class DependencyPinChecksTests(unittest.TestCase):
         self.assertEqual(check_dependency_pins.canonical_registry_name("lvgl/lvgl", "9.3.0"), "lvgl/lvgl")
         self.assertEqual(check_dependency_pins.canonical_registry_name(
             "esp_io_expander_pca9557", "override:boards/x"), "esp_io_expander_pca9557")
+        # idf-component-manager 3.0.3 WebServiceSource.normalized_name lowercases Registry names.
+        for spelled in ("ESP_LCD_TOUCH_GT911", "Esp_Lcd_Touch_GT911", "Espressif/ESP_LCD_TOUCH_GT911",
+                        "espressif/Esp_Lcd_Touch_Gt911", "ESPRESSIF/esp_lcd_touch_gt911"):
+            with self.subTest(spelled=spelled):
+                self.assertEqual(check_dependency_pins.canonical_registry_name(spelled, "1.2.0~3"), GT911)
+        self.assertEqual(check_dependency_pins.canonical_registry_name("LVGL/LVGL", "9.3.0"), "lvgl/lvgl")
+        # A local override keeps its own spelling and case, and idf stays the IDF source.
+        self.assertEqual(check_dependency_pins.canonical_registry_name("My_Local", "override:components/x"),
+                         "My_Local")
+        self.assertEqual(check_dependency_pins.canonical_registry_name("idf", "6.0.2"), "idf")
 
 
 class RepositoryManifestMutationTests(unittest.TestCase):
@@ -105,6 +116,35 @@ class RepositoryManifestMutationTests(unittest.TestCase):
         self.append_dependency("components/rodakos_core/idf_component.yml",
                                '  espressif/esp_lvgl_port: "2.8.0~1"\n')
         self.assert_rejected(r"(?s)Duplicate.*espressif/esp_lvgl_port: pinned in 2", check_lock=False)
+
+    def test_case_variant_spellings_are_one_registry_dependency(self):
+        # Each spelling names the HAL's GT911 to the component manager, so it is a second pin.
+        for spelled in ("ESP_LCD_TOUCH_GT911", "Espressif/ESP_LCD_TOUCH_GT911", "espressif/Esp_Lcd_Touch_GT911",
+                        "ESPRESSIF/esp_lcd_touch_gt911"):
+            for check_lock in (False, True):
+                with self.subTest(spelled=spelled, check_lock=check_lock):
+                    self.setUp()
+                    self.append_dependency(UI_MANIFEST, f'  {spelled}:\n    version: "1.2.0~3"\n')
+                    self.assert_rejected(
+                        rf"(?s)Duplicate managed dependency pins.*espressif/esp_lcd_touch_gt911: pinned in 2 "
+                        rf"manifests.*{re.escape(spelled)}: 1\.2\.0~3", check_lock=check_lock)
+
+    def test_case_variant_duplicates_of_a_module_pin_are_rejected(self):
+        self.append_dependency("components/rodakos_core/idf_component.yml", '  LVGL/LVGL: "9.3.0"\n')
+        self.assert_rejected(r"(?s)Duplicate.*lvgl/lvgl: pinned in 2.*LVGL/LVGL: 9\.3\.0", check_lock=False)
+
+    def test_case_variant_board_manager_edges_stay_excluded(self):
+        self.append_dependency(HAL_MANIFEST, '  ESPRESSIF/ESP_LCD_TOUCH: "^1.2.0"\n')
+        self.assert_rejected(r"Board Manager owned dependencies pinned in a RodakOS manifest: "
+                             r"espressif/esp_lcd_touch$", check_lock=False)
+
+    def test_local_override_case_is_preserved(self):
+        # A local override is not a Registry package; its spelling is its identity.
+        self.append_dependency("components/rodakos_core/idf_component.yml",
+                               '  Rodak_Local_Probe:\n    override_path: ../rodak_local_probe\n')
+        resolved = check_dependency_pins.check_dependency_pins(self.root, check_lock=False)
+        self.assertEqual(resolved["Rodak_Local_Probe"][1], "override:../rodak_local_probe")
+        self.assert_rejected(r"Unlocked dependencies added .*Rodak_Local_Probe")
 
     def test_gt911_version_must_be_the_reviewed_exact_pin(self):
         self.replace(HAL_MANIFEST, '    version: "1.2.0~3"\n', '    version: "^1.2.0"\n')

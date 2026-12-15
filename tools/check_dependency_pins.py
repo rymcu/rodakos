@@ -41,10 +41,17 @@ REVIEWED_OVERLAY_PINS = {
 
 
 def canonical_registry_name(dep_name: str, version: str = "") -> str:
-    """The Registry name the component manager resolves: a bare name means the espressif namespace."""
-    if "/" not in dep_name and not version.startswith("override:") and dep_name != "idf":
-        return f"espressif/{dep_name}"
-    return dep_name
+    """The name the component manager resolves a dependency under.
+
+    Registry names follow WebServiceSource.normalized_name (idf-component-manager 3.0.3
+    sources/web_service.py:275-279): a bare name takes the espressif namespace and the whole name is
+    lowercased. A local override keeps its own spelling (LocalSource), and `idf` is the IDF source.
+    """
+    if dep_name == "idf" or version.startswith("override:"):
+        return dep_name
+    if "/" not in dep_name:
+        dep_name = f"espressif/{dep_name}"
+    return dep_name.lower()
 
 
 def parse_lock_versions(lock_path: Path) -> dict[str, str]:
