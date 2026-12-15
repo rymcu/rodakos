@@ -1,6 +1,7 @@
 #include "test_framework.h"
 
 #include "iot_kit/actuator_hub.h"
+#include "iot_kit/ssd1306_oled_canvas.h"
 #include "iot_kit/temp_humidity_codec.h"
 #include "iot_kit/thing_capability.h"
 
@@ -348,4 +349,71 @@ RODAK_TEST("ActuatorHub enforces mechanical-chatter cooldown, timed pulse auto-o
 
     std::array<RelayChannelSnapshot, 4> all_snaps{};
     RODAK_CHECK_EQ(hub.CopySnapshots(all_snaps), 3u);
+}
+
+RODAK_TEST("Ssd1306OledCanvas draws ASCII, badges, and progress bars with exact per-page dirty tracking") {
+    std::array<uint8_t, kSsd1306InitSequenceMaxBytes> init_64{};
+    const size_t len_64 = BuildSsd1306InitCommandStream(64, 0xCF, false, false, init_64);
+    RODAK_CHECK(len_64 > 10u);
+    RODAK_CHECK_EQ(init_64[0], kSsd1306ControlCommandStream);
+    RODAK_CHECK_EQ(init_64[len_64 - 1], 0xAFu);
+
+    std::array<uint8_t, 4> too_small{};
+    RODAK_CHECK_EQ(BuildSsd1306InitCommandStream(64, 0xCF, false, false, too_small), 0u);
+    RODAK_CHECK_EQ(BuildSsd1306InitCommandStream(48, 0xCF, false, false, init_64), 0u);
+
+    const auto page_cmd = BuildSsd1306PageSelectCommand(3, 2);
+    RODAK_CHECK_EQ(page_cmd[0], 0x00u);
+    RODAK_CHECK_EQ(page_cmd[1], 0xB3u);
+    RODAK_CHECK_EQ(page_cmd[2], 0x02u);
+    RODAK_CHECK_EQ(page_cmd[3], 0x10u);
+
+    Ssd1306OledCanvas canvas(64);
+    RODAK_CHECK_EQ(canvas.width(), 128u);
+    RODAK_CHECK_EQ(canvas.height(), 64u);
+    RODAK_CHECK_EQ(canvas.page_count(), 8u);
+    RODAK_CHECK_EQ(canvas.dirty_pages(), 0xFFu);
+
+    canvas.ClearDirtyPages();
+    RODAK_CHECK_EQ(canvas.dirty_pages(), 0x00u);
+
+    // Clearing an already-zeroed canvas marks zero pages dirty.
+    canvas.Clear(false);
+    RODAK_CHECK_EQ(canvas.dirty_pages(), 0x00u);
+
+    // Drawing on row 54..60 modifies only page 6 and page 7.
+    canvas.DrawText(0, 56, "RODAKOS 0.96", 1);
+    RODAK_CHECK_EQ(canvas.dirty_pages(), static_cast<uint8_t>(1u << 7));
+    RODAK_CHECK(canvas.IsPageDirty(7));
+    RODAK_CHECK_FALSE(canvas.IsPageDirty(0));
+
+    // Verify lit pixels exist inside the rendered text region and out-of-bounds reads/writes are safe.
+    bool found_lit = false;
+    for (int x = 0; x < 60; ++x) {
+        for (int y = 56; y < 63; ++y) {
+            if (canvas.GetPixel(x, y)) {
+                found_lit = true;
+            }
+        }
+    }
+    RODAK_CHECK(found_lit);
+    canvas.SetPixel(-5, -2, true);
+    canvas.SetPixel(200, 99, true);
+    RODAK_CHECK_FALSE(canvas.GetPixel(-1, 0));
+    RODAK_CHECK_FALSE(canvas.GetPixel(128, 64));
+
+    canvas.ClearDirtyPages();
+    const int badge_w = canvas.DrawInvertedBadge(80, 0, "ONLINE");
+    RODAK_CHECK(badge_w > 30);
+    RODAK_CHECK(canvas.IsPageDirty(0));
+    RODAK_CHECK(canvas.IsPageDirty(1));
+
+    canvas.DrawProgressBar(0, 32, 100, 8, 50);
+    RODAK_CHECK(canvas.IsPageDirty(4));
+
+    // Switching to 128x32 normalizes page_count to 4 and dirty mask to 0x0F.
+    canvas.SetHeight(32);
+    RODAK_CHECK_EQ(canvas.height(), 32u);
+    RODAK_CHECK_EQ(canvas.page_count(), 4u);
+    RODAK_CHECK_EQ(canvas.dirty_pages(), 0x0Fu);
 }
