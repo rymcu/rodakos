@@ -334,26 +334,143 @@ target_include_directories(rodakos_font_variant_common BEFORE PRIVATE ${_rodak_f
 target_compile_definitions(rodakos_font_variant_common PRIVATE LV_LVGL_H_INCLUDE_SIMPLE)
 target_link_libraries(rodakos_font_variant_common PRIVATE lvgl)
 
+# CTest splits a ;-list argument into separate words and cmake -P ignores the strays, so PRESENT and
+# ABSENT travel as single comma-delimited values and must partition the five font units exactly.
 set(_rodak_font_map_check "${CMAKE_CURRENT_BINARY_DIR}/rodakos_font_link_map_check.cmake")
 file(WRITE "${_rodak_font_map_check}" [=[
-if(PRESENT STREQUAL "" OR NOT EXISTS "${MAP}")
+cmake_minimum_required(VERSION 3.16)
+set(_units rodakos_icons_20_4 rodakos_icons_30_4 font_puhui_16_4 font_puhui_lunar_12_4 font_edix_36_4)
+math(EXPR _last "${CMAKE_ARGC} - 1")
+set(_script_next FALSE)
+foreach(_at RANGE 1 ${_last})
+    set(_arg "${CMAKE_ARGV${_at}}")
+    if(_script_next)
+        set(_script_next FALSE)
+    elseif(_arg STREQUAL "-P")
+        set(_script_next TRUE)
+    elseif(NOT _arg MATCHES "^-D(MAP|PRESENT|ABSENT)=")
+        message(FATAL_ERROR "the link map check got the unexpected argument '${_arg}': pass PRESENT and ABSENT as single comma-delimited values")
+    endif()
+endforeach()
+if("${PRESENT}" STREQUAL "" OR NOT EXISTS "${MAP}")
     message(FATAL_ERROR "the link map check needs an existing map and a nonempty PRESENT list")
 endif()
+if(NOT DEFINED ABSENT)
+    message(FATAL_ERROR "the link map check needs an ABSENT list, even an empty one")
+endif()
+string(REPLACE "," ";" _PRESENT "${PRESENT}")
+string(REPLACE "," ";" _ABSENT "${ABSENT}")
+set(_seen_PRESENT "")
+set(_seen_ABSENT "")
+foreach(_kind PRESENT ABSENT)
+    foreach(_unit IN LISTS _${_kind})
+        if("${_unit}" STREQUAL "")
+            message(FATAL_ERROR "${_kind} has an empty entry: '${${_kind}}'")
+        endif()
+        if(NOT _unit IN_LIST _units)
+            message(FATAL_ERROR "${_kind} names the unknown font unit '${_unit}'")
+        endif()
+        if(_unit IN_LIST _seen_${_kind})
+            message(FATAL_ERROR "${_unit} is listed twice in ${_kind}")
+        endif()
+        if(_unit IN_LIST _seen_PRESENT OR _unit IN_LIST _seen_ABSENT)
+            message(FATAL_ERROR "${_unit} is in both PRESENT and ABSENT")
+        endif()
+        list(APPEND _seen_${_kind} "${_unit}")
+    endforeach()
+endforeach()
+foreach(_unit IN LISTS _units)
+    if(NOT _unit IN_LIST _seen_PRESENT AND NOT _unit IN_LIST _seen_ABSENT)
+        message(FATAL_ERROR "${_unit} is in neither PRESENT nor ABSENT")
+    endif()
+endforeach()
 file(READ "${MAP}" _map)
-foreach(_unit IN LISTS PRESENT)
+foreach(_unit IN LISTS _PRESENT)
     string(FIND "${_map}" "${_unit}.c.o" _at)
     if(_at EQUAL -1)
         message(FATAL_ERROR "${_unit} was expected in the link but is absent from ${MAP}")
     endif()
 endforeach()
-foreach(_unit IN LISTS ABSENT)
+foreach(_unit IN LISTS _ABSENT)
     string(FIND "${_map}" "${_unit}.c.o" _at)
     if(NOT _at EQUAL -1)
         message(FATAL_ERROR "${_unit} is linked although its font leaf resolved off (${MAP})")
     endif()
 endforeach()
-message(STATUS "RODAK_FONT_LINK_MAP_OK")
+message(STATUS "RODAK_FONT_LINK_MAP_OK PRESENT=${PRESENT} ABSENT=${ABSENT}")
 ]=])
+function(rodak_add_font_map_check_test name map present absent exit_mode expect)
+    rodak_add_expect_test(rodakos_font_link_map_check_${name} ${exit_mode} "${expect}"
+        "${CMAKE_COMMAND}" "-DMAP=${map}" "-DPRESENT=${present}" "-DABSENT=${absent}"
+        -P "${_rodak_font_map_check}")
+endfunction()
+# Mutations through the same wrapper and checker. The fixture maps name archive members the way GNU
+# ld does; "full" links all five units and "early" only the two that every recipe keeps.
+set(_rodak_fixture_full "${CMAKE_CURRENT_BINARY_DIR}/font_link_map_fixture_full.map")
+set(_rodak_fixture_early "${CMAKE_CURRENT_BINARY_DIR}/font_link_map_fixture_early.map")
+set(_rodak_fixture_map "")
+foreach(_unit rodakos_icons_20_4 font_puhui_16_4 rodakos_icons_30_4 font_puhui_lunar_12_4 font_edix_36_4)
+    string(APPEND _rodak_fixture_map
+        "librodakos_font_variant_fonts.a(${_unit}.c.o)\n .rodata.${_unit} 0x0 0x10 librodakos_font_variant_fonts.a(${_unit}.c.o)\n")
+    if(_unit STREQUAL "font_puhui_16_4")
+        file(WRITE "${_rodak_fixture_early}" "${_rodak_fixture_map}")
+    endif()
+endforeach()
+file(WRITE "${_rodak_fixture_full}" "${_rodak_fixture_map}")
+set(_i20 rodakos_icons_20_4)
+set(_i30 rodakos_icons_30_4)
+set(_cjk font_puhui_16_4)
+set(_lun font_puhui_lunar_12_4)
+set(_edx font_edix_36_4)
+rodak_add_font_map_check_test(accepts_empty_absent "${_rodak_fixture_full}"
+    "${_i20},${_i30},${_cjk},${_lun},${_edx}" "" zero
+    " RODAK_FONT_LINK_MAP_OK PRESENT=${_i20},${_i30},${_cjk},${_lun},${_edx} ABSENT= ")
+rodak_add_font_map_check_test(accepts_late_absent "${_rodak_fixture_early}"
+    "${_i20},${_cjk}" "${_i30},${_lun},${_edx}" zero
+    " RODAK_FONT_LINK_MAP_OK PRESENT=${_i20},${_cjk} ABSENT=${_i30},${_lun},${_edx} ")
+foreach(_late i30 lun edx)
+    set(_others "")
+    set(_other_late "")
+    foreach(_unit i20 i30 cjk lun edx)
+        if(NOT _unit STREQUAL _late)
+            list(APPEND _others "${_${_unit}}")
+            if(_unit MATCHES "^(i30|lun|edx)$")
+                list(APPEND _other_late "${_${_unit}}")
+            endif()
+        endif()
+    endforeach()
+    string(REPLACE ";" "," _others "${_others}")
+    string(REPLACE ";" "," _other_late "${_other_late}")
+    rodak_add_font_map_check_test(rejects_omitted_${_late} "${_rodak_fixture_full}" "${_others}" "" nonzero
+        " ${_${_late}} is in neither PRESENT nor ABSENT ")
+    rodak_add_font_map_check_test(rejects_unlinked_${_late} "${_rodak_fixture_early}"
+        "${_${_late}},${_i20},${_cjk}" "${_other_late}" nonzero
+        " ${_${_late}} was expected in the link but is absent from ")
+    rodak_add_font_map_check_test(rejects_leaked_${_late} "${_rodak_fixture_full}" "${_others}" "${_${_late}}"
+        nonzero " ${_${_late}} is linked although its font leaf resolved off ")
+endforeach()
+rodak_add_font_map_check_test(rejects_duplicate_present "${_rodak_fixture_full}"
+    "${_i20},${_i30},${_cjk},${_lun},${_edx},${_i30}" "" nonzero " ${_i30} is listed twice in PRESENT ")
+rodak_add_font_map_check_test(rejects_duplicate_absent "${_rodak_fixture_early}"
+    "${_i20},${_cjk}" "${_i30},${_lun},${_edx},${_lun}" nonzero " ${_lun} is listed twice in ABSENT ")
+rodak_add_font_map_check_test(rejects_overlap "${_rodak_fixture_full}"
+    "${_i20},${_i30},${_cjk},${_lun},${_edx}" "${_edx}" nonzero " ${_edx} is in both PRESENT and ABSENT ")
+rodak_add_font_map_check_test(rejects_unknown_unit "${_rodak_fixture_full}"
+    "${_i20},${_i30},${_cjk},${_lun},${_edx},rodakos_icons_40_4" "" nonzero
+    " PRESENT names the unknown font unit 'rodakos_icons_40_4' ")
+rodak_add_font_map_check_test(rejects_empty_entry "${_rodak_fixture_early}"
+    "${_i20},,${_cjk}" "${_i30},${_lun},${_edx}" nonzero " PRESENT has an empty entry: '${_i20},,${_cjk}' ")
+rodak_add_font_map_check_test(rejects_empty_present "${_rodak_fixture_full}" "" "${_i20}" nonzero
+    " needs an existing map and a nonempty PRESENT list ")
+# The pre-fix ;-list forwarding: CTest splits it and the strays must fail instead of being dropped.
+rodak_add_expect_test(rodakos_font_link_map_check_rejects_semicolon_list nonzero
+    " the link map check got the unexpected argument '${_i30}': pass PRESENT and ABSENT as single comma-delimited values "
+    "${CMAKE_COMMAND}" "-DMAP=${_rodak_fixture_full}" "-DPRESENT=${_i20};${_i30};${_cjk};${_lun};${_edx}"
+    "-DABSENT=" -P "${_rodak_font_map_check}")
+rodak_add_expect_test(rodakos_font_link_map_check_rejects_missing_absent nonzero
+    " the link map check needs an ABSENT list, even an empty one "
+    "${CMAKE_COMMAND}" "-DMAP=${_rodak_fixture_full}" "-DPRESENT=${_i20},${_i30},${_cjk},${_lun},${_edx}"
+    -P "${_rodak_font_map_check}")
 
 # name|mode|CJK LUNAR BOOT_LOGO. "strict" writes sdkconfig.h with the enabled leaves only; "host"
 # has no sdkconfig.h and passes a leaf as -DCONFIG_*=0 only where it is off.
@@ -395,6 +512,8 @@ foreach(_variant IN LISTS _rodak_font_variants)
     endforeach()
     list(REMOVE_ITEM _present ${_absent})
     list(APPEND _present ${_icons})
+    string(REPLACE ";" "," _present "${_present}")
+    string(REPLACE ";" "," _absent "${_absent}")
     if(_mode STREQUAL "strict")
         file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/font_${_name}_config/sdkconfig.h" "${_header}")
         list(APPEND _includes "${CMAKE_CURRENT_BINARY_DIR}/font_${_name}_config")
@@ -415,7 +534,8 @@ foreach(_variant IN LISTS _rodak_font_variants)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${_target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
         target_link_options(${_target} PRIVATE "-Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/${_target}.map")
-        rodak_add_expect_test(rodakos_font_${_name}_link_map zero " RODAK_FONT_LINK_MAP_OK "
+        rodak_add_expect_test(rodakos_font_${_name}_link_map zero
+            " RODAK_FONT_LINK_MAP_OK PRESENT=${_present} ABSENT=${_absent} "
             "${CMAKE_COMMAND}" "-DMAP=${CMAKE_CURRENT_BINARY_DIR}/${_target}.map"
             "-DPRESENT=${_present}" "-DABSENT=${_absent}" -P "${_rodak_font_map_check}")
     endif()
