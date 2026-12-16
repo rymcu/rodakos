@@ -122,3 +122,242 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_test(NAME rodakos_home_ui COMMAND rodakos_home_ui_tests)
+
+# ---- Stage B UI font leaves ----------------------------------------------------------------------
+# rodakos_modules/rodakos_fonts/CMakeLists.txt runs unmodified in script mode for both IDF passes.
+# The early-expansion pass has no Kconfig values yet, so it registers every font with fixed
+# PRIV_REQUIRES; the configured pass registers only the fonts whose leaves resolved on.
+rodak_resolve_component_dir(_rodak_fonts_dir rodakos_fonts)
+set(_rodak_font_reg_script "${CMAKE_CURRENT_BINARY_DIR}/rodakos_fonts_registration.cmake")
+file(WRITE "${_rodak_font_reg_script}" [=[
+cmake_minimum_required(VERSION 3.16)
+set(_unit_cjk src/font_puhui_16_4.c)
+set(_unit_lunar src/font_puhui_lunar_12_4.c)
+set(_unit_icons20 src/rodakos_icons_20_4.c)
+set(_unit_icons30 src/rodakos_icons_30_4.c)
+set(_unit_logo src/font_edix_36_4.c)
+macro(idf_component_register)
+    cmake_parse_arguments(_reg "" "" "SRCS;INCLUDE_DIRS;REQUIRES;PRIV_REQUIRES" ${ARGN})
+    set(_got_srcs ${_reg_SRCS})
+    set(_got_requires ${_reg_REQUIRES})
+    set(_got_priv ${_reg_PRIV_REQUIRES})
+    set(_got_registered TRUE)
+    set(COMPONENT_LIB __idf_rodakos_fonts)
+endmacro()
+function(target_compile_definitions)
+endfunction()
+function(expect_same label actual expected)
+    list(SORT actual)
+    list(SORT expected)
+    if(NOT "${actual}" STREQUAL "${expected}")
+        message(FATAL_ERROR "${label} mismatch\n  actual:   ${actual}\n  expected: ${expected}")
+    endif()
+endfunction()
+# CONFIGS is "CJK=y,LUNAR=,BOOT_LOGO=y": "" is the kconfgen form of a present bool n, and a leaf
+# left out is a symbol absent from the resolved sdkconfig.
+string(REPLACE "," ";" CONFIGS "${CONFIGS}")
+string(REPLACE "," ";" EXPECT "${EXPECT}")
+foreach(_pair IN LISTS CONFIGS)
+    if(_pair STREQUAL "")
+        continue()
+    endif()
+    string(REPLACE "=" ";" _kv "${_pair}")
+    list(GET _kv 0 _name)
+    list(LENGTH _kv _len)
+    set(_value "")
+    if(_len GREATER 1)
+        list(GET _kv 1 _value)
+    endif()
+    set(CONFIG_RODAKOS_UI_${_name}_FONT "${_value}")
+endforeach()
+set(CMAKE_BUILD_EARLY_EXPANSION ${EARLY})
+set(_got_registered FALSE)
+include("${COMPONENT}/CMakeLists.txt")
+if(NOT _got_registered)
+    message(FATAL_ERROR "component did not call idf_component_register")
+endif()
+set(_expect "")
+foreach(_key IN LISTS EXPECT)
+    list(APPEND _expect "${_unit_${_key}}")
+endforeach()
+expect_same("SRCS" "${_got_srcs}" "${_expect}")
+expect_same("REQUIRES" "${_got_requires}" "")
+expect_same("PRIV_REQUIRES" "${_got_priv}" "lvgl")
+foreach(_src IN LISTS _got_srcs)
+    if(NOT EXISTS "${COMPONENT}/${_src}")
+        message(FATAL_ERROR "registered source does not exist: ${_src}")
+    endif()
+endforeach()
+message(STATUS "RODAK_FONT_REGISTRATION_OK")
+]=])
+function(rodak_add_font_registration_test name early configs expect)
+    add_test(NAME rodakos_font_registration_${name}
+        COMMAND "${CMAKE_COMMAND}" "-DCOMPONENT=${_rodak_fonts_dir}" "-DEARLY=${early}"
+                "-DCONFIGS=${configs}" "-DEXPECT=${expect}" -P "${_rodak_font_reg_script}")
+    if(ARGN)
+        set(_pass "${ARGN}")
+    else()
+        set(_pass "RODAK_FONT_REGISTRATION_OK")
+    endif()
+    set_tests_properties(rodakos_font_registration_${name} PROPERTIES PASS_REGULAR_EXPRESSION "${_pass}")
+endfunction()
+set(_rodak_fonts_full "cjk,lunar,icons20,icons30,logo")
+rodak_add_font_registration_test(early_no_config 1 "" "${_rodak_fonts_full}")
+rodak_add_font_registration_test(early_ignores_off 1 "CJK=,LUNAR=,BOOT_LOGO=" "${_rodak_fonts_full}")
+rodak_add_font_registration_test(all_on 0 "CJK=y,LUNAR=y,BOOT_LOGO=y" "${_rodak_fonts_full}")
+rodak_add_font_registration_test(env 0 "CJK=,LUNAR=,BOOT_LOGO=" "icons20,icons30")
+rodak_add_font_registration_test(cjk_off 0 "CJK=,LUNAR=y,BOOT_LOGO=y" "lunar,icons20,icons30,logo")
+rodak_add_font_registration_test(lunar_off 0 "CJK=y,LUNAR=,BOOT_LOGO=y" "cjk,icons20,icons30,logo")
+rodak_add_font_registration_test(logo_off 0 "CJK=y,LUNAR=y,BOOT_LOGO=" "cjk,lunar,icons20,icons30")
+rodak_add_font_registration_test(cjk_only 0 "CJK=y,LUNAR=,BOOT_LOGO=" "cjk,icons20,icons30")
+rodak_add_font_registration_test(lunar_only 0 "CJK=,LUNAR=y,BOOT_LOGO=" "lunar,icons20,icons30")
+rodak_add_font_registration_test(logo_only 0 "CJK=,LUNAR=,BOOT_LOGO=y" "icons20,icons30,logo")
+# A configured pass that lacks a leaf has not resolved rodakos_ui's Kconfig: never "disabled".
+foreach(_missing CJK LUNAR BOOT_LOGO)
+    set(_configs "")
+    foreach(_leaf CJK LUNAR BOOT_LOGO)
+        if(NOT _leaf STREQUAL _missing)
+            string(APPEND _configs "${_leaf}=y,")
+        endif()
+    endforeach()
+    string(TOLOWER "${_missing}" _missing_name)
+    rodak_add_font_registration_test(missing_${_missing_name} 0 "${_configs}" ""
+        "CONFIG_RODAKOS_UI_${_missing}_FONT[ \n]+is[ \n]+missing[ \n]+from[ \n]+the[ \n]+resolved[ \n]+sdkconfig")
+endforeach()
+
+# Production PhoneFontsInit, Calendar and BootAnimation per resolved font recipe. A strict variant
+# reads a generated sdkconfig.h as ESP-IDF writes it (a disabled bool is absent, never 0); a host
+# variant has no sdkconfig.h and keeps the standalone defaults. Every font links from one static
+# archive, so the link map shows exactly which font units the production sources reference.
+rodak_resolve_source(_rodak_src_phone_fonts "main/phone_ui/phone_fonts.cc")
+rodak_resolve_source(_rodak_src_calendar_app "main/apps/calendar/calendar_app.cc")
+rodak_resolve_source(_rodak_src_lunar_calendar "main/phone_os/lunar_calendar.cc")
+rodak_resolve_source(_rodak_src_font_cjk "components/rodakos_fonts/src/font_puhui_16_4.c")
+rodak_resolve_source(_rodak_src_font_lunar "components/rodakos_fonts/src/font_puhui_lunar_12_4.c")
+rodak_resolve_source(_rodak_src_font_logo "components/rodakos_fonts/src/font_edix_36_4.c")
+add_library(rodakos_font_variant_fonts STATIC
+    "${_rodak_src_font_cjk}"
+    "${_rodak_src_font_lunar}"
+    "${_rodak_src_1_rodakos_icons_20_4}"
+    "${_rodak_src_2_rodakos_icons_30_4}"
+    "${_rodak_src_font_logo}"
+)
+target_link_libraries(rodakos_font_variant_fonts PRIVATE lvgl)
+target_include_directories(rodakos_font_variant_fonts PRIVATE ${_rodak_inc_FONTS})
+# The Calendar clock and navigation fakes come before the Home ones, and the production
+# phone_fonts.h declarations (themes_ui) before the Home Montserrat-only fake.
+set(_rodak_font_variant_includes
+    "${RODAKOS_ROOT}/tests/calendar_ui/fakes"
+    "${RODAKOS_ROOT}/tests/themes_ui/fakes"
+    "${CMAKE_CURRENT_SOURCE_DIR}/fakes"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    ${_rodak_inc_MAIN}
+    "${RODAKOS_ROOT}/third_party/cjson"
+    ${_rodak_inc_FONTS}
+    ${_rodak_inc_APPEARANCE}
+)
+# None of these units reads sdkconfig.h, so every variant shares them.
+add_library(rodakos_font_variant_common OBJECT
+    test_main.cc
+    "${_rodak_src_lunar_calendar}"
+    "${_rodak_src_9_phone_app_registry}"
+    "${_rodak_src_10_phone_components}"
+    "${_rodak_src_11_boot_animation}"
+    "${_rodak_src_12_phone_theme}"
+    "${_rodak_src_13_phone_ui}"
+    "${_rodak_src_15_rodakos_theme}"
+    "${_rodak_src_19_rodak_appearance}"
+    "${_rodak_src_20_rodak_appearance_json}"
+    "${RODAKOS_ROOT}/third_party/cjson/cJSON.c"
+)
+target_include_directories(rodakos_font_variant_common BEFORE PRIVATE ${_rodak_font_variant_includes})
+target_compile_definitions(rodakos_font_variant_common PRIVATE LV_LVGL_H_INCLUDE_SIMPLE)
+target_link_libraries(rodakos_font_variant_common PRIVATE lvgl)
+
+set(_rodak_font_map_check "${CMAKE_CURRENT_BINARY_DIR}/rodakos_font_link_map_check.cmake")
+file(WRITE "${_rodak_font_map_check}" [=[
+file(READ "${MAP}" _map)
+foreach(_unit IN LISTS PRESENT)
+    string(FIND "${_map}" "${_unit}.c.o" _at)
+    if(_at EQUAL -1)
+        message(FATAL_ERROR "${_unit} was expected in the link but is absent from ${MAP}")
+    endif()
+endforeach()
+foreach(_unit IN LISTS ABSENT)
+    string(FIND "${_map}" "${_unit}.c.o" _at)
+    if(NOT _at EQUAL -1)
+        message(FATAL_ERROR "${_unit} is linked although its font leaf resolved off (${MAP})")
+    endif()
+endforeach()
+message(STATUS "RODAK_FONT_LINK_MAP_OK")
+]=])
+
+# name|mode|CJK LUNAR BOOT_LOGO. "strict" writes sdkconfig.h with the enabled leaves only; "host"
+# has no sdkconfig.h and passes a leaf as -DCONFIG_*=0 only where it is off.
+set(_rodak_font_variants
+    "all_on|strict|1 1 1"
+    "env|strict|0 0 0"
+    "cjk_only|strict|1 0 0"
+    "lunar_only|strict|0 1 0"
+    "logo_only|strict|0 0 1"
+    "host_default|host|1 1 1"
+    "host_lunar_logo_zero|host|1 0 0")
+foreach(_variant IN LISTS _rodak_font_variants)
+    string(REPLACE "|" ";" _parts "${_variant}")
+    list(GET _parts 0 _name)
+    list(GET _parts 1 _mode)
+    list(GET _parts 2 _flags)
+    string(REPLACE " " ";" _flags "${_flags}")
+    set(_target rodakos_font_${_name}_tests)
+    set(_includes "")
+    set(_defs "")
+    set(_header "#pragma once\n")
+    set(_present "font_puhui_16_4;font_puhui_lunar_12_4;font_edix_36_4")
+    set(_absent "")
+    set(_index 0)
+    foreach(_leaf CJK LUNAR BOOT_LOGO)
+        list(GET _flags ${_index} _on)
+        list(GET _present ${_index} _unit)
+        list(APPEND _defs RODAK_FONT_EXPECT_${_leaf}=${_on})
+        if(_on)
+            string(APPEND _header "#define CONFIG_RODAKOS_UI_${_leaf}_FONT 1\n")
+        else()
+            list(APPEND _absent "${_unit}")
+            if(_mode STREQUAL "host")
+                list(APPEND _defs CONFIG_RODAKOS_UI_${_leaf}_FONT=0)
+            endif()
+        endif()
+        math(EXPR _index "${_index} + 1")
+    endforeach()
+    list(REMOVE_ITEM _present ${_absent})
+    if(_mode STREQUAL "strict")
+        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/font_${_name}_config/sdkconfig.h" "${_header}")
+        list(APPEND _includes "${CMAKE_CURRENT_BINARY_DIR}/font_${_name}_config")
+    endif()
+
+    add_executable(${_target}
+        icon_font_test.cc
+        "${_rodak_src_phone_fonts}"
+        "${_rodak_src_calendar_app}"
+        $<TARGET_OBJECTS:rodakos_font_variant_common>
+    )
+    target_include_directories(${_target} BEFORE PRIVATE ${_includes} ${_rodak_font_variant_includes})
+    target_compile_definitions(${_target} PRIVATE LV_LVGL_H_INCLUDE_SIMPLE RODAK_FONT_VARIANT=1 ${_defs})
+    target_link_libraries(${_target} PRIVATE rodakos_font_variant_fonts lvgl)
+    if(UNIX)
+        target_link_libraries(${_target} PRIVATE m Threads::Threads)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${_target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
+        target_link_options(${_target} PRIVATE "-Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/${_target}.map")
+        add_test(NAME rodakos_font_${_name}_link_map
+            COMMAND "${CMAKE_COMMAND}" "-DMAP=${CMAKE_CURRENT_BINARY_DIR}/${_target}.map"
+                    "-DPRESENT=${_present}" "-DABSENT=${_absent}" -P "${_rodak_font_map_check}")
+        set_tests_properties(rodakos_font_${_name}_link_map PROPERTIES
+            PASS_REGULAR_EXPRESSION "RODAK_FONT_LINK_MAP_OK")
+    endif()
+    add_test(NAME rodakos_font_${_name} COMMAND ${_target})
+    # Two icon checks and the three recipe checks, all passing.
+    set_tests_properties(rodakos_font_${_name} PROPERTIES TIMEOUT 60 ENVIRONMENT "TZ=UTC"
+        PASS_REGULAR_EXPRESSION "\n5 tests, 0 failures")
+endforeach()

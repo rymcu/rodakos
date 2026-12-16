@@ -1052,7 +1052,8 @@ class CiLinkProbeFixtureTests(unittest.TestCase):
 
     def test_probe_defaults_are_the_compact_recipe_and_only_rtc_adds_mbedtls(self):
         env = _defaults_settings(ENV_USER_DEFAULTS)
-        env_only = ("CONFIG_RODAKOS_IOT_DRIVER_SSD1306=n", "CONFIG_RODAKOS_IOT_DRIVER_RELAY=n")
+        env_only = ("CONFIG_RODAKOS_IOT_DRIVER_SSD1306=n", "CONFIG_RODAKOS_IOT_DRIVER_RELAY=n",
+                    "CONFIG_RODAKOS_UI_LUNAR_FONT=n", "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT=n")
         for setting in ("# CONFIG_SPIRAM is not set", "CONFIG_RODAKOS_UI_CJK_FONT=n",
                         "CONFIG_COMPILER_OPTIMIZATION_SIZE=y"):
             self.assertIn(setting, env)
@@ -1068,7 +1069,8 @@ class CiLinkProbeFixtureTests(unittest.TestCase):
                 added = [s for s in settings if s not in env]
                 missing = [s for s in env if s not in settings]
                 if name == "rtc_display_probe":
-                    # Env alone trims the iot_kit leaves it does not use; the probe has no iot_kit.
+                    # Env alone trims the iot_kit leaves it does not use (the probe has no iot_kit) and
+                    # the lunar and boot wordmark fonts; the RTC probe keeps both font defaults.
                     self.assertCountEqual(missing, list(env_only))
                     for setting in env_only:
                         self.assertEqual(env.count(setting), 1, setting)

@@ -703,7 +703,11 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
                 'CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT': 'y',
                 'CONFIG_RODAKOS_BATTERY_ADC': 'y',
                 'CONFIG_RODAKOS_UI_CJK_FONT': 'y',
+                'CONFIG_RODAKOS_UI_LUNAR_FONT': 'y',
+                'CONFIG_RODAKOS_UI_BOOT_LOGO_FONT': 'y',
                 'CONFIG_RODAKOS_WAKE_AEC': 'y',
+                'CONFIG_RODAKOS_WAKE_AGC': 'y',
+                'CONFIG_RODAKOS_WAKE_CHIME': 'y',
             },
         )
         self.assertIn(

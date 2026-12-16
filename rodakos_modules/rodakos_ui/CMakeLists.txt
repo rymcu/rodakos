@@ -28,7 +28,6 @@ set(_rodak_ui_srcs
     "phone_ui/rodakos_layout.cc"
     "phone_ui/rodakos_list.cc"
     "phone_ui/rodakos_theme.cc"
-    "phone_ui/soft_keyboard.cc"
     "rodakos_adapters/backlight_adapter.cc"
 )
 
@@ -75,6 +74,8 @@ if(_rodak_ui_shell)
         "phone_os/phone_system.cc"
         "phone_os/remote_input_controller.cc"
         "phone_os/voice_overlay_model.cc"
+        # Only rodakos_apps pages (Home, Settings, WoL) open the on-screen keyboard.
+        "phone_ui/soft_keyboard.cc"
     )
 endif()
 

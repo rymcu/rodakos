@@ -128,7 +128,8 @@ def resolved_config(components, *, adc, **overrides):
                        "CONFIG_RODAKOS_IOT_SENSOR_POLL_INTERVAL_MS": "10000",
                        "CONFIG_RODAKOS_IOT_SENSOR_MIN_NOTIFY_INTERVAL_MS": "2000"})
     if "rodakos_ui" in components:
-        values["CONFIG_RODAKOS_UI_CJK_FONT"] = "y"
+        values.update({"CONFIG_RODAKOS_UI_CJK_FONT": "y", "CONFIG_RODAKOS_UI_LUNAR_FONT": "y",
+                       "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT": "y"})
     if "rodakos_voice" in components:
         values.update({"CONFIG_RODAKOS_WAKE_AEC": "y", "CONFIG_RODAKOS_WAKE_AGC": "y",
                        "CONFIG_RODAKOS_WAKE_CHIME": "y"})
@@ -966,6 +967,42 @@ class PostProjectGateTests(unittest.TestCase):
                            config=resolved_config(env_components, adc=False, CONFIG_RODAKOS_UI_CJK_FONT="",
                                                   CONFIG_RODAKOS_IOT_DRIVER_SSD1306="",
                                                   CONFIG_RODAKOS_IOT_DRIVER_RELAY=""))
+
+    def test_font_leaves_are_owned_and_required_by_ui(self):
+        env_components = components_for(("iot_kit", "ui"))
+        iot = components_for(("iot_kit",))
+        for symbol in ("CONFIG_RODAKOS_UI_LUNAR_FONT", "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT"):
+            with self.subTest(symbol=symbol):
+                self.assert_rejected(f"component 'rodakos_ui' is built but '{symbol}' is not in the resolved sdkconfig",
+                                     product=self.env_json, components=env_components,
+                                     config=resolved_config(env_components, adc=False, CONFIG_RODAKOS_UI_CJK_FONT="",
+                                                            **{symbol: None}))
+                self.assert_rejected(f"'{symbol}' is resolved but its component 'rodakos_ui' is not in BUILD_COMPONENTS",
+                                     board="rymcu_esp32s3_devkitc_1", components=iot,
+                                     config=resolved_config(iot, adc=False, **{symbol: ""}))
+        # Env resolves every font leaf off and still builds rodakos_ui.
+        self.assert_passes(product=self.env_json, components=env_components,
+                           config=resolved_config(env_components, adc=False, CONFIG_RODAKOS_UI_CJK_FONT="",
+                                                  CONFIG_RODAKOS_UI_LUNAR_FONT="",
+                                                  CONFIG_RODAKOS_UI_BOOT_LOGO_FONT="",
+                                                  CONFIG_RODAKOS_IOT_DRIVER_SSD1306="",
+                                                  CONFIG_RODAKOS_IOT_DRIVER_RELAY=""))
+
+    def test_wake_leaves_are_owned_and_required_by_voice(self):
+        full = components_for(BIGSMART_FULL)
+        no_voice = components_for(("storage", "audio"))
+        for symbol in ("CONFIG_RODAKOS_WAKE_AEC", "CONFIG_RODAKOS_WAKE_AGC", "CONFIG_RODAKOS_WAKE_CHIME"):
+            with self.subTest(symbol=symbol):
+                self.assert_rejected(f"component 'rodakos_voice' is built but '{symbol}' is not in the resolved "
+                                     "sdkconfig", board="rymcu_bigsmart", components=full,
+                                     config=resolved_config(full, adc=True, **{symbol: None}))
+                self.assert_rejected(f"'{symbol}' is resolved but its component 'rodakos_voice'",
+                                     board="rymcu_bigsmart", features=("storage", "audio"), components=no_voice,
+                                     config=resolved_config(no_voice, adc=True, **{symbol: ""}))
+        # Resolved off is a resolved leaf, not a missing one.
+        self.assert_passes(board="rymcu_bigsmart", components=full,
+                           config=resolved_config(full, adc=True, CONFIG_RODAKOS_WAKE_AEC="",
+                                                  CONFIG_RODAKOS_WAKE_AGC="", CONFIG_RODAKOS_WAKE_CHIME=""))
 
     def test_battery_leaf_follows_board_manager_adc(self):
         components = components_for(BIGSMART_FULL)

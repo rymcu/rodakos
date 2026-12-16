@@ -2,15 +2,32 @@
 
 #if __has_include("sdkconfig.h")
 #include "sdkconfig.h"
+#endif
+
+// ESP-IDF omits a disabled bool from sdkconfig.h (#undef), never 0. A standalone host build without
+// sdkconfig.h keeps every font unless it passes -DCONFIG_RODAKOS_UI_*_FONT=0.
+#if __has_include("sdkconfig.h")
 #if defined(CONFIG_RODAKOS_UI_CJK_FONT) && CONFIG_RODAKOS_UI_CJK_FONT
 #define RODAKOS_UI_ENABLE_CJK_FONT 1
 #else
 #define RODAKOS_UI_ENABLE_CJK_FONT 0
 #endif
-#elif !defined(CONFIG_RODAKOS_UI_CJK_FONT) || CONFIG_RODAKOS_UI_CJK_FONT
+#if defined(CONFIG_RODAKOS_UI_BOOT_LOGO_FONT) && CONFIG_RODAKOS_UI_BOOT_LOGO_FONT
+#define RODAKOS_UI_ENABLE_BOOT_LOGO_FONT 1
+#else
+#define RODAKOS_UI_ENABLE_BOOT_LOGO_FONT 0
+#endif
+#else
+#if !defined(CONFIG_RODAKOS_UI_CJK_FONT) || CONFIG_RODAKOS_UI_CJK_FONT
 #define RODAKOS_UI_ENABLE_CJK_FONT 1
 #else
 #define RODAKOS_UI_ENABLE_CJK_FONT 0
+#endif
+#if !defined(CONFIG_RODAKOS_UI_BOOT_LOGO_FONT) || CONFIG_RODAKOS_UI_BOOT_LOGO_FONT
+#define RODAKOS_UI_ENABLE_BOOT_LOGO_FONT 1
+#else
+#define RODAKOS_UI_ENABLE_BOOT_LOGO_FONT 0
+#endif
 #endif
 
 // RodakOS-owned 字体子集（每个字体是独立的 .c 文件，只有被引用的
@@ -20,7 +37,9 @@ LV_FONT_DECLARE(font_puhui_16_4);    // 中文 / CJK
 #endif
 LV_FONT_DECLARE(rodakos_icons_20_4);  // 图标（状态栏 / 列表 / 文本内联）
 LV_FONT_DECLARE(rodakos_icons_30_4);  // 图标（桌面大图标）
+#if RODAKOS_UI_ENABLE_BOOT_LOGO_FONT
 LV_FONT_DECLARE(font_edix_36_4);     // EDIX 启动字标
+#endif
 
 lv_font_t phone_font_12;
 lv_font_t phone_font_14;
@@ -60,7 +79,12 @@ void PhoneFontsInit(void) {
     MakeComposite(&phone_font_12, &lv_font_montserrat_12, &s_icon_20);
     MakeComposite(&phone_font_14, &lv_font_montserrat_14, &s_icon_20);
     MakeComposite(&phone_font_18, &lv_font_montserrat_18, &s_icon_20);
+#if RODAKOS_UI_ENABLE_BOOT_LOGO_FONT
     phone_font_logo = font_edix_36_4;
+#else
+    // The wordmark is ASCII, so plain Montserrat draws every letter without a fallback chain.
+    phone_font_logo = lv_font_montserrat_18;
+#endif
 
     s_initialized = true;
 }

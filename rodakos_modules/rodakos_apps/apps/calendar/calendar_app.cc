@@ -19,7 +19,27 @@
 #include <ctime>
 #include <memory>
 
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+
+// ESP-IDF omits a disabled bool from sdkconfig.h (#undef), never 0. A standalone host build without
+// sdkconfig.h keeps the lunar font unless it passes -DCONFIG_RODAKOS_UI_LUNAR_FONT=0.
+#if __has_include("sdkconfig.h")
+#if defined(CONFIG_RODAKOS_UI_LUNAR_FONT) && CONFIG_RODAKOS_UI_LUNAR_FONT
+#define RODAKOS_CALENDAR_LUNAR_FONT 1
+#else
+#define RODAKOS_CALENDAR_LUNAR_FONT 0
+#endif
+#elif !defined(CONFIG_RODAKOS_UI_LUNAR_FONT) || CONFIG_RODAKOS_UI_LUNAR_FONT
+#define RODAKOS_CALENDAR_LUNAR_FONT 1
+#else
+#define RODAKOS_CALENDAR_LUNAR_FONT 0
+#endif
+
+#if RODAKOS_CALENDAR_LUNAR_FONT
 LV_FONT_DECLARE(font_puhui_lunar_12_4);
+#endif
 
 namespace {
 constexpr const char* TAG = "CalendarApp";
@@ -319,7 +339,13 @@ void CalendarApp::CreateMonthView() {
         }, LV_EVENT_CLICKED, this);
 
         cell.day = CreateText(cell.button, "", &phone_font_14, rodakos_theme_text_primary());
-        cell.lunar = CreateText(cell.button, "", &font_puhui_lunar_12_4, rodakos_theme_text_tertiary());
+#if RODAKOS_CALENDAR_LUNAR_FONT
+        const lv_font_t* lunar_font = &font_puhui_lunar_12_4;
+#else
+        // The 12 px text chain draws the lunar line through the CJK font when that leaf is kept.
+        const lv_font_t* lunar_font = &phone_font_12;
+#endif
+        cell.lunar = CreateText(cell.button, "", lunar_font, rodakos_theme_text_tertiary());
     }
 }
 

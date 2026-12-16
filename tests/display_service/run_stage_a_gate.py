@@ -115,7 +115,7 @@ SHELL_SOURCES = {
     "phone_os/button_binding_service.cc", "phone_os/deferred_navigation.cc", "phone_os/input_router.cc",
     "phone_os/lunar_calendar.cc", "phone_os/phone_app_host.cc", "phone_os/phone_app_registry.cc",
     "phone_os/phone_navigation.cc", "phone_os/phone_shell.cc", "phone_os/phone_system.cc",
-    "phone_os/remote_input_controller.cc", "phone_os/voice_overlay_model.cc",
+    "phone_os/remote_input_controller.cc", "phone_os/voice_overlay_model.cc", "phone_ui/soft_keyboard.cc",
 }
 JPEG_SOURCES = {"phone_ui/image_library.cc", "phone_ui/jpg/jpeg_to_image.c", "phone_os/display_service.cc"}
 
@@ -349,7 +349,8 @@ def resolved_sdkconfig(build_components, board, product_json=None):
         for driver in ("AHT20", "SHT3X", "RELAY", "SSD1306"):
             values[f"CONFIG_RODAKOS_IOT_DRIVER_{driver}"] = "y"
     if "rodakos_ui" in build_components:
-        values["CONFIG_RODAKOS_UI_CJK_FONT"] = "y"
+        for font in ("CJK", "LUNAR", "BOOT_LOGO"):
+            values[f"CONFIG_RODAKOS_UI_{font}_FONT"] = "y"
     if "rodakos_voice" in build_components:
         for option in ("AEC", "AGC", "CHIME"):
             values[f"CONFIG_RODAKOS_WAKE_{option}"] = "y"
