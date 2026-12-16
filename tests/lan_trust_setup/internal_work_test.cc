@@ -678,46 +678,196 @@ void QrChanged() {
     retirement_host::JoinTasks();
 }
 
-// main.cc must keep one PumpInternalWork, in OTA -> LAN -> QR order, at both wake points.
-// The text is compared with LF line ends, so a CRLF checkout of the same blob passes as well.
-void CheckPumpSource(std::string text) {
-    std::string normalized;
-    normalized.reserve(text.size());
-    for (size_t at = 0; at < text.size(); ++at) {
-        if (text[at] == '\r' && at + 1 < text.size() && text[at + 1] == '\n') continue;
-        normalized.push_back(text[at]);
+size_t CountOf(const std::string& text, const std::string& needle) {
+    size_t found = 0;
+    for (size_t at = text.find(needle); at != std::string::npos;
+         at = text.find(needle, at + needle.size())) {
+        ++found;
     }
-    text.swap(normalized);
-    const auto count = [&text](const std::string& needle) {
-        size_t found = 0;
-        for (size_t at = text.find(needle); at != std::string::npos;
-             at = text.find(needle, at + needle.size())) {
-            ++found;
+    return found;
+}
+
+std::string ToLf(const std::string& source) {
+    std::string lf;
+    lf.reserve(source.size());
+    for (size_t at = 0; at < source.size(); ++at) {
+        if (source[at] == '\r' && at + 1 < source.size() && source[at + 1] == '\n') continue;
+        lf.push_back(source[at]);
+    }
+    return lf;
+}
+
+std::string ToCrlf(const std::string& source) {
+    std::string crlf;
+    for (const char c : ToLf(source)) {
+        if (c == '\n') crlf.push_back('\r');
+        crlf.push_back(c);
+    }
+    return crlf;
+}
+
+// Preprocessor lines in order, without their indentation.
+std::vector<std::string> Directives(const std::string& text) {
+    std::vector<std::string> directives;
+    std::istringstream lines(text);
+    for (std::string line; std::getline(lines, line);) {
+        const size_t first = line.find_first_not_of(' ');
+        if (first != std::string::npos && line[first] == '#') {
+            directives.push_back(line.substr(first));
         }
-        return found;
-    };
-    const std::string body_tail =
-        "() {\n"
-        "        ota_update_service.PumpInternalStackWork();\n"
-        "        lan_onboarding_service.PumpInternalStackWork();\n"
-        "        setup_qr_scan_service.PumpInternalStackWork();\n"
-        "    };";
-    Check(count("const auto PumpInternalWork = []" + body_tail) +
-                  count("const auto PumpInternalWork = [&]" + body_tail) ==
-              1,
-          "PumpInternalWork pumps OTA, LAN, QR once each");
-    Check(count("PumpInternalStackWork()") == 3, "no other direct slot pump in main.cc");
-    Check(count("PumpInternalWork();") == 2, "both wake points use PumpInternalWork");
-    const size_t loop = text.find("rodakos::PumpTaskRetirements();\n        PumpInternalWork();");
-    const size_t wait = text.find("if (ulTaskNotifyTake(pdTRUE, remaining) != 0) PumpInternalWork();");
-    Check(loop != std::string::npos && wait != std::string::npos && loop < wait,
-          "loop pump precedes the notified pump");
-    const size_t budget = text.find("const TickType_t tick_period = pdMS_TO_TICKS(1000);");
-    const size_t remaining =
-        text.find("rodakos::RemainingWaitTicks(tick_start, xTaskGetTickCount(), tick_period);");
-    Check(budget != std::string::npos && remaining != std::string::npos && budget < remaining &&
-              remaining < wait,
-          "the notified pump waits within the 1 s budget");
+    }
+    return directives;
+}
+
+// The conditional groups open at the end of text, each with the branches taken so far.
+std::vector<std::string> OpenConditions(const std::string& text) {
+    std::vector<std::string> open;
+    for (const std::string& directive : Directives(text)) {
+        if (directive.rfind("#if", 0) == 0) {
+            open.push_back(directive);
+        } else if (directive.rfind("#el", 0) == 0 || directive.rfind("#endif", 0) == 0) {
+            if (open.empty()) return {"unbalanced " + directive};
+            if (directive[1] == 'e' && directive[2] == 'l') open.back() += " / " + directive;
+            if (directive.rfind("#endif", 0) == 0) open.pop_back();
+        }
+    }
+    return open;
+}
+
+const std::string kLanMacro = "RODAKOS_BIGSMART_HAS_LAN_ONBOARDING";
+const std::string kLanConfig = "CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING";
+const std::string kLanIf = "#if " + kLanMacro + "\n";
+const std::string kLanDefinition =
+    "#if defined(" + kLanConfig + ") && " + kLanConfig + "\n"
+    "#define " + kLanMacro + " 1\n"
+    "#include \"phone_os/lan_onboarding_service.h\"\n"
+    "#else\n"
+    "#define " + kLanMacro + " 0\n"
+    "#endif\n";
+const std::string kOtaPump = "        ota_update_service.PumpInternalStackWork();";
+const std::string kLanPump = "        lan_onboarding_service.PumpInternalStackWork();";
+const std::string kQrPump = "        setup_qr_scan_service.PumpInternalStackWork();";
+const std::string kServiceBindings =
+    "    auto& ota_update_service = *state.ota_update_service;\n" + kLanIf +
+    "    auto& lan_onboarding_service = *state.lan_onboarding_service;\n"
+    "#endif\n"
+    "    auto& setup_qr_scan_service = *state.setup_qr_scan_service;\n";
+const std::string kLambdaOpener = "    const auto PumpInternalWork = [&]() {\n";
+const std::string kLoopWake =
+    "        rodakos::PumpTaskRetirements();\n        PumpInternalWork();\n";
+const std::string kNotifiedWake =
+    "        const TickType_t tick_start = xTaskGetTickCount();\n"
+    "        const TickType_t tick_period = pdMS_TO_TICKS(1000);\n"
+    "        while (true) {\n"
+    "            const TickType_t remaining =\n"
+    "                rodakos::RemainingWaitTicks(tick_start, xTaskGetTickCount(), tick_period);\n"
+    "            if (remaining == 0) break;\n"
+    "            if (ulTaskNotifyTake(pdTRUE, remaining) != 0) PumpInternalWork();\n"
+    "        }\n"
+    "    }\n";
+
+constexpr char kDefinitionDefect[] =
+    "the LAN macro is 1 only under defined(CONFIG_...) && CONFIG_..., after sdkconfig.h";
+constexpr char kMacroUseDefect[] =
+    "only the LAN macro guard reads the config, and code tests the macro only by #if";
+constexpr char kScopeDefect[] = "the LAN macro is defined before and around the main loop";
+constexpr char kOneLambdaDefect[] = "exactly one PumpInternalWork lambda, capturing by reference";
+constexpr char kLambdaDefect[] = "PumpInternalWork holds only the slot pumps and the LAN guard";
+constexpr char kLanOnDefect[] = "with LAN on, PumpInternalWork pumps OTA, LAN, QR once each";
+constexpr char kLanOffDefect[] =
+    "with LAN off, PumpInternalWork pumps OTA, QR once each and no LAN";
+constexpr char kBindingDefect[] = "the LAN service is bound only under the LAN guard";
+constexpr char kDirectPumpDefect[] = "no other direct slot pump in main.cc";
+constexpr char kWakeCountDefect[] = "both wake points use PumpInternalWork and nothing else does";
+constexpr char kDirectiveDefect[] =
+    "the main loop has no block comment and only the LAN guards and the release-test hook";
+constexpr char kLoopWakeDefect[] = "the loop pumps once right after task retirements";
+constexpr char kNotifiedWakeDefect[] =
+    "after the loop pump, a notification pumps within the 1 s budget";
+
+// The slot pumps PumpInternalWork runs with the LAN channel on or off, read line by line. Only
+// the exact LAN guard, its #endif and the three exact pump statements are accepted.
+bool LambdaPumps(const std::string& body, bool lan_on, std::string* pumps) {
+    bool guarded = false;
+    std::istringstream lines(body);
+    for (std::string line; std::getline(lines, line);) {
+        if (line + "\n" == kLanIf) {
+            if (guarded) return false;
+            guarded = true;
+        } else if (line == "#endif") {
+            if (!guarded) return false;
+            guarded = false;
+        } else if (line == kOtaPump || line == kLanPump || line == kQrPump) {
+            if (guarded && !lan_on) continue;
+            pumps->push_back(line == kOtaPump ? 'O' : line == kQrPump ? 'Q' : 'L');
+        } else {
+            return false;
+        }
+    }
+    return !guarded;
+}
+
+// main.cc must keep one PumpInternalWork, in OTA -> LAN -> QR order with LAN only under
+// CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING, at both wake points within the 1 s tick. Returns the first
+// defect, or nullptr. Text is compared with LF line ends, so a CRLF checkout of the blob passes.
+const char* PumpSourceDefect(const std::string& source) {
+    const std::string text = ToLf(source);
+    const size_t sdkconfig = text.find("\n#include \"sdkconfig.h\"\n");
+    const size_t definition = text.find("\n" + kLanDefinition);
+    if (CountOf(text, kLanDefinition) != 1 || sdkconfig == std::string::npos ||
+        definition == std::string::npos || sdkconfig > definition) {
+        return kDefinitionDefect;
+    }
+    if (CountOf(text, kLanConfig) != 2 ||
+        CountOf(text, kLanMacro) != 2 + CountOf(text, "\n" + kLanIf)) {
+        return kMacroUseDefect;
+    }
+
+    const std::string opener = "\nvoid RunBigSmartMainLoop(void* raw_state) {\n";
+    const size_t begin = text.find(opener);
+    const size_t end = begin == std::string::npos ? begin : text.find("\n}\n", begin);
+    if (CountOf(text, opener) != 1 || end == std::string::npos || definition > begin ||
+        OpenConditions(text.substr(0, definition)) != OpenConditions(text.substr(0, begin))) {
+        return kScopeDefect;
+    }
+    const std::string loop_fn = text.substr(begin, end + 3 - begin);
+
+    const size_t lambda = loop_fn.find("\n" + kLambdaOpener);
+    if (CountOf(text, "PumpInternalWork =") != 1 || lambda == std::string::npos) {
+        return kOneLambdaDefect;
+    }
+    const size_t body = lambda + 1 + kLambdaOpener.size();
+    const size_t lambda_end = loop_fn.find("\n    };\n", body);
+    if (lambda_end == std::string::npos) return kOneLambdaDefect;
+    const std::string pumps = loop_fn.substr(body, lambda_end - body);
+    std::string on;
+    std::string off;
+    if (!LambdaPumps(pumps, true, &on) || !LambdaPumps(pumps, false, &off)) return kLambdaDefect;
+    if (on != "OLQ") return kLanOnDefect;
+    if (off != "OQ") return kLanOffDefect;
+    if (CountOf(loop_fn, "\n" + kServiceBindings) != 1) return kBindingDefect;
+    if (CountOf(text, "PumpInternalStackWork") != 3) return kDirectPumpDefect;
+    if (CountOf(text, "PumpInternalWork") != 3 || CountOf(text, "PumpInternalWork();") != 2) {
+        return kWakeCountDefect;
+    }
+
+    const std::vector<std::string> loop_directives{
+        kLanIf.substr(0, kLanIf.size() - 1), "#endif", kLanIf.substr(0, kLanIf.size() - 1),
+        "#endif", "#ifdef RODAKOS_RELEASE_TESTS", "#endif"};
+    if (Directives(loop_fn) != loop_directives || loop_fn.find("/*") != std::string::npos) {
+        return kDirectiveDefect;
+    }
+    const size_t loop = loop_fn.find("\n" + kLoopWake);
+    if (CountOf(loop_fn, "\n" + kLoopWake) != 1 || loop < lambda_end) return kLoopWakeDefect;
+    const size_t wait = loop_fn.find("\n" + kNotifiedWake + "}\n");
+    if (CountOf(loop_fn, kNotifiedWake) != 1 || wait == std::string::npos || wait < loop) {
+        return kNotifiedWakeDefect;
+    }
+    return nullptr;
+}
+
+void CheckPumpSource(const std::string& text) {
+    if (const char* defect = PumpSourceDefect(text)) Fail(defect);
 }
 
 std::string MainSource() {
@@ -728,19 +878,129 @@ std::string MainSource() {
     return buffer.str();
 }
 
-void PumpSource() { CheckPumpSource(MainSource()); }
+struct PumpMutation {
+    const char* name;
+    std::string from;
+    std::string to;
+    const char* defect;
+};
+
+// Each mutation edits one exact, unique span of a disposable copy of main.cc, and the same
+// verifier must reject it for the stated reason.
+std::vector<PumpMutation> PumpMutations() {
+    const std::string ota = kOtaPump + "\n";
+    const std::string lan = kLanPump + "\n";
+    const std::string qr = kQrPump + "\n";
+    const std::string guarded_lan = kLanIf + lan + "#endif\n";
+    const std::string lan_bind =
+        "    auto& lan_onboarding_service = *state.lan_onboarding_service;\n";
+    const std::string notified =
+        "            if (ulTaskNotifyTake(pdTRUE, remaining) != 0) PumpInternalWork();\n";
+    const std::string polarity = "#define " + kLanMacro + " 1\n"
+                                 "#include \"phone_os/lan_onboarding_service.h\"\n"
+                                 "#else\n"
+                                 "#define " + kLanMacro + " 0\n";
+    const std::string config_if = "#if defined(" + kLanConfig + ") && " + kLanConfig + "\n";
+    return {
+        {"stale unguarded LAN pump", guarded_lan, lan, kLanOffDefect},
+        {"inverted pump guard", guarded_lan, "#if !" + kLanMacro + "\n" + lan + "#endif\n",
+         kMacroUseDefect},
+        {"ifdef pump guard", guarded_lan, "#ifdef " + kLanMacro + "\n" + lan + "#endif\n",
+         kMacroUseDefect},
+        {"raw CONFIG pump guard", guarded_lan, "#if " + kLanConfig + "\n" + lan + "#endif\n",
+         kMacroUseDefect},
+        {"guard widened over QR", guarded_lan + qr, kLanIf + lan + qr + "#endif\n", kLanOffDefect},
+        {"unguarded LAN binding", kLanIf + lan_bind + "#endif\n", lan_bind, kBindingDefect},
+        {"inverted macro values", polarity,
+         "#define " + kLanMacro + " 0\n#include \"phone_os/lan_onboarding_service.h\"\n#else\n"
+         "#define " + kLanMacro + " 1\n",
+         kDefinitionDefect},
+        {"guard without defined()", config_if, "#if " + kLanConfig + "\n", kDefinitionDefect},
+        {"guard by ifdef only", config_if, "#ifdef " + kLanConfig + "\n", kDefinitionDefect},
+        {"macro forced on later", "#define RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING 0\n#endif\n",
+         "#define RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING 0\n#endif\n#undef " + kLanMacro +
+             "\n#define " + kLanMacro + " 1\n",
+         kMacroUseDefect},
+        {"macro defined in a narrower scope", kLanDefinition,
+         "#ifdef RODAKOS_RELEASE_TESTS\n" + kLanDefinition + "#endif\n", kScopeDefect},
+        {"missing OTA pump", ota + guarded_lan, guarded_lan, kLanOnDefect},
+        {"missing LAN pump", guarded_lan + qr, qr, kLanOnDefect},
+        {"missing QR pump", "#endif\n" + qr + "    };\n", "#endif\n    };\n", kLanOnDefect},
+        {"duplicate QR pump", "#endif\n" + qr + "    };\n", "#endif\n" + qr + qr + "    };\n",
+         kLanOnDefect},
+        {"duplicate OTA pump", ota + guarded_lan, ota + ota + guarded_lan, kLanOnDefect},
+        {"QR before LAN", guarded_lan + qr, qr + guarded_lan, kLanOnDefect},
+        {"commented-out OTA pump", ota + guarded_lan,
+         "        // ota_update_service.PumpInternalStackWork();\n" + guarded_lan, kLambdaDefect},
+        {"block-commented LAN pump", guarded_lan,
+         kLanIf + "        /* lan_onboarding_service.PumpInternalStackWork(); */\n#endif\n",
+         kLambdaDefect},
+        {"lambda captures by copy", kLambdaOpener, "    const auto PumpInternalWork = [=]() {\n",
+         kOneLambdaDefect},
+        {"second pump lambda", "    uint32_t appearance_retry_ticks = 0;\n",
+         "    { const auto PumpInternalWork = []() {}; }\n    uint32_t appearance_retry_ticks = 0;\n",
+         kOneLambdaDefect},
+        {"extra direct pump in the loop",
+         "        PumpInternalWork();\n        if (state.animation_started",
+         "        PumpInternalWork();\n" + qr + "        if (state.animation_started",
+         kDirectPumpDefect},
+        {"notified wake pumps QR only", notified,
+         "            if (ulTaskNotifyTake(pdTRUE, remaining) != 0) "
+         "setup_qr_scan_service.PumpInternalStackWork();\n",
+         kDirectPumpDefect},
+        {"missing loop wake", kLoopWake, "        rodakos::PumpTaskRetirements();\n",
+         kWakeCountDefect},
+        {"notified wake disabled", notified, "#if 0\n" + notified + "#endif\n", kDirectiveDefect},
+        {"loop wake in a block comment", kLoopWake,
+         "        rodakos::PumpTaskRetirements();\n        /*\n        PumpInternalWork();\n"
+         "        */\n",
+         kDirectiveDefect},
+        {"loop wake before retirements", kLoopWake,
+         "        PumpInternalWork();\n        rodakos::PumpTaskRetirements();\n", kLoopWakeDefect},
+        {"loop wake only in a comment", kLoopWake,
+         "        rodakos::PumpTaskRetirements();\n        // PumpInternalWork();\n",
+         kLoopWakeDefect},
+        {"changed budget", "pdMS_TO_TICKS(1000);", "pdMS_TO_TICKS(500);", kNotifiedWakeDefect},
+        {"wait ignores the remaining budget", "ulTaskNotifyTake(pdTRUE, remaining)",
+         "ulTaskNotifyTake(pdTRUE, tick_period)", kNotifiedWakeDefect},
+        {"notification not cleared", "ulTaskNotifyTake(pdTRUE, remaining)",
+         "ulTaskNotifyTake(pdFALSE, remaining)", kNotifiedWakeDefect},
+        {"no RemainingWaitTicks",
+         "rodakos::RemainingWaitTicks(tick_start, xTaskGetTickCount(), tick_period);",
+         "tick_period;", kNotifiedWakeDefect},
+    };
+}
+
+void CheckPumpMutations(const std::string& source, bool crlf) {
+    const std::string lf = ToLf(source);
+    for (const PumpMutation& mutation : PumpMutations()) {
+        if (CountOf(lf, mutation.from) != 1) {
+            std::fprintf(stderr, "mutation target: %s\n", mutation.name);
+            Fail("each mutation edits one unique span of main.cc");
+        }
+        std::string mutant = lf;
+        mutant.replace(mutant.find(mutation.from), mutation.from.size(), mutation.to);
+        const char* defect = PumpSourceDefect(crlf ? ToCrlf(mutant) : mutant);
+        if (defect == nullptr || std::strcmp(defect, mutation.defect) != 0) {
+            std::fprintf(stderr, "mutation: %s, defect: %s\n", mutation.name,
+                         defect == nullptr ? "(accepted)" : defect);
+            Fail("the pump check rejects each mutation for its reason");
+        }
+    }
+}
+
+void PumpSource() {
+    const std::string source = MainSource();
+    CheckPumpSource(source);
+    CheckPumpMutations(source, false);
+}
 
 // The same checks over a CRLF rendering of main.cc, as a Windows autocrlf checkout produces.
 void PumpSourceCrlf() {
-    const std::string source = MainSource();
-    std::string crlf;
-    for (const char c : source) {
-        if (c == '\r') continue;
-        if (c == '\n') crlf.push_back('\r');
-        crlf.push_back(c);
-    }
+    const std::string crlf = ToCrlf(MainSource());
     Check(crlf.find("\r\n") != std::string::npos, "CRLF rendering has CRLF line ends");
     CheckPumpSource(crlf);
+    CheckPumpMutations(crlf, true);
 }
 
 // SingleSubmitterWorkSlot on its own: a PSRAM-stack submitter task, a target that pumps only on
