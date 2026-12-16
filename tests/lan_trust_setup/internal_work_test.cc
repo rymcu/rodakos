@@ -784,6 +784,60 @@ constexpr char kDirectiveDefect[] =
 constexpr char kLoopWakeDefect[] = "the loop pumps once right after task retirements";
 constexpr char kNotifiedWakeDefect[] =
     "after the loop pump, a notification pumps within the 1 s budget";
+constexpr char kCommentedDefinitionDefect[] = "the LAN macro definition is code, not in a comment";
+constexpr char kLoopCommentDefect[] = "each comment in the main loop ends on its own line";
+constexpr char kReleaseHookDefect[] =
+    "the release-test hook closes before the retirements and the loop pump, and no wake is "
+    "release-only";
+const std::string kLoopHead =
+    "\n    while (true) {\n"
+    "#ifdef RODAKOS_RELEASE_TESTS\n"
+    "        // Outside all service/UI/serial locks, on the permanent internal-stack task.\n"
+    "        rodakos::PumpReleaseTestDiagnostics();\n"
+    "#endif\n" +
+    kLoopWake;
+
+// Marks each byte of LF text inside a // or /* */ comment, skipping string and character
+// literals. A // comment runs on across backslash-newline splices, as the preprocessor joins them.
+std::vector<bool> CommentMask(const std::string& text) {
+    std::vector<bool> mask(text.size(), false);
+    for (size_t at = 0; at < text.size();) {
+        const char c = text[at];
+        if (c == '"' || c == '\'') {
+            for (++at; at < text.size() && text[at] != c && text[at] != '\n'; ++at) {
+                if (text[at] == '\\') ++at;
+            }
+            ++at;
+        } else if (text.compare(at, 2, "//") == 0) {
+            for (; at < text.size() && (text[at] != '\n' || text[at - 1] == '\\'); ++at) {
+                mask[at] = true;
+            }
+        } else if (text.compare(at, 2, "/*") == 0) {
+            const size_t close = text.find("*/", at + 2);
+            const size_t stop = close == std::string::npos ? text.size() : close + 2;
+            for (; at < stop; ++at) mask[at] = true;
+        } else {
+            ++at;
+        }
+    }
+    return mask;
+}
+
+bool AnyCommented(const std::vector<bool>& mask, size_t begin, size_t end) {
+    for (size_t at = begin; at < end && at < mask.size(); ++at) {
+        if (mask[at]) return true;
+    }
+    return false;
+}
+
+// A newline inside a comment means the comment swallowed the next line.
+bool AnyCommentedNewline(const std::string& text, const std::vector<bool>& mask, size_t begin,
+                         size_t end) {
+    for (size_t at = begin; at < end && at < text.size(); ++at) {
+        if (text[at] == '\n' && mask[at]) return true;
+    }
+    return false;
+}
 
 // The slot pumps PumpInternalWork runs with the LAN channel on or off, read line by line. Only
 // the exact LAN guard, its #endif and the three exact pump statements are accepted.
@@ -817,6 +871,10 @@ const char* PumpSourceDefect(const std::string& source) {
     if (CountOf(text, kLanDefinition) != 1 || sdkconfig == std::string::npos ||
         definition == std::string::npos || sdkconfig > definition) {
         return kDefinitionDefect;
+    }
+    const std::vector<bool> comments = CommentMask(text);
+    if (AnyCommented(comments, definition, definition + 1 + kLanDefinition.size())) {
+        return kCommentedDefinitionDefect;
     }
     if (CountOf(text, kLanConfig) != 2 ||
         CountOf(text, kLanMacro) != 2 + CountOf(text, "\n" + kLanIf)) {
@@ -857,11 +915,16 @@ const char* PumpSourceDefect(const std::string& source) {
     if (Directives(loop_fn) != loop_directives || loop_fn.find("/*") != std::string::npos) {
         return kDirectiveDefect;
     }
+    if (AnyCommentedNewline(text, comments, begin, end + 3)) return kLoopCommentDefect;
     const size_t loop = loop_fn.find("\n" + kLoopWake);
     if (CountOf(loop_fn, "\n" + kLoopWake) != 1 || loop < lambda_end) return kLoopWakeDefect;
     const size_t wait = loop_fn.find("\n" + kNotifiedWake + "}\n");
     if (CountOf(loop_fn, kNotifiedWake) != 1 || wait == std::string::npos || wait < loop) {
         return kNotifiedWakeDefect;
+    }
+    if (CountOf(loop_fn, kLoopHead) != 1 || !OpenConditions(loop_fn.substr(0, loop)).empty() ||
+        !OpenConditions(loop_fn.substr(0, wait)).empty()) {
+        return kReleaseHookDefect;
     }
     return nullptr;
 }
@@ -901,6 +964,18 @@ std::vector<PumpMutation> PumpMutations() {
                                  "#else\n"
                                  "#define " + kLanMacro + " 0\n";
     const std::string config_if = "#if defined(" + kLanConfig + ") && " + kLanConfig + "\n";
+    const std::string animation =
+        "        if (state.animation_started && state.boot_animation->HasCompleted()) {\n"
+        "            state.appearance_service->RecordAnimationMs("
+        "state.boot_animation->duration_ms());\n"
+        "            state.appearance_service->ReleaseBootAssets();\n"
+        "            state.animation_started = false;\n"
+        "        }\n";
+    const std::string lan_note =
+        "// ESP-IDF omits a disabled bool from sdkconfig.h (#undef), never 0.\n";
+    const std::string tick_note =
+        "        // wait early, so its flash and NVS steps run at once rather than at the next "
+        "tick.\n";
     return {
         {"stale unguarded LAN pump", guarded_lan, lan, kLanOffDefect},
         {"inverted pump guard", guarded_lan, "#if !" + kLanMacro + "\n" + lan + "#endif\n",
@@ -968,6 +1043,15 @@ std::vector<PumpMutation> PumpMutations() {
         {"no RemainingWaitTicks",
          "rodakos::RemainingWaitTicks(tick_start, xTaskGetTickCount(), tick_period);",
          "tick_period;", kNotifiedWakeDefect},
+        {"release hook swallows retirements, loop pump and animation",
+         "#endif\n" + kLoopWake + animation, kLoopWake + animation + "#endif\n",
+         kReleaseHookDefect},
+        {"LAN macro definition in a block comment", kLanDefinition,
+         "/*\n" + kLanDefinition + "*/\n", kCommentedDefinitionDefect},
+        {"LAN guard spliced into a line comment", lan_note,
+         lan_note.substr(0, lan_note.size() - 1) + " \\\n", kCommentedDefinitionDefect},
+        {"loop line spliced into a line comment", tick_note,
+         tick_note.substr(0, tick_note.size() - 1) + " \\\n", kLoopCommentDefect},
     };
 }
 
