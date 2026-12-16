@@ -177,3 +177,181 @@ rodak_add_iot_stage_b_test(
     RODAK_TEST_STAGE_B_AHT20_ONLY=1
     CONFIG_RODAKOS_IOT_DRIVER_AHT20=1
 )
+
+rodak_add_iot_stage_b_test(
+    rodakos_iot_stage_b_strict_defaults_tests
+    rodakos_iot_stage_b_strict_defaults
+    RODAKOS_IOT_STRICT_SDKCONFIG=1
+    RODAK_TEST_STAGE_B_STRICT_DEFAULTS=1
+    CONFIG_RODAKOS_IOT_DRIVER_AHT20=1
+    CONFIG_RODAKOS_IOT_DRIVER_SHT3X=1
+    CONFIG_RODAKOS_IOT_DRIVER_RELAY=1
+    CONFIG_RODAKOS_IOT_DRIVER_SSD1306=1
+)
+
+rodak_add_iot_stage_b_test(
+    rodakos_iot_stage_b_host_legacy_tests
+    rodakos_iot_stage_b_host_legacy
+    RODAK_TEST_STAGE_B_HOST_LEGACY=1
+    CONFIG_RODAKOS_IOT_DRIVER_SHT3X=0
+)
+
+# Double-off link proof: exactly the units the component registers with every leaf off (see the
+# all_off registration case) plus host fakes; no sensor, codec, relay or SSD1306 unit is linked.
+add_executable(rodakos_iot_stage_b_sensors_off_tests
+    stage_b_trim_test.cc
+    "${APP_MODEL}/test_main.cc"
+    "${MQTT}/host_runtime.cc"
+    "${MQTT}/diagnostics_support.cc"
+    "${_rodak_src_3_sensor_hub_service}"
+)
+target_include_directories(rodakos_iot_stage_b_sensors_off_tests BEFORE PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/fakes"
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${MQTT}/fakes"
+    "${MQTT}"
+    "${LIGHT}/fakes"
+    "${LIGHT}"
+    "${APP_MODEL}/fakes"
+    "${APP_MODEL}"
+    ${_rodak_inc_MAIN}
+)
+target_compile_features(rodakos_iot_stage_b_sensors_off_tests PRIVATE cxx_std_20)
+target_compile_definitions(rodakos_iot_stage_b_sensors_off_tests PRIVATE
+    RODAKOS_IOT_STRICT_SDKCONFIG=1
+    RODAK_TEST_STAGE_B_SENSORS_OFF=1
+)
+target_link_libraries(rodakos_iot_stage_b_sensors_off_tests PRIVATE Threads::Threads)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(rodakos_iot_stage_b_sensors_off_tests PRIVATE
+        -Wall -Wextra -Wpedantic -Werror
+    )
+endif()
+add_test(NAME rodakos_iot_stage_b_sensors_off COMMAND rodakos_iot_stage_b_sensors_off_tests)
+set_tests_properties(rodakos_iot_stage_b_sensors_off PROPERTIES TIMEOUT 20)
+
+# temp_humidity_i2c_sensor.cc refuses to compile when neither sensor driver resolved on, so a
+# recipe cannot keep the unit while trimming both drivers.
+add_library(rodakos_iot_sensor_unit_without_drivers OBJECT "${_rodak_src_2_temp_humidity_i2c_sensor}")
+target_include_directories(rodakos_iot_sensor_unit_without_drivers BEFORE PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/fakes"
+    "${MQTT}/fakes"
+    "${LIGHT}/fakes"
+    "${APP_MODEL}/fakes"
+    ${_rodak_inc_MAIN}
+)
+target_compile_features(rodakos_iot_sensor_unit_without_drivers PRIVATE cxx_std_20)
+target_compile_definitions(rodakos_iot_sensor_unit_without_drivers PRIVATE RODAKOS_IOT_STRICT_SDKCONFIG=1)
+set_target_properties(rodakos_iot_sensor_unit_without_drivers PROPERTIES
+    EXCLUDE_FROM_ALL ON EXCLUDE_FROM_DEFAULT_BUILD ON)
+add_test(NAME rodakos_iot_stage_b_sensor_unit_rejects_no_driver
+    COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target rodakos_iot_sensor_unit_without_drivers)
+set_tests_properties(rodakos_iot_stage_b_sensor_unit_rejects_no_driver PROPERTIES
+    PASS_REGULAR_EXPRESSION "TempHumidityI2cSensor needs CONFIG_RODAKOS_IOT_DRIVER_AHT20")
+
+# ---- Stage B component registration: rodakos_modules/rodakos_iot_kit/CMakeLists.txt in script mode ----
+# Both IDF passes run the unmodified component file. The early-expansion pass has no Kconfig values
+# yet, so it must register the full list with fixed REQUIRES; the configured pass trims the leaves.
+get_filename_component(_rodak_iot_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+set(_rodak_iot_reg_script "${CMAKE_CURRENT_BINARY_DIR}/rodakos_iot_kit_registration.cmake")
+file(WRITE "${_rodak_iot_reg_script}" [=[
+cmake_minimum_required(VERSION 3.16)
+set(_full canvas i2c_oled relay codec sensor hub led actuator)
+set(_unit_canvas iot_kit/ssd1306_oled_canvas.cc)
+set(_unit_i2c_oled iot_kit/ssd1306_i2c_oled.cc)
+set(_unit_relay iot_kit/relay_gpio_driver.cc)
+set(_unit_codec iot_kit/temp_humidity_codec.cc)
+set(_unit_sensor iot_kit/temp_humidity_i2c_sensor.cc)
+set(_unit_hub iot_kit/sensor_hub_service.cc)
+set(_unit_led iot_kit/headless_status_led.cc)
+set(_unit_actuator iot_kit/actuator_hub.cc)
+set(_requires rodakos_core rodakos_cloud esp_board_manager esp_driver_i2c esp_driver_gpio esp_timer)
+macro(idf_component_register)
+    cmake_parse_arguments(_reg "" "" "SRCS;INCLUDE_DIRS;REQUIRES;PRIV_REQUIRES" ${ARGN})
+    set(_got_srcs ${_reg_SRCS})
+    set(_got_requires ${_reg_REQUIRES})
+    set(_got_priv ${_reg_PRIV_REQUIRES})
+    set(_got_registered TRUE)
+endmacro()
+function(expect_same label actual expected)
+    list(SORT actual)
+    list(SORT expected)
+    if(NOT "${actual}" STREQUAL "${expected}")
+        message(FATAL_ERROR "${label} mismatch\n  actual:   ${actual}\n  expected: ${expected}")
+    endif()
+endfunction()
+# CONFIGS is "AHT20=y,SHT3X=,RELAY=y,SSD1306=": "" is the kconfgen form of a present bool n, and a
+# leaf left out is a symbol absent from the resolved sdkconfig.
+string(REPLACE "," ";" CONFIGS "${CONFIGS}")
+string(REPLACE "," ";" EXPECT "${EXPECT}")
+foreach(_pair IN LISTS CONFIGS)
+    if(_pair STREQUAL "")
+        continue()
+    endif()
+    string(REPLACE "=" ";" _kv "${_pair}")
+    list(GET _kv 0 _name)
+    list(LENGTH _kv _len)
+    set(_value "")
+    if(_len GREATER 1)
+        list(GET _kv 1 _value)
+    endif()
+    set(CONFIG_RODAKOS_IOT_DRIVER_${_name} "${_value}")
+endforeach()
+set(CMAKE_BUILD_EARLY_EXPANSION ${EARLY})
+set(_got_registered FALSE)
+include("${COMPONENT}/CMakeLists.txt")
+if(NOT _got_registered)
+    message(FATAL_ERROR "component did not call idf_component_register")
+endif()
+set(_expect "")
+foreach(_key IN LISTS EXPECT)
+    list(APPEND _expect "${_unit_${_key}}")
+endforeach()
+expect_same("SRCS" "${_got_srcs}" "${_expect}")
+expect_same("REQUIRES" "${_got_requires}" "${_requires}")
+expect_same("PRIV_REQUIRES" "${_got_priv}" "")
+foreach(_src IN LISTS _got_srcs)
+    if(NOT EXISTS "${COMPONENT}/${_src}")
+        message(FATAL_ERROR "registered source does not exist: ${_src}")
+    endif()
+endforeach()
+message(STATUS "RODAK_IOT_REGISTRATION_OK")
+]=])
+function(rodak_add_iot_registration_test name early configs expect)
+    add_test(NAME rodakos_iot_registration_${name}
+        COMMAND "${CMAKE_COMMAND}" "-DCOMPONENT=${_rodak_iot_root}/rodakos_modules/rodakos_iot_kit"
+                "-DEARLY=${early}" "-DCONFIGS=${configs}" "-DEXPECT=${expect}"
+                -P "${_rodak_iot_reg_script}")
+    if(ARGN)
+        set_tests_properties(rodakos_iot_registration_${name} PROPERTIES
+            PASS_REGULAR_EXPRESSION "${ARGN}")
+    else()
+        set_tests_properties(rodakos_iot_registration_${name} PROPERTIES
+            PASS_REGULAR_EXPRESSION "RODAK_IOT_REGISTRATION_OK")
+    endif()
+endfunction()
+set(_rodak_iot_full "canvas,i2c_oled,relay,codec,sensor,hub,led,actuator")
+# Early expansion: no CONFIG at all, and CONFIG left over that says off, both register everything.
+rodak_add_iot_registration_test(early_no_config 1 "" "${_rodak_iot_full}")
+rodak_add_iot_registration_test(early_ignores_off 1 "AHT20=,SHT3X=,RELAY=,SSD1306=" "${_rodak_iot_full}")
+rodak_add_iot_registration_test(all_on 0 "AHT20=y,SHT3X=y,RELAY=y,SSD1306=y" "${_rodak_iot_full}")
+rodak_add_iot_registration_test(env 0 "AHT20=y,SHT3X=y,RELAY=,SSD1306="
+    "codec,sensor,hub,led,actuator")
+rodak_add_iot_registration_test(oled_node 0 "AHT20=y,SHT3X=y,RELAY=,SSD1306=y"
+    "canvas,i2c_oled,codec,sensor,hub,led,actuator")
+rodak_add_iot_registration_test(aht20_only 0 "AHT20=y,SHT3X=,RELAY=y,SSD1306=y" "${_rodak_iot_full}")
+rodak_add_iot_registration_test(sht3x_only 0 "AHT20=,SHT3X=y,RELAY=y,SSD1306=y" "${_rodak_iot_full}")
+rodak_add_iot_registration_test(sensors_off 0 "AHT20=,SHT3X=,RELAY=y,SSD1306=y"
+    "canvas,i2c_oled,relay,hub,led,actuator")
+rodak_add_iot_registration_test(all_off 0 "AHT20=,SHT3X=,RELAY=,SSD1306=" "hub,led,actuator")
+# A configured pass that lacks a leaf has not resolved this component's Kconfig: never "disabled".
+foreach(_missing AHT20 SHT3X RELAY SSD1306)
+    set(_configs "")
+    foreach(_leaf AHT20 SHT3X RELAY SSD1306)
+        if(NOT _leaf STREQUAL _missing)
+            string(APPEND _configs "${_leaf}=y,")
+        endif()
+    endforeach()
+    rodak_add_iot_registration_test(missing_${_missing} 0 "${_configs}" ""
+        "rodakos_iot_kit: CONFIG_RODAKOS_IOT_DRIVER_${_missing} is missing")
+endforeach()

@@ -24,9 +24,12 @@
 #define RODAKOS_STANDARD_HAS_IOT_KIT 1
 #include "iot_kit/actuator_hub.h"
 #include "iot_kit/headless_status_led.h"
+#include "iot_kit/iot_kit_config.h"
 #include "iot_kit/sensor_hub_mqtt_provider.h"
 #include "iot_kit/sensor_hub_service.h"
+#if RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
 #include "iot_kit/temp_humidity_i2c_sensor.h"
+#endif
 #else
 #define RODAKOS_STANDARD_HAS_IOT_KIT 0
 #endif
@@ -481,7 +484,9 @@ bool StepInitStatusLed(StandardCtx& ctx) {
 }
 
 bool StepInitTempHumiditySensor(StandardCtx& ctx) {
-#if RODAKOS_STANDARD_HAS_IOT_KIT
+// The post-project gate refuses a temp_humidity_sensor claim with both drivers off, so this step
+// only runs then on a misconfigured recipe; sensor_hub stays null and every reader skips it.
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
     auto& state = *static_cast<StandardRuntimeState*>(ctx.runtime_state);
     static rodakos::TempHumidityI2cSensor temp_humidity_sensor;
     static rodakos::SensorHubService sensor_hub(&temp_humidity_sensor);

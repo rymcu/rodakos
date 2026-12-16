@@ -12,6 +12,10 @@
 
 #include <cstring>
 
+#if !RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
+#error "TempHumidityI2cSensor needs CONFIG_RODAKOS_IOT_DRIVER_AHT20 or CONFIG_RODAKOS_IOT_DRIVER_SHT3X"
+#endif
+
 namespace rodakos {
 namespace {
 

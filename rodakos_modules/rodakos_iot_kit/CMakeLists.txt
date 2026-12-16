@@ -9,6 +9,32 @@ set(_rodak_iot_kit_srcs
     "iot_kit/headless_status_led.cc"
 )
 
+# Stage B leaf trimming. The early-expansion pass runs before Kconfig has produced any value, so it
+# registers the full list and REQUIRES never depends on CONFIG. A configured pass without one of the
+# leaf symbols means this component's Kconfig was not resolved; that must not read as "disabled".
+if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+    foreach(_rodak_iot_leaf AHT20 SHT3X RELAY SSD1306)
+        if(NOT DEFINED CONFIG_RODAKOS_IOT_DRIVER_${_rodak_iot_leaf})
+            message(FATAL_ERROR
+                "rodakos_iot_kit: CONFIG_RODAKOS_IOT_DRIVER_${_rodak_iot_leaf} is missing from the "
+                "resolved sdkconfig")
+        endif()
+    endforeach()
+    if(NOT CONFIG_RODAKOS_IOT_DRIVER_RELAY)
+        list(REMOVE_ITEM _rodak_iot_kit_srcs "iot_kit/relay_gpio_driver.cc")
+    endif()
+    if(NOT CONFIG_RODAKOS_IOT_DRIVER_SSD1306)
+        list(REMOVE_ITEM _rodak_iot_kit_srcs
+            "iot_kit/ssd1306_oled_canvas.cc"
+            "iot_kit/ssd1306_i2c_oled.cc")
+    endif()
+    if(NOT CONFIG_RODAKOS_IOT_DRIVER_AHT20 AND NOT CONFIG_RODAKOS_IOT_DRIVER_SHT3X)
+        list(REMOVE_ITEM _rodak_iot_kit_srcs
+            "iot_kit/temp_humidity_codec.cc"
+            "iot_kit/temp_humidity_i2c_sensor.cc")
+    endif()
+endif()
+
 idf_component_register(
     SRCS ${_rodak_iot_kit_srcs}
     INCLUDE_DIRS "." "iot_kit"

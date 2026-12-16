@@ -346,7 +346,7 @@ def resolved_sdkconfig(build_components, board, product_json=None):
     if adc:
         values["CONFIG_RODAKOS_BATTERY_ADC"] = "y"
     if "rodakos_iot_kit" in build_components:
-        for driver in ("AHT20", "SHT3X", "RELAY"):
+        for driver in ("AHT20", "SHT3X", "RELAY", "SSD1306"):
             values[f"CONFIG_RODAKOS_IOT_DRIVER_{driver}"] = "y"
     if "rodakos_ui" in build_components:
         values["CONFIG_RODAKOS_UI_CJK_FONT"] = "y"

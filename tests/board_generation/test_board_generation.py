@@ -737,6 +737,7 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
                 'CONFIG_RODAKOS_IOT_DRIVER_AHT20': 'y',
                 'CONFIG_RODAKOS_IOT_DRIVER_SHT3X': 'y',
                 'CONFIG_RODAKOS_IOT_DRIVER_RELAY': 'y',
+                'CONFIG_RODAKOS_IOT_DRIVER_SSD1306': 'y',
             }
             with_ws = run_case(
                 'espressif__mqtt;espressif__cjson;espressif__esp_websocket_client;rodakos_iot_kit',
@@ -920,6 +921,7 @@ endfunction()
             'CONFIG_RODAKOS_IOT_DRIVER_AHT20': 'y',
             'CONFIG_RODAKOS_IOT_DRIVER_SHT3X': 'y',
             'CONFIG_RODAKOS_IOT_DRIVER_RELAY': 'y',
+            'CONFIG_RODAKOS_IOT_DRIVER_SSD1306': 'y',
         }), encoding='utf-8')
         build_components = ';'.join(
             (*ROOT_CORE_COMPONENTS, 'espressif__mqtt', 'espressif__cjson', 'rodakos_iot_kit'))

@@ -616,7 +616,7 @@ endforeach()
 # component (CJK without rodakos_ui) is stale, and a present component must have resolved the
 # listed symbols. CONFIG_RODAKOS_BATTERY_ADC is absent whenever Board Manager ADC is off.
 set(_rodak_kconfig_owners
-    "CONFIG_RODAKOS_IOT_:rodakos_iot_kit:CONFIG_RODAKOS_IOT_DRIVER_AHT20|CONFIG_RODAKOS_IOT_DRIVER_SHT3X|CONFIG_RODAKOS_IOT_DRIVER_RELAY"
+    "CONFIG_RODAKOS_IOT_:rodakos_iot_kit:CONFIG_RODAKOS_IOT_DRIVER_AHT20|CONFIG_RODAKOS_IOT_DRIVER_SHT3X|CONFIG_RODAKOS_IOT_DRIVER_RELAY|CONFIG_RODAKOS_IOT_DRIVER_SSD1306"
     "CONFIG_RODAKOS_UI_:rodakos_ui:CONFIG_RODAKOS_UI_CJK_FONT"
     "CONFIG_RODAKOS_BATTERY_:rodakos_core:"
     "CONFIG_RODAKOS_WAKE_:rodakos_voice:"

@@ -1052,6 +1052,7 @@ class CiLinkProbeFixtureTests(unittest.TestCase):
 
     def test_probe_defaults_are_the_compact_recipe_and_only_rtc_adds_mbedtls(self):
         env = _defaults_settings(ENV_USER_DEFAULTS)
+        env_only = ("CONFIG_RODAKOS_IOT_DRIVER_SSD1306=n", "CONFIG_RODAKOS_IOT_DRIVER_RELAY=n")
         for setting in ("# CONFIG_SPIRAM is not set", "CONFIG_RODAKOS_UI_CJK_FONT=n",
                         "CONFIG_COMPILER_OPTIMIZATION_SIZE=y"):
             self.assertIn(setting, env)
@@ -1065,14 +1066,20 @@ class CiLinkProbeFixtureTests(unittest.TestCase):
                 self.assertFalse([s for s in settings
                                   if s.startswith("CONFIG_COMPILER_OPTIMIZATION_") and not s.endswith("_SIZE=y")])
                 added = [s for s in settings if s not in env]
-                self.assertEqual([s for s in env if s not in settings], [])
+                missing = [s for s in env if s not in settings]
                 if name == "rtc_display_probe":
+                    # Env alone trims the iot_kit leaves it does not use; the probe has no iot_kit.
+                    self.assertCountEqual(missing, list(env_only))
+                    for setting in env_only:
+                        self.assertEqual(env.count(setting), 1, setting)
+                        self.assertEqual(settings.count(setting), 0, setting)
                     self.assertTrue((FIXTURES / name / "sdkconfig.defaults.user").is_file())
                     self.assertEqual(added, list(RTC_MBEDTLS_DEFAULTS))
                     # The same values the BigSmart root defaults already set.
                     for setting in RTC_MBEDTLS_DEFAULTS:
                         self.assertIn(setting, root)
                 else:
+                    self.assertEqual(missing, [])
                     self.assertEqual(added, [])
                     self.assertFalse([s for s in settings if s.startswith("CONFIG_MBEDTLS_")])
         # The fixture copy names no product and the shipped Env recipe is unchanged.

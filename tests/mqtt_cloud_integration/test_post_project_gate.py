@@ -124,7 +124,7 @@ def resolved_config(components, *, adc, **overrides):
         values["CONFIG_RODAKOS_BATTERY_ADC"] = "y"
     if "rodakos_iot_kit" in components:
         values.update({"CONFIG_RODAKOS_IOT_DRIVER_AHT20": "y", "CONFIG_RODAKOS_IOT_DRIVER_SHT3X": "y",
-                       "CONFIG_RODAKOS_IOT_DRIVER_RELAY": "y",
+                       "CONFIG_RODAKOS_IOT_DRIVER_RELAY": "y", "CONFIG_RODAKOS_IOT_DRIVER_SSD1306": "y",
                        "CONFIG_RODAKOS_IOT_SENSOR_POLL_INTERVAL_MS": "10000",
                        "CONFIG_RODAKOS_IOT_SENSOR_MIN_NOTIFY_INTERVAL_MS": "2000"})
     if "rodakos_ui" in components:
@@ -946,6 +946,26 @@ class PostProjectGateTests(unittest.TestCase):
                 self.assert_rejected(f"is built but '{symbol}' is not in the resolved sdkconfig",
                                      product=self.env_json, components=components,
                                      config=resolved_config(components, adc=False, **{symbol: None}))
+
+    def test_ssd1306_leaf_is_owned_and_required_by_iot_kit(self):
+        components = components_for(("iot_kit",))
+        self.assert_rejected("is built but 'CONFIG_RODAKOS_IOT_DRIVER_SSD1306' is not in the resolved sdkconfig",
+                             product=self.psram_json, components=components,
+                             config=resolved_config(components, adc=False,
+                                                    CONFIG_RODAKOS_IOT_DRIVER_SSD1306=None))
+        storage = components_for(("storage",))
+        self.assert_rejected("'CONFIG_RODAKOS_IOT_DRIVER_SSD1306' is resolved but its component 'rodakos_iot_kit'",
+                             board="rymcu_bigsmart", features=("storage",), components=storage,
+                             config=resolved_config(storage, adc=True, CONFIG_RODAKOS_IOT_DRIVER_SSD1306=""))
+        # Present but disabled is a resolved leaf, not a missing one; no capability claims it.
+        self.assert_passes(product=self.psram_json, components=components,
+                           config=resolved_config(components, adc=False,
+                                                  CONFIG_RODAKOS_IOT_DRIVER_SSD1306=""))
+        env_components = components_for(("iot_kit", "ui"))
+        self.assert_passes(product=self.env_json, components=env_components,
+                           config=resolved_config(env_components, adc=False, CONFIG_RODAKOS_UI_CJK_FONT="",
+                                                  CONFIG_RODAKOS_IOT_DRIVER_SSD1306="",
+                                                  CONFIG_RODAKOS_IOT_DRIVER_RELAY=""))
 
     def test_battery_leaf_follows_board_manager_adc(self):
         components = components_for(BIGSMART_FULL)
