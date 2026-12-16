@@ -19,6 +19,7 @@ rodak_resolve_source(_rodak_src_14_realtime_voice_contract "phone_os/realtime_vo
 rodak_resolve_source(_rodak_src_15_voice_assistant_transport "phone_os/voice_assistant_transport.cc")
 rodak_resolve_source(_rodak_src_16_voice_prepare_priority_observer "phone_os/voice_prepare_priority_observer.cc")
 rodak_resolve_source(_rodak_src_17_realtime_voice_frame_assembler "phone_os/realtime_voice_frame_assembler.cc")
+rodak_resolve_source(_rodak_src_18_realtime_voice_only "phone_os/realtime_voice_only.cc")
 rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_library(MBEDCRYPTO_LIBRARY mbedcrypto REQUIRED)
@@ -48,6 +49,7 @@ add_library(prepare_cloud_host STATIC
     "${_rodak_src_12_serial_provisioning_protocol}"
     "${_rodak_src_13_serial_provisioning_binding}"
     "${_rodak_src_14_realtime_voice_contract}"
+    "${_rodak_src_18_realtime_voice_only}"
     "${_rodak_src_15_voice_assistant_transport}")
 target_include_directories(prepare_cloud_host PRIVATE ${HOST_INCLUDES})
 target_compile_features(prepare_cloud_host PRIVATE cxx_std_20)

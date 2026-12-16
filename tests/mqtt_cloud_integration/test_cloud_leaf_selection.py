@@ -24,7 +24,7 @@ INBOX_WOL = (
     "phone_os/wake_on_lan_packet.cc",
     "phone_os/wake_on_lan_service.cc",
 )
-VOICE = ("phone_os/voice_assistant_transport.cc",)
+VOICE = ("phone_os/realtime_voice_only.cc", "phone_os/voice_assistant_transport.cc")
 # Native stream peer control; the protocol half in mqtt_stream_handler.cc is always built.
 STREAM_PEERS = ("phone_os/mqtt_stream_peer_commands.cc",)
 LEAVES = INBOX_WOL + VOICE + STREAM_PEERS
@@ -229,7 +229,8 @@ class CloudLeafSelectionTests(unittest.TestCase):
                                     r"IsInboxSnoozeChoice|WakeOnLanService|ParseWakeOnLanMac|"
                                     r"FormatWakeOnLanMac|NormalizeWakeOnLanIpv4|BuildWakeOnLanPacket)\b"),
             "voice": re.compile(r"\b(VoiceTransportFailureArbiter|ClassifyVoiceWebsocket\w+Failure|"
-                                r"NoopVoiceAssistantTransport)\b"),
+                                r"NoopVoiceAssistantTransport|BuildRealtimeVoice(?:SessionOpen|Input|"
+                                r"Wake|PlaybackAbort|Vad|Mcp)Message)\b"),
             # Peer injection links only against the peer unit.
             "stream_peers": re.compile(r"\b(SetWebRtcCameraService|SetWebRtcDisplayService|"
                                        r"SetWebRtcDisplayControlCallback|SetCameraPeer|"
@@ -241,7 +242,9 @@ class CloudLeafSelectionTests(unittest.TestCase):
                           "components/rodakos_cloud/phone_os/inbox_",
                           "components/rodakos_cloud/phone_os/wake_on_lan_"),
             "voice": ("rodakos_modules/rodakos_voice/", "main/main.cc",
-                      "components/rodakos_cloud/phone_os/voice_assistant_transport."),
+                      "components/rodakos_cloud/phone_os/voice_assistant_transport.",
+                      "components/rodakos_cloud/phone_os/realtime_voice_only.cc",
+                      "components/rodakos_cloud/phone_os/realtime_voice_contract.h"),
             "stream_peers": ("main/main.cc",
                              "components/rodakos_cloud/phone_os/mqtt_stream_peer_commands.cc",
                              "components/rodakos_cloud/phone_os/mqtt_stream_handler.",
@@ -263,6 +266,22 @@ class CloudLeafSelectionTests(unittest.TestCase):
                     with self.subTest(file=relative, group=group):
                         self.assertTrue(relative.startswith(allowed[group]),
                                         f"{relative} uses a {group} leaf outside its gate")
+
+    def test_outbound_voice_builders_live_only_in_the_voice_leaf(self):
+        # The shared contract unit links into every recipe, so its merged strings reach non-voice
+        # images even when the linker drops the builder code.
+        builders = re.compile(r"^std::string (BuildRealtimeVoice\w+Message)\(", re.MULTILINE)
+        phone_os = ROOT / "components/rodakos_cloud/phone_os"
+        shared = (phone_os / "realtime_voice_contract.cc").read_text(encoding="utf-8")
+        leaf = (phone_os / "realtime_voice_only.cc").read_text(encoding="utf-8")
+        self.assertEqual(builders.findall(shared), [])
+        for literal in ('"device_vad_epoch"', '"turn_accepted"', '"turn_progress"'):
+            self.assertNotIn(literal, shared)
+            self.assertIn(literal, leaf)
+        self.assertEqual(sorted(builders.findall(leaf)), sorted(
+            f"BuildRealtimeVoice{name}Message"
+            for name in ("SessionOpen", "Input", "Wake", "PlaybackAbort", "Vad", "Mcp")))
+        self.assertNotIn("bool IsKnownVadStrategy", leaf)
 
     def test_apps_and_voice_components_require_rodakos_cloud(self):
         for component in ("rodakos_apps", "rodakos_voice"):

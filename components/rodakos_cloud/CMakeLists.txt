@@ -84,8 +84,13 @@ if(_rodak_cloud_full_wiring OR "apps" IN_LIST _rodak_cloud_features)
         "phone_os/wake_on_lan_service.cc"
     )
 endif()
+# realtime_voice_only.cc holds the outbound realtime voice builders; only rodakos_voice calls them,
+# while the descriptor, VAD and inbound checks in realtime_voice_contract.cc stay shared.
 if(_rodak_cloud_full_wiring OR "voice" IN_LIST _rodak_cloud_features)
-    list(APPEND _rodak_cloud_srcs "phone_os/voice_assistant_transport.cc")
+    list(APPEND _rodak_cloud_srcs
+        "phone_os/realtime_voice_only.cc"
+        "phone_os/voice_assistant_transport.cc"
+    )
 endif()
 # Native camera/display peer control. Only the full main.cc binds stream peers; 'rtc' keeps it for
 # any recipe that ships the peers. Without it the stream commands still run their scope, ledger
