@@ -102,6 +102,30 @@ if(_rodak_cloud_full_wiring OR "rtc" IN_LIST _rodak_cloud_features)
     list(APPEND _rodak_cloud_srcs "phone_os/mqtt_stream_peer_commands.cc")
 endif()
 
+# Stage B channel trimming. Early expansion registers every unit, so REQUIRES never depends on
+# CONFIG; a configured pass missing either symbol means this component's Kconfig was not resolved,
+# which must not read as "disabled". The LAN units below have no other caller. Serial keeps
+# serial_provisioning_service.cc, because its transaction marker and recovery are shared with
+# setup QR, and drops only the console transport that the serial task alone uses.
+if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+    foreach(_rodak_cloud_channel LAN_ONBOARDING SERIAL_PROVISIONING)
+        if(NOT DEFINED CONFIG_RODAKOS_CLOUD_${_rodak_cloud_channel})
+            message(FATAL_ERROR
+                "rodakos_cloud: CONFIG_RODAKOS_CLOUD_${_rodak_cloud_channel} is missing from the "
+                "resolved sdkconfig")
+        endif()
+    endforeach()
+    if(NOT CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING)
+        list(REMOVE_ITEM _rodak_cloud_srcs
+            "phone_os/lan_onboarding_service.cc"
+            "phone_os/trust_setup_protocol.cc"
+            "phone_os/trust_setup_transport.cc")
+    endif()
+    if(NOT CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING)
+        list(REMOVE_ITEM _rodak_cloud_srcs "phone_os/serial_console_transport.cc")
+    endif()
+endif()
+
 idf_component_register(
     SRCS ${_rodak_cloud_srcs}
     INCLUDE_DIRS "." "phone_os"

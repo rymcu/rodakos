@@ -28,6 +28,15 @@ VOICE = ("phone_os/realtime_voice_only.cc", "phone_os/voice_assistant_transport.
 # Native stream peer control; the protocol half in mqtt_stream_handler.cc is always built.
 STREAM_PEERS = ("phone_os/mqtt_stream_peer_commands.cc",)
 LEAVES = INBOX_WOL + VOICE + STREAM_PEERS
+# Stage B channels. Serial keeps serial_provisioning_service.cc: setup QR writes its transaction
+# marker and both runtimes recover it at boot, so only the console transport is exclusive.
+LAN_ONBOARDING = (
+    "phone_os/lan_onboarding_service.cc",
+    "phone_os/trust_setup_protocol.cc",
+    "phone_os/trust_setup_transport.cc",
+)
+SERIAL_CHANNEL = ("phone_os/serial_console_transport.cc",)
+CHANNELS = ("CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING", "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING")
 # Non-voice cloud code includes the transport header for its types, so the contract stays built.
 ALWAYS = (
     "phone_os/realtime_voice_contract.cc",
@@ -44,6 +53,11 @@ ALWAYS = (
     "phone_os/ota_update_service.cc",
     "phone_os/server_trust.cc",
     "phone_os/user_app_runtime.cc",
+    "phone_os/serial_provisioning_service.cc",
+    "phone_os/serial_provisioning_protocol.cc",
+    "phone_os/serial_provisioning_binding.cc",
+    "phone_os/server_trust_discovery.cc",
+    "phone_os/device_pairing_protocol.cc",
 )
 BIGSMART = "components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart/board.json"
 HEADLESS_BOARDS = (
@@ -55,6 +69,19 @@ HEADLESS_BOARDS = (
 HARNESS = r"""
 cmake_minimum_required(VERSION 3.20)
 set(IDF_TARGET "${RODAK_TEST_TARGET}")
+if(DEFINED RODAK_TEST_EARLY)
+    set(CMAKE_BUILD_EARLY_EXPANSION 1)
+endif()
+# A sdkconfig.cmake-style value: "y" on, "" off; RODAK_TEST_UNSET names a symbol left missing.
+foreach(_symbol IN ITEMS CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING)
+    if(NOT _symbol IN_LIST RODAK_TEST_UNSET)
+        if(DEFINED RODAK_TEST_${_symbol})
+            set(${_symbol} "${RODAK_TEST_${_symbol}}")
+        else()
+            set(${_symbol} "y")
+        endif()
+    endif()
+endforeach()
 function(idf_build_get_property var prop)
     if(DEFINED RODAK_TEST_PROP_${prop})
         set(${var} "${RODAK_TEST_PROP_${prop}}" PARENT_SCOPE)
@@ -187,7 +214,8 @@ class CloudLeafSelectionTests(unittest.TestCase):
 
     def select(self, *, board: str, features: list[str], headless: bool,
                product: str | None = None, target: str = "esp32s3",
-               features_csv: str | None = None
+               features_csv: str | None = None, config: dict[str, str] | None = None,
+               unset: tuple[str, ...] = (), early: bool = False
                ) -> tuple[list[str], subprocess.CompletedProcess, list[str]]:
         out = Path(self.temporary.name) / "selection.txt"
         out.unlink(missing_ok=True)
@@ -199,7 +227,12 @@ class CloudLeafSelectionTests(unittest.TestCase):
             "RODAK_TEST_PROP_RODAKOS_BOARD_JSON": (ROOT / board).as_posix(),
             "RODAK_TEST_PROP_RODAKOS_FEATURES_CSV": csv,
             "RODAK_TEST_PROP_RODAKOS_HEADLESS": "ON" if headless else "OFF",
+            "RODAK_TEST_UNSET": ";".join(unset),
         }
+        for symbol, value in (config or {}).items():
+            defines[f"RODAK_TEST_{symbol}"] = value
+        if early:
+            defines["RODAK_TEST_EARLY"] = "1"
         if product is not None:
             defines["RODAK_TEST_PROP_RODAKOS_PRODUCT_JSON"] = (
                 ROOT / "products" / product / "product.json").as_posix()
@@ -212,7 +245,8 @@ class CloudLeafSelectionTests(unittest.TestCase):
         return srcs.split(), result, definitions.split()
 
     def assert_selection(self, srcs: list[str], definitions: list[str], *, inbox_wol: bool,
-                         voice: bool, stream_peers: bool = False):
+                         voice: bool, stream_peers: bool = False, lan: bool = True,
+                         serial: bool = True):
         self.assertTrue(srcs, "rodakos_cloud registered no sources")
         # The handler calls into the peer unit only under the same predicate that links it.
         self.assertEqual(definitions,
@@ -226,6 +260,10 @@ class CloudLeafSelectionTests(unittest.TestCase):
             (self.assertIn if voice else self.assertNotIn)(source, srcs)
         for source in STREAM_PEERS:
             (self.assertIn if stream_peers else self.assertNotIn)(source, srcs)
+        for source in LAN_ONBOARDING:
+            (self.assertIn if lan else self.assertNotIn)(source, srcs)
+        for source in SERIAL_CHANNEL:
+            (self.assertIn if serial else self.assertNotIn)(source, srcs)
         for source in srcs:
             self.assertTrue((ROOT / "components/rodakos_cloud" / source).is_file(), source)
 
@@ -285,6 +323,114 @@ class CloudLeafSelectionTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assert_selection(srcs, definitions, inbox_wol=inbox_wol, voice=voice,
                                           stream_peers=stream_peers)
+
+    def test_channel_leaves_follow_their_independent_symbols(self):
+        recipes = (
+            dict(board=BIGSMART, features=board_features(BIGSMART), headless=False),
+            dict(board=HEADLESS_BOARDS[0][1], features=board_features(HEADLESS_BOARDS[0][1]),
+                 headless=True, target="esp32"),
+            dict(board=HEADLESS_BOARDS[2][1], product="env_display_node",
+                 features=product_features("env_display_node"), headless=False),
+        )
+        full = {"inbox_wol": True, "voice": True, "stream_peers": True}
+        trimmed = {"inbox_wol": False, "voice": False, "stream_peers": False}
+        for recipe in recipes:
+            for lan, serial in ((True, True), (True, False), (False, True), (False, False)):
+                config = dict(zip(CHANNELS, ("y" if lan else "", "y" if serial else "")))
+                with self.subTest(board=recipe["board"], product=recipe.get("product"), lan=lan,
+                                  serial=serial):
+                    srcs, result, definitions = self.select(**recipe, config=config)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    leaves = full if recipe["board"] == BIGSMART else trimmed
+                    self.assert_selection(srcs, definitions, **leaves, lan=lan, serial=serial)
+
+    def test_early_expansion_registers_every_channel_unit(self):
+        # Kconfig has produced nothing yet, so neither a missing nor an off symbol may trim.
+        for unset, config in ((CHANNELS, {}), ((), dict.fromkeys(CHANNELS, ""))):
+            with self.subTest(unset=unset, config=config):
+                srcs, result, definitions = self.select(
+                    board=HEADLESS_BOARDS[2][1], features=["iot_kit"], headless=True, early=True,
+                    unset=unset, config=config)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_selection(srcs, definitions, inbox_wol=False, voice=False)
+
+    def test_missing_channel_symbol_is_fatal_not_disabled(self):
+        for symbol in CHANNELS:
+            with self.subTest(symbol=symbol):
+                _, result, _ = self.select(board=HEADLESS_BOARDS[2][1], features=["iot_kit"],
+                                           headless=True, unset=(symbol,))
+                self.assertNotEqual(result.returncode, 0)
+                # CMake wraps long messages, so compare with whitespace collapsed.
+                self.assertIn(f"{symbol} is missing from the resolved sdkconfig",
+                              " ".join(result.stderr.split()))
+
+    def test_channel_units_have_no_consumer_outside_their_gates(self):
+        # Every unit the channel bools drop must be named only by itself, its channel's service or a
+        # caller that tests the same symbol; shared helpers stay in ALWAYS.
+        exclusive = {
+            "lan": (re.compile(r"\b(LanOnboardingService|TrustSetupSession|TrustSetupHttpRequest|"
+                               r"GenerateTrustSetupCode|DeriveTrustSetupKeys|ComputeTrustSetupBinding|"
+                               r"SealTrustSetupPayload|OpenTrustSetupPayload)\b|"
+                               r"phone_os/(?:lan_onboarding_service|trust_setup_\w+)\.h|"
+                               r"\blan_onboarding\(\)"),
+                    "CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING",
+                    ("components/rodakos_cloud/phone_os/lan_onboarding_service.",
+                     "components/rodakos_cloud/phone_os/trust_setup_")),
+            # An instance (not the static transaction API) needs the channel's object and units.
+            "serial": (re.compile(r"\bSerialConsoleTransport\b|phone_os/serial_console_transport\.h|"
+                                  r"\bSerialProvisioningService(?:\s*[*&]|\s+[a-z_]+\s*\()"),
+                       "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING",
+                       ("components/rodakos_cloud/phone_os/serial_console_transport.",
+                        "components/rodakos_cloud/phone_os/serial_provisioning_service.")),
+        }
+        # Forward declarations, pointer slots and the transaction-only static API link nothing.
+        declaration_only = {"rodakos_modules/rodakos_ui/phone_os/phone_services.h",
+                            "rodakos_modules/rodakos_release_diag/phone_os/release_test_wiring.h",
+                            "rodakos_modules/rodakos_apps/apps/settings/settings_app.h"}
+        for relative, text in repo_sources(ROOT):
+            if relative in declaration_only:
+                continue
+            for group, (pattern, symbol, owners) in exclusive.items():
+                if pattern.search(text) and not relative.startswith(owners):
+                    with self.subTest(relative=relative, group=group):
+                        self.assertIn(f"defined({symbol}) && {symbol}", text)
+
+    def test_serial_service_keeps_transaction_recovery_outside_the_channel_guard(self):
+        text = (ROOT / "components/rodakos_cloud/phone_os/serial_provisioning_service.cc").read_text(
+            encoding="utf-8")
+        guard = "#if RODAKOS_CLOUD_ENABLE_SERIAL_PROVISIONING"
+        depth, unguarded = 0, []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped == guard:
+                depth += 1
+            elif stripped.startswith("#if"):
+                depth += 1 if depth else 0
+            elif stripped == "#endif" and depth:
+                depth -= 1
+            elif depth == 0:
+                unguarded.append(line)
+        body = "\n".join(unguarded)
+        for definition in ("bool SetPendingTransaction(bool pending)", "bool HasPendingTransaction()",
+                           "bool SerialProvisioningService::SetTransactionPending(bool pending)",
+                           "bool SerialProvisioningService::RecoverPendingTransaction("):
+            self.assertIn(definition, body)
+        for definition in ("bool SerialProvisioningService::Start()", "void SerialProvisioningService::Run()",
+                           "SerialProvisioningService::SerialProvisioningService("):
+            self.assertNotIn(definition, body)
+        for runtime in ("main/main.cc", "main/standard_product_runtime.cc"):
+            with self.subTest(runtime=runtime):
+                runtime_text = (ROOT / runtime).read_text(encoding="utf-8")
+                at = runtime_text.index("SerialProvisioningService::RecoverPendingTransaction(")
+                opened = [line.strip() for line in runtime_text[:at].splitlines()
+                          if line.strip().startswith(("#if", "#endif"))]
+                open_guards = []
+                for directive in opened:
+                    if directive.startswith("#if"):
+                        open_guards.append(directive)
+                    elif open_guards:
+                        open_guards.pop()
+                self.assertFalse([g for g in open_guards if "SERIAL_PROVISIONING" in g], open_guards)
 
     def test_feature_names_match_whole_entries(self):
         for csv in ("apps_extra,voiceless", "ui,app", "ui,voice_wake", "ui,rtc_extra,webrtc"):

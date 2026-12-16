@@ -702,6 +702,8 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
             {
                 'CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT': 'y',
                 'CONFIG_RODAKOS_BATTERY_ADC': 'y',
+                'CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING': 'y',
+                'CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING': 'y',
                 'CONFIG_RODAKOS_UI_CJK_FONT': 'y',
                 'CONFIG_RODAKOS_UI_LUNAR_FONT': 'y',
                 'CONFIG_RODAKOS_UI_BOOT_LOGO_FONT': 'y',
@@ -738,6 +740,8 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
             )
             headless_config = {
                 'CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT': '',
+                'CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING': 'y',
+                'CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING': 'y',
                 'CONFIG_RODAKOS_IOT_DRIVER_AHT20': 'y',
                 'CONFIG_RODAKOS_IOT_DRIVER_SHT3X': 'y',
                 'CONFIG_RODAKOS_IOT_DRIVER_RELAY': 'y',
@@ -922,6 +926,8 @@ endfunction()
         sdkconfig_cmake.parent.mkdir(parents=True)
         sdkconfig_cmake.write_text(kconfgen_cmake({
             'CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT': '',
+            'CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING': 'y',
+            'CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING': 'y',
             'CONFIG_RODAKOS_IOT_DRIVER_AHT20': 'y',
             'CONFIG_RODAKOS_IOT_DRIVER_SHT3X': 'y',
             'CONFIG_RODAKOS_IOT_DRIVER_RELAY': 'y',

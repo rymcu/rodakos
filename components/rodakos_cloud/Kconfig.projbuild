@@ -1,0 +1,23 @@
+menu "RodakOS Cloud"
+
+config RODAKOS_CLOUD_LAN_ONBOARDING
+    bool "Enable LAN first-time onboarding (mDNS discovery and trust setup)"
+    default y
+    help
+        Compiles LanOnboardingService with its trust-setup protocol and
+        transport. The runtimes then construct it, bind its internal work
+        slot and expose it to Settings. Disable only on a product that is
+        provisioned another way (USB serial or setup QR); the cloud protocol,
+        MQTT credential refresh and existing server trust stay unchanged.
+
+config RODAKOS_CLOUD_SERIAL_PROVISIONING
+    bool "Enable USB serial provisioning and console commands"
+    default y
+    help
+        Compiles the SerialProvisioningService task, its console transport
+        and the serial app launch, voice test and release diagnostic
+        commands. The provisioning transaction marker and its boot-time
+        recovery stay built either way, because setup QR writes the same
+        marker.
+
+endmenu

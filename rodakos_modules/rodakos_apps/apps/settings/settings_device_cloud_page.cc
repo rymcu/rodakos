@@ -5,7 +5,6 @@
 #include "phone_os/cloud_binding_coordinator.h"
 #include "phone_os/device_cloud_config.h"
 #include "phone_os/device_pairing_policy.h"
-#include "phone_os/lan_onboarding_service.h"
 #include "phone_os/phone_app_context.h"
 #include "phone_os/phone_services.h"
 #if RODAKOS_SETTINGS_SETUP_QR
@@ -13,6 +12,27 @@
 #endif
 #include "phone_ui/phone_fonts.h"
 #include "phone_ui/phone_ui.h"
+
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+
+// ESP-IDF omits a disabled bool from sdkconfig.h (#undef), never 0. A standalone host build without
+// sdkconfig.h keeps LAN onboarding unless it passes -DCONFIG_RODAKOS_CLOUD_LAN_ONBOARDING=0.
+#if __has_include("sdkconfig.h")
+#if defined(CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING) && CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING
+#define RODAKOS_SETTINGS_LAN_ONBOARDING 1
+#else
+#define RODAKOS_SETTINGS_LAN_ONBOARDING 0
+#endif
+#elif !defined(CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING) || CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING
+#define RODAKOS_SETTINGS_LAN_ONBOARDING 1
+#else
+#define RODAKOS_SETTINGS_LAN_ONBOARDING 0
+#endif
+#if RODAKOS_SETTINGS_LAN_ONBOARDING
+#include "phone_os/lan_onboarding_service.h"
+#endif
 
 #include <esp_lvgl_port.h>
 #include <freertos/FreeRTOS.h>
@@ -440,8 +460,13 @@ void SettingsApp::UpdateDeviceCloudPage() {
 #else
     in.qr_available = false;
 #endif
+#if RODAKOS_SETTINGS_LAN_ONBOARDING
     auto* onboarding = context_->services().lan_onboarding();
     in.lan_available = onboarding != nullptr && onboarding->Available();
+#else
+    // Never offered: without the channel the page falls back to QR or the saved address.
+    in.lan_available = false;
+#endif
     const DeviceCloudPageLayout layout = ResolveDeviceCloudPage(in);
     cloud_primary_action_ = layout.primary;
     cloud_secondary_action_ = layout.secondary;

@@ -122,6 +122,9 @@ def resolved_config(components, *, adc, **overrides):
     values = {"CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT": "y" if adc else ""}
     if adc:
         values["CONFIG_RODAKOS_BATTERY_ADC"] = "y"
+    if "rodakos_cloud" in components:
+        values.update({"CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING": "y",
+                       "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING": "y"})
     if "rodakos_iot_kit" in components:
         values.update({"CONFIG_RODAKOS_IOT_DRIVER_AHT20": "y", "CONFIG_RODAKOS_IOT_DRIVER_SHT3X": "y",
                        "CONFIG_RODAKOS_IOT_DRIVER_RELAY": "y", "CONFIG_RODAKOS_IOT_DRIVER_SSD1306": "y",
@@ -988,6 +991,31 @@ class PostProjectGateTests(unittest.TestCase):
                                                   CONFIG_RODAKOS_IOT_DRIVER_SSD1306="",
                                                   CONFIG_RODAKOS_IOT_DRIVER_RELAY=""))
 
+    def test_cloud_channel_leaves_are_owned_and_required_by_cloud(self):
+        channels = ("CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING", "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING")
+        full = components_for(BIGSMART_FULL)
+        iot = components_for(("iot_kit",))
+        for symbol in channels:
+            with self.subTest(symbol=symbol):
+                self.assert_rejected(f"component 'rodakos_cloud' is built but '{symbol}' is not in the resolved "
+                                     "sdkconfig", board="rymcu_bigsmart", components=full,
+                                     config=resolved_config(full, adc=True, **{symbol: None}))
+                self.assert_rejected(f"component 'rodakos_cloud' is built but '{symbol}' is not in the resolved "
+                                     "sdkconfig", product=self.psram_json, components=iot,
+                                     config=resolved_config(iot, adc=False, **{symbol: None}))
+        # Both channels are independent; every on/off combination is a resolved leaf, not a missing one.
+        for lan, serial in (("y", "y"), ("y", ""), ("", "y"), ("", "")):
+            overrides = dict(zip(channels, (lan, serial)))
+            with self.subTest(lan=lan, serial=serial):
+                self.assert_passes(board="rymcu_bigsmart", components=full,
+                                   config=resolved_config(full, adc=True, **overrides))
+                for board in HEADLESS_BOARDS:
+                    headless = components_for(("iot_kit",))
+                    self.assert_passes(board=board, components=headless,
+                                       config=resolved_config(headless, adc=False, **overrides))
+                self.assert_passes(product=self.psram_json, components=iot,
+                                   config=resolved_config(iot, adc=False, **overrides))
+
     def test_wake_leaves_are_owned_and_required_by_voice(self):
         full = components_for(BIGSMART_FULL)
         no_voice = components_for(("storage", "audio"))
@@ -1085,6 +1113,25 @@ class MutationControls(unittest.TestCase):
             components = components_for(BIGSMART_FULL, drop=("rodakos_fonts",))
             code, output = harness.run(board="rymcu_bigsmart", components=components,
                                        config=resolved_config(components, adc=True))
+            self.assertEqual(code, 0, output)
+
+    def test_cloud_channel_symbols_need_their_owner_rule(self):
+        rule = ('    "CONFIG_RODAKOS_CLOUD_:rodakos_cloud:CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING|'
+                'CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING"\n')
+        components = components_for(("iot_kit",))
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-cloud-owner-") as work:
+            harness = self.mutated_harness(work, rule, "")
+            code, output = harness.run(board="rymcu_esp32s3_devkitc_1", components=components,
+                                       config=resolved_config(components, adc=False))
+            self.assertNotEqual(code, 0, output)
+            self.assertIn("Resolved 'CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING' has no Stage B Kconfig owner rule",
+                          flat(output))
+        # Without the required-symbol list, a cloud build missing a channel would read as disabled.
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-cloud-required-") as work:
+            harness = self.mutated_harness(work, rule, '    "CONFIG_RODAKOS_CLOUD_:rodakos_cloud:"\n')
+            code, output = harness.run(board="rymcu_esp32s3_devkitc_1", components=components,
+                                       config=resolved_config(components, adc=False,
+                                                              CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING=None))
             self.assertEqual(code, 0, output)
 
     def mutated_harness(self, work, before, after, *more):

@@ -345,6 +345,9 @@ def resolved_sdkconfig(build_components, board, product_json=None):
     values = {"CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT": "y" if adc else ""}
     if adc:
         values["CONFIG_RODAKOS_BATTERY_ADC"] = "y"
+    if "rodakos_cloud" in build_components:
+        for channel in ("LAN_ONBOARDING", "SERIAL_PROVISIONING"):
+            values[f"CONFIG_RODAKOS_CLOUD_{channel}"] = "y"
     if "rodakos_iot_kit" in build_components:
         for driver in ("AHT20", "SHT3X", "RELAY", "SSD1306"):
             values[f"CONFIG_RODAKOS_IOT_DRIVER_{driver}"] = "y"

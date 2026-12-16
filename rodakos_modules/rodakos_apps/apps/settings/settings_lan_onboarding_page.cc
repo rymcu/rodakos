@@ -1,6 +1,25 @@
 #include "apps/settings/settings_app.h"
 #include "apps/settings/settings_app_internal.h"
 
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+
+// ESP-IDF omits a disabled bool from sdkconfig.h (#undef), never 0. A standalone host build without
+// sdkconfig.h keeps LAN onboarding unless it passes -DCONFIG_RODAKOS_CLOUD_LAN_ONBOARDING=0.
+#if __has_include("sdkconfig.h")
+#if defined(CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING) && CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING
+#define RODAKOS_SETTINGS_LAN_ONBOARDING 1
+#else
+#define RODAKOS_SETTINGS_LAN_ONBOARDING 0
+#endif
+#elif !defined(CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING) || CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING
+#define RODAKOS_SETTINGS_LAN_ONBOARDING 1
+#else
+#define RODAKOS_SETTINGS_LAN_ONBOARDING 0
+#endif
+
+#if RODAKOS_SETTINGS_LAN_ONBOARDING
 #include "phone_os/lan_onboarding_service.h"
 #include "phone_os/phone_app_context.h"
 #include "phone_os/phone_services.h"
@@ -239,3 +258,10 @@ void SettingsApp::UpdateLanOnboarding() {
         }, self);
     }, LV_EVENT_CLICKED, this);
 }
+#else
+// The device cloud page never offers LAN onboarding without the channel, so no overlay, timer or
+// callback exists; Back and the action switch still link against these members.
+void SettingsApp::ShowLanOnboarding() {}
+void SettingsApp::CloseLanOnboarding() {}
+void SettingsApp::UpdateLanOnboarding() {}
+#endif
