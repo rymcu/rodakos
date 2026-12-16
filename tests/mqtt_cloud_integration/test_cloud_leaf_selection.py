@@ -1,13 +1,20 @@
 """Evaluate the real rodakos_cloud CMakeLists.txt for each Stage A recipe.
 
 The ESP-IDF build functions are replaced by small CMake stubs, so the test needs only `cmake -P`
-and checks the exact SRCS list the component would register. Consumers are found by scanning the
-real sources, so a new caller of a leaf outside its gate fails here before it fails at link time.
+and checks the exact SRCS, REQUIRES and definitions the component would register. Consumers are
+found by scanning the real sources, so a new caller of a leaf outside its gate fails here before it
+fails at link time.
+
+The Stage B channel wiring is checked on the code the compiler would actually see: the host
+preprocessor runs the real translation units against a generated sdkconfig.h in which a disabled
+bool is absent (#undef), never 0. Other includes become inert marker lines so no SDK is needed, and
+the assertions are scoped to the functions that own each piece of wiring.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -65,6 +72,18 @@ HEADLESS_BOARDS = (
     ("esp32c3", "components/rodakos_hal_boards/boards/rymcu/rymcu_esp32c3_devkitm_1/board.json"),
     ("esp32s3", "components/rodakos_hal_boards/boards/rymcu/rymcu_esp32s3_devkitc_1/board.json"),
 )
+# REQUIRES is fixed per board before Kconfig exists, so no Stage A or Stage B choice may change it.
+BASE_REQUIRES = ("rodakos_core", "rodak_ota_state", "esp_http_client", "mqtt", "mdns", "cjson",
+                 "protocomm", "mbedtls", "app_update", "bootloader_support", "esp_app_format",
+                 "esp_driver_uart")
+FIXED_REQUIRES = {
+    BIGSMART: BASE_REQUIRES + ("esp_driver_usb_serial_jtag",),
+    HEADLESS_BOARDS[0][1]: BASE_REQUIRES,
+    HEADLESS_BOARDS[1][1]: BASE_REQUIRES + ("esp_driver_usb_serial_jtag",),
+    HEADLESS_BOARDS[2][1]: BASE_REQUIRES + ("esp_driver_usb_serial_jtag",),
+}
+BOARD_TARGETS = ((BIGSMART, "esp32s3"),) + tuple((board, target) for target, board in HEADLESS_BOARDS)
+CHANNEL_COMBOS = ((True, True), (True, False), (False, True), (False, False))
 
 HARNESS = r"""
 cmake_minimum_required(VERSION 3.20)
@@ -198,6 +217,416 @@ def product_features(name: str) -> list[str]:
     return json.loads((ROOT / "products" / name / "product.json").read_text(encoding="utf-8"))["features"]
 
 
+# ---- Effective Stage B channel wiring ---------------------------------------------------------
+# Each check preprocesses a real translation unit, so it sees exactly the code a given sdkconfig.h
+# compiles. Includes other than sdkconfig.h become `rodak_include "<path>"` lines: no SDK is needed
+# and the include itself stays visible to the checks.
+CXX = os.environ.get("CXX") or next(
+    (found for name in ("c++", "g++", "clang++") if (found := shutil.which(name))), None)
+INCLUDE_LINE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"].*$', re.MULTILINE)
+PUNCTUATION = re.compile(r" ?([(){}\[\];,.<>*&:=!?|+-]) ?")
+BIGSMART_MAIN = "main/main.cc"
+STANDARD_RUNTIME = "main/standard_product_runtime.cc"
+RELEASE_WIRING = "rodakos_modules/rodakos_release_diag/phone_os/release_test_wiring.cc"
+SERIAL_SERVICE = "components/rodakos_cloud/phone_os/serial_provisioning_service.cc"
+SETTINGS_CLOUD_PAGE = "rodakos_modules/rodakos_apps/apps/settings/settings_device_cloud_page.cc"
+SETTINGS_LAN_PAGE = "rodakos_modules/rodakos_apps/apps/settings/settings_lan_onboarding_page.cc"
+# Translation units whose channel wiring the effective checks below cover.
+EFFECTIVE_UNITS = (BIGSMART_MAIN, STANDARD_RUNTIME, RELEASE_WIRING, SERIAL_SERVICE,
+                   SETTINGS_CLOUD_PAGE, SETTINGS_LAN_PAGE)
+SERIAL_TRUST_GUIDE = "无法读取已固定的服务器证书。请用 USB 重新下发服务器信任。"
+SERIAL_TRUST_DETAIL = "记录损坏，需 USB 修复"
+
+
+def norm(code: str) -> str:
+    return PUNCTUATION.sub(r"\1", " ".join(code.split()))
+
+
+def preprocess(relative: str, text: str, workdir: Path, *, lan: bool | None, serial: bool | None,
+               defines: tuple[str, ...] = ()) -> str:
+    """Preprocess `text` as `relative`. lan/serial None means no sdkconfig.h (standalone host)."""
+    unit = Path(tempfile.mkdtemp(dir=workdir))
+    (unit / "src").mkdir()
+    (unit / "inc").mkdir()
+    source = unit / "src" / Path(relative).name
+    source.write_text(INCLUDE_LINE.sub(
+        lambda m: m.group(0) if m.group(1) == "sdkconfig.h" else f'rodak_include "{m.group(1)}"',
+        text), encoding="utf-8")
+    if lan is not None:
+        # Kconfig writes an enabled bool as 1 and leaves a disabled one out entirely.
+        lines = [f"#define {symbol} 1" for symbol, on in zip(CHANNELS, (lan, serial)) if on]
+        (unit / "inc" / "sdkconfig.h").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    command = [CXX, "-E", "-P", "-x", "c++", "-std=gnu++20", "-nostdinc", "-I", str(unit / "inc"),
+               *(f"-D{define}" for define in defines), str(source)]
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=60)
+    if result.returncode != 0:
+        raise AssertionError(f"preprocessing {relative} failed: {result.stderr}")
+    return result.stdout
+
+
+def matching_brace(code: str, opening: int) -> int:
+    depth, at = 0, opening
+    while at < len(code):
+        char = code[at]
+        if char in "\"'":
+            at += 1
+            while code[at] != char:
+                at += 2 if code[at] == "\\" else 1
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return at
+        at += 1
+    raise AssertionError("unbalanced braces")
+
+
+class Unit:
+    """A normalized preprocessed unit; block() returns the brace body after a unique prefix."""
+
+    def __init__(self, raw: str):
+        self.raw = raw
+        self.code = norm(raw)
+        self.problems: list[str] = []
+
+    def need(self, condition: bool, message: str):
+        if not condition:
+            self.problems.append(message)
+
+    def has(self, snippet: str) -> bool:
+        return norm(snippet) in self.code
+
+    def count(self, snippet: str, within: str | None = None) -> int:
+        return (self.code if within is None else within).count(norm(snippet))
+
+    def block(self, prefix: str, within: str | None = None, first: bool = False) -> str:
+        code = self.code if within is None else within
+        key = norm(prefix)
+        if code.count(key) != 1 and not (first and key in code):
+            self.problems.append(f"expected one '{prefix}', found {code.count(key)}")
+            return ""
+        opening = code.index("{", code.index(key) + len(key) - (1 if key.endswith("{") else 0))
+        return code[opening + 1:matching_brace(code, opening)]
+
+    def absent(self, pattern: str, message: str):
+        # The transaction API header stays included in every recipe; only code counts.
+        found = re.search(pattern, re.sub(r'rodak_include "[^"]*"', "", self.code))
+        self.need(found is None, f"{message}: {found.group(0) if found else ''}")
+
+    def iff(self, condition: bool, present: bool, message: str):
+        self.need(present == condition, f"{message} should be {'present' if condition else 'absent'}")
+
+
+def top_level_args(body: str) -> list[str]:
+    args, depth, current = [], 0, ""
+    for char in body:
+        depth += char in "({[" and 1 or 0
+        depth -= char in ")}]" and 1 or 0
+        if char == "," and depth == 0:
+            args.append(current)
+            current = ""
+        else:
+            current += char
+    return [arg for arg in (*args, current) if arg]
+
+
+def bigsmart_problems(raw: str, lan: bool, serial: bool, release: bool) -> list[str]:
+    u = Unit(raw)
+    u.iff(lan, u.has('rodak_include "phone_os/lan_onboarding_service.h"'), "LAN header")
+    u.iff(release, u.has('rodak_include "phone_os/release_test_wiring.h"'), "release header")
+    if not lan:
+        u.absent(r"\bLanOnboardingService\b|\blan_onboarding_service\b", "disabled LAN referenced")
+    if not serial:
+        u.absent(r"\b(serial_provisioning_service|CompleteSerialLaunch|start_serial_provisioning|"
+                 r"serial_provisioning_ctx|SetAppLaunchCallback)\b", "disabled serial referenced")
+    if not release:
+        u.absent(r"\b(InstallReleaseTestDiagnostics|PumpReleaseTestDiagnostics)\b",
+                 "production build wires release diagnostics")
+    state = u.block("struct BigSmartBootState {")
+    u.iff(lan, u.count("rodakos::LanOnboardingService* lan_onboarding_service = nullptr;", state) == 1,
+          "LAN state slot")
+    u.iff(serial, u.count("rodakos::SerialProvisioningService* serial_provisioning_service = nullptr;",
+                          state) == 1, "serial state slot")
+    loop = u.block("void RunBigSmartMainLoop(void* raw_state)")
+    pump = u.block("const auto PumpInternalWork = [&]()", loop)
+    u.need(re.findall(r"(\w+)\.PumpInternalStackWork\(\);", pump) ==
+           ["ota_update_service", *(["lan_onboarding_service"] if lan else []), "setup_qr_scan_service"],
+           f"internal work pump order: {pump}")
+    u.iff(lan, u.count("auto& lan_onboarding_service = *state.lan_onboarding_service;", loop) == 1,
+          "LAN pump binding")
+    main_loop = u.block("while (true) {", loop, first=True)
+    u.iff(release, main_loop.startswith(norm("rodakos::PumpReleaseTestDiagnostics();")),
+          "release diagnostic pump at the top of the main loop")
+    compose = u.block("bool ComposeBigSmart(rodak::ProductContext& ctx)")
+    for snippet in ("RODAK_EXT_BSS static rodakos::LanOnboardingService lan_onboarding_service("
+                    "device_cloud_config_service);",
+                    "lan_onboarding_service.SetInternalWorkTask(xTaskGetCurrentTaskHandle());",
+                    "services.SetLanOnboarding(&lan_onboarding_service);",
+                    "state.lan_onboarding_service = &lan_onboarding_service;"):
+        u.iff(lan, u.count(snippet, compose) == 1, snippet)
+    if lan:
+        completed = u.block("lan_onboarding_service.SetCompletedCallback([]()", compose)
+        u.need(completed == norm("unified_mqtt_service.RequestCredentialRefresh();"),
+               "LAN completion must refresh MQTT credentials")
+    for snippet in ("static rodakos::SerialProvisioningService serial_provisioning_service(wifi, "
+                    "device_cloud_config_service, []() { unified_mqtt_service.RequestCredentialRefresh(); },",
+                    "state.serial_provisioning_service = &serial_provisioning_service;",
+                    "ctx.serial_provisioning_ctx = &serial_provisioning_service;"):
+        u.iff(serial, u.count(snippet, compose) == 1, snippet)
+    if serial:
+        start = u.block("ctx.start_serial_provisioning = [](void* svc)", compose)
+        u.need(start == norm("return static_cast<rodakos::SerialProvisioningService*>(svc)->Start();"),
+               "serial start function")
+    for snippet in ("rodakos::SerialProvisioningService::RecoverPendingTransaction("
+                    "device_cloud_config_service)",
+                    "ota_update_service.SetInternalWorkTask(xTaskGetCurrentTaskHandle());",
+                    "setup_qr_scan_service.SetInternalWorkTask(xTaskGetCurrentTaskHandle());"):
+        u.need(u.count(snippet, compose) == 1, f"always wired: {snippet}")
+    if release:
+        args = top_level_args(u.block("rodakos::InstallReleaseTestDiagnostics(", compose))
+        u.need(len(args) == 12 and args[-2:] == [
+            "&lan_onboarding_service" if lan else "nullptr",
+            "&serial_provisioning_service" if serial else "nullptr"], f"release services: {args}")
+    start_stage = u.block("bool StartBigSmart(rodak::ProductContext& ctx)")
+    u.iff(serial, u.count("state.serial_provisioning_service->SetAppLaunchCallback([system = state.system]"
+                          "(const std::string& requested_id) { return system->navigation().RequestLaunch("
+                          "requested_id, CompleteSerialLaunch); });", start_stage) == 1,
+          "serial launch callback")
+    return u.problems
+
+
+def standard_problems(raw: str, lan: bool, serial: bool) -> list[str]:
+    u = Unit(raw)
+    u.iff(lan, u.has('rodak_include "phone_os/lan_onboarding_service.h"'), "LAN header")
+    if not lan:
+        u.absent(r"\b(LanOnboardingService|lan_onboarding|IsLanOnboardingPairingActive|"
+                 r"LanOnboardingPhase)\b", "disabled LAN referenced")
+    if not serial:
+        u.absent(r"\b(serial_provisioning|start_serial_provisioning|serial_provisioning_ctx)\b|"
+                 r"SerialProvisioningService [a-z_]+\(", "disabled serial referenced")
+    state = u.block("struct StandardRuntimeState {")
+    u.iff(lan, u.count("rodakos::LanOnboardingService* lan_onboarding = nullptr;", state) == 1, "LAN slot")
+    u.iff(serial, u.count("rodakos::SerialProvisioningService* serial_provisioning = nullptr;", state) == 1,
+          "serial slot")
+    pump = u.block("bool PumpStandardInternalWork(void* ctx)")
+    u.need(u.count("if (state.ota_update != nullptr && state.ota_update->PumpInternalStackWork())", pump)
+           == 1, "OTA pump")
+    u.iff(lan, u.count("if (state.lan_onboarding != nullptr && "
+                       "state.lan_onboarding->PumpInternalStackWork())", pump) == 1, "null-safe LAN pump")
+    led = u.block("void OnStandardLedTick(void* ctx, int64_t now_us)")
+    u.iff(lan, u.count("if (state.lan_onboarding != nullptr) { state.cached_lan_pairing_active = "
+                       "IsLanOnboardingPairingActive(state.lan_onboarding->Snapshot().phase); }", led) == 1,
+          "null-safe LAN pairing indicator")
+    guard = norm("if (state.cloud_config == nullptr || state.unified_mqtt == nullptr) { return false; }")
+    lan_step = u.block("bool StepInitLanOnboarding(StandardCtx& ctx)")
+    u.need(guard in lan_step and lan_step.endswith(norm("return true;")), "LAN step succeeds")
+    for snippet in ("RODAK_EXT_BSS static rodakos::LanOnboardingService lan_onboarding(*state.cloud_config);",
+                    "lan_onboarding.SetInternalWorkTask(state.main_task);",
+                    "lan_onboarding.SetCompletedCallback([]() { if (s_mqtt != nullptr) { "
+                    "s_mqtt->RequestCredentialRefresh(); } });",
+                    "state.lan_onboarding = &lan_onboarding;"):
+        u.iff(lan, u.count(snippet, lan_step) == 1, snippet)
+    serial_step = u.block("bool StepInitSerialProvisioning(StandardCtx& ctx)")
+    u.need(guard in serial_step and serial_step.endswith(norm("return true;")), "serial step succeeds")
+    u.need(u.count("rodakos::SerialProvisioningService::RecoverPendingTransaction(*state.cloud_config)",
+                   serial_step) == 1, "transaction recovery runs in every recipe")
+    for snippet in ("static rodakos::SerialProvisioningService serial_provisioning(state.wifi, "
+                    "*state.cloud_config, []() { if (s_mqtt != nullptr) { "
+                    "s_mqtt->RequestCredentialRefresh(); } });",
+                    "state.serial_provisioning = &serial_provisioning;"):
+        u.iff(serial, u.count(snippet, serial_step) == 1, snippet)
+    compose = u.block("bool ComposeStandardStage(ProductContext& boot_ctx)")
+    u.iff(serial, u.count("boot_ctx.serial_provisioning_ctx = state.serial_provisioning;", compose) == 1,
+          "serial start context")
+    if serial:
+        start = u.block("boot_ctx.start_serial_provisioning = [](void* svc)", compose)
+        u.need(start == norm("return static_cast<rodakos::SerialProvisioningService*>(svc)->Start();"),
+               "serial start function")
+    for snippet in (".init_lan_onboarding = StepInitLanOnboarding,",
+                    ".init_serial_provisioning = StepInitSerialProvisioning,"):
+        u.need(u.count(snippet) == 1, f"generated step kept: {snippet}")
+    return u.problems
+
+
+def release_wiring_problems(raw: str, lan: bool, serial: bool) -> list[str]:
+    u = Unit(raw)
+    u.iff(lan, u.has('rodak_include "phone_os/lan_onboarding_service.h"'), "LAN header")
+    u.iff(serial, u.has('rodak_include "phone_os/serial_provisioning_service.h"'), "serial header")
+    if not lan:
+        u.absent(r"\b(LanOnboardingService|lan_onboarding)\b", "disabled LAN referenced")
+    if not serial:
+        u.absent(r"\b(SerialProvisioningService|serial_provisioning|RegisterReleaseDiagnostic|"
+                 r"SetMqttDropCallback|SetLanOnboardingTestCallback)\b", "disabled serial referenced")
+    state = u.block("struct WiringState {")
+    u.iff(lan, u.count("LanOnboardingService* lan_onboarding = nullptr;", state) == 1, "LAN slot")
+    lan_command = u.has("bool HandleLanOnboardingTestCommand(const std::string& command)")
+    u.iff(lan and serial, lan_command, "LAN test command")
+    if lan_command:
+        body = u.block("bool HandleLanOnboardingTestCommand(const std::string& command)")
+        u.need(body.startswith(norm("if (g_state.lan_onboarding == nullptr) return false;")),
+               "LAN test command must check the nullable service first")
+    install = u.block("void InstallReleaseTestDiagnostics(const ReleaseTestServices& services)")
+    voice = install.find(norm("g_voice_lifecycle_diagnostic = &voice_lifecycle_diagnostic;"))
+    first_return = install.find("return;")
+    u.need(voice >= 0 and (first_return < 0 or voice < first_return),
+           "voice lifecycle diagnostic must install before any early return")
+    u.iff(lan, u.count("g_state.lan_onboarding = services.lan_onboarding;", install) == 1, "LAN pointer")
+    null_guard = norm("if (services.serial_provisioning == nullptr) {")
+    u.iff(serial, install.count(null_guard) == 1, "serial null guard")
+    if serial:
+        guard_at = install.find(null_guard)
+        guard_body = u.block("if (services.serial_provisioning == nullptr)", install)
+        uses = [m.start() for m in re.finditer(r"\*services\.serial_provisioning|"
+                                               r"\bserial_provisioning\.", install)]
+        u.need(guard_body.endswith("return;") and uses and min(uses) > guard_at,
+               "serial registration must follow the null guard")
+        u.need(u.count("serial_provisioning.RegisterReleaseDiagnostic(", install) == 2 and
+               u.count("serial_provisioning.SetMqttDropCallback(", install) == 1,
+               "serial diagnostics registered")
+    u.iff(lan and serial, u.count("if (g_state.lan_onboarding != nullptr) { serial_provisioning."
+                                  "SetLanOnboardingTestCallback(HandleLanOnboardingTestCommand); }",
+                                  install) == 1, "null-safe LAN command registration")
+    u.need(u.count("SetLanOnboardingTestCallback") == (1 if lan and serial else 0),
+           "LAN command registered only with both channels")
+    u.need(u.block("void PumpReleaseTestDiagnostics()") ==
+           norm("if (g_voice_lifecycle_diagnostic != nullptr) { g_voice_lifecycle_diagnostic->Pump(); }"),
+           "voice lifecycle pump")
+    return u.problems
+
+
+def serial_service_problems(raw: str, serial: bool) -> list[str]:
+    u = Unit(raw)
+    u.need(u.block("bool SerialProvisioningService::SetTransactionPending(bool pending)") ==
+           norm("return SetPendingTransaction(pending);"), "setup QR transaction marker")
+    recover = u.block("bool SerialProvisioningService::RecoverPendingTransaction("
+                      "DeviceCloudConfigService& cloud_config)")
+    u.need(recover.startswith(norm("if (!HasPendingTransaction()) { return true; }")) and
+           u.count("SetPendingTransaction(false)", recover) == 1, "transaction recovery")
+    for snippet in ("bool SetPendingTransaction(bool pending) {", "bool HasPendingTransaction() {"):
+        u.need(u.count(snippet) == 1, f"transaction helper: {snippet}")
+    for snippet in ("SerialProvisioningService::SerialProvisioningService(",
+                    "bool SerialProvisioningService::Start() {",
+                    "void SerialProvisioningService::Run() {"):
+        u.iff(serial, u.count(snippet) == 1, snippet)
+    return u.problems
+
+
+def trust_literal(raw: str, name: str) -> str | None:
+    found = re.findall(rf'constexpr const char\* {name} =\s*"([^"]*)";', raw)
+    return found[0] if len(found) == 1 else None
+
+
+def settings_cloud_problems(raw: str, lan: bool, serial: bool) -> list[str]:
+    u = Unit(raw)
+    u.iff(lan, u.has('rodak_include "phone_os/lan_onboarding_service.h"'), "LAN header")
+    if not lan:
+        u.absent(r"\b(LanOnboardingService|lan_onboarding)\b", "disabled LAN referenced")
+    page = u.block("void SettingsApp::UpdateDeviceCloudPage()")
+    u.iff(lan, u.count("auto* onboarding = context_->services().lan_onboarding(); in.lan_available = "
+                       "onboarding != nullptr && onboarding->Available();", page) == 1, "LAN availability")
+    u.iff(not lan, u.count("in.lan_available = false;", page) == 1, "LAN never offered")
+    hint = u.block("const char* CloudAttentionHintZh(rodakos::CloudDiagnosticCode diagnostic)")
+    u.need(u.count("guide = CloudAttentionHintZh(diagnostic);", page) == 1 and
+           u.count("CloudDiagnosticHintZh(") == 1 and
+           hint.endswith(norm("return CloudDiagnosticHintZh(diagnostic);")),
+           "attention hints must go through CloudAttentionHintZh")
+    if serial:
+        u.need(hint == norm("return CloudDiagnosticHintZh(diagnostic);"), "serial build keeps shared hints")
+    else:
+        only_trust = re.fullmatch(
+            norm('if (diagnostic == rodakos::CloudDiagnosticCode::kTrustUnavailable) { return "')
+            .replace("(", r"\(").replace(")", r"\)").replace("{", r"\{") +
+            r'([^"]*)' + re.escape(norm('"; } return CloudDiagnosticHintZh(diagnostic);')), hint)
+        u.need(only_trust is not None and "USB" not in only_trust.group(1) and
+               "局域网" not in only_trust.group(1), f"trust hint without serial: {hint}")
+    guide, detail = trust_literal(raw, "kTrustBrokenGuide"), trust_literal(raw, "kTrustBrokenDetail")
+    u.need(u.count("guide = kTrustBrokenGuide;", page) == 1 and
+           u.count("config.server_trust_error ? kTrustBrokenDetail", page) == 1, "trust-broken texts used")
+    if serial:
+        u.need((guide, detail) == (SERIAL_TRUST_GUIDE, SERIAL_TRUST_DETAIL), "serial trust texts changed")
+    else:
+        u.need(guide is not None and detail is not None and
+               not any("USB" in text or "局域网" in text for text in (guide, detail)) and
+               "恢复出厂设置" in guide and "恢复出厂设置" in detail, f"trust texts: {guide} / {detail}")
+        usb = [lit for lit in re.findall(r'"((?:[^"\\]|\\.)*)"', raw) if "USB" in lit]
+        u.need(usb == [], f"USB guidance without the serial channel: {usb}")
+    return u.problems
+
+
+def settings_lan_problems(raw: str, lan: bool) -> list[str]:
+    u = Unit(raw)
+    stubs = norm("void SettingsApp::ShowLanOnboarding() {} void SettingsApp::CloseLanOnboarding() {} "
+                 "void SettingsApp::UpdateLanOnboarding() {}")
+    u.iff(not lan, stubs in u.code, "no-op LAN page")
+    if lan:
+        u.need(u.count("context_->services().lan_onboarding()") > 0, "LAN page uses the service")
+    else:
+        u.absent(r"\b(LanOnboardingService|lan_onboarding)\b", "disabled LAN referenced")
+    return u.problems
+
+
+SOURCE_MUTATIONS = (
+    # (unit, original, mutated, lan, serial, release)
+    (BIGSMART_MAIN, "        lan_onboarding_service.PumpInternalStackWork();\n", "", True, True, False),
+    (BIGSMART_MAIN, "#if RODAKOS_BIGSMART_HAS_LAN_ONBOARDING\n        lan_onboarding_service."
+     "PumpInternalStackWork();\n#endif\n", "        lan_onboarding_service.PumpInternalStackWork();\n",
+     False, True, False),
+    (BIGSMART_MAIN, "    services.SetLanOnboarding(&lan_onboarding_service);\n", "", True, False, False),
+    (BIGSMART_MAIN, "        unified_mqtt_service.RequestCredentialRefresh();\n    });\n    services.",
+     "    });\n    services.", True, True, False),
+    (BIGSMART_MAIN, "    ctx.start_serial_provisioning = [](void* svc) {\n        return static_cast<"
+     "rodakos::SerialProvisioningService*>(svc)->Start();\n    };\n", "", False, True, False),
+    (BIGSMART_MAIN, "        rodakos::PumpReleaseTestDiagnostics();\n", "", True, True, True),
+    (BIGSMART_MAIN, "        &serial_provisioning_service,\n", "        nullptr,\n", True, True, True),
+    (BIGSMART_MAIN, "#ifdef RODAKOS_RELEASE_TESTS\n    rodakos::InstallReleaseTestDiagnostics(",
+     "#if 1\n    rodakos::InstallReleaseTestDiagnostics(", True, True, False),
+    (BIGSMART_MAIN, "    if (!rodakos::SerialProvisioningService::RecoverPendingTransaction(\n"
+     "            device_cloud_config_service)) {\n",
+     "#if RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING\n    if (!rodakos::SerialProvisioningService::"
+     "RecoverPendingTransaction(\n            device_cloud_config_service)) {\n#else\n    {\n#endif\n",
+     True, False, False),
+    (STANDARD_RUNTIME, "state.lan_onboarding != nullptr && state.lan_onboarding->PumpInternalStackWork()",
+     "state.lan_onboarding->PumpInternalStackWork()", True, True, None),
+    (STANDARD_RUNTIME, "    lan_onboarding.SetInternalWorkTask(state.main_task);\n", "", True, False, None),
+    (STANDARD_RUNTIME, "            s_mqtt->RequestCredentialRefresh();\n        }\n    });\n    state.lan",
+     "        }\n    });\n    state.lan", True, True, None),
+    (STANDARD_RUNTIME, "#if RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING\n    boot_ctx.serial_provisioning_ctx",
+     "#if 1\n    boot_ctx.serial_provisioning_ctx", True, False, None),
+    (STANDARD_RUNTIME, "    if (!rodakos::SerialProvisioningService::RecoverPendingTransaction("
+     "*state.cloud_config)) {\n", "#if RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING\n    if (!rodakos::"
+     "SerialProvisioningService::RecoverPendingTransaction(*state.cloud_config)) {\n#else\n    if (false) {"
+     "\n#endif\n", False, False, None),
+    (STANDARD_RUNTIME, "    state.serial_provisioning = &serial_provisioning;\n", "", False, True, None),
+    (RELEASE_WIRING, "    if (services.serial_provisioning == nullptr) {\n        ESP_LOGW(TAG, \"RODAKOS_"
+     "RELEASE_TESTS active without serial provisioning: no serial commands\");\n        return;\n    }\n",
+     "", True, True, None),
+    (RELEASE_WIRING, "    if (g_state.lan_onboarding == nullptr) return false;\n", "", True, True, None),
+    (RELEASE_WIRING, "    if (g_state.lan_onboarding != nullptr) {\n        serial_provisioning."
+     "SetLanOnboardingTestCallback(HandleLanOnboardingTestCommand);\n    }\n",
+     "    serial_provisioning.SetLanOnboardingTestCallback(HandleLanOnboardingTestCommand);\n",
+     True, True, None),
+    (RELEASE_WIRING, "    g_voice_lifecycle_diagnostic = &voice_lifecycle_diagnostic;\n", "", False, False, None),
+    (RELEASE_WIRING, "        g_voice_lifecycle_diagnostic->Pump();\n", "", False, True, None),
+    (STANDARD_RUNTIME, "    if (state.lan_onboarding != nullptr && state.lan_onboarding->PumpInternalStackWork()) {"
+     "\n        ran = true;\n    }\n", "", True, False, None),
+    (RELEASE_WIRING, "#if RODAKOS_RELEASE_DIAG_HAS_LAN_ONBOARDING && RODAKOS_RELEASE_DIAG_HAS_SERIAL_"
+     "PROVISIONING\n", "#if RODAKOS_RELEASE_DIAG_HAS_LAN_ONBOARDING\n", True, False, None),
+    (RELEASE_WIRING, "#if RODAKOS_RELEASE_DIAG_HAS_LAN_ONBOARDING\n    g_state.lan_onboarding = services.",
+     "#if 1\n    g_state.lan_onboarding = services.", False, True, None),
+    (SERIAL_SERVICE, "bool SerialProvisioningService::SetTransactionPending(bool pending) {\n",
+     "#if RODAKOS_CLOUD_ENABLE_SERIAL_PROVISIONING\nbool SerialProvisioningService::SetTransactionPending("
+     "bool pending) {\n#else\nbool SetTransactionPendingRemoved(bool pending) {\n#endif\n", False, False, None),
+    (SETTINGS_CLOUD_PAGE, "guide = CloudAttentionHintZh(diagnostic);",
+     "guide = CloudDiagnosticHintZh(diagnostic);", True, False, None),
+    (SETTINGS_CLOUD_PAGE, "#if !RODAKOS_SETTINGS_SERIAL_PROVISIONING\n", "#if 0\n", False, False, None),
+    (SETTINGS_CLOUD_PAGE, "\"记录损坏，需恢复出厂设置\"", "\"记录损坏，需 USB 修复\"", True, False, None),
+    (SETTINGS_CLOUD_PAGE, "请用 USB 重新下发服务器信任。\"", "请重新下发服务器信任。\"", True, True, None),
+    (SETTINGS_CLOUD_PAGE, "#if RODAKOS_SETTINGS_LAN_ONBOARDING\n    auto* onboarding",
+     "#if 1\n    auto* onboarding", False, True, None),
+)
+
+
 class CloudLeafSelectionTests(unittest.TestCase):
     temporary: tempfile.TemporaryDirectory
 
@@ -215,7 +644,8 @@ class CloudLeafSelectionTests(unittest.TestCase):
     def select(self, *, board: str, features: list[str], headless: bool,
                product: str | None = None, target: str = "esp32s3",
                features_csv: str | None = None, config: dict[str, str] | None = None,
-               unset: tuple[str, ...] = (), early: bool = False
+               unset: tuple[str, ...] = (), early: bool = False, component: Path | None = None,
+               check_requires: bool = True
                ) -> tuple[list[str], subprocess.CompletedProcess, list[str]]:
         out = Path(self.temporary.name) / "selection.txt"
         out.unlink(missing_ok=True)
@@ -223,7 +653,7 @@ class CloudLeafSelectionTests(unittest.TestCase):
         defines = {
             "RODAK_TEST_TARGET": target,
             "RODAK_TEST_OUT": out.as_posix(),
-            "RODAK_TEST_COMPONENT": self.component.as_posix(),
+            "RODAK_TEST_COMPONENT": (component or self.component).as_posix(),
             "RODAK_TEST_PROP_RODAKOS_BOARD_JSON": (ROOT / board).as_posix(),
             "RODAK_TEST_PROP_RODAKOS_FEATURES_CSV": csv,
             "RODAK_TEST_PROP_RODAKOS_HEADLESS": "ON" if headless else "OFF",
@@ -241,7 +671,11 @@ class CloudLeafSelectionTests(unittest.TestCase):
         result = subprocess.run(command, capture_output=True, text=True, timeout=60)
         if result.returncode != 0 or not out.exists():
             return [], result, []
-        srcs, _, definitions = out.read_text(encoding="utf-8").split("\n--\n", 2)
+        srcs, requires, definitions = out.read_text(encoding="utf-8").split("\n--\n", 2)
+        self.last_requires = requires.split()
+        if check_requires:
+            self.assertEqual(tuple(self.last_requires), FIXED_REQUIRES[board],
+                             f"REQUIRES changed for {board} (early={early}, config={config})")
         return srcs.split(), result, definitions.split()
 
     def assert_selection(self, srcs: list[str], definitions: list[str], *, inbox_wol: bool,
@@ -387,12 +821,15 @@ class CloudLeafSelectionTests(unittest.TestCase):
         declaration_only = {"rodakos_modules/rodakos_ui/phone_os/phone_services.h",
                             "rodakos_modules/rodakos_release_diag/phone_os/release_test_wiring.h",
                             "rodakos_modules/rodakos_apps/apps/settings/settings_app.h"}
+        # A consumer must be one of the units whose preprocessed output the effective wiring tests
+        # check for every channel combination; the guard spelling alone proves nothing.
         for relative, text in repo_sources(ROOT):
             if relative in declaration_only:
                 continue
             for group, (pattern, symbol, owners) in exclusive.items():
                 if pattern.search(text) and not relative.startswith(owners):
                     with self.subTest(relative=relative, group=group):
+                        self.assertIn(relative, EFFECTIVE_UNITS)
                         self.assertIn(f"defined({symbol}) && {symbol}", text)
 
     def test_serial_service_keeps_transaction_recovery_outside_the_channel_guard(self):
@@ -431,6 +868,109 @@ class CloudLeafSelectionTests(unittest.TestCase):
                     elif open_guards:
                         open_guards.pop()
                 self.assertFalse([g for g in open_guards if "SERIAL_PROVISIONING" in g], open_guards)
+
+    def preprocessed(self, relative: str, *, lan: bool | None, serial: bool | None,
+                     defines: tuple[str, ...] = (), text: str | None = None) -> str:
+        if CXX is None:
+            self.skipTest("no host C++ preprocessor")
+        source = (ROOT / relative).read_text(encoding="utf-8") if text is None else text
+        return preprocess(relative, source, Path(self.temporary.name), lan=lan, serial=serial,
+                          defines=defines)
+
+    def unit_problems(self, relative: str, lan: bool | None, serial: bool | None,
+                      release: bool | None, text: str | None = None) -> list[str]:
+        defines = ("RODAKOS_RELEASE_TESTS=1",) if release else ()
+        raw = self.preprocessed(relative, lan=lan, serial=serial, defines=defines, text=text)
+        if relative == BIGSMART_MAIN:
+            return bigsmart_problems(raw, lan, serial, bool(release))
+        if relative == STANDARD_RUNTIME:
+            return standard_problems(raw, lan, serial)
+        if relative == RELEASE_WIRING:
+            return release_wiring_problems(raw, lan, serial)
+        if relative == SERIAL_SERVICE:
+            # Without sdkconfig.h the standalone host build keeps the channel.
+            return serial_service_problems(raw, True if serial is None else serial)
+        if relative == SETTINGS_CLOUD_PAGE:
+            return settings_cloud_problems(raw, lan, serial)
+        if relative == SETTINGS_LAN_PAGE:
+            return settings_lan_problems(raw, lan)
+        raise AssertionError(relative)
+
+    def test_bigsmart_wiring_follows_each_channel_combination(self):
+        for lan, serial in CHANNEL_COMBOS:
+            for release in (False, True):
+                with self.subTest(lan=lan, serial=serial, release_tests=release):
+                    self.assertEqual(self.unit_problems(BIGSMART_MAIN, lan, serial, release), [])
+
+    def test_standard_runtime_wiring_follows_each_channel_combination(self):
+        for lan, serial in CHANNEL_COMBOS:
+            with self.subTest(lan=lan, serial=serial):
+                self.assertEqual(self.unit_problems(STANDARD_RUNTIME, lan, serial, None), [])
+
+    def test_release_diagnostics_follow_each_channel_combination(self):
+        for lan, serial in CHANNEL_COMBOS:
+            with self.subTest(lan=lan, serial=serial):
+                self.assertEqual(self.unit_problems(RELEASE_WIRING, lan, serial, True), [])
+
+    def test_transaction_marker_and_recovery_survive_without_the_serial_channel(self):
+        for lan, serial in CHANNEL_COMBOS:
+            with self.subTest(lan=lan, serial=serial):
+                self.assertEqual(self.unit_problems(SERIAL_SERVICE, lan, serial, None), [])
+        # A standalone host build (no sdkconfig.h) keeps the whole service.
+        self.assertEqual(self.unit_problems(SERIAL_SERVICE, None, None, None), [])
+
+    def test_settings_pages_follow_each_channel_combination(self):
+        for lan, serial in CHANNEL_COMBOS:
+            for page in (SETTINGS_CLOUD_PAGE, SETTINGS_LAN_PAGE):
+                with self.subTest(page=page, lan=lan, serial=serial):
+                    self.assertEqual(self.unit_problems(page, lan, serial, None), [])
+
+    def test_settings_default_host_build_keeps_both_channels(self):
+        # Without sdkconfig.h the pages compile as both-on: LAN offered, USB trust guidance kept.
+        self.assertEqual(settings_cloud_problems(
+            self.preprocessed(SETTINGS_CLOUD_PAGE, lan=None, serial=None), True, True), [])
+        self.assertEqual(settings_lan_problems(
+            self.preprocessed(SETTINGS_LAN_PAGE, lan=None, serial=None), True), [])
+
+    def test_wiring_checks_reject_source_mutations(self):
+        for index, (relative, original, mutated, lan, serial, release) in enumerate(SOURCE_MUTATIONS):
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            with self.subTest(mutation=index, unit=relative, lan=lan, serial=serial):
+                self.assertEqual(text.count(original), 1, original)
+                self.assertEqual(self.unit_problems(relative, lan, serial, release), [])
+                self.assertNotEqual(
+                    self.unit_problems(relative, lan, serial, release,
+                                       text=text.replace(original, mutated)), [])
+
+    def test_configured_requires_mutation_is_rejected(self):
+        component = Path(self.temporary.name) / "rodakos_cloud_mutated.cmake"
+        text = self.component.read_text(encoding="utf-8")
+        trimmed = "if(NOT CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING)\n"
+        self.assertEqual(text.count(trimmed), 1)
+        component.write_text(text.replace(
+            trimmed, trimmed + "    list(REMOVE_ITEM _rodak_cloud_requires esp_driver_uart)\n"),
+            encoding="utf-8")
+        config = dict(zip(CHANNELS, ("y", "")))
+        srcs, result, _ = self.select(board=BIGSMART, features=board_features(BIGSMART), headless=False,
+                                      config=config, component=component, check_requires=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(srcs)
+        self.assertNotEqual(tuple(self.last_requires), FIXED_REQUIRES[BIGSMART])
+        _, result, _ = self.select(board=BIGSMART, features=board_features(BIGSMART), headless=False,
+                                   config=config, check_requires=False)
+        self.assertEqual(tuple(self.last_requires), FIXED_REQUIRES[BIGSMART])
+
+    def test_requires_are_fixed_across_early_and_configured_channel_passes(self):
+        for board, target in BOARD_TARGETS:
+            features = board_features(board)
+            for early in (True, False):
+                for lan, serial in CHANNEL_COMBOS:
+                    config = dict(zip(CHANNELS, ("y" if lan else "", "y" if serial else "")))
+                    with self.subTest(board=board, early=early, lan=lan, serial=serial):
+                        _, result, _ = self.select(board=board, features=features,
+                                                   headless=board != BIGSMART, target=target,
+                                                   config=config, early=early)
+                        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_feature_names_match_whole_entries(self):
         for csv in ("apps_extra,voiceless", "ui,app", "ui,voice_wake", "ui,rtc_extra,webrtc"):
