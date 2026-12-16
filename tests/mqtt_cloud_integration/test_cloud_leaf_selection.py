@@ -84,6 +84,85 @@ include("${RODAK_TEST_COMPONENT}")
 """
 
 
+# Every file that names a leaf symbol must be a leaf itself or sit in a component whose Stage A
+# feature (or the full main.cc recipe) also selects that leaf.
+LEAF_SYMBOLS = {
+    "inbox_wol": re.compile(r"\b(InboxService|InboxModel|ParseInbox\w+|BuildInboxActionBody|"
+                            r"IsInboxSnoozeChoice|WakeOnLanService|ParseWakeOnLanMac|"
+                            r"FormatWakeOnLanMac|NormalizeWakeOnLanIpv4|BuildWakeOnLanPacket)\b"),
+    "voice": re.compile(r"\b(VoiceTransportFailureArbiter|ClassifyVoiceWebsocket\w+Failure|"
+                        r"NoopVoiceAssistantTransport)\b"),
+    "voice_builders": re.compile(r"\bBuildRealtimeVoice(?:SessionOpen|Input|Wake|PlaybackAbort|"
+                                 r"Vad|Mcp)Message\b"),
+    # Peer injection links only against the peer unit.
+    "stream_peers": re.compile(r"\b(SetWebRtcCameraService|SetWebRtcDisplayService|"
+                               r"SetWebRtcDisplayControlCallback|SetCameraPeer|"
+                               r"SetDisplayPeer|SetDisplayControlCallback|"
+                               r"ExecutePeerCommand)\b"),
+}
+LEAF_ALLOWED = {
+    "inbox_wol": ("rodakos_modules/rodakos_apps/", "main/main.cc",
+                  "components/rodakos_cloud/phone_os/inbox_",
+                  "components/rodakos_cloud/phone_os/wake_on_lan_"),
+    "voice": ("rodakos_modules/rodakos_voice/", "main/main.cc",
+              "components/rodakos_cloud/phone_os/voice_assistant_transport."),
+    "voice_builders": ("rodakos_modules/rodakos_voice/",
+                       "components/rodakos_cloud/phone_os/realtime_voice_only.cc"),
+    "stream_peers": ("main/main.cc",
+                     "components/rodakos_cloud/phone_os/mqtt_stream_peer_commands.cc",
+                     "components/rodakos_cloud/phone_os/mqtt_stream_handler.",
+                     "components/rodakos_cloud/phone_os/unified_mqtt_service.h"),
+}
+# Forward declarations and pointer accessors link nothing.
+DECLARATION_ONLY = {"rodakos_modules/rodakos_ui/phone_os/phone_services.h"}
+# Every recipe includes the shared contract header, so it may only declare the builders, once each.
+SHARED_CONTRACT_HEADER = "components/rodakos_cloud/phone_os/realtime_voice_contract.h"
+VOICE_BUILDERS = tuple(f"BuildRealtimeVoice{name}Message"
+                       for name in ("SessionOpen", "Input", "Wake", "PlaybackAbort", "Vad", "Mcp"))
+# `{}` is the only brace pair a parameter list may hold (the Input builder's `mode = {}`).
+BUILDER_DECLARATION = re.compile(
+    r"^std::string (BuildRealtimeVoice(?:SessionOpen|Input|Wake|PlaybackAbort|Vad|Mcp)Message)"
+    r"\(((?:[^(){};]|\{\})*)\);", re.MULTILINE)
+
+
+def without_builder_declarations(text: str) -> str:
+    matches = list(BUILDER_DECLARATION.finditer(text))
+    if (sorted(m.group(1) for m in matches) != sorted(VOICE_BUILDERS)
+            or any(LEAF_SYMBOLS["voice_builders"].search(m.group(2)) for m in matches)):
+        return text
+    for match in reversed(matches):
+        text = text[:match.start()] + text[match.end():]
+    return text
+
+
+def repo_sources(root: Path) -> list[tuple[str, str]]:
+    sources = []
+    for top in ("components", "rodakos_modules", "main", "products"):
+        for path in sorted((root / top).rglob("*")):
+            if path.suffix not in {".c", ".cc", ".h"} or not path.is_file():
+                continue
+            relative = path.relative_to(root).as_posix()
+            if relative.startswith(("components/gen_bmgr_codes/", "components/esp_board_manager/")):
+                continue
+            sources.append((relative, path.read_text(encoding="utf-8", errors="replace")))
+    return sources
+
+
+def leaf_gate_violations(sources: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    violations = []
+    for relative, text in sources:
+        for group, pattern in LEAF_SYMBOLS.items():
+            scanned = text
+            if group == "voice_builders":
+                if relative == SHARED_CONTRACT_HEADER:
+                    scanned = without_builder_declarations(text)
+            elif relative in DECLARATION_ONLY:
+                continue
+            if pattern.search(scanned) and not relative.startswith(LEAF_ALLOWED[group]):
+                violations.append((relative, group))
+    return violations
+
+
 def board_features(relative: str) -> list[str]:
     return json.loads((ROOT / relative).read_text(encoding="utf-8"))["features"]
 
@@ -222,50 +301,61 @@ class CloudLeafSelectionTests(unittest.TestCase):
         self.assertIn("RODAKOS_FEATURES_CSV", result.stderr)
 
     def test_leaf_consumers_stay_inside_their_gates(self):
-        # Every file that names a leaf symbol must be a leaf itself or sit in a component whose
-        # Stage A feature (or the full main.cc recipe) also selects that leaf.
-        leaf_symbols = {
-            "inbox_wol": re.compile(r"\b(InboxService|InboxModel|ParseInbox\w+|BuildInboxActionBody|"
-                                    r"IsInboxSnoozeChoice|WakeOnLanService|ParseWakeOnLanMac|"
-                                    r"FormatWakeOnLanMac|NormalizeWakeOnLanIpv4|BuildWakeOnLanPacket)\b"),
-            "voice": re.compile(r"\b(VoiceTransportFailureArbiter|ClassifyVoiceWebsocket\w+Failure|"
-                                r"NoopVoiceAssistantTransport|BuildRealtimeVoice(?:SessionOpen|Input|"
-                                r"Wake|PlaybackAbort|Vad|Mcp)Message)\b"),
-            # Peer injection links only against the peer unit.
-            "stream_peers": re.compile(r"\b(SetWebRtcCameraService|SetWebRtcDisplayService|"
-                                       r"SetWebRtcDisplayControlCallback|SetCameraPeer|"
-                                       r"SetDisplayPeer|SetDisplayControlCallback|"
-                                       r"ExecutePeerCommand)\b"),
-        }
-        allowed = {
-            "inbox_wol": ("rodakos_modules/rodakos_apps/", "main/main.cc",
-                          "components/rodakos_cloud/phone_os/inbox_",
-                          "components/rodakos_cloud/phone_os/wake_on_lan_"),
-            "voice": ("rodakos_modules/rodakos_voice/", "main/main.cc",
-                      "components/rodakos_cloud/phone_os/voice_assistant_transport.",
-                      "components/rodakos_cloud/phone_os/realtime_voice_only.cc",
-                      "components/rodakos_cloud/phone_os/realtime_voice_contract.h"),
-            "stream_peers": ("main/main.cc",
-                             "components/rodakos_cloud/phone_os/mqtt_stream_peer_commands.cc",
-                             "components/rodakos_cloud/phone_os/mqtt_stream_handler.",
-                             "components/rodakos_cloud/phone_os/unified_mqtt_service.h"),
-        }
-        # Forward declarations and pointer accessors link nothing.
-        declaration_only = {"rodakos_modules/rodakos_ui/phone_os/phone_services.h"}
-        for top in ("components", "rodakos_modules", "main", "products"):
-            for path in sorted((ROOT / top).rglob("*")):
-                if path.suffix not in {".c", ".cc", ".h"} or not path.is_file():
-                    continue
-                relative = path.relative_to(ROOT).as_posix()
-                if relative.startswith(("components/gen_bmgr_codes/", "components/esp_board_manager/")):
-                    continue
-                text = path.read_text(encoding="utf-8", errors="replace")
-                for group, pattern in leaf_symbols.items():
-                    if not pattern.search(text) or relative in declaration_only:
-                        continue
-                    with self.subTest(file=relative, group=group):
-                        self.assertTrue(relative.startswith(allowed[group]),
-                                        f"{relative} uses a {group} leaf outside its gate")
+        self.assertEqual(leaf_gate_violations(repo_sources(ROOT)), [])
+
+    def test_shared_contract_header_may_only_declare_the_builders(self):
+        header = (ROOT / SHARED_CONTRACT_HEADER).read_text(encoding="utf-8")
+        self.assertEqual(sorted(m.group(1) for m in BUILDER_DECLARATION.finditer(header)),
+                         sorted(VOICE_BUILDERS))
+        self.assertEqual(leaf_gate_violations([(SHARED_CONTRACT_HEADER, header)]), [])
+
+        def with_inline(body: str) -> list[tuple[str, str]]:
+            mutated = header.replace("}  // namespace rodakos", body + "}  // namespace rodakos")
+            self.assertNotEqual(mutated, header)
+            return leaf_gate_violations([(SHARED_CONTRACT_HEADER, mutated)])
+
+        legacy = ("inline VoiceTransportFailure Leak(int code) {\n"
+                  "    return ClassifyVoiceWebsocketCloseFailure(code, 0);\n}\n")
+        self.assertEqual(with_inline(legacy), [(SHARED_CONTRACT_HEADER, "voice")])
+        for body in (
+            'inline std::string Leak() { return BuildRealtimeVoiceWakeMessage("s", "w"); }\n',
+            "inline auto* const kLeak = &BuildRealtimeVoiceMcpMessage;\n",
+            "std::string BuildRealtimeVoiceMcpMessage(const std::string& session_id,\n"
+            "                                         const std::string& payload);\n",
+            "std::string Leak(const std::string& m = BuildRealtimeVoiceInputMessage(\"a\", {}));\n",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(with_inline(body), [(SHARED_CONTRACT_HEADER, "voice_builders")])
+        defined = header.replace("const std::string& payload);",
+                                 "const std::string& payload) { return payload; }")
+        self.assertNotEqual(defined, header)
+        self.assertEqual(leaf_gate_violations([(SHARED_CONTRACT_HEADER, defined)]),
+                         [(SHARED_CONTRACT_HEADER, "voice_builders")])
+
+    def test_ordinary_consumers_of_voice_leaves_are_rejected(self):
+        consumer = "components/rodakos_cloud/phone_os/mqtt_light_effect.cc"
+        for body, group in (
+            ("auto f = ClassifyVoiceWebsocketErrorFailure(0, 0);", "voice"),
+            ("NoopVoiceAssistantTransport transport;", "voice"),
+            ('auto m = BuildRealtimeVoiceWakeMessage("s", "w");', "voice_builders"),
+            ("std::string BuildRealtimeVoiceMcpMessage(const std::string& session_id,\n"
+             "                                         const std::string& payload);",
+             "voice_builders"),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(leaf_gate_violations([(consumer, body)]), [(consumer, group)])
+        for relative in ("components/rodakos_cloud/phone_os/voice_assistant_transport.cc",
+                         "rodakos_modules/rodakos_ui/phone_os/phone_services.h"):
+            with self.subTest(relative=relative):
+                self.assertEqual(
+                    leaf_gate_violations([(relative, "auto m = BuildRealtimeVoiceWakeMessage();")]),
+                    [(relative, "voice_builders")])
+        self.assertEqual(leaf_gate_violations([
+            ("components/rodakos_cloud/phone_os/realtime_voice_only.cc",
+             "std::string BuildRealtimeVoiceWakeMessage();"),
+            ("rodakos_modules/rodakos_voice/phone_os/realtime_voice_transport.cc",
+             "BuildRealtimeVoiceWakeMessage(); ClassifyVoiceWebsocketCloseFailure(0, 0);"),
+        ]), [])
 
     def test_outbound_voice_builders_live_only_in_the_voice_leaf(self):
         # The shared contract unit links into every recipe, so its merged strings reach non-voice
