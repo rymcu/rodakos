@@ -417,6 +417,17 @@ foreach(_unit rodakos_icons_20_4 font_puhui_16_4 rodakos_icons_30_4 font_puhui_l
     endif()
 endforeach()
 file(WRITE "${_rodak_fixture_full}" "${_rodak_fixture_map}")
+# No production variant links every unit except CJK, so a relocatable link of the shared font archive
+# gives the leak cases a real map where the leaked unit is the last ABSENT item scanned.
+set(_rodak_fixture_no_cjk "${CMAKE_CURRENT_BINARY_DIR}/font_link_map_fixture_no_cjk.map")
+add_custom_command(OUTPUT "${_rodak_fixture_no_cjk}"
+    COMMAND "${CMAKE_LINKER}" -r "-Map=${_rodak_fixture_no_cjk}"
+            -u rodakos_icons_20_4 -u rodakos_icons_30_4 -u font_puhui_lunar_12_4 -u font_edix_36_4
+            -o "${CMAKE_CURRENT_BINARY_DIR}/font_link_map_fixture_no_cjk.o"
+            "$<TARGET_FILE:rodakos_font_variant_fonts>"
+    DEPENDS rodakos_font_variant_fonts
+    VERBATIM)
+add_custom_target(rodakos_font_link_map_fixture_no_cjk ALL DEPENDS "${_rodak_fixture_no_cjk}")
 set(_i20 rodakos_icons_20_4)
 set(_i30 rodakos_icons_30_4)
 set(_cjk font_puhui_16_4)
@@ -443,10 +454,12 @@ foreach(_late i30 lun edx)
     string(REPLACE ";" "," _other_late "${_other_late}")
     rodak_add_font_map_check_test(rejects_omitted_${_late} "${_rodak_fixture_full}" "${_others}" "" nonzero
         " ${_${_late}} is in neither PRESENT nor ABSENT ")
+    # The target is the last item scanned, so a check that stops after the first item misses it.
     rodak_add_font_map_check_test(rejects_unlinked_${_late} "${_rodak_fixture_early}"
-        "${_${_late}},${_i20},${_cjk}" "${_other_late}" nonzero
+        "${_i20},${_cjk},${_${_late}}" "${_other_late}" nonzero
         " ${_${_late}} was expected in the link but is absent from ")
-    rodak_add_font_map_check_test(rejects_leaked_${_late} "${_rodak_fixture_full}" "${_others}" "${_${_late}}"
+    rodak_add_font_map_check_test(rejects_leaked_${_late} "${_rodak_fixture_no_cjk}"
+        "${_i20},${_other_late}" "${_cjk},${_${_late}}"
         nonzero " ${_${_late}} is linked although its font leaf resolved off ")
 endforeach()
 rodak_add_font_map_check_test(rejects_duplicate_present "${_rodak_fixture_full}"
