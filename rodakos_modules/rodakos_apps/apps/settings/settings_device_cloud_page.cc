@@ -58,13 +58,18 @@ using rodakos::CloudDiagnosticHintZh;
 using rodakos::CloudDiagnosticTitleZh;
 
 #if RODAKOS_SETTINGS_SERIAL_PROVISIONING
+constexpr const char* kTrustBrokenTitle = "服务器信任记录损坏";
 constexpr const char* kTrustBrokenGuide = "无法读取已固定的服务器证书。请用 USB 重新下发服务器信任。";
 constexpr const char* kTrustBrokenDetail = "记录损坏，需 USB 修复";
 #else
-// Factory reset erases the NVS partition that holds the record; nothing else on this build can.
+// A single failed NVS read also raises server_trust_error, and every page render re-reads it, so
+// the first advice is to check again. Factory reset is the only remover on this build and erases
+// everything, so it is offered only for a failure that persists.
+constexpr const char* kTrustBrokenTitle = "无法读取服务器信任记录";
 constexpr const char* kTrustBrokenGuide =
-    "无法读取已固定的服务器证书。请恢复出厂设置清除该记录，Wi-Fi 等设置会一并清除。";
-constexpr const char* kTrustBrokenDetail = "记录损坏，需恢复出厂设置";
+    "可能只是暂时读取失败。请返回后重新打开本页或重启设备再检查。若多次仍如此，可恢复出厂设置，"
+    "但会清除 Wi-Fi 等全部设置。";
+constexpr const char* kTrustBrokenDetail = "暂时无法读取，请稍后再检查";
 #endif
 
 const char* CloudAttentionHintZh(rodakos::CloudDiagnosticCode diagnostic) {
@@ -561,7 +566,7 @@ void SettingsApp::UpdateDeviceCloudPage() {
             guide = "服务器还没有确认解除连接。完成之前设备不会发起新的配对。";
             break;
         case DeviceCloudPageState::kTrustBroken:
-            title = "服务器信任记录损坏";
+            title = kTrustBrokenTitle;
             dot = rodakos_theme_error();
             guide = kTrustBrokenGuide;
             break;

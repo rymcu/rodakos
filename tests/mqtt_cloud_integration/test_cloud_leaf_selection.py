@@ -234,8 +234,16 @@ SETTINGS_LAN_PAGE = "rodakos_modules/rodakos_apps/apps/settings/settings_lan_onb
 # Translation units whose channel wiring the effective checks below cover.
 EFFECTIVE_UNITS = (BIGSMART_MAIN, STANDARD_RUNTIME, RELEASE_WIRING, SERIAL_SERVICE,
                    SETTINGS_CLOUD_PAGE, SETTINGS_LAN_PAGE)
+SERIAL_TRUST_TITLE = "服务器信任记录损坏"
 SERIAL_TRUST_GUIDE = "无法读取已固定的服务器证书。请用 USB 重新下发服务器信任。"
 SERIAL_TRUST_DETAIL = "记录损坏，需 USB 修复"
+# PrepareTrustSetupIdentity also fails with this when the trust record is only partly saved or one
+# read of it failed, so a build without the serial channel must not show it as is.
+LAN_TRUST_ERROR = "This device already trusts a Rodak server; use USB to change it"
+LAN_LOCKOUT_SUFFIX = "\n多次失败，请 1 分钟后再试。"
+# Advice that is unsafe or impossible on a build without the serial channel: USB, unbinding,
+# destructive reset, or a definitive damage claim after what may be one failed read.
+UNSAFE_WITHOUT_SERIAL = ("USB", "解除", "解绑", "unbind", "恢复出厂", "损坏")
 
 
 def norm(code: str) -> str:
@@ -513,8 +521,9 @@ def serial_service_problems(raw: str, serial: bool) -> list[str]:
 
 
 def trust_literal(raw: str, name: str) -> str | None:
-    found = re.findall(rf'constexpr const char\* {name} =\s*"([^"]*)";', raw)
-    return found[0] if len(found) == 1 else None
+    # Adjacent literals are joined by the compiler, not the preprocessor.
+    found = re.findall(rf'constexpr const char\* {name} =\s*((?:"[^"]*"\s*)+);', raw)
+    return "".join(re.findall(r'"([^"]*)"', found[0])) if len(found) == 1 else None
 
 
 def settings_cloud_problems(raw: str, lan: bool, serial: bool) -> list[str]:
@@ -540,27 +549,230 @@ def settings_cloud_problems(raw: str, lan: bool, serial: bool) -> list[str]:
             r'([^"]*)' + re.escape(norm('"; } return CloudDiagnosticHintZh(diagnostic);')), hint)
         u.need(only_trust is not None and "USB" not in only_trust.group(1) and
                "局域网" not in only_trust.group(1), f"trust hint without serial: {hint}")
-    guide, detail = trust_literal(raw, "kTrustBrokenGuide"), trust_literal(raw, "kTrustBrokenDetail")
-    u.need(u.count("guide = kTrustBrokenGuide;", page) == 1 and
+    title, guide, detail = (trust_literal(raw, name) for name in
+                            ("kTrustBrokenTitle", "kTrustBrokenGuide", "kTrustBrokenDetail"))
+    u.need(u.count("case DeviceCloudPageState::kTrustBroken: title = kTrustBrokenTitle; "
+                   "dot = rodakos_theme_error(); guide = kTrustBrokenGuide; break; }", page) == 1 and
+           u.count("kTrustBrokenTitle", page) == 1 and u.count("kTrustBrokenGuide", page) == 1 and
            u.count("config.server_trust_error ? kTrustBrokenDetail", page) == 1, "trust-broken texts used")
     if serial:
-        u.need((guide, detail) == (SERIAL_TRUST_GUIDE, SERIAL_TRUST_DETAIL), "serial trust texts changed")
+        u.need((title, guide, detail) == (SERIAL_TRUST_TITLE, SERIAL_TRUST_GUIDE, SERIAL_TRUST_DETAIL),
+               "serial trust texts changed")
     else:
-        u.need(guide is not None and detail is not None and
-               not any("USB" in text or "局域网" in text for text in (guide, detail)) and
-               "恢复出厂设置" in guide and "恢复出厂设置" in detail, f"trust texts: {guide} / {detail}")
+        u.need(not trust_problems(title, guide, detail), f"trust texts: {trust_problems(title, guide, detail)}")
         usb = [lit for lit in re.findall(r'"((?:[^"\\]|\\.)*)"', raw) if "USB" in lit]
         u.need(usb == [], f"USB guidance without the serial channel: {usb}")
+        u.need(SERIAL_TRUST_TITLE not in raw, "definitive corruption title without the serial channel")
     return u.problems
 
 
-def settings_lan_problems(raw: str, lan: bool) -> list[str]:
+def trust_problems(title: str | None, guide: str | None, detail: str | None) -> list[str]:
+    """A trust read error may be transient: check again first; a reset only if it persists, with
+    an explicit warning that Wi-Fi and other settings are erased."""
+    if None in (title, guide, detail):
+        return ["trust texts missing"]
+    problems = [f"{word} in {text}" for text in (title, detail) for word in UNSAFE_WITHOUT_SERIAL
+                if word in text]
+    problems += [f"{word} in guide" for word in UNSAFE_WITHOUT_SERIAL
+                 if word in guide and word != "恢复出厂"]
+    retry = min((guide.find(word) for word in ("再检查", "重试", "再试") if word in guide), default=-1)
+    if retry < 0 or not any(word in detail for word in ("再检查", "重试", "再试")):
+        problems.append("guide and detail must advise checking again first")
+    reset = guide.find("恢复出厂")
+    if reset >= 0:
+        if not 0 <= retry < reset:
+            problems.append("reset offered before checking again")
+        if not re.search(r"(多次|反复|持续)[^。]*$", guide[:reset]):
+            problems.append("reset not limited to a persistent failure")
+        if not re.search(r"清除[^。]*Wi-Fi[^。]*设置", guide[reset:]):
+            problems.append("reset without the Wi-Fi and settings erase warning")
+    return problems
+
+
+LAN_RENDER_HARNESS = r"""
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+struct lv_obj_t {};
+struct lv_event_t { void* user; };
+enum lv_align_t { LV_ALIGN_BOTTOM_LEFT };
+enum { LV_EVENT_CLICKED };
+static std::string g_label;
+static std::vector<std::string> g_buttons;
+static void (*g_click)(lv_event_t*) = nullptr;
+static int g_discoveries = 0;
+static lv_obj_t g_obj;
+void lv_label_set_text(lv_obj_t*, const char* text) { g_label = text; }
+lv_obj_t* CreateActionButton(lv_obj_t*, const char* text, bool, lv_align_t) {
+    g_buttons.push_back(text);
+    return &g_obj;
+}
+void lv_obj_add_event_cb(lv_obj_t*, void (*cb)(lv_event_t*), int, void*) { g_click = cb; }
+void* lv_event_get_user_data(lv_event_t* e) { return e->user; }
+struct Service { void StartDiscovery() { ++g_discoveries; } };
+struct Services { Service* service; Service* lan_onboarding() { return service; } };
+struct Context { Services services_; Services& services() { return services_; } };
+struct Snapshot { std::string message; int64_t locked_until_ms; };
+@DISPLAY@
+struct SettingsApp {
+    Context* context_ = nullptr;
+    lv_obj_t* lan_onboarding_body_ = &g_obj;
+    std::vector<int> lan_onboarding_servers_;
+    const char* Failed(const Snapshot& snapshot, int64_t now_ms) {
+        lv_obj_t* message = &g_obj;
+        lv_obj_t* primary = nullptr;
+        const char* close_text = "取消";
+        do {
+@FAILED@
+        } while (false);
+        (void)primary;
+        return close_text;
+    }
+    const char* Empty(const Snapshot& snapshot) {
+        lv_obj_t* message = &g_obj;
+        const char* close_text = "取消";
+        if (lan_onboarding_servers_.empty()) {
+@EMPTY@
+        }
+        return close_text;
+    }
+};
+int main(int, char** argv) {
+    std::ifstream cases(argv[1]);
+    std::string line;
+    while (std::getline(cases, line)) {
+        std::vector<std::string> field;
+        for (size_t start = 0;;) {
+            const size_t tab = line.find('\t', start);
+            field.push_back(line.substr(start, tab - start));
+            if (tab == std::string::npos) break;
+            start = tab + 1;
+        }
+        g_label.clear();
+        g_buttons.clear();
+        g_click = nullptr;
+        g_discoveries = 0;
+        Service service;
+        Context context{Services{field[2] == "1" ? &service : nullptr}};
+        SettingsApp app;
+        app.context_ = &context;
+        const int64_t now_ms = 1000000;
+        const Snapshot snapshot{field[3], field[1] == "1" ? now_ms + 60000 : now_ms - 1};
+        const char* close = field[0] == "failed" ? app.Failed(snapshot, now_ms) : app.Empty(snapshot);
+        if (g_click != nullptr) {
+            lv_event_t event{&app};
+            g_click(&event);
+        }
+        std::string buttons;
+        for (const auto& text : g_buttons) buttons += (buttons.empty() ? "" : "|") + text;
+        std::cout << g_label << '\x1f' << close << '\x1f' << buttons << '\x1f' << g_discoveries << '\x1e';
+    }
+    return 0;
+}
+"""
+
+
+def raw_block(raw: str, pattern: str, whole: bool = False) -> str | None:
+    """The brace body after the unique regex `pattern` in unnormalized code, or the whole match."""
+    found = list(re.finditer(pattern, raw))
+    if len(found) != 1:
+        return None
+    opening = found[0].end() - 1
+    closing = matching_brace(raw, opening)
+    return raw[found[0].start():closing + 1] if whole else raw[opening + 1:closing]
+
+
+def lan_service_messages() -> list[str]:
+    """Every message the LAN service can publish, from its own source and the two cloud calls it
+    relays (PrepareTrustSetupIdentity, SaveTrustSetup)."""
+    lan = (ROOT / "components/rodakos_cloud/phone_os/lan_onboarding_service.cc").read_text("utf-8")
+    cloud = (ROOT / "components/rodakos_cloud/phone_os/device_cloud_config.cc").read_text("utf-8")
+    start = cloud.index("bool DeviceCloudConfigService::PrepareTrustSetupIdentity(")
+    save = cloud.index("ProvisioningUrlSaveResult DeviceCloudConfigService::SaveTrustSetup(")
+    relayed = cloud[start:cloud.index("\n}\n", save)]
+    messages = re.findall(r'(?:RecordFailure|Publish\(LanOnboardingPhase::kFailed,|message =)\s*\(?\s*"([^"]+)"',
+                          lan)
+    messages += re.findall(r'kInternalWorkUnavailable = "([^"]+)"', lan)
+    messages += re.findall(r'(?:\?|:)\s*"([^"]+)"', lan[lan.index("void LanOnboardingService::RunDiscover"):])
+    messages += re.findall(r'SetError\("([^"]+)"\)', relayed)
+    return sorted(set(messages))
+
+
+def lan_render_problems(raw: str, serial: bool, workdir: Path) -> list[str]:
+    """Compile the page's own message selection, the kFailed case and the empty server list, and
+    render every service message locked, eligible, and eligible with no service."""
+    display = raw_block(raw, r"std::string\s+LanDisplayMessage\s*\(\s*const\s+std::string\s*&\s*message\s*\)"
+                             r"\s*\{", whole=True)
+    failed = raw_block(raw, r"case\s+Phase\s*::\s*kFailed\s*:\s*\{")
+    empty = raw_block(raw, r"if\s*\(\s*lan_onboarding_servers_\s*\.\s*empty\s*\(\s*\)\s*\)\s*\{")
+    if None in (display, failed, empty):
+        return ["LAN message selection, failure case or empty list not found exactly once"]
+    unit = Path(tempfile.mkdtemp(dir=workdir))
+    source = unit / "lan_render.cc"
+    source.write_text(LAN_RENDER_HARNESS.replace("@DISPLAY@", display).replace("@FAILED@", failed)
+                      .replace("@EMPTY@", empty), encoding="utf-8")
+    built = subprocess.run([CXX, "-std=gnu++20", "-O0", "-o", str(unit / "lan_render"), str(source)],
+                           capture_output=True, text=True, encoding="utf-8", timeout=120)
+    if built.returncode != 0:
+        return [f"LAN render harness does not build: {built.stderr[-400:]}"]
+    messages = lan_service_messages()
+    if LAN_TRUST_ERROR not in messages or len(messages) < 15:
+        return [f"LAN service messages not found: {messages}"]
+    cases = [(mode, locked, service, message) for message in messages
+             for mode, locked, service in (("failed", "1", "1"), ("failed", "0", "1"), ("failed", "0", "0"),
+                                           ("empty", "0", "1"))]
+    (unit / "cases.txt").write_text("".join("\t".join(case) + "\n" for case in cases), encoding="utf-8")
+    ran = subprocess.run([str(unit / "lan_render"), str(unit / "cases.txt")], capture_output=True,
+                         timeout=60)
+    if ran.returncode != 0:
+        return [f"LAN render harness failed with {ran.returncode}"]
+    records = ran.stdout.decode("utf-8").split("\x1e")[:-1]
+    if len(records) != len(cases):
+        return [f"LAN render harness rendered {len(records)} of {len(cases)} cases"]
+    problems = []
+    shown_for_trust = None
+    for (mode, locked, service, message), record in zip(cases, records):
+        label, close, buttons, discoveries = record.split("\x1f")
+        base = label[:-len(LAN_LOCKOUT_SUFFIX)] if locked == "1" else label
+        case = f"{mode} locked={locked} service={service} {message!r}: {label!r} {close} [{buttons}]"
+        if locked == "1" and not label.endswith(LAN_LOCKOUT_SUFFIX):
+            problems.append(f"lockout text lost: {case}")
+        if serial or "USB" not in message:
+            if base != message:
+                problems.append(f"message not passed through: {case}")
+        else:
+            unsafe = [word for word in UNSAFE_WITHOUT_SERIAL if word in base]
+            if unsafe or "再试" not in base or shown_for_trust not in (None, base):
+                problems.append(f"unsafe trust guidance without serial {unsafe}: {case}")
+            shown_for_trust = base
+        want_retry = mode == "failed" and locked == "0"
+        expected = (("返回", "重新开始" if want_retry else "", "1" if want_retry and service == "1" else "0"))
+        if (close, buttons, discoveries) != expected:
+            problems.append(f"close/retry/discovery {(close, buttons, discoveries)} != {expected}: {case}")
+    return problems
+
+
+def settings_lan_problems(raw: str, lan: bool, serial: bool, workdir: Path) -> list[str]:
     u = Unit(raw)
     stubs = norm("void SettingsApp::ShowLanOnboarding() {} void SettingsApp::CloseLanOnboarding() {} "
                  "void SettingsApp::UpdateLanOnboarding() {}")
     u.iff(not lan, stubs in u.code, "no-op LAN page")
     if lan:
         u.need(u.count("context_->services().lan_onboarding()") > 0, "LAN page uses the service")
+        # Every displayed service message goes through the page's selection, which renders below.
+        u.need(u.count("snapshot.message") == 3 and u.count("LanDisplayMessage(snapshot.message)") == 3,
+               "service messages displayed outside LanDisplayMessage")
+        if serial:
+            u.need(u.has("std::string LanDisplayMessage(const std::string& message) { return message; }"),
+                   "serial build must show service messages unchanged")
+        else:
+            # The bare "USB" literal is the selection key; no displayed text may name USB.
+            usb = [lit for lit in re.findall(r'"((?:[^"\\]|\\.)*)"', raw) if "USB" in lit and lit != "USB"]
+            u.need(usb == [] and u.count('message.find("USB")') == 1,
+                   f"USB guidance without the serial channel: {usb}")
+        u.problems += lan_render_problems(raw, serial, workdir)
     else:
         u.absent(r"\b(LanOnboardingService|lan_onboarding)\b", "disabled LAN referenced")
     return u.problems
@@ -620,10 +832,48 @@ SOURCE_MUTATIONS = (
     (SETTINGS_CLOUD_PAGE, "guide = CloudAttentionHintZh(diagnostic);",
      "guide = CloudDiagnosticHintZh(diagnostic);", True, False, None),
     (SETTINGS_CLOUD_PAGE, "#if !RODAKOS_SETTINGS_SERIAL_PROVISIONING\n", "#if 0\n", False, False, None),
-    (SETTINGS_CLOUD_PAGE, "\"记录损坏，需恢复出厂设置\"", "\"记录损坏，需 USB 修复\"", True, False, None),
+    # Serial=n trust texts: back to a definitive damage claim or a mandatory reset, a reset not
+    # limited to a persistent failure, a reset without its warning, or no check-again advice.
+    (SETTINGS_CLOUD_PAGE, "\"暂时无法读取，请稍后再检查\"", "\"记录损坏，需恢复出厂设置\"", True, False, None),
+    (SETTINGS_CLOUD_PAGE, "kTrustBrokenTitle = \"无法读取服务器信任记录\"",
+     "kTrustBrokenTitle = \"服务器信任记录损坏\"", False, False, None),
+    (SETTINGS_CLOUD_PAGE, "title = kTrustBrokenTitle;", "title = \"服务器信任记录损坏\";", True, False, None),
+    (SETTINGS_CLOUD_PAGE, "\"可能只是暂时读取失败。请返回后重新打开本页或重启设备再检查。若多次仍如此，可恢复出厂设置，\"",
+     "\"无法读取已固定的服务器证书。请恢复出厂设置清除该记录，\"", True, False, None),
+    (SETTINGS_CLOUD_PAGE, "若多次仍如此，可恢复出厂设置", "可恢复出厂设置", False, False, None),
+    (SETTINGS_CLOUD_PAGE, "\"但会清除 Wi-Fi 等全部设置。\"", "\"\"", False, False, None),
+    (SETTINGS_CLOUD_PAGE, "请返回后重新打开本页或重启设备再检查。", "", True, False, None),
     (SETTINGS_CLOUD_PAGE, "请用 USB 重新下发服务器信任。\"", "请重新下发服务器信任。\"", True, True, None),
+    (SETTINGS_CLOUD_PAGE, "kTrustBrokenTitle = \"服务器信任记录损坏\"", "kTrustBrokenTitle = \"信任记录损坏\"",
+     False, True, None),
     (SETTINGS_CLOUD_PAGE, "#if RODAKOS_SETTINGS_LAN_ONBOARDING\n    auto* onboarding",
      "#if 1\n    auto* onboarding", False, True, None),
+    # LAN page: every displayed service message, the Serial=n mapping, Serial=y pass-through, and
+    # the lockout text, retry eligibility, retry handler and its null guard.
+    (SETTINGS_LAN_PAGE, "lv_label_set_text(message, LanDisplayMessage(snapshot.message).c_str());",
+     "lv_label_set_text(message, snapshot.message.c_str());", True, False, None),
+    (SETTINGS_LAN_PAGE, "                : LanDisplayMessage(snapshot.message);",
+     "                : snapshot.message;", True, False, None),
+    (SETTINGS_LAN_PAGE, "                ? LanDisplayMessage(snapshot.message) + \"\\n多次",
+     "                ? snapshot.message + \"\\n多次", True, False, None),
+    (SETTINGS_LAN_PAGE, "    if (message.find(\"USB\") == std::string::npos) return message;\n    return \"",
+     "    return message;\n    return \"", True, False, None),
+    (SETTINGS_LAN_PAGE, "    if (message.find(\"USB\") == std::string::npos) return message;\n", "", True, False, None),
+    (SETTINGS_LAN_PAGE, "局域网连接不会更改它。", "请用 USB 更改它。", True, False, None),
+    (SETTINGS_LAN_PAGE, "#if RODAKOS_SETTINGS_SERIAL_PROVISIONING\nstd::string LanDisplayMessage",
+     "#if 0\nstd::string LanDisplayMessage", True, True, None),
+    (SETTINGS_LAN_PAGE, "            if (snapshot.locked_until_ms <= now_ms) {\n",
+     "            if (true) {\n", True, False, None),
+    (SETTINGS_LAN_PAGE, "            if (snapshot.locked_until_ms <= now_ms) {\n",
+     "            if (snapshot.locked_until_ms < now_ms - 1) {\n", True, True, None),
+    (SETTINGS_LAN_PAGE, " + \"\\n多次失败，请 1 分钟后再试。\"", "", True, False, None),
+    (SETTINGS_LAN_PAGE, "                    if (service != nullptr) service->StartDiscovery();\n"
+     "                }, LV_EVENT_CLICKED, this);\n            }\n",
+     "                }, LV_EVENT_CLICKED, this);\n            }\n", True, False, None),
+    (SETTINGS_LAN_PAGE, "                    if (service != nullptr) service->StartDiscovery();\n"
+     "                }, LV_EVENT_CLICKED, this);\n            }\n",
+     "                    service->StartDiscovery();\n                }, LV_EVENT_CLICKED, this);\n"
+     "            }\n", True, False, None),
 )
 
 
@@ -893,7 +1143,8 @@ class CloudLeafSelectionTests(unittest.TestCase):
         if relative == SETTINGS_CLOUD_PAGE:
             return settings_cloud_problems(raw, lan, serial)
         if relative == SETTINGS_LAN_PAGE:
-            return settings_lan_problems(raw, lan)
+            return settings_lan_problems(raw, True if lan is None else lan,
+                                         True if serial is None else serial, Path(self.temporary.name))
         raise AssertionError(relative)
 
     def test_bigsmart_wiring_follows_each_channel_combination(self):
@@ -930,7 +1181,8 @@ class CloudLeafSelectionTests(unittest.TestCase):
         self.assertEqual(settings_cloud_problems(
             self.preprocessed(SETTINGS_CLOUD_PAGE, lan=None, serial=None), True, True), [])
         self.assertEqual(settings_lan_problems(
-            self.preprocessed(SETTINGS_LAN_PAGE, lan=None, serial=None), True), [])
+            self.preprocessed(SETTINGS_LAN_PAGE, lan=None, serial=None), True, True,
+            Path(self.temporary.name)), [])
 
     def test_wiring_checks_reject_source_mutations(self):
         for index, (relative, original, mutated, lan, serial, release) in enumerate(SOURCE_MUTATIONS):

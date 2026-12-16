@@ -18,6 +18,17 @@
 #else
 #define RODAKOS_SETTINGS_LAN_ONBOARDING 0
 #endif
+#if __has_include("sdkconfig.h")
+#if defined(CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING) && CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING
+#define RODAKOS_SETTINGS_SERIAL_PROVISIONING 1
+#else
+#define RODAKOS_SETTINGS_SERIAL_PROVISIONING 0
+#endif
+#elif !defined(CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING) || CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING
+#define RODAKOS_SETTINGS_SERIAL_PROVISIONING 1
+#else
+#define RODAKOS_SETTINGS_SERIAL_PROVISIONING 0
+#endif
 
 #if RODAKOS_SETTINGS_LAN_ONBOARDING
 #include "phone_os/lan_onboarding_service.h"
@@ -56,6 +67,17 @@ std::string ServerLabel(const rodakos::DiscoveredRodakServer& server) {
     const std::string name = server.display_name.empty() ? "Rodak" : server.display_name;
     return name + "  (" + server.address + ")";
 }
+
+#if RODAKOS_SETTINGS_SERIAL_PROVISIONING
+std::string LanDisplayMessage(const std::string& message) { return message; }
+#else
+// Cloud config errors that name USB assume the serial channel. An unreadable or partly saved trust
+// record fails every new attempt with one, and only a re-read can tell which case it was.
+std::string LanDisplayMessage(const std::string& message) {
+    if (message.find("USB") == std::string::npos) return message;
+    return "设备可能已有服务器信任记录，或暂时无法读取该记录，局域网连接不会更改它。请返回「连接服务」页查看状态，稍后再试。";
+}
+#endif
 
 }  // namespace
 
@@ -151,7 +173,7 @@ void SettingsApp::UpdateLanOnboarding() {
         case Phase::kChooseServer: {
             lan_onboarding_servers_ = snapshot.servers;
             if (lan_onboarding_servers_.empty()) {
-                lv_label_set_text(message, snapshot.message.c_str());
+                lv_label_set_text(message, LanDisplayMessage(snapshot.message).c_str());
                 close_text = "返回";
             } else {
                 lv_label_set_text(message, "选择要连接的电脑：");
@@ -232,8 +254,8 @@ void SettingsApp::UpdateLanOnboarding() {
             break;
         case Phase::kFailed: {
             const std::string text = snapshot.locked_until_ms > now_ms
-                ? snapshot.message + "\n多次失败，请 1 分钟后再试。"
-                : snapshot.message;
+                ? LanDisplayMessage(snapshot.message) + "\n多次失败，请 1 分钟后再试。"
+                : LanDisplayMessage(snapshot.message);
             lv_label_set_text(message, text.c_str());
             close_text = "返回";
             if (snapshot.locked_until_ms <= now_ms) {
