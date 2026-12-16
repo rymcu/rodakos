@@ -124,6 +124,61 @@ endif()
 add_test(NAME rodakos_home_ui COMMAND rodakos_home_ui_tests)
 
 # ---- Stage B UI font leaves ----------------------------------------------------------------------
+# PASS_REGULAR_EXPRESSION alone ignores the exit code, so a sanitizer abort or leak report after a
+# success marker would pass. Every font test runs through this wrapper instead: a positive case needs
+# exit 0 and its marker, a negative case a nonzero exit and its diagnostic. Whitespace runs in the
+# output fold to one space, so the expected text uses plain spaces.
+set(_rodak_run_expect "${CMAKE_CURRENT_BINARY_DIR}/rodak_run_expect.cmake")
+file(WRITE "${_rodak_run_expect}" [=[
+cmake_minimum_required(VERSION 3.16)
+if(NOT EXPECT_EXIT MATCHES "^(zero|nonzero)$" OR "${EXPECT_OUTPUT}" STREQUAL "")
+    message(FATAL_ERROR "rodak_run_expect needs EXPECT_EXIT=zero|nonzero and a nonempty EXPECT_OUTPUT")
+endif()
+set(_command "")
+set(_after FALSE)
+math(EXPR _last "${CMAKE_ARGC} - 1")
+foreach(_at RANGE ${_last})
+    if(_after)
+        list(APPEND _command "${CMAKE_ARGV${_at}}")
+    elseif(CMAKE_ARGV${_at} STREQUAL "--")
+        set(_after TRUE)
+    endif()
+endforeach()
+if(NOT _command)
+    message(FATAL_ERROR "rodak_run_expect has no command after --")
+endif()
+execute_process(COMMAND ${_command} RESULT_VARIABLE _result OUTPUT_VARIABLE _out ERROR_VARIABLE _out)
+string(REGEX REPLACE "[ \t\r\n]+" " " _flat " ${_out} ")
+if(EXPECT_EXIT STREQUAL "zero" AND NOT "${_result}" STREQUAL "0")
+    message(FATAL_ERROR "expected exit code 0, got ${_result}\n${_out}")
+endif()
+if(EXPECT_EXIT STREQUAL "nonzero" AND ("${_result}" STREQUAL "0" OR "${_result}" STREQUAL ""))
+    message(FATAL_ERROR "expected a nonzero exit code, got '${_result}'\n${_out}")
+endif()
+if(NOT _flat MATCHES "${EXPECT_OUTPUT}")
+    message(FATAL_ERROR "output does not match '${EXPECT_OUTPUT}' (exit ${_result})\n${_out}")
+endif()
+message(STATUS "RODAK_RUN_EXPECT_OK exit=${_result}")
+]=])
+function(rodak_add_expect_test name exit_mode expect)
+    add_test(NAME ${name}
+        COMMAND "${CMAKE_COMMAND}" "-DEXPECT_EXIT=${exit_mode}" "-DEXPECT_OUTPUT=${expect}"
+                -P "${_rodak_run_expect}" -- ${ARGN})
+endfunction()
+# Self-checks: a success marker with a nonzero exit fails the positive wrapper with its exit diagnostic.
+set(_rodak_marker_then_fail "${CMAKE_CURRENT_BINARY_DIR}/rodak_marker_then_fail.cmake")
+file(WRITE "${_rodak_marker_then_fail}" [=[
+message(STATUS "5 tests, 0 failures")
+message(FATAL_ERROR "sanitizer report after the marker")
+]=])
+rodak_add_expect_test(rodak_run_expect_rejects_marker_with_nonzero_exit nonzero
+    " expected exit code 0, got [1-9][0-9]* "
+    "${CMAKE_COMMAND}" "-DEXPECT_EXIT=zero" "-DEXPECT_OUTPUT= 5 tests, 0 failures "
+    -P "${_rodak_run_expect}" -- "${CMAKE_COMMAND}" -P "${_rodak_marker_then_fail}")
+rodak_add_expect_test(rodak_run_expect_accepts_failure_with_diagnostic zero
+    " RODAK_RUN_EXPECT_OK exit=[1-9][0-9]* "
+    "${CMAKE_COMMAND}" "-DEXPECT_EXIT=nonzero" "-DEXPECT_OUTPUT= sanitizer report after the marker "
+    -P "${_rodak_run_expect}" -- "${CMAKE_COMMAND}" -P "${_rodak_marker_then_fail}")
 # rodakos_modules/rodakos_fonts/CMakeLists.txt runs unmodified in script mode for both IDF passes.
 # The early-expansion pass has no Kconfig values yet, so it registers every font with fixed
 # PRIV_REQUIRES; the configured pass registers only the fonts whose leaves resolved on.
@@ -176,6 +231,9 @@ include("${COMPONENT}/CMakeLists.txt")
 if(NOT _got_registered)
     message(FATAL_ERROR "component did not call idf_component_register")
 endif()
+if(EXPECT STREQUAL "")
+    message(FATAL_ERROR "a registered pass needs a nonempty source expectation")
+endif()
 set(_expect "")
 foreach(_key IN LISTS EXPECT)
     list(APPEND _expect "${_unit_${_key}}")
@@ -190,16 +248,18 @@ foreach(_src IN LISTS _got_srcs)
 endforeach()
 message(STATUS "RODAK_FONT_REGISTRATION_OK")
 ]=])
+# A trailing diagnostic makes the case negative: it must exit nonzero with that message.
 function(rodak_add_font_registration_test name early configs expect)
-    add_test(NAME rodakos_font_registration_${name}
-        COMMAND "${CMAKE_COMMAND}" "-DCOMPONENT=${_rodak_fonts_dir}" "-DEARLY=${early}"
-                "-DCONFIGS=${configs}" "-DEXPECT=${expect}" -P "${_rodak_font_reg_script}")
     if(ARGN)
+        set(_exit nonzero)
         set(_pass "${ARGN}")
     else()
-        set(_pass "RODAK_FONT_REGISTRATION_OK")
+        set(_exit zero)
+        set(_pass " RODAK_FONT_REGISTRATION_OK ")
     endif()
-    set_tests_properties(rodakos_font_registration_${name} PROPERTIES PASS_REGULAR_EXPRESSION "${_pass}")
+    rodak_add_expect_test(rodakos_font_registration_${name} ${_exit} "${_pass}"
+        "${CMAKE_COMMAND}" "-DCOMPONENT=${_rodak_fonts_dir}" "-DEARLY=${early}"
+        "-DCONFIGS=${configs}" "-DEXPECT=${expect}" -P "${_rodak_font_reg_script}")
 endfunction()
 set(_rodak_fonts_full "cjk,lunar,icons20,icons30,logo")
 rodak_add_font_registration_test(early_no_config 1 "" "${_rodak_fonts_full}")
@@ -222,7 +282,7 @@ foreach(_missing CJK LUNAR BOOT_LOGO)
     endforeach()
     string(TOLOWER "${_missing}" _missing_name)
     rodak_add_font_registration_test(missing_${_missing_name} 0 "${_configs}" ""
-        "CONFIG_RODAKOS_UI_${_missing}_FONT[ \n]+is[ \n]+missing[ \n]+from[ \n]+the[ \n]+resolved[ \n]+sdkconfig")
+        "CONFIG_RODAKOS_UI_${_missing}_FONT is missing from the resolved sdkconfig")
 endforeach()
 
 # Production PhoneFontsInit, Calendar and BootAnimation per resolved font recipe. A strict variant
@@ -276,6 +336,9 @@ target_link_libraries(rodakos_font_variant_common PRIVATE lvgl)
 
 set(_rodak_font_map_check "${CMAKE_CURRENT_BINARY_DIR}/rodakos_font_link_map_check.cmake")
 file(WRITE "${_rodak_font_map_check}" [=[
+if(PRESENT STREQUAL "" OR NOT EXISTS "${MAP}")
+    message(FATAL_ERROR "the link map check needs an existing map and a nonempty PRESENT list")
+endif()
 file(READ "${MAP}" _map)
 foreach(_unit IN LISTS PRESENT)
     string(FIND "${_map}" "${_unit}.c.o" _at)
@@ -313,6 +376,7 @@ foreach(_variant IN LISTS _rodak_font_variants)
     set(_defs "")
     set(_header "#pragma once\n")
     set(_present "font_puhui_16_4;font_puhui_lunar_12_4;font_edix_36_4")
+    set(_icons "rodakos_icons_20_4;rodakos_icons_30_4")
     set(_absent "")
     set(_index 0)
     foreach(_leaf CJK LUNAR BOOT_LOGO)
@@ -330,6 +394,7 @@ foreach(_variant IN LISTS _rodak_font_variants)
         math(EXPR _index "${_index} + 1")
     endforeach()
     list(REMOVE_ITEM _present ${_absent})
+    list(APPEND _present ${_icons})
     if(_mode STREQUAL "strict")
         file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/font_${_name}_config/sdkconfig.h" "${_header}")
         list(APPEND _includes "${CMAKE_CURRENT_BINARY_DIR}/font_${_name}_config")
@@ -350,14 +415,11 @@ foreach(_variant IN LISTS _rodak_font_variants)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(${_target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>)
         target_link_options(${_target} PRIVATE "-Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/${_target}.map")
-        add_test(NAME rodakos_font_${_name}_link_map
-            COMMAND "${CMAKE_COMMAND}" "-DMAP=${CMAKE_CURRENT_BINARY_DIR}/${_target}.map"
-                    "-DPRESENT=${_present}" "-DABSENT=${_absent}" -P "${_rodak_font_map_check}")
-        set_tests_properties(rodakos_font_${_name}_link_map PROPERTIES
-            PASS_REGULAR_EXPRESSION "RODAK_FONT_LINK_MAP_OK")
+        rodak_add_expect_test(rodakos_font_${_name}_link_map zero " RODAK_FONT_LINK_MAP_OK "
+            "${CMAKE_COMMAND}" "-DMAP=${CMAKE_CURRENT_BINARY_DIR}/${_target}.map"
+            "-DPRESENT=${_present}" "-DABSENT=${_absent}" -P "${_rodak_font_map_check}")
     endif()
-    add_test(NAME rodakos_font_${_name} COMMAND ${_target})
-    # Two icon checks and the three recipe checks, all passing.
-    set_tests_properties(rodakos_font_${_name} PROPERTIES TIMEOUT 60 ENVIRONMENT "TZ=UTC"
-        PASS_REGULAR_EXPRESSION "\n5 tests, 0 failures")
+    # Two icon checks and the three recipe checks, all passing, and a clean (sanitizer) exit.
+    rodak_add_expect_test(rodakos_font_${_name} zero " 5 tests, 0 failures " $<TARGET_FILE:${_target}>)
+    set_tests_properties(rodakos_font_${_name} PROPERTIES TIMEOUT 60 ENVIRONMENT "TZ=UTC")
 endforeach()
