@@ -71,10 +71,11 @@ std::string ServerLabel(const rodakos::DiscoveredRodakServer& server) {
 #if RODAKOS_SETTINGS_SERIAL_PROVISIONING
 std::string LanDisplayMessage(const std::string& message) { return message; }
 #else
-// Cloud config errors that name USB assume the serial channel. An unreadable or partly saved trust
-// record fails every new attempt with one, and only a re-read can tell which case it was.
+// PrepareTrustSetupIdentity fails with exactly this text for a present, unreadable or partly saved
+// trust record, and only a re-read can tell which case it was. It names the serial channel this
+// build lacks. Any other text, including server errors that happen to mention USB, is shown as sent.
 std::string LanDisplayMessage(const std::string& message) {
-    if (message.find("USB") == std::string::npos) return message;
+    if (message != "This device already trusts a Rodak server; use USB to change it") return message;
     return "设备可能已有服务器信任记录，或暂时无法读取该记录，局域网连接不会更改它。请返回「连接服务」页查看状态，稍后再试。";
 }
 #endif

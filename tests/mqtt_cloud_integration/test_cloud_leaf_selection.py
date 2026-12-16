@@ -244,6 +244,28 @@ LAN_LOCKOUT_SUFFIX = "\n多次失败，请 1 分钟后再试。"
 # Advice that is unsafe or impossible on a build without the serial channel: USB, unbinding,
 # destructive reset, or a definitive damage claim after what may be one failed read.
 UNSAFE_WITHOUT_SERIAL = ("USB", "解除", "解绑", "unbind", "恢复出厂", "损坏")
+# The device cloud trust texts must not send a Serial=n user to LAN for a repair: LAN onboarding
+# refuses while a trust record exists. The LAN page itself may name LAN.
+LAN_REPAIR_WORD = "局域网"
+# Texts the LAN page may receive besides the harvested service messages: a server BusinessError
+# relayed verbatim (HTTP 429 naming a USB-* device), near matches of the trust error, and unrelated
+# text. Only the exact trust error may be mapped, and only without the serial channel.
+LAN_PROBE_MESSAGES = (
+    "Too many requests for USB-01",
+    LAN_TRUST_ERROR + ".",
+    LAN_TRUST_ERROR + " ",
+    " " + LAN_TRUST_ERROR,
+    LAN_TRUST_ERROR[:-1],
+    LAN_TRUST_ERROR.lower(),
+    LAN_TRUST_ERROR.replace("USB", "usb"),
+    "Error: " + LAN_TRUST_ERROR,
+    LAN_TRUST_ERROR + LAN_TRUST_ERROR,
+    "This device already trusts a Rodak server",
+    "use USB to change it",
+    "USB",
+    "Rodak busy",
+    "连接超时",
+)
 
 
 def norm(code: str) -> str:
@@ -563,6 +585,8 @@ def settings_cloud_problems(raw: str, lan: bool, serial: bool) -> list[str]:
         usb = [lit for lit in re.findall(r'"((?:[^"\\]|\\.)*)"', raw) if "USB" in lit]
         u.need(usb == [], f"USB guidance without the serial channel: {usb}")
         u.need(SERIAL_TRUST_TITLE not in raw, "definitive corruption title without the serial channel")
+        lan_repair = [text for text in (guide, detail) if text is not None and LAN_REPAIR_WORD in text]
+        u.need(lan_repair == [], f"LAN repair guidance without the serial channel: {lan_repair}")
     return u.problems
 
 
@@ -720,6 +744,7 @@ def lan_render_problems(raw: str, serial: bool, workdir: Path) -> list[str]:
     messages = lan_service_messages()
     if LAN_TRUST_ERROR not in messages or len(messages) < 15:
         return [f"LAN service messages not found: {messages}"]
+    messages += [probe for probe in LAN_PROBE_MESSAGES if probe not in messages]
     cases = [(mode, locked, service, message) for message in messages
              for mode, locked, service in (("failed", "1", "1"), ("failed", "0", "1"), ("failed", "0", "0"),
                                            ("empty", "0", "1"))]
@@ -732,25 +757,28 @@ def lan_render_problems(raw: str, serial: bool, workdir: Path) -> list[str]:
     if len(records) != len(cases):
         return [f"LAN render harness rendered {len(records)} of {len(cases)} cases"]
     problems = []
-    shown_for_trust = None
+    shown_for_trust = set()
     for (mode, locked, service, message), record in zip(cases, records):
         label, close, buttons, discoveries = record.split("\x1f")
         base = label[:-len(LAN_LOCKOUT_SUFFIX)] if locked == "1" else label
         case = f"{mode} locked={locked} service={service} {message!r}: {label!r} {close} [{buttons}]"
         if locked == "1" and not label.endswith(LAN_LOCKOUT_SUFFIX):
             problems.append(f"lockout text lost: {case}")
-        if serial or "USB" not in message:
+        # Only the whole trust error is replaced, and only without the serial channel.
+        if serial or message != LAN_TRUST_ERROR:
             if base != message:
                 problems.append(f"message not passed through: {case}")
         else:
             unsafe = [word for word in UNSAFE_WITHOUT_SERIAL if word in base]
-            if unsafe or "再试" not in base or shown_for_trust not in (None, base):
+            if base == message or unsafe or "再试" not in base:
                 problems.append(f"unsafe trust guidance without serial {unsafe}: {case}")
-            shown_for_trust = base
+            shown_for_trust.add(base)
         want_retry = mode == "failed" and locked == "0"
         expected = (("返回", "重新开始" if want_retry else "", "1" if want_retry and service == "1" else "0"))
         if (close, buttons, discoveries) != expected:
             problems.append(f"close/retry/discovery {(close, buttons, discoveries)} != {expected}: {case}")
+    if len(shown_for_trust) > 1:
+        problems.append(f"trust error shown differently across states: {sorted(shown_for_trust)}")
     return problems
 
 
@@ -768,10 +796,9 @@ def settings_lan_problems(raw: str, lan: bool, serial: bool, workdir: Path) -> l
             u.need(u.has("std::string LanDisplayMessage(const std::string& message) { return message; }"),
                    "serial build must show service messages unchanged")
         else:
-            # The bare "USB" literal is the selection key; no displayed text may name USB.
-            usb = [lit for lit in re.findall(r'"((?:[^"\\]|\\.)*)"', raw) if "USB" in lit and lit != "USB"]
-            u.need(usb == [] and u.count('message.find("USB")') == 1,
-                   f"USB guidance without the serial channel: {usb}")
+            # The trust error is the selection key, compared once; no displayed text may name USB.
+            usb = [lit for lit in re.findall(r'"((?:[^"\\]|\\.)*)"', raw) if "USB" in lit]
+            u.need(usb == [LAN_TRUST_ERROR], f"USB guidance without the serial channel: {usb}")
         u.problems += lan_render_problems(raw, serial, workdir)
     else:
         u.absent(r"\b(LanOnboardingService|lan_onboarding)\b", "disabled LAN referenced")
@@ -843,6 +870,16 @@ SOURCE_MUTATIONS = (
     (SETTINGS_CLOUD_PAGE, "若多次仍如此，可恢复出厂设置", "可恢复出厂设置", False, False, None),
     (SETTINGS_CLOUD_PAGE, "\"但会清除 Wi-Fi 等全部设置。\"", "\"\"", False, False, None),
     (SETTINGS_CLOUD_PAGE, "请返回后重新打开本页或重启设备再检查。", "", True, False, None),
+    # LAN cannot repair a trust record, in either LAN state: an appended adjacent literal or a
+    # suffix on the detail must still be seen.
+    (SETTINGS_CLOUD_PAGE, "\"但会清除 Wi-Fi 等全部设置。\";", "\"但会清除 Wi-Fi 等全部设置。\" \"请通过局域网修复。\";",
+     True, False, None),
+    (SETTINGS_CLOUD_PAGE, "\"但会清除 Wi-Fi 等全部设置。\";", "\"但会清除 Wi-Fi 等全部设置。\" \"请通过局域网修复。\";",
+     False, False, None),
+    (SETTINGS_CLOUD_PAGE, "\"暂时无法读取，请稍后再检查\";", "\"暂时无法读取，请稍后再检查请通过局域网修复。\";",
+     True, False, None),
+    (SETTINGS_CLOUD_PAGE, "\"暂时无法读取，请稍后再检查\";", "\"暂时无法读取，请稍后再检查\" \"请通过局域网修复。\";",
+     False, False, None),
     (SETTINGS_CLOUD_PAGE, "请用 USB 重新下发服务器信任。\"", "请重新下发服务器信任。\"", True, True, None),
     (SETTINGS_CLOUD_PAGE, "kTrustBrokenTitle = \"服务器信任记录损坏\"", "kTrustBrokenTitle = \"信任记录损坏\"",
      False, True, None),
@@ -856,9 +893,24 @@ SOURCE_MUTATIONS = (
      "                : snapshot.message;", True, False, None),
     (SETTINGS_LAN_PAGE, "                ? LanDisplayMessage(snapshot.message) + \"\\n多次",
      "                ? snapshot.message + \"\\n多次", True, False, None),
-    (SETTINGS_LAN_PAGE, "    if (message.find(\"USB\") == std::string::npos) return message;\n    return \"",
-     "    return message;\n    return \"", True, False, None),
-    (SETTINGS_LAN_PAGE, "    if (message.find(\"USB\") == std::string::npos) return message;\n", "", True, False, None),
+    # Serial=n mapping: dropped or never matching (missing mapping), widened to any USB mention or
+    # to a part of the trust error (a relayed 429 or near match would be replaced), or USB advice.
+    (SETTINGS_LAN_PAGE, "    if (message != \"This device already trusts a Rodak server; use USB to change it\") "
+     "return message;\n    return \"", "    return message;\n    return \"", True, False, None),
+    (SETTINGS_LAN_PAGE, "    if (message != \"This device already trusts a Rodak server; use USB to change it\") "
+     "return message;\n", "", True, False, None),
+    (SETTINGS_LAN_PAGE, "if (message != \"This device already trusts a Rodak server; use USB to change it\")",
+     "if (message != \"This device already trusts a Rodak server\")", True, False, None),
+    (SETTINGS_LAN_PAGE, "if (message != \"This device already trusts a Rodak server; use USB to change it\")",
+     "if (message.find(\"USB\") == std::string::npos)", True, False, None),
+    (SETTINGS_LAN_PAGE, "if (message != \"This device already trusts a Rodak server; use USB to change it\")",
+     "if (message.find(\"This device already trusts a Rodak server\") == std::string::npos)",
+     True, False, None),
+    (SETTINGS_LAN_PAGE, "if (message != \"This device already trusts a Rodak server; use USB to change it\")",
+     "if (message.find(\"use USB to change it\") == std::string::npos)", True, False, None),
+    (SETTINGS_LAN_PAGE, "if (message != \"This device already trusts a Rodak server; use USB to change it\")",
+     "if (message.rfind(\"This device already trusts a Rodak server; use USB to change it\", 0) != 0)",
+     True, False, None),
     (SETTINGS_LAN_PAGE, "局域网连接不会更改它。", "请用 USB 更改它。", True, False, None),
     (SETTINGS_LAN_PAGE, "#if RODAKOS_SETTINGS_SERIAL_PROVISIONING\nstd::string LanDisplayMessage",
      "#if 0\nstd::string LanDisplayMessage", True, True, None),
