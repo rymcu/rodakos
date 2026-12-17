@@ -511,6 +511,7 @@ file(WRITE "${_button_fakes}/freertos/queue.h" [=[
 #include "freertos/FreeRTOS.h"
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <vector>
 // One host queue: the worker never runs, so the test drains what the service queued itself.
 struct ButtonHostQueue {
@@ -518,8 +519,16 @@ struct ButtonHostQueue {
     std::deque<std::vector<unsigned char>> items;
 };
 using QueueHandle_t = ButtonHostQueue*;
+// The service keeps its event queue for the life of the program, as on the device. The fake owns
+// that storage, so process exit frees it and LeakSanitizer sees no false leak.
+inline std::unique_ptr<ButtonHostQueue>& ButtonHostQueueOwner() {
+    static std::unique_ptr<ButtonHostQueue> owner;
+    return owner;
+}
 inline QueueHandle_t xQueueCreate(UBaseType_t, UBaseType_t item_size) {
-    return new ButtonHostQueue{item_size, {}};
+    if (ButtonHostQueueOwner() != nullptr) return nullptr;
+    ButtonHostQueueOwner() = std::make_unique<ButtonHostQueue>(ButtonHostQueue{item_size, {}});
+    return ButtonHostQueueOwner().get();
 }
 inline BaseType_t xQueueSend(QueueHandle_t queue, const void* item, TickType_t) {
     const auto* bytes = static_cast<const unsigned char*>(item);
@@ -532,7 +541,9 @@ inline BaseType_t xQueueReceive(QueueHandle_t queue, void* item, TickType_t) {
     queue->items.pop_front();
     return pdPASS;
 }
-inline void vQueueDelete(QueueHandle_t queue) { delete queue; }
+inline void vQueueDelete(QueueHandle_t queue) {
+    if (queue == ButtonHostQueueOwner().get()) ButtonHostQueueOwner().reset();
+}
 ]=])
 file(WRITE "${_button_fakes}/freertos/task.h" [=[
 #pragma once
