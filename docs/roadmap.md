@@ -1,6 +1,6 @@
 # RodakOS Roadmap
 
-Updated 2026-12-15. This page lists the current baseline and the open work.
+Updated 2026-12-17. This page lists the current baseline and the open work.
 [OTA release readiness](ota-release-readiness.md) and the feature documents linked below keep
 the dated candidate evidence (packages, hashes, serial windows). The
 [documentation archive](archive/README.md) keeps earlier versions of this page.
@@ -254,6 +254,9 @@ gates are local tests, local builds, package verification and recorded device wi
   hardware run recorded, [#98](https://github.com/rymcu/rodakos/pull/98), `394cd489` to `da745f21`
   merged as `efa154b`): see
   [Architecture V2.1 trimming closure](#architecture-v21-trimming-closure).
+- **Architecture V2.2 trimming** (implemented and host-verified, static builds only, no hardware
+  run recorded, no firmware release, measured at `6224873f`): see
+  [Architecture V2.2 trimming](#architecture-v22-trimming).
 
 ## Architecture V2.1 trimming closure
 
@@ -316,6 +319,76 @@ is one higher (187/66/152/151/156/160/156 in table order).
   - BigSmart 3-boot `Main health` heap variance.
   - Device observation of the recorded `esp_lvgl_port 2.8.0~1` partial DMA allocation boundary.
 
+The V2.1 table above is history at candidate `da745f21`. For the current static sizes, see
+[Architecture V2.2 trimming](#architecture-v22-trimming).
+
+## Architecture V2.2 trimming
+
+V2.2 extends the V2.1 rules in three parts. The rules live in
+[Architecture V2 blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b).
+
+- **A. Stage A before `project()`**: root `CMakeLists.txt` also rejects a missing module
+  prerequisite (`usb_msc` -> `storage`, `voice` -> `audio`, `camera` -> `audio` + `jpeg_alloc`),
+  `usb_msc` on a chip without USB OTG, media modules on a chip without PSRAM support, these
+  modules on any chip other than `esp32s3`, and a cached or exported `IDF_TARGET` that is not the
+  board chip. Board devices and pins stay in the board layer.
+- **B. Stage B Kconfig leaves**: iot_kit `RELAY` and `SSD1306` drivers, the lunar and boot
+  wordmark fonts, LAN onboarding and serial provisioning, the outbound realtime voice builders
+  (built only with `voice`), and six app leaves (Calendar, Clock, Messages, Smart, System Info,
+  WoL). Every new leaf defaults to `y`.
+- **C. Battery and apps**: the Standard runtime constructs a `BatteryMonitor` only for a
+  validated declarative `battery=true` claim. The six app leaves let a recipe keep only Home and
+  Settings.
+- **CI**: `firmware_ci.py` runs 11 more Stage A negative controls from its own table (the six
+  V2.1 controls stay) and audits Stage B on the resolved `sdkconfig`, compiled sources, and ELF of
+  each trimmed target and of the default BigSmart build
+  ([blueprint §7.5](architecture-v2-blueprint.md#75-ci-stage-b-audit-v22)).
+
+**Verification boundary**: only software, Host, and local ESP-IDF 6.0.2 static build evidence
+exists. We flashed no device and ran no physical acceptance. There is no V2.2 firmware release,
+and this page claims no final gate and no hardware pass. Real battery ADC readings are
+unverified. Only host tests and synthetic gate inputs exercise the positive battery path.
+
+Static builds at `6224873f4687fa2536514d807d7e55090874bc16` (ESP-IDF 6.0.2). Remaining space =
+slot capacity − image size. The 4 MiB slot is 1,900,544 B. The BigSmart `ota_0` slot is
+13,959,168 B. `mid-min` and `big-nosystem` are local measurement variants, not CI targets or
+products.
+
+| Target | Image (B) | Remaining (B) | Internal SRAM (B) |
+| --- | ---: | ---: | --- |
+| `rymcu_bigsmart` (16 apps) | 7,631,008 | 6,328,160 | DIRAM 170,165, External RAM 35,148, IRAM 16,384 |
+| `rymcu_bigsmart`, `CONFIG_RODAKOS_APP_SYSTEM_INFO=n` (15 apps, Themes kept) | 7,606,432 | 6,352,736 | DIRAM 170,113, External RAM 35,068, IRAM 16,384 |
+| `rymcu_esp32_devkitc` | 1,486,608 | 413,936 | IRAM 69,587, DRAM 61,423 |
+| `rymcu_esp32c3_devkitm_1` | 1,623,264 | 277,280 | DRAM 118,458 |
+| `rymcu_esp32s3_devkitc_1` | 1,498,784 | 401,760 | DIRAM 119,489, IRAM 16,384 |
+| `esp32s3_devkitc_psram_node` | 1,509,856 | 390,688 | DIRAM 127,593, IRAM 16,384 |
+| `esp32_oled_button_node` | 1,369,152 | 531,392 | DRAM 62,165, IRAM 61,787 |
+| `env_display_node` | 1,740,800 | 159,744 | DIRAM 120,892, IRAM 16,384 |
+| `ci_mid_ui_apps_probe` (CI only, 8 apps) | 1,121,056 | 779,488 | DIRAM 62,104, IRAM 16,384 |
+| `ci_mid_ui_apps_probe`, all six app leaves `n` (Home and Settings only) | 1,039,136 | 861,408 | DIRAM 62,052, IRAM 16,384 |
+| `ci_rtc_display_probe` (CI only) | 312,560 | 1,587,984 | DIRAM 62,508, IRAM 16,384 |
+
+- **App leaves**: turning off the six app leaves on the mid probe (8 -> 2 apps) saves 81,920 B of
+  image and 52 B of DIRAM. Turning off System Info on BigSmart (16 -> 15 apps, Themes kept) saves
+  24,576 B of image, 52 B of DIRAM, and 80 B of External RAM.
+- **Default targets**: compared with the commit before the app leaves (`ae7ba99f`), the nine
+  default targets have the same image size and RAM. Compared with `64bcb430`, the battery change
+  moves the seven production images by −16 B (BigSmart) to +304 B
+  (`rymcu_esp32c3_devkitm_1`). The two CI probes and all RAM figures stay the same.
+- **Device acceptance still required** (not done in V2.2):
+  - Every V2.1 item above.
+  - Boot and run each trimmed image on hardware: `env_display_node` with its fonts, SSD1306, and
+    relay off, and BigSmart with the default 16 apps.
+  - Calendar without the lunar font, boot logo without the EDIX wordmark, and Settings without
+    System Info on a real screen.
+  - LAN first setup and serial provisioning on the default images, and provisioning on a recipe
+    that turns one of them off.
+  - Wake AEC, AGC, and chime on BigSmart.
+  - Battery voltage and charge readings from a real ADC on a validated `battery=true` product.
+- **Not recorded**: a firmware CI run of the 11 V2.2 Stage A negative controls and the V2.2
+  Stage B audit in real ESP-IDF CMake. A host test runs the 11 controls against the root
+  `CMakeLists.txt` in CMake script mode.
+
 ## Open work
 
 | Area | Remaining work | Owner document |
@@ -326,6 +399,7 @@ is one higher (187/66/152/151/156/160/156 in table order).
 | Architecture V2 BigSmart regression | Run a post-V2 incremental flash on BigSmart. Check the 9-marker boot log, 3-boot `Main health` internal-heap variance, `internal_largest >= 8,192 B`, and Camera/voice smoke against Wave 7. | [Architecture V2 blueprint](architecture-v2-blueprint.md#6-empirical-measurements--closure-notes), [OTA release readiness](ota-release-readiness.md) |
 | Multi-target AIoT and hybrid products | Bring up the 3 `ESP32-Open` 4 MiB DevKits (`UART0`/USB provisioning, MQTT command/shadow, Direct A/B OTA with rollback, 5 s factory reset, `app_main` watermark). Test physical `GpioRelayDriver` / `ActuatorHub` switching. Run a 24 h soak of `products/env_display_node` (`ST7789` + `AHT20`/`SHT3x`). | [Modular AIoT design](modular-aiot-design.md), [Architecture V2 blueprint](architecture-v2-blueprint.md#6-empirical-measurements--closure-notes) |
 | Architecture V2.1 device acceptance | Run COM7 Direct A/B OTA, rollback, 5 s reset, and AHT20/SHT3x/Relay. Boot C3/S3 DevKits. Run `env_display_node` 24 h soak, BigSmart 3-boot heap variance, and `esp_lvgl_port` 2.8.0~1 DMA boundary check. Only static builds exist. | [V2.1 trimming closure](#architecture-v21-trimming-closure), [Architecture V2 blueprint](architecture-v2-blueprint.md#74-recorded-sdk-boundary-not-fixed) |
+| Architecture V2.2 device acceptance | Boot the trimmed images on hardware. Check Calendar without the lunar font, the boot logo without the wordmark, and Settings without System Info. Run LAN first setup and serial provisioning, BigSmart wake AEC/AGC/chime, and real battery ADC readings. Record a firmware CI run of the V2.2 Stage A controls and Stage B audit. Only static builds exist, and there is no V2.2 firmware release. | [V2.2 trimming](#architecture-v22-trimming), [Architecture V2 blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b) |
 | Smart "My Home" | Implement household-wide Rodak device display and 6-primitive control over pinned HTTPS with a shared `CloudSyncWorker` and PSRAM Slab storage. Cover Phase 0 contract/schema, Phase 1 Rodak server, Phase 2 firmware service, and Phase 3A–3C UI with the BigSmart 8 KiB DMA gate. | [Smart Home design](smart-home-design.md), [#84](https://github.com/rymcu/rodakos/issues/84) |
 | Resource failures | DMA/IRQ/cache-off failures, physical SD removal and slow cards. Voice during the local Camera app is not tested. By design, Camera audio focus blocks it. | [Camera diagnostics](camera-teardown-diagnostics.md), [#28](https://github.com/rymcu/rodakos/issues/28) |
 | Camera image | Physical color, exposure and optics with a test chart. Camera supply rails. | [Camera diagnostics](camera-teardown-diagnostics.md) |

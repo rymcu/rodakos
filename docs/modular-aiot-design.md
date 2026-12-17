@@ -67,15 +67,15 @@ AIoT control plane so 4 MiB no-PSRAM targets link only the components and overla
 
 | Feature macro | Subsystem / services | `phone-os` (`rymcu_bigsmart`) | `headless-aiot` (4 MiB baseline) | Notes & resource impact |
 | --- | --- | :---: | :---: | --- |
-| `FEAT_AIOT_CORE` | NVS, WiFi STA, SNTP, mDNS/DNS-SD trusted discovery, `DeviceCloudConfigService`, `UnifiedMqttService`, `LanOnboardingService` | ON | ON | Core identity, pinned HTTPS/MQTTS, shadow, telemetry, `ping`. |
-| `FEAT_SERIAL_PROVISIONING` | `SerialProvisioningService` + `SerialConsoleTransport` (`RODAK_PROVISION_V1`) | ON (`usb_serial_jtag`) | ON (`UART0` / dual) | 4 KiB RX ring buffer and `8,192 B` task stack (PR #96). Supports `server_trust:1` and `binding_nonce` HMAC proof. |
+| `FEAT_AIOT_CORE` | NVS, WiFi STA, SNTP, mDNS/DNS-SD trusted discovery, `DeviceCloudConfigService`, `UnifiedMqttService`, `LanOnboardingService` | ON | ON | Core identity, pinned HTTPS/MQTTS, shadow, telemetry, `ping`. Stage B `CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING` (default `y`) can remove LAN first setup on a product provisioned another way. |
+| `FEAT_SERIAL_PROVISIONING` | `SerialProvisioningService` + `SerialConsoleTransport` (`RODAK_PROVISION_V1`) | ON (`usb_serial_jtag`) | ON (`UART0` / dual) | 4 KiB RX ring buffer and `8,192 B` task stack (PR #96). Supports `server_trust:1` and `binding_nonce` HMAC proof. Stage B `CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING` (default `y`) can remove the task and console commands. |
 | `FEAT_BOARD_RGB_LIGHT` | `LightService` (`ws2812` RMT) + correlated MQTT `light.patch` | ON (`GPIO43`) | ON (`HeadlessStatusLed`) | Headless status overlay clears once online so user `light.patch` controls the LED. |
 | `FEAT_BOARD_BUTTON` | Board Manager `button` (`DiscoverBoardButtons`) | ON (`IO10` + `ButtonBindingService`) | ON (`boot_button`) | Headless: single click triggers immediate sensor sample/publish. A 5 s hold triggers factory reset. |
 | `FEAT_SENSOR_TEMP_HUMIDITY` | `rodakos_modules/rodakos_iot_kit/` (`TempHumidityI2cSensor`, `SensorHubService`, `ActuatorHub`, `GpioRelayDriver`, Stage B `CONFIG_RODAKOS_IOT_DRIVER_*`) | Optional | ON | 4 KiB internal worker stack, auto-probe + hot-plug re-probe, pre-latched relay GPIO and pulse/cooldown guards. |
 | `FEAT_OTA_SD_RECOVERY` | SD-staged candidate + `ota_state` journal + immutable factory `recovery` -> `ota_0` (`rodakos_storage`) | ON | OFF | Requires SD card and 16 MiB partition layout (`partitions_16m.csv`). |
 | `FEAT_OTA_DIRECT_AB` | `RODAKOS_OTA_DIRECT_AB`: streaming HTTP(S) -> passive `ota_0`/`ota_1` + `ota_ab` NVS (`rodakos_cloud`) | OFF | ON | Pre-flash RSA-2048 check, pre-commit SHA-256 check, ESP-IDF bootloader rollback. |
-| `FEAT_BATTERY_ADC` | `BatteryMonitor` (voltage divider + charge detector ADC, Stage B `CONFIG_RODAKOS_BATTERY_ADC`) | ON | Optional (auto-omitted) | Supports curve-fitting (S3/C3) and line-fitting (ESP32). Omits telemetry when absent. |
-| `FEAT_UI_LVGL` | `rodakos_modules/rodakos_ui` + `rodakos_apps` + `rodakos_fonts` (Stage B `CONFIG_RODAKOS_UI_CJK_FONT`) | ON | OFF (ON for `hybrid-aiot`) | Headless skips all LVGL and font flash. Compact hybrid displays can disable the 1.2 MiB CJK font via Stage B. |
+| `FEAT_BATTERY_ADC` | `BatteryMonitor` (voltage divider + charge detector ADC, Stage B `CONFIG_RODAKOS_BATTERY_ADC`) | ON | Optional (auto-omitted) | Supports curve-fitting (S3/C3) and line-fitting (ESP32). Omits telemetry when absent. The Standard runtime injects it only for a validated `battery=true` claim (see below). |
+| `FEAT_UI_LVGL` | `rodakos_modules/rodakos_ui` + `rodakos_apps` + `rodakos_fonts` (Stage B `CONFIG_RODAKOS_UI_CJK_FONT`, `CONFIG_RODAKOS_UI_LUNAR_FONT`, `CONFIG_RODAKOS_UI_BOOT_LOGO_FONT`, `CONFIG_RODAKOS_APP_*`) | ON | OFF (ON for `hybrid-aiot`) | Headless skips all LVGL and font flash. Compact hybrid displays can disable the 1.2 MiB CJK font and the lunar and boot wordmark fonts via Stage B. Six default-`y` app leaves (Calendar, Clock, Messages, Smart, System Info, WoL) can remove those apps. Home and Settings always register. |
 | `FEAT_SD_STORAGE` | `rodakos_modules/rodakos_storage` (`FileService`, path leases, `WebFileSystemService`) | ON | OFF | Headless nodes operate without SD storage. |
 | `FEAT_USB_MSC` | `rodakos_modules/rodakos_usb_msc` (`usb_msc_mode.cc` TinyUSB gate) | ON | OFF | Requires native USB OTG and SD card. |
 | `FEAT_AUDIO_CODEC` | `rodakos_modules/rodakos_audio` (`ES8311`/`ES7210`, `AudioOutputService`, `AudioService`, MP3/WAV, `RecordingService`) | ON | OFF | Skips `esp_codec_dev` and Helix MP3 on headless nodes. |
@@ -99,6 +99,9 @@ These product-side rules apply:
   canonical order and checks every prerequisite (`apps`/`appearance`/`motion` -> `ui`,
   `usb_msc` -> `storage`, `voice` -> `audio`, `camera` -> `audio` + `jpeg_alloc`, and the `rtc`
   transport rules).
+- Root `CMakeLists.txt` also checks the module prerequisites and the chip limits before
+  `project()` (V2.2): `usb_msc` needs a chip with USB OTG, and `usb_msc`, `jpeg_alloc`, `audio`,
+  `voice`, `camera`, and `rtc` resolve only on `esp32s3`.
 - `capabilities` keys are `status_led`, `temp_humidity_sensor`, `board_buttons`, `compact_display`,
   `battery`, and `relay_actuator`. `status_led`, `temp_humidity_sensor`, and `relay_actuator` need
   `iot_kit`. `compact_display` needs `ui`. After `project()`, each claimed capability must also
@@ -112,8 +115,8 @@ These product-side rules apply:
 **Battery boundary (Gate 6 decision).** A declarative product may claim `battery=true` only if all
 of these conditions hold:
 
-1. Its profile is not `headless-aiot`. The Standard runtime injects no battery provider there, so
-   the claim could never reach the wire.
+1. Its profile is not `headless-aiot`. The shadow handler never falls back to `BatteryMonitor` on
+   a `headless-aiot` node, so the claim could never reach the wire.
 2. The product declares no `amend_dir`, and `RODAKOS_AMEND_HASH` and the generated
    `.rodakos_amend_hash` stamp are both `none`. A hash of the amendment directory cannot list
    every file that Board Manager's amend plan reads, so an amended recipe fails closed.
@@ -121,12 +124,18 @@ of these conditions hold:
    `adc_battery_voltage` (and `adc_battery_charge` when declared), and resolves
    `CONFIG_RODAKOS_BATTERY_ADC=y`. Generic ADC support alone is not proof.
 
-If any condition fails, configure stops with `FATAL_ERROR`. BigSmart is not a declarative product.
+If any condition fails, configure stops with `FATAL_ERROR`. When every condition holds, the root
+gate defines `RODAK_STANDARD_BATTERY_PROVIDER` privately on `main` (V2.2). Only then does the
+Standard runtime construct one `BatteryMonitor` and pass it to `UnifiedMqttService`. A recipe
+without the claim keeps a null provider and compiles no monitor object in the Standard runtime.
+The shadow handler borrows an injected provider or builds one fallback monitor, never both.
+BigSmart is not a declarative product.
 It keeps its injected `BatteryMonitor`, and its default recipe only requires the amendment records
 to agree. All three examples (`env_display_node`, `esp32s3_devkitc_psram_node` and
 `esp32_oled_button_node`) declare
-`battery=false`, so this rule does not affect them. Battery readings on hardware remain an open
-device gate.
+`battery=false`, so this rule does not affect them. Only host tests and synthetic gate inputs
+exercise the positive Standard path. Real battery ADC readings are unverified, and battery
+readings on hardware remain an open device gate.
 
 ### Cross-SoC & No-PSRAM Platform Helpers (`components/rodakos_core/phone_os/rodakos_platform.h`)
 
