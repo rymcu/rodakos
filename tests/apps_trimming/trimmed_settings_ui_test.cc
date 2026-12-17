@@ -7,6 +7,9 @@
 #include "apps/app_features.h"
 #include "apps/settings/settings_app.h"
 #include "fake_cloud.h"
+#if RODAKOS_HOME_HARDWARE_TEST_POPULATION
+#include "apps/home/home_hardware_test_population.h"
+#endif
 #include "phone_os/cloud_binding_coordinator.h"
 #include "phone_os/lan_onboarding_service.h"
 #include "phone_os/phone_app_context.h"
@@ -14,6 +17,7 @@
 #include "phone_os/phone_navigation.h"
 #include "phone_os/phone_services.h"
 #include "phone_os/time_service.h"
+#include "phone_ui/phone_fonts.h"
 #include "phone_ui/phone_ui.h"
 #include "rodakos_adapters/backlight_adapter.h"
 #include "rodakos_adapters/wifi_adapter.h"
@@ -35,6 +39,11 @@
 #if !defined(RODAK_TRIM_EXPECT_BASIC) && !defined(RODAK_TRIM_EXPECT_STORAGE_VOICE)
 #error "select the trimmed configuration under test"
 #endif
+#if !defined(RODAK_TRIM_EXPECT_SYSTEM_INFO)
+#error "RODAK_TRIM_EXPECT_SYSTEM_INFO must say whether this build has the System Info app"
+#endif
+static_assert(RODAKOS_SETTINGS_SYSTEM_INFO == RODAK_TRIM_EXPECT_SYSTEM_INFO);
+static_assert(RODAKOS_APP_SYSTEM_INFO == RODAK_TRIM_EXPECT_SYSTEM_INFO);
 #if defined(RODAK_TRIM_EXPECT_BASIC)
 static_assert(!RODAKOS_APP_HAS_STORAGE && !RODAKOS_APP_HAS_USB_MSC && !RODAKOS_APP_HAS_JPEG_ALLOC &&
               !RODAKOS_APP_HAS_AUDIO && !RODAKOS_APP_HAS_VOICE && !RODAKOS_APP_HAS_CAMERA &&
@@ -136,6 +145,10 @@ lv_obj_t* RowWithTitle(lv_obj_t* object, const std::string& title) {
         if (lv_obj_t* found = RowWithTitle(child, title)) return found;
     }
     return nullptr;
+}
+
+bool HasChevron(lv_obj_t* row) {
+    return Has(Labels(row), ICON_CHEVRON_RIGHT);
 }
 
 struct SettingsFixture {
@@ -259,3 +272,58 @@ RODAK_TEST("Trimmed Settings back path and theme rebuild keep the existing lifec
     Pump();
     RODAK_CHECK(Labels(f.app.main_body_) == before);
 }
+
+RODAK_TEST("The about row keeps the version and opens System Info only when that app is built") {
+    SettingsFixture f;
+    lv_obj_t* about = RowWithTitle(f.app.main_body_, "关于本机");
+    RODAK_CHECK(about != nullptr);
+    RODAK_CHECK(Has(Labels(about), "0.0.0-host"));
+    // 恢复出厂设置 shares the group and keeps its own entry either way.
+    lv_obj_t* reset = RowWithTitle(f.app.main_body_, "恢复出厂设置");
+    RODAK_CHECK(reset != nullptr);
+    RODAK_CHECK(lv_obj_has_flag(reset, LV_OBJ_FLAG_CLICKABLE));
+    RODAK_CHECK(HasChevron(reset));
+    RODAK_CHECK(lv_obj_get_parent(reset) == lv_obj_get_parent(about));
+    RODAK_CHECK_EQ(lv_obj_get_child_count(lv_obj_get_parent(about)), 2U);
+
+    lv_obj_scroll_to_view_recursive(about, LV_ANIM_OFF);
+    Pump();
+    lv_area_t area;
+    lv_obj_get_coords(about, &area);
+    const lv_point_t center{(area.x1 + area.x2) / 2, (area.y1 + area.y2) / 2};
+    // The press must reach the row itself, not whatever covers that point.
+    RODAK_CHECK(center.y >= 0 && center.y < lv_display_get_vertical_resolution(nullptr));
+    RODAK_CHECK(lv_obj_is_visible(about));
+    lv_test_mouse_click_at(center.x, center.y);
+    Pump();
+#if RODAK_TRIM_EXPECT_SYSTEM_INFO
+    RODAK_CHECK(lv_obj_has_flag(about, LV_OBJ_FLAG_CLICKABLE));
+    RODAK_CHECK(HasChevron(about));
+    RODAK_CHECK_EQ(f.navigation.launches.size(), 1U);
+    RODAK_CHECK_EQ(f.navigation.launches.back(), "system");
+    RODAK_CHECK_EQ(f.navigation.callers.back(), "settings");
+#else
+    // Nothing would open: no press state, no arrow and no launch of the absent app.
+    RODAK_CHECK_FALSE(lv_obj_has_flag(about, LV_OBJ_FLAG_CLICKABLE));
+    RODAK_CHECK_FALSE(HasChevron(about));
+    RODAK_CHECK_EQ(lv_obj_get_event_count(about), 0U);
+    RODAK_CHECK(f.navigation.launches.empty());
+#endif
+}
+
+#if RODAKOS_HOME_HARDWARE_TEST_POPULATION
+RODAK_TEST("The hardware-test population fills Home to 25 with an app this build links") {
+    PhoneAppRegistry registry;
+    RegisterSettingsApp(registry);
+    RegisterHomeHardwareTestPopulation(registry);
+    RODAK_CHECK_EQ(registry.ListHomeApps().size(), 25U);
+    const auto* filler = registry.FindById("home-hwtest-01");
+    RODAK_CHECK(filler != nullptr);
+    RODAK_CHECK(registry.FindById("home-hwtest-24") != nullptr);
+    RODAK_CHECK(registry.FindById("home-hwtest-25") == nullptr);
+    // Without Clock the filler opens Settings, which every build links.
+    auto app = filler->create();
+    RODAK_CHECK(app != nullptr);
+    RODAK_CHECK(dynamic_cast<SettingsApp*>(app.get()) != nullptr);
+}
+#endif

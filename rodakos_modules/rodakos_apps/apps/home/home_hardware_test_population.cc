@@ -1,6 +1,11 @@
 #include "apps/home/home_hardware_test_population.h"
 
+#include "apps/app_features.h"
+#if RODAKOS_APP_CLOCK
 #include "apps/clock/clock_app.h"
+#else
+#include "apps/settings/settings_app.h"
+#endif
 #include "phone_os/phone_app_registry.h"
 #include "phone_ui/phone_fonts.h"
 
@@ -13,6 +18,16 @@ namespace {
 constexpr const char* TAG = "HomeHwPopulation";
 constexpr size_t kTargetVisibleApps = 25;
 constexpr const char* kBuildMarker = "RODAKOS_HOME_HARDWARE_TEST_POPULATION_ACTIVE";
+
+// The filler tiles only populate Home pages; opening one shows a real app that this build always
+// links. Settings stands in when Clock is trimmed, so the test build never needs a disabled app.
+std::unique_ptr<PhoneApp> CreateFillerApp() {
+#if RODAKOS_APP_CLOCK
+    return std::make_unique<ClockApp>();
+#else
+    return std::make_unique<SettingsApp>();
+#endif
+}
 }
 
 void RegisterHomeHardwareTestPopulation(PhoneAppRegistry& registry) {
@@ -37,7 +52,7 @@ void RegisterHomeHardwareTestPopulation(PhoneAppRegistry& registry) {
             .capabilities = PhoneCapability::kNetwork,
             .show_on_home = true,
             .aliases = {},
-            .create = []() { return std::make_unique<ClockApp>(); },
+            .create = CreateFillerApp,
         });
     }
 

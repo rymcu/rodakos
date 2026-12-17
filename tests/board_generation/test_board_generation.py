@@ -710,6 +710,12 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
                 'CONFIG_RODAKOS_WAKE_AEC': 'y',
                 'CONFIG_RODAKOS_WAKE_AGC': 'y',
                 'CONFIG_RODAKOS_WAKE_CHIME': 'y',
+                'CONFIG_RODAKOS_APP_CALENDAR': 'y',
+                'CONFIG_RODAKOS_APP_CLOCK': 'y',
+                'CONFIG_RODAKOS_APP_MESSAGES': 'y',
+                'CONFIG_RODAKOS_APP_SMART': 'y',
+                'CONFIG_RODAKOS_APP_SYSTEM_INFO': 'y',
+                'CONFIG_RODAKOS_APP_WOL': 'y',
             },
         )
         self.assertIn(

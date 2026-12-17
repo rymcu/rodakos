@@ -34,7 +34,8 @@ foreach(_rodak_apps_pair IN LISTS _rodak_apps_feature_macros)
     endif()
 endforeach()
 
-# Always built: Home, Settings core pages, Clock, Calendar, System Info, Smart, WOL, Messages.
+# Home and the Settings core pages are always built. The six base apps below them are Stage B
+# leaves of Kconfig.projbuild and are trimmed from SRCS only after Kconfig has resolved them.
 set(_rodak_app_srcs
     "apps/built_in_apps.cc"
     "apps/calendar/calendar_app.cc"
@@ -63,6 +64,35 @@ set(_rodak_app_srcs
     "apps/wol/wol_device_codec.cc"
     "apps/wol/wol_device_store.cc"
 )
+
+# Stage B base-app leaves. The early-expansion pass runs before Kconfig has produced any value, so
+# it keeps every source and REQUIRES never depends on CONFIG. A configured pass without one of the
+# leaf symbols has not resolved this component's Kconfig; that must not read as "disabled".
+set(_rodak_apps_base_leaves
+    "CALENDAR:apps/calendar/calendar_app.cc"
+    "CLOCK:apps/clock/clock_app.cc"
+    "MESSAGES:apps/messages/messages_app.cc"
+    "SMART:apps/smart/smart_app.cc"
+    "SYSTEM_INFO:apps/system_info/system_info_app.cc"
+    "WOL:apps/wol/wol_app.cc|apps/wol/wol_device_codec.cc|apps/wol/wol_device_store.cc"
+)
+if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+    foreach(_rodak_apps_leaf IN LISTS _rodak_apps_base_leaves)
+        if(NOT _rodak_apps_leaf MATCHES "^([A-Z_]+):([^:;]+)$")
+            message(FATAL_ERROR "Malformed rodakos_apps base-app leaf '${_rodak_apps_leaf}'")
+        endif()
+        set(_rodak_apps_symbol "CONFIG_RODAKOS_APP_${CMAKE_MATCH_1}")
+        string(REPLACE "|" ";" _rodak_apps_leaf_srcs "${CMAKE_MATCH_2}")
+        if(NOT DEFINED ${_rodak_apps_symbol})
+            message(FATAL_ERROR
+                "rodakos_apps: ${_rodak_apps_symbol} is missing from the resolved sdkconfig")
+        endif()
+        if(NOT ${_rodak_apps_symbol})
+            list(REMOVE_ITEM _rodak_app_srcs ${_rodak_apps_leaf_srcs})
+        endif()
+    endforeach()
+endif()
+
 set(_rodak_apps_requires
     rodakos_core
     rodakos_cloud

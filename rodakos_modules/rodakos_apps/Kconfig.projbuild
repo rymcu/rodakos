@@ -1,0 +1,43 @@
+menu "RodakOS Built-in Apps"
+
+config RODAKOS_APP_CALENDAR
+    bool "Calendar app"
+    default y
+    help
+        Compiles and registers the Calendar app. Home and Settings are always built.
+
+config RODAKOS_APP_CLOCK
+    bool "Clock app"
+    default y
+    help
+        Compiles and registers the Clock app.
+
+config RODAKOS_APP_MESSAGES
+    bool "Messages app"
+    default y
+    help
+        Compiles and registers the Messages app and the Home inbox entry that opens it. The
+        cloud Inbox service stays built for other consumers.
+
+config RODAKOS_APP_SMART
+    bool "Smart app"
+    default y
+    help
+        Compiles and registers the Smart app. Without it the IO10 key has no default
+        double-click action; a saved custom binding is kept as it is.
+
+config RODAKOS_APP_SYSTEM_INFO
+    bool "System Info app"
+    default y
+    help
+        Compiles and registers the System Info app. Without it the Settings about row shows
+        the firmware version only and opens nothing.
+
+config RODAKOS_APP_WOL
+    bool "Wake-on-LAN app"
+    default y
+    help
+        Compiles and registers the Wake-on-LAN app with its device list codec and store. The
+        cloud Wake-on-LAN service stays built for other consumers.
+
+endmenu

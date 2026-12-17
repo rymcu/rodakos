@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[2]
 UI_DIR = ROOT / "rodakos_modules" / "rodakos_ui"
 RTC_DIR = ROOT / "rodakos_modules" / "rodakos_rtc"
 ENV_PRODUCT = ROOT / "products" / "env_display_node"
+# rodakos_apps' Stage B base-app leaves (Kconfig.projbuild), all default y.
+APP_LEAVES = ("CALENDAR", "CLOCK", "MESSAGES", "SMART", "SYSTEM_INFO", "WOL")
 
 FULL = ("storage", "usb_msc", "jpeg_alloc", "ui", "appearance", "motion", "audio", "voice",
         "camera", "rtc", "apps")
@@ -170,6 +172,11 @@ endif()
 if(LV_CUSTOM_MALLOC)
     set(CONFIG_LV_USE_CUSTOM_MALLOC y)
 endif()
+# Resolved Kconfig values, as NAME=value records; an empty value is a bool resolved off.
+foreach(_rodak_config IN LISTS CONFIGS)
+    string(REGEX MATCH "^([A-Z0-9_]+)=(.*)$" _rodak_match "${_rodak_config}")
+    set(${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+endforeach()
 file(WRITE "${REPORT}" "")
 function(idf_build_get_property out_var prop)
     if(prop STREQUAL "RODAKOS_FEATURES_CSV")
@@ -188,6 +195,10 @@ function(idf_component_register)
 endfunction()
 function(target_link_libraries target scope)
     file(APPEND "${REPORT}" "link|${target}|${scope}|${ARGN}\n")
+endfunction()
+function(target_compile_definitions target scope)
+    string(REPLACE ";" "," defs "${ARGN}")
+    file(APPEND "${REPORT}" "defines|${defs}\n")
 endfunction()
 set(COMPONENT_NAME "${NAME}")
 set(IDF_TARGET esp32s3)
@@ -296,18 +307,19 @@ class Harness:
         lines = self.report.read_text(encoding="utf-8").splitlines() if self.report.exists() else []
         return code, output, lines
 
-    def component(self, directory, name, features, early=True, custom_malloc=True):
+    def component(self, directory, name, features, early=True, custom_malloc=True, configs=None):
         definitions = {
             "REPORT": self.report.as_posix(), "COMPONENT": directory.as_posix(), "NAME": name,
             "FEATURES": ",".join(features), "EARLY": "1" if early else "0",
             "LV_CUSTOM_MALLOC": "1" if custom_malloc else "0",
+            "CONFIGS": ";".join(f"{key}={value}" for key, value in (configs or {}).items()),
         }
         code, output = self._cmake(definitions, self.component_runner)
-        record = {"srcs": set(), "requires": set(), "priv_requires": set(), "link": []}
+        record = {"srcs": set(), "requires": set(), "priv_requires": set(), "link": [], "defines": set()}
         if code == 0:
             for line in self.report.read_text(encoding="utf-8").splitlines():
                 kind, _, value = line.partition("|")
-                if kind in ("srcs", "requires", "priv_requires"):
+                if kind in ("srcs", "requires", "priv_requires", "defines"):
                     record[kind] = {item for item in value.split(",") if item}
                 elif kind == "link":
                     record["link"].append(value)
@@ -357,6 +369,9 @@ def resolved_sdkconfig(build_components, board, product_json=None):
     if "rodakos_voice" in build_components:
         for option in ("AEC", "AGC", "CHIME"):
             values[f"CONFIG_RODAKOS_WAKE_{option}"] = "y"
+    if "rodakos_apps" in build_components:
+        for app in APP_LEAVES:
+            values[f"CONFIG_RODAKOS_APP_{app}"] = "y"
     user = manifest.get("sdkconfig_defaults_user") if manifest else None
     path = Path(product_json).parent / Path(user).name if user else None
     if path is not None and path.is_file():
@@ -777,6 +792,70 @@ def run_rtc_component(harness, results):
         results.append({"case": "rtc-invalid-negative", "features": list(features)})
 
 
+APPS_DIR = ROOT / "rodakos_modules" / "rodakos_apps"
+APP_LEAF_SOURCES = {
+    "CALENDAR": {"apps/calendar/calendar_app.cc"},
+    "CLOCK": {"apps/clock/clock_app.cc"},
+    "MESSAGES": {"apps/messages/messages_app.cc"},
+    "SMART": {"apps/smart/smart_app.cc"},
+    "SYSTEM_INFO": {"apps/system_info/system_info_app.cc"},
+    "WOL": {"apps/wol/wol_app.cc", "apps/wol/wol_device_codec.cc", "apps/wol/wol_device_store.cc"},
+}
+APPS_BASE_REQUIRES = {"rodakos_core", "rodakos_cloud", "rodakos_ui"}
+
+
+def app_configs(off=(), missing=()):
+    return {f"CONFIG_RODAKOS_APP_{app}": ("" if app in off else "y")
+            for app in APP_LEAVES if app not in missing}
+
+
+def run_apps_component(harness, results):
+    """rodakos_apps trims its six Stage B base apps from SRCS only after Kconfig, never REQUIRES."""
+    leaf_sources = set().union(*APP_LEAF_SOURCES.values())
+    for features in (("ui", "apps"), FULL):
+        code, output, early = harness.component(APPS_DIR, "rodakos_apps", features, early=True)
+        check(code == 0, f"apps early {features}: {output}")
+        check(leaf_sources <= early["srcs"], f"apps early pass dropped {leaf_sources - early['srcs']}")
+        # Early expansion ignores CONFIG: even every leaf resolved off keeps the same graph.
+        code, output, early_off = harness.component(APPS_DIR, "rodakos_apps", features, early=True,
+                                                    configs=app_configs(off=APP_LEAVES))
+        check(code == 0 and early_off["srcs"] == early["srcs"] and early_off["requires"] == early["requires"]
+              and early_off["defines"] == early["defines"], f"apps early pass read CONFIG for {features}")
+        code, output, default = harness.component(APPS_DIR, "rodakos_apps", features, early=False,
+                                                  configs=app_configs())
+        check(code == 0, f"apps default {features}: {output}")
+        check(default["srcs"] == early["srcs"] and default["requires"] == early["requires"],
+              f"apps default {features} differs from early expansion")
+        for app, sources in APP_LEAF_SOURCES.items():
+            code, output, record = harness.component(APPS_DIR, "rodakos_apps", features, early=False,
+                                                     configs=app_configs(off=(app,)))
+            check(code == 0, f"apps {app} off {features}: {output}")
+            check(record["srcs"] == default["srcs"] - sources, f"apps {app} off sources: {record['srcs'] ^ default['srcs']}")
+            check(record["requires"] == default["requires"], f"apps {app} off changed REQUIRES")
+            check(record["defines"] == default["defines"], f"apps {app} off changed compile definitions")
+            results.append({"case": "apps-leaf-off", "features": list(features), "app": app})
+        code, output, none = harness.component(APPS_DIR, "rodakos_apps", features, early=False,
+                                               configs=app_configs(off=APP_LEAVES))
+        check(code == 0 and none["srcs"] == default["srcs"] - leaf_sources, f"apps all off {features}: {output}")
+        check("apps/built_in_apps.cc" in none["srcs"] and "apps/home/home_app.cc" in none["srcs"]
+              and "apps/settings/settings_app.cc" in none["srcs"], "apps all off lost Home or Settings")
+        check(none["requires"] == default["requires"], "apps all off changed REQUIRES")
+        check(none["defines"] == default["defines"], "apps all off changed compile definitions")
+        if features == ("ui", "apps"):
+            check(default["requires"] == APPS_BASE_REQUIRES, f"mid apps REQUIRES: {default['requires']}")
+        results.append({"case": "apps-all-off", "features": list(features)})
+        # A configured pass without a leaf has not resolved this Kconfig; it must not read as off.
+        for app in APP_LEAVES:
+            code, output, _ = harness.component(APPS_DIR, "rodakos_apps", features, early=False,
+                                                configs=app_configs(off=APP_LEAVES, missing=(app,)))
+            check(code != 0 and f"CONFIG_RODAKOS_APP_{app} is missing from the resolved sdkconfig" in flat(output),
+                  f"apps accepted a configured pass without CONFIG_RODAKOS_APP_{app}:\n{output}")
+            results.append({"case": "apps-leaf-missing-negative", "features": list(features), "app": app})
+    # Every listed leaf source exists, so an off case removes a real file rather than a stale name.
+    for source in sorted(leaf_sources):
+        check((APPS_DIR / source).is_file(), f"apps leaf source missing: {source}")
+
+
 IDF_EARLY_PROPERTIES = r'''
 set(IDF_PATH "@IDF_PATH@")
 set(IDF_TARGET "@TARGET@")
@@ -879,6 +958,13 @@ def run_idf_early_expansion(work, idf_path, results, ui_dir=UI_DIR, name="idf-ea
         check(found["PRIV_REQUIRES"] == private, f"ESP-IDF PRIV_REQUIRES {features}: {found['PRIV_REQUIRES']}")
         results.append({"case": "idf-early-expansion-ui", "features": list(features),
                         "requires": sorted(found["REQUIRES"]), "privRequires": sorted(found["PRIV_REQUIRES"])})
+    # rodakos_apps' Stage B app leaves exist only after Kconfig; ESP-IDF's own early expansion must
+    # still see the Stage A graph and nothing else.
+    runs[0] += 1
+    found = idf_early_requires(directory, idf_path, APPS_DIR, "rodakos_apps", "esp32s3", ("ui", "apps"), "apps")
+    check(set(found["REQUIRES"]) == APPS_BASE_REQUIRES and not found["PRIV_REQUIRES"],
+          f"ESP-IDF rodakos_apps early REQUIRES: {found}")
+    results.append({"case": "idf-early-expansion-apps", "requires": sorted(found["REQUIRES"])})
     return runs
 
 
@@ -1065,6 +1151,7 @@ def main():
         run_root_gate(harness, results)
         run_ui_component(harness, results)
         run_rtc_component(harness, results)
+        run_apps_component(harness, results)
         idf_runs = run_idf_early_expansion(work, args.idf_path, results)[0]
         idf_runs += run_psram_edges(work, args.idf_path, results)[0]
         invocations = harness.count + idf_runs + run_mutation_controls(work, args.idf_path, results)

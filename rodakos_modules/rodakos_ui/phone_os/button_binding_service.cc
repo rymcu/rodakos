@@ -15,6 +15,33 @@
 #include <esp_log.h>
 #include <esp_lvgl_port.h>
 
+// The IO10 double-click default opens Smart only when that app is built. This reads the Stage B
+// leaf alone, so rodakos_ui gains no header, REQUIRES or link edge to rodakos_apps. ESP-IDF omits a
+// disabled bool from sdkconfig.h (#undef), never 0; a standalone host build without ESP_PLATFORM
+// keeps the default unless it passes -DCONFIG_RODAKOS_APP_SMART=0.
+#if defined(ESP_PLATFORM)
+#include <sdkconfig.h>
+#define RODAKOS_BUTTON_KCONFIG_STRICT 1
+#elif defined(RODAKOS_APP_STRICT_SDKCONFIG) && RODAKOS_APP_STRICT_SDKCONFIG
+#if __has_include(<sdkconfig.h>)
+#include <sdkconfig.h>
+#endif
+#define RODAKOS_BUTTON_KCONFIG_STRICT 1
+#else
+#define RODAKOS_BUTTON_KCONFIG_STRICT 0
+#endif
+#if RODAKOS_BUTTON_KCONFIG_STRICT
+#if defined(CONFIG_RODAKOS_APP_SMART) && CONFIG_RODAKOS_APP_SMART
+#define RODAKOS_BUTTON_DEFAULT_SMART 1
+#else
+#define RODAKOS_BUTTON_DEFAULT_SMART 0
+#endif
+#elif !defined(CONFIG_RODAKOS_APP_SMART) || CONFIG_RODAKOS_APP_SMART
+#define RODAKOS_BUTTON_DEFAULT_SMART 1
+#else
+#define RODAKOS_BUTTON_DEFAULT_SMART 0
+#endif
+
 namespace rodakos {
 namespace {
 constexpr const char* TAG = "ButtonBinding";
@@ -652,7 +679,11 @@ ButtonAction ButtonBindingService::DefaultAction(std::string_view button_id,
             return ButtonAction{.type = ButtonActionType::kToggleControlCenter, .app_id = ""};
         }
         if (event == ButtonEvent::kDoubleClick) {
+#if RODAKOS_BUTTON_DEFAULT_SMART
             return ButtonAction{.type = ButtonActionType::kLaunchApp, .app_id = "smart"};
+#else
+            return ButtonAction{.type = ButtonActionType::kNone, .app_id = ""};
+#endif
         }
         if (event == ButtonEvent::kLongPressStart) {
             return ButtonAction{.type = ButtonActionType::kLock, .app_id = ""};

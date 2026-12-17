@@ -68,6 +68,9 @@ REQUIRED = {
 BIGSMART_FULL = ("storage", "usb_msc", "jpeg_alloc", "ui", "appearance", "motion", "audio", "voice",
                  "camera", "rtc", "apps")
 HEADLESS_BOARDS = ("rymcu_esp32_devkitc", "rymcu_esp32c3_devkitm_1", "rymcu_esp32s3_devkitc_1")
+# rodakos_apps' Stage B base-app leaves (Kconfig.projbuild), all default y.
+APP_LEAVES = tuple(f"CONFIG_RODAKOS_APP_{app}"
+                   for app in ("CALENDAR", "CLOCK", "MESSAGES", "SMART", "SYSTEM_INFO", "WOL"))
 BOARD_CHIPS = {json.loads(path.read_text(encoding="utf-8"))["board"]:
                json.loads(path.read_text(encoding="utf-8"))["chip"] for path in BOARDS.glob("*/*/board.json")}
 # BigSmart's board_peripherals.yaml battery ADC channels, as Board Manager metadata lists them.
@@ -151,6 +154,8 @@ def resolved_config(components, *, adc, **overrides):
     if "rodakos_voice" in components:
         values.update({"CONFIG_RODAKOS_WAKE_AEC": "y", "CONFIG_RODAKOS_WAKE_AGC": "y",
                        "CONFIG_RODAKOS_WAKE_CHIME": "y"})
+    if "rodakos_apps" in components:
+        values.update({symbol: "y" for symbol in APP_LEAVES})
     for name, value in overrides.items():
         if value is None:
             values.pop(name, None)
@@ -1131,6 +1136,44 @@ class PostProjectGateTests(unittest.TestCase):
                            config=resolved_config(full, adc=True, CONFIG_RODAKOS_WAKE_AEC="",
                                                   CONFIG_RODAKOS_WAKE_AGC="", CONFIG_RODAKOS_WAKE_CHIME=""))
 
+    def test_app_leaves_are_owned_and_required_by_apps(self):
+        full = components_for(BIGSMART_FULL)
+        mid = components_for(("ui", "apps"))
+        env_components = components_for(("iot_kit", "ui"))
+        for symbol in APP_LEAVES:
+            with self.subTest(symbol=symbol):
+                # A built rodakos_apps that did not resolve one leaf must not read it as disabled.
+                self.assert_rejected(f"component 'rodakos_apps' is built but '{symbol}' is not in the resolved "
+                                     "sdkconfig", board="rymcu_bigsmart", components=full,
+                                     config=resolved_config(full, adc=True, **{symbol: None}))
+                self.assert_rejected(f"component 'rodakos_apps' is built but '{symbol}' is not in the resolved "
+                                     "sdkconfig", board="rymcu_bigsmart", features=("ui", "apps"), components=mid,
+                                     config=resolved_config(mid, adc=True, **{symbol: None}))
+                # An orphan leaf is stale whether it resolved on or off.
+                for value in ("y", ""):
+                    self.assert_rejected(f"'{symbol}' is resolved but its component 'rodakos_apps' is not in "
+                                         "BUILD_COMPONENTS", product=self.env_json, components=env_components,
+                                         config=resolved_config(env_components, adc=False,
+                                                                CONFIG_RODAKOS_UI_CJK_FONT="", **{symbol: value}))
+                # Each leaf resolved off alone is a deliberate trim, on the full and the mid recipe.
+                self.assert_passes(board="rymcu_bigsmart", components=full,
+                                   config=resolved_config(full, adc=True, **{symbol: ""}))
+                self.assert_passes(board="rymcu_bigsmart", features=("ui", "apps"), components=mid,
+                                   config=resolved_config(mid, adc=True, **{symbol: ""}))
+        all_off = {symbol: "" for symbol in APP_LEAVES}
+        self.assert_passes(board="rymcu_bigsmart", components=full,
+                           config=resolved_config(full, adc=True, **all_off))
+        self.assert_passes(board="rymcu_bigsmart", features=("ui", "apps"), components=mid,
+                           config=resolved_config(mid, adc=True, **all_off))
+        # A missing leaf still fails when every other leaf resolved off.
+        self.assert_rejected("component 'rodakos_apps' is built but 'CONFIG_RODAKOS_APP_WOL' is not in the resolved "
+                             "sdkconfig", board="rymcu_bigsmart", features=("ui", "apps"), components=mid,
+                             config=resolved_config(mid, adc=True, **{**all_off, "CONFIG_RODAKOS_APP_WOL": None}))
+        # A similarly named symbol outside the six still has no owner.
+        self.assert_rejected("Resolved 'CONFIG_RODAKOS_APPS_FUTURE' has no Stage B Kconfig owner rule",
+                             board="rymcu_bigsmart", components=full,
+                             config=resolved_config(full, adc=True, CONFIG_RODAKOS_APPS_FUTURE="y"))
+
     def test_battery_leaf_follows_board_manager_adc(self):
         components = components_for(BIGSMART_FULL)
         self.assert_rejected("Board Manager ADC is on but CONFIG_RODAKOS_BATTERY_ADC is not in the resolved",
@@ -1231,6 +1274,22 @@ class MutationControls(unittest.TestCase):
             code, output = harness.run(board="rymcu_esp32s3_devkitc_1", components=components,
                                        config=resolved_config(components, adc=False,
                                                               CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING=None))
+            self.assertEqual(code, 0, output)
+
+    def test_app_symbols_need_their_owner_rule(self):
+        rule = ('    "CONFIG_RODAKOS_APP_:rodakos_apps:' + "|".join(APP_LEAVES) + '"\n')
+        mid = components_for(("ui", "apps"))
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-app-owner-") as work:
+            harness = self.mutated_harness(work, rule, "")
+            code, output = harness.run(board="rymcu_bigsmart", features=("ui", "apps"), components=mid,
+                                       config=resolved_config(mid, adc=True))
+            self.assertNotEqual(code, 0, output)
+            self.assertIn("Resolved 'CONFIG_RODAKOS_APP_CALENDAR' has no Stage B Kconfig owner rule", flat(output))
+        # Without the required-symbol list, an apps build missing a leaf would read as disabled.
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-app-required-") as work:
+            harness = self.mutated_harness(work, rule, '    "CONFIG_RODAKOS_APP_:rodakos_apps:"\n')
+            code, output = harness.run(board="rymcu_bigsmart", features=("ui", "apps"), components=mid,
+                                       config=resolved_config(mid, adc=True, CONFIG_RODAKOS_APP_SMART=None))
             self.assertEqual(code, 0, output)
 
     def provider_definitions(self, harness, **kwargs):
