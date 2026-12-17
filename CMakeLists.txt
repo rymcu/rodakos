@@ -775,15 +775,16 @@ foreach(_cap IN LISTS rodak_capability_keys)
         message(FATAL_ERROR "Product capability '${_cap}' has no post-project rule")
     endif()
 endforeach()
-# The Standard runtime injects no battery provider, and the shadow handler never falls back to
-# BatteryMonitor on a headless-aiot node, so the claim would never reach the wire.
+# The Standard runtime gets its battery provider only from the check below, and the shadow
+# handler never falls back to BatteryMonitor on a headless-aiot node, so the claim would never
+# reach the wire.
 if("battery" IN_LIST rodak_claimed_capabilities AND NOT rodak_selected_product_json STREQUAL ""
         AND rodak_claim_profile STREQUAL "headless-aiot")
     message(FATAL_ERROR
         "Post-project violation on ${rodak_gate_subject}: capability 'battery' has no provider "
         "on profile 'headless-aiot'")
 endif()
-# Without an injected provider, BatteryMonitor reads the oneshot ADC peripheral named
+# Injected or as the shadow handler's fallback, BatteryMonitor reads the oneshot ADC peripheral named
 # adc_battery_voltage (and adc_battery_charge when declared), so generic ADC support proves
 # nothing. The metadata Board Manager generated for the resolved gen_bmgr_codes, after
 # amendments, must describe this board and declare that peripheral.
@@ -896,6 +897,13 @@ if("battery" IN_LIST rodak_claimed_capabilities)
             endif()
         endforeach()
     endforeach()
+    # Every battery check above has passed. Only a declarative product's Standard runtime builds
+    # its BatteryMonitor; BigSmart's main.cc injects its own, and an unclaimed recipe keeps no
+    # monitor object, guard or ADC read even when Board Manager ADC and the leaf resolve on.
+    if(NOT rodak_selected_product_json STREQUAL "")
+        idf_component_get_property(_rodak_main_lib main COMPONENT_LIB)
+        target_compile_definitions(${_rodak_main_lib} PRIVATE RODAK_STANDARD_BATTERY_PROVIDER=1)
+    endif()
 endif()
 
 if("espressif__esp-dsp" IN_LIST rodak_build_components)

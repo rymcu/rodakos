@@ -144,6 +144,112 @@ set_tests_properties(mqtt_cloud_battery_leaf_guessed_zero_negative PROPERTIES
     FAIL_REGULAR_EXPRESSION "AddressSanitizer;LeakSanitizer;ThreadSanitizer;runtime error:;\\[FAIL\\] (An|A) ")
 set_tests_properties(mqtt_cloud_battery_leaf_on mqtt_cloud_battery_leaf_off
     mqtt_cloud_battery_leaf_guessed_zero_negative PROPERTIES TIMEOUT 30)
+
+# Standard runtime battery wiring: the production StepInitUnifiedMqtt and its provider prelude,
+# cut from main/standard_product_runtime.cc, run once per process (its statics are boot-lifetime)
+# against a recorder that keeps the provider argument and feeds the real shadow handler. Every
+# variant resolves the leaf on with the BigSmart ADCs declared, so the handler's own fallback
+# would report a battery: only the recorded argument proves the injection.
+rodak_resolve_source(_standard_runtime_cc "main/standard_product_runtime.cc")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_standard_runtime_cc}")
+file(READ "${_standard_runtime_cc}" _standard_runtime_text)
+string(REPLACE "\r\n" "\n" _standard_runtime_text "${_standard_runtime_text}")
+set(_standard_prelude_begin "#if defined(RODAK_STANDARD_BATTERY_PROVIDER)")
+set(_standard_prelude_end "#define RODAK_STANDARD_HAS_BATTERY_PROVIDER 0\n#endif\n")
+set(_standard_step_begin "bool StepInitUnifiedMqtt(StandardCtx& ctx) {\n")
+string(FIND "${_standard_runtime_text}" "${_standard_prelude_begin}" _prelude_at)
+string(FIND "${_standard_runtime_text}" "${_standard_prelude_end}" _prelude_end_at)
+string(FIND "${_standard_runtime_text}" "${_standard_step_begin}" _step_at)
+if(_prelude_at LESS 0 OR _prelude_end_at LESS _prelude_at OR _step_at LESS 0)
+    message(FATAL_ERROR "Standard runtime battery prelude or StepInitUnifiedMqtt drifted; update the wiring test")
+endif()
+string(LENGTH "${_standard_prelude_end}" _prelude_end_len)
+math(EXPR _prelude_len "${_prelude_end_at} + ${_prelude_end_len} - ${_prelude_at}")
+string(SUBSTRING "${_standard_runtime_text}" ${_prelude_at} ${_prelude_len} _standard_prelude)
+string(SUBSTRING "${_standard_runtime_text}" ${_step_at} -1 _standard_step_tail)
+string(FIND "${_standard_step_tail}" "\n}\n" _step_end_at)
+if(_step_end_at LESS 0)
+    message(FATAL_ERROR "StepInitUnifiedMqtt has no closing brace; update the wiring test")
+endif()
+math(EXPR _step_len "${_step_end_at} + 3")
+string(SUBSTRING "${_standard_step_tail}" 0 ${_step_len} _standard_step)
+# Mutation anchors: each must occur exactly once in the production text.
+set(_standard_injected_arg "nullptr, battery_provider, state.light);")
+set(_standard_enable_call "unified_mqtt.SetBatteryEnabled(battery_provider != nullptr);")
+foreach(_anchor_text IN ITEMS "${_standard_injected_arg}" "${_standard_enable_call}")
+    string(FIND "${_standard_step}" "${_anchor_text}" _anchor_first)
+    string(FIND "${_standard_step}" "${_anchor_text}" _anchor_last REVERSE)
+    if(_anchor_first LESS 0 OR NOT _anchor_first EQUAL _anchor_last)
+        message(FATAL_ERROR "Standard battery wiring anchor '${_anchor_text}' drifted; update the negative controls")
+    endif()
+endforeach()
+string(FIND "${_standard_prelude}" "${_standard_prelude_begin} && RODAK_STANDARD_BATTERY_PROVIDER\n" _guard_at)
+if(_guard_at LESS 0)
+    message(FATAL_ERROR "Standard battery provider guard drifted; update the negative controls")
+endif()
+set(_standard_wiring "${_battery_generated}/standard_wiring")
+function(rodak_write_standard_step name prelude step)
+    file(WRITE "${_standard_wiring}/${name}/standard_battery_step.inc"
+        "// Generated from main/standard_product_runtime.cc (${name}).\n${prelude}\n"
+        "namespace rodak {\nnamespace {\n${step}}  // namespace\n}  // namespace rodak\n")
+endfunction()
+rodak_write_standard_step(production "${_standard_prelude}" "${_standard_step}")
+string(REPLACE "${_standard_injected_arg}" "nullptr, nullptr, state.light);" _null_injection_step
+    "${_standard_step}")
+rodak_write_standard_step(null_injection "${_standard_prelude}" "${_null_injection_step}")
+string(REPLACE "${_standard_enable_call}"
+    "unified_mqtt.SetBatteryEnabled(ctx.spec != nullptr ? ctx.spec->capabilities.battery : false);"
+    _spec_enabled_step "${_standard_step}")
+rodak_write_standard_step(spec_enabled "${_standard_prelude}" "${_spec_enabled_step}")
+string(REPLACE "${_standard_prelude_begin} && RODAK_STANDARD_BATTERY_PROVIDER\n" "#if 1\n"
+    _unguarded_prelude "${_standard_prelude}")
+rodak_write_standard_step(unguarded "${_unguarded_prelude}" "${_standard_step}")
+# provider: value of RODAK_STANDARD_BATTERY_PROVIDER, or "" to leave it undefined as the root gate
+# does for every recipe without a validated claim. spec: 0 null, 1 battery=false, 2 battery=true.
+function(rodak_add_standard_wiring_test name step provider spec expect_injected)
+    add_executable(standard_battery_${name}_tests
+        battery_leaf_test.cc "${APP_MODEL}/test_main.cc" "${MQTT}/diagnostics_support.cc"
+        ../light_service/host_driver.cc "${RODAK_THIRD_PARTY_CJSON_SOURCE}"
+        "${_battery_monitor_cc}" "${_battery_level_model_cc}" ${_battery_shadow_sources})
+    target_include_directories(standard_battery_${name}_tests BEFORE PRIVATE
+        "${_standard_wiring}/${step}" "${_battery_generated}/on" battery_fakes
+        "${_battery_generated}/fakes" "${MQTT}/fakes" ../light_service/fakes ../light_service "${MQTT}"
+        "${APP_MODEL}/fakes" "${APP_MODEL}" "${RODAK_THIRD_PARTY_CJSON_DIR}" ${_rodak_inc_MAIN})
+    target_compile_features(standard_battery_${name}_tests PRIVATE cxx_std_20)
+    target_compile_definitions(standard_battery_${name}_tests PRIVATE RODAK_TEST_BATTERY_LEAF_ON=1
+        RODAK_TEST_STANDARD_WIRING=1 RODAK_TEST_WIRING_SPEC=${spec}
+        RODAK_TEST_WIRING_EXPECT_INJECTED=${expect_injected})
+    if(NOT provider STREQUAL "")
+        target_compile_definitions(standard_battery_${name}_tests PRIVATE
+            RODAK_STANDARD_BATTERY_PROVIDER=${provider})
+    endif()
+    target_compile_options(standard_battery_${name}_tests PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(standard_battery_${name}_tests PRIVATE Threads::Threads)
+    add_test(NAME mqtt_cloud_standard_battery_${name} COMMAND standard_battery_${name}_tests)
+    set_tests_properties(mqtt_cloud_standard_battery_${name} PROPERTIES TIMEOUT 30)
+endfunction()
+rodak_add_standard_wiring_test(claimed production 1 2 1)
+rodak_add_standard_wiring_test(claimed_spec_off production 1 1 0)
+rodak_add_standard_wiring_test(claimed_null_spec production 1 0 0)
+# An unclaimed recipe with Board Manager ADC and the leaf on, whose spec still says battery.
+rodak_add_standard_wiring_test(unclaimed_adc_on production "" 2 0)
+rodak_add_standard_wiring_test(provider_zero production 0 2 0)
+# Each mutant must compile and fail on the assertion that names its defect; a crash or a sanitizer
+# report does not count as detection. The null-injection mutant must also keep its telemetry case
+# passing: the shadow handler's fallback hides it on the wire, and only the recorded argument shows it.
+set(_standard_wiring_fail_regex "AddressSanitizer;LeakSanitizer;ThreadSanitizer;runtime error:")
+rodak_add_standard_wiring_test(null_injection_negative null_injection 1 2 1)
+set_tests_properties(mqtt_cloud_standard_battery_null_injection_negative PROPERTIES
+    PASS_REGULAR_EXPRESSION "\\[FAIL\\] Standard runtime injects[^\n]*check failed: wiring\\.provider != nullptr"
+    FAIL_REGULAR_EXPRESSION "${_standard_wiring_fail_regex};\\[FAIL\\] Standard runtime telemetry")
+rodak_add_standard_wiring_test(spec_enabled_negative spec_enabled "" 2 0)
+set_tests_properties(mqtt_cloud_standard_battery_spec_enabled_negative PROPERTIES
+    PASS_REGULAR_EXPRESSION "\\[FAIL\\] Standard runtime telemetry[^\n]*check failed: !\\(fields\\.has_battery\\)"
+    FAIL_REGULAR_EXPRESSION "${_standard_wiring_fail_regex}")
+rodak_add_standard_wiring_test(unguarded_negative unguarded "" 2 0)
+set_tests_properties(mqtt_cloud_standard_battery_unguarded_negative PROPERTIES
+    PASS_REGULAR_EXPRESSION "\\[FAIL\\] Standard runtime injects[^\n]*check failed: wiring\\.provider == nullptr"
+    FAIL_REGULAR_EXPRESSION "${_standard_wiring_fail_regex}")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/production-sources.json"
     "{\n  \"mode\": \"complete-mqtt-and-cloud-translation-units\"")
 foreach(source IN ITEMS "${RODAK_MQTT_SOURCE_ROOT}/phone_os/unified_mqtt_service.cc"
@@ -189,6 +295,9 @@ if(selected_cloud STREQUAL production_cloud AND selected_mqtt STREQUAL productio
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_post_project_gate.py"
         --cmake "${CMAKE_COMMAND}")
     set_tests_properties(mqtt_cloud_post_project_gate PROPERTIES TIMEOUT 120)
+    add_test(NAME mqtt_cloud_standard_battery_wiring
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_standard_battery_wiring.py")
+    set_tests_properties(mqtt_cloud_standard_battery_wiring PROPERTIES TIMEOUT 120)
     add_test(NAME mqtt_cloud_fence_negative_controls
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_negative.py"
         --output "${CMAKE_CURRENT_BINARY_DIR}/negative-controls"

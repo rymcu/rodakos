@@ -34,6 +34,15 @@
 #define RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING 0
 #endif
 
+// The root post-project gate defines this privately on main only for a declarative battery claim
+// that passed its ADC, profile, amendment and Board Manager metadata checks.
+#if defined(RODAK_STANDARD_BATTERY_PROVIDER) && RODAK_STANDARD_BATTERY_PROVIDER
+#define RODAK_STANDARD_HAS_BATTERY_PROVIDER 1
+#include "phone_os/battery_monitor.h"
+#else
+#define RODAK_STANDARD_HAS_BATTERY_PROVIDER 0
+#endif
+
 #if __has_include("iot_kit/headless_status_led.h")
 #define RODAKOS_STANDARD_HAS_IOT_KIT 1
 #include "iot_kit/actuator_hub.h"
@@ -553,9 +562,21 @@ bool StepInitUnifiedMqtt(StandardCtx& ctx) {
     if (state.cloud_config == nullptr || state.ota_update == nullptr) {
         return false;
     }
+#if RODAK_STANDARD_HAS_BATTERY_PROVIDER
+    rodakos::BatteryStateProvider* battery_provider = nullptr;
+    if (ctx.spec != nullptr && ctx.spec->capabilities.battery) {
+        // Constructed before the service that borrows it, so it is destroyed after it.
+        static rodakos::BatteryMonitor battery_monitor;
+        battery_provider = &battery_monitor;
+    }
+#else
+    // Without a validated claim, a spec that still says battery must not reach the shadow
+    // handler's own ADC fallback.
+    rodakos::BatteryStateProvider* const battery_provider = nullptr;
+#endif
     RODAK_EXT_BSS static rodakos::UnifiedMqttService unified_mqtt(
-        *state.cloud_config, *state.ota_update, nullptr, nullptr, state.light);
-    unified_mqtt.SetBatteryEnabled(ctx.spec != nullptr ? ctx.spec->capabilities.battery : false);
+        *state.cloud_config, *state.ota_update, nullptr, battery_provider, state.light);
+    unified_mqtt.SetBatteryEnabled(battery_provider != nullptr);
 #if RODAKOS_STANDARD_HAS_IOT_KIT
     if (state.sensor_mqtt_provider != nullptr) {
         unified_mqtt.SetSensorProvider(state.sensor_mqtt_provider);

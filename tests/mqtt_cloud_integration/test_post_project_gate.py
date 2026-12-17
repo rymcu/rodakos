@@ -97,7 +97,9 @@ function(idf_component_get_property out_var comp prop)
         set(${out_var} "${comp}_${prop}" PARENT_SCOPE)
     endif()
 endfunction()
-function(target_compile_definitions)
+function(target_compile_definitions target)
+    string(JOIN "|" _definitions ${ARGN})
+    message(STATUS "RODAK_FAKE_DEFINE ${target}|${_definitions}")
 endfunction()
 function(target_compile_options)
 endfunction()
@@ -107,6 +109,19 @@ OVERLAY_STUBS = {
     "cjson_patch.cmake": "function(rodak_apply_cjson_patch)\nendfunction()\n",
 }
 PASS_MARKER = "RODAK_POST_PROJECT_GATE_PASSED"
+DEFINE_MARKER = "RODAK_FAKE_DEFINE "
+# The private compile condition the Standard runtime injects its BatteryMonitor under.
+STANDARD_PROVIDER = "main_COMPONENT_LIB|PRIVATE|RODAK_STANDARD_BATTERY_PROVIDER=1"
+
+
+def main_definitions(output):
+    """Every compile definition the gate placed on main's component library, as target|scope|items."""
+    found = []
+    for line in output.splitlines():
+        at = line.find(DEFINE_MARKER)
+        if at >= 0 and line[at + len(DEFINE_MARKER):].startswith("main_"):
+            found.append(line[at + len(DEFINE_MARKER):].strip())
+    return found
 
 
 def components_for(features, *, drop=(), add=()):
@@ -796,6 +811,90 @@ class PostProjectGateTests(unittest.TestCase):
                              components=full, config=resolved_config(full, adc=True), amend_stamp="abc123",
                              amend_hash="none")
 
+    # ---- battery: the Standard runtime provider follows only a validated claim ---------------
+
+    def definitions_after_pass(self, harness=None, **kwargs):
+        code, output = (harness or self.harness).run(**kwargs)
+        self.assertEqual(code, 0, output)
+        self.assertIn(PASS_MARKER, output)
+        return main_definitions(output)
+
+    def test_validated_battery_claim_defines_the_standard_provider_on_main_only(self):
+        components = components_for(("iot_kit", "ui"))
+        config = resolved_config(components, adc=True)
+        path, _ = self.harness.product("standard-provider", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
+        for name, metadata in (("voltage and charge", metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS)),
+                               ("voltage only", metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS[1:]))):
+            with self.subTest(metadata=name):
+                self.assertEqual(self.definitions_after_pass(product=path, components=components, config=config,
+                                                             metadata=metadata), [STANDARD_PROVIDER])
+
+    def test_recipes_without_a_validated_claim_define_no_standard_provider(self):
+        env_components = components_for(("iot_kit", "ui"))
+        psram_components = components_for(("iot_kit",))
+        adc_on = resolved_config(env_components, adc=True)
+        self.assertEqual(adc_on["CONFIG_RODAKOS_BATTERY_ADC"], "y")
+        unclaimed, _ = self.harness.product("adc-on-unclaimed", board="rymcu_bigsmart", capabilities={
+            **self.BATTERY_CAPS, "battery": False})
+        default_off, _ = self.harness.product("adc-on-default", board="rymcu_bigsmart")
+        full = components_for(BIGSMART_FULL)
+        cases = {
+            "env_display_node": dict(product=self.env_json, components=env_components,
+                                     config=resolved_config(env_components, adc=False, CONFIG_RODAKOS_UI_CJK_FONT="")),
+            "esp32s3_devkitc_psram_node": dict(product=self.psram_json, components=psram_components,
+                                               config=resolved_config(psram_components, adc=False)),
+            # Board Manager ADC and the leaf resolve on and the battery peripherals exist, yet
+            # nothing claims battery: generic ADC is not a claim.
+            "explicit battery=false with ADC and leaf on": dict(
+                product=unclaimed, components=env_components, config=adc_on,
+                metadata=metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS)),
+            "default battery with ADC and leaf on": dict(
+                product=default_off, components=env_components, config=adc_on,
+                metadata=metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS)),
+            # BigSmart claims battery without a manifest; main.cc injects its own monitor.
+            "BigSmart board recipe": dict(board="rymcu_bigsmart", components=full,
+                                          config=resolved_config(full, adc=True)),
+        }
+        for board in HEADLESS_BOARDS:
+            cases[board] = dict(board=board, components=psram_components,
+                                config=resolved_config(psram_components, adc=False))
+        for name, kwargs in cases.items():
+            with self.subTest(recipe=name):
+                self.assertEqual(self.definitions_after_pass(**kwargs), [])
+
+    def test_rejected_battery_claims_define_no_standard_provider(self):
+        components = components_for(("iot_kit", "ui"))
+        config = resolved_config(components, adc=True)
+        metadata = metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS)
+        claimed, _ = self.harness.product("rejected-claim", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
+        amended, _ = self.harness.product("rejected-amend", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS,
+                                          amend_dir="products/env_display_node/amend")
+        headless, _ = self.harness.product("rejected-headless", base=PSRAM_PRODUCT, board="rymcu_bigsmart",
+                                           capabilities={"battery": True})
+        kit = components_for(("iot_kit",))
+        cases = {
+            "leaf off": dict(product=claimed, components=components, metadata=metadata,
+                             config=resolved_config(components, adc=True, CONFIG_RODAKOS_BATTERY_ADC="")),
+            "generic ADC only": dict(product=claimed, components=components, config=config,
+                                     metadata=metadata_text("rymcu_esp32s3_devkitc_1", GENERIC_ADC)),
+            "missing metadata": dict(product=claimed, components=components, config=config, metadata=None),
+            "wrong board identity": dict(product=claimed, components=components, config=config,
+                                         metadata=metadata_text("rymcu_esp32s3_devkitc_1", BATTERY_PERIPHERALS)),
+            "continuous voltage ADC": dict(product=claimed, components=components, config=config,
+                                           metadata=metadata_text("rymcu_bigsmart",
+                                                                  (("adc_battery_voltage", "adc", "continuous"),))),
+            "amendment": dict(product=amended, components=components, config=config, metadata=metadata),
+            "amend hash": dict(product=claimed, components=components, config=config, metadata=metadata,
+                               amend_hash="abc123"),
+            "headless profile": dict(product=headless, components=kit, config=resolved_config(kit, adc=True)),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(case=name):
+                code, output = self.harness.run(**kwargs)
+                self.assertNotEqual(code, 0, output)
+                self.assertNotIn(PASS_MARKER, output)
+                self.assertEqual(main_definitions(output), [])
+
     def test_amended_products_without_battery_keep_their_amendment(self):
         """Env's normal amendment stays valid: the support limit applies to a battery claim only."""
         env_components = components_for(("iot_kit", "ui"))
@@ -1133,6 +1232,44 @@ class MutationControls(unittest.TestCase):
                                        config=resolved_config(components, adc=False,
                                                               CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING=None))
             self.assertEqual(code, 0, output)
+
+    def provider_definitions(self, harness, **kwargs):
+        code, output = harness.run(**kwargs)
+        self.assertEqual(code, 0, output)
+        self.assertIn(PASS_MARKER, output)
+        return main_definitions(output)
+
+    def test_standard_provider_checks_catch_a_misplaced_definition(self):
+        """Mutated gates that define the provider for the board recipe, or before the checks, are
+        caught by the absence assertions above."""
+        anchor = '    if(NOT rodak_selected_product_json STREQUAL "")\n        idf_component_get_property(_rodak_main_lib'
+        early = 'if("battery" IN_LIST rodak_claimed_capabilities)\n    if(NOT "gen_bmgr_codes"'
+        full = components_for(BIGSMART_FULL)
+        env_components = components_for(("iot_kit", "ui"))
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-provider-") as work:
+            harness = self.mutated_harness(work, anchor, anchor.replace(
+                'if(NOT rodak_selected_product_json STREQUAL "")', "if(TRUE)"))
+            self.assertEqual(self.provider_definitions(harness, board="rymcu_bigsmart", components=full,
+                                                       config=resolved_config(full, adc=True)),
+                             [STANDARD_PROVIDER])
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-provider-early-") as work:
+            harness = self.mutated_harness(work, early, early.replace(
+                'if("battery" IN_LIST rodak_claimed_capabilities)\n',
+                'idf_component_get_property(_rodak_main_lib main COMPONENT_LIB)\n'
+                'target_compile_definitions(${_rodak_main_lib} PRIVATE RODAK_STANDARD_BATTERY_PROVIDER=1)\n'
+                'if("battery" IN_LIST rodak_claimed_capabilities)\n', 1))
+            path, _ = harness.product("early-provider", board="rymcu_bigsmart", capabilities={
+                **PostProjectGateTests.BATTERY_CAPS, "battery": False})
+            self.assertEqual(self.provider_definitions(harness, product=path, components=env_components,
+                                                       config=resolved_config(env_components, adc=True)),
+                             [STANDARD_PROVIDER])
+            # A claim the battery block then rejects still leaves the early definition behind.
+            claimed, _ = harness.product("early-provider-no-metadata", board="rymcu_bigsmart",
+                                         capabilities=PostProjectGateTests.BATTERY_CAPS)
+            code, output = harness.run(product=claimed, components=env_components,
+                                       config=resolved_config(env_components, adc=True), metadata=None)
+            self.assertNotEqual(code, 0, output)
+            self.assertEqual(main_definitions(output), [STANDARD_PROVIDER])
 
     def mutated_harness(self, work, before, after, *more):
         text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")

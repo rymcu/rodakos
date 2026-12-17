@@ -250,3 +250,146 @@ RODAK_TEST("Leaf off: BatteryMonitor reads no ADC and the payload omits battery 
     RODAK_CHECK_EQ(battery_fake::Reads(), 0);
 }
 #endif
+
+#if defined(RODAK_TEST_STANDARD_WIRING)
+// The Standard runtime's StepInitUnifiedMqtt and its provider prelude, cut verbatim from
+// main/standard_product_runtime.cc by CMakeLists.txt (or one of its mutants). The step constructs
+// rodakos::UnifiedMqttService; here that name is a recorder that keeps the constructor's provider
+// argument and forwards it, as the service does, to a real MqttShadowEffectsHandler. The ADC leaf
+// is on and the BigSmart ADCs are declared, so the handler's own BatteryMonitor fallback would
+// report a battery too: telemetry alone cannot tell an injected provider from a null one.
+#include "phone_os/rodakos_platform.h"
+#include "phone_os/standard_product_runner.h"
+
+#if !defined(RODAK_TEST_BATTERY_LEAF_ON)
+#error "The Standard wiring harness needs the battery leaf on"
+#endif
+
+namespace rodakos {
+struct StandardWiringCloud {};
+
+class RecordingUnifiedMqttService {
+public:
+    RecordingUnifiedMqttService(StandardWiringCloud&, OtaUpdateService&,
+                                MqttVolumeOutputBinding audio_output,
+                                BatteryStateProvider* battery_provider, LightService* light_service)
+        : shadow_effects(audio_output, battery_provider, light_service),
+          provider(battery_provider) {
+        ++constructions;
+    }
+    void SetBatteryEnabled(bool enabled) {
+        ++battery_enable_calls;
+        shadow_effects.SetBatteryEnabled(enabled);
+    }
+
+    MqttShadowEffectsHandler shadow_effects;
+    BatteryStateProvider* const provider;
+    int battery_enable_calls = 0;
+    static inline int constructions = 0;
+};
+}  // namespace rodakos
+
+namespace rodak {
+namespace {
+struct StandardRuntimeState {
+    rodakos::StandardWiringCloud* cloud_config = nullptr;
+    rodakos::OtaUpdateService* ota_update = nullptr;
+    rodakos::LightService* light = nullptr;
+    rodakos::RecordingUnifiedMqttService* unified_mqtt = nullptr;
+};
+}  // namespace
+}  // namespace rodak
+
+#define RODAKOS_STANDARD_HAS_IOT_KIT 0
+#define UnifiedMqttService RecordingUnifiedMqttService
+#include "standard_battery_step.inc"
+#undef UnifiedMqttService
+
+namespace {
+struct StandardWiring {
+    bool step_ok = false;
+    rodakos::RecordingUnifiedMqttService* service = nullptr;
+    rodakos::BatteryStateProvider* provider = nullptr;
+    int board_queries_during_init = 0;
+    int reads_during_init = 0;
+};
+
+// The step's objects are boot-lifetime statics, so the composition runs once per process.
+const StandardWiring& Wiring() {
+    static const StandardWiring wiring = [] {
+        DeclareBigSmartAdcs(500, 2050);
+        static rodakos::StandardWiringCloud cloud;
+        static OtaUpdateService ota;
+        static rodak::StandardRuntimeState state;
+        state.cloud_config = &cloud;
+        state.ota_update = &ota;
+        static rodak::StandardProductSpec spec;
+        spec.product_name = "standard_battery_wiring";
+        spec.board_name = "rymcu_bigsmart";
+        spec.profile = "hybrid-aiot";
+        spec.capabilities.battery = RODAK_TEST_WIRING_SPEC == 2;
+        rodak::StandardCtx ctx;
+        ctx.spec = RODAK_TEST_WIRING_SPEC == 0 ? nullptr : &spec;
+        ctx.runtime_state = &state;
+        StandardWiring result;
+        result.step_ok = rodak::StepInitUnifiedMqtt(ctx);
+        result.board_queries_during_init = battery_fake::BoardQueries();
+        result.reads_during_init = battery_fake::Reads();
+        result.service = state.unified_mqtt;
+        if (result.service != nullptr) {
+            result.provider = result.service->provider;
+            // The bind stage reports the spec's profile; hybrid keeps the handler's fallback live.
+            const char* features[] = {"display.compact"};
+            result.service->shadow_effects.SetNodeCapabilities(
+                {.profile = spec.profile, .ota_mode = "direct-ab", .features = features,
+                 .feature_count = 1});
+        }
+        return result;
+    }();
+    return wiring;
+}
+}  // namespace
+
+RODAK_TEST("Standard runtime injects its long-lived BatteryMonitor only for a validated claim") {
+    const StandardWiring& wiring = Wiring();
+    RODAK_CHECK(wiring.step_ok);
+    RODAK_CHECK(wiring.service != nullptr);
+    RODAK_CHECK_EQ(rodakos::RecordingUnifiedMqttService::constructions, 1);
+#if RODAK_TEST_WIRING_EXPECT_INJECTED
+    RODAK_CHECK(wiring.provider != nullptr);
+    RODAK_CHECK(dynamic_cast<BatteryMonitor*>(wiring.provider) != nullptr);
+    RODAK_CHECK(wiring.service->shadow_effects.battery_enabled());
+#else
+    RODAK_CHECK(wiring.provider == nullptr);
+    RODAK_CHECK_FALSE(wiring.service->shadow_effects.battery_enabled());
+#endif
+    RODAK_CHECK_EQ(wiring.service->battery_enable_calls, 1);
+    // Composition only wires the monitor; the first ADC access is the first telemetry read.
+    RODAK_CHECK_EQ(wiring.board_queries_during_init, 0);
+    RODAK_CHECK_EQ(wiring.reads_during_init, 0);
+}
+
+RODAK_TEST("Standard runtime telemetry reports battery only for a validated claim") {
+    const StandardWiring& wiring = Wiring();
+    RODAK_CHECK(wiring.service != nullptr);
+    MqttShadowEffectsHandler& handler = wiring.service->shadow_effects;
+    const BatteryFields fields = Telemetry(handler);
+    const Json shadow = ShadowReport(handler);
+    RODAK_CHECK(shadow != nullptr);
+#if RODAK_TEST_WIRING_EXPECT_INJECTED
+    // 2050 mV at the divider is 4100 mV at the cell: 90 %, charging below the 800 mV threshold.
+    RODAK_CHECK(fields.has_battery);
+    RODAK_CHECK_EQ(fields.battery, 90);
+    RODAK_CHECK(fields.has_charging);
+    RODAK_CHECK(fields.charging);
+    RODAK_CHECK_EQ(cJSON_GetObjectItemCaseSensitive(shadow.get(), "battery")->valueint, 90);
+#else
+    RODAK_CHECK_FALSE(fields.has_battery);
+    RODAK_CHECK_FALSE(fields.has_charging);
+    RODAK_CHECK(cJSON_GetObjectItemCaseSensitive(shadow.get(), "battery") == nullptr);
+    RODAK_CHECK(cJSON_GetObjectItemCaseSensitive(shadow.get(), "charging") == nullptr);
+    RODAK_CHECK_EQ(battery_fake::BoardQueries(), 0);
+    RODAK_CHECK_EQ(battery_fake::Reads(), 0);
+#endif
+}
+#endif
