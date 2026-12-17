@@ -333,9 +333,11 @@ V2.2 extends the V2.1 rules in three parts. The rules live in
   modules on any chip other than `esp32s3`, and a cached or exported `IDF_TARGET` that is not the
   board chip. Board devices and pins stay in the board layer.
 - **B. Stage B Kconfig leaves**: iot_kit `RELAY` and `SSD1306` drivers, the lunar and boot
-  wordmark fonts, LAN onboarding and serial provisioning, the outbound realtime voice builders
-  (built only with `voice`), and six app leaves (Calendar, Clock, Messages, Smart, System Info,
-  WoL). Every new leaf defaults to `y`.
+  wordmark fonts, LAN onboarding and serial provisioning, and six app leaves (Calendar, Clock,
+  Messages, Smart, System Info, WoL). Every new leaf defaults to `y`. The earlier `WAKE_AEC`,
+  `WAKE_AGC`, and `WAKE_CHIME` leaves guard code inside shared voice units and remove no
+  translation unit. V2.2 only makes their owner resolution stricter. The outbound realtime voice
+  builders follow Stage A `voice`, not a Stage B leaf.
 - **C. Battery and apps**: the Standard runtime constructs a `BatteryMonitor` only for a
   validated declarative `battery=true` claim. The six app leaves let a recipe keep only Home and
   Settings.

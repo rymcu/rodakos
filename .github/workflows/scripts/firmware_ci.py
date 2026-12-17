@@ -281,9 +281,26 @@ RETAINED_MID_APPS = ("Calendar", "Clock", "Home", "Messages", "Settings", "Smart
 BIGSMART_DEFAULT_APPS = ("Assistant", "Calendar", "Camera", "Clock", "FileManager", "Gyro", "Home", "Messages",
                          "Music", "Photos", "Recorder", "Settings", "Smart", "SystemInfo", "Themes", "Wol")
 
+
+def app_class_patterns(app):
+    """Every definition a built-in `<app>App` class or its registration leaves in an ELF, bounded at
+    the class name: demangled members, vtables, typeinfo, thunks and lambdas (`nm -C`), and the
+    mangled local symbols nm cannot demangle (`_ZN7HomeApp…$part$0`, `_GLOBAL__sub_I__ZN7HomeApp…`),
+    where the length prefix bounds the name. A longer identifier (`ListHomeApps`, `HomeAppIdMigration`)
+    or a namespaced class never matches."""
+    name = app + "App"
+    return (rf"(?<![\w:]){name}(?!\w)", rf"(?<![\w:])Register{name}\(",
+            rf"_Z(?:T[hv]n?\d+_(?:n\d+_)?)?(?:T[VIST]|Z?NK?){len(name)}{name}")
+
+
+BUILT_IN_APP_SYMBOLS = {app: app_class_patterns(app) for app in BIGSMART_DEFAULT_APPS}
+
 # Stage B audit, an independent CI copy of the root post-project owner table: (symbol prefix, owning
 # component, leaves the owner must resolve). A RodakOS symbol is resolved only while its owner
 # builds; a built owner resolves every listed leaf, and a symbol under no prefix is an orphan.
+# Board Manager owns its ADC switch, which every recipe resolves explicitly as y or n.
+BOARD_ADC = "CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT"
+BATTERY_ADC = "CONFIG_RODAKOS_BATTERY_ADC"
 STAGE_B_OWNERS = (
     ("CONFIG_RODAKOS_IOT_", "rodakos_iot_kit", tuple(f"CONFIG_RODAKOS_IOT_DRIVER_{name}"
                                                      for name in ("AHT20", "SHT3X", "RELAY", "SSD1306"))),
@@ -296,6 +313,7 @@ STAGE_B_OWNERS = (
                                                "CONFIG_RODAKOS_WAKE_CHIME")),
     ("CONFIG_RODAKOS_APP_", "rodakos_apps", tuple(f"CONFIG_RODAKOS_APP_{name}" for name in (
         "CALENDAR", "CLOCK", "MESSAGES", "SMART", "SYSTEM_INFO", "WOL"))),
+    (BOARD_ADC, "esp_board_manager", (BOARD_ADC,)),
 )
 # The registered app each rodakos_apps base-app leaf keeps; Home and Settings have no leaf.
 APP_LEAF_APPS = {"CONFIG_RODAKOS_APP_CALENDAR": "Calendar", "CONFIG_RODAKOS_APP_CLOCK": "Clock",
@@ -319,17 +337,22 @@ STAGE_B_LEAF_UNITS = {
                                      (r"^font_puhui_lunar_12_4$",)),
     "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT": (("rodakos_modules/rodakos_fonts/src/font_edix_36_4.c",),
                                          (r"^font_edix_36_4$",)),
+    # A trimmed app leaf leaves no member, vtable, typeinfo, thunk or registration of its class.
     "CONFIG_RODAKOS_APP_CALENDAR": ((_APPS + "calendar/calendar_app.cc",),
-                                    (r"^CalendarApp::", r"^RegisterCalendarApp\(")),
-    "CONFIG_RODAKOS_APP_CLOCK": ((_APPS + "clock/clock_app.cc",), (r"^ClockApp::", r"^RegisterClockApp\(")),
+                                    (r"^CalendarApp::", r"^RegisterCalendarApp\(", *BUILT_IN_APP_SYMBOLS["Calendar"])),
+    "CONFIG_RODAKOS_APP_CLOCK": ((_APPS + "clock/clock_app.cc",),
+                                 (r"^ClockApp::", r"^RegisterClockApp\(", *BUILT_IN_APP_SYMBOLS["Clock"])),
     "CONFIG_RODAKOS_APP_MESSAGES": ((_APPS + "messages/messages_app.cc",),
-                                    (r"^MessagesApp::", r"^RegisterMessagesApp\(")),
-    "CONFIG_RODAKOS_APP_SMART": ((_APPS + "smart/smart_app.cc",), (r"^SmartApp::", r"^RegisterSmartApp\(")),
+                                    (r"^MessagesApp::", r"^RegisterMessagesApp\(", *BUILT_IN_APP_SYMBOLS["Messages"])),
+    "CONFIG_RODAKOS_APP_SMART": ((_APPS + "smart/smart_app.cc",),
+                                 (r"^SmartApp::", r"^RegisterSmartApp\(", *BUILT_IN_APP_SYMBOLS["Smart"])),
     "CONFIG_RODAKOS_APP_SYSTEM_INFO": ((_APPS + "system_info/system_info_app.cc",),
-                                       (r"^SystemInfoApp::", r"^RegisterSystemInfoApp\(")),
+                                       (r"^SystemInfoApp::", r"^RegisterSystemInfoApp\(",
+                                        *BUILT_IN_APP_SYMBOLS["SystemInfo"])),
     "CONFIG_RODAKOS_APP_WOL": ((_APPS + "wol/wol_app.cc", _APPS + "wol/wol_device_codec.cc",
                                 _APPS + "wol/wol_device_store.cc"),
-                               (r"^WolApp::", r"\brodakos::WolDeviceStore::", r"^RegisterWolApp\(")),
+                               (r"^WolApp::", r"\brodakos::WolDeviceStore::", r"^RegisterWolApp\(",
+                                *BUILT_IN_APP_SYMBOLS["Wol"])),
     "CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING": ((_CLOUD + "lan_onboarding_service.cc", _CLOUD + "trust_setup_protocol.cc",
                                              _CLOUD + "trust_setup_transport.cc"),
                                             (r"\brodakos::LanOnboardingService::",
@@ -372,6 +395,8 @@ COMPACT_4M_CONFIG = {
     "CONFIG_IDF_TARGET": '"esp32s3"', "CONFIG_ESP_BOARD_NAME": f'"{PROBE_BOARD}"',
     "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME": '"partitions_4m_ab.csv"',
     "CONFIG_COMPILER_OPTIMIZATION_SIZE": "y", "CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE": "y",
+    # The probe board declares no ADC peripheral: Kconfig writes "# ... is not set" and hides the battery leaf.
+    BOARD_ADC: "n",
 }
 TRIM_TARGETS = {
     "env_display_node": {
@@ -876,11 +901,19 @@ def stage_b_problems(features, components, config, sources, symbols):
     orphans = sorted(name for name in config if name.startswith("CONFIG_RODAKOS_") and name not in owned)
     if orphans:
         problems.append(f"resolved {orphans[:4]} have no Stage B owner")
-    adc = config.get("CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT", "n") == "y"
-    if adc and "CONFIG_RODAKOS_BATTERY_ADC" not in config:
+    # Every owned switch is a Kconfig bool, written as y or as "# ... is not set" (parsed as n).
+    invalid = sorted(f"{leaf}={config[leaf]!r}" for leaf in [*owners, BATTERY_ADC]
+                     if leaf in config and config[leaf] not in ("y", "n"))
+    if invalid:
+        problems.append(f"Stage B switches {invalid[:4]} are not resolved as y or n")
+    # The battery leaf depends on Board Manager ADC: Kconfig resolves it, y or n, exactly while ADC is y.
+    adc = config.get(BOARD_ADC)
+    if adc == "y" and BATTERY_ADC not in config:
         problems.append("Board Manager ADC is on but CONFIG_RODAKOS_BATTERY_ADC is not resolved")
-    if config.get("CONFIG_RODAKOS_BATTERY_ADC", "n") == "y" and not adc:
+    if config.get(BATTERY_ADC) == "y" and adc != "y":
         problems.append("CONFIG_RODAKOS_BATTERY_ADC is on without CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT")
+    elif BATTERY_ADC in config and adc == "n":
+        problems.append(f"{BATTERY_ADC}={config[BATTERY_ADC]!r} is resolved although Board Manager ADC is n")
 
     def forbid(label, patterns):
         for pattern in patterns:
@@ -996,6 +1029,12 @@ def verify_trim_facts(target, spec, facts):
         hits = sorted(name for name in symbols if re.search(pattern, name))
         if hits:
             problems.append(f"ELF defines forbidden {pattern}: {hits[:4]}")
+    # A built-in app the recipe does not register leaves no class definition, whether or not apps builds.
+    for app, app_patterns in BUILT_IN_APP_SYMBOLS.items():
+        if app not in spec["apps"]:
+            hits = sorted(name for name in symbols if any(re.search(pattern, name) for pattern in app_patterns))
+            if hits:
+                problems.append(f"ELF defines built-in {app}App, which {target} does not register: {hits[:4]}")
     apps = registered_apps(symbols)
     if apps != sorted(spec["apps"]):
         problems.append(f"registered apps {apps} are not {sorted(spec['apps'])}")
@@ -1171,11 +1210,53 @@ def stage_a_negative_recipes():
     for name in PRE_PROJECT_NEGATIVE_CASES:
         require(name in cases and cases[name].get("root_gate"), f"D2 invalid recipe {name} lost its root_gate")
         recipes.append({"name": name, "board": PROBE_BOARD, "features": cases[name]["features"],
-                        "root_gate": cases[name]["root_gate"]})
-    recipes.extend(dict(case) for case in STAGE_A_CI_NEGATIVE_CASES)
+                        "root_gate": cases[name]["root_gate"], "exact": False})
+    recipes.extend({**case, "exact": True} for case in STAGE_A_CI_NEGATIVE_CASES)
     names = [recipe["name"] for recipe in recipes]
     require(len(names) == len(set(names)), f"Duplicate Stage A negative recipe names: {names}")
     return recipes
+
+
+CMAKE_ERROR_HEADER = re.compile(r"^CMake Error\b")
+CMAKE_ERROR_AT = re.compile(r"^CMake Error at (?P<file>.+):(?P<line>\d+) \((?P<command>\w+)\):$")
+
+
+def cmake_errors(output):
+    """Each `CMake Error` block in configure output as (file, command, body): CMake indents a
+    message body by two spaces, wraps it, and ends it at a blank line or its call stack. A header
+    without a location keeps file None."""
+    errors, lines = [], output.splitlines()
+    for index, line in enumerate(lines):
+        if not CMAKE_ERROR_HEADER.match(line):
+            continue
+        located = CMAKE_ERROR_AT.match(line.rstrip())
+        body = []
+        for follow in lines[index + 1:]:
+            if not follow.startswith("  ") or not follow.strip():
+                break
+            body.append(follow)
+        errors.append((located["file"] if located else None, located["command"] if located else None,
+                       " ".join(" ".join(body).split())))
+    return errors
+
+
+def root_gate_problem(returncode, output, root_gate, *, exact):
+    """Why a Stage A negative recipe's configure output is not the root CMakeLists.txt refusing it
+    with `root_gate`, or None. The run must fail with exactly one CMake error, raised by message()
+    in the root CMakeLists.txt itself; its whitespace-normalized body must equal `root_gate`, or for
+    the D2 fixture's stable fragments contain it. Text elsewhere (status lines, logs) never counts."""
+    if returncode == 0:
+        return "configure exited 0"
+    errors = cmake_errors(output)
+    if len(errors) != 1:
+        return f"configure printed {len(errors)} CMake errors, expected exactly one"
+    file, command, body = errors[0]
+    if file != "CMakeLists.txt" or command != "message":
+        return f"the CMake error is from {file!r} ({command}), not message() in the root CMakeLists.txt"
+    expected = " ".join(root_gate.split())
+    if (body != expected) if exact else (expected not in body):
+        return f"the root CMake error is '{body}'"
+    return None
 
 
 def stage_a_negative_controls(output):
@@ -1203,12 +1284,13 @@ def stage_a_negative_controls(output):
             print(f"+ IDF_TARGET={target} " + " ".join(command), flush=True)
             result = subprocess.run(command, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             (output / f"stage-a-negative-{name}.log").write_text(result.stdout, encoding="utf-8")
-            flat = " ".join(result.stdout.split())
-            require(result.returncode != 0 and " ".join(case["root_gate"].split()) in flat,
-                    f"Stage A negative {name} did not fail with '{case['root_gate']}' (exit {result.returncode}); "
-                    f"see stage-a-negative-{name}.log")
+            problem = root_gate_problem(result.returncode, result.stdout, case["root_gate"], exact=case["exact"])
+            require(problem is None,
+                    f"Stage A negative {name} did not fail with '{case['root_gate']}' (exit {result.returncode}): "
+                    f"{problem}; see stage-a-negative-{name}.log")
             results[name] = {"board": case["board"], "idfTarget": target, "features": case["features"],
-                             "exit": result.returncode, "rootGate": case["root_gate"]}
+                             "exit": result.returncode, "rootGate": case["root_gate"],
+                             "match": "exact" if case["exact"] else "fragment"}
     finally:
         if previous_target is None:
             os.environ.pop("IDF_TARGET", None)

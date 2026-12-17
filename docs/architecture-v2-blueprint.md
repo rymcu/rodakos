@@ -288,8 +288,9 @@ V2.1 makes both stages fail closed. Root `CMakeLists.txt` enforces Stage A befor
 and `sdkconfig`. All three reject bad recipes during CMake configure, before compiling any source.
 Checks are software and static build only (ESP-IDF 6.0.2). Nothing in this section has hardware
 evidence. V2.2 extends both stages: Stage A adds the module prerequisite and chip rules (§7.1), and
-Stage B adds the iot_kit, font, cloud channel, wake, and app leaves (§7.3). The V2.2 additions also
-have no hardware evidence.
+Stage B adds the iot_kit, font, cloud channel, and app leaves and makes the post-`project()` owner
+resolution stricter for every leaf, including the earlier wake leaves (§7.3). The V2.2 additions
+also have no hardware evidence.
 
 ### 7.1 Stage A Features And Prerequisites
 
@@ -382,7 +383,8 @@ for `ci_rtc_display_probe`. These counts are V2.1 history. This document records
   A built owner that does not resolve a listed leaf stops configure. A resolved
   `CONFIG_RODAKOS_*` symbol without an owner rule also stops configure. Every leaf in the table
   defaults to `y`, so a recipe that sets nothing keeps the V2.1 behavior.
-- V2.2 leaves (each removes its translation units when `n`):
+- Leaves that select translation units remove them when `n`. The wake leaves are the exception
+  (see below):
   - `IOT_DRIVER_RELAY` and `IOT_DRIVER_SSD1306` remove `GpioRelayDriver` and the SSD1306 canvas
     and I2C panel driver. `env_display_node` sets both to `n`.
   - `UI_LUNAR_FONT` and `UI_BOOT_LOGO_FONT` remove the 12 px lunar subset and the 36 px EDIX boot
@@ -392,7 +394,12 @@ for `ci_rtc_display_probe`. These counts are V2.1 history. This document records
   - `CLOUD_LAN_ONBOARDING` and `CLOUD_SERIAL_PROVISIONING` remove LAN first setup and the serial
     provisioning task with its console commands. Both default to `y`, and every audited target
     keeps both. Products that turn them off must be provisioned another way.
-  - `WAKE_AEC`, `WAKE_AGC`, and `WAKE_CHIME` exist only where `rodakos_voice` builds.
+  - `WAKE_AEC`, `WAKE_AGC`, and `WAKE_CHIME` predate V2.2. They remove no translation unit. They
+    guard the AEC and AGC front end and the wake chime with `#if` inside shared `rodakos_voice`
+    units. V2.2 only makes owner resolution stricter: the leaves resolve only where
+    `rodakos_voice` builds, and a built `rodakos_voice` must resolve all three.
+  - The outbound realtime voice builders are not a Stage B leaf. `rodakos_cloud` compiles
+    `realtime_voice_only.cc` only when Stage A selects `voice`.
   - The six `APP_*` leaves remove Calendar, Clock, Messages, Smart, System Info, and WoL from
     `rodakos_apps`. Home and Settings always register. Without System Info, Settings shows the
     firmware version and opens nothing. Without Smart, the IO10 double-click default opens nothing.
