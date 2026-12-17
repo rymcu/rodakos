@@ -1217,6 +1217,37 @@ class StageBAuditTests(unittest.TestCase):
                                  "rodakos::MqttStreamHandler::Handle(x)": "T"})
         firmware_ci.verify_trim_facts("env_display_node", firmware_ci.TRIM_TARGETS["env_display_node"], facts)
 
+    def test_voice_builders_are_rejected_with_or_without_demangled_abi_tags(self):
+        # nm -C on the real BigSmart ELF prints the std::string-returning builders with an ABI tag.
+        real = ("rodakos::BuildRealtimeVoiceSessionOpenMessage[abi:cxx11](rodakos::RealtimeVoiceDescriptor const&, "
+                "bool, unsigned long, unsigned long, bool)")
+        builders = ("SessionOpen", "Input", "Wake", "PlaybackAbort", "Vad", "Mcp")
+        variants = [real, *(f"rodakos::BuildRealtimeVoice{name}Message{tags}(std::string const&)"
+                            for name in builders for tags in ("", "[abi:cxx11]", "[abi:cxx11][abi:v2]"))]
+        lookalikes = {
+            "rodakos::BuildRealtimeVoiceSessionOpenMessageForTest[abi:cxx11](bool)": "T",
+            "rodakos::BuildRealtimeVoiceSessionOpenMessages[abi:cxx11](bool)": "T",
+            "rodakos::BuildRealtimeVoiceStatusMessage[abi:cxx11](bool)": "T",
+            "rodakos::BuildRealtimeVoiceWakeMessage[abi:cxx11]": "D",
+            "rodakos::BuildRealtimeVoiceWakeMessage[cxx11](std::string const&)": "T",
+            "rodakos::test::BuildRealtimeVoiceWakeMessage[abi:cxx11](std::string const&)": "T",
+            "other::rodakos::BuildRealtimeVoiceMcpMessage[abi:cxx11](std::string const&)": "T",
+            "rodakos::ParseRealtimeVoiceDescriptor(cJSON const*, rodakos::RealtimeVoiceDescriptor&)": "T",
+            "rodakos::IsRealtimeVoiceVadStrategy(std::__cxx11::basic_string<char> const&)": "T",
+            "rodakos::kRealtimeVoiceEventInputStart": "R",
+        }
+        for target in ("env_display_node", "ci_mid_ui_apps_probe", "ci_rtc_display_probe"):
+            self.assertNotIn("voice", firmware_ci.TRIM_TARGETS[target]["features"])
+            for symbol in variants:
+                with self.subTest(target=target, symbol=symbol):
+                    facts = trim_facts(target)
+                    facts["symbols"][symbol] = "T"
+                    self.assert_trim_error(target, facts, "ELF defines")
+            with self.subTest(target=target, lookalikes=True):
+                facts = trim_facts(target)
+                facts["symbols"].update(lookalikes)
+                firmware_ci.verify_trim_facts(target, firmware_ci.TRIM_TARGETS[target], facts)
+
     def test_default_lan_and_serial_channels_are_required_with_their_units(self):
         for target in firmware_ci.TRIM_TARGETS:
             for leaf in ("CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING", "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING"):
@@ -1672,6 +1703,57 @@ class StageANegativeTableTests(unittest.TestCase):
             ("sub/s.cmake", "message",
              "RodakOS Stage A feature 'jpeg_alloc' is restricted to esp32s3, the only target its managed components"),
             (None, None, "")])
+
+    def test_body_keeps_every_indented_paragraph_of_one_fatal(self):
+        """CMake prints message(FATAL_ERROR "a\\n\\nb") as indented paragraphs split by blank lines;
+        a correct first paragraph followed by more indented text is not an exact match."""
+        check = firmware_ci.root_gate_problem
+
+        def output(paragraphs, *, gap=("", "", ""), stack=(), tail=(), crlf=False):
+            lines = ["Executing action: reconfigure", "CMake Error at CMakeLists.txt:274 (message):"]
+            for number, text in enumerate(paragraphs):
+                if number:
+                    lines += list(gap)
+                lines += textwrap.wrap(text, width=40, initial_indent="  ", subsequent_indent="  ",
+                                       break_long_words=False, break_on_hyphens=False)
+            if stack:
+                lines += ["Call Stack (most recent call first):", *(f"  {frame}" for frame in stack)]
+            lines += ["", "", *tail, "-- Configuring incomplete, errors occurred!"]
+            return ("\r\n" if crlf else "\n").join(lines) + "\n"
+
+        extra = "Unexpected second paragraph that the root gate never prints."
+        gaps = {"one blank": ("",), "three blanks": ("", "", ""), "whitespace-only": ("", "   ", "\t", "")}
+        stack = ("C:/w/rodakos/build/run_root.cmake:2 (include)",)
+        tail = ("See also C:/w/rodakos/build/CMakeFiles/CMakeOutput.log",)
+        for case in firmware_ci.STAGE_A_CI_NEGATIVE_CASES:
+            expected = case["root_gate"]
+            flat = " ".join(expected.split())
+            for crlf in (False, True):
+                for gap_name, gap in gaps.items():
+                    with self.subTest(case=case["name"], crlf=crlf, gap=gap_name):
+                        for kwargs in ({}, {"stack": stack}, {"tail": tail}):
+                            wrong = output([expected, extra], gap=gap, crlf=crlf, **kwargs)
+                            self.assertEqual(firmware_ci.cmake_errors(wrong)[0][2], f"{flat} {extra}")
+                            problem = check(1, wrong, expected, exact=True)
+                            self.assertIsNotNone(problem)
+                            self.assertIn("the root CMake error is", problem)
+                            self.assertIsNone(check(1, output([expected], crlf=crlf, **kwargs), expected,
+                                                    exact=True))
+                        # Extra text before the expected paragraph is not the gate's message either.
+                        self.assertIsNotNone(check(1, output([extra, expected], gap=gap, crlf=crlf), expected,
+                                                   exact=True))
+            # The call stack and the unindented context after it stay outside the body.
+            errors = firmware_ci.cmake_errors(output([expected], stack=stack, tail=(f"  {extra}",)))
+            self.assertEqual(errors, [("CMakeLists.txt", "message", flat)])
+        # A second error after blank lines is still a second error, not part of the first body.
+        expected = firmware_ci.STAGE_A_CI_NEGATIVE_CASES[0]["root_gate"]
+        two = output([expected], tail=("CMake Error at CMakeLists.txt:243 (message):", f"  {extra}", ""))
+        self.assertEqual(len(firmware_ci.cmake_errors(two)), 2)
+        self.assertIn("printed 2 CMake errors", check(1, two, expected, exact=True))
+        # The six D2 fragments keep their containment match over the full multi-paragraph body.
+        legacy = next(r for r in firmware_ci.stage_a_negative_recipes() if r["name"] == "rtc_without_transport")
+        self.assertIsNone(check(1, output([legacy["root_gate"], extra]), legacy["root_gate"], exact=False))
+        self.assertIsNotNone(check(1, output([extra, extra]), legacy["root_gate"], exact=False))
 
     def run_runner(self, root, output, fake, environment):
         with patch.object(firmware_ci, "ROOT", root), patch.object(firmware_ci.subprocess, "run", fake), \

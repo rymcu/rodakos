@@ -368,7 +368,9 @@ CLOUD_FEATURE_UNITS = (
                                                   "wake_on_lan_service.cc")),
      (r"\brodakos::(?:InboxService|InboxModel|WakeOnLanService)::", r"^rodakos::BuildWakeOnLanPacket\(")),
     (("voice",), (_CLOUD + "realtime_voice_only.cc", _CLOUD + "voice_assistant_transport.cc"),
-     (r"^rodakos::BuildRealtimeVoice(?:SessionOpen|Input|Wake|PlaybackAbort|Vad|Mcp)Message\(",
+     # GCC demangles std::string returns with ABI tags, e.g. Message[abi:cxx11](...).
+     (r"^rodakos::BuildRealtimeVoice(?:SessionOpen|Input|Wake|PlaybackAbort|Vad|Mcp)Message"
+      r"(?:\[abi:[A-Za-z_][A-Za-z0-9_]*\])*\(",
       r"\brodakos::(?:VoiceTransportFailureArbiter|NoopVoiceAssistantTransport)::")),
     (("rtc",), (_CLOUD + "mqtt_stream_peer_commands.cc",),
      (r"^rodakos::MqttStreamHandler::(?:ExecutePeerCommand|SetCameraPeer|SetDisplayPeer)\(",)),
@@ -1223,8 +1225,9 @@ CMAKE_ERROR_AT = re.compile(r"^CMake Error at (?P<file>.+):(?P<line>\d+) \((?P<c
 
 def cmake_errors(output):
     """Each `CMake Error` block in configure output as (file, command, body): CMake indents a
-    message body by two spaces, wraps it, and ends it at a blank line or its call stack. A header
-    without a location keeps file None."""
+    message body by two spaces, wraps it, and separates its paragraphs with blank lines. The body
+    keeps every indented paragraph and ends only at an unindented line: its call stack, the next
+    diagnostic or trailing context. A header without a location keeps file None."""
     errors, lines = [], output.splitlines()
     for index, line in enumerate(lines):
         if not CMAKE_ERROR_HEADER.match(line):
@@ -1232,7 +1235,9 @@ def cmake_errors(output):
         located = CMAKE_ERROR_AT.match(line.rstrip())
         body = []
         for follow in lines[index + 1:]:
-            if not follow.startswith("  ") or not follow.strip():
+            if not follow.strip():
+                continue
+            if not follow.startswith("  "):
                 break
             body.append(follow)
         errors.append((located["file"] if located else None, located["command"] if located else None,
