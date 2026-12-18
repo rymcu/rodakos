@@ -1564,7 +1564,10 @@ class BoardDeviceDependencyGraphTests(unittest.TestCase):
         return components
 
     def test_stale_bigsmart_generation_never_reaches_another_target(self):
-        import yaml  # noqa: PLC0415
+        try:
+            import yaml  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("PyYAML is required to run Board Manager's generator")
 
         with tempfile.TemporaryDirectory(prefix="rodak-stale-bmgr-") as tmp:
             components = self.stale_components(Path(tmp))
