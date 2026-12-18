@@ -1,3 +1,17 @@
+set(_rodak_voice_requires
+    rodakos_core
+    rodakos_cloud
+    rodakos_audio
+    espressif__esp_websocket_client
+    espressif__esp-sr
+    78__esp-opus
+    78__esp-opus-encoder
+)
+set(_rodak_psram_targets esp32 esp32s2 esp32s3 esp32p4)
+if(NOT DEFINED IDF_TARGET OR IDF_TARGET STREQUAL "" OR IDF_TARGET IN_LIST _rodak_psram_targets)
+    list(APPEND _rodak_voice_requires esp_psram)
+endif()
+
 idf_component_register(
     SRCS
         "phone_os/realtime_voice_frame_assembler.cc"
@@ -27,15 +41,7 @@ idf_component_register(
         "phone_os/voice_wake_service.cc"
         "phone_os/voice_wake_settings.cc"
     INCLUDE_DIRS "." "phone_os"
-    REQUIRES
-        rodakos_core
-        rodakos_cloud
-        rodakos_audio
-        espressif__esp_websocket_client
-        espressif__esp-sr
-        78__esp-opus
-        78__esp-opus-encoder
-        esp_psram
+    REQUIRES ${_rodak_voice_requires}
 )
 
 idf_build_get_property(_rodak_release_tests RODAKOS_RELEASE_TESTS)

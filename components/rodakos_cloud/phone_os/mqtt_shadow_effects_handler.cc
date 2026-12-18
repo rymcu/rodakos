@@ -163,10 +163,18 @@ MqttShadowEffectsHandler::MqttShadowEffectsHandler(MqttVolumeOutputBinding audio
                                                    BatteryStateProvider* battery_provider,
                                                    LightService* light_service)
     : audio_output_(audio_output),
-      battery_provider_(battery_provider),
       light_service_(light_service),
       volume_effect_(audio_output),
-      light_effect_(light_service) {}
+      light_effect_(light_service),
+      battery_(MakeBatteryStorage(battery_provider)) {}
+
+MqttShadowEffectsHandler::BatteryStorage MqttShadowEffectsHandler::MakeBatteryStorage(
+    BatteryStateProvider* battery_provider) {
+    if (battery_provider != nullptr) {
+        return BatteryStorage(std::in_place_type<BatteryStateProvider*>, battery_provider);
+    }
+    return BatteryStorage(std::in_place_type<BatteryMonitor>);
+}
 
 void MqttShadowEffectsHandler::SetNodeCapabilities(const MqttNodeCapabilities& capabilities) {
     capabilities_ = {};
@@ -353,13 +361,14 @@ void MqttShadowEffectsHandler::AddBattery(cJSON* root) {
     if (!battery_enabled_) {
         return;
     }
-    if (battery_provider_ == nullptr && capabilities_.configured &&
+    BatteryStateProvider* const* const borrowed = std::get_if<BatteryStateProvider*>(&battery_);
+    if (borrowed == nullptr && capabilities_.configured &&
         std::strcmp(capabilities_.profile, "headless-aiot") == 0) {
         return;
     }
-    const BatterySnapshot battery = battery_provider_ != nullptr
-                                        ? battery_provider_->Read()
-                                        : fallback_battery_monitor_.Read();
+    const BatterySnapshot battery = borrowed != nullptr
+                                        ? (*borrowed)->Read()
+                                        : std::get_if<BatteryMonitor>(&battery_)->Read();
     if (battery.level_percent >= 0) {
         cJSON_AddNumberToObject(root, "battery", battery.level_percent);
     }

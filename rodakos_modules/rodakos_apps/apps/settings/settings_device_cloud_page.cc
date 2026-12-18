@@ -5,7 +5,6 @@
 #include "phone_os/cloud_binding_coordinator.h"
 #include "phone_os/device_cloud_config.h"
 #include "phone_os/device_pairing_policy.h"
-#include "phone_os/lan_onboarding_service.h"
 #include "phone_os/phone_app_context.h"
 #include "phone_os/phone_services.h"
 #if RODAKOS_SETTINGS_SETUP_QR
@@ -13,6 +12,40 @@
 #endif
 #include "phone_ui/phone_fonts.h"
 #include "phone_ui/phone_ui.h"
+
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+
+// ESP-IDF omits a disabled bool from sdkconfig.h (#undef), never 0. A standalone host build without
+// sdkconfig.h keeps LAN onboarding unless it passes -DCONFIG_RODAKOS_CLOUD_LAN_ONBOARDING=0.
+#if __has_include("sdkconfig.h")
+#if defined(CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING) && CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING
+#define RODAKOS_SETTINGS_LAN_ONBOARDING 1
+#else
+#define RODAKOS_SETTINGS_LAN_ONBOARDING 0
+#endif
+#elif !defined(CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING) || CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING
+#define RODAKOS_SETTINGS_LAN_ONBOARDING 1
+#else
+#define RODAKOS_SETTINGS_LAN_ONBOARDING 0
+#endif
+#if RODAKOS_SETTINGS_LAN_ONBOARDING
+#include "phone_os/lan_onboarding_service.h"
+#endif
+// USB is the only channel that installs or repairs server trust, so trust guidance names it only
+// when the serial channel is built.
+#if __has_include("sdkconfig.h")
+#if defined(CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING) && CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING
+#define RODAKOS_SETTINGS_SERIAL_PROVISIONING 1
+#else
+#define RODAKOS_SETTINGS_SERIAL_PROVISIONING 0
+#endif
+#elif !defined(CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING) || CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING
+#define RODAKOS_SETTINGS_SERIAL_PROVISIONING 1
+#else
+#define RODAKOS_SETTINGS_SERIAL_PROVISIONING 0
+#endif
 
 #include <esp_lvgl_port.h>
 #include <freertos/FreeRTOS.h>
@@ -23,6 +56,31 @@
 namespace {
 using rodakos::CloudDiagnosticHintZh;
 using rodakos::CloudDiagnosticTitleZh;
+
+#if RODAKOS_SETTINGS_SERIAL_PROVISIONING
+constexpr const char* kTrustBrokenTitle = "服务器信任记录损坏";
+constexpr const char* kTrustBrokenGuide = "无法读取已固定的服务器证书。请用 USB 重新下发服务器信任。";
+constexpr const char* kTrustBrokenDetail = "记录损坏，需 USB 修复";
+#else
+// A single failed NVS read also raises server_trust_error, and every page render re-reads it, so
+// the first advice is to check again. Factory reset is the only remover on this build and erases
+// everything, so it is offered only for a failure that persists.
+constexpr const char* kTrustBrokenTitle = "无法读取服务器信任记录";
+constexpr const char* kTrustBrokenGuide =
+    "可能只是暂时读取失败。请返回后重新打开本页或重启设备再检查。若多次仍如此，可恢复出厂设置，"
+    "但会清除 Wi-Fi 等全部设置。";
+constexpr const char* kTrustBrokenDetail = "暂时无法读取，请稍后再检查";
+#endif
+
+const char* CloudAttentionHintZh(rodakos::CloudDiagnosticCode diagnostic) {
+#if !RODAKOS_SETTINGS_SERIAL_PROVISIONING
+    // The shared hint points at USB trust, which this build cannot install.
+    if (diagnostic == rodakos::CloudDiagnosticCode::kTrustUnavailable) {
+        return "服务端给出的地址与已固定的服务器证书不一致，绑定会保留。请检查服务端配置后点「重试」。";
+    }
+#endif
+    return CloudDiagnosticHintZh(diagnostic);
+}
 
 bool IsExpectedPairingWait(const std::string& error) {
     return error.empty() || error.rfind("等待设备绑定确认", 0) == 0;
@@ -440,8 +498,13 @@ void SettingsApp::UpdateDeviceCloudPage() {
 #else
     in.qr_available = false;
 #endif
+#if RODAKOS_SETTINGS_LAN_ONBOARDING
     auto* onboarding = context_->services().lan_onboarding();
     in.lan_available = onboarding != nullptr && onboarding->Available();
+#else
+    // Never offered: without the channel the page falls back to QR or the saved address.
+    in.lan_available = false;
+#endif
     const DeviceCloudPageLayout layout = ResolveDeviceCloudPage(in);
     cloud_primary_action_ = layout.primary;
     cloud_secondary_action_ = layout.secondary;
@@ -489,7 +552,7 @@ void SettingsApp::UpdateDeviceCloudPage() {
                 guide = "请稍后点「重试」。";
             } else if (in.aiot_registered && in.aiot_activated) {
                 title = CloudDiagnosticTitleZh(diagnostic);
-                guide = CloudDiagnosticHintZh(diagnostic);
+                guide = CloudAttentionHintZh(diagnostic);
             } else {
                 title = "配对未完成";
                 guide = cloud_pairing_error_.empty() ? "配对码已失效或被拒绝，请点「重试」重新配对。"
@@ -503,9 +566,9 @@ void SettingsApp::UpdateDeviceCloudPage() {
             guide = "服务器还没有确认解除连接。完成之前设备不会发起新的配对。";
             break;
         case DeviceCloudPageState::kTrustBroken:
-            title = "服务器信任记录损坏";
+            title = kTrustBrokenTitle;
             dot = rodakos_theme_error();
-            guide = "无法读取已固定的服务器证书。请用 USB 重新下发服务器信任。";
+            guide = kTrustBrokenGuide;
             break;
     }
     if (in.refresh_in_progress && layout.state != DeviceCloudPageState::kBound) {
@@ -560,7 +623,7 @@ void SettingsApp::UpdateDeviceCloudPage() {
     lv_label_set_text(cloud_realtime_voice_label_,
                       config.has_realtime_voice_config ? "已配置" : "未配置");
     lv_label_set_text(cloud_trust_label_,
-                      config.server_trust_error ? "记录损坏，需 USB 修复"
+                      config.server_trust_error ? kTrustBrokenDetail
                       : config.server_trust_pending ? "已下发，等待认证"
                       : !config.server_trust.empty() ? "已固定证书"
                       : "公共证书（未固定）");

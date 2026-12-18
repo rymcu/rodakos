@@ -8,4 +8,22 @@ config RODAKOS_UI_CJK_FONT
         Disable on 4 MiB Direct A/B compact display products to save ~1.2 MiB
         of flash while preserving Montserrat and RodakOS icon fonts.
 
+config RODAKOS_UI_LUNAR_FONT
+    bool "Include the Calendar lunar cell font (font_puhui_lunar_12_4)"
+    default y
+    help
+        Links the 12 px PuHui subset that draws lunar dates in Calendar month cells.
+        When disabled, independent of RODAKOS_UI_CJK_FONT, each month cell shows only
+        its Gregorian day number centred in the cell and no lunar line. The selected
+        day page keeps its lunar date, festival and solar term details; whether those
+        Chinese letters can be drawn depends on RODAKOS_UI_CJK_FONT and is not
+        guaranteed when it is disabled.
+
+config RODAKOS_UI_BOOT_LOGO_FONT
+    bool "Include the EDIX boot wordmark font (font_edix_36_4)"
+    default y
+    help
+        Links the 36 px EDIX letters of the boot animation wordmark.
+        When disabled, phone_font_logo is the 18 px Montserrat text font.
+
 endmenu

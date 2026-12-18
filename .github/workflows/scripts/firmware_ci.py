@@ -123,6 +123,16 @@ HEADLESS_CI_BOARDS = (
     ("rymcu_esp32c3_devkitm_1", "esp32c3"),
     ("rymcu_esp32s3_devkitc_1", "esp32s3"),
 )
+# Board devices whose drivers only the board's own Board Manager generation may pull in: BigSmart's
+# board_devices.yaml declares both, so they follow the board, never a Stage A feature such as ui.
+BOARD_DEVICE_COMPONENTS = ("esp_io_expander_pca9557", "espressif__esp_lcd_touch_gt911")
+BOARDS_WITH_DEVICE_COMPONENTS = {"rymcu_bigsmart": BOARD_DEVICE_COMPONENTS}
+# BigSmart's PCA9557 is a local override; the same-named Registry package resolves under these forms,
+# and it is still that board device, never a replacement for the board's local edge.
+BOARD_DEVICE_REGISTRY_SUBSTITUTES = {
+    "esp_io_expander_pca9557": ("espressif/esp_io_expander_pca9557", "espressif__esp_io_expander_pca9557",
+                                "idf::espressif__esp_io_expander_pca9557"),
+}
 HEADLESS_FORBIDDEN_COMPONENT_TOKENS = (
     "lvgl",
     "esp-sr",
@@ -229,12 +239,13 @@ GATED_TRANSLATION_UNITS = (
     (("ui", "apps"), tuple("rodakos_modules/rodakos_ui/phone_os/" + name for name in (
         "button_binding_service.cc", "deferred_navigation.cc", "input_router.cc", "lunar_calendar.cc",
         "phone_app_host.cc", "phone_app_registry.cc", "phone_navigation.cc", "phone_shell.cc",
-        "phone_system.cc", "remote_input_controller.cc", "voice_overlay_model.cc")),
+        "phone_system.cc", "remote_input_controller.cc", "voice_overlay_model.cc"))
+     + ("rodakos_modules/rodakos_ui/phone_ui/soft_keyboard.cc",),
      ("button_binding_service.h", "deferred_navigation.h", "input_router.h", "lunar_calendar.h",
       "lunar_calendar_data.inc", "phone_app_host.h", "phone_app_registry.h", "phone_navigation.h",
       "phone_shell.h", "phone_system.h", "remote_input_controller.h", "voice_overlay_model.h",
       "phone_app.h", "phone_app_context.h", "phone_services.h", "touch_pointer_state.h",
-      "remote_text_input.h")),
+      "remote_text_input.h", "soft_keyboard.h")),
     (("ui", "jpeg_alloc"), ("rodakos_modules/rodakos_ui/phone_ui/image_library.cc",
                             "rodakos_modules/rodakos_ui/phone_ui/jpg/jpeg_to_image.c",
                             "rodakos_modules/rodakos_ui/phone_os/display_service.cc"),
@@ -258,31 +269,147 @@ FORBIDDEN_FEATURE_SYMBOLS = {
     "rtc": (r"\brodakos::WebRtcDisplayService::", r"\brodakos::WebRtcCameraService::", r"^esp_peer_"),
     "camera": (r"\brodakos::CameraService::", r"\brodakos::WebRtcCameraService::", r"^quirc_"),
     "audio": (r"\brodakos::AudioService::", r"\brodakos::AudioOutputService::"),
-    "voice": (r"\brodakos::VoiceAssistantService::",),
+    "voice": (r"\brodakos::VoiceAssistantService::", r"\brodakos::VoiceWakeService::"),
     "storage": (r"\brodakos::FileService::", r"\brodakos::WebFileSystemService::"),
     "usb_msc": (r"^EnterUsbMscMode\b", r"^CheckMscButtonAtStartup\b"),
 }
+FORBIDDEN_FEATURE_SYMBOLS["apps"] += (r"^SoftKeyboard::",)
 STAGE_A_FEATURES = tuple(STAGE_A_MODULE_DIRS)
 APP_REGISTRATION = re.compile(r"^Register(\w+)App\(PhoneAppRegistry&\)$")
 RETAINED_MID_APPS = ("Calendar", "Clock", "Home", "Messages", "Settings", "Smart", "SystemInfo", "Wol")
+# Every app the default BigSmart recipe registers (16): the six Stage B base apps stay default y.
+BIGSMART_DEFAULT_APPS = ("Assistant", "Calendar", "Camera", "Clock", "FileManager", "Gyro", "Home", "Messages",
+                         "Music", "Photos", "Recorder", "Settings", "Smart", "SystemInfo", "Themes", "Wol")
+
+
+def app_class_patterns(app):
+    """Every definition a built-in `<app>App` class or its registration leaves in an ELF, bounded at
+    the class name: demangled members, vtables, typeinfo, thunks and lambdas (`nm -C`), and the
+    mangled local symbols nm cannot demangle (`_ZN7HomeApp…$part$0`, `_GLOBAL__sub_I__ZN7HomeApp…`),
+    where the length prefix bounds the name. A longer identifier (`ListHomeApps`, `HomeAppIdMigration`)
+    or a namespaced class never matches."""
+    name = app + "App"
+    return (rf"(?<![\w:]){name}(?!\w)", rf"(?<![\w:])Register{name}\(",
+            rf"_Z(?:T[hv]n?\d+_(?:n\d+_)?)?(?:T[VIST]|Z?NK?){len(name)}{name}")
+
+
+BUILT_IN_APP_SYMBOLS = {app: app_class_patterns(app) for app in BIGSMART_DEFAULT_APPS}
+
+# Stage B audit, an independent CI copy of the root post-project owner table: (symbol prefix, owning
+# component, leaves the owner must resolve). A RodakOS symbol is resolved only while its owner
+# builds; a built owner resolves every listed leaf, and a symbol under no prefix is an orphan.
+# Board Manager owns its ADC switch, which every recipe resolves explicitly as y or n.
+BOARD_ADC = "CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT"
+BATTERY_ADC = "CONFIG_RODAKOS_BATTERY_ADC"
+STAGE_B_OWNERS = (
+    ("CONFIG_RODAKOS_IOT_", "rodakos_iot_kit", tuple(f"CONFIG_RODAKOS_IOT_DRIVER_{name}"
+                                                     for name in ("AHT20", "SHT3X", "RELAY", "SSD1306"))),
+    ("CONFIG_RODAKOS_UI_", "rodakos_ui", ("CONFIG_RODAKOS_UI_CJK_FONT", "CONFIG_RODAKOS_UI_LUNAR_FONT",
+                                          "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT")),
+    ("CONFIG_RODAKOS_BATTERY_", "rodakos_core", ()),
+    ("CONFIG_RODAKOS_CLOUD_", "rodakos_cloud", ("CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING",
+                                                "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING")),
+    ("CONFIG_RODAKOS_WAKE_", "rodakos_voice", ("CONFIG_RODAKOS_WAKE_AEC", "CONFIG_RODAKOS_WAKE_AGC",
+                                               "CONFIG_RODAKOS_WAKE_CHIME")),
+    ("CONFIG_RODAKOS_APP_", "rodakos_apps", tuple(f"CONFIG_RODAKOS_APP_{name}" for name in (
+        "CALENDAR", "CLOCK", "MESSAGES", "SMART", "SYSTEM_INFO", "WOL"))),
+    (BOARD_ADC, "esp_board_manager", (BOARD_ADC,)),
+)
+# The registered app each rodakos_apps base-app leaf keeps; Home and Settings have no leaf.
+APP_LEAF_APPS = {"CONFIG_RODAKOS_APP_CALENDAR": "Calendar", "CONFIG_RODAKOS_APP_CLOCK": "Clock",
+                 "CONFIG_RODAKOS_APP_MESSAGES": "Messages", "CONFIG_RODAKOS_APP_SMART": "Smart",
+                 "CONFIG_RODAKOS_APP_SYSTEM_INFO": "SystemInfo", "CONFIG_RODAKOS_APP_WOL": "Wol"}
+ALWAYS_REGISTERED_APPS = ("Home", "Settings")
+_APPS = "rodakos_modules/rodakos_apps/apps/"
+_CLOUD = "components/rodakos_cloud/phone_os/"
+# Stage B leaves that select translation units inside their owner, from the owners' CMakeLists.txt:
+# {leaf: (units compiled exactly once when the leaf is y, definitions the ELF may not hold when it is
+# n or its owner is absent)}. Nothing is required of the ELF when a leaf is on, because the linker may
+# legitimately collect an unused unit; the measured definitions a target must keep are in its recipe.
+STAGE_B_LEAF_UNITS = {
+    "CONFIG_RODAKOS_IOT_DRIVER_RELAY": (("rodakos_modules/rodakos_iot_kit/iot_kit/relay_gpio_driver.cc",),
+                                        (r"\brodakos::GpioRelayDriver::",)),
+    "CONFIG_RODAKOS_IOT_DRIVER_SSD1306": (("rodakos_modules/rodakos_iot_kit/iot_kit/ssd1306_oled_canvas.cc",
+                                           "rodakos_modules/rodakos_iot_kit/iot_kit/ssd1306_i2c_oled.cc"),
+                                          (r"\brodakos::Ssd1306(?:I2cOled|OledCanvas|DisplaySession)::",)),
+    "CONFIG_RODAKOS_UI_CJK_FONT": (("rodakos_modules/rodakos_fonts/src/font_puhui_16_4.c",), (r"^font_puhui_16_4$",)),
+    "CONFIG_RODAKOS_UI_LUNAR_FONT": (("rodakos_modules/rodakos_fonts/src/font_puhui_lunar_12_4.c",),
+                                     (r"^font_puhui_lunar_12_4$",)),
+    "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT": (("rodakos_modules/rodakos_fonts/src/font_edix_36_4.c",),
+                                         (r"^font_edix_36_4$",)),
+    # A trimmed app leaf leaves no member, vtable, typeinfo, thunk or registration of its class.
+    "CONFIG_RODAKOS_APP_CALENDAR": ((_APPS + "calendar/calendar_app.cc",),
+                                    (r"^CalendarApp::", r"^RegisterCalendarApp\(", *BUILT_IN_APP_SYMBOLS["Calendar"])),
+    "CONFIG_RODAKOS_APP_CLOCK": ((_APPS + "clock/clock_app.cc",),
+                                 (r"^ClockApp::", r"^RegisterClockApp\(", *BUILT_IN_APP_SYMBOLS["Clock"])),
+    "CONFIG_RODAKOS_APP_MESSAGES": ((_APPS + "messages/messages_app.cc",),
+                                    (r"^MessagesApp::", r"^RegisterMessagesApp\(", *BUILT_IN_APP_SYMBOLS["Messages"])),
+    "CONFIG_RODAKOS_APP_SMART": ((_APPS + "smart/smart_app.cc",),
+                                 (r"^SmartApp::", r"^RegisterSmartApp\(", *BUILT_IN_APP_SYMBOLS["Smart"])),
+    "CONFIG_RODAKOS_APP_SYSTEM_INFO": ((_APPS + "system_info/system_info_app.cc",),
+                                       (r"^SystemInfoApp::", r"^RegisterSystemInfoApp\(",
+                                        *BUILT_IN_APP_SYMBOLS["SystemInfo"])),
+    "CONFIG_RODAKOS_APP_WOL": ((_APPS + "wol/wol_app.cc", _APPS + "wol/wol_device_codec.cc",
+                                _APPS + "wol/wol_device_store.cc"),
+                               (r"^WolApp::", r"\brodakos::WolDeviceStore::", r"^RegisterWolApp\(",
+                                *BUILT_IN_APP_SYMBOLS["Wol"])),
+    "CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING": ((_CLOUD + "lan_onboarding_service.cc", _CLOUD + "trust_setup_protocol.cc",
+                                             _CLOUD + "trust_setup_transport.cc"),
+                                            (r"\brodakos::LanOnboardingService::",
+                                             r"^rodakos::(?:ComputeTrustSetupBinding|DeriveTrustSetupKeys)\(")),
+    "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING": ((_CLOUD + "serial_console_transport.cc",),
+                                                 (r"\brodakos::SerialConsoleTransport::",)),
+}
+# rodakos_cloud leaf units a declarative or headless recipe selects from its Stage A features (the
+# full BigSmart wiring builds them all): (features of which any selects them, units, definitions the
+# ELF may not hold without them). The shared units serve every recipe and compile exactly once.
+CLOUD_FEATURE_UNITS = (
+    (("apps",), tuple(_CLOUD + name for name in ("inbox_model.cc", "inbox_service.cc", "wake_on_lan_packet.cc",
+                                                  "wake_on_lan_service.cc")),
+     (r"\brodakos::(?:InboxService|InboxModel|WakeOnLanService)::", r"^rodakos::BuildWakeOnLanPacket\(")),
+    (("voice",), (_CLOUD + "realtime_voice_only.cc", _CLOUD + "voice_assistant_transport.cc"),
+     # GCC demangles std::string returns with ABI tags, e.g. Message[abi:cxx11](...).
+     (r"^rodakos::BuildRealtimeVoice(?:SessionOpen|Input|Wake|PlaybackAbort|Vad|Mcp)Message"
+      r"(?:\[abi:[A-Za-z_][A-Za-z0-9_]*\])*\(",
+      r"\brodakos::(?:VoiceTransportFailureArbiter|NoopVoiceAssistantTransport)::")),
+    (("rtc",), (_CLOUD + "mqtt_stream_peer_commands.cc",),
+     (r"^rodakos::MqttStreamHandler::(?:ExecutePeerCommand|SetCameraPeer|SetDisplayPeer)\(",)),
+)
+CLOUD_SHARED_UNITS = tuple(_CLOUD + name for name in ("realtime_voice_contract.cc", "serial_provisioning_service.cc",
+                                                      "mqtt_stream_handler.cc", "mqtt_dispatch_handler.cc"))
+# What the default BigSmart recipe resolves for every RodakOS Stage B symbol (all default y).
+BIGSMART_STAGE_B = {**{leaf: "y" for _, _, leaves in STAGE_B_OWNERS for leaf in leaves
+                       if not leaf.startswith("CONFIG_RODAKOS_IOT_")}, "CONFIG_RODAKOS_BATTERY_ADC": "y"}
+BIGSMART_FEATURES = ("storage", "usb_msc", "jpeg_alloc", "ui", "appearance", "motion", "audio", "voice", "camera",
+                     "rtc", "apps")
+# Definitions the default BigSmart ELF keeps for its owned Stage B leaves, measured on its linked ELF.
+BIGSMART_STAGE_B_SYMBOLS = (r"^rodakos::VoiceWakeService::Start\(", r"^font_puhui_16_4$", r"^font_puhui_lunar_12_4$",
+                            r"^font_edix_36_4$", r"^SoftKeyboard::Hide\(\)$")
 RTC_MBEDTLS_OPTIONS = ("CONFIG_MBEDTLS_SSL_PROTO_DTLS", "CONFIG_MBEDTLS_SSL_DTLS_SRTP",
                        "CONFIG_MBEDTLS_X509_CREATE_C")
 PROBE_BOARD = "rymcu_esp32s3_devkitc_1"
 PROBE_FIXTURES = "tests/product_compose/fixtures"
 ENV_USER_DEFAULTS = "products/env_display_node/sdkconfig.defaults.user"
+# Both Stage B cloud channels default y in every recipe; only an explicit n trims them.
+DEFAULT_CLOUD_CHANNELS = {"CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING": "y", "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING": "y"}
+ENV_OFF_FONTS = ("CONFIG_RODAKOS_UI_LUNAR_FONT", "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT")
 COMPACT_4M_CONFIG = {
     "CONFIG_IDF_TARGET": '"esp32s3"', "CONFIG_ESP_BOARD_NAME": f'"{PROBE_BOARD}"',
     "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME": '"partitions_4m_ab.csv"',
     "CONFIG_COMPILER_OPTIMIZATION_SIZE": "y", "CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE": "y",
+    # The probe board declares no ADC peripheral: Kconfig writes "# ... is not set" and hides the battery leaf.
+    BOARD_ADC: "n",
 }
 TRIM_TARGETS = {
     "env_display_node": {
         "manifest": "products/env_display_node/product.json", "features": ("iot_kit", "ui"),
         "amend": "products/env_display_node/amend", "user_defaults": ENV_USER_DEFAULTS,
         "source": "products/env_display_node/main/app_main.cc",
-        "config_on": {**COMPACT_4M_CONFIG, "CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT": "y",
+        "config_on": {**COMPACT_4M_CONFIG, **DEFAULT_CLOUD_CHANNELS, "CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT": "y",
                       "CONFIG_RODAKOS_IOT_DRIVER_AHT20": "y", "CONFIG_RODAKOS_IOT_DRIVER_SHT3X": "y"},
-        "config_off": ("CONFIG_SPIRAM", "CONFIG_RODAKOS_UI_CJK_FONT"),
+        # The Env user defaults drop the SSD1306 pair, the relay and the lunar and logo fonts.
+        "config_off": ("CONFIG_SPIRAM", "CONFIG_RODAKOS_UI_CJK_FONT", "CONFIG_RODAKOS_IOT_DRIVER_RELAY",
+                       "CONFIG_RODAKOS_IOT_DRIVER_SSD1306", *ENV_OFF_FONTS),
         "symbols": (r"^lv_init$", r"^rodakos::ParseAht20Frame\(", r"^rodakos::ParseSht3xFrame\("),
         "apps": (), "jpeg_context": None,
     },
@@ -290,8 +417,9 @@ TRIM_TARGETS = {
         "manifest": f"{PROBE_FIXTURES}/mid_ui_apps_probe/product.json", "features": ("ui", "apps"),
         "amend": None, "user_defaults": ENV_USER_DEFAULTS,
         "source": f"{PROBE_FIXTURES}/mid_ui_apps_probe/main/app_main.cc",
-        "config_on": dict(COMPACT_4M_CONFIG),
-        "config_off": ("CONFIG_SPIRAM", "CONFIG_RODAKOS_UI_CJK_FONT", *RTC_MBEDTLS_OPTIONS),
+        # The six base-app leaves keep their default y; the shared Env defaults drop both fonts.
+        "config_on": {**COMPACT_4M_CONFIG, **DEFAULT_CLOUD_CHANNELS, **{leaf: "y" for leaf in APP_LEAF_APPS}},
+        "config_off": ("CONFIG_SPIRAM", "CONFIG_RODAKOS_UI_CJK_FONT", *ENV_OFF_FONTS, *RTC_MBEDTLS_OPTIONS),
         "symbols": (r"^RegisterRodakBuiltInApps\(PhoneAppRegistry&\)$", r"^PhoneAppRegistry::Finalize\(\)$"),
         "apps": RETAINED_MID_APPS, "jpeg_context": None,
     },
@@ -299,7 +427,9 @@ TRIM_TARGETS = {
         "manifest": f"{PROBE_FIXTURES}/rtc_display_probe/product.json", "features": ("jpeg_alloc", "rtc", "ui"),
         "amend": None, "user_defaults": f"{PROBE_FIXTURES}/rtc_display_probe/sdkconfig.defaults.user",
         "source": f"{PROBE_FIXTURES}/rtc_display_probe/main/app_main.cc",
-        "config_on": {**COMPACT_4M_CONFIG, **{option: "y" for option in RTC_MBEDTLS_OPTIONS}},
+        # The RTC probe's own defaults only drop CJK, so the lunar and logo fonts keep their default y.
+        "config_on": {**COMPACT_4M_CONFIG, **DEFAULT_CLOUD_CHANNELS, **{option: "y" for option in RTC_MBEDTLS_OPTIONS},
+                      **{font: "y" for font in ENV_OFF_FONTS}},
         "config_off": ("CONFIG_SPIRAM", "CONFIG_RODAKOS_UI_CJK_FONT"),
         "symbols": (
             r"^rodakos::DisplayService::DisplayService\(", r"^rodakos::DisplayService::~DisplayService\(\)$",
@@ -319,6 +449,42 @@ CI_PROBES = (("ci_mid_ui_apps_probe", "mid_ui_apps_probe"), ("ci_rtc_display_pro
 # the D2 fixture with its stable root_gate text.
 PRE_PROJECT_NEGATIVE_CASES = ("apps_without_ui", "appearance_without_ui", "motion_without_ui",
                               "rtc_display_without_jpeg", "rtc_without_transport", "unknown_feature")
+# Root-gate recipes this CI keeps in its own table, independent of the D2 fixture (whose module
+# prerequisite cases deliberately carry no root_gate): each names the board whose chip the rule
+# reads, the IDF_TARGET the environment holds, and the exact root diagnostic. Every recipe satisfies
+# all rules before the one it violates, so a different first failure cannot stand in for it; the
+# two priority cases hold two violations and expect the earlier rule's text.
+CHIP_BOARDS = {"rymcu_esp32_devkitc": "esp32", "rymcu_esp32c3_devkitm_1": "esp32c3",
+               "rymcu_esp32s3_devkitc_1": "esp32s3", "rymcu_bigsmart": "esp32s3"}
+STAGE_A_CI_NEGATIVE_CASES = (
+    {"name": "voice_without_audio", "board": PROBE_BOARD, "features": ["voice"],
+     "root_gate": "RodakOS Stage A feature 'voice' requires 'audio'"},
+    {"name": "camera_without_audio_or_jpeg", "board": PROBE_BOARD, "features": ["camera"],
+     "root_gate": "RodakOS Stage A feature 'camera' requires 'audio' and 'jpeg_alloc'"},
+    {"name": "camera_without_jpeg", "board": PROBE_BOARD, "features": ["audio", "camera"],
+     "root_gate": "RodakOS Stage A feature 'camera' requires 'jpeg_alloc'"},
+    {"name": "usb_msc_without_storage", "board": PROBE_BOARD, "features": ["usb_msc"],
+     "root_gate": "RodakOS Stage A feature 'usb_msc' requires 'storage'"},
+    {"name": "usb_msc_without_otg_c3", "board": "rymcu_esp32c3_devkitm_1", "features": ["storage", "usb_msc"],
+     "root_gate": "RodakOS Stage A feature 'usb_msc' requires a chip with USB OTG; 'esp32c3' has none"},
+    {"name": "usb_msc_without_otg_esp32", "board": "rymcu_esp32_devkitc", "features": ["storage", "usb_msc"],
+     "root_gate": "RodakOS Stage A feature 'usb_msc' requires a chip with USB OTG; 'esp32' has none"},
+    {"name": "audio_without_psram_c3", "board": "rymcu_esp32c3_devkitm_1", "features": ["audio"],
+     "root_gate": "RodakOS Stage A feature 'audio' requires a chip that supports PSRAM; 'esp32c3' has none"},
+    {"name": "jpeg_alloc_not_esp32s3", "board": "rymcu_esp32_devkitc", "features": ["jpeg_alloc"],
+     "root_gate": "RodakOS Stage A feature 'jpeg_alloc' is restricted to esp32s3, the only target its managed "
+                  "components and ABI resolve for; board 'rymcu_esp32_devkitc' chip 'esp32' is not supported"},
+    {"name": "environment_target_mismatch", "board": "rymcu_esp32_devkitc", "features": ["iot_kit"],
+     "idf_target": "esp32s3",
+     "root_gate": "IDF_TARGET 'esp32s3' from the environment does not match board 'rymcu_esp32_devkitc' chip "
+                  "'esp32'; unset it or select the board's chip"},
+    {"name": "priority_prerequisite_before_chip", "board": "rymcu_esp32c3_devkitm_1", "features": ["voice"],
+     "root_gate": "RodakOS Stage A feature 'voice' requires 'audio'"},
+    {"name": "priority_chip_before_environment_target", "board": "rymcu_esp32_devkitc", "features": ["jpeg_alloc"],
+     "idf_target": "esp32s3",
+     "root_gate": "RodakOS Stage A feature 'jpeg_alloc' is restricted to esp32s3, the only target its managed "
+                  "components and ABI resolve for; board 'rymcu_esp32_devkitc' chip 'esp32' is not supported"},
+)
 # Paths a CI build may leave changed: the tracked configs are moved to evidence and regenerated,
 # and the root lock may only change its manifest_hash (checked separately).
 HYGIENE_REGENERATED = ("sdkconfig", "recovery/sdkconfig", "dependencies.lock")
@@ -344,6 +510,31 @@ def component_spellings(name):
         namespace, short = name.split("__", 1)
         spellings |= {f"{namespace}/{short}", short, f"idf::{short}"}
     return spellings
+
+
+def board_device_spellings(name):
+    """Every exact spelling of a board device, its Registry substitutes included."""
+    return component_spellings(name) | set(BOARD_DEVICE_REGISTRY_SUBSTITUTES.get(name, ()))
+
+
+def board_device_problems(board, names):
+    """Board devices the selected board must keep, and those it must not resolve under any spelling."""
+    names = set(names)
+    kept = BOARDS_WITH_DEVICE_COMPONENTS.get(board, ())
+    problems = [f"board {board} lacks board device component {name}" for name in kept if name not in names]
+    problems.extend(f"board {board} resolved a Registry substitute for local board device component {name} as {hits}"
+                    for name in kept
+                    if (hits := sorted(set(BOARD_DEVICE_REGISTRY_SUBSTITUTES.get(name, ())) & names)))
+    problems.extend(f"board {board} resolved board device component {name} as {hits}"
+                    for name in BOARD_DEVICE_COMPONENTS
+                    if name not in kept and (hits := sorted(board_device_spellings(name) & names)))
+    return problems
+
+
+def locked_component_names(lock_path):
+    """Lock keys plus the build-component names the component manager gives them."""
+    keys = set((_load_yaml(lock_path) or {}).get("dependencies") or {})
+    return keys | {key.replace("/", "__") for key in keys}
 
 
 def forbidden_component_hits(features, names):
@@ -675,6 +866,87 @@ def dependency_coverage_problems(facts):
     return problems
 
 
+def unit_count_problems(label, unit, enabled, sources):
+    """A unit compiles exactly once at its canonical path while enabled and nowhere otherwise; its
+    basename identifies it under any directory."""
+    hits = [source for source in sources if basename(source) == basename(unit)]
+    expected = 1 if enabled else 0
+    if len(hits) != expected:
+        return [f"{label} translation unit {unit} compiled {len(hits)} times, expected {expected}"
+                + (f" (at {sorted(hits)[:4]})" if hits else "")]
+    if hits and path_parts(hits[0]) != path_parts(unit):
+        return [f"{label} translation unit {unit} compiled from {hits[0]}"]
+    return []
+
+
+def registered_apps(symbols):
+    return sorted(match.group(1) for name, kind in symbols.items()
+                  if kind in "TtWw" and (match := APP_REGISTRATION.match(name)))
+
+
+def stage_b_problems(features, components, config, sources, symbols):
+    """Stage B as resolved: owners, orphans and the ADC pairing in the actual sdkconfig, then the leaf
+    and cloud translation units each resolved leaf or Stage A feature selects, and the ELF definitions
+    a trimmed leaf may not leave behind. A leaf that is on requires no definition, because the linker
+    may legitimately collect an unused unit."""
+    components, problems, owned, owners = set(components), [], set(), {}
+    for prefix, owner, leaves in STAGE_B_OWNERS:
+        names = sorted(name for name in config if name.startswith(prefix))
+        owned.update(names)
+        owners.update({leaf: owner for leaf in leaves})
+        if owner in components:
+            missing = [leaf for leaf in leaves if leaf not in config]
+            if missing:
+                problems.append(f"Stage B owner {owner} is built but {missing} are not in the resolved sdkconfig")
+        elif names:
+            problems.append(f"Stage B symbols {names[:4]} are resolved without their owner {owner}")
+    orphans = sorted(name for name in config if name.startswith("CONFIG_RODAKOS_") and name not in owned)
+    if orphans:
+        problems.append(f"resolved {orphans[:4]} have no Stage B owner")
+    # Every owned switch is a Kconfig bool, written as y or as "# ... is not set" (parsed as n).
+    invalid = sorted(f"{leaf}={config[leaf]!r}" for leaf in [*owners, BATTERY_ADC]
+                     if leaf in config and config[leaf] not in ("y", "n"))
+    if invalid:
+        problems.append(f"Stage B switches {invalid[:4]} are not resolved as y or n")
+    # The battery leaf depends on Board Manager ADC: Kconfig resolves it, y or n, exactly while ADC is y.
+    adc = config.get(BOARD_ADC)
+    if adc == "y" and BATTERY_ADC not in config:
+        problems.append("Board Manager ADC is on but CONFIG_RODAKOS_BATTERY_ADC is not resolved")
+    if config.get(BATTERY_ADC) == "y" and adc != "y":
+        problems.append("CONFIG_RODAKOS_BATTERY_ADC is on without CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT")
+    elif BATTERY_ADC in config and adc == "n":
+        problems.append(f"{BATTERY_ADC}={config[BATTERY_ADC]!r} is resolved although Board Manager ADC is n")
+
+    def forbid(label, patterns):
+        for pattern in patterns:
+            hits = sorted(name for name in symbols if re.search(pattern, name))
+            if hits:
+                problems.append(f"ELF defines {pattern} without {label}: {hits[:4]}")
+
+    leaf_on = {leaf: config.get(leaf) == "y" and owners[leaf] in components for leaf in STAGE_B_LEAF_UNITS}
+    for leaf, (units, patterns) in STAGE_B_LEAF_UNITS.items():
+        for unit in units:
+            problems.extend(unit_count_problems(f"Stage B {leaf}", unit, leaf_on[leaf], sources))
+        if not leaf_on[leaf]:
+            forbid(leaf, patterns)
+    for owners_of_unit, units, patterns in CLOUD_FEATURE_UNITS:
+        enabled = any(feature in features for feature in owners_of_unit)
+        label = "|".join(owners_of_unit)
+        for unit in units:
+            problems.extend(unit_count_problems(f"rodakos_cloud {label}", unit, enabled, sources))
+        if not enabled:
+            forbid(label, patterns)
+    for unit in CLOUD_SHARED_UNITS:
+        problems.extend(unit_count_problems("rodakos_cloud shared", unit, True, sources))
+    if "rodakos_apps" in components:
+        base = set(APP_LEAF_APPS.values()) | set(ALWAYS_REGISTERED_APPS)
+        expected = sorted([*ALWAYS_REGISTERED_APPS, *(app for leaf, app in APP_LEAF_APPS.items() if leaf_on[leaf])])
+        found = [app for app in registered_apps(symbols) if app in base]
+        if found != expected:
+            problems.append(f"registered base apps {found} do not follow the resolved app leaves {expected}")
+    return problems
+
+
 def verify_trim_facts(target, spec, facts):
     """Check one trimmed build's collected facts against its recipe; report every violation."""
     features = set(spec["features"])
@@ -707,6 +979,7 @@ def verify_trim_facts(target, spec, facts):
         problems.append(f"BUILD_COMPONENTS lacks {missing}")
     for name, hits in forbidden_component_hits(features, present | lock_names).items():
         problems.append(f"forbidden component {name} resolved as {hits}")
+    problems.extend(board_device_problems(PROBE_BOARD, present | lock_names))
     bad_aliases = sorted(name for name, alias in facts["aliases"].items() if alias != f"idf::{name}")
     if bad_aliases:
         problems.append(f"components with unexpected aliases {bad_aliases}")
@@ -758,10 +1031,16 @@ def verify_trim_facts(target, spec, facts):
         hits = sorted(name for name in symbols if re.search(pattern, name))
         if hits:
             problems.append(f"ELF defines forbidden {pattern}: {hits[:4]}")
-    apps = sorted(match.group(1) for name, kind in symbols.items()
-                  if kind in "TtWw" and (match := APP_REGISTRATION.match(name)))
+    # A built-in app the recipe does not register leaves no class definition, whether or not apps builds.
+    for app, app_patterns in BUILT_IN_APP_SYMBOLS.items():
+        if app not in spec["apps"]:
+            hits = sorted(name for name in symbols if any(re.search(pattern, name) for pattern in app_patterns))
+            if hits:
+                problems.append(f"ELF defines built-in {app}App, which {target} does not register: {hits[:4]}")
+    apps = registered_apps(symbols)
     if apps != sorted(spec["apps"]):
         problems.append(f"registered apps {apps} are not {sorted(spec['apps'])}")
+    problems.extend(stage_b_problems(features, components, config, sources, symbols))
 
     problems.extend(app_partition_problems(facts["app_partitions"], facts["image_bytes"]))
 
@@ -782,6 +1061,27 @@ def verify_trim_facts(target, spec, facts):
             problems.append(f"POST_BUILD JPEG receipt is not a verified {context} audit of this ELF: "
                             f"{ {key: receipt.get(key) for key in ('success', 'scope_context', 'scope_callers', 'error')} }")
     trim_fail(target, problems)
+
+
+def verify_bigsmart_stage_b(components, config, sources, symbols):
+    """The default BigSmart recipe keeps every Stage B leaf at its default: all sixteen apps, the
+    three fonts, the wake front end, both cloud channels and the battery leaf, under the same
+    resolved-configuration, unit and ELF rules as the trimmed targets, and compiles every gated unit
+    of its features (the shell and soft keyboard included) exactly once."""
+    problems = stage_b_problems(BIGSMART_FEATURES, components, config, sources, symbols)
+    for gate, units, _ in GATED_TRANSLATION_UNITS:
+        for unit in units:
+            problems.extend(unit_count_problems("+".join(gate), unit,
+                                                all(feature in BIGSMART_FEATURES for feature in gate), sources))
+    problems.extend(f"sdkconfig {key}={config.get(key)!r}, expected {value!r}"
+                    for key, value in BIGSMART_STAGE_B.items() if config.get(key) != value)
+    apps = registered_apps(symbols)
+    if apps != sorted(BIGSMART_DEFAULT_APPS):
+        problems.append(f"registered apps {apps} are not the {len(BIGSMART_DEFAULT_APPS)} default apps")
+    problems.extend(f"ELF lacks a definition matching {pattern}" for pattern in BIGSMART_STAGE_B_SYMBOLS
+                    if not any(re.search(pattern, name) for name in symbols))
+    require(not problems, "BigSmart Stage B: " + "; ".join(problems))
+    return {"registeredApps": apps, "stageB": {key: config.get(key) for key in sorted(BIGSMART_STAGE_B)}}
 
 
 def collect_trim_facts(build_dir, target, spec, *, iso_lock, root_lock):
@@ -904,33 +1204,103 @@ def cross_negative_controls(facts_by_target):
     return results
 
 
-def stage_a_negative_controls(output):
-    """The real root CMakeLists.txt refuses each illegal recipe with its stable D2 message."""
+def stage_a_negative_recipes():
+    """The D2 fixture's six stable root recipes, then this CI's own dependency, chip and target table."""
     cases = {case["name"]: case for case in json.loads(
         (ROOT / PROBE_FIXTURES / "invalid_recipes.json").read_text(encoding="utf-8"))}
-    results = {}
+    recipes = []
     for name in PRE_PROJECT_NEGATIVE_CASES:
         require(name in cases and cases[name].get("root_gate"), f"D2 invalid recipe {name} lost its root_gate")
-        case = cases[name]
-        work = ROOT / "build/stage-a-negative" / name
-        if work.exists():
-            shutil.rmtree(work)
-        (work / "build").mkdir(parents=True)
-        manifest = work / "product.json"
-        write_json(manifest, {"product": "ci_invalid_recipe", "board": PROBE_BOARD,
-                              "features": case["features"], "sources": ["main/app_main.cc"]})
-        build_dir = (work / "build").as_posix()
-        command = ["idf.py", "-B", build_dir, f"-DSDKCONFIG={build_dir}/sdkconfig",
-                   f"-DRODAKOS_DEPENDENCIES_LOCK={build_dir}/dependencies.lock",
-                   f"-DRODAKOS_PRODUCT_JSON={manifest.as_posix()}", "reconfigure"]
-        print("+ " + " ".join(command), flush=True)
-        result = subprocess.run(command, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        (output / f"stage-a-negative-{name}.log").write_text(result.stdout, encoding="utf-8")
-        flat = " ".join(result.stdout.split())
-        require(result.returncode != 0 and " ".join(case["root_gate"].split()) in flat,
-                f"Stage A negative {name} did not fail with '{case['root_gate']}' (exit {result.returncode}); "
-                f"see stage-a-negative-{name}.log")
-        results[name] = {"features": case["features"], "exit": result.returncode, "rootGate": case["root_gate"]}
+        recipes.append({"name": name, "board": PROBE_BOARD, "features": cases[name]["features"],
+                        "root_gate": cases[name]["root_gate"], "exact": False})
+    recipes.extend({**case, "exact": True} for case in STAGE_A_CI_NEGATIVE_CASES)
+    names = [recipe["name"] for recipe in recipes]
+    require(len(names) == len(set(names)), f"Duplicate Stage A negative recipe names: {names}")
+    return recipes
+
+
+CMAKE_ERROR_HEADER = re.compile(r"^CMake Error\b")
+CMAKE_ERROR_AT = re.compile(r"^CMake Error at (?P<file>.+):(?P<line>\d+) \((?P<command>\w+)\):$")
+
+
+def cmake_errors(output):
+    """Each `CMake Error` block in configure output as (file, command, body): CMake indents a
+    message body by two spaces, wraps it, and separates its paragraphs with blank lines. The body
+    keeps every indented paragraph and ends only at an unindented line: its call stack, the next
+    diagnostic or trailing context. A header without a location keeps file None."""
+    errors, lines = [], output.splitlines()
+    for index, line in enumerate(lines):
+        if not CMAKE_ERROR_HEADER.match(line):
+            continue
+        located = CMAKE_ERROR_AT.match(line.rstrip())
+        body = []
+        for follow in lines[index + 1:]:
+            if not follow.strip():
+                continue
+            if not follow.startswith("  "):
+                break
+            body.append(follow)
+        errors.append((located["file"] if located else None, located["command"] if located else None,
+                       " ".join(" ".join(body).split())))
+    return errors
+
+
+def root_gate_problem(returncode, output, root_gate, *, exact):
+    """Why a Stage A negative recipe's configure output is not the root CMakeLists.txt refusing it
+    with `root_gate`, or None. The run must fail with exactly one CMake error, raised by message()
+    in the root CMakeLists.txt itself; its whitespace-normalized body must equal `root_gate`, or for
+    the D2 fixture's stable fragments contain it. Text elsewhere (status lines, logs) never counts."""
+    if returncode == 0:
+        return "configure exited 0"
+    errors = cmake_errors(output)
+    if len(errors) != 1:
+        return f"configure printed {len(errors)} CMake errors, expected exactly one"
+    file, command, body = errors[0]
+    if file != "CMakeLists.txt" or command != "message":
+        return f"the CMake error is from {file!r} ({command}), not message() in the root CMakeLists.txt"
+    expected = " ".join(root_gate.split())
+    if (body != expected) if exact else (expected not in body):
+        return f"the root CMake error is '{body}'"
+    return None
+
+
+def stage_a_negative_controls(output):
+    """The real root CMakeLists.txt refuses each illegal recipe with its own stable message, before
+    project(). Each recipe is a disposable manifest under build/stage-a-negative/, with IDF_TARGET
+    set to its board's chip unless the case itself tests a mismatching environment target."""
+    results = {}
+    previous_target = os.environ.get("IDF_TARGET")
+    try:
+        for case in stage_a_negative_recipes():
+            name = case["name"]
+            work = ROOT / "build/stage-a-negative" / name
+            if work.exists():
+                shutil.rmtree(work)
+            (work / "build").mkdir(parents=True)
+            manifest = work / "product.json"
+            write_json(manifest, {"product": "ci_invalid_recipe", "board": case["board"],
+                                  "features": case["features"], "sources": ["main/app_main.cc"]})
+            target = case.get("idf_target", CHIP_BOARDS[case["board"]])
+            os.environ["IDF_TARGET"] = target
+            build_dir = (work / "build").as_posix()
+            command = ["idf.py", "-B", build_dir, f"-DSDKCONFIG={build_dir}/sdkconfig",
+                       f"-DRODAKOS_DEPENDENCIES_LOCK={build_dir}/dependencies.lock",
+                       f"-DRODAKOS_PRODUCT_JSON={manifest.as_posix()}", "reconfigure"]
+            print(f"+ IDF_TARGET={target} " + " ".join(command), flush=True)
+            result = subprocess.run(command, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            (output / f"stage-a-negative-{name}.log").write_text(result.stdout, encoding="utf-8")
+            problem = root_gate_problem(result.returncode, result.stdout, case["root_gate"], exact=case["exact"])
+            require(problem is None,
+                    f"Stage A negative {name} did not fail with '{case['root_gate']}' (exit {result.returncode}): "
+                    f"{problem}; see stage-a-negative-{name}.log")
+            results[name] = {"board": case["board"], "idfTarget": target, "features": case["features"],
+                             "exit": result.returncode, "rootGate": case["root_gate"],
+                             "match": "exact" if case["exact"] else "fragment"}
+    finally:
+        if previous_target is None:
+            os.environ.pop("IDF_TARGET", None)
+        else:
+            os.environ["IDF_TARGET"] = previous_target
     return results
 
 
@@ -1000,6 +1370,8 @@ def verify_headless_build_components(build_components, board_name):
     ]
     require(not offending,
             f"Headless board {board_name} pulled forbidden heavy UI/media components: {offending}")
+    leaked = [name for name in BOARD_DEVICE_COMPONENTS if board_device_spellings(name) & set(build_components)]
+    require(not leaked, f"Headless board {board_name} pulled board device components: {leaked}")
     for required in ("rodakos_core", "rodakos_cloud", "rodakos_iot_kit", "main"):
         require(required in build_components,
                 f"Headless board {board_name} is missing mandatory component {required}")
@@ -1024,6 +1396,11 @@ def inspect_headless_build(build_dir, board_name, expected_chip, idf, output):
             f"Headless image {board_name} exceeds 4 MiB ota_0 slot: {image_size} > {PARTITION_4M_OTA0_MAX_BYTES}")
     require(HOME_MARKER not in image.read_bytes() and FAULT_MARKER not in image.read_bytes(),
             f"Test marker entered headless normal flavor for {board_name}")
+    iso_lock = build_dir / "dependencies.lock"
+    require(iso_lock.is_file(), f"Headless isolated dependencies.lock missing for {board_name}")
+    locked = locked_component_names(iso_lock)
+    leaked = sorted(hit for name in BOARD_DEVICE_COMPONENTS for hit in board_device_spellings(name) & locked)
+    require(not leaked, f"Headless board {board_name} locked board device components: {leaked}")
     output.mkdir(parents=True, exist_ok=True)
     shutil.copy2(desc_path, output / f"{board_name}-project_description.json")
     return {
@@ -1096,6 +1473,8 @@ def inspect_hybrid_product_build(build_dir, product_name, board_name, expected_c
     offending = forbidden_component_hits(TRIM_TARGETS[product_name]["features"], names)
     require(not offending,
             f"Hybrid product {product_name} pulled forbidden media/voice/storage components: {offending}")
+    devices = board_device_problems(board_name, names)
+    require(not devices, f"Hybrid product {product_name}: " + "; ".join(devices))
 
     partition = build_dir / "partition_table/partition-table.bin"
     image = build_dir / "rodakos.bin"
@@ -1274,6 +1653,10 @@ def inspect_builds(idf, output):
     projects = [json.loads((path / "project_description.json").read_text()) for path in (main, recovery)]
     flash = [json.loads((path / "flasher_args.json").read_text()) for path in (main, recovery)]
     require(all(project["target"] == "esp32s3" for project in projects), "Unexpected firmware target")
+    devices = board_device_problems("rymcu_bigsmart", projects[0].get("build_components", []))
+    require(not devices, "BigSmart: " + "; ".join(devices))
+    locked = board_device_problems("rymcu_bigsmart", locked_component_names(ROOT / "dependencies.lock"))
+    require(not locked, "BigSmart dependencies.lock: " + "; ".join(locked))
     require(flash[0]["flash_settings"] == flash[1]["flash_settings"], "Main/Recovery flash settings differ")
     require(flash[0]["flash_settings"]["flash_size"] == "16MB", "Flash size must be 16MB")
     for key, expected in (("bootloader", "0x0"), ("partition-table", "0x8000")):
@@ -1308,6 +1691,12 @@ def inspect_builds(idf, output):
             "Linked voice model bounds disagree with generated model bundle")
     commands = json.loads((main / "compile_commands.json").read_text())
     compiled = {Path(entry["file"]).resolve() for entry in commands}
+    demangled = run("xtensa-esp32s3-elf-nm", "-C", "--defined-only", main / "rodakos.elf", capture=True)
+    stage_b = verify_bigsmart_stage_b(
+        projects[0].get("build_components", []), parse_sdkconfig(Path(projects[0]["config_file"]).read_text()),
+        [relative_to_root((Path(entry["directory"]) / entry["file"]).resolve(), ROOT.resolve()) for entry in commands],
+        parse_defined_symbols(demangled))
+    write_json(output / "bigsmart-stage-b.json", stage_b)
     generated = ROOT / "components/gen_bmgr_codes"
     for name in ("gen_board_device_config.c", "gen_board_periph_config.c"):
         require((generated / name).resolve() in compiled, f"Generated board source was not compiled: {name}")

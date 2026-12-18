@@ -3,11 +3,9 @@
 #include "phone_os/audio_focus_service.h"
 #include "phone_os/audio_service.h"
 #include "phone_os/camera_service.h"
-#include "phone_os/lan_onboarding_service.h"
 #include "phone_os/lvgl_alloc_failure.h"
 #include "phone_os/ota_update_service.h"
 #include "phone_os/recording_service.h"
-#include "phone_os/serial_provisioning_service.h"
 #include "phone_os/unified_mqtt_service.h"
 #include "phone_os/voice_assistant_service.h"
 #include "phone_os/voice_lifecycle_diagnostic.h"
@@ -15,6 +13,23 @@
 #include "phone_os/voice_wake_service.h"
 #include "phone_os/webrtc_camera_service.h"
 #include "phone_os/webrtc_display_service.h"
+
+#include "sdkconfig.h"
+
+// ESP-IDF omits a disabled bool from sdkconfig.h (#undef), never 0. A disabled channel has no
+// service object and its units are not linked, so nothing here may name its methods.
+#if defined(CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING) && CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING
+#define RODAKOS_RELEASE_DIAG_HAS_LAN_ONBOARDING 1
+#include "phone_os/lan_onboarding_service.h"
+#else
+#define RODAKOS_RELEASE_DIAG_HAS_LAN_ONBOARDING 0
+#endif
+#if defined(CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING) && CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING
+#define RODAKOS_RELEASE_DIAG_HAS_SERIAL_PROVISIONING 1
+#include "phone_os/serial_provisioning_service.h"
+#else
+#define RODAKOS_RELEASE_DIAG_HAS_SERIAL_PROVISIONING 0
+#endif
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -42,7 +57,9 @@ struct WiringState {
     VoiceAssistantService* voice_assistant = nullptr;
     VoiceWakeService* voice_wake = nullptr;
     UnifiedMqttService* mqtt = nullptr;
+#if RODAKOS_RELEASE_DIAG_HAS_LAN_ONBOARDING
     LanOnboardingService* lan_onboarding = nullptr;
+#endif
 };
 
 WiringState g_state;
@@ -114,7 +131,10 @@ bool RestartWake(void*) {
     return g_state.voice_wake->Start();
 }
 
+#if RODAKOS_RELEASE_DIAG_HAS_LAN_ONBOARDING && RODAKOS_RELEASE_DIAG_HAS_SERIAL_PROVISIONING
+// Installed only with a LAN service, which outlives the serial task that calls this.
 bool HandleLanOnboardingTestCommand(const std::string& command) {
+    if (g_state.lan_onboarding == nullptr) return false;
     if (command == "discover") return g_state.lan_onboarding->StartDiscovery();
     if (command == "cancel") {
         g_state.lan_onboarding->Cancel();
@@ -141,6 +161,7 @@ bool HandleLanOnboardingTestCommand(const std::string& command) {
     }
     return false;
 }
+#endif
 
 }  // namespace
 
@@ -155,7 +176,9 @@ void InstallReleaseTestDiagnostics(const ReleaseTestServices& services) {
     g_state.voice_assistant = &services.voice_assistant;
     g_state.voice_wake = &services.voice_wake;
     g_state.mqtt = &services.mqtt;
-    g_state.lan_onboarding = &services.lan_onboarding;
+#if RODAKOS_RELEASE_DIAG_HAS_LAN_ONBOARDING
+    g_state.lan_onboarding = services.lan_onboarding;
+#endif
 
     static VoiceLifecycleDiagnostic voice_lifecycle_diagnostic({
         .busy_reason = BusyReason,
@@ -167,7 +190,15 @@ void InstallReleaseTestDiagnostics(const ReleaseTestServices& services) {
     });
     g_voice_lifecycle_diagnostic = &voice_lifecycle_diagnostic;
 
-    services.serial_provisioning.RegisterReleaseDiagnostic({
+    // The lifecycle diagnostic above is pumped from the main loop either way; only its serial
+    // entry points need the serial channel.
+#if RODAKOS_RELEASE_DIAG_HAS_SERIAL_PROVISIONING
+    if (services.serial_provisioning == nullptr) {
+        ESP_LOGW(TAG, "RODAKOS_RELEASE_TESTS active without serial provisioning: no serial commands");
+        return;
+    }
+    auto& serial_provisioning = *services.serial_provisioning;
+    serial_provisioning.RegisterReleaseDiagnostic({
         .context = &voice_lifecycle_diagnostic,
         .handle_line = [](void* ctx, std::string_view line) {
             return static_cast<VoiceLifecycleDiagnostic*>(ctx)->HandleSerialLine(line);
@@ -178,7 +209,7 @@ void InstallReleaseTestDiagnostics(const ReleaseTestServices& services) {
                        : nullptr;
         },
     });
-    services.serial_provisioning.RegisterReleaseDiagnostic({
+    serial_provisioning.RegisterReleaseDiagnostic({
         .handle_line = [](void*, std::string_view line) {
             constexpr std::string_view kLvglAllocFailPrefix =
                 "RODAK_RELEASE_TEST_V1 lvgl_alloc_fail ";
@@ -198,11 +229,18 @@ void InstallReleaseTestDiagnostics(const ReleaseTestServices& services) {
             return false;
         },
     });
-    services.serial_provisioning.SetMqttDropCallback(
+    serial_provisioning.SetMqttDropCallback(
         []() { return g_state.mqtt->DropTransportForTest(); });
+#if RODAKOS_RELEASE_DIAG_HAS_LAN_ONBOARDING
     // 硬件验收：discover / connect <index> / manual <ipv4> <port> / cancel / status
-    services.serial_provisioning.SetLanOnboardingTestCallback(HandleLanOnboardingTestCommand);
+    if (g_state.lan_onboarding != nullptr) {
+        serial_provisioning.SetLanOnboardingTestCallback(HandleLanOnboardingTestCommand);
+    }
+#endif
     ESP_LOGW(TAG, "RODAKOS_RELEASE_TESTS active: USB voice lifecycle diagnostic enabled");
+#else
+    ESP_LOGW(TAG, "RODAKOS_RELEASE_TESTS active without serial provisioning: no serial commands");
+#endif
 }
 
 void PumpReleaseTestDiagnostics() {

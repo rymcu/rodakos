@@ -10,6 +10,24 @@
 #include "phone_ui/phone_ui.h"
 #include "phone_ui/rodakos_theme.h"
 
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+
+// ESP-IDF omits a disabled bool from sdkconfig.h (#undef), never 0. A standalone host build without
+// sdkconfig.h keeps serial provisioning unless it passes -DCONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING=0.
+#if __has_include("sdkconfig.h")
+#if defined(CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING) && CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING
+#define RODAKOS_SETTINGS_SERIAL_PROVISIONING 1
+#else
+#define RODAKOS_SETTINGS_SERIAL_PROVISIONING 0
+#endif
+#elif !defined(CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING) || CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING
+#define RODAKOS_SETTINGS_SERIAL_PROVISIONING 1
+#else
+#define RODAKOS_SETTINGS_SERIAL_PROVISIONING 0
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <string>
@@ -44,6 +62,14 @@ lv_obj_t* CreateWrappedLabel(lv_obj_t* parent, const char* text, lv_coord_t widt
     return label;
 }
 
+#if RODAKOS_SETTINGS_SERIAL_PROVISIONING
+constexpr const char* kServerPinnedMessage = "设备已固定服务器证书，不能扫码更换服务器。请先解除绑定或使用 USB";
+#else
+// The code also covers an unreadable trust record or an OOM snapshot, and neither unbinding (the
+// pin survives it) nor USB (not built) can clear it here.
+constexpr const char* kServerPinnedMessage = "当前无法通过扫码更换服务器，请检查服务器信任设置";
+#endif
+
 // Codes come from docs/qr-provisioning.md; unknown codes fall back to a generic message.
 const char* FailureMessage(const std::string& code) {
     struct Entry {
@@ -65,7 +91,7 @@ const char* FailureMessage(const std::string& code) {
         {"qr_url_invalid", "服务器地址无效，必须是 https 域名"},
         {"qr_url_insecure", "服务器地址未加密（http），已拒绝"},
         {"qr_url_legacy", "不支持旧版语音服务地址"},
-        {"qr_server_pinned", "设备已固定服务器证书，不能扫码更换服务器。请先解除绑定或使用 USB"},
+        {"qr_server_pinned", kServerPinnedMessage},
         {"qr_storage_failed", "保存失败，配置未改动，请重试"},
         {"qr_state_uncertain", "保存未完成，请重启设备后重新配置"},
     };

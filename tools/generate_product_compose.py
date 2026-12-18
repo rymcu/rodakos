@@ -45,6 +45,22 @@ FEATURE_PREREQUISITES = {
     "camera": ("audio", "jpeg_alloc"),
     "apps": ("ui",),
 }
+# The root CMakeLists.txt Stage A chip rules, checked against the board's chip. First the hardware,
+# from ESP-IDF 6.0.2 soc_caps.h SOC_USB_OTG_SUPPORTED / SOC_SPIRAM_SUPPORTED: these modules have no
+# internal-RAM fallback, but a PSRAM-capable chip whose board fits no PSRAM is still accepted. Then
+# each module's idf_component.yml resolves its managed components only for esp32s3 (rtc through
+# esp_peer's esp_libsrtp), and screen_jpeg_allocation.cc rejects any other target with #error.
+USB_OTG_TARGETS = ("esp32s2", "esp32s3", "esp32p4", "esp32h4")
+PSRAM_TARGETS = ("esp32", "esp32s2", "esp32s3", "esp32p4")
+MANAGED_COMPONENT_TARGETS = ("esp32s3",)
+FEATURE_CHIP_TARGETS = {
+    "usb_msc": ("USB OTG", USB_OTG_TARGETS),
+    "jpeg_alloc": ("PSRAM", PSRAM_TARGETS),
+    "audio": ("PSRAM", PSRAM_TARGETS),
+    "voice": ("PSRAM", PSRAM_TARGETS),
+    "camera": ("PSRAM", PSRAM_TARGETS),
+    "rtc": ("PSRAM", PSRAM_TARGETS),
+}
 CAPABILITY_REQUIRED_FEATURE = {
     "status_led": "iot_kit",
     "temp_humidity_sensor": "iot_kit",
@@ -107,13 +123,12 @@ def _load_manifest_json(product_json_path: Path) -> Any:
 
 
 def _validate_feature_recipe(product_json_path: Path, features: list[str]) -> None:
-    for feature in features:
-        missing = [req for req in FEATURE_PREREQUISITES.get(feature, ()) if req not in features]
-        if missing:
-            raise ValueError(
-                f"{product_json_path}: Stage A feature '{feature}' requires {missing} "
-                f"(got {features})"
-            )
+    # Same order as the root CMakeLists.txt: the 'ui' children, then the rtc peers, then the
+    # module prerequisites, so a recipe that breaks several rules names the same one in both.
+    ui_children = [f for f in features if FEATURE_PREREQUISITES.get(f) == ("ui",)]
+    module_owners = [f for f in features if f in FEATURE_PREREQUISITES and f not in ui_children]
+    for feature in ui_children:
+        _require_prerequisites(product_json_path, features, feature)
     # The two WebRTC peers, as root CMakeLists.txt and rodakos_rtc select them.
     if "rtc" in features:
         if "ui" in features and "jpeg_alloc" not in features:
@@ -126,6 +141,35 @@ def _validate_feature_recipe(product_json_path: Path, features: list[str]) -> No
                 f"{product_json_path}: Stage A feature 'rtc' has no transport; add 'camera' or "
                 f"'ui' with 'jpeg_alloc' (got {features})"
             )
+    for feature in module_owners:
+        _require_prerequisites(product_json_path, features, feature)
+
+
+def _require_prerequisites(product_json_path: Path, features: list[str], feature: str) -> None:
+    missing = [req for req in FEATURE_PREREQUISITES[feature] if req not in features]
+    if missing:
+        raise ValueError(
+            f"{product_json_path}: Stage A feature '{feature}' requires {missing} "
+            f"(got {features})"
+        )
+
+
+def _validate_feature_chip(product_json_path: Path, features: list[str], chip: str) -> None:
+    for feature in features:
+        if feature not in FEATURE_CHIP_TARGETS:
+            continue
+        capability, targets = FEATURE_CHIP_TARGETS[feature]
+        if chip not in targets:
+            raise ValueError(
+                f"{product_json_path}: Stage A feature '{feature}' requires a chip with "
+                f"{capability}; board chip '{chip}' has none (supported: {list(targets)})"
+            )
+        if chip not in MANAGED_COMPONENT_TARGETS:
+            raise ValueError(
+                f"{product_json_path}: Stage A feature '{feature}' is restricted to "
+                f"{list(MANAGED_COMPONENT_TARGETS)}, the only targets its managed components and "
+                f"ABI resolve for; board chip '{chip}' is not supported"
+            )
 
 
 def load_and_validate_product(
@@ -133,8 +177,13 @@ def load_and_validate_product(
     *,
     repo_root: Path = REPO_ROOT,
     boards_root: Path | None = None,
+    idf_target: str | None = None,
 ) -> dict[str, Any]:
-    """Load, validate, and normalize a RodakOS product.json manifest."""
+    """Load, validate, and normalize a RodakOS product.json manifest.
+
+    idf_target is the target a build directory or shell already selected; like the root
+    CMakeLists.txt, it must be the board's chip, checked after every recipe and chip rule.
+    """
     if not product_json_path.is_file():
         raise FileNotFoundError(f"Missing product manifest: {product_json_path}")
 
@@ -177,6 +226,12 @@ def load_and_validate_product(
     # Canonicalize features into deterministic Stage A topological order.
     ordered_features = [f for f in CANONICAL_STAGE_A_FEATURES if f in raw_features]
     _validate_feature_recipe(product_json_path, ordered_features)
+    _validate_feature_chip(product_json_path, ordered_features, str(board_meta["chip"]))
+    if idf_target and idf_target != board_meta["chip"]:
+        raise ValueError(
+            f"{product_json_path}: IDF_TARGET '{idf_target}' does not match board '{board_name}' "
+            f"chip '{board_meta['chip']}'"
+        )
 
     raw_caps = raw.get("capabilities", {})
     if not isinstance(raw_caps, dict):
@@ -425,9 +480,10 @@ def generate_product_compose(
     *,
     repo_root: Path = REPO_ROOT,
     boards_root: Path | None = None,
+    idf_target: str | None = None,
 ) -> dict[str, Any]:
     spec = load_and_validate_product(
-        product_json_path, repo_root=repo_root, boards_root=boards_root
+        product_json_path, repo_root=repo_root, boards_root=boards_root, idf_target=idf_target
     )
     header_text, source_text = render_compose_files(spec)
     write_if_changed(output_dir / "rodakos_compose_generated.h", header_text)
@@ -441,12 +497,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
     parser.add_argument("--boards-root", type=Path, default=None)
+    parser.add_argument("--idf-target", default=None,
+                        help="target already selected for the build; must be the board's chip")
     args = parser.parse_args(argv)
     generate_product_compose(
         args.product_json.resolve(),
         args.output_dir.resolve(),
         repo_root=args.repo_root.resolve(),
         boards_root=args.boards_root.resolve() if args.boards_root else None,
+        idf_target=args.idf_target,
     )
     return 0
 

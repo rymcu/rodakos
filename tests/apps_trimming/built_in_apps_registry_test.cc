@@ -1,12 +1,13 @@
-// Registration of the built-in apps under each Stage A feature set. built_in_apps.cc is the
-// production file; every app header it includes is replaced by a generated one-line declaration
-// (see CMakeLists.txt), so only its #if gates and call order are under test. The second half
-// checks that a Home layout saved by a full build stays valid on a trimmed one.
+// Registration of the built-in apps under each Stage A feature set and Stage B base-app leaf set.
+// built_in_apps.cc is the production file; every app header it includes is replaced by a generated
+// one-line declaration (see CMakeLists.txt), so only its #if gates and call order are under test.
+// The second half checks that a Home layout saved by a full build stays valid on a trimmed one.
 #include "apps/app_features.h"
 #include "apps/built_in_apps.h"
 #include "apps/home/home_layout_model.h"
 #include "phone_os/phone_app_registry.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <sstream>
 #include <string>
@@ -94,10 +95,27 @@ int main() {
     }
     Check(full_filtered == g_registered, "trimmed order differs from the full registry order");
 
-    // The basic set never depends on an optional module.
-    for (const char* id : {"home", "settings", "clock", "calendar", "system", "smart", "wol",
-                           "messages"}) {
-        Check(Contains(g_registered, id), std::string("basic app missing: ") + id);
+    // Home and Settings are always registered, each exactly once, Home first.
+    Check(!g_registered.empty() && g_registered.front() == "home", "Home is not the first app");
+    for (const char* id : {"home", "settings"}) {
+        Check(std::count(g_registered.begin(), g_registered.end(), id) == 1,
+              std::string("not registered exactly once: ") + id);
+    }
+
+    // Each Stage B base app is registered exactly when its Kconfig leaf resolved on.
+    const struct {
+        const char* id;
+        bool enabled;
+    } base_apps[] = {
+        {"calendar", RODAKOS_APP_CALENDAR},
+        {"clock", RODAKOS_APP_CLOCK},
+        {"messages", RODAKOS_APP_MESSAGES},
+        {"smart", RODAKOS_APP_SMART},
+        {"system", RODAKOS_APP_SYSTEM_INFO},
+        {"wol", RODAKOS_APP_WOL},
+    };
+    for (const auto& app : base_apps) {
+        Check(Contains(g_registered, app.id) == app.enabled, std::string("base app gate mismatch for ") + app.id);
     }
 
     // Each optional app is registered exactly when its whole dependency set is present.
@@ -119,15 +137,16 @@ int main() {
               std::string("gate mismatch for ") + gate.id);
     }
 
-    // A layout saved by a full build: every app, plus a folder of media apps.
+    // A layout saved by a full build: every app, a folder of media apps and a folder of base apps.
     rodakos::HomeLayout saved;
     saved.revision = 7;
     saved.items.push_back(rodakos::HomeLayoutItem::App("settings"));
     saved.items.push_back(rodakos::HomeLayoutItem::Folder(
         "f_0123abcd", "媒体", {"photos", "camera", "music", "recorder"}));
+    saved.items.push_back(rodakos::HomeLayoutItem::Folder("f_4567cdef", "工具", {"clock", "smart", "wol"}));
     for (const auto& id : kFullOrder) {
         if (id == "home" || id == "settings" || id == "photos" || id == "camera" ||
-            id == "music" || id == "recorder") {
+            id == "music" || id == "recorder" || id == "clock" || id == "smart" || id == "wol") {
             continue;
         }
         saved.items.push_back(rodakos::HomeLayoutItem::App(id));
@@ -145,21 +164,44 @@ int main() {
     Check(reconciled.layout.revision == saved.revision, "reconcile changed the revision");
 
     std::vector<std::string> placed;
-    bool folder_kept = false;
+    bool media_kept = false;
+    bool tools_kept = false;
     for (const auto& item : reconciled.layout.items) {
         if (item.type == rodakos::HomeLayoutItemType::kApp) {
             placed.push_back(item.id);
             continue;
         }
-        folder_kept = true;
-        Check(item.id == "f_0123abcd" && item.name == "媒体", "folder identity changed");
+        if (item.id == "f_0123abcd") {
+            media_kept = true;
+            Check(item.name == "媒体", "media folder name changed");
+        } else {
+            tools_kept = true;
+            Check(item.id == "f_4567cdef" && item.name == "工具", "tools folder identity changed");
+        }
         for (const auto& id : item.apps) placed.push_back(id);
     }
     const bool any_media = Contains(visible, "photos") || Contains(visible, "camera") ||
                            Contains(visible, "music") || Contains(visible, "recorder");
-    Check(folder_kept == any_media, "folder must stay exactly while one of its apps exists");
+    const bool any_tools = Contains(visible, "clock") || Contains(visible, "smart") || Contains(visible, "wol");
+    Check(media_kept == any_media, "media folder must stay exactly while one of its apps exists");
+    Check(tools_kept == any_tools, "tools folder must stay exactly while one of its apps exists");
     for (const auto& id : placed) Check(Contains(visible, id), "layout still shows absent app " + id);
     for (const auto& id : visible) Check(Contains(placed, id), "layout lost registered app " + id);
+    Check(placed.size() == visible.size(), "layout places an app twice");
+    // Retained top-level apps keep the order the user saved.
+    std::vector<std::string> saved_roots;
+    for (const auto& item : saved.items) {
+        if (item.type == rodakos::HomeLayoutItemType::kApp && Contains(visible, item.id)) {
+            saved_roots.push_back(item.id);
+        }
+    }
+    std::vector<std::string> reconciled_roots;
+    for (const auto& item : reconciled.layout.items) {
+        if (item.type == rodakos::HomeLayoutItemType::kApp && Contains(saved_roots, item.id)) {
+            reconciled_roots.push_back(item.id);
+        }
+    }
+    Check(reconciled_roots == saved_roots, "reconcile reordered the retained saved apps");
     Check(reconciled.changed == (visible.size() + 1 != kFullOrder.size()),
           "reconcile change flag does not match the trimmed set");
 

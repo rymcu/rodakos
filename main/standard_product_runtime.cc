@@ -4,7 +4,6 @@
 #include "phone_os/app_actor_loop.h"
 #include "phone_os/device_cloud_config.h"
 #include "phone_os/internal_work_slot.h"
-#include "phone_os/lan_onboarding_service.h"
 #include "phone_os/light_service.h"
 #include "phone_os/ota_direct_ab.h"
 #include "phone_os/ota_update_service.h"
@@ -20,13 +19,40 @@
 #include "rodakos_adapters/wifi_adapter.h"
 #include "rodakos_adapters/wifi_config.h"
 
+#include "sdkconfig.h"
+
+// ESP-IDF omits a disabled bool from sdkconfig.h (#undef), never 0.
+#if defined(CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING) && CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING
+#define RODAKOS_STANDARD_HAS_LAN_ONBOARDING 1
+#include "phone_os/lan_onboarding_service.h"
+#else
+#define RODAKOS_STANDARD_HAS_LAN_ONBOARDING 0
+#endif
+#if defined(CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING) && CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING
+#define RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING 1
+#else
+#define RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING 0
+#endif
+
+// The root post-project gate defines this privately on main only for a declarative battery claim
+// that passed its ADC, profile, amendment and Board Manager metadata checks.
+#if defined(RODAK_STANDARD_BATTERY_PROVIDER) && RODAK_STANDARD_BATTERY_PROVIDER
+#define RODAK_STANDARD_HAS_BATTERY_PROVIDER 1
+#include "phone_os/battery_monitor.h"
+#else
+#define RODAK_STANDARD_HAS_BATTERY_PROVIDER 0
+#endif
+
 #if __has_include("iot_kit/headless_status_led.h")
 #define RODAKOS_STANDARD_HAS_IOT_KIT 1
 #include "iot_kit/actuator_hub.h"
 #include "iot_kit/headless_status_led.h"
+#include "iot_kit/iot_kit_config.h"
 #include "iot_kit/sensor_hub_mqtt_provider.h"
 #include "iot_kit/sensor_hub_service.h"
+#if RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
 #include "iot_kit/temp_humidity_i2c_sensor.h"
+#endif
 #else
 #define RODAKOS_STANDARD_HAS_IOT_KIT 0
 #endif
@@ -88,8 +114,12 @@ struct StandardRuntimeState {
 #endif
     rodakos::OtaUpdateService* ota_update = nullptr;
     rodakos::UnifiedMqttService* unified_mqtt = nullptr;
+#if RODAKOS_STANDARD_HAS_LAN_ONBOARDING
     rodakos::LanOnboardingService* lan_onboarding = nullptr;
+#endif
+#if RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING
     rodakos::SerialProvisioningService* serial_provisioning = nullptr;
+#endif
     std::vector<rodakos::BoardButtonDevice>* board_buttons = nullptr;
 
     std::optional<UserAppRuntime> app_runtime;
@@ -157,11 +187,13 @@ void PostStandardActorEvent(StandardRuntimeState& state, const Event& event) {
     }
 }
 
+#if RODAKOS_STANDARD_HAS_LAN_ONBOARDING
 bool IsLanOnboardingPairingActive(rodakos::LanOnboardingPhase phase) {
     return phase == rodakos::LanOnboardingPhase::kRequesting ||
            phase == rodakos::LanOnboardingPhase::kShowCode ||
            phase == rodakos::LanOnboardingPhase::kVerifying;
 }
+#endif
 
 void OnStandardBoardButtonEvent(const char* button_id, rodakos::BoardButtonEvent event,
                                 void* user_data) {
@@ -261,9 +293,11 @@ bool PumpStandardInternalWork(void* ctx) {
     if (state.ota_update != nullptr && state.ota_update->PumpInternalStackWork()) {
         ran = true;
     }
+#if RODAKOS_STANDARD_HAS_LAN_ONBOARDING
     if (state.lan_onboarding != nullptr && state.lan_onboarding->PumpInternalStackWork()) {
         ran = true;
     }
+#endif
     return ran;
 }
 
@@ -358,10 +392,12 @@ void OnStandardLedTick(void* ctx, int64_t now_us) {
                         cloud_snapshot.has_pairing_request && !cloud_snapshot.aiot_activated;
                 }
             }
+#if RODAKOS_STANDARD_HAS_LAN_ONBOARDING
             if (state.lan_onboarding != nullptr) {
                 state.cached_lan_pairing_active =
                     IsLanOnboardingPairingActive(state.lan_onboarding->Snapshot().phase);
             }
+#endif
         } else {
             state.cached_pairing_pending = false;
             state.cached_lan_pairing_active = false;
@@ -481,7 +517,9 @@ bool StepInitStatusLed(StandardCtx& ctx) {
 }
 
 bool StepInitTempHumiditySensor(StandardCtx& ctx) {
-#if RODAKOS_STANDARD_HAS_IOT_KIT
+// The post-project gate refuses a temp_humidity_sensor claim with both drivers off, so this step
+// only runs then on a misconfigured recipe; sensor_hub stays null and every reader skips it.
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
     auto& state = *static_cast<StandardRuntimeState*>(ctx.runtime_state);
     static rodakos::TempHumidityI2cSensor temp_humidity_sensor;
     static rodakos::SensorHubService sensor_hub(&temp_humidity_sensor);
@@ -524,9 +562,21 @@ bool StepInitUnifiedMqtt(StandardCtx& ctx) {
     if (state.cloud_config == nullptr || state.ota_update == nullptr) {
         return false;
     }
+#if RODAK_STANDARD_HAS_BATTERY_PROVIDER
+    rodakos::BatteryStateProvider* battery_provider = nullptr;
+    if (ctx.spec != nullptr && ctx.spec->capabilities.battery) {
+        // Constructed before the service that borrows it, so it is destroyed after it.
+        static rodakos::BatteryMonitor battery_monitor;
+        battery_provider = &battery_monitor;
+    }
+#else
+    // Without a validated claim, a spec that still says battery must not reach the shadow
+    // handler's own ADC fallback.
+    rodakos::BatteryStateProvider* const battery_provider = nullptr;
+#endif
     RODAK_EXT_BSS static rodakos::UnifiedMqttService unified_mqtt(
-        *state.cloud_config, *state.ota_update, nullptr, nullptr, state.light);
-    unified_mqtt.SetBatteryEnabled(ctx.spec != nullptr ? ctx.spec->capabilities.battery : false);
+        *state.cloud_config, *state.ota_update, nullptr, battery_provider, state.light);
+    unified_mqtt.SetBatteryEnabled(battery_provider != nullptr);
 #if RODAKOS_STANDARD_HAS_IOT_KIT
     if (state.sensor_mqtt_provider != nullptr) {
         unified_mqtt.SetSensorProvider(state.sensor_mqtt_provider);
@@ -557,11 +607,14 @@ bool StepInitBoardButtons(StandardCtx& ctx) {
     return true;
 }
 
+// Generated compositions always run both channel steps; a disabled channel keeps the step
+// successful and leaves no service, slot binding or callback behind.
 bool StepInitLanOnboarding(StandardCtx& ctx) {
     auto& state = *static_cast<StandardRuntimeState*>(ctx.runtime_state);
     if (state.cloud_config == nullptr || state.unified_mqtt == nullptr) {
         return false;
     }
+#if RODAKOS_STANDARD_HAS_LAN_ONBOARDING
     RODAK_EXT_BSS static rodakos::LanOnboardingService lan_onboarding(*state.cloud_config);
     lan_onboarding.SetInternalWorkTask(state.main_task);
     static rodakos::UnifiedMqttService* s_mqtt = nullptr;
@@ -572,6 +625,7 @@ bool StepInitLanOnboarding(StandardCtx& ctx) {
         }
     });
     state.lan_onboarding = &lan_onboarding;
+#endif
     return true;
 }
 
@@ -580,6 +634,7 @@ bool StepInitSerialProvisioning(StandardCtx& ctx) {
     if (state.cloud_config == nullptr || state.unified_mqtt == nullptr) {
         return false;
     }
+#if RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING
     static rodakos::UnifiedMqttService* s_mqtt = nullptr;
     s_mqtt = state.unified_mqtt;
     static rodakos::SerialProvisioningService serial_provisioning(
@@ -588,10 +643,15 @@ bool StepInitSerialProvisioning(StandardCtx& ctx) {
                 s_mqtt->RequestCredentialRefresh();
             }
         });
+#endif
+    // Runs with the serial channel off too: setup QR shares the marker, and a marker left by an
+    // earlier firmware must still be recovered.
     if (!rodakos::SerialProvisioningService::RecoverPendingTransaction(*state.cloud_config)) {
         ESP_LOGW(TAG, "Pending serial provisioning recovery did not complete");
     }
+#if RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING
     state.serial_provisioning = &serial_provisioning;
+#endif
     return true;
 }
 
@@ -748,10 +808,12 @@ bool ComposeStandardStage(ProductContext& boot_ctx) {
     }
 
     boot_ctx.wifi_adapter = state.wifi;
+#if RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING
     boot_ctx.serial_provisioning_ctx = state.serial_provisioning;
     boot_ctx.start_serial_provisioning = [](void* svc) {
         return static_cast<rodakos::SerialProvisioningService*>(svc)->Start();
     };
+#endif
     boot_ctx.mqtt_ctx = state.unified_mqtt;
     boot_ctx.start_mqtt = [](void* svc) {
         return static_cast<rodakos::UnifiedMqttService*>(svc)->Start();

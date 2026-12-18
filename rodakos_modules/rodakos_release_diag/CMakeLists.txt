@@ -16,6 +16,8 @@ idf_component_register(
         rodakos_voice
         rodakos_camera
         rodakos_rtc
+    # The voice archive links after this one and references the observers defined here.
+    WHOLE_ARCHIVE
 )
 
 # lvgl_alloc_failure.cc fails selected LVGL-task allocations for release tests.

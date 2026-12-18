@@ -70,14 +70,18 @@ void StyleToggle(lv_obj_t* sw) {
 // coming back lands on the same row instead of the top.
 lv_coord_t g_restore_scroll_y = -1;
 
+#if RODAKOS_SETTINGS_THEMES || RODAKOS_SETTINGS_SYSTEM_INFO
 void RememberScroll(lv_obj_t* body) {
     g_restore_scroll_y = body != nullptr ? lv_obj_get_scroll_y(body) : -1;
 }
+#endif
 
+#if RODAKOS_SETTINGS_SYSTEM_INFO
 void OpenSystemInfo(void* user_data) {
     auto* context = static_cast<PhoneAppContext*>(user_data);
     if (context != nullptr) context->navigation().LaunchFrom("system", "settings");
 }
+#endif
 
 std::string TimeZoneLabel(const std::string& tz) {
     size_t count = 0;
@@ -294,14 +298,20 @@ void SettingsApp::CreateMainPage() {
     y += kGroupGap;
     auto* about = CreateGroup(main_body_, nullptr, y, 2);
     lv_obj_t* version_value = nullptr;
-    auto* about_row = CreateRow(about, 0, ICON_INFO, "关于本机", true, &version_value);
+    // Without System Info the row only states the version: no arrow, no press and no launch.
+    auto* about_row = CreateRow(about, 0, ICON_INFO, "关于本机", RODAKOS_SETTINGS_SYSTEM_INFO != 0,
+                                &version_value);
     const esp_app_desc_t* app_desc = esp_app_get_description();
     lv_label_set_text(version_value, app_desc != nullptr ? app_desc->version : "");
+#if RODAKOS_SETTINGS_SYSTEM_INFO
     lv_obj_add_event_cb(about_row, [](lv_event_t* e) {
         auto* self = static_cast<SettingsApp*>(lv_event_get_user_data(e));
         RememberScroll(self->main_body_);
         lv_async_call(OpenSystemInfo, self->context_);
     }, LV_EVENT_CLICKED, this);
+#else
+    static_cast<void>(about_row);
+#endif
     auto* reset_row = CreateRow(about, 1, ICON_TRASH, "恢复出厂设置", true, nullptr);
     lv_obj_add_event_cb(reset_row, [](lv_event_t* e) {
         static_cast<SettingsApp*>(lv_event_get_user_data(e))->ShowFactoryResetDialog();

@@ -836,3 +836,38 @@ RODAK_TEST("user shadow and telemetry contributors round-trip desired deltas, re
     RODAK_CHECK_EQ(Get(updated.get(), "target_temp_c")->valueint, 27);
 }
 
+// LAN onboarding and serial provisioning are independent Stage B channels whose only cloud hook is
+// RequestCredentialRefresh. With either channel compiled out its callback never exists, so the
+// remaining refresh path must behave the same for the other channel, setup QR and every recipe.
+RODAK_TEST("credential refresh before start is a deferred bootstrap refresh, not a restart") {
+    Fixture fixture;
+    fixture.service.RequestCredentialRefresh();
+    RODAK_CHECK_EQ(Restarts(), 0u);
+    const unsigned before = RefreshCalls();
+    fixture.Start();
+    RODAK_CHECK(RefreshCalls() > before);
+    RODAK_CHECK_EQ(Restarts(), 0u);
+}
+
+RODAK_TEST("credential refresh after start restarts once and closes the effect authority epoch") {
+    Fixture fixture;
+    fixture.Start();
+    fixture.Barrier();
+    RODAK_CHECK_EQ(Restarts(), 0u);
+    fixture.service.RequestCredentialRefresh();
+    RODAK_CHECK_EQ(Restarts(), 1u);
+    // A second channel completing in the same boot asks for the same restart; nothing else changes.
+    fixture.service.RequestCredentialRefresh();
+    RODAK_CHECK_EQ(Restarts(), 2u);
+}
+
+RODAK_TEST("a recipe without provisioning channels never refreshes credentials on its own") {
+    Fixture fixture;
+    fixture.Start();
+    fixture.Barrier();
+    const unsigned refreshes = RefreshCalls();
+    Message("devices/test-device/commands/no-channel", "ping");
+    fixture.Barrier();
+    RODAK_CHECK_EQ(Restarts(), 0u);
+    RODAK_CHECK_EQ(RefreshCalls(), refreshes);
+}

@@ -10,6 +10,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 struct cJSON;
 
@@ -291,13 +292,17 @@ private:
         size_t feature_count = 0;
     };
 
+    // An injected provider is only borrowed. Without one the handler owns a single in-place
+    // BatteryMonitor; each monitor holds a mutex, so the two never coexist.
+    using BatteryStorage = std::variant<BatteryStateProvider*, BatteryMonitor>;
+    static BatteryStorage MakeBatteryStorage(BatteryStateProvider* battery_provider);
+
     void AddBattery(cJSON* root);
     void AddCapabilities(cJSON* root) const;
     void AddShadowSensors(cJSON* root);
     void AddTelemetrySensors(cJSON* root);
 
     MqttVolumeOutputBinding audio_output_;
-    BatteryStateProvider* battery_provider_ = nullptr;
     LightService* light_service_ = nullptr;
     MqttVoiceIdentityBinding voice_wake_;
     MqttSensorStateProvider* sensor_provider_ = nullptr;
@@ -307,7 +312,7 @@ private:
     StoredCapabilities capabilities_;
     MqttVolumeEffect volume_effect_;
     MqttLightEffect light_effect_;
-    BatteryMonitor fallback_battery_monitor_;
+    BatteryStorage battery_;
     std::string last_identity_report_;
 };
 

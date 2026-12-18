@@ -26,8 +26,8 @@ struct ReleaseTestServices {
     VoiceAssistantService& voice_assistant;
     VoiceWakeService& voice_wake;
     UnifiedMqttService& mqtt;
-    LanOnboardingService& lan_onboarding;
-    SerialProvisioningService& serial_provisioning;
+    LanOnboardingService* lan_onboarding = nullptr;
+    SerialProvisioningService* serial_provisioning = nullptr;
 };
 
 void InstallReleaseTestDiagnostics(const ReleaseTestServices& services);

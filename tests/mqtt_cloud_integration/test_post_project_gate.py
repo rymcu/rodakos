@@ -68,6 +68,9 @@ REQUIRED = {
 BIGSMART_FULL = ("storage", "usb_msc", "jpeg_alloc", "ui", "appearance", "motion", "audio", "voice",
                  "camera", "rtc", "apps")
 HEADLESS_BOARDS = ("rymcu_esp32_devkitc", "rymcu_esp32c3_devkitm_1", "rymcu_esp32s3_devkitc_1")
+# rodakos_apps' Stage B base-app leaves (Kconfig.projbuild), all default y.
+APP_LEAVES = tuple(f"CONFIG_RODAKOS_APP_{app}"
+                   for app in ("CALENDAR", "CLOCK", "MESSAGES", "SMART", "SYSTEM_INFO", "WOL"))
 BOARD_CHIPS = {json.loads(path.read_text(encoding="utf-8"))["board"]:
                json.loads(path.read_text(encoding="utf-8"))["chip"] for path in BOARDS.glob("*/*/board.json")}
 # BigSmart's board_peripherals.yaml battery ADC channels, as Board Manager metadata lists them.
@@ -97,7 +100,9 @@ function(idf_component_get_property out_var comp prop)
         set(${out_var} "${comp}_${prop}" PARENT_SCOPE)
     endif()
 endfunction()
-function(target_compile_definitions)
+function(target_compile_definitions target)
+    string(JOIN "|" _definitions ${ARGN})
+    message(STATUS "RODAK_FAKE_DEFINE ${target}|${_definitions}")
 endfunction()
 function(target_compile_options)
 endfunction()
@@ -107,6 +112,19 @@ OVERLAY_STUBS = {
     "cjson_patch.cmake": "function(rodak_apply_cjson_patch)\nendfunction()\n",
 }
 PASS_MARKER = "RODAK_POST_PROJECT_GATE_PASSED"
+DEFINE_MARKER = "RODAK_FAKE_DEFINE "
+# The private compile condition the Standard runtime injects its BatteryMonitor under.
+STANDARD_PROVIDER = "main_COMPONENT_LIB|PRIVATE|RODAK_STANDARD_BATTERY_PROVIDER=1"
+
+
+def main_definitions(output):
+    """Every compile definition the gate placed on main's component library, as target|scope|items."""
+    found = []
+    for line in output.splitlines():
+        at = line.find(DEFINE_MARKER)
+        if at >= 0 and line[at + len(DEFINE_MARKER):].startswith("main_"):
+            found.append(line[at + len(DEFINE_MARKER):].strip())
+    return found
 
 
 def components_for(features, *, drop=(), add=()):
@@ -122,16 +140,22 @@ def resolved_config(components, *, adc, **overrides):
     values = {"CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT": "y" if adc else ""}
     if adc:
         values["CONFIG_RODAKOS_BATTERY_ADC"] = "y"
+    if "rodakos_cloud" in components:
+        values.update({"CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING": "y",
+                       "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING": "y"})
     if "rodakos_iot_kit" in components:
         values.update({"CONFIG_RODAKOS_IOT_DRIVER_AHT20": "y", "CONFIG_RODAKOS_IOT_DRIVER_SHT3X": "y",
-                       "CONFIG_RODAKOS_IOT_DRIVER_RELAY": "y",
+                       "CONFIG_RODAKOS_IOT_DRIVER_RELAY": "y", "CONFIG_RODAKOS_IOT_DRIVER_SSD1306": "y",
                        "CONFIG_RODAKOS_IOT_SENSOR_POLL_INTERVAL_MS": "10000",
                        "CONFIG_RODAKOS_IOT_SENSOR_MIN_NOTIFY_INTERVAL_MS": "2000"})
     if "rodakos_ui" in components:
-        values["CONFIG_RODAKOS_UI_CJK_FONT"] = "y"
+        values.update({"CONFIG_RODAKOS_UI_CJK_FONT": "y", "CONFIG_RODAKOS_UI_LUNAR_FONT": "y",
+                       "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT": "y"})
     if "rodakos_voice" in components:
         values.update({"CONFIG_RODAKOS_WAKE_AEC": "y", "CONFIG_RODAKOS_WAKE_AGC": "y",
                        "CONFIG_RODAKOS_WAKE_CHIME": "y"})
+    if "rodakos_apps" in components:
+        values.update({symbol: "y" for symbol in APP_LEAVES})
     for name, value in overrides.items():
         if value is None:
             values.pop(name, None)
@@ -398,7 +422,7 @@ class PostProjectGateTests(unittest.TestCase):
                            config=resolved_config(components, adc=True))
 
     def test_trimmed_bigsmart_recipes_pass(self):
-        for features in (("jpeg_alloc", "ui"), ("jpeg_alloc", "ui", "rtc"), ("camera", "rtc"),
+        for features in (("jpeg_alloc", "ui"), ("jpeg_alloc", "ui", "rtc"), ("jpeg_alloc", "audio", "camera", "rtc"),
                          ("storage", "audio")):
             with self.subTest(features=features):
                 components = components_for(features)
@@ -792,6 +816,90 @@ class PostProjectGateTests(unittest.TestCase):
                              components=full, config=resolved_config(full, adc=True), amend_stamp="abc123",
                              amend_hash="none")
 
+    # ---- battery: the Standard runtime provider follows only a validated claim ---------------
+
+    def definitions_after_pass(self, harness=None, **kwargs):
+        code, output = (harness or self.harness).run(**kwargs)
+        self.assertEqual(code, 0, output)
+        self.assertIn(PASS_MARKER, output)
+        return main_definitions(output)
+
+    def test_validated_battery_claim_defines_the_standard_provider_on_main_only(self):
+        components = components_for(("iot_kit", "ui"))
+        config = resolved_config(components, adc=True)
+        path, _ = self.harness.product("standard-provider", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
+        for name, metadata in (("voltage and charge", metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS)),
+                               ("voltage only", metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS[1:]))):
+            with self.subTest(metadata=name):
+                self.assertEqual(self.definitions_after_pass(product=path, components=components, config=config,
+                                                             metadata=metadata), [STANDARD_PROVIDER])
+
+    def test_recipes_without_a_validated_claim_define_no_standard_provider(self):
+        env_components = components_for(("iot_kit", "ui"))
+        psram_components = components_for(("iot_kit",))
+        adc_on = resolved_config(env_components, adc=True)
+        self.assertEqual(adc_on["CONFIG_RODAKOS_BATTERY_ADC"], "y")
+        unclaimed, _ = self.harness.product("adc-on-unclaimed", board="rymcu_bigsmart", capabilities={
+            **self.BATTERY_CAPS, "battery": False})
+        default_off, _ = self.harness.product("adc-on-default", board="rymcu_bigsmart")
+        full = components_for(BIGSMART_FULL)
+        cases = {
+            "env_display_node": dict(product=self.env_json, components=env_components,
+                                     config=resolved_config(env_components, adc=False, CONFIG_RODAKOS_UI_CJK_FONT="")),
+            "esp32s3_devkitc_psram_node": dict(product=self.psram_json, components=psram_components,
+                                               config=resolved_config(psram_components, adc=False)),
+            # Board Manager ADC and the leaf resolve on and the battery peripherals exist, yet
+            # nothing claims battery: generic ADC is not a claim.
+            "explicit battery=false with ADC and leaf on": dict(
+                product=unclaimed, components=env_components, config=adc_on,
+                metadata=metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS)),
+            "default battery with ADC and leaf on": dict(
+                product=default_off, components=env_components, config=adc_on,
+                metadata=metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS)),
+            # BigSmart claims battery without a manifest; main.cc injects its own monitor.
+            "BigSmart board recipe": dict(board="rymcu_bigsmart", components=full,
+                                          config=resolved_config(full, adc=True)),
+        }
+        for board in HEADLESS_BOARDS:
+            cases[board] = dict(board=board, components=psram_components,
+                                config=resolved_config(psram_components, adc=False))
+        for name, kwargs in cases.items():
+            with self.subTest(recipe=name):
+                self.assertEqual(self.definitions_after_pass(**kwargs), [])
+
+    def test_rejected_battery_claims_define_no_standard_provider(self):
+        components = components_for(("iot_kit", "ui"))
+        config = resolved_config(components, adc=True)
+        metadata = metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS)
+        claimed, _ = self.harness.product("rejected-claim", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
+        amended, _ = self.harness.product("rejected-amend", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS,
+                                          amend_dir="products/env_display_node/amend")
+        headless, _ = self.harness.product("rejected-headless", base=PSRAM_PRODUCT, board="rymcu_bigsmart",
+                                           capabilities={"battery": True})
+        kit = components_for(("iot_kit",))
+        cases = {
+            "leaf off": dict(product=claimed, components=components, metadata=metadata,
+                             config=resolved_config(components, adc=True, CONFIG_RODAKOS_BATTERY_ADC="")),
+            "generic ADC only": dict(product=claimed, components=components, config=config,
+                                     metadata=metadata_text("rymcu_esp32s3_devkitc_1", GENERIC_ADC)),
+            "missing metadata": dict(product=claimed, components=components, config=config, metadata=None),
+            "wrong board identity": dict(product=claimed, components=components, config=config,
+                                         metadata=metadata_text("rymcu_esp32s3_devkitc_1", BATTERY_PERIPHERALS)),
+            "continuous voltage ADC": dict(product=claimed, components=components, config=config,
+                                           metadata=metadata_text("rymcu_bigsmart",
+                                                                  (("adc_battery_voltage", "adc", "continuous"),))),
+            "amendment": dict(product=amended, components=components, config=config, metadata=metadata),
+            "amend hash": dict(product=claimed, components=components, config=config, metadata=metadata,
+                               amend_hash="abc123"),
+            "headless profile": dict(product=headless, components=kit, config=resolved_config(kit, adc=True)),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(case=name):
+                code, output = self.harness.run(**kwargs)
+                self.assertNotEqual(code, 0, output)
+                self.assertNotIn(PASS_MARKER, output)
+                self.assertEqual(main_definitions(output), [])
+
     def test_amended_products_without_battery_keep_their_amendment(self):
         """Env's normal amendment stays valid: the support limit applies to a battery claim only."""
         env_components = components_for(("iot_kit", "ui"))
@@ -910,9 +1018,11 @@ class PostProjectGateTests(unittest.TestCase):
                                      config=resolved_config(components, adc=True))
 
     def test_legal_transitive_components_pass(self):
-        # voice and camera reach rodakos_audio, usb_msc reaches rodakos_storage; neither is forbidden.
-        for features, extra in ((("voice",), ("rodakos_audio",)), (("camera",), ("rodakos_audio",)),
-                                (("usb_msc",), ("rodakos_storage",)), (("audio",), ()), (("storage",), ()),
+        # The root Stage A gate now rejects voice, camera and usb_msc without their prerequisite
+        # features, so these sets name them explicitly; the shared modules are still not forbidden.
+        for features, extra in ((("audio", "voice"), ("rodakos_audio",)),
+                                (("jpeg_alloc", "audio", "camera"), ("rodakos_audio",)),
+                                (("storage", "usb_msc"), ("rodakos_storage",)), (("audio",), ()), (("storage",), ()),
                                 (("ui", "apps"), ()), (("storage", "ui", "apps", "audio"), ())):
             with self.subTest(features=features):
                 components = components_for(features, add=extra)
@@ -944,6 +1054,125 @@ class PostProjectGateTests(unittest.TestCase):
                 self.assert_rejected(f"is built but '{symbol}' is not in the resolved sdkconfig",
                                      product=self.env_json, components=components,
                                      config=resolved_config(components, adc=False, **{symbol: None}))
+
+    def test_ssd1306_leaf_is_owned_and_required_by_iot_kit(self):
+        components = components_for(("iot_kit",))
+        self.assert_rejected("is built but 'CONFIG_RODAKOS_IOT_DRIVER_SSD1306' is not in the resolved sdkconfig",
+                             product=self.psram_json, components=components,
+                             config=resolved_config(components, adc=False,
+                                                    CONFIG_RODAKOS_IOT_DRIVER_SSD1306=None))
+        storage = components_for(("storage",))
+        self.assert_rejected("'CONFIG_RODAKOS_IOT_DRIVER_SSD1306' is resolved but its component 'rodakos_iot_kit'",
+                             board="rymcu_bigsmart", features=("storage",), components=storage,
+                             config=resolved_config(storage, adc=True, CONFIG_RODAKOS_IOT_DRIVER_SSD1306=""))
+        # Present but disabled is a resolved leaf, not a missing one; no capability claims it.
+        self.assert_passes(product=self.psram_json, components=components,
+                           config=resolved_config(components, adc=False,
+                                                  CONFIG_RODAKOS_IOT_DRIVER_SSD1306=""))
+        env_components = components_for(("iot_kit", "ui"))
+        self.assert_passes(product=self.env_json, components=env_components,
+                           config=resolved_config(env_components, adc=False, CONFIG_RODAKOS_UI_CJK_FONT="",
+                                                  CONFIG_RODAKOS_IOT_DRIVER_SSD1306="",
+                                                  CONFIG_RODAKOS_IOT_DRIVER_RELAY=""))
+
+    def test_font_leaves_are_owned_and_required_by_ui(self):
+        env_components = components_for(("iot_kit", "ui"))
+        iot = components_for(("iot_kit",))
+        for symbol in ("CONFIG_RODAKOS_UI_LUNAR_FONT", "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT"):
+            with self.subTest(symbol=symbol):
+                self.assert_rejected(f"component 'rodakos_ui' is built but '{symbol}' is not in the resolved sdkconfig",
+                                     product=self.env_json, components=env_components,
+                                     config=resolved_config(env_components, adc=False, CONFIG_RODAKOS_UI_CJK_FONT="",
+                                                            **{symbol: None}))
+                self.assert_rejected(f"'{symbol}' is resolved but its component 'rodakos_ui' is not in BUILD_COMPONENTS",
+                                     board="rymcu_esp32s3_devkitc_1", components=iot,
+                                     config=resolved_config(iot, adc=False, **{symbol: ""}))
+        # Env resolves every font leaf off and still builds rodakos_ui.
+        self.assert_passes(product=self.env_json, components=env_components,
+                           config=resolved_config(env_components, adc=False, CONFIG_RODAKOS_UI_CJK_FONT="",
+                                                  CONFIG_RODAKOS_UI_LUNAR_FONT="",
+                                                  CONFIG_RODAKOS_UI_BOOT_LOGO_FONT="",
+                                                  CONFIG_RODAKOS_IOT_DRIVER_SSD1306="",
+                                                  CONFIG_RODAKOS_IOT_DRIVER_RELAY=""))
+
+    def test_cloud_channel_leaves_are_owned_and_required_by_cloud(self):
+        channels = ("CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING", "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING")
+        full = components_for(BIGSMART_FULL)
+        iot = components_for(("iot_kit",))
+        for symbol in channels:
+            with self.subTest(symbol=symbol):
+                self.assert_rejected(f"component 'rodakos_cloud' is built but '{symbol}' is not in the resolved "
+                                     "sdkconfig", board="rymcu_bigsmart", components=full,
+                                     config=resolved_config(full, adc=True, **{symbol: None}))
+                self.assert_rejected(f"component 'rodakos_cloud' is built but '{symbol}' is not in the resolved "
+                                     "sdkconfig", product=self.psram_json, components=iot,
+                                     config=resolved_config(iot, adc=False, **{symbol: None}))
+        # Both channels are independent; every on/off combination is a resolved leaf, not a missing one.
+        for lan, serial in (("y", "y"), ("y", ""), ("", "y"), ("", "")):
+            overrides = dict(zip(channels, (lan, serial)))
+            with self.subTest(lan=lan, serial=serial):
+                self.assert_passes(board="rymcu_bigsmart", components=full,
+                                   config=resolved_config(full, adc=True, **overrides))
+                for board in HEADLESS_BOARDS:
+                    headless = components_for(("iot_kit",))
+                    self.assert_passes(board=board, components=headless,
+                                       config=resolved_config(headless, adc=False, **overrides))
+                self.assert_passes(product=self.psram_json, components=iot,
+                                   config=resolved_config(iot, adc=False, **overrides))
+
+    def test_wake_leaves_are_owned_and_required_by_voice(self):
+        full = components_for(BIGSMART_FULL)
+        no_voice = components_for(("storage", "audio"))
+        for symbol in ("CONFIG_RODAKOS_WAKE_AEC", "CONFIG_RODAKOS_WAKE_AGC", "CONFIG_RODAKOS_WAKE_CHIME"):
+            with self.subTest(symbol=symbol):
+                self.assert_rejected(f"component 'rodakos_voice' is built but '{symbol}' is not in the resolved "
+                                     "sdkconfig", board="rymcu_bigsmart", components=full,
+                                     config=resolved_config(full, adc=True, **{symbol: None}))
+                self.assert_rejected(f"'{symbol}' is resolved but its component 'rodakos_voice'",
+                                     board="rymcu_bigsmart", features=("storage", "audio"), components=no_voice,
+                                     config=resolved_config(no_voice, adc=True, **{symbol: ""}))
+        # Resolved off is a resolved leaf, not a missing one.
+        self.assert_passes(board="rymcu_bigsmart", components=full,
+                           config=resolved_config(full, adc=True, CONFIG_RODAKOS_WAKE_AEC="",
+                                                  CONFIG_RODAKOS_WAKE_AGC="", CONFIG_RODAKOS_WAKE_CHIME=""))
+
+    def test_app_leaves_are_owned_and_required_by_apps(self):
+        full = components_for(BIGSMART_FULL)
+        mid = components_for(("ui", "apps"))
+        env_components = components_for(("iot_kit", "ui"))
+        for symbol in APP_LEAVES:
+            with self.subTest(symbol=symbol):
+                # A built rodakos_apps that did not resolve one leaf must not read it as disabled.
+                self.assert_rejected(f"component 'rodakos_apps' is built but '{symbol}' is not in the resolved "
+                                     "sdkconfig", board="rymcu_bigsmart", components=full,
+                                     config=resolved_config(full, adc=True, **{symbol: None}))
+                self.assert_rejected(f"component 'rodakos_apps' is built but '{symbol}' is not in the resolved "
+                                     "sdkconfig", board="rymcu_bigsmart", features=("ui", "apps"), components=mid,
+                                     config=resolved_config(mid, adc=True, **{symbol: None}))
+                # An orphan leaf is stale whether it resolved on or off.
+                for value in ("y", ""):
+                    self.assert_rejected(f"'{symbol}' is resolved but its component 'rodakos_apps' is not in "
+                                         "BUILD_COMPONENTS", product=self.env_json, components=env_components,
+                                         config=resolved_config(env_components, adc=False,
+                                                                CONFIG_RODAKOS_UI_CJK_FONT="", **{symbol: value}))
+                # Each leaf resolved off alone is a deliberate trim, on the full and the mid recipe.
+                self.assert_passes(board="rymcu_bigsmart", components=full,
+                                   config=resolved_config(full, adc=True, **{symbol: ""}))
+                self.assert_passes(board="rymcu_bigsmart", features=("ui", "apps"), components=mid,
+                                   config=resolved_config(mid, adc=True, **{symbol: ""}))
+        all_off = {symbol: "" for symbol in APP_LEAVES}
+        self.assert_passes(board="rymcu_bigsmart", components=full,
+                           config=resolved_config(full, adc=True, **all_off))
+        self.assert_passes(board="rymcu_bigsmart", features=("ui", "apps"), components=mid,
+                           config=resolved_config(mid, adc=True, **all_off))
+        # A missing leaf still fails when every other leaf resolved off.
+        self.assert_rejected("component 'rodakos_apps' is built but 'CONFIG_RODAKOS_APP_WOL' is not in the resolved "
+                             "sdkconfig", board="rymcu_bigsmart", features=("ui", "apps"), components=mid,
+                             config=resolved_config(mid, adc=True, **{**all_off, "CONFIG_RODAKOS_APP_WOL": None}))
+        # A similarly named symbol outside the six still has no owner.
+        self.assert_rejected("Resolved 'CONFIG_RODAKOS_APPS_FUTURE' has no Stage B Kconfig owner rule",
+                             board="rymcu_bigsmart", components=full,
+                             config=resolved_config(full, adc=True, CONFIG_RODAKOS_APPS_FUTURE="y"))
 
     def test_battery_leaf_follows_board_manager_adc(self):
         components = components_for(BIGSMART_FULL)
@@ -1027,6 +1256,79 @@ class MutationControls(unittest.TestCase):
             code, output = harness.run(board="rymcu_bigsmart", components=components,
                                        config=resolved_config(components, adc=True))
             self.assertEqual(code, 0, output)
+
+    def test_cloud_channel_symbols_need_their_owner_rule(self):
+        rule = ('    "CONFIG_RODAKOS_CLOUD_:rodakos_cloud:CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING|'
+                'CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING"\n')
+        components = components_for(("iot_kit",))
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-cloud-owner-") as work:
+            harness = self.mutated_harness(work, rule, "")
+            code, output = harness.run(board="rymcu_esp32s3_devkitc_1", components=components,
+                                       config=resolved_config(components, adc=False))
+            self.assertNotEqual(code, 0, output)
+            self.assertIn("Resolved 'CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING' has no Stage B Kconfig owner rule",
+                          flat(output))
+        # Without the required-symbol list, a cloud build missing a channel would read as disabled.
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-cloud-required-") as work:
+            harness = self.mutated_harness(work, rule, '    "CONFIG_RODAKOS_CLOUD_:rodakos_cloud:"\n')
+            code, output = harness.run(board="rymcu_esp32s3_devkitc_1", components=components,
+                                       config=resolved_config(components, adc=False,
+                                                              CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING=None))
+            self.assertEqual(code, 0, output)
+
+    def test_app_symbols_need_their_owner_rule(self):
+        rule = ('    "CONFIG_RODAKOS_APP_:rodakos_apps:' + "|".join(APP_LEAVES) + '"\n')
+        mid = components_for(("ui", "apps"))
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-app-owner-") as work:
+            harness = self.mutated_harness(work, rule, "")
+            code, output = harness.run(board="rymcu_bigsmart", features=("ui", "apps"), components=mid,
+                                       config=resolved_config(mid, adc=True))
+            self.assertNotEqual(code, 0, output)
+            self.assertIn("Resolved 'CONFIG_RODAKOS_APP_CALENDAR' has no Stage B Kconfig owner rule", flat(output))
+        # Without the required-symbol list, an apps build missing a leaf would read as disabled.
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-app-required-") as work:
+            harness = self.mutated_harness(work, rule, '    "CONFIG_RODAKOS_APP_:rodakos_apps:"\n')
+            code, output = harness.run(board="rymcu_bigsmart", features=("ui", "apps"), components=mid,
+                                       config=resolved_config(mid, adc=True, CONFIG_RODAKOS_APP_SMART=None))
+            self.assertEqual(code, 0, output)
+
+    def provider_definitions(self, harness, **kwargs):
+        code, output = harness.run(**kwargs)
+        self.assertEqual(code, 0, output)
+        self.assertIn(PASS_MARKER, output)
+        return main_definitions(output)
+
+    def test_standard_provider_checks_catch_a_misplaced_definition(self):
+        """Mutated gates that define the provider for the board recipe, or before the checks, are
+        caught by the absence assertions above."""
+        anchor = '    if(NOT rodak_selected_product_json STREQUAL "")\n        idf_component_get_property(_rodak_main_lib'
+        early = 'if("battery" IN_LIST rodak_claimed_capabilities)\n    if(NOT "gen_bmgr_codes"'
+        full = components_for(BIGSMART_FULL)
+        env_components = components_for(("iot_kit", "ui"))
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-provider-") as work:
+            harness = self.mutated_harness(work, anchor, anchor.replace(
+                'if(NOT rodak_selected_product_json STREQUAL "")', "if(TRUE)"))
+            self.assertEqual(self.provider_definitions(harness, board="rymcu_bigsmart", components=full,
+                                                       config=resolved_config(full, adc=True)),
+                             [STANDARD_PROVIDER])
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-provider-early-") as work:
+            harness = self.mutated_harness(work, early, early.replace(
+                'if("battery" IN_LIST rodak_claimed_capabilities)\n',
+                'idf_component_get_property(_rodak_main_lib main COMPONENT_LIB)\n'
+                'target_compile_definitions(${_rodak_main_lib} PRIVATE RODAK_STANDARD_BATTERY_PROVIDER=1)\n'
+                'if("battery" IN_LIST rodak_claimed_capabilities)\n', 1))
+            path, _ = harness.product("early-provider", board="rymcu_bigsmart", capabilities={
+                **PostProjectGateTests.BATTERY_CAPS, "battery": False})
+            self.assertEqual(self.provider_definitions(harness, product=path, components=env_components,
+                                                       config=resolved_config(env_components, adc=True)),
+                             [STANDARD_PROVIDER])
+            # A claim the battery block then rejects still leaves the early definition behind.
+            claimed, _ = harness.product("early-provider-no-metadata", board="rymcu_bigsmart",
+                                         capabilities=PostProjectGateTests.BATTERY_CAPS)
+            code, output = harness.run(product=claimed, components=env_components,
+                                       config=resolved_config(env_components, adc=True), metadata=None)
+            self.assertNotEqual(code, 0, output)
+            self.assertEqual(main_definitions(output), [STANDARD_PROVIDER])
 
     def mutated_harness(self, work, before, after, *more):
         text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")

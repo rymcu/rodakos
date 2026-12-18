@@ -14,6 +14,24 @@
 #include "rodakos_adapters/wifi_config.h"
 #include "settings.h"
 
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+
+// ESP-IDF omits a disabled bool from sdkconfig.h (#undef), never 0. A standalone host build without
+// sdkconfig.h keeps the channel unless it passes -DCONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING=0.
+#if __has_include("sdkconfig.h")
+#if defined(CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING) && CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING
+#define RODAKOS_CLOUD_ENABLE_SERIAL_PROVISIONING 1
+#else
+#define RODAKOS_CLOUD_ENABLE_SERIAL_PROVISIONING 0
+#endif
+#elif !defined(CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING) || CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING
+#define RODAKOS_CLOUD_ENABLE_SERIAL_PROVISIONING 1
+#else
+#define RODAKOS_CLOUD_ENABLE_SERIAL_PROVISIONING 0
+#endif
+
 #include <cJSON.h>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
@@ -36,6 +54,9 @@ namespace {
 constexpr const char* TAG = "SerialProvisioning";
 constexpr const char* kTransactionNamespace = "serial_prov";
 constexpr const char* kTransactionPendingKey = "pending";
+// Only the transaction marker and its recovery remain without the serial channel: setup QR writes
+// the same marker, and both runtimes recover it at boot.
+#if RODAKOS_CLOUD_ENABLE_SERIAL_PROVISIONING
 constexpr const char* kFramePrefix = kSerialProvisioningFramePrefix;
 constexpr const char* kReadyLine = "\nRODAK_PROVISION_READY {\"version\":1,\"server_trust\":1}\n";
 constexpr size_t kMaxFrameBytes = kSerialProvisioningMaxFrameBytes;
@@ -79,6 +100,7 @@ bool ReadStringField(cJSON* root, const char* key, size_t max_bytes, bool allow_
     }
     return true;
 }
+#endif
 
 bool SetPendingTransaction(bool pending) {
     Settings settings(kTransactionNamespace, true);
@@ -95,6 +117,7 @@ bool HasPendingTransaction() {
 }
 }  // namespace
 
+#if RODAKOS_CLOUD_ENABLE_SERIAL_PROVISIONING
 SerialProvisioningService::SerialProvisioningService(
     WiFiAdapter* wifi, DeviceCloudConfigService& cloud_config,
     CloudRefreshCallback cloud_refresh, VoiceTestCallback voice_test,
@@ -115,6 +138,7 @@ void SerialProvisioningService::SetAppLaunchCallback(AppLaunchCallback callback)
 SerialProvisioningService::~SerialProvisioningService() {
     Stop();
 }
+#endif
 
 bool SerialProvisioningService::SetTransactionPending(bool pending) {
     return SetPendingTransaction(pending);
@@ -148,6 +172,7 @@ bool SerialProvisioningService::RecoverPendingTransaction(
     return marker_cleared;
 }
 
+#if RODAKOS_CLOUD_ENABLE_SERIAL_PROVISIONING
 bool SerialProvisioningService::Start() {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (running_.load()) {
@@ -805,5 +830,6 @@ void SerialProvisioningService::SendResult(bool ok, const char* error, const cha
     cJSON_free(json);
     console_transport_.WriteFrame(response.data(), response.size(), false);
 }
+#endif
 
 }  // namespace rodakos

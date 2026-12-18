@@ -52,6 +52,130 @@ RODAKOS_APP_FEATURE_REQUIRE_BIT(RODAKOS_APP_HAS_MOTION);
 #undef RODAKOS_APP_FEATURE_SPELLING
 #undef RODAKOS_APP_FEATURE_SPELLING_
 
+// Stage B base apps from Kconfig.projbuild. ESP-IDF omits a disabled bool from sdkconfig.h
+// (#undef), never 0, so firmware and strict host tests read defined(CONFIG_X) && CONFIG_X. A
+// standalone host build without sdkconfig.h keeps each app unless it passes -DCONFIG_X=0.
+#if defined(ESP_PLATFORM)
+#include <sdkconfig.h>
+#define RODAKOS_APP_KCONFIG_STRICT 1
+#elif defined(RODAKOS_APP_STRICT_SDKCONFIG) && RODAKOS_APP_STRICT_SDKCONFIG
+#if __has_include(<sdkconfig.h>)
+#include <sdkconfig.h>
+#endif
+#define RODAKOS_APP_KCONFIG_STRICT 1
+#else
+#define RODAKOS_APP_KCONFIG_STRICT 0
+#endif
+
+#if defined(RODAKOS_APP_CALENDAR) || defined(RODAKOS_APP_CLOCK) || defined(RODAKOS_APP_MESSAGES) || \
+    defined(RODAKOS_APP_SMART) || defined(RODAKOS_APP_SYSTEM_INFO) || defined(RODAKOS_APP_WOL)
+#error "RODAKOS_APP_<base app> is derived from CONFIG_RODAKOS_APP_<base app>; set the Kconfig leaf instead"
+#endif
+
+// A defined leaf must still be spelled 0 or 1: #if would read CONFIG_X=on or 1*0 as a disabled app.
+#define RODAKOS_APP_KCONFIG_SPELLING_(...) #__VA_ARGS__
+#define RODAKOS_APP_KCONFIG_SPELLING(...) RODAKOS_APP_KCONFIG_SPELLING_(__VA_ARGS__)
+#define RODAKOS_APP_KCONFIG_REQUIRE_BIT(name)                                    \
+    static_assert(sizeof(RODAKOS_APP_KCONFIG_SPELLING(name)) == 2 &&             \
+                      (RODAKOS_APP_KCONFIG_SPELLING(name)[0] == '0' ||           \
+                       RODAKOS_APP_KCONFIG_SPELLING(name)[0] == '1'),            \
+                  #name " must be 0 or 1")
+
+#if defined(CONFIG_RODAKOS_APP_CALENDAR)
+RODAKOS_APP_KCONFIG_REQUIRE_BIT(CONFIG_RODAKOS_APP_CALENDAR);
+#endif
+#if RODAKOS_APP_KCONFIG_STRICT
+#if defined(CONFIG_RODAKOS_APP_CALENDAR) && CONFIG_RODAKOS_APP_CALENDAR
+#define RODAKOS_APP_CALENDAR 1
+#else
+#define RODAKOS_APP_CALENDAR 0
+#endif
+#elif !defined(CONFIG_RODAKOS_APP_CALENDAR) || CONFIG_RODAKOS_APP_CALENDAR
+#define RODAKOS_APP_CALENDAR 1
+#else
+#define RODAKOS_APP_CALENDAR 0
+#endif
+
+#if defined(CONFIG_RODAKOS_APP_CLOCK)
+RODAKOS_APP_KCONFIG_REQUIRE_BIT(CONFIG_RODAKOS_APP_CLOCK);
+#endif
+#if RODAKOS_APP_KCONFIG_STRICT
+#if defined(CONFIG_RODAKOS_APP_CLOCK) && CONFIG_RODAKOS_APP_CLOCK
+#define RODAKOS_APP_CLOCK 1
+#else
+#define RODAKOS_APP_CLOCK 0
+#endif
+#elif !defined(CONFIG_RODAKOS_APP_CLOCK) || CONFIG_RODAKOS_APP_CLOCK
+#define RODAKOS_APP_CLOCK 1
+#else
+#define RODAKOS_APP_CLOCK 0
+#endif
+
+#if defined(CONFIG_RODAKOS_APP_MESSAGES)
+RODAKOS_APP_KCONFIG_REQUIRE_BIT(CONFIG_RODAKOS_APP_MESSAGES);
+#endif
+#if RODAKOS_APP_KCONFIG_STRICT
+#if defined(CONFIG_RODAKOS_APP_MESSAGES) && CONFIG_RODAKOS_APP_MESSAGES
+#define RODAKOS_APP_MESSAGES 1
+#else
+#define RODAKOS_APP_MESSAGES 0
+#endif
+#elif !defined(CONFIG_RODAKOS_APP_MESSAGES) || CONFIG_RODAKOS_APP_MESSAGES
+#define RODAKOS_APP_MESSAGES 1
+#else
+#define RODAKOS_APP_MESSAGES 0
+#endif
+
+#if defined(CONFIG_RODAKOS_APP_SMART)
+RODAKOS_APP_KCONFIG_REQUIRE_BIT(CONFIG_RODAKOS_APP_SMART);
+#endif
+#if RODAKOS_APP_KCONFIG_STRICT
+#if defined(CONFIG_RODAKOS_APP_SMART) && CONFIG_RODAKOS_APP_SMART
+#define RODAKOS_APP_SMART 1
+#else
+#define RODAKOS_APP_SMART 0
+#endif
+#elif !defined(CONFIG_RODAKOS_APP_SMART) || CONFIG_RODAKOS_APP_SMART
+#define RODAKOS_APP_SMART 1
+#else
+#define RODAKOS_APP_SMART 0
+#endif
+
+#if defined(CONFIG_RODAKOS_APP_SYSTEM_INFO)
+RODAKOS_APP_KCONFIG_REQUIRE_BIT(CONFIG_RODAKOS_APP_SYSTEM_INFO);
+#endif
+#if RODAKOS_APP_KCONFIG_STRICT
+#if defined(CONFIG_RODAKOS_APP_SYSTEM_INFO) && CONFIG_RODAKOS_APP_SYSTEM_INFO
+#define RODAKOS_APP_SYSTEM_INFO 1
+#else
+#define RODAKOS_APP_SYSTEM_INFO 0
+#endif
+#elif !defined(CONFIG_RODAKOS_APP_SYSTEM_INFO) || CONFIG_RODAKOS_APP_SYSTEM_INFO
+#define RODAKOS_APP_SYSTEM_INFO 1
+#else
+#define RODAKOS_APP_SYSTEM_INFO 0
+#endif
+
+#if defined(CONFIG_RODAKOS_APP_WOL)
+RODAKOS_APP_KCONFIG_REQUIRE_BIT(CONFIG_RODAKOS_APP_WOL);
+#endif
+#if RODAKOS_APP_KCONFIG_STRICT
+#if defined(CONFIG_RODAKOS_APP_WOL) && CONFIG_RODAKOS_APP_WOL
+#define RODAKOS_APP_WOL 1
+#else
+#define RODAKOS_APP_WOL 0
+#endif
+#elif !defined(CONFIG_RODAKOS_APP_WOL) || CONFIG_RODAKOS_APP_WOL
+#define RODAKOS_APP_WOL 1
+#else
+#define RODAKOS_APP_WOL 0
+#endif
+
+#undef RODAKOS_APP_KCONFIG_REQUIRE_BIT
+#undef RODAKOS_APP_KCONFIG_SPELLING
+#undef RODAKOS_APP_KCONFIG_SPELLING_
+#undef RODAKOS_APP_KCONFIG_STRICT
+
 // Photos and Files read the card and decode JPEG thumbnails.
 #define RODAKOS_APP_PHOTOS (RODAKOS_APP_HAS_STORAGE && RODAKOS_APP_HAS_JPEG_ALLOC)
 #define RODAKOS_APP_FILES (RODAKOS_APP_HAS_STORAGE && RODAKOS_APP_HAS_JPEG_ALLOC)
@@ -73,6 +197,8 @@ RODAKOS_APP_FEATURE_REQUIRE_BIT(RODAKOS_APP_HAS_MOTION);
 #define RODAKOS_SETTINGS_WEB_FILES RODAKOS_APP_HAS_STORAGE
 #define RODAKOS_SETTINGS_VOICE_LIGHT RODAKOS_APP_HAS_VOICE
 #define RODAKOS_SETTINGS_THEMES RODAKOS_APP_HAS_APPEARANCE
+// The 关于本机 row opens System Info only when that app is built; otherwise it shows the version.
+#define RODAKOS_SETTINGS_SYSTEM_INFO RODAKOS_APP_SYSTEM_INFO
 
 // System Info diagnostics rows, each behind the module that owns its service.
 #define RODAKOS_SYSINFO_STORAGE RODAKOS_APP_HAS_STORAGE

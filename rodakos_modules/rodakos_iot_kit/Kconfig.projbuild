@@ -23,6 +23,15 @@ config RODAKOS_IOT_DRIVER_RELAY
         Compiles GpioRelayDriver into rodakos_iot_kit for active-high or
         active-low GPIO relay channels registered with ActuatorHub.
 
+config RODAKOS_IOT_DRIVER_SSD1306
+    bool "Enable SSD1306 I2C OLED driver and canvas"
+    default y
+    help
+        Compiles Ssd1306OledCanvas and the Ssd1306I2cOled / Ssd1306DisplaySession
+        I2C panel driver into rodakos_iot_kit. Products drive it directly from
+        their own sources regardless of the compact_display capability, so only
+        disable it when no source of the product uses the SSD1306 classes.
+
 config RODAKOS_IOT_SENSOR_POLL_INTERVAL_MS
     int "Default SensorHub polling interval (ms)"
     range 500 3600000

@@ -19,6 +19,7 @@ rodak_resolve_source(_rodak_src_11_realtime_voice_reconnect_policy "phone_os/rea
 rodak_resolve_source(_rodak_src_12_audio_output_service "phone_os/audio_output_service.cc")
 rodak_resolve_source(_rodak_src_13_audio_codec_output "rodakos_adapters/audio_codec_output.cc")
 rodak_resolve_source(_rodak_src_14_main "main.cc")
+rodak_resolve_source(_rodak_src_15_realtime_voice_only "phone_os/realtime_voice_only.cc")
 rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 set(RODAK_TASK_RETIREMENT_BUILD_TESTS OFF)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../task_retirement" "${CMAKE_CURRENT_BINARY_DIR}/task-retirement")
@@ -51,6 +52,7 @@ add_executable(rodakos_voice_volume_service_tests
     "${_rodak_src_8_voice_playback_queue}"
     "${_rodak_src_9_voice_caption_timeline}"
     "${_rodak_src_10_realtime_voice_contract}"
+    "${_rodak_src_15_realtime_voice_only}"
     "${_rodak_src_11_realtime_voice_reconnect_policy}"
     "${_rodak_src_12_audio_output_service}"
     "${_rodak_src_13_audio_codec_output}"

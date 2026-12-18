@@ -135,10 +135,6 @@ if(NOT rodak_board_found)
     message(FATAL_ERROR "Unsupported RODAKOS_BOARD '${RODAKOS_BOARD}'")
 endif()
 
-if(NOT DEFINED IDF_TARGET OR IDF_TARGET STREQUAL "")
-    set(IDF_TARGET "${rodak_selected_target}" CACHE STRING "IDF Build Target")
-endif()
-
 if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL "")
     set(DEPENDENCIES_LOCK "${RODAKOS_DEPENDENCIES_LOCK}")
 endif()
@@ -227,6 +223,77 @@ if("rtc" IN_LIST RODAKOS_FEATURES)
             "RodakOS Stage A feature 'rtc' has no transport: add 'camera' for the camera peer "
             "or 'ui' and 'jpeg_alloc' for the display peer")
     endif()
+endif()
+# Each module REQUIRES these modules unconditionally (tools/generate_product_compose.py
+# FEATURE_PREREQUISITES). They come after the rtc rules so an rtc recipe keeps its own diagnostic.
+foreach(_rodak_prereq_rule IN ITEMS "usb_msc:storage" "voice:audio" "camera:audio,jpeg_alloc")
+    string(REGEX MATCH "^([a-z_]+):(.+)$" _rodak_prereq_match "${_rodak_prereq_rule}")
+    set(_rodak_prereq_owner "${CMAKE_MATCH_1}")
+    string(REPLACE "," ";" _rodak_prereq_needed "${CMAKE_MATCH_2}")
+    if(_rodak_prereq_owner IN_LIST RODAKOS_FEATURES)
+        set(_rodak_prereq_missing "")
+        foreach(_rodak_prereq IN LISTS _rodak_prereq_needed)
+            if(NOT _rodak_prereq IN_LIST RODAKOS_FEATURES)
+                list(APPEND _rodak_prereq_missing "'${_rodak_prereq}'")
+            endif()
+        endforeach()
+        if(_rodak_prereq_missing)
+            list(JOIN _rodak_prereq_missing " and " _rodak_prereq_text)
+            message(FATAL_ERROR
+                "RodakOS Stage A feature '${_rodak_prereq_owner}' requires ${_rodak_prereq_text}")
+        endif()
+    endif()
+endforeach()
+# Chip limits follow the selected board's chip, never a cached or exported IDF_TARGET, which may
+# belong to the previous board. The hardware comes first, from ESP-IDF 6.0.2 soc_caps.h
+# (SOC_USB_OTG_SUPPORTED, SOC_SPIRAM_SUPPORTED): usb_msc needs USB OTG, and the media modules
+# allocate MALLOC_CAP_SPIRAM buffers (audio_codec_output.cc playback frames) with no internal-RAM
+# fallback. Whether a board fits PSRAM is a resolved sdkconfig fact, so a PSRAM-capable chip without
+# it still configures, as the no-PSRAM CI probes do. The PSRAM list matches rodakos_ui's. Then each
+# module's idf_component.yml resolves its managed components only for esp32s3 (rtc through esp_peer's
+# esp_libsrtp), and screen_jpeg_allocation.cc rejects any other target with #error.
+set(_rodak_usb_otg_targets esp32s2 esp32s3 esp32p4 esp32h4)
+set(_rodak_psram_targets esp32 esp32s2 esp32s3 esp32p4)
+set(_rodak_esp32s3_only_features usb_msc jpeg_alloc audio voice camera rtc)
+foreach(_rodak_chip_feat IN LISTS _rodak_esp32s3_only_features)
+    if(NOT _rodak_chip_feat IN_LIST RODAKOS_FEATURES)
+        continue()
+    endif()
+    if(_rodak_chip_feat STREQUAL "usb_msc")
+        if(NOT rodak_selected_target IN_LIST _rodak_usb_otg_targets)
+            message(FATAL_ERROR
+                "RodakOS Stage A feature 'usb_msc' requires a chip with USB OTG; "
+                "'${rodak_selected_target}' has none")
+        endif()
+    elseif(NOT rodak_selected_target IN_LIST _rodak_psram_targets)
+        message(FATAL_ERROR
+            "RodakOS Stage A feature '${_rodak_chip_feat}' requires a chip that supports PSRAM; "
+            "'${rodak_selected_target}' has none")
+    endif()
+    if(NOT rodak_selected_target STREQUAL "esp32s3")
+        message(FATAL_ERROR
+            "RodakOS Stage A feature '${_rodak_chip_feat}' is restricted to esp32s3, the only target "
+            "its managed components and ABI resolve for; board '${RODAKOS_BOARD}' chip "
+            "'${rodak_selected_target}' is not supported")
+    endif()
+endforeach()
+# A build directory or shell left on another board keeps its IDF_TARGET, and project() would build
+# this board's recipe for that chip. Checked after every recipe and chip rule so they keep priority.
+if(DEFINED IDF_TARGET AND NOT IDF_TARGET STREQUAL ""
+        AND NOT IDF_TARGET STREQUAL rodak_selected_target)
+    message(FATAL_ERROR
+        "IDF_TARGET '${IDF_TARGET}' from the CMake cache does not match board '${RODAKOS_BOARD}' "
+        "chip '${rodak_selected_target}'; clear the build directory and sdkconfig, or select the "
+        "board's chip")
+endif()
+if(DEFINED ENV{IDF_TARGET} AND NOT "$ENV{IDF_TARGET}" STREQUAL ""
+        AND NOT "$ENV{IDF_TARGET}" STREQUAL rodak_selected_target)
+    message(FATAL_ERROR
+        "IDF_TARGET '$ENV{IDF_TARGET}' from the environment does not match board '${RODAKOS_BOARD}' "
+        "chip '${rodak_selected_target}'; unset it or select the board's chip")
+endif()
+if(NOT DEFINED IDF_TARGET OR IDF_TARGET STREQUAL "")
+    set(IDF_TARGET "${rodak_selected_target}" CACHE STRING "IDF Build Target")
 endif()
 if(RODAKOS_RELEASE_TESTS)
     list(APPEND rodak_feature_module_dirs "rodakos_release_diag")
@@ -549,10 +616,12 @@ endforeach()
 # component (CJK without rodakos_ui) is stale, and a present component must have resolved the
 # listed symbols. CONFIG_RODAKOS_BATTERY_ADC is absent whenever Board Manager ADC is off.
 set(_rodak_kconfig_owners
-    "CONFIG_RODAKOS_IOT_:rodakos_iot_kit:CONFIG_RODAKOS_IOT_DRIVER_AHT20|CONFIG_RODAKOS_IOT_DRIVER_SHT3X|CONFIG_RODAKOS_IOT_DRIVER_RELAY"
-    "CONFIG_RODAKOS_UI_:rodakos_ui:CONFIG_RODAKOS_UI_CJK_FONT"
+    "CONFIG_RODAKOS_IOT_:rodakos_iot_kit:CONFIG_RODAKOS_IOT_DRIVER_AHT20|CONFIG_RODAKOS_IOT_DRIVER_SHT3X|CONFIG_RODAKOS_IOT_DRIVER_RELAY|CONFIG_RODAKOS_IOT_DRIVER_SSD1306"
+    "CONFIG_RODAKOS_UI_:rodakos_ui:CONFIG_RODAKOS_UI_CJK_FONT|CONFIG_RODAKOS_UI_LUNAR_FONT|CONFIG_RODAKOS_UI_BOOT_LOGO_FONT"
     "CONFIG_RODAKOS_BATTERY_:rodakos_core:"
-    "CONFIG_RODAKOS_WAKE_:rodakos_voice:"
+    "CONFIG_RODAKOS_CLOUD_:rodakos_cloud:CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING|CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING"
+    "CONFIG_RODAKOS_WAKE_:rodakos_voice:CONFIG_RODAKOS_WAKE_AEC|CONFIG_RODAKOS_WAKE_AGC|CONFIG_RODAKOS_WAKE_CHIME"
+    "CONFIG_RODAKOS_APP_:rodakos_apps:CONFIG_RODAKOS_APP_CALENDAR|CONFIG_RODAKOS_APP_CLOCK|CONFIG_RODAKOS_APP_MESSAGES|CONFIG_RODAKOS_APP_SMART|CONFIG_RODAKOS_APP_SYSTEM_INFO|CONFIG_RODAKOS_APP_WOL"
     "CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT:esp_board_manager:CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT"
 )
 set(_rodak_owned_configs "")
@@ -707,15 +776,16 @@ foreach(_cap IN LISTS rodak_capability_keys)
         message(FATAL_ERROR "Product capability '${_cap}' has no post-project rule")
     endif()
 endforeach()
-# The Standard runtime injects no battery provider, and the shadow handler never falls back to
-# BatteryMonitor on a headless-aiot node, so the claim would never reach the wire.
+# The Standard runtime gets its battery provider only from the check below, and the shadow
+# handler never falls back to BatteryMonitor on a headless-aiot node, so the claim would never
+# reach the wire.
 if("battery" IN_LIST rodak_claimed_capabilities AND NOT rodak_selected_product_json STREQUAL ""
         AND rodak_claim_profile STREQUAL "headless-aiot")
     message(FATAL_ERROR
         "Post-project violation on ${rodak_gate_subject}: capability 'battery' has no provider "
         "on profile 'headless-aiot'")
 endif()
-# Without an injected provider, BatteryMonitor reads the oneshot ADC peripheral named
+# Injected or as the shadow handler's fallback, BatteryMonitor reads the oneshot ADC peripheral named
 # adc_battery_voltage (and adc_battery_charge when declared), so generic ADC support proves
 # nothing. The metadata Board Manager generated for the resolved gen_bmgr_codes, after
 # amendments, must describe this board and declare that peripheral.
@@ -828,6 +898,13 @@ if("battery" IN_LIST rodak_claimed_capabilities)
             endif()
         endforeach()
     endforeach()
+    # Every battery check above has passed. Only a declarative product's Standard runtime builds
+    # its BatteryMonitor; BigSmart's main.cc injects its own, and an unclaimed recipe keeps no
+    # monitor object, guard or ADC read even when Board Manager ADC and the leaf resolve on.
+    if(NOT rodak_selected_product_json STREQUAL "")
+        idf_component_get_property(_rodak_main_lib main COMPONENT_LIB)
+        target_compile_definitions(${_rodak_main_lib} PRIVATE RODAK_STANDARD_BATTERY_PROVIDER=1)
+    endif()
 endif()
 
 if("espressif__esp-dsp" IN_LIST rodak_build_components)

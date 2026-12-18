@@ -19,7 +19,27 @@
 #include <ctime>
 #include <memory>
 
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+
+// ESP-IDF omits a disabled bool from sdkconfig.h (#undef), never 0. A standalone host build without
+// sdkconfig.h keeps the lunar font unless it passes -DCONFIG_RODAKOS_UI_LUNAR_FONT=0.
+#if __has_include("sdkconfig.h")
+#if defined(CONFIG_RODAKOS_UI_LUNAR_FONT) && CONFIG_RODAKOS_UI_LUNAR_FONT
+#define RODAKOS_CALENDAR_LUNAR_FONT 1
+#else
+#define RODAKOS_CALENDAR_LUNAR_FONT 0
+#endif
+#elif !defined(CONFIG_RODAKOS_UI_LUNAR_FONT) || CONFIG_RODAKOS_UI_LUNAR_FONT
+#define RODAKOS_CALENDAR_LUNAR_FONT 1
+#else
+#define RODAKOS_CALENDAR_LUNAR_FONT 0
+#endif
+
+#if RODAKOS_CALENDAR_LUNAR_FONT
 LV_FONT_DECLARE(font_puhui_lunar_12_4);
+#endif
 
 namespace {
 constexpr const char* TAG = "CalendarApp";
@@ -108,6 +128,7 @@ void SetHidden(lv_obj_t* obj, bool hidden) {
     }
 }
 
+#if RODAKOS_CALENDAR_LUNAR_FONT
 // Text under the day number: festival, then solar term, then the month name on 初一, else the day.
 const char* CellLunarText(int year, int month, int day, bool& accent, char* buffer, size_t size) {
     accent = false;
@@ -127,6 +148,7 @@ const char* CellLunarText(int year, int month, int day, bool& accent, char* buff
     }
     return rodakos::LunarDayName(lunar.day);
 }
+#endif
 
 void DeferReturnHome(void* user_data) {
     auto* context = static_cast<PhoneAppContext*>(user_data);
@@ -319,7 +341,9 @@ void CalendarApp::CreateMonthView() {
         }, LV_EVENT_CLICKED, this);
 
         cell.day = CreateText(cell.button, "", &phone_font_14, rodakos_theme_text_primary());
+#if RODAKOS_CALENDAR_LUNAR_FONT
         cell.lunar = CreateText(cell.button, "", &font_puhui_lunar_12_4, rodakos_theme_text_tertiary());
+#endif
     }
 }
 
@@ -452,7 +476,9 @@ void CalendarApp::RenderMonth() {
     const int prev_year = display_month_ == 1 ? display_year_ - 1 : display_year_;
     const int prev_days = DaysInMonth(prev_year, prev_month);
 
+#if RODAKOS_CALENDAR_LUNAR_FONT
     char buffer[16];
+#endif
     for (size_t index = 0; index < kDayCellCount; ++index) {
         Cell& cell = cells_[index];
         const int row = static_cast<int>(index) / 7;
@@ -489,18 +515,19 @@ void CalendarApp::RenderMonth() {
         lv_obj_set_style_bg_opa(cell.button, selected ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(cell.button, today && !selected && !cell.outside ? 2 : 0, 0);
 
-        bool accent = false;
-        const char* lunar = CellLunarText(cell.year, cell.month, day, accent, buffer, sizeof(buffer));
         lv_label_set_text_fmt(cell.day, "%d", day);
-        lv_label_set_text(cell.lunar, lunar);
-
         lv_color_t day_color = column >= 5 ? rodakos_theme_warning() : rodakos_theme_text_primary();
         if (today && !selected) day_color = rodakos_theme_primary();
+        const lv_opa_t opa = cell.outside ? LV_OPA_40 : LV_OPA_COVER;
+#if RODAKOS_CALENDAR_LUNAR_FONT
+        bool accent = false;
+        const char* lunar = CellLunarText(cell.year, cell.month, day, accent, buffer, sizeof(buffer));
+        lv_label_set_text(cell.lunar, lunar);
+
         lv_color_t lunar_color = accent ? rodakos_theme_secondary() : rodakos_theme_text_tertiary();
         if (selected) day_color = lunar_color = rodakos_theme_on_primary();
         lv_obj_set_style_text_color(cell.day, day_color, 0);
         lv_obj_set_style_text_color(cell.lunar, lunar_color, 0);
-        const lv_opa_t opa = cell.outside ? LV_OPA_40 : LV_OPA_COVER;
         lv_obj_set_style_text_opa(cell.day, opa, 0);
         lv_obj_set_style_text_opa(cell.lunar, opa, 0);
 
@@ -509,6 +536,14 @@ void CalendarApp::RenderMonth() {
         const lv_coord_t top = (row_height - 2 - block) / 2;
         lv_obj_align(cell.day, LV_ALIGN_TOP_MID, 0, top - 2);
         lv_obj_align(cell.lunar, LV_ALIGN_TOP_MID, 0, top + 15);
+#else
+        // Without the lunar cell font the grid shows only the Gregorian day; the day page keeps the
+        // lunar and festival details.
+        if (selected) day_color = rodakos_theme_on_primary();
+        lv_obj_set_style_text_color(cell.day, day_color, 0);
+        lv_obj_set_style_text_opa(cell.day, opa, 0);
+        lv_obj_align(cell.day, LV_ALIGN_CENTER, 0, 0);
+#endif
     }
 }
 

@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[2]
 UI_DIR = ROOT / "rodakos_modules" / "rodakos_ui"
 RTC_DIR = ROOT / "rodakos_modules" / "rodakos_rtc"
 ENV_PRODUCT = ROOT / "products" / "env_display_node"
+# rodakos_apps' Stage B base-app leaves (Kconfig.projbuild), all default y.
+APP_LEAVES = ("CALENDAR", "CLOCK", "MESSAGES", "SMART", "SYSTEM_INFO", "WOL")
 
 FULL = ("storage", "usb_msc", "jpeg_alloc", "ui", "appearance", "motion", "audio", "voice",
         "camera", "rtc", "apps")
@@ -44,7 +46,8 @@ WITHOUT = {
     "iot_kit": FULL,
     "ui": ("storage", "usb_msc", "jpeg_alloc", "audio", "voice", "camera", "rtc"),
     "appearance": tuple(f for f in FULL if f != "appearance"),
-    "jpeg_alloc": ("storage", "usb_msc", "ui", "appearance", "motion", "audio", "voice", "camera", "apps"),
+    # camera REQUIRES rodakos_jpeg_alloc, so it leaves with jpeg_alloc.
+    "jpeg_alloc": ("storage", "usb_msc", "ui", "appearance", "motion", "audio", "voice", "apps"),
     "voice": tuple(f for f in FULL if f != "voice"),
     "camera": tuple(f for f in FULL if f != "camera"),
     "rtc": tuple(f for f in FULL if f != "rtc"),
@@ -114,7 +117,7 @@ SHELL_SOURCES = {
     "phone_os/button_binding_service.cc", "phone_os/deferred_navigation.cc", "phone_os/input_router.cc",
     "phone_os/lunar_calendar.cc", "phone_os/phone_app_host.cc", "phone_os/phone_app_registry.cc",
     "phone_os/phone_navigation.cc", "phone_os/phone_shell.cc", "phone_os/phone_system.cc",
-    "phone_os/remote_input_controller.cc", "phone_os/voice_overlay_model.cc",
+    "phone_os/remote_input_controller.cc", "phone_os/voice_overlay_model.cc", "phone_ui/soft_keyboard.cc",
 }
 JPEG_SOURCES = {"phone_ui/image_library.cc", "phone_ui/jpg/jpeg_to_image.c", "phone_os/display_service.cc"}
 
@@ -169,6 +172,11 @@ endif()
 if(LV_CUSTOM_MALLOC)
     set(CONFIG_LV_USE_CUSTOM_MALLOC y)
 endif()
+# Resolved Kconfig values, as NAME=value records; an empty value is a bool resolved off.
+foreach(_rodak_config IN LISTS CONFIGS)
+    string(REGEX MATCH "^([A-Z0-9_]+)=(.*)$" _rodak_match "${_rodak_config}")
+    set(${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+endforeach()
 file(WRITE "${REPORT}" "")
 function(idf_build_get_property out_var prop)
     if(prop STREQUAL "RODAKOS_FEATURES_CSV")
@@ -187,6 +195,10 @@ function(idf_component_register)
 endfunction()
 function(target_link_libraries target scope)
     file(APPEND "${REPORT}" "link|${target}|${scope}|${ARGN}\n")
+endfunction()
+function(target_compile_definitions target scope)
+    string(REPLACE ";" "," defs "${ARGN}")
+    file(APPEND "${REPORT}" "defines|${defs}\n")
 endfunction()
 set(COMPONENT_NAME "${NAME}")
 set(IDF_TARGET esp32s3)
@@ -257,10 +269,16 @@ class Harness:
         target.parent.mkdir(parents=True)
         target.write_text(json.dumps(data), encoding="utf-8")
 
-    def root(self, board, features, build_components, product_json=None, sdkconfig=None):
+    def root(self, board, features, build_components, product_json=None, sdkconfig=None,
+             idf_target=None, env_target=None):
         """sdkconfig maps CONFIG_* names to resolved values; by default it is what Kconfig resolves
-        for the given components, board ADC peripherals and product sdkconfig_defaults_user."""
+        for the given components, board ADC peripherals and product sdkconfig_defaults_user.
+        idf_target is an IDF_TARGET already in the CMake cache and env_target one exported by the
+        shell, as a build directory or terminal left on another board would carry them."""
         env = dict(os.environ, IDF_PATH=self.idf_path.as_posix())
+        env.pop("IDF_TARGET", None)
+        if env_target is not None:
+            env["IDF_TARGET"] = env_target
         if sdkconfig is None:
             sdkconfig = resolved_sdkconfig(build_components, board, product_json)
         sdkconfig_cmake = self.work / "sdkconfig.cmake"
@@ -283,22 +301,25 @@ class Harness:
             definitions["RODAKOS_PRODUCT_JSON"] = Path(product_json).as_posix()
         if features is not None:
             definitions["RODAKOS_FEATURES"] = ",".join(features)
+        if idf_target is not None:
+            definitions["IDF_TARGET"] = idf_target
         code, output = self._cmake(definitions, self.runner, env)
         lines = self.report.read_text(encoding="utf-8").splitlines() if self.report.exists() else []
         return code, output, lines
 
-    def component(self, directory, name, features, early=True, custom_malloc=True):
+    def component(self, directory, name, features, early=True, custom_malloc=True, configs=None):
         definitions = {
             "REPORT": self.report.as_posix(), "COMPONENT": directory.as_posix(), "NAME": name,
             "FEATURES": ",".join(features), "EARLY": "1" if early else "0",
             "LV_CUSTOM_MALLOC": "1" if custom_malloc else "0",
+            "CONFIGS": ";".join(f"{key}={value}" for key, value in (configs or {}).items()),
         }
         code, output = self._cmake(definitions, self.component_runner)
-        record = {"srcs": set(), "requires": set(), "priv_requires": set(), "link": []}
+        record = {"srcs": set(), "requires": set(), "priv_requires": set(), "link": [], "defines": set()}
         if code == 0:
             for line in self.report.read_text(encoding="utf-8").splitlines():
                 kind, _, value = line.partition("|")
-                if kind in ("srcs", "requires", "priv_requires"):
+                if kind in ("srcs", "requires", "priv_requires", "defines"):
                     record[kind] = {item for item in value.split(",") if item}
                 elif kind == "link":
                     record["link"].append(value)
@@ -336,14 +357,21 @@ def resolved_sdkconfig(build_components, board, product_json=None):
     values = {"CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT": "y" if adc else ""}
     if adc:
         values["CONFIG_RODAKOS_BATTERY_ADC"] = "y"
+    if "rodakos_cloud" in build_components:
+        for channel in ("LAN_ONBOARDING", "SERIAL_PROVISIONING"):
+            values[f"CONFIG_RODAKOS_CLOUD_{channel}"] = "y"
     if "rodakos_iot_kit" in build_components:
-        for driver in ("AHT20", "SHT3X", "RELAY"):
+        for driver in ("AHT20", "SHT3X", "RELAY", "SSD1306"):
             values[f"CONFIG_RODAKOS_IOT_DRIVER_{driver}"] = "y"
     if "rodakos_ui" in build_components:
-        values["CONFIG_RODAKOS_UI_CJK_FONT"] = "y"
+        for font in ("CJK", "LUNAR", "BOOT_LOGO"):
+            values[f"CONFIG_RODAKOS_UI_{font}_FONT"] = "y"
     if "rodakos_voice" in build_components:
         for option in ("AEC", "AGC", "CHIME"):
             values[f"CONFIG_RODAKOS_WAKE_{option}"] = "y"
+    if "rodakos_apps" in build_components:
+        for app in APP_LEAVES:
+            values[f"CONFIG_RODAKOS_APP_{app}"] = "y"
     user = manifest.get("sdkconfig_defaults_user") if manifest else None
     path = Path(product_json).parent / Path(user).name if user else None
     if path is not None and path.is_file():
@@ -508,7 +536,8 @@ def run_root_gate(harness, results):
     check(code == 0 and "build_prop|RODAKOS_FEATURES_CSV|jpeg_alloc,ui,rtc" in lines,
           f"display peer without camera rejected or normalized:\n{output}")
     results.append({"case": "rtc-display-without-camera-positive"})
-    camera_only = ("camera", "rtc")
+    # camera REQUIRES rodakos_audio and rodakos_jpeg_alloc, so its smallest legal set adds both.
+    camera_only = ("jpeg_alloc", "audio", "camera", "rtc")
     code, output, _ = harness.root("rymcu_bigsmart", camera_only, components_for(camera_only))
     check(code == 0, f"camera peer without ui rejected:\n{output}")
     results.append({"case": "rtc-camera-without-ui-positive"})
@@ -521,12 +550,141 @@ def run_root_gate(harness, results):
         ("appearance",): "'appearance' requires 'ui'",
         ("motion",): "'motion' requires 'ui'",
         ("apps",): "'apps' requires 'ui'",
+        # A recipe that breaks several rules keeps the original diagnostic first.
+        ("apps", "voice"): "'apps' requires 'ui'",
+        ("usb_msc", "rtc"): "'rtc' has no transport",
+        ("camera", "rtc"): "'camera' requires 'audio' and 'jpeg_alloc'",
+        ("camera",): "'camera' requires 'audio' and 'jpeg_alloc'",
+        ("audio", "camera"): "'camera' requires 'jpeg_alloc'",
+        ("jpeg_alloc", "camera"): "'camera' requires 'audio'",
+        ("jpeg_alloc", "camera", "rtc"): "'camera' requires 'audio'",
+        ("voice",): "'voice' requires 'audio'",
+        ("usb_msc",): "'usb_msc' requires 'storage'",
+        ("usb_msc", "voice"): "'usb_msc' requires 'storage'",
     }
     for features, message in invalid.items():
         code, output, _ = harness.root("rymcu_bigsmart", features, list(CORE_COMPONENTS))
         check(code != 0 and message in " ".join(output.split()),
               f"invalid Stage A set {features} was not rejected with '{message}':\n{output}")
         results.append({"case": "invalid-combination-negative", "features": list(features)})
+    run_chip_gate(harness, results)
+
+
+# ESP-IDF 6.0.2 soc_caps.h: esp32 has SPIRAM and no USB OTG, esp32s3 has both, esp32c3 neither.
+# The hardware rule comes first; a chip that passes it is still refused unless it is esp32s3,
+# because every gated module's idf_component.yml resolves its managed components only there and
+# screen_jpeg_allocation.cc rejects any other target with #error.
+CHIP_NEGATIVES = (
+    ("rymcu_esp32_devkitc", ("storage", "usb_msc"), "'usb_msc' requires a chip with USB OTG; 'esp32'"),
+    ("rymcu_esp32c3_devkitm_1", ("storage", "usb_msc"), "'usb_msc' requires a chip with USB OTG; 'esp32c3'"),
+    ("rymcu_esp32c3_devkitm_1", ("jpeg_alloc",), "'jpeg_alloc' requires a chip that supports PSRAM; 'esp32c3'"),
+    # audio is gated before voice; voice cannot be selected without it.
+    ("rymcu_esp32c3_devkitm_1", ("audio", "voice"), "'audio' requires a chip that supports PSRAM; 'esp32c3'"),
+    ("rymcu_esp32c3_devkitm_1", ("iot_kit", "storage", "audio"),
+     "'audio' requires a chip that supports PSRAM; 'esp32c3'"),
+    ("rymcu_esp32c3_devkitm_1", ("jpeg_alloc", "audio", "camera", "rtc"),
+     "'jpeg_alloc' requires a chip that supports PSRAM; 'esp32c3'"),
+    # PSRAM-capable esp32: its managed components and the JPEG allocator ABI are esp32s3-only.
+    ("rymcu_esp32_devkitc", ("jpeg_alloc",), "'jpeg_alloc' is restricted to esp32s3"),
+    ("rymcu_esp32_devkitc", ("iot_kit", "audio"), "'audio' is restricted to esp32s3"),
+    ("rymcu_esp32_devkitc", ("iot_kit", "audio", "voice"), "'audio' is restricted to esp32s3"),
+    ("rymcu_esp32_devkitc", ("iot_kit", "jpeg_alloc", "audio", "camera", "rtc"),
+     "'jpeg_alloc' is restricted to esp32s3"),
+    ("rymcu_esp32_devkitc", ("jpeg_alloc", "ui", "rtc"), "'jpeg_alloc' is restricted to esp32s3"),
+    # The recipe rules are reported before a chip limit.
+    ("rymcu_esp32c3_devkitm_1", ("usb_msc",), "'usb_msc' requires 'storage'"),
+    ("rymcu_esp32c3_devkitm_1", ("ui", "rtc"), "select the display peer, which requires 'jpeg_alloc'"),
+    ("rymcu_esp32_devkitc", ("voice",), "'voice' requires 'audio'"),
+)
+# esp32s3 boards without PSRAM still configure every gated module, as the no-PSRAM CI probes do;
+# fitted PSRAM is a resolved sdkconfig fact, not a chip limit. storage stays legal on every chip.
+CHIP_POSITIVES = (
+    ("rymcu_esp32s3_devkitc_1", ("iot_kit", "storage", "usb_msc")),
+    ("rymcu_esp32s3_devkitc_1", ("iot_kit", "jpeg_alloc", "ui", "rtc")),
+    ("rymcu_esp32s3_devkitc_1", ("iot_kit", "jpeg_alloc", "audio", "camera", "rtc")),
+    ("rymcu_esp32s3_devkitc_1", ("iot_kit", "audio", "voice")),
+    ("rymcu_esp32_devkitc", ("iot_kit", "storage")),
+    ("rymcu_esp32c3_devkitm_1", ("iot_kit", "storage")),
+)
+# The six frozen PRE_PROJECT_NEGATIVE_CASES of firmware_ci.py with their root diagnostics.
+FROZEN_DIAGNOSTICS = (
+    (("apps",), "RodakOS Stage A feature 'apps' requires 'ui'"),
+    (("iot_kit", "appearance"), "RodakOS Stage A feature 'appearance' requires 'ui'"),
+    (("iot_kit", "motion"), "RodakOS Stage A feature 'motion' requires 'ui'"),
+    (("ui", "rtc"), "RodakOS Stage A features 'ui' and 'rtc' select the display peer, which requires 'jpeg_alloc'"),
+    (("jpeg_alloc", "rtc"), "RodakOS Stage A feature 'rtc' has no transport"),
+    (("ui", "display"), "Unknown RodakOS Stage A feature 'display'"),
+)
+TARGET_MISMATCH = "does not match board"
+
+
+def run_chip_gate(harness, results):
+    for board, features, message in CHIP_NEGATIVES:
+        code, output, _ = harness.root(board, features, list(CORE_COMPONENTS))
+        check(code != 0 and message in flat(output),
+              f"{board} {features} was not rejected with '{message}':\n{output}")
+        results.append({"case": "chip-gate-negative", "board": board, "features": list(features)})
+    for board, features in CHIP_POSITIVES:
+        code, output, lines = harness.root(board, features, components_for(features))
+        check(code == 0, f"{board} {features} was rejected:\n{output}")
+        check(report_value(lines, "build_prop|RODAKOS_FEATURES_CSV") == list(features), f"{board}: {lines}")
+        results.append({"case": "chip-gate-positive", "board": board, "features": list(features)})
+    run_stale_target(harness, results)
+
+
+def run_stale_target(harness, results):
+    """The chip rules read the board's chip; a cached or exported IDF_TARGET from another board is
+    refused, but only after every recipe and chip diagnostic."""
+    c3, s3 = "rymcu_esp32c3_devkitm_1", "rymcu_esp32s3_devkitc_1"
+    negatives = (
+        # A stale esp32s3 cache must not let a C3 board take usb_msc, jpeg_alloc or audio.
+        ("c3-board-s3-cache-usb", c3, ("storage", "usb_msc"), {"idf_target": "esp32s3"},
+         "'usb_msc' requires a chip with USB OTG; 'esp32c3'"),
+        ("c3-board-s3-cache-media", c3, ("jpeg_alloc", "audio", "camera", "rtc"), {"idf_target": "esp32s3"},
+         "'jpeg_alloc' requires a chip that supports PSRAM; 'esp32c3'"),
+        ("c3-board-s3-env-audio", c3, ("iot_kit", "audio"), {"env_target": "esp32s3"},
+         "'audio' requires a chip that supports PSRAM; 'esp32c3'"),
+        ("esp32-board-s3-cache-voice", "rymcu_esp32_devkitc", ("iot_kit", "audio", "voice"),
+         {"idf_target": "esp32s3"}, "'audio' is restricted to esp32s3"),
+        # A recipe that is legal on the board is still refused for the wrong chip.
+        ("c3-board-s3-cache-legal", c3, ("iot_kit",), {"idf_target": "esp32s3"},
+         "IDF_TARGET 'esp32s3' from the CMake cache does not match board 'rymcu_esp32c3_devkitm_1' chip 'esp32c3'"),
+        ("s3-board-c3-cache-usb", s3, ("iot_kit", "storage", "usb_msc"), {"idf_target": "esp32c3"},
+         "IDF_TARGET 'esp32c3' from the CMake cache does not match board 'rymcu_esp32s3_devkitc_1' chip 'esp32s3'"),
+        ("bigsmart-c3-cache-recipe", "rymcu_bigsmart", None, {"idf_target": "esp32c3"},
+         "IDF_TARGET 'esp32c3' from the CMake cache does not match board 'rymcu_bigsmart' chip 'esp32s3'"),
+        ("s3-board-c3-env", s3, ("iot_kit",), {"env_target": "esp32c3"},
+         "IDF_TARGET 'esp32c3' from the environment does not match board 'rymcu_esp32s3_devkitc_1' chip 'esp32s3'"),
+        ("c3-board-s3-env", c3, ("iot_kit",), {"env_target": "esp32s3"},
+         "IDF_TARGET 'esp32s3' from the environment does not match board 'rymcu_esp32c3_devkitm_1' chip 'esp32c3'"),
+    )
+    # The six frozen diagnostics keep their priority over a stale target in both directions.
+    for board, target in ((c3, "esp32s3"), (s3, "esp32c3")):
+        for features, message in FROZEN_DIAGNOSTICS:
+            for targets in ({"idf_target": target}, {"env_target": target}):
+                code, output, _ = harness.root(board, features, list(CORE_COMPONENTS), **targets)
+                check(code != 0 and message in flat(output) and TARGET_MISMATCH not in flat(output),
+                      f"frozen diagnostic lost priority to a stale target {board} {targets} {features}:\n{output}")
+        results.append({"case": "stale-target-priority", "board": board})
+    for name, board, features, targets, message in negatives:
+        code, output, _ = harness.root(board, features, list(CORE_COMPONENTS), **targets)
+        check(code != 0 and message in flat(output), f"stale target {name} was not rejected with '{message}':\n{output}")
+        if TARGET_MISMATCH not in message:
+            check(TARGET_MISMATCH not in flat(output), f"stale target {name} skipped the chip rule:\n{output}")
+        results.append({"case": "stale-target-negative", "name": name})
+    positives = (
+        (c3, ("iot_kit",), {"idf_target": "esp32c3"}),
+        (c3, ("iot_kit", "storage"), {"env_target": "esp32c3"}),
+        (s3, ("iot_kit", "storage", "usb_msc"), {"idf_target": "esp32s3", "env_target": "esp32s3"}),
+        ("rymcu_esp32_devkitc", ("iot_kit",), {"idf_target": "esp32"}),
+        ("rymcu_bigsmart", None, {"idf_target": "esp32s3"}),
+    )
+    for board, features, targets in positives:
+        expected = features or FULL
+        code, output, lines = harness.root(board, features, components_for(expected), **targets)
+        check(code == 0, f"matching target {board} {targets} was rejected:\n{output}")
+        check(report_value(lines, "build_prop|RODAKOS_FEATURES_CSV") == list(expected), f"{board}: {lines}")
+        results.append({"case": "matching-target-positive", "board": board, "targets": sorted(targets)})
 
 
 def run_ui_component(harness, results, ui_dir=UI_DIR):
@@ -612,9 +770,9 @@ def run_rtc_component(harness, results):
     cases = {
         FULL: ({camera_src, display_src}, {"rodakos_camera", "rodakos_ui"}, set()),
         (): ({camera_src, display_src}, {"rodakos_camera", "rodakos_ui"}, set()),
-        ("camera", "rtc"): ({camera_src}, {"rodakos_camera"}, {"rodakos_ui"}),
+        ("jpeg_alloc", "audio", "camera", "rtc"): ({camera_src}, {"rodakos_camera"}, {"rodakos_ui"}),
         ("jpeg_alloc", "ui", "rtc"): ({display_src}, {"rodakos_ui"}, {"rodakos_camera"}),
-        ("storage", "jpeg_alloc", "camera", "rtc"): ({camera_src}, {"rodakos_camera"}, {"rodakos_ui"}),
+        ("storage", "jpeg_alloc", "audio", "camera", "rtc"): ({camera_src}, {"rodakos_camera"}, {"rodakos_ui"}),
     }
     for features, (sources, present, absent) in cases.items():
         for early in (True, False):
@@ -634,19 +792,145 @@ def run_rtc_component(harness, results):
         results.append({"case": "rtc-invalid-negative", "features": list(features)})
 
 
+APPS_DIR = ROOT / "rodakos_modules" / "rodakos_apps"
+APP_LEAF_SOURCES = {
+    "CALENDAR": {"apps/calendar/calendar_app.cc"},
+    "CLOCK": {"apps/clock/clock_app.cc"},
+    "MESSAGES": {"apps/messages/messages_app.cc"},
+    "SMART": {"apps/smart/smart_app.cc"},
+    "SYSTEM_INFO": {"apps/system_info/system_info_app.cc"},
+    "WOL": {"apps/wol/wol_app.cc", "apps/wol/wol_device_codec.cc", "apps/wol/wol_device_store.cc"},
+}
+APPS_BASE_REQUIRES = {"rodakos_core", "rodakos_cloud", "rodakos_ui"}
+
+
+def app_configs(off=(), missing=()):
+    return {f"CONFIG_RODAKOS_APP_{app}": ("" if app in off else "y")
+            for app in APP_LEAVES if app not in missing}
+
+
+def run_apps_component(harness, results):
+    """rodakos_apps trims its six Stage B base apps from SRCS only after Kconfig, never REQUIRES."""
+    leaf_sources = set().union(*APP_LEAF_SOURCES.values())
+    for features in (("ui", "apps"), FULL):
+        code, output, early = harness.component(APPS_DIR, "rodakos_apps", features, early=True)
+        check(code == 0, f"apps early {features}: {output}")
+        check(leaf_sources <= early["srcs"], f"apps early pass dropped {leaf_sources - early['srcs']}")
+        # Early expansion ignores CONFIG: even every leaf resolved off keeps the same graph.
+        code, output, early_off = harness.component(APPS_DIR, "rodakos_apps", features, early=True,
+                                                    configs=app_configs(off=APP_LEAVES))
+        check(code == 0 and early_off["srcs"] == early["srcs"] and early_off["requires"] == early["requires"]
+              and early_off["defines"] == early["defines"], f"apps early pass read CONFIG for {features}")
+        code, output, default = harness.component(APPS_DIR, "rodakos_apps", features, early=False,
+                                                  configs=app_configs())
+        check(code == 0, f"apps default {features}: {output}")
+        check(default["srcs"] == early["srcs"] and default["requires"] == early["requires"],
+              f"apps default {features} differs from early expansion")
+        for app, sources in APP_LEAF_SOURCES.items():
+            code, output, record = harness.component(APPS_DIR, "rodakos_apps", features, early=False,
+                                                     configs=app_configs(off=(app,)))
+            check(code == 0, f"apps {app} off {features}: {output}")
+            check(record["srcs"] == default["srcs"] - sources, f"apps {app} off sources: {record['srcs'] ^ default['srcs']}")
+            check(record["requires"] == default["requires"], f"apps {app} off changed REQUIRES")
+            check(record["defines"] == default["defines"], f"apps {app} off changed compile definitions")
+            results.append({"case": "apps-leaf-off", "features": list(features), "app": app})
+        code, output, none = harness.component(APPS_DIR, "rodakos_apps", features, early=False,
+                                               configs=app_configs(off=APP_LEAVES))
+        check(code == 0 and none["srcs"] == default["srcs"] - leaf_sources, f"apps all off {features}: {output}")
+        check("apps/built_in_apps.cc" in none["srcs"] and "apps/home/home_app.cc" in none["srcs"]
+              and "apps/settings/settings_app.cc" in none["srcs"], "apps all off lost Home or Settings")
+        check(none["requires"] == default["requires"], "apps all off changed REQUIRES")
+        check(none["defines"] == default["defines"], "apps all off changed compile definitions")
+        if features == ("ui", "apps"):
+            check(default["requires"] == APPS_BASE_REQUIRES, f"mid apps REQUIRES: {default['requires']}")
+        results.append({"case": "apps-all-off", "features": list(features)})
+        # A configured pass without a leaf has not resolved this Kconfig; it must not read as off.
+        for app in APP_LEAVES:
+            code, output, _ = harness.component(APPS_DIR, "rodakos_apps", features, early=False,
+                                                configs=app_configs(off=APP_LEAVES, missing=(app,)))
+            check(code != 0 and f"CONFIG_RODAKOS_APP_{app} is missing from the resolved sdkconfig" in flat(output),
+                  f"apps accepted a configured pass without CONFIG_RODAKOS_APP_{app}:\n{output}")
+            results.append({"case": "apps-leaf-missing-negative", "features": list(features), "app": app})
+    # Every listed leaf source exists, so an off case removes a real file rather than a stale name.
+    for source in sorted(leaf_sources):
+        check((APPS_DIR / source).is_file(), f"apps leaf source missing: {source}")
+
+
 IDF_EARLY_PROPERTIES = r'''
 set(IDF_PATH "@IDF_PATH@")
-set(IDF_TARGET "esp32s3")
+set(IDF_TARGET "@TARGET@")
 set(RODAKOS_FEATURES_CSV "@FEATURES@")
 set(__COMPONENT_REQUIRES_COMMON "")
-set(__COMPONENT_TARGETS "___rodakos_ui")
+set(__COMPONENT_TARGETS "___@NAME@")
 '''
 IDF_EARLY_COMPONENT = r'''
-set(__component____rodakos_ui_COMPONENT_DIR "@DIR@")
-set(__component____rodakos_ui_COMPONENT_NAME "rodakos_ui")
-set(__component____rodakos_ui_COMPONENT_ALIAS "idf::rodakos_ui")
-set(__component____rodakos_ui_COMPONENT_SOURCE "project_extra_components")
+set(__component____@NAME@_COMPONENT_DIR "@DIR@")
+set(__component____@NAME@_COMPONENT_NAME "@NAME@")
+set(__component____@NAME@_COMPONENT_ALIAS "idf::@NAME@")
+set(__component____@NAME@_COMPONENT_SOURCE "project_extra_components")
 '''
+# REQUIRES of each module at 0539871, in order. esp_psram stays only where the chip supports PSRAM.
+PSRAM_TARGETS = ("esp32", "esp32s2", "esp32s3", "esp32p4")
+BASELINE_MODULE_REQUIRES = {
+    "rodakos_audio": ("rodakos_core", "rodakos_cloud", "espressif__esp_codec_dev", "chmorgan__esp-libhelix-mp3",
+                      "esp_board_manager", "esp_psram"),
+    "rodakos_voice": ("rodakos_core", "rodakos_cloud", "rodakos_audio", "espressif__esp_websocket_client",
+                      "espressif__esp-sr", "78__esp-opus", "78__esp-opus-encoder", "esp_psram"),
+    "rodakos_camera": ("rodakos_core", "rodakos_cloud", "rodakos_jpeg_alloc", "rodakos_audio", "quirc",
+                       "esp_http_server", "esp_driver_pcnt", "esp_driver_i2c", "esp_board_manager", "esp_psram",
+                       "esp_new_jpeg"),
+    "rodakos_rtc": ("rodakos_core", "rodakos_cloud", "esp_peer", "esp_psram", "rodakos_camera"),
+    "rodakos_jpeg_alloc": ("heap", "esp_psram", "esp_new_jpeg"),
+}
+
+
+def idf_early_requires(directory, idf_path, component_dir, name, target, features, index):
+    """REQUIRES and PRIV_REQUIRES as ESP-IDF's component_get_requirements.cmake writes them."""
+    script = Path(idf_path) / "tools" / "cmake" / "scripts" / "component_get_requirements.cmake"
+    check(script.is_file(), f"ESP-IDF early-expansion script not found: {script}")
+    build_props = directory / f"build_{index}.cmake"
+    component_props = directory / f"component_{index}.cmake"
+    output_file = directory / f"requires_{index}.cmake"
+    build_props.write_text(IDF_EARLY_PROPERTIES.replace("@IDF_PATH@", Path(idf_path).as_posix())
+                           .replace("@TARGET@", target).replace("@FEATURES@", ",".join(features))
+                           .replace("@NAME@", name), encoding="utf-8")
+    component_props.write_text(IDF_EARLY_COMPONENT.replace("@DIR@", Path(component_dir).as_posix())
+                               .replace("@NAME@", name), encoding="utf-8")
+    result = subprocess.run(
+        ["cmake", f"-DBUILD_PROPERTIES_FILE={build_props.as_posix()}",
+         f"-DCOMPONENT_PROPERTIES_FILE={component_props.as_posix()}",
+         f"-DCOMPONENT_REQUIRES_FILE={output_file.as_posix()}", "-P", str(script)],
+        cwd=directory, capture_output=True, text=True, timeout=60)
+    check(result.returncode == 0, f"ESP-IDF early expansion {name} {target} {features}:\n{result.stdout}{result.stderr}")
+    text = output_file.read_text(encoding="utf-8")
+    found = {}
+    for kind in ("REQUIRES", "PRIV_REQUIRES"):
+        match = re.search(rf'__component_set_property\(___{re.escape(name)} {kind} "([^"]*)"\)', text)
+        check(match is not None, f"ESP-IDF early expansion wrote no {kind}:\n{text}")
+        found[kind] = [item for item in match.group(1).split(";") if item]
+    return found
+
+
+def run_psram_edges(work, idf_path, results, modules_root=ROOT / "rodakos_modules", name="idf-psram", runs=None):
+    """esp_psram is required only on a PSRAM-capable chip; every other edge, and its order on the
+    shipped esp32s3 graph, is unchanged. Returns the run count like run_idf_early_expansion."""
+    directory = work / name
+    directory.mkdir()
+    runs = runs if runs is not None else [0]
+    features = ("jpeg_alloc", "audio", "voice", "camera", "rtc")
+    index = 0
+    for module, baseline in BASELINE_MODULE_REQUIRES.items():
+        for target in ("esp32s3", "esp32", "esp32c3"):
+            runs[0] += 1
+            index += 1
+            found = idf_early_requires(directory, idf_path, modules_root / module, module, target, features, index)
+            expected = [r for r in baseline if r != "esp_psram" or target in PSRAM_TARGETS]
+            check(found["REQUIRES"] == expected,
+                  f"{module} on {target} REQUIRES {found['REQUIRES']}, expected {expected}")
+            check(not found["PRIV_REQUIRES"], f"{module} on {target} PRIV_REQUIRES {found['PRIV_REQUIRES']}")
+            results.append({"case": "idf-early-psram-edge", "module": module, "target": target,
+                            "esp_psram": "esp_psram" in found["REQUIRES"]})
+    return runs
 
 
 def run_idf_early_expansion(work, idf_path, results, ui_dir=UI_DIR, name="idf-early", runs=None):
@@ -655,8 +939,6 @@ def run_idf_early_expansion(work, idf_path, results, ui_dir=UI_DIR, name="idf-ea
 
     Returns a one-item list counting the script runs, so a run cut short by a failure still counts.
     """
-    script = Path(idf_path) / "tools" / "cmake" / "scripts" / "component_get_requirements.cmake"
-    check(script.is_file(), f"ESP-IDF early-expansion script not found: {script}")
     directory = work / name
     directory.mkdir()
     cases = {
@@ -670,33 +952,27 @@ def run_idf_early_expansion(work, idf_path, results, ui_dir=UI_DIR, name="idf-ea
     runs = runs if runs is not None else [0]
     for index, (features, (public, private)) in enumerate(cases.items()):
         runs[0] += 1
-        build_props = directory / f"build_{index}.cmake"
-        component_props = directory / f"component_{index}.cmake"
-        output_file = directory / f"requires_{index}.cmake"
-        build_props.write_text(IDF_EARLY_PROPERTIES.replace("@IDF_PATH@", Path(idf_path).as_posix())
-                               .replace("@FEATURES@", ",".join(features)), encoding="utf-8")
-        component_props.write_text(IDF_EARLY_COMPONENT.replace("@DIR@", ui_dir.as_posix()), encoding="utf-8")
-        result = subprocess.run(
-            ["cmake", f"-DBUILD_PROPERTIES_FILE={build_props.as_posix()}",
-             f"-DCOMPONENT_PROPERTIES_FILE={component_props.as_posix()}",
-             f"-DCOMPONENT_REQUIRES_FILE={output_file.as_posix()}", "-P", str(script)],
-            cwd=directory, capture_output=True, text=True, timeout=60)
-        check(result.returncode == 0, f"ESP-IDF early expansion {features}:\n{result.stdout}{result.stderr}")
-        text = output_file.read_text(encoding="utf-8")
-        found = {}
-        for kind in ("REQUIRES", "PRIV_REQUIRES"):
-            match = re.search(rf'__component_set_property\(___rodakos_ui {kind} "([^"]*)"\)', text)
-            check(match is not None, f"ESP-IDF early expansion wrote no {kind}:\n{text}")
-            found[kind] = {item for item in match.group(1).split(";") if item}
+        found = {kind: set(items) for kind, items in
+                 idf_early_requires(directory, idf_path, ui_dir, "rodakos_ui", "esp32s3", features, index).items()}
         check(found["REQUIRES"] == public, f"ESP-IDF REQUIRES {features}: {found['REQUIRES'] ^ public}")
         check(found["PRIV_REQUIRES"] == private, f"ESP-IDF PRIV_REQUIRES {features}: {found['PRIV_REQUIRES']}")
         results.append({"case": "idf-early-expansion-ui", "features": list(features),
                         "requires": sorted(found["REQUIRES"]), "privRequires": sorted(found["PRIV_REQUIRES"])})
+    # rodakos_apps' Stage B app leaves exist only after Kconfig; ESP-IDF's own early expansion must
+    # still see the Stage A graph and nothing else.
+    runs[0] += 1
+    found = idf_early_requires(directory, idf_path, APPS_DIR, "rodakos_apps", "esp32s3", ("ui", "apps"), "apps")
+    check(set(found["REQUIRES"]) == APPS_BASE_REQUIRES and not found["PRIV_REQUIRES"],
+          f"ESP-IDF rodakos_apps early REQUIRES: {found}")
+    results.append({"case": "idf-early-expansion-apps", "requires": sorted(found["REQUIRES"])})
     return runs
 
 
-def mutated_harness(work, name, before, after):
+def mutated_harness(work, name, before, after, drop=None):
     text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    if drop is not None:
+        check(text.count(drop) == 1, f"mutation boundary drifted: {name}")
+        text = text.replace(drop, "", 1)
     check(text.count(before) == 1, f"mutation boundary drifted: {name}")
     directory = work / name
     directory.mkdir()
@@ -756,7 +1032,53 @@ def run_mutation_controls(work, idf_path, results):
     expect_failure(lambda: run_idf_early_expansion(work, idf_path, [], mutated_ui, "idf-early-public-i2c", idf_runs),
                    "ESP-IDF REQUIRES", "public motion I2C mutation (ESP-IDF early expansion)")
     results.append({"case": "ui-public-i2c-mutation-detected"})
-    return count + harness.count + idf_runs[0]
+    count += harness.count
+
+    # 6. A module prerequisite dropped from the root table, and one moved ahead of the rtc rules.
+    for mutation, before, after, fragment in (
+            ("voice-prereq-dropped", ' "voice:audio"', "", "'voice' requires 'audio'"),
+            ("prereq-before-rtc", PREREQ_TABLE_LINE, "", "select the display peer")):
+        if mutation == "prereq-before-rtc":
+            harness = mutated_harness(work, mutation, RTC_GATE_START, PREREQ_RULE_BLOCK + RTC_GATE_START,
+                                      drop=PREREQ_RULE_BLOCK)
+        else:
+            harness = mutated_harness(work, mutation, before, after)
+        expect_failure(lambda: run_root_gate(harness, []), fragment, mutation)
+        results.append({"case": f"{mutation}-mutation-detected"})
+        count += harness.count
+
+    # 7. esp_psram required again on every chip.
+    mutated_modules = work / "psram-unconditional"
+    for module in BASELINE_MODULE_REQUIRES:
+        text = (ROOT / "rodakos_modules" / module / "CMakeLists.txt").read_text(encoding="utf-8")
+        check(text.count(PSRAM_CONDITION) == 1, f"{module} esp_psram condition drifted")
+        (mutated_modules / module).mkdir(parents=True)
+        # ESP-IDF's early-expansion script leaves CMP0012 unset, so if(TRUE) would read a variable.
+        (mutated_modules / module / "CMakeLists.txt").write_text(
+            text.replace(PSRAM_CONDITION, "if(1)"), encoding="utf-8")
+    expect_failure(lambda: run_psram_edges(work, idf_path, [], mutated_modules, "idf-psram-mutated", idf_runs),
+                   "on esp32c3 REQUIRES", "unconditional esp_psram mutation")
+    results.append({"case": "psram-unconditional-mutation-detected"})
+
+    # 8. The reviewed gate that read a possibly stale IDF_TARGET instead of the board's chip, a
+    # gate that accepts a stale cached target, one that checks it ahead of the frozen
+    # diagnostics, and one that lets esp32 take the esp32s3-only modules again.
+    text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    chip_loop = text[text.index(CHIP_LOOP_START):text.index(CACHE_MISMATCH_BLOCK)]
+    for mutation, before, after, drop, action, fragment in (
+            ("chip-from-cached-target", chip_loop, chip_loop.replace("rodak_selected_target", "IDF_TARGET"),
+             None, run_stale_target, "stale target c3-board-s3-cache-usb was not rejected"),
+            ("stale-cache-accepted", CACHE_MISMATCH_BLOCK, "", None, run_stale_target,
+             "stale target c3-board-s3-cache-legal was not rejected"),
+            ("stale-target-first", UI_CHILD_GATE_START, CACHE_MISMATCH_BLOCK + UI_CHILD_GATE_START,
+             CACHE_MISMATCH_BLOCK, run_stale_target, "frozen diagnostic lost priority"),
+            ("esp32-media-accepted", S3_ONLY_RULE, "    if(0)\n", None, run_chip_gate,
+             "is restricted to esp32s3")):
+        harness = mutated_harness(work, mutation, before, after, drop=drop)
+        expect_failure(lambda: action(harness, []), fragment, mutation)
+        results.append({"case": f"{mutation}-mutation-detected"})
+        count += harness.count
+    return count + idf_runs[0]
 
 
 BIGSMART_ONLY_RULE = (
@@ -776,6 +1098,30 @@ ANY_BOARD_RULE = (
     'endif()')
 APPEARANCE_DIR_RULE = '        list(APPEND rodak_feature_module_dirs "rodak_appearance")\n'
 APPEARANCE_DIR_DROPPED = '        set(_rodak_appearance_selected ON)\n'
+CHIP_LOOP_START = "foreach(_rodak_chip_feat IN LISTS _rodak_esp32s3_only_features)\n"
+CACHE_MISMATCH_BLOCK = (
+    'if(DEFINED IDF_TARGET AND NOT IDF_TARGET STREQUAL ""\n'
+    '        AND NOT IDF_TARGET STREQUAL rodak_selected_target)\n'
+    '    message(FATAL_ERROR\n'
+    '        "IDF_TARGET \'${IDF_TARGET}\' from the CMake cache does not match board \'${RODAKOS_BOARD}\' "\n'
+    '        "chip \'${rodak_selected_target}\'; clear the build directory and sdkconfig, or select the "\n'
+    '        "board\'s chip")\n'
+    'endif()\n')
+UI_CHILD_GATE_START = "foreach(_rodak_ui_child IN ITEMS appearance motion apps)\n"
+S3_ONLY_RULE = '    if(NOT rodak_selected_target STREQUAL "esp32s3")\n'
+PSRAM_CONDITION = 'if(NOT DEFINED IDF_TARGET OR IDF_TARGET STREQUAL "" OR IDF_TARGET IN_LIST _rodak_psram_targets)'
+RTC_GATE_START = 'if("rtc" IN_LIST RODAKOS_FEATURES)\n    if("ui" IN_LIST RODAKOS_FEATURES AND NOT "jpeg_alloc"'
+PREREQ_TABLE_LINE = 'foreach(_rodak_prereq_rule IN ITEMS "usb_msc:storage" "voice:audio" "camera:audio,jpeg_alloc")'
+
+
+def _prereq_rule_block():
+    text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    start = text.index(PREREQ_TABLE_LINE)
+    end = text.index("endforeach()\n", text.index("endforeach()\n", start) + 1) + len("endforeach()\n")
+    return text[start:end]
+
+
+PREREQ_RULE_BLOCK = _prereq_rule_block()
 UI_PRIVATE_I2C = "    list(APPEND _rodak_ui_priv_requires esp_driver_i2c)"
 UI_PUBLIC_I2C = "    list(APPEND _rodak_ui_requires esp_driver_i2c)"
 
@@ -805,7 +1151,9 @@ def main():
         run_root_gate(harness, results)
         run_ui_component(harness, results)
         run_rtc_component(harness, results)
+        run_apps_component(harness, results)
         idf_runs = run_idf_early_expansion(work, args.idf_path, results)[0]
+        idf_runs += run_psram_edges(work, args.idf_path, results)[0]
         invocations = harness.count + idf_runs + run_mutation_controls(work, args.idf_path, results)
     if args.output:
         args.output.mkdir(parents=True, exist_ok=True)

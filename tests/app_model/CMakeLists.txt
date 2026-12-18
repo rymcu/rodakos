@@ -60,6 +60,7 @@ rodak_resolve_source(_rodak_src_52_device_cloud_json "main/phone_os/device_cloud
 rodak_resolve_source(_rodak_src_53_device_cloud_nvs "main/phone_os/device_cloud_nvs.cc")
 rodak_resolve_source(_rodak_src_54_device_cloud_transactions "main/phone_os/device_cloud_transactions.cc")
 rodak_resolve_source(_rodak_src_55_serial_provisioning_binding "main/phone_os/serial_provisioning_binding.cc")
+rodak_resolve_source(_rodak_src_56_realtime_voice_only "main/phone_os/realtime_voice_only.cc")
 rodak_resolve_include_dirs(_rodak_inc_APPEARANCE APPEARANCE)
 rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 
@@ -141,6 +142,7 @@ add_executable(rodakos_app_model_tests
     "${_rodak_src_30_mqtt_credential_refresh_policy}"
     "${_rodak_src_31_device_pairing_protocol}"
     "${_rodak_src_32_realtime_voice_contract}"
+    "${_rodak_src_56_realtime_voice_only}"
     "${_rodak_src_33_realtime_voice_reconnect_policy}"
     "${_rodak_src_34_realtime_voice_transport_harness}"
     "${_rodak_src_35_battery_level_model}"

@@ -35,7 +35,6 @@ extern "C" void app_main(void) {
 #include "phone_os/inbox_service.h"
 #include "phone_os/serial_provisioning_service.h"
 #include "phone_os/internal_work_slot.h"
-#include "phone_os/lan_onboarding_service.h"
 #include "phone_os/setup_qr_scan_service.h"
 #include "phone_os/ota_sd_recovery.h"
 #include "phone_os/ota_update_service.h"
@@ -68,6 +67,20 @@ extern "C" void app_main(void) {
 #include "phone_ui/phone_fonts.h"
 #include "settings.h"
 #include "usb_msc_mode.h"
+#include "sdkconfig.h"
+
+// ESP-IDF omits a disabled bool from sdkconfig.h (#undef), never 0.
+#if defined(CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING) && CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING
+#define RODAKOS_BIGSMART_HAS_LAN_ONBOARDING 1
+#include "phone_os/lan_onboarding_service.h"
+#else
+#define RODAKOS_BIGSMART_HAS_LAN_ONBOARDING 0
+#endif
+#if defined(CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING) && CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING
+#define RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING 1
+#else
+#define RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING 0
+#endif
 
 #include <driver/gpio.h>
 #include <esp_board_manager.h>
@@ -102,11 +115,13 @@ constexpr const char* TAG = "RodakOS";
 // persistent display budget below the wake-audio and authenticated MQTT needs.
 constexpr uint32_t kDisplayDrawBufferRows = 24;
 
+#if RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING
 void CompleteSerialLaunch(void*, bool launched) {
     std::fprintf(stdout, "RODAK_APP_LAUNCH_COMPLETE {\"ok\":%s}\n",
                  launched ? "true" : "false");
     std::fflush(stdout);
 }
+#endif
 
 // ESP-IDF creates a 16-byte vector descriptor the first time it uses a CPU interrupt line, and
 // it never frees that descriptor. On the first STREAMON, the DVP camera allocates its non-shared
@@ -180,8 +195,12 @@ struct BigSmartBootState {
     rodakos::OtaUpdateService* ota_update_service = nullptr;
     rodakos::UnifiedMqttService* unified_mqtt_service = nullptr;
     rodakos::VoiceWakeService* voice_wake_service = nullptr;
+#if RODAKOS_BIGSMART_HAS_LAN_ONBOARDING
     rodakos::LanOnboardingService* lan_onboarding_service = nullptr;
+#endif
+#if RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING
     rodakos::SerialProvisioningService* serial_provisioning_service = nullptr;
+#endif
     rodakos::SetupQrScanService* setup_qr_scan_service = nullptr;
     rodakos::DisplayService* display_service = nullptr;
     rodakos::InboxService* inbox_service = nullptr;
@@ -353,14 +372,18 @@ bool DisplayBigSmart(rodak::ProductContext& ctx) {
 void RunBigSmartMainLoop(void* raw_state) {
     auto& state = *static_cast<BigSmartBootState*>(raw_state);
     auto& ota_update_service = *state.ota_update_service;
+#if RODAKOS_BIGSMART_HAS_LAN_ONBOARDING
     auto& lan_onboarding_service = *state.lan_onboarding_service;
+#endif
     auto& setup_qr_scan_service = *state.setup_qr_scan_service;
 
     // The only pump for the three internal work slots, in a fixed OTA -> LAN -> QR order with at
     // most one hand-over each, so a busy slot cannot starve the others.
     const auto PumpInternalWork = [&]() {
         ota_update_service.PumpInternalStackWork();
+#if RODAKOS_BIGSMART_HAS_LAN_ONBOARDING
         lan_onboarding_service.PumpInternalStackWork();
+#endif
         setup_qr_scan_service.PumpInternalStackWork();
     };
     uint32_t appearance_retry_ticks = 0;
@@ -516,8 +539,11 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
         [](uint32_t announce_seq, bool urgent, uint32_t binding_epoch) -> std::string {
             return announce_admission.Admit(announce_seq, urgent, binding_epoch);
         });
+#if RODAKOS_BIGSMART_HAS_LAN_ONBOARDING
     RODAK_EXT_BSS static rodakos::LanOnboardingService lan_onboarding_service(
         device_cloud_config_service);
+#endif
+#if RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING
     static rodakos::SerialProvisioningService serial_provisioning_service(
         wifi, device_cloud_config_service,
         []() { unified_mqtt_service.RequestCredentialRefresh(); },
@@ -527,7 +553,10 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
                  voice_wake_service},
                 command);
         });
+#endif
     static rodakos::WakeOnLanService wake_on_lan_service(wifi);
+    // Runs with the serial channel off too: setup QR shares the marker, and a marker left by an
+    // earlier firmware must still be recovered.
     if (!rodakos::SerialProvisioningService::RecoverPendingTransaction(
             device_cloud_config_service)) {
         ESP_LOGW(TAG, "Pending serial provisioning recovery did not complete");
@@ -552,7 +581,9 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     // an unbound OTA hand-over fails rather than run flash, NVS or TLS on a PSRAM stack. The
     // main loop below pumps the work; a hand-over posted earlier waits until it starts.
     ota_update_service.SetInternalWorkTask(xTaskGetCurrentTaskHandle());
+#if RODAKOS_BIGSMART_HAS_LAN_ONBOARDING
     lan_onboarding_service.SetInternalWorkTask(xTaskGetCurrentTaskHandle());
+#endif
     setup_qr_scan_service.SetInternalWorkTask(xTaskGetCurrentTaskHandle());
     unified_mqtt_service.SetWebRtcCameraService(&web_rtc_camera_service);
     // While Camera streams, the largest internal block is about 1.6 KB, too small for the
@@ -620,8 +651,16 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
         voice_assistant_service,
         voice_wake_service,
         unified_mqtt_service,
-        lan_onboarding_service,
-        serial_provisioning_service,
+#if RODAKOS_BIGSMART_HAS_LAN_ONBOARDING
+        &lan_onboarding_service,
+#else
+        nullptr,
+#endif
+#if RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING
+        &serial_provisioning_service,
+#else
+        nullptr,
+#endif
     });
 #endif
 
@@ -652,11 +691,13 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     });
     services.SetDeviceCloud(&device_cloud_config_service);
     services.SetCloudBindingCoordinator(&cloud_binding_coordinator);
+#if RODAKOS_BIGSMART_HAS_LAN_ONBOARDING
     // 首次接入只固定了服务器证书；凭据由现有的 status → token 流程取得，再通知 MQTT 重连
     lan_onboarding_service.SetCompletedCallback([]() {
         unified_mqtt_service.RequestCredentialRefresh();
     });
     services.SetLanOnboarding(&lan_onboarding_service);
+#endif
     services.SetVoiceAssistant(&voice_assistant_service);
     services.SetVoiceTurnProgress(&voice_assistant_service);
     services.SetVoiceWake(&voice_wake_service);
@@ -679,18 +720,24 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     state.ota_update_service = &ota_update_service;
     state.unified_mqtt_service = &unified_mqtt_service;
     state.voice_wake_service = &voice_wake_service;
+#if RODAKOS_BIGSMART_HAS_LAN_ONBOARDING
     state.lan_onboarding_service = &lan_onboarding_service;
+#endif
+#if RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING
     state.serial_provisioning_service = &serial_provisioning_service;
+#endif
     state.setup_qr_scan_service = &setup_qr_scan_service;
     state.display_service = &display_service;
     state.inbox_service = &inbox_service;
     state.system = &system;
 
     ctx.wifi_adapter = wifi;
+#if RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING
     ctx.serial_provisioning_ctx = &serial_provisioning_service;
     ctx.start_serial_provisioning = [](void* svc) {
         return static_cast<rodakos::SerialProvisioningService*>(svc)->Start();
     };
+#endif
     ctx.mqtt_ctx = &unified_mqtt_service;
     ctx.start_mqtt = [](void* svc) {
         return static_cast<rodakos::UnifiedMqttService*>(svc)->Start();
@@ -716,10 +763,12 @@ bool StartBigSmart(rodak::ProductContext& ctx) {
         state.boot_animation->Stop();
         return false;
     }
+#if RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING
     state.serial_provisioning_service->SetAppLaunchCallback(
         [system = state.system](const std::string& requested_id) {
             return system->navigation().RequestLaunch(requested_id, CompleteSerialLaunch);
         });
+#endif
 
     state.input_router->AttachNavigation(&state.system->navigation());
     state.input_router->SetRemoteIndicatorCallback(

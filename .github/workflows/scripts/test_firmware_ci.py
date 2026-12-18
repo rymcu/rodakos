@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -399,6 +400,182 @@ class HeadlessComponentExclusionTests(unittest.TestCase):
                         )
 
 
+def write_lock_subset(directory, keys):
+    """The tracked lock reduced to `keys`, as the component manager writes an isolated build lock."""
+    lock = yaml.safe_load((firmware_ci.ROOT / "dependencies.lock").read_bytes())
+    lock["dependencies"] = {key: entry for key, entry in lock["dependencies"].items() if key in keys}
+    path = Path(directory) / "dependencies.lock"
+    path.write_text(yaml.safe_dump(lock, sort_keys=False), encoding="utf-8")
+    return path
+
+
+class BoardDeviceComponentTests(unittest.TestCase):
+    """PCA9557 and GT911 belong to BigSmart's generated board devices, never to a Stage A feature."""
+
+    def test_headless_boards_reject_board_devices_under_every_spelling(self):
+        for board_name, _ in firmware_ci.HEADLESS_CI_BOARDS:
+            for leaked in ("esp_io_expander_pca9557", "espressif__esp_lcd_touch_gt911", "esp_lcd_touch_gt911",
+                           "idf::esp_io_expander_pca9557"):
+                with self.subTest(board=board_name, leaked=leaked):
+                    with self.assertRaisesRegex(RuntimeError, "pulled board device components"):
+                        firmware_ci.verify_headless_build_components(
+                            [*HeadlessComponentExclusionTests.VALID_COMPONENTS, leaked], board_name)
+
+    def test_bigsmart_keeps_both_devices_and_other_boards_resolve_neither(self):
+        names = ["rodakos_hal_boards", "esp_io_expander_pca9557", "espressif__esp_lcd_touch_gt911"]
+        self.assertEqual(firmware_ci.board_device_problems("rymcu_bigsmart", names), [])
+        self.assertEqual(firmware_ci.board_device_problems("rymcu_bigsmart", names[:2]),
+                         ["board rymcu_bigsmart lacks board device component espressif__esp_lcd_touch_gt911"])
+        self.assertEqual(firmware_ci.board_device_problems(firmware_ci.PROBE_BOARD, ["rodakos_hal_boards"]), [])
+        self.assertEqual(
+            firmware_ci.board_device_problems(firmware_ci.PROBE_BOARD, ["espressif/esp_lcd_touch_gt911"]),
+            [f"board {firmware_ci.PROBE_BOARD} resolved board device component espressif__esp_lcd_touch_gt911 "
+             "as ['espressif/esp_lcd_touch_gt911']"])
+
+    PCA_REGISTRY_FORMS = ("espressif/esp_io_expander_pca9557", "espressif__esp_io_expander_pca9557",
+                          "idf::espressif__esp_io_expander_pca9557")
+    PCA_FORMS = ("esp_io_expander_pca9557", "idf::esp_io_expander_pca9557", *PCA_REGISTRY_FORMS)
+
+    def test_every_pca9557_form_is_a_board_device_off_bigsmart(self):
+        for leaked in self.PCA_FORMS:
+            with self.subTest(leaked=leaked):
+                self.assertEqual(
+                    firmware_ci.board_device_problems(firmware_ci.PROBE_BOARD, ["rodakos_hal_boards", leaked]),
+                    [f"board {firmware_ci.PROBE_BOARD} resolved board device component esp_io_expander_pca9557 "
+                     f"as ['{leaked}']"])
+                for board_name, _ in firmware_ci.HEADLESS_CI_BOARDS:
+                    with self.assertRaisesRegex(RuntimeError, r"pulled board device components: "
+                                                              r"\['esp_io_expander_pca9557'\]"):
+                        firmware_ci.verify_headless_build_components(
+                            [*HeadlessComponentExclusionTests.VALID_COMPONENTS, leaked], board_name)
+
+    def test_registry_pca9557_cannot_stand_in_for_bigsmart_local_edge(self):
+        gt911 = "espressif__esp_lcd_touch_gt911"
+        for substitute in self.PCA_REGISTRY_FORMS:
+            with self.subTest(substitute=substitute):
+                self.assertEqual(
+                    firmware_ci.board_device_problems("rymcu_bigsmart", ["rodakos_hal_boards", substitute, gt911]),
+                    ["board rymcu_bigsmart lacks board device component esp_io_expander_pca9557",
+                     "board rymcu_bigsmart resolved a Registry substitute for local board device component "
+                     f"esp_io_expander_pca9557 as ['{substitute}']"])
+                self.assertEqual(firmware_ci.board_device_problems(
+                    "rymcu_bigsmart", ["esp_io_expander_pca9557", substitute, gt911]),
+                    ["board rymcu_bigsmart resolved a Registry substitute for local board device component "
+                     f"esp_io_expander_pca9557 as ['{substitute}']"])
+
+    def test_unrelated_names_are_not_board_devices(self):
+        names = ["rodakos_hal_boards", "espressif__esp_io_expander", "espressif__esp_io_expander_pca9554",
+                 "esp_io_expander_pca9557x", "acme__esp_io_expander_pca9557", "espressif__esp_lcd_touch"]
+        self.assertEqual(firmware_ci.board_device_problems(firmware_ci.PROBE_BOARD, names), [])
+        self.assertEqual(firmware_ci.board_device_problems(
+            "rymcu_bigsmart", [*names, "esp_io_expander_pca9557", "espressif__esp_lcd_touch_gt911"]), [])
+        firmware_ci.verify_headless_build_components(
+            [*HeadlessComponentExclusionTests.VALID_COMPONENTS, *names[1:]], firmware_ci.HEADLESS_CI_BOARDS[0][0])
+
+    def test_tracked_lock_with_a_registry_pca9557_substitute_fails_bigsmart(self):
+        lock = yaml.safe_load((firmware_ci.ROOT / "dependencies.lock").read_bytes())
+        entry = lock["dependencies"].pop("esp_io_expander_pca9557")
+        lock["dependencies"]["espressif/esp_io_expander_pca9557"] = entry
+        with tempfile.TemporaryDirectory(prefix="bigsmart-pca-lock-") as tmp:
+            path = Path(tmp) / "dependencies.lock"
+            path.write_text(yaml.safe_dump(lock, sort_keys=False), encoding="utf-8")
+            problems = firmware_ci.board_device_problems("rymcu_bigsmart", firmware_ci.locked_component_names(path))
+        self.assertEqual(problems[0], "board rymcu_bigsmart lacks board device component esp_io_expander_pca9557")
+        self.assertIn("Registry substitute for local board device component esp_io_expander_pca9557", problems[1])
+
+    def test_board_devices_are_not_owned_by_any_stage_a_feature(self):
+        for _, members in firmware_ci.STAGE_A_COMPONENT_RULES:
+            for name in firmware_ci.BOARD_DEVICE_COMPONENTS:
+                self.assertNotIn(name, members)
+        for members in firmware_ci.TRIM_REQUIRED_COMPONENTS.values():
+            for name in firmware_ci.BOARD_DEVICE_COMPONENTS:
+                self.assertNotIn(name, members)
+
+    def test_tracked_lock_holds_both_bigsmart_devices_and_stripping_either_is_reported(self):
+        tracked = firmware_ci.ROOT / "dependencies.lock"
+        names = firmware_ci.locked_component_names(tracked)
+        self.assertEqual(firmware_ci.board_device_problems("rymcu_bigsmart", names), [])
+        self.assertEqual(len(firmware_ci.board_device_problems(firmware_ci.PROBE_BOARD, names)), 2)
+        keys = set(yaml.safe_load(tracked.read_bytes())["dependencies"])
+        with tempfile.TemporaryDirectory(prefix="bigsmart-lock-") as tmp:
+            for stripped, missing in (("esp_io_expander_pca9557", "esp_io_expander_pca9557"),
+                                      ("espressif/esp_lcd_touch_gt911", "espressif__esp_lcd_touch_gt911")):
+                with self.subTest(stripped=stripped):
+                    path = write_lock_subset(tmp, keys - {stripped})
+                    self.assertEqual(
+                        firmware_ci.board_device_problems("rymcu_bigsmart", firmware_ci.locked_component_names(path)),
+                        [f"board rymcu_bigsmart lacks board device component {missing}"])
+
+
+class HeadlessIsolatedLockTests(unittest.TestCase):
+    """The headless audit reads the build's own isolated lock, not only BUILD_COMPONENTS: a board
+    device locked there was resolved by the component manager even if no target linked it."""
+
+    CLEAN_KEYS = {"espressif/mqtt", "espressif/cjson", "espressif/button", "espressif/led_strip", "idf"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="headless-iso-lock-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def headless_build(self, board_name, chip, lock_keys):
+        build_dir = self.tmp / board_name
+        build_dir.mkdir()
+        firmware_ci.write_json(build_dir / "project_description.json", {
+            "target": chip, "build_components": list(HeadlessComponentExclusionTests.VALID_COMPONENTS)})
+        (build_dir / "CMakeCache.txt").write_text(
+            "RODAKOS_HOME_HARDWARE_TEST_POPULATION:BOOL=OFF\nRODAKOS_RELEASE_TESTS:BOOL=OFF\n"
+            "RODAK_OTA_FAULT_INJECTION_PHASE:STRING=\n", encoding="utf-8")
+        (build_dir / "partition_table").mkdir()
+        (build_dir / "partition_table/partition-table.bin").write_bytes(partition_table(PARTITIONS_4M))
+        (build_dir / "rodakos.bin").write_bytes(b"\xe9 headless fixture image")
+        if lock_keys is not None:
+            write_lock_subset(build_dir, lock_keys)
+        return build_dir
+
+    def inspect(self, build_dir, board_name, chip):
+        with patch.object(firmware_ci, "run", lambda *args, **kwargs: None):
+            return firmware_ci.inspect_headless_build(build_dir, board_name, chip, self.tmp, self.tmp / "out")
+
+    def targets(self):
+        return [*firmware_ci.HEADLESS_CI_BOARDS, *((name, chip) for name, _, chip in firmware_ci.HEADLESS_CI_PRODUCTS)]
+
+    def test_clean_isolated_lock_passes_every_headless_target(self):
+        for name, chip in self.targets():
+            with self.subTest(target=name):
+                evidence = self.inspect(self.headless_build(name, chip, self.CLEAN_KEYS), name, chip)
+                self.assertEqual(evidence["board"], name)
+
+    def test_each_board_device_in_the_isolated_lock_fails_every_headless_target(self):
+        for name, chip in self.targets():
+            for leaked, spelled in (("esp_io_expander_pca9557", "esp_io_expander_pca9557"),
+                                    ("espressif/esp_lcd_touch_gt911", "espressif/esp_lcd_touch_gt911")):
+                with self.subTest(target=name, leaked=leaked):
+                    build_dir = self.headless_build(f"{name}-{leaked.replace('/', '_')}", chip,
+                                                    self.CLEAN_KEYS | {leaked})
+                    with self.assertRaisesRegex(RuntimeError, rf"Headless board {re.escape(name)} locked board "
+                                                              rf"device components: .*'{re.escape(spelled)}'"):
+                        self.inspect(build_dir, name, chip)
+
+    def test_registry_pca9557_in_the_isolated_lock_fails_every_headless_target(self):
+        for name, chip in self.targets():
+            with self.subTest(target=name):
+                build_dir = self.headless_build(f"{name}-registry-pca", chip, self.CLEAN_KEYS)
+                lock_path = build_dir / "dependencies.lock"
+                lock = yaml.safe_load(lock_path.read_bytes())
+                lock["dependencies"]["espressif/esp_io_expander_pca9557"] = {"source": {"type": "service"},
+                                                                             "version": "0.1.0"}
+                lock_path.write_text(yaml.safe_dump(lock, sort_keys=False), encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, rf"Headless board {re.escape(name)} locked board device "
+                                                          r"components: .*'espressif/esp_io_expander_pca9557'"):
+                    self.inspect(build_dir, name, chip)
+
+    def test_missing_isolated_lock_fails_closed(self):
+        name, chip = firmware_ci.HEADLESS_CI_BOARDS[0]
+        with self.assertRaisesRegex(RuntimeError, f"Headless isolated dependencies.lock missing for {name}"):
+            self.inspect(self.headless_build(name, chip, None), name, chip)
+
+
 FIXTURES = firmware_ci.ROOT / "tests/product_compose/fixtures"
 # Symbol spellings taken from the demangled real ESP-IDF 6.0.2 probe and Env ELFs.
 SAMPLE_SYMBOLS = {
@@ -448,6 +625,19 @@ def app_records(rows):
     return firmware_ci.app_partition_records(partition_table(rows))
 
 
+def stage_b_sources(features, components, config):
+    """The Stage B leaf and rodakos_cloud units a real build of this resolved recipe compiles."""
+    owners = {leaf: owner for _, owner, leaves in firmware_ci.STAGE_B_OWNERS for leaf in leaves}
+    sources = list(firmware_ci.CLOUD_SHARED_UNITS)
+    for leaf, (units, _) in firmware_ci.STAGE_B_LEAF_UNITS.items():
+        if config.get(leaf) == "y" and owners[leaf] in components:
+            sources.extend(units)
+    for selectors, units, _ in firmware_ci.CLOUD_FEATURE_UNITS:
+        if set(selectors) & set(features):
+            sources.extend(units)
+    return sources
+
+
 def trim_facts(target):
     """Facts shaped like collect_trim_facts output for a passing build of `target`."""
     spec = firmware_ci.TRIM_TARGETS[target]
@@ -464,6 +654,7 @@ def trim_facts(target):
              "RODAKOS_RELEASE_TESTS": "OFF"}
     config = dict(spec["config_on"])
     config.update({key: "n" for key in spec["config_off"]})
+    sources.extend(stage_b_sources(features, components, config))
     elf_sha = "e" * 64
     receipt = None
     if spec["jpeg_context"]:
@@ -765,6 +956,20 @@ class TrimAuditTests(unittest.TestCase):
         for fragment in ("forbidden component rodakos_rtc", "CONFIG_SPIRAM", "jpeg_enc_open"):
             self.assertIn(fragment, str(caught.exception))
 
+    def test_board_device_components_fail_every_trimmed_target(self):
+        for target in firmware_ci.TRIM_TARGETS:
+            for leaked, field in (("espressif__esp_lcd_touch_gt911", "components"),
+                                  ("esp_io_expander_pca9557", "lock_names"),
+                                  ("espressif__esp_io_expander_pca9557", "components"),
+                                  ("espressif/esp_io_expander_pca9557", "lock_names")):
+                with self.subTest(target=target, leaked=leaked):
+                    facts = trim_facts(target)
+                    facts[field] = [*facts[field], leaked]
+                    if field == "components":
+                        facts["aliases"][leaked] = f"idf::{leaked}"
+                    device = "espressif__esp_lcd_touch_gt911" if "gt911" in leaked else "esp_io_expander_pca9557"
+                    self.assert_trim_error(target, facts, f"resolved board device component {device}")
+
     def test_cross_recipe_negative_controls_need_content_failures(self):
         facts = {target: trim_facts(target) for target in firmware_ci.TRIM_TARGETS}
         results = firmware_ci.cross_negative_controls(facts)
@@ -773,6 +978,878 @@ class TrimAuditTests(unittest.TestCase):
         with patch.dict(firmware_ci.TRIM_TARGETS, {"copy": firmware_ci.TRIM_TARGETS["ci_mid_ui_apps_probe"]}):
             with self.assertRaisesRegex(RuntimeError, "passed the"):
                 firmware_ci.cross_negative_controls(same)
+
+
+class StageBAuditTests(unittest.TestCase):
+    """Mutations of resolved configuration, compiled sources and ELF definitions, independent of
+    the passing facts: each one must be reported on the target it breaks."""
+
+    def assert_trim_error(self, target, facts, fragment):
+        with self.assertRaises(RuntimeError) as caught:
+            firmware_ci.verify_trim_facts(target, firmware_ci.TRIM_TARGETS[target], facts)
+        self.assertIn(fragment, str(caught.exception))
+
+    def test_owner_table_restates_the_root_cmake_owner_rules(self):
+        root = (firmware_ci.ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        table = root[root.index("set(_rodak_kconfig_owners"):]
+        table = table[: table.index("\n)\n")]
+        rules = {prefix: (owner, tuple(leaves.split("|")) if leaves else ())
+                 for prefix, owner, leaves in re.findall(r'"(CONFIG_[A-Z0-9_]+):([a-z0-9_]+):([^"]*)"', table)}
+        # Every root rule, the Board Manager ADC owner included, and nothing else.
+        self.assertEqual(rules["CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT"],
+                         ("esp_board_manager", ("CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT",)))
+        self.assertEqual(rules, {prefix: (owner, leaves) for prefix, owner, leaves in firmware_ci.STAGE_B_OWNERS})
+        self.assertEqual(len(rules), len(firmware_ci.STAGE_B_OWNERS))
+
+    def test_leaf_units_restate_their_owner_cmake_gates(self):
+        sources = {
+            "rodakos_iot_kit": "rodakos_modules/rodakos_iot_kit/CMakeLists.txt",
+            "rodakos_ui": "rodakos_modules/rodakos_fonts/CMakeLists.txt",
+            "rodakos_apps": "rodakos_modules/rodakos_apps/CMakeLists.txt",
+            "rodakos_cloud": "components/rodakos_cloud/CMakeLists.txt",
+        }
+        owners = {leaf: owner for _, owner, leaves in firmware_ci.STAGE_B_OWNERS for leaf in leaves}
+        for leaf, (units, patterns) in firmware_ci.STAGE_B_LEAF_UNITS.items():
+            with self.subTest(leaf=leaf):
+                self.assertTrue(patterns)
+                cmake = (firmware_ci.ROOT / sources[owners[leaf]]).read_text(encoding="utf-8")
+                self.assertIn(leaf.removeprefix("CONFIG_RODAKOS_").split("_", 1)[1], cmake)
+                for unit in units:
+                    self.assertTrue((firmware_ci.ROOT / unit).is_file(), unit)
+                    self.assertIn(unit.split("/", 2)[2], cmake)
+        cloud = (firmware_ci.ROOT / "components/rodakos_cloud/CMakeLists.txt").read_text(encoding="utf-8")
+        for selectors, units, _ in firmware_ci.CLOUD_FEATURE_UNITS:
+            for unit in units:
+                block = cloud[: cloud.index('"' + unit.rsplit("/", 2)[-2] + "/" + unit.rsplit("/", 1)[-1] + '"')]
+                self.assertIn(f'"{selectors[0]}" IN_LIST _rodak_cloud_features', block.rsplit("if(", 1)[-1], unit)
+        for unit in firmware_ci.CLOUD_SHARED_UNITS:
+            self.assertIn('"' + unit.split("/", 2)[2] + '"', cloud[: cloud.index("# Leaf services whose")])
+
+    def test_owner_missing_disabled_and_orphan_symbols_are_rejected(self):
+        cases = (
+            ("env_display_node", lambda f: f["sdkconfig"].pop("CONFIG_RODAKOS_IOT_DRIVER_SSD1306"),
+             "Stage B owner rodakos_iot_kit is built but ['CONFIG_RODAKOS_IOT_DRIVER_SSD1306']"),
+            ("ci_mid_ui_apps_probe", lambda f: f["sdkconfig"].pop("CONFIG_RODAKOS_APP_WOL"),
+             "Stage B owner rodakos_apps is built but ['CONFIG_RODAKOS_APP_WOL']"),
+            ("ci_rtc_display_probe", lambda f: f["sdkconfig"].pop("CONFIG_RODAKOS_UI_LUNAR_FONT"),
+             "Stage B owner rodakos_ui is built but ['CONFIG_RODAKOS_UI_LUNAR_FONT']"),
+            ("ci_rtc_display_probe", lambda f: f["sdkconfig"].pop("CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING"),
+             "Stage B owner rodakos_cloud is built but ['CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING']"),
+            ("ci_rtc_display_probe", lambda f: f["sdkconfig"].update(CONFIG_RODAKOS_APP_CLOCK="n"),
+             "Stage B symbols ['CONFIG_RODAKOS_APP_CLOCK'] are resolved without their owner rodakos_apps"),
+            ("ci_mid_ui_apps_probe", lambda f: f["sdkconfig"].update(CONFIG_RODAKOS_IOT_DRIVER_AHT20="n"),
+             "are resolved without their owner rodakos_iot_kit"),
+            ("env_display_node", lambda f: f["sdkconfig"].update(CONFIG_RODAKOS_WAKE_CHIME="y"),
+             "are resolved without their owner rodakos_voice"),
+            ("env_display_node", lambda f: f["sdkconfig"].update(CONFIG_RODAKOS_DISPLAY_EXTRA="y"),
+             "resolved ['CONFIG_RODAKOS_DISPLAY_EXTRA'] have no Stage B owner"),
+            ("env_display_node", lambda f: f["sdkconfig"].update(CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT="y"),
+             "Board Manager ADC is on but CONFIG_RODAKOS_BATTERY_ADC is not resolved"),
+            ("env_display_node", lambda f: f["sdkconfig"].update(CONFIG_RODAKOS_BATTERY_ADC="y"),
+             "CONFIG_RODAKOS_BATTERY_ADC is on without CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT"),
+            ("ci_mid_ui_apps_probe", lambda f: f["components"].remove("rodakos_apps"),
+             "Stage B symbols ['CONFIG_RODAKOS_APP_CALENDAR'"),
+        )
+        for target, mutate, fragment in cases:
+            with self.subTest(target=target, fragment=fragment):
+                facts = trim_facts(target)
+                mutate(facts)
+                self.assert_trim_error(target, facts, fragment)
+
+    def test_every_default_y_app_leaf_is_enforced_with_its_unit_and_registration(self):
+        for leaf, app in firmware_ci.APP_LEAF_APPS.items():
+            units, _ = firmware_ci.STAGE_B_LEAF_UNITS[leaf]
+            with self.subTest(leaf=leaf, mutation="leaf off"):
+                facts = trim_facts("ci_mid_ui_apps_probe")
+                facts["sdkconfig"][leaf] = "n"
+                self.assert_trim_error("ci_mid_ui_apps_probe", facts, f"sdkconfig {leaf}='n', expected 'y'")
+            with self.subTest(leaf=leaf, mutation="unit missing"):
+                facts = trim_facts("ci_mid_ui_apps_probe")
+                facts["sources"].remove(units[0])
+                self.assert_trim_error("ci_mid_ui_apps_probe", facts, f"{units[0]} compiled 0 times, expected 1")
+            with self.subTest(leaf=leaf, mutation="registration missing"):
+                facts = trim_facts("ci_mid_ui_apps_probe")
+                del facts["symbols"][f"Register{app}App(PhoneAppRegistry&)"]
+                self.assert_trim_error("ci_mid_ui_apps_probe", facts, "registered base apps")
+
+    def test_mid_registry_is_exactly_eight_and_follows_the_leaves(self):
+        facts = trim_facts("ci_mid_ui_apps_probe")
+        self.assertEqual(len(firmware_ci.TRIM_TARGETS["ci_mid_ui_apps_probe"]["apps"]), 8)
+        facts["symbols"]["RegisterGyroApp(PhoneAppRegistry&)"] = "T"
+        self.assert_trim_error("ci_mid_ui_apps_probe", facts, "registered apps")
+        facts = trim_facts("ci_mid_ui_apps_probe")
+        facts["symbols"]["RegisterHomeApp(PhoneAppRegistry&)"] = "U"
+        self.assert_trim_error("ci_mid_ui_apps_probe", facts, "registered base apps")
+        # The measured mid-min recipe: every base leaf n, only Home and Settings, nothing else.
+        config = dict(trim_facts("ci_mid_ui_apps_probe")["sdkconfig"])
+        config.update({leaf: "n" for leaf in firmware_ci.APP_LEAF_APPS})
+        components = trim_facts("ci_mid_ui_apps_probe")["components"]
+        sources = [s for s in trim_facts("ci_mid_ui_apps_probe")["sources"]
+                   if not any(s in units for leaf, (units, _) in firmware_ci.STAGE_B_LEAF_UNITS.items()
+                              if leaf in firmware_ci.APP_LEAF_APPS)]
+        symbols = {"RegisterHomeApp(PhoneAppRegistry&)": "T", "RegisterSettingsApp(PhoneAppRegistry&)": "T",
+                   "SoftKeyboard::Hide()": "T"}
+        self.assertEqual(firmware_ci.stage_b_problems(("ui", "apps"), components, config, sources, symbols), [])
+        for leftover in ("ClockApp::OnCreate()", "RegisterWolApp(PhoneAppRegistry&)",
+                         "rodakos::WolDeviceStore::Load()", "SystemInfoApp::OnResume()"):
+            with self.subTest(leftover=leftover):
+                problems = firmware_ci.stage_b_problems(("ui", "apps"), components, config, sources,
+                                                        {**symbols, leftover: "T"})
+                self.assertTrue(any("without CONFIG_RODAKOS_APP_" in problem for problem in problems), problems)
+
+    def test_no_app_or_keyboard_definition_without_rodakos_apps(self):
+        for target in ("env_display_node", "ci_rtc_display_probe"):
+            for symbol in ("CalendarApp::OnCreate()", "RegisterClockApp(PhoneAppRegistry&)", "WolApp::OnResume()",
+                           "rodakos::WolDeviceStore::Save()", "SoftKeyboard::Hide()",
+                           "rodakos::InboxService::GetView()", "rodakos::WakeOnLanService::Send() const",
+                           "rodakos::BuildWakeOnLanPacket(std::array<unsigned char, 6u> const&)"):
+                with self.subTest(target=target, symbol=symbol):
+                    facts = trim_facts(target)
+                    facts["symbols"][symbol] = "T"
+                    self.assert_trim_error(target, facts, "ELF defines")
+            for unit in ("rodakos_modules/rodakos_apps/apps/clock/clock_app.cc",
+                         "rodakos_modules/rodakos_ui/phone_ui/soft_keyboard.cc",
+                         "components/rodakos_cloud/phone_os/inbox_service.cc"):
+                with self.subTest(target=target, unit=unit):
+                    facts = trim_facts(target)
+                    facts["sources"].append(unit)
+                    self.assert_trim_error(target, facts, f"{unit} compiled 1 times, expected 0")
+            with self.subTest(target=target, header="soft_keyboard.h"):
+                facts = trim_facts(target)
+                facts["header_deps"].append("/w/rodakos_modules/rodakos_ui/phone_ui/soft_keyboard.h")
+                self.assert_trim_error(target, facts, "disabled headers in compiled dependencies")
+
+    def test_mid_keeps_the_soft_keyboard_unit(self):
+        facts = trim_facts("ci_mid_ui_apps_probe")
+        facts["sources"].remove("rodakos_modules/rodakos_ui/phone_ui/soft_keyboard.cc")
+        self.assert_trim_error("ci_mid_ui_apps_probe", facts, "soft_keyboard.cc compiled 0 times, expected 1")
+
+    def test_env_defaults_drop_ssd1306_relay_and_the_lunar_and_logo_fonts(self):
+        for leaf in ("CONFIG_RODAKOS_IOT_DRIVER_SSD1306", "CONFIG_RODAKOS_IOT_DRIVER_RELAY",
+                     "CONFIG_RODAKOS_UI_LUNAR_FONT", "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT"):
+            with self.subTest(leaf=leaf, mutation="config"):
+                facts = trim_facts("env_display_node")
+                facts["sdkconfig"][leaf] = "y"
+                self.assert_trim_error("env_display_node", facts, f"sdkconfig {leaf}='y' must be off")
+            units, patterns = firmware_ci.STAGE_B_LEAF_UNITS[leaf]
+            with self.subTest(leaf=leaf, mutation="unit"):
+                facts = trim_facts("env_display_node")
+                facts["sources"].append(units[-1])
+                self.assert_trim_error("env_display_node", facts, f"{units[-1]} compiled 1 times, expected 0")
+        for symbol in ("rodakos::GpioRelayDriver::Apply(bool)", "rodakos::Ssd1306I2cOled::Flush()",
+                       "rodakos::Ssd1306OledCanvas::Clear()", "rodakos::Ssd1306DisplaySession::Open()",
+                       "font_puhui_lunar_12_4", "font_edix_36_4", "font_puhui_16_4"):
+            with self.subTest(symbol=symbol):
+                facts = trim_facts("env_display_node")
+                facts["symbols"][symbol] = "D"
+                self.assert_trim_error("env_display_node", facts, "ELF defines")
+        facts = trim_facts("env_display_node")
+        facts["symbols"]["font_dsc"] = "d"
+        firmware_ci.verify_trim_facts("env_display_node", firmware_ci.TRIM_TARGETS["env_display_node"], facts)
+
+    def test_mid_shares_the_env_font_defaults_and_rtc_keeps_its_own(self):
+        mid, rtc = firmware_ci.TRIM_TARGETS["ci_mid_ui_apps_probe"], firmware_ci.TRIM_TARGETS["ci_rtc_display_probe"]
+        self.assertEqual(mid["user_defaults"], firmware_ci.TRIM_TARGETS["env_display_node"]["user_defaults"])
+        env = (firmware_ci.ROOT / firmware_ci.ENV_USER_DEFAULTS).read_text(encoding="utf-8").splitlines()
+        rtc_text = (firmware_ci.ROOT / rtc["user_defaults"]).read_text(encoding="utf-8").splitlines()
+        for font in firmware_ci.ENV_OFF_FONTS:
+            self.assertIn(f"{font}=n", env)
+            self.assertIn(font, mid["config_off"])
+            self.assertFalse(any(line.startswith(font) for line in rtc_text), font)
+            self.assertEqual(rtc["config_on"][font], "y")
+            with self.subTest(font=font, target="mid"):
+                facts = trim_facts("ci_mid_ui_apps_probe")
+                facts["sdkconfig"][font] = "y"
+                self.assert_trim_error("ci_mid_ui_apps_probe", facts, "must be off")
+            with self.subTest(font=font, target="rtc"):
+                facts = trim_facts("ci_rtc_display_probe")
+                facts["sdkconfig"][font] = "n"
+                self.assert_trim_error("ci_rtc_display_probe", facts, f"sdkconfig {font}='n', expected 'y'")
+            unit = firmware_ci.STAGE_B_LEAF_UNITS[font][0][0]
+            with self.subTest(font=font, target="rtc unit"):
+                facts = trim_facts("ci_rtc_display_probe")
+                facts["sources"].remove(unit)
+                self.assert_trim_error("ci_rtc_display_probe", facts, f"{unit} compiled 0 times, expected 1")
+
+    def test_cross_feature_cloud_leaves_and_shared_units(self):
+        cases = (
+            ("env_display_node", "components/rodakos_cloud/phone_os/inbox_model.cc", "append", "expected 0"),
+            ("env_display_node", "components/rodakos_cloud/phone_os/mqtt_stream_peer_commands.cc", "append",
+             "expected 0"),
+            ("ci_mid_ui_apps_probe", "components/rodakos_cloud/phone_os/wake_on_lan_packet.cc", "remove",
+             "expected 1"),
+            ("ci_mid_ui_apps_probe", "components/rodakos_cloud/phone_os/voice_assistant_transport.cc", "append",
+             "expected 0"),
+            ("ci_rtc_display_probe", "components/rodakos_cloud/phone_os/mqtt_stream_peer_commands.cc", "remove",
+             "expected 1"),
+            ("ci_rtc_display_probe", "components/rodakos_cloud/phone_os/realtime_voice_only.cc", "append",
+             "expected 0"),
+            ("env_display_node", "components/rodakos_cloud/phone_os/realtime_voice_contract.cc", "remove",
+             "expected 1"),
+            ("ci_mid_ui_apps_probe", "components/rodakos_cloud/phone_os/serial_provisioning_service.cc", "remove",
+             "expected 1"),
+            ("ci_rtc_display_probe", "components/rodakos_cloud/phone_os/mqtt_stream_handler.cc", "append",
+             "compiled 2 times, expected 1"),
+        )
+        for target, unit, action, fragment in cases:
+            with self.subTest(target=target, unit=unit, action=action):
+                facts = trim_facts(target)
+                getattr(facts["sources"], action)(unit)
+                self.assert_trim_error(target, facts, fragment)
+        facts = trim_facts("ci_mid_ui_apps_probe")
+        facts["sources"][facts["sources"].index("components/rodakos_cloud/phone_os/inbox_service.cc")] = \
+            "alias/phone_os/inbox_service.cc"
+        self.assert_trim_error("ci_mid_ui_apps_probe", facts, "compiled from alias/phone_os/inbox_service.cc")
+        for target, symbol in (
+                ("env_display_node", "rodakos::BuildRealtimeVoiceWakeMessage(std::string const&)"),
+                ("ci_mid_ui_apps_probe", "rodakos::NoopVoiceAssistantTransport::Start()"),
+                ("ci_mid_ui_apps_probe", "rodakos::VoiceTransportFailureArbiter::Reset(unsigned long)"),
+                ("env_display_node", "rodakos::MqttStreamHandler::SetCameraPeer(rodakos::MqttCameraStreamPeerBinding)"),
+                ("ci_mid_ui_apps_probe", "rodakos::MqttStreamHandler::ExecutePeerCommand(x)"),
+                ("ci_rtc_display_probe", "rodakos::InboxModel::CountUnread() const")):
+            with self.subTest(target=target, symbol=symbol):
+                facts = trim_facts(target)
+                facts["symbols"][symbol] = "T"
+                self.assert_trim_error(target, facts, "ELF defines")
+        # Shared contract and handler definitions stay legal everywhere.
+        facts = trim_facts("env_display_node")
+        facts["symbols"].update({"rodakos::kRealtimeVoiceEventInputStart": "R",
+                                 "rodakos::MqttStreamHandler::Handle(x)": "T"})
+        firmware_ci.verify_trim_facts("env_display_node", firmware_ci.TRIM_TARGETS["env_display_node"], facts)
+
+    def test_voice_builders_are_rejected_with_or_without_demangled_abi_tags(self):
+        # nm -C on the real BigSmart ELF prints the std::string-returning builders with an ABI tag.
+        real = ("rodakos::BuildRealtimeVoiceSessionOpenMessage[abi:cxx11](rodakos::RealtimeVoiceDescriptor const&, "
+                "bool, unsigned long, unsigned long, bool)")
+        builders = ("SessionOpen", "Input", "Wake", "PlaybackAbort", "Vad", "Mcp")
+        variants = [real, *(f"rodakos::BuildRealtimeVoice{name}Message{tags}(std::string const&)"
+                            for name in builders for tags in ("", "[abi:cxx11]", "[abi:cxx11][abi:v2]"))]
+        lookalikes = {
+            "rodakos::BuildRealtimeVoiceSessionOpenMessageForTest[abi:cxx11](bool)": "T",
+            "rodakos::BuildRealtimeVoiceSessionOpenMessages[abi:cxx11](bool)": "T",
+            "rodakos::BuildRealtimeVoiceStatusMessage[abi:cxx11](bool)": "T",
+            "rodakos::BuildRealtimeVoiceWakeMessage[abi:cxx11]": "D",
+            "rodakos::BuildRealtimeVoiceWakeMessage[cxx11](std::string const&)": "T",
+            "rodakos::test::BuildRealtimeVoiceWakeMessage[abi:cxx11](std::string const&)": "T",
+            "other::rodakos::BuildRealtimeVoiceMcpMessage[abi:cxx11](std::string const&)": "T",
+            "rodakos::ParseRealtimeVoiceDescriptor(cJSON const*, rodakos::RealtimeVoiceDescriptor&)": "T",
+            "rodakos::IsRealtimeVoiceVadStrategy(std::__cxx11::basic_string<char> const&)": "T",
+            "rodakos::kRealtimeVoiceEventInputStart": "R",
+        }
+        for target in ("env_display_node", "ci_mid_ui_apps_probe", "ci_rtc_display_probe"):
+            self.assertNotIn("voice", firmware_ci.TRIM_TARGETS[target]["features"])
+            for symbol in variants:
+                with self.subTest(target=target, symbol=symbol):
+                    facts = trim_facts(target)
+                    facts["symbols"][symbol] = "T"
+                    self.assert_trim_error(target, facts, "ELF defines")
+            with self.subTest(target=target, lookalikes=True):
+                facts = trim_facts(target)
+                facts["symbols"].update(lookalikes)
+                firmware_ci.verify_trim_facts(target, firmware_ci.TRIM_TARGETS[target], facts)
+
+    def test_default_lan_and_serial_channels_are_required_with_their_units(self):
+        for target in firmware_ci.TRIM_TARGETS:
+            for leaf in ("CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING", "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING"):
+                units, _ = firmware_ci.STAGE_B_LEAF_UNITS[leaf]
+                with self.subTest(target=target, leaf=leaf, mutation="off"):
+                    facts = trim_facts(target)
+                    facts["sdkconfig"][leaf] = "n"
+                    self.assert_trim_error(target, facts, f"sdkconfig {leaf}='n', expected 'y'")
+                with self.subTest(target=target, leaf=leaf, mutation="unit"):
+                    facts = trim_facts(target)
+                    facts["sources"].remove(units[0])
+                    self.assert_trim_error(target, facts, f"{units[0]} compiled 0 times, expected 1")
+        # A recipe that trims a channel on purpose: its units and definitions must be gone with it.
+        facts = trim_facts("env_display_node")
+        components = facts["components"]
+        config = {**facts["sdkconfig"], "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING": "n"}
+        sources = [s for s in facts["sources"] if not s.endswith("serial_console_transport.cc")]
+        self.assertEqual(firmware_ci.stage_b_problems(("iot_kit", "ui"), components, config, sources, {}), [])
+        problems = firmware_ci.stage_b_problems(("iot_kit", "ui"), components, config, sources,
+                                                {"rodakos::SerialConsoleTransport::Install(unsigned int)": "T"})
+        self.assertTrue(any("without CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING" in p for p in problems), problems)
+        problems = firmware_ci.stage_b_problems(("iot_kit", "ui"), components, config, facts["sources"], {})
+        self.assertTrue(any("serial_console_transport.cc compiled 1 times, expected 0" in p for p in problems))
+
+    def test_wake_leaves_and_symbols_only_where_voice_is_owned(self):
+        components = [*firmware_ci.TRIM_CORE_COMPONENTS, "rodakos_voice", "rodakos_audio"]
+        config = {**firmware_ci.DEFAULT_CLOUD_CHANNELS, firmware_ci.BOARD_ADC: "n",
+                  **{leaf: "y" for leaf in ("CONFIG_RODAKOS_WAKE_AEC", "CONFIG_RODAKOS_WAKE_AGC",
+                                            "CONFIG_RODAKOS_WAKE_CHIME")}}
+        sources = [*firmware_ci.CLOUD_SHARED_UNITS, *firmware_ci.STAGE_B_LEAF_UNITS[
+            "CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING"][0], *firmware_ci.STAGE_B_LEAF_UNITS[
+            "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING"][0], *firmware_ci.CLOUD_FEATURE_UNITS[1][1]]
+        symbols = {"rodakos::VoiceWakeService::Start()": "T"}
+        self.assertEqual(firmware_ci.stage_b_problems(("audio", "voice"), components, config, sources, symbols), [])
+        missing = dict(config)
+        del missing["CONFIG_RODAKOS_WAKE_AGC"]
+        self.assertTrue(any("rodakos_voice is built but ['CONFIG_RODAKOS_WAKE_AGC']" in p for p in
+                            firmware_ci.stage_b_problems(("audio", "voice"), components, missing, sources, symbols)))
+        for target in firmware_ci.TRIM_TARGETS:
+            with self.subTest(target=target):
+                facts = trim_facts(target)
+                facts["symbols"]["rodakos::VoiceWakeService::Start()"] = "T"
+                self.assert_trim_error(target, facts, "VoiceWakeService")
+
+    def test_linker_collected_enabled_leaves_are_not_rejected(self):
+        # A leaf that is on requires its unit, never a definition: --gc-sections may drop it.
+        for target in firmware_ci.TRIM_TARGETS:
+            with self.subTest(target=target):
+                facts = trim_facts(target)
+                facts["symbols"] = {name: kind for name, kind in facts["symbols"].items()
+                                    if not re.match(r"^(rodakos::(LanOnboardingService|SerialConsoleTransport|"
+                                                    r"InboxService|WakeOnLanService)::|font_)", name)}
+                firmware_ci.verify_trim_facts(target, firmware_ci.TRIM_TARGETS[target], facts)
+
+    def test_bigsmart_default_keeps_every_stage_b_leaf_and_sixteen_apps(self):
+        components = [*firmware_ci.TRIM_CORE_COMPONENTS, "rodakos_ui", "rodakos_fonts", "rodakos_apps",
+                      "rodakos_voice", "rodakos_audio"]
+        config = dict(firmware_ci.BIGSMART_STAGE_B, CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT="y")
+        sources = [*firmware_ci.CLOUD_SHARED_UNITS,
+                   *(unit for _, units, _ in firmware_ci.CLOUD_FEATURE_UNITS for unit in units),
+                   *(unit for _, units, _ in firmware_ci.GATED_TRANSLATION_UNITS for unit in units),
+                   *(unit for leaf, (units, _) in firmware_ci.STAGE_B_LEAF_UNITS.items()
+                     if not leaf.startswith("CONFIG_RODAKOS_IOT_") for unit in units)]
+        symbols = {f"Register{app}App(PhoneAppRegistry&)": "T" for app in firmware_ci.BIGSMART_DEFAULT_APPS}
+        symbols.update({"rodakos::VoiceWakeService::Start()": "T", "font_puhui_16_4": "D",
+                        "font_puhui_lunar_12_4": "D", "font_edix_36_4": "D", "SoftKeyboard::Hide()": "T"})
+        result = firmware_ci.verify_bigsmart_stage_b(components, config, sources, symbols)
+        self.assertEqual(len(result["registeredApps"]), 16)
+        mutations = {
+            "CONFIG_RODAKOS_APP_SYSTEM_INFO='n'": lambda c, s, y: c.update(CONFIG_RODAKOS_APP_SYSTEM_INFO="n"),
+            "CONFIG_RODAKOS_UI_CJK_FONT='n'": lambda c, s, y: c.update(CONFIG_RODAKOS_UI_CJK_FONT="n"),
+            "CONFIG_RODAKOS_WAKE_CHIME=None": lambda c, s, y: c.pop("CONFIG_RODAKOS_WAKE_CHIME"),
+            "CONFIG_RODAKOS_BATTERY_ADC=None": lambda c, s, y: c.pop("CONFIG_RODAKOS_BATTERY_ADC"),
+            "are not the 16 default apps": lambda c, s, y: y.pop("RegisterThemesApp(PhoneAppRegistry&)"),
+            "ELF lacks a definition matching ^font_edix_36_4$": lambda c, s, y: y.pop("font_edix_36_4"),
+            "VoiceWakeService::Start": lambda c, s, y: y.pop("rodakos::VoiceWakeService::Start()"),
+            "soft_keyboard.cc compiled 0 times": lambda c, s, y: s.remove(
+                "rodakos_modules/rodakos_ui/phone_ui/soft_keyboard.cc"),
+            "mqtt_stream_peer_commands.cc compiled 0 times": lambda c, s, y: s.remove(
+                "components/rodakos_cloud/phone_os/mqtt_stream_peer_commands.cc"),
+            "relay_gpio_driver.cc compiled 1 times, expected 0": lambda c, s, y: s.append(
+                "rodakos_modules/rodakos_iot_kit/iot_kit/relay_gpio_driver.cc"),
+        }
+        for fragment, mutate in mutations.items():
+            with self.subTest(fragment=fragment):
+                c, s, y = dict(config), list(sources), dict(symbols)
+                mutate(c, s, y)
+                with self.assertRaises(RuntimeError) as caught:
+                    firmware_ci.verify_bigsmart_stage_b(components, c, s, y)
+                self.assertIn(fragment, str(caught.exception))
+        # BigSmart's own Stage B text agrees with its resolved root sdkconfig on every audited leaf.
+        root = firmware_ci.parse_sdkconfig((firmware_ci.ROOT / "sdkconfig").read_text(encoding="utf-8"))
+        for leaf in ("CONFIG_RODAKOS_WAKE_AEC", "CONFIG_RODAKOS_WAKE_AGC", "CONFIG_RODAKOS_WAKE_CHIME",
+                     firmware_ci.BOARD_ADC):
+            self.assertEqual(root.get(leaf), "y", leaf)
+
+    # Spellings of every kind of definition a C++ class leaves, as `nm -C --defined-only` prints them
+    # for the real BigSmart ELF, including the mangled local clones it cannot demangle.
+    @staticmethod
+    def class_definitions(app):
+        name = app + "App"
+        return (f"{name}::OnCreate(PhoneAppContext&)", f"{name}::OnResume()", f"{name}::~{name}()",
+                f"vtable for {name}", f"typeinfo for {name}", f"typeinfo name for {name}",
+                f"non-virtual thunk to {name}::OnPause()", f"{name}::CreateUi()::{{lambda(_lv_event_t*)#1}}::_FUN("
+                "_lv_event_t*)", f"_ZN{len(name)}{name}8ShowViewEv$part$0", f"_ZTV{len(name)}{name}",
+                f"_GLOBAL__sub_I__ZN{len(name)}{name}C2Ev", f"Register{name}(PhoneAppRegistry&)")
+
+    def test_no_built_in_app_class_definition_without_rodakos_apps(self):
+        # Each definition alone, on both no-app targets, for all sixteen classes: Home and Settings
+        # and the optional apps alike.
+        apps_patterns = firmware_ci.FORBIDDEN_FEATURE_SYMBOLS["apps"]
+        for target in ("env_display_node", "ci_rtc_display_probe"):
+            for app in firmware_ci.BIGSMART_DEFAULT_APPS:
+                for symbol in self.class_definitions(app):
+                    with self.subTest(target=target, symbol=symbol):
+                        facts = trim_facts(target)
+                        facts["symbols"][symbol] = "T"
+                        self.assert_trim_error(target, facts, f"ELF defines built-in {app}App")
+        # The reviewed leaks pass every pre-existing apps check and fail only on the class rule.
+        for symbol in ("HomeApp::OnCreate(PhoneAppContext&)", "SettingsApp::OnResume()", "vtable for CalendarApp"):
+            self.assertFalse(any(re.search(pattern, symbol) for pattern in apps_patterns), symbol)
+            self.assertIsNone(firmware_ci.APP_REGISTRATION.match(symbol))
+
+    def test_app_class_rules_stop_at_the_class_name(self):
+        lookalikes = ("rodakos::HomeAppIdMigration::Apply()", "rodakos::ApplyHomeAppIdMigrations(int)",
+                      "rodakos::HomeLayoutStore::Load()", "MyHomeApp::Run()", "HomeApplet::Run()",
+                      "rodakos::HomeApp::Run()", "SettingsAppearance::Get()", "vtable for SmartAppliance",
+                      "typeinfo for rodakos::CalendarApp", "_ZN8HomeApps3RunEv", "_ZN7rodakos7HomeApp3RunEv",
+                      "_ZN12CalendarAppX3RunEv", "settings_app_flag", "RegisterHomeApps()")
+        for target in ("env_display_node", "ci_rtc_display_probe"):
+            facts = trim_facts(target)
+            facts["symbols"].update({symbol: "T" for symbol in lookalikes})
+            firmware_ci.verify_trim_facts(target, firmware_ci.TRIM_TARGETS[target], facts)
+
+    def test_mid_rejects_unregistered_and_trimmed_app_classes_but_not_linker_gc(self):
+        target = "ci_mid_ui_apps_probe"
+        # Retained classes may keep every definition, or lose all but their registration to --gc-sections.
+        facts = trim_facts(target)
+        for app in firmware_ci.RETAINED_MID_APPS:
+            facts["symbols"].update({symbol: "T" for symbol in self.class_definitions(app)})
+        firmware_ci.verify_trim_facts(target, firmware_ci.TRIM_TARGETS[target], facts)
+        for app in sorted(set(firmware_ci.BIGSMART_DEFAULT_APPS) - set(firmware_ci.RETAINED_MID_APPS)):
+            for symbol in (f"vtable for {app}App", f"{app}App::OnCreate(PhoneAppContext&)"):
+                with self.subTest(app=app, symbol=symbol):
+                    facts = trim_facts(target)
+                    facts["symbols"][symbol] = "T"
+                    self.assert_trim_error(target, facts, f"ELF defines built-in {app}App")
+        # A trimmed base-app leaf leaves no vtable, typeinfo, thunk or mangled clone of its class.
+        config = dict(trim_facts(target)["sdkconfig"])
+        config.update({leaf: "n" for leaf in firmware_ci.APP_LEAF_APPS})
+        components = trim_facts(target)["components"]
+        sources = [s for s in trim_facts(target)["sources"]
+                   if not any(s in units for leaf, (units, _) in firmware_ci.STAGE_B_LEAF_UNITS.items()
+                              if leaf in firmware_ci.APP_LEAF_APPS)]
+        kept = {"RegisterHomeApp(PhoneAppRegistry&)": "T", "RegisterSettingsApp(PhoneAppRegistry&)": "T",
+                "vtable for HomeApp": "D", "vtable for SettingsApp": "D", "typeinfo for SettingsApp": "R"}
+        self.assertEqual(firmware_ci.stage_b_problems(("ui", "apps"), components, config, sources, kept), [])
+        for leaf, app in firmware_ci.APP_LEAF_APPS.items():
+            for symbol in self.class_definitions(app)[3:11]:
+                with self.subTest(leaf=leaf, symbol=symbol):
+                    problems = firmware_ci.stage_b_problems(("ui", "apps"), components, config, sources,
+                                                            {**kept, symbol: "D"})
+                    self.assertTrue(any(f"without {leaf}" in problem for problem in problems), problems)
+
+    def test_board_manager_adc_is_owned_and_resolved_explicitly(self):
+        adc, battery = firmware_ci.BOARD_ADC, firmware_ci.BATTERY_ADC
+        for target in firmware_ci.TRIM_TARGETS:
+            with self.subTest(target=target, mutation="missing"):
+                facts = trim_facts(target)
+                del facts["sdkconfig"][adc]
+                self.assert_trim_error(target, facts, f"Stage B owner esp_board_manager is built but ['{adc}']")
+                # The owner rule alone catches it, independent of the recipe's pinned value.
+                problems = firmware_ci.stage_b_problems(firmware_ci.TRIM_TARGETS[target]["features"],
+                                                        facts["components"], facts["sdkconfig"], facts["sources"],
+                                                        facts["symbols"])
+                self.assertTrue(any("esp_board_manager is built" in problem for problem in problems), problems)
+            for value in ("", "m", '"y"', "1"):
+                with self.subTest(target=target, mutation=f"ADC {value!r}"):
+                    facts = trim_facts(target)
+                    facts["sdkconfig"][adc] = value
+                    self.assert_trim_error(target, facts, "are not resolved as y or n")
+            for value in ("n", "y"):
+                with self.subTest(target=target, mutation=f"battery {value} without ADC"):
+                    facts = trim_facts(target)
+                    facts["sdkconfig"][battery] = value
+                    self.assert_trim_error(target, facts, "CONFIG_RODAKOS_BATTERY_ADC")
+            with self.subTest(target=target, mutation="ADC without its owner"):
+                facts = trim_facts(target)
+                facts["components"].remove("esp_board_manager")
+                self.assert_trim_error(target, facts, "are resolved without their owner esp_board_manager")
+        # The real Kconfig text: "# ... is not set" is an explicit n; deleting the line is not.
+        facts = trim_facts("env_display_node")
+        lines = [f"{key}={value}" for key, value in facts["sdkconfig"].items() if value != "n"]
+        lines += [f"# {key} is not set" for key, value in facts["sdkconfig"].items() if value == "n"]
+        facts["sdkconfig"] = firmware_ci.parse_sdkconfig("\n".join(lines))
+        self.assertEqual(facts["sdkconfig"][adc], "n")
+        firmware_ci.verify_trim_facts("env_display_node", firmware_ci.TRIM_TARGETS["env_display_node"], facts)
+        facts["sdkconfig"] = firmware_ci.parse_sdkconfig("\n".join(line for line in lines if adc not in line))
+        self.assert_trim_error("env_display_node", facts, "esp_board_manager is built")
+        # With ADC y the battery leaf is visible: y and n both pair, absent does not.
+        base = trim_facts("env_display_node")
+        for value, ok in (("y", True), ("n", True), (None, False), ("", False)):
+            with self.subTest(pairing=value):
+                config = {**base["sdkconfig"], adc: "y"}
+                if value is not None:
+                    config[battery] = value
+                problems = firmware_ci.stage_b_problems(("iot_kit", "ui"), base["components"], config,
+                                                        base["sources"], base["symbols"])
+                self.assertEqual(problems == [], ok, problems)
+
+    def test_bigsmart_requires_board_manager_adc_and_battery_on(self):
+        components = [*firmware_ci.TRIM_CORE_COMPONENTS, "rodakos_ui", "rodakos_fonts", "rodakos_apps",
+                      "rodakos_voice", "rodakos_audio"]
+        sources = [*firmware_ci.CLOUD_SHARED_UNITS,
+                   *(unit for _, units, _ in firmware_ci.CLOUD_FEATURE_UNITS for unit in units),
+                   *(unit for _, units, _ in firmware_ci.GATED_TRANSLATION_UNITS for unit in units),
+                   *(unit for leaf, (units, _) in firmware_ci.STAGE_B_LEAF_UNITS.items()
+                     if not leaf.startswith("CONFIG_RODAKOS_IOT_") for unit in units)]
+        symbols = {f"Register{app}App(PhoneAppRegistry&)": "T" for app in firmware_ci.BIGSMART_DEFAULT_APPS}
+        symbols.update({"rodakos::VoiceWakeService::Start()": "T", "font_puhui_16_4": "D",
+                        "font_puhui_lunar_12_4": "D", "font_edix_36_4": "D", "SoftKeyboard::Hide()": "T"})
+        config = dict(firmware_ci.BIGSMART_STAGE_B)
+        self.assertEqual((config[firmware_ci.BOARD_ADC], config[firmware_ci.BATTERY_ADC]), ("y", "y"))
+        firmware_ci.verify_bigsmart_stage_b(components, config, sources, symbols)
+        for mutate, fragment in ((lambda c: c.pop(firmware_ci.BOARD_ADC), "esp_board_manager is built"),
+                                 (lambda c: c.update({firmware_ci.BOARD_ADC: "n"}), "ADC_SUPPORT='n', expected 'y'"),
+                                 (lambda c: c.update({firmware_ci.BATTERY_ADC: "n"}), "BATTERY_ADC='n', expected")):
+            with self.subTest(fragment=fragment):
+                c = dict(config)
+                mutate(c)
+                with self.assertRaises(RuntimeError) as caught:
+                    firmware_ci.verify_bigsmart_stage_b(components, c, sources, symbols)
+                self.assertIn(fragment, str(caught.exception))
+
+
+def _post_project_gate():
+    gate_dir = firmware_ci.ROOT / "tests/mqtt_cloud_integration"
+    if str(gate_dir) not in sys.path:
+        sys.path.insert(0, str(gate_dir))
+    import test_post_project_gate as gate  # noqa: PLC0415
+    return gate
+
+
+# The eleven CI table cases, pinned here rather than read back from firmware_ci.
+CI_STAGE_A_CASE_NAMES = (
+    "voice_without_audio", "camera_without_audio_or_jpeg", "camera_without_jpeg", "usb_msc_without_storage",
+    "usb_msc_without_otg_c3", "usb_msc_without_otg_esp32", "audio_without_psram_c3", "jpeg_alloc_not_esp32s3",
+    "environment_target_mismatch", "priority_prerequisite_before_chip", "priority_chip_before_environment_target")
+IDF_PY_BUILD = "C:\\w\\rodakos\\build\\stage-a-negative\\case\\build"
+
+
+def idf_py_failure(body, *, location="CMakeLists.txt:274 (message)", call_stack=(), width=76, crlf=False,
+                   before=(), errors_after=()):
+    """`idf.py reconfigure` output for a configure error, laid out as the real logs show it: CMake's
+    wrapped two-space body and optional call stack, two blank lines, then the IDF and Board Manager
+    lines (which repeat absolute paths) and CMake's closing status."""
+    def block(text, where, stack):
+        lines = [f"CMake Error at {where}:"]
+        lines += textwrap.wrap(text, width=width, initial_indent="  ", subsequent_indent="  ",
+                               break_long_words=False, break_on_hyphens=False)
+        if stack:
+            lines += ["Call Stack (most recent call first):", *(f"  {frame}" for frame in stack)]
+        return lines + ["", ""]
+    lines = [*before, *block(body, location, call_stack)]
+    for text, where in errors_after:
+        lines += block(text, where, ())
+    lines += ["[Board Manager] Running global callback for tasks: reconfigure", "Executing action: reconfigure",
+              f"Running cmake in directory {IDF_PY_BUILD}",
+              f'Executing "cmake -G Ninja -B {IDF_PY_BUILD} -DPYTHON_DEPS_CHECKED=1 -DESP_PLATFORM=1 '
+              f'-DRODAKOS_PRODUCT_JSON=C:/w/rodakos/build/stage-a-negative/case/product.json -DCCACHE_ENABLE=False '
+              f'C:\\w\\rodakos"...', "-- Configuring incomplete, errors occurred!",
+              f"cmake failed with exit code 1, output of the command is in the {IDF_PY_BUILD}\\log\\"
+              f"idf_py_stderr_output_1 and {IDF_PY_BUILD}\\log\\idf_py_stdout_output_1"]
+    return ("\r\n" if crlf else "\n").join(lines) + "\n"
+
+
+class StageANegativeTableTests(unittest.TestCase):
+    """The CI's own Stage A dependency, chip and target table, checked against the D2 fixture it
+    must not change and against the unmodified root CMakeLists.txt."""
+
+    def test_table_is_independent_of_the_d2_fixture(self):
+        fixture = {case["name"]: case for case in json.loads(
+            (FIXTURES / "invalid_recipes.json").read_text(encoding="utf-8"))}
+        for name in ("voice_without_audio", "camera_without_audio_or_jpeg", "camera_without_jpeg",
+                     "usb_msc_without_storage"):
+            self.assertNotIn("root_gate", fixture[name])
+            ci = next(case for case in firmware_ci.STAGE_A_CI_NEGATIVE_CASES if case["name"] == name)
+            self.assertEqual(ci["features"], fixture[name]["features"])
+        recipes = firmware_ci.stage_a_negative_recipes()
+        self.assertEqual([r["name"] for r in recipes[:6]], list(firmware_ci.PRE_PROJECT_NEGATIVE_CASES))
+        self.assertEqual(len(recipes), 6 + len(firmware_ci.STAGE_A_CI_NEGATIVE_CASES))
+        self.assertEqual(len({r["name"] for r in recipes}), len(recipes))
+
+    def test_boards_chips_and_features_are_real(self):
+        boards = {json.loads(path.read_text(encoding="utf-8"))["board"]: json.loads(path.read_text(
+            encoding="utf-8"))["chip"] for path in (firmware_ci.ROOT / firmware_ci.BOARD_COMPONENT).glob(
+            "boards/*/*/board.json")}
+        self.assertEqual(firmware_ci.CHIP_BOARDS, boards)
+        for case in firmware_ci.STAGE_A_CI_NEGATIVE_CASES:
+            with self.subTest(case=case["name"]):
+                self.assertIn(case["board"], boards)
+                self.assertTrue(set(case["features"]) <= set(firmware_ci.STAGE_A_FEATURES))
+                if "idf_target" in case:
+                    self.assertNotEqual(case["idf_target"], boards[case["board"]])
+
+    def run_root(self, harness, gate, board, features, idf_target):
+        manifest = harness.products / f"{board}-{'-'.join(features) or 'none'}-{harness.count}.json"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps({"product": "ci_invalid_recipe", "board": board, "features": features,
+                                        "sources": ["main/app_main.cc"]}), encoding="utf-8")
+        components = gate.components_for([f for f in features if f in firmware_ci.STAGE_A_FEATURES])
+        with patch.dict(os.environ, {"IDF_TARGET": idf_target}):
+            return harness.run(product=manifest, components=components,
+                               config=gate.resolved_config(components, adc=False))
+
+    def test_real_root_cmake_rejects_each_recipe_with_its_own_first_diagnostic(self):
+        if shutil.which("cmake") is None:
+            self.skipTest("cmake is required to run the root Stage A gate")
+        gate = _post_project_gate()
+        with tempfile.TemporaryDirectory(prefix="rodak-ci-stage-a-") as tmp:
+            harness = gate.Harness(Path(tmp) / "root", firmware_ci.ROOT / "CMakeLists.txt")
+            for case in firmware_ci.stage_a_negative_recipes():
+                with self.subTest(case=case["name"]):
+                    target = case.get("idf_target", firmware_ci.CHIP_BOARDS[case["board"]])
+                    code, output = self.run_root(harness, gate, case["board"], case["features"], target)
+                    self.assertNotEqual(code, 0, output)
+                    self.assertNotIn(gate.PASS_MARKER, output)
+                    self.assertIn(" ".join(case["root_gate"].split()), gate.flat(output))
+                    self.assertEqual(gate.flat(output).count("CMake Error"), 1, output)
+                    # The CI runner's own verdict on the real output: the one root message() body,
+                    # equal to the expected text for the eleven CI cases.
+                    self.assertIsNone(firmware_ci.root_gate_problem(code, output, case["root_gate"],
+                                                                    exact=case["exact"]), output)
+                    errors = firmware_ci.cmake_errors(output)
+                    self.assertEqual(errors[0][:2], ("CMakeLists.txt", "message"), output)
+                    if case["name"] in CI_STAGE_A_CASE_NAMES:
+                        self.assertTrue(case["exact"])
+                        self.assertEqual(errors[0][2], " ".join(case["root_gate"].split()), output)
+                        # The real body under another recipe's expected text fails exactly.
+                        other = next(c for c in firmware_ci.STAGE_A_CI_NEGATIVE_CASES
+                                     if " ".join(c["root_gate"].split()) != errors[0][2])
+                        self.assertIsNotNone(firmware_ci.root_gate_problem(code, output, other["root_gate"],
+                                                                           exact=True))
+
+    def test_repaired_recipes_pass_the_same_root_gate(self):
+        """Each violation, repaired alone, configures: the table's failures come from its rules."""
+        if shutil.which("cmake") is None:
+            self.skipTest("cmake is required to run the root Stage A gate")
+        gate = _post_project_gate()
+        repaired = (
+            (firmware_ci.PROBE_BOARD, ["audio", "voice"], "esp32s3"),
+            (firmware_ci.PROBE_BOARD, ["audio", "jpeg_alloc", "camera"], "esp32s3"),
+            (firmware_ci.PROBE_BOARD, ["storage", "usb_msc"], "esp32s3"),
+            (firmware_ci.PROBE_BOARD, ["audio"], "esp32s3"),
+            (firmware_ci.PROBE_BOARD, ["jpeg_alloc"], "esp32s3"),
+            ("rymcu_esp32_devkitc", ["iot_kit"], "esp32"),
+            ("rymcu_esp32c3_devkitm_1", ["iot_kit", "storage"], "esp32c3"),
+        )
+        with tempfile.TemporaryDirectory(prefix="rodak-ci-stage-a-ok-") as tmp:
+            harness = gate.Harness(Path(tmp) / "root", firmware_ci.ROOT / "CMakeLists.txt")
+            for board, features, target in repaired:
+                with self.subTest(board=board, features=features):
+                    code, output = self.run_root(harness, gate, board, features, target)
+                    self.assertEqual(code, 0, output)
+                    self.assertIn(gate.PASS_MARKER, output)
+
+    def test_eleven_ci_cases_are_pinned_and_compared_exactly(self):
+        recipes = firmware_ci.stage_a_negative_recipes()
+        self.assertEqual(tuple(case["name"] for case in firmware_ci.STAGE_A_CI_NEGATIVE_CASES), CI_STAGE_A_CASE_NAMES)
+        self.assertEqual([r["name"] for r in recipes],
+                         [*firmware_ci.PRE_PROJECT_NEGATIVE_CASES, *CI_STAGE_A_CASE_NAMES])
+        self.assertEqual({r["name"]: r["exact"] for r in recipes},
+                         {**{name: False for name in firmware_ci.PRE_PROJECT_NEGATIVE_CASES},
+                          **{name: True for name in CI_STAGE_A_CASE_NAMES}})
+        # The two priority cases expect the earlier rule's exact text, not the later one.
+        by_name = {r["name"]: r for r in recipes}
+        self.assertEqual(by_name["priority_prerequisite_before_chip"]["root_gate"],
+                         by_name["voice_without_audio"]["root_gate"])
+        self.assertEqual(by_name["priority_chip_before_environment_target"]["root_gate"],
+                         by_name["jpeg_alloc_not_esp32s3"]["root_gate"])
+
+    def test_root_gate_verdict_reads_only_the_one_root_cmake_error_body(self):
+        check = firmware_ci.root_gate_problem
+        expected = next(c for c in firmware_ci.STAGE_A_CI_NEGATIVE_CASES
+                        if c["name"] == "jpeg_alloc_not_esp32s3")["root_gate"]
+        other = "RodakOS Stage A feature 'voice' requires 'audio'"
+        stack = ("C:/w/rodakos/build/run_root.cmake:2 (include)",)
+        idf_log = ("Executing action: reconfigure", "-- Found Git: /usr/bin/git (found version \"2.43.0\")")
+        accepted = {
+            "wrapped at 76": idf_py_failure(expected),
+            "wrapped at 40": idf_py_failure(expected, width=40),
+            "CRLF": idf_py_failure(expected, crlf=True),
+            "call stack": idf_py_failure(expected, call_stack=stack),
+            "IDF logs before": idf_py_failure(expected, before=idf_log),
+            "paths after": idf_py_failure(expected) + "See also C:/w/rodakos/build/CMakeFiles/CMakeOutput.log\n",
+        }
+        for label, output in accepted.items():
+            with self.subTest(accepted=label):
+                self.assertIsNone(check(1, output, expected, exact=True))
+        flat = " ".join(expected.split())
+        rejected = {
+            # The correct text in a status line while a different root fatal stops configure.
+            "misleading status": (idf_py_failure(other, before=(f"-- {flat}",)), "the root CMake error is"),
+            "wrong fatal": (idf_py_failure(other), "the root CMake error is"),
+            "text only in trailing context": (idf_py_failure(other) + flat + "\n", "the root CMake error is"),
+            "prefix only": (idf_py_failure(flat[: len(flat) // 2]), "the root CMake error is"),
+            "extra suffix": (idf_py_failure(flat + "; unset it"), "the root CMake error is"),
+            "extra prefix": (idf_py_failure("Post-project violation: " + flat), "the root CMake error is"),
+            "non-root file": (idf_py_failure(expected, location="main/CMakeLists.txt:12 (message)"),
+                              "not message() in the root CMakeLists.txt"),
+            "nested root path": (idf_py_failure(expected, location="tools/CMakeLists.txt:3 (message)"),
+                                 "not message() in the root CMakeLists.txt"),
+            "IDF component error": (idf_py_failure(
+                expected, location="/opt/esp/idf/tools/cmake/build.cmake:268 (message)",
+                call_stack=("CMakeLists.txt:300 (include)",)), "not message() in the root CMakeLists.txt"),
+            "not from message()": (idf_py_failure(expected, location="CMakeLists.txt:274 (include)"),
+                                   "not message() in the root CMakeLists.txt"),
+            "unlocated error": ("CMake Error: " + expected + "\n", "not message() in the root CMakeLists.txt"),
+            "two errors": (idf_py_failure(expected, errors_after=((other, "CMakeLists.txt:243 (message)"),)),
+                           "printed 2 CMake errors"),
+            "no error": ("-- " + flat + "\n-- Configuring incomplete, errors occurred!\n",
+                         "printed 0 CMake errors"),
+        }
+        for label, (output, reason) in rejected.items():
+            with self.subTest(rejected=label):
+                problem = check(1, output, expected, exact=True)
+                self.assertIsNotNone(problem)
+                self.assertIn(reason, problem)
+                # The previous whole-output substring check would have let each wrong-body case pass.
+                if label in ("misleading status", "text only in trailing context", "extra suffix", "extra prefix",
+                             "non-root file", "two errors"):
+                    self.assertIn(flat, " ".join(output.split()))
+        self.assertEqual(check(0, idf_py_failure(expected), expected, exact=True), "configure exited 0")
+        # The six D2 fragments stay contained in the root body; their text still has to be in it.
+        legacy = next(r for r in firmware_ci.stage_a_negative_recipes() if r["name"] == "rtc_without_transport")
+        full = ("RodakOS Stage A feature 'rtc' has no transport: add 'camera' for the camera peer or 'ui' and "
+                "'jpeg_alloc' for the display peer")
+        self.assertIsNone(check(1, idf_py_failure(full, location="CMakeLists.txt:226 (message)"),
+                                legacy["root_gate"], exact=False))
+        self.assertIsNotNone(check(1, idf_py_failure(other), legacy["root_gate"], exact=False))
+        self.assertIsNotNone(check(1, idf_py_failure(other, before=(f"-- {full}",)), legacy["root_gate"],
+                                   exact=False))
+        self.assertIsNotNone(check(0, idf_py_failure(full), legacy["root_gate"], exact=False))
+
+    def test_parser_reads_real_cmake_error_layout(self):
+        output = ("-- Building for: Ninja\r\nCMake Error at sub/s.cmake:2 (message):\r\n"
+                  "  RodakOS Stage A feature 'jpeg_alloc' is restricted to esp32s3, the only\r\n"
+                  "  target its managed components\r\nCall Stack (most recent call first):\r\n"
+                  "  sub/s.cmake:4 (f)\r\n  CMakeLists.txt:4 (include)\r\n\r\n\r\n"
+                  "CMake Error: Could not create named generator Bogus\r\n\r\n"
+                  "-- Configuring incomplete, errors occurred!\r\n")
+        self.assertEqual(firmware_ci.cmake_errors(output), [
+            ("sub/s.cmake", "message",
+             "RodakOS Stage A feature 'jpeg_alloc' is restricted to esp32s3, the only target its managed components"),
+            (None, None, "")])
+
+    def test_body_keeps_every_indented_paragraph_of_one_fatal(self):
+        """CMake prints message(FATAL_ERROR "a\\n\\nb") as indented paragraphs split by blank lines;
+        a correct first paragraph followed by more indented text is not an exact match."""
+        check = firmware_ci.root_gate_problem
+
+        def output(paragraphs, *, gap=("", "", ""), stack=(), tail=(), crlf=False):
+            lines = ["Executing action: reconfigure", "CMake Error at CMakeLists.txt:274 (message):"]
+            for number, text in enumerate(paragraphs):
+                if number:
+                    lines += list(gap)
+                lines += textwrap.wrap(text, width=40, initial_indent="  ", subsequent_indent="  ",
+                                       break_long_words=False, break_on_hyphens=False)
+            if stack:
+                lines += ["Call Stack (most recent call first):", *(f"  {frame}" for frame in stack)]
+            lines += ["", "", *tail, "-- Configuring incomplete, errors occurred!"]
+            return ("\r\n" if crlf else "\n").join(lines) + "\n"
+
+        extra = "Unexpected second paragraph that the root gate never prints."
+        gaps = {"one blank": ("",), "three blanks": ("", "", ""), "whitespace-only": ("", "   ", "\t", "")}
+        stack = ("C:/w/rodakos/build/run_root.cmake:2 (include)",)
+        tail = ("See also C:/w/rodakos/build/CMakeFiles/CMakeOutput.log",)
+        for case in firmware_ci.STAGE_A_CI_NEGATIVE_CASES:
+            expected = case["root_gate"]
+            flat = " ".join(expected.split())
+            for crlf in (False, True):
+                for gap_name, gap in gaps.items():
+                    with self.subTest(case=case["name"], crlf=crlf, gap=gap_name):
+                        for kwargs in ({}, {"stack": stack}, {"tail": tail}):
+                            wrong = output([expected, extra], gap=gap, crlf=crlf, **kwargs)
+                            self.assertEqual(firmware_ci.cmake_errors(wrong)[0][2], f"{flat} {extra}")
+                            problem = check(1, wrong, expected, exact=True)
+                            self.assertIsNotNone(problem)
+                            self.assertIn("the root CMake error is", problem)
+                            self.assertIsNone(check(1, output([expected], crlf=crlf, **kwargs), expected,
+                                                    exact=True))
+                        # Extra text before the expected paragraph is not the gate's message either.
+                        self.assertIsNotNone(check(1, output([extra, expected], gap=gap, crlf=crlf), expected,
+                                                   exact=True))
+            # The call stack and the unindented context after it stay outside the body.
+            errors = firmware_ci.cmake_errors(output([expected], stack=stack, tail=(f"  {extra}",)))
+            self.assertEqual(errors, [("CMakeLists.txt", "message", flat)])
+        # A second error after blank lines is still a second error, not part of the first body.
+        expected = firmware_ci.STAGE_A_CI_NEGATIVE_CASES[0]["root_gate"]
+        two = output([expected], tail=("CMake Error at CMakeLists.txt:243 (message):", f"  {extra}", ""))
+        self.assertEqual(len(firmware_ci.cmake_errors(two)), 2)
+        self.assertIn("printed 2 CMake errors", check(1, two, expected, exact=True))
+        # The six D2 fragments keep their containment match over the full multi-paragraph body.
+        legacy = next(r for r in firmware_ci.stage_a_negative_recipes() if r["name"] == "rtc_without_transport")
+        self.assertIsNone(check(1, output([legacy["root_gate"], extra]), legacy["root_gate"], exact=False))
+        self.assertIsNotNone(check(1, output([extra, extra]), legacy["root_gate"], exact=False))
+
+    def run_runner(self, root, output, fake, environment):
+        with patch.object(firmware_ci, "ROOT", root), patch.object(firmware_ci.subprocess, "run", fake), \
+                patch.dict(os.environ, environment, clear=False), patch("builtins.print"):
+            if "IDF_TARGET" not in environment:
+                os.environ.pop("IDF_TARGET", None)
+            try:
+                return firmware_ci.stage_a_negative_controls(output), None, os.environ.get("IDF_TARGET")
+            except RuntimeError as error:
+                return None, str(error), os.environ.get("IDF_TARGET")
+
+    def test_ci_runner_selects_each_board_chip_and_restores_the_environment(self):
+        with tempfile.TemporaryDirectory(prefix="rodak-ci-stage-a-run-") as tmp:
+            root = Path(tmp) / "root"
+            fixture = root / firmware_ci.PROBE_FIXTURES / "invalid_recipes.json"
+            fixture.parent.mkdir(parents=True)
+            fixture.write_bytes((FIXTURES / "invalid_recipes.json").read_bytes())
+            output = Path(tmp) / "out"
+            output.mkdir()
+            seen = []
+            full_text = {"rtc_display_without_jpeg": "RodakOS Stage A features 'ui' and 'rtc' select the display "
+                                                     "peer, which requires 'jpeg_alloc'",
+                         "rtc_without_transport": "RodakOS Stage A feature 'rtc' has no transport: add 'camera' "
+                                                  "for the camera peer or 'ui' and 'jpeg_alloc' for the display peer"}
+
+            def case_for(command):
+                manifest = json.loads(Path(command[-2].split("=", 1)[1]).read_text(encoding="utf-8"))
+                seen.append((manifest["board"], tuple(manifest["features"]), os.environ["IDF_TARGET"]))
+                return next(c for c in firmware_ci.stage_a_negative_recipes()
+                            if c["board"] == manifest["board"] and c["features"] == manifest["features"]
+                            and c.get("idf_target", firmware_ci.CHIP_BOARDS[c["board"]]) == os.environ["IDF_TARGET"])
+
+            def fake(command, **kwargs):
+                case = case_for(command)
+                return SimpleNamespace(returncode=1, stdout=idf_py_failure(
+                    full_text.get(case["name"], case["root_gate"]),
+                    call_stack=("C:/w/rodakos/build/run_root.cmake:2 (include)",)))
+
+            results, error, after = self.run_runner(root, output, fake, {"IDF_TARGET": "esp32s3"})
+            self.assertIsNone(error)
+            self.assertEqual(after, "esp32s3")
+            self.assertEqual(list(results), [*firmware_ci.PRE_PROJECT_NEGATIVE_CASES, *CI_STAGE_A_CASE_NAMES])
+            self.assertEqual({name: r["match"] for name, r in results.items()},
+                             {**{name: "fragment" for name in firmware_ci.PRE_PROJECT_NEGATIVE_CASES},
+                              **{name: "exact" for name in CI_STAGE_A_CASE_NAMES}})
+            self.assertIn(("rymcu_esp32c3_devkitm_1", ("storage", "usb_msc"), "esp32c3"), seen)
+            self.assertIn(("rymcu_esp32_devkitc", ("iot_kit",), "esp32s3"), seen)
+            self.assertEqual(results["environment_target_mismatch"]["idfTarget"], "esp32s3")
+            self.assertTrue(all(path.is_relative_to(root / "build/stage-a-negative")
+                                for path in root.rglob("product.json")))
+
+            def wrong(command, **kwargs):
+                return SimpleNamespace(returncode=1, stdout=idf_py_failure("RodakOS Stage A feature 'x' requires 'y'"))
+
+            _, error, after = self.run_runner(root, output, wrong, {"IDF_TARGET": "esp32s3"})
+            self.assertRegex(error, "Stage A negative apps_without_ui did not fail")
+            self.assertEqual(after, "esp32s3")
+
+            # Each CI case alone answered by a misleading status plus another sole root fatal, a
+            # non-root error, or a zero exit fails the run, which restores IDF_TARGET whether the
+            # shell had none or another chip, including after a non-S3 case set esp32 or esp32c3.
+            def answer(failing, how):
+                def run(command, **kwargs):
+                    case = case_for(command)
+                    text = full_text.get(case["name"], case["root_gate"])
+                    if case["name"] != failing:
+                        return SimpleNamespace(returncode=1, stdout=idf_py_failure(text))
+                    if how == "status":
+                        return SimpleNamespace(returncode=1, stdout=idf_py_failure(
+                            "RodakOS Stage A feature 'apps' requires 'ui'", before=(f"-- {text}",)))
+                    if how == "non-root":
+                        return SimpleNamespace(returncode=1, stdout=idf_py_failure(
+                            text, location="main/CMakeLists.txt:9 (message)"))
+                    return SimpleNamespace(returncode=0, stdout=f"-- {text}\n-- Configuring done\n")
+                return run
+
+            for failing in CI_STAGE_A_CASE_NAMES:
+                case = next(c for c in firmware_ci.STAGE_A_CI_NEGATIVE_CASES if c["name"] == failing)
+                for how in ("status", "non-root", "exit 0"):
+                    for environment in ({}, {"IDF_TARGET": "esp32p4"}):
+                        with self.subTest(case=failing, how=how, environment=environment):
+                            _, error, after = self.run_runner(root, output, answer(failing, how), environment)
+                            self.assertRegex(error or "", f"Stage A negative {failing} did not fail")
+                            self.assertEqual(after, environment.get("IDF_TARGET"))
+                            if firmware_ci.CHIP_BOARDS[case["board"]] != "esp32s3":
+                                self.assertNotEqual(after, firmware_ci.CHIP_BOARDS[case["board"]])
+            for environment in ({}, {"IDF_TARGET": "esp32c6"}):
+                with self.subTest(success_environment=environment):
+                    _, error, after = self.run_runner(root, output, fake, environment)
+                    self.assertIsNone(error)
+                    self.assertEqual(after, environment.get("IDF_TARGET"))
+            with patch.object(firmware_ci, "ROOT", root), patch("builtins.print"), \
+                    patch.object(firmware_ci, "STAGE_A_CI_NEGATIVE_CASES",
+                                 firmware_ci.STAGE_A_CI_NEGATIVE_CASES[:1] * 2):
+                with self.assertRaisesRegex(RuntimeError, "Duplicate Stage A negative recipe names"):
+                    firmware_ci.stage_a_negative_recipes()
 
 
 class TrimInputParsingTests(unittest.TestCase):
@@ -1387,6 +2464,22 @@ class BuildEntryTests(unittest.TestCase):
         failure = json.loads((self.output / "failure.json").read_text(encoding="utf-8"))
         self.assertEqual(failure["stage"], "headless product esp32_oled_button_node: audit")
         self.assertNotIn("env_display_node", self.idf_builds())
+
+    def test_env_hybrid_audit_rejects_board_device_components(self):
+        self.env_extra = ["espressif__esp_lcd_touch_gt911"]
+        with self.assertRaisesRegex(RuntimeError, r"Hybrid product env_display_node: board "
+                                                  r"rymcu_esp32s3_devkitc_1 resolved board device component"):
+            self.build()
+        failure = json.loads((self.output / "failure.json").read_text(encoding="utf-8"))
+        self.assertEqual(failure["stage"], "hybrid env_display_node: audit")
+
+    def test_env_hybrid_audit_rejects_a_registry_pca9557(self):
+        self.env_extra = ["espressif__esp_io_expander_pca9557"]
+        with self.assertRaisesRegex(RuntimeError, r"Hybrid product env_display_node: board rymcu_esp32s3_devkitc_1 "
+                                                  r"resolved board device component esp_io_expander_pca9557"):
+            self.build()
+        failure = json.loads((self.output / "failure.json").read_text(encoding="utf-8"))
+        self.assertEqual(failure["stage"], "hybrid env_display_node: audit")
 
     def test_env_entry_chain_uses_exact_component_names(self):
         self.env_extra = ["espressif__tinyusb"]
