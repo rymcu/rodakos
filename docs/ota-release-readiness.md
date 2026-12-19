@@ -4592,3 +4592,45 @@ Camera DVP `VS-ISR OVF` 与语音后 `supervisor_stack_min_free` 栈水位核算
 
 仍开放：高音量（`volume >= 80`）`24 dB` 模拟增益避让物理声学打断实测、真实服务端空识别丢弃分支实测、
 8 小时浸泡、生产迁移与生产签名 OTA、真实断电。发布继续 **NO_GO**。
+
+## 2026-12-19 Architecture V2.3 旗舰 BigSmart 真机启动、3 轮相机冒烟与 3 冷启堆方差验证（COM6）
+
+**构建与签名包。** 源码 `652eb84` / `e670bff`，生产配置（`RODAKOS_RELEASE_TESTS=OFF`、
+`RODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF`），开发密钥签名包 `build/packages/ota/20261219-150117`
+（`ota-20261219-v23`，`v0.1.7`，公钥指纹 `1de47a1474f2ac09bd13f973b0d7bace3a564522dacf017bd8086c2a7ad4204c`）。
+主应用 `rodakos.bin` 7,617,072 B（SHA-256 `4d8ae8482522ddefc40741abe5105ff39bcb71d864e42f098cf2fafe433cee27`，
+`ota_0` 余量 45.43%），`rodakos_recovery.bin` 338,864 B（SHA-256
+`5c82add6004da4f629f029dc2699fbaae9050952726f262d3ba008145e657919`，`factory` 余量 87.07%），
+16 MiB 合并镜像 SHA-256 `9c5604d3b4237892f1121dadfc344a1024f8202bb957415a1f95cfc25e2ab2f5`。
+
+**设备窗口（ESP32-S3 BigSmart，`COM6`，MAC `28:84:85:a4:eb:a0`）。**
+
+- **保留 NVS 迁移与首次启动门禁**：先备份设备 `nvs`（`0x9000`）、`otadata`（`0xf000`）与 `ota_state`（`0x12000`），
+  更新 Bootloader（`0x0`）、分区表（`0x8000`）与开发签名 Recovery（`0x20000`）后通过 `flash_and_test.ps1 -VerifyOnly`
+  三区摘要全匹配；随后保留 NVS 刷写 `otadata` + `ota_0`，Recovery 信任锚点校验并移交主系统，
+  `capture_first_boot.py` 全部健康标记通过（`PhoneAppRegistry` 16 App、`HomeApp` 15 可见桌面图标 / 2 页、
+  `Home UI ready: SRAM free=110,491 B, largest=63,488 B`、`VoiceWakeService` 启动期
+  `internal_free=58,491 B` / `internal_min=49,539 B` / `internal_largest=28,672 B` /
+  `supervisor_stack_min_free=7,152 B`、`OtaUpdate: Local boot confirmation complete`、
+  `RodakOS started successfully`），自动读取保留 NVS 凭据连上 Wi-Fi（`192.168.88.14`）且 `UnifiedMqtt connected=1`。
+- **3 轮 Camera 启停冒烟（`run_serial_camera_smoke.py --cycles 3 --observe-seconds 65`）**：
+  **`status: "software-smoke-observed"`，`failures: []`，`error: 0`**；3/3 轮预览首帧与全部 6 项
+  `STREAMOFF` / `audio release`（验证 V2.3 `SetupQrAudioFocus` 相机/音频解耦桥接）关闭标记完整命中，
+  **0 次 `VS-ISR OVF` / `D-ISR OVF` / `E:RX`**，`internal_heap_median_drop=0 B`，开相机期间最低
+  `internal_largest=8,704 B >= 8,192 B`（`dma_largest=21,504 B`），空闲态 `internal_largest=12,288 B`，
+  `Main health: stack_min_free=5,316 B`、`MQTT health: connected=1, stack_min_free=1,676 B`、
+  `VoiceWakeService: listening=1, supervisor_stack_min_free=6,592 B`。
+- **连续 3 次冷启动内部堆方差核验（`three-boot-variance.json`）**：3/3 次冷启动 `VoiceWakeService` 启动期
+  `internal_free=58,491 B`、`internal_min=49,539 B`、`internal_largest=28,672 B`（三轮跨度 `0 B`），
+  Wi-Fi/MQTT 稳态后 `Main health` `stack_min_free=5,316 B`（跨度 `0 B`）、`internal_free=46,443 / 46,855 / 46,487 B`
+  （最大跨度 `412 B`）、`internal_largest=21,504 / 21,504 / 12,800 B`（3/3 轮均满足 `>= 8,192 B` 门禁，
+  `MQTT health connected=1` 时 `internal_largest` 保持 `12,288..12,800 B`）。
+
+归档串口 SHA-256（`build/logs/`）：`first-boot-20261219-151305.log` `917863af3a10…`、
+`v23-20261219/flash-20261219.log` `1751d7fefb6c…`、`v23-20261219/camera-smoke/serial.log` `ce705fa6c500…`、
+`v23-20261219/cold-boot-1.log` `ed2433ef324d…`、`v23-20261219/cold-boot-2.log` `5d28a01e1024…`、
+`v23-20261219/cold-boot-3.log` `cd596e510ff9…`。设备当前运行生产包 `20261219-150117`（dev 签名）。
+
+仍开放：4 MiB 多板与声明式裁剪产品（`env_display_node`、`esp32_oled_button_node` 等）真机上板及浸泡、
+V2.3 裁剪口味（如 `VOICE_LOCAL_WAKE=n`）与真实电池 ADC 读数真机验证、高音量声学打断实测、8 小时浸泡、
+生产迁移与生产签名 OTA、真实断电。发布继续 **NO_GO**。

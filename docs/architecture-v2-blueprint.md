@@ -1,6 +1,6 @@
 # RodakOS Architecture V2 Blueprint: ESP-IDF Native Trimming & System/User Layer Separation
 
-Status: **Implemented (Phase 0–4 and V2.1 Complete). V2.2 and V2.3 trimming implemented with software, Host, and ESP-IDF 6.0.2 static build + CI Stage A/B audit evidence only. No hardware pass and no firmware release.**
+Status: **Implemented (Phase 0–4 and V2.1 Complete). V2.2 and V2.3 trimming implemented with software, Host, and ESP-IDF 6.0.2 static build + CI Stage A/B audit evidence; default BigSmart V2.3 boot, 3-boot heap variance, and Camera smoke hardware-verified on `COM6` (trimmed 4 MiB targets static-build-only, no firmware release).**
 Baseline: `1899ed2` -> V2.1 Closure (`efa154b`, ESP-IDF 6.0.2, 4 boards under `components/rodakos_hal_boards/boards/rymcu/`, 2 declarative `products/*`, 2 CI-only probes) -> V2.2 static measurements at `6224873f` (3 declarative `products/*`) -> V2.3 cross-SoC UI, full Stage B media/storage/voice/14-app leaves, 9 capabilities, and confined-amend `battery=true`
 
 ## 1. Purpose And Non-Regression Rules
@@ -277,7 +277,7 @@ Real build and hardware measurements back the following items rather than assump
    - Hardware-measured `stack_min_free` on `app_main` under concurrent OTA, credential refresh, and user command load stays open. The 24 h soak of `products/env_display_node` on physical ST7789 + AHT20/SHT3x wiring and BigSmart 3-boot `Main health` heap variance also stay open.
 5. **V2.1 trimming closure**: Section 7 records the Stage A and Stage B rules as implemented. The static build results and the open device gates live in the [roadmap](roadmap.md#architecture-v21-trimming-closure).
 6. **V2.2 trimming (A/B/C)**: Section 7 records the added Stage A prerequisite and chip rules, the added Stage B leaves, and the Standard runtime battery injection. The measurements in item 1 are Phase 0 history. The V2.2 static sizes and the pending device list live in the [roadmap](roadmap.md#architecture-v22-trimming).
-7. **V2.3 trimming**: Section 7 records the cross-SoC `ui` opening and `camera` -> `audio` decoupling, the full Stage B leaf set across media, storage, voice, fonts, `iot_kit`, and all 14 non-core apps (including cross-component `rodakos_cloud` / `rodakos_ui` linkage and `realtime_voice_only.cc` parser/branch trimming), the 9 declarative product capabilities, and `battery=true` support on `headless-aiot` and confined `amend_dir` recipes. All 18 Stage A negative controls, 6 cross-recipe controls, and 9 ESP-IDF 6.0.2 target builds + Stage B audits live in the [roadmap](roadmap.md#architecture-v23-trimming).
+7. **V2.3 trimming**: Section 7 records the cross-SoC `ui` opening and `camera` -> `audio` decoupling, the full Stage B leaf set across media, storage, voice, fonts, `iot_kit`, and all 14 non-core apps (including cross-component `rodakos_cloud` / `rodakos_ui` linkage and `realtime_voice_only.cc` parser/branch trimming), the 9 declarative product capabilities, and `battery=true` support on `headless-aiot` and confined `amend_dir` recipes. All 18 Stage A negative controls, 6 cross-recipe controls, 9 ESP-IDF 6.0.2 target builds + Stage B audits, and the `COM6` BigSmart hardware run (`20261219-150117`) live in the [roadmap](roadmap.md#architecture-v23-trimming) and [OTA release readiness](ota-release-readiness.md).
 
 ---
 

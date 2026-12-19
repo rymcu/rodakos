@@ -257,9 +257,12 @@ gates are local tests, local builds, package verification and recorded device wi
 - **Architecture V2.2 trimming** (implemented and host-verified, static builds only, no hardware
   run recorded, no firmware release, measured at `6224873f`): see
   [Architecture V2.2 trimming](#architecture-v22-trimming).
-- **Architecture V2.3 trimming** (implemented and host-verified, ESP-IDF 6.0.2 static builds and
-  live Stage A/B CI audits only, no hardware run recorded, no firmware release): see
-  [Architecture V2.3 trimming](#architecture-v23-trimming).
+- **Architecture V2.3 trimming** (implemented and host-verified across all 9 ESP-IDF 6.0.2 static
+  build targets and live Stage A/B CI audits, with default BigSmart 16-app boot, preserved-NVS
+  Wi-Fi/MQTT, 3-boot `Main health` heap variance, `internal_largest >= 8,192 B`, and 3-cycle Camera
+  smoke hardware-verified on `COM6`; no 4 MiB trimmed hardware run and no firmware release): see
+  [Architecture V2.3 trimming](#architecture-v23-trimming) and
+  [OTA release readiness](ota-release-readiness.md).
 
 ## Architecture V2.1 trimming closure
 
@@ -434,9 +437,16 @@ and [modular AIoT design §2](modular-aiot-design.md#2-modular-feature-trimming-
   `IRAM 16,384 B`, 16 registered apps, `screen-jpeg-linked.json` and `camera-teardown-linked.json`
   both `success=true`), and headless/amend audits across the remaining 5 targets.
 
-**Verification boundary**: only software, Host (WSL ASan/UBSan/TSan + Python/CMake gate suites),
-and local Windows ESP-IDF 6.0.2 static build + live `firmware_ci.py` audit evidence exists. We
-flashed no device and ran no physical acceptance.
+**Verification boundary**: software, Host (WSL ASan/UBSan/TSan + Python/CMake gate suites), and
+local Windows ESP-IDF 6.0.2 static build + live `firmware_ci.py` audit evidence covers all 9
+targets. On `COM6` (`rymcu_bigsmart`), package `20261219-150117` (`7,617,072 B`) passed `-VerifyOnly`,
+preserved-NVS flash, all 9 boot health markers (16 registered apps, `VoiceWakeService` boot
+`internal_free=58,491 B` / `internal_largest=28,672 B`), preserved Wi-Fi + `UnifiedMqtt connected=1`,
+3-cycle Camera smoke (`software-smoke-observed`, `failures: []`, `error: 0`, open
+`internal_largest=8,704 B`, idle `12,288 B`, `internal_heap_median_drop=0 B`), and 3-boot
+`Main health` variance (`internal_free` `46,443..46,855 B`, span `412 B`; `internal_largest`
+`12,800..21,504 B >= 8,192 B`; `stack_min_free=5,316 B`) ([OTA release readiness](ota-release-readiness.md)).
+No 4 MiB headless or hybrid trimmed target was flashed in this run.
 
 | Target | Image (B) | Δ vs V2.2 (B) | Slot capacity (B) | Remaining (B) | Named components |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -457,11 +467,11 @@ flashed no device and ran no physical acceptance.
 | Production release | Generate and deploy the production key. Do a wired Recovery migration with readback. Run an offline-signed Rodak OTA. | [Production signing](production-signing.md), [#30](https://github.com/rymcu/rodakos/issues/30) |
 | Power interruption | Build a controlled power fixture. Cut power during download, FAT flush/rename, flash writes, and NVS writes. | [OTA release readiness](ota-release-readiness.md#interruption-matrix), [#29](https://github.com/rymcu/rodakos/issues/29) |
 | Qualification soak | Run the eight-hour soak on an ordinary build with the 8 KiB gate for closed Camera. Set the open-Camera threshold from a TLS/MQTT/screen test during Camera. | [OTA release readiness](ota-release-readiness.md#resource-failures-and-soak), [#28](https://github.com/rymcu/rodakos/issues/28) |
-| Architecture V2 BigSmart regression | Run a post-V2 incremental flash on BigSmart. Check the 9-marker boot log, 3-boot `Main health` internal-heap variance, `internal_largest >= 8,192 B`, and Camera/voice smoke against Wave 7. | [Architecture V2 blueprint](architecture-v2-blueprint.md#6-empirical-measurements--closure-notes), [OTA release readiness](ota-release-readiness.md) |
+| Architecture V2 BigSmart regression | Post-V2/V2.3 preserved-NVS flash, 9-marker boot log, 3-boot `Main health` internal-heap variance (`412 B` span), `internal_largest >= 8,192 B` (`8,704 B` camera-open / `12,288 B` idle), and 3-cycle Camera smoke passed on `COM6` (`20261219-150117`). Live post-V2.3 multi-turn voice dialogue smoke on `COM6` remains open. | [Architecture V2 blueprint](architecture-v2-blueprint.md#6-empirical-measurements--closure-notes), [OTA release readiness](ota-release-readiness.md) |
 | Multi-target AIoT and hybrid products | Bring up the 3 `ESP32-Open` 4 MiB DevKits (`UART0`/USB provisioning, MQTT command/shadow, Direct A/B OTA with rollback, 5 s factory reset, `app_main` watermark). Test physical `GpioRelayDriver` / `ActuatorHub` switching. Run a 24 h soak of `products/env_display_node` (`ST7789` + `AHT20`/`SHT3x`). | [Modular AIoT design](modular-aiot-design.md), [Architecture V2 blueprint](architecture-v2-blueprint.md#6-empirical-measurements--closure-notes) |
 | Architecture V2.1 device acceptance | Run COM7 Direct A/B OTA, rollback, 5 s reset, and AHT20/SHT3x/Relay. Boot C3/S3 DevKits. Run `env_display_node` 24 h soak, BigSmart 3-boot heap variance, and `esp_lvgl_port` 2.8.0~1 DMA boundary check. Only static builds exist. | [V2.1 trimming closure](#architecture-v21-trimming-closure), [Architecture V2 blueprint](architecture-v2-blueprint.md#74-recorded-sdk-boundary-not-fixed) |
 | Architecture V2.2 device acceptance | Boot the trimmed images on hardware. Check Calendar without the lunar font, the boot logo without the wordmark, and Settings without System Info. Run LAN first setup and serial provisioning, BigSmart wake AEC/AGC/chime, and real battery ADC readings. Only static builds exist, and there is no V2.2 firmware release. | [V2.2 trimming](#architecture-v22-trimming), [Architecture V2 blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b) |
-| Architecture V2.3 device acceptance | Boot and smoke-test the V2.3 trimmed images on hardware (`env_display_node` with icon fonts and `ActuatorHub` off, `esp32_oled_button_node` with `ActuatorHub` off, BigSmart default 16 apps, and a `VOICE_LOCAL_WAKE=n` cloud/button/announce voice flavor). Verify physical battery ADC readings on a `headless-aiot` or confined-`amend_dir` `battery=true` node, and exercise `sd_storage`, `audio_output`, and `motion_sensor` Standard capabilities on hardware. Only Host tests and ESP-IDF 6.0.2 static builds exist. | [V2.3 trimming](#architecture-v23-trimming), [Architecture V2 blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b) |
+| Architecture V2.3 device acceptance | Default BigSmart 16-app V2.3 build passed on `COM6` (`20261219-150117`). Still open: boot and smoke-test the 4 MiB V2.3 trimmed images on hardware (`env_display_node` with icon fonts and `ActuatorHub` off, `esp32_oled_button_node` with `ActuatorHub` off, and a `VOICE_LOCAL_WAKE=n` cloud/button/announce voice flavor), verify physical battery ADC readings on a `headless-aiot` or confined-`amend_dir` `battery=true` node, and exercise `sd_storage`, `audio_output`, and `motion_sensor` Standard capabilities on hardware. | [V2.3 trimming](#architecture-v23-trimming), [Architecture V2 blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b) |
 | Smart "My Home" | Implement household-wide Rodak device display and 6-primitive control over pinned HTTPS with a shared `CloudSyncWorker` and PSRAM Slab storage. Cover Phase 0 contract/schema, Phase 1 Rodak server, Phase 2 firmware service, and Phase 3A–3C UI with the BigSmart 8 KiB DMA gate. | [Smart Home design](smart-home-design.md), [#84](https://github.com/rymcu/rodakos/issues/84) |
 | Resource failures | DMA/IRQ/cache-off failures, physical SD removal and slow cards. Voice during the local Camera app is not tested. By design, Camera audio focus blocks it. | [Camera diagnostics](camera-teardown-diagnostics.md), [#28](https://github.com/rymcu/rodakos/issues/28) |
 | Camera image | Physical color, exposure and optics with a test chart. Camera supply rails. | [Camera diagnostics](camera-teardown-diagnostics.md) |
