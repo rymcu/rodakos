@@ -1,5 +1,6 @@
 #pragma once
 
+#include "phone_os/audio_focus_service.h"
 #include "phone_os/audio_service.h"
 
 #include <cstddef>
@@ -50,10 +51,10 @@ struct MusicPlayerState {
     std::string operation_error;
 };
 
-class MusicPlayerService {
+class MusicPlayerService : public AudioFocusMediaControl {
 public:
     MusicPlayerService(AudioService& audio, FileService* file_service);
-    ~MusicPlayerService();
+    ~MusicPlayerService() override;
 
     bool Init();
     void Deinit();
@@ -74,14 +75,21 @@ public:
     bool TogglePlayPause();
     void Pause();
     void Resume();
-    bool SuspendPlaybackHardware();
-    bool SetPlaybackBlocked(bool blocked);
+    bool SuspendPlaybackHardware() override;
+    bool SetPlaybackBlocked(bool blocked) override;
     void Stop();
-    bool ReleasePlaybackHardware();
+    bool ReleasePlaybackHardware() override;
     bool Refresh();
 
     bool SetVolume(int volume);
     int volume() const;
+
+    bool IsFocusPlaybackActive() override;
+    bool IsFocusPlaybackPaused() override;
+    int GetFocusPlaybackVolume() override;
+    bool SetFocusPlaybackVolume(int volume) override;
+    void PauseFocusPlayback() override;
+    void ResumeFocusPlayback() override;
 
 private:
     bool ScanLibrary(bool load_saved_state);

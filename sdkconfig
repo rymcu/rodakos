@@ -968,6 +968,39 @@ CONFIG_PARTITION_TABLE_MD5=y
 # end of Partition Table
 
 #
+# RodakOS Storage
+#
+# default:
+CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY=y
+# default:
+CONFIG_RODAKOS_STORAGE_WEB_FILES=y
+# end of RodakOS Storage
+
+#
+# RodakOS UI
+#
+# default:
+CONFIG_RODAKOS_UI_CJK_FONT=y
+# default:
+CONFIG_RODAKOS_UI_LUNAR_FONT=y
+# default:
+CONFIG_RODAKOS_UI_BOOT_LOGO_FONT=y
+# default:
+CONFIG_RODAKOS_UI_ICON_FONT=y
+# default:
+CONFIG_RODAKOS_UI_LARGE_ICON_FONT=y
+# end of RodakOS UI
+
+#
+# RodakOS Audio
+#
+# default:
+CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER=y
+# default:
+CONFIG_RODAKOS_AUDIO_RECORDER=y
+# end of RodakOS Audio
+
+#
 # RodakOS voice processing
 #
 CONFIG_USE_DEVICE_AEC=y
@@ -977,7 +1010,53 @@ CONFIG_RODAKOS_WAKE_AEC=y
 CONFIG_RODAKOS_WAKE_AGC=y
 # default:
 CONFIG_RODAKOS_WAKE_CHIME=y
+# default:
+CONFIG_RODAKOS_VOICE_LOCAL_WAKE=y
+# default:
+CONFIG_RODAKOS_VOICE_DIAGNOSTICS=y
 # end of RodakOS voice processing
+
+#
+# RodakOS Camera
+#
+# default:
+CONFIG_RODAKOS_CAMERA_SETUP_QR=y
+# default:
+CONFIG_RODAKOS_CAMERA_CALIBRATION=y
+# end of RodakOS Camera
+
+#
+# RodakOS Built-in Apps
+#
+# default:
+CONFIG_RODAKOS_APP_ASSISTANT=y
+# default:
+CONFIG_RODAKOS_APP_CALENDAR=y
+# default:
+CONFIG_RODAKOS_APP_CAMERA=y
+# default:
+CONFIG_RODAKOS_APP_CLOCK=y
+# default:
+CONFIG_RODAKOS_APP_FILES=y
+# default:
+CONFIG_RODAKOS_APP_GYRO=y
+# default:
+CONFIG_RODAKOS_APP_MESSAGES=y
+# default:
+CONFIG_RODAKOS_APP_MUSIC=y
+# default:
+CONFIG_RODAKOS_APP_PHOTOS=y
+# default:
+CONFIG_RODAKOS_APP_RECORDER=y
+# default:
+CONFIG_RODAKOS_APP_SMART=y
+# default:
+CONFIG_RODAKOS_APP_SYSTEM_INFO=y
+# default:
+CONFIG_RODAKOS_APP_THEMES=y
+# default:
+CONFIG_RODAKOS_APP_WOL=y
+# end of RodakOS Built-in Apps
 
 #
 # ESP Board Manager Configuration
@@ -1074,6 +1153,22 @@ CONFIG_ESP_BOARD_DEV_LEDC_CTRL_SUPPORT=y
 CONFIG_ESP_BOARD_RYMCU_BIGSMART=y
 # default:
 CONFIG_ESP_BOARD_NAME="rymcu_bigsmart"
+
+#
+# RodakOS Cloud
+#
+# default:
+CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING=y
+# default:
+CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING=y
+# end of RodakOS Cloud
+
+#
+# RodakOS Core
+#
+# default:
+CONFIG_RODAKOS_BATTERY_ADC=y
+# end of RodakOS Core
 
 #
 # ESP Speech Recognition

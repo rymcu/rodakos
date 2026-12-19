@@ -1,6 +1,6 @@
 # RodakOS Roadmap
 
-Updated 2026-12-17. This page lists the current baseline and the open work.
+Updated 2026-12-19. This page lists the current baseline and the open work.
 [OTA release readiness](ota-release-readiness.md) and the feature documents linked below keep
 the dated candidate evidence (packages, hashes, serial windows). The
 [documentation archive](archive/README.md) keeps earlier versions of this page.
@@ -257,6 +257,9 @@ gates are local tests, local builds, package verification and recorded device wi
 - **Architecture V2.2 trimming** (implemented and host-verified, static builds only, no hardware
   run recorded, no firmware release, measured at `6224873f`): see
   [Architecture V2.2 trimming](#architecture-v22-trimming).
+- **Architecture V2.3 trimming** (implemented and host-verified, ESP-IDF 6.0.2 static builds and
+  live Stage A/B CI audits only, no hardware run recorded, no firmware release): see
+  [Architecture V2.3 trimming](#architecture-v23-trimming).
 
 ## Architecture V2.1 trimming closure
 
@@ -391,6 +394,62 @@ products.
   Stage B audit in real ESP-IDF CMake. A host test runs the 11 controls against the root
   `CMakeLists.txt` in CMake script mode.
 
+The V2.2 table above is history at `6224873f`. For the current static sizes, see
+[Architecture V2.3 trimming](#architecture-v23-trimming).
+
+## Architecture V2.3 trimming
+
+V2.3 completes the two-stage trimming matrix across four domains. The full rules live in
+[Architecture V2 blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b)
+and [modular AIoT design §2](modular-aiot-design.md#2-modular-feature-trimming-matrix-feat_).
+
+- **Cross-chip UI and module decoupling**: `rodakos_ui` opens across `esp32`, `esp32c3`, and
+  `esp32s3`, while `appearance` remains gated to PSRAM-capable chips (`esp32` / `esp32s3`).
+  `rodakos_camera` drops its `rodakos_audio` and `esp_http_server` dependencies (`SetupQrAudioFocus`
+  interface; `camera` now requires only `jpeg_alloc`), and `rodakos_storage` decouples from
+  `rodakos_camera` via weak chart-page symbols.
+- **Media, storage, voice, and 14-app Stage B leaves**: adds default-`y` Stage B switches for
+  `rodakos_storage` (`OTA_SD_RECOVERY`, `WEB_FILES`), `rodakos_camera` (`SETUP_QR`, `CALIBRATION`),
+  `rodakos_audio` (`MUSIC_PLAYER`, `RECORDER`), `rodakos_voice` (`LOCAL_WAKE` omitting the 2,203,819 B
+  `srmodels.bin` MultiNet bundle while keeping cloud/button/announce `VoiceAssistantService`, plus
+  `DIAGNOSTICS`), and the remaining 8 feature-derived apps (`ASSISTANT`, `CAMERA`, `FILES`, `GYRO`,
+  `MUSIC`, `PHOTOS`, `RECORDER`, `THEMES`) so all 14 non-core apps are independently switchable
+  alongside cross-component `inbox_*` (`APP_MESSAGES`), `wake_on_lan_*` (`APP_WOL`), and
+  `lunar_calendar.cc` (`APP_CALENDAR`) trimming.
+- **4 MiB flash slimming**: adds `UI_ICON_FONT` (20 px) and `UI_LARGE_ICON_FONT` (30 px),
+  `IOT_ACTUATOR_HUB`, `IOT_STATUS_LED`, `SensorHubService` auto-omission when both `AHT20` and
+  `SHT3X` are `n`, and splits `RealtimeVoiceSessionGate` plus inbound realtime voice parsers into
+  `realtime_voice_only.cc` with zero-ABI voice/appearance guards in `rodakos_cloud`.
+  `env_display_node` disables `UI_ICON_FONT`, `UI_LARGE_ICON_FONT`, and `IOT_ACTUATOR_HUB`
+  (`−22,112 B` vs V2.2); `esp32_oled_button_node` disables `IOT_ACTUATOR_HUB` (`−13,760 B` vs V2.2);
+  and every 4 MiB headless board/product shrinks by `13,456`–`15,152 B`.
+- **Standard product capabilities and battery boundary**: expands `product.json` to 9 capabilities
+  (`sd_storage`, `audio_output`, `motion_sensor` added, all defaulting to `false`) and allows
+  `battery=true` on `headless-aiot` and with a confined, symlink-free, YAML-validated, hash-stamped
+  `amend_dir`.
+- **Live ESP-IDF 6.0.2 CI audits**: `firmware_ci.py` runs all 18 Stage A negative controls (6 D2 +
+  12 CI table) against real ESP-IDF 6.0.2 CMake, 6 cross-recipe negative controls, full Stage B
+  resolved-`sdkconfig`/source/ELF audits across `env_display_node`, `ci_mid_ui_apps_probe`,
+  `ci_rtc_display_probe`, and `rymcu_bigsmart` (`DIRAM 170,181 B`, `External RAM 35,148 B`,
+  `IRAM 16,384 B`, 16 registered apps, `screen-jpeg-linked.json` and `camera-teardown-linked.json`
+  both `success=true`), and headless/amend audits across the remaining 5 targets.
+
+**Verification boundary**: only software, Host (WSL ASan/UBSan/TSan + Python/CMake gate suites),
+and local Windows ESP-IDF 6.0.2 static build + live `firmware_ci.py` audit evidence exists. We
+flashed no device and ran no physical acceptance.
+
+| Target | Image (B) | Δ vs V2.2 (B) | Slot capacity (B) | Remaining (B) | Named components |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `rymcu_bigsmart` (16 apps) | 7,616,112 | −14,896 | 13,959,168 | 6,343,056 | 186 |
+| `rymcu_esp32_devkitc` | 1,472,832 | −13,776 | 1,900,544 | 427,712 | 151 |
+| `rymcu_esp32c3_devkitm_1` | 1,608,112 | −15,152 | 1,900,544 | 292,432 | 150 |
+| `rymcu_esp32s3_devkitc_1` | 1,485,184 | −13,600 | 1,900,544 | 415,360 | 151 |
+| `esp32s3_devkitc_psram_node` | 1,496,400 | −13,456 | 1,900,544 | 404,144 | 151 |
+| `esp32_oled_button_node` | 1,355,392 | −13,760 | 1,900,544 | 545,152 | 151 |
+| `env_display_node` | 1,718,688 | −22,112 | 1,900,544 | 181,856 | 155 |
+| `ci_mid_ui_apps_probe` (CI only, 8 apps) | 1,106,544 | −14,512 | 1,900,544 | 794,000 | 155 |
+| `ci_rtc_display_probe` (CI only) | 312,560 | 0 | 1,900,544 | 1,587,984 | 159 |
+
 ## Open work
 
 | Area | Remaining work | Owner document |
@@ -401,7 +460,8 @@ products.
 | Architecture V2 BigSmart regression | Run a post-V2 incremental flash on BigSmart. Check the 9-marker boot log, 3-boot `Main health` internal-heap variance, `internal_largest >= 8,192 B`, and Camera/voice smoke against Wave 7. | [Architecture V2 blueprint](architecture-v2-blueprint.md#6-empirical-measurements--closure-notes), [OTA release readiness](ota-release-readiness.md) |
 | Multi-target AIoT and hybrid products | Bring up the 3 `ESP32-Open` 4 MiB DevKits (`UART0`/USB provisioning, MQTT command/shadow, Direct A/B OTA with rollback, 5 s factory reset, `app_main` watermark). Test physical `GpioRelayDriver` / `ActuatorHub` switching. Run a 24 h soak of `products/env_display_node` (`ST7789` + `AHT20`/`SHT3x`). | [Modular AIoT design](modular-aiot-design.md), [Architecture V2 blueprint](architecture-v2-blueprint.md#6-empirical-measurements--closure-notes) |
 | Architecture V2.1 device acceptance | Run COM7 Direct A/B OTA, rollback, 5 s reset, and AHT20/SHT3x/Relay. Boot C3/S3 DevKits. Run `env_display_node` 24 h soak, BigSmart 3-boot heap variance, and `esp_lvgl_port` 2.8.0~1 DMA boundary check. Only static builds exist. | [V2.1 trimming closure](#architecture-v21-trimming-closure), [Architecture V2 blueprint](architecture-v2-blueprint.md#74-recorded-sdk-boundary-not-fixed) |
-| Architecture V2.2 device acceptance | Boot the trimmed images on hardware. Check Calendar without the lunar font, the boot logo without the wordmark, and Settings without System Info. Run LAN first setup and serial provisioning, BigSmart wake AEC/AGC/chime, and real battery ADC readings. Record a firmware CI run of the V2.2 Stage A controls and Stage B audit. Only static builds exist, and there is no V2.2 firmware release. | [V2.2 trimming](#architecture-v22-trimming), [Architecture V2 blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b) |
+| Architecture V2.2 device acceptance | Boot the trimmed images on hardware. Check Calendar without the lunar font, the boot logo without the wordmark, and Settings without System Info. Run LAN first setup and serial provisioning, BigSmart wake AEC/AGC/chime, and real battery ADC readings. Only static builds exist, and there is no V2.2 firmware release. | [V2.2 trimming](#architecture-v22-trimming), [Architecture V2 blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b) |
+| Architecture V2.3 device acceptance | Boot and smoke-test the V2.3 trimmed images on hardware (`env_display_node` with icon fonts and `ActuatorHub` off, `esp32_oled_button_node` with `ActuatorHub` off, BigSmart default 16 apps, and a `VOICE_LOCAL_WAKE=n` cloud/button/announce voice flavor). Verify physical battery ADC readings on a `headless-aiot` or confined-`amend_dir` `battery=true` node, and exercise `sd_storage`, `audio_output`, and `motion_sensor` Standard capabilities on hardware. Only Host tests and ESP-IDF 6.0.2 static builds exist. | [V2.3 trimming](#architecture-v23-trimming), [Architecture V2 blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b) |
 | Smart "My Home" | Implement household-wide Rodak device display and 6-primitive control over pinned HTTPS with a shared `CloudSyncWorker` and PSRAM Slab storage. Cover Phase 0 contract/schema, Phase 1 Rodak server, Phase 2 firmware service, and Phase 3A–3C UI with the BigSmart 8 KiB DMA gate. | [Smart Home design](smart-home-design.md), [#84](https://github.com/rymcu/rodakos/issues/84) |
 | Resource failures | DMA/IRQ/cache-off failures, physical SD removal and slow cards. Voice during the local Camera app is not tested. By design, Camera audio focus blocks it. | [Camera diagnostics](camera-teardown-diagnostics.md), [#28](https://github.com/rymcu/rodakos/issues/28) |
 | Camera image | Physical color, exposure and optics with a test chart. Camera supply rails. | [Camera diagnostics](camera-teardown-diagnostics.md) |

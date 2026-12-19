@@ -34,7 +34,7 @@ foreach(_rodak_apps_pair IN LISTS _rodak_apps_feature_macros)
     endif()
 endforeach()
 
-# Home and the Settings core pages are always built. The six base apps below them are Stage B
+# Home and the Settings core pages are always built. The fourteen optional apps are Stage B
 # leaves of Kconfig.projbuild and are trimmed from SRCS only after Kconfig has resolved them.
 set(_rodak_app_srcs
     "apps/built_in_apps.cc"
@@ -64,34 +64,6 @@ set(_rodak_app_srcs
     "apps/wol/wol_device_codec.cc"
     "apps/wol/wol_device_store.cc"
 )
-
-# Stage B base-app leaves. The early-expansion pass runs before Kconfig has produced any value, so
-# it keeps every source and REQUIRES never depends on CONFIG. A configured pass without one of the
-# leaf symbols has not resolved this component's Kconfig; that must not read as "disabled".
-set(_rodak_apps_base_leaves
-    "CALENDAR:apps/calendar/calendar_app.cc"
-    "CLOCK:apps/clock/clock_app.cc"
-    "MESSAGES:apps/messages/messages_app.cc"
-    "SMART:apps/smart/smart_app.cc"
-    "SYSTEM_INFO:apps/system_info/system_info_app.cc"
-    "WOL:apps/wol/wol_app.cc|apps/wol/wol_device_codec.cc|apps/wol/wol_device_store.cc"
-)
-if(NOT CMAKE_BUILD_EARLY_EXPANSION)
-    foreach(_rodak_apps_leaf IN LISTS _rodak_apps_base_leaves)
-        if(NOT _rodak_apps_leaf MATCHES "^([A-Z_]+):([^:;]+)$")
-            message(FATAL_ERROR "Malformed rodakos_apps base-app leaf '${_rodak_apps_leaf}'")
-        endif()
-        set(_rodak_apps_symbol "CONFIG_RODAKOS_APP_${CMAKE_MATCH_1}")
-        string(REPLACE "|" ";" _rodak_apps_leaf_srcs "${CMAKE_MATCH_2}")
-        if(NOT DEFINED ${_rodak_apps_symbol})
-            message(FATAL_ERROR
-                "rodakos_apps: ${_rodak_apps_symbol} is missing from the resolved sdkconfig")
-        endif()
-        if(NOT ${_rodak_apps_symbol})
-            list(REMOVE_ITEM _rodak_app_srcs ${_rodak_apps_leaf_srcs})
-        endif()
-    endforeach()
-endif()
 
 set(_rodak_apps_requires
     rodakos_core
@@ -132,7 +104,7 @@ endif()
 if(_rodak_apps_has_camera)
     list(APPEND _rodak_apps_requires rodakos_camera)
     list(APPEND _rodak_app_srcs "apps/settings/settings_setup_qr_page.cc")
-    if(_rodak_apps_has_audio AND _rodak_apps_has_storage AND _rodak_apps_has_jpeg_alloc)
+    if(_rodak_apps_has_storage AND _rodak_apps_has_jpeg_alloc)
         list(APPEND _rodak_app_srcs
             "apps/camera/camera_app.cc"
             "apps/camera/camera_calibration_page.cc"
@@ -145,6 +117,62 @@ if(_rodak_apps_has_appearance)
 endif()
 if(_rodak_apps_has_motion)
     list(APPEND _rodak_app_srcs "apps/gyro/gyro_app.cc")
+endif()
+
+# Stage B app leaves. The early-expansion pass runs before Kconfig has produced any value, so
+# it keeps every source and REQUIRES never depends on CONFIG. A configured pass without one of the
+# leaf symbols has not resolved this component's Kconfig; that must not read as "disabled".
+set(_rodak_apps_base_leaves
+    "CALENDAR:apps/calendar/calendar_app.cc"
+    "CLOCK:apps/clock/clock_app.cc"
+    "MESSAGES:apps/messages/messages_app.cc"
+    "SMART:apps/smart/smart_app.cc"
+    "SYSTEM_INFO:apps/system_info/system_info_app.cc"
+    "WOL:apps/wol/wol_app.cc|apps/wol/wol_device_codec.cc|apps/wol/wol_device_store.cc"
+    "ASSISTANT:apps/assistant/assistant_app.cc"
+    "CAMERA:apps/camera/camera_app.cc|apps/camera/camera_calibration_page.cc"
+    "FILES:apps/file_manager/file_manager_app.cc"
+    "GYRO:apps/gyro/gyro_app.cc"
+    "MUSIC:apps/music/music_app.cc"
+    "PHOTOS:apps/photos/photos_app.cc"
+    "RECORDER:apps/recorder/recorder_app.cc"
+    "THEMES:apps/themes/themes_app.cc"
+)
+if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+    foreach(_rodak_apps_leaf IN LISTS _rodak_apps_base_leaves)
+        if(NOT _rodak_apps_leaf MATCHES "^([A-Z_]+):([^:;]+)$")
+            message(FATAL_ERROR "Malformed rodakos_apps base-app leaf '${_rodak_apps_leaf}'")
+        endif()
+        set(_rodak_apps_symbol "CONFIG_RODAKOS_APP_${CMAKE_MATCH_1}")
+        string(REPLACE "|" ";" _rodak_apps_leaf_srcs "${CMAKE_MATCH_2}")
+        if(NOT DEFINED ${_rodak_apps_symbol})
+            message(FATAL_ERROR
+                "rodakos_apps: ${_rodak_apps_symbol} is missing from the resolved sdkconfig")
+        endif()
+        if(NOT ${_rodak_apps_symbol})
+            list(REMOVE_ITEM _rodak_app_srcs ${_rodak_apps_leaf_srcs})
+        endif()
+    endforeach()
+    if(_rodak_apps_has_storage AND DEFINED CONFIG_RODAKOS_STORAGE_WEB_FILES
+            AND NOT CONFIG_RODAKOS_STORAGE_WEB_FILES)
+        list(REMOVE_ITEM _rodak_app_srcs "apps/settings/settings_web_files_page.cc")
+    endif()
+    if(_rodak_apps_has_audio AND DEFINED CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER
+            AND NOT CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER)
+        list(REMOVE_ITEM _rodak_app_srcs "apps/music/music_app.cc")
+    endif()
+    if(_rodak_apps_has_audio AND DEFINED CONFIG_RODAKOS_AUDIO_RECORDER
+            AND NOT CONFIG_RODAKOS_AUDIO_RECORDER)
+        list(REMOVE_ITEM _rodak_app_srcs "apps/recorder/recorder_app.cc")
+    endif()
+    if(_rodak_apps_has_camera AND DEFINED CONFIG_RODAKOS_CAMERA_SETUP_QR
+            AND NOT CONFIG_RODAKOS_CAMERA_SETUP_QR)
+        list(REMOVE_ITEM _rodak_app_srcs "apps/settings/settings_setup_qr_page.cc")
+    endif()
+    if(_rodak_apps_has_camera AND DEFINED CONFIG_RODAKOS_CAMERA_CALIBRATION
+            AND NOT CONFIG_RODAKOS_CAMERA_CALIBRATION)
+        list(REMOVE_ITEM _rodak_app_srcs "apps/camera/camera_calibration_page.cc")
+    endif()
 endif()
 
 if(RODAKOS_HOME_HARDWARE_TEST_POPULATION)

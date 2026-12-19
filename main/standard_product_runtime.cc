@@ -43,14 +43,18 @@
 #define RODAK_STANDARD_HAS_BATTERY_PROVIDER 0
 #endif
 
-#if __has_include("iot_kit/headless_status_led.h")
+#if __has_include("iot_kit/iot_kit_config.h")
 #define RODAKOS_STANDARD_HAS_IOT_KIT 1
-#include "iot_kit/actuator_hub.h"
-#include "iot_kit/headless_status_led.h"
 #include "iot_kit/iot_kit_config.h"
+#if RODAKOS_IOT_ENABLE_ACTUATOR_HUB
+#include "iot_kit/actuator_hub.h"
+#endif
+#if RODAKOS_IOT_ENABLE_STATUS_LED
+#include "iot_kit/headless_status_led.h"
+#endif
+#if RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
 #include "iot_kit/sensor_hub_mqtt_provider.h"
 #include "iot_kit/sensor_hub_service.h"
-#if RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
 #include "iot_kit/temp_humidity_i2c_sensor.h"
 #endif
 #else
@@ -61,6 +65,28 @@
 #include <dev_display_lcd.h>
 #include <esp_board_manager.h>
 #include <esp_lvgl_port.h>
+#endif
+
+#if defined(RODAK_MAIN_HAS_STORAGE) && RODAK_MAIN_HAS_STORAGE
+#define RODAKOS_STANDARD_HAS_STORAGE 1
+#include "rodakos_adapters/file_service.h"
+#else
+#define RODAKOS_STANDARD_HAS_STORAGE 0
+#endif
+
+#if defined(RODAK_MAIN_HAS_AUDIO) && RODAK_MAIN_HAS_AUDIO
+#define RODAKOS_STANDARD_HAS_AUDIO 1
+#include "phone_os/audio_output_service.h"
+#else
+#define RODAKOS_STANDARD_HAS_AUDIO 0
+#endif
+
+#if defined(RODAK_MAIN_HAS_MOTION) && RODAK_MAIN_HAS_MOTION
+#define RODAKOS_STANDARD_HAS_MOTION 1
+#include "phone_os/motion_service.h"
+#include "rodakos_adapters/qmi8658_motion_sensor.h"
+#else
+#define RODAKOS_STANDARD_HAS_MOTION 0
 #endif
 
 #include <driver/gpio.h>
@@ -89,8 +115,10 @@ namespace {
 constexpr const char* TAG = "RodakOS";
 constexpr uint32_t kStatusLedTickMs = 100;
 constexpr uint32_t kTicksPerSecond = 1000 / kStatusLedTickMs;
-#if RODAKOS_STANDARD_HAS_IOT_KIT
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_STATUS_LED
 constexpr uint32_t kFactoryResetFlashTicks = 10;
+#endif
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
 constexpr uint32_t kFirstSampleWaitMaxMs = 300;
 constexpr uint32_t kFirstSamplePollStepMs = 10;
 #endif
@@ -107,10 +135,25 @@ struct StandardRuntimeState {
     WiFiAdapter* wifi = nullptr;
     rodakos::LightService* light = nullptr;
 #if RODAKOS_STANDARD_HAS_IOT_KIT
+#if RODAKOS_IOT_ENABLE_STATUS_LED
     rodakos::HeadlessStatusLed* status_led = nullptr;
+#endif
+#if RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
     rodakos::SensorHubService* sensor_hub = nullptr;
     rodakos::SensorHubMqttProvider* sensor_mqtt_provider = nullptr;
+#endif
+#if RODAKOS_IOT_ENABLE_ACTUATOR_HUB
     rodakos::ActuatorHub* actuator_hub = nullptr;
+#endif
+#endif
+#if RODAKOS_STANDARD_HAS_STORAGE
+    rodakos::FileService* file_service = nullptr;
+#endif
+#if RODAKOS_STANDARD_HAS_AUDIO
+    rodakos::AudioOutputService* audio_output = nullptr;
+#endif
+#if RODAKOS_STANDARD_HAS_MOTION
+    rodakos::MotionService* motion = nullptr;
 #endif
     rodakos::OtaUpdateService* ota_update = nullptr;
     rodakos::UnifiedMqttService* unified_mqtt = nullptr;
@@ -230,10 +273,13 @@ void OnStandardBoardButtonEvent(const char* button_id, rodakos::BoardButtonEvent
 }
 
 void ExecuteFactoryResetSequence(StandardRuntimeState& state) {
-#if RODAKOS_STANDARD_HAS_IOT_KIT
+    (void)state;
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_ACTUATOR_HUB
     if (state.actuator_hub != nullptr) {
         (void)state.actuator_hub->EmergencyAllOff(esp_timer_get_time() / 1000);
     }
+#endif
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_STATUS_LED
     if (state.status_led != nullptr) {
         rodakos::HeadlessStatusSnapshot warning_snapshot{};
         warning_snapshot.factory_reset_warning = true;
@@ -242,8 +288,6 @@ void ExecuteFactoryResetSequence(StandardRuntimeState& state) {
             vTaskDelay(pdMS_TO_TICKS(kStatusLedTickMs));
         }
     }
-#else
-    (void)state;
 #endif
     const bool scheduled = RequestFactoryResetOnNextBoot();
     ESP_LOGW(TAG, "Standard product factory reset %s; restarting",
@@ -309,7 +353,7 @@ void OnStandardSystemSignals(void* ctx, uint32_t signal_bits, AppCtx& app_ctx) {
     }
     if ((signal_bits & ActorSignalBits::kButtonSingleClick) != 0) {
         ESP_LOGI(TAG, "BOOT button single-click: sampling sensor and notifying UserApp");
-#if RODAKOS_STANDARD_HAS_IOT_KIT
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
         if (state.sensor_hub != nullptr && state.sensor_hub->IsRunning()) {
             state.sensor_hub->RequestImmediateSample(true);
         } else if (state.unified_mqtt != nullptr) {
@@ -332,7 +376,7 @@ void OnStandardSystemSignals(void* ctx, uint32_t signal_bits, AppCtx& app_ctx) {
                 });
         }
     }
-#if RODAKOS_STANDARD_HAS_IOT_KIT
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
     if ((signal_bits & ActorSignalBits::kSensorUpdated) != 0 && state.sensor_hub != nullptr) {
         const rodakos::TempHumiditySnapshot snap = state.sensor_hub->GetTempHumiditySnapshot();
         if (state.descriptor != nullptr && state.descriptor->on_event != nullptr) {
@@ -404,12 +448,14 @@ void OnStandardLedTick(void* ctx, int64_t now_us) {
         }
     }
 
-#if RODAKOS_STANDARD_HAS_IOT_KIT
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_ACTUATOR_HUB
     if (state.actuator_hub != nullptr && state.actuator_hub->Tick(now_us / 1000) > 0) {
         if (state.unified_mqtt != nullptr) {
             state.unified_mqtt->RequestShadowReport();
         }
     }
+#endif
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_STATUS_LED
     if (state.status_led != nullptr) {
         const rodakos::HeadlessStatusSnapshot led_snapshot{
             .has_wifi_credentials = state.cached_has_wifi_creds,
@@ -433,7 +479,7 @@ void OnStandardLedTick(void* ctx, int64_t now_us) {
 
 void OnStandardHealthTick(void* ctx, int64_t, uint32_t lowest_stack_free) {
     auto& state = *static_cast<StandardRuntimeState*>(ctx);
-#if RODAKOS_STANDARD_HAS_IOT_KIT
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
     if (state.sensor_hub != nullptr) {
         const rodakos::TempHumiditySnapshot sensor = state.sensor_hub->GetTempHumiditySnapshot();
         char addr_hex[8] = "none";
@@ -502,7 +548,7 @@ bool StepInitLight(StandardCtx& ctx) {
 }
 
 bool StepInitStatusLed(StandardCtx& ctx) {
-#if RODAKOS_STANDARD_HAS_IOT_KIT
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_STATUS_LED
     auto& state = *static_cast<StandardRuntimeState*>(ctx.runtime_state);
     if (state.light == nullptr) {
         return false;
@@ -534,11 +580,50 @@ bool StepInitTempHumiditySensor(StandardCtx& ctx) {
 }
 
 bool StepInitActuatorHub(StandardCtx& ctx) {
-#if RODAKOS_STANDARD_HAS_IOT_KIT
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_ACTUATOR_HUB
     auto& state = *static_cast<StandardRuntimeState*>(ctx.runtime_state);
     static rodakos::ActuatorHub actuator_hub;
     state.actuator_hub = &actuator_hub;
     ctx.RegisterService("actuator_hub", &actuator_hub);
+#else
+    (void)ctx;
+#endif
+    return true;
+}
+
+bool StepInitSdStorage(StandardCtx& ctx) {
+#if RODAKOS_STANDARD_HAS_STORAGE
+    auto& state = *static_cast<StandardRuntimeState*>(ctx.runtime_state);
+    static rodakos::FileService* file_service = rodakos::CreateFileService();
+    state.file_service = file_service;
+    if (file_service != nullptr) {
+        ctx.RegisterService("file_service", file_service);
+    }
+#else
+    (void)ctx;
+#endif
+    return true;
+}
+
+bool StepInitAudioOutput(StandardCtx& ctx) {
+#if RODAKOS_STANDARD_HAS_AUDIO
+    auto& state = *static_cast<StandardRuntimeState*>(ctx.runtime_state);
+    static rodakos::AudioOutputService audio_output;
+    state.audio_output = &audio_output;
+    ctx.RegisterService("audio_output", &audio_output);
+#else
+    (void)ctx;
+#endif
+    return true;
+}
+
+bool StepInitMotionSensor(StandardCtx& ctx) {
+#if RODAKOS_STANDARD_HAS_MOTION
+    auto& state = *static_cast<StandardRuntimeState*>(ctx.runtime_state);
+    RODAK_EXT_BSS static rodakos::Qmi8658MotionSensor qmi8658_sensor;
+    static rodakos::MotionService motion_service(&qmi8658_sensor);
+    state.motion = &motion_service;
+    ctx.RegisterService("motion", &motion_service);
 #else
     (void)ctx;
 #endif
@@ -574,10 +659,15 @@ bool StepInitUnifiedMqtt(StandardCtx& ctx) {
     // handler's own ADC fallback.
     rodakos::BatteryStateProvider* const battery_provider = nullptr;
 #endif
+#if defined(RODAK_MAIN_HAS_AUDIO) && RODAK_MAIN_HAS_AUDIO
+    RODAK_EXT_BSS static rodakos::UnifiedMqttService unified_mqtt(
+        *state.cloud_config, *state.ota_update, state.audio_output, battery_provider, state.light);
+#else
     RODAK_EXT_BSS static rodakos::UnifiedMqttService unified_mqtt(
         *state.cloud_config, *state.ota_update, nullptr, battery_provider, state.light);
+#endif
     unified_mqtt.SetBatteryEnabled(battery_provider != nullptr);
-#if RODAKOS_STANDARD_HAS_IOT_KIT
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
     if (state.sensor_mqtt_provider != nullptr) {
         unified_mqtt.SetSensorProvider(state.sensor_mqtt_provider);
     }
@@ -661,7 +751,7 @@ bool StepBindUserAppRuntime(StandardCtx& ctx) {
         return false;
     }
 
-    const char* reported_features[6] = {};
+    const char* reported_features[12] = {};
     size_t feature_count = 0;
     if (state.light != nullptr && state.light->IsAvailable()) {
         reported_features[feature_count++] = "light";
@@ -677,6 +767,15 @@ bool StepBindUserAppRuntime(StandardCtx& ctx) {
     }
     if (ctx.spec != nullptr && ctx.spec->capabilities.compact_display) {
         reported_features[feature_count++] = "display.compact";
+    }
+    if (ctx.spec != nullptr && ctx.spec->capabilities.sd_storage) {
+        reported_features[feature_count++] = "storage.sd";
+    }
+    if (ctx.spec != nullptr && ctx.spec->capabilities.audio_output) {
+        reported_features[feature_count++] = "audio.output";
+    }
+    if (ctx.spec != nullptr && ctx.spec->capabilities.motion_sensor) {
+        reported_features[feature_count++] = "sensor.motion";
     }
     state.unified_mqtt->SetNodeCapabilities({
         .profile = (ctx.spec != nullptr && ctx.spec->profile != nullptr) ? ctx.spec->profile
@@ -733,6 +832,9 @@ constexpr StandardComposeOps kDeviceComposeOps{
     .init_status_led = StepInitStatusLed,
     .init_temp_humidity_sensor = StepInitTempHumiditySensor,
     .init_actuator_hub = StepInitActuatorHub,
+    .init_sd_storage = StepInitSdStorage,
+    .init_audio_output = StepInitAudioOutput,
+    .init_motion_sensor = StepInitMotionSensor,
     .init_ota_direct_ab = StepInitOtaDirectAb,
     .init_unified_mqtt = StepInitUnifiedMqtt,
     .init_board_buttons = StepInitBoardButtons,
@@ -831,7 +933,7 @@ bool ComposeStandardStage(ProductContext& boot_ctx) {
 
 bool StartStandardStage(ProductContext& boot_ctx) {
     auto& state = *static_cast<StandardRuntimeState*>(boot_ctx.user_state);
-#if RODAKOS_STANDARD_HAS_IOT_KIT
+#if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
     // Blueprint Section 4.1 Stage 7: start resident lightweight sensors with a bounded first-sample
     // wait (<= 300 ms) so initial telemetry/shadow carries real readings when hardware is attached.
     if (state.sensor_hub != nullptr) {

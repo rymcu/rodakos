@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -42,7 +43,7 @@ FEATURE_PREREQUISITES = {
     "appearance": ("ui",),
     "motion": ("ui",),
     "voice": ("audio",),
-    "camera": ("audio", "jpeg_alloc"),
+    "camera": ("jpeg_alloc",),
     "apps": ("ui",),
 }
 # The root CMakeLists.txt Stage A chip rules, checked against the board's chip. First the hardware,
@@ -53,6 +54,7 @@ FEATURE_PREREQUISITES = {
 USB_OTG_TARGETS = ("esp32s2", "esp32s3", "esp32p4", "esp32h4")
 PSRAM_TARGETS = ("esp32", "esp32s2", "esp32s3", "esp32p4")
 MANAGED_COMPONENT_TARGETS = ("esp32s3",)
+PSRAM_HARDWARE_ONLY_FEATURES = ("appearance",)
 FEATURE_CHIP_TARGETS = {
     "usb_msc": ("USB OTG", USB_OTG_TARGETS),
     "jpeg_alloc": ("PSRAM", PSRAM_TARGETS),
@@ -66,6 +68,9 @@ CAPABILITY_REQUIRED_FEATURE = {
     "temp_humidity_sensor": "iot_kit",
     "relay_actuator": "iot_kit",
     "compact_display": "ui",
+    "sd_storage": "storage",
+    "audio_output": "audio",
+    "motion_sensor": "motion",
 }
 CAPABILITY_KEYS = (
     "status_led",
@@ -74,13 +79,16 @@ CAPABILITY_KEYS = (
     "compact_display",
     "battery",
     "relay_actuator",
+    "sd_storage",
+    "audio_output",
+    "motion_sensor",
 )
 # Stage A modules and exclusive managed dependencies that may enter main REQUIRES only when at
 # least one owning Stage A feature is enabled in product.json.
 STAGE_A_GUARDED_REQUIRES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (("iot_kit",), ("rodakos_iot_kit",)),
     (("ui",), ("rodakos_ui", "rodakos_fonts", "lvgl", "lvgl__lvgl", "esp_lvgl_port",
-               "espressif__esp_lvgl_port", "rodak_appearance")),
+               "espressif__esp_lvgl_port")),
     (("appearance",), ("rodak_appearance",)),
     (("jpeg_alloc",), ("rodakos_jpeg_alloc", "esp_new_jpeg", "espressif__esp_new_jpeg")),
     (("voice",), ("rodakos_voice", "esp-sr", "espressif__esp-sr")),
@@ -89,7 +97,7 @@ STAGE_A_GUARDED_REQUIRES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = 
     (("usb_msc",), ("rodakos_usb_msc", "esp_tinyusb", "espressif__esp_tinyusb", "tinyusb",
                     "espressif__tinyusb")),
     (("apps",), ("rodakos_apps",)),
-    (("audio", "voice", "camera"), ("rodakos_audio", "esp_codec_dev", "espressif__esp_codec_dev")),
+    (("audio", "voice"), ("rodakos_audio", "esp_codec_dev", "espressif__esp_codec_dev")),
     (("storage", "usb_msc"), ("rodakos_storage",)),
 )
 
@@ -154,6 +162,95 @@ def _require_prerequisites(product_json_path: Path, features: list[str], feature
         )
 
 
+def _load_amend_yaml(text: str) -> Any:
+    try:
+        import yaml  # noqa: PLC0415
+    except ImportError:
+        try:
+            from ruamel.yaml import YAML  # noqa: PLC0415
+        except ImportError:
+            return None
+        parser = YAML(typ="safe")
+        parser.allow_duplicate_keys = False
+        return parser.load(text)
+
+    class _Loader(yaml.SafeLoader):
+        def construct_mapping(self, node: Any, deep: bool = False) -> dict[Any, Any]:
+            seen: set[Any] = set()
+            for key_node, _ in node.value:
+                if key_node.tag == "tag:yaml.org,2002:merge":
+                    raise ValueError(f"merge key at {key_node.start_mark}")
+                key = self.construct_object(key_node, deep=True)
+                if key in seen:
+                    raise ValueError(f"repeats {key!r} at {key_node.start_mark}")
+                seen.add(key)
+            return super().construct_mapping(node, deep)
+
+    return yaml.load(text, Loader=_Loader)
+
+
+def _validate_confined_amend_dir(
+    product_json_path: Path, raw_amend_dir: str, resolved_amend: Path
+) -> None:
+    if resolved_amend.is_symlink():
+        raise ValueError(
+            f"{product_json_path}: amend_dir '{raw_amend_dir}' must not be a symbolic link"
+        )
+    if not (resolved_amend / "board_amend.yaml").is_file():
+        raise FileNotFoundError(
+            f"{product_json_path}: amend_dir '{raw_amend_dir}' is missing board_amend.yaml"
+        )
+    for walk_root, dirnames, filenames in os.walk(resolved_amend, followlinks=False):
+        root_path = Path(walk_root)
+        for entry_name in (*dirnames, *filenames):
+            entry_path = root_path / entry_name
+            if entry_path.is_symlink():
+                raise ValueError(
+                    f"{product_json_path}: amend_dir '{raw_amend_dir}' contains symbolic link "
+                    f"'{entry_path.name}'"
+                )
+    amend_root = resolved_amend.resolve(strict=True)
+    manifest_text = (amend_root / "board_amend.yaml").read_text(encoding="utf-8")
+    manifest = _load_amend_yaml(manifest_text)
+    if manifest is None:
+        return
+    if not isinstance(manifest, dict):
+        raise ValueError(
+            f"{product_json_path}: board_amend.yaml in '{raw_amend_dir}' must be a YAML mapping"
+        )
+    apply_items = manifest.get("apply")
+    if not isinstance(apply_items, list) or not apply_items:
+        raise ValueError(
+            f"{product_json_path}: board_amend.yaml in '{raw_amend_dir}' must declare a non-empty "
+            "'apply' list"
+        )
+    for idx, item in enumerate(apply_items):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(
+                f"{product_json_path}: board_amend.yaml apply[{idx}] in '{raw_amend_dir}' must be "
+                "a non-empty string"
+            )
+        item_path = Path(item)
+        if item.startswith("~") or os.path.isabs(item) or item_path.is_absolute() or ".." in item_path.parts:
+            raise ValueError(
+                f"{product_json_path}: board_amend.yaml apply[{idx}] '{item}' escapes amend_dir "
+                f"'{raw_amend_dir}'"
+            )
+        target = (amend_root / item_path).resolve(strict=False)
+        try:
+            target.relative_to(amend_root)
+        except ValueError as err:
+            raise ValueError(
+                f"{product_json_path}: board_amend.yaml apply[{idx}] '{item}' escapes amend_dir "
+                f"'{raw_amend_dir}'"
+            ) from err
+        if target == amend_root or not target.is_file():
+            raise ValueError(
+                f"{product_json_path}: board_amend.yaml apply[{idx}] '{item}' must name an "
+                f"existing file inside '{raw_amend_dir}'"
+            )
+
+
 def _validate_feature_chip(product_json_path: Path, features: list[str], chip: str) -> None:
     for feature in features:
         if feature not in FEATURE_CHIP_TARGETS:
@@ -169,6 +266,12 @@ def _validate_feature_chip(product_json_path: Path, features: list[str], chip: s
                 f"{product_json_path}: Stage A feature '{feature}' is restricted to "
                 f"{list(MANAGED_COMPONENT_TARGETS)}, the only targets its managed components and "
                 f"ABI resolve for; board chip '{chip}' is not supported"
+            )
+    for feature in PSRAM_HARDWARE_ONLY_FEATURES:
+        if feature in features and chip not in PSRAM_TARGETS:
+            raise ValueError(
+                f"{product_json_path}: Stage A feature '{feature}' requires a chip with "
+                f"PSRAM; board chip '{chip}' has none (supported: {list(PSRAM_TARGETS)})"
             )
 
 
@@ -257,6 +360,9 @@ def load_and_validate_product(
         "compact_display": False,
         "battery": False,
         "relay_actuator": False,
+        "sd_storage": False,
+        "audio_output": False,
+        "motion_sensor": False,
     }
     capabilities = {key: raw_caps.get(key, capability_defaults[key]) for key in CAPABILITY_KEYS}
     for cap_name, req_feat in CAPABILITY_REQUIRED_FEATURE.items():
@@ -272,18 +378,19 @@ def load_and_validate_product(
     device_name = str(raw.get("device_name") or board_meta.get("device_name") or product)
 
     product_dir = product_json_path.resolve().parent
-    amend_dir = raw.get("amend_dir", "")
-    if amend_dir:
-        if not isinstance(amend_dir, str):
-            raise ValueError(f"{product_json_path}: 'amend_dir' must be a string path")
+    amend_dir = ""
+    if "amend_dir" in raw:
+        raw_amend = raw["amend_dir"]
+        if not isinstance(raw_amend, str) or not raw_amend.strip():
+            raise ValueError(f"{product_json_path}: 'amend_dir' must be a non-empty string path")
+        amend_dir = raw_amend
         cand = Path(amend_dir)
         resolved_amend = cand if cand.is_absolute() else (repo_root / cand)
-        if not resolved_amend.is_dir():
-            resolved_amend = product_dir / cand
-        if not (resolved_amend / "board_amend.yaml").is_file():
-            raise FileNotFoundError(
-                f"{product_json_path}: amend_dir '{amend_dir}' is missing board_amend.yaml"
-            )
+        if not resolved_amend.exists() and not resolved_amend.is_symlink():
+            alt_amend = product_dir / cand
+            if alt_amend.exists() or alt_amend.is_symlink():
+                resolved_amend = alt_amend
+        _validate_confined_amend_dir(product_json_path, amend_dir, resolved_amend)
 
     user_defaults = raw.get("sdkconfig_defaults_user", "")
     if user_defaults:
@@ -398,6 +505,9 @@ def render_compose_files(spec: dict[str, Any]) -> tuple[str, str]:
         ("init_status_led", caps["status_led"]),
         ("init_temp_humidity_sensor", caps["temp_humidity_sensor"]),
         ("init_actuator_hub", caps["relay_actuator"]),
+        ("init_sd_storage", caps["sd_storage"]),
+        ("init_audio_output", caps["audio_output"]),
+        ("init_motion_sensor", caps["motion_sensor"]),
         ("init_ota_direct_ab", True),
         ("init_unified_mqtt", True),
         ("init_board_buttons", caps["board_buttons"]),
@@ -432,6 +542,9 @@ def render_compose_files(spec: dict[str, Any]) -> tuple[str, str]:
         f'        .compact_display = {"true" if caps["compact_display"] else "false"},',
         f'        .battery = {"true" if caps["battery"] else "false"},',
         f'        .relay_actuator = {"true" if caps["relay_actuator"] else "false"},',
+        f'        .sd_storage = {"true" if caps["sd_storage"] else "false"},',
+        f'        .audio_output = {"true" if caps["audio_output"] else "false"},',
+        f'        .motion_sensor = {"true" if caps["motion_sensor"] else "false"},',
         "    },",
         "};",
         "",

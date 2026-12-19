@@ -11,6 +11,20 @@ namespace rodakos {
 class MusicPlayerService;
 class AudioOutputService;
 
+class AudioFocusMediaControl {
+public:
+    virtual ~AudioFocusMediaControl() = default;
+    virtual bool SetPlaybackBlocked(bool blocked) = 0;
+    virtual bool IsFocusPlaybackActive() = 0;
+    virtual bool IsFocusPlaybackPaused() = 0;
+    virtual int GetFocusPlaybackVolume() = 0;
+    virtual bool SetFocusPlaybackVolume(int volume) = 0;
+    virtual void PauseFocusPlayback() = 0;
+    virtual void ResumeFocusPlayback() = 0;
+    virtual bool SuspendPlaybackHardware() = 0;
+    virtual bool ReleasePlaybackHardware() = 0;
+};
+
 enum class AudioFocusGain {
     kDuck,
     kPause,
@@ -35,6 +49,8 @@ struct AudioFocusState {
 class AudioFocusService {
 public:
     AudioFocusService(MusicPlayerService& music_player, AudioOutputService& audio_output);
+    explicit AudioFocusService(AudioOutputService& audio_output,
+                               AudioFocusMediaControl* media = nullptr);
     ~AudioFocusService();
 
     bool RequestFocus(const AudioFocusRequest& request, uint32_t& token);
@@ -47,7 +63,7 @@ private:
     void RestoreFocusLocked();
     void ClearFocusLocked();
 
-    MusicPlayerService& music_player_;
+    AudioFocusMediaControl* media_ = nullptr;
     AudioOutputService& audio_output_;
     SemaphoreHandle_t mutex_ = nullptr;
     bool active_ = false;

@@ -68,7 +68,18 @@ function Resolve-AmendDirectory {
     $candidate = if ([System.IO.Path]::IsPathRooted($RawAmend)) {
         $RawAmend
     } else {
-        Join-Path $repoRoot $RawAmend
+        $repoCandidate = Join-Path $repoRoot $RawAmend
+        if (-not (Test-Path -LiteralPath $repoCandidate -PathType Container) -and
+            -not [string]::IsNullOrWhiteSpace($productJsonPath)) {
+            $productCandidate = Join-Path (Split-Path -Parent $productJsonPath) $RawAmend
+            if (Test-Path -LiteralPath $productCandidate -PathType Container) {
+                $productCandidate
+            } else {
+                $repoCandidate
+            }
+        } else {
+            $repoCandidate
+        }
     }
     if (-not (Test-Path -LiteralPath $candidate -PathType Container)) {
         throw "未找到 Board Manager amend 目录：$candidate"
@@ -156,15 +167,33 @@ foreach ($defaultsRel in $boardMeta.SdkconfigDefaults) {
     $effectiveDefaultsList.Add($defaultsRel)
 }
 if (-not [string]::IsNullOrWhiteSpace($productUserDefaultsRel)) {
+    $effectiveUserDefaults = $productUserDefaultsRel
     $userDefaultsPath = if ([System.IO.Path]::IsPathRooted($productUserDefaultsRel)) {
         $productUserDefaultsRel
     } else {
-        Join-Path $repoRoot $productUserDefaultsRel
+        $repoDefaultsCandidate = Join-Path $repoRoot $productUserDefaultsRel
+        if (-not (Test-Path -LiteralPath $repoDefaultsCandidate -PathType Leaf) -and
+            -not [string]::IsNullOrWhiteSpace($productJsonPath)) {
+            $productDefaultsCandidate = Join-Path (Split-Path -Parent $productJsonPath) $productUserDefaultsRel
+            if (Test-Path -LiteralPath $productDefaultsCandidate -PathType Leaf) {
+                $resolvedUserDefaults = (Resolve-Path -LiteralPath $productDefaultsCandidate).Path
+                if ($resolvedUserDefaults.StartsWith($repoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $effectiveUserDefaults = $resolvedUserDefaults.Substring($repoRoot.Length).TrimStart('\', '/').Replace('\', '/')
+                } else {
+                    $effectiveUserDefaults = $resolvedUserDefaults.Replace('\', '/')
+                }
+                $productDefaultsCandidate
+            } else {
+                $repoDefaultsCandidate
+            }
+        } else {
+            $repoDefaultsCandidate
+        }
     }
     if (-not (Test-Path -LiteralPath $userDefaultsPath -PathType Leaf)) {
         throw "缺少产品级 sdkconfig.defaults.user：$userDefaultsPath"
     }
-    $effectiveDefaultsList.Add($productUserDefaultsRel)
+    $effectiveDefaultsList.Add($effectiveUserDefaults)
 }
 
 if ($ValidateOnly) {

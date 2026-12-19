@@ -498,7 +498,7 @@ class SourceSubstitutionTests(unittest.TestCase):
 
     def test_bare_local_short_name_conflicts_whichever_manifest_declares_the_registry_pin(self):
         # Moving the Registry pin to the later manifest and the local short name to the earlier one.
-        self.replace(UI_MANIFEST, '  lvgl/lvgl:\n    version: "9.3.0"\n    rules:\n      - if: "target == esp32s3"\n',
+        self.replace(UI_MANIFEST, '  lvgl/lvgl:\n    version: "9.3.0"\n',
                      "  lvgl:\n    override_path: local/lvgl\n")
         self.append_dependency(self.VOICE, '  lvgl/lvgl: "9.3.0"\n')
         for check_lock in (False, True):
@@ -905,7 +905,7 @@ class RegistrySourceInventoryTests(unittest.TestCase):
                         self.assert_rejected(r"Unsupported YAML (value|key)", check_lock=check_lock)
 
     def test_flow_and_block_conditional_versions_are_rejected_in_real_manifests(self):
-        old = '  lvgl/lvgl:\n    version: "9.3.0"\n    rules:\n      - if: "target == esp32s3"\n'
+        old = '  lvgl/lvgl:\n    version: "9.3.0"\n'
         for rules in ('    rules: [{if: "target == esp32", version: "8.0.0"}]\n',
                       '    rules:\n      - {if: "target == esp32", version: "8.0.0"}\n',
                       '    rules:\n      - if: "target == esp32"\n        "version": "8.0.0"\n',

@@ -19,6 +19,9 @@ struct StandardCapabilitiesSpec {
     bool compact_display = false;
     bool battery = false;
     bool relay_actuator = false;
+    bool sd_storage = false;
+    bool audio_output = false;
+    bool motion_sensor = false;
 };
 
 struct StandardProductSpec {
@@ -43,6 +46,9 @@ struct StandardComposeOps {
     bool (*init_status_led)(StandardCtx& ctx) = nullptr;
     bool (*init_temp_humidity_sensor)(StandardCtx& ctx) = nullptr;
     bool (*init_actuator_hub)(StandardCtx& ctx) = nullptr;
+    bool (*init_sd_storage)(StandardCtx& ctx) = nullptr;
+    bool (*init_audio_output)(StandardCtx& ctx) = nullptr;
+    bool (*init_motion_sensor)(StandardCtx& ctx) = nullptr;
     bool (*init_ota_direct_ab)(StandardCtx& ctx) = nullptr;
     bool (*init_unified_mqtt)(StandardCtx& ctx) = nullptr;
     bool (*init_board_buttons)(StandardCtx& ctx) = nullptr;
@@ -52,7 +58,7 @@ struct StandardComposeOps {
 };
 
 struct StandardCtx {
-    static constexpr size_t kMaxExposedServices = 10;
+    static constexpr size_t kMaxExposedServices = 16;
 
     const StandardProductSpec* spec = nullptr;
     const StandardComposeOps* ops = nullptr;

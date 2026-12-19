@@ -92,11 +92,12 @@ if(DEFINED RODAK_TEST_EARLY)
     set(CMAKE_BUILD_EARLY_EXPANSION 1)
 endif()
 # A sdkconfig.cmake-style value: "y" on, "" off; RODAK_TEST_UNSET names a symbol left missing.
-foreach(_symbol IN ITEMS CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING)
+foreach(_symbol IN ITEMS CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING
+        CONFIG_RODAKOS_APP_MESSAGES CONFIG_RODAKOS_APP_WOL)
     if(NOT _symbol IN_LIST RODAK_TEST_UNSET)
         if(DEFINED RODAK_TEST_${_symbol})
             set(${_symbol} "${RODAK_TEST_${_symbol}}")
-        else()
+        elseif(_symbol MATCHES "^CONFIG_RODAKOS_CLOUD_")
             set(${_symbol} "y")
         endif()
     endif()
@@ -981,17 +982,27 @@ class CloudLeafSelectionTests(unittest.TestCase):
         return srcs.split(), result, definitions.split()
 
     def assert_selection(self, srcs: list[str], definitions: list[str], *, inbox_wol: bool,
-                         voice: bool, stream_peers: bool = False, lan: bool = True,
-                         serial: bool = True):
+                         voice: bool, stream_peers: bool = False, appearance: bool | None = None,
+                         lan: bool = True, serial: bool = True,
+                         inbox: bool | None = None, wol: bool | None = None):
         self.assertTrue(srcs, "rodakos_cloud registered no sources")
-        # The handler calls into the peer unit only under the same predicate that links it.
-        self.assertEqual(definitions,
-                         ["PRIVATE:RODAKOS_CLOUD_STREAM_PEERS=1"] if stream_peers else [])
+        expected_defs = []
+        if stream_peers:
+            expected_defs.append("PRIVATE:RODAKOS_CLOUD_STREAM_PEERS=1")
+        if voice:
+            expected_defs.append("PRIVATE:RODAKOS_CLOUD_HAS_VOICE=1")
+        if (stream_peers and voice and inbox_wol) if appearance is None else appearance:
+            expected_defs.append("PRIVATE:RODAKOS_CLOUD_HAS_APPEARANCE=1")
+        self.assertEqual(definitions, expected_defs)
         self.assertEqual(len(srcs), len(set(srcs)), srcs)
         for source in ALWAYS:
             self.assertIn(source, srcs)
-        for source in INBOX_WOL:
-            (self.assertIn if inbox_wol else self.assertNotIn)(source, srcs)
+        want_inbox = inbox_wol if inbox is None else inbox
+        want_wol = inbox_wol if wol is None else wol
+        for source in ("phone_os/inbox_model.cc", "phone_os/inbox_service.cc"):
+            (self.assertIn if want_inbox else self.assertNotIn)(source, srcs)
+        for source in ("phone_os/wake_on_lan_packet.cc", "phone_os/wake_on_lan_service.cc"):
+            (self.assertIn if want_wol else self.assertNotIn)(source, srcs)
         for source in VOICE:
             (self.assertIn if voice else self.assertNotIn)(source, srcs)
         for source in STREAM_PEERS:
@@ -1079,6 +1090,20 @@ class CloudLeafSelectionTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     leaves = full if recipe["board"] == BIGSMART else trimmed
                     self.assert_selection(srcs, definitions, **leaves, lan=lan, serial=serial)
+
+    def test_app_leaves_trim_inbox_and_wol_in_cloud(self):
+        for messages_on, wol_on in ((True, False), (False, True), (False, False)):
+            config = {
+                "CONFIG_RODAKOS_APP_MESSAGES": "y" if messages_on else "",
+                "CONFIG_RODAKOS_APP_WOL": "y" if wol_on else "",
+            }
+            with self.subTest(messages=messages_on, wol=wol_on):
+                srcs, result, definitions = self.select(
+                    board=HEADLESS_BOARDS[2][1], product="env_display_node",
+                    features=["ui", "apps"], headless=False, config=config)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_selection(srcs, definitions, inbox_wol=False, voice=False,
+                                      appearance=False, inbox=messages_on, wol=wol_on)
 
     def test_early_expansion_registers_every_channel_unit(self):
         # Kconfig has produced nothing yet, so neither a missing nor an off symbol may trim.

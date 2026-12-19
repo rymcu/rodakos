@@ -40,6 +40,18 @@ foreach(_rodak_feat IN LISTS _rodak_features)
     endif()
 endforeach()
 
+function(rodak_apply_standard_feature_defs target_lib features)
+    if("storage" IN_LIST features)
+        target_compile_definitions(${target_lib} PRIVATE RODAK_MAIN_HAS_STORAGE=1)
+    endif()
+    if("audio" IN_LIST features)
+        target_compile_definitions(${target_lib} PRIVATE RODAK_MAIN_HAS_AUDIO=1)
+    endif()
+    if("motion" IN_LIST features)
+        target_compile_definitions(${target_lib} PRIVATE RODAK_MAIN_HAS_MOTION=1)
+    endif()
+endfunction()
+
 if(_rodak_product_json AND NOT _rodak_product_json STREQUAL "NOTFOUND")
     list(APPEND _rodak_main_requires
         esp_board_manager
@@ -141,6 +153,7 @@ if(_rodak_product_json AND NOT _rodak_product_json STREQUAL "NOTFOUND")
         INCLUDE_DIRS ${_rodak_product_include_dirs}
         REQUIRES ${_rodak_main_requires}
     )
+    rodak_apply_standard_feature_defs(${COMPONENT_LIB} "${_rodak_features}")
     return()
 endif()
 
@@ -153,6 +166,7 @@ if(_rodak_is_headless)
         INCLUDE_DIRS "."
         REQUIRES ${_rodak_main_requires}
     )
+    rodak_apply_standard_feature_defs(${COMPONENT_LIB} "${_rodak_features}")
     return()
 endif()
 

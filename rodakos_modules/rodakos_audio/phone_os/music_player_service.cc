@@ -49,9 +49,38 @@ const char* ModeName(MusicPlaybackMode mode) {
 
 }  // namespace
 
+AudioFocusService::AudioFocusService(MusicPlayerService& music_player,
+                                     AudioOutputService& audio_output)
+    : AudioFocusService(audio_output, &music_player) {}
+
 MusicPlayerService::MusicPlayerService(AudioService& audio, FileService* file_service)
     : audio_(audio), file_service_(file_service) {
     mutex_ = xSemaphoreCreateMutex();
+}
+
+bool MusicPlayerService::IsFocusPlaybackActive() {
+    const auto status = GetState().audio.status;
+    return status == AudioPlaybackStatus::kLoading || status == AudioPlaybackStatus::kPlaying;
+}
+
+bool MusicPlayerService::IsFocusPlaybackPaused() {
+    return GetState().audio.status == AudioPlaybackStatus::kPaused;
+}
+
+int MusicPlayerService::GetFocusPlaybackVolume() {
+    return GetState().audio.volume;
+}
+
+bool MusicPlayerService::SetFocusPlaybackVolume(int next_volume) {
+    return SetVolume(next_volume);
+}
+
+void MusicPlayerService::PauseFocusPlayback() {
+    Pause();
+}
+
+void MusicPlayerService::ResumeFocusPlayback() {
+    Resume();
 }
 
 MusicPlayerService::~MusicPlayerService() {
