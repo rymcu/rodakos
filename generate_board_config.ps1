@@ -293,9 +293,11 @@ $sdkconfigPartition = Get-FirstRegexGroup -FilePath $sdkconfigPath -Pattern '^CO
 $expectedProduct = if ([string]::IsNullOrWhiteSpace($Product)) { "" } else { $Product }
 $recordedProduct = if ([string]::IsNullOrWhiteSpace($cmakeProduct)) { "" } else { $cmakeProduct }
 
+$sdkconfigExists = Test-Path -LiteralPath $sdkconfigPath -PathType Leaf
 $buildBoardChanged = ($cmakeBoard -and $cmakeBoard -ne $Board) -or
                      ($cmakeAmendHash -and $cmakeAmendHash -ne $amendHash) -or
                      ($cmakeBoard -and $recordedProduct -ne $expectedProduct) -or
+                     ($sdkconfigExists -and [string]::IsNullOrWhiteSpace($sdkconfigBoard)) -or
                      ($sdkconfigBoard -and $sdkconfigBoard -ne $Board) -or
                      ($sdkconfigTarget -and $sdkconfigTarget -ne $boardMeta.Chip) -or
                      ($sdkconfigPartition -and $sdkconfigPartition -ne $expectedPartition)
@@ -384,7 +386,17 @@ try {
 
     Write-SelectedBoardCmake
     $env:IDF_TARGET = $boardMeta.Chip
-    $env:SDKCONFIG_DEFAULTS = ($effectiveDefaultsList -join ';')
+    $reconfigureDefaults = [System.Collections.Generic.List[string]]::new()
+    $bmgrDefaultsRel = "components/gen_bmgr_codes/board_manager.defaults"
+    if (Test-Path -LiteralPath (Join-Path $repoRoot $bmgrDefaultsRel) -PathType Leaf) {
+        $reconfigureDefaults.Add($bmgrDefaultsRel)
+    }
+    foreach ($defRel in $effectiveDefaultsList) {
+        if (-not $reconfigureDefaults.Contains($defRel)) {
+            $reconfigureDefaults.Add($defRel)
+        }
+    }
+    $env:SDKCONFIG_DEFAULTS = ($reconfigureDefaults -join ';')
 
     if ($isIsolated) {
         $sdkconfigPosix = $sdkconfigPath.Replace('\', '/')
