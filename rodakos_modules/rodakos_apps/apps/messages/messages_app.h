@@ -68,6 +68,7 @@ private:
 
     lv_obj_t* root_ = nullptr;
     lv_obj_t* title_label_ = nullptr;
+    lv_obj_t* action_button_ = nullptr;
     lv_obj_t* content_ = nullptr;
     lv_timer_t* refresh_timer_ = nullptr;
 };

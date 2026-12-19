@@ -28,8 +28,12 @@ constexpr int kGestureDistance = 48;
 // Fast enough to follow 60 ms reply frames sentence by sentence; when nothing changes the
 // callback reads one counter.
 constexpr uint32_t kVoiceTimerPeriodMs = 100;
-constexpr lv_coord_t kVoiceOverlayWidth = 300;
+constexpr lv_coord_t kVoiceOverlayWidth = 304;
 constexpr lv_coord_t kVoiceOverlayBottomGap = 8;
+constexpr lv_coord_t kVoiceOverlayPadHor = 11;
+constexpr lv_coord_t kVoiceOverlayPadVer = 8;
+constexpr lv_coord_t kVoiceLabelLineSpace = 3;
+constexpr lv_coord_t kVoiceMaxCaptionLines = 5;
 
 lv_obj_t* CreateLabel(lv_obj_t* parent,
                       const char* text,
@@ -617,9 +621,31 @@ void PhoneShell::ApplyVoiceFrame(const rodakos::VoiceOverlayFrame& frame) {
         }
     }
     // Progress and captions share one look: centred text on the same glass, no icon. Progress is a
-    // single line; a caption may wrap to two.
+    // single line; captions expand across full lines so multi-line sentences never clip mid-glyph.
     const bool caption = frame.mode == rodakos::VoiceOverlayMode::kCaption;
-    lv_label_set_long_mode(voice_label_, caption ? LV_LABEL_LONG_WRAP : LV_LABEL_LONG_DOT);
+    const lv_coord_t line_height = lv_font_get_line_height(&phone_font_14);
+    if (!caption) {
+        lv_obj_set_height(voice_label_, line_height + 2);
+        lv_label_set_long_mode(voice_label_, LV_LABEL_LONG_DOT);
+    } else {
+        const lv_coord_t overlay_width =
+            std::max<lv_coord_t>(80, std::min<lv_coord_t>(kVoiceOverlayWidth, ui_.width() - 16));
+        const lv_coord_t content_width =
+            std::max<lv_coord_t>(40, overlay_width - 2 * (kVoiceOverlayPadHor + 1));
+        const lv_coord_t max_caption_height =
+            kVoiceMaxCaptionLines * line_height +
+            (kVoiceMaxCaptionLines - 1) * kVoiceLabelLineSpace;
+        lv_point_t text_size = {0, 0};
+        lv_text_get_size(&text_size, frame.text.c_str(), &phone_font_14, 0,
+                         kVoiceLabelLineSpace, content_width, LV_TEXT_FLAG_NONE);
+        if (text_size.y > max_caption_height) {
+            lv_obj_set_height(voice_label_, max_caption_height);
+            lv_label_set_long_mode(voice_label_, LV_LABEL_LONG_DOT);
+        } else {
+            lv_obj_set_height(voice_label_, LV_SIZE_CONTENT);
+            lv_label_set_long_mode(voice_label_, LV_LABEL_LONG_WRAP);
+        }
+    }
     lv_label_set_text(voice_label_, frame.text.c_str());
     StyleVoiceOverlay();
     lv_obj_update_layout(voice_overlay_);
@@ -636,10 +662,12 @@ void PhoneShell::CreateVoiceOverlay() {
         return;
     }
     lv_obj_remove_style_all(voice_overlay_);
-    lv_obj_set_width(voice_overlay_, kVoiceOverlayWidth);
+    const lv_coord_t overlay_width =
+        std::max<lv_coord_t>(80, std::min<lv_coord_t>(kVoiceOverlayWidth, ui_.width() - 16));
+    lv_obj_set_width(voice_overlay_, overlay_width);
     lv_obj_set_height(voice_overlay_, LV_SIZE_CONTENT);
-    lv_obj_set_style_pad_hor(voice_overlay_, 12, 0);
-    lv_obj_set_style_pad_ver(voice_overlay_, 7, 0);
+    lv_obj_set_style_pad_hor(voice_overlay_, kVoiceOverlayPadHor, 0);
+    lv_obj_set_style_pad_ver(voice_overlay_, kVoiceOverlayPadVer, 0);
     lv_obj_set_style_border_width(voice_overlay_, 1, 0);
     // Glass look without a backdrop blur (LVGL 9.3 has none, and a snapshot blur would compete with
     // audio for the CPU): a translucent tinted fill with a vertical sheen, a light hairline edge and
@@ -658,9 +686,7 @@ void PhoneShell::CreateVoiceOverlay() {
     lv_obj_set_width(voice_label_, LV_PCT(100));
     lv_obj_set_style_text_align(voice_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(voice_label_, &phone_font_14, 0);
-    lv_obj_set_style_text_line_space(voice_label_, 1, 0);
-    // Two lines at most; static, never scrolling, so the SPI bus stays free for audio.
-    lv_obj_set_style_max_height(voice_label_, 40, 0);
+    lv_obj_set_style_text_line_space(voice_label_, kVoiceLabelLineSpace, 0);
 }
 
 void PhoneShell::StyleVoiceOverlay() {
@@ -668,20 +694,20 @@ void PhoneShell::StyleVoiceOverlay() {
         return;
     }
     // Tint from the theme background so the glass reads as light glass on light themes and smoked
-    // glass on dark ones; the text colour already contrasts with that background.
+    // glass on dark ones; higher opacity keeps multi-line captions legible over text-dense screens.
     const lv_color_t base = rodakos_theme_bg_secondary();
     const bool light = lv_color_luminance(base) > 128;
     const lv_color_t sheen = lv_color_mix(lv_color_white(), base, light ? LV_OPA_60 : LV_OPA_20);
-    lv_obj_set_style_radius(voice_overlay_, 16, 0);
+    lv_obj_set_style_radius(voice_overlay_, 14, 0);
     lv_obj_set_style_bg_color(voice_overlay_, sheen, 0);
     lv_obj_set_style_bg_grad_color(voice_overlay_, base, 0);
-    lv_obj_set_style_bg_main_opa(voice_overlay_, light ? LV_OPA_80 : LV_OPA_70, 0);
-    lv_obj_set_style_bg_grad_opa(voice_overlay_, light ? LV_OPA_70 : LV_OPA_80, 0);
+    lv_obj_set_style_bg_main_opa(voice_overlay_, LV_OPA_90, 0);
+    lv_obj_set_style_bg_grad_opa(voice_overlay_, static_cast<lv_opa_t>(242), 0);
     lv_obj_set_style_bg_opa(voice_overlay_, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(voice_overlay_, lv_color_white(), 0);
-    lv_obj_set_style_border_opa(voice_overlay_, light ? LV_OPA_70 : LV_OPA_20, 0);
+    lv_obj_set_style_border_opa(voice_overlay_, light ? LV_OPA_70 : LV_OPA_30, 0);
     lv_obj_set_style_shadow_color(voice_overlay_, lv_color_black(), 0);
-    lv_obj_set_style_shadow_opa(voice_overlay_, light ? LV_OPA_20 : LV_OPA_40, 0);
+    lv_obj_set_style_shadow_opa(voice_overlay_, light ? LV_OPA_20 : LV_OPA_50, 0);
     lv_obj_set_style_text_color(voice_label_, rodakos_theme_text_primary(), 0);
 }
 

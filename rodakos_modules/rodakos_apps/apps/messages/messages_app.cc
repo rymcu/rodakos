@@ -12,17 +12,24 @@
 
 #include <esp_log.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace {
 constexpr const char* TAG = "MessagesApp";
 constexpr uint32_t kRefreshPeriodMs = 250;
 constexpr lv_coord_t kContentTop = kRodakosAppHeaderHeight;
-constexpr lv_coord_t kFilterBarHeight = 28;
+constexpr lv_coord_t kFilterBarHeight = 32;
 constexpr lv_coord_t kFooterHeight = 50;
+constexpr lv_coord_t kListPadHor = 8;
+constexpr lv_coord_t kListPadVer = 6;
+constexpr lv_coord_t kListRowGap = 6;
+constexpr lv_coord_t kRowHeight = 56;
+constexpr lv_coord_t kRowPadHor = 10;
 
 void DeferReturnHome(void* user_data) {
     auto* context = static_cast<PhoneAppContext*>(user_data);
@@ -46,6 +53,56 @@ lv_obj_t* CreateText(lv_obj_t* parent, const char* text, const lv_font_t* font, 
     return label;
 }
 
+std::string CollapseSingleLine(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    bool pending_space = false;
+    for (unsigned char ch : text) {
+        if (ch <= 0x20u) {
+            if (!out.empty()) {
+                pending_space = true;
+            }
+            continue;
+        }
+        if (pending_space) {
+            out.push_back(' ');
+            pending_space = false;
+        }
+        out.push_back(static_cast<char>(ch));
+    }
+    return out;
+}
+
+std::string_view StripLeadingSeparators(std::string_view text) {
+    while (!text.empty()) {
+        const char ch = text.front();
+        if (ch == ' ' || ch == '\t' || ch == ':' || ch == '-') {
+            text.remove_prefix(1);
+        } else if (text.size() >= 2 && text.substr(0, 2) == "\xC2\xB7") {
+            text.remove_prefix(2);
+        } else if (text.size() >= 3 &&
+                   (text.substr(0, 3) == "\xEF\xBC\x8C" || text.substr(0, 3) == "\xE3\x80\x82" ||
+                    text.substr(0, 3) == "\xEF\xBC\x9A" || text.substr(0, 3) == "\xEF\xBC\x9B" ||
+                    text.substr(0, 3) == "\xE3\x80\x81" || text.substr(0, 3) == "\xE2\x80\x94")) {
+            text.remove_prefix(3);
+        } else {
+            break;
+        }
+    }
+    return text;
+}
+
+std::string DeduplicateSecondaryText(std::string_view candidate, std::string_view primary) {
+    if (candidate.empty()) {
+        return {};
+    }
+    if (!primary.empty() && candidate.size() >= primary.size() &&
+        candidate.substr(0, primary.size()) == primary) {
+        return std::string(StripLeadingSeparators(candidate.substr(primary.size())));
+    }
+    return std::string(candidate);
+}
+
 // Local wall time; falls back to an empty string before SNTP.
 std::string FormatTime(int64_t unix_seconds, bool with_date) {
     if (unix_seconds <= 0) return {};
@@ -65,6 +122,29 @@ std::string FormatTime(int64_t unix_seconds, bool with_date) {
     return text;
 }
 
+std::string FormatSyncTime(int64_t unix_seconds) {
+    if (unix_seconds <= 0) return {};
+    const std::time_t value = static_cast<std::time_t>(unix_seconds);
+    std::tm local = {};
+    localtime_r(&value, &local);
+    const std::time_t now = std::time(nullptr);
+    std::tm today = {};
+    localtime_r(&now, &today);
+    char text[16] = {};
+    const bool same_day = local.tm_year == today.tm_year && local.tm_yday == today.tm_yday;
+    std::strftime(text, sizeof(text), same_day ? "%H:%M" : "%m-%d", &local);
+    return text;
+}
+
+lv_coord_t MeasureTextWidth(const char* text, const lv_font_t* font) {
+    if (text == nullptr || text[0] == '\0') {
+        return 0;
+    }
+    lv_point_t size = {0, 0};
+    lv_text_get_size(&size, text, font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_EXPAND);
+    return size.x;
+}
+
 struct Chip {
     const char* text;
     lv_color_t color;
@@ -78,7 +158,7 @@ Chip ItemChip(const rodakos::InboxItem& item) {
         return {"同步中…", rodakos_theme_primary()};
     }
     if (item.kind == rodakos::InboxKind::kNotice) {
-        return {"通知", rodakos_theme_text_tertiary()};
+        return {"通知", item.unread ? rodakos_theme_info() : rodakos_theme_text_tertiary()};
     }
     switch (item.todo_state) {
         case rodakos::InboxTodoState::kDone:
@@ -93,11 +173,13 @@ Chip ItemChip(const rodakos::InboxItem& item) {
 
 lv_obj_t* CreateChip(lv_obj_t* parent, const Chip& chip) {
     lv_obj_t* label = CreateText(parent, chip.text, &phone_font_12, chip.color);
+    lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_bg_color(label, chip.color, 0);
     lv_obj_set_style_bg_opa(label, LV_OPA_20, 0);
-    lv_obj_set_style_radius(label, 4, 0);
-    lv_obj_set_style_pad_hor(label, 5, 0);
-    lv_obj_set_style_pad_ver(label, 1, 0);
+    lv_obj_set_style_radius(label, 5, 0);
+    lv_obj_set_style_pad_hor(label, 6, 0);
+    lv_obj_set_style_pad_top(label, 3, 0);
+    lv_obj_set_style_pad_bottom(label, 1, 0);
     return label;
 }
 
@@ -236,12 +318,13 @@ void MessagesApp::CreateUi() {
         static_cast<MessagesApp*>(lv_event_get_user_data(event))->OnBackRequested();
     }, [](lv_event_t* event) {
         auto* self = static_cast<MessagesApp*>(lv_event_get_user_data(event));
-        if (self->selected_id_.empty() && self->inbox_ != nullptr) {
+        if (self->selected_id_.empty() && !self->shown_share_ &&
+            self->inbox_ != nullptr && self->view_.bound) {
             self->inbox_->RequestSync();
         } else {
             self->NavigateHome();
         }
-    }, this, &title_label_, ICON_REFRESH);
+    }, this, &title_label_, ICON_REFRESH, &action_button_);
 
     content_ = CreatePlain(root_);
     lv_obj_set_pos(content_, 0, kContentTop);
@@ -261,6 +344,7 @@ void MessagesApp::DestroyUi() {
     if (root_ != nullptr && lv_obj_is_valid(root_)) lv_obj_delete(root_);
     root_ = nullptr;
     title_label_ = nullptr;
+    action_button_ = nullptr;
     content_ = nullptr;
 }
 
@@ -296,6 +380,20 @@ void MessagesApp::Refresh(bool force) {
     shown_revision_ = revision;
     shown_snooze_menu_ = snooze_menu_open_;
     view_ = inbox_ != nullptr ? inbox_->GetView() : rodakos::InboxView{};
+    if (!selected_id_.empty()) {
+        bool exists = false;
+        for (const auto& item : view_.items) {
+            if (item.notice_id == selected_id_) {
+                exists = true;
+                break;
+            }
+        }
+        // The record left the server list (another device deleted it).
+        if (!exists) {
+            selected_id_.clear();
+            snooze_menu_open_ = false;
+        }
+    }
     UpdateHeader();
     if (inbox_ == nullptr) {
         BuildStatusPage("消息中心不可用", "");
@@ -312,15 +410,24 @@ void MessagesApp::Refresh(bool force) {
                 return;
             }
         }
-        // The record left the server list (another device deleted it).
-        selected_id_.clear();
-        snooze_menu_open_ = false;
     }
     BuildList();
 }
 
 void MessagesApp::UpdateHeader() {
     if (title_label_ == nullptr) return;
+    const bool show_refresh =
+        selected_id_.empty() && !shown_share_ && inbox_ != nullptr && view_.bound;
+    if (action_button_ != nullptr && lv_obj_get_child_count(action_button_) > 0) {
+        lv_obj_t* icon_label = lv_obj_get_child(action_button_, 0);
+        lv_label_set_text(icon_label, show_refresh ? ICON_REFRESH : ICON_HOME);
+        if (show_refresh && view_.syncing) {
+            lv_obj_add_state(action_button_, LV_STATE_DISABLED);
+            lv_obj_set_style_opa(action_button_, LV_OPA_50, LV_STATE_DISABLED);
+        } else {
+            lv_obj_clear_state(action_button_, LV_STATE_DISABLED);
+        }
+    }
     if (!selected_id_.empty() && !shown_share_) {
         const rodakos::InboxItem* item = nullptr;
         for (const auto& candidate : view_.items) {
@@ -374,6 +481,7 @@ void MessagesApp::BuildStatusPage(const char* title, const char* message) {
         lv_obj_t* label = CreateText(box, message, &phone_font_12, rodakos_theme_text_secondary());
         lv_obj_set_width(label, LV_PCT(100));
         lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_text_line_space(label, 3, 0);
         lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
     }
 }
@@ -384,7 +492,7 @@ void MessagesApp::BuildList() {
 
     lv_obj_t* bar = CreatePlain(content_);
     lv_obj_set_size(bar, width, kFilterBarHeight);
-    lv_obj_set_style_pad_hor(bar, 8, 0);
+    lv_obj_set_style_pad_hor(bar, kListPadHor, 0);
     lv_obj_set_style_border_side(bar, LV_BORDER_SIDE_BOTTOM, 0);
     lv_obj_set_style_border_width(bar, 1, 0);
     lv_obj_set_style_border_color(bar, rodakos_theme_divider(), 0);
@@ -408,20 +516,22 @@ void MessagesApp::BuildList() {
     lv_coord_t x = 0;
     for (const auto& choice : choices) {
         char text[32] = {};
-        std::snprintf(text, sizeof(text), "%s %u", choice.name, static_cast<unsigned>(choice.count));
+        std::snprintf(text, sizeof(text), "%s %u", choice.name,
+                      static_cast<unsigned>(choice.count > 99 ? 99 : choice.count));
         lv_obj_t* button = lv_button_create(bar);
         lv_obj_remove_style_all(button);
-        lv_obj_set_size(button, 62, 20);
-        lv_obj_set_pos(button, x, 4);
+        lv_obj_set_size(button, 60, 22);
+        lv_obj_set_pos(button, x, 5);
         lv_obj_set_ext_click_area(button, 3);
-        x += 66;
+        x += 64;
         const bool active = filter_ == choice.filter;
-        lv_obj_set_style_radius(button, 6, 0);
+        lv_obj_set_style_radius(button, 7, 0);
         lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(button, active ? rodakos_theme_primary() : rodakos_theme_bg_tertiary(), 0);
         lv_obj_t* label = CreateText(button, text, &phone_font_12,
                                      active ? rodakos_theme_on_primary() : rodakos_theme_text_secondary());
-        lv_obj_center(label);
+        lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
+        lv_obj_align(label, LV_ALIGN_CENTER, 0, 1);
         lv_obj_set_user_data(button, reinterpret_cast<void*>(static_cast<uintptr_t>(choice.filter)));
         lv_obj_add_event_cb(button, [](lv_event_t* event) {
             auto* self = static_cast<MessagesApp*>(lv_event_get_user_data(event));
@@ -433,7 +543,7 @@ void MessagesApp::BuildList() {
 
     char sync_text[64] = {};
     lv_color_t sync_color = rodakos_theme_text_tertiary();
-    const std::string last = FormatTime(view_.last_sync_at, true);
+    const std::string last = FormatSyncTime(view_.last_sync_at);
     if (view_.syncing) {
         std::snprintf(sync_text, sizeof(sync_text), "%s", "同步中…");
         sync_color = rodakos_theme_primary();
@@ -441,24 +551,34 @@ void MessagesApp::BuildList() {
         std::snprintf(sync_text, sizeof(sync_text), "%s", "尚未同步");
         sync_color = rodakos_theme_warning();
     } else if (!view_.online) {
-        std::snprintf(sync_text, sizeof(sync_text), "离线 · %s", last.c_str());
+        if (last.empty()) std::snprintf(sync_text, sizeof(sync_text), "%s", "离线");
+        else std::snprintf(sync_text, sizeof(sync_text), "离线 %s", last.c_str());
         sync_color = rodakos_theme_warning();
     } else {
-        std::snprintf(sync_text, sizeof(sync_text), "已同步 %s", last.c_str());
+        if (last.empty()) std::snprintf(sync_text, sizeof(sync_text), "%s", "已同步");
+        else std::snprintf(sync_text, sizeof(sync_text), "已同步 %s", last.c_str());
     }
+    const lv_coord_t sync_max_w = std::max<lv_coord_t>(56, width - 2 * kListPadHor - (x + 2));
     lv_obj_t* sync_label = CreateText(bar, sync_text, &phone_font_12, sync_color);
+    lv_obj_set_size(sync_label, sync_max_w, 18);
+    lv_label_set_long_mode(sync_label, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(sync_label, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_align(sync_label, LV_ALIGN_RIGHT_MID, 0, 0);
 
     lv_obj_t* list = lv_obj_create(content_);
     lv_obj_remove_style_all(list);
     lv_obj_set_pos(list, 0, kFilterBarHeight);
     lv_obj_set_size(list, width, ContentHeight() - kFilterBarHeight);
-    lv_obj_set_style_pad_all(list, 8, 0);
-    lv_obj_set_style_pad_row(list, 6, 0);
+    lv_obj_set_style_pad_hor(list, kListPadHor, 0);
+    lv_obj_set_style_pad_ver(list, kListPadVer, 0);
+    lv_obj_set_style_pad_row(list, kListRowGap, 0);
     lv_obj_set_layout(list, LV_LAYOUT_FLEX);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scroll_dir(list, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_ACTIVE);
+
+    const lv_coord_t inner_width =
+        std::max<lv_coord_t>(120, width - 2 * kListPadHor - 2 - 2 * kRowPadHor);
 
     size_t shown = 0;
     for (const auto& item : view_.items) {
@@ -469,15 +589,19 @@ void MessagesApp::BuildList() {
         ++shown;
         lv_obj_t* row = lv_button_create(list);
         lv_obj_remove_style_all(row);
-        lv_obj_set_size(row, LV_PCT(100), 46);
+        lv_obj_set_size(row, LV_PCT(100), kRowHeight);
         lv_obj_set_style_radius(row, 8, 0);
+        lv_obj_set_style_clip_corner(row, true, 0);
         lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
         lv_obj_set_style_bg_color(row, rodakos_theme_bg_secondary(), 0);
         lv_obj_set_style_bg_color(row, rodakos_theme_bg_tertiary(), LV_STATE_PRESSED);
         lv_obj_set_style_border_width(row, 1, 0);
-        lv_obj_set_style_border_color(row, item.op_state == rodakos::InboxOpState::kPendingReconcile
-                                               ? rodakos_theme_warning() : rodakos_theme_divider(), 0);
-        lv_obj_set_style_pad_hor(row, 9, 0);
+        const lv_color_t border_color =
+            item.op_state == rodakos::InboxOpState::kPendingReconcile
+                ? rodakos_theme_warning()
+                : (item.unread ? rodakos_theme_border() : rodakos_theme_divider());
+        lv_obj_set_style_border_color(row, border_color, 0);
+        lv_obj_set_style_pad_hor(row, kRowPadHor, 0);
         lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(row, LV_OBJ_FLAG_SCROLL_ON_FOCUS);
         AttachId(row, item.notice_id);
@@ -487,43 +611,121 @@ void MessagesApp::BuildList() {
             if (id != nullptr) self->OpenItem(*id);
         }, LV_EVENT_CLICKED, this);
 
+        const std::string time_text = FormatTime(item.created_at, true);
+        const lv_coord_t right_top_reserve =
+            time_text.empty() ? 0 : (MeasureTextWidth(time_text.c_str(), &phone_font_12) + 8);
+        const Chip chip_spec = ItemChip(item);
+        const lv_coord_t right_bottom_reserve =
+            MeasureTextWidth(chip_spec.text, &phone_font_12) + 12 + 8;
+
+        if (!time_text.empty()) {
+            lv_obj_t* time = CreateText(row, time_text.c_str(), &phone_font_12,
+                                        rodakos_theme_text_tertiary());
+            lv_label_set_long_mode(time, LV_LABEL_LONG_CLIP);
+            lv_obj_align(time, LV_ALIGN_TOP_RIGHT, 0, 7);
+        }
+        lv_obj_t* chip = CreateChip(row, chip_spec);
+        lv_obj_align(chip, LV_ALIGN_BOTTOM_RIGHT, 0, -6);
+
+        std::string title_text = CollapseSingleLine(item.title);
+        if (title_text.empty()) title_text = item.title;
+        std::string preview_text =
+            DeduplicateSecondaryText(CollapseSingleLine(item.summary), title_text);
+        if (preview_text.empty()) {
+            preview_text = DeduplicateSecondaryText(CollapseSingleLine(item.body), title_text);
+        }
+        if (preview_text.empty() && item.kind == rodakos::InboxKind::kTodo) {
+            if (item.todo_state == rodakos::InboxTodoState::kSnoozed && item.snoozed_until > 0) {
+                const std::string until = FormatTime(item.snoozed_until, false);
+                if (!until.empty()) preview_text = "推迟至 " + until;
+            } else if (item.due_at > 0) {
+                const std::string due = FormatTime(item.due_at, true);
+                if (!due.empty()) preview_text = "截止 " + due;
+            }
+        }
+
+        lv_obj_t* dot = nullptr;
         lv_coord_t title_x = 0;
         if (item.unread) {
-            lv_obj_t* dot = CreatePlain(row);
+            dot = CreatePlain(row);
             lv_obj_set_size(dot, 6, 6);
             lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
             lv_obj_set_style_bg_color(dot, rodakos_theme_error(), 0);
             lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
-            lv_obj_align(dot, LV_ALIGN_TOP_LEFT, 0, 10);
-            title_x = 10;
+            title_x = 11;
         }
         const bool done = item.kind == rodakos::InboxKind::kTodo &&
                           item.todo_state == rodakos::InboxTodoState::kDone;
-        lv_obj_t* title = CreateText(row, item.title.c_str(), &phone_font_14,
-                                     done ? rodakos_theme_text_tertiary() : rodakos_theme_text_primary());
-        lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(title, 230 - title_x);
-        lv_obj_align(title, LV_ALIGN_TOP_LEFT, title_x, 3);
-        if (done) lv_obj_set_style_text_decor(title, LV_TEXT_DECOR_STRIKETHROUGH, 0);
+        const lv_color_t title_color =
+            done ? rodakos_theme_text_tertiary() : rodakos_theme_text_primary();
 
-        lv_obj_t* time = CreateText(row, FormatTime(item.created_at, true).c_str(), &phone_font_12,
-                                    rodakos_theme_text_tertiary());
-        lv_obj_align(time, LV_ALIGN_TOP_RIGHT, 0, 5);
+        if (!preview_text.empty()) {
+            if (dot != nullptr) {
+                lv_obj_set_pos(dot, 0, 12);
+            }
+            const lv_coord_t title_w =
+                std::max<lv_coord_t>(48, inner_width - right_top_reserve - title_x);
+            lv_obj_t* title = CreateText(row, title_text.c_str(), &phone_font_14, title_color);
+            lv_obj_set_size(title, title_w, 19);
+            lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
+            lv_obj_set_pos(title, title_x, 6);
+            if (done) lv_obj_set_style_text_decor(title, LV_TEXT_DECOR_STRIKETHROUGH, 0);
 
-        lv_obj_t* preview = CreateText(row, item.summary.empty() ? item.body.c_str() : item.summary.c_str(),
-                                       &phone_font_12, rodakos_theme_text_secondary());
-        lv_label_set_long_mode(preview, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(preview, 200);
-        lv_obj_align(preview, LV_ALIGN_BOTTOM_LEFT, 0, -4);
-        lv_obj_t* chip = CreateChip(row, ItemChip(item));
-        lv_obj_align(chip, LV_ALIGN_BOTTOM_RIGHT, 0, -4);
+            const lv_coord_t preview_w =
+                std::max<lv_coord_t>(48, inner_width - right_bottom_reserve - title_x);
+            lv_obj_t* preview = CreateText(row, preview_text.c_str(), &phone_font_12,
+                                           rodakos_theme_text_secondary());
+            lv_obj_set_size(preview, preview_w, 18);
+            lv_label_set_long_mode(preview, LV_LABEL_LONG_DOT);
+            lv_obj_set_pos(preview, title_x, 30);
+        } else {
+            const lv_coord_t col_w = std::max<lv_coord_t>(
+                48, inner_width - std::max(right_top_reserve, right_bottom_reserve) - title_x);
+            lv_point_t title_size = {0, 0};
+            lv_text_get_size(&title_size, title_text.c_str(), &phone_font_14, 0, 4, col_w,
+                             LV_TEXT_FLAG_NONE);
+            lv_obj_t* title = CreateText(row, title_text.c_str(), &phone_font_14, title_color);
+            if (done) lv_obj_set_style_text_decor(title, LV_TEXT_DECOR_STRIKETHROUGH, 0);
+            if (title_size.y <= lv_font_get_line_height(&phone_font_14)) {
+                if (dot != nullptr) {
+                    lv_obj_align(dot, LV_ALIGN_LEFT_MID, 0, 0);
+                }
+                lv_obj_set_size(title, col_w, 19);
+                lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
+                lv_obj_align(title, LV_ALIGN_LEFT_MID, title_x, 0);
+            } else {
+                if (dot != nullptr) {
+                    lv_obj_set_pos(dot, 0, 13);
+                }
+                lv_obj_set_style_text_line_space(title, 4, 0);
+                lv_obj_set_size(title, col_w, 39);
+                lv_label_set_long_mode(title, LV_LABEL_LONG_DOT);
+                lv_obj_set_pos(title, title_x, 7);
+            }
+        }
     }
     if (shown == 0) {
-        lv_obj_t* empty = CreateText(list, view_.synced ? "暂无记录" : "尚未同步，联网后自动更新",
-                                     &phone_font_12, rodakos_theme_text_tertiary());
-        lv_obj_set_width(empty, LV_PCT(100));
-        lv_obj_set_style_text_align(empty, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_pad_top(empty, 40, 0);
+        lv_obj_t* empty_box = CreatePlain(list);
+        lv_obj_set_size(empty_box, LV_PCT(100), 144);
+        lv_obj_set_layout(empty_box, LV_LAYOUT_FLEX);
+        lv_obj_set_flex_flow(empty_box, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_flex_align(empty_box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+                              LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(empty_box, 6, 0);
+        CreateText(empty_box, ICON_NOTIFICATIONS, PhoneIconFontLarge(),
+                   rodakos_theme_text_tertiary());
+        const char* empty_title = "暂无消息记录";
+        if (!view_.synced) {
+            empty_title = "尚未同步消息";
+        } else if (filter_ == Filter::kTodo) {
+            empty_title = "暂无待办事项";
+        } else if (filter_ == Filter::kNotice) {
+            empty_title = "暂无通知消息";
+        }
+        CreateText(empty_box, empty_title, &phone_font_14, rodakos_theme_text_secondary());
+        CreateText(empty_box,
+                   view_.synced ? "新的待办提醒与通知会显示在这里" : "联网后将自动同步服务器消息",
+                   &phone_font_12, rodakos_theme_text_tertiary());
     }
 }
 
@@ -536,33 +738,57 @@ bool MessagesApp::CanWrite(const rodakos::InboxItem& item) const {
 void MessagesApp::BuildDetail(const rodakos::InboxItem& item) {
     ClearContent();
     const bool todo = item.kind == rodakos::InboxKind::kTodo;
-    const bool footer = todo && item.todo_state != rodakos::InboxTodoState::kDone;
+    const bool done = todo && item.todo_state == rodakos::InboxTodoState::kDone;
+    const bool footer = todo && !done;
     const lv_coord_t body_height = ContentHeight() - (footer ? kFooterHeight : 0);
 
     lv_obj_t* body = lv_obj_create(content_);
     lv_obj_remove_style_all(body);
     lv_obj_set_size(body, LV_PCT(100), body_height);
     lv_obj_set_style_pad_hor(body, 12, 0);
-    lv_obj_set_style_pad_ver(body, 8, 0);
-    lv_obj_set_style_pad_row(body, 6, 0);
+    lv_obj_set_style_pad_ver(body, 10, 0);
+    lv_obj_set_style_pad_row(body, 8, 0);
     lv_obj_set_layout(body, LV_LAYOUT_FLEX);
     lv_obj_set_flex_flow(body, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scroll_dir(body, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(body, LV_SCROLLBAR_MODE_ACTIVE);
 
-    lv_obj_t* title = CreateText(body, item.title.c_str(), &phone_font_14, rodakos_theme_text_primary());
-    lv_obj_set_width(title, LV_PCT(100));
-    lv_label_set_long_mode(title, LV_LABEL_LONG_WRAP);
+    lv_obj_t* meta_row = CreatePlain(body);
+    lv_obj_set_size(meta_row, LV_PCT(100), LV_SIZE_CONTENT);
+    lv_obj_set_layout(meta_row, LV_LAYOUT_FLEX);
+    lv_obj_set_flex_flow(meta_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(meta_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(meta_row, 8, 0);
+    CreateChip(meta_row, ItemChip(item));
 
     std::string meta = FormatTime(item.created_at, true);
     if (todo && item.due_at > 0) {
-        meta += meta.empty() ? "" : " · ";
-        meta += "截止 " + FormatTime(item.due_at, true);
+        const std::string due = FormatTime(item.due_at, true);
+        if (!due.empty()) {
+            meta += meta.empty() ? "" : " · ";
+            meta += "截止 " + due;
+        }
     }
     if (todo && item.todo_state == rodakos::InboxTodoState::kSnoozed && item.snoozed_until > 0) {
-        meta += meta.empty() ? "" : " · ";
-        meta += "推迟到 " + FormatTime(item.snoozed_until, false);
+        const std::string until = FormatTime(item.snoozed_until, false);
+        if (!until.empty()) {
+            meta += meta.empty() ? "" : " · ";
+            meta += "推迟至 " + until;
+        }
     }
-    if (!meta.empty()) CreateText(body, meta.c_str(), &phone_font_12, rodakos_theme_text_tertiary());
+    if (!meta.empty()) {
+        lv_obj_t* meta_label =
+            CreateText(meta_row, meta.c_str(), &phone_font_12, rodakos_theme_text_tertiary());
+        lv_obj_set_flex_grow(meta_label, 1);
+        lv_label_set_long_mode(meta_label, LV_LABEL_LONG_WRAP);
+    }
+
+    lv_obj_t* title = CreateText(body, item.title.c_str(), &phone_font_14,
+                                 done ? rodakos_theme_text_tertiary() : rodakos_theme_text_primary());
+    lv_obj_set_width(title, LV_PCT(100));
+    lv_label_set_long_mode(title, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_line_space(title, 4, 0);
+    if (done) lv_obj_set_style_text_decor(title, LV_TEXT_DECOR_STRIKETHROUGH, 0);
 
     const char* note = nullptr;
     lv_color_t note_color = rodakos_theme_warning();
@@ -570,7 +796,7 @@ void MessagesApp::BuildDetail(const rodakos::InboxItem& item) {
         note = "上次提交没有收到确认，点重试会核对服务器上的结果，不会重复执行。";
     } else if (todo && !view_.online && footer) {
         note = "当前离线：仅可查看缓存，联网后可提交完成或推迟。";
-    } else if (todo && item.todo_state == rodakos::InboxTodoState::kDone) {
+    } else if (done) {
         note = "此待办已完成。";
         note_color = rodakos_theme_success();
     }
@@ -578,15 +804,28 @@ void MessagesApp::BuildDetail(const rodakos::InboxItem& item) {
         lv_obj_t* box = CreateText(body, note, &phone_font_12, note_color);
         lv_obj_set_width(box, LV_PCT(100));
         lv_label_set_long_mode(box, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_text_line_space(box, 3, 0);
         lv_obj_set_style_bg_color(box, note_color, 0);
         lv_obj_set_style_bg_opa(box, LV_OPA_10, 0);
         lv_obj_set_style_radius(box, 6, 0);
-        lv_obj_set_style_pad_all(box, 6, 0);
+        lv_obj_set_style_pad_all(box, 8, 0);
     }
-    const std::string& text = item.body.empty() ? item.summary : item.body;
-    lv_obj_t* body_label = CreateText(body, text.c_str(), &phone_font_14, rodakos_theme_text_secondary());
-    lv_obj_set_width(body_label, LV_PCT(100));
-    lv_label_set_long_mode(body_label, LV_LABEL_LONG_WRAP);
+
+    const std::string& raw_body = item.body.empty() ? item.summary : item.body;
+    const std::string collapsed_title = CollapseSingleLine(item.title);
+    const std::string collapsed_body = CollapseSingleLine(raw_body);
+    if (!collapsed_body.empty() && collapsed_body != collapsed_title) {
+        lv_obj_t* divider = CreatePlain(body);
+        lv_obj_set_size(divider, LV_PCT(100), 1);
+        lv_obj_set_style_bg_color(divider, rodakos_theme_divider(), 0);
+        lv_obj_set_style_bg_opa(divider, LV_OPA_COVER, 0);
+
+        lv_obj_t* body_label =
+            CreateText(body, raw_body.c_str(), &phone_font_14, rodakos_theme_text_secondary());
+        lv_obj_set_width(body_label, LV_PCT(100));
+        lv_label_set_long_mode(body_label, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_text_line_space(body_label, 4, 0);
+    }
 
     if (!footer) return;
     lv_obj_t* bar = CreateFooter(content_);

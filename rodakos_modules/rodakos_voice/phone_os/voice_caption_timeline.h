@@ -15,6 +15,10 @@ class VoiceCaptionTimeline {
 public:
     // Cues held ahead of the speaker. A burst beyond this drops the oldest cue, never audio.
     static constexpr size_t kMaxPendingCues = 12;
+    // Maximum display width per on-screen page in half-width units (1 CJK char = 2 units,
+    // 1 ASCII char = 1 unit). 60 units (~30 CJK chars) fits comfortably within two 280 px lines.
+    static constexpr size_t kMaxCueDisplayUnits = 60;
+    static constexpr size_t kMaxSegmentsPerCue = 3;
 
     // An output.start: forget the previous reply and follow this epoch. fallback_text is the
     // output.start text of a session without output.caption; it shows from the first written
@@ -23,7 +27,8 @@ public:
     // Interrupt, stop, error or end of the reply: nothing is shown until the next Begin.
     void Reset();
     // Queue a cue of the current epoch. Cues of another epoch, and cues whose frames have already
-    // been written, are dropped. Returns true when the cue was kept.
+    // been written, are dropped. Cues wider than two lines are split across natural clause breaks
+    // when multiple audio frames are available. Returns true when the cue was kept.
     bool AddCue(uint32_t playback_epoch, uint32_t first_audio_seq, uint32_t last_audio_seq,
                 std::string text);
     // The playback task wrote this frame to the speaker. Returns true when the shown text changed.
@@ -37,10 +42,18 @@ public:
     size_t pending_cues() const { return cues_.size(); }
 
 private:
-    struct Cue {
+    struct Segment {
         uint32_t first_audio_seq = 0;
         uint32_t last_audio_seq = 0;
         std::string text;
+    };
+
+    struct Cue {
+        uint32_t first_audio_seq = 0;
+        uint32_t last_audio_seq = 0;
+        Segment segments[kMaxSegmentsPerCue];
+        uint8_t segment_count = 0;
+        uint8_t next_segment = 0;
     };
 
     bool active_ = false;
