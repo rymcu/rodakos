@@ -23,7 +23,7 @@ add_subdirectory("${RODAKOS_ROOT}/tests/task_retirement" "${CMAKE_CURRENT_BINARY
 add_subdirectory("${RODAKOS_ROOT}/tests/home_ui" "${CMAKE_CURRENT_BINARY_DIR}/home_ui")
 add_subdirectory("${RODAKOS_ROOT}/tests/smart_ui" "${CMAKE_CURRENT_BINARY_DIR}/smart_ui")
 
-set(rodak_shared_ui_suites calendar_ui gyro_ui music_ui navigation_ui themes_ui wol_ui)
+set(rodak_shared_ui_suites calendar_ui gyro_ui messages_ui music_ui navigation_ui themes_ui wol_ui)
 set(rodak_wrapped_ui_suites camera_ui file_manager_ui recorder_ui assistant_ui remote_input system_info_ui)
 foreach(suite IN LISTS rodak_shared_ui_suites rodak_wrapped_ui_suites)
     add_subdirectory("${RODAKOS_ROOT}/tests/${suite}" "${CMAKE_CURRENT_BINARY_DIR}/${suite}")

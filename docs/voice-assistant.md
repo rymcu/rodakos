@@ -205,8 +205,11 @@ disable the ROM boot log.
 > Captions need `output.caption` (contract §6.2) or a short `output.start` `text`.
 
 One Shell bar at the bottom of the screen shows the voice turn in every app. Before the reply it is
-a one-line progress text. While the reply plays it is a caption of up to two lines. Both are centred
-text on the same glass with no icon, so the bar only changes its words when the reply starts. It replaces the earlier progress label in the Home status bar,
+a one-line progress text. While the reply plays it shows the active caption: multi-frame cues wider
+than two lines split across natural clause boundaries in `VoiceCaptionTimeline`, and the Shell bar
+expands across full lines (up to five lines before ellipsis fallback) so longer cues or whole-reply
+fallbacks never clip mid-glyph. Both modes use centred text on the same glass with no icon, so the
+bar only changes its words when the reply starts. It replaces the earlier progress label in the Home status bar,
 which now shows only a red unread dot after the clock.
 
 The bar is styled as frosted glass without a real backdrop blur, which LVGL 9.3 does not provide

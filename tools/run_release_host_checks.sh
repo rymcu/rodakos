@@ -87,8 +87,8 @@ if [[ ! -f "$rodak_idf_source/components/esp_event/esp_event.c" ]]; then
     exit 1
 fi
 export RODAKOS_IDF_PATH="$rodak_idf_source"
-# ui_shared_lvgl builds the 14 UI suites that share tests/home_ui/lv_conf.h (home_ui, smart_ui, calendar_ui,
-# gyro_ui, music_ui, navigation_ui, system_info_ui, themes_ui, wol_ui, camera_ui, file_manager_ui, recorder_ui,
+# ui_shared_lvgl builds the 15 UI suites that share tests/home_ui/lv_conf.h (home_ui, smart_ui, calendar_ui,
+# gyro_ui, messages_ui, music_ui, navigation_ui, system_info_ui, themes_ui, wol_ui, camera_ui, file_manager_ui, recorder_ui,
 # assistant_ui and remote_input) against one LVGL archive; every suite stays standalone-buildable. photos_ui and
 # lodepng_decode keep their own lv_conf.h and separate builds.
 for rodak_suite in app_model ui_shared_lvgl ota_security codec_volume cjson_patch mqtt_event_patch mqtt_volume_service mqtt_cloud_integration mqtt_dispatch websocket_redirect_patch \

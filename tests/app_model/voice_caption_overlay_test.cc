@@ -145,3 +145,78 @@ RODAK_TEST("voice overlay tap hides the bar until its text changes") {
     snapshot.caption = "第二句";
     RODAK_CHECK_EQ(model.Update(snapshot, context, 20).text, std::string("第二句"));
 }
+
+RODAK_TEST("caption timeline splits cues wider than two lines at clause punctuation") {
+    VoiceCaptionTimeline timeline;
+    timeline.Begin(7);
+    const std::string long_alert =
+        "主人，RodakOS RYMCU ESP32-S3-DevKitC-1 离线十分钟了，看看是不是没电或网络断了。";
+    RODAK_CHECK(timeline.AddCue(7, 1, 60, long_alert));
+    RODAK_CHECK_EQ(timeline.pending_cues(), size_t{1});
+    // Overlapping follow-up cues against the full [1..60] span are still rejected.
+    RODAK_CHECK_FALSE(timeline.AddCue(7, 45, 70, "重叠"));
+    RODAK_CHECK(timeline.AddCue(7, 61, 80, "请尽快检查。"));
+    RODAK_CHECK_EQ(timeline.pending_cues(), size_t{2});
+
+    RODAK_CHECK(timeline.Advance(7, 1));
+    RODAK_CHECK_EQ(timeline.current_text(),
+                   std::string("主人，RodakOS RYMCU ESP32-S3-DevKitC-1 离线十分钟了，"));
+    // Second segment of cue 1 is still pending, so cue 1 remains in the queue.
+    RODAK_CHECK_EQ(timeline.pending_cues(), size_t{2});
+
+    bool switched_to_tail = false;
+    uint32_t switch_seq = 0;
+    for (uint32_t seq = 2; seq <= 60; ++seq) {
+        if (timeline.Advance(7, seq)) {
+            switched_to_tail = true;
+            switch_seq = seq;
+            break;
+        }
+    }
+    RODAK_CHECK(switched_to_tail);
+    RODAK_CHECK(switch_seq > 20 && switch_seq <= 50);
+    RODAK_CHECK_EQ(timeline.current_text(), std::string("看看是不是没电或网络断了。"));
+    RODAK_CHECK_EQ(timeline.pending_cues(), size_t{1});
+
+    RODAK_CHECK(timeline.Advance(7, 61));
+    RODAK_CHECK_EQ(timeline.current_text(), std::string("请尽快检查。"));
+    RODAK_CHECK_EQ(timeline.pending_cues(), size_t{0});
+}
+
+RODAK_TEST("caption timeline skips lost leading segments and keeps single-frame long cues intact") {
+    VoiceCaptionTimeline timeline;
+    timeline.Begin(8);
+    const std::string two_clauses =
+        "今天下午北京多云转晴，最高气温十八摄氏度，夜间有三级偏北风，出门记得添件外套。";
+    RODAK_CHECK(timeline.AddCue(8, 10, 50, two_clauses));
+    // Frames 10..44 were lost: jumping straight to frame 45 shows the trailing clause immediately.
+    RODAK_CHECK(timeline.Advance(8, 45));
+    RODAK_CHECK_EQ(timeline.current_text(), std::string("夜间有三级偏北风，出门记得添件外套。"));
+    RODAK_CHECK_EQ(timeline.pending_cues(), size_t{0});
+
+    // A single-frame cue has no second frame to switch on, so it stays whole for multi-line display.
+    RODAK_CHECK(timeline.AddCue(8, 55, 55, two_clauses));
+    RODAK_CHECK(timeline.Advance(8, 55));
+    RODAK_CHECK_EQ(timeline.current_text(), two_clauses);
+
+    // Without punctuation, splitting never cuts inside an ASCII model token.
+    const std::string no_punct =
+        "设备型号 ESP32-S3-DevKitC-1 当前信号强度正常且电池电压稳定无需额外维护操作";
+    RODAK_CHECK(timeline.AddCue(8, 60, 100, no_punct));
+    RODAK_CHECK(timeline.Advance(8, 60));
+    const std::string first_half = timeline.current_text();
+    RODAK_CHECK(!first_half.empty() && first_half.size() < no_punct.size());
+    std::string second_half;
+    for (uint32_t seq = 61; seq <= 100; ++seq) {
+        if (timeline.Advance(8, seq)) {
+            second_half = timeline.current_text();
+            break;
+        }
+    }
+    RODAK_CHECK(!second_half.empty());
+    // Either half contains the full ASCII token intact rather than splitting it mid-word.
+    const bool token_intact =
+        first_half.find("ESP32-S3-DevKitC-1") != std::string::npos ||
+        second_half.find("ESP32-S3-DevKitC-1") != std::string::npos;
+    RODAK_CHECK(token_intact);
+}
