@@ -1,0 +1,1081 @@
+"""Unit and integration tests for tools/configurator visual trimming and local build studio."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.configurator import builder, model, product_io, server  # noqa: E402
+
+
+class ConfiguratorModelTests(unittest.TestCase):
+    def test_discovers_boards_products_and_managed_pins(self) -> None:
+        boards = {b["board"]: b for b in model.discover_boards(REPO_ROOT)}
+        self.assertEqual(
+            sorted(boards),
+            [
+                "rymcu_bigsmart",
+                "rymcu_esp32_devkitc",
+                "rymcu_esp32c3_devkitm_1",
+                "rymcu_esp32s3_devkitc_1",
+            ],
+        )
+        self.assertEqual(boards["rymcu_bigsmart"]["slot_capacity_bytes"], 0xD50000)
+        self.assertTrue(boards["rymcu_bigsmart"]["has_battery_voltage_adc"])
+        self.assertIn("appearance", boards["rymcu_bigsmart"]["effective_features"])
+        self.assertIn("motion", boards["rymcu_bigsmart"]["effective_features"])
+
+        self.assertEqual(boards["rymcu_esp32s3_devkitc_1"]["slot_capacity_bytes"], 0x1D0000)
+        self.assertFalse(boards["rymcu_esp32s3_devkitc_1"]["has_battery_voltage_adc"])
+
+        products = {p["product"]: p for p in model.discover_products(REPO_ROOT)}
+        for expected_prod in (
+            "env_display_node",
+            "esp32_oled_button_node",
+            "esp32s3_devkitc_psram_node",
+        ):
+            self.assertIn(expected_prod, products)
+
+        self.assertFalse(products["env_display_node"]["stage_b"]["CONFIG_RODAKOS_UI_CJK_FONT"])
+        self.assertFalse(products["env_display_node"]["stage_b"]["CONFIG_RODAKOS_IOT_DRIVER_RELAY"])
+
+        pins = model.discover_managed_pins(REPO_ROOT)
+        self.assertIn("lvgl/lvgl", pins)
+        self.assertIn("espressif/esp-sr", pins)
+        self.assertIn("espressif/mqtt", pins)
+
+    def test_stage_a_chip_and_capability_validation_rules(self) -> None:
+        # Valid compact display recipe on ESP32-S3
+        ok = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "demo_panel",
+                "profile": "hybrid-aiot",
+                "features": ["iot_kit", "ui"],
+                "capabilities": {"compact_display": True, "temp_humidity_sensor": True},
+                "stage_b": {"CONFIG_RODAKOS_UI_CJK_FONT": False},
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(ok["valid"], ok["errors"])
+        self.assertIn("espressif/esp-sr", ok["components"]["excluded_managed"])
+        self.assertIn("lvgl/lvgl", ok["components"]["active_managed"])
+
+        # Missing prerequisites: voice without audio, apps without ui, rtc display without jpeg_alloc
+        for bad_features, expected_msg in (
+            (["voice"], "'voice' requires 'audio'"),
+            (["apps"], "'apps' requires 'ui'"),
+            (["ui", "rtc"], "requires 'jpeg_alloc'"),
+            (["rtc"], "'rtc' has no transport"),
+            (["camera", "audio"], "'camera' requires 'jpeg_alloc'"),
+            (["usb_msc"], "'usb_msc' requires 'storage'"),
+        ):
+            res = model.evaluate_recipe(
+                {
+                    "mode": "product",
+                    "board": "rymcu_esp32s3_devkitc_1",
+                    "product": "bad_recipe",
+                    "features": bad_features,
+                    "capabilities": {
+                        "status_led": False,
+                        "temp_humidity_sensor": False,
+                        "board_buttons": False,
+                    },
+                },
+                repo_root=REPO_ROOT,
+            )
+            self.assertFalse(res["valid"], bad_features)
+            joined = " | ".join(e["message"] for e in res["errors"])
+            self.assertIn(expected_msg, joined)
+
+        # V2.3: Cross-chip 'ui' on esp32 & esp32c3 is valid; 'appearance' is valid on esp32 but rejected on esp32c3
+        for cross_board in ("rymcu_esp32_devkitc", "rymcu_esp32c3_devkitm_1"):
+            cross_ui = model.evaluate_recipe(
+                {
+                    "mode": "product",
+                    "board": cross_board,
+                    "product": "cross_chip_ui",
+                    "profile": "hybrid-aiot",
+                    "features": ["iot_kit", "ui"],
+                    "capabilities": {"compact_display": True, "temp_humidity_sensor": True},
+                    "stage_b": {
+                        "CONFIG_RODAKOS_UI_CJK_FONT": False,
+                        "CONFIG_RODAKOS_UI_ICON_FONT": False,
+                        "CONFIG_RODAKOS_UI_LARGE_ICON_FONT": False,
+                        "CONFIG_COMPILER_OPTIMIZATION_SIZE": True,
+                    },
+                },
+                repo_root=REPO_ROOT,
+            )
+            self.assertTrue(cross_ui["valid"], (cross_board, cross_ui["errors"]))
+
+        esp32_appearance_ok = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32_devkitc",
+                "product": "esp32_theme_panel",
+                "profile": "hybrid-aiot",
+                "features": ["ui", "appearance"],
+                "capabilities": {"compact_display": True},
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(esp32_appearance_ok["valid"], esp32_appearance_ok["errors"])
+
+        c3_appearance_bad = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32c3_devkitm_1",
+                "product": "c3_theme_bad",
+                "profile": "hybrid-aiot",
+                "features": ["ui", "appearance"],
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(c3_appearance_bad["valid"])
+        self.assertTrue(any("supports PSRAM" in e["message"] for e in c3_appearance_bad["errors"]))
+
+        # V2.3: 'camera' requires only 'jpeg_alloc' (decoupled from 'audio')
+        silent_cam = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "silent_camera_node",
+                "features": ["jpeg_alloc", "camera"],
+                "capabilities": {"status_led": False, "temp_humidity_sensor": False},
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(silent_cam["valid"], silent_cam["errors"])
+        self.assertNotIn("rodakos_audio", silent_cam["components"]["active_rodakos"])
+
+        # V2.3 Stage B Camera cross-leaf gate: CALIBRATION=y requires SETUP_QR=y
+        cam_cal_bad = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "bad_cam_cal",
+                "features": ["jpeg_alloc", "camera"],
+                "stage_b": {
+                    "CONFIG_RODAKOS_CAMERA_SETUP_QR": False,
+                    "CONFIG_RODAKOS_CAMERA_CALIBRATION": True,
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(cam_cal_bad["valid"])
+        self.assertTrue(
+            any("CONFIG_RODAKOS_CAMERA_SETUP_QR=y" in e["message"] for e in cam_cal_bad["errors"])
+        )
+
+        # Chip gate: audio on esp32c3 must fail
+        c3_bad = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32c3_devkitm_1",
+                "product": "c3_audio_bad",
+                "features": ["iot_kit", "audio"],
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(c3_bad["valid"])
+        self.assertTrue(any("PSRAM" in e["message"] for e in c3_bad["errors"]))
+
+        # Capability Stage B gates: temp_humidity_sensor, status_led, and relay_actuator
+        no_sensor_drv = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32_devkitc",
+                "product": "sensor_no_drv",
+                "features": ["iot_kit"],
+                "capabilities": {"temp_humidity_sensor": True},
+                "stage_b": {
+                    "CONFIG_RODAKOS_IOT_DRIVER_AHT20": False,
+                    "CONFIG_RODAKOS_IOT_DRIVER_SHT3X": False,
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(no_sensor_drv["valid"])
+        self.assertTrue(any("AHT20" in e["message"] for e in no_sensor_drv["errors"]))
+
+        no_status_led_drv = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32c3_devkitm_1",
+                "product": "no_status_led_leaf",
+                "features": ["iot_kit"],
+                "capabilities": {"status_led": True, "temp_humidity_sensor": False},
+                "stage_b": {"CONFIG_RODAKOS_IOT_STATUS_LED": False},
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(no_status_led_drv["valid"])
+        self.assertTrue(
+            any("CONFIG_RODAKOS_IOT_STATUS_LED" in e["message"] for e in no_status_led_drv["errors"])
+        )
+
+        no_actuator_hub = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32c3_devkitm_1",
+                "product": "relay_without_hub",
+                "features": ["iot_kit"],
+                "capabilities": {"relay_actuator": True, "status_led": False, "temp_humidity_sensor": False},
+                "stage_b": {
+                    "CONFIG_RODAKOS_IOT_DRIVER_RELAY": True,
+                    "CONFIG_RODAKOS_IOT_ACTUATOR_HUB": False,
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(no_actuator_hub["valid"])
+        self.assertTrue(
+            any("CONFIG_RODAKOS_IOT_ACTUATOR_HUB" in e["message"] for e in no_actuator_hub["errors"])
+        )
+
+        # Battery capability gate: fails without adc_battery_voltage, succeeds on headless-aiot with amend adc_battery_voltage
+        bad_battery = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "bad_bat",
+                "profile": "hybrid-aiot",
+                "features": ["iot_kit"],
+                "capabilities": {"battery": True},
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(bad_battery["valid"])
+        self.assertTrue(any("adc_battery_voltage" in e["message"] for e in bad_battery["errors"]))
+
+        amend_battery_ok = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32c3_devkitm_1",
+                "product": "c3_battery_sensor",
+                "profile": "headless-aiot",
+                "features": ["iot_kit"],
+                "capabilities": {"battery": True, "status_led": True, "temp_humidity_sensor": True},
+                "peripherals": {
+                    "custom_buses": [
+                        {
+                            "kind": "adc",
+                            "name": "adc_battery_voltage",
+                            "pin": 2,
+                            "atten": "ADC_ATTEN_DB_12",
+                        }
+                    ]
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(amend_battery_ok["valid"], amend_battery_ok["errors"])
+        self.assertTrue(amend_battery_ok["board"]["effective_has_adc"])
+        self.assertTrue(amend_battery_ok["stage_b"]["CONFIG_RODAKOS_BATTERY_ADC"])
+
+        # V2.3 new Standard capabilities: sd_storage, audio_output, motion_sensor
+        for cap_key, needed_feat, ok_feats in (
+            ("sd_storage", "storage", ["iot_kit", "storage"]),
+            ("audio_output", "audio", ["iot_kit", "audio"]),
+            ("motion_sensor", "motion", ["iot_kit", "ui", "motion"]),
+        ):
+            missing_cap = model.evaluate_recipe(
+                {
+                    "mode": "product",
+                    "board": "rymcu_esp32s3_devkitc_1",
+                    "product": f"bad_{cap_key}",
+                    "features": ["iot_kit"],
+                    "capabilities": {cap_key: True},
+                },
+                repo_root=REPO_ROOT,
+            )
+            self.assertFalse(missing_cap["valid"], cap_key)
+            self.assertTrue(
+                any(needed_feat in e["message"] for e in missing_cap["errors"]),
+                missing_cap["errors"],
+            )
+
+            valid_cap = model.evaluate_recipe(
+                {
+                    "mode": "product",
+                    "board": "rymcu_esp32s3_devkitc_1",
+                    "product": f"ok_{cap_key}",
+                    "features": ok_feats,
+                    "capabilities": {cap_key: True},
+                },
+                repo_root=REPO_ROOT,
+            )
+            self.assertTrue(valid_cap["valid"], (cap_key, valid_cap["errors"]))
+
+    def test_phone_apps_matrix_matches_app_features_contract(self) -> None:
+        # Full BigSmart -> 16 apps
+        big = model.evaluate_recipe(
+            {"mode": "board", "board": "rymcu_bigsmart"},
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(big["valid"])
+        self.assertEqual(big["phone_apps"]["active_count"], 16)
+
+        # BigSmart with SYSTEM_INFO=n -> 15 apps
+        big_15 = model.evaluate_recipe(
+            {
+                "mode": "board",
+                "board": "rymcu_bigsmart",
+                "stage_b": {"CONFIG_RODAKOS_APP_SYSTEM_INFO": False},
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertEqual(big_15["phone_apps"]["active_count"], 15)
+
+        # Minimal ui + apps -> 8 base apps; turning all 6 base app leaves off -> 2 apps (Home, Settings)
+        mid_8 = model.resolve_phone_apps(["ui", "apps"], {})
+        self.assertEqual(mid_8["active_count"], 8)
+
+        mid_2 = model.resolve_phone_apps(
+            ["ui", "apps"],
+            {
+                "CONFIG_RODAKOS_APP_CALENDAR": False,
+                "CONFIG_RODAKOS_APP_CLOCK": False,
+                "CONFIG_RODAKOS_APP_MESSAGES": False,
+                "CONFIG_RODAKOS_APP_SMART": False,
+                "CONFIG_RODAKOS_APP_SYSTEM_INFO": False,
+                "CONFIG_RODAKOS_APP_WOL": False,
+            },
+        )
+        self.assertEqual(mid_2["active_count"], 2)
+        active_ids = [a["id"] for a in mid_2["apps"] if a["active"]]
+        self.assertEqual(active_ids, ["home", "settings"])
+
+        # V2.3: All 14 non-core built-in apps can be trimmed via Stage B even when all 12 Stage A features are on
+        all_14_app_keys = {
+            app["stage_b"]: False for app in model.PHONE_APPS_SPEC if app["stage_b"] is not None
+        }
+        self.assertEqual(len(all_14_app_keys), 14)
+        big_core_only = model.evaluate_recipe(
+            {
+                "mode": "board",
+                "board": "rymcu_bigsmart",
+                "stage_b": all_14_app_keys,
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertEqual(big_core_only["phone_apps"]["active_count"], 2)
+
+        # V2.3: CameraApp compiles without Stage A 'audio'; Music/Recorder apps also respect AUDIO_MUSIC_PLAYER / AUDIO_RECORDER
+        silent_cam_apps = model.resolve_phone_apps(
+            ["ui", "apps", "storage", "jpeg_alloc", "camera"],
+            {},
+        )
+        silent_active_ids = {a["id"] for a in silent_cam_apps["apps"] if a["active"]}
+        self.assertIn("camera", silent_active_ids)
+        self.assertNotIn("music", silent_active_ids)
+
+        audio_trimmed_apps = model.resolve_phone_apps(
+            ["ui", "apps", "storage", "audio"],
+            {
+                "CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER": False,
+                "CONFIG_RODAKOS_AUDIO_RECORDER": True,
+            },
+        )
+        audio_active_ids = {a["id"] for a in audio_trimmed_apps["apps"] if a["active"]}
+        self.assertNotIn("music", audio_active_ids)
+        self.assertIn("recorder", audio_active_ids)
+
+        # V2.3: CONFIG_RODAKOS_VOICE_LOCAL_WAKE=n omits ~2.1 MiB srmodels.bin and CONFIG_MODEL_IN_FLASH=y
+        ptt_voice = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "ptt_voice_node",
+                "features": ["audio", "voice"],
+                "stage_b": {
+                    "CONFIG_RODAKOS_VOICE_LOCAL_WAKE": False,
+                    "CONFIG_RODAKOS_VOICE_DIAGNOSTICS": False,
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(ptt_voice["valid"], ptt_voice["errors"])
+        self.assertIn(
+            "CONFIG_RODAKOS_VOICE_LOCAL_WAKE=n",
+            ptt_voice["preview"]["sdkconfig_defaults_user"],
+        )
+        self.assertNotIn(
+            "CONFIG_MODEL_IN_FLASH=y",
+            ptt_voice["preview"]["sdkconfig_defaults_user"],
+        )
+        for wake_leaf in (
+            "CONFIG_RODAKOS_WAKE_AEC",
+            "CONFIG_RODAKOS_WAKE_AGC",
+            "CONFIG_RODAKOS_WAKE_CHIME",
+        ):
+            self.assertFalse(ptt_voice["stage_b"][wake_leaf])
+            self.assertNotIn(wake_leaf, ptt_voice["preview"]["sdkconfig_defaults_user"])
+
+    def test_flash_budget_estimator_aligns_with_v23_empirical_baselines(self) -> None:
+        # Exact V2.3 ESP-IDF 6.0.2 static build baselines for flagship & 3 headless DevKits
+        for board_id, expected_bytes in (
+            ("rymcu_bigsmart", 7_616_112),
+            ("rymcu_esp32_devkitc", 1_472_832),
+            ("rymcu_esp32c3_devkitm_1", 1_608_112),
+            ("rymcu_esp32s3_devkitc_1", 1_485_184),
+        ):
+            bev = model.evaluate_recipe(
+                {"mode": "board", "board": board_id},
+                repo_root=REPO_ROOT,
+            )
+            self.assertEqual(bev["budget"]["estimated_image_bytes"], expected_bytes, board_id)
+
+        products = {p["product"]: p for p in model.discover_products(REPO_ROOT)}
+        psram_prod = products["esp32s3_devkitc_psram_node"]
+        psram_ev = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": psram_prod["board"],
+                "product": psram_prod["product"],
+                "profile": psram_prod["profile"],
+                "features": psram_prod["features"],
+                "capabilities": psram_prod["capabilities"],
+                "stage_b": psram_prod["stage_b"],
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertEqual(psram_ev["budget"]["estimated_image_bytes"], 1_496_400)
+
+        env_prod = products["env_display_node"]
+        env_ev = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": env_prod["board"],
+                "product": env_prod["product"],
+                "profile": env_prod["profile"],
+                "features": env_prod["features"],
+                "capabilities": env_prod["capabilities"],
+                "stage_b": env_prod["stage_b"],
+            },
+            repo_root=REPO_ROOT,
+        )
+        # V2.3 env_display_node measured 1,718,688 B on ESP-IDF 6.0.2
+        self.assertEqual(env_ev["budget"]["estimated_image_bytes"], 1_718_688)
+        self.assertLess(env_ev["budget"]["estimated_image_bytes"], 1_740_800)
+        self.assertEqual(env_ev["budget"]["estimated_remaining_bytes"], 181_856)
+
+        # With the 3 new V2.3 leaves kept ON, it increases by their exact Stage B deltas (+17,715 B)
+        v22_equiv_ev = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": env_prod["board"],
+                "product": env_prod["product"],
+                "profile": env_prod["profile"],
+                "features": env_prod["features"],
+                "capabilities": env_prod["capabilities"],
+                "stage_b": {
+                    **env_prod["stage_b"],
+                    "CONFIG_RODAKOS_UI_ICON_FONT": True,
+                    "CONFIG_RODAKOS_UI_LARGE_ICON_FONT": True,
+                    "CONFIG_RODAKOS_IOT_ACTUATOR_HUB": True,
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertAlmostEqual(
+            v22_equiv_ev["budget"]["estimated_image_bytes"], 1_740_800, delta=6_000
+        )
+
+        # Turning CJK font back ON on 4 MiB env_display_node must forecast an ota_0 slot overflow
+        cjk_on_ev = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": env_prod["board"],
+                "product": env_prod["product"],
+                "profile": env_prod["profile"],
+                "features": env_prod["features"],
+                "capabilities": env_prod["capabilities"],
+                "stage_b": {**env_prod["stage_b"], "CONFIG_RODAKOS_UI_CJK_FONT": True},
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertLess(cjk_on_ev["budget"]["estimated_remaining_bytes"], 0)
+        self.assertTrue(
+            any("Overflow" in w["stage"] for w in cjk_on_ev["warnings"]),
+            cjk_on_ev["warnings"],
+        )
+
+    def test_peripheral_reverse_parse_gpio_drc_and_i2c_conflicts(self) -> None:
+        products = {p["product"]: p for p in model.discover_products(REPO_ROOT)}
+
+        # 1. Shipped OLED button node reverse-parses its amend/ YAML cleanly
+        oled_p = products["esp32_oled_button_node"]["peripherals"]
+        self.assertEqual(oled_p["display"]["kind"], "ssd1306_oled")
+        self.assertEqual(oled_p["display"]["oled"]["i2c_addr"], "0x3C")
+        self.assertEqual(len(oled_p["buttons"]), 1)
+        self.assertEqual(oled_p["buttons"][0]["pin"], 4)
+
+        # 2. Shipped Env Display node reverse-parses SPI ST7789 + backlight amend/ YAML cleanly
+        env_p = products["env_display_node"]["peripherals"]
+        self.assertEqual(env_p["display"]["kind"], "spi_lcd")
+        self.assertEqual(env_p["display"]["spi_lcd"]["mosi"], 11)
+        self.assertEqual(env_p["display"]["spi_lcd"]["backlight_pin"], 15)
+
+        # 3. SPI Flash forbidden pin (GPIO6 on ESP32) must fail
+        flash_bad = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32_devkitc",
+                "product": "bad_flash_pin",
+                "features": ["iot_kit"],
+                "peripherals": {
+                    "buttons": [{"name": "btn1", "pin": 6, "active_level": 0, "pull_up": True}],
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(flash_bad["valid"])
+        self.assertTrue(any("SPI Flash" in e["message"] for e in flash_bad["errors"]))
+
+        # 4. Input-only pin (GPIO34 on ESP32) driving a relay output must fail; input button warns
+        input_only_out = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32_devkitc",
+                "product": "bad_relay_pin",
+                "features": ["iot_kit"],
+                "capabilities": {"relay_actuator": True},
+                "peripherals": {
+                    "relays": [{"name": "relay_1", "pin": 34, "active_high": True}],
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(input_only_out["valid"])
+        self.assertTrue(any("input-only" in e["message"] for e in input_only_out["errors"]))
+
+        input_only_btn = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32_devkitc",
+                "product": "warn_btn_pin",
+                "features": ["iot_kit"],
+                "peripherals": {
+                    "buttons": [{"name": "btn_in", "pin": 35, "active_level": 0, "pull_up": True}],
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(input_only_btn["valid"], input_only_btn["errors"])
+        self.assertTrue(any("pull-up" in w["message"] for w in input_only_btn["warnings"]))
+
+        # 5. Duplicate GPIO collision with base board boot_button (GPIO0) must fail
+        pin_clash = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "clash_pin",
+                "features": ["iot_kit"],
+                "peripherals": {
+                    "buttons": [{"name": "user_btn", "pin": 0, "active_level": 0}],
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(pin_clash["valid"])
+        self.assertTrue(any("GPIO0 is assigned to multiple" in e["message"] for e in pin_clash["errors"]))
+
+        # 6. I2C 7-bit address collision (OLED at 0x38 vs AHT20 at 0x38) must fail
+        i2c_clash = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32_devkitc",
+                "product": "clash_i2c",
+                "features": ["iot_kit"],
+                "peripherals": {
+                    "display": {
+                        "kind": "ssd1306_oled",
+                        "oled": {"name": "oled_display", "controller": "ssd1306", "i2c_addr": "0x38"},
+                    }
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(i2c_clash["valid"])
+        self.assertTrue(any("0X38" in e["message"].upper() for e in i2c_clash["errors"]))
+
+    def test_peripheral_amend_files_and_starter_code_generation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rodak-periph-save-") as tmp:
+            fake_repo = Path(tmp)
+            shutil.copyfile(REPO_ROOT / "partitions_4m_ab.csv", fake_repo / "partitions_4m_ab.csv")
+            shutil.copyfile(
+                REPO_ROOT / "sdkconfig.defaults.headless",
+                fake_repo / "sdkconfig.defaults.headless",
+            )
+            shutil.copytree(
+                REPO_ROOT / "components" / "rodakos_hal_boards",
+                fake_repo / "components" / "rodakos_hal_boards",
+            )
+
+            draft = {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "custom_lcd_relay",
+                "profile": "hybrid-aiot",
+                "features": ["iot_kit", "ui"],
+                "capabilities": {
+                    "status_led": True,
+                    "temp_humidity_sensor": True,
+                    "board_buttons": True,
+                    "compact_display": True,
+                    "battery": False,
+                    "relay_actuator": True,
+                },
+                "stage_b": {"CONFIG_RODAKOS_UI_CJK_FONT": False},
+                "peripherals": {
+                    "display": {
+                        "kind": "spi_lcd",
+                        "spi_lcd": {
+                            "spi_host": "SPI3_HOST",
+                            "width": 240,
+                            "height": 240,
+                            "mosi": 11,
+                            "sclk": 12,
+                            "cs": 10,
+                            "dc": 13,
+                            "rst": 14,
+                            "pclk_mhz": 40,
+                            "backlight_enabled": True,
+                            "backlight_pin": 15,
+                            "backlight_percent": 80,
+                        },
+                    },
+                    "buttons": [{"name": "page_btn", "pin": 4, "active_level": 0, "pull_up": True}],
+                    "relays": [{"name": "pump", "pin": 5, "active_high": False, "initial_on": False}],
+                },
+                "peripherals_dirty": True,
+            }
+            saved = product_io.save_declarative_product(draft, repo_root=fake_repo)
+            self.assertTrue(saved["saved"])
+            amend_dir = fake_repo / "products" / "custom_lcd_relay" / "amend"
+            self.assertTrue((amend_dir / "board_amend.yaml").is_file())
+            self.assertTrue((amend_dir / "peripherals_amend.yaml").is_file())
+            self.assertTrue((amend_dir / "devices_amend.yaml").is_file())
+            self.assertTrue((amend_dir / "setup_panel.c").is_file())
+            # Active-low relay with initial_on=False must pre-latch default_level: 1
+            periph_yaml = (amend_dir / "peripherals_amend.yaml").read_text(encoding="utf-8")
+            self.assertIn("gpio_relay_pump", periph_yaml)
+            self.assertIn("default_level: 1", periph_yaml)
+            app_cc = (
+                fake_repo / "products" / "custom_lcd_relay" / "main" / "app_main.cc"
+            ).read_text(encoding="utf-8")
+            self.assertIn("CompactDisplaySession", app_cc)
+            self.assertIn("GpioRelayDriver g_relay_pump(5, false);", app_cc)
+
+    def test_generic_custom_peripheral_builder_and_lossless_yaml(self) -> None:
+        # 1. Valid UART + ADC1 + LEDC PWM + `type: custom` devices + `requires` + raw RMT YAML
+        ev = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "env_multi_probe",
+                "features": ["iot_kit"],
+                "requires": ["esp_adc", "esp_driver_uart"],
+                "extra_component_dirs": ["products/env_multi_probe/components"],
+                "peripherals": {
+                    "custom_buses": [
+                        {
+                            "kind": "uart",
+                            "name": "uart_pm25",
+                            "uart_num": 1,
+                            "tx_pin": 16,
+                            "rx_pin": 17,
+                            "baud_rate": 9600,
+                            "uart_mode": "UART_MODE_UART",
+                        },
+                        {
+                            "kind": "adc",
+                            "name": "adc_light",
+                            "pin": 3,  # ESP32-S3 GPIO3 -> ADC_UNIT_1 CH2
+                            "atten": "ADC_ATTEN_DB_12",
+                        },
+                        {
+                            "kind": "ledc",
+                            "name": "pwm_fan",
+                            "pin": 6,
+                            "freq_hz": 25000,
+                            "channel": 1,
+                            "timer": 1,
+                            "duty_resolution": "LEDC_TIMER_10_BIT",
+                        },
+                    ],
+                    "custom_devices": [
+                        {
+                            "name": "pm25_sensor",
+                            "chip": "pms7003",
+                            "init_skip": True,
+                            "i2c_addr": "",
+                            "peripherals": ["uart_pm25"],
+                            "params": [
+                                {"key": "sample_ms", "type": "int", "value": 2000},
+                                {"key": "scale", "type": "float", "value": 1.25},
+                                {"key": "passive_mode", "type": "bool", "value": False},
+                                {"key": "cmd_header", "type": "hex", "value": "0x42"},
+                                {"key": "unit_label", "type": "string", "value": "ug/m3"},
+                            ],
+                        },
+                        {
+                            "name": "env_bme280",
+                            "chip": "bme280",
+                            "init_skip": True,
+                            "i2c_addr": "0x76",
+                            "peripherals": ["i2c_master"],
+                            "params": [{"key": "oversampling", "type": "int", "value": 4}],
+                        },
+                    ],
+                    "extra_peripherals_yaml": (
+                        "- name: rmt_ir_tx\n"
+                        "  type: rmt\n"
+                        "  config:\n"
+                        "    gpio_num: 7\n"
+                    ),
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(ev["valid"], ev["errors"])
+        amend_files = ev["preview"]["amend_files"]
+        self.assertIn("unit_id: ADC_UNIT_1", amend_files["peripherals_amend.yaml"])
+        self.assertIn("channel_id: 2  # GPIO3", amend_files["peripherals_amend.yaml"])
+        self.assertIn("uart_num: UART_NUM_1", amend_files["peripherals_amend.yaml"])
+        self.assertIn("name: rmt_ir_tx", amend_files["peripherals_amend.yaml"])
+        self.assertIn("name: pm25_sensor", amend_files["devices_amend.yaml"])
+        self.assertIn("i2c_addr: 0x76", amend_files["devices_amend.yaml"])
+        self.assertIn('unit_label: "ug/m3"', amend_files["devices_amend.yaml"])
+        self.assertIn("dev_custom_pm25_sensor_config_t", ev["preview"]["custom_cpp_preview"])
+        self.assertIn("GetUartPm25Handle", ev["preview"]["custom_cpp_preview"])
+        self.assertIn("GetAdcLightHandle", ev["preview"]["custom_cpp_preview"])
+        self.assertEqual(ev["preview"]["manifest_object"]["requires"], ["esp_adc", "esp_driver_uart"])
+        self.assertEqual(
+            ev["preview"]["manifest_object"]["extra_component_dirs"],
+            ["products/env_multi_probe/components"],
+        )
+
+        # 2. Invalid non-ADC pin (GPIO21 on ESP32-S3) and unknown peripheral binding must fail
+        bad_adc = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "bad_adc_node",
+                "features": ["iot_kit"],
+                "requires": ["rodakos_ui"],  # guarded by unselected Stage A 'ui'
+                "peripherals": {
+                    "custom_buses": [{"kind": "adc", "name": "adc_bad", "pin": 21}],
+                    "custom_devices": [
+                        {
+                            "name": "orphan_dev",
+                            "chip": "custom",
+                            "i2c_addr": "0x38",  # collides with AHT20 @ 0x38
+                            "peripherals": ["nonexistent_bus"],
+                            "params": [],
+                        }
+                    ],
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(bad_adc["valid"])
+        err_blob = " | ".join(e["message"] for e in bad_adc["errors"])
+        self.assertIn("not an ADC-capable analog pin", err_blob)
+        self.assertIn("unknown peripheral 'nonexistent_bus'", err_blob)
+        self.assertIn("0X38", err_blob.upper())
+        self.assertIn("requires Stage A feature 'ui'", err_blob)
+
+        # 3. Round-trip reverse-parse of custom buses, custom devices, and raw RMT YAML
+        with tempfile.TemporaryDirectory(prefix="rodak-custom-roundtrip-") as tmp:
+            amend_dir = Path(tmp) / "amend"
+            amend_dir.mkdir(parents=True)
+            for fname, content in amend_files.items():
+                (amend_dir / fname).write_text(content, encoding="utf-8")
+            (amend_dir / "custom_hook.c").write_text("/* hook */\n", encoding="utf-8")
+            (amend_dir / "board_amend.yaml").write_text(
+                amend_files["board_amend.yaml"] + "  - custom_hook.c\n",
+                encoding="utf-8",
+            )
+            boards = {b["board"]: b for b in model.discover_boards(REPO_ROOT)}
+            parsed = model.peripherals.parse_existing_amend_dir(
+                amend_dir, boards["rymcu_esp32s3_devkitc_1"]["base_hardware"]
+            )
+            self.assertEqual(len(parsed["custom_buses"]), 3)
+            self.assertEqual(len(parsed["custom_devices"]), 2)
+            self.assertIn("rmt_ir_tx", parsed["extra_peripherals_yaml"])
+            self.assertIn("custom_hook.c", parsed["extra_apply_files"])
+
+
+class ProductPersistenceAndSecurityTests(unittest.TestCase):
+    def test_save_declarative_product_and_preserve_existing_sources(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rodak-studio-save-") as tmp:
+            fake_repo = Path(tmp)
+            # Copy minimal board & partition metadata needed for isolated repo validation
+            shutil.copyfile(REPO_ROOT / "partitions_4m_ab.csv", fake_repo / "partitions_4m_ab.csv")
+            shutil.copyfile(
+                REPO_ROOT / "sdkconfig.defaults.headless",
+                fake_repo / "sdkconfig.defaults.headless",
+            )
+            src_boards = REPO_ROOT / "components" / "rodakos_hal_boards"
+            dst_boards = fake_repo / "components" / "rodakos_hal_boards"
+            shutil.copytree(src_boards, dst_boards)
+
+            draft = {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "custom_rtc_screen",
+                "profile": "hybrid-aiot",
+                "features": ["jpeg_alloc", "ui", "rtc"],
+                "capabilities": {
+                    "status_led": False,
+                    "temp_humidity_sensor": False,
+                    "board_buttons": True,
+                    "compact_display": True,
+                    "battery": False,
+                    "relay_actuator": False,
+                },
+                "stage_b": {
+                    "CONFIG_RODAKOS_UI_CJK_FONT": False,
+                    "CONFIG_COMPILER_OPTIMIZATION_SIZE": True,
+                },
+            }
+            saved = product_io.save_declarative_product(draft, repo_root=fake_repo)
+            self.assertTrue(saved["saved"])
+            self.assertTrue(saved["is_new"])
+
+            defaults_text = (fake_repo / saved["defaults_path"]).read_text(encoding="utf-8")
+            self.assertIn("CONFIG_RODAKOS_UI_CJK_FONT=n", defaults_text)
+            self.assertIn("CONFIG_MBEDTLS_SSL_DTLS_SRTP=y", defaults_text)
+
+            app_main = fake_repo / "products" / "custom_rtc_screen" / "main" / "app_main.cc"
+            self.assertTrue(app_main.is_file())
+            custom_marker = "// User custom business logic preserved\n" + app_main.read_text(
+                encoding="utf-8"
+            )
+            app_main.write_text(custom_marker, encoding="utf-8")
+
+            # Re-saving configuration must not overwrite existing user C++ source
+            saved_again = product_io.save_declarative_product(draft, repo_root=fake_repo)
+            self.assertFalse(saved_again["is_new"])
+            self.assertEqual(saved_again["created_source_files"], [])
+            self.assertIn("User custom business logic preserved", app_main.read_text(encoding="utf-8"))
+
+            # Reject path traversal IDs
+            for bad_id in ("../escape", "Upper_Case", "a/b", "9starts_digit"):
+                with self.assertRaises(ValueError):
+                    product_io.save_declarative_product(
+                        {**draft, "product": bad_id}, repo_root=fake_repo
+                    )
+
+    def test_inspect_build_artifacts_computes_slot_metrics_and_guidance(self) -> None:
+        ev = model.evaluate_recipe(
+            {"mode": "board", "board": "rymcu_bigsmart"},
+            repo_root=REPO_ROOT,
+        )
+        with tempfile.TemporaryDirectory(prefix="rodak-art-") as tmp:
+            bdir = Path(tmp)
+            payload = b"RODAKOS_TEST_BIN" * 1024
+            (bdir / "rodakos.bin").write_bytes(payload)
+            (bdir / "project_description.json").write_text(
+                json.dumps(
+                    {
+                        "project_version": "0.1.7",
+                        "idf_ver": "v6.0.2",
+                        "target": "esp32s3",
+                        "build_components": [
+                            "rodakos_core",
+                            "rodakos_cloud",
+                            "rodakos_ui",
+                            "lvgl__lvgl",
+                            "",
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report = builder.inspect_build_artifacts(bdir, ev, repo_root=REPO_ROOT)
+            self.assertTrue(report["bin_exists"])
+            self.assertEqual(report["image_size_bytes"], len(payload))
+            self.assertEqual(report["sha256"], hashlib.sha256(payload).hexdigest())
+            self.assertEqual(report["build_components_count"], 4)
+            self.assertIn("Do NOT run root 'idf.py flash'", report["flash_guidance"]["warning"])
+
+    def test_powershell_build_scripts_cover_product_ephemeral_and_board_modes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rodak-studio-ps-") as tmp:
+            fake_repo = Path(tmp)
+            shutil.copyfile(REPO_ROOT / "partitions_4m_ab.csv", fake_repo / "partitions_4m_ab.csv")
+            shutil.copyfile(REPO_ROOT / "partitions_16m.csv", fake_repo / "partitions_16m.csv")
+            shutil.copyfile(REPO_ROOT / "sdkconfig.defaults", fake_repo / "sdkconfig.defaults")
+            shutil.copyfile(
+                REPO_ROOT / "sdkconfig.defaults.headless",
+                fake_repo / "sdkconfig.defaults.headless",
+            )
+            shutil.copytree(
+                REPO_ROOT / "components" / "rodakos_hal_boards",
+                fake_repo / "components" / "rodakos_hal_boards",
+            )
+
+            mgr = builder.BuildManager(repo_root=fake_repo)
+
+            # 1. Declarative product full build script
+            prod_draft = {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "sensor_alpha",
+                "features": ["iot_kit"],
+            }
+            prod_ev = model.evaluate_recipe(prod_draft, repo_root=fake_repo)
+            ps_prod, prod_bdir = mgr._build_powershell_script("build", prod_draft, prod_ev)
+            self.assertIn("activate_idf.ps1 -Version v6.0.2", ps_prod)
+            self.assertIn("build_rodakos.ps1 -Product 'sensor_alpha'", ps_prod)
+            self.assertEqual(prod_bdir, fake_repo / "build" / "sensor_alpha")
+
+            # 2. Ephemeral isolated recipe build script (does not touch products/)
+            eph_draft = {
+                "mode": "ephemeral",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "temp_trimmed",
+                "features": ["iot_kit"],
+            }
+            eph_ev = model.evaluate_recipe(eph_draft, repo_root=fake_repo)
+            ps_eph, eph_bdir = mgr._build_powershell_script("build", eph_draft, eph_ev)
+            self.assertFalse((fake_repo / "products" / "temp_trimmed").exists())
+            self.assertTrue((fake_repo / "build" / "_studio_recipes" / "temp_trimmed" / "product.json").is_file())
+            self.assertIn("RODAKOS_PRODUCT_JSON=", ps_eph)
+            self.assertEqual(eph_bdir, (fake_repo / "build" / "studio_temp_trimmed").resolve())
+
+            # 3. Board mode with custom Stage B override
+            brd_draft = {
+                "mode": "board",
+                "board": "rymcu_bigsmart",
+                "stage_b": {"CONFIG_RODAKOS_APP_SYSTEM_INFO": False},
+            }
+            brd_ev = model.evaluate_recipe(brd_draft, repo_root=fake_repo)
+            ps_brd, brd_bdir = mgr._build_powershell_script("build", brd_draft, brd_ev)
+            self.assertIn("sdkconfig.defaults.studio", ps_brd)
+            self.assertIn("CONFIG_RODAKOS_APP_SYSTEM_INFO=n", ps_brd)
+            self.assertEqual(brd_bdir, (fake_repo / "build" / "rymcu_bigsmart").resolve())
+
+
+class StudioHttpServerIntegrationTests(unittest.TestCase):
+    def test_http_endpoints_csrf_guard_and_validate_job(self) -> None:
+        httpd = server.create_server(host="127.0.0.1", port=0, repo_root=REPO_ROOT)
+        port = httpd.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 1. Static index & path traversal block
+            with urlopen(f"{base_url}/", timeout=5) as resp:
+                html = resp.read().decode("utf-8")
+                self.assertIn("RodakOS Trim &amp; Build Studio", html)
+
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(f"{base_url}/../../CMakeLists.txt", timeout=5)
+            self.assertEqual(ctx.exception.code, 404)
+
+            # 2. Bootstrap catalog
+            with urlopen(f"{base_url}/api/bootstrap", timeout=5) as resp:
+                boot = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(len(boot["boards"]), 4)
+                self.assertGreaterEqual(len(boot["products"]), 3)
+
+            # 3. Cross-origin POST must be rejected with 403
+            evil_req = Request(
+                f"{base_url}/api/evaluate",
+                data=b"{}",
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": "https://attacker.example.com",
+                },
+                method="POST",
+            )
+            with self.assertRaises(HTTPError) as csrf_ctx:
+                urlopen(evil_req, timeout=5)
+            self.assertEqual(csrf_ctx.exception.code, 403)
+
+            # 4. Valid same-origin POST /api/evaluate
+            eval_req = Request(
+                f"{base_url}/api/evaluate",
+                data=json.dumps(
+                    {
+                        "mode": "board",
+                        "board": "rymcu_esp32s3_devkitc_1",
+                    }
+                ).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Origin": base_url,
+                },
+                method="POST",
+            )
+            with urlopen(eval_req, timeout=5) as resp:
+                ev = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(ev["valid"])
+
+            # 5. If PowerShell is available on host, run a real local 'validate' job end-to-end
+            if boot["idf_environment"]["powershell_path"]:
+                start_req = Request(
+                    f"{base_url}/api/build/start",
+                    data=json.dumps(
+                        {
+                            "action": "validate",
+                            "draft": {"mode": "board", "board": "rymcu_esp32s3_devkitc_1"},
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(start_req, timeout=5) as resp:
+                    started = json.loads(resp.read().decode("utf-8"))
+                    self.assertIn(started["state"], ("running", "succeeded"))
+
+                deadline = time.time() + 15.0
+                final_status = None
+                while time.time() < deadline:
+                    with urlopen(f"{base_url}/api/build/status", timeout=5) as resp:
+                        st = json.loads(resp.read().decode("utf-8"))
+                    if st["state"] != "running":
+                        final_status = st
+                        break
+                    time.sleep(0.25)
+                self.assertIsNotNone(final_status)
+                assert final_status is not None
+                self.assertEqual(final_status["state"], "succeeded", final_status)
+                joined_logs = "\n".join(item["line"] for item in final_status["logs"])
+                self.assertIn("Validated board 'rymcu_esp32s3_devkitc_1'", joined_logs)
+
+            # 6. Verify 3D board metadata & binary GLB endpoints serve valid glTF 2.0 assets
+            with urlopen(f"{base_url}/models/boards_3d_meta.json", timeout=5) as resp:
+                meta3d = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(len(meta3d["rymcu_esp32c3_devkitm_1"]["pins"]), 30)
+            self.assertEqual(len(meta3d["rymcu_esp32_devkitc"]["pins"]), 38)
+            self.assertEqual(len(meta3d["rymcu_esp32s3_devkitc_1"]["pins"]), 44)
+            for bid, info in meta3d.items():
+                with urlopen(f"{base_url}{info['model_url']}", timeout=5) as resp:
+                    magic = resp.read(4)
+                    self.assertEqual(magic, b"glTF", f"Invalid GLB header for {bid}")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
