@@ -258,9 +258,12 @@ gates are local tests, local builds, package verification and recorded device wi
   run recorded, no firmware release, measured at `6224873f`): see
   [Architecture V2.2 trimming](#architecture-v22-trimming).
 - **Architecture V2.3 trimming** (implemented and host-verified across all 9 ESP-IDF 6.0.2 static
-  build targets and live Stage A/B CI audits, with default BigSmart 16-app boot, preserved-NVS
+  build targets and live Stage A/B CI audits; default BigSmart 16-app boot, preserved-NVS
   Wi-Fi/MQTT, 3-boot `Main health` heap variance, `internal_largest >= 8,192 B`, and 3-cycle Camera
-  smoke hardware-verified on `COM6`; no 4 MiB trimmed hardware run and no firmware release): see
+  smoke hardware-verified on `COM6`; `rymcu_esp32s3_devkitc_1` 3-boot baseline, V2.3 trimmed
+  `env_display_node` LVGL `CompactDisplaySession` DMA boot, and `N8R2` 2 MiB Quad-PSRAM node boot +
+  `UnifiedMqtt connected=1` hardware-verified on bare `COM8`; unwired peripherals, `ESP32`/`ESP32-C3`
+  DevKits, and firmware release remain open): see
   [Architecture V2.3 trimming](#architecture-v23-trimming) and
   [OTA release readiness](ota-release-readiness.md).
 
@@ -445,8 +448,21 @@ preserved-NVS flash, all 9 boot health markers (16 registered apps, `VoiceWakeSe
 3-cycle Camera smoke (`software-smoke-observed`, `failures: []`, `error: 0`, open
 `internal_largest=8,704 B`, idle `12,288 B`, `internal_heap_median_drop=0 B`), and 3-boot
 `Main health` variance (`internal_free` `46,443..46,855 B`, span `412 B`; `internal_largest`
-`12,800..21,504 B >= 8,192 B`; `stack_min_free=5,316 B`) ([OTA release readiness](ota-release-readiness.md)).
-No 4 MiB headless or hybrid trimmed target was flashed in this run.
+`12,800..21,504 B >= 8,192 B`; `stack_min_free=5,316 B`). On bare `COM8`
+(`RYMCU ESP32-S3-DevKitC-1`, `ESP32-S3-WROOM-1-N8R2`, without external ST7789 glass, AHT20/SHT3x, or
+GPIO relay wired), `rymcu_esp32s3_devkitc_1` (`1,485,184 B`) passed 3-boot Direct A/B `ota_0`
+confirmation, preserved-NVS Wi-Fi + `UnifiedMqtt connected=1`, and `Main health`
+(`internal_free=157,664..157,704 B`, span `40 B`; `internal_largest=98,304..102,400 B`;
+`stack_min_free=2,640..2,784 B`); V2.3 trimmed `env_display_node` (`1,718,688 B`) initialized SPI
+ST7789 + LVGL `CompactDisplaySession` (`240x240`, `DMA=11,520 B`, Montserrat font fallback), degraded
+cleanly to `sensor_status=offline`, and reached `UnifiedMqtt connected=1`
+(`internal_free=125,952 B`, `internal_largest=69,632 B`, `dma_largest=79,872 B`,
+`stack_min_free=5,768 B`); and `esp32s3_n8r2_psram_node` (`1,491,088 B`, `CONFIG_SPIRAM_MODE_QUAD=y`)
+verified the 2 MiB 80 MHz Quad-PSRAM pool and reached `UnifiedMqtt connected=1`
+(`internal_free=195,319 B`, `psram_free=2,050,168 B`, `psram_largest=2,031,616 B`,
+`stack_min_free=2,816 B`) ([OTA release readiness](ota-release-readiness.md)). Physical ST7789 panel
+inspection, wired AHT20/SHT3x/Relay peripheral tests, and `rymcu_esp32_devkitc` /
+`rymcu_esp32c3_devkitm_1` hardware runs remain open.
 
 | Target | Image (B) | Δ vs V2.2 (B) | Slot capacity (B) | Remaining (B) | Named components |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -468,10 +484,10 @@ No 4 MiB headless or hybrid trimmed target was flashed in this run.
 | Power interruption | Build a controlled power fixture. Cut power during download, FAT flush/rename, flash writes, and NVS writes. | [OTA release readiness](ota-release-readiness.md#interruption-matrix), [#29](https://github.com/rymcu/rodakos/issues/29) |
 | Qualification soak | Run the eight-hour soak on an ordinary build with the 8 KiB gate for closed Camera. Set the open-Camera threshold from a TLS/MQTT/screen test during Camera. | [OTA release readiness](ota-release-readiness.md#resource-failures-and-soak), [#28](https://github.com/rymcu/rodakos/issues/28) |
 | Architecture V2 BigSmart regression | Post-V2/V2.3 preserved-NVS flash, 9-marker boot log, 3-boot `Main health` internal-heap variance (`412 B` span), `internal_largest >= 8,192 B` (`8,704 B` camera-open / `12,288 B` idle), and 3-cycle Camera smoke passed on `COM6` (`20261219-150117`). Live post-V2.3 multi-turn voice dialogue smoke on `COM6` remains open. | [Architecture V2 blueprint](architecture-v2-blueprint.md#6-empirical-measurements--closure-notes), [OTA release readiness](ota-release-readiness.md) |
-| Multi-target AIoT and hybrid products | Bring up the 3 `ESP32-Open` 4 MiB DevKits (`UART0`/USB provisioning, MQTT command/shadow, Direct A/B OTA with rollback, 5 s factory reset, `app_main` watermark). Test physical `GpioRelayDriver` / `ActuatorHub` switching. Run a 24 h soak of `products/env_display_node` (`ST7789` + `AHT20`/`SHT3x`). | [Modular AIoT design](modular-aiot-design.md), [Architecture V2 blueprint](architecture-v2-blueprint.md#6-empirical-measurements--closure-notes) |
+| Multi-target AIoT and hybrid products | `rymcu_esp32s3_devkitc_1` (`N8R2` on `COM8`) passed 3-boot Direct A/B `ota_0` confirmation, `RODAK_PROVISION_READY`, preserved-NVS Wi-Fi/MQTT, `app_main` watermark (`stack_min_free=2,640..5,768 B`), `env_display_node` SPI+LVGL `CompactDisplaySession` DMA init, and 2 MiB Quad-PSRAM pool bring-up. Still open: bring up `rymcu_esp32_devkitc` and `rymcu_esp32c3_devkitm_1`, test MQTT command/shadow under load, Direct A/B cloud OTA with rollback, 5 s physical factory reset, wired `AHT20`/`SHT3x` + `GpioRelayDriver` / `ActuatorHub`, physical ST7789 visual check, and a 24 h soak of `products/env_display_node`. | [Modular AIoT design](modular-aiot-design.md), [Architecture V2 blueprint](architecture-v2-blueprint.md#6-empirical-measurements--closure-notes) |
 | Architecture V2.1 device acceptance | Run COM7 Direct A/B OTA, rollback, 5 s reset, and AHT20/SHT3x/Relay. Boot C3/S3 DevKits. Run `env_display_node` 24 h soak, BigSmart 3-boot heap variance, and `esp_lvgl_port` 2.8.0~1 DMA boundary check. Only static builds exist. | [V2.1 trimming closure](#architecture-v21-trimming-closure), [Architecture V2 blueprint](architecture-v2-blueprint.md#74-recorded-sdk-boundary-not-fixed) |
 | Architecture V2.2 device acceptance | Boot the trimmed images on hardware. Check Calendar without the lunar font, the boot logo without the wordmark, and Settings without System Info. Run LAN first setup and serial provisioning, BigSmart wake AEC/AGC/chime, and real battery ADC readings. Only static builds exist, and there is no V2.2 firmware release. | [V2.2 trimming](#architecture-v22-trimming), [Architecture V2 blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b) |
-| Architecture V2.3 device acceptance | Default BigSmart 16-app V2.3 build passed on `COM6` (`20261219-150117`). Still open: boot and smoke-test the 4 MiB V2.3 trimmed images on hardware (`env_display_node` with icon fonts and `ActuatorHub` off, `esp32_oled_button_node` with `ActuatorHub` off, and a `VOICE_LOCAL_WAKE=n` cloud/button/announce voice flavor), verify physical battery ADC readings on a `headless-aiot` or confined-`amend_dir` `battery=true` node, and exercise `sd_storage`, `audio_output`, and `motion_sensor` Standard capabilities on hardware. | [V2.3 trimming](#architecture-v23-trimming), [Architecture V2 blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b) |
+| Architecture V2.3 device acceptance | Default BigSmart 16-app V2.3 build passed on `COM6` (`20261219-150117`), and bare `COM8` (`ESP32-S3-WROOM-1-N8R2`) passed `rymcu_esp32s3_devkitc_1` 3-boot, V2.3 trimmed `env_display_node` (icon fonts and `ActuatorHub` off) LVGL DMA + MQTT boot, and 2 MiB Quad-PSRAM V2.3 node boot. Still open: physical ST7789 glass and wired AHT20/SHT3x inspection on `env_display_node`, `esp32_oled_button_node` (with `ActuatorHub` off) on `ESP32`, a `VOICE_LOCAL_WAKE=n` cloud/button/announce voice flavor on BigSmart, physical battery ADC readings on a `headless-aiot` or confined-`amend_dir` `battery=true` node, and hardware runs of `sd_storage`, `audio_output`, and `motion_sensor` Standard capabilities. | [V2.3 trimming](#architecture-v23-trimming), [Architecture V2 blueprint §7](architecture-v2-blueprint.md#7-v21-feature-recipe-rules-stage-a--resolved-configuration-rules-stage-b) |
 | Smart "My Home" | Implement household-wide Rodak device display and 6-primitive control over pinned HTTPS with a shared `CloudSyncWorker` and PSRAM Slab storage. Cover Phase 0 contract/schema, Phase 1 Rodak server, Phase 2 firmware service, and Phase 3A–3C UI with the BigSmart 8 KiB DMA gate. | [Smart Home design](smart-home-design.md), [#84](https://github.com/rymcu/rodakos/issues/84) |
 | Resource failures | DMA/IRQ/cache-off failures, physical SD removal and slow cards. Voice during the local Camera app is not tested. By design, Camera audio focus blocks it. | [Camera diagnostics](camera-teardown-diagnostics.md), [#28](https://github.com/rymcu/rodakos/issues/28) |
 | Camera image | Physical color, exposure and optics with a test chart. Camera supply rails. | [Camera diagnostics](camera-teardown-diagnostics.md) |

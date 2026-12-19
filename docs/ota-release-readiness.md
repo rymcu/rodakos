@@ -4634,3 +4634,32 @@ Camera DVP `VS-ISR OVF` 与语音后 `supervisor_stack_min_free` 栈水位核算
 仍开放：4 MiB 多板与声明式裁剪产品（`env_display_node`、`esp32_oled_button_node` 等）真机上板及浸泡、
 V2.3 裁剪口味（如 `VOICE_LOCAL_WAKE=n`）与真实电池 ADC 读数真机验证、高音量声学打断实测、8 小时浸泡、
 生产迁移与生产签名 OTA、真实断电。发布继续 **NO_GO**。
+
+## 2026-12-19 Architecture V2.3 ESP32-S3-DevKitC-1（N8R2，COM8）三口味真机启动、LVGL 裁剪显示与 2 MiB Quad-PSRAM 验证
+
+**硬件与前置备份。** `COM8` 连接 `RYMCU ESP32-S3-DevKitC-1` 裸板（模组 `ESP32-S3-WROOM-1-N8R2`：
+`ESP32-S3 QFN56 rev v0.1`，实测 8 MiB Quad SPI Flash + 2 MiB 3.3 V Quad SPI PSRAM，`CH343P UART0`，
+MAC `68:b6:b3:44:ed:68`）。板端未外接物理 ST7789 液晶屏、AHT20/SHT3x 传感器或 GPIO 继电器。
+刷写前完整备份 `nvs`（`0x9000`，`0x6000`）与 `otadata`（`0xf000`，`0x2000`），三轮刷写均采用 Direct A/B
+保留 `0x9000 nvs` 方式写入 `0x0 bootloader`、`0x8000 partition-table`、`0xf000 ota_data_initial` 与 `0x20000 ota_0`。
+
+**三套 V2.3 固件镜像与设备窗口（源码基线 `652eb84` / `e670bff`）。**
+
+| 目标口味 | `rodakos.bin` 体积 / `ota_0` 余量 | 镜像 SHA-256 | 冷启与稳态关键指标（`Main health` / `MQTT health`） |
+| --- | --- | --- | --- |
+| `rymcu_esp32s3_devkitc_1`（4 MiB Direct A/B 无 PSRAM 基线，连续 3 次冷启） | `1,485,184 B` / 余 `415,360 B`（21.85%） | `b29df5aed4b0f2b80be48e2f563a2450f94e06cdfeb95bd7e89a3039116aad6d` | 3/3 轮命中 `Board manager initialized`、`RODAK_PROVISION_READY`、`OtaUpdate: Local boot confirmation complete`、`RodakOS started successfully`、Wi-Fi `192.168.88.58` 与 `UnifiedMqtt connected=1`；`Main health` `internal_free=157,664..157,704 B`（三轮跨度 `40 B`）、`internal_largest=98,304..102,400 B`、`stack_min_free=2,640..2,784 B`（`actor_lowest_stack=2,640..2,784 B`）；`MQTT health` `dma_free=144,120..147,688 B`、`dma_largest=98,304..108,544 B`、`stack_min_free=1,232..1,244 B`，`unexpected_errors=[]` |
+| `env_display_node`（V2.3 Stage B 裁剪混合 LVGL 紧凑屏产品：关闭 `UI_CJK_FONT` / `UI_LUNAR_FONT` / `UI_BOOT_LOGO_FONT` / `UI_ICON_FONT` / `UI_LARGE_ICON_FONT` / `IOT_DRIVER_SSD1306` / `IOT_DRIVER_RELAY` / `IOT_ACTUATOR_HUB`） | `1,718,688 B` / 余 `181,856 B`（9.57%） | `0d4b1360cb70e1f943163f449d1c58c61ef7afe09b6482079a9a73b2be6f76ac` | SPI ST7789 面板驱动、LEDC 背光（85%）、LVGL 任务、`CompactDisplay`（`240x240, DMA=11,520 B`）与 `EnvDisplayUI: Compact SPI ST7789 dashboard ready`（Montserrat 字体回退路径）全部无断言完成初始化；未接 AHT20 时 `TempHumidityI2c` 读错后按预期降级至 `sensor_status=offline`；自动连上 Wi-Fi `192.168.88.58` 与 `UnifiedMqtt connected=1`；`Main health` `stack_min_free=5,768 B`、`internal_free=125,952 B`、`internal_largest=69,632 B`；`MQTT health` `dma_free=115,640 B`、`dma_largest=79,872 B`、`stack_min_free=1,860 B`，`unexpected_errors=[]` |
+| `esp32s3_n8r2_psram_node`（V2.3 `CONFIG_SPIRAM=y` + `CONFIG_SPIRAM_MODE_QUAD=y` 2 MiB Quad-PSRAM 节点，关闭 `IOT_ACTUATOR_HUB` / `RELAY` / `SSD1306`） | `1,491,088 B` / 余 `409,456 B`（21.54%） | `4fca631a62a91387089dcc39b4518a702b894f1c665db731d255aa7cecf5cb0e` | 启动命中 `esp_psram: Found 2MB PSRAM device`（`80MHz`）、`SPI SRAM memory test OK`、`Adding pool of 2048K of PSRAM memory` 与 `Reserving pool of 64K of internal memory for DMA/internal allocations`；`OtaUpdate: Local boot confirmation complete`、Wi-Fi `192.168.88.58`、云端注册 `DeviceCloud: Rodak AIoT enrollment complete` 与 `UnifiedMqtt connected=1` 全部通过；`Main health` `stack_min_free=2,816 B`、`internal_free=195,319 B`（较无 PSRAM 基线净增 `+37,615 B`）、`internal_largest=77,824 B`、`default_free=2,184,128 B`；`MQTT health` `psram_free=2,050,168 B`、`psram_largest=2,031,616 B`、`dma_free=187,079 B`、`dma_largest=83,968 B`，`unexpected_errors=[]` |
+
+归档串口与汇总 SHA-256（`build/logs/v23-com8-20261219/`）：`s3-devkitc-boot-1.log` `21f5109bbc2b…`、
+`s3-devkitc-boot-2.log` `b2035011e4e8…`、`s3-devkitc-boot-3.log` `0712f768af00…`、
+`env-display-node-boot.log` `857c390dfd16…`、`esp32s3-n8r2-psram-boot.log` `3812d48ee905…`。
+`COM8` 当前保持运行 `esp32s3_n8r2_psram_node`（2 MiB Quad-PSRAM V2.3 固件）并在线连接 `UnifiedMqtt`。
+
+**物理外设边界与仍开放项。** 本次 `COM8` 为裸开发板验证：已证实 `StandardProductRuntime` 零额外栈 Actor 循环、
+Direct A/B `ota_0` 启动确认、保留 NVS Wi-Fi/云端注册/`UnifiedMqtt connected=1`、`env_display_node` V2.3
+字体与驱动裁剪后的 SPI+LVGL `CompactDisplaySession` DMA 初始化、`SensorHub` 离线降级以及 `N8R2` 2 MiB
+Quad-PSRAM 堆池与内部 SRAM 释放，但**未代表外接物理 ST7789 屏幕肉眼显示验收、真实接线 AHT20/SHT3x 温湿度读数或
+GPIO 继电器动作验收**。其余仍开放项：`rymcu_esp32_devkitc` / `rymcu_esp32c3_devkitm_1` 与 `esp32_oled_button_node`
+上板、Direct A/B 云端下发 OTA 双槽切换与回滚、5 s 物理长按恢复出厂、`env_display_node` 接屏/接传感器 24 小时浸泡、
+`VOICE_LOCAL_WAKE=n` 与真实电池 ADC 读数真机验证、BigSmart 8 小时浸泡、生产签名 OTA 与真实断电。发布继续 **NO_GO**。
