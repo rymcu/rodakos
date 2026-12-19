@@ -119,6 +119,22 @@ function Test-BinaryContainsAscii {
     return $binaryText.IndexOf($Text, [StringComparison]::Ordinal) -ge 0
 }
 
+function Get-Sha256Hex {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$LiteralPath
+    )
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($LiteralPath)
+    try {
+        $hashBytes = $sha.ComputeHash($stream)
+        return [System.BitConverter]::ToString($hashBytes).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Try-GetPartition {
     param(
         [Parameter(Mandatory = $true)]
@@ -295,7 +311,7 @@ if ($null -eq $ota0Part -or $null -eq $otaDataPart) {
 $hasRecoverySlot = ($null -ne $recoveryPart)
 $layoutKind = if ($hasRecoverySlot) { "immutable-recovery" } else { "direct-ab" }
 $appSize = (Get-Item -LiteralPath $appBin).Length
-$appSha256 = (Get-FileHash -LiteralPath $appBin -Algorithm SHA256).Hash.ToLowerInvariant()
+$appSha256 = Get-Sha256Hex -LiteralPath $appBin
 if ($appSize -gt $ota0Part.Size) {
     throw ("主应用 rodakos.bin ({0} B) 超过目标 ota_0 槽位上限 ({1} = {2} B)" -f $appSize, $ota0Part.SizeText, $ota0Part.Size)
 }

@@ -135,6 +135,23 @@ function Test-BinaryContainsAscii {
     return $binaryText.IndexOf($Text, [StringComparison]::Ordinal) -ge 0
 }
 
+function Get-Sha256Hex {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$LiteralPath
+    )
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($LiteralPath)
+    try {
+        $hashBytes = $sha.ComputeHash($stream)
+        return [System.BitConverter]::ToString($hashBytes).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
 Push-Location $repoRoot
 try {
     $resolvedBuildDir = if ([System.IO.Path]::IsPathRooted($BuildDir)) {
@@ -266,8 +283,7 @@ try {
         $immutableManifest = Get-Content -Raw -LiteralPath $immutableManifestPath | ConvertFrom-Json
         $immutableMerged = Join-Path $immutableRecoveryPackagePath "rodakos_sd_recovery_merged.bin"
         $immutableMergedSize = (Get-Item -LiteralPath $immutableMerged).Length
-        $immutableMergedHash =
-            (Get-FileHash -LiteralPath $immutableMerged -Algorithm SHA256).Hash.ToLowerInvariant()
+        $immutableMergedHash = Get-Sha256Hex -LiteralPath $immutableMerged
         if ($immutableManifest.protocolVersion -ne 2 -or
             $immutableManifest.manifestVersion -ne 2 -or
             $immutableManifest.otaJournalSchemaVersion -ne 1 -or
@@ -397,16 +413,14 @@ try {
         $mainImageType = "hardware-test"
         $mainPackageName = "rodakos_release_test.bin"
     }
-    $partitionSha = (Get-FileHash -LiteralPath $partitionBin -Algorithm SHA256).Hash
-    $mainPartitionSha = (Get-FileHash -LiteralPath $mainPartitionBin -Algorithm SHA256).Hash
+    $partitionSha = Get-Sha256Hex -LiteralPath $partitionBin
+    $mainPartitionSha = Get-Sha256Hex -LiteralPath $mainPartitionBin
     if ($partitionSha -ne $mainPartitionSha) {
         throw "主应用与 Recovery 使用了不同的分区表"
     }
     if ($null -ne $immutableManifest) {
-        $recoveryHash =
-            (Get-FileHash -LiteralPath $recoveryBin -Algorithm SHA256).Hash.ToLowerInvariant()
-        $otaDataHash =
-            (Get-FileHash -LiteralPath $otaDataBin -Algorithm SHA256).Hash.ToLowerInvariant()
+        $recoveryHash = Get-Sha256Hex -LiteralPath $recoveryBin
+        $otaDataHash = Get-Sha256Hex -LiteralPath $otaDataBin
         if ([string]$immutableManifest.recoveryImage.fileName -ne "rodakos_recovery.bin" -or
             [long]$immutableManifest.recoveryImage.fileSize -ne $recoverySize -or
             [string]$immutableManifest.recoveryImage.checksumType -ne "sha256" -or
@@ -516,12 +530,11 @@ try {
         throw "新合并镜像未完整保留 immutable 基线资产或当前主应用"
     }
     $bootloaderSize = (Get-Item -LiteralPath $bootloaderBin).Length
-    $bootloaderSha256 =
-        (Get-FileHash -LiteralPath $bootloaderBin -Algorithm SHA256).Hash.ToLowerInvariant()
-    $mainSha256 = (Get-FileHash -LiteralPath $mainBin -Algorithm SHA256).Hash.ToLowerInvariant()
-    $recoverySha256 = (Get-FileHash -LiteralPath $recoveryBin -Algorithm SHA256).Hash.ToLowerInvariant()
-    $otaDataSha256 = (Get-FileHash -LiteralPath $otaDataBin -Algorithm SHA256).Hash.ToLowerInvariant()
-    $mergedSha256 = (Get-FileHash -LiteralPath $mergedBin -Algorithm SHA256).Hash.ToLowerInvariant()
+    $bootloaderSha256 = Get-Sha256Hex -LiteralPath $bootloaderBin
+    $mainSha256 = Get-Sha256Hex -LiteralPath $mainBin
+    $recoverySha256 = Get-Sha256Hex -LiteralPath $recoveryBin
+    $otaDataSha256 = Get-Sha256Hex -LiteralPath $otaDataBin
+    $mergedSha256 = Get-Sha256Hex -LiteralPath $mergedBin
     $manifest = [ordered]@{
         protocolVersion = 2
         manifestVersion = 2
@@ -639,7 +652,11 @@ try {
     $flashInstructions | Set-Content -LiteralPath (Join-Path $packageDir "flash_args.txt") -Encoding utf8
 
     $zipPath = "$packageDir.zip"
-    Compress-Archive -Path (Join-Path $packageDir "*") -DestinationPath $zipPath -Force
+    if (Test-Path -LiteralPath $zipPath) {
+        Remove-Item -LiteralPath $zipPath -Force
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($packageDir, $zipPath)
     Write-Host "OTA 包已生成：$packageDir" -ForegroundColor Green
     Write-Host "首次烧录镜像：$mergedBin" -ForegroundColor Green
     if ($releaseFaultInjection) {

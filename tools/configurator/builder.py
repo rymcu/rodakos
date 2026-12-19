@@ -981,6 +981,16 @@ class BuildManager:
             env = os.environ.copy()
             env["PYTHONUTF8"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
+            if os.name == "nt" and Path(ps_exe).name.lower().startswith("powershell"):
+                # If Studio was launched from PowerShell 7 (pwsh), inherited PSModulePath points
+                # at PS7-only modules and breaks Windows PowerShell 5.1 module auto-loading.
+                sys_root = env.get("SystemRoot") or "C:\\Windows"
+                v5_mod = str(Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "Modules")
+                existing_mod = env.get("PSModulePath", "")
+                mod_parts = [p for p in existing_mod.split(";") if p and "PowerShell\\7" not in p]
+                if v5_mod not in mod_parts:
+                    mod_parts.insert(0, v5_mod)
+                env["PSModulePath"] = ";".join(mod_parts)
 
             proc = subprocess.Popen(
                 cmd,
