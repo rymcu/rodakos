@@ -1,0 +1,18 @@
+menu "RodakOS Camera"
+
+config RODAKOS_CAMERA_SETUP_QR
+    bool "Compile setup QR code provisioning scanner"
+    default y
+    help
+        Compiles SetupQrDecoder, payload/provisioning parsers, and
+        SetupQrScanService into rodakos_camera.
+
+config RODAKOS_CAMERA_CALIBRATION
+    bool "Compile camera optical calibration service and printable chart"
+    default y
+    help
+        Compiles CameraCalibration, CameraCalibrationService, and the embedded
+        HTML calibration chart into rodakos_camera. Requires
+        CONFIG_RODAKOS_CAMERA_SETUP_QR=y for chart QR fiducial detection.
+
+endmenu

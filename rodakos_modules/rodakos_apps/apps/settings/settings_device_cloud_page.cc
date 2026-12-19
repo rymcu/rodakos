@@ -17,6 +17,8 @@
 #include "sdkconfig.h"
 #endif
 
+#undef RODAKOS_SETTINGS_LAN_ONBOARDING
+#undef RODAKOS_SETTINGS_SERIAL_PROVISIONING
 // ESP-IDF omits a disabled bool from sdkconfig.h (#undef), never 0. A standalone host build without
 // sdkconfig.h keeps LAN onboarding unless it passes -DCONFIG_RODAKOS_CLOUD_LAN_ONBOARDING=0.
 #if __has_include("sdkconfig.h")

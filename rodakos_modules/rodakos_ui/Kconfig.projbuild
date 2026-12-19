@@ -26,4 +26,19 @@ config RODAKOS_UI_BOOT_LOGO_FONT
         Links the 36 px EDIX letters of the boot animation wordmark.
         When disabled, phone_font_logo is the 18 px Montserrat text font.
 
+config RODAKOS_UI_ICON_FONT
+    bool "Include the 20 px RodakOS icon font (rodakos_icons_20_4)"
+    default y
+    help
+        Links the 20 px icon glyph subset into the PhoneFontsInit() fallback chain.
+        When disabled, text fonts chain directly to the CJK fallback (or plain
+        Montserrat) and PhoneIconFont() returns phone_font_14.
+
+config RODAKOS_UI_LARGE_ICON_FONT
+    bool "Include the 30 px RodakOS large icon font (rodakos_icons_30_4)"
+    default y
+    help
+        Links the 30 px large icon glyph subset used by desktop and empty-state
+        badges. When disabled, PhoneIconFontLarge() falls back to PhoneIconFont().
+
 endmenu

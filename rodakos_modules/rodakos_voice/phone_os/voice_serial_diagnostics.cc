@@ -4,8 +4,11 @@
 #include "phone_os/voice_aec_diagnostic_console.h"
 #include "phone_os/voice_assistant_service.h"
 #include "phone_os/voice_audio_frontend.h"
+#include "phone_os/voice_features.h"
 #include "phone_os/voice_wake_echo_diagnostic.h"
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
 #include "phone_os/voice_wake_service.h"
+#endif
 
 #include <esp_log.h>
 
@@ -19,7 +22,7 @@ bool HandleVoiceSerialDiagnosticCommand(const VoiceSerialDiagnosticTargets& targ
     VoiceAudioFrontend* audio_frontend = &targets.audio_frontend;
     AudioOutputService* audio_output = &targets.audio_output;
     VoiceAssistantService* voice_assistant = &targets.voice_assistant;
-    VoiceWakeService* voice_wake = &targets.voice_wake;
+    VoiceWakeService* voice_wake = targets.voice_wake;
 
     if (command.rfind("aec_", 0) == 0) {
         return HandleVoiceAecDiagnosticCommand(*audio_frontend, command);
@@ -43,6 +46,8 @@ bool HandleVoiceSerialDiagnosticCommand(const VoiceSerialDiagnosticTargets& targ
         return StartWakeEchoDiagnostic(*audio_output, command.substr(10));
     }
     if (command == "wake") {
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
+        if (voice_wake == nullptr) return false;
         return audio_frontend->QueueDiagnosticCommand(
             [audio_frontend, voice_assistant, voice_wake]() {
                 if (voice_assistant->GetPhaseSnapshot() == VoiceAssistantPhase::kSpeaking ||
@@ -50,6 +55,10 @@ bool HandleVoiceSerialDiagnosticCommand(const VoiceSerialDiagnosticTargets& targ
                     voice_wake->NotifyWakeWordDetected("USB simulated wake");
                 }
             });
+#else
+        (void)voice_wake;
+        return false;
+#endif
     }
     if (command == "stop") {
         return audio_frontend->QueueDiagnosticCommand([audio_frontend, voice_assistant]() {

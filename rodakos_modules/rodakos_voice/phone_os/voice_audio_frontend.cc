@@ -15,18 +15,22 @@
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
 #include <esp_mn_iface.h>
 #include <esp_mn_models.h>
+#include <esp_mn_speech_commands.h>
+#include <model_path.h>
+#endif
 #include <esp_afe_sr_models.h>
 #include <esp_afe_config.h>
-#include <esp_mn_speech_commands.h>
 #include <esp_timer.h>
 #include <lwip/api.h>
 #include <freertos/idf_additions.h>
-#include <model_path.h>
 
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
 extern const uint8_t rodakos_voice_models_start[]
     asm("_binary_rodakos_voice_models_start");
+#endif
 
 namespace rodakos {
 namespace {
@@ -53,13 +57,16 @@ constexpr int64_t kAdcHeadroomSpeechHoldUs = 600 * 1000;
 constexpr int64_t kAdcHeadroomMaxSpeechHoldUs = 15 * 1000 * 1000;
 // Same window as VoiceInputPowerHistory: ~140 ms AFE delay plus one 32 ms fetch.
 constexpr int64_t kAdcHeadroomWindowUs = 200 * 1000;
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
 constexpr int kDetectionDurationMs = 3000;
 // 0.2 is conservative for a quiet near-field lab. The lower threshold is paired
 // with a distinctive command and the existing single-command gate so distant
 // speech can reach MultiNet without turning arbitrary audio into a wake.
 constexpr float kDetectionThreshold = 0.14F;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
 // MultiNet reports a match after the phrase ends; keep feeding so a late result is counted.
 constexpr size_t kWakeEvaluationTailMs = 1500;
+#endif
 // MultiNet times out kDetectionDurationMs after clean() and drops what it buffered, so a phrase
 // that straddles that boundary is lost (measured: 1/9 matches when speech began 2 s into the
 // window, 9/9 at 0 s and 1 s). Restarting the window during silence keeps every phrase onset
@@ -69,6 +76,7 @@ constexpr size_t kWakeRealignSilenceMs = 400;
 constexpr int64_t kWakeSilenceRatio = 3;
 constexpr int64_t kWakeMinNoiseEnergy = 16;
 constexpr size_t kSamplesPerMs = kSampleRate / 1000;
+#endif
 constexpr size_t kConversationReadSamples = 320;
 constexpr size_t kMaxQueuedFrames = 80;
 constexpr TickType_t kIdleDelay = pdMS_TO_TICKS(20);
@@ -278,8 +286,10 @@ void VoiceAudioFrontend::Deinit() {
     xSemaphoreTake(mutex_, portMAX_DELAY);
     input_open_ = false;
     ReleaseModelLocked();
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
     wake_frontend_.Stop();
     wake_chunk_buffer_.clear();
+#endif
     mic_selector_.Reset();
     ResetAdcHeadroomLocked();
     initialized_ = false;
@@ -298,6 +308,15 @@ void VoiceAudioFrontend::Deinit() {
 
 bool VoiceAudioFrontend::StartListening(
     std::function<void(const std::string&)> on_wake_word) {
+#if !RODAKOS_VOICE_HAS_LOCAL_WAKE
+    (void)on_wake_word;
+    if (mutex_ != nullptr) {
+        xSemaphoreTake(mutex_, portMAX_DELAY);
+        SetErrorLocked("Local wake word disabled in build");
+        xSemaphoreGive(mutex_);
+    }
+    return false;
+#else
     if (lifecycle_mutex_ == nullptr) return false;
     LifecycleLock lifecycle(lifecycle_mutex_);
     // Finishing an evaluation can release a model whose command did not restore; Init()
@@ -345,6 +364,7 @@ bool VoiceAudioFrontend::StartListening(
     ESP_LOGI(TAG, "Always-on wake monitoring armed for %s on TDM slot %u (MIC%d)",
              wake_word.c_str(), selected_slot, selected_mic);
     return true;
+#endif
 }
 
 void VoiceAudioFrontend::StopListeningStateLocked() {
@@ -354,8 +374,10 @@ void VoiceAudioFrontend::StopListeningStateLocked() {
         mode_ = Mode::kIdle;
     }
     on_wake_word_ = {};
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
     wake_frontend_.Stop();
     wake_chunk_buffer_.clear();
+#endif
     mic_selector_.ResetSession();
 }
 
@@ -385,8 +407,9 @@ void VoiceAudioFrontend::StopListening() {
 }
 
 void VoiceAudioFrontend::StartWakeFrontendLocked() {
-    wake_chunk_buffer_.clear();
     mic_selector_.ResetSession();
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
+    wake_chunk_buffer_.clear();
 #if defined(CONFIG_RODAKOS_WAKE_AEC) || defined(CONFIG_RODAKOS_WAKE_AGC)
 #if defined(CONFIG_RODAKOS_WAKE_AEC)
     constexpr bool kWakeAec = true;
@@ -401,6 +424,7 @@ void VoiceAudioFrontend::StartWakeFrontendLocked() {
     wake_frontend_.Start(kWakeAec, kWakeAgc);
 #else
     wake_frontend_.Stop();
+#endif
 #endif
 }
 
@@ -418,6 +442,12 @@ bool VoiceAudioFrontend::ConfigureWakeWord(const VoiceIdentityConfig& config) {
 
     xSemaphoreTake(mutex_, portMAX_DELAY);
     FinishWakeEvaluationLocked("identity_changed");
+#if !RODAKOS_VOICE_HAS_LOCAL_WAKE
+    wake_identity_ = normalized;
+    wake_model_ready_ = false;
+    xSemaphoreGive(mutex_);
+    return true;
+#else
     if (multinet_data_ == nullptr || multinet_ == nullptr) {
         wake_identity_ = normalized;
         wake_model_ready_ = false;
@@ -440,6 +470,7 @@ bool VoiceAudioFrontend::ConfigureWakeWord(const VoiceIdentityConfig& config) {
     ESP_LOGI(TAG, "MultiNet wake command updated: display=%s command=%s",
              normalized.wake_word.c_str(), normalized.wake_command.c_str());
     return true;
+#endif
 }
 
 bool VoiceAudioFrontend::IsListening() const {
@@ -521,7 +552,9 @@ bool VoiceAudioFrontend::Start(const VoiceRecorderConfig& config) {
     mode_ = Mode::kConversation;
     mic_selector_.ResetSession();
     ResetAdcHeadroomLocked();
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
     aec_diagnostic_capture_.Begin(generation);
+#endif
     if (!afe_fetch_stopping_ && afe_fetch_task_ != nullptr) {
         xTaskNotifyGive(afe_fetch_task_);
     }
@@ -542,8 +575,10 @@ void VoiceAudioFrontend::Stop() {
     if (mode_ == Mode::kConversation) {
         mode_ = Mode::kIdle;
     }
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
     if (aec_diagnostic_capture_.GetStatus().state == VoiceAecDiagnosticCapture::State::kCapturing)
         aec_diagnostic_capture_.Stop();
+#endif
     ++conversation_generation_;
     frames_.clear();
     conversation_assembler_.Reset();
@@ -581,6 +616,10 @@ bool VoiceAudioFrontend::PopFrame(VoicePcmFrame& frame) {
 }
 
 bool VoiceAudioFrontend::ArmAecDiagnosticCapture(uint32_t duration_ms) {
+#if !RODAKOS_VOICE_HAS_DIAGNOSTICS
+    (void)duration_ms;
+    return false;
+#else
     if (mutex_ == nullptr || lifecycle_mutex_ == nullptr) return false;
     LifecycleLock lifecycle(lifecycle_mutex_);
     xSemaphoreTake(mutex_, portMAX_DELAY);
@@ -590,49 +629,75 @@ bool VoiceAudioFrontend::ArmAecDiagnosticCapture(uint32_t duration_ms) {
         aec_diagnostic_capture_.Begin(conversation_generation_);
     xSemaphoreGive(mutex_);
     return accepted;
+#endif
 }
 
 void VoiceAudioFrontend::StopAecDiagnosticCapture() {
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
     if (mutex_ == nullptr) return;
     xSemaphoreTake(mutex_, portMAX_DELAY);
     aec_diagnostic_capture_.Stop();
     xSemaphoreGive(mutex_);
+#endif
 }
 
 bool VoiceAudioFrontend::ClearAecDiagnosticCapture() {
+#if !RODAKOS_VOICE_HAS_DIAGNOSTICS
+    return false;
+#else
     if (mutex_ == nullptr) return false;
     xSemaphoreTake(mutex_, portMAX_DELAY);
     const bool cleared = aec_diagnostic_capture_.Clear();
     xSemaphoreGive(mutex_);
     return cleared;
+#endif
 }
 
 VoiceAecDiagnosticCapture::Status VoiceAudioFrontend::GetAecDiagnosticCaptureStatus() const {
+#if !RODAKOS_VOICE_HAS_DIAGNOSTICS
+    return {};
+#else
     if (mutex_ == nullptr) return {};
     xSemaphoreTake(mutex_, portMAX_DELAY);
     const auto status = aec_diagnostic_capture_.GetStatus();
     xSemaphoreGive(mutex_);
     return status;
+#endif
 }
 
 bool VoiceAudioFrontend::ReadAecDiagnosticCaptureChunk(uint8_t channel, size_t offset,
                                                       size_t count, std::string& hex) const {
+#if !RODAKOS_VOICE_HAS_DIAGNOSTICS
+    (void)channel;
+    (void)offset;
+    (void)count;
+    (void)hex;
+    return false;
+#else
     if (mutex_ == nullptr) return false;
     xSemaphoreTake(mutex_, portMAX_DELAY);
     const bool read = aec_diagnostic_capture_.ReadChunk(channel, offset, count, hex);
     xSemaphoreGive(mutex_);
     return read;
+#endif
 }
 
 void VoiceAudioFrontend::ClearDiagnosticAudio() {
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
     if (mutex_ == nullptr) return;
     xSemaphoreTake(mutex_, portMAX_DELAY);
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
     if (wake_evaluator_.active()) FinishWakeEvaluationLocked("cancelled");
+#endif
     diagnostic_audio_.Clear();
     xSemaphoreGive(mutex_);
+#endif
 }
 
 bool VoiceAudioFrontend::ArmDiagnosticAudio() {
+#if !(RODAKOS_VOICE_HAS_DIAGNOSTICS && RODAKOS_VOICE_HAS_LOCAL_WAKE)
+    return false;
+#else
     if (mutex_ == nullptr) return false;
     xSemaphoreTake(mutex_, portMAX_DELAY);
     const auto capture_state = aec_diagnostic_capture_.GetStatus().state;
@@ -646,9 +711,14 @@ bool VoiceAudioFrontend::ArmDiagnosticAudio() {
     xSemaphoreGive(mutex_);
     if (!ready) ESP_LOGW(TAG, "USB simulated wake rejected: not listening or incomplete audio");
     return ready;
+#endif
 }
 
 bool VoiceAudioFrontend::StartWakeEvaluation(const std::string& raw_arguments) {
+#if !(RODAKOS_VOICE_HAS_LOCAL_WAKE && RODAKOS_VOICE_HAS_DIAGNOSTICS)
+    (void)raw_arguments;
+    return false;
+#else
     if (mutex_ == nullptr || lifecycle_mutex_ == nullptr) return false;
     VoiceWakeEvaluator::Config config;
     const char* reject_reason = nullptr;
@@ -697,8 +767,10 @@ bool VoiceAudioFrontend::StartWakeEvaluation(const std::string& raw_arguments) {
              override_command ? config.command.c_str() : wake_identity_.wake_command.c_str());
     xSemaphoreGive(mutex_);
     return true;
+#endif
 }
 
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
 void VoiceAudioFrontend::CleanWakeWindowLocked() {
     multinet_->clean(multinet_data_);
     wake_window_samples_ = 0;
@@ -740,6 +812,7 @@ bool VoiceAudioFrontend::ApplyWakeCommandLocked(const std::string& command) {
            esp_mn_commands_update() == nullptr;
 }
 
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
 void VoiceAudioFrontend::RecordWakeEvaluationLocked(esp_mn_state_t state) {
     const unsigned at_ms =
         static_cast<unsigned>(wake_evaluator_.fed_samples() / (kSampleRate / 1000));
@@ -765,8 +838,13 @@ void VoiceAudioFrontend::RecordWakeEvaluationLocked(esp_mn_state_t state) {
              matched ? 1 : 0, static_cast<double>(probability),
              results != nullptr ? results->string : "");
 }
+#endif
+#endif
 
 void VoiceAudioFrontend::FinishWakeEvaluationLocked(const char* reason) {
+#if !(RODAKOS_VOICE_HAS_LOCAL_WAKE && RODAKOS_VOICE_HAS_DIAGNOSTICS)
+    (void)reason;
+#else
     if (!wake_evaluator_.active()) return;
     const auto summary = wake_evaluator_.End();
     diagnostic_audio_.StopPlayback();
@@ -811,9 +889,13 @@ void VoiceAudioFrontend::FinishWakeEvaluationLocked(const char* reason) {
         on_wake_word_ = {};
         SetErrorLocked("Wake evaluation could not restore the wake command");
     }
+#endif
 }
 
 bool VoiceAudioFrontend::ReplayDiagnosticAudio() {
+#if !RODAKOS_VOICE_HAS_DIAGNOSTICS
+    return false;
+#else
     if (mutex_ == nullptr || lifecycle_mutex_ == nullptr) return false;
     LifecycleLock lifecycle(lifecycle_mutex_);
     xSemaphoreTake(mutex_, portMAX_DELAY);
@@ -830,9 +912,14 @@ bool VoiceAudioFrontend::ReplayDiagnosticAudio() {
     xSemaphoreGive(mutex_);
     if (ready) ESP_LOGI(TAG, "USB diagnostic audio replay started");
     return ready;
+#endif
 }
 
 bool VoiceAudioFrontend::LoadDiagnosticAudio(const std::string& command) {
+#if !RODAKOS_VOICE_HAS_DIAGNOSTICS
+    (void)command;
+    return false;
+#else
     if (mutex_ == nullptr || lifecycle_mutex_ == nullptr) return false;
     LifecycleLock lifecycle(lifecycle_mutex_);
     xSemaphoreTake(mutex_, portMAX_DELAY);
@@ -844,6 +931,7 @@ bool VoiceAudioFrontend::LoadDiagnosticAudio(const std::string& command) {
     const bool accepted = diagnostic_audio_.LoadCommand(command);
     xSemaphoreGive(mutex_);
     return accepted;
+#endif
 }
 
 bool VoiceAudioFrontend::SubmitAnnounceWork(std::function<void()> task) {
@@ -951,6 +1039,10 @@ void VoiceAudioFrontend::WakeNotificationTaskEntry(void* arg) {
 }
 
 bool VoiceAudioFrontend::InitModelLocked() {
+#if !RODAKOS_VOICE_HAS_LOCAL_WAKE
+    wake_model_ready_ = true;
+    return true;
+#else
     if (multinet_data_ != nullptr && wake_model_ready_) {
         return true;
     }
@@ -1015,6 +1107,7 @@ bool VoiceAudioFrontend::InitModelLocked() {
 
     wake_model_ready_ = true;
     return true;
+#endif
 }
 
 bool VoiceAudioFrontend::StartAfe(uint32_t generation) {
@@ -1100,21 +1193,25 @@ bool VoiceAudioFrontend::StartAfe(uint32_t generation) {
 }
 
 void VoiceAudioFrontend::ReleaseWakeModelLocked() {
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
     if (multinet_data_ != nullptr && multinet_ != nullptr) {
         multinet_->destroy(multinet_data_);
     }
     multinet_data_ = nullptr;
     multinet_ = nullptr;
+#endif
     wake_chunk_samples_ = 0;
     wake_model_ready_ = false;
 }
 
 void VoiceAudioFrontend::ReleaseModelLocked() {
     ReleaseWakeModelLocked();
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
     if (models_ != nullptr) {
         esp_srmodel_deinit(models_);
         models_ = nullptr;
     }
+#endif
 }
 
 bool VoiceAudioFrontend::EnsureCaptureTaskLocked() {
@@ -1230,8 +1327,12 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
         } else {
             gain_profile = GainProfile::kAecReference10Db;
         }
-    } else if (wake_frontend_.aec_active()) {
-        gain_profile = GainProfile::kAecReference10Db;
+    } else {
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
+        if (wake_frontend_.aec_active()) {
+            gain_profile = GainProfile::kAecReference10Db;
+        }
+#endif
     }
     const bool opened = input_.OpenForOwner(owner, priority, kSampleRate, kInputChannels,
                                             kBitsPerSample, mic_gain, kInputChannelMask, gain_profile);
@@ -1320,7 +1421,9 @@ void VoiceAudioFrontend::CaptureTask() {
             afe_feed_buffer.clear();
             xSemaphoreTake(mutex_, portMAX_DELAY);
             if (mode == Mode::kConversation) {
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
                 aec_diagnostic_capture_.MarkDiscontinuity(true, generation);
+#endif
                 adc_headroom_active_ = false;
             }
             input_open_ = false;
@@ -1351,14 +1454,18 @@ void VoiceAudioFrontend::CaptureTask() {
                     adc_headroom_last_read_us_ = raw_observed_us;
                 }
                 SelectMainMicrophone(samples, selected_samples);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
                 aec_diagnostic_capture_.AppendRaw(samples.data(), samples.size() / kInputChannels,
                     generation, raw_observed_us, mic_selector_.selected_slot());
                 diagnostic_audio_.ReplacePlaybackSamples(selected_samples);
+#endif
                 RecordConversationInputPowerLocked(selected_samples, raw_observed_us);
             } else if (mode_ == mode && generation == conversation_generation_ &&
                        afe_data_ != nullptr && (afe_resync_pending_ || read_epoch != afe_stream_epoch_)) {
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
                 // 此 raw read 已消耗但未 AppendRaw；取消/旧代不计入当前 capture。
                 aec_diagnostic_capture_.MarkDiscontinuity(true, generation);
+#endif
             }
             xSemaphoreGive(mutex_);
             if (can_feed) {
@@ -1885,6 +1992,11 @@ void VoiceAudioFrontend::RecordConversationInputPowerLocked(const std::vector<in
 
 void VoiceAudioFrontend::FeedWakeSamples(const std::vector<int16_t>& tdm,
                                          std::vector<int16_t>& selected, uint32_t generation) {
+#if !RODAKOS_VOICE_HAS_LOCAL_WAKE
+    (void)tdm;
+    (void)selected;
+    (void)generation;
+#else
     xSemaphoreTake(mutex_, portMAX_DELAY);
     if (mode_ != Mode::kWakeOnly || generation != wake_generation_) {
         xSemaphoreGive(mutex_);
@@ -1893,23 +2005,35 @@ void VoiceAudioFrontend::FeedWakeSamples(const std::vector<int16_t>& tdm,
     SelectMainMicrophone(tdm, selected);
     // Blocks carry the evaluation epoch they were produced in, so a chunk built before an
     // evaluation starts or stops is dropped instead of reaching the fresh MultiNet window.
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
     const uint32_t epoch = wake_evaluator_.epoch();
+    const bool eval_active = wake_evaluator_.active();
+    const bool eval_through_frontend = wake_evaluator_.through_frontend();
+    const int32_t eval_echo_q12 = wake_evaluator_.echo_q12();
+#else
+    const uint32_t epoch = 0;
+    const bool eval_active = false;
+    const bool eval_through_frontend = false;
+    const int32_t eval_echo_q12 = 0;
+#endif
     const size_t chunk = wake_chunk_samples_;
     const bool has_reference = tdm.size() >= selected.size() * kInputChannels;
     const bool filtered = wake_frontend_.IsActive() &&
-                          (!wake_evaluator_.active() || wake_evaluator_.through_frontend()) &&
+                          (!eval_active || eval_through_frontend) &&
                           generation == wake_generation_ && chunk > 0 && has_reference;
-    const bool inject = wake_evaluator_.active() && generation == wake_generation_ &&
-                        wake_model_ready_ && (filtered || wake_evaluator_.echo_q12() != 0);
+    const bool inject = eval_active && generation == wake_generation_ &&
+                        wake_model_ready_ && (filtered || eval_echo_q12 != 0);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
     if (inject) {
         // Injected audio replaces the microphone before AEC/AGC. With `wake_echo` playing,
         // the live microphone, which carries the real speaker echo, is added back so both
         // paths face the same acoustic echo the AEC adapts to.
         const std::vector<int16_t> live =
-            wake_evaluator_.echo_q12() != 0 ? selected : std::vector<int16_t>();
+            eval_echo_q12 != 0 ? selected : std::vector<int16_t>();
         wake_evaluator_.FillSamples(diagnostic_audio_, selected);
         wake_evaluator_.MixEcho(selected, live);
     }
+#endif
     if (filtered) {
         // TDM slot 1 is the ES8311 loopback (MIC3), the AEC reference.
         wake_frontend_.Process(selected.data(), 1, tdm.data() + 1, kInputChannels,
@@ -1935,24 +2059,47 @@ void VoiceAudioFrontend::FeedWakeSamples(const std::vector<int16_t>& tdm,
         if (block.empty()) return;
         ProcessWakeSamples(block, generation, epoch, inject);
     }
+#endif
 }
 
 void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint32_t generation) {
+#if !RODAKOS_VOICE_HAS_LOCAL_WAKE
+    (void)samples;
+    (void)generation;
+#else
     xSemaphoreTake(mutex_, portMAX_DELAY);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
     const uint32_t epoch = wake_evaluator_.epoch();
+#else
+    const uint32_t epoch = 0;
+#endif
     xSemaphoreGive(mutex_);
     ProcessWakeSamples(samples, generation, epoch, false);
+#endif
 }
 
 void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint32_t generation,
                                             uint32_t epoch, bool injected) {
+#if !RODAKOS_VOICE_HAS_LOCAL_WAKE
+    (void)samples;
+    (void)generation;
+    (void)epoch;
+    (void)injected;
+#else
     xSemaphoreTake(mutex_, portMAX_DELAY);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    const uint32_t current_epoch = wake_evaluator_.epoch();
+#else
+    const uint32_t current_epoch = 0;
+    (void)injected;
+#endif
     if (mode_ != Mode::kWakeOnly || generation != wake_generation_ ||
-        epoch != wake_evaluator_.epoch() ||
+        epoch != current_epoch ||
         !wake_model_ready_ || multinet_ == nullptr || multinet_data_ == nullptr) {
         xSemaphoreGive(mutex_);
         return;
     }
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
     if (wake_evaluator_.active()) {
         if (!injected) wake_evaluator_.FillSamples(diagnostic_audio_, samples);
         const esp_mn_state_t evaluation_state = multinet_->detect(multinet_data_, samples.data());
@@ -1965,6 +2112,7 @@ void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint3
         xSemaphoreGive(mutex_);
         return;
     }
+#endif
     const esp_mn_state_t state = multinet_->detect(multinet_data_, samples.data());
     if (state != ESP_MN_STATE_DETECTED) {
         TrackWakeWindowLocked(samples, state);
@@ -2048,6 +2196,7 @@ void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint3
                          heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
         }
     }
+#endif
 }
 
 void VoiceAudioFrontend::ProcessConversationSamples(const int16_t* samples, size_t count,
@@ -2069,7 +2218,9 @@ void VoiceAudioFrontend::ProcessConversationSamples(const int16_t* samples, size
     const bool frame_adc_headroom = adc_headroom_last_read_valid_ &&
         observed_us >= adc_headroom_last_read_us_ &&
         (observed_us - adc_headroom_last_read_us_) < kAdcHeadroomWindowUs;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
     aec_diagnostic_capture_.AppendAfe(samples, count, generation, observed_us);
+#endif
     conversation_assembler_.Append(samples, count, recorder_config_, observed_us,
                                    vad_valid, vad_speech, frames_, kMaxQueuedFrames,
                                    conversation_input_power_.Peak(observed_us),
@@ -2106,7 +2257,9 @@ void VoiceAudioFrontend::SetErrorLocked(const char* error) {
 
 void VoiceAudioFrontend::InvalidateAfeContinuityLocked() {
     conversation_assembler_.InvalidateContinuity();
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
     aec_diagnostic_capture_.MarkDiscontinuity(false, afe_generation_);
+#endif
 }
 
 std::string VoiceAudioFrontend::LastErrorSnapshot() const {

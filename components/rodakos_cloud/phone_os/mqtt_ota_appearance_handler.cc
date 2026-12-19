@@ -9,6 +9,14 @@
 #include <cstring>
 #include <utility>
 
+#if defined(RODAKOS_CLOUD_HAS_APPEARANCE)
+#define RODAKOS_CLOUD_ENABLE_APPEARANCE (RODAKOS_CLOUD_HAS_APPEARANCE != 0)
+#elif defined(ESP_PLATFORM)
+#define RODAKOS_CLOUD_ENABLE_APPEARANCE 0
+#else
+#define RODAKOS_CLOUD_ENABLE_APPEARANCE 1
+#endif
+
 namespace rodakos {
 
 void MqttOtaAppearanceHandler::BindProgressPublisher(ProgressPublisher publisher) {
@@ -20,37 +28,50 @@ void MqttOtaAppearanceHandler::UnbindProgressPublisher() {
 }
 
 void MqttOtaAppearanceHandler::SetAppearance(MqttAppearanceBinding appearance) {
+#if RODAKOS_CLOUD_ENABLE_APPEARANCE
     if (appearance_) appearance_.SetStatePublisher({});
     appearance_ = appearance;
     if (appearance_) appearance_.SetStatePublisher([this]() { report_pending_.store(true); });
+#else
+    (void)appearance;
+#endif
 }
 
 void MqttOtaAppearanceHandler::HandleOtaNotification(const std::string& payload) {
+#if RODAKOS_CLOUD_ENABLE_APPEARANCE
     if (appearance_ && appearance_.IsBusy()) {
         std::lock_guard<std::mutex> lock(slot_mutex_);
         deferred_ota_payload_ = payload;
         return;
     }
+#endif
     ota_.HandleNotification(payload);
 }
 
 void MqttOtaAppearanceHandler::RunDeferredOta() {
+#if RODAKOS_CLOUD_ENABLE_APPEARANCE
     if (appearance_ && appearance_.IsBusy()) return;
     std::string deferred;
     { std::lock_guard<std::mutex> lock(slot_mutex_); deferred.swap(deferred_ota_payload_); }
     if (!deferred.empty()) ota_.HandleNotification(deferred);
+#endif
 }
 
 void MqttOtaAppearanceHandler::OnConnected() {
     ota_.OnNetworkReady();
+#if RODAKOS_CLOUD_ENABLE_APPEARANCE
     if (appearance_) appearance_.OnNetworkReady();
+#endif
 }
 
 void MqttOtaAppearanceHandler::OnTelemetryPublished() {
+#if RODAKOS_CLOUD_ENABLE_APPEARANCE
     if (appearance_) appearance_.OnNetworkReady();
+#endif
 }
 
 bool MqttOtaAppearanceHandler::ApplyDesired(const cJSON* desired) {
+#if RODAKOS_CLOUD_ENABLE_APPEARANCE
     const cJSON* appearance = cJSON_IsObject(desired)
                                   ? cJSON_GetObjectItemCaseSensitive(desired, "appearance") : nullptr;
     if (cJSON_IsObject(appearance) && appearance_) {
@@ -60,16 +81,25 @@ bool MqttOtaAppearanceHandler::ApplyDesired(const cJSON* desired) {
         }
     }
     return cJSON_IsObject(appearance);
+#else
+    (void)desired;
+    return false;
+#endif
 }
 
 void MqttOtaAppearanceHandler::AddReported(cJSON* report) const {
+#if RODAKOS_CLOUD_ENABLE_APPEARANCE
     if (!appearance_) return;
     cJSON* appearance = cJSON_Parse(appearance_.ReportedJson().c_str());
     if (cJSON_IsObject(appearance)) cJSON_AddItemToObject(report, "appearance", appearance);
     else cJSON_Delete(appearance);
+#else
+    (void)report;
+#endif
 }
 
 bool MqttOtaAppearanceHandler::ProjectDesired(const cJSON* appearance, char* buffer, size_t capacity) {
+#if RODAKOS_CLOUD_ENABLE_APPEARANCE
     const auto text = [&](const char* name) -> const char* {
         const cJSON* item = cJSON_GetObjectItemCaseSensitive(appearance, name);
         return cJSON_IsString(item) && item->valuestring != nullptr ? item->valuestring : nullptr;
@@ -99,6 +129,12 @@ bool MqttOtaAppearanceHandler::ProjectDesired(const cJSON* appearance, char* buf
         "{\"deploymentId\":\"%s\",\"releaseId\":\"%s\",\"keyId\":\"%s\",\"mode\":\"%s\",\"revision\":%u}",
         deployment, release, key, mode, static_cast<unsigned>(revision->valuedouble));
     return length > 0 && static_cast<size_t>(length) < capacity;
+#else
+    (void)appearance;
+    (void)buffer;
+    (void)capacity;
+    return false;
+#endif
 }
 
 }  // namespace rodakos

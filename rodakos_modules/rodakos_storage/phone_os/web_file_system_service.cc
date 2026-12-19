@@ -17,6 +17,13 @@
 #include <esp_timer.h>
 #include <lwip/sockets.h>
 
+extern "C" {
+extern const char _binary_web_files_page_html_start[];
+extern const char _binary_web_files_page_html_end[];
+extern const char _binary_camera_chart_page_html_start[] __attribute__((weak));
+extern const char _binary_camera_chart_page_html_end[] __attribute__((weak));
+}
+
 namespace rodakos {
 namespace {
 constexpr const char* TAG = "WebFiles";
@@ -24,13 +31,6 @@ constexpr uint16_t kWebFilePort = 8080;
 constexpr size_t kIoBufferSize = 4096;
 constexpr size_t kMaxUploadBytes = 100 * 1024 * 1024;
 constexpr int kMaxUploadReceiveTimeouts = 90;
-
-// The page lives in web_files_page.html (embedded at build time) so it is plain HTML/JS
-// instead of a C++ string with two layers of escaping.
-extern const char kWebFilesPageStart[] asm("_binary_web_files_page_html_start");
-extern const char kWebFilesPageEnd[] asm("_binary_web_files_page_html_end");
-extern const char kCameraChartPageStart[] asm("_binary_camera_chart_page_html_start");
-extern const char kCameraChartPageEnd[] asm("_binary_camera_chart_page_html_end");
 
 bool IsHex(char ch) {
     return std::isxdigit(static_cast<unsigned char>(ch)) != 0;
@@ -533,14 +533,21 @@ esp_err_t WebFileSystemService::IndexHandler(httpd_req_t* req) {
     // A legacy /?token= link must not leak the code to other sites through Referer.
     httpd_resp_set_hdr(req, "Referrer-Policy", "no-referrer");
     // TEXT embedding appends a NUL terminator; do not send it.
-    return httpd_resp_send(req, kWebFilesPageStart, kWebFilesPageEnd - kWebFilesPageStart - 1);
+    return httpd_resp_send(req, _binary_web_files_page_html_start,
+                           _binary_web_files_page_html_end - _binary_web_files_page_html_start - 1);
 }
 
 esp_err_t WebFileSystemService::CalibrationChartHandler(httpd_req_t* req) {
+    const char* const start = _binary_camera_chart_page_html_start;
+    const char* const end = _binary_camera_chart_page_html_end;
+    if (start == nullptr || end == nullptr || end <= start + 1) {
+        SendText(req, 404, "404 Not Found", "Calibration chart unavailable");
+        return ESP_FAIL;
+    }
     // Public, like the index: a printable test chart with no file data in it.
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Referrer-Policy", "no-referrer");
-    return httpd_resp_send(req, kCameraChartPageStart, kCameraChartPageEnd - kCameraChartPageStart - 1);
+    return httpd_resp_send(req, start, end - start - 1);
 }
 
 esp_err_t WebFileSystemService::ListHandler(httpd_req_t* req) {

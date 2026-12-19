@@ -1,0 +1,14 @@
+# Configurator Host Tests
+
+`tests/configurator/test_configurator.py` exercises `tools/configurator/` (`model.py`, `product_io.py`, `builder.py`, and `server.py`).
+
+## What This Suite Proves
+
+- Board, declarative product, partition CSV hex slot capacity, and single-owner managed dependency pin discovery match the live repository manifests.
+- Stage A prerequisite rules, chip hardware/manifest restrictions (`esp32`, `esp32c3`, `esp32s3`), Stage B Kconfig owner rules, capability gates (including `battery=true`), and the 16 built-in `PhoneApp` trimming matrix match `CMakeLists.txt`, `tools/generate_product_compose.py`, and `rodakos_modules/rodakos_apps/apps/app_features.h`.
+- Saving a declarative product writes a `product.json` accepted by `tools/generate_product_compose.py`, preserves existing C++ user sources, and blocks path traversal.
+- The localhost HTTP + SSE server serves static workbench assets, enforces same-origin protection on `POST` endpoints, blocks static path traversal, streams real `ValidateOnly` PowerShell checks, and parses compiled `rodakos.bin` / `project_description.json` build artifacts.
+
+## What This Suite Does Not Prove
+
+- It does not flash hardware or replace a full ESP-IDF 6.0.2 target firmware compilation and physical boot verification on ESP32 / ESP32-C3 / ESP32-S3 hardware.

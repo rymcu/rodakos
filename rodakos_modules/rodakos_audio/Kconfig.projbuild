@@ -1,0 +1,19 @@
+menu "RodakOS Audio"
+
+config RODAKOS_AUDIO_MUSIC_PLAYER
+    bool "Compile MP3/WAV file playback and music library player"
+    default y
+    help
+        Compiles AudioService (WAV and Helix MP3 file playback) and
+        MusicPlayerService into rodakos_audio. Disable when a product only needs
+        AudioOutputService, AudioCodecInput, or AudioFocusService for voice or
+        tones.
+
+config RODAKOS_AUDIO_RECORDER
+    bool "Compile WAV microphone recording service"
+    default y
+    help
+        Compiles RecordingService into rodakos_audio for saving WAV recordings
+        through FileService.
+
+endmenu

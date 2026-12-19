@@ -226,7 +226,7 @@ if("rtc" IN_LIST RODAKOS_FEATURES)
 endif()
 # Each module REQUIRES these modules unconditionally (tools/generate_product_compose.py
 # FEATURE_PREREQUISITES). They come after the rtc rules so an rtc recipe keeps its own diagnostic.
-foreach(_rodak_prereq_rule IN ITEMS "usb_msc:storage" "voice:audio" "camera:audio,jpeg_alloc")
+foreach(_rodak_prereq_rule IN ITEMS "usb_msc:storage" "voice:audio" "camera:jpeg_alloc")
     string(REGEX MATCH "^([a-z_]+):(.+)$" _rodak_prereq_match "${_rodak_prereq_rule}")
     set(_rodak_prereq_owner "${CMAKE_MATCH_1}")
     string(REPLACE "," ";" _rodak_prereq_needed "${CMAKE_MATCH_2}")
@@ -277,6 +277,11 @@ foreach(_rodak_chip_feat IN LISTS _rodak_esp32s3_only_features)
             "'${rodak_selected_target}' is not supported")
     endif()
 endforeach()
+if("appearance" IN_LIST RODAKOS_FEATURES AND NOT rodak_selected_target IN_LIST _rodak_psram_targets)
+    message(FATAL_ERROR
+        "RodakOS Stage A feature 'appearance' requires a chip that supports PSRAM; "
+        "'${rodak_selected_target}' has none")
+endif()
 # A build directory or shell left on another board keeps its IDF_TARGET, and project() would build
 # this board's recipe for that chip. Checked after every recipe and chip rule so they keep priority.
 if(DEFINED IDF_TARGET AND NOT IDF_TARGET STREQUAL ""
@@ -343,19 +348,19 @@ if(NOT rodak_selected_product_json STREQUAL "")
     endif()
     list(REMOVE_DUPLICATES rodak_layered_defaults)
     set(SDKCONFIG_DEFAULTS "${rodak_layered_defaults}" CACHE STRING "RodakOS SDKCONFIG_DEFAULTS" FORCE)
-elseif(rodak_is_headless)
-    set(rodak_headless_defaults "")
+else()
+    set(rodak_board_layered_defaults "")
     if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/components/gen_bmgr_codes/board_manager.defaults")
-        list(APPEND rodak_headless_defaults
+        list(APPEND rodak_board_layered_defaults
             "${CMAKE_CURRENT_LIST_DIR}/components/gen_bmgr_codes/board_manager.defaults")
     endif()
     if(DEFINED RODAKOS_SELECTED_SDKCONFIG_DEFAULTS AND RODAKOS_SELECTED_SDKCONFIG_DEFAULTS)
-        list(APPEND rodak_headless_defaults ${RODAKOS_SELECTED_SDKCONFIG_DEFAULTS})
+        list(APPEND rodak_board_layered_defaults ${RODAKOS_SELECTED_SDKCONFIG_DEFAULTS})
     else()
-        list(APPEND rodak_headless_defaults ${rodak_board_sdkconfig_defaults})
+        list(APPEND rodak_board_layered_defaults ${rodak_board_sdkconfig_defaults})
     endif()
-    list(REMOVE_DUPLICATES rodak_headless_defaults)
-    set(SDKCONFIG_DEFAULTS "${rodak_headless_defaults}" CACHE STRING "RodakOS SDKCONFIG_DEFAULTS" FORCE)
+    list(REMOVE_DUPLICATES rodak_board_layered_defaults)
+    set(SDKCONFIG_DEFAULTS "${rodak_board_layered_defaults}" CACHE STRING "RodakOS SDKCONFIG_DEFAULTS" FORCE)
 endif()
 
 if(rodak_is_headless OR NOT rodak_selected_product_json STREQUAL "")
@@ -404,7 +409,7 @@ idf_build_get_property(rodak_build_components BUILD_COMPONENTS)
 # and camera, and rodakos_storage of usb_msc.
 set(_rodak_forbidden_when_disabled
     "iot_kit:rodakos_iot_kit"
-    "ui:lvgl__lvgl|espressif__esp_lvgl_port|rodakos_ui|rodak_appearance|rodakos_fonts"
+    "ui:lvgl__lvgl|espressif__esp_lvgl_port|rodakos_ui|rodakos_fonts"
     "appearance:rodak_appearance"
     "jpeg_alloc:espressif__esp_new_jpeg|rodakos_jpeg_alloc"
     "voice:espressif__esp-sr|rodakos_voice"
@@ -412,7 +417,7 @@ set(_rodak_forbidden_when_disabled
     "rtc:esp_peer|espressif__esp_libsrtp|rodakos_rtc"
     "usb_msc:espressif__esp_tinyusb|espressif__tinyusb|rodakos_usb_msc"
     "apps:rodakos_apps"
-    "audio|voice|camera:rodakos_audio"
+    "audio|voice:rodakos_audio"
     "storage|usb_msc:rodakos_storage"
 )
 foreach(_rule IN LISTS _rodak_forbidden_when_disabled)
@@ -478,7 +483,10 @@ rodak_load_resolved_sdkconfig("${rodak_sdkconfig_cmake}" rodak_resolved_configs)
 # dict never holds, and a merge key, which can override a field the same way. The reader prints
 # the identity fields and the two battery peripherals as JSON, so no value is split as a CMake list.
 set(_rodak_bmgr_reader [=[
+import hashlib
 import json
+import os
+from pathlib import Path
 import sys
 
 try:
@@ -535,10 +543,62 @@ def load_ruamel(text):
         raise
 
 
+def verify_and_hash_amend_dir(raw_path, load_fn):
+    amend_path = Path(raw_path)
+    if amend_path.is_symlink():
+        raise ValueError("amend_dir '%s' must not be a symbolic link" % raw_path)
+    if not amend_path.is_dir():
+        raise ValueError("amend_dir '%s' does not exist" % raw_path)
+    for walk_root, dirnames, filenames in os.walk(amend_path, followlinks=False):
+        root_p = Path(walk_root)
+        for entry in list(dirnames) + list(filenames):
+            candidate = root_p / entry
+            if candidate.is_symlink():
+                raise ValueError("amend_dir '%s' contains symbolic link '%s'" % (raw_path, entry))
+    amend_root = amend_path.resolve(strict=True)
+    manifest_file = amend_root / 'board_amend.yaml'
+    if not manifest_file.is_file():
+        raise ValueError("amend_dir '%s' is missing board_amend.yaml" % raw_path)
+    manifest = load_fn(manifest_file.read_text(encoding='utf-8'))
+    if not isinstance(manifest, dict):
+        raise ValueError('board_amend.yaml is not a mapping')
+    apply_items = manifest.get('apply')
+    if not isinstance(apply_items, list) or not apply_items:
+        raise ValueError("board_amend.yaml must declare a non-empty 'apply' list")
+    for idx, item in enumerate(apply_items):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError('board_amend.yaml apply[%d] must be a non-empty string' % idx)
+        item_path = Path(item)
+        if item.startswith('~') or os.path.isabs(item) or item_path.is_absolute() or '..' in item_path.parts:
+            raise ValueError("board_amend.yaml apply[%d] '%s' escapes amend_dir" % (idx, item))
+        resolved_item = (amend_root / item_path).resolve(strict=False)
+        try:
+            resolved_item.relative_to(amend_root)
+        except ValueError:
+            raise ValueError("board_amend.yaml apply[%d] '%s' escapes amend_dir" % (idx, item))
+        if resolved_item == amend_root or not resolved_item.is_file():
+            raise ValueError("board_amend.yaml apply[%d] '%s' is not a file inside amend_dir" % (idx, item))
+        if resolved_item.suffix.lower() in ('.yaml', '.yml'):
+            frag = load_fn(resolved_item.read_text(encoding='utf-8'))
+            if frag is not None and not isinstance(frag, dict):
+                raise ValueError("amend YAML fragment '%s' is not a mapping" % item)
+    files = sorted((p for p in amend_root.rglob('*') if p.is_file()), key=lambda p: str(p).casefold())
+    listing = ''.join(
+        '%s:%s%s' % (
+            p.relative_to(amend_root).as_posix(),
+            hashlib.sha256(p.read_bytes()).hexdigest(),
+            os.linesep,
+        )
+        for p in files
+    )
+    return hashlib.sha256(listing.encode('utf-8')).hexdigest()
+
+
 try:
+    load_fn = load_pyyaml if yaml is not None else load_ruamel
     with open(sys.argv[1], encoding='utf-8') as stream:
         text = stream.read()
-    data = load_pyyaml(text) if yaml is not None else load_ruamel(text)
+    data = load_fn(text)
     if not isinstance(data, dict):
         raise ValueError('the document is not a mapping')
     fields = {key: data[key] for key in ('version', 'board', 'chip') if key in data}
@@ -552,6 +612,8 @@ try:
             if isinstance(entry, dict):
                 entry = {key: entry[key] for key in ('type', 'role') if key in entry}
             fields['peripherals'][name] = entry
+    if len(sys.argv) > 2 and sys.argv[2]:
+        fields['amend_hash'] = verify_and_hash_amend_dir(sys.argv[2], load_fn)
     sys.stdout.write(json.dumps(fields, default=repr, allow_nan=False))
 except Exception as error:
     sys.stderr.write('%s: %s' % ('PyYAML' if yaml is not None else 'ruamel.yaml', error))
@@ -616,12 +678,16 @@ endforeach()
 # component (CJK without rodakos_ui) is stale, and a present component must have resolved the
 # listed symbols. CONFIG_RODAKOS_BATTERY_ADC is absent whenever Board Manager ADC is off.
 set(_rodak_kconfig_owners
-    "CONFIG_RODAKOS_IOT_:rodakos_iot_kit:CONFIG_RODAKOS_IOT_DRIVER_AHT20|CONFIG_RODAKOS_IOT_DRIVER_SHT3X|CONFIG_RODAKOS_IOT_DRIVER_RELAY|CONFIG_RODAKOS_IOT_DRIVER_SSD1306"
-    "CONFIG_RODAKOS_UI_:rodakos_ui:CONFIG_RODAKOS_UI_CJK_FONT|CONFIG_RODAKOS_UI_LUNAR_FONT|CONFIG_RODAKOS_UI_BOOT_LOGO_FONT"
+    "CONFIG_RODAKOS_IOT_:rodakos_iot_kit:CONFIG_RODAKOS_IOT_DRIVER_AHT20|CONFIG_RODAKOS_IOT_DRIVER_SHT3X|CONFIG_RODAKOS_IOT_DRIVER_RELAY|CONFIG_RODAKOS_IOT_DRIVER_SSD1306|CONFIG_RODAKOS_IOT_ACTUATOR_HUB|CONFIG_RODAKOS_IOT_STATUS_LED"
+    "CONFIG_RODAKOS_STORAGE_:rodakos_storage:CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY|CONFIG_RODAKOS_STORAGE_WEB_FILES"
+    "CONFIG_RODAKOS_UI_:rodakos_ui:CONFIG_RODAKOS_UI_CJK_FONT|CONFIG_RODAKOS_UI_LUNAR_FONT|CONFIG_RODAKOS_UI_BOOT_LOGO_FONT|CONFIG_RODAKOS_UI_ICON_FONT|CONFIG_RODAKOS_UI_LARGE_ICON_FONT"
+    "CONFIG_RODAKOS_AUDIO_:rodakos_audio:CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER|CONFIG_RODAKOS_AUDIO_RECORDER"
+    "CONFIG_RODAKOS_CAMERA_:rodakos_camera:CONFIG_RODAKOS_CAMERA_SETUP_QR|CONFIG_RODAKOS_CAMERA_CALIBRATION"
     "CONFIG_RODAKOS_BATTERY_:rodakos_core:"
     "CONFIG_RODAKOS_CLOUD_:rodakos_cloud:CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING|CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING"
     "CONFIG_RODAKOS_WAKE_:rodakos_voice:CONFIG_RODAKOS_WAKE_AEC|CONFIG_RODAKOS_WAKE_AGC|CONFIG_RODAKOS_WAKE_CHIME"
-    "CONFIG_RODAKOS_APP_:rodakos_apps:CONFIG_RODAKOS_APP_CALENDAR|CONFIG_RODAKOS_APP_CLOCK|CONFIG_RODAKOS_APP_MESSAGES|CONFIG_RODAKOS_APP_SMART|CONFIG_RODAKOS_APP_SYSTEM_INFO|CONFIG_RODAKOS_APP_WOL"
+    "CONFIG_RODAKOS_VOICE_:rodakos_voice:CONFIG_RODAKOS_VOICE_LOCAL_WAKE|CONFIG_RODAKOS_VOICE_DIAGNOSTICS"
+    "CONFIG_RODAKOS_APP_:rodakos_apps:CONFIG_RODAKOS_APP_ASSISTANT|CONFIG_RODAKOS_APP_CALENDAR|CONFIG_RODAKOS_APP_CAMERA|CONFIG_RODAKOS_APP_CLOCK|CONFIG_RODAKOS_APP_FILES|CONFIG_RODAKOS_APP_GYRO|CONFIG_RODAKOS_APP_MESSAGES|CONFIG_RODAKOS_APP_MUSIC|CONFIG_RODAKOS_APP_PHOTOS|CONFIG_RODAKOS_APP_RECORDER|CONFIG_RODAKOS_APP_SMART|CONFIG_RODAKOS_APP_SYSTEM_INFO|CONFIG_RODAKOS_APP_THEMES|CONFIG_RODAKOS_APP_WOL"
     "CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT:esp_board_manager:CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT"
 )
 set(_rodak_owned_configs "")
@@ -679,7 +745,8 @@ endif()
 # The capabilities the firmware will claim. Products declare them, with the same defaults as
 # tools/generate_product_compose.py; the other recipes claim what their fixed spec claims.
 set(rodak_capability_keys
-    status_led temp_humidity_sensor board_buttons compact_display battery relay_actuator)
+    status_led temp_humidity_sensor board_buttons compact_display battery relay_actuator
+    sd_storage audio_output motion_sensor)
 set(rodak_claimed_capabilities "")
 file(READ "${rodak_selected_board_json}" _rodak_gate_board_text)
 string(JSON rodak_claim_profile ERROR_VARIABLE _rodak_profile_err GET "${_rodak_gate_board_text}" "profile")
@@ -724,12 +791,15 @@ endif()
 # the symbols resolved to y (all of them, or at least one). An unclaimed capability checks nothing,
 # so a product may deliberately resolve a leaf off.
 set(_rodak_capability_requirements
-    "status_led:rodakos_iot_kit::all"
+    "status_led:rodakos_iot_kit:CONFIG_RODAKOS_IOT_STATUS_LED:all"
     "temp_humidity_sensor:rodakos_iot_kit:CONFIG_RODAKOS_IOT_DRIVER_AHT20|CONFIG_RODAKOS_IOT_DRIVER_SHT3X:any"
     "board_buttons:rodakos_core::all"
     "compact_display:rodakos_ui|rodakos_fonts|lvgl__lvgl::all"
     "battery:rodakos_core:CONFIG_RODAKOS_BATTERY_ADC:all"
-    "relay_actuator:rodakos_iot_kit:CONFIG_RODAKOS_IOT_DRIVER_RELAY:all"
+    "relay_actuator:rodakos_iot_kit:CONFIG_RODAKOS_IOT_ACTUATOR_HUB|CONFIG_RODAKOS_IOT_DRIVER_RELAY:all"
+    "sd_storage:rodakos_storage::all"
+    "audio_output:rodakos_audio::all"
+    "motion_sensor:rodakos_ui::all"
 )
 set(_rodak_capability_rule_keys "")
 foreach(_rule IN LISTS _rodak_capability_requirements)
@@ -776,14 +846,10 @@ foreach(_cap IN LISTS rodak_capability_keys)
         message(FATAL_ERROR "Product capability '${_cap}' has no post-project rule")
     endif()
 endforeach()
-# The Standard runtime gets its battery provider only from the check below, and the shadow
-# handler never falls back to BatteryMonitor on a headless-aiot node, so the claim would never
-# reach the wire.
-if("battery" IN_LIST rodak_claimed_capabilities AND NOT rodak_selected_product_json STREQUAL ""
-        AND rodak_claim_profile STREQUAL "headless-aiot")
+if("motion_sensor" IN_LIST rodak_claimed_capabilities AND NOT "motion" IN_LIST RODAKOS_FEATURES)
     message(FATAL_ERROR
-        "Post-project violation on ${rodak_gate_subject}: capability 'battery' has no provider "
-        "on profile 'headless-aiot'")
+        "Post-project violation on ${rodak_gate_subject}: capability 'motion_sensor' requires "
+        "Stage A feature 'motion'")
 endif()
 # Injected or as the shadow handler's fallback, BatteryMonitor reads the oneshot ADC peripheral named
 # adc_battery_voltage (and adc_battery_charge when declared), so generic ADC support proves
@@ -803,26 +869,47 @@ if("battery" IN_LIST rodak_claimed_capabilities)
             "generated Board Manager metadata, '${_rodak_bmgr_metadata}' does not exist")
     endif()
     # generate_board_config.ps1 records the amendment it generated with in .rodakos_amend_hash and
-    # pins the same value as RODAKOS_AMEND_HASH, 'none' without one. A hash of the amendment
-    # directory cannot show every file Board Manager's amend plan reads, so a product claims
-    # battery only when neither its manifest nor the generation used an amendment. The default
-    # BigSmart recipe only needs the two records to agree.
+    # pins the same value as RODAKOS_AMEND_HASH, 'none' without one. When a product declares an
+    # amend_dir, every file its board_amend.yaml plan applies must stay confined inside amend_dir
+    # (no symlinks or parent/absolute escapes) and both records must match the directory hash.
     set(_rodak_expected_amend "")
+    set(_rodak_resolved_amend_dir "")
+    set(_rodak_pj_amend "")
     if(NOT rodak_selected_product_json STREQUAL "")
-        string(JSON _rodak_pj_amend ERROR_VARIABLE _rodak_pj_amend_err GET "${_rodak_pj_text}" "amend_dir")
+        string(JSON _rodak_pj_amend_type ERROR_VARIABLE _rodak_pj_amend_err TYPE "${_rodak_pj_text}" "amend_dir")
         if(NOT _rodak_pj_amend_err)
-            message(FATAL_ERROR
-                "Post-project violation on ${rodak_gate_subject}: capability 'battery' is supported "
-                "only without a Board Manager amendment, but the product declares amend_dir "
-                "'${_rodak_pj_amend}'")
+            if(NOT _rodak_pj_amend_type STREQUAL "STRING")
+                message(FATAL_ERROR
+                    "Post-project violation on ${rodak_gate_subject}: capability 'battery' requires "
+                    "a valid string amend_dir when declared, got ${_rodak_pj_amend_type}")
+            endif()
+            string(JSON _rodak_pj_amend GET "${_rodak_pj_text}" "amend_dir")
+            string(STRIP "${_rodak_pj_amend}" _rodak_pj_amend_stripped)
+            if(_rodak_pj_amend_stripped STREQUAL "")
+                message(FATAL_ERROR
+                    "Post-project violation on ${rodak_gate_subject}: capability 'battery' requires "
+                    "a non-empty string amend_dir when declared")
+            endif()
+            if(IS_ABSOLUTE "${_rodak_pj_amend}")
+                set(_rodak_resolved_amend_dir "${_rodak_pj_amend}")
+            elseif(EXISTS "${PROJECT_DIR}/${_rodak_pj_amend}")
+                set(_rodak_resolved_amend_dir "${PROJECT_DIR}/${_rodak_pj_amend}")
+            else()
+                set(_rodak_resolved_amend_dir "${rodak_selected_product_dir}/${_rodak_pj_amend}")
+            endif()
+            if(NOT EXISTS "${_rodak_resolved_amend_dir}/board_amend.yaml")
+                message(FATAL_ERROR
+                    "Post-project violation on ${rodak_gate_subject}: capability 'battery' amend_dir "
+                    "'${_rodak_pj_amend}' is missing board_amend.yaml")
+            endif()
+        else()
+            if(NOT "${RODAKOS_AMEND_HASH}" STREQUAL "none")
+                message(FATAL_ERROR
+                    "Post-project violation on ${rodak_gate_subject}: product declares no amend_dir, "
+                    "but RODAKOS_AMEND_HASH is '${RODAKOS_AMEND_HASH}', not 'none'")
+            endif()
+            set(_rodak_expected_amend "none")
         endif()
-        if(NOT "${RODAKOS_AMEND_HASH}" STREQUAL "none")
-            message(FATAL_ERROR
-                "Post-project violation on ${rodak_gate_subject}: capability 'battery' is supported "
-                "only without a Board Manager amendment, but RODAKOS_AMEND_HASH is "
-                "'${RODAKOS_AMEND_HASH}', not 'none'")
-        endif()
-        set(_rodak_expected_amend "none")
     elseif(DEFINED RODAKOS_AMEND_HASH AND NOT RODAKOS_AMEND_HASH STREQUAL "")
         set(_rodak_expected_amend "${RODAKOS_AMEND_HASH}")
     endif()
@@ -846,6 +933,7 @@ if("battery" IN_LIST rodak_claimed_capabilities)
     endif()
     execute_process(
         COMMAND "${_rodak_bmgr_python}" -I -c "${_rodak_bmgr_reader}" "${_rodak_bmgr_metadata}"
+                "${_rodak_resolved_amend_dir}"
         RESULT_VARIABLE _rodak_bmgr_result
         OUTPUT_VARIABLE _rodak_bmgr_json
         ERROR_VARIABLE _rodak_bmgr_error)
@@ -855,6 +943,25 @@ if("battery" IN_LIST rodak_claimed_capabilities)
             "Post-project violation on ${rodak_gate_subject}: Board Manager metadata "
             "'${_rodak_bmgr_metadata}' was rejected by '${_rodak_bmgr_python}' "
             "(${_rodak_bmgr_result}): ${_rodak_bmgr_error}")
+    endif()
+    if(NOT _rodak_resolved_amend_dir STREQUAL "")
+        string(JSON _rodak_expected_amend GET "${_rodak_bmgr_json}" "amend_hash")
+        if(NOT "${RODAKOS_AMEND_HASH}" STREQUAL "${_rodak_expected_amend}")
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: RODAKOS_AMEND_HASH is "
+                "'${RODAKOS_AMEND_HASH}', expected '${_rodak_expected_amend}' for amend_dir "
+                "'${_rodak_pj_amend}'")
+        endif()
+        set(_rodak_bmgr_stamp "")
+        if(EXISTS "${_rodak_bmgr_dir}/.rodakos_amend_hash")
+            file(READ "${_rodak_bmgr_dir}/.rodakos_amend_hash" _rodak_bmgr_stamp)
+            string(STRIP "${_rodak_bmgr_stamp}" _rodak_bmgr_stamp)
+        endif()
+        if(NOT _rodak_bmgr_stamp STREQUAL _rodak_expected_amend)
+            message(FATAL_ERROR
+                "Post-project violation on ${rodak_gate_subject}: Board Manager metadata was "
+                "generated with amendment '${_rodak_bmgr_stamp}', expected '${_rodak_expected_amend}'")
+        endif()
     endif()
     foreach(_rodak_identity IN ITEMS version board chip)
         if(_rodak_identity STREQUAL "version")

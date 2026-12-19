@@ -32,4 +32,21 @@ config RODAKOS_WAKE_CHIME
         Confirms a local wake immediately, before the cloud session is ready.
         The chime overlaps WebSocket setup instead of adding to it.
 
+config RODAKOS_VOICE_LOCAL_WAKE
+    bool "Embed local MultiNet wake-word model and wake supervisor"
+    default y
+    help
+        Packs srmodels.bin (~2.1 MiB) and compiles VoiceWakeService,
+        VoiceWakeSettings, and VoiceWakeFrontend into rodakos_voice. Disable on
+        push-to-talk or server-announce-only voice products to omit the local
+        speech recognition model while keeping cloud realtime voice sessions.
+
+config RODAKOS_VOICE_DIAGNOSTICS
+    bool "Compile USB serial voice, wake-evaluation, and AEC diagnostics"
+    default y
+    help
+        Compiles USB serial voice diagnostic commands, AEC diagnostic capture,
+        wake-echo playback, and synthetic clip wake evaluation into
+        rodakos_voice.
+
 endmenu

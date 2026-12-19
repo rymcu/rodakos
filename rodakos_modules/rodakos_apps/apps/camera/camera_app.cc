@@ -165,7 +165,9 @@ bool CameraApp::OnCreate(PhoneAppContext& context) {
     context_ = &context;
     ui_ = &context.ui();
     camera_ = context.services().camera();
+#if RODAKOS_APP_HAS_AUDIO
     audio_focus_ = context.services().audio_focus();
+#endif
     capture_guard_ = std::make_shared<CameraCaptureGuard>();
     preview_ready_ = false;
 
@@ -212,6 +214,7 @@ bool CameraApp::CreateUi(int lock_timeout_ms) {
     lv_obj_set_style_pad_all(root_, 0, 0);
     lv_obj_clear_flag(root_, LV_OBJ_FLAG_SCROLLABLE);
 
+#if RODAKOS_APP_CAMERA_CALIBRATION
     CreateAppHeader(root_, "相机", [](lv_event_t* e) {
         static_cast<CameraApp*>(lv_event_get_user_data(e))->NavigateBack();
     }, [](lv_event_t* e) {
@@ -224,6 +227,11 @@ bool CameraApp::CreateUi(int lock_timeout_ms) {
     lv_obj_set_style_text_color(lv_obj_get_child(calibration_button_, 0), rodakos_theme_bg_primary(),
                                 LV_STATE_CHECKED);
     lv_obj_set_style_opa(calibration_button_, LV_OPA_40, LV_STATE_DISABLED);
+#else
+    CreateAppHeader(root_, "相机", [](lv_event_t* e) {
+        static_cast<CameraApp*>(lv_event_get_user_data(e))->NavigateBack();
+    }, nullptr, this);
+#endif
 
     preview_box_ = lv_obj_create(root_);
     lv_obj_remove_style_all(preview_box_);
@@ -348,10 +356,14 @@ void CameraApp::OnDestroy() {
     preview_paused_for_transition_ = false;
     capture_retirement_.Reset();
     capture_guard_.reset();
+#if RODAKOS_APP_CAMERA_CALIBRATION
     // Joins the calibration worker before the camera service pointer goes away.
     calibration_.reset();
+#endif
     camera_ = nullptr;
+#if RODAKOS_APP_HAS_AUDIO
     audio_focus_ = nullptr;
+#endif
     context_ = nullptr;
     ui_ = nullptr;
 }
@@ -361,7 +373,9 @@ void CameraApp::DestroyUi() {
         // Timer callbacks own `this` until removed. A teardown timeout cannot abandon them.
         PhoneUiLock lock(*ui_, 0);
         if (lock.locked()) {
+#if RODAKOS_APP_CAMERA_CALIBRATION
             CloseCalibration();
+#endif
             if (capture_result_timer_ != nullptr) {
                 lv_timer_delete(capture_result_timer_);
                 capture_result_timer_ = nullptr;
@@ -385,11 +399,15 @@ void CameraApp::DestroyUi() {
     placeholder_label_ = nullptr;
     status_label_ = nullptr;
     capture_button_ = nullptr;
+#if RODAKOS_APP_CAMERA_CALIBRATION
     calibration_button_ = nullptr;
+#endif
     rail_ = nullptr;
     notice_ = notice_title_ = notice_detail_ = retry_button_ = nullptr;
     status_hide_after_ms_ = 0;
+#if RODAKOS_APP_CAMERA_CALIBRATION
     if (calibration_) calibration_->Stop();
+#endif
     preview_frame_ = {};
     preview_dsc_ = {};
     displayed_sequence_ = 0;
@@ -521,7 +539,9 @@ void CameraApp::CapturePhoto() {
     if (capture_button_ != nullptr) {
         lv_obj_add_state(capture_button_, LV_STATE_DISABLED);
     }
+#if RODAKOS_APP_CAMERA_CALIBRATION
     if (calibration_button_ != nullptr) lv_obj_add_state(calibration_button_, LV_STATE_DISABLED);
+#endif
     auto ticket =
         rodakos::ReserveTaskRetirement(CaptureTaskRetirementOwner(), CaptureTask, payload);
     TaskHandle_t handle = nullptr;
@@ -619,7 +639,9 @@ void CameraApp::UpdatePreview() {
             preview_ready_ = false;
             SetControlsEnabled(false);
             ESP_LOGW(TAG, "Camera preview stopped: %s", state.last_error.c_str());
+#if RODAKOS_APP_CAMERA_CALIBRATION
             CloseCalibration();
+#endif
             ShowPreviewNotice("相机没有画面", PreviewErrorText(state.last_error), true);
             if (preview_timer_ != nullptr) {
                 lv_timer_delete(preview_timer_);
@@ -675,7 +697,11 @@ void CameraApp::UpdatePreviewLayout() {
     // Show the whole 4:3 frame: the 266x200 viewfinder matches the sensor aspect, so nothing is
     // cropped. Calibration uses 0.7x left-aligned (kCalibrationScale in camera_calibration_page.cc)
     // so its result panel fits to the right.
+#if RODAKOS_APP_CAMERA_CALIBRATION
     const bool calibrating = calibration_layer_ != nullptr;
+#else
+    const bool calibrating = false;
+#endif
     const int32_t scale = std::max<int32_t>(1, calibrating ? LV_SCALE_NONE * 7 / 10
                                                            : std::min(scale_w, scale_h));
     lv_image_set_scale(preview_image_, static_cast<uint32_t>(scale));
@@ -708,7 +734,11 @@ void CameraApp::HideStatus() {
 }
 
 void CameraApp::SetControlsEnabled(bool enabled) {
+#if RODAKOS_APP_CAMERA_CALIBRATION
     for (auto* control : {capture_button_, calibration_button_}) {
+#else
+    for (auto* control : {capture_button_}) {
+#endif
         if (control == nullptr) continue;
         if (enabled) lv_obj_clear_state(control, LV_STATE_DISABLED);
         else lv_obj_add_state(control, LV_STATE_DISABLED);
@@ -779,6 +809,7 @@ void CameraApp::RetryPreview() {
 }
 
 void CameraApp::RequestAudioResources() {
+#if RODAKOS_APP_HAS_AUDIO
     if (audio_focus_ == nullptr || audio_focus_token_ != 0) {
         return;
     }
@@ -792,28 +823,37 @@ void CameraApp::RequestAudioResources() {
         audio_focus_token_ = 0;
         ESP_LOGW(TAG, "Camera could not acquire exclusive audio focus");
     }
+#endif
 }
 
 void CameraApp::ReleaseAudioResources() {
+#if RODAKOS_APP_HAS_AUDIO
     if (audio_focus_ == nullptr || audio_focus_token_ == 0) {
         return;
     }
     audio_focus_->ReleaseFocus(audio_focus_token_);
     audio_focus_token_ = 0;
+#endif
 }
 
 void CameraApp::NavigateBack() {
+#if RODAKOS_APP_CAMERA_CALIBRATION
     if (calibration_layer_ != nullptr) {
         CloseCalibration();
         return;
     }
+#endif
     NavigateHome();
 }
 
 bool CameraApp::OnBackRequested() {
+#if RODAKOS_APP_CAMERA_CALIBRATION
     if (calibration_layer_ == nullptr) return false;
     CloseCalibration();
     return true;
+#else
+    return false;
+#endif
 }
 
 void CameraApp::NavigateHome() {

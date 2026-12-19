@@ -1,9 +1,14 @@
 #pragma once
 
+#include "apps/app_features.h"
 #include "phone_os/phone_app.h"
 #include "phone_os/camera_service.h"
+#if RODAKOS_APP_HAS_AUDIO
 #include "phone_os/audio_focus_service.h"
+#endif
+#if RODAKOS_APP_CAMERA_CALIBRATION
 #include "phone_os/camera_calibration_service.h"
+#endif
 #include "phone_os/task-retirement.h"
 
 #include <memory>
@@ -59,15 +64,19 @@ private:
     void ReleaseAudioResources();
     void NavigateBack();
     void NavigateHome();
+#if RODAKOS_APP_CAMERA_CALIBRATION
     void OpenCalibration();
     void CloseCalibration();
     void UpdateCalibration();
+#endif
 
     PhoneAppContext* context_ = nullptr;
     PhoneUi* ui_ = nullptr;
     rodakos::CameraService* camera_ = nullptr;
+#if RODAKOS_APP_HAS_AUDIO
     rodakos::AudioFocusService* audio_focus_ = nullptr;
     uint32_t audio_focus_token_ = 0;
+#endif
     lv_obj_t* root_ = nullptr;
     lv_obj_t* preview_box_ = nullptr;
     lv_obj_t* preview_image_ = nullptr;
@@ -93,6 +102,7 @@ private:
     size_t home_return_reserve_size_ = 0;
     std::shared_ptr<CameraCaptureGuard> capture_guard_;
     rodakos::TaskRetirementTicket capture_retirement_;
+#if RODAKOS_APP_CAMERA_CALIBRATION
     // Calibration page: drawn over the preview box, worker created on first open.
     std::unique_ptr<rodakos::CameraCalibrationService> calibration_;
     lv_obj_t* calibration_button_ = nullptr;
@@ -108,6 +118,7 @@ private:
     lv_obj_t* calibration_hint_ = nullptr;
     lv_timer_t* calibration_timer_ = nullptr;
     uint32_t calibration_revision_ = 0;
+#endif
 };
 
 void RegisterCameraApp(PhoneAppRegistry& registry);

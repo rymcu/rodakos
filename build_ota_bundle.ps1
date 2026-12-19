@@ -1,5 +1,7 @@
-param(
+﻿param(
     [string]$OutputRoot = "build/packages/ota",
+    [string]$BuildDir = "build",
+    [string]$SdkconfigPath = "",
     [string]$ImmutableRecoveryPackage = "",
     [switch]$SkipBuild,
     [switch]$AllowHomeHardwareTestPopulation,
@@ -110,7 +112,14 @@ function Test-BinaryRegionMatches {
         $stream.Dispose()
     }
 
-    return [System.Linq.Enumerable]::SequenceEqual[byte]($sourceBytes, $regionBytes)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $sourceHash = [System.BitConverter]::ToString($sha.ComputeHash($sourceBytes))
+        $regionHash = [System.BitConverter]::ToString($sha.ComputeHash($regionBytes))
+        return $sourceHash -eq $regionHash
+    } finally {
+        $sha.Dispose()
+    }
 }
 
 function Test-BinaryContainsAscii {
@@ -126,19 +135,61 @@ function Test-BinaryContainsAscii {
     return $binaryText.IndexOf($Text, [StringComparison]::Ordinal) -ge 0
 }
 
+function Get-Sha256Hex {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$LiteralPath
+    )
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($LiteralPath)
+    try {
+        $hashBytes = $sha.ComputeHash($stream)
+        return [System.BitConverter]::ToString($hashBytes).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
 Push-Location $repoRoot
 try {
-    if ($SkipBuild) {
-        Write-Host "跳过构建，使用现有且已验证的主应用与 Recovery 构建产物" -ForegroundColor Yellow
+    $resolvedBuildDir = if ([System.IO.Path]::IsPathRooted($BuildDir)) {
+        [System.IO.Path]::GetFullPath($BuildDir)
     } else {
-        & (Join-Path $repoRoot "generate_board_config.ps1")
-        if ($LASTEXITCODE -ne 0) {
-            throw "Board Manager 配置生成失败"
-        }
+        [System.IO.Path]::GetFullPath((Join-Path $repoRoot $BuildDir))
+    }
+    $defaultBuildDir = [System.IO.Path]::GetFullPath((Join-Path $repoRoot "build"))
+    $isIsolatedMainBuild = -not [string]::Equals(
+        $resolvedBuildDir.TrimEnd('\', '/'),
+        $defaultBuildDir.TrimEnd('\', '/'),
+        [System.StringComparison]::OrdinalIgnoreCase
+    )
 
-        & idf.py "-DRODAK_OTA_PUBLIC_KEY=$VerificationKeyPath" build
-        if ($LASTEXITCODE -ne 0) {
-            throw "RodakOS 主应用构建失败"
+    if ($SkipBuild) {
+        Write-Host "跳过构建，使用现有且已验证的主应用 ($resolvedBuildDir) 与 Recovery 构建产物" -ForegroundColor Yellow
+    } else {
+        if ($isIsolatedMainBuild) {
+            & (Join-Path $repoRoot "generate_board_config.ps1") -Board "rymcu_bigsmart" -BuildDir $resolvedBuildDir -Isolated
+            if ($LASTEXITCODE -ne 0) {
+                throw "Board Manager 隔离配置生成失败"
+            }
+            $isoSdk = ($resolvedBuildDir -replace '\\', '/') + "/sdkconfig"
+            $isoLock = ($resolvedBuildDir -replace '\\', '/') + "/dependencies.lock"
+            & idf.py -B $resolvedBuildDir "-DSDKCONFIG=$isoSdk" "-DRODAKOS_DEPENDENCIES_LOCK=$isoLock" "-DRODAK_OTA_PUBLIC_KEY=$VerificationKeyPath" build
+            if ($LASTEXITCODE -ne 0) {
+                throw "RodakOS 主应用隔离构建失败"
+            }
+        } else {
+            & (Join-Path $repoRoot "generate_board_config.ps1")
+            if ($LASTEXITCODE -ne 0) {
+                throw "Board Manager 配置生成失败"
+            }
+
+            & idf.py "-DRODAK_OTA_PUBLIC_KEY=$VerificationKeyPath" build
+            if ($LASTEXITCODE -ne 0) {
+                throw "RodakOS 主应用构建失败"
+            }
         }
 
         & idf.py -C recovery "-DRODAK_OTA_PUBLIC_KEY=$VerificationKeyPath" build
@@ -147,7 +198,11 @@ try {
         }
     }
 
-    $mainBin = Join-Path $repoRoot "build/rodakos.bin"
+    if (-not (Test-Path -LiteralPath $resolvedBuildDir -PathType Container)) {
+        throw "主应用构建目录不存在：$resolvedBuildDir"
+    }
+
+    $mainBin = Join-Path $resolvedBuildDir "rodakos.bin"
     $recoveryBin = if ($null -eq $immutableRecoveryPackagePath) {
         Join-Path $repoRoot "recovery/build/rodakos_recovery.bin"
     } else {
@@ -163,15 +218,15 @@ try {
     } else {
         Join-Path $immutableRecoveryPackagePath "partition-table.bin"
     }
-    $mainPartitionBin = Join-Path $repoRoot "build/partition_table/partition-table.bin"
+    $mainPartitionBin = Join-Path $resolvedBuildDir "partition_table/partition-table.bin"
     $otaDataBin = if ($null -eq $immutableRecoveryPackagePath) {
         Join-Path $repoRoot "recovery/build/ota_data_initial.bin"
     } else {
         Join-Path $immutableRecoveryPackagePath "ota_data_initial.bin"
     }
     $recoveryFlashArgsPath = Join-Path $repoRoot "recovery/build/flasher_args.json"
-    $mainFlashArgsPath = Join-Path $repoRoot "build/flasher_args.json"
-    $mainProjectDescriptionPath = Join-Path $repoRoot "build/project_description.json"
+    $mainFlashArgsPath = Join-Path $resolvedBuildDir "flasher_args.json"
+    $mainProjectDescriptionPath = Join-Path $resolvedBuildDir "project_description.json"
     $recoveryProjectDescriptionPath = Join-Path $repoRoot "recovery/build/project_description.json"
     $recoverySdkconfigPath = Join-Path $repoRoot "recovery/sdkconfig"
     $journalHeaderPath = Join-Path $repoRoot "components/rodak_ota_state/include/rodak_ota_state.h"
@@ -228,8 +283,7 @@ try {
         $immutableManifest = Get-Content -Raw -LiteralPath $immutableManifestPath | ConvertFrom-Json
         $immutableMerged = Join-Path $immutableRecoveryPackagePath "rodakos_sd_recovery_merged.bin"
         $immutableMergedSize = (Get-Item -LiteralPath $immutableMerged).Length
-        $immutableMergedHash =
-            (Get-FileHash -LiteralPath $immutableMerged -Algorithm SHA256).Hash.ToLowerInvariant()
+        $immutableMergedHash = Get-Sha256Hex -LiteralPath $immutableMerged
         if ($immutableManifest.protocolVersion -ne 2 -or
             $immutableManifest.manifestVersion -ne 2 -or
             $immutableManifest.otaJournalSchemaVersion -ne 1 -or
@@ -246,9 +300,25 @@ try {
     if ($mainFlashArgs.flash_settings.flash_size -ne "16MB") {
         throw "首次迁移包必须使用 16MB Flash 配置"
     }
-    $mainSdkconfigPath = Join-Path $repoRoot "sdkconfig"
-    if (-not (Select-String -LiteralPath $mainSdkconfigPath `
-            -Pattern '^CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y$' -Quiet)) {
+    $mainSdkconfigPath = if (-not [string]::IsNullOrWhiteSpace($SdkconfigPath)) {
+        if ([System.IO.Path]::IsPathRooted($SdkconfigPath)) {
+            $SdkconfigPath
+        } else {
+            Join-Path $repoRoot $SdkconfigPath
+        }
+    } elseif (Test-Path -LiteralPath (Join-Path $resolvedBuildDir "sdkconfig") -PathType Leaf) {
+        Join-Path $resolvedBuildDir "sdkconfig"
+    } elseif (Test-Path -LiteralPath (Join-Path $resolvedBuildDir "config/sdkconfig.cmake") -PathType Leaf) {
+        Join-Path $resolvedBuildDir "config/sdkconfig.cmake"
+    } else {
+        Join-Path $repoRoot "sdkconfig"
+    }
+    if (-not (Test-Path -LiteralPath $mainSdkconfigPath -PathType Leaf)) {
+        throw "缺少主应用 sdkconfig：$mainSdkconfigPath"
+    }
+    $hasRollbackEnabled = (Select-String -LiteralPath $mainSdkconfigPath `
+            -Pattern '^(CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y|set\(CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE\s+"y"\))$' -Quiet)
+    if (-not $hasRollbackEnabled) {
         throw "主应用构建配置未启用 Bootloader app rollback：$mainSdkconfigPath"
     }
     $schemaMatch = Select-String -LiteralPath $journalHeaderPath `
@@ -276,7 +346,7 @@ try {
 
     $testBuildMarker = "RODAKOS_HOME_HARDWARE_TEST_POPULATION_ACTIVE"
     $homeHardwareTestPopulation = Test-BinaryContainsAscii -FilePath $mainBin -Text $testBuildMarker
-    $cmakeCache = Join-Path $repoRoot "build/CMakeCache.txt"
+    $cmakeCache = Join-Path $resolvedBuildDir "CMakeCache.txt"
     $cacheRequestsHardwareTestPopulation = $false
     if (Test-Path -LiteralPath $cmakeCache) {
         $cacheRequestsHardwareTestPopulation = $null -ne (Select-String -LiteralPath $cmakeCache `
@@ -343,16 +413,14 @@ try {
         $mainImageType = "hardware-test"
         $mainPackageName = "rodakos_release_test.bin"
     }
-    $partitionSha = (Get-FileHash -LiteralPath $partitionBin -Algorithm SHA256).Hash
-    $mainPartitionSha = (Get-FileHash -LiteralPath $mainPartitionBin -Algorithm SHA256).Hash
+    $partitionSha = Get-Sha256Hex -LiteralPath $partitionBin
+    $mainPartitionSha = Get-Sha256Hex -LiteralPath $mainPartitionBin
     if ($partitionSha -ne $mainPartitionSha) {
         throw "主应用与 Recovery 使用了不同的分区表"
     }
     if ($null -ne $immutableManifest) {
-        $recoveryHash =
-            (Get-FileHash -LiteralPath $recoveryBin -Algorithm SHA256).Hash.ToLowerInvariant()
-        $otaDataHash =
-            (Get-FileHash -LiteralPath $otaDataBin -Algorithm SHA256).Hash.ToLowerInvariant()
+        $recoveryHash = Get-Sha256Hex -LiteralPath $recoveryBin
+        $otaDataHash = Get-Sha256Hex -LiteralPath $otaDataBin
         if ([string]$immutableManifest.recoveryImage.fileName -ne "rodakos_recovery.bin" -or
             [long]$immutableManifest.recoveryImage.fileSize -ne $recoverySize -or
             [string]$immutableManifest.recoveryImage.checksumType -ne "sha256" -or
@@ -462,12 +530,11 @@ try {
         throw "新合并镜像未完整保留 immutable 基线资产或当前主应用"
     }
     $bootloaderSize = (Get-Item -LiteralPath $bootloaderBin).Length
-    $bootloaderSha256 =
-        (Get-FileHash -LiteralPath $bootloaderBin -Algorithm SHA256).Hash.ToLowerInvariant()
-    $mainSha256 = (Get-FileHash -LiteralPath $mainBin -Algorithm SHA256).Hash.ToLowerInvariant()
-    $recoverySha256 = (Get-FileHash -LiteralPath $recoveryBin -Algorithm SHA256).Hash.ToLowerInvariant()
-    $otaDataSha256 = (Get-FileHash -LiteralPath $otaDataBin -Algorithm SHA256).Hash.ToLowerInvariant()
-    $mergedSha256 = (Get-FileHash -LiteralPath $mergedBin -Algorithm SHA256).Hash.ToLowerInvariant()
+    $bootloaderSha256 = Get-Sha256Hex -LiteralPath $bootloaderBin
+    $mainSha256 = Get-Sha256Hex -LiteralPath $mainBin
+    $recoverySha256 = Get-Sha256Hex -LiteralPath $recoveryBin
+    $otaDataSha256 = Get-Sha256Hex -LiteralPath $otaDataBin
+    $mergedSha256 = Get-Sha256Hex -LiteralPath $mergedBin
     $manifest = [ordered]@{
         protocolVersion = 2
         manifestVersion = 2
@@ -585,7 +652,11 @@ try {
     $flashInstructions | Set-Content -LiteralPath (Join-Path $packageDir "flash_args.txt") -Encoding utf8
 
     $zipPath = "$packageDir.zip"
-    Compress-Archive -Path (Join-Path $packageDir "*") -DestinationPath $zipPath -Force
+    if (Test-Path -LiteralPath $zipPath) {
+        Remove-Item -LiteralPath $zipPath -Force
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($packageDir, $zipPath)
     Write-Host "OTA 包已生成：$packageDir" -ForegroundColor Green
     Write-Host "首次烧录镜像：$mergedBin" -ForegroundColor Green
     if ($releaseFaultInjection) {

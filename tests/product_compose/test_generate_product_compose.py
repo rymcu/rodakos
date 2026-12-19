@@ -175,6 +175,31 @@ class GenerateProductComposeTests(unittest.TestCase):
                     bad_relay_json, repo_root=REPO_ROOT
                 )
 
+            for cap_key, req_feat in (
+                ("sd_storage", "storage"),
+                ("audio_output", "audio"),
+                ("motion_sensor", "motion"),
+            ):
+                bad_cap_json = pdir / f"bad_{cap_key}.json"
+                bad_cap_json.write_text(
+                    json.dumps(
+                        {
+                            "product": f"bad_{cap_key}_prod",
+                            "tier": "standard",
+                            "board": "rymcu_esp32s3_devkitc_1",
+                            "features": ["ui"],
+                            "capabilities": {cap_key: True},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(
+                    ValueError, f"{cap_key}.*requires Stage A feature '{req_feat}'"
+                ):
+                    generate_product_compose.load_and_validate_product(
+                        bad_cap_json, repo_root=REPO_ROOT
+                    )
+
     def test_generated_compose_standard_compiles_and_executes_in_topological_order_on_host(self):
         compiler = shutil.which("clang++") or shutil.which("c++") or shutil.which("g++")
         self.assertIsNotNone(compiler, "C++20 compiler is required for host compose test")
@@ -452,6 +477,171 @@ int main() {
             subprocess.run(cmd, check=True)
             subprocess.run([str(bin_path)], check=True)
 
+    def test_v23_media_storage_motion_and_confined_amend_validation(self):
+        compiler = shutil.which("clang++") or shutil.which("c++") or shutil.which("g++")
+        self.assertIsNotNone(compiler, "C++20 compiler is required for host compose test")
+
+        with tempfile.TemporaryDirectory(prefix="rodak-v23-compose-") as tmp:
+            out_dir = Path(tmp)
+            pjson = out_dir / "product.json"
+            pjson.write_text(
+                json.dumps(
+                    {
+                        "product": "v23_media_motion_node",
+                        "tier": "standard",
+                        "board": "rymcu_esp32s3_devkitc_1",
+                        "features": ["storage", "ui", "motion", "audio"],
+                        "capabilities": {
+                            "status_led": False,
+                            "temp_humidity_sensor": False,
+                            "board_buttons": True,
+                            "compact_display": True,
+                            "battery": False,
+                            "relay_actuator": False,
+                            "sd_storage": True,
+                            "audio_output": True,
+                            "motion_sensor": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            spec = generate_product_compose.generate_product_compose(
+                pjson, out_dir, repo_root=REPO_ROOT
+            )
+            self.assertTrue(spec["capabilities"]["sd_storage"])
+            self.assertTrue(spec["capabilities"]["audio_output"])
+            self.assertTrue(spec["capabilities"]["motion_sensor"])
+
+            harness_cc = out_dir / "v23_harness.cc"
+            harness_cc.write_text(
+                r'''
+#include "rodakos_compose_generated.h"
+#include <cassert>
+#include <string>
+#include <vector>
+
+namespace {
+std::vector<std::string>* g_steps = nullptr;
+
+#define STEP_FN(name) \
+    bool Step_##name(rodak::StandardCtx&) { \
+        g_steps->push_back(#name); \
+        return true; \
+    }
+
+STEP_FN(init_cloud_config)
+STEP_FN(init_wifi)
+STEP_FN(init_light)
+STEP_FN(init_sd_storage)
+STEP_FN(init_audio_output)
+STEP_FN(init_motion_sensor)
+STEP_FN(init_ota_direct_ab)
+STEP_FN(init_unified_mqtt)
+STEP_FN(init_board_buttons)
+STEP_FN(init_lan_onboarding)
+STEP_FN(init_serial_provisioning)
+STEP_FN(bind_user_app_runtime)
+}  // namespace
+
+int main() {
+    const auto& spec = rodak::generated::GetProductSpec();
+    assert(spec.capabilities.sd_storage);
+    assert(spec.capabilities.audio_output);
+    assert(spec.capabilities.motion_sensor);
+
+    std::vector<std::string> steps;
+    g_steps = &steps;
+    const rodak::StandardComposeOps ops{
+        .init_cloud_config = Step_init_cloud_config,
+        .init_wifi = Step_init_wifi,
+        .init_light = Step_init_light,
+        .init_sd_storage = Step_init_sd_storage,
+        .init_audio_output = Step_init_audio_output,
+        .init_motion_sensor = Step_init_motion_sensor,
+        .init_ota_direct_ab = Step_init_ota_direct_ab,
+        .init_unified_mqtt = Step_init_unified_mqtt,
+        .init_board_buttons = Step_init_board_buttons,
+        .init_lan_onboarding = Step_init_lan_onboarding,
+        .init_serial_provisioning = Step_init_serial_provisioning,
+        .bind_user_app_runtime = Step_bind_user_app_runtime,
+    };
+    rodak::StandardCtx ctx{.ops = &ops};
+    assert(rodak::generated::ComposeStandard(ctx));
+
+    const std::vector<std::string> expected{
+        "init_cloud_config",
+        "init_wifi",
+        "init_light",
+        "init_sd_storage",
+        "init_audio_output",
+        "init_motion_sensor",
+        "init_ota_direct_ab",
+        "init_unified_mqtt",
+        "init_board_buttons",
+        "init_lan_onboarding",
+        "init_serial_provisioning",
+        "bind_user_app_runtime",
+    };
+    assert(steps == expected);
+    return 0;
+}
+''',
+                encoding="utf-8",
+            )
+            bin_path = out_dir / "v23_harness"
+            cmd = [
+                compiler,
+                "-std=c++20",
+                "-Wall",
+                "-Wextra",
+                "-Wpedantic",
+                "-Werror",
+                f"-I{out_dir}",
+                f"-I{REPO_ROOT / 'tests/mqtt_volume_service/fakes'}",
+                f"-I{REPO_ROOT / 'tests/light_service/fakes'}",
+                f"-I{REPO_ROOT / 'third_party/cjson'}",
+                *[f"-I{inc}" for inc in rodak_paths.resolve_include_roots(REPO_ROOT)],
+                f"-I{REPO_ROOT / 'components/rodak_ota_state/include'}",
+                str(harness_cc),
+                str(out_dir / "rodakos_compose_generated.cc"),
+                str(rodak_paths.resolve_source("phone_os/product_stage_runner.cc", REPO_ROOT)),
+                "-o",
+                str(bin_path),
+            ]
+            for hb_inc in ("/opt/homebrew/opt/mbedtls/include", "/usr/local/opt/mbedtls/include"):
+                if os.path.isdir(hb_inc):
+                    cmd.insert(6, f"-I{hb_inc}")
+            subprocess.run(cmd, check=True)
+            subprocess.run([str(bin_path)], check=True)
+
+            # Confined amend_dir rejects blank strings and escaping apply items.
+            for bad_amend in ("", " ", None, 7):
+                bad_p = _write_manifest(out_dir, "bad_amend", {
+                    "product": "bad_amend_prod",
+                    "board": "rymcu_esp32s3_devkitc_1",
+                    "features": ["iot_kit"],
+                    "amend_dir": bad_amend,
+                })
+                with self.assertRaisesRegex(ValueError, "'amend_dir' must be a non-empty string"):
+                    generate_product_compose.load_and_validate_product(bad_p, repo_root=REPO_ROOT)
+
+            amend_dir = out_dir / "escaped_amend"
+            amend_dir.mkdir()
+            (out_dir / "outside.yaml").write_text("peripherals: []\n", encoding="utf-8")
+            (amend_dir / "board_amend.yaml").write_text(
+                'version: "1.0"\napply:\n  - ../outside.yaml\n', encoding="utf-8"
+            )
+            esc_p = _write_manifest(out_dir, "escaped_amend_prod", {
+                "product": "escaped_amend_prod",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "features": ["iot_kit"],
+                "amend_dir": amend_dir.as_posix(),
+            })
+            if generate_product_compose._load_amend_yaml("version: '1.0'\n") is not None:
+                with self.assertRaisesRegex(ValueError, "escapes amend_dir"):
+                    generate_product_compose.load_and_validate_product(esc_p, repo_root=REPO_ROOT)
+
     def test_env_display_node_hybrid_product_manifest_validates_and_generates_compose(self):
         env_product_json = REPO_ROOT / "products" / "env_display_node" / "product.json"
         self.assertTrue(env_product_json.is_file())
@@ -573,12 +763,13 @@ class StageARecipeValidationTests(unittest.TestCase):
         requires = {
             "usb_msc": ("rodakos_usb_msc", "rodakos_storage"),
             "voice": ("rodakos_voice", "rodakos_audio"),
-            "camera": ("rodakos_camera", "rodakos_audio"),
+            "camera": ("rodakos_camera", "rodakos_jpeg_alloc"),
         }
         for feature, (module, needed) in requires.items():
             with self.subTest(feature=feature):
                 self.assertIn(needed, _unconditional_requires(module))
-        self.assertIn("rodakos_jpeg_alloc", _unconditional_requires("rodakos_camera"))
+        self.assertNotIn("rodakos_audio", _unconditional_requires("rodakos_camera"))
+        self.assertNotIn("esp_http_server", _unconditional_requires("rodakos_camera"))
         root = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertIn("foreach(_rodak_ui_child IN ITEMS appearance motion apps)", root)
         rules = re.search(r"foreach\(_rodak_prereq_rule IN ITEMS ([^)]*)\)", root)
@@ -597,7 +788,7 @@ class StageARecipeValidationTests(unittest.TestCase):
                 "appearance": ("ui",),
                 "motion": ("ui",),
                 "voice": ("audio",),
-                "camera": ("audio", "jpeg_alloc"),
+                "camera": ("jpeg_alloc",),
                 "apps": ("ui",),
             },
         )
@@ -672,6 +863,8 @@ class StageARecipeValidationTests(unittest.TestCase):
         legal = (
             ["iot_kit"],
             ["ui", "apps"],
+            ["jpeg_alloc", "camera"],
+            ["jpeg_alloc", "camera", "rtc"],
             ["jpeg_alloc", "ui", "rtc"],
             ["jpeg_alloc", "audio", "camera", "rtc"],
             ["storage", "usb_msc"],
@@ -754,6 +947,7 @@ class StageARecipeValidationTests(unittest.TestCase):
             ("rymcu_esp32c3_devkitm_1", ["jpeg_alloc"], "'jpeg_alloc' requires a chip with PSRAM"),
             ("rymcu_esp32c3_devkitm_1", ["audio", "voice"], "'audio' requires a chip with PSRAM"),
             ("rymcu_esp32c3_devkitm_1", ["jpeg_alloc", "audio", "camera"], "'jpeg_alloc' requires a chip with PSRAM"),
+            ("rymcu_esp32c3_devkitm_1", ["ui", "appearance"], "'appearance' requires a chip with PSRAM"),
             ("rymcu_esp32c3_devkitm_1", ["iot_kit", "audio", "camera", "rtc"],
              "'camera' requires ['jpeg_alloc']"),
             ("rymcu_esp32c3_devkitm_1", ["iot_kit", "storage", "audio"], "'audio' requires a chip with PSRAM"),
@@ -773,7 +967,11 @@ class StageARecipeValidationTests(unittest.TestCase):
             ("rymcu_esp32s3_devkitc_1", ["audio", "voice"]),
             # storage has no chip limit.
             ("rymcu_esp32_devkitc", ["iot_kit", "storage"]),
+            ("rymcu_esp32_devkitc", ["iot_kit", "ui"]),
+            ("rymcu_esp32_devkitc", ["ui", "appearance"]),
             ("rymcu_esp32c3_devkitm_1", ["iot_kit", "storage"]),
+            ("rymcu_esp32c3_devkitm_1", ["iot_kit", "ui"]),
+            ("rymcu_esp32s3_devkitc_1", ["jpeg_alloc", "camera"]),
         )
         with tempfile.TemporaryDirectory(prefix="rodak-chip-gate-") as tmp:
             for index, (board, features, fragment) in enumerate(cases):
@@ -857,10 +1055,12 @@ class StageARecipeValidationTests(unittest.TestCase):
             tmp_dir = Path(tmp)
             expectations = {
                 ("iot_kit",): {"status_led": True, "temp_humidity_sensor": True, "board_buttons": True,
-                               "compact_display": False, "battery": False, "relay_actuator": False},
+                               "compact_display": False, "battery": False, "relay_actuator": False,
+                               "sd_storage": False, "audio_output": False, "motion_sensor": False},
                 ("ui", "apps"): {"status_led": False, "temp_humidity_sensor": False,
                                  "board_buttons": True, "compact_display": False, "battery": False,
-                                 "relay_actuator": False},
+                                 "relay_actuator": False, "sd_storage": False,
+                                 "audio_output": False, "motion_sensor": False},
             }
             for features, expected in expectations.items():
                 with self.subTest(features=features):
@@ -887,8 +1087,8 @@ class StageARecipeValidationTests(unittest.TestCase):
         # PRE_PROJECT_NEGATIVE_CASES, so these root texts live here rather than in the fixture.
         prerequisite_root_gates = {
             "voice_without_audio": "RodakOS Stage A feature 'voice' requires 'audio'",
-            "camera_without_audio_or_jpeg": "RodakOS Stage A feature 'camera' requires 'audio' and 'jpeg_alloc'",
             "camera_without_jpeg": "RodakOS Stage A feature 'camera' requires 'jpeg_alloc'",
+            "camera_with_audio_without_jpeg": "RodakOS Stage A feature 'camera' requires 'jpeg_alloc'",
             "usb_msc_without_storage": "RodakOS Stage A feature 'usb_msc' requires 'storage'",
         }
         fixture = {c["name"]: c for c in json.loads((FIXTURES / "invalid_recipes.json").read_text(encoding="utf-8"))}
@@ -934,9 +1134,9 @@ class ShippedAndFixtureOutputTests(unittest.TestCase):
     # SHA-256 of header + NUL + source for the shipped manifests, recorded from the generator
     # before Stage A recipe validation was added; validation must not change shipped output.
     SHIPPED_DIGESTS = {
-        "env_display_node": "10916c5733893e694e890058ed391577cadcbbc67b47883eb938cbf3e0b58f3e",
-        "esp32_oled_button_node": "cd2899bcac5090c43d03dff328bf7e60df6ad97140caeaf3fec314f9ac08459b",
-        "esp32s3_devkitc_psram_node": "4522f4f2304aec854b20a97fe36da60ba4bd606e340c86c092d96e7301b0dab0",
+        "env_display_node": "4045816a5a1ae5ab49ec351cd096f694230dc7499cf53ef7c9d73c8a572d7cb9",
+        "esp32_oled_button_node": "28b96d3626eec1de564708c44ac2c96d343b050dcff0819ddc56fb479882aeaa",
+        "esp32s3_devkitc_psram_node": "2ae680ba9fe18d6ccf6c5b482aa44b0455bfe10d20afe8cd803c59baebfc2f46",
     }
 
     def _render(self, product_json: Path) -> tuple[str, str]:
@@ -1053,7 +1253,9 @@ class CiLinkProbeFixtureTests(unittest.TestCase):
     def test_probe_defaults_are_the_compact_recipe_and_only_rtc_adds_mbedtls(self):
         env = _defaults_settings(ENV_USER_DEFAULTS)
         env_only = ("CONFIG_RODAKOS_IOT_DRIVER_SSD1306=n", "CONFIG_RODAKOS_IOT_DRIVER_RELAY=n",
-                    "CONFIG_RODAKOS_UI_LUNAR_FONT=n", "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT=n")
+                    "CONFIG_RODAKOS_IOT_ACTUATOR_HUB=n",
+                    "CONFIG_RODAKOS_UI_LUNAR_FONT=n", "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT=n",
+                    "CONFIG_RODAKOS_UI_ICON_FONT=n", "CONFIG_RODAKOS_UI_LARGE_ICON_FONT=n")
         for setting in ("# CONFIG_SPIRAM is not set", "CONFIG_RODAKOS_UI_CJK_FONT=n",
                         "CONFIG_COMPILER_OPTIMIZATION_SIZE=y"):
             self.assertIn(setting, env)

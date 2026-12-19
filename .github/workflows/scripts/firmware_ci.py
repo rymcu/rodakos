@@ -165,7 +165,8 @@ HEADLESS_PRODUCT_AUDITS = {
             "CONFIG_ESP_BOARD_NAME": '"rymcu_esp32_devkitc"',
             "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME": '"partitions_4m_ab.csv"',
         },
-        "config_off": ("CONFIG_SPIRAM", "CONFIG_RODAKOS_IOT_DRIVER_RELAY"),
+        "config_off": ("CONFIG_SPIRAM", "CONFIG_RODAKOS_IOT_DRIVER_RELAY",
+                       "CONFIG_RODAKOS_IOT_ACTUATOR_HUB"),
         "generated_bindings": (
             ("gen_board_device_custom.h", ("dev_custom_oled_display_config_t",)),
             ("gen_board_device_config.c", ("esp_bmgr_oled_display_cfg", "esp_bmgr_user_button_cfg")),
@@ -201,7 +202,7 @@ STAGE_A_COMPONENT_RULES = (
     (("camera", "usb_msc"), ("espressif__usb",)),
     (("apps",), ("rodakos_apps",)),
     (("audio",), ("78__esp-opus", "78__esp-opus-encoder", "chmorgan__esp-libhelix-mp3")),
-    (("audio", "voice", "camera"), ("rodakos_audio", "espressif__esp_codec_dev")),
+    (("audio", "voice"), ("rodakos_audio", "espressif__esp_codec_dev")),
     (("storage", "usb_msc"), ("rodakos_storage",)),
 )
 TRIM_CORE_COMPONENTS = ("rodakos_core", "rodakos_cloud", "rodak_ota_state", "rodakos_hal_boards",
@@ -237,7 +238,7 @@ GATED_TRANSLATION_UNITS = (
                         "rodakos_modules/rodakos_ui/phone_os/motion_service.cc"),
      ("qmi8658_motion_sensor.h", "motion_service.h")),
     (("ui", "apps"), tuple("rodakos_modules/rodakos_ui/phone_os/" + name for name in (
-        "button_binding_service.cc", "deferred_navigation.cc", "input_router.cc", "lunar_calendar.cc",
+        "button_binding_service.cc", "deferred_navigation.cc", "input_router.cc",
         "phone_app_host.cc", "phone_app_registry.cc", "phone_navigation.cc", "phone_shell.cc",
         "phone_system.cc", "remote_input_controller.cc", "voice_overlay_model.cc"))
      + ("rodakos_modules/rodakos_ui/phone_ui/soft_keyboard.cc",),
@@ -302,26 +303,58 @@ BUILT_IN_APP_SYMBOLS = {app: app_class_patterns(app) for app in BIGSMART_DEFAULT
 BOARD_ADC = "CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT"
 BATTERY_ADC = "CONFIG_RODAKOS_BATTERY_ADC"
 STAGE_B_OWNERS = (
-    ("CONFIG_RODAKOS_IOT_", "rodakos_iot_kit", tuple(f"CONFIG_RODAKOS_IOT_DRIVER_{name}"
-                                                     for name in ("AHT20", "SHT3X", "RELAY", "SSD1306"))),
-    ("CONFIG_RODAKOS_UI_", "rodakos_ui", ("CONFIG_RODAKOS_UI_CJK_FONT", "CONFIG_RODAKOS_UI_LUNAR_FONT",
-                                          "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT")),
+    ("CONFIG_RODAKOS_IOT_", "rodakos_iot_kit", (
+        *(f"CONFIG_RODAKOS_IOT_DRIVER_{name}" for name in ("AHT20", "SHT3X", "RELAY", "SSD1306")),
+        "CONFIG_RODAKOS_IOT_ACTUATOR_HUB", "CONFIG_RODAKOS_IOT_STATUS_LED")),
+    ("CONFIG_RODAKOS_STORAGE_", "rodakos_storage", (
+        "CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY", "CONFIG_RODAKOS_STORAGE_WEB_FILES")),
+    ("CONFIG_RODAKOS_UI_", "rodakos_ui", (
+        "CONFIG_RODAKOS_UI_CJK_FONT", "CONFIG_RODAKOS_UI_LUNAR_FONT",
+        "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT", "CONFIG_RODAKOS_UI_ICON_FONT",
+        "CONFIG_RODAKOS_UI_LARGE_ICON_FONT")),
+    ("CONFIG_RODAKOS_AUDIO_", "rodakos_audio", (
+        "CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER", "CONFIG_RODAKOS_AUDIO_RECORDER")),
+    ("CONFIG_RODAKOS_CAMERA_", "rodakos_camera", (
+        "CONFIG_RODAKOS_CAMERA_SETUP_QR", "CONFIG_RODAKOS_CAMERA_CALIBRATION")),
     ("CONFIG_RODAKOS_BATTERY_", "rodakos_core", ()),
-    ("CONFIG_RODAKOS_CLOUD_", "rodakos_cloud", ("CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING",
-                                                "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING")),
-    ("CONFIG_RODAKOS_WAKE_", "rodakos_voice", ("CONFIG_RODAKOS_WAKE_AEC", "CONFIG_RODAKOS_WAKE_AGC",
-                                               "CONFIG_RODAKOS_WAKE_CHIME")),
+    ("CONFIG_RODAKOS_CLOUD_", "rodakos_cloud", (
+        "CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING", "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING")),
+    ("CONFIG_RODAKOS_WAKE_", "rodakos_voice", (
+        "CONFIG_RODAKOS_WAKE_AEC", "CONFIG_RODAKOS_WAKE_AGC", "CONFIG_RODAKOS_WAKE_CHIME")),
+    ("CONFIG_RODAKOS_VOICE_", "rodakos_voice", (
+        "CONFIG_RODAKOS_VOICE_LOCAL_WAKE", "CONFIG_RODAKOS_VOICE_DIAGNOSTICS")),
     ("CONFIG_RODAKOS_APP_", "rodakos_apps", tuple(f"CONFIG_RODAKOS_APP_{name}" for name in (
-        "CALENDAR", "CLOCK", "MESSAGES", "SMART", "SYSTEM_INFO", "WOL"))),
+        "ASSISTANT", "CALENDAR", "CAMERA", "CLOCK", "FILES", "GYRO", "MESSAGES", "MUSIC",
+        "PHOTOS", "RECORDER", "SMART", "SYSTEM_INFO", "THEMES", "WOL"))),
     (BOARD_ADC, "esp_board_manager", (BOARD_ADC,)),
 )
 # The registered app each rodakos_apps base-app leaf keeps; Home and Settings have no leaf.
 APP_LEAF_APPS = {"CONFIG_RODAKOS_APP_CALENDAR": "Calendar", "CONFIG_RODAKOS_APP_CLOCK": "Clock",
                  "CONFIG_RODAKOS_APP_MESSAGES": "Messages", "CONFIG_RODAKOS_APP_SMART": "Smart",
                  "CONFIG_RODAKOS_APP_SYSTEM_INFO": "SystemInfo", "CONFIG_RODAKOS_APP_WOL": "Wol"}
+FEATURE_APP_LEAF_APPS = {
+    "CONFIG_RODAKOS_APP_ASSISTANT": "Assistant", "CONFIG_RODAKOS_APP_CAMERA": "Camera",
+    "CONFIG_RODAKOS_APP_FILES": "FileManager", "CONFIG_RODAKOS_APP_GYRO": "Gyro",
+    "CONFIG_RODAKOS_APP_MUSIC": "Music", "CONFIG_RODAKOS_APP_PHOTOS": "Photos",
+    "CONFIG_RODAKOS_APP_RECORDER": "Recorder", "CONFIG_RODAKOS_APP_THEMES": "Themes",
+}
+ALL_APP_LEAF_APPS = {**APP_LEAF_APPS, **FEATURE_APP_LEAF_APPS}
 ALWAYS_REGISTERED_APPS = ("Home", "Settings")
 _APPS = "rodakos_modules/rodakos_apps/apps/"
 _CLOUD = "components/rodakos_cloud/phone_os/"
+_VOICE = "rodakos_modules/rodakos_voice/phone_os/"
+_CAM = "rodakos_modules/rodakos_camera/phone_os/"
+# Extra Stage A feature and cross-module Stage B leaf prerequisites for feature-derived app leaves.
+STAGE_B_LEAF_PREREQUISITES = {
+    "CONFIG_RODAKOS_APP_ASSISTANT": (("ui", "apps", "audio", "voice"), ()),
+    "CONFIG_RODAKOS_APP_CAMERA": (("ui", "apps", "storage", "jpeg_alloc", "camera"), ()),
+    "CONFIG_RODAKOS_APP_FILES": (("ui", "apps", "storage", "jpeg_alloc"), ()),
+    "CONFIG_RODAKOS_APP_GYRO": (("ui", "apps", "motion"), ()),
+    "CONFIG_RODAKOS_APP_MUSIC": (("ui", "apps", "storage", "audio"), ("CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER",)),
+    "CONFIG_RODAKOS_APP_PHOTOS": (("ui", "apps", "storage", "jpeg_alloc"), ()),
+    "CONFIG_RODAKOS_APP_RECORDER": (("ui", "apps", "storage", "audio"), ("CONFIG_RODAKOS_AUDIO_RECORDER",)),
+    "CONFIG_RODAKOS_APP_THEMES": (("ui", "apps", "appearance"), ()),
+}
 # Stage B leaves that select translation units inside their owner, from the owners' CMakeLists.txt:
 # {leaf: (units compiled exactly once when the leaf is y, definitions the ELF may not hold when it is
 # n or its owner is absent)}. Nothing is required of the ELF when a leaf is on, because the linker may
@@ -332,23 +365,77 @@ STAGE_B_LEAF_UNITS = {
     "CONFIG_RODAKOS_IOT_DRIVER_SSD1306": (("rodakos_modules/rodakos_iot_kit/iot_kit/ssd1306_oled_canvas.cc",
                                            "rodakos_modules/rodakos_iot_kit/iot_kit/ssd1306_i2c_oled.cc"),
                                           (r"\brodakos::Ssd1306(?:I2cOled|OledCanvas|DisplaySession)::",)),
+    "CONFIG_RODAKOS_IOT_ACTUATOR_HUB": (("rodakos_modules/rodakos_iot_kit/iot_kit/actuator_hub.cc",),
+                                        (r"\brodakos::ActuatorHub::",)),
+    "CONFIG_RODAKOS_IOT_STATUS_LED": (("rodakos_modules/rodakos_iot_kit/iot_kit/headless_status_led.cc",),
+                                      (r"\brodakos::HeadlessStatusLed::",)),
+    "CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY": (("rodakos_modules/rodakos_storage/phone_os/ota_sd_recovery.cc",),
+                                               (r"\brodakos::SdRecoveryOtaStagingBackend::",)),
+    "CONFIG_RODAKOS_STORAGE_WEB_FILES": (("rodakos_modules/rodakos_storage/phone_os/web_file_system_service.cc",
+                                          "rodakos_modules/rodakos_storage/phone_os/web_access_guard.cc"),
+                                         (r"\brodakos::WebFileSystemService::",)),
     "CONFIG_RODAKOS_UI_CJK_FONT": (("rodakos_modules/rodakos_fonts/src/font_puhui_16_4.c",), (r"^font_puhui_16_4$",)),
     "CONFIG_RODAKOS_UI_LUNAR_FONT": (("rodakos_modules/rodakos_fonts/src/font_puhui_lunar_12_4.c",),
                                      (r"^font_puhui_lunar_12_4$",)),
     "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT": (("rodakos_modules/rodakos_fonts/src/font_edix_36_4.c",),
                                          (r"^font_edix_36_4$",)),
+    "CONFIG_RODAKOS_UI_ICON_FONT": (("rodakos_modules/rodakos_fonts/src/rodakos_icons_20_4.c",),
+                                    (r"^rodakos_icons_20_4$",)),
+    "CONFIG_RODAKOS_UI_LARGE_ICON_FONT": (("rodakos_modules/rodakos_fonts/src/rodakos_icons_30_4.c",),
+                                          (r"^rodakos_icons_30_4$",)),
+    "CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER": (("rodakos_modules/rodakos_audio/phone_os/audio_service.cc",
+                                           "rodakos_modules/rodakos_audio/phone_os/music_player_service.cc"),
+                                          (r"\brodakos::MusicPlayerService::", r"\brodakos::AudioService::")),
+    "CONFIG_RODAKOS_AUDIO_RECORDER": (("rodakos_modules/rodakos_audio/phone_os/recording_service.cc",),
+                                      (r"\brodakos::RecordingService::",)),
+    "CONFIG_RODAKOS_CAMERA_SETUP_QR": ((_CAM + "setup_qr_decoder.cc", _CAM + "setup_qr_payload.cc",
+                                        _CAM + "setup_qr_provisioning.cc", _CAM + "setup_qr_provisioning_store.cc",
+                                        _CAM + "setup_qr_scan_service.cc"),
+                                       (r"\brodakos::SetupQrScanService::",)),
+    "CONFIG_RODAKOS_CAMERA_CALIBRATION": ((_CAM + "camera_calibration.cc", _CAM + "camera_calibration_service.cc"),
+                                          (r"\brodakos::CameraCalibrationService::",)),
+    "CONFIG_RODAKOS_VOICE_LOCAL_WAKE": ((_VOICE + "voice_wake_frontend.cc", _VOICE + "voice_wake_service.cc",
+                                         _VOICE + "voice_wake_settings.cc"),
+                                        (r"\brodakos::VoiceWakeService::", r"\brodakos::VoiceWakeFrontend::",
+                                         r"^_binary_rodakos_voice_models_start$")),
+    "CONFIG_RODAKOS_VOICE_DIAGNOSTICS": ((_VOICE + "voice_aec_diagnostic_capture.cc",
+                                          _VOICE + "voice_aec_diagnostic_console.cc",
+                                          _VOICE + "voice_diagnostic_audio_buffer.cc",
+                                          _VOICE + "voice_serial_diagnostics.cc",
+                                          _VOICE + "voice_wake_echo_diagnostic.cc",
+                                          _VOICE + "voice_wake_evaluator.cc"),
+                                         (r"\brodakos::VoiceWakeEvaluator::",
+                                          r"\brodakos::VoiceAecDiagnosticConsole::")),
     # A trimmed app leaf leaves no member, vtable, typeinfo, thunk or registration of its class.
+    "CONFIG_RODAKOS_APP_ASSISTANT": ((_APPS + "assistant/assistant_app.cc",),
+                                     (r"^AssistantApp::", r"^RegisterAssistantApp\(",
+                                      *BUILT_IN_APP_SYMBOLS["Assistant"])),
     "CONFIG_RODAKOS_APP_CALENDAR": ((_APPS + "calendar/calendar_app.cc",),
                                     (r"^CalendarApp::", r"^RegisterCalendarApp\(", *BUILT_IN_APP_SYMBOLS["Calendar"])),
+    "CONFIG_RODAKOS_APP_CAMERA": ((_APPS + "camera/camera_app.cc",),
+                                  (r"^CameraApp::", r"^RegisterCameraApp\(", *BUILT_IN_APP_SYMBOLS["Camera"])),
     "CONFIG_RODAKOS_APP_CLOCK": ((_APPS + "clock/clock_app.cc",),
                                  (r"^ClockApp::", r"^RegisterClockApp\(", *BUILT_IN_APP_SYMBOLS["Clock"])),
+    "CONFIG_RODAKOS_APP_FILES": ((_APPS + "file_manager/file_manager_app.cc",),
+                                 (r"^FileManagerApp::", r"^RegisterFileManagerApp\(",
+                                  *BUILT_IN_APP_SYMBOLS["FileManager"])),
+    "CONFIG_RODAKOS_APP_GYRO": ((_APPS + "gyro/gyro_app.cc",),
+                                (r"^GyroApp::", r"^RegisterGyroApp\(", *BUILT_IN_APP_SYMBOLS["Gyro"])),
     "CONFIG_RODAKOS_APP_MESSAGES": ((_APPS + "messages/messages_app.cc",),
                                     (r"^MessagesApp::", r"^RegisterMessagesApp\(", *BUILT_IN_APP_SYMBOLS["Messages"])),
+    "CONFIG_RODAKOS_APP_MUSIC": ((_APPS + "music/music_app.cc",),
+                                 (r"^MusicApp::", r"^RegisterMusicApp\(", *BUILT_IN_APP_SYMBOLS["Music"])),
+    "CONFIG_RODAKOS_APP_PHOTOS": ((_APPS + "photos/photos_app.cc",),
+                                  (r"^PhotosApp::", r"^RegisterPhotosApp\(", *BUILT_IN_APP_SYMBOLS["Photos"])),
+    "CONFIG_RODAKOS_APP_RECORDER": ((_APPS + "recorder/recorder_app.cc",),
+                                    (r"^RecorderApp::", r"^RegisterRecorderApp\(", *BUILT_IN_APP_SYMBOLS["Recorder"])),
     "CONFIG_RODAKOS_APP_SMART": ((_APPS + "smart/smart_app.cc",),
                                  (r"^SmartApp::", r"^RegisterSmartApp\(", *BUILT_IN_APP_SYMBOLS["Smart"])),
     "CONFIG_RODAKOS_APP_SYSTEM_INFO": ((_APPS + "system_info/system_info_app.cc",),
                                        (r"^SystemInfoApp::", r"^RegisterSystemInfoApp\(",
                                         *BUILT_IN_APP_SYMBOLS["SystemInfo"])),
+    "CONFIG_RODAKOS_APP_THEMES": ((_APPS + "themes/themes_app.cc",),
+                                  (r"^ThemesApp::", r"^RegisterThemesApp\(", *BUILT_IN_APP_SYMBOLS["Themes"])),
     "CONFIG_RODAKOS_APP_WOL": ((_APPS + "wol/wol_app.cc", _APPS + "wol/wol_device_codec.cc",
                                 _APPS + "wol/wol_device_store.cc"),
                                (r"^WolApp::", r"\brodakos::WolDeviceStore::", r"^RegisterWolApp\(",
@@ -360,13 +447,33 @@ STAGE_B_LEAF_UNITS = {
     "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING": ((_CLOUD + "serial_console_transport.cc",),
                                                  (r"\brodakos::SerialConsoleTransport::",)),
 }
+# Cross-component units gated jointly by Stage A features and Stage B leaves:
+# (label, required_features, required_leaves, units, forbidden_patterns).
+CROSS_COMPONENT_STAGE_B_UNITS = (
+    ("ui+apps+CONFIG_RODAKOS_APP_CALENDAR", ("ui", "apps"), ("CONFIG_RODAKOS_APP_CALENDAR",),
+     ("rodakos_modules/rodakos_ui/phone_os/lunar_calendar.cc",),
+     (r"\brodakos::SolarToLunar\(", r"\brodakos::FormatLunarDate\(")),
+    ("rodakos_cloud apps+CONFIG_RODAKOS_APP_MESSAGES", ("apps",), ("CONFIG_RODAKOS_APP_MESSAGES",),
+     (_CLOUD + "inbox_model.cc", _CLOUD + "inbox_service.cc"),
+     (r"\brodakos::(?:InboxService|InboxModel)::",)),
+    ("rodakos_cloud apps+CONFIG_RODAKOS_APP_WOL", ("apps",), ("CONFIG_RODAKOS_APP_WOL",),
+     (_CLOUD + "wake_on_lan_packet.cc", _CLOUD + "wake_on_lan_service.cc"),
+     (r"\brodakos::WakeOnLanService::", r"^rodakos::BuildWakeOnLanPacket\(")),
+    ("apps+storage+CONFIG_RODAKOS_STORAGE_WEB_FILES", ("ui", "apps", "storage"),
+     ("CONFIG_RODAKOS_STORAGE_WEB_FILES",),
+     (_APPS + "settings/settings_web_files_page.cc",), ()),
+    ("apps+camera+CONFIG_RODAKOS_CAMERA_SETUP_QR", ("ui", "apps", "camera"),
+     ("CONFIG_RODAKOS_CAMERA_SETUP_QR",),
+     (_APPS + "settings/settings_setup_qr_page.cc",), ()),
+    ("apps+camera+CONFIG_RODAKOS_CAMERA_CALIBRATION",
+     ("ui", "apps", "storage", "jpeg_alloc", "camera"),
+     ("CONFIG_RODAKOS_APP_CAMERA", "CONFIG_RODAKOS_CAMERA_CALIBRATION"),
+     (_APPS + "camera/camera_calibration_page.cc",), ()),
+)
 # rodakos_cloud leaf units a declarative or headless recipe selects from its Stage A features (the
 # full BigSmart wiring builds them all): (features of which any selects them, units, definitions the
 # ELF may not hold without them). The shared units serve every recipe and compile exactly once.
 CLOUD_FEATURE_UNITS = (
-    (("apps",), tuple(_CLOUD + name for name in ("inbox_model.cc", "inbox_service.cc", "wake_on_lan_packet.cc",
-                                                  "wake_on_lan_service.cc")),
-     (r"\brodakos::(?:InboxService|InboxModel|WakeOnLanService)::", r"^rodakos::BuildWakeOnLanPacket\(")),
     (("voice",), (_CLOUD + "realtime_voice_only.cc", _CLOUD + "voice_assistant_transport.cc"),
      # GCC demangles std::string returns with ABI tags, e.g. Message[abi:cxx11](...).
      (r"^rodakos::BuildRealtimeVoice(?:SessionOpen|Input|Wake|PlaybackAbort|Vad|Mcp)Message"
@@ -392,7 +499,8 @@ PROBE_FIXTURES = "tests/product_compose/fixtures"
 ENV_USER_DEFAULTS = "products/env_display_node/sdkconfig.defaults.user"
 # Both Stage B cloud channels default y in every recipe; only an explicit n trims them.
 DEFAULT_CLOUD_CHANNELS = {"CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING": "y", "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING": "y"}
-ENV_OFF_FONTS = ("CONFIG_RODAKOS_UI_LUNAR_FONT", "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT")
+ENV_OFF_FONTS = ("CONFIG_RODAKOS_UI_LUNAR_FONT", "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT",
+                 "CONFIG_RODAKOS_UI_ICON_FONT", "CONFIG_RODAKOS_UI_LARGE_ICON_FONT")
 COMPACT_4M_CONFIG = {
     "CONFIG_IDF_TARGET": '"esp32s3"', "CONFIG_ESP_BOARD_NAME": f'"{PROBE_BOARD}"',
     "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME": '"partitions_4m_ab.csv"',
@@ -406,10 +514,11 @@ TRIM_TARGETS = {
         "amend": "products/env_display_node/amend", "user_defaults": ENV_USER_DEFAULTS,
         "source": "products/env_display_node/main/app_main.cc",
         "config_on": {**COMPACT_4M_CONFIG, **DEFAULT_CLOUD_CHANNELS, "CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT": "y",
-                      "CONFIG_RODAKOS_IOT_DRIVER_AHT20": "y", "CONFIG_RODAKOS_IOT_DRIVER_SHT3X": "y"},
-        # The Env user defaults drop the SSD1306 pair, the relay and the lunar and logo fonts.
+                      "CONFIG_RODAKOS_IOT_DRIVER_AHT20": "y", "CONFIG_RODAKOS_IOT_DRIVER_SHT3X": "y",
+                      "CONFIG_RODAKOS_IOT_STATUS_LED": "y"},
+        # The Env user defaults drop the SSD1306 pair, ActuatorHub, the relay and the four extra fonts.
         "config_off": ("CONFIG_SPIRAM", "CONFIG_RODAKOS_UI_CJK_FONT", "CONFIG_RODAKOS_IOT_DRIVER_RELAY",
-                       "CONFIG_RODAKOS_IOT_DRIVER_SSD1306", *ENV_OFF_FONTS),
+                       "CONFIG_RODAKOS_IOT_DRIVER_SSD1306", "CONFIG_RODAKOS_IOT_ACTUATOR_HUB", *ENV_OFF_FONTS),
         "symbols": (r"^lv_init$", r"^rodakos::ParseAht20Frame\(", r"^rodakos::ParseSht3xFrame\("),
         "apps": (), "jpeg_context": None,
     },
@@ -417,8 +526,8 @@ TRIM_TARGETS = {
         "manifest": f"{PROBE_FIXTURES}/mid_ui_apps_probe/product.json", "features": ("ui", "apps"),
         "amend": None, "user_defaults": ENV_USER_DEFAULTS,
         "source": f"{PROBE_FIXTURES}/mid_ui_apps_probe/main/app_main.cc",
-        # The six base-app leaves keep their default y; the shared Env defaults drop both fonts.
-        "config_on": {**COMPACT_4M_CONFIG, **DEFAULT_CLOUD_CHANNELS, **{leaf: "y" for leaf in APP_LEAF_APPS}},
+        # All fourteen app leaves keep their default y; the shared Env defaults drop the four extra fonts.
+        "config_on": {**COMPACT_4M_CONFIG, **DEFAULT_CLOUD_CHANNELS, **{leaf: "y" for leaf in ALL_APP_LEAF_APPS}},
         "config_off": ("CONFIG_SPIRAM", "CONFIG_RODAKOS_UI_CJK_FONT", *ENV_OFF_FONTS, *RTC_MBEDTLS_OPTIONS),
         "symbols": (r"^RegisterRodakBuiltInApps\(PhoneAppRegistry&\)$", r"^PhoneAppRegistry::Finalize\(\)$"),
         "apps": RETAINED_MID_APPS, "jpeg_context": None,
@@ -459,9 +568,9 @@ CHIP_BOARDS = {"rymcu_esp32_devkitc": "esp32", "rymcu_esp32c3_devkitm_1": "esp32
 STAGE_A_CI_NEGATIVE_CASES = (
     {"name": "voice_without_audio", "board": PROBE_BOARD, "features": ["voice"],
      "root_gate": "RodakOS Stage A feature 'voice' requires 'audio'"},
-    {"name": "camera_without_audio_or_jpeg", "board": PROBE_BOARD, "features": ["camera"],
-     "root_gate": "RodakOS Stage A feature 'camera' requires 'audio' and 'jpeg_alloc'"},
-    {"name": "camera_without_jpeg", "board": PROBE_BOARD, "features": ["audio", "camera"],
+    {"name": "camera_without_jpeg", "board": PROBE_BOARD, "features": ["camera"],
+     "root_gate": "RodakOS Stage A feature 'camera' requires 'jpeg_alloc'"},
+    {"name": "camera_with_audio_without_jpeg", "board": PROBE_BOARD, "features": ["audio", "camera"],
      "root_gate": "RodakOS Stage A feature 'camera' requires 'jpeg_alloc'"},
     {"name": "usb_msc_without_storage", "board": PROBE_BOARD, "features": ["usb_msc"],
      "root_gate": "RodakOS Stage A feature 'usb_msc' requires 'storage'"},
@@ -471,6 +580,8 @@ STAGE_A_CI_NEGATIVE_CASES = (
      "root_gate": "RodakOS Stage A feature 'usb_msc' requires a chip with USB OTG; 'esp32' has none"},
     {"name": "audio_without_psram_c3", "board": "rymcu_esp32c3_devkitm_1", "features": ["audio"],
      "root_gate": "RodakOS Stage A feature 'audio' requires a chip that supports PSRAM; 'esp32c3' has none"},
+    {"name": "appearance_without_psram_c3", "board": "rymcu_esp32c3_devkitm_1", "features": ["ui", "appearance"],
+     "root_gate": "RodakOS Stage A feature 'appearance' requires a chip that supports PSRAM; 'esp32c3' has none"},
     {"name": "jpeg_alloc_not_esp32s3", "board": "rymcu_esp32_devkitc", "features": ["jpeg_alloc"],
      "root_gate": "RodakOS Stage A feature 'jpeg_alloc' is restricted to esp32s3, the only target its managed "
                   "components and ABI resolve for; board 'rymcu_esp32_devkitc' chip 'esp32' is not supported"},
@@ -884,6 +995,14 @@ def registered_apps(symbols):
                   if kind in "TtWw" and (match := APP_REGISTRATION.match(name)))
 
 
+def stage_b_leaf_active(leaf, features, components, config, owners):
+    if config.get(leaf) != "y" or owners[leaf] not in components:
+        return False
+    req_features, req_leaves = STAGE_B_LEAF_PREREQUISITES.get(leaf, ((), ()))
+    return (all(feature in features for feature in req_features)
+            and all(config.get(other) == "y" and owners[other] in components for other in req_leaves))
+
+
 def stage_b_problems(features, components, config, sources, symbols):
     """Stage B as resolved: owners, orphans and the ADC pairing in the actual sdkconfig, then the leaf
     and cloud translation units each resolved leaf or Stage A feature selects, and the ELF definitions
@@ -923,12 +1042,20 @@ def stage_b_problems(features, components, config, sources, symbols):
             if hits:
                 problems.append(f"ELF defines {pattern} without {label}: {hits[:4]}")
 
-    leaf_on = {leaf: config.get(leaf) == "y" and owners[leaf] in components for leaf in STAGE_B_LEAF_UNITS}
+    leaf_on = {leaf: stage_b_leaf_active(leaf, features, components, config, owners)
+               for leaf in STAGE_B_LEAF_UNITS}
     for leaf, (units, patterns) in STAGE_B_LEAF_UNITS.items():
         for unit in units:
             problems.extend(unit_count_problems(f"Stage B {leaf}", unit, leaf_on[leaf], sources))
         if not leaf_on[leaf]:
             forbid(leaf, patterns)
+    for label, req_features, req_leaves, units, patterns in CROSS_COMPONENT_STAGE_B_UNITS:
+        enabled = (all(feature in features for feature in req_features)
+                   and all(config.get(leaf) == "y" and owners[leaf] in components for leaf in req_leaves))
+        for unit in units:
+            problems.extend(unit_count_problems(label, unit, enabled, sources))
+        if not enabled:
+            forbid(label, patterns)
     for owners_of_unit, units, patterns in CLOUD_FEATURE_UNITS:
         enabled = any(feature in features for feature in owners_of_unit)
         label = "|".join(owners_of_unit)
@@ -939,9 +1066,10 @@ def stage_b_problems(features, components, config, sources, symbols):
     for unit in CLOUD_SHARED_UNITS:
         problems.extend(unit_count_problems("rodakos_cloud shared", unit, True, sources))
     if "rodakos_apps" in components:
-        base = set(APP_LEAF_APPS.values()) | set(ALWAYS_REGISTERED_APPS)
-        expected = sorted([*ALWAYS_REGISTERED_APPS, *(app for leaf, app in APP_LEAF_APPS.items() if leaf_on[leaf])])
-        found = [app for app in registered_apps(symbols) if app in base]
+        known = set(ALL_APP_LEAF_APPS.values()) | set(ALWAYS_REGISTERED_APPS)
+        expected = sorted([*ALWAYS_REGISTERED_APPS,
+                           *(app for leaf, app in ALL_APP_LEAF_APPS.items() if leaf_on[leaf])])
+        found = [app for app in registered_apps(symbols) if app in known]
         if found != expected:
             problems.append(f"registered base apps {found} do not follow the resolved app leaves {expected}")
     return problems

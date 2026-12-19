@@ -25,6 +25,20 @@ REQUIRED_MARKERS = (
     "RodakOS: RodakOS started successfully",
 )
 
+STANDARD_REQUIRED_MARKERS = (
+    "RodakOS: Starting RodakOS Standard Product with Board Manager HAL",
+    "RodakOS: Board manager initialized",
+    "OtaUpdate: Local boot confirmation complete",
+    "RodakOS: RodakOS started successfully",
+)
+
+PHONE_MINIMAL_REQUIRED_MARKERS = (
+    "RodakOS: Starting RodakOS with Board Manager HAL",
+    "RodakOS: Board manager initialized",
+    "OtaUpdate: Local boot confirmation complete",
+    "RodakOS: RodakOS started successfully",
+)
+
 FAILURE_MARKERS = (
     "bootloader rejected the main image",
     "app registry validation failed",
@@ -53,17 +67,51 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=45.0)
     parser.add_argument("--settle-seconds", type=float, default=2.0)
     parser.add_argument("--log", type=Path, required=True)
+    parser.add_argument(
+        "--profile",
+        choices=("phone-os", "phone-minimal", "standard"),
+        default="phone-os",
+        help="Boot marker profile: full BigSmart phone-os (default), trimmed phone-minimal, or standard product.",
+    )
+    parser.add_argument(
+        "--expect-recovery",
+        action="store_true",
+        help="Require immutable RodakRecovery handoff marker before main startup (for partitions_16m.csv).",
+    )
     return parser.parse_args()
 
 
-def validate_log(text: str) -> tuple[str | None, list[str]]:
+def _markers_for_profile(profile: str, *, expect_recovery: bool = False) -> tuple[str, ...]:
+    recovery_marker = "RodakRecovery: Starting immutable SD recovery runtime"
+    if profile == "phone-os":
+        return REQUIRED_MARKERS
+    if profile == "phone-minimal":
+        base = PHONE_MINIMAL_REQUIRED_MARKERS
+    elif profile == "standard":
+        base = STANDARD_REQUIRED_MARKERS
+    else:
+        raise ValueError(f"Unsupported boot profile: {profile!r}")
+    return (recovery_marker, *base) if expect_recovery else base
+
+
+def validate_log(
+    text: str,
+    *,
+    profile: str = "phone-os",
+    expect_recovery: bool = False,
+) -> tuple[str | None, list[str]]:
     lowered = text.lower()
     for marker in FAILURE_MARKERS:
         if marker in lowered:
             return marker, []
 
+    required = _markers_for_profile(profile, expect_recovery=expect_recovery)
     recovery_marker = "RodakRecovery: Starting immutable SD recovery runtime"
-    main_marker = "RodakOS: Starting RodakOS with Board Manager HAL"
+    main_marker = (
+        "RodakOS: Starting RodakOS Standard Product with Board Manager HAL"
+        if profile == "standard"
+        else "RodakOS: Starting RodakOS with Board Manager HAL"
+    )
     if text.count(recovery_marker) > 1:
         return "Recovery started more than once", []
     if text.count(main_marker) > 1:
@@ -79,7 +127,7 @@ def validate_log(text: str) -> tuple[str | None, list[str]]:
 
     missing = []
     cursor = 0
-    for marker in REQUIRED_MARKERS:
+    for marker in required:
         position = text.find(marker, cursor)
         if position >= 0:
             cursor = position + len(marker)
@@ -155,7 +203,11 @@ def main() -> int:
                     break
                 with capture_lock:
                     text = bytes(captured).decode("utf-8", errors="replace")
-                failure, missing = validate_log(text)
+                failure, missing = validate_log(
+                    text,
+                    profile=args.profile,
+                    expect_recovery=args.expect_recovery,
+                )
                 if failure is not None:
                     print(f"\nFirst boot failed: {failure}", file=sys.stderr)
                     result = 3
@@ -170,7 +222,11 @@ def main() -> int:
             else:
                 with capture_lock:
                     text = bytes(captured).decode("utf-8", errors="replace")
-                failure, timed_out_missing = validate_log(text)
+                failure, timed_out_missing = validate_log(
+                    text,
+                    profile=args.profile,
+                    expect_recovery=args.expect_recovery,
+                )
                 if failure is not None:
                     print(f"\nFirst boot failed: {failure}", file=sys.stderr)
                     result = 3

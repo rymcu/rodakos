@@ -10,9 +10,16 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Threads REQUIRED)
 
 # ---- 1. Component CMake: sources, REQUIRES and macros per Stage A feature list ----
-foreach(_case full basic display_media partial_deps)
+foreach(_case full basic display_media partial_deps camera_no_audio)
     add_test(NAME apps_trimming_cmake_${_case}
         COMMAND "${CMAKE_COMMAND}" -DCASE=${_case} -DROOT=${RODAKOS_ROOT}
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/rodakos_apps_cmake_test.cmake")
+endforeach()
+foreach(_mod_leaf STORAGE_WEB_FILES AUDIO_MUSIC_PLAYER AUDIO_RECORDER CAMERA_SETUP_QR CAMERA_CALIBRATION)
+    string(TOLOWER "${_mod_leaf}" _mod_leaf_name)
+    add_test(NAME apps_trimming_cmake_full_module_${_mod_leaf_name}_off
+        COMMAND "${CMAKE_COMMAND}" -DCASE=full -DROOT=${RODAKOS_ROOT}
+                -DMODULE_LEAVES_OFF=${_mod_leaf}
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/rodakos_apps_cmake_test.cmake")
 endforeach()
 foreach(_case no_ui no_features)
@@ -27,7 +34,8 @@ set_tests_properties(apps_trimming_cmake_no_features PROPERTIES
 
 # Stage B base-app leaves: each one off, all six off, on the mid and the full recipe. Sources drop
 # only in the configured pass; REQUIRES and the early pass stay the Stage A graph.
-set(_rodak_app_leaves CALENDAR CLOCK MESSAGES SMART SYSTEM_INFO WOL)
+set(_rodak_app_leaves CALENDAR CLOCK MESSAGES SMART SYSTEM_INFO WOL
+    ASSISTANT CAMERA FILES GYRO MUSIC PHOTOS RECORDER THEMES)
 foreach(_case basic full)
     foreach(_app IN LISTS _rodak_app_leaves ITEMS ALL)
         string(TOLOWER "${_app}" _app_name)
@@ -96,7 +104,7 @@ set(_basic_ids "home,settings,clock,calendar,system,smart,wol,messages")
 # |base apps: "host" (no sdkconfig.h), "strict:<on leaves>" (a generated sdkconfig.h that defines
 # those leaves as 1 and leaves the others out, as Kconfig does) or "host_zero:<off leaves>"
 # (a standalone host build passing -DCONFIG_X=0)
-set(_all_leaves "CALENDAR,CLOCK,MESSAGES,SMART,SYSTEM_INFO,WOL")
+set(_all_leaves "CALENDAR,CLOCK,MESSAGES,SMART,SYSTEM_INFO,WOL,ASSISTANT,CAMERA,FILES,GYRO,MUSIC,PHOTOS,RECORDER,THEMES")
 set(_registry_cases
     "host_default||${_full_ids}|ON|host"
     "full|1 1 1 1 1 1 1 1|${_full_ids}|OFF|host"
@@ -110,6 +118,7 @@ set(_registry_cases
     "voice_audio|0 0 0 1 1 0 0 0|home,settings,clock,calendar,system,assistant,smart,wol,messages|OFF|host"
     "camera_no_storage|0 0 1 1 0 1 0 0|${_basic_ids}|OFF|host"
     "camera_no_jpeg|1 0 0 1 0 1 0 0|home,settings,clock,calendar,system,music,recorder,smart,wol,messages|OFF|host"
+    "camera_no_audio|1 0 1 0 0 1 0 0|home,settings,photos,camera,clock,calendar,files,system,smart,wol,messages|OFF|host"
     "camera_graph|1 0 1 1 0 1 0 0|home,settings,photos,camera,clock,calendar,files,system,music,recorder,smart,wol,messages|OFF|host"
     # Stage B: the Kconfig defaults reproduce the exact 16 and mid 8, in order.
     "full_kconfig_default|1 1 1 1 1 1 1 1|${_full_ids}|OFF|strict:${_all_leaves}"
@@ -121,17 +130,29 @@ set(_registry_cases
     "basic_smart_off|0 0 0 0 0 0 0 0|home,settings,clock,calendar,system,wol,messages|OFF|strict:CALENDAR,CLOCK,MESSAGES,SYSTEM_INFO,WOL"
     "basic_system_info_off|0 0 0 0 0 0 0 0|home,settings,clock,calendar,smart,wol,messages|OFF|strict:CALENDAR,CLOCK,MESSAGES,SMART,WOL"
     "basic_wol_off|0 0 0 0 0 0 0 0|home,settings,clock,calendar,system,smart,messages|OFF|strict:CALENDAR,CLOCK,MESSAGES,SMART,SYSTEM_INFO"
-    # All six off: the mid recipe keeps exactly Home and Settings; the full one keeps its modules' apps.
+    # Feature-derived apps resolved off on the full recipe.
+    "full_base_off|1 1 1 1 1 1 1 1|home,settings,photos,camera,files,gyro,music,recorder,assistant,themes|OFF|strict:ASSISTANT,CAMERA,FILES,GYRO,MUSIC,PHOTOS,RECORDER,THEMES"
+    "full_camera_themes_off|1 1 1 1 1 1 1 1|home,settings,photos,clock,calendar,files,gyro,system,music,recorder,assistant,smart,wol,messages|OFF|strict:CALENDAR,CLOCK,MESSAGES,SMART,SYSTEM_INFO,WOL,ASSISTANT,FILES,GYRO,MUSIC,PHOTOS,RECORDER"
+    # All fourteen off: both recipes keep only Home and Settings.
     "basic_all_off|0 0 0 0 0 0 0 0|home,settings|OFF|strict:"
-    "full_all_off|1 1 1 1 1 1 1 1|home,settings,photos,camera,files,gyro,music,recorder,assistant,themes|OFF|strict:"
+    "full_all_off|1 1 1 1 1 1 1 1|home,settings|OFF|strict:"
     # A standalone host build turns an app off only with an explicit -DCONFIG_X=0.
     "basic_host_zero|0 0 0 0 0 0 0 0|home,settings,calendar,system,wol,messages|OFF|host_zero:CLOCK,SMART"
+    "full_host_zero|1 1 1 1 1 1 1 1|home,settings,clock,calendar,gyro,system,recorder,smart,wol,themes,messages|OFF|host_zero:PHOTOS,CAMERA,FILES,MUSIC,ASSISTANT"
 )
 set(_macro_names STORAGE USB_MSC JPEG_ALLOC AUDIO VOICE CAMERA APPEARANCE MOTION)
 rodak_resolve_source(_rodak_home_layout_model "main/apps/home/home_layout_model.cc")
 # Writes a sdkconfig.h that defines the listed base-app leaves as Kconfig does and omits the rest.
 function(rodak_write_strict_sdkconfig dir on_leaves)
     set(_text "#pragma once\n")
+    string(APPEND _text "#define CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER 1\n")
+    string(APPEND _text "#define CONFIG_RODAKOS_AUDIO_RECORDER 1\n")
+    string(APPEND _text "#define CONFIG_RODAKOS_STORAGE_WEB_FILES 1\n")
+    string(APPEND _text "#define CONFIG_RODAKOS_CAMERA_SETUP_QR 1\n")
+    string(APPEND _text "#define CONFIG_RODAKOS_CAMERA_CALIBRATION 1\n")
+    string(APPEND _text "#define CONFIG_RODAKOS_VOICE_LOCAL_WAKE 1\n")
+    string(APPEND _text "#define CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING 1\n")
+    string(APPEND _text "#define CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING 1\n")
     string(REPLACE "," ";" on_leaves "${on_leaves}")
     foreach(_leaf IN LISTS on_leaves)
         string(APPEND _text "#define CONFIG_RODAKOS_APP_${_leaf} 1\n")

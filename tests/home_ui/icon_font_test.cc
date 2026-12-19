@@ -9,10 +9,22 @@
 #include <initializer_list>
 #include <string_view>
 
+#if !defined(RODAK_FONT_EXPECT_ICON)
+#define RODAK_FONT_EXPECT_ICON 1
+#endif
+#if !defined(RODAK_FONT_EXPECT_LARGE_ICON)
+#define RODAK_FONT_EXPECT_LARGE_ICON 1
+#endif
+
 // The other Home UI tests use a Montserrat-only font fake. These checks link the generated
-// production icon fonts so glyph coverage and placement are tested on the real data.
+// production icon fonts only when their Stage B leaves are enabled so link-map checks can verify
+// physical omission when disabled.
+#if RODAK_FONT_EXPECT_ICON
 extern "C" const lv_font_t rodakos_icons_20_4;
+#endif
+#if RODAK_FONT_EXPECT_LARGE_ICON
 extern "C" const lv_font_t rodakos_icons_30_4;
+#endif
 
 namespace {
 
@@ -30,6 +42,7 @@ uint32_t DecodeUtf8(std::string_view text) {
     return letter;
 }
 
+#if RODAK_FONT_EXPECT_ICON || RODAK_FONT_EXPECT_LARGE_ICON
 // Iconify icons are drawn centered in their square viewBox. lv_font_conv rounds the box to
 // whole pixels, so the side gaps may differ by one pixel, and an edge-to-edge icon (WiFi) may
 // overhang its advance by one pixel on each side. A larger imbalance means the font lost the
@@ -46,10 +59,12 @@ void CheckCenteredGlyph(const lv_font_t& font, std::string_view icon) {
     RODAK_CHECK(right >= -1);
     RODAK_CHECK(std::abs(left - right) <= 1);
 }
+#endif
 
 }  // namespace
 
 RODAK_TEST("every UI icon is in the 20px font and centered in its advance") {
+#if RODAK_FONT_EXPECT_ICON
     for (const char* icon : {
              ICON_ARROW_DOWN, ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_ARROW_UP, ICON_ASSISTANT,
              ICON_BATTERY_CHARGING, ICON_BATTERY_EMPTY, ICON_BATTERY_FULL, ICON_BATTERY_HALF,
@@ -62,15 +77,22 @@ RODAK_TEST("every UI icon is in the 20px font and centered in its advance") {
              ICON_STORAGE, ICON_VOLUME, ICON_WIFI, ICON_WIFI_OFF}) {
         CheckCenteredGlyph(rodakos_icons_20_4, icon);
     }
+#else
+    RODAK_CHECK_EQ(DecodeUtf8(ICON_CALENDAR) >= 0xF0000U, true);
+#endif
 }
 
 RODAK_TEST("desktop icons are in the 30px font and centered in their advance") {
+#if RODAK_FONT_EXPECT_LARGE_ICON
     for (const char* icon : {
              ICON_SETTINGS, ICON_INFO, ICON_MUSIC, ICON_CAMERA, ICON_MICROPHONE, ICON_CALENDAR,
              ICON_COMPASS, ICON_ASSISTANT, ICON_LIGHT, ICON_CLOCK, ICON_IMAGE, ICON_POWER,
              ICON_FOLDER, ICON_STORAGE, ICON_PALETTE}) {
         CheckCenteredGlyph(rodakos_icons_30_4, icon);
     }
+#else
+    RODAK_CHECK_EQ(DecodeUtf8(ICON_SETTINGS) >= 0xF0000U, true);
+#endif
 }
 
 #if defined(RODAK_FONT_VARIANT) && RODAK_FONT_VARIANT
@@ -160,27 +182,44 @@ constexpr std::time_t kCalendarToday = 1795687200;
 }  // namespace
 
 RODAK_TEST("text fonts fall back Montserrat to icons to the CJK leaf without a cycle") {
+    PhoneFontsInit();
     const lv_font_t* cjk = ExpectedCjk();
+    constexpr bool kHasIcon = RODAK_FONT_EXPECT_ICON != 0;
+    constexpr bool kHasLargeIcon = RODAK_FONT_EXPECT_LARGE_ICON != 0;
     const std::array<std::pair<const lv_font_t*, const lv_font_t*>, 3> texts = {{
         {&phone_font_12, &lv_font_montserrat_12},
         {&phone_font_14, &lv_font_montserrat_14},
         {&phone_font_18, &lv_font_montserrat_18},
     }};
+    const size_t expected_len = 1U + (kHasIcon ? 1U : 0U) + (cjk != nullptr ? 1U : 0U);
     for (const auto& [text, montserrat] : texts) {
         const auto chain = Chain(text);
-        RODAK_CHECK_EQ(chain.size(), cjk != nullptr ? 3U : 2U);
-        RODAK_CHECK(chain[1] == PhoneIconFont());
-        if (cjk != nullptr) RODAK_CHECK(chain[2] == cjk);
+        RODAK_CHECK_EQ(chain.size(), expected_len);
+        if (kHasIcon) {
+            RODAK_CHECK(chain[1] == PhoneIconFont());
+            if (cjk != nullptr) RODAK_CHECK(chain[2] == cjk);
+        } else if (cjk != nullptr) {
+            RODAK_CHECK(chain[1] == cjk);
+        }
         RODAK_CHECK(text->get_glyph_dsc == montserrat->get_glyph_dsc);
         RODAK_CHECK(text->dsc == montserrat->dsc);
         RODAK_CHECK_EQ(text->line_height, montserrat->line_height);
         RODAK_CHECK(ResolvedFont(text, 'A') == text);
-        RODAK_CHECK(ResolvedFont(text, DecodeUtf8(ICON_CALENDAR)) == PhoneIconFont());
+        RODAK_CHECK(ResolvedFont(text, DecodeUtf8(ICON_CALENDAR)) == (kHasIcon ? PhoneIconFont() : nullptr));
         RODAK_CHECK(ResolvedFont(text, 0x65E5U) == cjk);  // 日
     }
+#if RODAK_FONT_EXPECT_ICON
     RODAK_CHECK(PhoneIconFont()->dsc == rodakos_icons_20_4.dsc);
+#else
+    RODAK_CHECK(PhoneIconFont() == &phone_font_14);
+#endif
+#if RODAK_FONT_EXPECT_LARGE_ICON
     RODAK_CHECK(PhoneIconFontLarge() == &rodakos_icons_30_4);
     RODAK_CHECK(PhoneIconFontLarge()->fallback == nullptr);
+#else
+    (void)kHasLargeIcon;
+    RODAK_CHECK(PhoneIconFontLarge() == PhoneIconFont());
+#endif
     // A second call keeps the composites, which live labels already point at.
     const lv_font_t* fallback = phone_font_14.fallback;
     PhoneFontsInit();

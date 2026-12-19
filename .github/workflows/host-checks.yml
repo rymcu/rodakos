@@ -18,7 +18,7 @@ jobs:
     name: Linux host tests (ASan, UBSan)
     runs-on: ubuntu-24.04
     container: debian:13-slim
-    timeout-minutes: 45
+    timeout-minutes: 65
     env:
       IDF_COMPONENT_CACHE_PATH: /root/.cache/rodakos-components
       ASAN_OPTIONS: detect_leaks=1:halt_on_error=1

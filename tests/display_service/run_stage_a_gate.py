@@ -21,14 +21,16 @@ ROOT = Path(__file__).resolve().parents[2]
 UI_DIR = ROOT / "rodakos_modules" / "rodakos_ui"
 RTC_DIR = ROOT / "rodakos_modules" / "rodakos_rtc"
 ENV_PRODUCT = ROOT / "products" / "env_display_node"
-# rodakos_apps' Stage B base-app leaves (Kconfig.projbuild), all default y.
-APP_LEAVES = ("CALENDAR", "CLOCK", "MESSAGES", "SMART", "SYSTEM_INFO", "WOL")
+# rodakos_apps' Stage B app leaves (Kconfig.projbuild), all default y.
+APP_LEAVES = ("ASSISTANT", "CALENDAR", "CAMERA", "CLOCK", "FILES", "GYRO",
+              "MESSAGES", "MUSIC", "PHOTOS", "RECORDER", "SMART", "SYSTEM_INFO",
+              "THEMES", "WOL")
 
 FULL = ("storage", "usb_msc", "jpeg_alloc", "ui", "appearance", "motion", "audio", "voice",
         "camera", "rtc", "apps")
 EXPECTED_FORBIDDEN = {
     "iot_kit": ("rodakos_iot_kit",),
-    "ui": ("lvgl__lvgl", "espressif__esp_lvgl_port", "rodakos_ui", "rodak_appearance", "rodakos_fonts"),
+    "ui": ("lvgl__lvgl", "espressif__esp_lvgl_port", "rodakos_ui", "rodakos_fonts"),
     "appearance": ("rodak_appearance",),
     "jpeg_alloc": ("espressif__esp_new_jpeg", "rodakos_jpeg_alloc"),
     "voice": ("espressif__esp-sr", "rodakos_voice"),
@@ -37,7 +39,7 @@ EXPECTED_FORBIDDEN = {
     "usb_msc": ("espressif__esp_tinyusb", "espressif__tinyusb", "rodakos_usb_msc"),
     "apps": ("rodakos_apps",),
     # Allowed while any of the listed features consumes the module.
-    "audio|voice|camera": ("rodakos_audio",),
+    "audio|voice": ("rodakos_audio",),
     "storage|usb_msc": ("rodakos_storage",),
 }
 # A valid feature set lacking each key; dependants are dropped so only the forbidden
@@ -53,7 +55,7 @@ WITHOUT = {
     "rtc": tuple(f for f in FULL if f != "rtc"),
     "usb_msc": tuple(f for f in FULL if f != "usb_msc"),
     "apps": tuple(f for f in FULL if f != "apps"),
-    "audio|voice|camera": tuple(f for f in FULL if f not in ("audio", "voice", "camera")),
+    "audio|voice": tuple(f for f in FULL if f not in ("audio", "voice")),
     "storage|usb_msc": tuple(f for f in FULL if f not in ("storage", "usb_msc")),
 }
 # Components each Stage A feature legitimately adds to BUILD_COMPONENTS.
@@ -363,12 +365,25 @@ def resolved_sdkconfig(build_components, board, product_json=None):
     if "rodakos_iot_kit" in build_components:
         for driver in ("AHT20", "SHT3X", "RELAY", "SSD1306"):
             values[f"CONFIG_RODAKOS_IOT_DRIVER_{driver}"] = "y"
+        values["CONFIG_RODAKOS_IOT_ACTUATOR_HUB"] = "y"
+        values["CONFIG_RODAKOS_IOT_STATUS_LED"] = "y"
+    if "rodakos_storage" in build_components:
+        values["CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY"] = "y"
+        values["CONFIG_RODAKOS_STORAGE_WEB_FILES"] = "y"
     if "rodakos_ui" in build_components:
-        for font in ("CJK", "LUNAR", "BOOT_LOGO"):
+        for font in ("CJK", "LUNAR", "BOOT_LOGO", "ICON", "LARGE_ICON"):
             values[f"CONFIG_RODAKOS_UI_{font}_FONT"] = "y"
+    if "rodakos_audio" in build_components:
+        values["CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER"] = "y"
+        values["CONFIG_RODAKOS_AUDIO_RECORDER"] = "y"
+    if "rodakos_camera" in build_components:
+        values["CONFIG_RODAKOS_CAMERA_SETUP_QR"] = "y"
+        values["CONFIG_RODAKOS_CAMERA_CALIBRATION"] = "y"
     if "rodakos_voice" in build_components:
         for option in ("AEC", "AGC", "CHIME"):
             values[f"CONFIG_RODAKOS_WAKE_{option}"] = "y"
+        values["CONFIG_RODAKOS_VOICE_LOCAL_WAKE"] = "y"
+        values["CONFIG_RODAKOS_VOICE_DIAGNOSTICS"] = "y"
     if "rodakos_apps" in build_components:
         for app in APP_LEAVES:
             values[f"CONFIG_RODAKOS_APP_{app}"] = "y"
@@ -536,10 +551,10 @@ def run_root_gate(harness, results):
     check(code == 0 and "build_prop|RODAKOS_FEATURES_CSV|jpeg_alloc,ui,rtc" in lines,
           f"display peer without camera rejected or normalized:\n{output}")
     results.append({"case": "rtc-display-without-camera-positive"})
-    # camera REQUIRES rodakos_audio and rodakos_jpeg_alloc, so its smallest legal set adds both.
-    camera_only = ("jpeg_alloc", "audio", "camera", "rtc")
+    # camera REQUIRES rodakos_jpeg_alloc, so its smallest legal peer set needs no audio.
+    camera_only = ("jpeg_alloc", "camera", "rtc")
     code, output, _ = harness.root("rymcu_bigsmart", camera_only, components_for(camera_only))
-    check(code == 0, f"camera peer without ui rejected:\n{output}")
+    check(code == 0, f"camera peer without ui/audio rejected:\n{output}")
     results.append({"case": "rtc-camera-without-ui-positive"})
 
     invalid = {
@@ -553,11 +568,9 @@ def run_root_gate(harness, results):
         # A recipe that breaks several rules keeps the original diagnostic first.
         ("apps", "voice"): "'apps' requires 'ui'",
         ("usb_msc", "rtc"): "'rtc' has no transport",
-        ("camera", "rtc"): "'camera' requires 'audio' and 'jpeg_alloc'",
-        ("camera",): "'camera' requires 'audio' and 'jpeg_alloc'",
+        ("camera", "rtc"): "'camera' requires 'jpeg_alloc'",
+        ("camera",): "'camera' requires 'jpeg_alloc'",
         ("audio", "camera"): "'camera' requires 'jpeg_alloc'",
-        ("jpeg_alloc", "camera"): "'camera' requires 'audio'",
-        ("jpeg_alloc", "camera", "rtc"): "'camera' requires 'audio'",
         ("voice",): "'voice' requires 'audio'",
         ("usb_msc",): "'usb_msc' requires 'storage'",
         ("usb_msc", "voice"): "'usb_msc' requires 'storage'",
@@ -584,6 +597,8 @@ CHIP_NEGATIVES = (
      "'audio' requires a chip that supports PSRAM; 'esp32c3'"),
     ("rymcu_esp32c3_devkitm_1", ("jpeg_alloc", "audio", "camera", "rtc"),
      "'jpeg_alloc' requires a chip that supports PSRAM; 'esp32c3'"),
+    ("rymcu_esp32c3_devkitm_1", ("ui", "appearance"),
+     "'appearance' requires a chip that supports PSRAM; 'esp32c3'"),
     # PSRAM-capable esp32: its managed components and the JPEG allocator ABI are esp32s3-only.
     ("rymcu_esp32_devkitc", ("jpeg_alloc",), "'jpeg_alloc' is restricted to esp32s3"),
     ("rymcu_esp32_devkitc", ("iot_kit", "audio"), "'audio' is restricted to esp32s3"),
@@ -604,7 +619,11 @@ CHIP_POSITIVES = (
     ("rymcu_esp32s3_devkitc_1", ("iot_kit", "jpeg_alloc", "audio", "camera", "rtc")),
     ("rymcu_esp32s3_devkitc_1", ("iot_kit", "audio", "voice")),
     ("rymcu_esp32_devkitc", ("iot_kit", "storage")),
+    ("rymcu_esp32_devkitc", ("iot_kit", "ui")),
+    ("rymcu_esp32_devkitc", ("iot_kit", "ui", "appearance")),
     ("rymcu_esp32c3_devkitm_1", ("iot_kit", "storage")),
+    ("rymcu_esp32c3_devkitm_1", ("iot_kit", "ui")),
+    ("rymcu_esp32s3_devkitc_1", ("iot_kit", "jpeg_alloc", "camera")),
 )
 # The six frozen PRE_PROJECT_NEGATIVE_CASES of firmware_ci.py with their root diagnostics.
 FROZEN_DIAGNOSTICS = (
@@ -794,11 +813,19 @@ def run_rtc_component(harness, results):
 
 APPS_DIR = ROOT / "rodakos_modules" / "rodakos_apps"
 APP_LEAF_SOURCES = {
+    "ASSISTANT": {"apps/assistant/assistant_app.cc"},
     "CALENDAR": {"apps/calendar/calendar_app.cc"},
+    "CAMERA": {"apps/camera/camera_app.cc", "apps/camera/camera_calibration_page.cc"},
     "CLOCK": {"apps/clock/clock_app.cc"},
+    "FILES": {"apps/file_manager/file_manager_app.cc"},
+    "GYRO": {"apps/gyro/gyro_app.cc"},
     "MESSAGES": {"apps/messages/messages_app.cc"},
+    "MUSIC": {"apps/music/music_app.cc"},
+    "PHOTOS": {"apps/photos/photos_app.cc"},
+    "RECORDER": {"apps/recorder/recorder_app.cc"},
     "SMART": {"apps/smart/smart_app.cc"},
     "SYSTEM_INFO": {"apps/system_info/system_info_app.cc"},
+    "THEMES": {"apps/themes/themes_app.cc"},
     "WOL": {"apps/wol/wol_app.cc", "apps/wol/wol_device_codec.cc", "apps/wol/wol_device_store.cc"},
 }
 APPS_BASE_REQUIRES = {"rodakos_core", "rodakos_cloud", "rodakos_ui"}
@@ -810,12 +837,15 @@ def app_configs(off=(), missing=()):
 
 
 def run_apps_component(harness, results):
-    """rodakos_apps trims its six Stage B base apps from SRCS only after Kconfig, never REQUIRES."""
+    """rodakos_apps trims its fourteen Stage B apps from SRCS only after Kconfig, never REQUIRES."""
     leaf_sources = set().union(*APP_LEAF_SOURCES.values())
+    base_leaf_sources = set().union(*(APP_LEAF_SOURCES[a] for a in (
+        "CALENDAR", "CLOCK", "MESSAGES", "SMART", "SYSTEM_INFO", "WOL")))
     for features in (("ui", "apps"), FULL):
+        expected_present = base_leaf_sources if features == ("ui", "apps") else leaf_sources
         code, output, early = harness.component(APPS_DIR, "rodakos_apps", features, early=True)
         check(code == 0, f"apps early {features}: {output}")
-        check(leaf_sources <= early["srcs"], f"apps early pass dropped {leaf_sources - early['srcs']}")
+        check(expected_present <= early["srcs"], f"apps early pass dropped {expected_present - early['srcs']}")
         # Early expansion ignores CONFIG: even every leaf resolved off keeps the same graph.
         code, output, early_off = harness.component(APPS_DIR, "rodakos_apps", features, early=True,
                                                     configs=app_configs(off=APP_LEAVES))
@@ -827,10 +857,12 @@ def run_apps_component(harness, results):
         check(default["srcs"] == early["srcs"] and default["requires"] == early["requires"],
               f"apps default {features} differs from early expansion")
         for app, sources in APP_LEAF_SOURCES.items():
+            active_sources = sources & default["srcs"]
             code, output, record = harness.component(APPS_DIR, "rodakos_apps", features, early=False,
                                                      configs=app_configs(off=(app,)))
             check(code == 0, f"apps {app} off {features}: {output}")
-            check(record["srcs"] == default["srcs"] - sources, f"apps {app} off sources: {record['srcs'] ^ default['srcs']}")
+            check(record["srcs"] == default["srcs"] - active_sources,
+                  f"apps {app} off sources: {record['srcs'] ^ default['srcs']}")
             check(record["requires"] == default["requires"], f"apps {app} off changed REQUIRES")
             check(record["defines"] == default["defines"], f"apps {app} off changed compile definitions")
             results.append({"case": "apps-leaf-off", "features": list(features), "app": app})
@@ -876,8 +908,8 @@ BASELINE_MODULE_REQUIRES = {
                       "esp_board_manager", "esp_psram"),
     "rodakos_voice": ("rodakos_core", "rodakos_cloud", "rodakos_audio", "espressif__esp_websocket_client",
                       "espressif__esp-sr", "78__esp-opus", "78__esp-opus-encoder", "esp_psram"),
-    "rodakos_camera": ("rodakos_core", "rodakos_cloud", "rodakos_jpeg_alloc", "rodakos_audio", "quirc",
-                       "esp_http_server", "esp_driver_pcnt", "esp_driver_i2c", "esp_board_manager", "esp_psram",
+    "rodakos_camera": ("rodakos_core", "rodakos_cloud", "rodakos_jpeg_alloc", "quirc",
+                       "esp_driver_pcnt", "esp_driver_i2c", "esp_board_manager", "esp_psram",
                        "esp_new_jpeg"),
     "rodakos_rtc": ("rodakos_core", "rodakos_cloud", "esp_peer", "esp_psram", "rodakos_camera"),
     "rodakos_jpeg_alloc": ("heap", "esp_psram", "esp_new_jpeg"),
@@ -1111,7 +1143,7 @@ UI_CHILD_GATE_START = "foreach(_rodak_ui_child IN ITEMS appearance motion apps)\
 S3_ONLY_RULE = '    if(NOT rodak_selected_target STREQUAL "esp32s3")\n'
 PSRAM_CONDITION = 'if(NOT DEFINED IDF_TARGET OR IDF_TARGET STREQUAL "" OR IDF_TARGET IN_LIST _rodak_psram_targets)'
 RTC_GATE_START = 'if("rtc" IN_LIST RODAKOS_FEATURES)\n    if("ui" IN_LIST RODAKOS_FEATURES AND NOT "jpeg_alloc"'
-PREREQ_TABLE_LINE = 'foreach(_rodak_prereq_rule IN ITEMS "usb_msc:storage" "voice:audio" "camera:audio,jpeg_alloc")'
+PREREQ_TABLE_LINE = 'foreach(_rodak_prereq_rule IN ITEMS "usb_msc:storage" "voice:audio" "camera:jpeg_alloc")'
 
 
 def _prereq_rule_block():

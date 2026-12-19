@@ -1,5 +1,6 @@
 #include "apps/assistant/assistant_app.h"
 
+#include "apps/app_features.h"
 #include "phone_os/device_cloud_config.h"
 #include "phone_os/phone_app_context.h"
 #include "phone_os/phone_app_registry.h"
@@ -151,7 +152,9 @@ bool AssistantApp::OnCreate(PhoneAppContext& context) {
     status_light_ = context.services().voice_status_light();
 
     if (assistant_ != nullptr) assistant_->Init();
+#if RODAKOS_APP_VOICE_LOCAL_WAKE
     if (wake_ != nullptr) wake_->Init();
+#endif
 
     PhoneUiLock lock(*ui_);
     if (!lock.locked()) return false;
@@ -315,7 +318,11 @@ AssistantApp::View AssistantApp::ComputeView() const {
     View view;
     const auto assistant_state = assistant_ != nullptr ? assistant_->GetState() : rodakos::VoiceAssistantState{};
     const auto cloud_state = cloud_ != nullptr ? cloud_->diagnostic_state() : rodakos::CloudDiagnosticState{};
+#if RODAKOS_APP_VOICE_LOCAL_WAKE
     const auto wake_state = wake_ != nullptr ? wake_->GetState() : rodakos::VoiceWakeState{};
+#else
+    const rodakos::VoiceWakeState wake_state{};
+#endif
     auto* wifi = context_ != nullptr ? context_->services().wifi() : nullptr;
     const bool wifi_down = wifi != nullptr && wifi->GetStatus() != WiFiStatus::kConnected;
 
@@ -512,7 +519,11 @@ void AssistantApp::ApplyView(const View& view) {
 void AssistantApp::RefreshState() {
     if (root_ == nullptr) return;
     const View view = ComputeView();
+#if RODAKOS_APP_VOICE_LOCAL_WAKE
     const auto wake_state = wake_ != nullptr ? wake_->GetState() : rodakos::VoiceWakeState{};
+#else
+    const rodakos::VoiceWakeState wake_state{};
+#endif
     SetChecked(wake_switch_, wake_state.enabled);
     if (status_light_ != nullptr) {
         const auto light = status_light_->settings();
@@ -541,12 +552,16 @@ void AssistantApp::ToggleWakeListening() {
         ui_->ShowToastUnlocked("唤醒服务不可用");
         return;
     }
+#if RODAKOS_APP_VOICE_LOCAL_WAKE
     const bool next = !wake_->GetState().enabled;
     if (!wake_->SetEnabled(next)) {
         ui_->ShowToastUnlocked("唤醒设置失败");
     } else {
         ui_->ShowToastUnlocked(next ? "已开启语音唤醒" : "已关闭语音唤醒");
     }
+#else
+    ui_->ShowToastUnlocked("唤醒服务不可用");
+#endif
     drawn_key_.clear();
     RefreshState();
 }
@@ -636,7 +651,11 @@ void AssistantApp::CloseDetail() {
 }
 
 void AssistantApp::RefreshDetail() {
+#if RODAKOS_APP_VOICE_LOCAL_WAKE
     const auto wake_state = wake_ != nullptr ? wake_->GetState() : rodakos::VoiceWakeState{};
+#else
+    const rodakos::VoiceWakeState wake_state{};
+#endif
     const auto assistant_state = assistant_ != nullptr ? assistant_->GetState() : rodakos::VoiceAssistantState{};
     const auto cloud_state = cloud_ != nullptr ? cloud_->diagnostic_state() : rodakos::CloudDiagnosticState{};
     const auto& identity = wake_state.voice_identity;

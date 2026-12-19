@@ -1,10 +1,11 @@
-# RodakOS - Recovery 布局烧录和测试脚本
+﻿# RodakOS - Recovery 布局烧录和测试脚本
 #
 # 功能: 校验签名包与不可变 Recovery、烧录到设备、核对启动交接并启动串口监视器
 #
 param(
     [string]$Port = "COM3",
     [string]$MergedImage = "",
+    [string]$BuildDir = "build",
     [switch]$Erase,
     [switch]$VerifyOnly,
     [ValidateRange(5, 120)]
@@ -26,6 +27,23 @@ function Test-BinaryContainsAscii {
     $binaryText = [System.Text.Encoding]::ASCII.GetString(
         [System.IO.File]::ReadAllBytes($FilePath))
     return $binaryText.IndexOf($Text, [StringComparison]::Ordinal) -ge 0
+}
+
+function Get-Sha256Hex {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$LiteralPath
+    )
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($LiteralPath)
+    try {
+        $hashBytes = $sha.ComputeHash($stream)
+        return [System.BitConverter]::ToString($hashBytes).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
 }
 
 # 检查是否已在 ESP-IDF 环境中
@@ -177,7 +195,7 @@ if ($binaryIsHomeHardwareTestPopulation -and -not $AllowHomeHardwareTestPopulati
 }
 
 $expectedHash = [string]$imageMetadata.checksumValue
-$actualHash = (Get-FileHash -LiteralPath $MergedImage -Algorithm SHA256).Hash.ToLowerInvariant()
+$actualHash = Get-Sha256Hex -LiteralPath $MergedImage
 if ([string]$imageMetadata.fileName -ne (Split-Path -Leaf $MergedImage) -or
     [long]$imageMetadata.fileSize -ne $imageSize -or
     [string]$imageMetadata.checksumType -ne "sha256" -or
@@ -188,15 +206,14 @@ if ([string]$imageMetadata.fileName -ne (Split-Path -Leaf $MergedImage) -or
 }
 
 $mainSize = (Get-Item -LiteralPath $mainImage).Length
-$mainHash = (Get-FileHash -LiteralPath $mainImage -Algorithm SHA256).Hash.ToLowerInvariant()
+$mainHash = Get-Sha256Hex -LiteralPath $mainImage
 $bootloaderSize = (Get-Item -LiteralPath $bootloaderImage).Length
-$bootloaderHash =
-    (Get-FileHash -LiteralPath $bootloaderImage -Algorithm SHA256).Hash.ToLowerInvariant()
+$bootloaderHash = Get-Sha256Hex -LiteralPath $bootloaderImage
 $recoverySize = (Get-Item -LiteralPath $recoveryImage).Length
-$recoveryHash = (Get-FileHash -LiteralPath $recoveryImage -Algorithm SHA256).Hash.ToLowerInvariant()
+$recoveryHash = Get-Sha256Hex -LiteralPath $recoveryImage
 $otaDataSize = (Get-Item -LiteralPath $otaDataImage).Length
-$otaDataHash = (Get-FileHash -LiteralPath $otaDataImage -Algorithm SHA256).Hash.ToLowerInvariant()
-$partitionTableHash = (Get-FileHash -LiteralPath $partitionTableImage -Algorithm SHA256).Hash.ToLowerInvariant()
+$otaDataHash = Get-Sha256Hex -LiteralPath $otaDataImage
+$partitionTableHash = Get-Sha256Hex -LiteralPath $partitionTableImage
 if ($mainSize -ne [long]$mainMetadata.fileSize -or
     $mainHash -ne ([string]$mainMetadata.checksumValue).ToLowerInvariant() -or
     $bootloaderSize -ne [long]$bootloaderMetadata.fileSize -or
@@ -241,11 +258,16 @@ if ([string]$appPartitionMetadata.label -ne "app" -or
 }
 
 if (-not $mergedImageWasExplicit) {
-    $currentBuildImage = Join-Path $PSScriptRoot "build/rodakos.bin"
+    $resolvedCheckBuildDir = if ([System.IO.Path]::IsPathRooted($BuildDir)) {
+        $BuildDir
+    } else {
+        Join-Path $PSScriptRoot $BuildDir
+    }
+    $currentBuildImage = Join-Path $resolvedCheckBuildDir "rodakos.bin"
     if (Test-Path -LiteralPath $currentBuildImage) {
-        $currentBuildHash = (Get-FileHash -LiteralPath $currentBuildImage -Algorithm SHA256).Hash.ToLowerInvariant()
+        $currentBuildHash = Get-Sha256Hex -LiteralPath $currentBuildImage
         if ($currentBuildHash -ne $mainHash) {
-            Write-Host "  ❌ 最新 OTA 包不对应当前 build/rodakos.bin，请重新运行 .\build_ota_bundle.ps1" -ForegroundColor Red
+            Write-Host "  ❌ 最新 OTA 包不对应当前 $currentBuildImage，请重新运行 .\build_ota_bundle.ps1 -BuildDir `"$BuildDir`"" -ForegroundColor Red
             exit 1
         }
     }

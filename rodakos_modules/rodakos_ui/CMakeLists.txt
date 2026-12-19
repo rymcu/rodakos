@@ -96,6 +96,12 @@ if(NOT DEFINED IDF_TARGET OR IDF_TARGET STREQUAL "" OR IDF_TARGET IN_LIST _rodak
     list(APPEND _rodak_ui_requires esp_psram)
 endif()
 
+if(NOT CMAKE_BUILD_EARLY_EXPANSION AND _rodak_ui_shell)
+    if(DEFINED CONFIG_RODAKOS_APP_CALENDAR AND NOT CONFIG_RODAKOS_APP_CALENDAR)
+        list(REMOVE_ITEM _rodak_ui_srcs "phone_os/lunar_calendar.cc")
+    endif()
+endif()
+
 idf_component_register(
     SRCS ${_rodak_ui_srcs}
     INCLUDE_DIRS "." "rodakos_adapters" "phone_os" "phone_ui"
