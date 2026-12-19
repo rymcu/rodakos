@@ -7,6 +7,14 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(RODAKOS_CLOUD_HAS_VOICE)
+#define RODAKOS_CLOUD_ENABLE_VOICE (RODAKOS_CLOUD_HAS_VOICE != 0)
+#elif defined(ESP_PLATFORM)
+#define RODAKOS_CLOUD_ENABLE_VOICE 0
+#else
+#define RODAKOS_CLOUD_ENABLE_VOICE 1
+#endif
+
 namespace rodakos {
 namespace {
 
@@ -323,6 +331,7 @@ bool DecodeCloudAiotCredentialsPayload(const cJSON* bootstrap_data,
     config.realtime_voice_caption = false;
     config.has_realtime_voice_config = false;
 
+#if RODAKOS_CLOUD_ENABLE_VOICE
     const cJSON* realtime_voice = cJSON_GetObjectItemCaseSensitive(token_obj, "realtimeVoice");
     if (!cJSON_IsObject(realtime_voice)) {
         realtime_voice = cJSON_GetObjectItemCaseSensitive(token_obj, "realtime_voice");
@@ -364,6 +373,7 @@ bool DecodeCloudAiotCredentialsPayload(const cJSON* bootstrap_data,
             RealtimeVoiceDescriptorOffersCaption(voice_descriptor.features);
         config.has_realtime_voice_config = true;
     }
+#endif
 
     const cJSON* token_lifetime = cJSON_GetObjectItemCaseSensitive(token_obj, "expiresIn");
     if (cJSON_IsNumber(token_lifetime) && token_lifetime->valuedouble > 0 &&

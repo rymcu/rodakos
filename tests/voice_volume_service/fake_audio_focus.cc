@@ -2,8 +2,10 @@
 
 namespace rodakos {
 // 音乐抢占不在此 fixture 范围；保留真实公共契约，隔离音乐/硬件依赖。
-AudioFocusService::AudioFocusService(MusicPlayerService& music, AudioOutputService& output)
-    : music_player_(music), audio_output_(output) {}
+AudioFocusService::AudioFocusService(MusicPlayerService&, AudioOutputService& output)
+    : media_(nullptr), audio_output_(output) {}
+AudioFocusService::AudioFocusService(AudioOutputService& output, AudioFocusMediaControl* media)
+    : media_(media), audio_output_(output) {}
 AudioFocusService::~AudioFocusService() = default;
 bool AudioFocusService::RequestFocus(const AudioFocusRequest&, uint32_t& token) {
     token = next_token_++;

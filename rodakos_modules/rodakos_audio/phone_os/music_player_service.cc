@@ -54,6 +54,31 @@ MusicPlayerService::MusicPlayerService(AudioService& audio, FileService* file_se
     mutex_ = xSemaphoreCreateMutex();
 }
 
+bool MusicPlayerService::IsFocusPlaybackActive() {
+    const auto status = GetState().audio.status;
+    return status == AudioPlaybackStatus::kLoading || status == AudioPlaybackStatus::kPlaying;
+}
+
+bool MusicPlayerService::IsFocusPlaybackPaused() {
+    return GetState().audio.status == AudioPlaybackStatus::kPaused;
+}
+
+int MusicPlayerService::GetFocusPlaybackVolume() {
+    return GetState().audio.volume;
+}
+
+bool MusicPlayerService::SetFocusPlaybackVolume(int next_volume) {
+    return SetVolume(next_volume);
+}
+
+void MusicPlayerService::PauseFocusPlayback() {
+    Pause();
+}
+
+void MusicPlayerService::ResumeFocusPlayback() {
+    Resume();
+}
+
 MusicPlayerService::~MusicPlayerService() {
     Deinit();
     if (mutex_ != nullptr) {

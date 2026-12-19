@@ -32,6 +32,20 @@ config RODAKOS_IOT_DRIVER_SSD1306
         their own sources regardless of the compact_display capability, so only
         disable it when no source of the product uses the SSD1306 classes.
 
+config RODAKOS_IOT_ACTUATOR_HUB
+    bool "Enable ActuatorHub state machine and command router"
+    default y
+    help
+        Compiles ActuatorHub into rodakos_iot_kit for timed actuator channels and
+        desired/command routing. Disable on sensor-only or display-only IoT nodes.
+
+config RODAKOS_IOT_STATUS_LED
+    bool "Enable HeadlessStatusLed status indicator helper"
+    default y
+    help
+        Compiles HeadlessStatusLed into rodakos_iot_kit for network, pairing, OTA,
+        and factory-reset LED patterns on standard products.
+
 config RODAKOS_IOT_SENSOR_POLL_INTERVAL_MS
     int "Default SensorHub polling interval (ms)"
     range 500 3600000

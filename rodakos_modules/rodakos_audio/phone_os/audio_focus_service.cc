@@ -1,7 +1,6 @@
 #include "phone_os/audio_focus_service.h"
 
 #include "phone_os/audio_output_service.h"
-#include "phone_os/music_player_service.h"
 
 #include <algorithm>
 #include <inttypes.h>
@@ -25,15 +24,11 @@ const char* GainName(AudioFocusGain gain) {
     }
 }
 
-bool IsPlayingStatus(AudioPlaybackStatus status) {
-    return status == AudioPlaybackStatus::kLoading || status == AudioPlaybackStatus::kPlaying;
-}
-
 }  // namespace
 
-AudioFocusService::AudioFocusService(MusicPlayerService& music_player,
-                                     AudioOutputService& audio_output)
-    : music_player_(music_player), audio_output_(audio_output) {
+AudioFocusService::AudioFocusService(AudioOutputService& audio_output,
+                                     AudioFocusMediaControl* media)
+    : media_(media), audio_output_(audio_output) {
     mutex_ = xSemaphoreCreateMutex();
 }
 
@@ -146,56 +141,59 @@ AudioFocusState AudioFocusService::GetState() {
 }
 
 bool AudioFocusService::ApplyFocusLocked(const AudioFocusRequest& request) {
-    if (request.gain == AudioFocusGain::kExclusive &&
-        !music_player_.SetPlaybackBlocked(true)) {
+    if (request.gain == AudioFocusGain::kExclusive && media_ != nullptr &&
+        !media_->SetPlaybackBlocked(true)) {
         return false;
     }
-    const auto state = music_player_.GetState();
-    music_was_playing_ = IsPlayingStatus(state.audio.status);
-    music_was_paused_ = state.audio.status == AudioPlaybackStatus::kPaused;
+    music_was_playing_ = media_ != nullptr && media_->IsFocusPlaybackActive();
+    music_was_paused_ = media_ != nullptr && media_->IsFocusPlaybackPaused();
     playback_hardware_released_ = false;
     playback_suspended_for_focus_ = false;
-    previous_volume_ = state.audio.volume;
+    previous_volume_ = media_ != nullptr ? media_->GetFocusPlaybackVolume() : audio_output_.volume();
 
-    switch (request.gain) {
-        case AudioFocusGain::kDuck:
-            if (music_was_playing_ || music_was_paused_) {
-                music_player_.SetVolume(request.duck_volume);
-            }
-            break;
-        case AudioFocusGain::kPause:
-            if (music_was_playing_) {
-                music_player_.Pause();
-            }
-            break;
-        case AudioFocusGain::kExclusive:
-            if (request.release_playback_hardware) {
-                if (request.resume_on_release && (music_was_playing_ || music_was_paused_)) {
-                    if (!music_player_.SuspendPlaybackHardware()) {
-                        music_player_.SetPlaybackBlocked(false);
-                        if (music_was_playing_) {
-                            music_player_.Resume();
+    if (media_ != nullptr) {
+        switch (request.gain) {
+            case AudioFocusGain::kDuck:
+                if (music_was_playing_ || music_was_paused_) {
+                    media_->SetFocusPlaybackVolume(request.duck_volume);
+                }
+                break;
+            case AudioFocusGain::kPause:
+                if (music_was_playing_) {
+                    media_->PauseFocusPlayback();
+                }
+                break;
+            case AudioFocusGain::kExclusive:
+                if (request.release_playback_hardware) {
+                    if (request.resume_on_release && (music_was_playing_ || music_was_paused_)) {
+                        if (!media_->SuspendPlaybackHardware()) {
+                            media_->SetPlaybackBlocked(false);
+                            if (music_was_playing_) {
+                                media_->ResumeFocusPlayback();
+                            }
+                            return false;
                         }
+                        playback_suspended_for_focus_ = true;
+                    } else if (!media_->ReleasePlaybackHardware()) {
+                        media_->SetPlaybackBlocked(false);
                         return false;
                     }
-                    playback_suspended_for_focus_ = true;
-                } else if (!music_player_.ReleasePlaybackHardware()) {
-                    music_player_.SetPlaybackBlocked(false);
-                    return false;
+                    playback_hardware_released_ = true;
+                } else if (music_was_playing_) {
+                    media_->PauseFocusPlayback();
                 }
-                playback_hardware_released_ = true;
-            } else if (music_was_playing_) {
-                music_player_.Pause();
-            }
-            break;
-        default:
-            break;
+                break;
+            default:
+                break;
+        }
     }
     if (request.gain == AudioFocusGain::kExclusive &&
         !audio_output_.ReserveOwner(request.owner.c_str())) {
-        music_player_.SetPlaybackBlocked(false);
-        if (request.resume_on_release && music_was_playing_) {
-            music_player_.Resume();
+        if (media_ != nullptr) {
+            media_->SetPlaybackBlocked(false);
+            if (request.resume_on_release && music_was_playing_) {
+                media_->ResumeFocusPlayback();
+            }
         }
         return false;
     }
@@ -208,18 +206,22 @@ void AudioFocusService::RestoreFocusLocked() {
     }
 
     if (gain_ == AudioFocusGain::kDuck) {
-        music_player_.SetVolume(previous_volume_);
+        if (media_ != nullptr) {
+            media_->SetFocusPlaybackVolume(previous_volume_);
+        }
         return;
     }
 
     if (gain_ == AudioFocusGain::kExclusive) {
         audio_output_.CloseForOwner(owner_.c_str());
-        music_player_.SetPlaybackBlocked(false);
+        if (media_ != nullptr) {
+            media_->SetPlaybackBlocked(false);
+        }
     }
 
-    if (resume_on_release_ && music_was_playing_ &&
+    if (media_ != nullptr && resume_on_release_ && music_was_playing_ &&
         (!playback_hardware_released_ || playback_suspended_for_focus_)) {
-        music_player_.Resume();
+        media_->ResumeFocusPlayback();
     }
 }
 
@@ -233,7 +235,7 @@ void AudioFocusService::ClearFocusLocked() {
     music_was_paused_ = false;
     playback_hardware_released_ = false;
     playback_suspended_for_focus_ = false;
-    previous_volume_ = music_player_.volume();
+    previous_volume_ = media_ != nullptr ? media_->GetFocusPlaybackVolume() : audio_output_.volume();
 }
 
 }  // namespace rodakos

@@ -12,6 +12,14 @@
 #include <cstring>
 #include <utility>
 
+#if defined(RODAKOS_CLOUD_HAS_VOICE)
+#define RODAKOS_CLOUD_ENABLE_VOICE (RODAKOS_CLOUD_HAS_VOICE != 0)
+#elif defined(ESP_PLATFORM)
+#define RODAKOS_CLOUD_ENABLE_VOICE 0
+#else
+#define RODAKOS_CLOUD_ENABLE_VOICE 1
+#endif
+
 namespace rodakos {
 namespace {
 // Keeps the service tag so shadow diagnostics read the same as before the split.
@@ -70,6 +78,7 @@ std::string EncodeJson(cJSON* root) {
     return result;
 }
 
+#if RODAKOS_CLOUD_ENABLE_VOICE
 bool ParseVoiceIdentityDesired(const cJSON* source, MqttVoiceIdentityDesired& config,
                                std::string& error) {
     if (!HasUniqueMqttJsonKeys(source)) {
@@ -142,6 +151,7 @@ cJSON* BuildVoiceIdentityReport(const MqttVoiceIdentityReport& state) {
         cJSON_AddStringToObject(report, "error", state.error.c_str());
     return report;
 }
+#endif
 }  // namespace
 
 bool HasUniqueMqttJsonKeys(const cJSON* object) {
@@ -268,6 +278,7 @@ bool MqttShadowEffectsHandler::ApplyDesiredDomains(const DesiredFrame& frame,
     cJSON* voice_identity = cJSON_IsObject(desired)
                                 ? cJSON_GetObjectItemCaseSensitive(desired, "voice_identity")
                                 : nullptr;
+#if RODAKOS_CLOUD_ENABLE_VOICE
     if (voice_identity != nullptr && voice_wake_) {
         MqttVoiceIdentityDesired config;
         std::string error;
@@ -281,6 +292,7 @@ bool MqttShadowEffectsHandler::ApplyDesiredDomains(const DesiredFrame& frame,
             ESP_LOGW(TAG, "Rejected desired voice identity: %s", error.c_str());
         }
     }
+#endif
     const bool user_shadow_report_due =
         cJSON_IsObject(desired) && user_shadow_.apply_desired != nullptr &&
         user_shadow_.apply_desired(user_shadow_.context, desired);
@@ -289,12 +301,17 @@ bool MqttShadowEffectsHandler::ApplyDesiredDomains(const DesiredFrame& frame,
 }
 
 bool MqttShadowEffectsHandler::ReadChangedIdentity(MqttVoiceIdentityReport& state) {
+#if RODAKOS_CLOUD_ENABLE_VOICE
     if (!voice_wake_) return false;
     state = voice_wake_.ReadState();
     cJSON* report = BuildVoiceIdentityReport(state);
     const std::string encoded = EncodeJson(report);
     cJSON_Delete(report);
     return encoded != last_identity_report_;
+#else
+    (void)state;
+    return false;
+#endif
 }
 
 std::string MqttShadowEffectsHandler::BuildShadowReport(
@@ -334,6 +351,7 @@ std::string MqttShadowEffectsHandler::BuildShadowReport(
         user_shadow_.add_reported(user_shadow_.context, root);
     }
     identity_report.clear();
+#if RODAKOS_CLOUD_ENABLE_VOICE
     if (voice_wake_) {
         const MqttVoiceIdentityReport state =
             voice_state != nullptr ? *voice_state : voice_wake_.ReadState();
@@ -341,6 +359,9 @@ std::string MqttShadowEffectsHandler::BuildShadowReport(
         identity_report = EncodeJson(identity_json);
         cJSON_AddItemToObject(root, "voice_identity", identity_json);
     }
+#else
+    (void)voice_state;
+#endif
     const std::string payload = EncodeJson(root);
     cJSON_Delete(root);
     return payload;

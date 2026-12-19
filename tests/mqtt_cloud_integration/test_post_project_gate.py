@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import importlib
 import io
 import json
@@ -68,9 +69,11 @@ REQUIRED = {
 BIGSMART_FULL = ("storage", "usb_msc", "jpeg_alloc", "ui", "appearance", "motion", "audio", "voice",
                  "camera", "rtc", "apps")
 HEADLESS_BOARDS = ("rymcu_esp32_devkitc", "rymcu_esp32c3_devkitm_1", "rymcu_esp32s3_devkitc_1")
-# rodakos_apps' Stage B base-app leaves (Kconfig.projbuild), all default y.
+# rodakos_apps' Stage B app leaves (Kconfig.projbuild), all default y.
 APP_LEAVES = tuple(f"CONFIG_RODAKOS_APP_{app}"
-                   for app in ("CALENDAR", "CLOCK", "MESSAGES", "SMART", "SYSTEM_INFO", "WOL"))
+                   for app in ("ASSISTANT", "CALENDAR", "CAMERA", "CLOCK", "FILES", "GYRO",
+                               "MESSAGES", "MUSIC", "PHOTOS", "RECORDER", "SMART", "SYSTEM_INFO",
+                               "THEMES", "WOL"))
 BOARD_CHIPS = {json.loads(path.read_text(encoding="utf-8"))["board"]:
                json.loads(path.read_text(encoding="utf-8"))["chip"] for path in BOARDS.glob("*/*/board.json")}
 # BigSmart's board_peripherals.yaml battery ADC channels, as Board Manager metadata lists them.
@@ -146,14 +149,27 @@ def resolved_config(components, *, adc, **overrides):
     if "rodakos_iot_kit" in components:
         values.update({"CONFIG_RODAKOS_IOT_DRIVER_AHT20": "y", "CONFIG_RODAKOS_IOT_DRIVER_SHT3X": "y",
                        "CONFIG_RODAKOS_IOT_DRIVER_RELAY": "y", "CONFIG_RODAKOS_IOT_DRIVER_SSD1306": "y",
+                       "CONFIG_RODAKOS_IOT_ACTUATOR_HUB": "y", "CONFIG_RODAKOS_IOT_STATUS_LED": "y",
                        "CONFIG_RODAKOS_IOT_SENSOR_POLL_INTERVAL_MS": "10000",
                        "CONFIG_RODAKOS_IOT_SENSOR_MIN_NOTIFY_INTERVAL_MS": "2000"})
+    if "rodakos_storage" in components:
+        values.update({"CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY": "y",
+                       "CONFIG_RODAKOS_STORAGE_WEB_FILES": "y"})
     if "rodakos_ui" in components:
         values.update({"CONFIG_RODAKOS_UI_CJK_FONT": "y", "CONFIG_RODAKOS_UI_LUNAR_FONT": "y",
-                       "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT": "y"})
+                       "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT": "y", "CONFIG_RODAKOS_UI_ICON_FONT": "y",
+                       "CONFIG_RODAKOS_UI_LARGE_ICON_FONT": "y"})
+    if "rodakos_audio" in components:
+        values.update({"CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER": "y",
+                       "CONFIG_RODAKOS_AUDIO_RECORDER": "y"})
+    if "rodakos_camera" in components:
+        values.update({"CONFIG_RODAKOS_CAMERA_SETUP_QR": "y",
+                       "CONFIG_RODAKOS_CAMERA_CALIBRATION": "y"})
     if "rodakos_voice" in components:
         values.update({"CONFIG_RODAKOS_WAKE_AEC": "y", "CONFIG_RODAKOS_WAKE_AGC": "y",
-                       "CONFIG_RODAKOS_WAKE_CHIME": "y"})
+                       "CONFIG_RODAKOS_WAKE_CHIME": "y",
+                       "CONFIG_RODAKOS_VOICE_LOCAL_WAKE": "y",
+                       "CONFIG_RODAKOS_VOICE_DIAGNOSTICS": "y"})
     if "rodakos_apps" in components:
         values.update({symbol: "y" for symbol in APP_LEAVES})
     for name, value in overrides.items():
@@ -227,6 +243,16 @@ def generate_board_metadata(board, amend_dir=None):
             return output.read_text(encoding="utf-8")
         finally:
             logging.disable(logging.NOTSET)
+
+
+def compute_amend_hash(amend_dir: Path) -> str:
+    amend_root = Path(amend_dir).resolve()
+    files = sorted((p for p in amend_root.rglob("*") if p.is_file()), key=lambda p: str(p).casefold())
+    listing = "".join(
+        f"{p.relative_to(amend_root).as_posix()}:{hashlib.sha256(p.read_bytes()).hexdigest()}{os.linesep}"
+        for p in files
+    )
+    return hashlib.sha256(listing.encode("utf-8")).hexdigest()
 
 
 def make_amend(parent, name, peripheral=None, *, base=ENV_PRODUCT / "amend"):
@@ -500,10 +526,56 @@ class PostProjectGateTests(unittest.TestCase):
                              product=path, components=components,
                              config=resolved_config(components, adc=False,
                                                     CONFIG_RODAKOS_IOT_DRIVER_RELAY=""))
+        self.assert_rejected("capability 'relay_actuator' requires resolved CONFIG_RODAKOS_IOT_ACTUATOR_HUB=y",
+                             product=path, components=components,
+                             config=resolved_config(components, adc=False,
+                                                    CONFIG_RODAKOS_IOT_ACTUATOR_HUB=""))
         ui_only = components_for(("ui",))
         path, _ = self.harness.product("relay-no-kit", capabilities=caps, features=["ui"])
         self.assert_rejected("capability 'relay_actuator' requires component 'rodakos_iot_kit'",
                              product=path, components=ui_only, config=resolved_config(ui_only, adc=False))
+
+    def test_v23_capabilities_require_their_backing_modules_and_leaves(self):
+        iot_components = components_for(("iot_kit",))
+        self.assert_rejected("capability 'status_led' requires resolved CONFIG_RODAKOS_IOT_STATUS_LED=y",
+                             product=self.psram_json, components=iot_components,
+                             config=resolved_config(iot_components, adc=False,
+                                                    CONFIG_RODAKOS_IOT_STATUS_LED=""))
+        sd_path, _ = self.harness.product("sd-no-storage", base=PSRAM_PRODUCT,
+                                          capabilities={"sd_storage": True})
+        self.assert_rejected("capability 'sd_storage' requires component 'rodakos_storage'",
+                             product=sd_path, components=iot_components,
+                             config=resolved_config(iot_components, adc=False))
+        sd_ok, _ = self.harness.product("sd-with-storage", base=PSRAM_PRODUCT,
+                                        features=["iot_kit", "storage"],
+                                        capabilities={"sd_storage": True})
+        storage_components = components_for(("iot_kit", "storage"))
+        self.assert_passes(product=sd_ok, components=storage_components,
+                           config=resolved_config(storage_components, adc=False))
+
+        audio_path, _ = self.harness.product("audio-no-mod", base=PSRAM_PRODUCT,
+                                             capabilities={"audio_output": True})
+        self.assert_rejected("capability 'audio_output' requires component 'rodakos_audio'",
+                             product=audio_path, components=iot_components,
+                             config=resolved_config(iot_components, adc=False))
+        audio_ok, _ = self.harness.product("audio-with-mod", base=PSRAM_PRODUCT,
+                                           features=["iot_kit", "audio"],
+                                           capabilities={"audio_output": True})
+        audio_components = components_for(("iot_kit", "audio"))
+        self.assert_passes(product=audio_ok, components=audio_components,
+                           config=resolved_config(audio_components, adc=False))
+
+        ui_components = components_for(("iot_kit", "ui"))
+        motion_no_feat, _ = self.harness.product("motion-ui-only",
+                                                 capabilities={"compact_display": True, "motion_sensor": True})
+        self.assert_rejected("capability 'motion_sensor' requires Stage A feature 'motion'",
+                             product=motion_no_feat, components=ui_components,
+                             config=resolved_config(ui_components, adc=False))
+        motion_ok, _ = self.harness.product("motion-with-feat", features=["iot_kit", "ui", "motion"],
+                                            capabilities={"compact_display": True, "motion_sensor": True})
+        motion_components = components_for(("iot_kit", "ui", "motion"))
+        self.assert_passes(product=motion_ok, components=motion_components,
+                           config=resolved_config(motion_components, adc=False))
 
     def test_battery_requires_resolved_adc_leaf(self):
         caps = {"status_led": True, "temp_humidity_sensor": True, "board_buttons": True,
@@ -525,13 +597,15 @@ class PostProjectGateTests(unittest.TestCase):
                              board="rymcu_bigsmart", components=full,
                              config=resolved_config(full, adc=True, CONFIG_RODAKOS_BATTERY_ADC=""))
 
-    def test_battery_has_no_provider_on_headless_profile(self):
+    def test_battery_is_supported_on_headless_profile_and_injects_standard_provider(self):
         components = components_for(("iot_kit",))
         path, _ = self.harness.product("battery-headless", base=PSRAM_PRODUCT, board="rymcu_bigsmart",
                                        capabilities={"battery": True})
-        self.assert_rejected("capability 'battery' has no provider on profile 'headless-aiot'",
-                             product=path, components=components,
-                             config=resolved_config(components, adc=True))
+        self.assertEqual(
+            self.definitions_after_pass(product=path, components=components,
+                                        config=resolved_config(components, adc=True)),
+            [STANDARD_PROVIDER],
+        )
 
     def test_non_boolean_capability_is_rejected(self):
         components = components_for(("iot_kit", "ui"))
@@ -779,9 +853,9 @@ class PostProjectGateTests(unittest.TestCase):
         self.assert_rejected("needs the generated Board Manager metadata", board="rymcu_bigsmart",
                              components=full, config=resolved_config(full, adc=True), metadata=None)
 
-    def test_declarative_battery_is_supported_only_without_an_amendment(self):
-        """A hash of an amendment directory does not cover every file Board Manager's amend plan
-        reads, so a product claims battery only with no amend_dir and explicit 'none' records."""
+    def test_declarative_battery_validates_confined_amendments_and_rejects_escapes(self):
+        """A product without amend_dir needs explicit 'none' records; a product with amend_dir must
+        have a confined amendment tree (no symlinks or escaping apply items) matching both records."""
         components = components_for(("iot_kit", "ui"))
         config = resolved_config(components, adc=True)
         metadata = metadata_text("rymcu_bigsmart", BATTERY_PERIPHERALS)
@@ -799,15 +873,57 @@ class PostProjectGateTests(unittest.TestCase):
                 self.assert_rejected(f"generated with amendment '{stamp or ''}', expected 'none'", product=plain,
                                      components=components, config=config, metadata=metadata,
                                      amend_stamp=stamp, amend_hash="none")
-        # The manifest declares an amendment, whatever the records say, including a blank or a
-        # non-string value.
-        for amend_dir in ("products/env_display_node/amend", "", " ", None, 7):
-            with self.subTest(amend_dir=amend_dir):
-                amended, _ = self.harness.product("battery-amend", board="rymcu_bigsmart",
-                                                  capabilities=self.BATTERY_CAPS, amend_dir=amend_dir)
-                self.assert_rejected("capability 'battery' is supported only without a Board Manager amendment, "
-                                     "but the product declares amend_dir", product=amended, components=components,
+        # Blank or non-string amend_dir values are rejected.
+        for bad_amend in ("", " ", None, 7):
+            with self.subTest(amend_dir=bad_amend):
+                amended, _ = self.harness.product("battery-bad-amend", board="rymcu_bigsmart",
+                                                  capabilities=self.BATTERY_CAPS, amend_dir=bad_amend)
+                self.assert_rejected("capability 'battery' requires a", product=amended, components=components,
                                      config=config, metadata=metadata, amend_stamp="none", amend_hash="none")
+        # Missing amend_dir / board_amend.yaml is rejected.
+        missing_amend, _ = self.harness.product("battery-missing-amend", board="rymcu_bigsmart",
+                                                capabilities=self.BATTERY_CAPS, amend_dir="products/no_such_amend")
+        self.assert_rejected("is missing board_amend.yaml", product=missing_amend, components=components,
+                             config=config, metadata=metadata, amend_stamp="none", amend_hash="none")
+        # A confined amend_dir passes when both records match its directory hash, and fails on mismatch.
+        work = Path(tempfile.mkdtemp(prefix="confined-amend-", dir=self.harness.work))
+        confined = make_amend(work, "confined", "adc_battery_voltage")
+        confined_hash = compute_amend_hash(confined)
+        confined_prod, _ = self.harness.product("battery-confined-amend", board="rymcu_bigsmart",
+                                                capabilities=self.BATTERY_CAPS, amend_dir=confined.as_posix())
+        self.assertEqual(
+            self.definitions_after_pass(product=confined_prod, components=components, config=config,
+                                        metadata=metadata, amend_stamp=confined_hash, amend_hash=confined_hash),
+            [STANDARD_PROVIDER],
+        )
+        self.assert_rejected(f"RODAKOS_AMEND_HASH is 'none', expected '{confined_hash}'",
+                             product=confined_prod, components=components, config=config,
+                             metadata=metadata, amend_stamp=confined_hash, amend_hash="none")
+        self.assert_rejected(f"generated with amendment 'none', expected '{confined_hash}'",
+                             product=confined_prod, components=components, config=config,
+                             metadata=metadata, amend_stamp="none", amend_hash=confined_hash)
+        # Escaping apply items in board_amend.yaml are rejected even when hashes match.
+        (work / "outside.yaml").write_text("peripherals: []\n", encoding="utf-8")
+        escaped = make_amend(work, "escaped", "adc_battery_voltage")
+        with (escaped / "board_amend.yaml").open("a", encoding="utf-8", newline="\n") as out:
+            out.write("  - ../outside.yaml\n")
+        escaped_hash = compute_amend_hash(escaped)
+        escaped_prod, _ = self.harness.product("battery-escaped-amend", board="rymcu_bigsmart",
+                                               capabilities=self.BATTERY_CAPS, amend_dir=escaped.as_posix())
+        self.assert_rejected("escapes amend_dir", product=escaped_prod, components=components,
+                             config=config, metadata=metadata, amend_stamp=escaped_hash, amend_hash=escaped_hash)
+        if hasattr(os, "symlink"):
+            symlink_amend = make_amend(work, "symlink-amend", "adc_battery_voltage")
+            try:
+                os.symlink(work / "outside.yaml", symlink_amend / "linked.yaml")
+            except OSError:
+                pass
+            else:
+                sym_hash = compute_amend_hash(symlink_amend)
+                sym_prod, _ = self.harness.product("battery-symlink-amend", board="rymcu_bigsmart",
+                                                   capabilities=self.BATTERY_CAPS, amend_dir=symlink_amend.as_posix())
+                self.assert_rejected("contains symbolic link", product=sym_prod, components=components,
+                                     config=config, metadata=metadata, amend_stamp=sym_hash, amend_hash=sym_hash)
         # The shipped BigSmart recipe has no manifest; its two records only have to agree.
         full = components_for(BIGSMART_FULL)
         self.assert_passes(board="rymcu_bigsmart", components=full, config=resolved_config(full, adc=True),
@@ -874,8 +990,8 @@ class PostProjectGateTests(unittest.TestCase):
         claimed, _ = self.harness.product("rejected-claim", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
         amended, _ = self.harness.product("rejected-amend", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS,
                                           amend_dir="products/env_display_node/amend")
-        headless, _ = self.harness.product("rejected-headless", base=PSRAM_PRODUCT, board="rymcu_bigsmart",
-                                           capabilities={"battery": True})
+        missing_amend, _ = self.harness.product("rejected-missing-amend", base=PSRAM_PRODUCT, board="rymcu_bigsmart",
+                                                capabilities={"battery": True}, amend_dir="products/no_amend")
         kit = components_for(("iot_kit",))
         cases = {
             "leaf off": dict(product=claimed, components=components, metadata=metadata,
@@ -888,10 +1004,10 @@ class PostProjectGateTests(unittest.TestCase):
             "continuous voltage ADC": dict(product=claimed, components=components, config=config,
                                            metadata=metadata_text("rymcu_bigsmart",
                                                                   (("adc_battery_voltage", "adc", "continuous"),))),
-            "amendment": dict(product=amended, components=components, config=config, metadata=metadata),
+            "amendment hash none": dict(product=amended, components=components, config=config, metadata=metadata),
             "amend hash": dict(product=claimed, components=components, config=config, metadata=metadata,
                                amend_hash="abc123"),
-            "headless profile": dict(product=headless, components=kit, config=resolved_config(kit, adc=True)),
+            "missing amend dir": dict(product=missing_amend, components=kit, config=resolved_config(kit, adc=True)),
         }
         for name, kwargs in cases.items():
             with self.subTest(case=name):
@@ -924,26 +1040,34 @@ class PostProjectGateTests(unittest.TestCase):
         bigsmart = generate_board_metadata("rymcu_bigsmart")
         path, _ = self.harness.product("generated-bigsmart", board="rymcu_bigsmart", capabilities=self.BATTERY_CAPS)
         self.assert_passes(product=path, components=components, config=config, metadata=bigsmart)
-        # The Env amendment plus a generic oneshot ADC, generated through the same amend plan, still
-        # names no battery peripheral; the product may not claim battery with an amendment at all.
+        # The Env amendment plus a generic oneshot ADC, generated through the same amend plan, passes
+        # confined-amendment hashing and is rejected because metadata lacks adc_battery_voltage.
         work = Path(tempfile.mkdtemp(prefix="generic-adc-", dir=self.harness.work))
         amend = make_amend(work, "amend", "adc_light_sensor")
         generic = generate_board_metadata("rymcu_esp32s3_devkitc_1", amend)
+        generic_hash = compute_amend_hash(amend)
         self.assertIn("  adc_light_sensor:\n    type: adc\n    role: oneshot\n", generic)
         self.assertNotIn("adc_battery_voltage", generic)
         hybrid, _ = self.harness.product("generated-generic-adc", capabilities=self.BATTERY_CAPS,
                                          amend_dir=amend.as_posix())
-        self.assert_rejected("supported only without a Board Manager amendment", product=hybrid,
+        self.assert_rejected("needs Board Manager peripheral 'adc_battery_voltage'", product=hybrid,
                              components=components, config=config, metadata=generic,
-                             amend_stamp="0123abcd", amend_hash="0123abcd")
-        # An amendment that adds adc_battery_voltage is outside the supported boundary too.
+                             amend_stamp=generic_hash, amend_hash=generic_hash)
+        # A confined amendment that adds adc_battery_voltage is accepted when its records match.
         battery_amend = make_amend(work, "battery-amend", "adc_battery_voltage")
         amended = generate_board_metadata("rymcu_esp32s3_devkitc_1", battery_amend)
+        battery_amend_hash = compute_amend_hash(battery_amend)
         self.assertIn("  adc_battery_voltage:\n    type: adc\n    role: oneshot\n", amended)
         amended_product, _ = self.harness.product("generated-battery-amend", capabilities=self.BATTERY_CAPS,
                                                   amend_dir=battery_amend.as_posix())
-        self.assert_rejected("supported only without a Board Manager amendment", product=amended_product,
-                             components=components, config=config, metadata=amended,
+        self.assertEqual(
+            self.definitions_after_pass(product=amended_product, components=components, config=config,
+                                        metadata=amended, amend_stamp=battery_amend_hash,
+                                        amend_hash=battery_amend_hash),
+            [STANDARD_PROVIDER],
+        )
+        self.assert_rejected(f"RODAKOS_AMEND_HASH is '0123abcd', expected '{battery_amend_hash}'",
+                             product=amended_product, components=components, config=config, metadata=amended,
                              amend_stamp="0123abcd", amend_hash="0123abcd")
         # Generated with that amendment while the manifest declares none: the records give it away.
         undeclared, _ = self.harness.product("generated-undeclared-amend", capabilities=self.BATTERY_CAPS)
@@ -995,7 +1119,7 @@ class PostProjectGateTests(unittest.TestCase):
         caps = {"status_led": False, "temp_humidity_sensor": False, "board_buttons": True,
                 "compact_display": True, "battery": False}
         cases = (("rodakos_apps", "disabled feature 'apps'"),
-                 ("rodakos_audio", "disabled feature 'audio|voice|camera'"),
+                 ("rodakos_audio", "disabled feature 'audio|voice'"),
                  ("rodakos_storage", "disabled feature 'storage|usb_msc'"),
                  ("rodakos_iot_kit", "disabled feature 'iot_kit'"))
         ui_only = components_for(("ui",))
@@ -1009,7 +1133,8 @@ class PostProjectGateTests(unittest.TestCase):
                 self.assert_passes(product=path, components=ui_only, config=resolved_config(ui_only, adc=False))
         # The same modules leaking into a board recipe without their consumers.
         for features, module, owner in ((("storage", "audio"), "rodakos_apps", "'apps'"),
-                                        (("jpeg_alloc", "ui"), "rodakos_audio", "'audio|voice|camera'"),
+                                        (("jpeg_alloc", "ui"), "rodakos_audio", "'audio|voice'"),
+                                        (("jpeg_alloc", "camera"), "rodakos_audio", "'audio|voice'"),
                                         (("jpeg_alloc", "ui"), "rodakos_storage", "'storage|usb_msc'")):
             with self.subTest(features=features, module=module):
                 components = components_for(features, add=(module,))
@@ -1021,7 +1146,7 @@ class PostProjectGateTests(unittest.TestCase):
         # The root Stage A gate now rejects voice, camera and usb_msc without their prerequisite
         # features, so these sets name them explicitly; the shared modules are still not forbidden.
         for features, extra in ((("audio", "voice"), ("rodakos_audio",)),
-                                (("jpeg_alloc", "audio", "camera"), ("rodakos_audio",)),
+                                (("jpeg_alloc", "camera"), ()),
                                 (("storage", "usb_msc"), ("rodakos_storage",)), (("audio",), ()), (("storage",), ()),
                                 (("ui", "apps"), ()), (("storage", "ui", "apps", "audio"), ())):
             with self.subTest(features=features):
@@ -1078,7 +1203,8 @@ class PostProjectGateTests(unittest.TestCase):
     def test_font_leaves_are_owned_and_required_by_ui(self):
         env_components = components_for(("iot_kit", "ui"))
         iot = components_for(("iot_kit",))
-        for symbol in ("CONFIG_RODAKOS_UI_LUNAR_FONT", "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT"):
+        for symbol in ("CONFIG_RODAKOS_UI_LUNAR_FONT", "CONFIG_RODAKOS_UI_BOOT_LOGO_FONT",
+                       "CONFIG_RODAKOS_UI_ICON_FONT", "CONFIG_RODAKOS_UI_LARGE_ICON_FONT"):
             with self.subTest(symbol=symbol):
                 self.assert_rejected(f"component 'rodakos_ui' is built but '{symbol}' is not in the resolved sdkconfig",
                                      product=self.env_json, components=env_components,
@@ -1092,8 +1218,35 @@ class PostProjectGateTests(unittest.TestCase):
                            config=resolved_config(env_components, adc=False, CONFIG_RODAKOS_UI_CJK_FONT="",
                                                   CONFIG_RODAKOS_UI_LUNAR_FONT="",
                                                   CONFIG_RODAKOS_UI_BOOT_LOGO_FONT="",
+                                                  CONFIG_RODAKOS_UI_ICON_FONT="",
+                                                  CONFIG_RODAKOS_UI_LARGE_ICON_FONT="",
                                                   CONFIG_RODAKOS_IOT_DRIVER_SSD1306="",
-                                                  CONFIG_RODAKOS_IOT_DRIVER_RELAY=""))
+                                                  CONFIG_RODAKOS_IOT_DRIVER_RELAY="",
+                                                  CONFIG_RODAKOS_IOT_ACTUATOR_HUB=""))
+
+    def test_media_and_storage_leaves_are_owned_by_their_modules(self):
+        full = components_for(BIGSMART_FULL)
+        iot = components_for(("iot_kit",))
+        owned = (
+            ("rodakos_storage", "CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY"),
+            ("rodakos_storage", "CONFIG_RODAKOS_STORAGE_WEB_FILES"),
+            ("rodakos_audio", "CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER"),
+            ("rodakos_audio", "CONFIG_RODAKOS_AUDIO_RECORDER"),
+            ("rodakos_camera", "CONFIG_RODAKOS_CAMERA_SETUP_QR"),
+            ("rodakos_camera", "CONFIG_RODAKOS_CAMERA_CALIBRATION"),
+            ("rodakos_voice", "CONFIG_RODAKOS_VOICE_LOCAL_WAKE"),
+            ("rodakos_voice", "CONFIG_RODAKOS_VOICE_DIAGNOSTICS"),
+        )
+        for owner, symbol in owned:
+            with self.subTest(owner=owner, symbol=symbol):
+                self.assert_rejected(f"component '{owner}' is built but '{symbol}' is not in the resolved sdkconfig",
+                                     board="rymcu_bigsmart", components=full,
+                                     config=resolved_config(full, adc=True, **{symbol: None}))
+                self.assert_rejected(f"'{symbol}' is resolved but its component '{owner}' is not in BUILD_COMPONENTS",
+                                     board="rymcu_esp32s3_devkitc_1", components=iot,
+                                     config=resolved_config(iot, adc=False, **{symbol: ""}))
+                self.assert_passes(board="rymcu_bigsmart", components=full,
+                                   config=resolved_config(full, adc=True, **{symbol: ""}))
 
     def test_cloud_channel_leaves_are_owned_and_required_by_cloud(self):
         channels = ("CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING", "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING")
@@ -1284,7 +1437,7 @@ class MutationControls(unittest.TestCase):
             code, output = harness.run(board="rymcu_bigsmart", features=("ui", "apps"), components=mid,
                                        config=resolved_config(mid, adc=True))
             self.assertNotEqual(code, 0, output)
-            self.assertIn("Resolved 'CONFIG_RODAKOS_APP_CALENDAR' has no Stage B Kconfig owner rule", flat(output))
+            self.assertIn("Resolved 'CONFIG_RODAKOS_APP_ASSISTANT' has no Stage B Kconfig owner rule", flat(output))
         # Without the required-symbol list, an apps build missing a leaf would read as disabled.
         with tempfile.TemporaryDirectory(prefix="rodak-pp-app-required-") as work:
             harness = self.mutated_harness(work, rule, '    "CONFIG_RODAKOS_APP_:rodakos_apps:"\n')
@@ -1370,7 +1523,7 @@ class MutationControls(unittest.TestCase):
     def test_single_feature_forbidden_rule_misses_shared_modules(self):
         # Without the shared-consumer rules a ui-only graph may carry rodakos_audio.
         with tempfile.TemporaryDirectory(prefix="rodak-pp-shared-") as work:
-            harness = self.mutated_harness(work, '    "audio|voice|camera:rodakos_audio"\n', "")
+            harness = self.mutated_harness(work, '    "audio|voice:rodakos_audio"\n', "")
             components = components_for(("jpeg_alloc", "ui"), add=("rodakos_audio",))
             code, output = harness.run(board="rymcu_bigsmart", features=("jpeg_alloc", "ui"), components=components,
                                        config=resolved_config(components, adc=True))

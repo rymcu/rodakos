@@ -37,6 +37,7 @@ extern "C" void app_main(void) {
 #include "phone_os/internal_work_slot.h"
 #include "phone_os/setup_qr_scan_service.h"
 #include "phone_os/ota_sd_recovery.h"
+#include "phone_os/ota_direct_ab.h"
 #include "phone_os/ota_update_service.h"
 #include "phone_os/unified_mqtt_service.h"
 #include "phone_os/camera_service.h"
@@ -80,6 +81,89 @@ extern "C" void app_main(void) {
 #define RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING 1
 #else
 #define RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING 0
+#endif
+#if defined(ESP_PLATFORM)
+#if defined(CONFIG_RODAKOS_APP_MESSAGES) && CONFIG_RODAKOS_APP_MESSAGES
+#define RODAKOS_BIGSMART_HAS_MESSAGES 1
+#else
+#define RODAKOS_BIGSMART_HAS_MESSAGES 0
+#endif
+#if defined(CONFIG_RODAKOS_APP_WOL) && CONFIG_RODAKOS_APP_WOL
+#define RODAKOS_BIGSMART_HAS_WOL 1
+#else
+#define RODAKOS_BIGSMART_HAS_WOL 0
+#endif
+#if defined(CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER) && CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER
+#define RODAKOS_BIGSMART_HAS_AUDIO_MUSIC_PLAYER 1
+#else
+#define RODAKOS_BIGSMART_HAS_AUDIO_MUSIC_PLAYER 0
+#endif
+#if defined(CONFIG_RODAKOS_AUDIO_RECORDER) && CONFIG_RODAKOS_AUDIO_RECORDER
+#define RODAKOS_BIGSMART_HAS_AUDIO_RECORDER 1
+#else
+#define RODAKOS_BIGSMART_HAS_AUDIO_RECORDER 0
+#endif
+#if defined(CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY) && CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY
+#define RODAKOS_BIGSMART_HAS_STORAGE_OTA_SD_RECOVERY 1
+#else
+#define RODAKOS_BIGSMART_HAS_STORAGE_OTA_SD_RECOVERY 0
+#endif
+#if defined(CONFIG_RODAKOS_STORAGE_WEB_FILES) && CONFIG_RODAKOS_STORAGE_WEB_FILES
+#define RODAKOS_BIGSMART_HAS_STORAGE_WEB_FILES 1
+#else
+#define RODAKOS_BIGSMART_HAS_STORAGE_WEB_FILES 0
+#endif
+#if defined(CONFIG_RODAKOS_CAMERA_SETUP_QR) && CONFIG_RODAKOS_CAMERA_SETUP_QR
+#define RODAKOS_BIGSMART_HAS_CAMERA_SETUP_QR 1
+#else
+#define RODAKOS_BIGSMART_HAS_CAMERA_SETUP_QR 0
+#endif
+#if defined(CONFIG_RODAKOS_VOICE_LOCAL_WAKE) && CONFIG_RODAKOS_VOICE_LOCAL_WAKE
+#define RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE 1
+#else
+#define RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE 0
+#endif
+#else
+#if !defined(CONFIG_RODAKOS_APP_MESSAGES) || CONFIG_RODAKOS_APP_MESSAGES
+#define RODAKOS_BIGSMART_HAS_MESSAGES 1
+#else
+#define RODAKOS_BIGSMART_HAS_MESSAGES 0
+#endif
+#if !defined(CONFIG_RODAKOS_APP_WOL) || CONFIG_RODAKOS_APP_WOL
+#define RODAKOS_BIGSMART_HAS_WOL 1
+#else
+#define RODAKOS_BIGSMART_HAS_WOL 0
+#endif
+#if !defined(CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER) || CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER
+#define RODAKOS_BIGSMART_HAS_AUDIO_MUSIC_PLAYER 1
+#else
+#define RODAKOS_BIGSMART_HAS_AUDIO_MUSIC_PLAYER 0
+#endif
+#if !defined(CONFIG_RODAKOS_AUDIO_RECORDER) || CONFIG_RODAKOS_AUDIO_RECORDER
+#define RODAKOS_BIGSMART_HAS_AUDIO_RECORDER 1
+#else
+#define RODAKOS_BIGSMART_HAS_AUDIO_RECORDER 0
+#endif
+#if !defined(CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY) || CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY
+#define RODAKOS_BIGSMART_HAS_STORAGE_OTA_SD_RECOVERY 1
+#else
+#define RODAKOS_BIGSMART_HAS_STORAGE_OTA_SD_RECOVERY 0
+#endif
+#if !defined(CONFIG_RODAKOS_STORAGE_WEB_FILES) || CONFIG_RODAKOS_STORAGE_WEB_FILES
+#define RODAKOS_BIGSMART_HAS_STORAGE_WEB_FILES 1
+#else
+#define RODAKOS_BIGSMART_HAS_STORAGE_WEB_FILES 0
+#endif
+#if !defined(CONFIG_RODAKOS_CAMERA_SETUP_QR) || CONFIG_RODAKOS_CAMERA_SETUP_QR
+#define RODAKOS_BIGSMART_HAS_CAMERA_SETUP_QR 1
+#else
+#define RODAKOS_BIGSMART_HAS_CAMERA_SETUP_QR 0
+#endif
+#if !defined(CONFIG_RODAKOS_VOICE_LOCAL_WAKE) || CONFIG_RODAKOS_VOICE_LOCAL_WAKE
+#define RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE 1
+#else
+#define RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE 0
+#endif
 #endif
 
 #include <driver/gpio.h>
@@ -194,16 +278,25 @@ struct BigSmartBootState {
     rodakos::ButtonBindingService* button_binding_service = nullptr;
     rodakos::OtaUpdateService* ota_update_service = nullptr;
     rodakos::UnifiedMqttService* unified_mqtt_service = nullptr;
+#if RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE
     rodakos::VoiceWakeService* voice_wake_service = nullptr;
+#endif
 #if RODAKOS_BIGSMART_HAS_LAN_ONBOARDING
     rodakos::LanOnboardingService* lan_onboarding_service = nullptr;
 #endif
 #if RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING
     rodakos::SerialProvisioningService* serial_provisioning_service = nullptr;
 #endif
+#if RODAKOS_BIGSMART_HAS_CAMERA_SETUP_QR
     rodakos::SetupQrScanService* setup_qr_scan_service = nullptr;
+#else
+    rodakos::DisabledInternalWorkService disabled_setup_qr_scan_service;
+    rodakos::DisabledInternalWorkService* setup_qr_scan_service = &disabled_setup_qr_scan_service;
+#endif
     rodakos::DisplayService* display_service = nullptr;
+#if RODAKOS_BIGSMART_HAS_MESSAGES
     rodakos::InboxService* inbox_service = nullptr;
+#endif
     PhoneSystem* system = nullptr;
 };
 
@@ -448,20 +541,35 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
 
     static rodakos::AudioOutputService audio_output_service;
     static rodakos::AudioService audio_service(audio_output_service);
+#if RODAKOS_BIGSMART_HAS_AUDIO_MUSIC_PLAYER
     static rodakos::MusicPlayerService music_player_service(audio_service, file_service);
+#endif
     static rodakos::LightService light_service;
     light_service.Init();
     RODAK_EXT_BSS static rodakos::Qmi8658MotionSensor qmi8658_motion_sensor;
     static rodakos::MotionService motion_service(&qmi8658_motion_sensor);
     static rodakos::ButtonBindingService button_binding_service;
+#if RODAKOS_BIGSMART_HAS_AUDIO_MUSIC_PLAYER
     static rodakos::AudioFocusService audio_focus_service(
         music_player_service, audio_output_service);
+#else
+    static rodakos::AudioFocusService audio_focus_service(
+        audio_output_service, nullptr);
+#endif
     static rodakos::AudioCodecInput audio_input;
+#if RODAKOS_BIGSMART_HAS_AUDIO_RECORDER
     RODAK_EXT_BSS static rodakos::RecordingService recording_service(
         audio_input, file_service, &audio_focus_service);
+#endif
+#if RODAKOS_BIGSMART_HAS_STORAGE_OTA_SD_RECOVERY
     static rodakos::SdRecoveryOtaStagingBackend sd_recovery_ota_backend(file_service);
     static rodakos::OtaUpdateService ota_update_service(
         device_cloud_config_service, sd_recovery_ota_backend);
+#else
+    static rodakos::DirectAbOtaStagingBackend direct_ab_ota_backend;
+    static rodakos::OtaUpdateService ota_update_service(
+        device_cloud_config_service, direct_ab_ota_backend);
+#endif
     static rodakos::BatteryMonitor battery_monitor;
     RODAK_EXT_BSS static rodakos::UnifiedMqttService unified_mqtt_service(
         device_cloud_config_service, ota_update_service, &audio_output_service,
@@ -475,11 +583,14 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
         voice_assistant_transport,
         voice_audio_frontend,
         audio_output_service);
+#if RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE
     RODAK_EXT_BSS static rodakos::VoiceWakeService voice_wake_service(
         voice_assistant_service, voice_audio_frontend);
+#endif
     static rodakos::VoiceStatusLightService voice_status_light_service(
         light_service, [] { return voice_assistant_service.GetStatusLightSnapshot(); });
     voice_status_light_service.Start();
+#if RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE
     unified_mqtt_service.SetVoiceWakeService(&voice_wake_service);
     voice_wake_service.SetMediaPlaybackProbe([] {
         const auto status = audio_service.GetState().status;
@@ -488,6 +599,7 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
                audio_output_service.IsOpenForOwner("audio-playback");
     });
     audio_service.SetBeforeOutputOpen([] { voice_wake_service.ReleaseInputForMedia(); });
+#endif
     // 交互收尾后（已释放服务锁）只登记整条记录并启动一次性定时器，真正排队放到 esp_timer
     // 任务里，唤醒通知任务暂时占用时重试。每次排队只带一个票号：被唤醒任务丢弃或已被新记录
     // 替换的调用什么都不运行。记录自带本地准入时刻（30 s 后在占用会话前丢弃）与准入时的设备
@@ -506,8 +618,13 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     announce_admission.SetHooks({
         .now_us = [] { return esp_timer_get_time(); },
         .music_playing = [] {
+#if RODAKOS_BIGSMART_HAS_AUDIO_MUSIC_PLAYER
             return music_player_service.GetState().audio.status ==
                    rodakos::AudioPlaybackStatus::kPlaying;
+#else
+            return audio_service.GetState().status ==
+                   rodakos::AudioPlaybackStatus::kPlaying;
+#endif
         },
         .binding_epoch = [&device_cloud_config_service] {
             return device_cloud_config_service.BindingEpoch();
@@ -548,13 +665,22 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
         wifi, device_cloud_config_service,
         []() { unified_mqtt_service.RequestCredentialRefresh(); },
         [](const std::string& command) {
+#if RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE
             return rodakos::HandleVoiceSerialDiagnosticCommand(
                 {voice_audio_frontend, audio_output_service, voice_assistant_service,
                  voice_wake_service},
                 command);
+#else
+            return rodakos::HandleVoiceSerialDiagnosticCommand(
+                {voice_audio_frontend, audio_output_service, voice_assistant_service,
+                 static_cast<rodakos::VoiceWakeService*>(nullptr)},
+                command);
+#endif
         });
 #endif
+#if RODAKOS_BIGSMART_HAS_WOL
     static rodakos::WakeOnLanService wake_on_lan_service(wifi);
+#endif
     // Runs with the serial channel off too: setup QR shares the marker, and a marker left by an
     // earlier firmware must still be recovered.
     if (!rodakos::SerialProvisioningService::RecoverPendingTransaction(
@@ -564,19 +690,37 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     ESP_LOGI(TAG, "Audio services ready - focus, assistant, and playback open codec on demand");
     ESP_LOGI(TAG, "Recording service ready - audio ADC opens on demand");
 
+#if RODAKOS_BIGSMART_HAS_STORAGE_WEB_FILES
     RODAK_EXT_BSS static rodakos::WebFileSystemService web_files_service(file_service);
     ESP_LOGI(TAG, "Web file system ready - start from Settings when needed");
+#endif
 
     static rodakos::JpegEncodeGate jpeg_encode_gate;
     RODAK_EXT_BSS static rodakos::CameraService camera_service(file_service, &jpeg_encode_gate);
     ESP_LOGI(TAG, "Camera service ready - camera opens on demand");
     static rodakos::WebRtcCameraService web_rtc_camera_service(&camera_service);
+#if RODAKOS_BIGSMART_HAS_CAMERA_SETUP_QR
+    struct SetupQrAudioFocusBridge final : rodakos::SetupQrAudioFocus {
+        explicit SetupQrAudioFocusBridge(rodakos::AudioFocusService& focus) : focus_(focus) {}
+        bool AcquireExclusiveFocus(uint32_t& token) override {
+            rodakos::AudioFocusRequest request;
+            request.owner = "setup_qr";
+            request.gain = rodakos::AudioFocusGain::kExclusive;
+            request.resume_on_release = false;
+            request.release_playback_hardware = true;
+            return focus_.RequestFocus(request, token);
+        }
+        void ReleaseFocus(uint32_t token) override { focus_.ReleaseFocus(token); }
+        rodakos::AudioFocusService& focus_;
+    };
+    static SetupQrAudioFocusBridge setup_qr_audio_focus(audio_focus_service);
     RODAK_EXT_BSS static rodakos::SetupQrScanService setup_qr_scan_service(
-        &camera_service, &audio_focus_service, wifi, device_cloud_config_service);
+        &camera_service, &setup_qr_audio_focus, wifi, device_cloud_config_service);
     // A new bootstrap URL cleared the cached credentials; restart cloud like USB provisioning.
     setup_qr_scan_service.SetServerChangedCallback([]() {
         unified_mqtt_service.RequestCredentialRefresh();
     });
+#endif
     // Bind before diagnostics, PhoneServices, the UI, serial and MQTT can reach these services:
     // an unbound OTA hand-over fails rather than run flash, NVS or TLS on a PSRAM stack. The
     // main loop below pumps the work; a hand-over posted earlier waits until it starts.
@@ -584,7 +728,9 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
 #if RODAKOS_BIGSMART_HAS_LAN_ONBOARDING
     lan_onboarding_service.SetInternalWorkTask(xTaskGetCurrentTaskHandle());
 #endif
+#if RODAKOS_BIGSMART_HAS_CAMERA_SETUP_QR
     setup_qr_scan_service.SetInternalWorkTask(xTaskGetCurrentTaskHandle());
+#endif
     unified_mqtt_service.SetWebRtcCameraService(&web_rtc_camera_service);
     // While Camera streams, the largest internal block is about 1.6 KB, too small for the
     // voice WebSocket task. Voice takes priority, so a new session stops the remote stream.
@@ -616,6 +762,7 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
         return rodakos::AppearanceBusyGate(ota_update_service, voice_assistant_service,
                                            web_rtc_display_service, web_rtc_camera_service);
     });
+#if RODAKOS_BIGSMART_HAS_MESSAGES
     // 消息中心同步只要很小的 TLS 连接，但同样让出内部 SRAM 和 DMA 给语音、视频流和 OTA。
     RODAK_EXT_BSS static rodakos::InboxService inbox_service(device_cloud_config_service);
     inbox_service.SetBusyGate([&appearance_service]() {
@@ -637,6 +784,7 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
         })) {
         ESP_LOGE(TAG, "Inbox MQTT connect hook was not registered");
     }
+#endif
     ESP_LOGI(TAG, "WebRTC display service ready - starts on MQTT display.stream.start");
 
 #ifdef RODAKOS_RELEASE_TESTS
@@ -672,16 +820,22 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     services.SetFileService(file_service);
     services.SetAudio(&audio_service);
     services.SetAudioOutput(&audio_output_service);
+#if RODAKOS_BIGSMART_HAS_AUDIO_MUSIC_PLAYER
     services.SetMusicPlayer(&music_player_service);
+#endif
+#if RODAKOS_BIGSMART_HAS_AUDIO_RECORDER
     services.SetRecording(&recording_service);
+#endif
     services.SetLights(&light_service);
     services.SetMotion(&motion_service);
     services.SetButtons(&button_binding_service);
     services.SetAudioFocus(&audio_focus_service);
     static rodakos::CloudBindingCoordinator cloud_binding_coordinator;
     cloud_binding_coordinator.SetHooks({
+#if RODAKOS_BIGSMART_HAS_MESSAGES
         .on_inbox_unbound = []() { inbox_service.OnBindingChanged(false); },
         .on_inbox_bound = []() { inbox_service.OnBindingChanged(true); },
+#endif
         .on_appearance_forget = [&appearance_service]() { appearance_service.ForgetPublisher(); },
         .on_stop_camera_stream = []() { unified_mqtt_service.StopWebRtcCameraStream(); },
         .on_stop_display_stream = []() { unified_mqtt_service.StopWebRtcDisplayStream(); },
@@ -700,14 +854,24 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
 #endif
     services.SetVoiceAssistant(&voice_assistant_service);
     services.SetVoiceTurnProgress(&voice_assistant_service);
+#if RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE
     services.SetVoiceWake(&voice_wake_service);
+#endif
     services.SetVoiceStatusLight(&voice_status_light_service);
+#if RODAKOS_BIGSMART_HAS_WOL
     services.SetWakeOnLan(&wake_on_lan_service);
+#endif
+#if RODAKOS_BIGSMART_HAS_STORAGE_WEB_FILES
     services.SetWebFiles(&web_files_service);
+#endif
     services.SetCamera(&camera_service);
+#if RODAKOS_BIGSMART_HAS_CAMERA_SETUP_QR
     services.SetSetupQrScan(&setup_qr_scan_service);
+#endif
+#if RODAKOS_BIGSMART_HAS_MESSAGES
     services.SetInbox(&inbox_service);
     services.SetInboxSummary(&inbox_service);
+#endif
     // Lock-free: the Shell and Messages read it on LVGL timers, and the WebRTC display Start
     // holds its own mutex while it waits for the LVGL lock.
     services.SetScreenShareProbe([]() { return display_service.IsCapturePublishing(); });
@@ -719,16 +883,22 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     state.button_binding_service = &button_binding_service;
     state.ota_update_service = &ota_update_service;
     state.unified_mqtt_service = &unified_mqtt_service;
+#if RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE
     state.voice_wake_service = &voice_wake_service;
+#endif
 #if RODAKOS_BIGSMART_HAS_LAN_ONBOARDING
     state.lan_onboarding_service = &lan_onboarding_service;
 #endif
 #if RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING
     state.serial_provisioning_service = &serial_provisioning_service;
 #endif
+#if RODAKOS_BIGSMART_HAS_CAMERA_SETUP_QR
     state.setup_qr_scan_service = &setup_qr_scan_service;
+#endif
     state.display_service = &display_service;
+#if RODAKOS_BIGSMART_HAS_MESSAGES
     state.inbox_service = &inbox_service;
+#endif
     state.system = &system;
 
     ctx.wifi_adapter = wifi;
@@ -790,10 +960,14 @@ bool StartBigSmart(rodak::ProductContext& ctx) {
 
 bool PostTransportBigSmart(rodak::ProductContext& ctx) {
     auto& state = *static_cast<BigSmartBootState*>(ctx.user_state);
+    static_cast<void>(state);
+#if RODAKOS_BIGSMART_HAS_MESSAGES
     if (!state.inbox_service->Start()) {
         ESP_LOGW(TAG, "Inbox service failed to start");
     }
+#endif
 
+#if RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE
     WiFiConfig boot_wifi_config;
     std::string boot_ssid;
     std::string boot_password;
@@ -811,6 +985,7 @@ bool PostTransportBigSmart(rodak::ProductContext& ctx) {
                  voice_wake_state.enabled ? "enabled" : "disabled",
                  voice_wake_state.message.c_str());
     }
+#endif
     return true;
 }
 

@@ -21,6 +21,7 @@
     "temp_humidity_sensor": true,
     "board_buttons": true,
     "compact_display": true,
-    "battery": false
+    "battery": false,
+    "relay_actuator": false
   }
 }

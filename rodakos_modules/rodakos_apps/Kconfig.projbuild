@@ -1,10 +1,25 @@
 menu "RodakOS Built-in Apps"
 
+config RODAKOS_APP_ASSISTANT
+    bool "Assistant app"
+    default y
+    help
+        Compiles and registers the Assistant app when the voice and audio Stage A features are
+        enabled.
+
 config RODAKOS_APP_CALENDAR
     bool "Calendar app"
     default y
     help
-        Compiles and registers the Calendar app. Home and Settings are always built.
+        Compiles and registers the Calendar app and its lunar calendar helper. Home and Settings
+        are always built.
+
+config RODAKOS_APP_CAMERA
+    bool "Camera app"
+    default y
+    help
+        Compiles and registers the Camera app when the camera, storage, and jpeg_alloc Stage A
+        features are enabled.
 
 config RODAKOS_APP_CLOCK
     bool "Clock app"
@@ -12,12 +27,46 @@ config RODAKOS_APP_CLOCK
     help
         Compiles and registers the Clock app.
 
+config RODAKOS_APP_FILES
+    bool "Files app"
+    default y
+    help
+        Compiles and registers the File Manager app when the storage and jpeg_alloc Stage A
+        features are enabled.
+
+config RODAKOS_APP_GYRO
+    bool "Gyro app"
+    default y
+    help
+        Compiles and registers the Gyro app when the motion Stage A feature is enabled.
+
 config RODAKOS_APP_MESSAGES
     bool "Messages app"
     default y
     help
-        Compiles and registers the Messages app and the Home inbox entry that opens it. The
-        cloud Inbox service stays built for other consumers.
+        Compiles and registers the Messages app, the Home inbox entry that opens it, and the
+        cloud Inbox service.
+
+config RODAKOS_APP_MUSIC
+    bool "Music app"
+    default y
+    help
+        Compiles and registers the Music app when the audio and storage Stage A features and
+        RODAKOS_AUDIO_MUSIC_PLAYER are enabled.
+
+config RODAKOS_APP_PHOTOS
+    bool "Photos app"
+    default y
+    help
+        Compiles and registers the Photos app when the storage and jpeg_alloc Stage A features
+        are enabled.
+
+config RODAKOS_APP_RECORDER
+    bool "Recorder app"
+    default y
+    help
+        Compiles and registers the Recorder app when the audio and storage Stage A features and
+        RODAKOS_AUDIO_RECORDER are enabled.
 
 config RODAKOS_APP_SMART
     bool "Smart app"
@@ -33,11 +82,18 @@ config RODAKOS_APP_SYSTEM_INFO
         Compiles and registers the System Info app. Without it the Settings about row shows
         the firmware version only and opens nothing.
 
+config RODAKOS_APP_THEMES
+    bool "Themes app"
+    default y
+    help
+        Compiles and registers the Themes app and its Settings entry when the appearance Stage A
+        feature is enabled.
+
 config RODAKOS_APP_WOL
     bool "Wake-on-LAN app"
     default y
     help
-        Compiles and registers the Wake-on-LAN app with its device list codec and store. The
-        cloud Wake-on-LAN service stays built for other consumers.
+        Compiles and registers the Wake-on-LAN app with its device list codec, store, and cloud
+        Wake-on-LAN service.
 
 endmenu

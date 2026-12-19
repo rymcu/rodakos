@@ -1,0 +1,18 @@
+menu "RodakOS Storage"
+
+config RODAKOS_STORAGE_OTA_SD_RECOVERY
+    bool "Compile SD-card Recovery OTA staging backend"
+    default y
+    help
+        Compiles SdRecoveryOtaStagingBackend into rodakos_storage for 16 MiB
+        Recovery-layout targets. Disable on Direct A/B products that only use
+        FileService for local SD card reads and writes.
+
+config RODAKOS_STORAGE_WEB_FILES
+    bool "Compile LAN HTTP Web file manager server"
+    default y
+    help
+        Compiles WebFileSystemService, WebAccessGuard, and the embedded HTML
+        management page into rodakos_storage.
+
+endmenu

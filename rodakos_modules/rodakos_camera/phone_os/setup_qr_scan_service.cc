@@ -1,6 +1,5 @@
 #include "phone_os/setup_qr_scan_service.h"
 
-#include "phone_os/audio_focus_service.h"
 #include "phone_os/camera_service.h"
 #include "phone_os/device_cloud_config.h"
 #include "phone_os/serial_provisioning_protocol.h"
@@ -45,7 +44,7 @@ void WipePayload(SetupQrPayload& payload) {
 
 }  // namespace
 
-SetupQrScanService::SetupQrScanService(CameraService* camera, AudioFocusService* audio_focus,
+SetupQrScanService::SetupQrScanService(CameraService* camera, SetupQrAudioFocus* audio_focus,
                                        WiFiAdapter* wifi, DeviceCloudConfigService& cloud)
     : camera_(camera), audio_focus_(audio_focus), wifi_(wifi), cloud_(cloud) {}
 
@@ -207,12 +206,7 @@ void SetupQrScanService::RunScan() {
     }
     // Same order as the Camera app: release the codec first to give the DVP driver DMA room.
     if (audio_focus_ != nullptr) {
-        AudioFocusRequest request;
-        request.owner = "setup_qr";
-        request.gain = AudioFocusGain::kExclusive;
-        request.resume_on_release = false;
-        request.release_playback_hardware = true;
-        if (!audio_focus_->RequestFocus(request, audio_focus_token_)) {
+        if (!audio_focus_->AcquireExclusiveFocus(audio_focus_token_)) {
             audio_focus_token_ = 0;
             ESP_LOGW(TAG, "Exclusive audio focus unavailable; starting camera anyway");
         }

@@ -187,6 +187,8 @@ rodak_add_iot_stage_b_test(
     CONFIG_RODAKOS_IOT_DRIVER_SHT3X=1
     CONFIG_RODAKOS_IOT_DRIVER_RELAY=1
     CONFIG_RODAKOS_IOT_DRIVER_SSD1306=1
+    CONFIG_RODAKOS_IOT_ACTUATOR_HUB=1
+    CONFIG_RODAKOS_IOT_STATUS_LED=1
 )
 
 rodak_add_iot_stage_b_test(
@@ -295,7 +297,11 @@ foreach(_pair IN LISTS CONFIGS)
     if(_len GREATER 1)
         list(GET _kv 1 _value)
     endif()
-    set(CONFIG_RODAKOS_IOT_DRIVER_${_name} "${_value}")
+    if(_name STREQUAL "ACTUATOR_HUB" OR _name STREQUAL "STATUS_LED")
+        set(CONFIG_RODAKOS_IOT_${_name} "${_value}")
+    else()
+        set(CONFIG_RODAKOS_IOT_DRIVER_${_name} "${_value}")
+    endif()
 endforeach()
 set(CMAKE_BUILD_EARLY_EXPANSION ${EARLY})
 set(_got_registered FALSE)
@@ -333,25 +339,29 @@ endfunction()
 set(_rodak_iot_full "canvas,i2c_oled,relay,codec,sensor,hub,led,actuator")
 # Early expansion: no CONFIG at all, and CONFIG left over that says off, both register everything.
 rodak_add_iot_registration_test(early_no_config 1 "" "${_rodak_iot_full}")
-rodak_add_iot_registration_test(early_ignores_off 1 "AHT20=,SHT3X=,RELAY=,SSD1306=" "${_rodak_iot_full}")
-rodak_add_iot_registration_test(all_on 0 "AHT20=y,SHT3X=y,RELAY=y,SSD1306=y" "${_rodak_iot_full}")
-rodak_add_iot_registration_test(env 0 "AHT20=y,SHT3X=y,RELAY=,SSD1306="
-    "codec,sensor,hub,led,actuator")
-rodak_add_iot_registration_test(oled_node 0 "AHT20=y,SHT3X=y,RELAY=,SSD1306=y"
-    "canvas,i2c_oled,codec,sensor,hub,led,actuator")
-rodak_add_iot_registration_test(aht20_only 0 "AHT20=y,SHT3X=,RELAY=y,SSD1306=y" "${_rodak_iot_full}")
-rodak_add_iot_registration_test(sht3x_only 0 "AHT20=,SHT3X=y,RELAY=y,SSD1306=y" "${_rodak_iot_full}")
-rodak_add_iot_registration_test(sensors_off 0 "AHT20=,SHT3X=,RELAY=y,SSD1306=y"
-    "canvas,i2c_oled,relay,hub,led,actuator")
-rodak_add_iot_registration_test(all_off 0 "AHT20=,SHT3X=,RELAY=,SSD1306=" "hub,led,actuator")
+rodak_add_iot_registration_test(early_ignores_off 1 "AHT20=,SHT3X=,RELAY=,SSD1306=,ACTUATOR_HUB=,STATUS_LED=" "${_rodak_iot_full}")
+rodak_add_iot_registration_test(all_on 0 "AHT20=y,SHT3X=y,RELAY=y,SSD1306=y,ACTUATOR_HUB=y,STATUS_LED=y" "${_rodak_iot_full}")
+rodak_add_iot_registration_test(env 0 "AHT20=y,SHT3X=y,RELAY=,SSD1306=,ACTUATOR_HUB=,STATUS_LED=y"
+    "codec,sensor,hub,led")
+rodak_add_iot_registration_test(oled_node 0 "AHT20=y,SHT3X=y,RELAY=,SSD1306=y,ACTUATOR_HUB=,STATUS_LED=y"
+    "canvas,i2c_oled,codec,sensor,hub,led")
+rodak_add_iot_registration_test(aht20_only 0 "AHT20=y,SHT3X=,RELAY=y,SSD1306=y,ACTUATOR_HUB=y,STATUS_LED=y" "${_rodak_iot_full}")
+rodak_add_iot_registration_test(sht3x_only 0 "AHT20=,SHT3X=y,RELAY=y,SSD1306=y,ACTUATOR_HUB=y,STATUS_LED=y" "${_rodak_iot_full}")
+rodak_add_iot_registration_test(sensors_off 0 "AHT20=,SHT3X=,RELAY=y,SSD1306=y,ACTUATOR_HUB=y,STATUS_LED=y"
+    "canvas,i2c_oled,relay,led,actuator")
+rodak_add_iot_registration_test(all_off 0 "AHT20=,SHT3X=,RELAY=,SSD1306=,ACTUATOR_HUB=,STATUS_LED=" "")
 # A configured pass that lacks a leaf has not resolved this component's Kconfig: never "disabled".
-foreach(_missing AHT20 SHT3X RELAY SSD1306)
+foreach(_missing AHT20 SHT3X RELAY SSD1306 ACTUATOR_HUB STATUS_LED)
     set(_configs "")
-    foreach(_leaf AHT20 SHT3X RELAY SSD1306)
+    foreach(_leaf AHT20 SHT3X RELAY SSD1306 ACTUATOR_HUB STATUS_LED)
         if(NOT _leaf STREQUAL _missing)
             string(APPEND _configs "${_leaf}=y,")
         endif()
     endforeach()
-    rodak_add_iot_registration_test(missing_${_missing} 0 "${_configs}" ""
-        "rodakos_iot_kit: CONFIG_RODAKOS_IOT_DRIVER_${_missing} is missing")
+    if(_missing STREQUAL "ACTUATOR_HUB" OR _missing STREQUAL "STATUS_LED")
+        set(_expect_missing "rodakos_iot_kit: CONFIG_RODAKOS_IOT_${_missing} is missing")
+    else()
+        set(_expect_missing "rodakos_iot_kit: CONFIG_RODAKOS_IOT_DRIVER_${_missing} is missing")
+    endif()
+    rodak_add_iot_registration_test(missing_${_missing} 0 "${_configs}" "" "${_expect_missing}")
 endforeach()

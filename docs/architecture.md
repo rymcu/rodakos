@@ -174,9 +174,11 @@ gates. The host suite checks Home behavior and object lifetime, and it cannot re
 - `PhoneUi` and `PhoneUiLock` centralize LVGL access.
 - `rodakos_theme` defines dark/light/blue/green theme tokens.
 - `rodakos_layout` provides fixed-screen helpers for header/body/footer, grids, and flex rows.
-- `phone_fonts` initializes the RodakOS-owned CJK (`CONFIG_RODAKOS_UI_CJK_FONT`, Stage B trimmable
-  for 4 MiB compact displays) and icon font subset. UI icons are `ICON_*` macros from
-  `rodakos_icons.h`, generated from `rodakos_modules/rodakos_fonts/icons.json` by
+- `phone_fonts` initializes the RodakOS-owned CJK (`CONFIG_RODAKOS_UI_CJK_FONT`), lunar
+  (`CONFIG_RODAKOS_UI_LUNAR_FONT`), boot wordmark (`CONFIG_RODAKOS_UI_BOOT_LOGO_FONT`), and 20 px /
+  30 px icon (`CONFIG_RODAKOS_UI_ICON_FONT`, `CONFIG_RODAKOS_UI_LARGE_ICON_FONT`) font subsets, each
+  Stage B trimmable with Montserrat text fallbacks for 4 MiB compact displays. UI icons are `ICON_*`
+  macros from `rodakos_icons.h`, generated from `rodakos_modules/rodakos_fonts/icons.json` by
   `tools/generate_icon_fonts.py`.
 - `BootAnimation` renders the built-in EDIX fallback or compiled appearance units with elapsed LVGL
   ticks. `PhoneUi` retains a shared RGB565 Home wallpaper and follows the global theme colors.
@@ -194,9 +196,13 @@ observe LVGL events without touching GT911 or I2C. `voice_serial_diagnostics.{h,
 ## Built-In Apps
 
 `rodakos_modules/rodakos_apps/apps/built_in_apps.cc` registers up to 16 built-in apps on BigSmart.
-Stage A feature macros in `rodakos_modules/rodakos_apps/apps/app_features.h` trim optional apps and
-Settings/System Info rows when their owning modules are absent. A minimal `ui` + `apps` build keeps
-the 8 base apps: Calendar, Clock, Home, Messages, Settings, Smart, System, and Wake.
+Stage A feature macros and 14 Stage B `CONFIG_RODAKOS_APP_*` switches in
+`rodakos_modules/rodakos_apps/apps/app_features.h` independently trim optional apps and
+Settings/System Info rows while keeping `Home` and `Settings` mandatory. With default app leaves
+(`=y`), a minimal `ui` + `apps` build keeps the 8 base apps: Calendar, Clock, Home, Messages,
+Settings, Smart, System, and Wake. Disabling `CONFIG_RODAKOS_APP_MESSAGES`, `CONFIG_RODAKOS_APP_WOL`,
+or `CONFIG_RODAKOS_APP_CALENDAR` also trims `inbox_*`, `wake_on_lan_*`, or `lunar_calendar.cc` from
+their owning components.
 
 - Home: phone desktop, status area, paged app grid, folders and page indicators.
 - Settings: WiFi, brightness, USB disk mode, web/cloud file tools, time sync, factory reset, and
@@ -260,18 +266,24 @@ the 8 base apps: Calendar, Clock, Home, Messages, Settings, Smart, System, and W
   keeps `8,192 B`. `AppActorLoop` drains `PumpInternalWork()` first on every wakeup. Commands return
   `CmdResult::kDone` or move-only `DeferredReply` backed by `MqttCommandLedger` `in-flight`
   tracking. `CompactDisplaySession` (`main/standard_product_runtime.h`) handles single-open,
-  publish-once, bounded-lock rendering for hybrid products such as `env_display_node`.
+  publish-once, bounded-lock rendering for hybrid products such as `env_display_node`. Declarative
+  `product.json` manifests support 9 opt-in capabilities (`status_led`, `temp_humidity_sensor`,
+  `board_buttons`, `compact_display`, `battery`, `relay_actuator`, `sd_storage`, `audio_output`, and
+  `motion_sensor`).
 - Optional `rodakos_modules/rodakos_iot_kit/` provides hot-plug `SensorHubService`
-  (`AHT20`/`SHT3x`), zero-heap `ActuatorHub` with pre-latched `GpioRelayDriver` (chatter cooldown,
-  timed auto-off pulses, emergency shutoff), `HeadlessStatusLed`, and Stage B Kconfig switches
+  (`AHT20`/`SHT3x`, omitted when both drivers are `n`), zero-heap `ActuatorHub`
+  (`CONFIG_RODAKOS_IOT_ACTUATOR_HUB`) with pre-latched `GpioRelayDriver` (chatter cooldown, timed
+  auto-off pulses, emergency shutoff), `HeadlessStatusLed` (`CONFIG_RODAKOS_IOT_STATUS_LED`),
+  `Ssd1306DisplaySession` (`CONFIG_RODAKOS_IOT_DRIVER_SSD1306`), and Stage B Kconfig switches
   (`CONFIG_RODAKOS_IOT_DRIVER_AHT20`, `CONFIG_RODAKOS_IOT_DRIVER_SHT3X`,
   `CONFIG_RODAKOS_IOT_DRIVER_RELAY`).
 - `rodakos_core` gates `battery_level_model.cc` and the ADC reader behind Stage B
   `CONFIG_RODAKOS_BATTERY_ADC`, while keeping `BatteryMonitor` and `BatteryStateProvider` available.
-- `rodakos_cloud` selects leaf units from `RODAKOS_FEATURES_CSV`: `inbox_*` and `wake_on_lan_*`
-  compile with `apps`, `voice_assistant_transport.cc` compiles with `voice`, and
-  `mqtt_stream_peer_commands.cc` (`RODAKOS_CLOUD_STREAM_PEERS=1`) compiles with `rtc` (or BigSmart
-  full wiring).
+- `rodakos_cloud` selects leaf units from `RODAKOS_FEATURES_CSV` and Stage B switches: `inbox_*`
+  compiles with `apps` + `CONFIG_RODAKOS_APP_MESSAGES`, `wake_on_lan_*` compiles with `apps` +
+  `CONFIG_RODAKOS_APP_WOL`, `voice_assistant_transport.cc` and `realtime_voice_only.cc` compile
+  with `voice`, and `mqtt_stream_peer_commands.cc` (`RODAKOS_CLOUD_STREAM_PEERS=1`) compiles with
+  `rtc` (or BigSmart full wiring).
 - Camera capture and remote screen control share PSRAM tightly on BigSmart (PR #97).
   `rodakos_modules/rodakos_rtc/phone_os/webrtc-peer-config.h` lowers `esp_peer` SCTP send/recv
   cache config from `800 KiB` (`400 KiB` / `400 KiB`) to `224 KiB` (`160 KiB` send and `64 KiB`

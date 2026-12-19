@@ -8,7 +8,9 @@
 #include "phone_os/audio_focus_service.h"
 #include "phone_os/audio_output_service.h"
 #include "phone_os/audio_service.h"
+#if RODAKOS_SYSINFO_MUSIC_PLAYER
 #include "phone_os/music_player_service.h"
+#endif
 #endif
 #include "phone_os/battery_monitor.h"
 #include "phone_os/button_binding_service.h"
@@ -24,6 +26,8 @@
 #include "phone_os/phone_services.h"
 #if RODAKOS_SYSINFO_VOICE
 #include "phone_os/voice_assistant_service.h"
+#endif
+#if RODAKOS_SYSINFO_VOICE_WAKE
 #include "phone_os/voice_wake_service.h"
 #endif
 #if RODAKOS_SYSINFO_WEB_FILES
@@ -100,8 +104,10 @@ constexpr ServiceRowSpec kServiceRows[] = {
 #if RODAKOS_SYSINFO_AUDIO
     {SystemInfoApp::Service::kAudio, ICON_VOLUME, "音频", "ES8311 扬声器"},
 #endif
-#if RODAKOS_SYSINFO_VOICE
+#if RODAKOS_SYSINFO_VOICE_WAKE
     {SystemInfoApp::Service::kWake, ICON_MICROPHONE, "语音唤醒", nullptr},
+#endif
+#if RODAKOS_SYSINFO_VOICE
     {SystemInfoApp::Service::kAssistant, ICON_ASSISTANT, "语音助手", "实时语音"},
 #endif
 #if RODAKOS_SYSINFO_MOTION
@@ -331,7 +337,9 @@ void SystemInfoApp::BindServices(PhoneAppContext& context) {
     audio_focus_service_ = services.audio_focus();
     audio_output_service_ = services.audio_output();
     audio_service_ = services.audio();
+#if RODAKOS_SYSINFO_MUSIC_PLAYER
     music_player_service_ = services.music_player();
+#endif
 #endif
 #if RODAKOS_SYSINFO_CAMERA
     camera_service_ = services.camera();
@@ -341,6 +349,8 @@ void SystemInfoApp::BindServices(PhoneAppContext& context) {
 #endif
 #if RODAKOS_SYSINFO_VOICE
     voice_assistant_service_ = services.voice_assistant();
+#endif
+#if RODAKOS_SYSINFO_VOICE_WAKE
     voice_wake_service_ = services.voice_wake();
 #endif
 #if RODAKOS_SYSINFO_WEB_FILES
@@ -682,7 +692,7 @@ SystemInfoApp::Status SystemInfoApp::ServiceStatus(Service service) {
 #endif
         }
         case Service::kWake: {
-#if RODAKOS_SYSINFO_VOICE
+#if RODAKOS_SYSINFO_VOICE_WAKE
             if (voice_wake_service_ == nullptr) return {"不可用", Tone::kOff};
             const auto state = voice_wake_service_->GetState();
             switch (state.status) {
@@ -897,8 +907,12 @@ void SystemInfoApp::RefreshDetail() {
             SetDetailRow(1, "格式", a);
             std::snprintf(b, sizeof(b), "%d%%", state.volume);
             SetDetailRow(2, "音量", b);
+#if RODAKOS_SYSINFO_MUSIC_PLAYER
             std::snprintf(a, sizeof(a), "%u 首", static_cast<unsigned>(
                 music_player_service_ != nullptr ? music_player_service_->track_count() : 0));
+#else
+            std::snprintf(a, sizeof(a), "—");
+#endif
             SetDetailRow(3, "曲库", a);
             const bool out_open = audio_output_service_ != nullptr && audio_output_service_->IsOpen();
             std::snprintf(a, sizeof(a), "out=%s focus=%s:%s vol=%d", out_open ? "open" : "closed",
@@ -908,7 +922,7 @@ void SystemInfoApp::RefreshDetail() {
             break;
         }
         case Service::kWake: {
-#if RODAKOS_SYSINFO_VOICE
+#if RODAKOS_SYSINFO_VOICE_WAKE
             const auto state = voice_wake_service_ != nullptr ? voice_wake_service_->GetState()
                                                               : rodakos::VoiceWakeState{};
             const auto assistant = voice_assistant_service_ != nullptr ? voice_assistant_service_->GetState()

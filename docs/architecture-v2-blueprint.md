@@ -1,7 +1,7 @@
 # RodakOS Architecture V2 Blueprint: ESP-IDF Native Trimming & System/User Layer Separation
 
-Status: **Implemented (Phase 0–4 and V2.1 Complete). V2.2 trimming (A/B/C) implemented with software and static build evidence only. No hardware pass and no firmware release.**
-Baseline: `1899ed2` -> V2.1 Closure (`efa154b`, ESP-IDF 6.0.2, 4 boards under `components/rodakos_hal_boards/boards/rymcu/`, 2 declarative `products/*`, 2 CI-only probes) -> V2.2 static measurements at `6224873f4687fa2536514d807d7e55090874bc16` (3 declarative `products/*`)
+Status: **Implemented (Phase 0–4 and V2.1 Complete). V2.2 and V2.3 trimming implemented with software, Host, and ESP-IDF 6.0.2 static build + CI Stage A/B audit evidence; default BigSmart V2.3 boot, 3-boot heap variance, and Camera smoke hardware-verified on `COM6`, and `rymcu_esp32s3_devkitc_1` 3-boot, V2.3 trimmed `env_display_node` LVGL DMA boot, and `N8R2` 2 MiB Quad-PSRAM node boot + MQTT hardware-verified on bare `COM8` (unwired peripherals, `ESP32`/`ESP32-C3` DevKits, and firmware release remain open).**
+Baseline: `1899ed2` -> V2.1 Closure (`efa154b`, ESP-IDF 6.0.2, 4 boards under `components/rodakos_hal_boards/boards/rymcu/`, 2 declarative `products/*`, 2 CI-only probes) -> V2.2 static measurements at `6224873f` (3 declarative `products/*`) -> V2.3 cross-SoC UI, full Stage B media/storage/voice/14-app leaves, 9 capabilities, and confined-amend `battery=true`
 
 ## 1. Purpose And Non-Regression Rules
 
@@ -111,16 +111,16 @@ flowchart TD
 | Component | Tier | Location | Owned Scope | Exclusive Heavy Dependencies |
 | --- | --- | --- | --- | --- |
 | `rodakos_core` | Mandatory Core | `components/` | `rodakos_platform.h`, `board_identity`, `settings`, `factory_reset`, `task-retirement`, `internal_work_slot`, stage runner, `board_device_adapter`, `wifi_*`, `time`, `light`, `battery_*` (`CONFIG_RODAKOS_BATTERY_ADC`) | `nvs_flash`, `esp_wifi`, `esp_board_manager`, `led_strip`, `button` |
-| `rodakos_cloud` | Mandatory Core | `components/` | `server_trust*`, `device_cloud_*`, pairing, serial/LAN onboarding, OTA + Direct A/B, `UnifiedMqtt`, `CommandLedger`, shadow/dispatch hooks, stream leases. Feature-gated leaves: `inbox_*`/`wol_*` (`apps`), `voice_assistant_transport` (`voice`), `mqtt_stream_peer_commands` (`rtc`) | `mqtt`, `mdns`, `cjson`, `protocomm`, `rodak_ota_state` |
-| `rodakos_iot_kit` | Optional Module | `rodakos_modules/` | `ThingCapability`, `SensorHubService`, `ActuatorHub`, AHT20/SHT3x/Relay drivers, `HeadlessStatusLed` | `esp_driver_i2c`, `esp_driver_gpio`, `esp_driver_ledc` |
-| `rodakos_storage` | Optional Module | `rodakos_modules/` | `file_*`, SD-staging `OtaStagingBackend`, `WebFileSystemService` | `fatfs`, `sdmmc`, `esp_http_server` |
+| `rodakos_cloud` | Mandatory Core | `components/` | `server_trust*`, `device_cloud_*`, pairing, serial/LAN onboarding (`CONFIG_RODAKOS_CLOUD_*`), OTA + Direct A/B, `UnifiedMqtt`, `CommandLedger`, shadow/dispatch hooks, stream leases. Feature/Stage B leaves: `inbox_*` (`apps` + `APP_MESSAGES`), `wake_on_lan_*` (`apps` + `APP_WOL`), `voice_assistant_transport` + `realtime_voice_only` (`voice`), `mqtt_stream_peer_commands` (`rtc`), zero-ABI voice/appearance JSON & handler guards | `mqtt`, `mdns`, `cjson`, `protocomm`, `rodak_ota_state` |
+| `rodakos_iot_kit` | Optional Module | `rodakos_modules/` | `ThingCapability`, `SensorHubService` (omitted when `DRIVER_AHT20=n` and `DRIVER_SHT3X=n`), `ActuatorHub` (`ACTUATOR_HUB`), AHT20/SHT3x/Relay/SSD1306 drivers (`DRIVER_*`), `HeadlessStatusLed` (`STATUS_LED`) | `esp_driver_i2c`, `esp_driver_gpio`, `esp_driver_ledc` |
+| `rodakos_storage` | Optional Module | `rodakos_modules/` | `file_*`, SD-staging `OtaStagingBackend` (`OTA_SD_RECOVERY`), `WebFileSystemService` (`WEB_FILES`, decoupled from `rodakos_camera` via weak chart-page symbols) | `fatfs`, `sdmmc`, `esp_http_server` |
 | `rodakos_usb_msc` | Optional Module | `rodakos_modules/` | `usb_msc_mode` early-boot gate | `esp_tinyusb` |
-| `rodakos_ui` | Optional Module | `rodakos_modules/` | Always: `phone_ui/*` base widgets, `backlight_adapter`, `lvgl_psram_alloc`. By Stage A: shell/navigation/`input_router` (`apps`), `display_service` (`jpeg_alloc`), `appearance_service` (`appearance`), QMI8658 `motion_service` (`motion`) | `lvgl`, `esp_lvgl_port`, `gt911`, `rodakos_fonts`. `rodak_appearance` only with `appearance` |
-| `rodakos_audio` | Optional Module | `rodakos_modules/` | Codec input/output, `audio_*`, `music_player`, `recording`, volume shadow contributor | `esp_codec_dev`, `esp-libhelix-mp3` |
-| `rodakos_voice` | Optional Module | `rodakos_modules/` | `voice_*`, `realtime_voice_*`, voice-identity shadow contributor, `srmodels.bin` packing, `--defsym=_ctype_` | `esp-sr`, `esp-opus`, `esp-opus-encoder`, `esp_websocket_client` |
-| `rodakos_camera` | Optional Module | `rodakos_modules/` | `camera_*`, `setup_qr_*`, `quirc` (moved from `components/`) | `esp_video`, `esp_sccb_intf`, `usb_host_uvc`, `quirc` |
+| `rodakos_ui` | Optional Module | `rodakos_modules/` | Cross-SoC (`esp32`/`esp32c3`/`esp32s3`). Always: `phone_ui/*` base widgets, `backlight_adapter`, `lvgl_psram_alloc`. Stage B fonts (`CJK_FONT`, `LUNAR_FONT`, `BOOT_LOGO_FONT`, `ICON_FONT`, `LARGE_ICON_FONT`). By Stage A/B: shell/navigation/`input_router` (`apps`), `lunar_calendar` (`APP_CALENDAR`), `display_service` (`jpeg_alloc`), `appearance_service` (`appearance`, PSRAM-capable chip), QMI8658 `motion_service` (`motion`) | `lvgl`, `esp_lvgl_port`, `gt911`, `rodakos_fonts`. `rodak_appearance` only with `appearance` |
+| `rodakos_audio` | Optional Module | `rodakos_modules/` | Codec input/output, `audio_*`, `AudioFocusMediaControl`, `music_player` (`AUDIO_MUSIC_PLAYER`), `recording` (`AUDIO_RECORDER`), volume shadow contributor | `esp_codec_dev`, `esp-libhelix-mp3` |
+| `rodakos_voice` | Optional Module | `rodakos_modules/` | `voice_assistant_service`, `realtime_voice_*`, voice-identity shadow contributor; Stage B `VOICE_LOCAL_WAKE` (`voice_wake_*`, `srmodels.bin`, `--defsym=_ctype_`, `WAKE_AEC/AGC/CHIME`) and `VOICE_DIAGNOSTICS` (6 diagnostic TUs) | `esp-sr`, `esp-opus`, `esp-opus-encoder`, `esp_websocket_client` |
+| `rodakos_camera` | Optional Module | `rodakos_modules/` | `camera_*` (decoupled from `rodakos_audio` & `esp_http_server` via `SetupQrAudioFocus`), `setup_qr_*` (`CAMERA_SETUP_QR`), `camera_calibration_*` (`CAMERA_CALIBRATION`), `quirc` | `esp_video`, `esp_sccb_intf`, `usb_host_uvc`, `quirc` |
 | `rodakos_rtc` | Optional Module | `rodakos_modules/` | `webrtc_*`, `esp_peer` (moved from `components/`). Selects camera peer (`camera`) and screen peer (`ui` + `jpeg_alloc`) from `RODAKOS_FEATURES_CSV` | `esp_peer`, `esp_libsrtp` |
-| `rodakos_apps` | Optional Module | `rodakos_modules/` | Built-in `PhoneApp` set, feature-trimmed through `app_features.h` from `RODAKOS_FEATURES_CSV` | Depends on `rodakos_ui` and enabled feature modules |
+| `rodakos_apps` | Optional Module | `rodakos_modules/` | Built-in `PhoneApp` set (`Home` + `Settings` mandatory; all 14 other apps gated by Stage A features and Stage B `CONFIG_RODAKOS_APP_*` in `app_features.h`) | Depends on `rodakos_ui` and enabled feature modules |
 | `rodakos_jpeg_alloc` | Linker Shim | `rodakos_modules/` | `screen_jpeg_allocation.cc`, `jpeg_encode_gate.h`, `--wrap=jpeg_calloc*` (`WHOLE_ARCHIVE`) | Owns `esp_new_jpeg` pin (shared by `ui`, `camera`, `display`) |
 | `rodakos_release_diag` | Test-Only Module | `rodakos_modules/` | `release_test_wiring`, `lvgl_alloc_failure` (`--wrap=heap_caps_*_default`), `voice_feed_progress.lf` | Included only when `RODAKOS_RELEASE_TESTS=ON` |
 
@@ -274,9 +274,10 @@ Real build and hardware measurements back the following items rather than assump
    - `generate_board_config.ps1` hashes `-Amend` (`board_amend.yaml`) in its board-switch dirty check. `products/env_display_node` (`rymcu_esp32s3_devkitc_1` + SPI ST7789 240x240 compact display, no touch/CJK font) uses native `-a` amendments on 4 MiB no-PSRAM flash. Setting `CONFIG_RODAKOS_UI_CJK_FONT=n` omits the 1.2 MiB `font_puhui_16_4.c` unit.
    - Because ESP-IDF Kconfig omits disabled `bool` options (`#undef`) from `sdkconfig.h` rather than defining them to `0`, Stage B headers (`iot_kit_config.h`, `phone_fonts.cc`) check `defined(CONFIG_X) && CONFIG_X` under `ESP_PLATFORM` and strict-sdkconfig tests.
 4. **Remaining physical hardware gates**:
-   - Hardware-measured `stack_min_free` on `app_main` under concurrent OTA, credential refresh, and user command load stays open. The 24 h soak of `products/env_display_node` on physical ST7789 + AHT20/SHT3x wiring and BigSmart 3-boot `Main health` heap variance also stay open.
+   - BigSmart 3-boot `Main health` heap variance (`412 B` span on `COM6`) and `rymcu_esp32s3_devkitc_1` idle/MQTT `app_main` watermark (`stack_min_free=2,640..5,768 B` across headless, `env_display_node`, and `N8R2` 2 MiB Quad-PSRAM flavors on bare `COM8`) are hardware-measured. `stack_min_free` under concurrent Direct A/B cloud OTA, credential refresh, and user command load, plus the 24 h soak of `products/env_display_node` with physical ST7789 + AHT20/SHT3x wiring, stay open.
 5. **V2.1 trimming closure**: Section 7 records the Stage A and Stage B rules as implemented. The static build results and the open device gates live in the [roadmap](roadmap.md#architecture-v21-trimming-closure).
 6. **V2.2 trimming (A/B/C)**: Section 7 records the added Stage A prerequisite and chip rules, the added Stage B leaves, and the Standard runtime battery injection. The measurements in item 1 are Phase 0 history. The V2.2 static sizes and the pending device list live in the [roadmap](roadmap.md#architecture-v22-trimming).
+7. **V2.3 trimming**: Section 7 records the cross-SoC `ui` opening and `camera` -> `audio` decoupling, the full Stage B leaf set across media, storage, voice, fonts, `iot_kit`, and all 14 non-core apps (including cross-component `rodakos_cloud` / `rodakos_ui` linkage and `realtime_voice_only.cc` parser/branch trimming), the 9 declarative product capabilities, and `battery=true` support on `headless-aiot` and confined `amend_dir` recipes. All 18 Stage A negative controls, 6 cross-recipe controls, 9 ESP-IDF 6.0.2 target builds + Stage B audits, the `COM6` BigSmart hardware run (`20261219-150117`), and the `COM8` `ESP32-S3-DevKitC-1 N8R2` 3-flavor hardware runs (`rymcu_esp32s3_devkitc_1`, `env_display_node`, and `esp32s3_n8r2_psram_node`) live in the [roadmap](roadmap.md#architecture-v23-trimming) and [OTA release readiness](ota-release-readiness.md).
 
 ---
 
@@ -287,10 +288,13 @@ V2.1 makes both stages fail closed. Root `CMakeLists.txt` enforces Stage A befor
 `FATAL_ERROR` on non-zero exit. The post-`project()` assertion checks resolved `BUILD_COMPONENTS`
 and `sdkconfig`. All three reject bad recipes during CMake configure, before compiling any source.
 Checks are software and static build only (ESP-IDF 6.0.2). Nothing in this section has hardware
-evidence. V2.2 extends both stages: Stage A adds the module prerequisite and chip rules (§7.1), and
-Stage B adds the iot_kit, font, cloud channel, and app leaves and makes the post-`project()` owner
-resolution stricter for every leaf, including the earlier wake leaves (§7.3). The V2.2 additions
-also have no hardware evidence.
+evidence. V2.2 and V2.3 extend both stages: Stage A adds module prerequisite and chip rules while
+opening `ui` across `esp32`/`esp32c3`/`esp32s3` and decoupling `camera` from `audio` (§7.1); Stage B
+expands leaf trimming across `rodakos_iot_kit`, `rodakos_storage`, `rodakos_ui`, `rodakos_audio`,
+`rodakos_camera`, `rodakos_voice`, `rodakos_cloud`, and all 14 non-core apps, adds three Standard
+product capabilities (`sd_storage`, `audio_output`, `motion_sensor`), and allows `battery=true` on
+`headless-aiot` and confined `amend_dir` products (§7.3). None of the V2.2/V2.3 additions have
+hardware evidence.
 
 ### 7.1 Stage A Features And Prerequisites
 
@@ -311,9 +315,9 @@ The root `CMakeLists.txt` gate applies to every board, product, and explicit lis
 | `appearance`, `motion` or `apps` without `ui` | `RodakOS Stage A feature '<x>' requires 'ui'` |
 | `ui` + `rtc` without `jpeg_alloc` (display peer) | `RodakOS Stage A features 'ui' and 'rtc' select the display peer, which requires 'jpeg_alloc'` |
 | `rtc` without `camera` and without `ui` | `RodakOS Stage A feature 'rtc' has no transport: ...` |
-| `usb_msc` without `storage`, `voice` without `audio`, `camera` without `audio` or `jpeg_alloc` (V2.2) | `RodakOS Stage A feature '<x>' requires '<y>'` (two missing modules are joined with `and`) |
+| `usb_msc` without `storage`, `voice` without `audio`, `camera` without `jpeg_alloc` (V2.2/V2.3) | `RodakOS Stage A feature '<x>' requires '<y>'` |
 | `usb_msc` on a chip without USB OTG (V2.2) | `RodakOS Stage A feature 'usb_msc' requires a chip with USB OTG; '<chip>' has none` |
-| `jpeg_alloc`, `audio`, `voice`, `camera` or `rtc` on a chip without PSRAM support (V2.2) | `RodakOS Stage A feature '<x>' requires a chip that supports PSRAM; '<chip>' has none` |
+| `jpeg_alloc`, `appearance`, `audio`, `voice`, `camera` or `rtc` on a chip without PSRAM support (V2.2/V2.3) | `RodakOS Stage A feature '<x>' requires a chip that supports PSRAM; '<chip>' has none` |
 | `usb_msc`, `jpeg_alloc`, `audio`, `voice`, `camera` or `rtc` on a chip other than `esp32s3` (V2.2) | `RodakOS Stage A feature '<x>' is restricted to esp32s3, the only target its managed components and ABI resolve for; board '<b>' chip '<c>' is not supported` |
 | A cached or exported `IDF_TARGET` that is not the board chip (V2.2) | `IDF_TARGET '<x>' from the CMake cache does not match board ...` or `IDF_TARGET '<x>' from the environment does not match board ...` |
 
@@ -326,21 +330,21 @@ without fitted PSRAM still configures, as the no-PSRAM CI probes do.
 For product manifests, `tools/generate_product_compose.py` also rejects the recipe in the configure stage, with its own messages:
 
 - Unknown names (`unknown Stage A features [...]`), duplicate entries (`duplicate entries in 'features'`), and an empty list.
-- A missing prerequisite, reported as `Stage A feature '<x>' requires [<missing>]`, from `FEATURE_PREREQUISITES`: `usb_msc` -> `storage`, `appearance`/`motion`/`apps` -> `ui`, `voice` -> `audio`, `camera` -> `audio` + `jpeg_alloc`. It repeats the two `rtc` transport rules.
-- A claimed capability whose feature is not selected (`capability '<c>' requires Stage A feature '<f>'`). `status_led`, `temp_humidity_sensor`, and `relay_actuator` need `iot_kit`. `compact_display` needs `ui`.
+- A missing prerequisite, reported as `Stage A feature '<x>' requires [<missing>]`, from `FEATURE_PREREQUISITES`: `usb_msc` -> `storage`, `appearance`/`motion`/`apps` -> `ui`, `voice` -> `audio`, `camera` -> `jpeg_alloc`. It repeats the two `rtc` transport rules and rejects `appearance` on chips without PSRAM support (`esp32c3`), while keeping `ui`, `motion`, and `apps` open across `esp32`, `esp32c3`, and `esp32s3`.
+- A claimed capability whose feature is not selected (`capability '<c>' requires Stage A feature '<f>'`). `status_led`, `temp_humidity_sensor`, and `relay_actuator` need `iot_kit`; `compact_display` needs `ui`; `sd_storage` needs `storage`; `audio_output` needs `audio`; `motion_sensor` needs `motion`.
 
-The six negative controls below ran against real ESP-IDF 6.0.2 CMake at `da745f21`. All six exited with status 2 and the expected root gate message: `apps_without_ui` (`apps`), `appearance_without_ui` (`iot_kit,appearance`), `motion_without_ui` (`iot_kit,motion`), `rtc_display_without_jpeg` (`ui,rtc`), `rtc_without_transport` (`jpeg_alloc,rtc`), and `unknown_feature` (`ui,display`).
+The six negative controls below ran against real ESP-IDF 6.0.2 CMake at `da745f21` and again in V2.3. All six exited non-zero with the expected root gate message: `apps_without_ui` (`apps`), `appearance_without_ui` (`iot_kit,appearance`), `motion_without_ui` (`iot_kit,motion`), `rtc_display_without_jpeg` (`ui,rtc`), `rtc_without_transport` (`jpeg_alloc,rtc`), and `unknown_feature` (`ui,display`).
 
-V2.2 adds a separate CI table of 11 Stage A negative controls in `firmware_ci.py`
+V2.2 and V2.3 add a separate CI table of 12 Stage A negative controls in `firmware_ci.py`
 (`STAGE_A_CI_NEGATIVE_CASES`). The table does not change the product generator fixture
 `tests/product_compose/fixtures/invalid_recipes.json`. Each case names a real board, so the
-earlier rules pass and the root gate rejects the intended violation. The table covers the four
-prerequisite rules, `usb_msc` on `esp32c3` and `esp32` (no USB OTG), `audio` on `esp32c3` (no
-PSRAM), `jpeg_alloc` on `esp32` (not `esp32s3`), an environment `IDF_TARGET` that differs from the
-board chip, and two priority cases (prerequisite before chip, chip before environment target). The
-CI runner sets `IDF_TARGET` per case and restores it afterwards. A host test runs the table against
-the unmodified root `CMakeLists.txt` in CMake script mode. The firmware CI job runs it against real
-ESP-IDF CMake. This document records no run of the 11 V2.2 cases in real ESP-IDF CMake.
+earlier rules pass and the root gate rejects the intended violation. The table covers the module
+prerequisite rules (`voice` -> `audio`, `camera` -> `jpeg_alloc`, `usb_msc` -> `storage`),
+`usb_msc` on `esp32c3` and `esp32` (no USB OTG), `appearance` and `audio` on `esp32c3` (no PSRAM),
+`jpeg_alloc` on `esp32` (not `esp32s3`), an environment `IDF_TARGET` that differs from the board
+chip, and two priority cases (prerequisite before chip, chip before environment target). Both host
+CMake-script tests (`tests/stage_a_trimming/run_stage_a_gate.py`, 209 cases) and a real ESP-IDF
+6.0.2 `stage_a_negative_controls` run verify all 18 Stage A negative controls.
 
 ### 7.2 Built And Audited Recipes
 
@@ -357,13 +361,13 @@ ESP-IDF CMake. This document records no run of the 11 V2.2 cases in real ESP-IDF
 
 `firmware_ci.py` `TRIM_TARGETS` audits `env_display_node` and the two probes on their real build graph, compiled sources, and linked ELF:
 
-- **`ci_mid_ui_apps_probe`**: with the default app leaves (all `y`), the linked ELF registers exactly 8 built-in apps: Calendar, Clock, Home, Messages, Settings, Smart, SystemInfo, and Wol. The probe shares the `env_display_node` user defaults, so its CJK, lunar, and boot wordmark fonts are off. `rodakos_audio`, `rodakos_voice`, `rodakos_camera`, `rodakos_rtc`, `rodakos_storage`, `rodakos_usb_msc`, `rodakos_jpeg_alloc`, `rodak_appearance`, `esp_peer`, `esp-sr`, `esp_codec_dev`, `esp_video`, `esp_websocket_client`, and TinyUSB stay absent from the build graph.
+- **`ci_mid_ui_apps_probe`**: with the default app leaves (all `y`), the linked ELF registers exactly 8 built-in apps: Calendar, Clock, Home, Messages, Settings, Smart, SystemInfo, and Wol. The probe shares the `env_display_node` user defaults, so its CJK, lunar, boot wordmark, 20 px icon, and 30 px large-icon fonts are off. `rodakos_audio`, `rodakos_voice`, `rodakos_camera`, `rodakos_rtc`, `rodakos_storage`, `rodakos_usb_msc`, `rodakos_jpeg_alloc`, `rodak_appearance`, `esp_peer`, `esp-sr`, `esp_codec_dev`, `esp_video`, `esp_websocket_client`, and TinyUSB stay absent from the build graph.
 - **`ci_rtc_display_probe`**: the real `DisplayService` and `WebRtcDisplayService` link without Camera. The probe uses a display-encoder-only JPEG allocator audit (`scope_context=display-encoder`). This audit is separate from the BigSmart production audit. The BigSmart audit still runs in scope `full`, and the probe does not relax it.
 - **Cross-recipe controls**: the audit also checks each target's evidence against the other targets' rules. It rejects all 6 cross-recipe pairings, so one recipe's evidence cannot satisfy another recipe's audit.
 
-At `da745f21`, every C-family object reports `VALID`, bound to its build path and Ninja dependency
-record. The counts are 1,515 for `env_display_node`, 1,542 for `ci_mid_ui_apps_probe`, and 1,533
-for `ci_rtc_display_probe`. These counts are V2.1 history. This document records no V2.2 count.
+In V2.3, every C-family object reports `VALID`, bound to its build path and Ninja dependency
+record: `1,516` for `env_display_node`, `1,546` for `ci_mid_ui_apps_probe`, and `1,540` for
+`ci_rtc_display_probe` (compared with V2.1 `da745f21` counts of `1,515`, `1,542`, and `1,533`).
 
 ### 7.3 Stage B Resolved-Configuration Rules
 
@@ -373,50 +377,69 @@ for `ci_rtc_display_probe`. These counts are V2.1 history. This document records
 
   | Prefix | Owner | Leaves that a built owner must resolve |
   | --- | --- | --- |
-  | `CONFIG_RODAKOS_IOT_*` | `rodakos_iot_kit` | `DRIVER_AHT20`, `DRIVER_SHT3X`, `DRIVER_RELAY`, `DRIVER_SSD1306` |
-  | `CONFIG_RODAKOS_UI_*` | `rodakos_ui` | `CJK_FONT`, `LUNAR_FONT`, `BOOT_LOGO_FONT` |
+  | `CONFIG_RODAKOS_IOT_*` | `rodakos_iot_kit` | `DRIVER_AHT20`, `DRIVER_SHT3X`, `DRIVER_RELAY`, `DRIVER_SSD1306`, `ACTUATOR_HUB`, `STATUS_LED` |
+  | `CONFIG_RODAKOS_STORAGE_*` | `rodakos_storage` | `OTA_SD_RECOVERY`, `WEB_FILES` |
+  | `CONFIG_RODAKOS_UI_*` | `rodakos_ui` | `CJK_FONT`, `LUNAR_FONT`, `BOOT_LOGO_FONT`, `ICON_FONT`, `LARGE_ICON_FONT` |
+  | `CONFIG_RODAKOS_AUDIO_*` | `rodakos_audio` | `MUSIC_PLAYER`, `RECORDER` |
+  | `CONFIG_RODAKOS_CAMERA_*` | `rodakos_camera` | `SETUP_QR`, `CALIBRATION` (`CALIBRATION=y` requires `SETUP_QR=y`) |
   | `CONFIG_RODAKOS_BATTERY_*` | `rodakos_core` | None (`BATTERY_ADC` is visible only with Board Manager ADC support) |
   | `CONFIG_RODAKOS_CLOUD_*` | `rodakos_cloud` | `LAN_ONBOARDING`, `SERIAL_PROVISIONING` |
-  | `CONFIG_RODAKOS_WAKE_*` | `rodakos_voice` | `AEC`, `AGC`, `CHIME` |
-  | `CONFIG_RODAKOS_APP_*` | `rodakos_apps` | `CALENDAR`, `CLOCK`, `MESSAGES`, `SMART`, `SYSTEM_INFO`, `WOL` |
+  | `CONFIG_RODAKOS_WAKE_*` | `rodakos_voice` | `AEC`, `AGC`, `CHIME` (each `=y` requires `VOICE_LOCAL_WAKE=y`) |
+  | `CONFIG_RODAKOS_VOICE_*` | `rodakos_voice` | `LOCAL_WAKE`, `DIAGNOSTICS` |
+  | `CONFIG_RODAKOS_APP_*` | `rodakos_apps` | `ASSISTANT`, `CALENDAR`, `CAMERA`, `CLOCK`, `FILES`, `GYRO`, `MESSAGES`, `MUSIC`, `PHOTOS`, `RECORDER`, `SMART`, `SYSTEM_INFO`, `THEMES`, `WOL` |
 
-  A built owner that does not resolve a listed leaf stops configure. A resolved
+  A built owner that does not resolve a listed leaf stops configure. For the eight feature-gated
+  apps (`ASSISTANT`, `CAMERA`, `FILES`, `GYRO`, `MUSIC`, `PHOTOS`, `RECORDER`, `THEMES`), Kconfig
+  `depends on` forces them unselected when their Stage A feature or Stage B service leaf is absent,
+  and the post-`project()` gate rejects `=y` without that prerequisite. A resolved
   `CONFIG_RODAKOS_*` symbol without an owner rule also stops configure. Every leaf in the table
-  defaults to `y`, so a recipe that sets nothing keeps the V2.1 behavior.
-- Leaves that select translation units remove them when `n`. The wake leaves are the exception
-  (see below):
-  - `IOT_DRIVER_RELAY` and `IOT_DRIVER_SSD1306` remove `GpioRelayDriver` and the SSD1306 canvas
-    and I2C panel driver. `env_display_node` sets both to `n`.
-  - `UI_LUNAR_FONT` and `UI_BOOT_LOGO_FONT` remove the 12 px lunar subset and the 36 px EDIX boot
-    wordmark. Without the lunar font, Calendar month cells show only the day number. Without the
-    wordmark, the boot logo uses the 18 px Montserrat text font. `env_display_node` sets both to
-    `n` together with `UI_CJK_FONT`.
+  defaults to `y`, so a recipe that sets nothing keeps the default BigSmart behavior.
+- Leaves that select translation units remove them when `n` (`WAKE_AEC`, `WAKE_AGC`, and
+  `WAKE_CHIME` remain intra-unit `#if` guards inside `voice_wake_frontend.cc` / `voice_wake_service.cc`):
+  - `IOT_DRIVER_RELAY`, `IOT_DRIVER_SSD1306`, `IOT_ACTUATOR_HUB`, and `IOT_STATUS_LED` remove
+    `GpioRelayDriver`, the SSD1306 canvas/panel driver, `ActuatorHub`, and `HeadlessStatusLed`.
+    When both `IOT_DRIVER_AHT20` and `IOT_DRIVER_SHT3X` are `n`, `rodakos_iot_kit` also omits
+    `sensor_hub_service.cc`. `env_display_node` disables `SSD1306`, `RELAY`, and `ACTUATOR_HUB`;
+    `esp32_oled_button_node` disables `ACTUATOR_HUB`.
+  - `STORAGE_OTA_SD_RECOVERY` and `STORAGE_WEB_FILES` remove `ota_sd_staging_backend.cc` and
+    `web_file_system_service.cc` (`BigSmart` falls back to `DirectAbOtaStagingBackend` when SD
+    recovery staging is `n`).
+  - `UI_LUNAR_FONT`, `UI_BOOT_LOGO_FONT`, `UI_ICON_FONT`, and `UI_LARGE_ICON_FONT` remove the 12 px
+    lunar subset, 36 px EDIX wordmark, 20 px icon font (`rodakos_icons_20_4.c`), and 30 px icon font
+    (`rodakos_icons_30_4.c`), falling back cleanly to the built-in Montserrat text fonts.
+    `env_display_node` sets all four plus `UI_CJK_FONT` to `n`.
+  - `AUDIO_MUSIC_PLAYER` and `AUDIO_RECORDER` remove `music_player_service.cc` / `audio_file_decoder.cc`
+    and `recording_service.cc` (`AudioFocusService` binds through `AudioFocusMediaControl*`).
+  - `CAMERA_SETUP_QR` and `CAMERA_CALIBRATION` remove `setup_qr_scan_service.cc` /
+    `setup_qr_decoder.cc` and `camera_calibration_{service,chart_page}.cc` (`SetupQrAudioFocus`
+    decouples `rodakos_camera` from `rodakos_audio`).
+  - `VOICE_LOCAL_WAKE` removes `voice_wake_{frontend,service,settings}.cc`, the ~2.10 MiB
+    `srmodels.bin` bundle, and `--defsym=_ctype_=__ctype_ptr__` while keeping cloud/button/announce
+    `VoiceAssistantService`. `VOICE_DIAGNOSTICS` removes the six diagnostic/observer units.
   - `CLOUD_LAN_ONBOARDING` and `CLOUD_SERIAL_PROVISIONING` remove LAN first setup and the serial
-    provisioning task with its console commands. Both default to `y`, and every audited target
-    keeps both. Products that turn them off must be provisioned another way.
-  - `WAKE_AEC`, `WAKE_AGC`, and `WAKE_CHIME` predate V2.2. They remove no translation unit. They
-    guard the AEC and AGC front end and the wake chime with `#if` inside shared `rodakos_voice`
-    units. V2.2 only makes owner resolution stricter: the leaves resolve only where
-    `rodakos_voice` builds, and a built `rodakos_voice` must resolve all three.
-  - The outbound realtime voice builders are not a Stage B leaf. `rodakos_cloud` compiles
-    `realtime_voice_only.cc` only when Stage A selects `voice`.
-  - The six `APP_*` leaves remove Calendar, Clock, Messages, Smart, System Info, and WoL from
-    `rodakos_apps`. Home and Settings always register. Without System Info, Settings shows the
-    firmware version and opens nothing. Without Smart, the IO10 double-click default opens nothing.
-- Independent of these leaves, `rodakos_cloud` builds its app units (Inbox, Wake-on-LAN service)
-  only with `apps`, its outbound realtime voice builders only with `voice`, and the stream peer
-  commands only with `rtc`. The BigSmart default recipe builds all of them. The shared realtime
-  voice contract, serial provisioning service, and MQTT stream and dispatch handlers always build.
-- Each claimed product capability needs its components and Stage B leaves resolved to `y`. For
-  example, `temp_humidity_sensor` needs AHT20 or SHT3x, `relay_actuator` needs
-  `CONFIG_RODAKOS_IOT_DRIVER_RELAY`, and `battery` needs `CONFIG_RODAKOS_BATTERY_ADC`. Unclaimed
-  capabilities check nothing, so a product may turn a leaf off on purpose.
-- Standard runtime battery (V2.2): the root gate defines `RODAK_STANDARD_BATTERY_PROVIDER` on
-  `main` only after a declarative `battery=true` claim passes every battery check. Only then does
-  the Standard runtime construct one `BatteryMonitor` and pass it to the MQTT service. A recipe
-  without the claim compiles no monitor in the Standard runtime. The shadow handler either borrows
-  the injected provider or builds one fallback monitor, never both. Only host tests and synthetic
-  gate inputs exercise the positive path. No real battery ADC reading exists.
+    provisioning task with its console commands.
+  - All 14 `APP_*` leaves independently remove their app translation units while keeping `Home` and
+    `Settings`. Cross-component linkage trims `inbox_{model,service}.cc` in `rodakos_cloud` when
+    `APP_MESSAGES=n`, `wake_on_lan_{packet,service}.cc` in `rodakos_cloud` when `APP_WOL=n`, and
+    `lunar_calendar.cc` in `rodakos_ui` when `apps` is active and `APP_CALENDAR=n`.
+- `rodakos_cloud` compiles `realtime_voice_only.cc` (both outbound builders and inbound
+  session/MCP/Turn/Caption/RAV1 parsers plus `RealtimeVoiceSessionGate`) and
+  `voice_assistant_transport.cc` only when Stage A selects `voice`, `mqtt_stream_peer_commands.cc`
+  only with `rtc`, and zero-ABI body guards in `device_cloud_json.cc`,
+  `mqtt_shadow_effects_handler.cc`, and `mqtt_ota_appearance_handler.cc` omit voice/appearance wire
+  branches when `voice` or `appearance` are absent.
+- Each of the 9 claimed product capabilities needs its Stage A feature, component, and Stage B
+  leaves resolved to `y`: `status_led` (`IOT_STATUS_LED`), `temp_humidity_sensor` (`DRIVER_AHT20` or
+  `DRIVER_SHT3X`), `board_buttons`, `compact_display` (`ui`), `battery` (`BATTERY_ADC` + ADC
+  metadata), `relay_actuator` (`DRIVER_RELAY` + `IOT_ACTUATOR_HUB`), `sd_storage` (`storage`),
+  `audio_output` (`audio`), and `motion_sensor` (`motion`).
+- Standard runtime battery (V2.2/V2.3): the root gate defines `RODAK_STANDARD_BATTERY_PROVIDER` on
+  `main` only after a declarative `battery=true` claim passes every battery check. V2.3 allows
+  `battery=true` on `headless-aiot` as well as `hybrid-aiot`, and accepts a confined `amend_dir`
+  whose files contain no symlinks, whose `board_amend.yaml` `apply` fragments stay inside
+  `amend_dir` under strict YAML validation, and whose directory SHA-256 matches both
+  `RODAKOS_AMEND_HASH` and `gen_bmgr_codes/.rodakos_amend_hash`. Only host tests and synthetic gate
+  inputs exercise the positive path. No real battery ADC reading exists.
 - Disabled Kconfig `bool` options are `#undef` in `sdkconfig.h`, never `0`. Stage B headers keep
   the `defined(CONFIG_X) && CONFIG_X` form.
 - The declarative `battery=true` rules live in [Modular AIoT Design §2](modular-aiot-design.md#declarative-product-features-capabilities-and-the-battery-boundary).
@@ -429,25 +452,29 @@ first buffer can remain allocated. Its size depends on the display configuration
 11,520 B total), that is one 5,760 B buffer. This boundary is in the existing SDK. V2.1 records it
 and does not fix it. The device check stays in the roadmap's open work.
 
-### 7.5 CI Stage B Audit (V2.2)
+### 7.5 CI Stage B Audit (V2.2 / V2.3)
 
-`firmware_ci.py` keeps its own copy of the owner table and the leaf-to-unit map, and checks them
-against the actual resolved `sdkconfig`, compiled sources, and linked ELF of each audited target.
-Host tests confirm that the CI copy matches the root owner table and the component CMake gates.
+`firmware_ci.py` keeps its own copy of the owner table, intra-leaf prerequisites, cross-component
+app-leaf units, and leaf-to-unit map, and checks them against the actual resolved `sdkconfig`,
+compiled sources, and linked ELF of each audited target. Host tests confirm that the CI copy matches
+the root owner table and the component CMake gates.
 
-- A built owner with a missing leaf, a leaf resolved without its owner, and an orphan
-  `CONFIG_RODAKOS_*` symbol all fail the audit.
+- A built owner with a missing leaf, a leaf resolved without its owner, a violated intra-leaf or
+  feature-app prerequisite, and an orphan `CONFIG_RODAKOS_*` symbol all fail the audit.
 - A leaf at `y` with a built owner needs each of its units compiled exactly once. A leaf at `n`, or
   a leaf whose owner is not built, needs its units compiled zero times and none of its listed
-  symbol patterns in the ELF. An enabled leaf needs only its units, not its symbols, because
-  `--gc-sections` can legitimately drop unreferenced code. For example, the mid probe compiles
-  `serial_console_transport.cc` but links no `SerialConsoleTransport` symbol.
+  symbol patterns in the ELF. Cross-component units (`inbox_*`, `wake_on_lan_*`, `lunar_calendar.cc`)
+  follow the same rule when their governing `APP_*` leaf is `n`.
 - When `rodakos_apps` builds, the registered apps must equal Home and Settings plus the apps whose
-  leaves are `y`. Without `apps`, no app class, app registration, or `SoftKeyboard` symbol may link.
-- The `cloud` app, voice, and rtc units follow their Stage A features. The shared cloud units must
-  compile exactly once in every target.
-- `env_display_node` must resolve SSD1306, relay, lunar, and boot wordmark leaves to `n`. The mid
-  probe shares those font defaults. The rtc probe keeps them `y`. Every audited target must keep
-  LAN onboarding and serial provisioning at `y`.
-- BigSmart must resolve every non-iot_kit leaf and `BATTERY_ADC` to `y`, compile every gated unit
-  once, register the 16 default apps, and link the measured wake, font, and `SoftKeyboard` symbols.
+  leaves are `y` and whose Stage A/B prerequisites are active. Without `apps`, no app class, app
+  registration, or `SoftKeyboard` symbol may link.
+- The `cloud` app, voice (`voice_assistant_transport.cc` + `realtime_voice_only.cc`), and rtc units
+  follow their Stage A/B gates. The shared cloud units must compile exactly once in every target.
+- `env_display_node` must resolve `SSD1306`, `RELAY`, `ACTUATOR_HUB`, `CJK_FONT`, `LUNAR_FONT`,
+  `BOOT_LOGO_FONT`, `ICON_FONT`, and `LARGE_ICON_FONT` to `n`. The mid probe shares those five font
+  defaults. The rtc probe keeps the fonts `y`. `esp32_oled_button_node` must resolve `ACTUATOR_HUB`,
+  `RELAY`, `AHT20`, and `SHT3X` to `n` and `SSD1306` to `y`. Every audited target keeps LAN
+  onboarding and serial provisioning at `y`.
+- BigSmart must resolve every non-`iot_kit` leaf and `BATTERY_ADC` to `y`, compile every gated unit
+  once, register the 16 default apps, and link the measured wake (`srmodels.bin`), font, and
+  `SoftKeyboard` symbols.

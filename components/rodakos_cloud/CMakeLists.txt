@@ -84,13 +84,20 @@ if(_rodak_cloud_full_wiring OR "apps" IN_LIST _rodak_cloud_features)
         "phone_os/wake_on_lan_service.cc"
     )
 endif()
-# realtime_voice_only.cc holds the outbound realtime voice builders; only rodakos_voice calls them,
-# while the descriptor, VAD and inbound checks in realtime_voice_contract.cc stay shared.
+# realtime_voice_only.cc holds the session gate, inbound session/frame parsers and outbound builders
+# that only rodakos_voice calls, while IsBoundedRealtimeVoiceControlJson and descriptor helpers stay
+# in realtime_voice_contract.cc.
+set(_rodak_cloud_has_voice OFF)
 if(_rodak_cloud_full_wiring OR "voice" IN_LIST _rodak_cloud_features)
+    set(_rodak_cloud_has_voice ON)
     list(APPEND _rodak_cloud_srcs
         "phone_os/realtime_voice_only.cc"
         "phone_os/voice_assistant_transport.cc"
     )
+endif()
+set(_rodak_cloud_has_appearance OFF)
+if(_rodak_cloud_full_wiring OR "appearance" IN_LIST _rodak_cloud_features)
+    set(_rodak_cloud_has_appearance ON)
 endif()
 # Native camera/display peer control. Only the full main.cc binds stream peers; 'rtc' keeps it for
 # any recipe that ships the peers. Without it the stream commands still run their scope, ledger
@@ -124,6 +131,16 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     if(NOT CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING)
         list(REMOVE_ITEM _rodak_cloud_srcs "phone_os/serial_console_transport.cc")
     endif()
+    if(DEFINED CONFIG_RODAKOS_APP_MESSAGES AND NOT CONFIG_RODAKOS_APP_MESSAGES)
+        list(REMOVE_ITEM _rodak_cloud_srcs
+            "phone_os/inbox_model.cc"
+            "phone_os/inbox_service.cc")
+    endif()
+    if(DEFINED CONFIG_RODAKOS_APP_WOL AND NOT CONFIG_RODAKOS_APP_WOL)
+        list(REMOVE_ITEM _rodak_cloud_srcs
+            "phone_os/wake_on_lan_packet.cc"
+            "phone_os/wake_on_lan_service.cc")
+    endif()
 endif()
 
 idf_component_register(
@@ -132,6 +149,16 @@ idf_component_register(
     REQUIRES ${_rodak_cloud_requires}
 )
 
+set(_rodak_cloud_defs "")
 if(_rodak_cloud_stream_peers)
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE RODAKOS_CLOUD_STREAM_PEERS=1)
+    list(APPEND _rodak_cloud_defs RODAKOS_CLOUD_STREAM_PEERS=1)
+endif()
+if(_rodak_cloud_has_voice)
+    list(APPEND _rodak_cloud_defs RODAKOS_CLOUD_HAS_VOICE=1)
+endif()
+if(_rodak_cloud_has_appearance)
+    list(APPEND _rodak_cloud_defs RODAKOS_CLOUD_HAS_APPEARANCE=1)
+endif()
+if(_rodak_cloud_defs)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE ${_rodak_cloud_defs})
 endif()

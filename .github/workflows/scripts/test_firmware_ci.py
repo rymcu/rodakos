@@ -630,7 +630,11 @@ def stage_b_sources(features, components, config):
     owners = {leaf: owner for _, owner, leaves in firmware_ci.STAGE_B_OWNERS for leaf in leaves}
     sources = list(firmware_ci.CLOUD_SHARED_UNITS)
     for leaf, (units, _) in firmware_ci.STAGE_B_LEAF_UNITS.items():
-        if config.get(leaf) == "y" and owners[leaf] in components:
+        if firmware_ci.stage_b_leaf_active(leaf, features, components, config, owners):
+            sources.extend(units)
+    for _, req_features, req_leaves, units, _ in firmware_ci.CROSS_COMPONENT_STAGE_B_UNITS:
+        if (all(feature in features for feature in req_features)
+                and all(config.get(leaf) == "y" and owners[leaf] in components for leaf in req_leaves)):
             sources.extend(units)
     for selectors, units, _ in firmware_ci.CLOUD_FEATURE_UNITS:
         if set(selectors) & set(features):
@@ -1004,7 +1008,11 @@ class StageBAuditTests(unittest.TestCase):
     def test_leaf_units_restate_their_owner_cmake_gates(self):
         sources = {
             "rodakos_iot_kit": "rodakos_modules/rodakos_iot_kit/CMakeLists.txt",
+            "rodakos_storage": "rodakos_modules/rodakos_storage/CMakeLists.txt",
             "rodakos_ui": "rodakos_modules/rodakos_fonts/CMakeLists.txt",
+            "rodakos_audio": "rodakos_modules/rodakos_audio/CMakeLists.txt",
+            "rodakos_camera": "rodakos_modules/rodakos_camera/CMakeLists.txt",
+            "rodakos_voice": "rodakos_modules/rodakos_voice/CMakeLists.txt",
             "rodakos_apps": "rodakos_modules/rodakos_apps/CMakeLists.txt",
             "rodakos_cloud": "components/rodakos_cloud/CMakeLists.txt",
         }
@@ -1048,7 +1056,7 @@ class StageBAuditTests(unittest.TestCase):
             ("env_display_node", lambda f: f["sdkconfig"].update(CONFIG_RODAKOS_BATTERY_ADC="y"),
              "CONFIG_RODAKOS_BATTERY_ADC is on without CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT"),
             ("ci_mid_ui_apps_probe", lambda f: f["components"].remove("rodakos_apps"),
-             "Stage B symbols ['CONFIG_RODAKOS_APP_CALENDAR'"),
+             "Stage B symbols ['CONFIG_RODAKOS_APP_ASSISTANT'"),
         )
         for target, mutate, fragment in cases:
             with self.subTest(target=target, fragment=fragment):
@@ -1084,9 +1092,13 @@ class StageBAuditTests(unittest.TestCase):
         config = dict(trim_facts("ci_mid_ui_apps_probe")["sdkconfig"])
         config.update({leaf: "n" for leaf in firmware_ci.APP_LEAF_APPS})
         components = trim_facts("ci_mid_ui_apps_probe")["components"]
-        sources = [s for s in trim_facts("ci_mid_ui_apps_probe")["sources"]
-                   if not any(s in units for leaf, (units, _) in firmware_ci.STAGE_B_LEAF_UNITS.items()
-                              if leaf in firmware_ci.APP_LEAF_APPS)]
+        dropped_units = {
+            *(u for leaf, (units, _) in firmware_ci.STAGE_B_LEAF_UNITS.items()
+              if leaf in firmware_ci.APP_LEAF_APPS for u in units),
+            *(u for _, _, req_leaves, units, _ in firmware_ci.CROSS_COMPONENT_STAGE_B_UNITS
+              if set(req_leaves) & set(firmware_ci.APP_LEAF_APPS) for u in units),
+        }
+        sources = [s for s in trim_facts("ci_mid_ui_apps_probe")["sources"] if s not in dropped_units]
         symbols = {"RegisterHomeApp(PhoneAppRegistry&)": "T", "RegisterSettingsApp(PhoneAppRegistry&)": "T",
                    "SoftKeyboard::Hide()": "T"}
         self.assertEqual(firmware_ci.stage_b_problems(("ui", "apps"), components, config, sources, symbols), [])
@@ -1276,10 +1288,12 @@ class StageBAuditTests(unittest.TestCase):
         components = [*firmware_ci.TRIM_CORE_COMPONENTS, "rodakos_voice", "rodakos_audio"]
         config = {**firmware_ci.DEFAULT_CLOUD_CHANNELS, firmware_ci.BOARD_ADC: "n",
                   **{leaf: "y" for leaf in ("CONFIG_RODAKOS_WAKE_AEC", "CONFIG_RODAKOS_WAKE_AGC",
-                                            "CONFIG_RODAKOS_WAKE_CHIME")}}
-        sources = [*firmware_ci.CLOUD_SHARED_UNITS, *firmware_ci.STAGE_B_LEAF_UNITS[
-            "CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING"][0], *firmware_ci.STAGE_B_LEAF_UNITS[
-            "CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING"][0], *firmware_ci.CLOUD_FEATURE_UNITS[1][1]]
+                                            "CONFIG_RODAKOS_WAKE_CHIME",
+                                            "CONFIG_RODAKOS_VOICE_LOCAL_WAKE",
+                                            "CONFIG_RODAKOS_VOICE_DIAGNOSTICS",
+                                            "CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER",
+                                            "CONFIG_RODAKOS_AUDIO_RECORDER")}}
+        sources = stage_b_sources(("audio", "voice"), components, config)
         symbols = {"rodakos::VoiceWakeService::Start()": "T"}
         self.assertEqual(firmware_ci.stage_b_problems(("audio", "voice"), components, config, sources, symbols), [])
         missing = dict(config)
@@ -1303,12 +1317,13 @@ class StageBAuditTests(unittest.TestCase):
                 firmware_ci.verify_trim_facts(target, firmware_ci.TRIM_TARGETS[target], facts)
 
     def test_bigsmart_default_keeps_every_stage_b_leaf_and_sixteen_apps(self):
-        components = [*firmware_ci.TRIM_CORE_COMPONENTS, "rodakos_ui", "rodakos_fonts", "rodakos_apps",
-                      "rodakos_voice", "rodakos_audio"]
+        components = [*firmware_ci.TRIM_CORE_COMPONENTS, "rodakos_storage", "rodakos_ui", "rodakos_fonts",
+                      "rodakos_apps", "rodakos_voice", "rodakos_audio", "rodakos_camera"]
         config = dict(firmware_ci.BIGSMART_STAGE_B, CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT="y")
         sources = [*firmware_ci.CLOUD_SHARED_UNITS,
                    *(unit for _, units, _ in firmware_ci.CLOUD_FEATURE_UNITS for unit in units),
                    *(unit for _, units, _ in firmware_ci.GATED_TRANSLATION_UNITS for unit in units),
+                   *(unit for _, _, _, units, _ in firmware_ci.CROSS_COMPONENT_STAGE_B_UNITS for unit in units),
                    *(unit for leaf, (units, _) in firmware_ci.STAGE_B_LEAF_UNITS.items()
                      if not leaf.startswith("CONFIG_RODAKOS_IOT_") for unit in units)]
         symbols = {f"Register{app}App(PhoneAppRegistry&)": "T" for app in firmware_ci.BIGSMART_DEFAULT_APPS}
@@ -1399,9 +1414,13 @@ class StageBAuditTests(unittest.TestCase):
         config = dict(trim_facts(target)["sdkconfig"])
         config.update({leaf: "n" for leaf in firmware_ci.APP_LEAF_APPS})
         components = trim_facts(target)["components"]
-        sources = [s for s in trim_facts(target)["sources"]
-                   if not any(s in units for leaf, (units, _) in firmware_ci.STAGE_B_LEAF_UNITS.items()
-                              if leaf in firmware_ci.APP_LEAF_APPS)]
+        dropped_units = {
+            *(u for leaf, (units, _) in firmware_ci.STAGE_B_LEAF_UNITS.items()
+              if leaf in firmware_ci.APP_LEAF_APPS for u in units),
+            *(u for _, _, req_leaves, units, _ in firmware_ci.CROSS_COMPONENT_STAGE_B_UNITS
+              if set(req_leaves) & set(firmware_ci.APP_LEAF_APPS) for u in units),
+        }
+        sources = [s for s in trim_facts(target)["sources"] if s not in dropped_units]
         kept = {"RegisterHomeApp(PhoneAppRegistry&)": "T", "RegisterSettingsApp(PhoneAppRegistry&)": "T",
                 "vtable for HomeApp": "D", "vtable for SettingsApp": "D", "typeinfo for SettingsApp": "R"}
         self.assertEqual(firmware_ci.stage_b_problems(("ui", "apps"), components, config, sources, kept), [])
@@ -1459,11 +1478,12 @@ class StageBAuditTests(unittest.TestCase):
                 self.assertEqual(problems == [], ok, problems)
 
     def test_bigsmart_requires_board_manager_adc_and_battery_on(self):
-        components = [*firmware_ci.TRIM_CORE_COMPONENTS, "rodakos_ui", "rodakos_fonts", "rodakos_apps",
-                      "rodakos_voice", "rodakos_audio"]
+        components = [*firmware_ci.TRIM_CORE_COMPONENTS, "rodakos_storage", "rodakos_ui", "rodakos_fonts",
+                      "rodakos_apps", "rodakos_voice", "rodakos_audio", "rodakos_camera"]
         sources = [*firmware_ci.CLOUD_SHARED_UNITS,
                    *(unit for _, units, _ in firmware_ci.CLOUD_FEATURE_UNITS for unit in units),
                    *(unit for _, units, _ in firmware_ci.GATED_TRANSLATION_UNITS for unit in units),
+                   *(unit for _, _, _, units, _ in firmware_ci.CROSS_COMPONENT_STAGE_B_UNITS for unit in units),
                    *(unit for leaf, (units, _) in firmware_ci.STAGE_B_LEAF_UNITS.items()
                      if not leaf.startswith("CONFIG_RODAKOS_IOT_") for unit in units)]
         symbols = {f"Register{app}App(PhoneAppRegistry&)": "T" for app in firmware_ci.BIGSMART_DEFAULT_APPS}
@@ -1491,11 +1511,12 @@ def _post_project_gate():
     return gate
 
 
-# The eleven CI table cases, pinned here rather than read back from firmware_ci.
+# The twelve CI table cases, pinned here rather than read back from firmware_ci.
 CI_STAGE_A_CASE_NAMES = (
-    "voice_without_audio", "camera_without_audio_or_jpeg", "camera_without_jpeg", "usb_msc_without_storage",
-    "usb_msc_without_otg_c3", "usb_msc_without_otg_esp32", "audio_without_psram_c3", "jpeg_alloc_not_esp32s3",
-    "environment_target_mismatch", "priority_prerequisite_before_chip", "priority_chip_before_environment_target")
+    "voice_without_audio", "camera_without_jpeg", "camera_with_audio_without_jpeg", "usb_msc_without_storage",
+    "usb_msc_without_otg_c3", "usb_msc_without_otg_esp32", "audio_without_psram_c3", "appearance_without_psram_c3",
+    "jpeg_alloc_not_esp32s3", "environment_target_mismatch", "priority_prerequisite_before_chip",
+    "priority_chip_before_environment_target")
 IDF_PY_BUILD = "C:\\w\\rodakos\\build\\stage-a-negative\\case\\build"
 
 
@@ -1531,7 +1552,7 @@ class StageANegativeTableTests(unittest.TestCase):
     def test_table_is_independent_of_the_d2_fixture(self):
         fixture = {case["name"]: case for case in json.loads(
             (FIXTURES / "invalid_recipes.json").read_text(encoding="utf-8"))}
-        for name in ("voice_without_audio", "camera_without_audio_or_jpeg", "camera_without_jpeg",
+        for name in ("voice_without_audio", "camera_without_jpeg", "camera_with_audio_without_jpeg",
                      "usb_msc_without_storage"):
             self.assertNotIn("root_gate", fixture[name])
             ci = next(case for case in firmware_ci.STAGE_A_CI_NEGATIVE_CASES if case["name"] == name)

@@ -200,6 +200,10 @@ static_assert(sizeof(SingleSubmitterWorkSlot) == 4 * sizeof(void*),
               "SingleSubmitterWorkSlot must stay 16 bytes on the 32-bit target");
 #endif
 
+struct DisabledInternalWorkService {
+    bool PumpInternalStackWork() { return false; }
+};
+
 // Ticks left in a wait of `period` that began at `started`. Samples `now` once, so a
 // preemption across the deadline yields 0 instead of an unsigned underflow.
 inline TickType_t RemainingWaitTicks(TickType_t started, TickType_t now, TickType_t period) {

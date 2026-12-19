@@ -1,14 +1,19 @@
 #pragma once
 
+#include "phone_os/voice_features.h"
 #include "phone_os/voice_recorder_service.h"
 #include "phone_os/voice_pcm_assembler.h"
 #include "phone_os/voice_aec_diagnostic_capture.h"
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
 #include "phone_os/voice_diagnostic_audio_buffer.h"
 #include "phone_os/voice_wake_evaluator.h"
+#endif
 #include "phone_os/voice_wake_service.h"
 #include "phone_os/task-retirement.h"
 #include "phone_os/voice_afe_observation.h"
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
 #include "phone_os/voice_wake_frontend.h"
+#endif
 #include "phone_os/voice_mic_selector.h"
 #include "phone_os/voice_input_power_history.h"
 
@@ -22,8 +27,10 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
 #include <esp_mn_iface.h>
 #include <model_path.h>
+#endif
 #include <esp_afe_sr_iface.h>
 
 namespace rodakos {
@@ -42,7 +49,7 @@ public:
     void StopListening() override;
     void PrepareForAssistantHandoff() override;
     bool IsListening() const override;
-    bool IsAvailable() const override { return true; }
+    bool IsAvailable() const override { return RODAKOS_VOICE_HAS_LOCAL_WAKE != 0; }
     bool ConfigureWakeWord(const VoiceIdentityConfig& config) override;
 
     bool Start(const VoiceRecorderConfig& config) override;
@@ -111,10 +118,14 @@ private:
                             bool injected);
     void StartWakeFrontendLocked();
     void StopListeningStateLocked();
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
     void CleanWakeWindowLocked();
     void TrackWakeWindowLocked(const std::vector<int16_t>& samples, esp_mn_state_t state);
     bool ApplyWakeCommandLocked(const std::string& command);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
     void RecordWakeEvaluationLocked(esp_mn_state_t state);
+#endif
+#endif
     void FinishWakeEvaluationLocked(const char* reason);
     void ProcessConversationSamples(const int16_t* samples, size_t count, uint32_t generation,
                                     bool vad_valid, bool vad_speech);
@@ -125,7 +136,9 @@ private:
     void SetErrorLocked(const char* error);
 
     AudioCodecInput& input_;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
     VoiceAecDiagnosticCapture aec_diagnostic_capture_;
+#endif
     SemaphoreHandle_t lifecycle_mutex_ = nullptr;
     bool deinitializing_ = false;
     mutable SemaphoreHandle_t mutex_ = nullptr;
@@ -139,8 +152,12 @@ private:
     std::function<void(const std::string&)> pending_wake_callback_;
     std::function<void()> pending_notification_work_;
     NotificationWorkKind pending_notification_work_kind_ = NotificationWorkKind::kNone;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
     VoiceDiagnosticAudioBuffer diagnostic_audio_;
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
     VoiceWakeEvaluator wake_evaluator_;
+#endif
+#endif
     std::string pending_wake_word_;
     uint32_t pending_wake_generation_ = 0;
     bool initialized_ = false;
@@ -153,11 +170,14 @@ private:
     std::function<void(const std::string&)> on_wake_word_;
     std::deque<VoicePcmFrame> frames_;
     VoicePcmAssembler conversation_assembler_;
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
     srmodel_list_t* models_ = nullptr;
     esp_mn_iface_t* multinet_ = nullptr;
     model_iface_data_t* multinet_data_ = nullptr;
+#endif
     bool wake_model_ready_ = false;
     size_t wake_chunk_samples_ = 0;
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
     VoiceWakeFrontend wake_frontend_;
     std::vector<int16_t> wake_frontend_output_;
     std::vector<int16_t> wake_chunk_buffer_;
@@ -165,6 +185,7 @@ private:
     size_t wake_silent_samples_ = 0;
     int64_t wake_noise_energy_q8_ = 0;
     uint32_t wake_realignments_ = 0;
+#endif
     uint32_t wake_generation_ = 0;
     std::string last_error_;
     VoiceIdentityConfig wake_identity_ = DefaultVoiceIdentityConfig();

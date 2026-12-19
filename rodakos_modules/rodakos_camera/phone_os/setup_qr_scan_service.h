@@ -18,9 +18,15 @@ class WiFiAdapter;
 
 namespace rodakos {
 
-class AudioFocusService;
 class CameraService;
 class DeviceCloudConfigService;
+
+class SetupQrAudioFocus {
+public:
+    virtual ~SetupQrAudioFocus() = default;
+    virtual bool AcquireExclusiveFocus(uint32_t& token) = 0;
+    virtual void ReleaseFocus(uint32_t token) = 0;
+};
 
 // Setup-QR scan (docs/qr-provisioning.md). One PSRAM-stack worker owns the whole flow:
 // exclusive audio focus -> camera preview -> quirc decode -> stop camera -> parse. The UI then
@@ -58,7 +64,7 @@ struct SetupQrScanSnapshot {
 
 class SetupQrScanService {
 public:
-    SetupQrScanService(CameraService* camera, AudioFocusService* audio_focus, WiFiAdapter* wifi,
+    SetupQrScanService(CameraService* camera, SetupQrAudioFocus* audio_focus, WiFiAdapter* wifi,
                        DeviceCloudConfigService& cloud);
     ~SetupQrScanService();
     SetupQrScanService(const SetupQrScanService&) = delete;
@@ -95,7 +101,7 @@ private:
     void ReleaseResources();
 
     CameraService* camera_ = nullptr;
-    AudioFocusService* audio_focus_ = nullptr;
+    SetupQrAudioFocus* audio_focus_ = nullptr;
     WiFiAdapter* wifi_ = nullptr;
     DeviceCloudConfigService& cloud_;
 

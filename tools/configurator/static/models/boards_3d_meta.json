@@ -1,0 +1,1276 @@
+{
+  "rymcu_esp32c3_devkitm_1": {
+    "board": "rymcu_esp32c3_devkitm_1",
+    "title": "RYMCU ESP32-C3-DevKitM-1 V2.0",
+    "kind": "devkit_pcb",
+    "model_url": "/models/rymcu_esp32c3_devkitm_1.glb",
+    "dimensions_mm": {
+      "width": 25.37,
+      "length": 44.94,
+      "height": 4.97
+    },
+    "scene_scale": 0.02,
+    "pins": [
+      {
+        "side": "left",
+        "header_index": 1,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.31542
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 2,
+        "label": "3V3",
+        "gpio": null,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.26462
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 3,
+        "label": "3V3",
+        "gpio": null,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.21382
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 4,
+        "label": "IO2",
+        "gpio": 2,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.16302
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 5,
+        "label": "IO3",
+        "gpio": 3,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.11222
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 6,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.06142
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 7,
+        "label": "RST",
+        "gpio": null,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.01062
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 8,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          -0.2289,
+          0.0,
+          0.04018
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 9,
+        "label": "IO0",
+        "gpio": 0,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.09098
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 10,
+        "label": "IO1",
+        "gpio": 1,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.14178
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 11,
+        "label": "IO10",
+        "gpio": 10,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.19258
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 12,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.24338
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 13,
+        "label": "5V",
+        "gpio": null,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.29418
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 14,
+        "label": "5V",
+        "gpio": null,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.34498
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 15,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.39578
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 1,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.31542
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 2,
+        "label": "TX (IO21)",
+        "gpio": 21,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.26462
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 3,
+        "label": "RX (IO20)",
+        "gpio": 20,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.21382
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 4,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.16302
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 5,
+        "label": "IO9 (BOOT)",
+        "gpio": 9,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.11222
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 6,
+        "label": "IO8 (RGB)",
+        "gpio": 8,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.06142
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 7,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.01062
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 8,
+        "label": "IO7",
+        "gpio": 7,
+        "pos": [
+          0.22831,
+          0.0,
+          0.04018
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 9,
+        "label": "IO6",
+        "gpio": 6,
+        "pos": [
+          0.2286,
+          0.0,
+          0.09098
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 10,
+        "label": "IO5 (SCL)",
+        "gpio": 5,
+        "pos": [
+          0.2286,
+          0.0,
+          0.14178
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 11,
+        "label": "IO4 (SDA)",
+        "gpio": 4,
+        "pos": [
+          0.2286,
+          0.0,
+          0.19258
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 12,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          0.2286,
+          0.0,
+          0.24338
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 13,
+        "label": "IO18 (D-)",
+        "gpio": 18,
+        "pos": [
+          0.2286,
+          0.0,
+          0.29418
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 14,
+        "label": "IO19 (D+)",
+        "gpio": 19,
+        "pos": [
+          0.2286,
+          0.0,
+          0.34498
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 15,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          0.2286,
+          0.0,
+          0.39578
+        ]
+      }
+    ]
+  },
+  "rymcu_esp32_devkitc": {
+    "board": "rymcu_esp32_devkitc",
+    "title": "RYMCU ESP32-DevKitC V1.0",
+    "kind": "devkit_pcb",
+    "model_url": "/models/rymcu_esp32_devkitc.glb",
+    "dimensions_mm": {
+      "width": 27.87,
+      "length": 55.77,
+      "height": 4.97
+    },
+    "scene_scale": 0.02,
+    "pins": [
+      {
+        "side": "left",
+        "header_index": 1,
+        "label": "3V3",
+        "gpio": null,
+        "pos": [
+          -0.254,
+          0.0,
+          -0.40389
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 2,
+        "label": "RST",
+        "gpio": null,
+        "pos": [
+          -0.254,
+          0.0,
+          -0.35309
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 3,
+        "label": "VP (IO36)",
+        "gpio": 36,
+        "pos": [
+          -0.254,
+          0.0,
+          -0.30229
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 4,
+        "label": "VN (IO39)",
+        "gpio": 39,
+        "pos": [
+          -0.254,
+          0.0,
+          -0.25149
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 5,
+        "label": "IO34",
+        "gpio": 34,
+        "pos": [
+          -0.254,
+          0.0,
+          -0.20069
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 6,
+        "label": "IO35",
+        "gpio": 35,
+        "pos": [
+          -0.254,
+          0.0,
+          -0.14988
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 7,
+        "label": "IO32",
+        "gpio": 32,
+        "pos": [
+          -0.254,
+          0.0,
+          -0.09908
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 8,
+        "label": "IO33",
+        "gpio": 33,
+        "pos": [
+          -0.254,
+          0.0,
+          -0.04828
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 9,
+        "label": "IO25",
+        "gpio": 25,
+        "pos": [
+          -0.254,
+          0.0,
+          0.00252
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 10,
+        "label": "IO26",
+        "gpio": 26,
+        "pos": [
+          -0.254,
+          0.0,
+          0.05332
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 11,
+        "label": "IO27",
+        "gpio": 27,
+        "pos": [
+          -0.254,
+          0.0,
+          0.10412
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 12,
+        "label": "IO14",
+        "gpio": 14,
+        "pos": [
+          -0.254,
+          0.0,
+          0.15492
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 13,
+        "label": "IO12",
+        "gpio": 12,
+        "pos": [
+          -0.254,
+          0.0,
+          0.20572
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 14,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          -0.254,
+          0.0,
+          0.25652
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 15,
+        "label": "IO13",
+        "gpio": 13,
+        "pos": [
+          -0.254,
+          0.0,
+          0.30732
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 16,
+        "label": "SD2 (IO9)",
+        "gpio": 9,
+        "pos": [
+          -0.254,
+          0.0,
+          0.35812
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 17,
+        "label": "SD3 (IO10)",
+        "gpio": 10,
+        "pos": [
+          -0.254,
+          0.0,
+          0.40892
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 18,
+        "label": "CMD (IO11)",
+        "gpio": 11,
+        "pos": [
+          -0.254,
+          0.0,
+          0.45972
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 19,
+        "label": "5V",
+        "gpio": null,
+        "pos": [
+          -0.254,
+          0.0,
+          0.51052
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 1,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          0.254,
+          0.0,
+          -0.40135
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 2,
+        "label": "IO23",
+        "gpio": 23,
+        "pos": [
+          0.254,
+          0.0,
+          -0.35055
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 3,
+        "label": "IO22 (SCL)",
+        "gpio": 22,
+        "pos": [
+          0.254,
+          0.0,
+          -0.29975
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 4,
+        "label": "TxD (IO1)",
+        "gpio": 1,
+        "pos": [
+          0.254,
+          0.0,
+          -0.24895
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 5,
+        "label": "RxD (IO3)",
+        "gpio": 3,
+        "pos": [
+          0.254,
+          0.0,
+          -0.19815
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 6,
+        "label": "IO21 (SDA)",
+        "gpio": 21,
+        "pos": [
+          0.254,
+          0.0,
+          -0.14734
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 7,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          0.254,
+          0.0,
+          -0.09654
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 8,
+        "label": "IO19",
+        "gpio": 19,
+        "pos": [
+          0.254,
+          0.0,
+          -0.04574
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 9,
+        "label": "IO18",
+        "gpio": 18,
+        "pos": [
+          0.254,
+          0.0,
+          0.00506
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 10,
+        "label": "IO5",
+        "gpio": 5,
+        "pos": [
+          0.254,
+          0.0,
+          0.05586
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 11,
+        "label": "IO17 (RGB)",
+        "gpio": 17,
+        "pos": [
+          0.254,
+          0.0,
+          0.10666
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 12,
+        "label": "IO16",
+        "gpio": 16,
+        "pos": [
+          0.254,
+          0.0,
+          0.15746
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 13,
+        "label": "IO4",
+        "gpio": 4,
+        "pos": [
+          0.254,
+          0.0,
+          0.20826
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 14,
+        "label": "IO0 (BOOT)",
+        "gpio": 0,
+        "pos": [
+          0.254,
+          0.0,
+          0.25906
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 15,
+        "label": "IO2",
+        "gpio": 2,
+        "pos": [
+          0.254,
+          0.0,
+          0.30986
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 16,
+        "label": "IO15",
+        "gpio": 15,
+        "pos": [
+          0.254,
+          0.0,
+          0.36066
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 17,
+        "label": "SD1 (IO8)",
+        "gpio": 8,
+        "pos": [
+          0.254,
+          0.0,
+          0.41146
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 18,
+        "label": "SD0 (IO7)",
+        "gpio": 7,
+        "pos": [
+          0.254,
+          0.0,
+          0.46226
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 19,
+        "label": "CLK (IO6)",
+        "gpio": 6,
+        "pos": [
+          0.254,
+          0.0,
+          0.51306
+        ]
+      }
+    ]
+  },
+  "rymcu_esp32s3_devkitc_1": {
+    "board": "rymcu_esp32s3_devkitc_1",
+    "title": "RYMCU ESP32-S3-DevKitC-1 V1.2",
+    "kind": "devkit_pcb",
+    "model_url": "/models/rymcu_esp32s3_devkitc_1.glb",
+    "dimensions_mm": {
+      "width": 25.37,
+      "length": 70.9,
+      "height": 4.97
+    },
+    "scene_scale": 0.02,
+    "pins": [
+      {
+        "side": "left",
+        "header_index": 1,
+        "label": "3V3",
+        "gpio": null,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.54603
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 2,
+        "label": "3V3",
+        "gpio": null,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.49523
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 3,
+        "label": "RST",
+        "gpio": null,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.44443
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 4,
+        "label": "IO4",
+        "gpio": 4,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.39363
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 5,
+        "label": "IO5",
+        "gpio": 5,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.34283
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 6,
+        "label": "IO6",
+        "gpio": 6,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.29203
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 7,
+        "label": "IO7",
+        "gpio": 7,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.24123
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 8,
+        "label": "IO15",
+        "gpio": 15,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.19043
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 9,
+        "label": "IO16",
+        "gpio": 16,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.13963
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 10,
+        "label": "IO17",
+        "gpio": 17,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.08883
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 11,
+        "label": "IO18",
+        "gpio": 18,
+        "pos": [
+          -0.2286,
+          0.0,
+          -0.03803
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 12,
+        "label": "IO8 (SDA)",
+        "gpio": 8,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.01277
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 13,
+        "label": "IO3",
+        "gpio": 3,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.06357
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 14,
+        "label": "IO46",
+        "gpio": 46,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.11437
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 15,
+        "label": "IO9 (SCL)",
+        "gpio": 9,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.16517
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 16,
+        "label": "IO10",
+        "gpio": 10,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.21597
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 17,
+        "label": "IO11",
+        "gpio": 11,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.26678
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 18,
+        "label": "IO12",
+        "gpio": 12,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.31758
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 19,
+        "label": "IO13",
+        "gpio": 13,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.36838
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 20,
+        "label": "IO14",
+        "gpio": 14,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.41918
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 21,
+        "label": "5V",
+        "gpio": null,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.46998
+        ]
+      },
+      {
+        "side": "left",
+        "header_index": 22,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          -0.2286,
+          0.0,
+          0.52078
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 1,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.54603
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 2,
+        "label": "TX (IO43)",
+        "gpio": 43,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.49523
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 3,
+        "label": "RX (IO44)",
+        "gpio": 44,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.44443
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 4,
+        "label": "IO1",
+        "gpio": 1,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.39363
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 5,
+        "label": "IO2",
+        "gpio": 2,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.34283
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 6,
+        "label": "IO42",
+        "gpio": 42,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.29203
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 7,
+        "label": "IO41",
+        "gpio": 41,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.24123
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 8,
+        "label": "IO40",
+        "gpio": 40,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.19043
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 9,
+        "label": "IO39",
+        "gpio": 39,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.13963
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 10,
+        "label": "IO38 (RGB)",
+        "gpio": 38,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.08883
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 11,
+        "label": "IO37 (PSRAM)",
+        "gpio": 37,
+        "pos": [
+          0.2286,
+          0.0,
+          -0.03803
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 12,
+        "label": "IO36 (PSRAM)",
+        "gpio": 36,
+        "pos": [
+          0.2286,
+          0.0,
+          0.01277
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 13,
+        "label": "IO35 (PSRAM)",
+        "gpio": 35,
+        "pos": [
+          0.2286,
+          0.0,
+          0.06357
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 14,
+        "label": "IO0 (BOOT)",
+        "gpio": 0,
+        "pos": [
+          0.2286,
+          0.0,
+          0.11437
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 15,
+        "label": "IO45",
+        "gpio": 45,
+        "pos": [
+          0.2286,
+          0.0,
+          0.16517
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 16,
+        "label": "IO48",
+        "gpio": 48,
+        "pos": [
+          0.2286,
+          0.0,
+          0.21597
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 17,
+        "label": "IO47",
+        "gpio": 47,
+        "pos": [
+          0.2286,
+          0.0,
+          0.26678
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 18,
+        "label": "IO21",
+        "gpio": 21,
+        "pos": [
+          0.2286,
+          0.0,
+          0.31758
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 19,
+        "label": "IO20 (D+)",
+        "gpio": 20,
+        "pos": [
+          0.2286,
+          0.0,
+          0.36838
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 20,
+        "label": "IO19 (D-)",
+        "gpio": 19,
+        "pos": [
+          0.2286,
+          0.0,
+          0.41918
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 21,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          0.2286,
+          0.0,
+          0.46998
+        ]
+      },
+      {
+        "side": "right",
+        "header_index": 22,
+        "label": "GND",
+        "gpio": null,
+        "pos": [
+          0.2286,
+          0.0,
+          0.52078
+        ]
+      }
+    ]
+  }
+}
