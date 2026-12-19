@@ -133,4 +133,8 @@ private:
     bool queue_paused_ = false;
 };
 
+inline AudioFocusService::AudioFocusService(MusicPlayerService& music_player,
+                                            AudioOutputService& audio_output)
+    : AudioFocusService(audio_output, &music_player) {}
+
 }  // namespace rodakos

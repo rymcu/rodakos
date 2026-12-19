@@ -49,10 +49,6 @@ const char* ModeName(MusicPlaybackMode mode) {
 
 }  // namespace
 
-AudioFocusService::AudioFocusService(MusicPlayerService& music_player,
-                                     AudioOutputService& audio_output)
-    : AudioFocusService(audio_output, &music_player) {}
-
 MusicPlayerService::MusicPlayerService(AudioService& audio, FileService* file_service)
     : audio_(audio), file_service_(file_service) {
     mutex_ = xSemaphoreCreateMutex();

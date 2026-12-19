@@ -235,12 +235,14 @@ if(EXPECT STREQUAL "")
     message(FATAL_ERROR "a registered pass needs a nonempty source expectation")
 endif()
 set(_expect "")
-foreach(_key IN LISTS EXPECT)
-    list(APPEND _expect "${_unit_${_key}}")
-endforeach()
+if(NOT EXPECT STREQUAL "NONE")
+    foreach(_key IN LISTS EXPECT)
+        list(APPEND _expect "${_unit_${_key}}")
+    endforeach()
+endif()
 expect_same("SRCS" "${_got_srcs}" "${_expect}")
-expect_same("REQUIRES" "${_got_requires}" "")
-expect_same("PRIV_REQUIRES" "${_got_priv}" "lvgl")
+expect_same("REQUIRES" "${_got_requires}" "lvgl")
+expect_same("PRIV_REQUIRES" "${_got_priv}" "")
 foreach(_src IN LISTS _got_srcs)
     if(NOT EXISTS "${COMPONENT}/${_src}")
         message(FATAL_ERROR "registered source does not exist: ${_src}")
@@ -263,19 +265,22 @@ function(rodak_add_font_registration_test name early configs expect)
 endfunction()
 set(_rodak_fonts_full "cjk,lunar,icons20,icons30,logo")
 rodak_add_font_registration_test(early_no_config 1 "" "${_rodak_fonts_full}")
-rodak_add_font_registration_test(early_ignores_off 1 "CJK=,LUNAR=,BOOT_LOGO=" "${_rodak_fonts_full}")
-rodak_add_font_registration_test(all_on 0 "CJK=y,LUNAR=y,BOOT_LOGO=y" "${_rodak_fonts_full}")
-rodak_add_font_registration_test(env 0 "CJK=,LUNAR=,BOOT_LOGO=" "icons20,icons30")
-rodak_add_font_registration_test(cjk_off 0 "CJK=,LUNAR=y,BOOT_LOGO=y" "lunar,icons20,icons30,logo")
-rodak_add_font_registration_test(lunar_off 0 "CJK=y,LUNAR=,BOOT_LOGO=y" "cjk,icons20,icons30,logo")
-rodak_add_font_registration_test(logo_off 0 "CJK=y,LUNAR=y,BOOT_LOGO=" "cjk,lunar,icons20,icons30")
-rodak_add_font_registration_test(cjk_only 0 "CJK=y,LUNAR=,BOOT_LOGO=" "cjk,icons20,icons30")
-rodak_add_font_registration_test(lunar_only 0 "CJK=,LUNAR=y,BOOT_LOGO=" "lunar,icons20,icons30")
-rodak_add_font_registration_test(logo_only 0 "CJK=,LUNAR=,BOOT_LOGO=y" "icons20,icons30,logo")
+rodak_add_font_registration_test(early_ignores_off 1 "CJK=,LUNAR=,BOOT_LOGO=,ICON=,LARGE_ICON=" "${_rodak_fonts_full}")
+rodak_add_font_registration_test(all_on 0 "CJK=y,LUNAR=y,BOOT_LOGO=y,ICON=y,LARGE_ICON=y" "${_rodak_fonts_full}")
+rodak_add_font_registration_test(env 0 "CJK=,LUNAR=,BOOT_LOGO=,ICON=,LARGE_ICON=" "NONE")
+rodak_add_font_registration_test(icons_only 0 "CJK=,LUNAR=,BOOT_LOGO=,ICON=y,LARGE_ICON=y" "icons20,icons30")
+rodak_add_font_registration_test(icon20_only 0 "CJK=,LUNAR=,BOOT_LOGO=,ICON=y,LARGE_ICON=" "icons20")
+rodak_add_font_registration_test(icon30_only 0 "CJK=,LUNAR=,BOOT_LOGO=,ICON=,LARGE_ICON=y" "icons30")
+rodak_add_font_registration_test(cjk_off 0 "CJK=,LUNAR=y,BOOT_LOGO=y,ICON=y,LARGE_ICON=y" "lunar,icons20,icons30,logo")
+rodak_add_font_registration_test(lunar_off 0 "CJK=y,LUNAR=,BOOT_LOGO=y,ICON=y,LARGE_ICON=y" "cjk,icons20,icons30,logo")
+rodak_add_font_registration_test(logo_off 0 "CJK=y,LUNAR=y,BOOT_LOGO=,ICON=y,LARGE_ICON=y" "cjk,lunar,icons20,icons30")
+rodak_add_font_registration_test(cjk_only 0 "CJK=y,LUNAR=,BOOT_LOGO=,ICON=y,LARGE_ICON=y" "cjk,icons20,icons30")
+rodak_add_font_registration_test(lunar_only 0 "CJK=,LUNAR=y,BOOT_LOGO=,ICON=y,LARGE_ICON=y" "lunar,icons20,icons30")
+rodak_add_font_registration_test(logo_only 0 "CJK=,LUNAR=,BOOT_LOGO=y,ICON=y,LARGE_ICON=y" "icons20,icons30,logo")
 # A configured pass that lacks a leaf has not resolved rodakos_ui's Kconfig: never "disabled".
-foreach(_missing CJK LUNAR BOOT_LOGO)
+foreach(_missing CJK LUNAR BOOT_LOGO ICON LARGE_ICON)
     set(_configs "")
-    foreach(_leaf CJK LUNAR BOOT_LOGO)
+    foreach(_leaf CJK LUNAR BOOT_LOGO ICON LARGE_ICON)
         if(NOT _leaf STREQUAL _missing)
             string(APPEND _configs "${_leaf}=y,")
         endif()
@@ -358,7 +363,11 @@ endif()
 if(NOT DEFINED ABSENT)
     message(FATAL_ERROR "the link map check needs an ABSENT list, even an empty one")
 endif()
-string(REPLACE "," ";" _PRESENT "${PRESENT}")
+if("${PRESENT}" STREQUAL "NONE")
+    set(_PRESENT "")
+else()
+    string(REPLACE "," ";" _PRESENT "${PRESENT}")
+endif()
 string(REPLACE "," ";" _ABSENT "${ABSENT}")
 set(_seen_PRESENT "")
 set(_seen_ABSENT "")
@@ -485,16 +494,19 @@ rodak_add_expect_test(rodakos_font_link_map_check_rejects_missing_absent nonzero
     "${CMAKE_COMMAND}" "-DMAP=${_rodak_fixture_full}" "-DPRESENT=${_i20},${_i30},${_cjk},${_lun},${_edx}"
     -P "${_rodak_font_map_check}")
 
-# name|mode|CJK LUNAR BOOT_LOGO. "strict" writes sdkconfig.h with the enabled leaves only; "host"
-# has no sdkconfig.h and passes a leaf as -DCONFIG_*=0 only where it is off.
+# name|mode|CJK LUNAR BOOT_LOGO ICON LARGE_ICON. "strict" writes sdkconfig.h with the enabled
+# leaves only; "host" has no sdkconfig.h and passes a leaf as -DCONFIG_*=0 only where it is off.
 set(_rodak_font_variants
-    "all_on|strict|1 1 1"
-    "env|strict|0 0 0"
-    "cjk_only|strict|1 0 0"
-    "lunar_only|strict|0 1 0"
-    "logo_only|strict|0 0 1"
-    "host_default|host|1 1 1"
-    "host_lunar_logo_zero|host|1 0 0")
+    "all_on|strict|1 1 1 1 1"
+    "env|strict|0 0 0 0 0"
+    "icons_only|strict|0 0 0 1 1"
+    "icon20_only|strict|0 0 0 1 0"
+    "icon30_only|strict|0 0 0 0 1"
+    "cjk_only|strict|1 0 0 1 1"
+    "lunar_only|strict|0 1 0 1 1"
+    "logo_only|strict|0 0 1 1 1"
+    "host_default|host|1 1 1 1 1"
+    "host_lunar_logo_zero|host|1 0 0 1 1")
 foreach(_variant IN LISTS _rodak_font_variants)
     string(REPLACE "|" ";" _parts "${_variant}")
     list(GET _parts 0 _name)
@@ -505,11 +517,10 @@ foreach(_variant IN LISTS _rodak_font_variants)
     set(_includes "")
     set(_defs "")
     set(_header "#pragma once\n")
-    set(_present "font_puhui_16_4;font_puhui_lunar_12_4;font_edix_36_4")
-    set(_icons "rodakos_icons_20_4;rodakos_icons_30_4")
+    set(_present "font_puhui_16_4;font_puhui_lunar_12_4;font_edix_36_4;rodakos_icons_20_4;rodakos_icons_30_4")
     set(_absent "")
     set(_index 0)
-    foreach(_leaf CJK LUNAR BOOT_LOGO)
+    foreach(_leaf CJK LUNAR BOOT_LOGO ICON LARGE_ICON)
         list(GET _flags ${_index} _on)
         list(GET _present ${_index} _unit)
         list(APPEND _defs RODAK_FONT_EXPECT_${_leaf}=${_on})
@@ -524,8 +535,11 @@ foreach(_variant IN LISTS _rodak_font_variants)
         math(EXPR _index "${_index} + 1")
     endforeach()
     list(REMOVE_ITEM _present ${_absent})
-    list(APPEND _present ${_icons})
-    string(REPLACE ";" "," _present "${_present}")
+    if(_present STREQUAL "")
+        set(_present "NONE")
+    else()
+        string(REPLACE ";" "," _present "${_present}")
+    endif()
     string(REPLACE ";" "," _absent "${_absent}")
     if(_mode STREQUAL "strict")
         file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/font_${_name}_config/sdkconfig.h" "${_header}")
