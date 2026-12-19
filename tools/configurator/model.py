@@ -776,14 +776,14 @@ STAGE_B_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "key": "CONFIG_SPIRAM_MODE_OCT",
-        "title": "Octal PSRAM Mode (ESP32-S3R8 / N8R8)",
-        "zh_title": "八线 Octal PSRAM 模式 (S3R8/N8R8)",
+        "title": "Octal PSRAM Mode (N8R8 / N16R8 only; uncheck for N8R2 Quad)",
+        "zh_title": "八线 Octal PSRAM 模式 (仅 N8R8/N16R8；N8R2 四线勿勾)",
         "type": "bool",
         "default": False,
         "owner_component": "toolchain",
         "owner_feature": None,
         "flash_delta_bytes": 0,
-        "help": "Select Octal SPI interface when CONFIG_SPIRAM=y on ESP32-S3 N8R8 / N16R8 modules.",
+        "help": "Select 8-line Octal PSRAM on N8R8/N16R8. Leave unchecked on N8R2 (2 MiB 4-line Quad PSRAM -> emits CONFIG_SPIRAM_MODE_QUAD=y).",
     },
 )
 
@@ -1001,6 +1001,147 @@ CHIP_BASE_SRAM_BYTES: dict[str, int] = {
     "esp32s3": 135_000,
 }
 
+DIRECT_AB_PARTITIONS_BY_FLASH_MB: dict[int, str] = {
+    4: "partitions_4m_ab.csv",
+    8: "partitions_8m_ab.csv",
+    16: "partitions_16m_ab.csv",
+}
+FALLBACK_SLOT_CAPACITY_BY_PARTITION: dict[str, int] = {
+    "partitions_4m_ab.csv": 0x1D0000,
+    "partitions_8m_ab.csv": 0x3D0000,
+    "partitions_16m_ab.csv": 0x7D0000,
+    "partitions_16m.csv": 0xD50000,
+}
+
+CHIP_MODULE_CAPABILITIES: dict[str, dict[str, Any]] = {
+    "esp32s3": {
+        "flash_mb_options": (4, 8, 16),
+        "psram_modes": ("none", "quad", "octal"),
+        "default_variant": "n4",
+        "presets": (
+            {
+                "id": "n4",
+                "code": "N4",
+                "zh_label": "N4 (4M · 无PSRAM)",
+                "flash_mb": 4,
+                "psram_mode": "none",
+                "note": "ESP32-S3-WROOM-1-N4：4MB Flash (双 1.81 MiB A/B 槽位)，无外部 PSRAM",
+            },
+            {
+                "id": "n4r2",
+                "code": "N4R2",
+                "zh_label": "N4R2 (4M · 2M四线)",
+                "flash_mb": 4,
+                "psram_mode": "quad",
+                "note": "ESP32-S3-WROOM-1-N4R2：4MB Flash + 2MB 四线 Quad PSRAM (GPIO33..37 保持可用)",
+            },
+            {
+                "id": "n8",
+                "code": "N8",
+                "zh_label": "N8 (8M · 无PSRAM)",
+                "flash_mb": 8,
+                "psram_mode": "none",
+                "note": "ESP32-S3-WROOM-1-N8：8MB Flash (双 3.81 MiB A/B 槽位)，无外部 PSRAM",
+            },
+            {
+                "id": "n8r2",
+                "code": "N8R2",
+                "badge": "主流",
+                "zh_label": "N8R2 (8M · 2M四线)",
+                "flash_mb": 8,
+                "psram_mode": "quad",
+                "note": "主流标配 ESP32-S3-WROOM-1-N8R2：8MB Flash (双 3.81 MiB A/B 槽位) + 2MB 四线 Quad PSRAM",
+            },
+            {
+                "id": "n8r8",
+                "code": "N8R8",
+                "zh_label": "N8R8 (8M · 8M八线)",
+                "flash_mb": 8,
+                "psram_mode": "octal",
+                "note": "ESP32-S3-WROOM-1-N8R8：8MB Flash (双 3.81 MiB A/B 槽位) + 8MB 八线 Octal PSRAM (锁定 GPIO33..37)",
+            },
+            {
+                "id": "n16r8",
+                "code": "N16R8",
+                "zh_label": "N16R8 (16M · 8M八线)",
+                "flash_mb": 16,
+                "psram_mode": "octal",
+                "note": "ESP32-S3-WROOM-1-N16R8：16MB Flash (双 7.81 MiB A/B 槽位) + 8MB 八线 Octal PSRAM (锁定 GPIO33..37)",
+            },
+        ),
+    },
+    "esp32": {
+        "flash_mb_options": (4, 8, 16),
+        "psram_modes": ("none", "quad"),
+        "default_variant": "wroom_n4",
+        "presets": (
+            {
+                "id": "wroom_n4",
+                "code": "WROOM-32 (N4)",
+                "zh_label": "WROOM-32 (4M · 无PSRAM)",
+                "flash_mb": 4,
+                "psram_mode": "none",
+                "note": "经典 ESP32-WROOM-32：4MB Flash (双 1.81 MiB A/B 槽位)，无外部 PSRAM",
+            },
+            {
+                "id": "wroom_n8",
+                "code": "WROOM-32 (N8)",
+                "zh_label": "WROOM-32E (8M · 无PSRAM)",
+                "flash_mb": 8,
+                "psram_mode": "none",
+                "note": "ESP32-WROOM-32E-N8：8MB Flash (双 3.81 MiB A/B 槽位)，无外部 PSRAM",
+            },
+            {
+                "id": "wrover_n4r8",
+                "code": "WROVER (4M+PSRAM)",
+                "zh_label": "WROVER (4M · 四线PSRAM)",
+                "flash_mb": 4,
+                "psram_mode": "quad",
+                "note": "ESP32-WROVER：4MB Flash + 四线 Quad PSRAM (占用 GPIO16/17)",
+            },
+            {
+                "id": "wrover_n8r8",
+                "code": "WROVER (8M+PSRAM)",
+                "zh_label": "WROVER-E (8M · 四线PSRAM)",
+                "flash_mb": 8,
+                "psram_mode": "quad",
+                "note": "ESP32-WROVER-E-N8R8：8MB Flash (双 3.81 MiB A/B 槽位) + 四线 Quad PSRAM (占用 GPIO16/17)",
+            },
+            {
+                "id": "wrover_n16r8",
+                "code": "WROVER (16M+PSRAM)",
+                "zh_label": "WROVER-E (16M · 四线PSRAM)",
+                "flash_mb": 16,
+                "psram_mode": "quad",
+                "note": "ESP32-WROVER-E-N16R8：16MB Flash (双 7.81 MiB A/B 槽位) + 四线 Quad PSRAM (占用 GPIO16/17)",
+            },
+        ),
+    },
+    "esp32c3": {
+        "flash_mb_options": (4, 8),
+        "psram_modes": ("none",),
+        "default_variant": "c3_n4",
+        "presets": (
+            {
+                "id": "c3_n4",
+                "code": "MINI-1 (N4)",
+                "zh_label": "MINI-1 / WROOM (4M)",
+                "flash_mb": 4,
+                "psram_mode": "none",
+                "note": "标准 ESP32-C3 4MB Flash 模组 (双 1.81 MiB A/B 槽位，芯片不支持外部 PSRAM)",
+            },
+            {
+                "id": "c3_n8",
+                "code": "WROOM-02 (N8)",
+                "zh_label": "WROOM-02-N8 (8M)",
+                "flash_mb": 8,
+                "psram_mode": "none",
+                "note": "大容量 ESP32-C3 8MB Flash 模组 (双 3.81 MiB A/B 槽位)",
+            },
+        ),
+    },
+}
+
 
 def parse_kconfig_file(path: Path) -> dict[str, Any]:
     """Parse CONFIG_X=y/n/int/str and '# CONFIG_X is not set' lines from a defaults file."""
@@ -1038,8 +1179,10 @@ def parse_kconfig_file(path: Path) -> dict[str, Any]:
 
 def parse_partition_app_slot(partition_csv_path: Path) -> dict[str, Any]:
     """Parse the primary app slot (ota_0) size and partition summary from a partition CSV."""
+    fallback_cap = FALLBACK_SLOT_CAPACITY_BY_PARTITION.get(partition_csv_path.name, 0x1D0000)
+    fallback_slot = "ota_0" if partition_csv_path.name == "partitions_16m.csv" else "ota_0 / ota_1"
     if not partition_csv_path.is_file():
-        return {"slot_name": "ota_0", "slot_capacity_bytes": 1_900_544, "partitions": []}
+        return {"slot_name": fallback_slot, "slot_capacity_bytes": fallback_cap, "partitions": []}
     partitions: list[dict[str, Any]] = []
     ota_slots: list[tuple[str, int]] = []
     for raw_line in partition_csv_path.read_text(encoding="utf-8").splitlines():
@@ -1135,6 +1278,7 @@ def discover_boards(repo_root: Path = REPO_ROOT) -> list[dict[str, Any]]:
                 "effective_features": effective_features,
                 "board_dir": board_dir.relative_to(repo_root).as_posix(),
                 "base_hardware": base_hw,
+                "fixed_module_spec": not bool(raw.get("headless", True)),
                 **periph_info,
             }
         )
@@ -1242,6 +1386,7 @@ def discover_products(repo_root: Path = REPO_ROOT) -> list[dict[str, Any]]:
                 )
         user_overrides: dict[str, Any] = {}
         raw_extra_lines: list[str] = []
+        inferred_flash_mb = 16 if not board_info["headless"] else 4
         if spec["sdkconfig_defaults_user"]:
             cand = Path(spec["sdkconfig_defaults_user"])
             user_path = cand if cand.is_absolute() else (repo_root / cand)
@@ -1249,8 +1394,42 @@ def discover_products(repo_root: Path = REPO_ROOT) -> list[dict[str, Any]]:
                 user_path = pjson.parent / cand
             if user_path.is_file():
                 parsed_user = parse_kconfig_file(user_path)
+                managed_spiram_extras = {
+                    "CONFIG_SPIRAM_SPEED_80M": True,
+                    "CONFIG_SPIRAM_USE_MALLOC": True,
+                    "CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL": 512,
+                    "CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL": 65536,
+                    "CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM": True,
+                }
+                managed_flash_keys = {
+                    "CONFIG_ESPTOOLPY_FLASHSIZE_4MB": 4,
+                    "CONFIG_ESPTOOLPY_FLASHSIZE_8MB": 8,
+                    "CONFIG_ESPTOOLPY_FLASHSIZE_16MB": 16,
+                }
+                managed_part_files = {
+                    "partitions_4m_ab.csv": 4,
+                    "partitions_8m_ab.csv": 8,
+                    "partitions_16m_ab.csv": 16,
+                }
                 for key, val in parsed_user.items():
-                    if key in STAGE_B_BY_KEY:
+                    if key in managed_flash_keys:
+                        if val is True and board_info["headless"]:
+                            inferred_flash_mb = managed_flash_keys[key]
+                        continue
+                    if (
+                        key == "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME"
+                        and isinstance(val, str)
+                        and val in managed_part_files
+                        and board_info["headless"]
+                    ):
+                        inferred_flash_mb = managed_part_files[val]
+                        continue
+                    if key == "CONFIG_SPIRAM_MODE_QUAD" and val is True:
+                        stage_b["CONFIG_SPIRAM_MODE_OCT"] = False
+                        user_overrides["CONFIG_SPIRAM_MODE_OCT"] = False
+                    elif key in managed_spiram_extras and managed_spiram_extras[key] == val:
+                        continue
+                    elif key in STAGE_B_BY_KEY:
                         stage_b[key] = val
                         user_overrides[key] = val
                     else:
@@ -1262,11 +1441,25 @@ def discover_products(repo_root: Path = REPO_ROOT) -> list[dict[str, Any]]:
                             raw_extra_lines.append(f"{key}={val}")
                         else:
                             raw_extra_lines.append(f'{key}="{val}"')
+        if not board_info["headless"]:
+            inferred_psram_mode = "octal"
+        elif bool(stage_b.get("CONFIG_SPIRAM", False)):
+            inferred_psram_mode = (
+                "octal"
+                if board_info["chip"] == "esp32s3" and bool(stage_b.get("CONFIG_SPIRAM_MODE_OCT", False))
+                else "quad"
+            )
+        else:
+            inferred_psram_mode = "none"
         items.append(
             {
                 **spec,
                 "manifest_path": pjson.relative_to(repo_root).as_posix(),
                 "stage_b": stage_b,
+                "module_spec": {
+                    "flash_mb": inferred_flash_mb,
+                    "psram_mode": inferred_psram_mode,
+                },
                 "user_overrides": user_overrides,
                 "extra_kconfig_lines": raw_extra_lines,
                 "peripherals": periph_draft,
@@ -1336,6 +1529,15 @@ def resolve_phone_apps(features: list[str], stage_b: dict[str, Any]) -> dict[str
         "total_count": len(PHONE_APPS_SPEC),
         "apps": resolved_apps,
     }
+
+
+def infer_profile_for_features(features: list[str]) -> str:
+    """Infer canonical RodakOS runtime profile from selected Stage A features."""
+    if "ui" in features and "apps" in features:
+        return "phone-os"
+    if "ui" in features:
+        return "hybrid-aiot"
+    return "headless-aiot"
 
 
 def _default_capabilities_for_features(features: list[str]) -> dict[str, bool]:
@@ -1553,12 +1755,131 @@ def _build_dag(
     return {"nodes": nodes, "edges": edges}
 
 
+def resolve_module_spec(
+    board_info: dict[str, Any],
+    raw_module_spec: Any,
+    stage_b: dict[str, Any],
+    errors: list[dict[str, str]],
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    """Resolve Flash capacity, partition table, and PSRAM bus mode for a board + module variant."""
+    chip = str(board_info["chip"])
+    if not board_info.get("headless", True):
+        slot_info = parse_partition_app_slot(repo_root / str(board_info["partition_file"]))
+        return {
+            "fixed": True,
+            "overridden": False,
+            "preset_id": "bigsmart_fixed",
+            "code": "16MB + 8MB Octal",
+            "zh_summary": "成品整机固定规格：16 MiB Flash (Recovery) + 8 MiB 八线 Octal PSRAM",
+            "flash_mb": 16,
+            "psram_mode": "octal",
+            "partition_file": str(board_info["partition_file"]),
+            "slot_name": slot_info["slot_name"],
+            "slot_capacity_bytes": slot_info["slot_capacity_bytes"],
+            "partitions": slot_info["partitions"],
+        }
+
+    cap = CHIP_MODULE_CAPABILITIES.get(chip, CHIP_MODULE_CAPABILITIES["esp32s3"])
+    allowed_flash: tuple[int, ...] = cap["flash_mb_options"]
+    allowed_psram: tuple[str, ...] = cap["psram_modes"]
+
+    flash_mb = 4
+    if isinstance(raw_module_spec, dict) and "flash_mb" in raw_module_spec:
+        try:
+            cand_flash = int(raw_module_spec["flash_mb"])
+        except (TypeError, ValueError):
+            cand_flash = -1
+        if cand_flash not in allowed_flash:
+            errors.append(
+                {
+                    "stage": "Module Flash Spec",
+                    "message": (
+                        f"Flash size {raw_module_spec['flash_mb']!r} MB is not supported on {chip} "
+                        f"(supported: {list(allowed_flash)} MB)"
+                    ),
+                }
+            )
+        else:
+            flash_mb = cand_flash
+
+    if isinstance(raw_module_spec, dict) and "psram_mode" in raw_module_spec:
+        cand_psram = str(raw_module_spec["psram_mode"]).strip().lower()
+        if cand_psram not in allowed_psram:
+            errors.append(
+                {
+                    "stage": "Module PSRAM Spec",
+                    "message": (
+                        f"PSRAM mode {cand_psram!r} is not supported on {chip} "
+                        f"(supported: {list(allowed_psram)})"
+                    ),
+                }
+            )
+            psram_mode = "none"
+        else:
+            psram_mode = cand_psram
+        stage_b["CONFIG_SPIRAM"] = psram_mode != "none"
+        stage_b["CONFIG_SPIRAM_MODE_OCT"] = psram_mode == "octal"
+    else:
+        if bool(stage_b.get("CONFIG_SPIRAM", False)) and chip in generate_product_compose.PSRAM_TARGETS:
+            psram_mode = (
+                "octal"
+                if chip == "esp32s3" and bool(stage_b.get("CONFIG_SPIRAM_MODE_OCT", False))
+                else "quad"
+            )
+        else:
+            psram_mode = "none"
+
+    matched_preset = next(
+        (
+            pr
+            for pr in cap["presets"]
+            if pr["flash_mb"] == flash_mb and pr["psram_mode"] == psram_mode
+        ),
+        None,
+    )
+    if matched_preset:
+        preset_id = matched_preset["id"]
+        code = matched_preset["code"]
+        zh_summary = matched_preset["note"]
+    else:
+        preset_id = "custom"
+        psram_short = (
+            "无 PSRAM"
+            if psram_mode == "none"
+            else ("四线 Quad PSRAM" if psram_mode == "quad" else "八线 Octal PSRAM")
+        )
+        if chip == "esp32s3":
+            suffix = "R2" if psram_mode == "quad" else ("R8" if psram_mode == "octal" else "")
+            code = f"N{flash_mb}{suffix}"
+        else:
+            code = f"{flash_mb}MB + {psram_short}"
+        zh_summary = f"自定义模组规格：{flash_mb} MiB Flash (Direct A/B) · {psram_short}"
+
+    partition_file = DIRECT_AB_PARTITIONS_BY_FLASH_MB.get(flash_mb, "partitions_4m_ab.csv")
+    slot_info = parse_partition_app_slot(repo_root / partition_file)
+    return {
+        "fixed": False,
+        "overridden": (flash_mb != 4) or (psram_mode != "none"),
+        "preset_id": preset_id,
+        "code": code,
+        "zh_summary": zh_summary,
+        "flash_mb": flash_mb,
+        "psram_mode": psram_mode,
+        "partition_file": partition_file,
+        "slot_name": slot_info["slot_name"],
+        "slot_capacity_bytes": slot_info["slot_capacity_bytes"],
+        "partitions": slot_info["partitions"],
+    }
+
+
 def render_sdkconfig_defaults_user(
     board_info: dict[str, Any],
     features: list[str],
     stage_b: dict[str, Any],
     extra_lines: list[str] | None = None,
     effective_has_adc: bool | None = None,
+    module_spec: dict[str, Any] | None = None,
 ) -> str:
     """Render deterministic Layer 4 sdkconfig.defaults.user text for the current recipe."""
     has_adc = bool(board_info.get("has_adc", False)) if effective_has_adc is None else effective_has_adc
@@ -1567,6 +1888,17 @@ def render_sdkconfig_defaults_user(
     lines: list[str] = [
         "# Generated by RodakOS Visual Configurator (Stage B & product defaults).",
     ]
+    if module_spec and not module_spec.get("fixed", False) and int(module_spec.get("flash_mb", 4)) != 4:
+        f_mb = int(module_spec["flash_mb"])
+        part_name = str(module_spec["partition_file"])
+        lines.extend(
+            [
+                f"# Module Flash capacity & Direct A/B partition table override ({module_spec['code']}: {f_mb} MiB).",
+                "# CONFIG_ESPTOOLPY_FLASHSIZE_4MB is not set",
+                f"CONFIG_ESPTOOLPY_FLASHSIZE_{f_mb}MB=y",
+                f'CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="{part_name}"',
+            ]
+        )
     active_owners = {"rodakos_core", "rodakos_cloud", "toolchain"}
     for feat in features:
         feat_meta = STAGE_A_BY_ID.get(feat)
@@ -1580,7 +1912,18 @@ def render_sdkconfig_defaults_user(
             continue
         if item.get("requires_board_adc") and not has_adc:
             continue
-        if key == "CONFIG_SPIRAM_MODE_OCT" and not bool(stage_b.get("CONFIG_SPIRAM", False)):
+        if key == "CONFIG_SPIRAM" and board_info["chip"] not in generate_product_compose.PSRAM_TARGETS:
+            continue
+        if key == "CONFIG_SPIRAM_MODE_OCT":
+            if not bool(stage_b.get("CONFIG_SPIRAM", False)) or board_info["chip"] != "esp32s3":
+                continue
+            want_oct = bool(stage_b.get("CONFIG_SPIRAM_MODE_OCT", False))
+            base_oct = bool(base_defaults.get("CONFIG_SPIRAM_MODE_OCT", False))
+            if want_oct:
+                if not base_oct:
+                    lines.append("CONFIG_SPIRAM_MODE_OCT=y")
+            else:
+                lines.append("CONFIG_SPIRAM_MODE_QUAD=y")
             continue
         if key in (
             "CONFIG_RODAKOS_WAKE_AEC",
@@ -1653,6 +1996,8 @@ def render_sdkconfig_defaults_user(
             [
                 "CONFIG_SPIRAM_SPEED_80M=y",
                 "CONFIG_SPIRAM_USE_MALLOC=y",
+                "CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512",
+                "CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536",
                 "CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y",
             ]
         )
@@ -1669,9 +2014,13 @@ def render_sdkconfig_defaults_user(
 def render_starter_app_main(
     product_id: str,
     periph_eval: dict[str, Any] | None = None,
+    *,
+    features: list[str] | None = None,
+    compact_display: bool = False,
 ) -> str:
     """Render minimal zero-extra-stack Tier 1 StandardProduct app_main.cc."""
     safe_name = re.sub(r"[^a-zA-Z0-9_]", "_", product_id)
+    feat_set = set(features or ())
     pnorm = (periph_eval or {}).get("normalized") or {}
     disp_kind = (pnorm.get("display") or {}).get("kind", "none")
     relays = pnorm.get("relays") or []
@@ -1681,10 +2030,13 @@ def render_starter_app_main(
         '#include "rodakos_compose_generated.h"',
         '#include "standard_product_runtime.h"',
     ]
+    if "apps" in feat_set and "ui" in feat_set:
+        includes.insert(0, '#include "apps/built_in_apps.h"')
+        includes.insert(1, '#include "phone_os/phone_app_registry.h"')
     if custom_devices:
         includes.insert(0, '#include "esp_board_manager.h"')
         includes.insert(1, '#include "gen_board_device_custom.h"')
-    if disp_kind == "ssd1306_oled":
+    if disp_kind == "ssd1306_oled" and not ("apps" in feat_set and "ui" in feat_set):
         includes.insert(0, '#include "iot_kit/ssd1306_i2c_oled.h"')
         includes.insert(1, '#include "phone_os/rodakos_platform.h"')
     if relays:
@@ -1715,6 +2067,30 @@ def render_starter_app_main(
                 "    }",
                 f"    return static_cast<const {struct_t}*>(raw_cfg);",
                 "}",
+            ]
+        )
+
+    if "apps" in feat_set and "ui" in feat_set:
+        return "\n".join(
+            [
+                *includes,
+                "",
+                "namespace {",
+                *extra_globals,
+                "constexpr rodak::UserAppDescriptor kProductApp{",
+                f'    .app_name = "{safe_name}",',
+                "};",
+                "}  // namespace",
+                "",
+                'extern "C" void app_main(void) {',
+                "    PhoneAppRegistry registry;",
+                "    RegisterRodakBuiltInApps(registry);",
+                "    (void)registry.Finalize();",
+                "    (void)rodak::RunStandardProduct(kProductApp, nullptr,",
+                "                                    rodak::generated::ComposeStandard,",
+                "                                    rodak::generated::GetProductSpec());",
+                "}",
+                "",
             ]
         )
 
@@ -1768,14 +2144,36 @@ def render_starter_app_main(
             ]
         )
 
-    if disp_kind == "spi_lcd":
+    if disp_kind == "spi_lcd" or ("ui" in feat_set and compact_display):
         return "\n".join(
             [
                 *includes,
                 "",
                 "namespace {",
+                "constexpr rodak::CompactDisplayConfig kCompactDisplayConfig{};",
                 "rodak::CompactDisplaySession g_compact_display{};",
                 *extra_globals,
+                "",
+                "bool BuildCompactScreen(void*, void* display) {",
+                "    return display != nullptr;",
+                "}",
+                "",
+                "bool InitCompactDisplayStage(void*, rodak::ProductContext&) {",
+                "#if RODAK_STANDARD_HAS_COMPACT_DISPLAY",
+                "    const rodak::CompactDisplayPortOps& port = rodak::EspLvglCompactDisplayPortOps();",
+                "    void* display = g_compact_display.Open(port, kCompactDisplayConfig);",
+                "    if (display != nullptr) {",
+                "        (void)g_compact_display.Publish(port, kCompactDisplayConfig, display,",
+                "                                        BuildCompactScreen, nullptr);",
+                "    }",
+                "#endif",
+                "    return true;",
+                "}",
+                "",
+                "const rodak::StandardDisplayHooks kDisplayHooks{",
+                "    .context = &g_compact_display,",
+                "    .init_display = InitCompactDisplayStage,",
+                "};",
                 "",
                 "constexpr rodak::UserAppDescriptor kProductApp{",
                 f'    .app_name = "{safe_name}",',
@@ -1783,11 +2181,10 @@ def render_starter_app_main(
                 "}  // namespace",
                 "",
                 'extern "C" void app_main(void) {',
-                "    const rodak::StandardDisplayHooks hooks = g_compact_display.MakeDisplayHooks();",
                 "    (void)rodak::RunStandardProduct(kProductApp, nullptr,",
                 "                                    rodak::generated::ComposeStandard,",
                 "                                    rodak::generated::GetProductSpec(),",
-                "                                    &hooks);",
+                "                                    &kDisplayHooks);",
                 "}",
                 "",
             ]
@@ -2002,6 +2399,18 @@ def evaluate_recipe(draft: dict[str, Any], repo_root: Path = REPO_ROOT) -> dict[
                 stage_b[key] = ival
     if not effective_has_adc:
         stage_b["CONFIG_RODAKOS_BATTERY_ADC"] = False
+    if chip not in generate_product_compose.PSRAM_TARGETS:
+        stage_b["CONFIG_SPIRAM"] = False
+    if chip != "esp32s3" or not bool(stage_b.get("CONFIG_SPIRAM", False)):
+        stage_b["CONFIG_SPIRAM_MODE_OCT"] = False
+
+    module_spec = resolve_module_spec(
+        board_info,
+        draft.get("module_spec"),
+        stage_b,
+        errors,
+        repo_root=repo_root,
+    )
     if "voice" in ordered_features and not bool(
         stage_b.get("CONFIG_RODAKOS_VOICE_LOCAL_WAKE", True)
     ):
@@ -2031,7 +2440,9 @@ def evaluate_recipe(draft: dict[str, Any], repo_root: Path = REPO_ROOT) -> dict[
 
     # Product metadata & Capabilities
     product_id = str(draft.get("product") or "custom_aiot_node").strip()
-    profile = str(draft.get("profile") or board_info["profile"] or "headless-aiot").strip()
+    recommended_profile = infer_profile_for_features(ordered_features)
+    raw_profile = str(draft.get("profile") or "").strip()
+    profile = raw_profile or recommended_profile
     device_name = str(draft.get("device_name") or f"RodakOS {product_id}").strip()
     product_key = str(draft.get("product_key") or product_id.replace("_", "-")).strip()
     raw_amend_dir = str(draft.get("amend_dir") or "").strip()
@@ -2315,19 +2726,65 @@ def evaluate_recipe(draft: dict[str, Any], repo_root: Path = REPO_ROOT) -> dict[
         est_flash = max(1_000_000, 7_616_112 - default_off_savings)
         est_sram = 186_565 - (0 if bool(stage_b.get("CONFIG_RODAKOS_APP_MESSAGES", True)) else 7_168)
 
-    slot_capacity = int(board_info["slot_capacity_bytes"])
+    slot_capacity = int(module_spec["slot_capacity_bytes"])
+    effective_slot_name = str(module_spec["slot_name"])
+    effective_partition_file = str(module_spec["partition_file"])
     remaining_bytes = slot_capacity - est_flash
     usage_pct = round((est_flash / slot_capacity) * 100.0, 1) if slot_capacity > 0 else 0.0
 
     # Engineering warnings
+    if mode in ("product", "ephemeral") and raw_profile and profile != recommended_profile:
+        if profile == "headless-aiot" and "ui" in ordered_features:
+            warnings.append(
+                {
+                    "stage": "Profile Mismatch",
+                    "message": (
+                        f"Profile is 'headless-aiot', but Stage A 'ui' (LVGL) is enabled. "
+                        f"Recommended profile is '{recommended_profile}' (or trim 'ui')."
+                    ),
+                }
+            )
+        elif profile == "hybrid-aiot" and "ui" not in ordered_features:
+            warnings.append(
+                {
+                    "stage": "Profile Mismatch",
+                    "message": (
+                        "Profile 'hybrid-aiot' expects Stage A feature 'ui' (LVGL compact display), "
+                        "which is currently trimmed."
+                    ),
+                }
+            )
+        elif profile == "hybrid-aiot" and "apps" in ordered_features:
+            warnings.append(
+                {
+                    "stage": "Profile Mismatch",
+                    "message": (
+                        "Profile 'hybrid-aiot' also compiles Stage A 'apps' (full Phone desktop apps). "
+                        "Consider switching Profile to 'phone-os' or trimming 'apps'."
+                    ),
+                }
+            )
+        elif profile == "phone-os" and (
+            "ui" not in ordered_features or "apps" not in ordered_features
+        ):
+            warnings.append(
+                {
+                    "stage": "Profile Mismatch",
+                    "message": (
+                        "Profile 'phone-os' expects Stage A features 'ui' + 'apps' "
+                        "(Phone desktop shell & built-in apps), which are not both enabled."
+                    ),
+                }
+            )
+
     if remaining_bytes < 0:
         warnings.append(
             {
                 "stage": "Flash Slot Overflow Risk",
                 "message": (
-                    f"Estimated image ({est_flash:,} B) exceeds {board_info['slot_name']} capacity "
-                    f"({slot_capacity:,} B) by {-remaining_bytes:,} B. "
-                    "Consider disabling CONFIG_RODAKOS_UI_CJK_FONT, heavy media modules, or enabling -Os."
+                    f"Estimated image ({est_flash:,} B) exceeds {effective_slot_name} capacity "
+                    f"({slot_capacity:,} B in {effective_partition_file}) by {-remaining_bytes:,} B. "
+                    "Consider selecting an 8MB/16MB module variant, disabling CONFIG_RODAKOS_UI_CJK_FONT, or enabling -Os."
                 ),
             }
         )
@@ -2336,8 +2793,23 @@ def evaluate_recipe(draft: dict[str, Any], repo_root: Path = REPO_ROOT) -> dict[
             {
                 "stage": "Tight Flash Headroom",
                 "message": (
-                    f"Estimated slot usage is {usage_pct}% ({remaining_bytes:,} B free). "
+                    f"Estimated slot usage is {usage_pct}% ({remaining_bytes:,} B free in {effective_partition_file}). "
                     "Enable CONFIG_COMPILER_OPTIMIZATION_SIZE (-Os) to preserve OTA margin."
+                ),
+            }
+        )
+
+    if (
+        board_name == "rymcu_esp32_devkitc"
+        and module_spec["psram_mode"] == "quad"
+        and not bool(periph_eval["normalized"]["rgb_override"].get("enabled"))
+    ):
+        warnings.append(
+            {
+                "stage": "WROVER PSRAM Pin Note",
+                "message": (
+                    "ESP32 WROVER Quad PSRAM uses GPIO16/GPIO17, sharing GPIO17 with DevKitC default "
+                    "rgb_light. Remap rgb_light in Peripherals or disable status_led on WROVER hardware."
                 ),
             }
         )
@@ -2391,6 +2863,7 @@ def evaluate_recipe(draft: dict[str, Any], repo_root: Path = REPO_ROOT) -> dict[
         stage_b,
         extra_lines=extra_kconfig_lines if isinstance(extra_kconfig_lines, list) else None,
         effective_has_adc=effective_has_adc,
+        module_spec=module_spec,
     )
 
     if mode == "product":
@@ -2413,12 +2886,29 @@ def evaluate_recipe(draft: dict[str, Any], repo_root: Path = REPO_ROOT) -> dict[
             f'-DRODAKOS_PRODUCT_JSON="$PWD/build/_studio_recipes/{product_id}/product.json" build"'
         )
     else:
-        defaults_rel_path = f"build/{board_name}/sdkconfig.defaults.studio"
+        defaults_rel_path = f"build/_studio_defaults/{board_name}/sdkconfig.defaults.studio"
         build_dir_rel = f"build/{board_name}"
-        cli_cmd = (
-            "powershell -NoProfile -ExecutionPolicy Bypass -Command "
-            f'". .\\activate_idf.ps1 -Version v6.0.2; .\\build_rodakos.ps1 -Board {board_name} -Isolated"'
+        base_sb_for_cli = compute_base_stage_b_defaults(
+            effective_board_for_sb, ordered_features, repo_root=repo_root
         )
+        has_board_stage_b_diff = any(
+            stage_b.get(k) != base_sb_for_cli.get(k) for k in base_sb_for_cli
+        ) or bool(module_spec.get("overridden"))
+        if has_board_stage_b_diff:
+            cli_cmd = (
+                "powershell -NoProfile -ExecutionPolicy Bypass -Command "
+                '". .\\activate_idf.ps1 -Version v6.0.2; '
+                f"if (Test-Path {build_dir_rel}/sdkconfig) {{ Remove-Item -Force {build_dir_rel}/sdkconfig }}; "
+                f".\\generate_board_config.ps1 -Board {board_name} -BuildDir {build_dir_rel} "
+                f"-UserDefaults {defaults_rel_path} -Isolated; "
+                f"idf.py -B {build_dir_rel} -DSDKCONFIG={build_dir_rel}/sdkconfig "
+                f'-DRODAKOS_DEPENDENCIES_LOCK={build_dir_rel}/dependencies.lock build"'
+            )
+        else:
+            cli_cmd = (
+                "powershell -NoProfile -ExecutionPolicy Bypass -Command "
+                f'". .\\activate_idf.ps1 -Version v6.0.2; .\\build_rodakos.ps1 -Board {board_name} -Isolated"'
+            )
 
     manifest_obj: dict[str, Any] = {
         "product": product_id,
@@ -2443,7 +2933,10 @@ def evaluate_recipe(draft: dict[str, Any], repo_root: Path = REPO_ROOT) -> dict[
         "valid": len(errors) == 0,
         "mode": mode,
         "board": {**board_info, "effective_has_adc": effective_has_adc},
+        "module_spec": module_spec,
         "product": product_id,
+        "profile": profile,
+        "recommended_profile": recommended_profile,
         "features": ordered_features,
         "stage_b": stage_b,
         "capabilities": capabilities,
@@ -2460,9 +2953,9 @@ def evaluate_recipe(draft: dict[str, Any], repo_root: Path = REPO_ROOT) -> dict[
         "phone_apps": phone_apps,
         "peripherals": periph_eval,
         "budget": {
-            "partition_file": board_info["partition_file"],
+            "partition_file": effective_partition_file,
             "ota_mode": board_info["ota_mode"],
-            "slot_name": board_info["slot_name"],
+            "slot_name": effective_slot_name,
             "slot_capacity_bytes": slot_capacity,
             "estimated_image_bytes": est_flash,
             "estimated_remaining_bytes": remaining_bytes,
@@ -2473,7 +2966,12 @@ def evaluate_recipe(draft: dict[str, Any], repo_root: Path = REPO_ROOT) -> dict[
             "build_dir": build_dir_rel,
             "product_json": json.dumps(manifest_obj, ensure_ascii=False, indent=2) + "\n",
             "sdkconfig_defaults_user": sdkconfig_user_text,
-            "app_main_cc": render_starter_app_main(product_id, periph_eval=periph_eval),
+            "app_main_cc": render_starter_app_main(
+                product_id,
+                periph_eval=periph_eval,
+                features=ordered_features,
+                compact_display=bool(capabilities.get("compact_display", False)),
+            ),
             "custom_cpp_preview": periph_eval.get("custom_cpp_preview", ""),
             "amend_files": periph_eval["amend_files"],
             "cli_command": cli_cmd,
@@ -2487,6 +2985,15 @@ def build_bootstrap_payload(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     return {
         "boards": discover_boards(repo_root),
         "products": discover_products(repo_root),
+        "module_capabilities": {
+            chip: {
+                "flash_mb_options": list(spec["flash_mb_options"]),
+                "psram_modes": list(spec["psram_modes"]),
+                "default_variant": spec["default_variant"],
+                "presets": [dict(pr) for pr in spec["presets"]],
+            }
+            for chip, spec in CHIP_MODULE_CAPABILITIES.items()
+        },
         "stage_a_catalog": list(STAGE_A_CATALOG),
         "stage_b_catalog": list(STAGE_B_CATALOG),
         "capability_catalog": list(CAPABILITY_CATALOG),

@@ -23,6 +23,9 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
     { id: "rymcu_esp32c3_devkitm_1", short: "ESP32-C3" },
   ];
 
+  // Rotate vertical GLB models -90 deg around Y so boards lie horizontally (USB left, Antenna right)
+  const BASE_ROTATION_Y = -Math.PI * 0.5;
+
   class Board3DController {
     constructor() {
       this.metaByBoard = null;
@@ -58,8 +61,8 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
       this.bottomLight = null;
       this.boardRoot = null;
       this.modelBounds = new THREE.Box3(
-        new THREE.Vector3(-0.3, -0.05, -0.7),
-        new THREE.Vector3(0.3, 0.1, 0.7)
+        new THREE.Vector3(-0.7, -0.05, -0.3),
+        new THREE.Vector3(0.7, 0.1, 0.3)
       );
       this.pinRecords = [];
       this.bigsmartParts = {};
@@ -139,12 +142,19 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 
       card.querySelectorAll("[data-3d-preset]").forEach((btn) => {
         btn.addEventListener("click", () => {
+          if (this.boardRoot) {
+            this.boardRoot.rotation.set(0, BASE_ROTATION_Y, 0);
+            this._recomputeModelBounds();
+          }
           this.setCameraPreset(btn.getAttribute("data-3d-preset"));
         });
       });
 
       card.querySelector("#btn3dFit").addEventListener("click", () => {
-        if (this.boardRoot) this.boardRoot.rotation.y = 0;
+        if (this.boardRoot) {
+          this.boardRoot.rotation.set(0, BASE_ROTATION_Y, 0);
+          this._recomputeModelBounds();
+        }
         this.setCameraPreset(this.viewPreset || "iso");
       });
 
@@ -382,9 +392,42 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
       }
     }
 
+    _computeFrustumDistance(dir, targetVec, tanH, tanVUsable, padX = 0.04, padZ = 0.08) {
+      const fwd = dir.clone().negate();
+      const worldUp = new THREE.Vector3(0, 1, 0);
+      const right = new THREE.Vector3().crossVectors(fwd, worldUp);
+      if (right.lengthSq() < 1e-6) {
+        right.set(1, 0, 0);
+      } else {
+        right.normalize();
+      }
+      const camUp = new THREE.Vector3().crossVectors(right, fwd).normalize();
+
+      const min = this.modelBounds.min;
+      const max = this.modelBounds.max;
+      const xs = [min.x - padX, max.x + padX];
+      const ys = [min.y - 0.02, max.y + 0.03];
+      const zs = [min.z - padZ, max.z + padZ];
+
+      let needed = 0.45;
+      const rel = new THREE.Vector3();
+      for (const x of xs) {
+        for (const y of ys) {
+          for (const z of zs) {
+            rel.set(x - targetVec.x, y - targetVec.y, z - targetVec.z);
+            const alongDir = rel.dot(dir);
+            const rx = Math.abs(rel.dot(right));
+            const ry = Math.abs(rel.dot(camUp));
+            needed = Math.max(needed, rx / tanH + alongDir, ry / tanVUsable + alongDir);
+          }
+        }
+      }
+      return needed;
+    }
+
     /**
      * Compute exact camera position & target from actual 3D bounding box + canvas aspect ratio
-     * so 100% of the board (antenna to Type-C ports) fits inside the viewport without clipping.
+     * so 100% of the horizontal board (Type-C ports on left to RF antenna on right) fits cleanly.
      */
     setCameraPreset(preset, instant = false) {
       if (!this.camera || !this.controls) return;
@@ -396,43 +439,48 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
       const h = Math.max(180, this.canvasHostEl.clientHeight || 380);
       const w = Math.max(300, this.canvasHostEl.clientWidth || 720);
       const aspect = w / h;
-      // Reserve bottom 42px for the HUD bar so the bottom of the board never hides behind it
-      const usableV = Math.max(0.66, (h - 46) / h);
+      // Reserve bottom HUD strip and top callout headroom
+      const usableV = Math.max(0.64, (h - 52) / h);
       const vHalf = THREE.MathUtils.degToRad(this.camera.fov * 0.5);
       const tanV = Math.tan(vHalf);
       const tanH = tanV * aspect;
+      const tanVUsable = tanV * usableV;
 
       const center = this.modelBounds.getCenter(new THREE.Vector3());
-      const size = this.modelBounds.getSize(new THREE.Vector3());
+      const hasActiveCallouts =
+        this.showLabels &&
+        this.pinRecords.some((r) => !r.labelEl.classList.contains("hidden"));
+      const padZ = hasActiveCallouts
+        ? preset === "top" || preset === "bottom"
+          ? 0.18
+          : 0.13
+        : 0.06;
 
       if (this.gridHelper) {
         this.gridHelper.visible = preset !== "bottom";
       }
 
-      let posVec;
+      let dir;
       const targetVec = center.clone();
-      const hudWorldShift = 0.04;
-      const fitTopDown = Math.max(
-        (size.z * 0.5 * 1.22) / (tanV * usableV),
-        ((size.x + 0.36) * 0.5 * 1.18) / tanH
-      );
-      const radius = Math.max(0.42, size.length() * 0.5);
-      const fitIso = (radius * 1.12) / Math.min(tanV * usableV, tanH * 0.92);
 
       if (preset === "top") {
-        targetVec.z += hudWorldShift;
-        posVec = new THREE.Vector3(center.x, center.y + fitTopDown + size.y * 0.5, targetVec.z + 0.015);
+        targetVec.z += hasActiveCallouts ? -0.03 : 0.015;
+        dir = new THREE.Vector3(0, 1, 0.012).normalize();
       } else if (preset === "bottom") {
-        targetVec.z -= hudWorldShift;
-        posVec = new THREE.Vector3(center.x, center.y - (fitTopDown + size.y * 0.5), targetVec.z - 0.015);
+        targetVec.z += hasActiveCallouts ? -0.04 : -0.015;
+        dir = new THREE.Vector3(0, -1, 0.012).normalize();
       } else if (preset === "side") {
-        const dir = new THREE.Vector3(0.88, 0.34, 0.32).normalize();
-        posVec = center.clone().add(dir.multiplyScalar(fitIso));
+        targetVec.y -= 0.01;
+        dir = new THREE.Vector3(-0.08, 0.24, 0.967).normalize();
       } else {
-        const dir = new THREE.Vector3(0.56, 0.62, 0.68).normalize();
-        targetVec.y -= 0.02;
-        posVec = targetVec.clone().add(dir.multiplyScalar(fitIso));
+        // Horizontal 3D perspective: board stays laid out left-to-right while revealing 3D pins & connectors
+        targetVec.y -= 0.015;
+        targetVec.z += 0.015;
+        dir = new THREE.Vector3(-0.09, 0.78, 0.62).normalize();
       }
+
+      const dist = this._computeFrustumDistance(dir, targetVec, tanH, tanVUsable, 0.05, padZ) * 1.07;
+      const posVec = targetVec.clone().add(dir.multiplyScalar(dist));
 
       if (instant) {
         this.camera.position.copy(posVec);
@@ -506,7 +554,7 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
         while (this.boardRoot.children.length > 0) {
           this.boardRoot.remove(this.boardRoot.children[0]);
         }
-        this.boardRoot.rotation.set(0, 0, 0);
+        this.boardRoot.rotation.set(0, BASE_ROTATION_Y, 0);
         this.labelsLayerEl.innerHTML = "";
         this.pinRecords = [];
 
@@ -691,7 +739,7 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
     }
 
     _updateHudForPin(rec) {
-      const sideZh = rec.meta.side === "left" ? "左侧排针" : "右侧排针";
+      const sideZh = rec.meta.side === "left" ? "上侧排针" : "下侧排针";
       const style = STATE_COLORS[rec.stateKey] || STATE_COLORS.free;
       const ownerStr = rec.owners.length > 0 ? rec.owners.join(" / ") : "未占用";
       const noteStr = rec.note ? ` · ${rec.note}` : "";
@@ -715,12 +763,15 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
       if (w < 20 || h < 20) return;
 
       const tmpV = new THREE.Vector3();
-      const leftItems = [];
-      const rightItems = [];
+      const centerProj = this.modelBounds.getCenter(new THREE.Vector3()).project(this.camera);
+      const boardMidY = (-centerProj.y * 0.5 + 0.5) * h;
+
+      const topItems = [];
+      const bottomItems = [];
 
       for (const rec of this.pinRecords) {
         if (rec.labelEl.classList.contains("hidden")) continue;
-        const yLift = this.viewPreset === "bottom" ? -0.11 : 0.14;
+        const yLift = this.viewPreset === "bottom" ? -0.1 : 0.13;
         tmpV.set(rec.meta.pos[0], rec.meta.pos[1] + yLift, rec.meta.pos[2]);
         if (this.boardRoot) {
           tmpV.applyMatrix4(this.boardRoot.matrixWorld);
@@ -731,35 +782,46 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
           continue;
         }
         const rawX = (tmpV.x * 0.5 + 0.5) * w;
-        const onScreenLeft = rawX < w * 0.5;
-        const sideOffset = onScreenLeft ? -34 : 34;
-        const sx = Math.min(w - 64, Math.max(64, rawX + sideOffset));
-        const sy = (-tmpV.y * 0.5 + 0.5) * h;
-        const bucket = onScreenLeft ? leftItems : rightItems;
-        bucket.push({ rec, sx, sy });
+        const rawY = (-tmpV.y * 0.5 + 0.5) * h;
+        const pillW = Math.max(82, rec.labelEl.offsetWidth || rec.labelEl.textContent.length * 7.2 + 18);
+        const sx = Math.min(w - pillW * 0.5 - 8, Math.max(pillW * 0.5 + 8, rawX));
+        const isUpperRow = rawY <= boardMidY;
+        if (isUpperRow) {
+          topItems.push({ rec, sx, sy: rawY - 10, pillW });
+        } else {
+          bottomItems.push({ rec, sx, sy: rawY + 14, pillW });
+        }
       }
 
-      for (const bucket of [leftItems, rightItems]) {
-        bucket.sort((a, b) => a.sy - b.sy);
-        let prevY = -999;
-        for (const item of bucket) {
-          if (item.sy < prevY + 20) {
-            item.sy = prevY + 20;
-          }
-          prevY = item.sy;
+      // Multi-tier horizontal shelf de-overlap above top pin row
+      topItems.sort((a, b) => a.sx - b.sx);
+      const topTiers = [];
+      for (const item of topItems) {
+        const leftEdge = item.sx - item.pillW * 0.5;
+        let tier = 0;
+        while (tier < topTiers.length && leftEdge < topTiers[tier] + 6) {
+          tier++;
         }
-        const maxBottom = h - 40;
-        if (bucket.length > 0 && bucket[bucket.length - 1].sy > maxBottom) {
-          let nextY = maxBottom;
-          for (let i = bucket.length - 1; i >= 0; i--) {
-            if (bucket[i].sy > nextY) bucket[i].sy = nextY;
-            nextY = bucket[i].sy - 20;
-          }
+        topTiers[tier] = item.sx + item.pillW * 0.5;
+        const finalY = Math.max(24, item.sy - tier * 23);
+        item.rec.labelEl.style.opacity = "1";
+        item.rec.labelEl.style.transform = `translate(-50%, -100%) translate(${item.sx.toFixed(1)}px, ${finalY.toFixed(1)}px)`;
+      }
+
+      // Multi-tier horizontal shelf de-overlap below bottom pin row
+      bottomItems.sort((a, b) => a.sx - b.sx);
+      const bottomTiers = [];
+      const maxBottomY = h - 62;
+      for (const item of bottomItems) {
+        const leftEdge = item.sx - item.pillW * 0.5;
+        let tier = 0;
+        while (tier < bottomTiers.length && leftEdge < bottomTiers[tier] + 6) {
+          tier++;
         }
-        for (const item of bucket) {
-          item.rec.labelEl.style.opacity = "1";
-          item.rec.labelEl.style.transform = `translate(-50%, -100%) translate(${item.sx.toFixed(1)}px, ${item.sy.toFixed(1)}px)`;
-        }
+        bottomTiers[tier] = item.sx + item.pillW * 0.5;
+        const finalY = Math.min(maxBottomY, item.sy + tier * 23);
+        item.rec.labelEl.style.opacity = "1";
+        item.rec.labelEl.style.transform = `translate(-50%, 0%) translate(${item.sx.toFixed(1)}px, ${finalY.toFixed(1)}px)`;
       }
     }
 

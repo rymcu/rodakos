@@ -14,7 +14,7 @@
       consoleMaximized: false,
       zenMode: false,
       preZenSnapshot: null,
-      sidebarWidth: 400,
+      sidebarWidth: 416,
       consoleHeight: 185,
       collapsedSections: new Set(),
       userToggledSbGroups: new Map(), // owner -> boolean (true = collapsed)
@@ -47,10 +47,18 @@
         relay_actuator: false,
       },
       stage_b: {},
+      module_spec: { flash_mb: 4, psram_mode: "none" },
       peripherals: null,
       peripherals_dirty: false,
     },
     evaluation: null,
+    currentArtifact: null,
+    serialPorts: [],
+    flashConfig: {
+      port: "",
+      flashMode: "PreserveNvs",
+      verifyBoot: true,
+    },
     selectedDagNodeId: null,
     activeView: "dag",
     eventSource: null,
@@ -89,6 +97,7 @@
           CONFIG_RODAKOS_IOT_ACTUATOR_HUB: true,
           CONFIG_RODAKOS_IOT_STATUS_LED: true,
         },
+        module_spec: { flash_mb: 4, psram_mode: "none" },
         peripherals: {
           i2c_bus: { override_pins: false, port: 0, sda: 4, scl: 5, enable_internal_pullup: true },
           display: { kind: "none" },
@@ -136,6 +145,7 @@
           CONFIG_RODAKOS_IOT_STATUS_LED: true,
           CONFIG_COMPILER_OPTIMIZATION_SIZE: true,
         },
+        module_spec: { flash_mb: 4, psram_mode: "none" },
         peripherals: {
           i2c_bus: { override_pins: false, port: 0, sda: 8, scl: 9, enable_internal_pullup: true },
           display: {
@@ -192,11 +202,12 @@
           relay_actuator: false,
         },
         stage_b: {
-          CONFIG_RODAKOS_UI_CJK_FONT: false,
           CONFIG_RODAKOS_UI_LUNAR_FONT: false,
           CONFIG_RODAKOS_UI_BOOT_LOGO_FONT: false,
-          CONFIG_COMPILER_OPTIMIZATION_SIZE: true,
+          CONFIG_SPIRAM: true,
+          CONFIG_SPIRAM_MODE_OCT: false,
         },
+        module_spec: { flash_mb: 8, psram_mode: "quad" },
       }),
     },
     {
@@ -219,6 +230,7 @@
         ],
         capabilities: { battery: true },
         stage_b: {},
+        module_spec: { flash_mb: 16, psram_mode: "octal" },
       }),
     },
   ];
@@ -678,6 +690,11 @@
         features: [...p.features],
         capabilities: { ...p.capabilities },
         stage_b: { ...p.stage_b },
+        module_spec: p.module_spec
+          ? { ...p.module_spec }
+          : p.board === "rymcu_bigsmart"
+          ? { flash_mb: 16, psram_mode: "octal" }
+          : { flash_mb: 4, psram_mode: "none" },
         peripherals: p.peripherals ? JSON.parse(JSON.stringify(p.peripherals)) : null,
         peripherals_dirty: false,
       };
@@ -716,6 +733,9 @@
               relay_actuator: false,
             },
         stage_b: {},
+        module_spec: b.fixed_module_spec
+          ? { flash_mb: 16, psram_mode: "octal" }
+          : { flash_mb: 4, psram_mode: "none" },
         peripherals: null,
         peripherals_dirty: false,
       };
@@ -725,8 +745,24 @@
     evaluateAndRender();
   }
 
+  function inferProfileFromFeatures(features = state.draft.features) {
+    const set = new Set(features);
+    if (set.has("ui") && set.has("apps")) return "phone-os";
+    if (set.has("ui")) return "hybrid-aiot";
+    return "headless-aiot";
+  }
+
+  function syncProfileFromFeatures() {
+    const nextProfile = inferProfileFromFeatures(state.draft.features);
+    state.draft.profile = nextProfile;
+    if (nextProfile === "phone-os" || nextProfile === "headless-aiot") {
+      state.draft.capabilities.compact_display = false;
+    }
+  }
+
   function applyAutoDependencies(featureId, enabled) {
     const set = new Set(state.draft.features);
+    const hadUi = set.has("ui");
     if (enabled) {
       set.add(featureId);
       if (featureId === "usb_msc") set.add("storage");
@@ -753,6 +789,11 @@
           state.draft.stage_b.CONFIG_RODAKOS_IOT_STATUS_LED = true;
         }
       }
+      if (set.has("apps")) {
+        state.draft.capabilities.compact_display = false;
+      } else if (!hadUi && set.has("ui")) {
+        state.draft.capabilities.compact_display = true;
+      }
     } else {
       set.delete(featureId);
       if (featureId === "storage") {
@@ -762,6 +803,9 @@
       if (featureId === "motion") {
         state.draft.capabilities.motion_sensor = false;
       }
+      if (featureId === "apps" && set.has("ui")) {
+        state.draft.capabilities.compact_display = true;
+      }
       if (featureId === "ui") {
         set.delete("appearance");
         set.delete("motion");
@@ -769,6 +813,16 @@
         state.draft.capabilities.compact_display = false;
         state.draft.capabilities.motion_sensor = false;
         if (!set.has("camera")) set.delete("rtc");
+        const curDispKind =
+          state.draft.peripherals?.display?.kind ||
+          state.evaluation?.peripherals?.normalized?.display?.kind;
+        if (curDispKind === "spi_lcd") {
+          const p = ensureDraftPeripherals(state.evaluation);
+          if (p && p.display) {
+            p.display.kind = "none";
+            state.draft.peripherals_dirty = true;
+          }
+        }
       }
       if (featureId === "audio") {
         set.delete("voice");
@@ -796,8 +850,233 @@
       ) {
         set.delete("jpeg_alloc");
       }
+      if (set.size === 0) {
+        set.add("iot_kit");
+        state.draft.capabilities.status_led = true;
+        state.draft.capabilities.temp_humidity_sensor = true;
+        if (state.draft.stage_b.CONFIG_RODAKOS_IOT_STATUS_LED === false) {
+          state.draft.stage_b.CONFIG_RODAKOS_IOT_STATUS_LED = true;
+        }
+      }
     }
     state.draft.features = Array.from(set);
+    syncProfileFromFeatures();
+  }
+
+  function applyProfileSmart(nextProfile) {
+    markCustomPresetIfChanged();
+    const prevFeatures = [...state.draft.features];
+    state.draft.profile = nextProfile;
+    const autoDeps = $("chkAutoDeps").checked || state.experience === "guided";
+    if (autoDeps && state.draft.mode !== "board") {
+      const curDispKind =
+        state.draft.peripherals?.display?.kind ||
+        state.evaluation?.peripherals?.normalized?.display?.kind;
+      if (nextProfile === "headless-aiot") {
+        if (state.draft.features.includes("ui")) {
+          applyAutoDependencies("ui", false);
+        }
+        state.draft.capabilities.compact_display = false;
+        if (curDispKind === "spi_lcd") {
+          const p = ensureDraftPeripherals(state.evaluation);
+          if (p && p.display) {
+            p.display.kind = "none";
+            state.draft.peripherals_dirty = true;
+          }
+        }
+        if (state.draft.features.length === 0) {
+          applyAutoDependencies("iot_kit", true);
+        }
+      } else if (nextProfile === "hybrid-aiot") {
+        if (!state.draft.features.includes("ui")) {
+          applyAutoDependencies("ui", true);
+        }
+        if (state.draft.features.includes("apps")) {
+          applyAutoDependencies("apps", false);
+        }
+        state.draft.capabilities.compact_display = true;
+        if (curDispKind === "ssd1306_oled") {
+          const p = ensureDraftPeripherals(state.evaluation);
+          if (p && p.display) {
+            p.display.kind = "none";
+            state.draft.peripherals_dirty = true;
+          }
+        }
+      } else if (nextProfile === "phone-os") {
+        if (!state.draft.features.includes("ui") || !state.draft.features.includes("apps")) {
+          applyAutoDependencies("apps", true);
+        }
+        state.draft.capabilities.compact_display = false;
+        if (curDispKind === "ssd1306_oled") {
+          const p = ensureDraftPeripherals(state.evaluation);
+          if (p && p.display) {
+            p.display.kind = "none";
+            state.draft.peripherals_dirty = true;
+          }
+        }
+      }
+      state.draft.profile = nextProfile;
+      const changed =
+        prevFeatures.length !== state.draft.features.length ||
+        prevFeatures.some((f) => !state.draft.features.includes(f));
+      if (changed) {
+        const labels = {
+          "headless-aiot": "已切换为 headless-aiot：自动裁剪 LVGL 界面栈",
+          "hybrid-aiot": "已切换为 hybrid-aiot：自动联动启用 ui 与紧凑屏能力",
+          "phone-os": "已切换为 phone-os：自动联动启用 ui + apps 桌面应用集",
+        };
+        if (labels[nextProfile]) showToast(labels[nextProfile]);
+      }
+    }
+    evaluateAndRender();
+  }
+
+  function clampModuleSpecForBoard(boardObj, currentSpec) {
+    if (boardObj.fixed_module_spec) {
+      return { flash_mb: 16, psram_mode: "octal" };
+    }
+    const cap = state.bootstrap?.module_capabilities?.[boardObj.chip] || {
+      flash_mb_options: [4, 8, 16],
+      psram_modes: ["none", "quad", "octal"],
+    };
+    const curFlash = Number(currentSpec?.flash_mb || 4);
+    const flash_mb = cap.flash_mb_options.includes(curFlash)
+      ? curFlash
+      : cap.flash_mb_options[cap.flash_mb_options.length - 1];
+    let psram_mode = String(currentSpec?.psram_mode || "none");
+    if (!cap.psram_modes.includes(psram_mode)) {
+      psram_mode = cap.psram_modes.includes("quad") && psram_mode === "octal" ? "quad" : "none";
+    }
+    return { flash_mb, psram_mode };
+  }
+
+  function applyModuleSpec(flashMb, psramMode) {
+    markCustomPresetIfChanged();
+    const nextFlash = Number(flashMb);
+    const nextPsram = String(psramMode);
+    state.draft.module_spec = {
+      flash_mb: nextFlash,
+      psram_mode: nextPsram,
+    };
+    state.draft.stage_b.CONFIG_SPIRAM = nextPsram !== "none";
+    state.draft.stage_b.CONFIG_SPIRAM_MODE_OCT = nextPsram === "octal";
+    evaluateAndRender();
+  }
+
+  function syncModuleSpecFromStageB(chip) {
+    const curFlash = Number(state.draft.module_spec?.flash_mb || state.evaluation?.module_spec?.flash_mb || 4);
+    let nextPsram = "none";
+    if (chip !== "esp32c3" && Boolean(state.draft.stage_b.CONFIG_SPIRAM)) {
+      nextPsram =
+        chip === "esp32s3" && Boolean(state.draft.stage_b.CONFIG_SPIRAM_MODE_OCT) ? "octal" : "quad";
+    }
+    state.draft.module_spec = {
+      flash_mb: curFlash,
+      psram_mode: nextPsram,
+    };
+  }
+
+  function renderModuleSpecPicker(mountEl, ev, compact = false) {
+    if (!mountEl || !ev?.module_spec || !state.bootstrap) return;
+    const ms = ev.module_spec;
+    const chip = ev.board.chip;
+    if (ms.fixed) {
+      mountEl.innerHTML = `
+        <div class="module-spec-locked">
+          <span>🔒</span>
+          <span>${escapeHtml(ms.zh_summary)}（单槽容量 ${formatBytes(ms.slot_capacity_bytes)}）</span>
+        </div>
+      `;
+      return;
+    }
+
+    const cap = state.bootstrap.module_capabilities?.[chip] || {
+      flash_mb_options: [4, 8],
+      psram_modes: ["none"],
+      presets: [],
+    };
+    const slotCapStr = formatBytes(ms.slot_capacity_bytes);
+    const pillsHtml = cap.presets
+      .map((pr) => {
+        const isActive = ms.preset_id === pr.id;
+        const badgeHtml = pr.badge ? `<span class="mod-preset-tag">${escapeHtml(pr.badge)}</span>` : "";
+        const labelText = compact ? pr.code : pr.zh_label;
+        return `<button type="button" class="mod-preset-pill${isActive ? " active" : ""}" data-mod-preset="${escapeHtml(pr.id)}" title="${escapeHtml(pr.note)}">${escapeHtml(labelText)}${badgeHtml}</button>`;
+      })
+      .join("");
+
+    const flashSlotHint = { 4: "1.81 MiB", 8: "3.81 MiB", 16: "7.81 MiB" };
+    const flashSlotShort = { 4: "1.81M", 8: "3.81M", 16: "7.81M" };
+    const flashOptionsHtml = cap.flash_mb_options
+      .map((mb) => {
+        const optText = compact
+          ? `${mb} MiB (单槽 ${flashSlotShort[mb] || ""} A/B)`
+          : `${mb} MiB Flash (单槽 ${flashSlotHint[mb] || ""} A/B)`;
+        return `<option value="${mb}" ${Number(ms.flash_mb) === mb ? "selected" : ""}>${optText}</option>`;
+      })
+      .join("");
+
+    const psramLabels = compact
+      ? {
+          none: "无外部 PSRAM",
+          quad: chip === "esp32s3" ? "四线 Quad (2MB R2)" : "四线 Quad (WROVER)",
+          octal: "八线 Octal (8MB R8)",
+        }
+      : {
+          none: "无外部 PSRAM",
+          quad: chip === "esp32s3" ? "四线 Quad PSRAM (R2 · 2MB)" : "四线 Quad PSRAM (WROVER)",
+          octal: "八线 Octal PSRAM (R8 · 锁 IO33..37)",
+        };
+    const psramOptionsHtml = cap.psram_modes
+      .map(
+        (pm) =>
+          `<option value="${pm}" ${ms.psram_mode === pm ? "selected" : ""}>${escapeHtml(psramLabels[pm] || pm)}</option>`
+      )
+      .join("");
+
+    const flashLabelText = compact
+      ? `Flash 容量 (${ms.partition_file.replace("partitions_", "").replace(".csv", "")})`
+      : `Flash 分区容量 (${ms.partition_file})`;
+
+    mountEl.innerHTML = `
+      <div class="module-spec-head">
+        <div class="module-spec-title">
+          <span>🧩 ${compact ? "核心板模组规格 (Flash / PSRAM)" : "选择核心板焊装的模组丝印规格 (自动联动分区表与四线/八线 PSRAM)"}</span>
+        </div>
+        <span class="module-spec-slot-pill">${escapeHtml(ms.code)} · 单槽 ${escapeHtml(slotCapStr)}</span>
+      </div>
+      <div class="module-preset-pills">${pillsHtml}</div>
+      <div class="module-custom-row">
+        <div class="field" title="分区表文件: ${escapeHtml(ms.partition_file)}">
+          <label>${escapeHtml(flashLabelText)}</label>
+          <select data-mod-field="flash_mb">${flashOptionsHtml}</select>
+        </div>
+        <div class="field">
+          <label>${compact ? "外部 PSRAM 总线" : "外部 PSRAM 总线模式"}</label>
+          <select data-mod-field="psram_mode" ${cap.psram_modes.length <= 1 ? "disabled" : ""}>${psramOptionsHtml}</select>
+        </div>
+      </div>
+      <div class="module-spec-note">${escapeHtml(ms.zh_summary)}</div>
+    `;
+
+    mountEl.querySelectorAll("[data-mod-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.dataset.modPreset;
+        const found = cap.presets.find((p) => p.id === pid);
+        if (found) {
+          applyModuleSpec(found.flash_mb, found.psram_mode);
+        }
+      });
+    });
+
+    mountEl.querySelectorAll("[data-mod-field]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const field = sel.dataset.modField;
+        const nextFlash = field === "flash_mb" ? Number(sel.value) : Number(ms.flash_mb);
+        const nextPsram = field === "psram_mode" ? sel.value : ms.psram_mode;
+        applyModuleSpec(nextFlash, nextPsram);
+      });
+    });
   }
 
   function selectBoardSmart(boardName) {
@@ -805,17 +1084,29 @@
     if (!b) return;
     const prevBoard = state.bootstrap.boards.find((item) => item.board === state.draft.board);
     const prevChip = prevBoard?.chip;
+    const wasPrevFixed = Boolean(prevBoard?.fixed_module_spec);
     markCustomPresetIfChanged();
     state.draft.board = b.board;
     if (state.draft.mode === "board") {
       state.draft.features = [...b.effective_features];
       state.draft.product = b.board;
+      state.draft.profile = b.profile;
       state.draft.stage_b = {};
+      state.draft.module_spec = b.fixed_module_spec
+        ? { flash_mb: 16, psram_mode: "octal" }
+        : { flash_mb: 4, psram_mode: "none" };
       state.draft.peripherals = null;
       state.draft.peripherals_dirty = false;
       state.activePresetKey = `board:${b.board}`;
       $("presetSelect").value = state.activePresetKey;
     } else {
+      const seedSpec = wasPrevFixed && !b.fixed_module_spec
+        ? { flash_mb: 4, psram_mode: "none" }
+        : state.draft.module_spec;
+      const clampedSpec = clampModuleSpecForBoard(b, seedSpec);
+      state.draft.module_spec = clampedSpec;
+      state.draft.stage_b.CONFIG_SPIRAM = clampedSpec.psram_mode !== "none";
+      state.draft.stage_b.CONFIG_SPIRAM_MODE_OCT = clampedSpec.psram_mode === "octal";
       // Reset non-overridden bus defaults and remap SPI LCD defaults across chip families
       if (state.draft.peripherals && b.base_hardware) {
         if (!state.draft.peripherals.i2c_bus?.override_pins && b.base_hardware.i2c_master) {
@@ -863,10 +1154,7 @@
           state.draft.stage_b.CONFIG_RODAKOS_IOT_STATUS_LED = true;
         }
         state.draft.features = Array.from(nextSet);
-        if (!nextSet.has("ui")) {
-          state.draft.capabilities.compact_display = false;
-          if (state.draft.profile !== "headless-aiot") state.draft.profile = "headless-aiot";
-        }
+        syncProfileFromFeatures();
         if (!nextSet.has("storage")) state.draft.capabilities.sd_storage = false;
         if (!nextSet.has("audio")) state.draft.capabilities.audio_output = false;
         if (!nextSet.has("motion")) state.draft.capabilities.motion_sensor = false;
@@ -1725,15 +2013,26 @@
       el.addEventListener("click", () => {
         if (locked) return;
         const nextKind = el.dataset.dispKind;
+        const autoDeps = $("chkAutoDeps").checked || state.experience === "guided";
         mutatePeripherals(ev, (targetP) => {
           const prevKind = targetP.display.kind;
           targetP.display.kind = nextKind;
           if (nextKind === "ssd1306_oled") {
-            if (!state.draft.features.includes("iot_kit")) applyAutoDependencies("iot_kit", true);
+            if (autoDeps && !state.draft.features.includes("iot_kit")) applyAutoDependencies("iot_kit", true);
             state.draft.stage_b.CONFIG_RODAKOS_IOT_DRIVER_SSD1306 = true;
             state.draft.capabilities.compact_display = false;
+            if (
+              autoDeps &&
+              prevKind === "spi_lcd" &&
+              !ev.board.base_hardware?.has_builtin_display &&
+              !["apps", "appearance", "motion", "rtc"].some((f) => state.draft.features.includes(f))
+            ) {
+              applyAutoDependencies("ui", false);
+            } else if (autoDeps) {
+              syncProfileFromFeatures();
+            }
           } else if (nextKind === "spi_lcd") {
-            if (!state.draft.features.includes("ui")) applyAutoDependencies("ui", true);
+            if (autoDeps && !state.draft.features.includes("ui")) applyAutoDependencies("ui", true);
             if (
               (ev.board.chip === "esp32c3" && targetP.display.spi_lcd.spi_host === "SPI3_HOST") ||
               (prevKind !== "spi_lcd" &&
@@ -1746,10 +2045,24 @@
                 ...defaultSpiLcdForChip(ev.board.chip),
               };
             }
-            state.draft.capabilities.compact_display = true;
-            state.draft.profile = "hybrid-aiot";
+            if (!state.draft.features.includes("apps")) {
+              state.draft.capabilities.compact_display = true;
+              if (autoDeps) state.draft.profile = "hybrid-aiot";
+            } else if (autoDeps) {
+              syncProfileFromFeatures();
+            }
           } else {
             state.draft.capabilities.compact_display = false;
+            if (
+              autoDeps &&
+              prevKind === "spi_lcd" &&
+              !ev.board.base_hardware?.has_builtin_display &&
+              !["apps", "appearance", "motion", "rtc"].some((f) => state.draft.features.includes(f))
+            ) {
+              applyAutoDependencies("ui", false);
+            } else if (autoDeps) {
+              syncProfileFromFeatures();
+            }
           }
         });
       });
@@ -2255,6 +2568,9 @@
     $("btnWizPrev").disabled = state.wizStep === 1;
     $("btnWizNext").classList.toggle("hidden", state.wizStep === 5);
     $("btnWizCompile").classList.toggle("hidden", state.wizStep !== 5);
+    if ($("btnWizBuildAndFlash")) {
+      $("btnWizBuildAndFlash").classList.toggle("hidden", state.wizStep !== 5);
+    }
     if (state.evaluation) renderGuidedWizard(state.evaluation);
     syncBoard3DHost();
   }
@@ -2370,13 +2686,21 @@
     wBoards.innerHTML = "";
     for (const b of state.bootstrap.boards) {
       const isRec = activeScenario?.recommendedBoards.includes(b.board);
+      const isSel = b.board === state.draft.board;
+      const partBadge = b.fixed_module_spec
+        ? "16MB"
+        : isSel && ev.module_spec
+        ? `${ev.module_spec.flash_mb}MB A/B · ${ev.module_spec.code}`
+        : b.chip === "esp32c3"
+        ? "4/8MB A/B"
+        : "4/8/16MB A/B";
       const card = document.createElement("div");
-      card.className = `wiz-board-card${b.board === state.draft.board ? " selected" : ""}`;
+      card.className = `wiz-board-card${isSel ? " selected" : ""}`;
       card.innerHTML = `
         <div class="wiz-board-title">${escapeHtml(b.board)}</div>
         <div class="board-card-meta">
           <span class="mini-pill">${escapeHtml(b.chip.toUpperCase())}</span>
-          <span class="mini-pill">${b.partition_file.includes("16m") ? "16MB" : "4MB A/B"}</span>
+          <span class="mini-pill">${escapeHtml(partBadge)}</span>
           ${isRec ? '<span class="mini-pill" style="color:#86efac;background:rgba(34,197,94,0.16)">推荐</span>' : ""}
         </div>
         <div class="wiz-board-desc">${escapeHtml(BOARD_FRIENDLY_DESC[b.board] || b.device_name)}</div>
@@ -2384,6 +2708,7 @@
       card.addEventListener("click", () => selectBoardSmart(b.board));
       wBoards.appendChild(card);
     }
+    renderModuleSpecPicker($("wizModuleSpecBox"), ev, false);
 
     // STEP 2: Plain-Language Features, IoT Drivers & Desktop Apps
     const featGrid = $("wizFeatureCards");
@@ -2628,6 +2953,9 @@
       row.querySelector("input").addEventListener("change", (e) => {
         markCustomPresetIfChanged();
         state.draft.stage_b[k] = e.target.checked;
+        if (k === "CONFIG_SPIRAM") {
+          syncModuleSpecFromStageB(ev.board.chip);
+        }
         evaluateAndRender();
       });
       provList.appendChild(row);
@@ -2678,8 +3006,12 @@
     }
 
     $("wizProductMetaBox").classList.toggle("hidden", state.draft.mode === "board");
-    $("wizInputProductId").value = state.draft.product || "";
-    $("wizInputDeviceName").value = state.draft.device_name || "";
+    if (document.activeElement !== $("wizInputProductId")) {
+      $("wizInputProductId").value = state.draft.product || "";
+    }
+    if (document.activeElement !== $("wizInputDeviceName")) {
+      $("wizInputDeviceName").value = state.draft.device_name || "";
+    }
     $("wizSelectProfile").value = state.draft.profile || "headless-aiot";
 
     const review = $("wizReviewSummary");
@@ -2692,15 +3024,18 @@
     review.innerHTML = `
       ${statusBanner}
       <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:10px">
-        <div><span class="muted">目标开发板</span><div style="font-weight:700;margin-top:2px">${escapeHtml(ev.board.board)} (${escapeHtml(ev.board.chip)})</div></div>
-        <div><span class="muted">预估固件占用</span><div style="font-weight:700;margin-top:2px;color:var(--accent)">~${formatBytes(ev.budget.estimated_image_bytes)} (${ev.budget.usage_percent}%)</div></div>
+        <div><span class="muted">目标开发板与模组</span><div style="font-weight:700;margin-top:2px">${escapeHtml(ev.board.board)} · ${escapeHtml(ev.module_spec?.code || ev.board.chip)}</div></div>
+        <div><span class="muted">预估固件占用</span><div style="font-weight:700;margin-top:2px;color:var(--accent)">~${formatBytes(ev.budget.estimated_image_bytes)} / ${formatBytes(ev.budget.slot_capacity_bytes)} (${ev.budget.usage_percent}%)</div></div>
         <div><span class="muted">启用功能模块</span><div style="font-weight:700;margin-top:2px">${ev.features.length} 个 (${escapeHtml(ev.features.join(", "))})</div></div>
         <div><span class="muted">物理剔除重依赖</span><div style="font-weight:700;margin-top:2px;color:var(--ok)">已省去 ${ev.components.excluded_managed.length} 个外部库</div></div>
       </div>
-      <div class="muted" style="font-size:11px">输出构建目录：<code>${escapeHtml(ev.preview.build_dir)}/rodakos.bin</code></div>
+      <div class="muted" style="font-size:11px">分区表：<code>${escapeHtml(ev.budget.partition_file)}</code> · 输出构建目录：<code>${escapeHtml(ev.preview.build_dir)}/rodakos.bin</code></div>
     `;
 
     $("btnWizCompile").disabled = !ev.valid || state.jobRunning;
+    if ($("btnWizBuildAndFlash")) {
+      $("btnWizBuildAndFlash").disabled = !ev.valid || state.jobRunning;
+    }
   }
 
   // ================= EXPERT WORKBENCH RENDERING =================
@@ -2714,32 +3049,46 @@
     $("boardModeLockNotice").classList.toggle("hidden", !isBoardMode);
     $("btnSaveProduct").disabled = state.draft.mode !== "product" || state.jobRunning;
 
-    $("inputProductId").value = state.draft.product || "";
+    if (document.activeElement !== $("inputProductId")) {
+      $("inputProductId").value = state.draft.product || "";
+    }
     $("selectProfile").value = state.draft.profile || "headless-aiot";
-    $("inputDeviceName").value = state.draft.device_name || "";
-    $("inputProductKey").value = state.draft.product_key || "";
+    if (document.activeElement !== $("inputDeviceName")) {
+      $("inputDeviceName").value = state.draft.device_name || "";
+    }
+    if (document.activeElement !== $("inputProductKey")) {
+      $("inputProductKey").value = state.draft.product_key || "";
+    }
   }
 
   function renderSidebarControls(ev) {
     // Update section summary badges
-    $("badgeSecBoard").textContent = `${ev.board.chip} · ${ev.mode}`;
+    const modBadge = ev.module_spec?.fixed ? "16M" : ev.module_spec?.code || ev.board.chip;
+    $("badgeSecBoard").textContent = `${ev.board.chip} · ${modBadge} · ${ev.mode}`;
     $("badgeSecStageA").textContent = `${ev.features.length}/${state.bootstrap.stage_a_catalog.length}`;
     const activeCapCount = Object.values(ev.capabilities).filter(Boolean).length;
     $("badgeSecCaps").textContent = `${activeCapCount} 项启用`;
 
-    // 1. Board cards
+    // 1. Board cards + Module Hardware Variant Selector
     const boardContainer = $("boardCards");
     boardContainer.innerHTML = "";
     for (const b of state.bootstrap.boards) {
+      const isSel = b.board === state.draft.board;
       const card = document.createElement("div");
-      card.className = `board-card${b.board === state.draft.board ? " selected" : ""}`;
-      const layoutShort = b.partition_file.includes("16m") ? "16M Recovery" : "4M Direct A/B";
-      const hasEffectiveAdc = b.has_adc || (b.board === ev.board.board && ev.board.effective_has_adc);
+      card.className = `board-card${isSel ? " selected" : ""}`;
+      const layoutShort = b.fixed_module_spec
+        ? "16M Recovery"
+        : isSel && ev.module_spec
+        ? `${ev.module_spec.flash_mb}M A/B · ${ev.module_spec.code}`
+        : b.chip === "esp32c3"
+        ? "4/8M A/B"
+        : "4/8/16M A/B";
+      const hasEffectiveAdc = b.has_adc || (isSel && ev.board.effective_has_adc);
       card.innerHTML = `
         <div class="board-card-title">${escapeHtml(b.board)}</div>
         <div class="board-card-meta">
           <span class="mini-pill">${escapeHtml(b.chip)}</span>
-          <span class="mini-pill">${layoutShort}</span>
+          <span class="mini-pill">${escapeHtml(layoutShort)}</span>
           ${hasEffectiveAdc ? '<span class="mini-pill">ADC</span>' : ""}
           ${b.has_touch ? '<span class="mini-pill">Touch</span>' : ""}
         </div>
@@ -2747,6 +3096,7 @@
       card.addEventListener("click", () => selectBoardSmart(b.board));
       boardContainer.appendChild(card);
     }
+    renderModuleSpecPicker($("expertModuleSpecBox"), ev, true);
 
     // 2. Stage A modules
     const stageAList = $("stageAList");
@@ -2806,7 +3156,6 @@
       box.querySelector("input").addEventListener("change", (e) => {
         markCustomPresetIfChanged();
         const checked = e.target.checked;
-        state.draft.capabilities[cap.key] = checked;
         if (checked && $("chkAutoDeps").checked) {
           if (cap.required_feature && !state.draft.features.includes(cap.required_feature)) {
             applyAutoDependencies(cap.required_feature, true);
@@ -2829,6 +3178,7 @@
             state.draft.stage_b.CONFIG_RODAKOS_IOT_DRIVER_AHT20 = true;
           }
         }
+        state.draft.capabilities[cap.key] = checked;
         evaluateAndRender();
       });
       capContainer.appendChild(box);
@@ -2881,8 +3231,12 @@
       const body = grp.querySelector(".sb-group-body");
       for (const item of items) {
         const adcBlocked = item.requires_board_adc && !ev.board.effective_has_adc && !ev.board.has_adc;
-        const octBlocked = item.key === "CONFIG_SPIRAM_MODE_OCT" && !ev.stage_b.CONFIG_SPIRAM;
-        const disabled = !ownerActive || adcBlocked || octBlocked;
+        const spiramBlocked =
+          item.key === "CONFIG_SPIRAM" && (ev.board.chip === "esp32c3" || Boolean(ev.module_spec?.fixed));
+        const octBlocked =
+          item.key === "CONFIG_SPIRAM_MODE_OCT" &&
+          (!ev.stage_b.CONFIG_SPIRAM || ev.board.chip !== "esp32s3" || Boolean(ev.module_spec?.fixed));
+        const disabled = !ownerActive || adcBlocked || spiramBlocked || octBlocked;
         const val = ev.stage_b[item.key];
         const row = document.createElement("div");
         row.className = "sb-row";
@@ -2905,6 +3259,9 @@
             markCustomPresetIfChanged();
             const checked = e.target.checked;
             state.draft.stage_b[item.key] = checked;
+            if (item.key === "CONFIG_SPIRAM" || item.key === "CONFIG_SPIRAM_MODE_OCT") {
+              syncModuleSpecFromStageB(ev.board.chip);
+            }
             if ($("chkAutoDeps").checked) {
               if (item.key === "CONFIG_RODAKOS_CAMERA_SETUP_QR" && !checked) {
                 state.draft.stage_b.CONFIG_RODAKOS_CAMERA_CALIBRATION = false;
@@ -3464,9 +3821,20 @@
     try {
       const ev = await apiPost("/api/evaluate", state.draft);
       state.evaluation = ev;
+      if (!state.jobRunning) {
+        state.currentArtifact = ev.existing_artifact || null;
+      }
       syncInputsFromDraft();
       renderSidebarControls(ev);
       renderSummaryAndViews(ev);
+      renderFlashStudioPanel();
+      if (state.currentArtifact) {
+        renderArtifactReport(state.currentArtifact);
+      } else {
+        $("tabArtifactBadge").classList.add("hidden");
+        $("artifactEmpty").classList.remove("hidden");
+        $("artifactContent").classList.add("hidden");
+      }
     } catch (err) {
       showToast(`配置评估出错: ${err.message}`);
     }
@@ -3489,8 +3857,274 @@
     }
   }
 
+  function populatePortSelectors(portsList) {
+    state.serialPorts = Array.isArray(portsList) ? portsList : [];
+    const knownNames = state.serialPorts.map((p) => p.port);
+    if (!state.flashConfig.port && state.serialPorts.length > 0) {
+      const usbFirst = state.serialPorts.find((p) => p.is_usb) || state.serialPorts[0];
+      state.flashConfig.port = usbFirst.port;
+    }
+
+    const topSel = $("topPortSelect");
+    if (topSel) {
+      topSel.innerHTML = "";
+      if (state.serialPorts.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = state.flashConfig.port || "";
+        opt.textContent = state.flashConfig.port ? `${state.flashConfig.port} (手动)` : "未检测到串口";
+        topSel.appendChild(opt);
+      } else {
+        for (const item of state.serialPorts) {
+          const opt = document.createElement("option");
+          opt.value = item.port;
+          const shortDesc = (item.description || "")
+            .replace(`(${item.port})`, "")
+            .trim();
+          opt.textContent = shortDesc && shortDesc !== item.port
+            ? `${item.port} · ${shortDesc.slice(0, 18)}`
+            : item.port;
+          opt.title = `${item.port} — ${item.description || ""} ${item.vid ? `[${item.vid}:${item.pid}]` : ""}`.trim();
+          topSel.appendChild(opt);
+        }
+        if (state.flashConfig.port && !knownNames.includes(state.flashConfig.port)) {
+          const customOpt = document.createElement("option");
+          customOpt.value = state.flashConfig.port;
+          customOpt.textContent = `${state.flashConfig.port} (自定义)`;
+          topSel.appendChild(customOpt);
+        }
+      }
+      topSel.value = state.flashConfig.port || "";
+    }
+    renderFlashStudioPanel();
+  }
+
+  async function refreshSerialPorts(silent = false) {
+    try {
+      const res = await apiGet("/api/ports");
+      populatePortSelectors(res.ports || []);
+      if (!silent) {
+        showToast(
+          res.count > 0
+            ? `已识别到 ${res.count} 个串口: ${(res.ports || []).map((p) => p.port).join(", ")}`
+            : "当前未检测到串口设备，可在烧录面板手动输入 COM 口"
+        );
+      }
+    } catch (err) {
+      if (!silent) showToast(`刷新串口失败: ${err.message}`);
+    }
+  }
+
+  function renderFlashStudioPanel() {
+    const mount = $("artifactFlashStudioMount");
+    if (!mount) return;
+    const ev = state.evaluation;
+    const art = state.currentArtifact;
+    const isRecovery = ev
+      ? ev.budget?.partition_file === "partitions_16m.csv"
+      : Boolean(art?.has_recovery_slot);
+    if (!isRecovery && state.flashConfig.flashMode === "SignedBundle") {
+      state.flashConfig.flashMode = "PreserveNvs";
+    }
+
+    const binReady = Boolean(art?.bin_exists);
+    const buildDirLabel = art?.build_dir || ev?.preview?.build_dir || "build";
+    const layoutBadge = isRecovery
+      ? "16 MiB Immutable Recovery (主应用 -> 0x2a0000，保护 0x20000 Recovery)"
+      : `${ev?.module_spec?.flash_mb || 4} MiB Direct A/B (${ev?.budget?.partition_file || "partitions_4m_ab.csv"})`;
+
+    const modeDefs = [
+      {
+        id: "PreserveNvs",
+        title: "保留 NVS 智能增量 (推荐)",
+        tag: "默认安全",
+        danger: false,
+        desc: isRecovery
+          ? "先只读核验 0x8000 分区表与 0x20000 Recovery 存在，仅刷 0xf000 + 0x2a0000 主槽；100% 保留 NVS 与 OTA 日志。"
+          : "先探针核对引导与分区表：一致时仅快速写 ota_0；变更时同步引导+分区表并完整跳过 0x9000 NVS。",
+      },
+      {
+        id: "AppOnly",
+        title: "极速仅刷应用槽 (AppOnly)",
+        tag: "最快",
+        danger: false,
+        desc: "严格要求板端 Bootloader 与分区表已匹配当前构建，仅写入 otadata + 主应用槽，绝不擦写引导与 NVS。",
+      },
+      ...(isRecovery
+        ? [
+            {
+              id: "SignedBundle",
+              title: "开发密钥签名包守卫刷写",
+              tag: "BigSmart OTA包",
+              danger: false,
+              desc: "调用 build_ota_bundle.ps1 (-BuildDir) 生成签名包，再通过 flash_and_test.ps1 守卫增量刷写。",
+            },
+          ]
+        : []),
+      {
+        id: "VerifyOnly",
+        title: "只读核验设备分区与引导",
+        tag: "零写入",
+        danger: false,
+        desc: "只读比对板端 Bootloader / 分区表（BigSmart 含 Recovery 镜像头），不写入任何 Flash 字节。",
+      },
+      {
+        id: "EraseAll",
+        title: "整片擦除首次迁移 (-Erase)",
+        tag: "会清空配网",
+        danger: true,
+        desc: isRecovery
+          ? "擦除前自动备份 0x9000 NVS 到 build/device-backup/，并自动打包同时写入签名 Recovery + 主应用。"
+          : "擦除前自动备份 0x9000 NVS 到 build/device-backup/，随后整片擦除并写入全新引导、分区表与 ota_0。",
+      },
+    ];
+
+    const portOptionsHtml =
+      state.serialPorts.length > 0
+        ? state.serialPorts
+            .map((p) => {
+              const sel = p.port === state.flashConfig.port ? "selected" : "";
+              return `<option value="${escapeHtml(p.port)}" ${sel}>${escapeHtml(p.port)} — ${escapeHtml(p.description || p.port)}</option>`;
+            })
+            .join("")
+        : `<option value="">未自动识别到串口（请在右侧手动输入如 COM6）</option>`;
+
+    const modeCardsHtml = modeDefs
+      .map((m) => {
+        const activeCls = state.flashConfig.flashMode === m.id ? "active" : "";
+        const dangerCls = m.danger ? "danger" : "";
+        return `
+          <div class="flash-mode-card ${activeCls} ${dangerCls}" data-fmode="${escapeHtml(m.id)}">
+            <div class="flash-mode-title">
+              <span>${escapeHtml(m.title)}</span>
+              <span class="badge">${escapeHtml(m.tag)}</span>
+            </div>
+            <div class="flash-mode-desc">${escapeHtml(m.desc)}</div>
+          </div>
+        `;
+      })
+      .join("");
+
+    mount.innerHTML = `
+      <div class="card flash-studio-card">
+        <div class="card-header">
+          <h3>⚡ 在线设备安全烧录与增量刷写工作台</h3>
+          <span class="badge">${escapeHtml(layoutBadge)}</span>
+        </div>
+        <p class="card-desc">底层统一通过 <code>flash_rodakos.ps1</code> 解析真实 <code>partition-table.bin</code> 槽位偏移，彻底杜绝 BigSmart <code>0x20000</code> 误覆盖并默认保留 <code>0x9000</code> NVS 配网凭据。</p>
+
+        <div class="flash-toolbar-row">
+          <div class="flash-port-controls">
+            <span class="muted" style="font-size:12px">目标串口：</span>
+            <select id="studioPortSelect" class="port-select" style="max-width:290px">${portOptionsHtml}</select>
+            <input id="studioPortCustomInput" class="flash-port-input" type="text" value="${escapeHtml(state.flashConfig.port)}" placeholder="如 COM6" spellcheck="false" title="可直接输入串口号（如 COM6、COM8 或 /dev/ttyUSB0）" />
+            <button id="btnStudioRefreshPorts" class="btn btn-xs btn-secondary" type="button">↻ 刷新串口</button>
+          </div>
+          <div class="muted" style="font-size:11.5px">
+            目标产物：<code>${escapeHtml(buildDirLabel)}/rodakos.bin</code>
+            ${binReady ? '<span style="color:var(--ok);font-weight:700;margin-left:6px">● 已就绪可直接刷写</span>' : '<span style="color:var(--warn);margin-left:6px">○ 待编译</span>'}
+          </div>
+        </div>
+
+        <div class="flash-modes-grid">${modeCardsHtml}</div>
+
+        <div class="flash-actions-row">
+          <label class="inline-toggle" style="font-size:12px">
+            <input type="checkbox" id="chkFlashVerifyBoot" ${state.flashConfig.verifyBoot ? "checked" : ""} ${state.flashConfig.flashMode === "VerifyOnly" ? "disabled" : ""} />
+            <span>刷写后自动采集串口并验证冷启动健康标记与本地 OTA 确认 (<code>-VerifyBoot</code>)</span>
+          </label>
+          <div class="flash-btns-wrap">
+            <button id="btnStudioFlashExisting" class="btn btn-flash" type="button" ${!binReady || state.jobRunning || !ev?.valid ? "disabled" : ""}>
+              ⚡ 立即刷写现有固件
+            </button>
+            <button id="btnStudioBuildAndFlash" class="btn btn-primary" type="button" ${state.jobRunning || !ev?.valid ? "disabled" : ""}>
+              🚀 编译并立即刷写
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const portSel = $("studioPortSelect");
+    const portInp = $("studioPortCustomInput");
+    if (portSel) {
+      portSel.addEventListener("change", (e) => {
+        if (e.target.value) {
+          state.flashConfig.port = e.target.value;
+          if (portInp) portInp.value = e.target.value;
+          if ($("topPortSelect")) $("topPortSelect").value = e.target.value;
+        }
+      });
+    }
+    if (portInp) {
+      portInp.addEventListener("input", (e) => {
+        state.flashConfig.port = e.target.value.trim();
+        if ($("topPortSelect")) {
+          const topSel = $("topPortSelect");
+          if ([...topSel.options].some((o) => o.value === state.flashConfig.port)) {
+            topSel.value = state.flashConfig.port;
+          }
+        }
+      });
+    }
+    const btnRef = $("btnStudioRefreshPorts");
+    if (btnRef) btnRef.addEventListener("click", () => refreshSerialPorts(false));
+
+    mount.querySelectorAll(".flash-mode-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        state.flashConfig.flashMode = card.dataset.fmode;
+        renderFlashStudioPanel();
+      });
+    });
+
+    const chkVb = $("chkFlashVerifyBoot");
+    if (chkVb) {
+      chkVb.addEventListener("change", (e) => {
+        state.flashConfig.verifyBoot = e.target.checked;
+      });
+    }
+
+    const btnFlashNow = $("btnStudioFlashExisting");
+    if (btnFlashNow) {
+      btnFlashNow.addEventListener("click", () => triggerFlashJob("flash"));
+    }
+    const btnBuildFlash = $("btnStudioBuildAndFlash");
+    if (btnBuildFlash) {
+      btnBuildFlash.addEventListener("click", () => triggerFlashJob("build_and_flash"));
+    }
+  }
+
+  function triggerFlashJob(action, forcedMode = null) {
+    let port = (state.flashConfig.port || "").trim();
+    if (!port) {
+      const entered = window.prompt("请输入目标开发板串口号（例如 COM6、COM8 或 /dev/ttyUSB0）：", "COM6");
+      if (!entered || !entered.trim()) return;
+      port = entered.trim();
+      state.flashConfig.port = port;
+      populatePortSelectors(state.serialPorts);
+    }
+    const fmode = forcedMode || state.flashConfig.flashMode || "PreserveNvs";
+    let eraseConfirmed = false;
+    if (fmode === "EraseAll") {
+      const ok = window.confirm(
+        `⚠️ 确认对 ${port} 执行整片 Flash 擦除 (-Erase) 吗？\n\n` +
+          `• 脚本会在擦除前自动读取并备份板端 0x9000 NVS 到 build/device-backup/；\n` +
+          `• 擦除后设备内的 Wi-Fi 与云端绑定状态将被重置（日常升级建议使用「保留 NVS 智能增量」）。`
+      );
+      if (!ok) return;
+      eraseConfirmed = true;
+    }
+    startLocalAction(action, {
+      port,
+      flash_mode: fmode,
+      verify_boot: state.flashConfig.verifyBoot,
+      erase_confirmed: eraseConfirmed,
+    });
+  }
+
   function renderArtifactReport(art) {
     if (!art) return;
+    state.currentArtifact = art;
+    renderFlashStudioPanel();
     $("tabArtifactBadge").classList.remove("hidden");
     $("artifactEmpty").classList.add("hidden");
     const container = $("artifactContent");
@@ -3597,7 +4231,10 @@
     $("btnValidate").disabled = running || !state.evaluation?.valid;
     $("btnConfigure").disabled = running || !state.evaluation?.valid;
     $("btnSaveProduct").disabled = running || !state.evaluation?.valid || state.draft.mode !== "product";
+    if ($("btnQuickFlash")) $("btnQuickFlash").disabled = running || !state.evaluation?.valid;
     if ($("btnWizCompile")) $("btnWizCompile").disabled = running || !state.evaluation?.valid;
+    if ($("btnWizBuildAndFlash")) $("btnWizBuildAndFlash").disabled = running || !state.evaluation?.valid;
+    renderFlashStudioPanel();
 
     if (Array.isArray(snapshot.logs)) {
       for (const entry of snapshot.logs) {
@@ -3627,8 +4264,12 @@
         if (snapshot.state !== "running") {
           es.close();
           state.eventSource = null;
-          if (snapshot.state === "succeeded" && snapshot.action === "build") {
-            showToast("✅ 固件编译完成！已在「编译产物与安全烧录」页生成体积报告。");
+          if (snapshot.state === "succeeded") {
+            if (snapshot.action === "build") {
+              showToast("✅ 固件编译完成！可在顶部或「编译产物与安全烧录」页一键保留 NVS 刷写。");
+            } else if (snapshot.action === "flash" || snapshot.action === "build_and_flash") {
+              showToast("✅ 固件安全刷写执行完毕！");
+            }
           }
         }
       } catch (_err) {
@@ -3641,7 +4282,7 @@
     };
   }
 
-  async function startLocalAction(action) {
+  async function startLocalAction(action, flashOptions = null) {
     // Auto-open console drawer when user triggers a local job so feedback is immediate
     if (!state.layout.consoleVisible) {
       toggleConsole(true);
@@ -3649,10 +4290,14 @@
     try {
       $("consoleOutput").innerHTML = "";
       state.lastLogSeq = 0;
-      const status = await apiPost("/api/build/start", {
+      const reqBody = {
         action,
         draft: state.draft,
-      });
+      };
+      if (flashOptions) {
+        reqBody.flash_options = flashOptions;
+      }
+      const status = await apiPost("/api/build/start", reqBody);
       updateBuildStatusUI(status);
       attachBuildStream(state.lastLogSeq);
       if (state.draft.mode === "product") {
@@ -3738,18 +4383,22 @@
     $("btnWizNext").addEventListener("click", () => setWizardStep(state.wizStep + 1));
     $("btnWizToExpert").addEventListener("click", () => setExperienceMode("expert"));
     $("btnWizCompile").addEventListener("click", () => startLocalAction("build"));
+    if ($("btnWizBuildAndFlash")) {
+      $("btnWizBuildAndFlash").addEventListener("click", () =>
+        triggerFlashJob("build_and_flash", "PreserveNvs")
+      );
+    }
 
     const onWizMetaChange = () => {
       markCustomPresetIfChanged();
       state.draft.product = $("wizInputProductId").value.trim();
       state.draft.device_name = $("wizInputDeviceName").value;
-      state.draft.profile = $("wizSelectProfile").value;
       state.draft.product_key = state.draft.product.replace(/_/g, "-");
       evaluateAndRender();
     };
     $("wizInputProductId").addEventListener("input", onWizMetaChange);
     $("wizInputDeviceName").addEventListener("input", onWizMetaChange);
-    $("wizSelectProfile").addEventListener("change", onWizMetaChange);
+    $("wizSelectProfile").addEventListener("change", (e) => applyProfileSmart(e.target.value));
 
     // Preset Selector
     $("presetSelect").addEventListener("change", (e) => loadPresetValue(e.target.value));
@@ -3764,6 +4413,7 @@
           if (b) {
             state.draft.features = [...b.effective_features];
             state.draft.product = b.board;
+            state.draft.profile = b.profile;
             state.activePresetKey = `board:${b.board}`;
             $("presetSelect").value = state.activePresetKey;
           }
@@ -3780,13 +4430,12 @@
     const onMetaChange = () => {
       markCustomPresetIfChanged();
       state.draft.product = $("inputProductId").value.trim();
-      state.draft.profile = $("selectProfile").value;
       state.draft.device_name = $("inputDeviceName").value;
       state.draft.product_key = $("inputProductKey").value.trim();
       evaluateAndRender();
     };
     $("inputProductId").addEventListener("input", onMetaChange);
-    $("selectProfile").addEventListener("change", onMetaChange);
+    $("selectProfile").addEventListener("change", (e) => applyProfileSmart(e.target.value));
     $("inputDeviceName").addEventListener("input", onMetaChange);
     $("inputProductKey").addEventListener("input", onMetaChange);
 
@@ -3868,6 +4517,21 @@
     $("btnValidate").addEventListener("click", () => startLocalAction("validate"));
     $("btnConfigure").addEventListener("click", () => startLocalAction("configure"));
     $("btnBuild").addEventListener("click", () => startLocalAction("build"));
+    if ($("topPortSelect")) {
+      $("topPortSelect").addEventListener("change", (e) => {
+        state.flashConfig.port = e.target.value;
+        renderFlashStudioPanel();
+      });
+    }
+    if ($("btnRefreshPorts")) {
+      $("btnRefreshPorts").addEventListener("click", () => refreshSerialPorts(false));
+    }
+    if ($("btnQuickFlash")) {
+      $("btnQuickFlash").addEventListener("click", () => {
+        const hasCompiledBin = Boolean(state.currentArtifact?.bin_exists);
+        triggerFlashJob(hasCompiledBin ? "flash" : "build_and_flash", "PreserveNvs");
+      });
+    }
     $("btnCancelBuild").addEventListener("click", async () => {
       try {
         const status = await apiPost("/api/build/cancel", {});
@@ -3904,6 +4568,7 @@
       const boot = await apiGet("/api/bootstrap");
       state.bootstrap = boot;
       renderIdfBadge(boot.idf_environment);
+      populatePortSelectors(boot.serial_ports?.ports || []);
       populatePresetSelect();
 
       if (boot.products.some((p) => p.product === "env_display_node")) {

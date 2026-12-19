@@ -1,10 +1,11 @@
-# RodakOS - Recovery 布局烧录和测试脚本
+﻿# RodakOS - Recovery 布局烧录和测试脚本
 #
 # 功能: 校验签名包与不可变 Recovery、烧录到设备、核对启动交接并启动串口监视器
 #
 param(
     [string]$Port = "COM3",
     [string]$MergedImage = "",
+    [string]$BuildDir = "build",
     [switch]$Erase,
     [switch]$VerifyOnly,
     [ValidateRange(5, 120)]
@@ -241,11 +242,16 @@ if ([string]$appPartitionMetadata.label -ne "app" -or
 }
 
 if (-not $mergedImageWasExplicit) {
-    $currentBuildImage = Join-Path $PSScriptRoot "build/rodakos.bin"
+    $resolvedCheckBuildDir = if ([System.IO.Path]::IsPathRooted($BuildDir)) {
+        $BuildDir
+    } else {
+        Join-Path $PSScriptRoot $BuildDir
+    }
+    $currentBuildImage = Join-Path $resolvedCheckBuildDir "rodakos.bin"
     if (Test-Path -LiteralPath $currentBuildImage) {
         $currentBuildHash = (Get-FileHash -LiteralPath $currentBuildImage -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($currentBuildHash -ne $mainHash) {
-            Write-Host "  ❌ 最新 OTA 包不对应当前 build/rodakos.bin，请重新运行 .\build_ota_bundle.ps1" -ForegroundColor Red
+            Write-Host "  ❌ 最新 OTA 包不对应当前 $currentBuildImage，请重新运行 .\build_ota_bundle.ps1 -BuildDir `"$BuildDir`"" -ForegroundColor Red
             exit 1
         }
     }

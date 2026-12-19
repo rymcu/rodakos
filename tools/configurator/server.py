@@ -171,8 +171,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/bootstrap":
             payload = model.build_bootstrap_payload(state.repo_root)
             payload["idf_environment"] = builder.detect_idf_environment(state.repo_root)
+            payload["serial_ports"] = builder.list_serial_ports(state.repo_root)
             payload["build_status"] = state.build_manager.get_status(since_seq=0)
             self._send_json(HTTPStatus.OK, payload)
+            return
+
+        if path == "/api/ports":
+            self._send_json(HTTPStatus.OK, builder.list_serial_ports(state.repo_root))
             return
 
         if path == "/api/build/status":
@@ -214,6 +219,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/evaluate":
             result = model.evaluate_recipe(body, repo_root=state.repo_root)
+            if result.get("valid"):
+                cand_dir = builder.resolve_evaluation_build_dir(
+                    result, repo_root=state.repo_root, prefer_existing_bin=True
+                )
+                if (cand_dir / "rodakos.bin").is_file():
+                    result["existing_artifact"] = builder.inspect_build_artifacts(
+                        cand_dir, result, repo_root=state.repo_root
+                    )
             self._send_json(HTTPStatus.OK, result)
             return
 
@@ -229,11 +242,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/build/start":
             action = str(body.get("action", "build"))
             draft = body.get("draft")
+            flash_options = body.get("flash_options")
             if not isinstance(draft, dict):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing 'draft' object"})
                 return
             try:
-                status = state.build_manager.start_job(action=action, draft=draft)
+                status = state.build_manager.start_job(
+                    action=action,
+                    draft=draft,
+                    flash_options=flash_options if isinstance(flash_options, dict) else None,
+                )
                 self._send_json(HTTPStatus.OK, status)
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})

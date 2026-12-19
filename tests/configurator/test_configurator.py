@@ -419,6 +419,34 @@ class ConfiguratorModelTests(unittest.TestCase):
             "CONFIG_MODEL_IN_FLASH=y",
             ptt_voice["preview"]["sdkconfig_defaults_user"],
         )
+
+        # N8R2 Quad PSRAM (SPIRAM=y, OCT=False) vs N8R8 Octal PSRAM (SPIRAM=y, OCT=True)
+        n8r2_ev = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "s3_n8r2_node",
+                "features": ["iot_kit"],
+                "stage_b": {"CONFIG_SPIRAM": True, "CONFIG_SPIRAM_MODE_OCT": False},
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertIn("CONFIG_SPIRAM=y", n8r2_ev["preview"]["sdkconfig_defaults_user"])
+        self.assertIn("CONFIG_SPIRAM_MODE_QUAD=y", n8r2_ev["preview"]["sdkconfig_defaults_user"])
+        self.assertNotIn("CONFIG_SPIRAM_MODE_OCT", n8r2_ev["preview"]["sdkconfig_defaults_user"])
+
+        n8r8_ev = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "s3_n8r8_node",
+                "features": ["iot_kit"],
+                "stage_b": {"CONFIG_SPIRAM": True, "CONFIG_SPIRAM_MODE_OCT": True},
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertIn("CONFIG_SPIRAM_MODE_OCT=y", n8r8_ev["preview"]["sdkconfig_defaults_user"])
+        self.assertNotIn("CONFIG_SPIRAM_MODE_QUAD", n8r8_ev["preview"]["sdkconfig_defaults_user"])
         for wake_leaf in (
             "CONFIG_RODAKOS_WAKE_AEC",
             "CONFIG_RODAKOS_WAKE_AGC",
@@ -426,6 +454,120 @@ class ConfiguratorModelTests(unittest.TestCase):
         ):
             self.assertFalse(ptt_voice["stage_b"][wake_leaf])
             self.assertNotIn(wake_leaf, ptt_voice["preview"]["sdkconfig_defaults_user"])
+
+    def test_module_spec_variants_8m_16m_partitions_and_psram_gpio_drc(self) -> None:
+        # 1. Validate 8 MiB and 16 MiB Direct A/B partition CSV hex alignment & slot capacities
+        for csv_name, expected_slot_bytes, max_flash_bytes in (
+            ("partitions_8m_ab.csv", 0x3D0000, 0x800000),
+            ("partitions_16m_ab.csv", 0x7D0000, 0x1000000),
+        ):
+            csv_path = REPO_ROOT / csv_name
+            self.assertTrue(csv_path.is_file(), csv_name)
+            slot_info = model.parse_partition_app_slot(csv_path)
+            self.assertEqual(slot_info["slot_name"], "ota_0 / ota_1")
+            self.assertEqual(slot_info["slot_capacity_bytes"], expected_slot_bytes)
+            prev_end = 0
+            for part in slot_info["partitions"]:
+                self.assertEqual(part["offset"] % 0x1000, 0)
+                self.assertEqual(part["size"] % 0x1000, 0)
+                if part["type"] == "app":
+                    self.assertEqual(part["offset"] % 0x10000, 0)
+                self.assertGreaterEqual(part["offset"], prev_end)
+                prev_end = part["offset"] + part["size"]
+            self.assertLessEqual(prev_end, max_flash_bytes)
+
+        # 2. N8R2 (8MB Flash + 2MB Quad PSRAM): 3.81 MiB slot fits full CJK UI + apps, GPIO35 is FREE
+        n8r2_ui = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "s3_n8r2_panel",
+                "profile": "phone-os",
+                "features": ["iot_kit", "ui", "apps"],
+                "module_spec": {"flash_mb": 8, "psram_mode": "quad"},
+                "peripherals": {
+                    "buttons": [{"name": "side_key", "pin": 35, "active_level": 0, "pull_up": True}],
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(n8r2_ui["valid"], n8r2_ui["errors"])
+        self.assertEqual(n8r2_ui["module_spec"]["preset_id"], "n8r2")
+        self.assertEqual(n8r2_ui["module_spec"]["code"], "N8R2")
+        self.assertEqual(n8r2_ui["budget"]["partition_file"], "partitions_8m_ab.csv")
+        self.assertEqual(n8r2_ui["budget"]["slot_capacity_bytes"], 0x3D0000)
+        self.assertGreater(n8r2_ui["budget"]["estimated_remaining_bytes"], 500_000)
+        n8r2_kconfig = n8r2_ui["preview"]["sdkconfig_defaults_user"]
+        self.assertIn("CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y", n8r2_kconfig)
+        self.assertIn('CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_8m_ab.csv"', n8r2_kconfig)
+        self.assertIn("CONFIG_SPIRAM=y", n8r2_kconfig)
+        self.assertIn("CONFIG_SPIRAM_MODE_QUAD=y", n8r2_kconfig)
+
+        # 3. Switching the same GPIO35 button recipe to N8R8 (8-line Octal PSRAM) flags Octal PSRAM conflict
+        n8r8_pin_conflict = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "s3_n8r8_conflict",
+                "features": ["iot_kit"],
+                "module_spec": {"flash_mb": 8, "psram_mode": "octal"},
+                "peripherals": {
+                    "buttons": [{"name": "side_key", "pin": 35, "active_level": 0, "pull_up": True}],
+                },
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(n8r8_pin_conflict["valid"])
+        self.assertTrue(
+            any("Octal SPI PSRAM" in e["message"] for e in n8r8_pin_conflict["errors"]),
+            n8r8_pin_conflict["errors"],
+        )
+
+        # 4. N16R8 (16MB Direct A/B + Octal PSRAM) resolves to partitions_16m_ab.csv (0x7D0000)
+        n16r8_ev = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "s3_n16r8_voice",
+                "features": ["audio", "voice"],
+                "module_spec": {"flash_mb": 16, "psram_mode": "octal"},
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(n16r8_ev["valid"], n16r8_ev["errors"])
+        self.assertEqual(n16r8_ev["module_spec"]["code"], "N16R8")
+        self.assertEqual(n16r8_ev["budget"]["partition_file"], "partitions_16m_ab.csv")
+        self.assertEqual(n16r8_ev["budget"]["slot_capacity_bytes"], 0x7D0000)
+
+        # 5. Persistence & discover_products round-trip for N8R2 keeps product.json schema clean
+        with tempfile.TemporaryDirectory(prefix="rodak-n8r2-roundtrip-") as tmp:
+            fake_repo = Path(tmp)
+            for pcsv in ("partitions_4m_ab.csv", "partitions_8m_ab.csv", "partitions_16m_ab.csv"):
+                shutil.copyfile(REPO_ROOT / pcsv, fake_repo / pcsv)
+            shutil.copyfile(
+                REPO_ROOT / "sdkconfig.defaults.headless",
+                fake_repo / "sdkconfig.defaults.headless",
+            )
+            shutil.copytree(
+                REPO_ROOT / "components" / "rodakos_hal_boards",
+                fake_repo / "components" / "rodakos_hal_boards",
+            )
+            saved = product_io.save_declarative_product(
+                {
+                    "mode": "product",
+                    "board": "rymcu_esp32s3_devkitc_1",
+                    "product": "n8r2_custom_node",
+                    "features": ["iot_kit"],
+                    "module_spec": {"flash_mb": 8, "psram_mode": "quad"},
+                },
+                repo_root=fake_repo,
+            )
+            self.assertTrue(saved["saved"])
+            discovered = {p["product"]: p for p in model.discover_products(fake_repo)}
+            self.assertEqual(
+                discovered["n8r2_custom_node"]["module_spec"],
+                {"flash_mb": 8, "psram_mode": "quad"},
+            )
 
     def test_flash_budget_estimator_aligns_with_v23_empirical_baselines(self) -> None:
         # Exact V2.3 ESP-IDF 6.0.2 static build baselines for flagship & 3 headless DevKits
@@ -458,19 +600,26 @@ class ConfiguratorModelTests(unittest.TestCase):
         self.assertEqual(psram_ev["budget"]["estimated_image_bytes"], 1_496_400)
 
         env_prod = products["env_display_node"]
+        env_4m_stage_b = {
+            **env_prod["stage_b"],
+            "CONFIG_SPIRAM": False,
+            "CONFIG_SPIRAM_MODE_OCT": False,
+        }
+        env_4m_module = {"flash_mb": 4, "psram_mode": "none"}
         env_ev = model.evaluate_recipe(
             {
                 "mode": "product",
                 "board": env_prod["board"],
                 "product": env_prod["product"],
-                "profile": env_prod["profile"],
+                "profile": "hybrid-aiot",
                 "features": env_prod["features"],
                 "capabilities": env_prod["capabilities"],
-                "stage_b": env_prod["stage_b"],
+                "module_spec": env_4m_module,
+                "stage_b": env_4m_stage_b,
             },
             repo_root=REPO_ROOT,
         )
-        # V2.3 env_display_node measured 1,718,688 B on ESP-IDF 6.0.2
+        # V2.3 4 MiB no-PSRAM env_display_node measured 1,718,688 B on ESP-IDF 6.0.2
         self.assertEqual(env_ev["budget"]["estimated_image_bytes"], 1_718_688)
         self.assertLess(env_ev["budget"]["estimated_image_bytes"], 1_740_800)
         self.assertEqual(env_ev["budget"]["estimated_remaining_bytes"], 181_856)
@@ -481,11 +630,12 @@ class ConfiguratorModelTests(unittest.TestCase):
                 "mode": "product",
                 "board": env_prod["board"],
                 "product": env_prod["product"],
-                "profile": env_prod["profile"],
+                "profile": "hybrid-aiot",
                 "features": env_prod["features"],
                 "capabilities": env_prod["capabilities"],
+                "module_spec": env_4m_module,
                 "stage_b": {
-                    **env_prod["stage_b"],
+                    **env_4m_stage_b,
                     "CONFIG_RODAKOS_UI_ICON_FONT": True,
                     "CONFIG_RODAKOS_UI_LARGE_ICON_FONT": True,
                     "CONFIG_RODAKOS_IOT_ACTUATOR_HUB": True,
@@ -503,10 +653,11 @@ class ConfiguratorModelTests(unittest.TestCase):
                 "mode": "product",
                 "board": env_prod["board"],
                 "product": env_prod["product"],
-                "profile": env_prod["profile"],
+                "profile": "hybrid-aiot",
                 "features": env_prod["features"],
                 "capabilities": env_prod["capabilities"],
-                "stage_b": {**env_prod["stage_b"], "CONFIG_RODAKOS_UI_CJK_FONT": True},
+                "module_spec": env_4m_module,
+                "stage_b": {**env_4m_stage_b, "CONFIG_RODAKOS_UI_CJK_FONT": True},
             },
             repo_root=REPO_ROOT,
         )
@@ -822,6 +973,68 @@ class ConfiguratorModelTests(unittest.TestCase):
             self.assertIn("rmt_ir_tx", parsed["extra_peripherals_yaml"])
             self.assertIn("custom_hook.c", parsed["extra_apply_files"])
 
+    def test_profile_inference_mismatch_warnings_and_starter_templates(self) -> None:
+        self.assertEqual(model.infer_profile_for_features(["iot_kit"]), "headless-aiot")
+        self.assertEqual(model.infer_profile_for_features(["iot_kit", "ui"]), "hybrid-aiot")
+        self.assertEqual(model.infer_profile_for_features(["iot_kit", "ui", "apps"]), "phone-os")
+
+        # Omitted profile auto-infers from features and generates matching starter app_main.cc
+        inferred_phone = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "s3_phone_demo",
+                "features": ["iot_kit", "ui", "apps"],
+                "module_spec": {"flash_mb": 8, "psram_mode": "quad"},
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(inferred_phone["valid"], inferred_phone["errors"])
+        self.assertEqual(inferred_phone["profile"], "phone-os")
+        self.assertIn("RegisterRodakBuiltInApps", inferred_phone["preview"]["app_main_cc"])
+        self.assertFalse(
+            any(w["stage"] == "Profile Mismatch" for w in inferred_phone["warnings"]),
+            inferred_phone["warnings"],
+        )
+
+        inferred_hybrid = model.evaluate_recipe(
+            {
+                "mode": "product",
+                "board": "rymcu_esp32s3_devkitc_1",
+                "product": "s3_compact_demo",
+                "features": ["iot_kit", "ui"],
+                "capabilities": {"compact_display": True},
+                "module_spec": {"flash_mb": 8, "psram_mode": "quad"},
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertEqual(inferred_hybrid["profile"], "hybrid-aiot")
+        self.assertIn("RODAK_STANDARD_HAS_COMPACT_DISPLAY", inferred_hybrid["preview"]["app_main_cc"])
+        self.assertIn("EspLvglCompactDisplayPortOps", inferred_hybrid["preview"]["app_main_cc"])
+
+        # Explicit mismatched profiles (e.g. when user disables auto-deps) emit Profile Mismatch warnings
+        for explicit_profile, feats in (
+            ("headless-aiot", ["iot_kit", "ui"]),
+            ("hybrid-aiot", ["iot_kit"]),
+            ("hybrid-aiot", ["iot_kit", "ui", "apps"]),
+            ("phone-os", ["iot_kit", "ui"]),
+        ):
+            mismatch_ev = model.evaluate_recipe(
+                {
+                    "mode": "product",
+                    "board": "rymcu_esp32s3_devkitc_1",
+                    "product": "mismatch_probe",
+                    "profile": explicit_profile,
+                    "features": feats,
+                    "module_spec": {"flash_mb": 8, "psram_mode": "quad"},
+                },
+                repo_root=REPO_ROOT,
+            )
+            self.assertTrue(
+                any(w["stage"] == "Profile Mismatch" for w in mismatch_ev["warnings"]),
+                (explicit_profile, feats, mismatch_ev["warnings"]),
+            )
+
 
 class ProductPersistenceAndSecurityTests(unittest.TestCase):
     def test_save_declarative_product_and_preserve_existing_sources(self) -> None:
@@ -961,7 +1174,7 @@ class ProductPersistenceAndSecurityTests(unittest.TestCase):
             self.assertIn("RODAKOS_PRODUCT_JSON=", ps_eph)
             self.assertEqual(eph_bdir, (fake_repo / "build" / "studio_temp_trimmed").resolve())
 
-            # 3. Board mode with custom Stage B override
+            # 3. Board mode with custom Stage B override (uses native -UserDefaults without regex/backtick patching)
             brd_draft = {
                 "mode": "board",
                 "board": "rymcu_bigsmart",
@@ -970,7 +1183,9 @@ class ProductPersistenceAndSecurityTests(unittest.TestCase):
             brd_ev = model.evaluate_recipe(brd_draft, repo_root=fake_repo)
             ps_brd, brd_bdir = mgr._build_powershell_script("build", brd_draft, brd_ev)
             self.assertIn("sdkconfig.defaults.studio", ps_brd)
+            self.assertIn("-UserDefaults", ps_brd)
             self.assertIn("CONFIG_RODAKOS_APP_SYSTEM_INFO=n", ps_brd)
+            self.assertNotIn("`n", ps_brd)
             self.assertEqual(brd_bdir, (fake_repo / "build" / "rymcu_bigsmart").resolve())
 
 
@@ -1072,9 +1287,119 @@ class StudioHttpServerIntegrationTests(unittest.TestCase):
                 with urlopen(f"{base_url}{info['model_url']}", timeout=5) as resp:
                     magic = resp.read(4)
                     self.assertEqual(magic, b"glTF", f"Invalid GLB header for {bid}")
+
+            # 7. Verify GET /api/ports & bootstrap serial_ports schema
+            self.assertIn("serial_ports", boot)
+            self.assertIn("ports", boot["serial_ports"])
+            with urlopen(f"{base_url}/api/ports", timeout=5) as resp:
+                ports_payload = json.loads(resp.read().decode("utf-8"))
+            self.assertIn("count", ports_payload)
+            self.assertIsInstance(ports_payload["ports"], list)
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_flash_options_validation_and_script_generation(self) -> None:
+        # Reject missing port or injection strings
+        for bad_port in ("", "COM6; whoami", "COM9999", "../ttyUSB0", "ttyUSB0"):
+            with self.assertRaises(ValueError):
+                builder.validate_flash_options(
+                    {"port": bad_port, "flash_mode": "PreserveNvs"},
+                    is_recovery_layout=False,
+                )
+
+        # SignedBundle rejected on Direct A/B, accepted on 16 MiB Recovery layout
+        with self.assertRaises(ValueError):
+            builder.validate_flash_options(
+                {"port": "COM8", "flash_mode": "SignedBundle"},
+                is_recovery_layout=False,
+            )
+        signed_ok = builder.validate_flash_options(
+            {"port": "COM6", "flash_mode": "SignedBundle"},
+            is_recovery_layout=True,
+        )
+        self.assertEqual(signed_ok["port"], "COM6")
+        self.assertEqual(signed_ok["flash_mode"], "SignedBundle")
+
+        # EraseAll requires explicit erase_confirmed=True
+        with self.assertRaises(ValueError):
+            builder.validate_flash_options(
+                {"port": "COM8", "flash_mode": "EraseAll"},
+                is_recovery_layout=False,
+            )
+        erase_ok = builder.validate_flash_options(
+            {"port": "/dev/ttyUSB0", "flash_mode": "EraseAll", "erase_confirmed": True},
+            is_recovery_layout=True,
+        )
+        self.assertEqual(erase_ok["flash_mode"], "EraseAll")
+        self.assertTrue(erase_ok["erase_confirmed"])
+
+        # Verify generated PowerShell flash lines never write BigSmart to 0x20000 or erase without SignedBundle
+        mgr = builder.BuildManager(repo_root=REPO_ROOT)
+        big_eval = model.evaluate_recipe(
+            {"mode": "board", "board": "rymcu_bigsmart"},
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(big_eval["valid"])
+        big_art = builder.inspect_build_artifacts(
+            REPO_ROOT / "build" / "rymcu_bigsmart",
+            big_eval,
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(big_art["has_recovery_slot"])
+        self.assertIn("SignedBundle", big_art["supported_flash_modes"])
+
+        big_erase_lines = mgr._build_flash_invocation_lines(
+            REPO_ROOT / "build" / "rymcu_bigsmart",
+            erase_ok,
+            is_recovery_layout=True,
+        )
+        self.assertIn("-Mode 'SignedBundle' -Erase -DevelopmentPackage", big_erase_lines[0])
+
+        s3_eval = model.evaluate_recipe(
+            {"mode": "board", "board": "rymcu_esp32s3_devkitc_1"},
+            repo_root=REPO_ROOT,
+        )
+        s3_art = builder.inspect_build_artifacts(
+            REPO_ROOT / "build" / "rymcu_esp32s3_devkitc_1",
+            s3_eval,
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(s3_art["has_recovery_slot"])
+        self.assertNotIn("SignedBundle", s3_art["supported_flash_modes"])
+
+        inc_opts = builder.validate_flash_options(
+            {"port": "COM8", "flash_mode": "PreserveNvs", "verify_boot": True, "capture_seconds": 35},
+            is_recovery_layout=False,
+        )
+        inc_lines = mgr._build_flash_invocation_lines(
+            REPO_ROOT / "build" / "rymcu_esp32s3_devkitc_1",
+            inc_opts,
+            is_recovery_layout=False,
+        )
+        self.assertIn(".\\flash_rodakos.ps1", inc_lines[0])
+        self.assertIn("-Mode 'PreserveNvs' -VerifyBoot -CaptureSeconds 35", inc_lines[0])
+
+    def test_capture_first_boot_profiles(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+        import capture_first_boot  # noqa: PLC0415
+
+        std_ok_log = "\n".join(
+            [
+                "I (600) RodakOS: Starting RodakOS Standard Product with Board Manager HAL",
+                "I (800) RodakOS: Board manager initialized",
+                "I (1100) OtaUpdate: Local boot confirmation complete",
+                "I (1200) RodakOS: RodakOS started successfully",
+            ]
+        )
+        failure, missing = capture_first_boot.validate_log(std_ok_log, profile="standard")
+        self.assertIsNone(failure)
+        self.assertEqual(missing, [])
+
+        # Default phone-os profile still requires full BigSmart markers
+        failure_def, missing_def = capture_first_boot.validate_log(std_ok_log)
+        self.assertIsNone(failure_def)
+        self.assertGreater(len(missing_def), 0)
 
 
 if __name__ == "__main__":

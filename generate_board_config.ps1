@@ -5,6 +5,7 @@ param(
     [string]$Amend = "",
     [switch]$ValidateOnly,
     [string]$BuildDir = "",
+    [string]$UserDefaults = "",
     [switch]$Isolated
 )
 
@@ -31,7 +32,7 @@ foreach ($jsonFile in $boardJsonFiles) {
 }
 
 $productJsonPath = $null
-$productUserDefaultsRel = ""
+$productUserDefaultsRel = if ([string]::IsNullOrWhiteSpace($UserDefaults)) { "" } else { $UserDefaults }
 if (-not [string]::IsNullOrWhiteSpace($Product)) {
     $candidateProductJson = if ([System.IO.Path]::IsPathRooted($Product)) {
         Join-Path $Product "product.json"
@@ -49,7 +50,8 @@ if (-not [string]::IsNullOrWhiteSpace($Product)) {
         -not [string]::IsNullOrWhiteSpace([string]$productRaw.amend_dir)) {
         $Amend = [string]$productRaw.amend_dir
     }
-    if ($productRaw.PSObject.Properties.Name -contains "sdkconfig_defaults_user" -and
+    if ([string]::IsNullOrWhiteSpace($productUserDefaultsRel) -and
+        $productRaw.PSObject.Properties.Name -contains "sdkconfig_defaults_user" -and
         -not [string]::IsNullOrWhiteSpace([string]$productRaw.sdkconfig_defaults_user)) {
         $productUserDefaultsRel = [string]$productRaw.sdkconfig_defaults_user
     }
@@ -158,6 +160,22 @@ foreach ($requiredYaml in @("board_info.yaml", "board_peripherals.yaml", "board_
     }
 }
 
+function Get-FirstRegexGroup {
+    param(
+        [string]$FilePath,
+        [string]$Pattern
+    )
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        return $null
+    }
+    $match = Select-String -LiteralPath $FilePath -Pattern $Pattern | Select-Object -First 1
+    if ($match -and $match.Matches.Count -gt 0) {
+        return $match.Matches[0].Groups[1].Value
+    }
+    return $null
+}
+
+$expectedPartition = $boardMeta.PartitionFile
 $effectiveDefaultsList = [System.Collections.Generic.List[string]]::new()
 foreach ($defaultsRel in $boardMeta.SdkconfigDefaults) {
     $defaultsPath = Join-Path $repoRoot $defaultsRel
@@ -194,33 +212,29 @@ if (-not [string]::IsNullOrWhiteSpace($productUserDefaultsRel)) {
         throw "缺少产品级 sdkconfig.defaults.user：$userDefaultsPath"
     }
     $effectiveDefaultsList.Add($effectiveUserDefaults)
+    $userPartOverride = Get-FirstRegexGroup -FilePath $userDefaultsPath -Pattern '^CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="([^"]+)"'
+    if (-not [string]::IsNullOrWhiteSpace($userPartOverride)) {
+        if ([System.IO.Path]::IsPathRooted($userPartOverride) -or $userPartOverride.Contains("..")) {
+            throw "自定义分区表路径必须是仓库根目录下的相对文件：$userPartOverride"
+        }
+        $overridePartPath = Join-Path $repoRoot $userPartOverride
+        if (-not (Test-Path -LiteralPath $overridePartPath -PathType Leaf)) {
+            throw "缺少自定义分区表文件：$overridePartPath"
+        }
+        $expectedPartition = $userPartOverride
+    }
 }
 
 if ($ValidateOnly) {
     $modeLabel = if ($isIsolated) { " isolatedBuild=$buildDir" } else { "" }
     $productLabel = if (-not [string]::IsNullOrWhiteSpace($Product)) { " product=$Product" } else { "" }
     $amendLabel = if ($amendPath) { " amendHash=$amendHash" } else { "" }
-    Write-Host "Validated board '$Board': chip=$($boardMeta.Chip) partition=$($boardMeta.PartitionFile) defaults=$($effectiveDefaultsList -join ';')$productLabel$amendLabel$modeLabel" -ForegroundColor Green
+    Write-Host "Validated board '$Board': chip=$($boardMeta.Chip) partition=$expectedPartition defaults=$($effectiveDefaultsList -join ';')$productLabel$amendLabel$modeLabel" -ForegroundColor Green
     return
 }
 
 if (-not $env:IDF_PATH) {
     throw "未检测到 ESP-IDF 环境，请先执行 . .\activate_idf.ps1"
-}
-
-function Get-FirstRegexGroup {
-    param(
-        [string]$FilePath,
-        [string]$Pattern
-    )
-    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
-        return $null
-    }
-    $match = Select-String -LiteralPath $FilePath -Pattern $Pattern | Select-Object -First 1
-    if ($match -and $match.Matches.Count -gt 0) {
-        return $match.Matches[0].Groups[1].Value
-    }
-    return $null
 }
 
 function Write-SelectedBoardCmake {
@@ -284,7 +298,7 @@ $buildBoardChanged = ($cmakeBoard -and $cmakeBoard -ne $Board) -or
                      ($cmakeBoard -and $recordedProduct -ne $expectedProduct) -or
                      ($sdkconfigBoard -and $sdkconfigBoard -ne $Board) -or
                      ($sdkconfigTarget -and $sdkconfigTarget -ne $boardMeta.Chip) -or
-                     ($sdkconfigPartition -and $sdkconfigPartition -ne $boardMeta.PartitionFile)
+                     ($sdkconfigPartition -and $sdkconfigPartition -ne $expectedPartition)
 $genBoardChanged = ($genBoard -and $genBoard -ne $Board) -or
                    ($recordedGenAmendHash -and $recordedGenAmendHash -ne $amendHash)
 
@@ -297,7 +311,7 @@ if ($buildBoardChanged -or $genBoardChanged) {
         @("selected_board.cmake RODAKOS_PRODUCT", $(if ($cmakeBoard) { $recordedProduct } else { $null }), $expectedProduct),
         @("sdkconfig CONFIG_ESP_BOARD_NAME", $sdkconfigBoard, $Board),
         @("sdkconfig CONFIG_IDF_TARGET", $sdkconfigTarget, $boardMeta.Chip),
-        @("sdkconfig CONFIG_PARTITION_TABLE_CUSTOM_FILENAME", $sdkconfigPartition, $boardMeta.PartitionFile),
+        @("sdkconfig CONFIG_PARTITION_TABLE_CUSTOM_FILENAME", $sdkconfigPartition, $expectedPartition),
         @("gen_bmgr_codes gen_board_info.c board", $genBoard, $Board),
         @("gen_bmgr_codes .rodakos_amend_hash", $recordedGenAmendHash, $amendHash)
     )

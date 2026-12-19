@@ -73,7 +73,16 @@
       <button id="btnBuild" class="btn btn-primary" title="激活本地 ESP-IDF 6.0.2 并编译固件 rodakos.bin">
         编译固件
       </button>
-      <button id="btnCancelBuild" class="btn btn-danger hidden" title="终止当前编译进程树">
+      <div class="topbar-flash-group" title="选择串口并一键保留 NVS 安全增量刷写（自动识别 0x2a0000 BigSmart 主槽与 Direct A/B ota_0）">
+        <select id="topPortSelect" class="port-select" aria-label="目标串口">
+          <option value="">无串口</option>
+        </select>
+        <button id="btnRefreshPorts" class="btn btn-xs btn-ghost port-refresh-btn" title="重新扫描本机 COM / USB 串口">↻</button>
+        <button id="btnQuickFlash" class="btn btn-flash" title="保留 NVS 安全增量刷写（若尚未编译则自动先编译再刷写）">
+          ⚡ 增量刷写
+        </button>
+      </div>
+      <button id="btnCancelBuild" class="btn btn-danger hidden" title="终止当前编译或刷写进程树">
         停止
       </button>
     </div>
@@ -136,10 +145,11 @@
             <div id="wizScenarioCards" class="wiz-scenario-grid"></div>
 
             <div class="wiz-subheading">
-              <h3>确认目标硬件开发板</h3>
-              <span class="muted">不同芯片决定了可用的外设上限（例如语音/LVGL/摄像头/U盘仅支持 ESP32-S3）</span>
+              <h3>确认目标硬件开发板与模组丝印规格</h3>
+              <span class="muted">通用核心板可在下方切换焊装模组（如 N4 / N8R2 / N8R8 / N16R8），自动匹配 Flash 分区容量与四线/八线 PSRAM</span>
             </div>
             <div id="wizBoardCards" class="wiz-board-grid"></div>
+            <div id="wizModuleSpecBox" class="module-spec-box"></div>
             <div id="wizStep1Board3dHost" style="margin-top: 12px"></div>
           </div>
 
@@ -164,7 +174,7 @@
                 <h4>手机桌面内置应用挑选</h4>
                 <span id="wizAppCountBadge" class="badge">8 / 16 已编入</span>
               </div>
-              <p class="muted" style="margin: 0 0 8px;">「桌面」与「设置」常驻；媒体类应用随上方功能模块自动解锁，以下 6 个基础应用可自由开关：</p>
+              <p class="muted" style="margin: 0 0 8px;">「桌面」与「设置」核心常驻；其余 14 款内置应用均可独立开关（媒体/主题/姿态类应用随上方功能模块自动解锁）：</p>
               <div id="wizAppToggles" class="wiz-app-grid"></div>
             </div>
           </div>
@@ -194,7 +204,7 @@
                   <h3>Flash 容量与字库/编译优化</h3>
                   <span id="wizStep3Pct" class="pct-badge">80%</span>
                 </div>
-                <p class="card-desc">4 MiB 开发板的双备份 OTA 槽位上限为 <strong>1.81 MiB</strong>；16 MiB BigSmart 主槽位上限为 <strong>13.31 MiB</strong>。</p>
+                <p class="card-desc">双备份 Direct A/B 单槽上限随模组 Flash 自动匹配（4MB 为 <strong>1.81 MiB</strong>、8MB 为 <strong>3.81 MiB</strong>、16MB 为 <strong>7.81 MiB</strong>；16MB BigSmart 主槽位为 <strong>13.31 MiB</strong>）。</p>
                 <div id="wizSlimToggles" class="wiz-switch-list"></div>
               </div>
 
@@ -248,7 +258,8 @@
           <div class="wizard-footer-right">
             <button id="btnWizToExpert" class="btn btn-ghost">🎛 在专家工作台中查看依赖图与代码</button>
             <button id="btnWizNext" class="btn btn-primary">下一步 →</button>
-            <button id="btnWizCompile" class="btn btn-primary hidden">🚀 立即调用本地编译固件</button>
+            <button id="btnWizCompile" class="btn btn-primary hidden">🚀 仅编译固件</button>
+            <button id="btnWizBuildAndFlash" class="btn btn-flash hidden" title="编译固件并以保留 NVS 模式安全刷入顶部所选串口">⚡ 编译并保留 NVS 刷写</button>
           </div>
         </div>
       </div>
@@ -297,31 +308,32 @@
               </div>
 
               <div id="boardCards" class="board-cards"></div>
+              <div id="expertModuleSpecBox" class="module-spec-box module-spec-compact"></div>
 
-              <div id="productMetaFields" class="meta-grid">
+              <div id="productMetaFields" class="meta-grid meta-card-box">
                 <div class="field">
                   <label for="inputProductId">产品标识 (Product ID)</label>
-                  <input id="inputProductId" type="text" placeholder="custom_aiot_node" spellcheck="false" />
+                  <input id="inputProductId" class="mono-input" type="text" placeholder="custom_aiot_node" spellcheck="false" />
                 </div>
                 <div class="field">
                   <label for="selectProfile">运行形态 (Profile)</label>
                   <select id="selectProfile">
-                    <option value="headless-aiot">headless-aiot (无屏节点)</option>
-                    <option value="hybrid-aiot">hybrid-aiot (紧凑屏混合节点)</option>
-                    <option value="phone-os">phone-os (桌面触控终端)</option>
+                    <option value="headless-aiot">headless-aiot · 无屏</option>
+                    <option value="hybrid-aiot">hybrid-aiot · 紧凑屏</option>
+                    <option value="phone-os">phone-os · 桌面触控</option>
                   </select>
                 </div>
-                <div class="field">
-                  <label for="inputDeviceName">设备显示名称</label>
+                <div class="field field-span-full">
+                  <label for="inputDeviceName">设备显示名称 (Device Name)</label>
                   <input id="inputDeviceName" type="text" placeholder="RodakOS Custom Node" />
                 </div>
-                <div class="field">
-                  <label for="inputProductKey">云端产品 Key</label>
-                  <input id="inputProductKey" type="text" placeholder="rodakos-custom-node" spellcheck="false" />
+                <div class="field field-span-full">
+                  <label for="inputProductKey">云端产品 Key (Product Key)</label>
+                  <input id="inputProductKey" class="mono-input" type="text" placeholder="rodakos-custom-node" spellcheck="false" />
                 </div>
               </div>
               <button id="btnJumpToPeripherals" class="periph-jump-btn" title="在右侧主视图中配置 I2C/SPI 屏幕、按键、继电器与 GPIO 引脚">
-                <span>🔌 外设与 GPIO 引脚配置</span>
+                <span class="periph-jump-label"><i class="periph-jump-dot"></i>外设与 GPIO 引脚配置</span>
                 <span id="sidebarPeriphSummary" class="sec-summary-pill">板载默认</span>
               </button>
             </div>
@@ -568,9 +580,10 @@
 
           <!-- View 4: Post-Build Firmware Artifacts & Safe Flash Guidance -->
           <div id="view-artifact" class="view-pane">
+            <div id="artifactFlashStudioMount"></div>
             <div id="artifactEmpty" class="empty-state">
-              <h3>尚无当前会话的编译产物报告</h3>
-              <p>点击右上角 <strong>「开始编译固件」</strong> 调用本地 ESP-IDF 6.0.2 完成编译后，此处将展示精确的 <code>rodakos.bin</code> 字节体积、SHA-256 指纹、真实解析的 <code>BUILD_COMPONENTS</code> 列表以及防误刷安全烧录命令。</p>
+              <h3>尚无当前目标的已编译固件镜像 (<code>rodakos.bin</code>)</h3>
+              <p>你可直接在上方烧录面板点击 <strong>「🚀 编译并立即烧录」</strong> 一键完成编译与保留 NVS 安全刷写，或点击右上角 <strong>「编译固件」</strong> 生成体积、SHA-256 与真实 <code>BUILD_COMPONENTS</code> 审计报告。</p>
             </div>
             <div id="artifactContent" class="artifact-content hidden"></div>
           </div>

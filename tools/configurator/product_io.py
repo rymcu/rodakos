@@ -156,35 +156,7 @@ def stage_ephemeral_recipe(
 
     app_main_path = recipe_dir / "main" / "app_main.cc"
     app_main_path.parent.mkdir(parents=True, exist_ok=True)
-    if "apps" in evaluation["features"] and "ui" in evaluation["features"]:
-        # Include built-in app registry reference so trimmed app leaves are link-exercised.
-        app_main_text = "\n".join(
-            [
-                '#include "apps/built_in_apps.h"',
-                '#include "phone_os/phone_app_registry.h"',
-                '#include "rodakos_compose_generated.h"',
-                '#include "standard_product_runtime.h"',
-                "",
-                "namespace {",
-                "constexpr rodak::UserAppDescriptor kStudioRecipeApp{",
-                f'    .app_name = "{product_id}",',
-                "};",
-                "}  // namespace",
-                "",
-                'extern "C" void app_main(void) {',
-                "    PhoneAppRegistry registry;",
-                "    RegisterRodakBuiltInApps(registry);",
-                "    (void)registry.Finalize();",
-                "    (void)rodak::RunStandardProduct(kStudioRecipeApp, nullptr,",
-                "                                    rodak::generated::ComposeStandard,",
-                "                                    rodak::generated::GetProductSpec());",
-                "}",
-                "",
-            ]
-        )
-    else:
-        app_main_text = evaluation["preview"]["app_main_cc"]
-    app_main_path.write_text(app_main_text, encoding="utf-8")
+    app_main_path.write_text(evaluation["preview"]["app_main_cc"], encoding="utf-8")
 
     manifest_obj = dict(evaluation["preview"]["manifest_object"])
     manifest_obj["sources"] = ["main/app_main.cc"]

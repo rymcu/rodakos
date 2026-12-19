@@ -35,7 +35,7 @@ Activate the project-local script once per PowerShell session:
 . .\activate_idf.ps1 -List           # show what's installed
 ```
 
-The activator scans `C:\esp\<vX.Y.Z>\esp-idf\`, reads `C:\Espressif\tools\eim_idf.json`, and falls back to `$env:IDF_PATH`. It selects tool versions from the chosen IDF `tools/tools.json`. After activation, `idf.py` is on `PATH` and `$env:IDF_PATH` points to ESP-IDF 6.0.2. The project scripts (`build_rodakos.ps1`, `generate_board_config.ps1`, `build_ota_bundle.ps1`, `flash_and_test.ps1`) then work directly without the official Microsoft `*PowerShell_profile.ps1`.
+The activator scans `C:\esp\<vX.Y.Z>\esp-idf\`, reads `C:\Espressif\tools\eim_idf.json`, and falls back to `$env:IDF_PATH`. It selects tool versions from the chosen IDF `tools/tools.json`. After activation, `idf.py` is on `PATH` and `$env:IDF_PATH` points to ESP-IDF 6.0.2. The project scripts (`build_rodakos.ps1`, `generate_board_config.ps1`, `build_ota_bundle.ps1`, `flash_and_test.ps1`, `flash_rodakos.ps1`) then work directly without the official Microsoft `*PowerShell_profile.ps1`.
 
 Check the environment:
 
@@ -83,7 +83,8 @@ that shared directory. Build one target at a time in each checkout.
 
 Each clean build removes its output directory first. The default BigSmart build clears all
 of `build/`, including other targets under it. Use `-Board rymcu_bigsmart -Isolated` to keep
-those outputs. The packaging examples below use the default BigSmart directory.
+those outputs. Pass `-BuildDir build/rymcu_bigsmart` to `build_ota_bundle.ps1`,
+`flash_and_test.ps1`, or `flash_rodakos.ps1` when packaging or flashing an isolated BigSmart build.
 
 The build script runs five steps:
 
@@ -311,6 +312,31 @@ deployment evidence. A later local build has its own size and hash
 and does not replace an earlier device observation. The BigSmart `ota_0` partition is 13.3125 MiB,
 and its Recovery image must fit the 2.5 MiB `factory` partition. Each 4 MiB Direct A/B target must
 fit its 1,900,544-byte (`0x1d0000`) `ota_0` and `ota_1` slots.
+
+## Unified Cross-Layout Safe Flash (`flash_rodakos.ps1`)
+
+For isolated Studio builds (`build/<board>/`, `build/<product>/`, `build/studio_<id>/`) and Direct
+A/B boards/products (`partitions_4m_ab.csv`, `partitions_8m_ab.csv`, `partitions_16m_ab.csv`), use
+`flash_rodakos.ps1` (also invoked by `rodakos_studio.ps1`):
+
+```powershell
+# Smart NVS-preserving incremental flash + first-boot verification (Direct A/B or migrated BigSmart):
+.\flash_rodakos.ps1 -BuildDir build/env_display_node -Port COM8 -Mode PreserveNvs -VerifyBoot
+.\flash_rodakos.ps1 -BuildDir build/rymcu_bigsmart -Port COM6 -Mode PreserveNvs -VerifyBoot
+
+# Fast app-slot-only refresh (requires device bootloader + partition table to match already):
+.\flash_rodakos.ps1 -Product env_display_node -Port COM8 -Mode AppOnly -VerifyBoot
+
+# Package isolated BigSmart build with dev keys and run flash_and_test.ps1 guarded refresh:
+.\flash_rodakos.ps1 -BuildDir build/rymcu_bigsmart -Port COM6 -Mode SignedBundle -DevelopmentPackage
+```
+
+`flash_rodakos.ps1` inspects `<BuildDir>/partition_table/partition-table.bin` with `parttool.py` so
+`partitions_16m.csv` builds write `rodakos.bin` only to `0x2a0000` (`app` / `ota_0`, never `0x20000`
+`recovery`) after verifying the installed partition table and Recovery header, while Direct A/B
+builds skip `0x9000` (`nvs`) and automatically omit redundant Bootloader/partition-table writes when
+the device already matches. With `-Erase`, it backs up `0x9000` NVS to `build/device-backup/` before
+erasing.
 
 ## Direct Esptool Flash
 

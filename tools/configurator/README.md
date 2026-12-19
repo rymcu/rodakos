@@ -24,8 +24,9 @@ Useful CLI options:
 
 ## Capabilities
 
-1. **Dual-Mode Experience (`✨ 引导配置` & `🎛 专家工作台`)**:
-   - **Guided Wizard**: 5-step progressive flow (1. Scenario & Board -> 2. Plain-Language Features, Sensor Drivers & Desktop Apps -> 3. Visual Peripherals & GPIO Pin Wiring -> 4. One-Click 4 MiB Flash Slimming & Provisioning -> 5. Save Strategy & One-Click Compile) that hides low-level CMake/linker jargon and auto-resolves prerequisites.
+1. **Dual-Mode Experience (`✨ 引导配置` & `🎛 专家工作台`) + 3-Layer Hardware Module Spec Selector**:
+   - **Guided Wizard**: 5-step progressive flow (1. Scenario, Board & Module Silkscreen Variant -> 2. Plain-Language Features, Sensor Drivers & Desktop Apps -> 3. Visual Peripherals & GPIO Pin Wiring -> 4. Smart Flash Slimming & Provisioning -> 5. Save Strategy & One-Click Compile).
+   - **3-Layer Orthogonal Hardware Modeling (`Board` -> `Module Spec` -> `Product`)**: Generic DevKit carrier boards (`rymcu_esp32s3_devkitc_1`, `rymcu_esp32_devkitc`, `rymcu_esp32c3_devkitm_1`) expose one-click silkscreen module variants (`N4`, `N4R2`, `N8`, `N8R2`, `N8R8`, `N16R8`, `WROOM-32`, `WROVER`, `MINI-1`, `WROOM-02`) plus custom Flash (`4MB` / `8MB` / `16MB` Direct A/B via `partitions_4m_ab.csv` / `partitions_8m_ab.csv` / `partitions_16m_ab.csv`) and PSRAM (`None` / `Quad` / `Octal`) selectors, automatically updating slot capacity budgets, `CONFIG_SPIRAM_MODE_QUAD` / `OCT`, and `GPIO33..37` / `GPIO16..17` PSRAM pin DRC.
    - **Expert Workbench**: Full multi-pane IDE with collapsible/resizable Left Sidebar (`[` shortcut), collapsible Top Summary Strip, collapsible/maximizable Bottom Build Console (`` ` `` shortcut), one-click Zen Canvas (`⛶ 专注`), and accordion Stage A/B groups.
 2. **Interactive 1:1 3D Core Board Preview (`board3d.js` & `convert_obj_to_glb.py`)**:
    - **Offline Three.js PBR Hardware Stage**: Serves local `Three.js` (`OrbitControls`, `GLTFLoader`, `RoomEnvironment`) and binary PBR `.glb` models for the 3 pin-header DevKit core boards (`rymcu_esp32c3_devkitm_1` 30-pin, `rymcu_esp32_devkitc` 38-pin, `rymcu_esp32s3_devkitc_1` 44-pin converted from EasyEDA Pro `.obj/.mtl` exports; hidden automatically on the enclosed `rymcu_bigsmart` handheld).
@@ -44,5 +45,6 @@ Useful CLI options:
    - **Declarative Product (`products/<id>/`)**: Generates validated `product.json`, Layer 4 `sdkconfig.defaults.user`, optional `amend/*` Board Manager overlays, and starter `main/app_main.cc` (without overwriting existing C++ sources), then invokes `activate_idf.ps1 -Version v6.0.2` + `build_rodakos.ps1 -Product <id>`.
    - **Temporary Isolated Recipe (`build/_studio_recipes/<id>/`)**: Compiles custom Stage A + Stage B + `amend/` recipes into `build/studio_<id>/` without modifying `products/`.
    - **Board Mode**: Builds shipped boards into isolated `build/<board>/` directories with optional Stage B leaf overrides.
-7. **Artifact & Partition Slot Analysis**:
-   - Reports exact `rodakos.bin` byte size, SHA-256 digest, `ota_0` partition slot headroom, resolved `project_description.json` `build_components`, and layout-safe flash/packaging commands.
+7. **Artifact, Partition Slot & Guarded Incremental Flashing (`flash_rodakos.ps1`)**:
+   - Reports exact `rodakos.bin` byte size, SHA-256 digest, `ota_0` partition slot headroom, and resolved `project_description.json` `build_components` (including automatic detection of pre-compiled `build/<target>/rodakos.bin` on disk).
+   - Auto-enumerates local serial ports (`GET /api/ports`) and drives `flash_rodakos.ps1` directly from the web UI (`PreserveNvs` smart incremental flash preserving `0x9000` NVS and BigSmart `0x20000` Recovery while writing BigSmart `rodakos.bin` to `0x2a0000`, `AppOnly` fast slot-only refresh, `SignedBundle` via `build_ota_bundle.ps1 -BuildDir` + `flash_and_test.ps1`, `VerifyOnly` read-only check, `EraseAll` with automatic pre-erase NVS backup to `build/device-backup/`, and optional `-VerifyBoot` first-boot health capture).
