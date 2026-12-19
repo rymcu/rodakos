@@ -1,4 +1,6 @@
 build/
+!/tools/configurator/static/vendor/three/build/
+!/tools/configurator/static/vendor/three/build/**
 /tests/app_model/build-win/
 managed_components/
 sdkconfig.old

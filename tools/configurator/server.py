@@ -127,16 +127,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
 
     def _serve_static(self, rel_path: str) -> None:
-        repo_root = self.server.app_state.repo_root
-        if rel_path.startswith("/vendor/three/"):
-            three_root = repo_root / "site" / "node_modules" / "three"
-            sub_rel = rel_path[len("/vendor/three/") :]
-            self._serve_file_from_root(
-                three_root, sub_rel, cache_control="public, max-age=3600"
-            )
-            return
         clean_rel = "index.html" if rel_path in ("", "/") else rel_path.lstrip("/")
-        cache_hdr = "public, max-age=300" if clean_rel.endswith(".glb") else "no-store"
+        if clean_rel.startswith("vendor/"):
+            cache_hdr = "public, max-age=3600"
+        elif clean_rel.endswith(".glb"):
+            cache_hdr = "public, max-age=300"
+        else:
+            cache_hdr = "no-store"
         self._serve_file_from_root(STATIC_DIR, clean_rel, cache_control=cache_hdr)
 
     def _handle_sse_stream(self, since_seq: int) -> None:

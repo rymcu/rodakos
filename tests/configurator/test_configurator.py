@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import posixpath
+import re
 import shutil
 import sys
 import tempfile
@@ -1298,6 +1300,91 @@ class StudioHttpServerIntegrationTests(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_vendored_threejs_modules_resolve_transitively_without_node_modules(self) -> None:
+        comment_re = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/")
+        stmt_re = re.compile(
+            r"\b(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['\"]([^'\"]+)['\"]"
+            r"|\bimport\s*\(\s*['\"]([^'\"]+)['\"]\s*\)"
+        )
+        importmap_re = re.compile(
+            r'<script\s+type="importmap">\s*(\{[\s\S]*?\})\s*</script>'
+        )
+
+        with tempfile.TemporaryDirectory(prefix="rodak-zero-node-modules-") as tmp:
+            empty_repo = Path(tmp)
+            self.assertFalse((empty_repo / "site" / "node_modules").exists())
+            httpd = server.create_server(host="127.0.0.1", port=0, repo_root=empty_repo)
+            port = httpd.server_address[1]
+            base_url = f"http://127.0.0.1:{port}"
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with urlopen(f"{base_url}/", timeout=5) as resp:
+                    html = resp.read().decode("utf-8")
+                match = importmap_re.search(html)
+                self.assertIsNotNone(match)
+                assert match is not None
+                imports_map: dict[str, str] = json.loads(match.group(1))["imports"]
+
+                with urlopen(f"{base_url}/vendor/three/LICENSE", timeout=5) as lic_resp:
+                    self.assertIn("MIT", lic_resp.read().decode("utf-8"))
+
+                def resolve_spec(importer_url_path: str, spec: str) -> str:
+                    if spec in imports_map:
+                        return imports_map[spec]
+                    for prefix, mapped in imports_map.items():
+                        if prefix.endswith("/") and spec.startswith(prefix):
+                            return mapped + spec[len(prefix) :]
+                    if spec.startswith("/"):
+                        return spec
+                    if spec.startswith("."):
+                        base_dir = posixpath.dirname(importer_url_path)
+                        return posixpath.normpath(posixpath.join(base_dir, spec))
+                    self.fail(f"Unmapped bare import specifier '{spec}' in {importer_url_path}")
+
+                visited: set[str] = set()
+                queue = ["/board3d.js"]
+                while queue:
+                    url_path = queue.pop(0)
+                    if url_path in visited:
+                        continue
+                    visited.add(url_path)
+                    with urlopen(f"{base_url}{url_path}", timeout=5) as mod_resp:
+                        self.assertEqual(mod_resp.status, 200)
+                        self.assertIn(
+                            "application/javascript",
+                            mod_resp.headers.get("Content-Type", ""),
+                        )
+                        if url_path.startswith("/vendor/"):
+                            self.assertEqual(
+                                mod_resp.headers.get("Cache-Control"),
+                                "public, max-age=3600",
+                            )
+                        source = mod_resp.read().decode("utf-8")
+                    clean_source = comment_re.sub("", source)
+                    for m in stmt_re.finditer(clean_source):
+                        spec = m.group(1) or m.group(2)
+                        dep_path = resolve_spec(url_path, spec)
+                        if dep_path not in visited:
+                            queue.append(dep_path)
+
+                self.assertEqual(
+                    visited,
+                    {
+                        "/board3d.js",
+                        "/vendor/three/build/three.module.js",
+                        "/vendor/three/build/three.core.js",
+                        "/vendor/three/examples/jsm/controls/OrbitControls.js",
+                        "/vendor/three/examples/jsm/loaders/GLTFLoader.js",
+                        "/vendor/three/examples/jsm/environments/RoomEnvironment.js",
+                        "/vendor/three/examples/jsm/utils/BufferGeometryUtils.js",
+                        "/vendor/three/examples/jsm/utils/SkeletonUtils.js",
+                    },
+                )
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
     def test_flash_options_validation_and_script_generation(self) -> None:
         # Reject missing port or injection strings

@@ -7,7 +7,7 @@
 - Board, declarative product, partition CSV hex slot capacity, and single-owner managed dependency pin discovery match the live repository manifests.
 - Stage A prerequisite rules, chip hardware/manifest restrictions (`esp32`, `esp32c3`, `esp32s3`), Stage B Kconfig owner rules, capability gates (including `battery=true`), and the 16 built-in `PhoneApp` trimming matrix match `CMakeLists.txt`, `tools/generate_product_compose.py`, and `rodakos_modules/rodakos_apps/apps/app_features.h`.
 - Saving a declarative product writes a `product.json` accepted by `tools/generate_product_compose.py`, preserves existing C++ user sources, and blocks path traversal.
-- The localhost HTTP + SSE server serves static workbench assets, enforces same-origin protection on `POST` endpoints, blocks static path traversal, streams real `ValidateOnly` PowerShell checks, and parses compiled `rodakos.bin` / `project_description.json` build artifacts.
+- The localhost HTTP + SSE server serves static workbench assets (including the vendored `Three.js` ES module graph and 3D `.glb` models without `node_modules`), enforces same-origin protection on `POST` endpoints, blocks static path traversal, streams real `ValidateOnly` PowerShell checks, and parses compiled `rodakos.bin` / `project_description.json` build artifacts.
 
 ## What This Suite Does Not Prove
 
