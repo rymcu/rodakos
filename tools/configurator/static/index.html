@@ -63,27 +63,34 @@
         <span class="dot"></span>
         <span id="idfBadgeText">IDF...</span>
       </div>
-      <button id="btnSaveProduct" class="btn btn-secondary" title="保存 product.json 与 sdkconfig.defaults.user 到 products/<id>/">
-        保存
-      </button>
-      <button id="btnValidate" class="btn btn-secondary" title="在隔离目录校验草稿，不会修改产品目录">
-        校验
-      </button>
-      <button id="btnConfigure" class="btn btn-secondary" title="运行 Board Manager 生成与 ESP-IDF CMake 门禁配置">
-        配置
-      </button>
-      <button id="btnBuild" class="btn btn-primary" title="激活本地 ESP-IDF 6.0.2 并编译固件 rodakos.bin">
-        编译固件
-      </button>
+      <div id="buildActions" class="split-btn">
+        <button id="btnBuild" class="btn btn-primary" title="激活本地 ESP-IDF 6.0.2 并编译固件 rodakos.bin">
+          编译固件
+        </button>
+        <button id="btnCancelBuild" class="btn btn-danger hidden" title="终止当前编译或刷写进程树">
+          停止
+        </button>
+        <button id="btnBuildMenu" class="btn btn-secondary split-toggle" aria-haspopup="menu" aria-expanded="false" aria-controls="buildMenu" title="校验、保存与配置">
+          <span class="split-toggle-text">更多操作</span><span aria-hidden="true">▾</span>
+        </button>
+        <div id="buildMenu" class="action-menu hidden" role="menu" aria-label="构建操作">
+          <button id="btnValidate" role="menuitem" class="menu-item" title="在隔离目录校验草稿，不会修改产品目录">
+            <span>校验</span><small>在隔离目录检查，不修改产品文件</small>
+          </button>
+          <button id="btnSaveProduct" role="menuitem" class="menu-item" title="保存 product.json 与 sdkconfig.defaults.user 到 products/<id>/">
+            <span>保存</span><small>写入 products/&lt;id&gt;/，不编译</small>
+          </button>
+          <button id="btnConfigure" role="menuitem" class="menu-item" title="运行 Board Manager 生成与 ESP-IDF CMake 门禁配置">
+            <span>配置</span><small>生成 Board Manager 代码并运行 CMake 门禁</small>
+          </button>
+        </div>
+      </div>
       <div class="topbar-flash-group">
         <input id="topPortSelect" class="port-select" data-port list="serialPorts" aria-label="目标串口" placeholder="选择串口" spellcheck="false" autocomplete="off" />
         <datalist id="serialPorts"></datalist>
-        <button id="btnRefreshPorts" class="btn btn-xs btn-ghost port-refresh-btn" title="重新扫描本机 COM / USB 串口">↻</button>
+        <button id="btnRefreshPorts" class="btn btn-xs btn-ghost port-refresh-btn" title="重新扫描本机 COM / USB 串口" aria-label="重新扫描串口">↻</button>
         <button id="btnQuickFlash" class="btn btn-flash" disabled>烧录</button>
       </div>
-      <button id="btnCancelBuild" class="btn btn-danger hidden" title="终止当前编译或刷写进程树">
-        停止
-      </button>
     </div>
   </header>
 

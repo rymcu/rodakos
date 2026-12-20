@@ -120,6 +120,12 @@ async page => {
       .filter(row => row.querySelector(".sb-key")?.textContent.startsWith("CONFIG_SPIRAM"))
       .map(row => row.querySelector("input").disabled));
     check(psramRows.length === 2 && psramRows.every(Boolean), "Expert PSRAM switches are editable");
+    check(await ui(".topbar").evaluate(el => el.getBoundingClientRect().height) < 70, "Expert top bar wraps at 1366 px");
+    await ui("#btnBuildMenu").focus();
+    await page.keyboard.press("ArrowDown");
+    check(await ui("#btnValidate:focus").count(), "Build menu does not focus its first item");
+    await page.keyboard.press("Escape");
+    check(await ui("#buildMenu").isHidden() && await ui("#btnBuildMenu:focus").count(), "Escape does not close the build menu");
     await ui("[data-view=artifact]").click();
     await ui("[data-fmode=VerifyOnly]").click();
     await ui("#studioPortCustomInput").fill("COM99");

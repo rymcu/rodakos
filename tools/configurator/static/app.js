@@ -4290,11 +4290,15 @@
     const combined = compile + " · " + label;
     $("btnBuild").textContent = compile;
     $("btnWizCompile").textContent = compile;
-    $("btnConfigure").textContent = product ? "保存并配置" : "配置";
+    $("btnConfigure").querySelector("span").textContent = product ? "保存并配置" : "配置";
+    $("btnSaveProduct").classList.toggle("hidden", !product);
     for (const id of ["btnBuild", "btnWizCompile", "btnConfigure", "btnValidate", "btnSaveProduct"]) {
       $(id).disabled = Boolean(disabled || (id === "btnSaveProduct" && !product));
     }
-    $("btnQuickFlash").textContent = useExisting ? label : combined;
+    $("btnBuildMenu").disabled = Boolean(disabled);
+    if (disabled) closeBuildMenu();
+    // The confirmation dialog lists the save step, so the top bar keeps the shorter label.
+    $("btnQuickFlash").textContent = useExisting ? label : "编译并" + label;
     $("btnQuickFlash").title = (useExisting ? label : combined) + target + " · " + hint;
     $("btnWizBuildAndFlash").textContent = combined + target;
     $("wizArtifactState").textContent = !existing ? "待编译" : current ? "镜像匹配" : "镜像未匹配，需重新编译";
@@ -4309,6 +4313,49 @@
       btn.disabled = Boolean(disabled || !validPort || (btn === direct && !existing));
       btn.classList.toggle("destructive", flashMode === "EraseAll");
     }
+  }
+
+  function closeBuildMenu(restoreFocus = false) {
+    const menu = $("buildMenu");
+    if (menu.classList.contains("hidden")) return;
+    menu.classList.add("hidden");
+    $("btnBuildMenu").setAttribute("aria-expanded", "false");
+    if (restoreFocus) $("btnBuildMenu").focus();
+  }
+
+  function bindBuildMenu() {
+    const toggle = $("btnBuildMenu");
+    const menu = $("buildMenu");
+    const items = () => [...menu.querySelectorAll(".menu-item")].filter((el) => !el.disabled && !el.classList.contains("hidden"));
+    const open = () => {
+      menu.classList.remove("hidden");
+      toggle.setAttribute("aria-expanded", "true");
+      items()[0]?.focus();
+    };
+    toggle.addEventListener("click", () => (menu.classList.contains("hidden") ? open() : closeBuildMenu()));
+    toggle.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        open();
+      }
+    });
+    menu.addEventListener("keydown", (e) => {
+      const list = items();
+      const idx = list.indexOf(document.activeElement);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeBuildMenu(true);
+      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const step = e.key === "ArrowDown" ? 1 : -1;
+        list[(idx + step + list.length) % list.length]?.focus();
+      } else if (e.key === "Tab") {
+        closeBuildMenu();
+      }
+    });
+    document.addEventListener("pointerdown", (e) => {
+      if (!$("buildActions").contains(e.target)) closeBuildMenu();
+    });
   }
 
   async function refreshSerialPorts(silent = false) {
@@ -4948,10 +4995,11 @@
     }
 
     // Build / Save / Console actions
-    $("btnSaveProduct").addEventListener("click", () => startLocalAction("save"));
-    $("btnValidate").addEventListener("click", () => startLocalAction("validate"));
-    $("btnConfigure").addEventListener("click", () => startLocalAction("configure"));
+    $("btnSaveProduct").addEventListener("click", () => { closeBuildMenu(true); startLocalAction("save"); });
+    $("btnValidate").addEventListener("click", () => { closeBuildMenu(true); startLocalAction("validate"); });
+    $("btnConfigure").addEventListener("click", () => { closeBuildMenu(true); startLocalAction("configure"); });
     $("btnBuild").addEventListener("click", () => startLocalAction("build"));
+    bindBuildMenu();
     document.addEventListener("input", e => {
       if (!e.target.matches("[data-port]")) return;
       state.portEdited = true;

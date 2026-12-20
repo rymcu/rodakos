@@ -344,6 +344,67 @@ code, pre {
   font-size: 11px;
 }
 
+/* Split build button: one primary action plus a menu for secondary steps. */
+.split-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+}
+.split-btn > .btn:not(.split-toggle) { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.split-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left-width: 0;
+  padding-inline: 8px;
+}
+.split-toggle-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.action-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  width: max-content;
+  min-width: 260px;
+  max-width: min(340px, calc(100vw - 24px));
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: 0 12px 32px rgba(2, 6, 16, 0.6);
+}
+.menu-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-main);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.menu-item small { font-size: 12px; font-weight: 400; color: var(--text-muted); }
+.menu-item:hover:not(:disabled), .menu-item:focus-visible { background: var(--accent-soft); outline: none; }
+.menu-item:disabled { opacity: 0.45; cursor: not-allowed; }
+
 .btn-pane-close {
   background: transparent;
   border: 1px solid transparent;
@@ -3142,9 +3203,10 @@ label:has(> .choice-input:checked)::after {
 .brand-title span { font-weight: 500; color: #9ddfff; }
 .topbar-center { margin-left: auto; }
 #draftBadge { font-size: 12px; color: #b1dfff; max-width: 16vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.guided .topbar-flash-group, .guided #btnConfigure, .guided #btnBuild,
-.guided:not([data-step="5"]) :is(#btnSaveProduct, #btnValidate),
-.guided:not(.product) #btnSaveProduct { display: none; }
+/* Guided mode compiles from the wizard footer; the menu keeps save and validate on every step. */
+.guided .topbar-flash-group, .guided #btnBuild, .guided #btnCancelBuild, .guided #btnConfigure { display: none; }
+.guided .split-toggle { border-radius: 6px; border-left-width: 1px; padding-inline: 10px; }
+.guided .split-toggle-text { position: static; width: auto; height: auto; overflow: visible; clip-path: none; }
 .guided .preset-select { max-width: min(30vw, 340px); }
 .guided-workspace { padding: 20px; }
 .wizard-shell { max-width: 1140px; }
