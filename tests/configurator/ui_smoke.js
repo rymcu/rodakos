@@ -46,8 +46,10 @@ async page => {
   await page.route("**/api/**", intercept);
   try {
     await page.setViewportSize({ width: 1366, height: 768 });
+    await page.evaluate(() => localStorage.clear());
     await page.reload();
     await ui(".scenario-card").first().waitFor();
+    check(await ui("#draftRestore").isHidden(), "Restore prompt without a stored draft");
     await step(5);
     const key = await ui("#inputProductKey").inputValue();
     await edit("#wizInputDeviceName", "Studio Lab");
@@ -91,6 +93,15 @@ async page => {
     await step(5);
     await ui("#wizValidDot").click();
     check(await ui("#wizPeriphMount [aria-invalid=true]:focus").count(), "No jump to conflict");
+    check(await ui('.wiz-step[data-step="3"].has-error').count(), "Conflict step not flagged");
+    await ui("#wizPeriphMount [data-lcd-field=dc]").focus();
+    await ui("#wizWiringErrors .issue-link").first().click();
+    check(await ui("#wizPeriphMount [aria-invalid=true]:focus").count(), "Issue link did not focus the field");
+    await page.reload();
+    await ui("#btnRestoreDraft").click();
+    await ready();
+    check(await page.evaluate(() => document.body.dataset.step) === "3", "Draft step not restored");
+    check(await cs.inputValue() === "11", "Draft wiring not restored");
     await cs.fill("10");
     await cs.press("Tab");
     await ready();
@@ -100,9 +111,15 @@ async page => {
       await ready();
     }
     check((await ui("#wizWarnings").innerText()).includes("配网"), "Missing onboarding warning");
+    check(!(await ui("#wizProvisionToggles input[data-key=CONFIG_SPIRAM]").count()), "Duplicate PSRAM toggle");
+    check((await ui("#wizProvisionToggles .wiz-derived-row").innerText()).includes("模组规格"), "PSRAM source not shown");
 
     await preset("product:env_display_node");
     await ui("#btnModeExpert").click();
+    const psramRows = await page.evaluate(() => [...document.querySelectorAll(".sb-row")]
+      .filter(row => row.querySelector(".sb-key")?.textContent.startsWith("CONFIG_SPIRAM"))
+      .map(row => row.querySelector("input").disabled));
+    check(psramRows.length === 2 && psramRows.every(Boolean), "Expert PSRAM switches are editable");
     await ui("[data-view=artifact]").click();
     await ui("[data-fmode=VerifyOnly]").click();
     await ui("#studioPortCustomInput").fill("COM99");
@@ -142,6 +159,7 @@ async page => {
     return "Studio UI checks passed";
   } finally {
     releaseOld();
+    await page.evaluate(() => localStorage.clear()).catch(() => {});
     await page.unroute("**/api/**", intercept);
   }
 }

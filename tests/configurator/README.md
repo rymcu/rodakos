@@ -29,4 +29,4 @@ playwright-cli close
 
 The browser script intercepts save, build and device requests. It exercises the actual evaluation and
 product preview endpoints, simulates delayed responses and an old image, and checks keyboard navigation,
-GPIO errors, the dependency graph, and a 390 px viewport. Playwright is only needed for this check.
+GPIO errors and step markers, draft restore after reload, the single PSRAM source, the dependency graph, and a 390 px viewport. Playwright is only needed for this check.

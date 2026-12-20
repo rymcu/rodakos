@@ -8,6 +8,9 @@
     selectedScenario: "compact_display",
     activePresetKey: "product:env_display_node",
     savedDraft: null,
+    persistedDraftJson: null,
+    draftStorageOk: true,
+    restorePending: false,
     layout: {
       sidebarVisible: true,
       summaryVisible: true,
@@ -736,6 +739,97 @@
     $("presetSelect").value = "__custom__";
   }
 
+  // ================= Unsaved Draft Persistence =================
+  const DRAFT_STORAGE_KEY = "rodakos.studio.draft.v1";
+
+  function customDraftSnapshot() {
+    if (state.activePresetKey === "__custom__") {
+      return { draft: state.draft, selectedScenario: state.selectedScenario };
+    }
+    return state.savedDraft;
+  }
+
+  function hasUnsavedDraft() {
+    const snap = customDraftSnapshot();
+    return Boolean(snap) && JSON.stringify(snap.draft) !== state.persistedDraftJson;
+  }
+
+  // While the restore prompt is open, the stored draft stays untouched so a new
+  // edit cannot silently replace it before the user decides.
+  function persistDraft() {
+    if (state.restorePending || !state.bootstrap) return;
+    try {
+      if (!hasUnsavedDraft()) {
+        localStorage.removeItem(DRAFT_STORAGE_KEY);
+      } else {
+        const snap = customDraftSnapshot();
+        localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify({
+          version: 1,
+          savedAt: Date.now(),
+          wizStep: state.wizStep,
+          experience: state.experience,
+          draft: snap.draft,
+          selectedScenario: snap.selectedScenario,
+        }));
+      }
+      state.draftStorageOk = true;
+    } catch {
+      state.draftStorageOk = false;
+    }
+  }
+
+  // A custom draft parked in savedDraft is stale once the custom draft itself is saved.
+  function markDraftPersisted(draft, savedFromCustom) {
+    state.persistedDraftJson = JSON.stringify(draft);
+    if (savedFromCustom) state.savedDraft = null;
+    persistDraft();
+  }
+
+  function readStoredDraft(boot) {
+    try {
+      const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
+      if (!raw) return null;
+      const stored = JSON.parse(raw);
+      const valid = stored?.version === 1 && stored.draft && typeof stored.draft === "object" &&
+        boot.boards.some((b) => b.board === stored.draft.board);
+      if (valid) return stored;
+      localStorage.removeItem(DRAFT_STORAGE_KEY);
+    } catch {
+      state.draftStorageOk = false;
+    }
+    return null;
+  }
+
+  function offerDraftRestore(stored) {
+    state.restorePending = true;
+    const bar = $("draftRestore");
+    const when = new Date(stored.savedAt).toLocaleString();
+    bar.querySelector("span").textContent =
+      `发现未保存的草稿：${stored.draft.product || "未命名"} · ${stored.draft.board}（${when}）`;
+    bar.classList.remove("hidden");
+    $("btnRestoreDraft").onclick = () => {
+      state.restorePending = false;
+      bar.classList.add("hidden");
+      state.savedDraft = structuredClone({ draft: stored.draft, selectedScenario: stored.selectedScenario ?? null });
+      // Switch views first: setWizardStep re-renders from the previous evaluation.
+      if (stored.experience === "expert" && state.experience !== "expert") setExperienceMode("expert");
+      setWizardStep(Number(stored.wizStep) || 1);
+      loadPresetValue("__custom__");
+      populatePresetSelect();
+      showToast("已恢复草稿");
+    };
+    $("btnDiscardDraft").onclick = () => {
+      state.restorePending = false;
+      bar.classList.add("hidden");
+      try {
+        localStorage.removeItem(DRAFT_STORAGE_KEY);
+      } catch {
+        state.draftStorageOk = false;
+      }
+      persistDraft();
+    };
+  }
+
   function loadPresetValue(val) {
     if (!val || !state.bootstrap) return;
     if (state.activePresetKey === "__custom__" && val !== "__custom__") {
@@ -1040,19 +1134,6 @@
     state.draft.stage_b.CONFIG_SPIRAM = nextPsram !== "none";
     state.draft.stage_b.CONFIG_SPIRAM_MODE_OCT = nextPsram === "octal";
     evaluateAndRender();
-  }
-
-  function syncModuleSpecFromStageB(chip) {
-    const curFlash = Number(state.draft.module_spec?.flash_mb || state.evaluation?.module_spec?.flash_mb || 4);
-    let nextPsram = "none";
-    if (chip !== "esp32c3" && Boolean(state.draft.stage_b.CONFIG_SPIRAM)) {
-      nextPsram =
-        chip === "esp32s3" && Boolean(state.draft.stage_b.CONFIG_SPIRAM_MODE_OCT) ? "octal" : "quad";
-    }
-    state.draft.module_spec = {
-      flash_mb: curFlash,
-      psram_mode: nextPsram,
-    };
   }
 
   function renderModuleSpecPicker(mountEl, ev, compact = false) {
@@ -1550,6 +1631,25 @@
     return `${count} 项自定义`;
   }
 
+  const ISSUE_TRANSLATIONS = [
+    [/^(.+): GPIO(\d+) is wired to internal SPI Flash on (\w+) and cannot be used$/,
+      (m) => `${m[1]}：GPIO${m[2]} 连接 ${m[3]} 内部 SPI Flash，不能使用。请换一个引脚。`],
+    [/^(.+): GPIO(\d+) is occupied by Octal SPI PSRAM on (\w+)$/,
+      (m) => `${m[1]}：GPIO${m[2]} 被八线 PSRAM 占用。请换一个引脚，或在第 1 步更换模组规格。`],
+    [/^(.+): GPIO(\d+) is occupied by SPI PSRAM on (\w+)$/,
+      (m) => `${m[1]}：GPIO${m[2]} 被 PSRAM 占用。请换一个引脚，或在第 1 步更换模组规格。`],
+    [/^(.+): GPIO(\d+) on (\w+) is input-only and cannot drive outputs$/,
+      (m) => `${m[1]}：GPIO${m[2]} 只能输入，不能用作输出。`],
+    [/^(.+): GPIO(\d+) does not exist on (.+)$/, (m) => `${m[1]}：${m[3]} 没有 GPIO${m[2]}。`],
+    [/^(.+): invalid GPIO number (.+)$/, (m) => `${m[1]}：GPIO 编号 ${m[2]} 无效。`],
+    [/^(.+) requires? Stage A feature '(\w+)'.*$/, (m) => `${m[1]} 需要在第 2 步启用功能模块 ${m[2]}。`],
+    [/^(.+) requires? Stage B (CONFIG_\w+)=y$/, (m) => `${m[1]} 需要开启 ${m[2]}。`],
+    [/^I2C 7-bit address (\S+) on '(.+)' is shared by multiple devices: (.+)$/,
+      (m) => `I2C 总线 ${m[2]} 上的地址 ${m[1]} 被多个设备共用：${m[3]}。`],
+    [/^(.+) name '(.+)' must be lowercase snake_case$/, (m) => `${m[1]} 的名称 ${m[2]} 须为小写字母加下划线。`],
+    [/^Duplicate (?:or colliding )?(?:[\w/ ]+ )?name '(.+)'$/, (m) => `名称 ${m[1]} 重复。`],
+  ];
+
   function describeIssue(issue) {
     if (issue.message.startsWith("Both LAN onboarding")) {
       return "两种首次配网通道均已关闭。请启用局域网或串口配网，除非设备已有凭据或支持扫码配网。";
@@ -1557,7 +1657,62 @@
     if (issue.message.startsWith("Product ID")) return "产品标识须以小写字母开头，只能包含小写字母、数字和下划线。";
     const match = issue.message.match(/^GPIO(\d+) is assigned to multiple peripherals: (.+)$/);
     if (match) return "GPIO" + match[1] + " 重复分配给 " + match[2].split(" vs ").join(" 和 ") + "，请更换其中一个引脚。";
+    for (const [pattern, render] of ISSUE_TRANSLATIONS) {
+      const m = issue.message.match(pattern);
+      if (m) return render(m);
+    }
     return issue.message;
+  }
+
+  // Stage names come from model.py and peripherals.py; unknown stages fall back to step 2.
+  const ISSUE_STEP_BY_STAGE = {
+    "Board": 1, "Module Flash Spec": 1, "Module PSRAM Spec": 1, "WROVER PSRAM Pin Note": 1,
+    "Flash Slot Overflow Risk": 4, "Tight Flash Headroom": 4, "4 MiB UI Recommendation": 4,
+    "Provisioning Channel Warning": 4, "PSRAM Runtime Warning": 4,
+    "Product Manifest": 5, "Profile Mismatch": 5,
+    "External Driver Requires": 3, "Stage A Guarded Requires": 3, "Extra Component Dirs": 3,
+  };
+  const PERIPHERAL_STAGE = /GPIO|Peripheral|PSRAM Pin|Electrical|I2C|SPI LCD|OLED|Relay|Custom|UART|ADC2|Display Override|YAML|Chip Reserved Pin/;
+
+  function issueStep(issue) {
+    if (ISSUE_STEP_BY_STAGE[issue.stage]) return ISSUE_STEP_BY_STAGE[issue.stage];
+    return PERIPHERAL_STAGE.test(issue.stage || "") ? 3 : 2;
+  }
+
+  function issuesByStep(ev) {
+    const steps = {};
+    for (const [kind, list] of [["errors", ev.errors], ["warnings", ev.warnings]]) {
+      for (const issue of list) {
+        const s = issueStep(issue);
+        steps[s] ??= { errors: 0, warnings: 0 };
+        steps[s][kind] += 1;
+      }
+    }
+    return steps;
+  }
+
+  function focusWiringField(issue) {
+    const mount = $("wizPeriphMount");
+    const pin = issue.message.match(/GPIO(\d+)/)?.[1];
+    const invalid = [...mount.querySelectorAll('[aria-invalid="true"]')];
+    const field = invalid.find((el) => pin != null && el.value === pin) || invalid[0];
+    if (!field) return;
+    const group = field.closest("details");
+    if (group) group.open = true;
+    field.focus({ preventScroll: true });
+    field.scrollIntoView({ block: "center" });
+  }
+
+  function showWiringIssues(root, issues) {
+    root.replaceChildren(...issues.map((issue) => {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "msg-item msg-err issue-link";
+      row.textContent = describeIssue(issue);
+      row.title = "定位到出错字段";
+      row.addEventListener("click", () => focusWiringField(issue));
+      return row;
+    }));
   }
 
   function showIssues(root, issues, style) {
@@ -1591,21 +1746,15 @@
   function locateIssue() {
     const ev = state.evaluation;
     if (!ev) return;
-    const wiring = ev.peripherals.pin_matrix.some(pin => pin.state === "conflict") ||
-      ev.errors.some(issue => /GPIO|peripheral|I2C/i.test(issue.message));
+    const first = ev.errors[0] || ev.warnings[0];
+    const wiring = ev.peripherals.pin_matrix.some(pin => pin.state === "conflict") || (first && issueStep(first) === 3);
     if (!wiring) {
-      setWizardStep(ev.valid ? 4 : 5);
+      setWizardStep(first ? issueStep(first) : 4);
       if (ev.errors.some(issue => issue.message.startsWith("Product ID"))) $("wizInputProductId").focus();
       return;
     }
     setWizardStep(3);
-    const field = $("wizPeriphMount").querySelector('[aria-invalid="true"]');
-    if (field) {
-      const group = field.closest("details");
-      if (group) group.open = true;
-      field.focus({ preventScroll: true });
-      field.scrollIntoView({ block: "center" });
-    }
+    focusWiringField(ev.errors.find(issue => issueStep(issue) === 3) || { message: "" });
   }
 
   function renderPeripheralsWorkbench(mountEl, ev) {
@@ -2153,7 +2302,7 @@
       });
       advanced.append(...grid.querySelectorAll(":scope > .card-span-full"));
       grid.append(advanced);
-      showIssues($("wizWiringErrors"), ev.errors, "msg-err");
+      showWiringIssues($("wizWiringErrors"), ev.errors.filter((issue) => issueStep(issue) === 3));
     }
 
     // Bidirectional hover sync between 2D GPIO Matrix tiles and 3D PCB pins
@@ -2737,6 +2886,7 @@
     }
     if (state.evaluation) renderGuidedWizard(state.evaluation);
     syncBoard3DHost();
+    persistDraft();
   }
 
   function syncBoard3DHost() {
@@ -2813,6 +2963,15 @@
     }
     dot.disabled = ev.valid && !ev.warnings.length && ev.budget.estimated_remaining_bytes >= 0;
     dot.title = dot.disabled ? "配置就绪" : "定位问题";
+    const stepIssues = issuesByStep(ev);
+    document.querySelectorAll(".wiz-step").forEach((btn) => {
+      const found = stepIssues[Number(btn.dataset.step)];
+      btn.classList.toggle("has-error", Boolean(found?.errors));
+      btn.classList.toggle("has-warning", Boolean(found && !found.errors && found.warnings));
+      const label = btn.querySelector(".wiz-label").textContent;
+      btn.setAttribute("aria-label", found?.errors ? `${label}（${found.errors} 项冲突）`
+        : found?.warnings ? `${label}（${found.warnings} 项提示）` : label);
+    });
     showIssues($("wizWarnings"), ev.warnings, "msg-warn");
     $("scenarioHint").textContent = state.selectedScenario ? "" : "当前为自定义配置或板级预设。选择模板将替换当前配置。";
 
@@ -3114,9 +3273,6 @@
     const provItems = [
       ["CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING", "局域网免线首次配网 (mDNS + 6位配对码)", "无需插数据线即可在同局域网绑定服务器"],
       ["CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING", "USB / UART 串口配网与诊断指令", "支持通过串口工具写入 Wi-Fi 与证书"],
-      ...(ev.board.chip !== "esp32c3"
-        ? [["CONFIG_SPIRAM", "启用外部 PSRAM 内存扩展", "开发板焊接了 PSRAM (如 N8R8 / BigSmart) 时开启"]]
-        : []),
     ];
     for (const [k, title, sub] of provItems) {
       const on = Boolean(ev.stage_b[k]);
@@ -3132,14 +3288,29 @@
       row.querySelector("input").addEventListener("change", (e) => {
         markCustomPresetIfChanged();
         state.draft.stage_b[k] = e.target.checked;
-        if (k === "CONFIG_SPIRAM") {
-          syncModuleSpecFromStageB(ev.board.chip);
-        }
         evaluateAndRender();
       });
       row.querySelector("input").dataset.key = k;
       provList.appendChild(row);
     }
+    const psramMode = ev.module_spec?.psram_mode || "none";
+    const psramText = { none: "无外部 PSRAM", quad: "四线 Quad PSRAM", octal: "八线 Octal PSRAM" }[psramMode] || psramMode;
+    const psramRow = document.createElement("div");
+    psramRow.className = "wiz-switch-row wiz-derived-row";
+    psramRow.innerHTML = `
+      <div>
+        <div style="font-weight:600;font-size:12.5px">外部 PSRAM：${escapeHtml(psramText)}</div>
+        <div class="muted" style="font-size:11px">${ev.module_spec?.fixed
+          ? "由开发板固定"
+          : "由第 1 步的模组规格决定" + (ev.module_spec?.code ? `（${escapeHtml(ev.module_spec.code)}）` : "")}</div>
+      </div>
+      ${ev.module_spec?.fixed ? "" : '<button type="button" class="btn btn-xs btn-ghost">修改</button>'}
+    `;
+    psramRow.querySelector("button")?.addEventListener("click", () => {
+      setWizardStep(1);
+      $("wizModuleSpecBox").scrollIntoView({ block: "center" });
+    });
+    provList.appendChild(psramRow);
 
     // STEP 4: Save Strategy & Review Summary
     const saveModesEl = $("wizSaveModes");
@@ -3421,16 +3592,13 @@
       const body = grp.querySelector(".sb-group-body");
       for (const item of items) {
         const adcBlocked = item.requires_board_adc && !ev.board.effective_has_adc && !ev.board.has_adc;
-        const spiramBlocked =
-          item.key === "CONFIG_SPIRAM" && (ev.board.chip === "esp32c3" || Boolean(ev.module_spec?.fixed));
-        const octBlocked =
-          item.key === "CONFIG_SPIRAM_MODE_OCT" &&
-          (!ev.stage_b.CONFIG_SPIRAM || ev.board.chip !== "esp32s3" || Boolean(ev.module_spec?.fixed));
-        const disabled = !ownerActive || adcBlocked || spiramBlocked || octBlocked;
+        // model.py derives both PSRAM keys from module_spec; the module spec picker is the only editor.
+        const psramDerived = item.key === "CONFIG_SPIRAM" || item.key === "CONFIG_SPIRAM_MODE_OCT";
+        const disabled = !ownerActive || adcBlocked || psramDerived;
         const val = ev.stage_b[item.key];
         const row = document.createElement("div");
         row.className = "sb-row";
-        row.title = item.help;
+        row.title = psramDerived ? "由「核心板模组规格」中的 PSRAM 选项决定" : item.help;
 
         const deltaLabel =
           item.flash_delta_bytes !== 0
@@ -3449,9 +3617,6 @@
             markCustomPresetIfChanged();
             const checked = e.target.checked;
             state.draft.stage_b[item.key] = checked;
-            if (item.key === "CONFIG_SPIRAM" || item.key === "CONFIG_SPIRAM_MODE_OCT") {
-              syncModuleSpecFromStageB(ev.board.chip);
-            }
             if ($("chkAutoDeps").checked) {
               if (item.key === "CONFIG_RODAKOS_CAMERA_SETUP_QR" && !checked) {
                 state.draft.stage_b.CONFIG_RODAKOS_CAMERA_CALIBRATION = false;
@@ -4015,6 +4180,7 @@
   }
 
   async function evaluateAndRender() {
+    persistDraft();
     const version = ++state.evaluationVersion;
     state.evaluating = true;
     $("evaluationFailure").classList.add("hidden");
@@ -4551,7 +4717,9 @@
         const res = await apiPost("/api/products/save", draft);
         state.bootstrap.products = res.products;
         if (JSON.stringify(draft) === JSON.stringify(state.draft)) {
+          const savedFromCustom = state.activePresetKey === "__custom__";
           state.activePresetKey = "product:" + res.product;
+          markDraftPersisted(draft, savedFromCustom);
           populatePresetSelect();
         }
         showToast("已保存至 " + res.manifest_path);
@@ -4562,6 +4730,8 @@
       $("consoleOutput").innerHTML = "";
       state.lastLogSeq = 0;
       const status = await apiPost("/api/build/start", { action, draft, flash_options: flashOptions });
+      // builder.py writes products/<id>/ before product-mode configure and build jobs.
+      if (draft.mode === "product" && action !== "validate") markDraftPersisted(draft, false);
       updateBuildStatusUI(status);
       if (status.state === "running") attachBuildStream(state.lastLogSeq);
     } catch (err) {
@@ -4646,7 +4816,11 @@
       btn.addEventListener("click", () => setWizardStep(Number(btn.dataset.step)));
     });
     $("btnWizPrev").addEventListener("click", () => setWizardStep(state.wizStep - 1));
-    $("btnWizNext").addEventListener("click", () => setWizardStep(state.wizStep + 1));
+    $("btnWizNext").addEventListener("click", () => {
+      const pending = state.evaluation ? issuesByStep(state.evaluation)[state.wizStep] : null;
+      if (pending?.errors) showToast(`第 ${state.wizStep} 步还有 ${pending.errors} 项冲突，编译前需要处理。`);
+      setWizardStep(state.wizStep + 1);
+    });
     $("btnWizToExpert").addEventListener("click", () => {
       setExperienceMode("expert");
       switchView(state.wizStep === 5 ? "files" : "dag");
@@ -4816,6 +4990,10 @@
       });
     });
     window.addEventListener("rodak-board3d-ready", () => syncBoard3DHost());
+    // The restore prompt covers reloads; only warn when the draft could not be stored.
+    window.addEventListener("beforeunload", (event) => {
+      if (!state.draftStorageOk && hasUnsavedDraft()) event.preventDefault();
+    });
   }
 
   async function init() {
@@ -4829,6 +5007,9 @@
       renderIdfBadge(boot.idf_environment);
       populatePortSelectors(boot.serial_ports?.ports || []);
       populatePresetSelect();
+
+      const storedDraft = readStoredDraft(boot);
+      if (storedDraft) offerDraftRestore(storedDraft);
 
       if (boot.products.some((p) => p.product === "env_display_node")) {
         loadPresetValue("product:env_display_node");
