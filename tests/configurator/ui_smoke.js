@@ -50,6 +50,18 @@ async page => {
     await page.reload();
     await ui(".scenario-card").first().waitFor();
     check(await ui("#draftRestore").isHidden(), "Restore prompt without a stored draft");
+    const cancelShown = await ui("#btnCancelBuild").evaluate(el => {
+      el.classList.remove("hidden");
+      const shown = getComputedStyle(el).display !== "none";
+      el.classList.add("hidden");
+      return shown;
+    });
+    check(cancelShown, "Guided mode hides the stop button");
+    await ui("#btnBuildMenu").focus();
+    await page.keyboard.press("ArrowDown");
+    for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowDown");
+    check(await ui("#buildMenu .menu-item:focus").count(), "Build menu focus lost on a hidden item");
+    await page.keyboard.press("Escape");
     await step(5);
     const key = await ui("#inputProductKey").inputValue();
     await edit("#wizInputDeviceName", "Studio Lab");

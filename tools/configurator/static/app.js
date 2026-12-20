@@ -10,7 +10,7 @@
     savedDraft: null,
     persistedDraftJson: null,
     draftStorageOk: true,
-    restorePending: false,
+    pendingPersist: null,
     layout: {
       sidebarVisible: true,
       summaryVisible: true,
@@ -740,7 +740,11 @@
   }
 
   // ================= Unsaved Draft Persistence =================
-  const DRAFT_STORAGE_KEY = "rodakos.studio.draft.v1";
+  // Each page load writes its own key, so tabs and the restore prompt never overwrite or
+  // delete another page's backup.
+  const DRAFT_KEY_PREFIX = "rodakos.studio.draft.v2:";
+  const DRAFT_MAX_AGE_MS = 14 * 24 * 3600 * 1000;
+  const draftKey = DRAFT_KEY_PREFIX + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
   function customDraftSnapshot() {
     if (state.activePresetKey === "__custom__") {
@@ -754,17 +758,15 @@
     return Boolean(snap) && JSON.stringify(snap.draft) !== state.persistedDraftJson;
   }
 
-  // While the restore prompt is open, the stored draft stays untouched so a new
-  // edit cannot silently replace it before the user decides.
   function persistDraft() {
-    if (state.restorePending || !state.bootstrap) return;
+    if (!state.bootstrap) return;
     try {
       if (!hasUnsavedDraft()) {
-        localStorage.removeItem(DRAFT_STORAGE_KEY);
+        localStorage.removeItem(draftKey);
       } else {
         const snap = customDraftSnapshot();
-        localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify({
-          version: 1,
+        localStorage.setItem(draftKey, JSON.stringify({
+          version: 2,
           savedAt: Date.now(),
           wizStep: state.wizStep,
           experience: state.experience,
@@ -785,30 +787,50 @@
     persistDraft();
   }
 
-  function readStoredDraft(boot) {
+  function removeStoredDraft(key) {
     try {
-      const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
-      if (!raw) return null;
-      const stored = JSON.parse(raw);
-      const valid = stored?.version === 1 && stored.draft && typeof stored.draft === "object" &&
-        boot.boards.some((b) => b.board === stored.draft.board);
-      if (valid) return stored;
-      localStorage.removeItem(DRAFT_STORAGE_KEY);
+      localStorage.removeItem(key);
     } catch {
       state.draftStorageOk = false;
     }
-    return null;
+  }
+
+  function readStoredDraft(boot) {
+    const found = [];
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key?.startsWith(DRAFT_KEY_PREFIX) && key !== draftKey) found.push(key);
+      }
+      localStorage.removeItem("rodakos.studio.draft.v1");
+    } catch {
+      state.draftStorageOk = false;
+      return null;
+    }
+    let newest = null;
+    for (const key of found) {
+      let stored = null;
+      try {
+        stored = JSON.parse(localStorage.getItem(key));
+      } catch {
+        stored = null;
+      }
+      const valid = stored?.version === 2 && stored.draft && typeof stored.draft === "object" &&
+        boot.boards.some((b) => b.board === stored.draft.board) && Date.now() - stored.savedAt < DRAFT_MAX_AGE_MS;
+      if (!valid) removeStoredDraft(key);
+      else if (!newest || stored.savedAt > newest.savedAt) newest = { ...stored, key };
+    }
+    if (newest) newest.keys = found;
+    return newest;
   }
 
   function offerDraftRestore(stored) {
-    state.restorePending = true;
     const bar = $("draftRestore");
     const when = new Date(stored.savedAt).toLocaleString();
     bar.querySelector("span").textContent =
       `发现未保存的草稿：${stored.draft.product || "未命名"} · ${stored.draft.board}（${when}）`;
     bar.classList.remove("hidden");
     $("btnRestoreDraft").onclick = () => {
-      state.restorePending = false;
       bar.classList.add("hidden");
       state.savedDraft = structuredClone({ draft: stored.draft, selectedScenario: stored.selectedScenario ?? null });
       // Switch views first: setWizardStep re-renders from the previous evaluation.
@@ -816,17 +838,13 @@
       setWizardStep(Number(stored.wizStep) || 1);
       loadPresetValue("__custom__");
       populatePresetSelect();
+      persistDraft();
+      stored.keys.forEach(removeStoredDraft);
       showToast("已恢复草稿");
     };
     $("btnDiscardDraft").onclick = () => {
-      state.restorePending = false;
       bar.classList.add("hidden");
-      try {
-        localStorage.removeItem(DRAFT_STORAGE_KEY);
-      } catch {
-        state.draftStorageOk = false;
-      }
-      persistDraft();
+      stored.keys.forEach(removeStoredDraft);
     };
   }
 
@@ -1691,11 +1709,15 @@
     return steps;
   }
 
-  function focusWiringField(issue) {
-    const mount = $("wizPeriphMount");
+  function wiringFieldFor(issue) {
     const pin = issue.message.match(/GPIO(\d+)/)?.[1];
-    const invalid = [...mount.querySelectorAll('[aria-invalid="true"]')];
-    const field = invalid.find((el) => pin != null && el.value === pin) || invalid[0];
+    if (pin == null) return null;
+    return [...$("wizPeriphMount").querySelectorAll('[aria-invalid="true"]')].find((el) => el.value === pin) || null;
+  }
+
+  function focusWiringField(issue) {
+    const field = wiringFieldFor(issue) ||
+      (issue.message ? null : $("wizPeriphMount").querySelector('[aria-invalid="true"]'));
     if (!field) return;
     const group = field.closest("details");
     if (group) group.open = true;
@@ -1705,12 +1727,15 @@
 
   function showWiringIssues(root, issues) {
     root.replaceChildren(...issues.map((issue) => {
-      const row = document.createElement("button");
-      row.type = "button";
-      row.className = "msg-item msg-err issue-link";
+      const linked = Boolean(wiringFieldFor(issue));
+      const row = document.createElement(linked ? "button" : "div");
+      row.className = "msg-item msg-err" + (linked ? " issue-link" : "");
       row.textContent = describeIssue(issue);
-      row.title = "定位到出错字段";
-      row.addEventListener("click", () => focusWiringField(issue));
+      if (linked) {
+        row.type = "button";
+        row.title = "定位到出错字段";
+        row.addEventListener("click", () => focusWiringField(issue));
+      }
       return row;
     }));
   }
@@ -1749,8 +1774,9 @@
     const first = ev.errors[0] || ev.warnings[0];
     const wiring = ev.peripherals.pin_matrix.some(pin => pin.state === "conflict") || (first && issueStep(first) === 3);
     if (!wiring) {
-      setWizardStep(first ? issueStep(first) : 4);
-      if (ev.errors.some(issue => issue.message.startsWith("Product ID"))) $("wizInputProductId").focus();
+      const target = first ? issueStep(first) : 4;
+      setWizardStep(target);
+      if (target === 5 && ev.errors.some(issue => issue.message.startsWith("Product ID"))) $("wizInputProductId").focus();
       return;
     }
     setWizardStep(3);
@@ -3295,6 +3321,8 @@
     }
     const psramMode = ev.module_spec?.psram_mode || "none";
     const psramText = { none: "无外部 PSRAM", quad: "四线 Quad PSRAM", octal: "八线 Octal PSRAM" }[psramMode] || psramMode;
+    const psramChoices = state.bootstrap.module_capabilities?.[ev.board.chip]?.psram_modes || [];
+    const psramEditable = !ev.module_spec?.fixed && psramChoices.length > 1;
     const psramRow = document.createElement("div");
     psramRow.className = "wiz-switch-row wiz-derived-row";
     psramRow.innerHTML = `
@@ -3302,9 +3330,11 @@
         <div style="font-weight:600;font-size:12.5px">外部 PSRAM：${escapeHtml(psramText)}</div>
         <div class="muted" style="font-size:11px">${ev.module_spec?.fixed
           ? "由开发板固定"
+          : !psramEditable
+          ? `${escapeHtml(ev.board.chip)} 不支持外部 PSRAM`
           : "由第 1 步的模组规格决定" + (ev.module_spec?.code ? `（${escapeHtml(ev.module_spec.code)}）` : "")}</div>
       </div>
-      ${ev.module_spec?.fixed ? "" : '<button type="button" class="btn btn-xs btn-ghost">修改</button>'}
+      ${psramEditable ? '<button type="button" class="btn btn-xs btn-ghost">修改</button>' : ""}
     `;
     psramRow.querySelector("button")?.addEventListener("click", () => {
       setWizardStep(1);
@@ -4326,7 +4356,7 @@
   function bindBuildMenu() {
     const toggle = $("btnBuildMenu");
     const menu = $("buildMenu");
-    const items = () => [...menu.querySelectorAll(".menu-item")].filter((el) => !el.disabled && !el.classList.contains("hidden"));
+    const items = () => [...menu.querySelectorAll(".menu-item")].filter((el) => !el.disabled && el.getClientRects().length > 0);
     const open = () => {
       menu.classList.remove("hidden");
       toggle.setAttribute("aria-expanded", "true");
@@ -4654,11 +4684,16 @@
         if (entry.seq > state.lastLogSeq) {
           state.lastLogSeq = entry.seq;
           appendConsoleLine(entry.stream, entry.line);
+          if (state.pendingPersist && entry.stream === "system" && entry.line.startsWith("Saved declarative product")) {
+            markDraftPersisted(state.pendingPersist, false);
+            state.pendingPersist = null;
+          }
         }
       }
     }
 
     if (!running && snapshot.job_id > 0) {
+      state.pendingPersist = null;
       evaluateAndRender();
       if (["configure", "build", "build_and_flash"].includes(snapshot.action)) {
         apiGet("/api/bootstrap").then(boot => {
@@ -4777,8 +4812,10 @@
       $("consoleOutput").innerHTML = "";
       state.lastLogSeq = 0;
       const status = await apiPost("/api/build/start", { action, draft, flash_options: flashOptions });
-      // builder.py writes products/<id>/ before product-mode configure and build jobs.
-      if (draft.mode === "product" && action !== "validate") markDraftPersisted(draft, false);
+      // builder.py writes products/<id>/ inside the job thread and logs the save when it succeeds.
+      state.pendingPersist = draft.mode === "product" && ["configure", "build", "build_and_flash"].includes(action)
+        ? draft
+        : null;
       updateBuildStatusUI(status);
       if (status.state === "running") attachBuildStream(state.lastLogSeq);
     } catch (err) {
@@ -5038,6 +5075,10 @@
       });
     });
     window.addEventListener("rodak-board3d-ready", () => syncBoard3DHost());
+    // Another tab's restore or discard clears every stored draft; an open tab writes its own back.
+    window.addEventListener("storage", (event) => {
+      if (event.key === draftKey && event.newValue === null && hasUnsavedDraft()) persistDraft();
+    });
     // The restore prompt covers reloads; only warn when the draft could not be stored.
     window.addEventListener("beforeunload", (event) => {
       if (!state.draftStorageOk && hasUnsavedDraft()) event.preventDefault();
