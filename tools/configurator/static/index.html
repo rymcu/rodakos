@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="data:," />
   <title>RodakOS Trim &amp; Build Studio — 可视化配置裁剪、依赖拓扑与固件编译工作台</title>
   <link rel="stylesheet" href="/styles.css" />
   <script type="importmap">
@@ -14,30 +15,31 @@
     }
   </script>
 </head>
-<body>
+<body class="guided" data-step="1">
   <!-- Global Top Command Bar -->
   <header class="topbar">
     <div class="brand">
       <div class="brand-logo">R</div>
       <div class="brand-text">
-        <div class="brand-title">RodakOS Trim &amp; Build Studio</div>
-        <div class="brand-subtitle">ESP-IDF 6.0.2 可视化裁剪与固件编译</div>
+        <div class="brand-title">RodakOS <span>Studio</span></div>
+        <div class="brand-subtitle">固件配置与构建</div>
       </div>
     </div>
 
     <!-- Dual Experience Switcher: Guided Wizard vs Expert Workbench -->
-    <div class="experience-switch" role="tablist" aria-label="配置体验模式">
+    <div class="experience-switch" role="group" aria-label="配置体验模式">
       <button id="btnModeGuided" class="exp-btn active" data-exp="guided" title="分步问答式引导配置，自动处理底层依赖与闪存瘦身">
-        ✨ 引导配置
+        引导配置
       </button>
       <button id="btnModeExpert" class="exp-btn" data-exp="expert" title="全景专家工作台：完整 Stage A/B 参数、依赖拓扑图与生成代码">
-        🎛 专家工作台
+        专家工作台
       </button>
     </div>
 
     <!-- Preset & Window Region Visibility Controls -->
     <div class="topbar-center">
-      <select id="presetSelect" class="preset-select" title="快速加载仓库已有产品、硬件板预设或查看当前自定义草稿"></select>
+      <span id="draftBadge" class="hidden">自定义草稿</span>
+      <select id="presetSelect" class="preset-select" title="切换产品、开发板或还原自定义草稿"></select>
 
       <div id="layoutTogglesGroup" class="layout-toggles" title="点击可完全隐藏或显示对应窗口区域">
         <button id="btnToggleSidebar" class="layout-btn active" title="显示/完全隐藏左侧配置栏 (快捷键 [)">
@@ -64,7 +66,7 @@
       <button id="btnSaveProduct" class="btn btn-secondary" title="保存 product.json 与 sdkconfig.defaults.user 到 products/<id>/">
         保存
       </button>
-      <button id="btnValidate" class="btn btn-secondary" title="1 秒静态校验板级配置与清单规则 (-ValidateOnly)">
+      <button id="btnValidate" class="btn btn-secondary" title="在隔离目录校验草稿，不会修改产品目录">
         校验
       </button>
       <button id="btnConfigure" class="btn btn-secondary" title="运行 Board Manager 生成与 ESP-IDF CMake 门禁配置">
@@ -73,14 +75,11 @@
       <button id="btnBuild" class="btn btn-primary" title="激活本地 ESP-IDF 6.0.2 并编译固件 rodakos.bin">
         编译固件
       </button>
-      <div class="topbar-flash-group" title="选择串口并一键保留 NVS 安全增量刷写（自动识别 0x2a0000 BigSmart 主槽与 Direct A/B ota_0）">
-        <select id="topPortSelect" class="port-select" aria-label="目标串口">
-          <option value="">无串口</option>
-        </select>
+      <div class="topbar-flash-group">
+        <input id="topPortSelect" class="port-select" data-port list="serialPorts" aria-label="目标串口" placeholder="选择串口" spellcheck="false" autocomplete="off" />
+        <datalist id="serialPorts"></datalist>
         <button id="btnRefreshPorts" class="btn btn-xs btn-ghost port-refresh-btn" title="重新扫描本机 COM / USB 串口">↻</button>
-        <button id="btnQuickFlash" class="btn btn-flash" title="保留 NVS 安全增量刷写（若尚未编译则自动先编译再刷写）">
-          ⚡ 增量刷写
-        </button>
+        <button id="btnQuickFlash" class="btn btn-flash" disabled>烧录</button>
       </div>
       <button id="btnCancelBuild" class="btn btn-danger hidden" title="终止当前编译或刷写进程树">
         停止
@@ -88,6 +87,9 @@
     </div>
   </header>
 
+  <div id="evaluationFailure" class="hidden" role="alert">
+    <span></span> <button class="btn btn-secondary" id="retryEvaluation">重新校验</button>
+  </div>
   <div class="app-body">
     <!-- ===================================================================== -->
     <!-- MODE 1: GUIDED CONFIGURATION WIZARD (Low cognitive load step-by-step) -->
@@ -96,6 +98,7 @@
       <div class="wizard-shell">
         <!-- Stepper Navigation + Live Compact Health Bar -->
         <div class="wizard-topbar">
+          <div id="compactStep" class="compact-step"></div>
           <div class="wizard-steps" id="wizardStepsNav">
             <button class="wiz-step active" data-step="1">
               <span class="wiz-num">1</span>
@@ -124,7 +127,7 @@
           </div>
 
           <div class="wizard-live-meter">
-            <span id="wizValidDot" class="mini-status-pill ok">● 配置就绪</span>
+            <button id="wizValidDot" class="mini-status-pill" aria-live="polite" disabled>正在校验</button>
             <div class="wiz-flash-mini">
               <span id="wizFlashText">Flash ~1.66 / 1.81 MiB (91.6%)</span>
               <div class="wiz-mini-track">
@@ -139,14 +142,15 @@
           <!-- STEP 1: Scenario & Hardware Board -->
           <div class="wiz-pane active" id="wizPane1">
             <div class="wiz-heading">
-              <h2>第一步：你要构建什么类型的设备？</h2>
-              <p>选择一个最接近的产品形态，向导会自动匹配推荐开发板、必要系统模块与省空间策略（后续步骤仍可自由增减）：</p>
+              <h2>选择设备场景</h2>
+              <p>从场景模板开始，或在顶部加载已有产品。之后可以单独调整硬件与功能。</p>
             </div>
+            <div id="scenarioHint"></div>
             <div id="wizScenarioCards" class="wiz-scenario-grid"></div>
 
             <div class="wiz-subheading">
-              <h3>确认目标硬件开发板与模组丝印规格</h3>
-              <span class="muted">通用核心板可在下方切换焊装模组（如 N4 / N8R2 / N8R8 / N16R8），自动匹配 Flash 分区容量与四线/八线 PSRAM</span>
+              <h3>选择开发板</h3>
+              <span class="muted">请按板上丝印选择模组，Studio 会匹配 Flash 分区和 PSRAM。</span>
             </div>
             <div id="wizBoardCards" class="wiz-board-grid"></div>
             <div id="wizModuleSpecBox" class="module-spec-box"></div>
@@ -156,8 +160,8 @@
           <!-- STEP 2: Plain-Language Features, Sensors & Desktop Apps -->
           <div class="wiz-pane" id="wizPane2">
             <div class="wiz-heading">
-              <h2>第二步：勾选设备需要的功能模块</h2>
-              <p>只需按产品功能勾选，底层前置依赖（如 JPEG 编码内存池、音频总线等）会由系统自动补齐或联动清理：</p>
+              <h2>选择功能与应用</h2>
+              <p>勾选需要的功能，Studio 会同步调整依赖。右上角显示当前预计占用。</p>
             </div>
             <div id="wizFeatureCards" class="wiz-feature-grid"></div>
 
@@ -182,20 +186,22 @@
           <!-- STEP 3: Peripherals & Pin Wiring (Board Manager amend/) -->
           <div class="wiz-pane" id="wizPane3">
             <div class="wiz-heading">
-              <h2>第三步：配置外接屏幕、按键、继电器与引脚接线</h2>
-              <p>无需在 C++ 代码中硬编码任何引脚或地址——此处配置会自动校验芯片禁区/引脚冲突并生成 Board Manager <code>amend/</code> 硬件描述：</p>
+              <h2>配置外设与接线</h2>
+              <p>按实物接线填写 GPIO。引脚被占用或保留时，相关字段会标出冲突。</p>
             </div>
-            <div id="wizStep3Board3dHost" style="margin-bottom: 12px"></div>
+            <details id="wiringPreview" class="disclosure"><summary>查看 3D 板卡与 GPIO 占用图</summary><div id="wizStep3Board3dHost"></div><div id="wizPinMatrix"></div></details>
+            <div id="wizWiringErrors" role="status"></div>
             <div id="wizPeriphMount"></div>
           </div>
 
           <!-- STEP 4: Flash Slimming, PSRAM & Provisioning -->
           <div class="wiz-pane" id="wizPane4">
             <div class="wiz-heading">
-              <h2>第四步：闪存空间体检、内存与配网方式</h2>
+              <h2>检查容量与配网方式</h2>
               <p>根据目标开发板的 Flash 分区容量检查余量，并确认设备首次联网绑定方式：</p>
             </div>
 
+            <div id="wizWarnings" role="status"></div>
             <div id="wizSmartSlimBanner" class="wiz-slim-banner hidden"></div>
 
             <div class="wiz-tuning-grid">
@@ -221,8 +227,8 @@
           <!-- STEP 5: Save Strategy, Summary & One-Click Compile -->
           <div class="wiz-pane" id="wizPane5">
             <div class="wiz-heading">
-              <h2>第五步：确认落地方式并调用本地编译</h2>
-              <p>配置已通过静态规则与引脚冲突核验。选择落盘模式后即可一键调用本地 ESP-IDF 6.0.2 编译固件：</p>
+              <h2>确认配置与构建方式</h2>
+              <p>核对目标硬件、输出目录与设备操作。正式产品会在写入前列出文件差异。</p>
             </div>
 
             <div class="wiz-save-modes" id="wizSaveModes"></div>
@@ -248,6 +254,12 @@
               </div>
             </div>
 
+            <div class="wiz-device-row">
+              <label>目标串口 <input id="wizPort" class="port-select" data-port list="serialPorts" placeholder="选择或输入串口" autocomplete="off" /></label>
+              <span data-port-state></span>
+              <label>设备操作 <select id="wizFlashMode"></select></label>
+              <span id="wizArtifactState"></span>
+            </div>
             <div id="wizReviewSummary" class="wiz-review-card"></div>
           </div>
         </div>
@@ -256,10 +268,10 @@
         <div class="wizard-footer">
           <button id="btnWizPrev" class="btn btn-secondary">← 上一步</button>
           <div class="wizard-footer-right">
-            <button id="btnWizToExpert" class="btn btn-ghost">🎛 在专家工作台中查看依赖图与代码</button>
+            <button id="btnWizToExpert" class="btn btn-ghost">查看依赖与代码</button>
             <button id="btnWizNext" class="btn btn-primary">下一步 →</button>
-            <button id="btnWizCompile" class="btn btn-primary hidden">🚀 仅编译固件</button>
-            <button id="btnWizBuildAndFlash" class="btn btn-flash hidden" title="编译固件并以保留 NVS 模式安全刷入顶部所选串口">⚡ 编译并保留 NVS 刷写</button>
+            <button id="btnWizCompile" class="btn btn-primary hidden">编译固件</button>
+            <button id="btnWizBuildAndFlash" class="btn btn-flash hidden" disabled>编译并刷写</button>
           </div>
         </div>
       </div>
@@ -483,7 +495,8 @@
                 </label>
                 <div class="zoom-group">
                   <button id="btnZoomOut" class="btn-zoom" title="缩小拓扑图">－</button>
-                  <button id="btnZoomFit" class="btn-zoom" title="自适应缩放以完整装入当前窗口">适应窗口</button>
+                  <button id="btnZoomRead" class="btn-zoom" title="按可读字号显示">原始大小</button>
+                  <button id="btnZoomFit" class="btn-zoom" title="缩放至完整依赖图">查看全貌</button>
                   <button id="btnZoomIn" class="btn-zoom" title="放大拓扑图">＋</button>
                 </div>
                 <button id="btnResetDagSelection" class="btn btn-xs btn-ghost">重置高亮</button>
@@ -582,8 +595,8 @@
           <div id="view-artifact" class="view-pane">
             <div id="artifactFlashStudioMount"></div>
             <div id="artifactEmpty" class="empty-state">
-              <h3>尚无当前目标的已编译固件镜像 (<code>rodakos.bin</code>)</h3>
-              <p>你可直接在上方烧录面板点击 <strong>「🚀 编译并立即烧录」</strong> 一键完成编译与保留 NVS 安全刷写，或点击右上角 <strong>「编译固件」</strong> 生成体积、SHA-256 与真实 <code>BUILD_COMPONENTS</code> 审计报告。</p>
+              <h3>尚未生成固件</h3>
+              <p>可先编译检查体积与组件清单。选择设备操作后，也可以在编译完成时直接执行。</p>
             </div>
             <div id="artifactContent" class="artifact-content hidden"></div>
           </div>
@@ -623,12 +636,23 @@
         </div>
       </div>
       <div id="consoleOutput" class="console-output">
-        <div class="log-line log-system">RodakOS Visual Trim &amp; Build Studio 已就绪。可通过「引导配置」四步生成方案，或切换至「专家工作台」精细调整并启动本地编译。</div>
+        <div class="log-line log-system">RodakOS Visual Trim &amp; Build Studio 已就绪。可通过「引导配置」五步生成方案，或切换至「专家工作台」精细调整并启动本地编译。</div>
       </div>
     </section>
   </div>
 
-  <div id="toast" class="toast hidden"></div>
+  <dialog id="confirmAction" aria-labelledby="confirmTitle">
+    <form method="dialog">
+      <h2 id="confirmTitle"></h2>
+      <div id="confirmSummary"></div>
+      <div id="confirmChanges"></div>
+      <footer>
+        <button value="cancel" class="btn btn-secondary" autofocus>取消</button>
+        <button value="accept" class="btn btn-primary" id="confirmAccept"></button>
+      </footer>
+    </form>
+  </dialog>
+  <div id="toast" class="toast hidden" role="status"></div>
   <script type="module" src="/board3d.js"></script>
   <script src="/app.js"></script>
 </body>

@@ -22,6 +22,14 @@ Useful CLI options:
 - `--no-browser` (start server without opening default browser)
 - `--check-env` (print detected boards, products, and ESP-IDF 6.0.2 baseline JSON and exit)
 
+## Reviewing changes and flashing
+
+- The guided flow keeps file and device operations on the final step. Switching presets retains the last custom draft in the current page until reload.
+- **Validate** stages product drafts under `build/_studio_validation/<id>/` and leaves `products/` untouched. Product saves, configuration and compilation show a file diff before writing.
+- All device controls share one editable port and operation. Check the port and mode in the confirmation dialog. **VerifyOnly** performs a read-only device check. It may need to compile a local image first.
+- Successful Studio builds record the evaluated configuration and firmware digest in `studio_build.json` next to the image. Quick flash rebuilds when the configuration or binary differs or that record is missing. The expert panel can use a historical image after explicit selection and confirmation. Rebuild after editing source files outside Studio, since the record covers Studio configuration and the binary, not the entire source tree.
+- See the [configurator regression checks](../../tests/configurator/README.md) for host and browser validation.
+
 ## Capabilities
 
 1. **Dual-Mode Experience (`✨ 引导配置` & `🎛 专家工作台`) + 3-Layer Hardware Module Spec Selector**:

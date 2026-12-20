@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -1131,6 +1132,78 @@ class ProductPersistenceAndSecurityTests(unittest.TestCase):
             self.assertEqual(report["sha256"], hashlib.sha256(payload).hexdigest())
             self.assertEqual(report["build_components_count"], 4)
             self.assertIn("Do NOT run root 'idf.py flash'", report["flash_guidance"]["warning"])
+
+    def test_preview_and_validate_do_not_save_product(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for pattern in ("partitions_*.csv", "sdkconfig.defaults*"):
+                for path in REPO_ROOT.glob(pattern):
+                    shutil.copyfile(path, root / path.name)
+            for folder in ("components/rodakos_hal_boards", "products/env_display_node"):
+                shutil.copytree(REPO_ROOT / folder, root / folder)
+            product = root / "products/env_display_node"
+
+            def snapshot():
+                return {p: p.read_bytes() for p in product.rglob("*") if p.is_file()}
+
+            original = snapshot()
+            draft = dict(model.discover_products(root)[0], mode="product", device_name="Studio Lab")
+            with self.assertRaisesRegex(ValueError, "Product ID"):
+                product_io.preview_product_changes({**draft, "product": ""}, repo_root=root)
+            preview = product_io.preview_product_changes(draft, repo_root=root)
+            self.assertIn("Studio Lab", str(preview["changes"]))
+            ev = model.evaluate_recipe(draft, repo_root=root)
+            cmd, _ = builder.BuildManager(root)._build_powershell_script("validate", draft, ev)
+            self.assertIn("-ValidateOnly", cmd)
+            self.assertIn("_studio_validation", cmd)
+            self.assertEqual(snapshot(), original)
+            product_io.save_declarative_product(draft, repo_root=root)
+            saved = json.loads((product / "product.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["product_key"], "rymcu-esp32s3-env-display-node")
+            self.assertEqual(saved["device_name"], "Studio Lab")
+            self.assertEqual(product_io.preview_product_changes(draft, repo_root=root)["changes"], [])
+
+            target = root / "build/env_display_node"
+            target.mkdir()
+            (target / "rodakos.bin").write_bytes(b"unknown build")
+            manager = builder.BuildManager(root)
+            options = {"port": "COM99", "flash_mode": "PreserveNvs"}
+            with patch.object(threading.Thread, "start") as start:
+                with self.assertRaisesRegex(ValueError, "重新编译"):
+                    manager.start_job(action="flash", draft=draft, flash_options=options)
+                with self.assertRaisesRegex(ValueError, "已被替换"):
+                    manager.start_job(
+                        action="flash", draft=draft,
+                        flash_options={**options, "expected_sha256": "old digest", "flash_mode": "VerifyOnly"},
+                    )
+                start.assert_not_called()
+
+    def test_artifact_requires_matching_recipe_and_binary(self) -> None:
+        product = next(p for p in model.discover_products(REPO_ROOT) if p["product"] == "env_display_node")
+        draft = dict(product, mode="product")
+        ev = model.evaluate_recipe(draft, repo_root=REPO_ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = builder.resolve_evaluation_build_dir(ev, root)
+            folder.mkdir(parents=True)
+            image = folder / "rodakos.bin"
+            image.write_bytes(b"test firmware")
+            report = builder.inspect_build_artifacts(folder, ev, root)
+            self.assertFalse(report["recipe_matches"])
+            builder.record_build_recipe(folder, ev, report["sha256"])
+            self.assertTrue(builder.inspect_build_artifacts(folder, ev, root)["recipe_matches"])
+            rewired = json.loads(json.dumps(draft["peripherals"]))
+            rewired["display"]["spi_lcd"]["cs"] = 4
+            for changes in (
+                {"device_name": "Changed"},
+                {"peripherals": rewired, "peripherals_dirty": True},
+                {"module_spec": {"flash_mb": 8, "psram_mode": "quad"}},
+                {"stage_b": {**draft["stage_b"], "CONFIG_RODAKOS_UI_CJK_FONT": True}},
+            ):
+                changed = model.evaluate_recipe({**draft, **changes}, repo_root=REPO_ROOT)
+                self.assertFalse(builder.inspect_build_artifacts(folder, changed, root)["recipe_matches"])
+            image.write_bytes(b"replaced")
+            self.assertFalse(builder.inspect_build_artifacts(folder, ev, root)["recipe_matches"])
 
     def test_powershell_build_scripts_cover_product_ephemeral_and_board_modes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rodak-studio-ps-") as tmp:

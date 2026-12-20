@@ -361,6 +361,30 @@ def validate_flash_options(
     }
 
 
+def _recipe_digest(evaluation: dict[str, Any]) -> str:
+    preview = evaluation["preview"]
+    recipe = {
+        "mode": evaluation["mode"],
+        "module": evaluation["module_spec"],
+        "stage_b": evaluation["stage_b"],
+        "manifest": preview["manifest_object"],
+        "defaults": preview["sdkconfig_defaults_user"],
+        "amend": preview["amend_files"],
+        "partition": evaluation["budget"]["partition_file"],
+    }
+    return hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
+
+
+def record_build_recipe(build_dir: Path, evaluation: dict[str, Any], image_sha256: str) -> None:
+    stamp = build_dir / "studio_build.json"
+    pending = stamp.with_suffix(".tmp")
+    pending.write_text(json.dumps({
+        "recipe": _recipe_digest(evaluation),
+        "sha256": image_sha256,
+    }), encoding="utf-8")
+    pending.replace(stamp)
+
+
 def inspect_build_artifacts(
     build_dir: Path,
     evaluation: dict[str, Any],
@@ -385,6 +409,7 @@ def inspect_build_artifacts(
     artifact: dict[str, Any] = {
         "build_dir": build_rel,
         "bin_exists": bin_path.is_file(),
+        "recipe_matches": False,
         "elf_exists": elf_path.is_file(),
         "bootloader_exists": bootloader_path.is_file(),
         "partition_table_exists": part_bin_path.is_file(),
@@ -396,6 +421,15 @@ def inspect_build_artifacts(
     if bin_path.is_file():
         size_bytes = bin_path.stat().st_size
         sha256 = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+        try:
+            stamp = json.loads((build_dir / "studio_build.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            stamp = None
+        artifact["recipe_matches"] = stamp == {
+            "recipe": _recipe_digest(evaluation),
+            "sha256": sha256,
+        }
+        artifact["image_modified"] = bin_path.stat().st_mtime
         remaining = slot_capacity - size_bytes
         pct = round((size_bytes / slot_capacity) * 100.0, 2) if slot_capacity > 0 else 0.0
         artifact.update(
@@ -602,11 +636,22 @@ class BuildManager:
                 existing_build_dir = resolve_evaluation_build_dir(
                     evaluation, repo_root=self.repo_root, prefer_existing_bin=True
                 )
-                if not (existing_build_dir / "rodakos.bin").is_file():
+                artifact = inspect_build_artifacts(existing_build_dir, evaluation, self.repo_root)
+                if not artifact["bin_exists"]:
                     raise ValueError(
                         f"尚未找到编译产物 {(existing_build_dir / 'rodakos.bin').relative_to(self.repo_root).as_posix()}；"
                         "请先点击「编译固件」或「编译并烧录」。"
                     )
+                assert flash_options is not None
+                if flash_options.get("expected_sha256", artifact["sha256"]) != artifact["sha256"]:
+                    raise ValueError("镜像已被替换，请重新核对固件。")
+                if (
+                    not artifact["recipe_matches"]
+                    and normalized_flash["flash_mode"] != "VerifyOnly"
+                    and flash_options.get("history_sha256") != artifact["sha256"]
+                ):
+                    raise ValueError("配置已变化或镜像来源未知，请重新编译或明确选择历史镜像。")
+                normalized_flash["image_sha256"] = artifact["sha256"]
 
         idf_env = detect_idf_environment(self.repo_root)
         if not idf_env["powershell_path"]:
@@ -747,6 +792,10 @@ class BuildManager:
             build_dir = resolve_evaluation_build_dir(
                 evaluation, repo_root=self.repo_root, prefer_existing_bin=True
             )
+            if flash_opts.get("image_sha256"):
+                actual = hashlib.sha256((build_dir / "rodakos.bin").read_bytes()).hexdigest()
+                if actual != flash_opts["image_sha256"]:
+                    raise ValueError("镜像已变化，请重新选择要使用的固件。")
             body = [
                 ". .\\activate_idf.ps1 -Version v6.0.2",
                 *self._build_flash_invocation_lines(
@@ -758,7 +807,7 @@ class BuildManager:
         compile_action = "build" if action == "build_and_flash" else action
         flash_tail: list[str] = []
 
-        if mode == "product":
+        if mode == "product" and compile_action != "validate":
             saved = product_io.save_declarative_product(draft, repo_root=self.repo_root)
             product_id = saved["product"]
             build_dir = self.repo_root / "build" / product_id
@@ -766,12 +815,7 @@ class BuildManager:
                 "system",
                 f"Saved declarative product '{product_id}' -> {saved['manifest_path']} & {saved['defaults_path']}",
             )
-            if compile_action == "validate":
-                body = [
-                    f".\\generate_board_config.ps1 -Product {_ps_quote(product_id)} -ValidateOnly",
-                    "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-                ]
-            elif compile_action == "configure":
+            if compile_action == "configure":
                 body = [
                     ". .\\activate_idf.ps1 -Version v6.0.2",
                     ".\\assert_idf6_environment.ps1",
@@ -790,8 +834,10 @@ class BuildManager:
                 )
             return "\n".join(preamble + body + flash_tail), build_dir
 
-        if mode == "ephemeral":
-            staged = product_io.stage_ephemeral_recipe(draft, repo_root=self.repo_root)
+        if mode in ("ephemeral", "product"):
+            staged = product_io.stage_ephemeral_recipe(
+                draft, repo_root=self.repo_root, validate_product=mode == "product"
+            )
             recipe_dir = str(staged["recipe_dir"].resolve())
             build_dir = staged["build_dir"].resolve()
             build_dir_str = str(build_dir)
@@ -1021,6 +1067,9 @@ class BuildManager:
                 artifact_report = inspect_build_artifacts(
                     build_dir, evaluation, repo_root=self.repo_root
                 )
+                if action in ("build", "build_and_flash") and artifact_report["bin_exists"]:
+                    record_build_recipe(build_dir, evaluation, artifact_report["sha256"])
+                    artifact_report["recipe_matches"] = True
 
             with self._lock:
                 self._proc = None

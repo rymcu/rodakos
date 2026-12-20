@@ -12,3 +12,21 @@
 ## What This Suite Does Not Prove
 
 - It does not flash hardware or replace a full ESP-IDF 6.0.2 target firmware compilation and physical boot verification on ESP32 / ESP32-C3 / ESP32-S3 hardware.
+
+## Running the regression checks
+
+Run the Python tests from the repository root with `python -m unittest discover -s tests/configurator`.
+These include checks for preview and validation without product writes, build metadata, and stale firmware rejection.
+
+For browser checks, start a local Studio with the example products and open its printed URL in a fresh Playwright CLI session.
+The example assumes the default port is available.
+
+```powershell
+playwright-cli open http://127.0.0.1:8765/
+playwright-cli run-code --filename=tests/configurator/ui_smoke.js
+playwright-cli close
+```
+
+The browser script intercepts save, build and device requests. It exercises the actual evaluation and
+product preview endpoints, simulates delayed responses and an old image, and checks keyboard navigation,
+GPIO errors, the dependency graph, and a 390 px viewport. Playwright is only needed for this check.

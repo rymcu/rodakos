@@ -227,6 +227,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, result)
             return
 
+        if path == "/api/products/preview":
+            try:
+                changes = product_io.preview_product_changes(body, repo_root=state.repo_root)
+                self._send_json(HTTPStatus.OK, changes)
+            except (OSError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
         if path == "/api/products/save":
             try:
                 saved = product_io.save_declarative_product(body, repo_root=state.repo_root)

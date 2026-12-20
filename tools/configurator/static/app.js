@@ -7,6 +7,7 @@
     wizStep: 1,
     selectedScenario: "compact_display",
     activePresetKey: "product:env_display_node",
+    savedDraft: null,
     layout: {
       sidebarVisible: true,
       summaryVisible: true,
@@ -20,7 +21,7 @@
       userToggledSbGroups: new Map(), // owner -> boolean (true = collapsed)
     },
     dagView: {
-      mode: "fit", // "fit" | "manual"
+      mode: "read", // "read" | "fit" | "manual"
       scale: 1.0,
       lastNaturalW: 1080,
       lastNaturalH: 480,
@@ -52,6 +53,10 @@
       peripherals_dirty: false,
     },
     evaluation: null,
+    reviewing: false,
+    evaluating: false,
+    portEdited: false,
+    evaluationVersion: 0,
     currentArtifact: null,
     serialPorts: [],
     flashConfig: {
@@ -454,9 +459,65 @@
     return data;
   }
 
+  function choice(card, group, value, selected, onChange) {
+    const radio = document.createElement("input");
+    radio.type = "radio";
+    radio.className = "choice-input";
+    radio.name = group;
+    radio.value = value;
+    radio.checked = selected;
+    radio.addEventListener("change", onChange);
+    card.prepend(radio);
+  }
+
+  function enableKeyboardButton(el) {
+    el.setAttribute("role", "button");
+    el.tabIndex = 0;
+    el.addEventListener("keydown", event => {
+      if (event.key !== " " && event.key !== "Enter") return;
+      event.preventDefault();
+      el.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+  }
+
+  // A change event can be followed by Tab before the server response arrives.
+  function rememberFocus() {
+    const active = document.activeElement;
+    if (!active || active === document.body) return () => {};
+    const root = active.parentElement?.closest("[id]") || document;
+    const attributes = [...active.attributes].filter(a => a.name.startsWith("data-"));
+    let selector = active.localName;
+    if (active.id) selector = "#" + CSS.escape(active.id);
+    else if (active.type === "radio") selector += `[name="${CSS.escape(active.name)}"][value="${CSS.escape(active.value)}"]`;
+    else if (attributes.length) {
+      for (const attr of attributes) selector += `[${attr.name}="${CSS.escape(attr.value)}"]`;
+    } else return () => {};
+    const selection = active.selectionStart == null ? null : [active.selectionStart, active.selectionEnd];
+    const editing = active.matches("textarea, input[type=text], input[type=number]");
+    const value = active.value;
+    return () => {
+      if (active.isConnected || !root.isConnected) return;
+      const next = root.querySelector(selector);
+      if (!next || next.disabled || !next.getClientRects().length) return;
+      if (editing) next.value = value;
+      next.focus({ preventScroll: true });
+      if (selection) next.setSelectionRange(...selection);
+    };
+  }
+
+  function labelFields(root) {
+    root.querySelectorAll(".field > label:not([for])").forEach(label => {
+      const input = label.parentElement.querySelector("input,select,textarea");
+      if (input) input.setAttribute("aria-label", label.textContent.trim());
+    });
+  }
+
   // ================= Window Layout & Collapsible Regions =================
   function applyLayoutState() {
     const isGuided = state.experience === "guided";
+    document.body.classList.toggle("guided", isGuided);
+    $("btnModeGuided").setAttribute("aria-pressed", String(isGuided));
+    $("btnModeExpert").setAttribute("aria-pressed", String(!isGuided));
     $("btnModeGuided").classList.toggle("active", isGuided);
     $("btnModeExpert").classList.toggle("active", !isGuided);
     $("guidedWorkspace").classList.toggle("hidden", !isGuided);
@@ -503,10 +564,14 @@
 
   function setExperienceMode(mode) {
     state.experience = mode;
+    if (mode === "expert" && matchMedia("(max-width: 920px)").matches) state.layout.sidebarVisible = false;
     applyLayoutState();
     if (state.evaluation) {
       if (mode === "guided") renderGuidedWizard(state.evaluation);
-      else renderDag(state.evaluation);
+      else {
+        renderPeripheralsWorkbench($("expertPeriphMount"), state.evaluation);
+        renderDag(state.evaluation);
+      }
     }
     syncBoard3DHost();
   }
@@ -637,7 +702,8 @@
 
     const customOpt = document.createElement("option");
     customOpt.value = "__custom__";
-    customOpt.textContent = "✎ 当前自定义裁剪配置";
+    customOpt.textContent = "自定义草稿";
+    customOpt.disabled = !state.savedDraft && state.activePresetKey !== "__custom__";
     sel.appendChild(customOpt);
 
     const prodGroup = document.createElement("optgroup");
@@ -665,11 +731,24 @@
 
   function markCustomPresetIfChanged() {
     state.activePresetKey = "__custom__";
-    if ($("presetSelect")) $("presetSelect").value = "__custom__";
+    state.selectedScenario = null;
+    $("presetSelect").options[0].disabled = false;
+    $("presetSelect").value = "__custom__";
   }
 
   function loadPresetValue(val) {
-    if (!val || val === "__custom__" || !state.bootstrap) return;
+    if (!val || !state.bootstrap) return;
+    if (state.activePresetKey === "__custom__" && val !== "__custom__") {
+      state.savedDraft = structuredClone({ draft: state.draft, selectedScenario: state.selectedScenario });
+    }
+    if (val === "__custom__" && state.savedDraft) {
+      state.activePresetKey = val;
+      Object.assign(state, structuredClone(state.savedDraft));
+      syncInputsFromDraft();
+      evaluateAndRender();
+      return;
+    }
+    state.selectedScenario = val === "product:env_display_node" ? "compact_display" : null;
     const [kind, name] = val.split(":");
     if (kind === "product") {
       const p = state.bootstrap.products.find((item) => item.product === name);
@@ -1059,6 +1138,7 @@
       <div class="module-spec-note">${escapeHtml(ms.zh_summary)}</div>
     `;
 
+    labelFields(mountEl);
     mountEl.querySelectorAll("[data-mod-preset]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const pid = btn.dataset.modPreset;
@@ -1468,6 +1548,64 @@
     if ((p.extra_peripherals_yaml || "").trim()) count += 1;
     if ((p.extra_devices_yaml || "").trim()) count += 1;
     return `${count} 项自定义`;
+  }
+
+  function describeIssue(issue) {
+    if (issue.message.startsWith("Both LAN onboarding")) {
+      return "两种首次配网通道均已关闭。请启用局域网或串口配网，除非设备已有凭据或支持扫码配网。";
+    }
+    if (issue.message.startsWith("Product ID")) return "产品标识须以小写字母开头，只能包含小写字母、数字和下划线。";
+    const match = issue.message.match(/^GPIO(\d+) is assigned to multiple peripherals: (.+)$/);
+    if (match) return "GPIO" + match[1] + " 重复分配给 " + match[2].split(" vs ").join(" 和 ") + "，请更换其中一个引脚。";
+    return issue.message;
+  }
+
+  function showIssues(root, issues, style) {
+    root.replaceChildren(...issues.map(issue => {
+      const row = document.createElement("div");
+      row.className = "msg-item " + style;
+      row.textContent = describeIssue(issue);
+      return row;
+    }));
+  }
+
+  function markPinConflicts(mount, matrix) {
+    const conflicts = new Map(matrix.filter(cell => cell.state === "conflict").map(cell => [cell.pin, cell.owners]));
+    for (const el of mount.querySelectorAll("input[type=number], select[data-cbus-field]")) {
+      const field = Object.entries(el.dataset).find(([name]) => name.endsWith("Field"))?.[1];
+      if (!/^(pin|mosi|miso|sclk|cs|dc|rst|sda|scl|backlight_pin|rx_pin|tx_pin)$/.test(field)) continue;
+      const owners = conflicts.get(Number(el.value));
+      if (!owners) continue;
+      const note = document.createElement("span");
+      note.className = "field-error";
+      note.id = mount.id + "-pin-" + mount.querySelectorAll(".field-error").length;
+      note.textContent = owners.length > 1
+        ? "GPIO" + el.value + " 冲突 · " + owners.map(name => name.split(".").pop()).join(" / ")
+        : "GPIO" + el.value + " 已被 Flash 或 PSRAM 占用";
+      el.setAttribute("aria-invalid", "true");
+      el.setAttribute("aria-describedby", note.id);
+      el.after(note);
+    }
+  }
+
+  function locateIssue() {
+    const ev = state.evaluation;
+    if (!ev) return;
+    const wiring = ev.peripherals.pin_matrix.some(pin => pin.state === "conflict") ||
+      ev.errors.some(issue => /GPIO|peripheral|I2C/i.test(issue.message));
+    if (!wiring) {
+      setWizardStep(ev.valid ? 4 : 5);
+      if (ev.errors.some(issue => issue.message.startsWith("Product ID"))) $("wizInputProductId").focus();
+      return;
+    }
+    setWizardStep(3);
+    const field = $("wizPeriphMount").querySelector('[aria-invalid="true"]');
+    if (field) {
+      const group = field.closest("details");
+      if (group) group.open = true;
+      field.focus({ preventScroll: true });
+      field.scrollIntoView({ block: "center" });
+    }
   }
 
   function renderPeripheralsWorkbench(mountEl, ev) {
@@ -2001,8 +2139,26 @@
       </div>
     `;
 
+    labelFields(mountEl);
+    markPinConflicts(mountEl, pe.pin_matrix);
+    if (mountEl === $("wizPeriphMount")) {
+      $("wizPinMatrix").replaceChildren(mountEl.querySelector(".pinout-card"));
+      const grid = mountEl.querySelector(".periph-cards-grid");
+      const advanced = document.createElement("details");
+      advanced.className = "disclosure card-span-full";
+      advanced.innerHTML = "<summary>高级设置 · 总线、自定义设备、驱动与 YAML</summary>";
+      advanced.open = Boolean(state.advancedOpen);
+      advanced.addEventListener("toggle", () => {
+        if (advanced.isConnected) state.advancedOpen = advanced.open;
+      });
+      advanced.append(...grid.querySelectorAll(":scope > .card-span-full"));
+      grid.append(advanced);
+      showIssues($("wizWiringErrors"), ev.errors, "msg-err");
+    }
+
     // Bidirectional hover sync between 2D GPIO Matrix tiles and 3D PCB pins
-    mountEl.querySelectorAll(".pin-cell[data-pin-num]").forEach((tile) => {
+    const pins = mountEl === $("wizPeriphMount") ? $("wizPinMatrix") : mountEl;
+    pins.querySelectorAll(".pin-cell[data-pin-num]").forEach((tile) => {
       const pnum = Number(tile.dataset.pinNum);
       tile.addEventListener("mouseenter", () => window.RodakBoard3D?.highlightGpio(pnum));
       tile.addEventListener("mouseleave", () => window.RodakBoard3D?.highlightGpio(null));
@@ -2010,6 +2166,8 @@
 
     // Bind Display Mode Pills
     mountEl.querySelectorAll("[data-disp-kind]").forEach((el) => {
+      if (!locked) enableKeyboardButton(el);
+      el.setAttribute("aria-pressed", String(el.classList.contains("active")));
       el.addEventListener("click", () => {
         if (locked) return;
         const nextKind = el.dataset.dispKind;
@@ -2557,9 +2715,15 @@
   // ================= GUIDED WIZARD RENDERING =================
   function setWizardStep(step) {
     state.wizStep = Math.min(5, Math.max(1, step));
+    document.body.dataset.step = state.wizStep;
+    document.querySelector(".wizard-stage").scrollTop = 0;
     document.querySelectorAll(".wiz-step").forEach((btn) => {
       const s = Number(btn.dataset.step);
       btn.classList.toggle("active", s === state.wizStep);
+      if (s === state.wizStep) {
+        btn.setAttribute("aria-current", "step");
+        $("compactStep").textContent = s + " / 5　" + btn.querySelector(".wiz-label").textContent;
+      } else btn.removeAttribute("aria-current");
       btn.classList.toggle("done", s < state.wizStep);
     });
     for (let i = 1; i <= 5; i++) {
@@ -2583,6 +2747,7 @@
       const el = $(hid);
       if (el) el.classList.toggle("hidden", !has3dModel);
     }
+    $("wiringPreview").querySelector("summary").textContent = has3dModel ? "查看 3D 板卡与 GPIO 占用图" : "查看 GPIO 占用图";
     if (!has3dModel) {
       window.RodakBoard3D.unmount();
       return;
@@ -2590,7 +2755,7 @@
     let host = null;
     if (state.experience === "guided") {
       if (state.wizStep === 1) host = $("wizStep1Board3dHost");
-      else if (state.wizStep === 3) host = $("wizStep3Board3dHost");
+      else if (state.wizStep === 3 && $("wiringPreview").open) host = $("wizStep3Board3dHost");
     } else if (state.activeView === "periph") {
       host = $("expertBoard3dHost");
     }
@@ -2642,11 +2807,20 @@
     if (ev.budget.estimated_remaining_bytes < 0) wFill.classList.add("err");
     else if (ev.budget.usage_percent >= 90) wFill.classList.add("warn");
 
+    if (ev.valid && ev.warnings.length && ev.budget.estimated_remaining_bytes >= 0) {
+      dot.className = "mini-status-pill warn";
+      dot.textContent = "⚠ " + ev.warnings.length + " 项提示";
+    }
+    dot.disabled = ev.valid && !ev.warnings.length && ev.budget.estimated_remaining_bytes >= 0;
+    dot.title = dot.disabled ? "配置就绪" : "定位问题";
+    showIssues($("wizWarnings"), ev.warnings, "msg-warn");
+    $("scenarioHint").textContent = state.selectedScenario ? "" : "当前为自定义配置或板级预设。选择模板将替换当前配置。";
+
     // STEP 1: Scenarios & Boards
     const scenGrid = $("wizScenarioCards");
     scenGrid.innerHTML = "";
     for (const sc of GUIDED_SCENARIOS) {
-      const card = document.createElement("div");
+      const card = document.createElement("label");
       card.className = `scenario-card${state.selectedScenario === sc.id ? " selected" : ""}`;
       card.innerHTML = `
         <div class="scenario-icon">${sc.icon}</div>
@@ -2658,9 +2832,9 @@
           </div>
         </div>
       `;
-      card.addEventListener("click", () => {
-        state.selectedScenario = sc.id;
+      choice(card, "scenario", sc.id, state.selectedScenario === sc.id, () => {
         markCustomPresetIfChanged();
+        state.selectedScenario = sc.id;
         const next = sc.applyDraft();
         delete next.stage_b.CONFIG_IOT_PLACEHOLDER;
         state.draft = {
@@ -2694,7 +2868,7 @@
         : b.chip === "esp32c3"
         ? "4/8MB A/B"
         : "4/8/16MB A/B";
-      const card = document.createElement("div");
+      const card = document.createElement("label");
       card.className = `wiz-board-card${isSel ? " selected" : ""}`;
       card.innerHTML = `
         <div class="wiz-board-title">${escapeHtml(b.board)}</div>
@@ -2705,7 +2879,7 @@
         </div>
         <div class="wiz-board-desc">${escapeHtml(BOARD_FRIENDLY_DESC[b.board] || b.device_name)}</div>
       `;
-      card.addEventListener("click", () => selectBoardSmart(b.board));
+      choice(card, "guided-board", b.board, isSel, () => selectBoardSmart(b.board));
       wBoards.appendChild(card);
     }
     renderModuleSpecPicker($("wizModuleSpecBox"), ev, false);
@@ -2742,6 +2916,8 @@
         if (e.target.tagName === "INPUT") return;
         toggleStageAFeature(uf.id, !active, true);
       });
+      card.querySelector("input").dataset.feature = uf.id;
+      card.querySelector("input").setAttribute("aria-label", uf.title);
       card.querySelector("input").addEventListener("change", (e) => {
         toggleStageAFeature(uf.id, e.target.checked, true);
       });
@@ -2789,6 +2965,7 @@
           }
           evaluateAndRender();
         });
+        pill.querySelector("input").dataset.key = k;
         drvContainer.appendChild(pill);
       }
     }
@@ -2836,6 +3013,7 @@
           state.draft.stage_b[app.stage_b] = e.target.checked;
           evaluateAndRender();
         });
+        pill.querySelector("input").dataset.key = app.stage_b;
         appGrid.appendChild(pill);
       }
     }
@@ -2927,6 +3105,7 @@
         }
         evaluateAndRender();
       });
+      row.querySelector("input").dataset.key = k;
       slimList.appendChild(row);
     }
 
@@ -2958,6 +3137,7 @@
         }
         evaluateAndRender();
       });
+      row.querySelector("input").dataset.key = k;
       provList.appendChild(row);
     }
 
@@ -2967,28 +3147,29 @@
     const modeOptions = [
       {
         mode: "ephemeral",
-        title: "🧪 临时隔离编译验证（推荐尝鲜）",
-        desc: "在 gitignore 的隔离目录生成配方并编译固件，不修改或新建仓库 products/ 目录文件。",
+        title: "临时编译",
+        desc: "在 build/ 中生成临时配方和示例入口，保留正式产品文件。",
       },
       {
         mode: "product",
-        title: "📦 保存为正式产品工程并编译",
-        desc: "在 products/<id>/ 下持久化生成标准 product.json、sdkconfig.defaults.user 与入口代码。",
+        title: "正式产品",
+        desc: "写入 products/<id>/ 下的清单与配置，保留现有源码。",
       },
       {
         mode: "board",
-        title: "🔧 编译所选开发板原厂标准固件",
-        desc: "使用开发板固定的全套默认模块编译到 build/<board>/（忽略自定义模块增减）。",
+        title: "原厂固件",
+        desc: "恢复开发板固定模块集，输出到 build/<board>/。",
       },
     ];
     for (const mo of modeOptions) {
-      const card = document.createElement("div");
+      const card = document.createElement("label");
       card.className = `wiz-feat-card${state.draft.mode === mo.mode ? " active" : ""}`;
       card.innerHTML = `
         <div class="wiz-feat-name">${escapeHtml(mo.title)}</div>
         <div class="wiz-feat-desc">${escapeHtml(mo.desc)}</div>
       `;
-      card.addEventListener("click", () => {
+      choice(card, "save-mode", mo.mode, state.draft.mode === mo.mode, () => {
+        markCustomPresetIfChanged();
         state.draft.mode = mo.mode;
         if (mo.mode === "board") {
           const b = state.bootstrap.boards.find((item) => item.board === state.draft.board);
@@ -3015,15 +3196,19 @@
     $("wizSelectProfile").value = state.draft.profile || "headless-aiot";
 
     const review = $("wizReviewSummary");
+    const invalidId = ev.errors.some(issue => issue.message.startsWith("Product ID"));
+    for (const id of ["wizInputProductId", "inputProductId"]) {
+      $(id).setAttribute("aria-invalid", String(invalidId));
+    }
     const statusBanner = !ev.valid
-      ? `<div class="msg-item msg-err" style="margin-bottom:8px">✖ 存在配置冲突：${ev.errors.map((e) => escapeHtml(e.message)).join("；")}</div>`
+      ? `<div class="msg-item msg-err" style="margin-bottom:8px">✖ 存在配置冲突：${ev.errors.map((e) => escapeHtml(describeIssue(e))).join("；")}</div>`
       : ev.warnings.length > 0
-      ? `<div class="msg-item msg-warn" style="margin-bottom:8px">⚠ 提示：${ev.warnings.map((w) => escapeHtml(w.message)).join("；")}</div>`
+      ? `<div class="msg-item msg-warn" style="margin-bottom:8px">⚠ 提示：${ev.warnings.map((w) => escapeHtml(describeIssue(w))).join("；")}</div>`
       : `<div class="msg-item" style="background:var(--ok-soft);color:#86efac;margin-bottom:8px">✓ 已通过全部芯片、模块依赖与能力门禁检查，可直接启动本地编译</div>`;
 
     review.innerHTML = `
       ${statusBanner}
-      <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:10px">
+      <div class="review-metrics">
         <div><span class="muted">目标开发板与模组</span><div style="font-weight:700;margin-top:2px">${escapeHtml(ev.board.board)} · ${escapeHtml(ev.module_spec?.code || ev.board.chip)}</div></div>
         <div><span class="muted">预估固件占用</span><div style="font-weight:700;margin-top:2px;color:var(--accent)">~${formatBytes(ev.budget.estimated_image_bytes)} / ${formatBytes(ev.budget.slot_capacity_bytes)} (${ev.budget.usage_percent}%)</div></div>
         <div><span class="muted">启用功能模块</span><div style="font-weight:700;margin-top:2px">${ev.features.length} 个 (${escapeHtml(ev.features.join(", "))})</div></div>
@@ -3032,10 +3217,7 @@
       <div class="muted" style="font-size:11px">分区表：<code>${escapeHtml(ev.budget.partition_file)}</code> · 输出构建目录：<code>${escapeHtml(ev.preview.build_dir)}/rodakos.bin</code></div>
     `;
 
-    $("btnWizCompile").disabled = !ev.valid || state.jobRunning;
-    if ($("btnWizBuildAndFlash")) {
-      $("btnWizBuildAndFlash").disabled = !ev.valid || state.jobRunning;
-    }
+    syncActions();
   }
 
   // ================= EXPERT WORKBENCH RENDERING =================
@@ -3047,7 +3229,6 @@
     $("productMetaFields").classList.toggle("hidden", isBoardMode);
     $("capabilitiesSection").classList.toggle("hidden", isBoardMode);
     $("boardModeLockNotice").classList.toggle("hidden", !isBoardMode);
-    $("btnSaveProduct").disabled = state.draft.mode !== "product" || state.jobRunning;
 
     if (document.activeElement !== $("inputProductId")) {
       $("inputProductId").value = state.draft.product || "";
@@ -3058,6 +3239,7 @@
     }
     if (document.activeElement !== $("inputProductKey")) {
       $("inputProductKey").value = state.draft.product_key || "";
+      $("inputProductKey").placeholder = (state.draft.product || "").replace(/_/g, "-");
     }
   }
 
@@ -3074,7 +3256,7 @@
     boardContainer.innerHTML = "";
     for (const b of state.bootstrap.boards) {
       const isSel = b.board === state.draft.board;
-      const card = document.createElement("div");
+      const card = document.createElement("label");
       card.className = `board-card${isSel ? " selected" : ""}`;
       const layoutShort = b.fixed_module_spec
         ? "16M Recovery"
@@ -3093,7 +3275,7 @@
           ${b.has_touch ? '<span class="mini-pill">Touch</span>' : ""}
         </div>
       `;
-      card.addEventListener("click", () => selectBoardSmart(b.board));
+      choice(card, "expert-board", b.board, isSel, () => selectBoardSmart(b.board));
       boardContainer.appendChild(card);
     }
     renderModuleSpecPicker($("expertModuleSpecBox"), ev, true);
@@ -3135,6 +3317,8 @@
         state.selectedDagNodeId = `feat:${item.id}`;
         renderDag(state.evaluation);
       });
+      row.querySelector("input").dataset.feature = item.id;
+      row.querySelector("input").setAttribute("aria-label", item.zh_title);
       stageAList.appendChild(row);
     }
 
@@ -3181,6 +3365,7 @@
         state.draft.capabilities[cap.key] = checked;
         evaluateAndRender();
       });
+      box.querySelector("input").dataset.capability = cap.key;
       capContainer.appendChild(box);
     }
 
@@ -3220,10 +3405,15 @@
         </div>
         <div class="sb-group-body"></div>
       `;
-      grp.querySelector(".sb-group-header").addEventListener("click", () => {
+      const header = grp.querySelector(".sb-group-header");
+      enableKeyboardButton(header);
+      header.dataset.owner = owner;
+      header.setAttribute("aria-expanded", String(!isCollapsed));
+      header.addEventListener("click", () => {
         const nextCollapsed = !grp.classList.contains("collapsed");
         state.layout.userToggledSbGroups.set(owner, nextCollapsed);
         grp.classList.toggle("collapsed", nextCollapsed);
+        header.setAttribute("aria-expanded", String(!nextCollapsed));
         const span = grp.querySelector(".sb-group-header span");
         span.textContent = `${nextCollapsed ? "▸" : "▾"} ${groupTitles[owner] || owner}`;
       });
@@ -3304,6 +3494,11 @@
             evaluateAndRender();
           });
         }
+        const control = row.querySelector("input,select");
+        if (control) {
+          control.dataset.key = item.key;
+          control.setAttribute("aria-label", item.zh_title);
+        }
         body.appendChild(row);
       }
       sbContainer.appendChild(grp);
@@ -3343,20 +3538,15 @@
     for (const err of ev.errors) {
       const div = document.createElement("div");
       div.className = "msg-item msg-err";
-      div.textContent = `✖ [${err.stage}] ${err.message}`;
+      div.textContent = `✖ [${err.stage}] ${describeIssue(err)}`;
       vMsgs.appendChild(div);
     }
     for (const warn of ev.warnings) {
       const div = document.createElement("div");
       div.className = "msg-item msg-warn";
-      div.textContent = `⚠ [${warn.stage}] ${warn.message}`;
+      div.textContent = `⚠ [${warn.stage}] ${describeIssue(warn)}`;
       vMsgs.appendChild(div);
     }
-
-    $("btnValidate").disabled = !ev.valid || state.jobRunning;
-    $("btnConfigure").disabled = !ev.valid || state.jobRunning;
-    $("btnBuild").disabled = !ev.valid || state.jobRunning;
-    $("btnSaveProduct").disabled = !ev.valid || state.draft.mode !== "product" || state.jobRunning;
 
     // Flash Budget Meter
     const b = ev.budget;
@@ -3409,6 +3599,9 @@
         <div class="app-tile-status">${escapeHtml(statusText)}</div>
       `;
       if (prereqsMet) {
+        enableKeyboardButton(tile);
+        tile.dataset.app = app.stage_b;
+        tile.setAttribute("aria-pressed", String(app.active));
         tile.addEventListener("click", () => {
           markCustomPresetIfChanged();
           state.draft.stage_b[app.stage_b] = !Boolean(ev.stage_b[app.stage_b]);
@@ -3562,11 +3755,12 @@
     const natW = state.dagView.lastNaturalW;
     const natH = state.dagView.lastNaturalH;
 
+    if (state.dagView.mode === "read") state.dagView.scale = 1;
     if (state.dagView.mode === "fit") {
       const availW = Math.max(240, wrap.clientWidth - 18);
       const availH = Math.max(160, wrap.clientHeight - 18);
       const fitScale = Math.min(availW / natW, availH / natH, 1.08);
-      state.dagView.scale = Math.max(0.38, fitScale);
+      state.dagView.scale = fitScale;
     }
 
     const w = Math.round(natW * state.dagView.scale);
@@ -3595,17 +3789,16 @@
       layers[n.layer].push(n);
     }
 
-    // Generous column widths so long board/package identifiers never overflow box borders
-    const colX = [24, 285, 565, 840];
-    const nodeW = [215, 222, 218, 220];
-    const maxTitleChars = [23, 24, 23, 24];
-    const maxSubChars = [27, 26, 26, 28];
+    const colX = [12, 218, 439, 668];
+    const nodeW = [168, 166, 186, 190];
+    const maxTitleChars = [20, 19, 22, 22];
+    const maxSubChars = [22, 22, 24, 25];
     const nodeH = 42;
     const gapY = 9;
     const headerH = 34;
     const maxCount = Math.max(...layers.map((l) => l.length), 1);
     const totalH = Math.max(320, headerH + maxCount * (nodeH + gapY) + 24);
-    const totalW = 1084;
+    const totalW = 870;
 
     state.dagView.lastNaturalW = totalW;
     state.dagView.lastNaturalH = totalH;
@@ -3613,16 +3806,16 @@
 
     const posMap = new Map();
     const layerTitles = [
-      "Target / Entry",
-      "Stage A Modules (rodakos_modules/*)",
-      "Mandatory Core & HAL (components/*)",
-      "Managed Packages (Pinned)",
+      "目标入口",
+      "Stage A 功能模块",
+      "系统核心与 HAL",
+      "受管依赖包",
     ];
 
     for (let col = 0; col < 4; col++) {
       const list = layers[col];
       const colHeight = list.length * nodeH + Math.max(0, list.length - 1) * gapY;
-      const startY = headerH + Math.max(10, (totalH - headerH - colHeight) / 2);
+      const startY = headerH + Math.max(10, (Math.min(totalH, 470) - headerH - colHeight) / 2);
       list.forEach((node, idx) => {
         posMap.set(node.id, {
           x: colX[col],
@@ -3722,28 +3915,28 @@
       let subColor = "#93a4bf";
 
       if (n.kind === "entry") {
-        fill = "rgba(37, 99, 235, 0.25)";
+        fill = "#142e56";
         stroke = "#60a5fa";
       } else if (n.kind === "stage_a") {
         if (n.active) {
-          fill = "rgba(14, 165, 233, 0.19)";
+          fill = "#0f3046";
           stroke = "#38bdf8";
         } else {
-          fill = "rgba(15, 23, 42, 0.55)";
+          fill = "#111b2d";
           stroke = n.blocked ? "#7f1d1d" : "#475569";
           dash = "4,3";
           titleColor = "#64748b";
           subColor = "#475569";
         }
       } else if (n.kind === "core" || n.kind === "hal") {
-        fill = "rgba(139, 92, 246, 0.16)";
+        fill = "#241f40";
         stroke = "#a78bfa";
       } else if (n.kind === "managed") {
         if (n.active) {
-          fill = "rgba(20, 184, 166, 0.16)";
+          fill = "#0d3036";
           stroke = "#2dd4bf";
         } else {
-          fill = "rgba(15, 23, 42, 0.5)";
+          fill = "#111b2d";
           stroke = "#334155";
           dash = "3,3";
           titleColor = "#64748b";
@@ -3779,10 +3972,14 @@
 
     svg.querySelectorAll(".dag-node").forEach((g) => {
       const nid = g.getAttribute("data-node-id");
+      enableKeyboardButton(g);
+      g.setAttribute("aria-pressed", String(state.selectedDagNodeId === nid));
       g.addEventListener("click", (e) => {
         e.stopPropagation();
+        const restore = rememberFocus();
         state.selectedDagNodeId = state.selectedDagNodeId === nid ? null : nid;
         renderDag(state.evaluation);
+        restore();
       });
     });
 
@@ -3818,12 +4015,25 @@
   }
 
   async function evaluateAndRender() {
+    const version = ++state.evaluationVersion;
+    state.evaluating = true;
+    $("evaluationFailure").classList.add("hidden");
+    $("wizValidDot").textContent = "正在校验…";
+    $("wizReviewSummary").setAttribute("aria-busy", "true");
+    $("validationMessages").replaceChildren();
+    $("validationSub").textContent = "";
+    $("wizValidDot").className = "mini-status-pill";
+    $("wizValidDot").disabled = true;
+    $("validationTitle").textContent = "正在校验…";
+    syncActions();
     try {
       const ev = await apiPost("/api/evaluate", state.draft);
+      if (version !== state.evaluationVersion) return;
+      const restore = rememberFocus();
+      state.evaluating = false;
       state.evaluation = ev;
-      if (!state.jobRunning) {
-        state.currentArtifact = ev.existing_artifact || null;
-      }
+      $("wizReviewSummary").removeAttribute("aria-busy");
+      state.currentArtifact = ev.existing_artifact || null;
       syncInputsFromDraft();
       renderSidebarControls(ev);
       renderSummaryAndViews(ev);
@@ -3835,7 +4045,17 @@
         $("artifactEmpty").classList.remove("hidden");
         $("artifactContent").classList.add("hidden");
       }
+      restore();
     } catch (err) {
+      if (version !== state.evaluationVersion) return;
+      state.evaluation = null;
+      state.evaluating = false;
+      state.currentArtifact = null;
+      $("wizValidDot").textContent = "校验失败";
+      $("validationTitle").textContent = "校验失败";
+      $("evaluationFailure").classList.remove("hidden");
+      $("evaluationFailure").querySelector("span").textContent = "无法更新配置，当前预览已过期。" + err.message;
+      syncActions();
       showToast(`配置评估出错: ${err.message}`);
     }
   }
@@ -3857,45 +4077,72 @@
     }
   }
 
+  const flashLabels = {
+    PreserveNvs: "增量刷写",
+    AppOnly: "仅刷应用",
+    SignedBundle: "签名刷写",
+    VerifyOnly: "只读核验",
+    EraseAll: "擦除并刷写",
+  };
+
   function populatePortSelectors(portsList) {
     state.serialPorts = Array.isArray(portsList) ? portsList : [];
-    const knownNames = state.serialPorts.map((p) => p.port);
-    if (!state.flashConfig.port && state.serialPorts.length > 0) {
-      const usbFirst = state.serialPorts.find((p) => p.is_usb) || state.serialPorts[0];
-      state.flashConfig.port = usbFirst.port;
+    if (!state.portEdited && !state.flashConfig.port) {
+      state.flashConfig.port = (state.serialPorts.find(p => p.is_usb) || state.serialPorts[0])?.port || "";
     }
+    $("serialPorts").replaceChildren(...state.serialPorts.map(p => new Option(p.description || p.port, p.port)));
+    syncActions();
+  }
 
-    const topSel = $("topPortSelect");
-    if (topSel) {
-      topSel.innerHTML = "";
-      if (state.serialPorts.length === 0) {
-        const opt = document.createElement("option");
-        opt.value = state.flashConfig.port || "";
-        opt.textContent = state.flashConfig.port ? `${state.flashConfig.port} (手动)` : "未检测到串口";
-        topSel.appendChild(opt);
-      } else {
-        for (const item of state.serialPorts) {
-          const opt = document.createElement("option");
-          opt.value = item.port;
-          const shortDesc = (item.description || "")
-            .replace(`(${item.port})`, "")
-            .trim();
-          opt.textContent = shortDesc && shortDesc !== item.port
-            ? `${item.port} · ${shortDesc.slice(0, 18)}`
-            : item.port;
-          opt.title = `${item.port} — ${item.description || ""} ${item.vid ? `[${item.vid}:${item.pid}]` : ""}`.trim();
-          topSel.appendChild(opt);
-        }
-        if (state.flashConfig.port && !knownNames.includes(state.flashConfig.port)) {
-          const customOpt = document.createElement("option");
-          customOpt.value = state.flashConfig.port;
-          customOpt.textContent = `${state.flashConfig.port} (自定义)`;
-          topSel.appendChild(customOpt);
-        }
-      }
-      topSel.value = state.flashConfig.port || "";
+  function syncActions() {
+    const { port, flashMode } = state.flashConfig;
+    const known = state.serialPorts.some(p => p.port === port);
+    const validPort = /^(COM\d{1,3}|\/dev\/(?:tty|cu)[\w.-]+)$/i.test(port);
+    const hint = !port ? "请选择或输入串口" : !validPort ? "串口格式无效" : known ? "已检测到" : "未检测到，请核对";
+    for (const input of document.querySelectorAll("[data-port]")) {
+      if (input.value !== port) input.value = port;
+      input.title = hint;
+      input.classList.toggle("port-unknown", !known);
     }
-    renderFlashStudioPanel();
+    for (const status of document.querySelectorAll("[data-port-state]")) {
+      status.textContent = hint;
+      status.className = known ? "muted" : "warn-text";
+    }
+    const disabled = state.jobRunning || state.reviewing || state.evaluating || !state.evaluation?.valid;
+    const product = state.draft.mode === "product";
+    document.body.classList.toggle("product", product);
+    $("draftBadge").classList.toggle("hidden", state.activePresetKey !== "__custom__");
+    $("draftBadge").textContent = state.draft.product || "未命名";
+    const readOnly = flashMode === "VerifyOnly";
+    const artifact = state.currentArtifact;
+    const current = Boolean(artifact?.bin_exists && artifact.recipe_matches);
+    const existing = Boolean(artifact?.bin_exists);
+    const useExisting = current || (existing && readOnly);
+    const label = flashLabels[flashMode];
+    const target = port ? " " + port : "";
+    const compile = product ? "保存并编译" : "编译";
+    const combined = compile + " · " + label;
+    $("btnBuild").textContent = compile;
+    $("btnWizCompile").textContent = compile;
+    $("btnConfigure").textContent = product ? "保存并配置" : "配置";
+    for (const id of ["btnBuild", "btnWizCompile", "btnConfigure", "btnValidate", "btnSaveProduct"]) {
+      $(id).disabled = Boolean(disabled || (id === "btnSaveProduct" && !product));
+    }
+    $("btnQuickFlash").textContent = useExisting ? label : combined;
+    $("btnQuickFlash").title = (useExisting ? label : combined) + target + " · " + hint;
+    $("btnWizBuildAndFlash").textContent = combined + target;
+    $("wizArtifactState").textContent = !existing ? "待编译" : current ? "镜像匹配" : "镜像未匹配，需重新编译";
+    const direct = $("btnStudioFlashExisting");
+    if (direct) {
+      direct.textContent = !existing || current ? label + target : (readOnly ? "用历史镜像核验" : "刷写历史镜像") + target;
+      $("btnStudioBuildAndFlash").textContent = combined + target;
+    }
+    for (const id of ["btnQuickFlash", "btnWizBuildAndFlash", "btnStudioFlashExisting", "btnStudioBuildAndFlash"]) {
+      const btn = $(id);
+      if (!btn) continue;
+      btn.disabled = Boolean(disabled || !validPort || (btn === direct && !existing));
+      btn.classList.toggle("destructive", flashMode === "EraseAll");
+    }
   }
 
   async function refreshSerialPorts(silent = false) {
@@ -3978,28 +4225,22 @@
       },
     ];
 
-    const portOptionsHtml =
-      state.serialPorts.length > 0
-        ? state.serialPorts
-            .map((p) => {
-              const sel = p.port === state.flashConfig.port ? "selected" : "";
-              return `<option value="${escapeHtml(p.port)}" ${sel}>${escapeHtml(p.port)} — ${escapeHtml(p.description || p.port)}</option>`;
-            })
-            .join("")
-        : `<option value="">未自动识别到串口（请在右侧手动输入如 COM6）</option>`;
+    const current = binReady && art.recipe_matches;
+    $("wizFlashMode").replaceChildren(...modeDefs.map(m => new Option(flashLabels[m.id], m.id)));
+    $("wizFlashMode").value = state.flashConfig.flashMode;
 
     const modeCardsHtml = modeDefs
       .map((m) => {
         const activeCls = state.flashConfig.flashMode === m.id ? "active" : "";
         const dangerCls = m.danger ? "danger" : "";
         return `
-          <div class="flash-mode-card ${activeCls} ${dangerCls}" data-fmode="${escapeHtml(m.id)}">
+          <label class="flash-mode-card ${activeCls} ${dangerCls}" data-fmode="${escapeHtml(m.id)}">
             <div class="flash-mode-title">
               <span>${escapeHtml(m.title)}</span>
               <span class="badge">${escapeHtml(m.tag)}</span>
             </div>
             <div class="flash-mode-desc">${escapeHtml(m.desc)}</div>
-          </div>
+          </label>
         `;
       })
       .join("");
@@ -4014,14 +4255,14 @@
 
         <div class="flash-toolbar-row">
           <div class="flash-port-controls">
-            <span class="muted" style="font-size:12px">目标串口：</span>
-            <select id="studioPortSelect" class="port-select" style="max-width:290px">${portOptionsHtml}</select>
-            <input id="studioPortCustomInput" class="flash-port-input" type="text" value="${escapeHtml(state.flashConfig.port)}" placeholder="如 COM6" spellcheck="false" title="可直接输入串口号（如 COM6、COM8 或 /dev/ttyUSB0）" />
+            <label for="studioPortCustomInput">目标串口</label>
+            <input id="studioPortCustomInput" class="port-select" data-port list="serialPorts" placeholder="选择或输入串口" autocomplete="off" />
+            <span data-port-state></span>
             <button id="btnStudioRefreshPorts" class="btn btn-xs btn-secondary" type="button">↻ 刷新串口</button>
           </div>
           <div class="muted" style="font-size:11.5px">
             目标产物：<code>${escapeHtml(buildDirLabel)}/rodakos.bin</code>
-            ${binReady ? '<span style="color:var(--ok);font-weight:700;margin-left:6px">● 已就绪可直接刷写</span>' : '<span style="color:var(--warn);margin-left:6px">○ 待编译</span>'}
+            ${current ? '<b class="ok-text">配置匹配</b>' : binReady ? '<b class="warn-text">配置变化或来源未知，请重新编译</b>' : '待编译'}
           </div>
         </div>
 
@@ -4044,35 +4285,16 @@
       </div>
     `;
 
-    const portSel = $("studioPortSelect");
-    const portInp = $("studioPortCustomInput");
-    if (portSel) {
-      portSel.addEventListener("change", (e) => {
-        if (e.target.value) {
-          state.flashConfig.port = e.target.value;
-          if (portInp) portInp.value = e.target.value;
-          if ($("topPortSelect")) $("topPortSelect").value = e.target.value;
-        }
-      });
-    }
-    if (portInp) {
-      portInp.addEventListener("input", (e) => {
-        state.flashConfig.port = e.target.value.trim();
-        if ($("topPortSelect")) {
-          const topSel = $("topPortSelect");
-          if ([...topSel.options].some((o) => o.value === state.flashConfig.port)) {
-            topSel.value = state.flashConfig.port;
-          }
-        }
-      });
-    }
+    syncActions();
     const btnRef = $("btnStudioRefreshPorts");
     if (btnRef) btnRef.addEventListener("click", () => refreshSerialPorts(false));
 
     mount.querySelectorAll(".flash-mode-card").forEach((card) => {
-      card.addEventListener("click", () => {
+      choice(card, "flash-mode", card.dataset.fmode, card.dataset.fmode === state.flashConfig.flashMode, () => {
+        const restore = rememberFocus();
         state.flashConfig.flashMode = card.dataset.fmode;
         renderFlashStudioPanel();
+        restore();
       });
     });
 
@@ -4093,32 +4315,15 @@
     }
   }
 
-  function triggerFlashJob(action, forcedMode = null) {
-    let port = (state.flashConfig.port || "").trim();
-    if (!port) {
-      const entered = window.prompt("请输入目标开发板串口号（例如 COM6、COM8 或 /dev/ttyUSB0）：", "COM6");
-      if (!entered || !entered.trim()) return;
-      port = entered.trim();
-      state.flashConfig.port = port;
-      populatePortSelectors(state.serialPorts);
+  function triggerFlashJob(action) {
+    const { port, flashMode, verifyBoot } = state.flashConfig;
+    const artifact = state.currentArtifact;
+    const opts = { port, flash_mode: flashMode, verify_boot: verifyBoot && flashMode !== "VerifyOnly" };
+    if (action === "flash") opts.expected_sha256 = artifact?.sha256;
+    if (action === "flash" && artifact?.bin_exists && !artifact.recipe_matches) {
+      opts.history_sha256 = artifact.sha256;
     }
-    const fmode = forcedMode || state.flashConfig.flashMode || "PreserveNvs";
-    let eraseConfirmed = false;
-    if (fmode === "EraseAll") {
-      const ok = window.confirm(
-        `⚠️ 确认对 ${port} 执行整片 Flash 擦除 (-Erase) 吗？\n\n` +
-          `• 脚本会在擦除前自动读取并备份板端 0x9000 NVS 到 build/device-backup/；\n` +
-          `• 擦除后设备内的 Wi-Fi 与云端绑定状态将被重置（日常升级建议使用「保留 NVS 智能增量」）。`
-      );
-      if (!ok) return;
-      eraseConfirmed = true;
-    }
-    startLocalAction(action, {
-      port,
-      flash_mode: fmode,
-      verify_boot: state.flashConfig.verifyBoot,
-      erase_confirmed: eraseConfirmed,
-    });
+    startLocalAction(action, opts);
   }
 
   function renderArtifactReport(art) {
@@ -4126,6 +4331,7 @@
     state.currentArtifact = art;
     renderFlashStudioPanel();
     $("tabArtifactBadge").classList.remove("hidden");
+    $("tabArtifactBadge").textContent = art.recipe_matches ? "配置匹配" : "历史镜像";
     $("artifactEmpty").classList.add("hidden");
     const container = $("artifactContent");
     container.classList.remove("hidden");
@@ -4184,7 +4390,7 @@
 
       <div class="card">
         <div class="card-header">
-          <h3>安全烧录与 OTA 打包指引 — ${escapeHtml(art.flash_guidance?.layout || "")}</h3>
+          <h3>烧录与 OTA 打包指引 — ${escapeHtml(art.flash_guidance?.layout || "")}</h3>
         </div>
         <div class="notice-banner" style="margin-top:6px">${escapeHtml(art.flash_guidance?.warning || "")}</div>
         <pre class="code-block">${escapeHtml(flashCmds)}</pre>
@@ -4228,12 +4434,6 @@
 
     $("btnCancelBuild").classList.toggle("hidden", !running);
     $("btnBuild").classList.toggle("hidden", running);
-    $("btnValidate").disabled = running || !state.evaluation?.valid;
-    $("btnConfigure").disabled = running || !state.evaluation?.valid;
-    $("btnSaveProduct").disabled = running || !state.evaluation?.valid || state.draft.mode !== "product";
-    if ($("btnQuickFlash")) $("btnQuickFlash").disabled = running || !state.evaluation?.valid;
-    if ($("btnWizCompile")) $("btnWizCompile").disabled = running || !state.evaluation?.valid;
-    if ($("btnWizBuildAndFlash")) $("btnWizBuildAndFlash").disabled = running || !state.evaluation?.valid;
     renderFlashStudioPanel();
 
     if (Array.isArray(snapshot.logs)) {
@@ -4245,8 +4445,14 @@
       }
     }
 
-    if (snapshot.artifact) {
-      renderArtifactReport(snapshot.artifact);
+    if (!running && snapshot.job_id > 0) {
+      evaluateAndRender();
+      if (["configure", "build", "build_and_flash"].includes(snapshot.action)) {
+        apiGet("/api/bootstrap").then(boot => {
+          state.bootstrap.products = boot.products;
+          populatePresetSelect();
+        }).catch(err => showToast(err.message));
+      }
     }
   }
 
@@ -4268,7 +4474,7 @@
             if (snapshot.action === "build") {
               showToast("✅ 固件编译完成！可在顶部或「编译产物与安全烧录」页一键保留 NVS 刷写。");
             } else if (snapshot.action === "flash" || snapshot.action === "build_and_flash") {
-              showToast("✅ 固件安全刷写执行完毕！");
+              showToast(snapshot.target?.includes("VerifyOnly") ? "设备只读核验完成" : "设备刷写完成");
             }
           }
         }
@@ -4282,33 +4488,88 @@
     };
   }
 
-  async function startLocalAction(action, flashOptions = null) {
-    // Auto-open console drawer when user triggers a local job so feedback is immediate
-    if (!state.layout.consoleVisible) {
-      toggleConsole(true);
+  async function confirmAction(action, draft, flash) {
+    const saves = draft.mode === "product" && ["save", "build", "configure", "build_and_flash"].includes(action);
+    if (!saves && !flash) return true;
+
+    const dialog = $("confirmAction");
+    const actionNames = { save: "保存", build: "编译", configure: "配置", build_and_flash: "编译" };
+    const label = [saves && action !== "save" && "保存", actionNames[action], flash && flashLabels[flash.flash_mode]]
+      .filter(Boolean).join(" · ");
+    $("confirmTitle").textContent = label;
+    const summary = [draft.board + (draft.mode === "board" ? "" : " / " + draft.product)];
+    const changes = $("confirmChanges");
+    changes.replaceChildren();
+    dialog.returnValue = "";
+    if (saves) {
+      const preview = await apiPost("/api/products/preview", draft);
+      summary.push(preview.product_dir + " / " + (preview.changes.length ? preview.changes.length + " 个文件将变更" : "无文件变更"));
+      for (const item of preview.changes) {
+        const row = document.createElement("details");
+        const tag = { create: "新建", update: "修改", delete: "删除" }[item.operation];
+        row.innerHTML = `<summary>${tag} · ${escapeHtml(item.file)}</summary><pre>${escapeHtml(item.diff)}</pre>`;
+        row.open = item.file.endsWith("/product.json");
+        changes.appendChild(row);
+      }
     }
+    if (flash) {
+      const mode = flash.flash_mode;
+      summary.push(flashLabels[mode] + " → " + flash.port +
+        (state.serialPorts.some(p => p.port === flash.port) ? "" : "（当前未检测到）"));
+      if (action === "flash") {
+        const art = state.currentArtifact;
+        if (flash.history_sha256) summary.push("历史镜像与当前配置未确认匹配，本次不会重新编译。");
+        summary.push(art.bin_path + " · " + new Date(art.image_modified * 1000).toLocaleString());
+        summary.push("SHA-256 " + art.sha256);
+      } else {
+        summary.push("将使用本次编译的镜像");
+      }
+      if (mode === "EraseAll") summary.push("整片擦除将清空 Wi-Fi 和云端绑定。擦除前会先备份 NVS。");
+      if (mode === "VerifyOnly") summary.push("只读核验，不写入设备。");
+    }
+    $("confirmSummary").textContent = summary.join("\n");
+    $("confirmAccept").classList.toggle("destructive", flash?.flash_mode === "EraseAll");
+    $("confirmAccept").textContent = "确认" + label;
+    dialog.showModal();
+    return new Promise(resolve => {
+      dialog.addEventListener("close", () => resolve(dialog.returnValue === "accept"), { once: true });
+    });
+  }
+
+  async function startLocalAction(action, flashOptions = null) {
+    if (state.jobRunning || state.reviewing || state.evaluating || !state.evaluation?.valid) return;
+    state.reviewing = true;
+    syncActions();
+    const draft = structuredClone(state.draft);
     try {
+      if (!await confirmAction(action, draft, flashOptions)) return;
+      if (state.evaluating || !state.evaluation?.valid || JSON.stringify(draft) !== JSON.stringify(state.draft)) {
+        showToast("配置已变化，请核对后重新提交。");
+        return;
+      }
+      if (action === "save") {
+        const res = await apiPost("/api/products/save", draft);
+        state.bootstrap.products = res.products;
+        if (JSON.stringify(draft) === JSON.stringify(state.draft)) {
+          state.activePresetKey = "product:" + res.product;
+          populatePresetSelect();
+        }
+        showToast("已保存至 " + res.manifest_path);
+        return;
+      }
+      if (flashOptions?.flash_mode === "EraseAll") flashOptions.erase_confirmed = true;
+      if (!state.layout.consoleVisible) toggleConsole(true);
       $("consoleOutput").innerHTML = "";
       state.lastLogSeq = 0;
-      const reqBody = {
-        action,
-        draft: state.draft,
-      };
-      if (flashOptions) {
-        reqBody.flash_options = flashOptions;
-      }
-      const status = await apiPost("/api/build/start", reqBody);
+      const status = await apiPost("/api/build/start", { action, draft, flash_options: flashOptions });
       updateBuildStatusUI(status);
-      attachBuildStream(state.lastLogSeq);
-      if (state.draft.mode === "product") {
-        const boot = await apiGet("/api/bootstrap");
-        state.bootstrap.products = boot.products;
-        state.activePresetKey = `product:${state.draft.product}`;
-        populatePresetSelect();
-      }
+      if (status.state === "running") attachBuildStream(state.lastLogSeq);
     } catch (err) {
       showToast(err.message);
-      appendConsoleLine("system", `❌ ${err.message}`);
+      appendConsoleLine("system", "❌ " + err.message);
+    } finally {
+      state.reviewing = false;
+      syncActions();
     }
   }
 
@@ -4338,6 +4599,7 @@
 
     $("btnToggleSummary").addEventListener("click", () => toggleSummary());
     $("btnHideSummaryInline").addEventListener("click", () => toggleSummary(false));
+    enableKeyboardButton($("compactSummaryPill"));
     $("compactSummaryPill").addEventListener("click", () => toggleSummary(true));
 
     $("btnToggleConsole").addEventListener("click", () => toggleConsole());
@@ -4361,19 +4623,23 @@
       }
     });
 
-    // Sidebar Accordions
-    document.querySelectorAll(".panel-section .acc-trigger").forEach((hdr) => {
-      hdr.addEventListener("click", () => {
-        const sec = hdr.closest(".panel-section");
-        sec.classList.toggle("collapsed");
-      });
-    });
-    $("btnCollapseAllSections").addEventListener("click", () => {
-      document.querySelectorAll("#configSidebar .panel-section").forEach((s) => s.classList.add("collapsed"));
-    });
-    $("btnExpandAllSections").addEventListener("click", () => {
-      document.querySelectorAll("#configSidebar .panel-section").forEach((s) => s.classList.remove("collapsed"));
-    });
+    const sections = document.querySelectorAll("#configSidebar .panel-section");
+    const expandSection = (section, expanded) => {
+      section.classList.toggle("collapsed", !expanded);
+      section.querySelector(".acc-trigger").setAttribute("aria-expanded", String(expanded));
+    };
+    for (const section of sections) {
+      const header = section.querySelector(".acc-trigger");
+      enableKeyboardButton(header);
+      expandSection(section, !section.classList.contains("collapsed"));
+      header.addEventListener("click", () => expandSection(section, section.classList.contains("collapsed")));
+    }
+    $("btnCollapseAllSections").addEventListener("click", () => sections.forEach(s => expandSection(s, false)));
+    $("btnExpandAllSections").addEventListener("click", () => sections.forEach(s => expandSection(s, true)));
+
+    $("wizValidDot").addEventListener("click", locateIssue);
+    $("retryEvaluation").addEventListener("click", evaluateAndRender);
+    $("wiringPreview").addEventListener("toggle", syncBoard3DHost);
 
     // Wizard Stepper Navigation
     document.querySelectorAll(".wiz-step").forEach((btn) => {
@@ -4381,23 +4647,26 @@
     });
     $("btnWizPrev").addEventListener("click", () => setWizardStep(state.wizStep - 1));
     $("btnWizNext").addEventListener("click", () => setWizardStep(state.wizStep + 1));
-    $("btnWizToExpert").addEventListener("click", () => setExperienceMode("expert"));
+    $("btnWizToExpert").addEventListener("click", () => {
+      setExperienceMode("expert");
+      switchView(state.wizStep === 5 ? "files" : "dag");
+    });
     $("btnWizCompile").addEventListener("click", () => startLocalAction("build"));
-    if ($("btnWizBuildAndFlash")) {
-      $("btnWizBuildAndFlash").addEventListener("click", () =>
-        triggerFlashJob("build_and_flash", "PreserveNvs")
-      );
-    }
-
-    const onWizMetaChange = () => {
+    $("btnWizBuildAndFlash").addEventListener("click", () => triggerFlashJob("build_and_flash"));
+    $("wizFlashMode").addEventListener("change", e => {
+      state.flashConfig.flashMode = e.target.value;
+      renderFlashStudioPanel();
+    });
+    $("wizInputProductId").addEventListener("input", e => {
       markCustomPresetIfChanged();
-      state.draft.product = $("wizInputProductId").value.trim();
-      state.draft.device_name = $("wizInputDeviceName").value;
-      state.draft.product_key = state.draft.product.replace(/_/g, "-");
+      state.draft.product = e.target.value.trim();
       evaluateAndRender();
-    };
-    $("wizInputProductId").addEventListener("input", onWizMetaChange);
-    $("wizInputDeviceName").addEventListener("input", onWizMetaChange);
+    });
+    $("wizInputDeviceName").addEventListener("input", e => {
+      markCustomPresetIfChanged();
+      state.draft.device_name = e.target.value;
+      evaluateAndRender();
+    });
     $("wizSelectProfile").addEventListener("change", (e) => applyProfileSmart(e.target.value));
 
     // Preset Selector
@@ -4446,8 +4715,11 @@
     $("btnJumpToPeripherals")?.addEventListener("click", () => switchView("periph"));
 
     $("chkShowTrimmedNodes").addEventListener("change", () => {
-      state.dagView.mode = "fit";
       if (state.evaluation) renderDag(state.evaluation);
+    });
+    $("btnZoomRead").addEventListener("click", () => {
+      state.dagView.mode = "read";
+      applyDagSizing();
     });
     $("btnZoomFit").addEventListener("click", () => {
       state.dagView.mode = "fit";
@@ -4502,36 +4774,22 @@
     }
 
     // Build / Save / Console actions
-    $("btnSaveProduct").addEventListener("click", async () => {
-      try {
-        const res = await apiPost("/api/products/save", state.draft);
-        state.bootstrap.products = res.products;
-        state.activePresetKey = `product:${res.product}`;
-        populatePresetSelect();
-        showToast(`✅ 已保存产品清单至 ${res.manifest_path}`);
-      } catch (err) {
-        showToast(`保存失败: ${err.message}`);
-      }
-    });
-
+    $("btnSaveProduct").addEventListener("click", () => startLocalAction("save"));
     $("btnValidate").addEventListener("click", () => startLocalAction("validate"));
     $("btnConfigure").addEventListener("click", () => startLocalAction("configure"));
     $("btnBuild").addEventListener("click", () => startLocalAction("build"));
-    if ($("topPortSelect")) {
-      $("topPortSelect").addEventListener("change", (e) => {
-        state.flashConfig.port = e.target.value;
-        renderFlashStudioPanel();
-      });
-    }
-    if ($("btnRefreshPorts")) {
-      $("btnRefreshPorts").addEventListener("click", () => refreshSerialPorts(false));
-    }
-    if ($("btnQuickFlash")) {
-      $("btnQuickFlash").addEventListener("click", () => {
-        const hasCompiledBin = Boolean(state.currentArtifact?.bin_exists);
-        triggerFlashJob(hasCompiledBin ? "flash" : "build_and_flash", "PreserveNvs");
-      });
-    }
+    document.addEventListener("input", e => {
+      if (!e.target.matches("[data-port]")) return;
+      state.portEdited = true;
+      state.flashConfig.port = e.target.value.trim();
+      syncActions();
+    });
+    $("btnRefreshPorts").addEventListener("click", () => refreshSerialPorts(false));
+    $("btnQuickFlash").addEventListener("click", () => {
+      const art = state.currentArtifact;
+      const canReuse = art?.bin_exists && (art.recipe_matches || state.flashConfig.flashMode === "VerifyOnly");
+      triggerFlashJob(canReuse ? "flash" : "build_and_flash");
+    });
     $("btnCancelBuild").addEventListener("click", async () => {
       try {
         const status = await apiPost("/api/build/cancel", {});
@@ -4562,6 +4820,7 @@
 
   async function init() {
     bindEvents();
+    syncActions();
     applyLayoutState();
     setWizardStep(1);
     try {

@@ -2439,7 +2439,7 @@ def evaluate_recipe(draft: dict[str, Any], repo_root: Path = REPO_ROOT) -> dict[
         )
 
     # Product metadata & Capabilities
-    product_id = str(draft.get("product") or "custom_aiot_node").strip()
+    product_id = str(draft.get("product", "custom_aiot_node") or "").strip()
     recommended_profile = infer_profile_for_features(ordered_features)
     raw_profile = str(draft.get("profile") or "").strip()
     profile = raw_profile or recommended_profile

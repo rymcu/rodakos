@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 from pathlib import Path
 import sys
@@ -29,12 +30,11 @@ def _ensure_safe_product_dir(base_dir: Path, product_id: str) -> Path:
     return target_dir
 
 
-def save_declarative_product(
+def _plan_product(
     draft: dict[str, Any],
     *,
     repo_root: Path = REPO_ROOT,
-) -> dict[str, Any]:
-    """Validate and persist a declarative product under products/<product_id>/."""
+) -> tuple[dict[str, Any], dict[Path, str | None]]:
     forced_draft = {**draft, "mode": "product"}
     evaluation = model.evaluate_recipe(forced_draft, repo_root=repo_root)
     if not evaluation["valid"]:
@@ -43,11 +43,10 @@ def save_declarative_product(
 
     product_id = evaluation["product"]
     products_root = repo_root / "products"
-    products_root.mkdir(parents=True, exist_ok=True)
     product_dir = _ensure_safe_product_dir(products_root, product_id)
     is_new = not (product_dir / "product.json").is_file()
 
-    product_dir.mkdir(parents=True, exist_ok=True)
+    files: dict[Path, str | None] = {}
     defaults_path = product_dir / "sdkconfig.defaults.user"
     manifest_path = product_dir / "product.json"
 
@@ -83,20 +82,19 @@ def save_declarative_product(
     if evaluation["peripherals"]["has_amend"]:
         should_write_amend = is_new or periph_dirty or not (amend_dir_path / "board_amend.yaml").is_file()
         if should_write_amend:
-            amend_dir_path.mkdir(parents=True, exist_ok=True)
             for fname in ("board_amend.yaml", "peripherals_amend.yaml", "devices_amend.yaml", "setup_panel.c"):
                 fpath = amend_dir_path / fname
                 if fname in amend_files:
-                    fpath.write_text(amend_files[fname], encoding="utf-8")
+                    files[fpath] = amend_files[fname]
                     written_amend_files.append(fpath.relative_to(repo_root).as_posix())
                 elif fpath.is_file() and periph_dirty:
-                    fpath.unlink()
+                    files[fpath] = None
         manifest_obj["amend_dir"] = f"products/{product_id}/amend"
     elif periph_dirty and "amend_dir" in manifest_obj:
         del manifest_obj["amend_dir"]
 
     defaults_text = evaluation["preview"]["sdkconfig_defaults_user"]
-    defaults_path.write_text(defaults_text, encoding="utf-8")
+    files[defaults_path] = defaults_text
 
     # Create starter sources only if missing so user business code is never overwritten.
     created_files: list[str] = []
@@ -108,20 +106,13 @@ def save_declarative_product(
         if not src_target.is_relative_to(product_dir.resolve()):
             raise ValueError(f"Refusing source path outside product directory: {src_rel}")
         if not src_target.exists():
-            src_target.parent.mkdir(parents=True, exist_ok=True)
-            src_target.write_text(evaluation["preview"]["app_main_cc"], encoding="utf-8")
+            files[src_target] = evaluation["preview"]["app_main_cc"]
             created_files.append(src_target.relative_to(repo_root).as_posix())
 
     manifest_text = json.dumps(manifest_obj, ensure_ascii=False, indent=2) + "\n"
-    manifest_path.write_text(manifest_text, encoding="utf-8")
-
-    # Run authoritative compose manifest validator to guarantee CMake compatibility.
-    validated_spec = generate_product_compose.load_and_validate_product(
-        manifest_path, repo_root=repo_root
-    )
+    files[manifest_path] = manifest_text
 
     return {
-        "saved": True,
         "is_new": is_new,
         "product": product_id,
         "product_dir": product_dir.relative_to(repo_root).as_posix(),
@@ -129,24 +120,56 @@ def save_declarative_product(
         "defaults_path": defaults_path.relative_to(repo_root).as_posix(),
         "created_source_files": created_files,
         "written_amend_files": written_amend_files,
-        "spec": validated_spec,
-    }
+    }, files
+
+
+def preview_product_changes(draft: dict[str, Any], *, repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+    plan, files = _plan_product(draft, repo_root=repo_root)
+    changes = []
+    for path, content in files.items():
+        before = path.read_text(encoding="utf-8") if path.is_file() else None
+        if before == content:
+            continue
+        diff = difflib.unified_diff(
+            (before or "").splitlines(), (content or "").splitlines(), lineterm="", n=2
+        )
+        changes.append({
+            "file": path.relative_to(repo_root).as_posix(),
+            "operation": "delete" if content is None else "create" if before is None else "update",
+            "diff": "\n".join(diff),
+        })
+    return {**plan, "changes": changes}
+
+
+def save_declarative_product(draft: dict[str, Any], *, repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+    plan, files = _plan_product(draft, repo_root=repo_root)
+    for path, content in files.items():
+        if content is None:
+            path.unlink()
+        elif not path.is_file() or path.read_text(encoding="utf-8") != content:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+    spec = generate_product_compose.load_and_validate_product(
+        repo_root / plan["manifest_path"], repo_root=repo_root
+    )
+    return {**plan, "saved": True, "spec": spec}
 
 
 def stage_ephemeral_recipe(
     draft: dict[str, Any],
     *,
     repo_root: Path = REPO_ROOT,
+    validate_product: bool = False,
 ) -> dict[str, Any]:
     """Write a temporary isolated product recipe under build/_studio_recipes/<product_id>/."""
-    forced_draft = {**draft, "mode": "ephemeral"}
+    forced_draft = {**draft, "mode": "product" if validate_product else "ephemeral"}
     evaluation = model.evaluate_recipe(forced_draft, repo_root=repo_root)
     if not evaluation["valid"]:
         messages = "; ".join(f"[{e['stage']}] {e['message']}" for e in evaluation["errors"])
         raise ValueError(f"Configuration has blocking errors: {messages}")
 
     product_id = evaluation["product"]
-    recipes_root = repo_root / "build" / "_studio_recipes"
+    recipes_root = repo_root / "build" / ("_studio_validation" if validate_product else "_studio_recipes")
     recipes_root.mkdir(parents=True, exist_ok=True)
     recipe_dir = _ensure_safe_product_dir(recipes_root, product_id)
     recipe_dir.mkdir(parents=True, exist_ok=True)
@@ -154,12 +177,12 @@ def stage_ephemeral_recipe(
     defaults_path = recipe_dir / "sdkconfig.defaults.user"
     defaults_path.write_text(evaluation["preview"]["sdkconfig_defaults_user"], encoding="utf-8")
 
-    app_main_path = recipe_dir / "main" / "app_main.cc"
-    app_main_path.parent.mkdir(parents=True, exist_ok=True)
-    app_main_path.write_text(evaluation["preview"]["app_main_cc"], encoding="utf-8")
-
     manifest_obj = dict(evaluation["preview"]["manifest_object"])
-    manifest_obj["sources"] = ["main/app_main.cc"]
+    if not validate_product:
+        app_main_path = recipe_dir / "main" / "app_main.cc"
+        app_main_path.parent.mkdir(parents=True, exist_ok=True)
+        app_main_path.write_text(evaluation["preview"]["app_main_cc"], encoding="utf-8")
+        manifest_obj["sources"] = ["main/app_main.cc"]
     manifest_obj["sdkconfig_defaults_user"] = defaults_path.as_posix()
 
     amend_files: dict[str, str] = evaluation["preview"].get("amend_files") or {}
