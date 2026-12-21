@@ -20,6 +20,25 @@ esp_codec_dev_handle_t CodecFromHandle(void* adc_handle) {
     return handle != nullptr ? handle->codec_dev : nullptr;
 }
 
+bool UsesFourSlotTdmAdc() {
+    void* raw_cfg = nullptr;
+    if (esp_board_manager_get_device_config(kAudioAdcDeviceName, &raw_cfg) == ESP_OK && raw_cfg != nullptr) {
+        const auto* adc_cfg = static_cast<const dev_audio_codec_config_t*>(raw_cfg);
+        return adc_cfg->adc_max_channel == 4;
+    }
+    return false;
+}
+
+uint16_t SelectedChannelCount(uint16_t channels, uint16_t channel_mask) {
+    if (channel_mask == 0) {
+        return channels;
+    }
+    uint16_t count = 0;
+    for (uint16_t mask = channel_mask; mask != 0; mask >>= 1) {
+        count += static_cast<uint16_t>(mask & 1U);
+    }
+    return count;
+}
 int OpenCodecSuppressingBenignI2sDisable(esp_codec_dev_handle_t codec,
                                          esp_codec_dev_sample_info_t* sample_info) {
     const esp_log_level_t previous_level = esp_log_level_get(kI2sCommonTag);
@@ -285,7 +304,7 @@ bool AudioCodecInput::SetGainLocked(int gain, InputGainProfile gain_profile) {
             ESP_LOGW(TAG, "Failed to set microphone channel gain to %d: %d", gain, mic_ret);
             return false;
         }
-        const int reference_gain = gain_profile == InputGainProfile::kAecReference0Db ? 0 : 10;
+        const int reference_gain = static_cast<int>(gain_profile);
         const int reference_ret = esp_codec_dev_set_in_channel_gain(
             codec, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2), static_cast<float>(reference_gain));
         if (reference_ret != ESP_CODEC_DEV_OK) {

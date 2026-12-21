@@ -32,6 +32,8 @@ CommandRegistryStats RegistryStats();
 bool RegistryMatchesModel();
 bool RegistryPresent();
 void SetDetection(bool detected);
+void SetWakeCompetition(float target, float alternative, int alternative_id);
+int RegisteredCommandCount();
 bool LastDetectionRan();
 size_t ModelCreateCount();
 size_t ModelDestroyCount();

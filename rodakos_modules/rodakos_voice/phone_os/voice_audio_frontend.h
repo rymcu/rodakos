@@ -39,7 +39,8 @@ class AudioCodecInput;
 
 class VoiceAudioFrontend final : public VoiceWakeRuntime, public VoiceRecorderService {
 public:
-    explicit VoiceAudioFrontend(AudioCodecInput& input);
+    using VolumeReader = int (*)();
+    explicit VoiceAudioFrontend(AudioCodecInput& input, VolumeReader read_volume = nullptr);
     ~VoiceAudioFrontend() override;
 
     bool Init() override;
@@ -136,6 +137,8 @@ private:
     void SetErrorLocked(const char* error);
 
     AudioCodecInput& input_;
+    const VolumeReader read_volume_;
+    int reference_headroom_level_ = VoiceMicSelector::kReferenceHeadroomLevel;
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     VoiceAecDiagnosticCapture aec_diagnostic_capture_;
 #endif

@@ -13,7 +13,6 @@ constexpr int64_t kReferenceActivePower = 1024;
 // follows can pass as near-end speech. Keep the microphone until the echo tail has gone.
 constexpr size_t kPlaybackHoldSamples = 16000;
 // Switch before the ES7210 saturates. A single transient sample is insufficient.
-constexpr int kReferenceHeadroomLevel = 24576;
 constexpr size_t kHeadroomSamples = 4;
 
 int64_t AcPower(int64_t sum, int64_t squares, int64_t count) {
@@ -35,7 +34,7 @@ void VoiceMicSelector::ResetSession() {
     needs_adc_headroom_ = false;
 }
 
-void VoiceMicSelector::Update(const int16_t* tdm, size_t frames) {
+void VoiceMicSelector::Update(const int16_t* tdm, size_t frames, int headroom_level) {
     if (tdm == nullptr || frames == 0) return;
     int64_t sum1 = 0, sum2 = 0, sum_ref = 0;
     int64_t sq1 = 0, sq2 = 0, sq_ref = 0;
@@ -44,7 +43,7 @@ void VoiceMicSelector::Update(const int16_t* tdm, size_t frames) {
         const int64_t a = tdm[i * kChannels];
         const int64_t r = tdm[i * kChannels + 1];
         const int64_t b = tdm[i * kChannels + 2];
-        if (r >= kReferenceHeadroomLevel || r <= -kReferenceHeadroomLevel) ++high_reference_samples;
+        if (r >= headroom_level || r <= -headroom_level) ++high_reference_samples;
         sum1 += a;
         sum_ref += r;
         sum2 += b;

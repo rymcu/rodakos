@@ -1,13 +1,109 @@
 #include "test_framework.h"
 
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <map>
+#include <string>
 #include <vector>
 
+#include "driver/i2c_master.h"
 #include "esp_codec_dev.h"
+#include "esp_codec_dev_defaults.h"
+#include "esp_log.h"
+#include "esp_timer.h"
 #include "es7210_adc.h"
 #include "es7210_reg.h"
+
+struct FakeI2cMasterDevice {
+    uint16_t device_address = 0;
+    esp_err_t read_result = ESP_OK;
+    esp_err_t write_result = ESP_OK;
+    int64_t op_elapsed_us = 0;
+    std::map<uint8_t, uint8_t> regs;
+};
+
+namespace {
+
+int64_t g_fake_timer_us = 1000;
+FakeI2cMasterDevice* g_active_i2c_device = nullptr;
+std::vector<std::string> g_error_logs;
+
+}  // namespace
+
+extern "C" {
+
+void rodak_test_esp_log_e(const char* tag, const char* fmt, ...) {
+    char buf[512];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    g_error_logs.emplace_back(std::string(tag ? tag : "") + ": " + buf);
+}
+
+int64_t esp_timer_get_time(void) {
+    return g_fake_timer_us;
+}
+
+esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t bus_handle,
+                                    const i2c_device_config_t* dev_cfg,
+                                    i2c_master_dev_handle_t* ret_handle) {
+    if (bus_handle == nullptr || dev_cfg == nullptr || ret_handle == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    auto* dev = static_cast<FakeI2cMasterDevice*>(bus_handle);
+    dev->device_address = dev_cfg->device_address;
+    g_active_i2c_device = dev;
+    *ret_handle = dev;
+    return ESP_OK;
+}
+
+esp_err_t i2c_master_bus_rm_device(i2c_master_dev_handle_t handle) {
+    if (g_active_i2c_device == handle) {
+        g_active_i2c_device = nullptr;
+    }
+    return ESP_OK;
+}
+
+esp_err_t i2c_master_transmit(i2c_master_dev_handle_t i2c_dev,
+                              const uint8_t* write_buffer,
+                              size_t write_size,
+                              int) {
+    if (i2c_dev == nullptr || write_buffer == nullptr || write_size < 1) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    g_fake_timer_us += i2c_dev->op_elapsed_us;
+    if (i2c_dev->write_result != ESP_OK) {
+        return i2c_dev->write_result;
+    }
+    if (write_size >= 2) {
+        i2c_dev->regs[write_buffer[0]] = write_buffer[1];
+    }
+    return ESP_OK;
+}
+
+esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t i2c_dev,
+                                      const uint8_t* write_buffer,
+                                      size_t write_size,
+                                      uint8_t* read_buffer,
+                                      size_t read_size,
+                                      int) {
+    if (i2c_dev == nullptr || write_buffer == nullptr || write_size < 1 ||
+        read_buffer == nullptr || read_size < 1) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    g_fake_timer_us += i2c_dev->op_elapsed_us;
+    if (i2c_dev->read_result != ESP_OK) {
+        return i2c_dev->read_result;
+    }
+    auto it = i2c_dev->regs.find(write_buffer[0]);
+    read_buffer[0] = it != i2c_dev->regs.end() ? it->second : 0;
+    return ESP_OK;
+}
+
+}  // extern "C"
 
 namespace {
 
@@ -479,5 +575,61 @@ RODAK_TEST("ES7210 masked register updates abort on I2C read failure instead of 
                    ESP_CODEC_DEV_OK);
     RODAK_CHECK_NE(ctrl.regs[ES7210_MIC3_GAIN_REG45] & 0x10, 0);
     RODAK_CHECK_EQ(ctrl.regs[ES7210_MIC3_GAIN_REG45] & 0x0F, 3);
+
+    const struct {
+        float db;
+        uint8_t expected_step;
+    } kMic3Steps[] = {
+        {9.0F, 3},
+        {6.0F, 2},
+        {3.0F, 1},
+        {0.0F, 0},
+    };
+    for (const auto& step : kMic3Steps) {
+        RODAK_CHECK_EQ(es7210->set_mic_channel_gain(
+                           es7210, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2), step.db),
+                       ESP_CODEC_DEV_OK);
+        RODAK_CHECK_NE(ctrl.regs[ES7210_MIC3_GAIN_REG45] & 0x10, 0);
+        RODAK_CHECK_EQ(ctrl.regs[ES7210_MIC3_GAIN_REG45] & 0x0F, step.expected_step);
+    }
     audio_codec_delete_codec_if(es7210);
+}
+
+RODAK_TEST("Codec I2C control failure logs target register, esp_err_t code, and elapsed microseconds") {
+    FakeI2cMasterDevice bus_dev{};
+    audio_codec_i2c_cfg_t i2c_cfg{};
+    i2c_cfg.port = 0;
+    i2c_cfg.addr = 0x30;
+    i2c_cfg.bus_handle = &bus_dev;
+
+    const audio_codec_ctrl_if_t* ctrl = audio_codec_new_i2c_ctrl(&i2c_cfg);
+    RODAK_CHECK(ctrl != nullptr);
+    RODAK_CHECK_EQ(bus_dev.device_address, uint16_t{0x18});
+
+    g_error_logs.clear();
+    g_fake_timer_us = 10000;
+    bus_dev.op_elapsed_us = 100250;
+    bus_dev.write_result = ESP_ERR_TIMEOUT;
+    uint8_t vol_reg_val = 0xBF;
+    RODAK_CHECK_EQ(ctrl->write_reg(ctrl, 0x32, 1, &vol_reg_val, 1), ESP_CODEC_DEV_WRITE_FAIL);
+    RODAK_CHECK_EQ(g_error_logs.size(), size_t{1});
+    RODAK_CHECK(g_error_logs[0].find("Fail to write to dev 30") != std::string::npos);
+    RODAK_CHECK(g_error_logs[0].find("reg=0x32") != std::string::npos);
+    RODAK_CHECK(g_error_logs[0].find("err=ESP_ERR_TIMEOUT (0x107)") != std::string::npos);
+    RODAK_CHECK(g_error_logs[0].find("elapsed_us=100250") != std::string::npos);
+
+    g_error_logs.clear();
+    bus_dev.write_result = ESP_OK;
+    bus_dev.read_result = ESP_FAIL;
+    bus_dev.op_elapsed_us = 415;
+    uint8_t read_val = 0;
+    RODAK_CHECK_EQ(ctrl->read_reg(ctrl, ES7210_MIC3_GAIN_REG45, 1, &read_val, 1),
+                   ESP_CODEC_DEV_READ_FAIL);
+    RODAK_CHECK_EQ(g_error_logs.size(), size_t{1});
+    RODAK_CHECK(g_error_logs[0].find("Fail to read from dev 30") != std::string::npos);
+    RODAK_CHECK(g_error_logs[0].find("reg=0x45") != std::string::npos);
+    RODAK_CHECK(g_error_logs[0].find("err=ESP_FAIL") != std::string::npos);
+    RODAK_CHECK(g_error_logs[0].find("elapsed_us=415") != std::string::npos);
+
+    RODAK_CHECK_EQ(audio_codec_delete_ctrl_if(ctrl), 0);
 }

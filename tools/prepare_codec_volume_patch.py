@@ -222,6 +222,50 @@ def patch_es7210(source: bytes) -> bytes:
     return source
 
 
+def patch_i2c_ctrl(source: bytes) -> bytes:
+    source = replace_checked(
+        source,
+        b'#include "esp_log.h"\n',
+        b'#include "esp_err.h"\n#include "esp_log.h"\n#include "esp_timer.h"\n',
+    )
+    source = replace_checked(
+        source,
+        b"    int ret = i2c_master_transmit_receive(i2c_ctrl->dev_handle, addr_data, addr_len, data, data_len, DEFAULT_I2C_TRANS_TIMEOUT);\n"
+        b"    if (ret != ESP_OK) {\n"
+        b'        ESP_LOGE(TAG, "Fail to read from dev %x", i2c_ctrl->addr);\n'
+        b"    }",
+        b"    int64_t start_us = esp_timer_get_time();\n"
+        b"    esp_err_t ret = i2c_master_transmit_receive(i2c_ctrl->dev_handle, addr_data, addr_len, data, data_len, DEFAULT_I2C_TRANS_TIMEOUT);\n"
+        b"    if (ret != ESP_OK) {\n"
+        b'        ESP_LOGE(TAG, "Fail to read from dev %x: reg=0x%x len=%d err=%s (0x%x) elapsed_us=%lld",\n'
+        b"                 i2c_ctrl->addr, addr, data_len, esp_err_to_name(ret), (unsigned)ret,\n"
+        b"                 (long long)(esp_timer_get_time() - start_us));\n"
+        b"    }",
+    )
+    source = replace_checked(
+        source,
+        b"    esp_err_t ret = ESP_CODEC_DEV_NOT_SUPPORT;\n"
+        b"    int len = addr_len + data_len;\n",
+        b"    int64_t start_us = esp_timer_get_time();\n"
+        b"    esp_err_t ret = ESP_ERR_NOT_SUPPORTED;\n"
+        b"    int len = addr_len + data_len;\n",
+    )
+    source = replace_checked(
+        source,
+        b"    if (ret != 0) {\n"
+        b'        ESP_LOGE(TAG, "Fail to write to dev %x", i2c_ctrl->addr);\n'
+        b"    }\n"
+        b"    return ret ? ESP_CODEC_DEV_WRITE_FAIL : ESP_CODEC_DEV_OK;",
+        b"    if (ret != ESP_OK) {\n"
+        b'        ESP_LOGE(TAG, "Fail to write to dev %x: reg=0x%x len=%d err=%s (0x%x) elapsed_us=%lld",\n'
+        b"                 i2c_ctrl->addr, addr, data_len, esp_err_to_name(ret), (unsigned)ret,\n"
+        b"                 (long long)(esp_timer_get_time() - start_us));\n"
+        b"    }\n"
+        b"    return ret ? ESP_CODEC_DEV_WRITE_FAIL : ESP_CODEC_DEV_OK;",
+    )
+    return source
+
+
 def write_generated(output: Path, content: bytes) -> bool:
     if output.exists() and output.read_bytes() == content:
         return False
@@ -274,6 +318,8 @@ def prepare(component_dir: Path, lock_file: Path, project_manifest: Path, output
                               provenance["i2s_source_sha256_lf"])
     es7210_source = require_hash(component_dir / "device" / "es7210" / "es7210.c",
                                  provenance["es7210_source_sha256_lf"])
+    i2c_ctrl_source = require_hash(component_dir / "platform" / "audio_codec_ctrl_i2c.c",
+                                   provenance["i2c_ctrl_source_sha256_lf"])
     patched = replace_function(source,
         b"int esp_codec_dev_set_out_vol(esp_codec_dev_handle_t handle, int volume)\n",
         b"int esp_codec_dev_set_vol_handler(", "set_out_vol.c")
@@ -291,10 +337,12 @@ def prepare(component_dir: Path, lock_file: Path, project_manifest: Path, output
         b"    dev->output_opened = dev->input_opened = false;\n")
     patched_i2s = patch_i2s(i2s_source)
     patched_es7210 = patch_es7210(es7210_source)
+    patched_i2c_ctrl = patch_i2c_ctrl(i2c_ctrl_source)
     # Validate all complete upstream sources before writing any build copy.
     changed = write_generated(output, patched)
     changed = write_generated(output.parent / "platform" / "audio_codec_data_i2s.c", patched_i2s) or changed
-    return write_generated(output.parent / "device" / "es7210" / "es7210.c", patched_es7210) or changed
+    changed = write_generated(output.parent / "device" / "es7210" / "es7210.c", patched_es7210) or changed
+    return write_generated(output.parent / "platform" / "audio_codec_ctrl_i2c.c", patched_i2c_ctrl) or changed
 
 
 def main() -> int:

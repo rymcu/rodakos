@@ -10,5 +10,6 @@
   "source_sha256_lf": "b7a17e2ad412f4c08e0e9324aea0f217a49305510fd80e7ef3420fb31d7fd2ce",
   "i2s_source_sha256_lf": "1acaaff042418f4c7e2becbf42306f0daec99916c7fd9e259b41ec259e60cf79",
   "es7210_source_sha256_lf": "8c741993683579ffbffd05a227533f4a54d086921de8ed99ff6c12f6574d5921",
+  "i2c_ctrl_source_sha256_lf": "aa399a105b52b3f077c6a08a7dc4448d04c7dd8581ebc91c63f22aab9b0b3620",
   "license": "Apache-2.0"
 }

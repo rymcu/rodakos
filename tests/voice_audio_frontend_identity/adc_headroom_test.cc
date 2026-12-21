@@ -2,6 +2,7 @@
 #include "host_runtime.h"
 #include "afe_fetch_control.h"
 #include "observation_control.h"
+#include "wake_frontend_runtime.h"
 #include "phone_os/voice_audio_frontend.h"
 
 #include <atomic>
@@ -147,6 +148,77 @@ template<class T> bool WaitUntil(T predicate) {
     }
     return true;
 }
+}
+
+RODAK_TEST("Conversation and wake AEC track volume and protect the same acoustic peaks at every gain") {
+    static int volume = 0;
+    for (auto mode : {Frontend::Mode::kConversation, Frontend::Mode::kWakeOnly}) {
+        host::Reset();
+        rodakos_test::wake_frontend::Reset();
+        rodakos::AudioCodecInput input;
+        Frontend frontend(input, [] { return volume; });
+        frontend.mode_ = mode;
+        if (mode == Frontend::Mode::kWakeOnly) {
+            RODAK_CHECK(frontend.wake_frontend_.Start(true, false));
+        }
+        auto check = [&](int mic, Profile reference) {
+            RODAK_CHECK(frontend.EnsureInputForMode(mode));
+            const auto open = host::InputOpens().back();
+            RODAK_CHECK_EQ(open.gain, mic);
+            RODAK_CHECK_EQ(open.profile, reference);
+        };
+        std::vector<int16_t> selected;
+        struct Step { int volume; Profile profile; int16_t threshold; };
+        constexpr Step steps[] = {
+            {0, Profile::kAecReference9Db, 24576}, {68, Profile::kAecReference9Db, 24576},
+            {69, Profile::kAecReference6Db, 17398}, {81, Profile::kAecReference6Db, 17398},
+            {82, Profile::kAecReference3Db, 12317}, {93, Profile::kAecReference3Db, 12317},
+            {94, Profile::kAecReference0Db, 8720}, {100, Profile::kAecReference0Db, 8720},
+        };
+        volume = 100;
+        check(30, Profile::kAecReference0Db);
+        for (const auto& step : steps) {
+            frontend.SelectMainMicrophone(Tdm(320, 500), selected);
+            RODAK_CHECK(frontend.mic_selector_.playback_hold());
+            volume = step.volume;
+            check(30, step.profile);
+            RODAK_CHECK_FALSE(frontend.adc_headroom_active_);
+        }
+        for (const auto& step : steps) {
+            volume = step.volume;
+            check(30, step.profile);
+            auto tdm = Tdm(320, step.threshold - 1);
+            tdm[1] = tdm[5] = tdm[9] = step.threshold;
+            frontend.SelectMainMicrophone(tdm, selected);
+            check(30, step.profile);
+            tdm[13] = -step.threshold;
+            frontend.SelectMainMicrophone(tdm, selected);
+            check(24, Profile::kAecReference0Db);
+            volume = 75;
+            frontend.SelectMainMicrophone(Tdm(320, 500), selected);
+            check(24, Profile::kAecReference0Db);
+            PlaybackStopped(frontend);
+            check(30, Profile::kAecReference6Db);
+        }
+        if (mode == Frontend::Mode::kWakeOnly) {
+            frontend.wake_frontend_.Stop();
+            LoudPlayback(frontend);
+            check(30, Profile::kUniform);
+        }
+    }
+}
+
+RODAK_TEST("Conversation opens at the current volume before the first read") {
+    host::Reset();
+    rodakos::AudioCodecInput input;
+    Frontend frontend(input, [] { return 100; });
+    RODAK_CHECK(frontend.Start({}));
+    const auto opens = host::InputOpens();
+    RODAK_CHECK_FALSE(opens.empty());
+    RODAK_CHECK_EQ(opens.front().gain, 30);
+    RODAK_CHECK_EQ(opens.front().profile, Profile::kAecReference0Db);
+    RODAK_CHECK_EQ(frontend.reference_headroom_level_, 8720);
+    frontend.Deinit();
 }
 
 RODAK_TEST("ADC headroom holds 24 dB through AFE speech after playback and releases after 600 ms silence") {

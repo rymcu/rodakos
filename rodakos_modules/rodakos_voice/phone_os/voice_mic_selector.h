@@ -10,10 +10,11 @@ namespace rodakos {
 class VoiceMicSelector {
 public:
     static constexpr size_t kChannels = 4;
+    static constexpr int kReferenceHeadroomLevel = 24576;
 
     void Reset();
     void ResetSession();
-    void Update(const int16_t* tdm, size_t frames);
+    void Update(const int16_t* tdm, size_t frames, int headroom_level = kReferenceHeadroomLevel);
     int selected_mic() const { return selected_mic_; }
     size_t selected_slot() const { return selected_mic_ == 1 ? 0 : 2; }
     bool playback_hold() const { return hold_samples_ > 0; }

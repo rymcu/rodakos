@@ -234,3 +234,51 @@ RODAK_TEST("Re-arming during an evaluation whose restore fails rebuilds the mode
     RODAK_CHECK(fixture.frontend.wake_model_ready_);
     RODAK_CHECK_EQ(RegisteredCommand(), "ni hao da ke");
 }
+
+RODAK_TEST("Wake evaluation counts physical clips by TDM slot and clears them for the next trial") {
+    rodakos::VoiceWakeEvaluator evaluator;
+    evaluator.Begin({}, false, 16000);
+    evaluator.ObserveTdm({32759, -32760, INT16_MIN, INT16_MAX, 32760, 32760, -32759, INT16_MIN});
+    const auto first = evaluator.End();
+    RODAK_CHECK_EQ(first.input_samples, 2U);
+    RODAK_CHECK_EQ(first.mic1_clips, 1U);
+    RODAK_CHECK_EQ(first.mic2_clips, 1U);
+    RODAK_CHECK_EQ(first.reference_clips, 2U);
+    evaluator.Begin({}, false, 16000);
+    const auto next = evaluator.End();
+    RODAK_CHECK_EQ(next.input_samples + next.mic1_clips + next.mic2_clips + next.reference_clips, 0U);
+}
+
+RODAK_TEST("A stronger competing pronunciation keeps the listener armed and logs split candidates") {
+    Fixture fixture;
+    RODAK_CHECK(fixture.Listen());
+    SetWakeCompetition(.72F, .80F, 2);
+    fixture.Feed(1);
+    SetWakeCompetition(.43F, .43F, 3);
+    fixture.Feed(1);
+    RODAK_CHECK_EQ(fixture.frontend.mode_, VoiceAudioFrontend::Mode::kWakeOnly);
+    RODAK_CHECK_FALSE(fixture.frontend.wake_notification_pending_);
+    RODAK_CHECK_FALSE(fixture.woke);
+    SetWakeCompetition(.26F, .17F, 2);
+    fixture.Feed(1);
+    RODAK_CHECK_EQ(fixture.frontend.mode_, VoiceAudioFrontend::Mode::kIdle);
+}
+
+RODAK_TEST("Continuous 39 s periodic stream sweeps 12 utterances without manual per-trial clean") {
+    Fixture fixture;
+    RODAK_CHECK(fixture.Listen());
+    RODAK_CHECK(fixture.Load(kChunk, 2400));
+    RODAK_CHECK_FALSE(fixture.frontend.StartWakeEvaluation("140 0x20@3400"));
+    RODAK_CHECK(fixture.frontend.StartWakeEvaluation("140 0x12@3250"));
+    size_t clip_hits = 0;
+    while (fixture.frontend.wake_evaluator_.active()) {
+        fixture.Feed(1);
+        const auto fed = LastDetectSamples();
+        if (!fed.empty() && fed.front() == 2400) {
+            ++clip_hits;
+        }
+    }
+    RODAK_CHECK_EQ(clip_hits, 12U);
+    RODAK_CHECK_FALSE(fixture.woke);
+    RODAK_CHECK_EQ(fixture.frontend.mode_, VoiceAudioFrontend::Mode::kWakeOnly);
+}

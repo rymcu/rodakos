@@ -577,7 +577,8 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     unified_mqtt_service.SetAppearanceService(&appearance_service);
     RODAK_EXT_BSS static rodakos::RodakRealtimeVoiceTransport voice_assistant_transport(
         device_cloud_config_service);
-    RODAK_EXT_BSS static rodakos::VoiceAudioFrontend voice_audio_frontend(audio_input);
+    RODAK_EXT_BSS static rodakos::VoiceAudioFrontend voice_audio_frontend(
+        audio_input, +[]() { return audio_output_service.volume(); });
     RODAK_EXT_BSS static rodakos::VoiceAssistantService voice_assistant_service(
         audio_focus_service,
         voice_assistant_transport,

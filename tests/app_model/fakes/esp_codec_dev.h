@@ -26,6 +26,8 @@ inline bool fail_volume_write = false;
 inline bool fail_in_gain_write = false;
 inline bool fail_in_channel_gain_write = false;
 inline uint16_t fail_in_channel_gain_mask = 0;
+inline uint8_t adc_max_channel = 4;
+inline std::vector<int16_t> read_samples;
 inline uint32_t required_sample_rate = 0;
 inline std::atomic<bool> open{false};
 inline int volume = -1;
@@ -88,6 +90,8 @@ inline void Reset() {
     fail_in_gain_write = false;
     fail_in_channel_gain_write = false;
     fail_in_channel_gain_mask = 0;
+    adc_max_channel = 4;
+    read_samples.clear();
     required_sample_rate = 0;
     open.store(false);
     volume = -1;
@@ -139,6 +143,19 @@ inline int esp_codec_dev_write(esp_codec_dev_handle_t, void* data, int bytes) {
 }
 inline int esp_codec_dev_read(esp_codec_dev_handle_t, void* data, int bytes) {
     if (!fake_codec::open || data == nullptr || bytes <= 0) return -1;
+    if (!fake_codec::read_samples.empty()) {
+        const size_t avail = fake_codec::read_samples.size() * sizeof(int16_t);
+        const size_t copy_bytes = std::min(static_cast<size_t>(bytes), avail);
+        std::memcpy(data, fake_codec::read_samples.data(), copy_bytes);
+        if (copy_bytes < static_cast<size_t>(bytes)) {
+            std::memset(static_cast<uint8_t*>(data) + copy_bytes, 0,
+                        static_cast<size_t>(bytes) - copy_bytes);
+        }
+        fake_codec::read_samples.erase(
+            fake_codec::read_samples.begin(),
+            fake_codec::read_samples.begin() + static_cast<std::ptrdiff_t>(copy_bytes / sizeof(int16_t)));
+        return ESP_CODEC_DEV_OK;
+    }
     std::memset(data, 0, static_cast<size_t>(bytes));
     return ESP_CODEC_DEV_OK;
 }

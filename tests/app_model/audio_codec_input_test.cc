@@ -76,3 +76,48 @@ RODAK_TEST("duplex headroom changes ES7210 gains in place and restores normal ca
     RODAK_CHECK_EQ(fake_codec::opens, 1);
     RODAK_CHECK_EQ(fake_codec::closes, 0);
 }
+
+RODAK_TEST("AudioCodecInput programs 9/6/3/0 dB MIC3 steps on 4-slot TDM and preserves 2-slot STD stereo extraction") {
+    using Profile = rodakos::AudioCodecInput::InputGainProfile;
+    fake_codec::Reset();
+    fake_codec::adc_max_channel = 4;
+    rodakos::AudioCodecInput tdm_input;
+    const struct {
+        Profile profile;
+        float expected_db;
+    } kSteps[] = {
+        {Profile::kAecReference9Db, 9.0f},
+        {Profile::kAecReference6Db, 6.0f},
+        {Profile::kAecReference3Db, 3.0f},
+        {Profile::kAecReference0Db, 0.0f},
+    };
+    for (const auto& step : kSteps) {
+        fake_codec::in_channel_gain_writes.clear();
+        RODAK_CHECK(tdm_input.OpenForOwner("voice-wake-frontend", 10, 16000, 4, 16, 30, 0,
+                                           step.profile));
+        RODAK_CHECK_EQ(fake_codec::in_gain_writes, 0);
+        RODAK_CHECK(!fake_codec::in_channel_gain_writes.empty());
+        const auto& last_write = fake_codec::in_channel_gain_writes.back();
+        RODAK_CHECK_EQ(last_write.first, uint16_t{0x4});
+        RODAK_CHECK(std::fabs(last_write.second - step.expected_db) < 0.001f);
+    }
+
+    fake_codec::Reset();
+    fake_codec::adc_max_channel = 2;
+    rodakos::AudioCodecInput std_input;
+    RODAK_CHECK(std_input.OpenForOwner("recorder", 20, 16000, 1, 16, 24, 1U << 0,
+                                       Profile::kAecReference6Db));
+    RODAK_CHECK_EQ(fake_codec::format.channel, uint8_t{2});
+    RODAK_CHECK_EQ(fake_codec::format.channel_mask, uint16_t{0});
+    RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes.size(), size_t{0});
+    RODAK_CHECK_EQ(fake_codec::in_gain_writes, 1);
+    RODAK_CHECK(std::fabs(fake_codec::last_in_gain_db - 24.0f) < 0.001f);
+
+    fake_codec::read_samples = {111, -999, 222, -888, 333, -777, 444, -666};
+    int16_t mono[4]{};
+    RODAK_CHECK(std_input.ReadForOwner("recorder", mono, sizeof(mono)));
+    RODAK_CHECK_EQ(mono[0], int16_t{111});
+    RODAK_CHECK_EQ(mono[1], int16_t{222});
+    RODAK_CHECK_EQ(mono[2], int16_t{333});
+    RODAK_CHECK_EQ(mono[3], int16_t{444});
+}
