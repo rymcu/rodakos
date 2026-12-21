@@ -577,6 +577,7 @@
       }
     }
     syncBoard3DHost();
+    persistDraft();
   }
 
   function toggleSidebar(forceVal) {
@@ -759,43 +760,60 @@
   }
 
   function persistDraft() {
-    if (!state.bootstrap) return;
+    if (!state.bootstrap) return false;
     try {
       if (!hasUnsavedDraft()) {
         localStorage.removeItem(draftKey);
-      } else {
-        const snap = customDraftSnapshot();
-        localStorage.setItem(draftKey, JSON.stringify({
-          version: 2,
-          savedAt: Date.now(),
-          wizStep: state.wizStep,
-          experience: state.experience,
-          draft: snap.draft,
-          selectedScenario: snap.selectedScenario,
-        }));
+        state.draftStorageOk = true;
+        return true;
       }
-      state.draftStorageOk = true;
+      const snap = customDraftSnapshot();
+      const payload = JSON.stringify({
+        version: 2,
+        savedAt: Date.now(),
+        wizStep: state.wizStep,
+        experience: state.experience,
+        draft: snap.draft,
+        selectedScenario: snap.selectedScenario,
+      });
+      localStorage.setItem(draftKey, payload);
+      const ok = localStorage.getItem(draftKey) === payload;
+      state.draftStorageOk = ok;
+      return ok;
     } catch {
       state.draftStorageOk = false;
+      return false;
     }
   }
 
   // A custom draft parked in savedDraft is stale once the custom draft itself is saved.
   function markDraftPersisted(draft, savedFromCustom) {
     state.persistedDraftJson = JSON.stringify(draft);
-    if (savedFromCustom) state.savedDraft = null;
+    if (
+      savedFromCustom ||
+      (state.savedDraft && JSON.stringify(state.savedDraft.draft) === state.persistedDraftJson)
+    ) {
+      state.savedDraft = null;
+    }
     persistDraft();
   }
 
   function removeStoredDraft(key) {
     try {
       localStorage.removeItem(key);
+      return true;
     } catch {
       state.draftStorageOk = false;
+      return false;
     }
   }
 
-  function readStoredDraft(boot) {
+  function formatStoredDraftLabel(stored) {
+    const when = new Date(stored.savedAt).toLocaleString();
+    return `${stored.draft.product || "未命名"} · ${stored.draft.board}（${when}）`;
+  }
+
+  function readStoredDrafts(boot) {
     const found = [];
     try {
       for (let i = 0; i < localStorage.length; i++) {
@@ -805,52 +823,112 @@
       localStorage.removeItem("rodakos.studio.draft.v1");
     } catch {
       state.draftStorageOk = false;
-      return null;
+      return [];
     }
-    let newest = null;
+    const drafts = [];
     for (const key of found) {
+      let raw = null;
+      try {
+        raw = localStorage.getItem(key);
+      } catch {
+        state.draftStorageOk = false;
+        continue;
+      }
       let stored = null;
       try {
-        stored = JSON.parse(localStorage.getItem(key));
+        stored = JSON.parse(raw);
       } catch {
         stored = null;
       }
+      const savedAt = Number(stored?.savedAt);
       const valid = stored?.version === 2 && stored.draft && typeof stored.draft === "object" &&
-        boot.boards.some((b) => b.board === stored.draft.board) && Date.now() - stored.savedAt < DRAFT_MAX_AGE_MS;
+        boot.boards.some((b) => b.board === stored.draft.board) &&
+        Number.isFinite(savedAt) && Date.now() - savedAt < DRAFT_MAX_AGE_MS;
       if (!valid) removeStoredDraft(key);
-      else if (!newest || stored.savedAt > newest.savedAt) newest = { ...stored, key };
+      else drafts.push({ ...stored, savedAt, key });
     }
-    if (newest) newest.keys = found;
-    return newest;
+    drafts.sort((a, b) => b.savedAt - a.savedAt);
+    return drafts;
   }
 
-  function offerDraftRestore(stored) {
+  function offerDraftRestore(initialDrafts) {
     const bar = $("draftRestore");
-    const when = new Date(stored.savedAt).toLocaleString();
-    bar.querySelector("span").textContent =
-      `发现未保存的草稿：${stored.draft.product || "未命名"} · ${stored.draft.board}（${when}）`;
-    bar.classList.remove("hidden");
+    const label = bar.querySelector("span");
+    const select = $("draftRestoreSelect");
+    const drafts = [...initialDrafts];
+
+    const selectedDraft = () => {
+      if (!drafts.length) return null;
+      if (drafts.length === 1) return drafts[0];
+      return drafts.find((item) => item.key === select.value) || drafts[0];
+    };
+
+    const renderBar = () => {
+      if (!drafts.length) {
+        bar.classList.add("hidden");
+        select.classList.add("hidden");
+        select.replaceChildren();
+        return;
+      }
+      if (drafts.length === 1) {
+        label.textContent = `发现未保存的草稿：${formatStoredDraftLabel(drafts[0])}`;
+        select.classList.add("hidden");
+        select.replaceChildren();
+      } else {
+        const prevKey = select.value;
+        label.textContent = `发现 ${drafts.length} 份未保存的草稿：`;
+        select.replaceChildren(
+          ...drafts.map((item) => new Option(formatStoredDraftLabel(item), item.key))
+        );
+        select.value = drafts.some((item) => item.key === prevKey) ? prevKey : drafts[0].key;
+        select.classList.remove("hidden");
+      }
+      bar.classList.remove("hidden");
+    };
+
+    renderBar();
+
     $("btnRestoreDraft").onclick = () => {
+      const selected = selectedDraft();
+      if (!selected) return;
       bar.classList.add("hidden");
-      state.savedDraft = structuredClone({ draft: stored.draft, selectedScenario: stored.selectedScenario ?? null });
+      select.classList.add("hidden");
+      select.replaceChildren();
+      state.savedDraft = structuredClone({ draft: selected.draft, selectedScenario: selected.selectedScenario ?? null });
       // Switch views first: setWizardStep re-renders from the previous evaluation.
-      if (stored.experience === "expert" && state.experience !== "expert") setExperienceMode("expert");
-      setWizardStep(Number(stored.wizStep) || 1);
+      const targetExp = selected.experience === "expert" ? "expert" : "guided";
+      if (state.experience !== targetExp) setExperienceMode(targetExp);
+      setWizardStep(Number(selected.wizStep) || 1);
       loadPresetValue("__custom__");
       populatePresetSelect();
-      persistDraft();
-      stored.keys.forEach(removeStoredDraft);
-      showToast("已恢复草稿");
+      if (persistDraft()) {
+        removeStoredDraft(selected.key);
+        showToast("已恢复草稿");
+      } else {
+        showToast("已恢复草稿，但浏览器存储写入失败，已保留原备份");
+      }
     };
+
     $("btnDiscardDraft").onclick = () => {
-      bar.classList.add("hidden");
-      stored.keys.forEach(removeStoredDraft);
+      const selected = selectedDraft();
+      if (!selected) return;
+      if (!removeStoredDraft(selected.key)) {
+        showToast("浏览器存储操作失败，无法删除该草稿");
+        return;
+      }
+      const idx = drafts.findIndex((item) => item.key === selected.key);
+      if (idx >= 0) drafts.splice(idx, 1);
+      renderBar();
     };
   }
 
   function loadPresetValue(val) {
     if (!val || !state.bootstrap) return;
-    if (state.activePresetKey === "__custom__" && val !== "__custom__") {
+    if (
+      state.activePresetKey === "__custom__" &&
+      val !== "__custom__" &&
+      JSON.stringify(state.draft) !== state.persistedDraftJson
+    ) {
       state.savedDraft = structuredClone({ draft: state.draft, selectedScenario: state.selectedScenario });
     }
     if (val === "__custom__" && state.savedDraft) {
@@ -4685,7 +4763,9 @@
           state.lastLogSeq = entry.seq;
           appendConsoleLine(entry.stream, entry.line);
           if (state.pendingPersist && entry.stream === "system" && entry.line.startsWith("Saved declarative product")) {
-            markDraftPersisted(state.pendingPersist, false);
+            const savedFromCustom = state.activePresetKey === "__custom__" &&
+              JSON.stringify(state.pendingPersist) === JSON.stringify(state.draft);
+            markDraftPersisted(state.pendingPersist, savedFromCustom);
             state.pendingPersist = null;
           }
         }
@@ -5075,7 +5155,7 @@
       });
     });
     window.addEventListener("rodak-board3d-ready", () => syncBoard3DHost());
-    // Another tab's restore or discard clears every stored draft; an open tab writes its own back.
+    // If another tab discards this open tab's backup key, write it back so unsaved work stays protected.
     window.addEventListener("storage", (event) => {
       if (event.key === draftKey && event.newValue === null && hasUnsavedDraft()) persistDraft();
     });
@@ -5097,8 +5177,8 @@
       populatePortSelectors(boot.serial_ports?.ports || []);
       populatePresetSelect();
 
-      const storedDraft = readStoredDraft(boot);
-      if (storedDraft) offerDraftRestore(storedDraft);
+      const storedDrafts = readStoredDrafts(boot);
+      if (storedDrafts.length) offerDraftRestore(storedDrafts);
 
       if (boot.products.some((p) => p.product === "env_display_node")) {
         loadPresetValue("product:env_display_node");

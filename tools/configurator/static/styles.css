@@ -3160,6 +3160,8 @@ label:has(> .choice-input:checked)::after {
 #evaluationFailure button { margin-left: 10px; }
 #draftRestore { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 14px; color: #cfe8ff; background: #10304a; border-bottom: 1px solid rgba(56, 189, 248, 0.35); font-size: 13px; }
 #draftRestore span { flex: 1 1 260px; overflow-wrap: anywhere; }
+#draftRestore:has(#draftRestoreSelect:not(.hidden)) span { flex: 0 1 auto; }
+#draftRestoreSelect { flex: 1 1 240px; min-width: 0; max-width: 520px; background: var(--bg-input); color: var(--text-main); border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 12.5px; }
 .wiz-step { position: relative; }
 .wiz-step.has-error .wiz-num { background: var(--err-soft); color: #fca5a5; border-color: rgba(239, 68, 68, 0.6); }
 .wiz-step.has-warning .wiz-num { background: var(--warn-soft); color: #fde68a; border-color: rgba(245, 158, 11, 0.55); }

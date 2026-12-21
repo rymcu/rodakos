@@ -162,6 +162,123 @@ async page => {
     await ui("[data-view=dag]").click();
     const size = await ui(".dag-node text").first().evaluate(el => parseFloat(getComputedStyle(el).fontSize) * el.getScreenCTM().a);
     check(size >= 12, "Unreadable graph");
+
+    // Multi-draft restore/discard isolation and storage write-failure recovery.
+    await ui("#btnModeGuided").click();
+    await preset("product:env_display_node");
+    await step(5);
+    await edit("#wizInputProductId", "seed_draft_base");
+    const baseDraft = await page.evaluate(() => {
+      const key = Object.keys(localStorage).find(k => k.startsWith("rodakos.studio.draft.v2:"));
+      return key ? JSON.parse(localStorage.getItem(key)).draft : null;
+    });
+    check(Boolean(baseDraft), "Seed draft not written to localStorage");
+    const seedTwoDrafts = async () => {
+      await page.evaluate(draft => {
+        localStorage.clear();
+        const now = Date.now();
+        localStorage.setItem("rodakos.studio.draft.v2:tab_older", JSON.stringify({
+          version: 2,
+          savedAt: now - 60000,
+          wizStep: 5,
+          experience: "guided",
+          draft: { ...draft, product: "tab_older_node", device_name: "Older Tab" },
+          selectedScenario: null,
+        }));
+        localStorage.setItem("rodakos.studio.draft.v2:tab_newer", JSON.stringify({
+          version: 2,
+          savedAt: now - 10000,
+          wizStep: 5,
+          experience: "expert",
+          draft: { ...draft, product: "tab_newer_node", device_name: "Newer Tab" },
+          selectedScenario: null,
+        }));
+      }, baseDraft);
+      await page.reload();
+      await ui("#draftRestore").waitFor({ state: "visible" });
+    };
+
+    await seedTwoDrafts();
+    check(await ui("#draftRestoreSelect").isVisible(), "Draft selector hidden with multiple drafts");
+    check(await ui("#draftRestoreSelect option").count() === 2, "Expected two stored draft options");
+    check(await ui("#draftRestoreSelect").inputValue() === "rodakos.studio.draft.v2:tab_newer", "Newest draft not selected by default");
+    await ui("#btnRestoreDraft").click();
+    await ready();
+    check(await ui("#inputProductId").inputValue() === "tab_newer_node", "Newer draft not restored");
+    check(await page.evaluate(() => !document.body.classList.contains("guided")), "Expert workspace not restored");
+    const afterRestoreKeys = await page.evaluate(() => ({
+      older: localStorage.getItem("rodakos.studio.draft.v2:tab_older"),
+      newer: localStorage.getItem("rodakos.studio.draft.v2:tab_newer"),
+    }));
+    check(Boolean(afterRestoreKeys.older), "Restoring one draft deleted the other closed tab's draft");
+    check(afterRestoreKeys.newer === null, "Restored source draft key was not cleaned up");
+    await ui("#btnModeGuided").click();
+    const persistedExp = await page.evaluate(() => {
+      const key = Object.keys(localStorage).find(k => k.startsWith("rodakos.studio.draft.v2:") && k !== "rodakos.studio.draft.v2:tab_older");
+      return key ? JSON.parse(localStorage.getItem(key)).experience : null;
+    });
+    check(persistedExp === "guided", "Switching experience mode did not persist workspace");
+
+    await seedTwoDrafts();
+    await ui("#draftRestoreSelect").selectOption("rodakos.studio.draft.v2:tab_older");
+    await ui("#btnDiscardDraft").click();
+    const afterSelectDiscard = await page.evaluate(() => ({
+      older: localStorage.getItem("rodakos.studio.draft.v2:tab_older"),
+      newer: localStorage.getItem("rodakos.studio.draft.v2:tab_newer"),
+    }));
+    check(afterSelectDiscard.older === null && Boolean(afterSelectDiscard.newer), "Discarding selected older draft affected the newer draft");
+    check(await ui("#draftRestore").isVisible() && (await ui("#draftRestore").innerText()).includes("tab_newer_node"), "Newer draft not surfaced after discarding older draft");
+
+    await seedTwoDrafts();
+    await ui("#btnDiscardDraft").click();
+    const afterDiscardKeys = await page.evaluate(() => ({
+      older: localStorage.getItem("rodakos.studio.draft.v2:tab_older"),
+      newer: localStorage.getItem("rodakos.studio.draft.v2:tab_newer"),
+    }));
+    check(afterDiscardKeys.newer === null, "Discarded draft key was not deleted");
+    check(Boolean(afterDiscardKeys.older), "Discarding one draft deleted the other closed tab's draft");
+    check(await ui("#draftRestore").isVisible() && await ui("#draftRestoreSelect").isHidden(), "Remaining draft not surfaced after discard");
+    await ui("#btnRestoreDraft").click();
+    await ready();
+    check(await ui("#wizInputProductId").inputValue() === "tab_older_node", "Remaining older draft could not be restored");
+
+    await page.evaluate(draft => {
+      localStorage.clear();
+      localStorage.setItem("rodakos.studio.draft.v2:quota_case", JSON.stringify({
+        version: 2,
+        savedAt: Date.now() - 5000,
+        wizStep: 5,
+        experience: "guided",
+        draft: { ...draft, product: "quota_safe_node", device_name: "Quota Safe" },
+        selectedScenario: null,
+      }));
+    }, baseDraft);
+    await page.reload();
+    await ui("#draftRestore").waitFor({ state: "visible" });
+    await page.evaluate(() => {
+      Storage.prototype.setItem = () => {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      };
+    });
+    await ui("#btnRestoreDraft").click();
+    await ready();
+    check(await ui("#wizInputProductId").inputValue() === "quota_safe_node", "Draft did not load into UI when storage failed");
+    check(await page.evaluate(() => localStorage.getItem("rodakos.studio.draft.v2:quota_case") !== null), "Original backup deleted after storage write failure");
+    const acceptBeforeUnload = dialog => dialog.accept();
+    page.on("dialog", acceptBeforeUnload);
+    try {
+      await page.reload();
+    } finally {
+      page.off("dialog", acceptBeforeUnload);
+    }
+    await ui("#draftRestore").waitFor({ state: "visible" });
+    check((await ui("#draftRestore").innerText()).includes("quota_safe_node"), "Backup lost after reload following write failure");
+    await ui("#btnRestoreDraft").click();
+    await ready();
+    check(await ui("#wizInputProductId").inputValue() === "quota_safe_node", "Backup could not be restored after reload");
+    check(await page.evaluate(() => localStorage.getItem("rodakos.studio.draft.v2:quota_case") === null), "Original backup not cleaned up after successful restore");
+    await page.evaluate(() => localStorage.clear());
+
     await ui("#btnModeGuided").click();
     await preset("product:env_display_node");
     await step(1);
