@@ -125,7 +125,7 @@ private:
     void ProcessWakeSamples(std::vector<int16_t>& samples, uint32_t generation);
     // `injected` means FeedWakeSamples already replaced the microphone with the clip.
     void ProcessWakeSamples(std::vector<int16_t>& samples, uint32_t generation, uint32_t epoch,
-                            bool injected, uint8_t chunk_band = 0);
+                            bool injected, uint8_t chunk_band = 0, bool pure_echo_chunk = false);
     void StartWakeFrontendLocked();
     void StopListeningStateLocked();
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE
@@ -137,7 +137,8 @@ private:
     VoiceWakeFrontend::SpeechBand ObserveWakeChunkBandLocked(
         VoiceWakeFrontend::SpeechBand chunk_band, size_t count);
     void CleanWakeWindowLocked();
-    void TrackWakeWindowLocked(const std::vector<int16_t>& samples, esp_mn_state_t state);
+    void TrackWakeWindowLocked(const std::vector<int16_t>& samples, esp_mn_state_t state,
+                               bool pure_echo_chunk = false);
     bool ApplyWakeCommandLocked(const std::string& command);
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     void RecordWakeEvaluationLocked(esp_mn_state_t state, VoiceWakeFrontend::SpeechBand band);
@@ -205,11 +206,14 @@ private:
     VoiceWakeFrontend wake_frontend_;
     std::vector<int16_t> wake_frontend_output_;
     std::vector<VoiceWakeFrontend::SpeechBand> wake_frontend_output_bands_;
+    std::vector<uint8_t> wake_frontend_output_pure_echo_;
     std::vector<int16_t> wake_chunk_buffer_;
     std::vector<VoiceWakeFrontend::SpeechBand> wake_chunk_bands_;
+    std::vector<uint8_t> wake_chunk_pure_echo_;
     std::deque<WakeChunkBandSpan> wake_recent_band_spans_;
     size_t wake_window_samples_ = 0;
     size_t wake_silent_samples_ = 0;
+    size_t wake_pure_echo_samples_ = 0;
     int64_t wake_noise_energy_q8_ = 0;
     uint32_t wake_realignments_ = 0;
 #endif

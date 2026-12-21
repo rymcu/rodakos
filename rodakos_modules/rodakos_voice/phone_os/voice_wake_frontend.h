@@ -77,13 +77,14 @@ public:
 
     // The optional second mic shares the loopback's TDM stride. AEC and AGC
     // buffer whole blocks, so the output length can differ from the input.
-    // When output_bands is non-null, each emitted sample receives the exact SpeechBand
-    // produced by its originating AEC frame prior to AGC buffering.
+    // When output_bands / output_pure_echo are non-null, each emitted sample receives
+    // the exact SpeechBand and verified pure-echo flag of its originating AEC frame.
     void Process(const int16_t* microphone, size_t microphone_stride, const int16_t* reference,
                  size_t reference_stride, size_t count, std::vector<int16_t>& output,
                  const int16_t* other = nullptr, int gain_reduction_db = 0,
                  WakeEchoOnset* trial = nullptr,
-                 std::vector<SpeechBand>* output_bands = nullptr);
+                 std::vector<SpeechBand>* output_bands = nullptr,
+                 std::vector<uint8_t>* output_pure_echo = nullptr);
     void Reset();
     Stats stats() const { return stats_; }
     SpeechBand speech_band() const { return last_emitted_band_; }
@@ -105,8 +106,15 @@ private:
     int16_t* aec_output_ = nullptr;
     std::vector<int16_t> agc_pending_;
     std::vector<SpeechBand> agc_pending_bands_;
+    std::vector<uint8_t> agc_pending_pure_echo_;
     SpeechBand last_emitted_band_ = SpeechBand::kNormal;
     DualMicPolicy dual_mic_policy_ = DualMicPolicy::kAdaptiveStrongEcho;
+    int last_gain_reduction_db_ = 0;
+    size_t gain_settle_samples_ = 0;
+    uint64_t prev_mean_ref_energy_ = 0;
+    float echo_res_ratio_ = 0.f;
+    uint32_t echo_ratio_frames_ = 0;
+    bool echo_ratio_initialized_ = false;
 #if RODAKOS_VOICE_HAS_WAKE_AEC
     WakeEchoFilter echo_filter_;
     bool strong_playback_ = false;

@@ -1,9 +1,12 @@
 #include "test_framework.h"
 #include "host_runtime.h"
+#include "wake_frontend_runtime.h"
 
 #define private public
 #include "phone_os/voice_audio_frontend.h"
 #undef private
+
+#include <esp_timer.h>
 
 #include <cstdint>
 #include <string>
@@ -281,6 +284,124 @@ RODAK_TEST("Continuous 39 s periodic stream sweeps 12 utterances without manual 
     RODAK_CHECK_EQ(clip_hits, 12U);
     RODAK_CHECK_FALSE(fixture.woke);
     RODAK_CHECK_EQ(fixture.frontend.mode_, VoiceAudioFrontend::Mode::kWakeOnly);
+}
+
+RODAK_TEST("Continuous 40 s modulated-echo phase sweep realigns before 3 s boundary with zero mid-utterance cleans") {
+    Fixture fixture;
+    SetModelChunkSamples(256);
+    RODAK_CHECK(fixture.Listen());
+    RODAK_CHECK(fixture.frontend.wake_frontend_.Start(true, false));
+
+    // 40.5 s = 2,531 frames of 256 samples (16 ms/frame): modulated playback alternates
+    // between 350 and 2800 LSB on MIC3 every 240 ms so quiet-room silence realignment is
+    // locked out, while 12 two-part wake utterances (300 ms + 200 ms pause + 300 ms = 800 ms)
+    // arrive every 3,250 ms to sweep all phases across the 3 s MultiNet window.
+    constexpr size_t kFrame = 256;
+    constexpr size_t kTotalFrames = 2532;
+    size_t mid_utterance_cleans = 0;
+    size_t utterance_onsets = 0;
+    size_t max_onset_window_ms = 0;
+
+    for (size_t f = 0; f < kTotalFrames; ++f) {
+        const size_t at_ms = f * 16;
+        bool in_utterance = false;
+        bool voiced_syllable = false;
+        bool is_onset = false;
+        if (at_ms >= 1500) {
+            const size_t rel_ms = (at_ms - 1500) % 3250;
+            const size_t idx = (at_ms - 1500) / 3250;
+            if (idx < 12 && rel_ms < 800) {
+                in_utterance = true;
+                is_onset = rel_ms < 16;
+                // 200 ms inter-syllable gap [304..496 ms) inside "ni hao ... da ke".
+                voiced_syllable = rel_ms < 304 || rel_ms >= 496;
+            }
+        }
+
+        const int16_t ref_amp = ((f / 15) % 2 == 0) ? 400 : 2600;
+        const int16_t residual_echo = static_cast<int16_t>(ref_amp / 16);
+        const int16_t near_speech = voiced_syllable ? 1800 : 0;
+
+        std::vector<int16_t> tdm(kFrame * 4, 0);
+        std::vector<int16_t> selected;
+        for (size_t i = 0; i < kFrame; ++i) {
+            const int16_t r = (i % 2 == 0) ? ref_amp : static_cast<int16_t>(-ref_amp);
+            const int16_t s = (i % 4 < 2) ? near_speech : static_cast<int16_t>(-near_speech);
+            tdm[i * 4 + 1] = r;
+            tdm[i * 4 + 2] = static_cast<int16_t>(r + residual_echo + s);
+            tdm[i * 4] = static_cast<int16_t>(r + residual_echo + s);
+        }
+
+        if (is_onset) {
+            ++utterance_onsets;
+            const size_t onset_window_ms = fixture.frontend.wake_window_samples_ / 16;
+            max_onset_window_ms = std::max(max_onset_window_ms, onset_window_ms);
+        }
+
+        const size_t cleans_before = CleanCount();
+        fixture.frontend.FeedWakeSamples(tdm, selected, fixture.frontend.wake_generation_);
+        const size_t cleans_after = CleanCount();
+        if (in_utterance) {
+            mid_utterance_cleans += (cleans_after - cleans_before);
+        }
+    }
+
+    RODAK_CHECK_EQ(utterance_onsets, 12U);
+    RODAK_CHECK_EQ(mid_utterance_cleans, 0U);
+    // Every utterance began with > 1.3 s of remaining 3 s MultiNet window budget.
+    RODAK_CHECK(max_onset_window_ms < 1650U);
+    RODAK_CHECK(fixture.frontend.wake_realignments_ >= 12U);
+}
+
+RODAK_TEST("Pure-echo realignment stays inhibited across gain transitions and slow-frame fallbacks") {
+    rodakos_test::wake_frontend::Reset();
+    rodakos_test::wake_frontend::SetAecFrame(512);
+    rodakos::VoiceWakeFrontend wake;
+    RODAK_CHECK(wake.Start(true, false));
+
+    auto make_echo = [](int16_t ref) {
+        std::vector<int16_t> tdm(512 * 4, 0);
+        for (size_t i = 0; i < 512; ++i) {
+            const int16_t r = (i % 2 == 0) ? ref : static_cast<int16_t>(-ref);
+            tdm[i * 4 + 1] = r;
+            tdm[i * 4 + 2] = static_cast<int16_t>(r + r / 20);
+            tdm[i * 4] = static_cast<int16_t>(-r + r / 20);
+        }
+        return tdm;
+    };
+
+    std::vector<int16_t> out;
+    std::vector<rodakos::VoiceWakeFrontend::SpeechBand> bands;
+    std::vector<uint8_t> pure_echo;
+
+    const auto echo_block = make_echo(1000);
+    for (int i = 0; i < 10; ++i) {
+        wake.Process(echo_block.data() + 2, 4, echo_block.data() + 1, 4, 512, out,
+                     echo_block.data(), 0, nullptr, &bands, &pure_echo);
+    }
+    RODAK_CHECK_EQ(pure_echo.size(), 512U);
+    RODAK_CHECK_EQ(pure_echo.front(), uint8_t{1});
+
+    // Gain step 0 -> 6 dB fences pure-echo tagging during DMA settle + re-warmup.
+    wake.Process(echo_block.data() + 2, 4, echo_block.data() + 1, 4, 512, out,
+                 echo_block.data(), 6, nullptr, &bands, &pure_echo);
+    RODAK_CHECK_EQ(pure_echo.front(), uint8_t{0});
+
+    // Slow-frame fallback under 12 dB dual-mic also inhibits pure-echo tagging.
+    const auto loud_block = make_echo(3500);
+    for (int i = 0; i < 4; ++i) {
+        rodakos_test::timer_read_step_us = 22000;
+        wake.Process(loud_block.data() + 2, 4, loud_block.data() + 1, 4, 512, out,
+                     loud_block.data(), 12, nullptr, &bands, &pure_echo);
+        rodakos_test::timer_read_step_us = 0;
+        RODAK_CHECK_EQ(pure_echo.front(), uint8_t{0});
+    }
+    RODAK_CHECK_EQ(wake.stats().dual_fallbacks, 1U);
+    wake.Process(loud_block.data() + 2, 4, loud_block.data() + 1, 4, 512, out,
+                 loud_block.data(), 12, nullptr, &bands, &pure_echo);
+    RODAK_CHECK_EQ(pure_echo.front(), uint8_t{0});
+    wake.Stop();
+    rodakos_test::wake_frontend::Reset();
 }
 
 #if RODAKOS_VOICE_HAS_WAKE_AEC && RODAKOS_VOICE_HAS_DIAGNOSTICS

@@ -22,6 +22,8 @@ constexpr int kAecFilterLength = 4;
 // Skip both cancellers below about -60 dBFS once the echo tail has elapsed.
 constexpr uint64_t kReferenceActiveEnergy = 1024;
 constexpr size_t kAecHangoverSamples = kSampleRate;
+constexpr size_t kGainSettleSamples = kSampleRate / 10;
+constexpr uint32_t kPureEchoWarmupFrames = 8;
 // Speech-recognition AGC: lift quiet distant speech toward -3 dBFS peaks with a limiter,
 // without the nonlinear suppression of the voice-communication profile.
 constexpr int kAgcCompressionGainDb = 9;
@@ -97,7 +99,14 @@ void VoiceWakeFrontend::Reset() {
     pending_.clear();
     agc_pending_.clear();
     agc_pending_bands_.clear();
+    agc_pending_pure_echo_.clear();
     last_emitted_band_ = SpeechBand::kNormal;
+    last_gain_reduction_db_ = 0;
+    gain_settle_samples_ = 0;
+    prev_mean_ref_energy_ = 0;
+    echo_res_ratio_ = 0.f;
+    echo_ratio_frames_ = 0;
+    echo_ratio_initialized_ = false;
     aec_hangover_samples_ = 0;
     stats_ = {};
 }
@@ -132,25 +141,36 @@ void VoiceWakeFrontend::Process(const int16_t* microphone, size_t microphone_str
                                 const int16_t* reference, size_t reference_stride, size_t count,
                                 std::vector<int16_t>& output, const int16_t* other,
                                 int gain_reduction_db, WakeEchoOnset* trial,
-                                std::vector<SpeechBand>* output_bands) {
+                                std::vector<SpeechBand>* output_bands,
+                                std::vector<uint8_t>* output_pure_echo) {
 #if !(RODAKOS_VOICE_HAS_DIAGNOSTICS && RODAKOS_VOICE_HAS_WAKE_AEC)
     (void)trial;
 #endif
 #if !RODAKOS_VOICE_HAS_WAKE_AEC
     (void)other;
-    (void)gain_reduction_db;
 #endif
     const int64_t started_us = esp_timer_get_time();
     stats_.processed_samples += count;
     output.clear();
     if (output_bands != nullptr) output_bands->clear();
+    if (output_pure_echo != nullptr) output_pure_echo->clear();
+    if (gain_reduction_db != last_gain_reduction_db_) {
+        last_gain_reduction_db_ = gain_reduction_db;
+        gain_settle_samples_ = kGainSettleSamples;
+        echo_ratio_initialized_ = false;
+        echo_ratio_frames_ = 0;
+        echo_res_ratio_ = 0.f;
+        prev_mean_ref_energy_ = 0;
+    }
     if (aec_ == nullptr) {
         agc_pending_.reserve(agc_pending_.size() + count);
         agc_pending_bands_.reserve(agc_pending_bands_.size() + count);
+        agc_pending_pure_echo_.reserve(agc_pending_pure_echo_.size() + count);
         for (size_t i = 0; i < count; ++i) {
             agc_pending_.push_back(microphone[i * microphone_stride]);
         }
         agc_pending_bands_.insert(agc_pending_bands_.end(), count, SpeechBand::kNormal);
+        agc_pending_pure_echo_.insert(agc_pending_pure_echo_.end(), count, uint8_t{0});
     } else {
 #if RODAKOS_VOICE_HAS_WAKE_AEC
         // The second mic must come from the same ADC read as every sample of
@@ -220,19 +240,34 @@ void VoiceWakeFrontend::Process(const int16_t* microphone, size_t microphone_str
 #endif
             if (aec_hangover_samples_ == 0) {
                 ++stats_.bypassed_frames;
+                echo_ratio_initialized_ = false;
+                echo_ratio_frames_ = 0;
+                echo_res_ratio_ = 0.f;
+                prev_mean_ref_energy_ = 0;
+                gain_settle_samples_ -= std::min(gain_settle_samples_, aec_frame_);
                 for (size_t i = 0; i < aec_frame_; ++i) {
                     agc_pending_.push_back(pending_[consumed + i * 2]);
                 }
                 agc_pending_bands_.insert(
                     agc_pending_bands_.end(), aec_frame_, SpeechBand::kNormal);
+                agc_pending_pure_echo_.insert(
+                    agc_pending_pure_echo_.end(), aec_frame_, uint8_t{0});
                 consumed += aec_frame_ * 2;
                 continue;
             }
+            const bool gain_settling = gain_settle_samples_ > 0;
+            gain_settle_samples_ -= std::min(gain_settle_samples_, aec_frame_);
             const auto* frame = pending_.data() + consumed;
             size_t written = 0;
 #if RODAKOS_VOICE_HAS_WAKE_AEC
+            const bool prev_strong = strong_playback_;
             strong_playback_ = allow_dual && CancelStrongPlayback(
                 frame, other + consumed / 2 * reference_stride, reference_stride, gain_reduction_db);
+            if (strong_playback_ != prev_strong) {
+                echo_ratio_initialized_ = false;
+                echo_ratio_frames_ = 0;
+                echo_res_ratio_ = 0.f;
+            }
             if (strong_playback_) written = aec_frame_ * sizeof(int16_t);
 #endif
             if (!written) written = afe_aec_process(Aec(aec_), frame, aec_output_);
@@ -240,11 +275,16 @@ void VoiceWakeFrontend::Process(const int16_t* microphone, size_t microphone_str
             if (written != aec_frame_ * sizeof(int16_t)) {
                 // Keep the timeline: a failed frame passes the raw microphone through.
                 ++stats_.failures;
+                echo_ratio_initialized_ = false;
+                echo_ratio_frames_ = 0;
+                prev_mean_ref_energy_ = mean_ref_energy;
                 for (size_t i = 0; i < aec_frame_; ++i) {
                     agc_pending_.push_back(pending_[consumed - aec_frame_ * 2 + i * 2]);
                 }
                 agc_pending_bands_.insert(
                     agc_pending_bands_.end(), aec_frame_, SpeechBand::kNormal);
+                agc_pending_pure_echo_.insert(
+                    agc_pending_pure_echo_.end(), aec_frame_, uint8_t{0});
                 continue;
             }
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS && RODAKOS_VOICE_HAS_WAKE_AEC
@@ -268,13 +308,67 @@ void VoiceWakeFrontend::Process(const int16_t* microphone, size_t microphone_str
             }
 #endif
             ++stats_.aec_frames;
+            uint64_t frame_in_energy = 0;
+            uint64_t frame_out_energy = 0;
             for (size_t i = 0; i < aec_frame_; ++i) {
                 const int32_t in = pending_[consumed - aec_frame_ * 2 + i * 2];
-                stats_.aec_in_energy += static_cast<uint64_t>(in * in);
-                stats_.aec_out_energy += static_cast<uint64_t>(aec_output_[i] * aec_output_[i]);
+                const int32_t out_sample = aec_output_[i];
+                frame_in_energy += static_cast<uint64_t>(in * in);
+                frame_out_energy += static_cast<uint64_t>(out_sample * out_sample);
             }
+            stats_.aec_in_energy += frame_in_energy;
+            stats_.aec_out_energy += frame_out_energy;
+
+            bool pure_echo = false;
+            const bool ref_active = mean_ref_energy >= kReferenceActiveEnergy;
+            bool fallback_or_onset = gain_settling;
+#if RODAKOS_VOICE_HAS_WAKE_AEC
+            if (slow_frames_ > 0 || (allow_dual && !strong_playback_)) {
+                fallback_or_onset = true;
+            }
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+            if (restored_tail_samples_ > 0) fallback_or_onset = true;
+#endif
+#endif
+            if (ref_active && !fallback_or_onset) {
+                const float in_ms = static_cast<float>(frame_in_energy) / static_cast<float>(aec_frame_);
+                const float out_ms = static_cast<float>(frame_out_energy) / static_cast<float>(aec_frame_);
+                float passband_power_gain = 1.f;
+                bool low_mask_ok = true;
+#if RODAKOS_VOICE_HAS_WAKE_AEC
+                if (strong_playback_) {
+                    const float input_scale = gain_reduction_db == 12 ? 2.f : 1.f;
+                    const float linear_gain = input_scale * 1.75f;
+                    passband_power_gain = linear_gain * linear_gain;
+                    low_mask_ok = echo_filter_.last_mean_mask() < .20f;
+                }
+#endif
+                // At least 6 dB (4x power) true echo cancellation relative to passband gain.
+                const bool attenuated = out_ms * 4.f <= in_ms * passband_power_gain + 64.f;
+                const uint64_t ref_denom = std::max(mean_ref_energy, prev_mean_ref_energy_) + 256ULL;
+                const float r_res = (out_ms + 64.f) / static_cast<float>(ref_denom);
+                if (echo_ratio_frames_ < kPureEchoWarmupFrames) {
+                    if (attenuated && low_mask_ok) {
+                        echo_res_ratio_ = echo_ratio_initialized_
+                            ? (.75f * echo_res_ratio_ + .25f * r_res)
+                            : r_res;
+                        echo_ratio_initialized_ = true;
+                        ++echo_ratio_frames_;
+                    }
+                } else if (attenuated && low_mask_ok &&
+                           r_res <= 2.2f * echo_res_ratio_ + .02f) {
+                    echo_res_ratio_ += .08f * (r_res - echo_res_ratio_);
+                    pure_echo = true;
+                } else {
+                    echo_res_ratio_ += .005f * (std::min(r_res, 1.5f * echo_res_ratio_) - echo_res_ratio_);
+                }
+            }
+            prev_mean_ref_energy_ = mean_ref_energy;
+
             agc_pending_.insert(agc_pending_.end(), aec_output_, aec_output_ + aec_frame_);
             agc_pending_bands_.insert(agc_pending_bands_.end(), aec_frame_, frame_band);
+            agc_pending_pure_echo_.insert(
+                agc_pending_pure_echo_.end(), aec_frame_, pure_echo ? uint8_t{1} : uint8_t{0});
             last_emitted_band_ = frame_band;
         }
         pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(consumed));
@@ -289,6 +383,10 @@ void VoiceWakeFrontend::Process(const int16_t* microphone, size_t microphone_str
             output_bands->swap(agc_pending_bands_);
         }
         agc_pending_bands_.clear();
+        if (output_pure_echo != nullptr) {
+            output_pure_echo->swap(agc_pending_pure_echo_);
+        }
+        agc_pending_pure_echo_.clear();
     } else {
         const size_t samples = agc_pending_.size() / kAgcBlockSamples * kAgcBlockSamples;
         ApplyGain(agc_pending_.data(), samples);
@@ -306,6 +404,14 @@ void VoiceWakeFrontend::Process(const int16_t* microphone, size_t microphone_str
         agc_pending_bands_.erase(
             agc_pending_bands_.begin(),
             agc_pending_bands_.begin() + static_cast<std::ptrdiff_t>(samples));
+        if (output_pure_echo != nullptr) {
+            output_pure_echo->assign(
+                agc_pending_pure_echo_.begin(),
+                agc_pending_pure_echo_.begin() + static_cast<std::ptrdiff_t>(samples));
+        }
+        agc_pending_pure_echo_.erase(
+            agc_pending_pure_echo_.begin(),
+            agc_pending_pure_echo_.begin() + static_cast<std::ptrdiff_t>(samples));
     }
 #if RODAKOS_VOICE_HAS_WAKE_AEC
     const auto profile = echo_filter_.profile_stats();

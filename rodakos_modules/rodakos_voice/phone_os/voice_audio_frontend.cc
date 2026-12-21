@@ -99,6 +99,12 @@ constexpr size_t kWakeEvaluationTailMs = 1500;
 // within the first second. The silence run must exceed a pause inside the wake phrase.
 constexpr size_t kWakeRealignAfterMs = 1000;
 constexpr size_t kWakeRealignSilenceMs = 400;
+// Continuous modulated playback pins wake_noise_energy_q8_ to syllable valleys so quiet-room
+// silence realignment never fires. Allow realignment once window age >= 1.2 s and >= 400 ms
+// of continuous verified pure-echo frames (active MIC3, strong cancellation, no onset/fallback)
+// have elapsed.
+constexpr size_t kWakeEchoRealignAfterMs = 1200;
+constexpr size_t kWakeEchoRealignDurationMs = 400;
 constexpr int64_t kWakeSilenceRatio = 3;
 constexpr int64_t kWakeMinNoiseEnergy = 16;
 constexpr size_t kSamplesPerMs = kSampleRate / 1000;
@@ -887,6 +893,7 @@ bool VoiceAudioFrontend::StartWakeEvaluation(const std::string& raw_arguments) {
 void VoiceAudioFrontend::ClearWakeChunksLocked() {
     wake_chunk_buffer_.clear();
     wake_chunk_bands_.clear();
+    wake_chunk_pure_echo_.clear();
 }
 
 VoiceWakeFrontend::SpeechBand VoiceAudioFrontend::ObserveWakeChunkBandLocked(
@@ -927,11 +934,12 @@ void VoiceAudioFrontend::CleanWakeWindowLocked() {
     multinet_->clean(multinet_data_);
     wake_window_samples_ = 0;
     wake_silent_samples_ = 0;
+    wake_pure_echo_samples_ = 0;
     wake_recent_band_spans_.clear();
 }
 
 void VoiceAudioFrontend::TrackWakeWindowLocked(const std::vector<int16_t>& samples,
-                                               esp_mn_state_t state) {
+                                               esp_mn_state_t state, bool pure_echo_chunk) {
     if (state != ESP_MN_STATE_DETECTING) {
         CleanWakeWindowLocked();
         return;
@@ -952,8 +960,14 @@ void VoiceAudioFrontend::TrackWakeWindowLocked(const std::vector<int16_t>& sampl
     wake_window_samples_ += samples.size();
     const bool silent = energy_q8 <= wake_noise_energy_q8_ * kWakeSilenceRatio;
     wake_silent_samples_ = silent ? wake_silent_samples_ + samples.size() : 0;
-    if (wake_window_samples_ >= kWakeRealignAfterMs * kSamplesPerMs &&
-        wake_silent_samples_ >= kWakeRealignSilenceMs * kSamplesPerMs) {
+    wake_pure_echo_samples_ = pure_echo_chunk ? wake_pure_echo_samples_ + samples.size() : 0;
+    const bool quiet_realign =
+        wake_window_samples_ >= kWakeRealignAfterMs * kSamplesPerMs &&
+        wake_silent_samples_ >= kWakeRealignSilenceMs * kSamplesPerMs;
+    const bool echo_realign =
+        wake_window_samples_ >= kWakeEchoRealignAfterMs * kSamplesPerMs &&
+        wake_pure_echo_samples_ >= kWakeEchoRealignDurationMs * kSamplesPerMs;
+    if (quiet_realign || echo_realign) {
         ++wake_realignments_;
         CleanWakeWindowLocked();
     }
@@ -2240,24 +2254,32 @@ void VoiceAudioFrontend::FeedWakeSamples(const std::vector<int16_t>& tdm,
 #endif
         wake_frontend_.Process(selected.data(), 1, tdm.data() + 1, kInputChannels,
                                selected.size(), wake_frontend_output_, other, wake_backoff,
-                               trial, &wake_frontend_output_bands_);
+                               trial, &wake_frontend_output_bands_,
+                               &wake_frontend_output_pure_echo_);
         wake_chunk_buffer_.insert(wake_chunk_buffer_.end(), wake_frontend_output_.begin(),
                                   wake_frontend_output_.end());
         wake_chunk_bands_.insert(wake_chunk_bands_.end(), wake_frontend_output_bands_.begin(),
                                  wake_frontend_output_bands_.end());
+        wake_chunk_pure_echo_.insert(wake_chunk_pure_echo_.end(),
+                                     wake_frontend_output_pure_echo_.begin(),
+                                     wake_frontend_output_pure_echo_.end());
         if (wake_chunk_bands_.size() != wake_chunk_buffer_.size()) {
             wake_chunk_bands_.resize(wake_chunk_buffer_.size(), wake_frontend_.speech_band());
+        }
+        if (wake_chunk_pure_echo_.size() != wake_chunk_buffer_.size()) {
+            wake_chunk_pure_echo_.resize(wake_chunk_buffer_.size(), uint8_t{0});
         }
     }
     xSemaphoreGive(mutex_);
     if (!filtered) {
         ProcessWakeSamples(selected, generation, epoch, inject,
-                           static_cast<uint8_t>(VoiceWakeFrontend::SpeechBand::kNormal));
+                           static_cast<uint8_t>(VoiceWakeFrontend::SpeechBand::kNormal), false);
         return;
     }
     while (true) {
         std::vector<int16_t> block;
         VoiceWakeFrontend::SpeechBand block_band = VoiceWakeFrontend::SpeechBand::kNormal;
+        bool block_pure_echo = false;
         xSemaphoreTake(mutex_, portMAX_DELAY);
         if (wake_chunk_buffer_.size() >= chunk) {
             block.assign(wake_chunk_buffer_.begin(),
@@ -2270,10 +2292,20 @@ void VoiceAudioFrontend::FeedWakeSamples(const std::vector<int16_t>& tdm,
                     wake_chunk_bands_.begin(),
                     wake_chunk_bands_.begin() + static_cast<std::ptrdiff_t>(chunk));
             }
+            if (wake_chunk_pure_echo_.size() >= chunk) {
+                block_pure_echo = std::all_of(
+                    wake_chunk_pure_echo_.begin(),
+                    wake_chunk_pure_echo_.begin() + static_cast<std::ptrdiff_t>(chunk),
+                    [](uint8_t flag) { return flag != 0; });
+                wake_chunk_pure_echo_.erase(
+                    wake_chunk_pure_echo_.begin(),
+                    wake_chunk_pure_echo_.begin() + static_cast<std::ptrdiff_t>(chunk));
+            }
         }
         xSemaphoreGive(mutex_);
         if (block.empty()) return;
-        ProcessWakeSamples(block, generation, epoch, inject, static_cast<uint8_t>(block_band));
+        ProcessWakeSamples(block, generation, epoch, inject,
+                           static_cast<uint8_t>(block_band), block_pure_echo);
     }
 #endif
 }
@@ -2291,18 +2323,20 @@ void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint3
 #endif
     xSemaphoreGive(mutex_);
     ProcessWakeSamples(samples, generation, epoch, false,
-                       static_cast<uint8_t>(VoiceWakeFrontend::SpeechBand::kNormal));
+                       static_cast<uint8_t>(VoiceWakeFrontend::SpeechBand::kNormal), false);
 #endif
 }
 
 void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint32_t generation,
-                                            uint32_t epoch, bool injected, uint8_t chunk_band) {
+                                            uint32_t epoch, bool injected, uint8_t chunk_band,
+                                            bool pure_echo_chunk) {
 #if !RODAKOS_VOICE_HAS_LOCAL_WAKE
     (void)samples;
     (void)generation;
     (void)epoch;
     (void)injected;
     (void)chunk_band;
+    (void)pure_echo_chunk;
 #else
     xSemaphoreTake(mutex_, portMAX_DELAY);
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
@@ -2344,7 +2378,7 @@ void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint3
         }
         const esp_mn_state_t evaluation_state = multinet_->detect(multinet_data_, samples.data());
         RecordWakeEvaluationLocked(evaluation_state, resolved_band);
-        TrackWakeWindowLocked(samples, evaluation_state);
+        TrackWakeWindowLocked(samples, evaluation_state, pure_echo_chunk);
         if (wake_evaluator_.IsComplete(diagnostic_audio_.sample_count(),
                                        kWakeEvaluationTailMs * (kSampleRate / 1000))) {
             FinishWakeEvaluationLocked("complete");
@@ -2355,7 +2389,7 @@ void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint3
 #endif
     const esp_mn_state_t state = multinet_->detect(multinet_data_, samples.data());
     if (state != ESP_MN_STATE_DETECTED) {
-        TrackWakeWindowLocked(samples, state);
+        TrackWakeWindowLocked(samples, state, pure_echo_chunk);
         xSemaphoreGive(mutex_);
         return;
     }
