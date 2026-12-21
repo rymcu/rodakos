@@ -289,6 +289,10 @@ bool AudioCodecInput::SetGainLocked(int gain, InputGainProfile gain_profile) {
         return true;
     }
 
+    const bool microphones_unchanged = gain_configured_ && gain_ == gain &&
+                                       gain_profile_ != InputGainProfile::kUniform;
+    const bool reference_unchanged = gain_configured_ && gain_profile_ == gain_profile &&
+                                     gain_profile_ != InputGainProfile::kUniform;
     gain_configured_ = false;
     if (gain_profile != InputGainProfile::kUniform) {
         // ES7210 gain masks address physical ADC channels: MIC3 is channel 2,
@@ -298,18 +302,22 @@ bool AudioCodecInput::SetGainLocked(int gain, InputGainProfile gain_profile) {
             ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0) |
             ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1) |
             ESP_CODEC_DEV_MAKE_CHANNEL_MASK(3);
-        const int mic_ret = esp_codec_dev_set_in_channel_gain(
-            codec, kMicrophoneAdcMask, static_cast<float>(gain));
-        if (mic_ret != ESP_CODEC_DEV_OK) {
-            ESP_LOGW(TAG, "Failed to set microphone channel gain to %d: %d", gain, mic_ret);
-            return false;
+        if (!microphones_unchanged) {
+            const int mic_ret = esp_codec_dev_set_in_channel_gain(
+                codec, kMicrophoneAdcMask, static_cast<float>(gain));
+            if (mic_ret != ESP_CODEC_DEV_OK) {
+                ESP_LOGW(TAG, "Failed to set microphone channel gain to %d: %d", gain, mic_ret);
+                return false;
+            }
         }
         const int reference_gain = static_cast<int>(gain_profile);
-        const int reference_ret = esp_codec_dev_set_in_channel_gain(
-            codec, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2), static_cast<float>(reference_gain));
-        if (reference_ret != ESP_CODEC_DEV_OK) {
-            ESP_LOGW(TAG, "Failed to request AEC reference gain: %d", reference_ret);
-            return false;
+        if (!reference_unchanged) {
+            const int reference_ret = esp_codec_dev_set_in_channel_gain(
+                codec, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2), static_cast<float>(reference_gain));
+            if (reference_ret != ESP_CODEC_DEV_OK) {
+                ESP_LOGW(TAG, "Failed to request AEC reference gain: %d", reference_ret);
+                return false;
+            }
         }
         ESP_LOGI(TAG, "Input gain configured: microphones=%d dB, MIC3 reference=%d dB (ADC channel 2)",
                  gain, reference_gain);

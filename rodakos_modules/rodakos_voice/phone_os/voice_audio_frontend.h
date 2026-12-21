@@ -7,6 +7,9 @@
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
 #include "phone_os/voice_diagnostic_audio_buffer.h"
 #include "phone_os/voice_wake_evaluator.h"
+#if RODAKOS_VOICE_HAS_WAKE_AEC
+#include "phone_os/wake_echo_onset.h"
+#endif
 #endif
 #include "phone_os/voice_wake_service.h"
 #include "phone_os/task-retirement.h"
@@ -18,9 +21,11 @@
 #include "phone_os/voice_input_power_history.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -70,6 +75,10 @@ public:
     // microphone, logging every match with its probability. No session opens; threshold
     // and command are restored when the audio is exhausted or listening stops.
     bool StartWakeEvaluation(const std::string& arguments);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS && RODAKOS_VOICE_HAS_WAKE_AEC
+    bool MonitorWakeEchoOnset(bool enable);
+    bool TakeWakeEchoOnset();
+#endif
     bool ReplayDiagnosticAudio();
     void ClearDiagnosticAudio();
     bool ArmAecDiagnosticCapture(uint32_t duration_ms = 6000);
@@ -159,6 +168,10 @@ private:
     VoiceDiagnosticAudioBuffer diagnostic_audio_;
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE
     VoiceWakeEvaluator wake_evaluator_;
+#if RODAKOS_VOICE_HAS_WAKE_AEC
+    std::unique_ptr<WakeEchoOnset> wake_echo_onset_;
+    std::atomic<bool> wake_echo_onset_pending_{false};
+#endif
 #endif
 #endif
     std::string pending_wake_word_;

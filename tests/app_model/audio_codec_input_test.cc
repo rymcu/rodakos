@@ -121,3 +121,39 @@ RODAK_TEST("AudioCodecInput programs 9/6/3/0 dB MIC3 steps on 4-slot TDM and pre
     RODAK_CHECK_EQ(mono[2], int16_t{333});
     RODAK_CHECK_EQ(mono[3], int16_t{444});
 }
+
+RODAK_TEST("AudioCodecInput skips unchanged channel register writes and recovers fully after partial failure") {
+    using Profile = rodakos::AudioCodecInput::InputGainProfile;
+    fake_codec::Reset();
+    rodakos::AudioCodecInput input;
+    RODAK_CHECK(input.OpenForOwner("voice-wake-frontend", 10, 16000, 4, 16, 30, 0,
+                                   Profile::kAecReference9Db));
+    RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes.size(), size_t{2});
+
+    // Changing only MIC3 profile (9 dB -> 0 dB) writes only mask 0x4.
+    fake_codec::in_channel_gain_writes.clear();
+    RODAK_CHECK(input.OpenForOwner("voice-wake-frontend", 10, 16000, 4, 16, 30, 0,
+                                   Profile::kAecReference0Db));
+    RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes.size(), size_t{1});
+    RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes[0].first, uint16_t{0x4});
+    RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes[0].second, 0.0f);
+
+    // Changing only microphone gain (30 dB -> 24 dB) at 0 dB MIC3 writes only mask 0xB.
+    fake_codec::in_channel_gain_writes.clear();
+    RODAK_CHECK(input.OpenForOwner("voice-wake-frontend", 10, 16000, 4, 16, 24, 0,
+                                   Profile::kAecReference0Db));
+    RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes.size(), size_t{1});
+    RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes[0].first, uint16_t{0xB});
+    RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes[0].second, 24.0f);
+
+    // Failed SetGain leaves gain_configured_ cleared so restoring 24 dB rewrites both masks.
+    fake_codec::in_channel_gain_writes.clear();
+    fake_codec::fail_in_channel_gain_mask = 0xB;
+    RODAK_CHECK_FALSE(input.SetGain(18));
+    fake_codec::fail_in_channel_gain_mask = 0;
+    fake_codec::in_channel_gain_writes.clear();
+    RODAK_CHECK(input.SetGain(24));
+    RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes.size(), size_t{2});
+    RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes[0].first, uint16_t{0xB});
+    RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes[1].first, uint16_t{0x4});
+}

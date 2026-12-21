@@ -49,6 +49,9 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
                 "the resolved sdkconfig")
         endif()
     endforeach()
+    if(CONFIG_RODAKOS_VOICE_LOCAL_WAKE AND CONFIG_RODAKOS_WAKE_AEC AND CONFIG_RODAKOS_VOICE_DIAGNOSTICS)
+        list(APPEND _rodak_voice_srcs "phone_os/wake_echo_onset.cc")
+    endif()
     if(NOT CONFIG_RODAKOS_VOICE_LOCAL_WAKE)
         list(REMOVE_ITEM _rodak_voice_srcs
             "phone_os/voice_wake_frontend.cc"

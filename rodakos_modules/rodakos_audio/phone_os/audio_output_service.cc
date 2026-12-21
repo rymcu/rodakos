@@ -65,6 +65,10 @@ bool AudioOutputService::ReserveOwner(const char* owner) {
     const bool available = owner_.empty() || owner_ == owner;
     const std::string active_owner = owner_;
     if (available) {
+        if (owner_ != owner) {
+            owner_ceiling_ = 100;
+            applied_effective_volume_ = -1;
+        }
         owner_ = owner;
     }
     xSemaphoreGive(mutex_);
@@ -91,12 +95,20 @@ bool AudioOutputService::OpenForOwner(const char* owner,
         xSemaphoreTake(mutex_, portMAX_DELAY);
     }
     if (owner_.empty() || owner_ == owner) {
-        ok = output_.Open(sample_rate, channels, bits_per_sample,
-                          volume_.load(std::memory_order_relaxed));
+        if (owner_ != owner) {
+            owner_ceiling_ = 100;
+            applied_effective_volume_ = -1;
+        }
+        const int effective =
+            std::min(owner_ceiling_, volume_.load(std::memory_order_relaxed));
+        ok = output_.Open(sample_rate, channels, bits_per_sample, effective);
         if (ok) {
             owner_ = owner;
+            applied_effective_volume_ = effective;
         } else if (!output_.IsOpen()) {
             owner_.clear();
+            owner_ceiling_ = 100;
+            applied_effective_volume_ = -1;
         }
     }
     if (mutex_ != nullptr) {
@@ -135,6 +147,29 @@ bool AudioOutputService::WriteForOwner(const char* owner, const void* data, int 
     return ok;
 }
 
+bool AudioOutputService::LimitVolumeForOwner(const char* owner, int ceiling) {
+    if (owner == nullptr || owner[0] == '\0' || mutex_ == nullptr ||
+        ceiling < 0 || ceiling > 100) {
+        return false;
+    }
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    bool ok = false;
+    if (owner_ == owner && output_.IsOpen()) {
+        const int effective =
+            std::min(ceiling, volume_.load(std::memory_order_relaxed));
+        if (effective == applied_effective_volume_) {
+            owner_ceiling_ = ceiling;
+            ok = true;
+        } else if (output_.SetVolume(effective)) {
+            owner_ceiling_ = ceiling;
+            applied_effective_volume_ = effective;
+            ok = true;
+        }
+    }
+    xSemaphoreGive(mutex_);
+    return ok;
+}
+
 bool AudioOutputService::SetVolume(int volume) {
     return ApplyVolume(AudioVolumeOperation::kSet, std::clamp(volume, 0, 100)).accepted;
 }
@@ -169,15 +204,22 @@ AudioVolumeResult AudioOutputService::ApplyVolume(AudioVolumeOperation operation
 
     if (valid && configuration_revision_ != std::numeric_limits<uint32_t>::max()) {
         const bool open = output_.IsOpen();
-        if (!open || output_.SetVolume(requested)) {
+        const int effective = std::min(owner_ceiling_, requested);
+        const bool skip_capped_write =
+            open && owner_ceiling_ < 100 && effective == applied_effective_volume_;
+        if (!open || skip_capped_write || output_.SetVolume(effective)) {
+            if (open) {
+                applied_effective_volume_ = effective;
+            }
             // 同一锁区生成回执；不能在另一次查询时推断本次写入是否经过 codec。
             volume_.store(requested, std::memory_order_release);
             ++configuration_revision_;
             result.accepted = true;
             result.volume = requested;
             result.configuration_revision = configuration_revision_;
-            result.application = open ? AudioVolumeApplication::kCodecApplied
-                                      : AudioVolumeApplication::kDeferred;
+            result.application =
+                (open && effective == requested) ? AudioVolumeApplication::kCodecApplied
+                                                 : AudioVolumeApplication::kDeferred;
         }
     }
     xSemaphoreGive(mutex_);
@@ -211,6 +253,8 @@ bool AudioOutputService::IsOpenForOwner(const char* owner) {
 void AudioOutputService::CloseLocked() {
     output_.Close();
     owner_.clear();
+    owner_ceiling_ = 100;
+    applied_effective_volume_ = -1;
 }
 
 }  // namespace rodakos

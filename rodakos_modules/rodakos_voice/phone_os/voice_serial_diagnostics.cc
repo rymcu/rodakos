@@ -43,7 +43,7 @@ bool HandleVoiceSerialDiagnosticCommand(const VoiceSerialDiagnosticTargets& targ
             });
     }
     if (command.rfind("wake_echo ", 0) == 0) {
-        return StartWakeEchoDiagnostic(*audio_output, command.substr(10));
+        return StartWakeEchoDiagnostic(*audio_output, command.substr(10), audio_frontend);
     }
     if (command == "wake") {
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE

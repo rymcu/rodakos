@@ -28,6 +28,11 @@ public:
     void CloseForOwner(const char* owner);
     bool WriteForOwner(const char* owner, const void* data, int bytes);
 
+    // Bounds the active owner's effective output volume without altering the
+    // user's configured volume or revision. Cleared automatically on close or
+    // owner transition; skips redundant codec I2C writes when effective gain
+    // does not change.
+    bool LimitVolumeForOwner(const char* owner, int ceiling);
     bool SetVolume(int volume);
     AudioVolumeResult ApplyVolume(AudioVolumeOperation operation, int value);
     int volume() const;
@@ -42,6 +47,8 @@ private:
     SemaphoreHandle_t mutex_ = nullptr;
     bool initialized_ = false;
     std::atomic<int> volume_{60};
+    int owner_ceiling_ = 100;
+    int applied_effective_volume_ = -1;
     uint32_t configuration_revision_ = 0;
     std::string owner_;
     AudioCodecOutput output_;

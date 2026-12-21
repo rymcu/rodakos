@@ -282,3 +282,23 @@ RODAK_TEST("Continuous 39 s periodic stream sweeps 12 utterances without manual 
     RODAK_CHECK_FALSE(fixture.woke);
     RODAK_CHECK_EQ(fixture.frontend.mode_, VoiceAudioFrontend::Mode::kWakeOnly);
 }
+
+#if RODAKOS_VOICE_HAS_WAKE_AEC && RODAKOS_VOICE_HAS_DIAGNOSTICS
+RODAK_TEST("Ducking monitor is opt-in and teardown clears pending events") {
+    Fixture fixture;
+    auto& input = fixture.frontend;
+    RODAK_CHECK_FALSE(input.MonitorWakeEchoOnset(true));
+    RODAK_CHECK(fixture.Listen());
+    RODAK_CHECK(input.wake_frontend_.Start(true, false));
+    RODAK_CHECK(!input.wake_echo_onset_);
+    RODAK_CHECK(input.MonitorWakeEchoOnset(true));
+    RODAK_CHECK(input.wake_echo_onset_ != nullptr);
+    input.wake_echo_onset_pending_.store(true);
+    RODAK_CHECK(input.TakeWakeEchoOnset());
+    RODAK_CHECK_FALSE(input.TakeWakeEchoOnset());
+    input.wake_echo_onset_pending_.store(true);
+    RODAK_CHECK(input.MonitorWakeEchoOnset(false));
+    RODAK_CHECK(!input.wake_echo_onset_);
+    RODAK_CHECK_FALSE(input.TakeWakeEchoOnset());
+}
+#endif

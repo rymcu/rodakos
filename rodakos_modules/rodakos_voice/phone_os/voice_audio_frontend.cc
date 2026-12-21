@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <utility>
 
 #include <esp_heap_caps.h>
@@ -776,6 +777,29 @@ bool VoiceAudioFrontend::ArmDiagnosticAudio() {
     return ready;
 #endif
 }
+
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS && RODAKOS_VOICE_HAS_WAKE_AEC
+bool VoiceAudioFrontend::MonitorWakeEchoOnset(bool enable) {
+    if (!mutex_) return false;
+    std::unique_ptr<WakeEchoOnset> next;
+    if (enable) {
+        next.reset(new (std::nothrow) WakeEchoOnset);
+        if (!next) return false;
+    }
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool ready = !enable || (mode_ == Mode::kWakeOnly && wake_frontend_.aec_active());
+    if (ready) {
+        wake_echo_onset_.swap(next);
+        wake_echo_onset_pending_.store(false, std::memory_order_release);
+    }
+    xSemaphoreGive(mutex_);
+    return ready;
+}
+
+bool VoiceAudioFrontend::TakeWakeEchoOnset() {
+    return wake_echo_onset_pending_.exchange(false, std::memory_order_acq_rel);
+}
+#endif
 
 bool VoiceAudioFrontend::StartWakeEvaluation(const std::string& raw_arguments) {
 #if !(RODAKOS_VOICE_HAS_LOCAL_WAKE && RODAKOS_VOICE_HAS_DIAGNOSTICS)
