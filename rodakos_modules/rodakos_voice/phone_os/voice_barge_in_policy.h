@@ -1,8 +1,8 @@
 #pragma once
 
 #include <array>
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
 
 namespace rodakos {
 
@@ -45,6 +45,7 @@ public:
         uint32_t vad_speech_ms = 0;
         uint32_t quiet_rejected_ms = 0;
         uint32_t echo_rejected_ms = 0;
+        uint32_t transition_exempted_ms = 0;
     };
 
     static constexpr uint32_t kMinimumSpeechPower = 256 * 256;
@@ -67,20 +68,27 @@ public:
     void StopPlayback();
     // input_power is the microphone power before echo cancellation; 0 means unknown.
     // adc_headroom marks a frame captured at the reduced 24 dB microphone gain.
+    // gain_transition exempts local barge-in confirmation across analog gain transitions
+    // without disarming the policy or interrupting PCM/VAD uplink.
     bool Observe(uint32_t frame_end_ms, uint32_t duration_ms, bool vad_valid, bool vad_speech,
                  uint32_t pcm_power, uint32_t input_power, uint32_t& onset_ms,
-                 bool adc_headroom = false);
+                 bool adc_headroom = false, bool gain_transition = false);
     const Stats& stats() const { return stats_; }
 
 private:
     struct SpeechEvidence {
         uint32_t frame_end_ms = 0;
-        uint32_t evidence_ms = 0;
+        uint16_t evidence_ms = 0;
+        bool loud_residual = false;
+    };
+    struct SpeechWindow {
+        uint32_t duration_ms = 0;
+        bool has_clear_frame = false;
     };
 
     void ClearEvidence();
     void ClearSpeechEvidence();
-    uint32_t RecentSpeechEvidenceMs(uint32_t frame_end_ms) const;
+    SpeechWindow RecentSpeechEvidence(uint32_t frame_end_ms) const;
     bool playing_ = false;
     bool fired_ = false;
     bool armed_ = false;

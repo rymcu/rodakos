@@ -7,9 +7,14 @@ namespace {
 constexpr uint32_t kSilenceRearmMs = 180;
 // 180 ms let a burst of residual echo confirm an interruption on its own.
 constexpr uint32_t kSpeechConfirmMs = 360;
-// After AEC and NS, injected speech during playback passed both energy gates in only
-// 3-4 of the 6 frames of a 360 ms VAD run, and residual echo in at most one.
+// Speech may pass both energy gates in only three of six 60 ms frames.
 constexpr uint32_t kSpeechEvidenceMs = 180;
+// At high speaker levels the first echo burst can also pass three frames.
+// Require one more only when every pass follows loud input (at least -18 dBFS
+// at normal gain) and the AFE has removed at least 9 dB of its power.
+constexpr uint32_t kResidualEvidenceMs = 240;
+constexpr uint32_t kLoudInputPower = 4096U * 4096U;
+constexpr uint64_t kResidualPowerRatio = 8;
 // AEC has only adapted to the wake chime when a reply starts, so the first echo
 // passes through it at nearly full level.
 constexpr uint32_t kPlaybackGraceMs = 400;
@@ -104,16 +109,18 @@ void VoiceBargeInPolicy::ClearSpeechEvidence() {
     evidence_index_ = 0;
 }
 
-uint32_t VoiceBargeInPolicy::RecentSpeechEvidenceMs(uint32_t frame_end_ms) const {
-    uint32_t total = 0;
+VoiceBargeInPolicy::SpeechWindow VoiceBargeInPolicy::RecentSpeechEvidence(
+    uint32_t frame_end_ms) const {
+    SpeechWindow window;
     for (const auto& entry : evidence_) {
         if (entry.evidence_ms != 0 &&
             static_cast<int32_t>(frame_end_ms - entry.frame_end_ms) <
                 static_cast<int32_t>(kSpeechConfirmMs)) {
-            total += entry.evidence_ms;
+            window.duration_ms += entry.evidence_ms;
+            if (!entry.loud_residual) window.has_clear_frame = true;
         }
     }
-    return total;
+    return window;
 }
 
 void VoiceBargeInPolicy::Reset() {
@@ -147,8 +154,9 @@ uint32_t VoiceBargeInPolicy::CalculatePcmPower(const int16_t* samples, size_t co
 }
 
 bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
-                               bool vad_valid, bool vad_speech, uint32_t pcm_power,
-                               uint32_t input_power, uint32_t& onset_ms, bool adc_headroom) {
+                                 bool vad_valid, bool vad_speech, uint32_t pcm_power,
+                                 uint32_t input_power, uint32_t& onset_ms, bool adc_headroom,
+                                 bool gain_transition) {
     if (!playing_ || fired_) {
         return false;
     }
@@ -168,6 +176,29 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     }
     have_frame_ = true;
     last_frame_ms_ = frame_end_ms;
+    if (!vad_speech) {
+        speech_ms_ = 0;
+        ClearSpeechEvidence();
+        silence_ms_ = std::min(kSilenceRearmMs, silence_ms_ + duration_ms);
+        armed_ = silence_ms_ >= kSilenceRearmMs;
+        return false;
+    }
+    stats_.vad_speech_ms += duration_ms;
+    if (gain_transition) {
+        stats_.transition_exempted_ms += duration_ms;
+        silence_ms_ = 0;
+        if (!armed_) {
+            return false;
+        }
+        if (speech_ms_ == 0) {
+            onset_ms_ = frame_end_ms - duration_ms;
+        }
+        speech_ms_ += duration_ms;
+        evidence_[evidence_index_] = {frame_end_ms, 0, false};
+        evidence_index_ = (evidence_index_ + 1) % evidence_.size();
+        return false;
+    }
+
     // WebRTC VAD also labels low-level residual playback as speech after AEC.
     // Require AC energy; DC offset must not turn a quiet frame into speech.
     const bool quiet = pcm_power < EffectiveSpeechPower(kMinimumSpeechPower, adc_headroom);
@@ -176,34 +207,28 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
             ? kStrongSpeechEchoRatio : kEchoResidualRatio;
     const bool echo = !quiet && input_power != 0 &&
                       static_cast<uint64_t>(pcm_power) * allowed_ratio < input_power;
-    if (vad_speech) {
-        stats_.vad_speech_ms += duration_ms;
-        if (quiet) stats_.quiet_rejected_ms += duration_ms;
-        if (echo) stats_.echo_rejected_ms += duration_ms;
-    }
-    if (!vad_speech) {
-        speech_ms_ = 0;
-        ClearSpeechEvidence();
-        silence_ms_ = std::min(kSilenceRearmMs, silence_ms_ + duration_ms);
-        armed_ = silence_ms_ >= kSilenceRearmMs;
-        return false;
-    }
+    if (quiet) stats_.quiet_rejected_ms += duration_ms;
+    if (echo) stats_.echo_rejected_ms += duration_ms;
+
     silence_ms_ = 0;
     if (!armed_) {
         return false;
     }
     const bool passed = !quiet && !echo;
-    const uint32_t prior_evidence_ms = RecentSpeechEvidenceMs(frame_end_ms);
-    if (speech_ms_ == 0 || (passed && prior_evidence_ms == 0)) {
+    if (speech_ms_ == 0 || (passed && RecentSpeechEvidence(frame_end_ms).duration_ms == 0)) {
         onset_ms_ = frame_end_ms - duration_ms;
     }
     speech_ms_ += duration_ms;
     // Speech energy dips between syllables, and AEC/NS cut it further during playback,
     // so the energy gates need only part of the recent VAD run, not every frame.
-    evidence_[evidence_index_] = {frame_end_ms, passed ? duration_ms : 0};
+    const bool loud_residual = input_power >= EffectiveSpeechPower(kLoudInputPower, adc_headroom) &&
+                               static_cast<uint64_t>(pcm_power) * kResidualPowerRatio <= input_power;
+    evidence_[evidence_index_] = {frame_end_ms, static_cast<uint16_t>(passed ? duration_ms : 0),
+                                  loud_residual};
     evidence_index_ = (evidence_index_ + 1) % evidence_.size();
-    if (speech_ms_ < kSpeechConfirmMs ||
-        RecentSpeechEvidenceMs(frame_end_ms) < kSpeechEvidenceMs) {
+    if (speech_ms_ < kSpeechConfirmMs) return false;
+    const auto window = RecentSpeechEvidence(frame_end_ms);
+    if (window.duration_ms < (window.has_clear_frame ? kSpeechEvidenceMs : kResidualEvidenceMs)) {
         return false;
     }
     uint32_t earliest_window_pass_ms = frame_end_ms;

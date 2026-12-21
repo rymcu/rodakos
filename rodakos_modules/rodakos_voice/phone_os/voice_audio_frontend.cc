@@ -81,6 +81,8 @@ constexpr int64_t kAdcHeadroomSpeechHoldUs = 600 * 1000;
 constexpr int64_t kAdcHeadroomMaxSpeechHoldUs = 15 * 1000 * 1000;
 // Same window as VoiceInputPowerHistory: ~140 ms AFE delay plus one 32 ms fetch.
 constexpr int64_t kAdcHeadroomWindowUs = 200 * 1000;
+// 64 ms RX DMA + ES7210 settling window after a 30 <-> 24 dB analog gain step.
+constexpr size_t kAdcGainSettleSamples = 1024;
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE
 constexpr int kDetectionDurationMs = 3000;
 // 0.2 is conservative for a quiet near-field lab. The lower threshold is paired
@@ -1411,7 +1413,11 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
             }
         }
     }
-    const int mic_gain = use_adc_headroom ? kHighPlaybackInputGain : kInputGain;
+    int mic_gain = use_adc_headroom ? kHighPlaybackInputGain : kInputGain;
+    if (mode == Mode::kWakeOnly && use_reference) {
+        mic_gain = kInputGain - mic_selector_.wake_gain_reduction_db();
+        use_adc_headroom = mic_gain < kInputGain;
+    }
     const auto reference = use_reference
         ? ReferenceForVolume(read_volume_, use_adc_headroom)
         : ReferenceSetting{GainProfile::kUniform, VoiceMicSelector::kReferenceHeadroomLevel};
@@ -1419,7 +1425,13 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
                                             kBitsPerSample, mic_gain, kInputChannelMask,
                                             reference.profile);
     input_open_ = opened;
-    if (mode == Mode::kConversation) adc_headroom_active_ = opened && use_adc_headroom;
+    if (mode == Mode::kConversation) {
+        const bool next_headroom = opened && use_adc_headroom;
+        if (opened && adc_headroom_has_read_ && adc_headroom_active_ != next_headroom) {
+            adc_gain_settle_samples_ = kAdcGainSettleSamples;
+        }
+        adc_headroom_active_ = next_headroom;
+    }
     if (opened) {
         reference_headroom_level_ = reference.headroom_level;
         last_error_.clear();
@@ -1536,13 +1548,22 @@ void VoiceAudioFrontend::CaptureTask() {
                     adc_headroom_last_read_valid_ = true;
                     adc_headroom_last_read_us_ = raw_observed_us;
                 }
+                adc_headroom_has_read_ = true;
+                const bool gain_settling = adc_gain_settle_samples_ > 0;
+                if (gain_settling) {
+                    adc_gain_settle_samples_ -=
+                        std::min(adc_gain_settle_samples_, samples.size() / kInputChannels);
+                    adc_gain_transition_valid_ = true;
+                    adc_gain_transition_last_read_us_ = raw_observed_us;
+                }
                 SelectMainMicrophone(samples, selected_samples);
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
                 aec_diagnostic_capture_.AppendRaw(samples.data(), samples.size() / kInputChannels,
                     generation, raw_observed_us, mic_selector_.selected_slot());
                 diagnostic_audio_.ReplacePlaybackSamples(selected_samples);
 #endif
-                RecordConversationInputPowerLocked(selected_samples, raw_observed_us);
+                RecordConversationInputPowerLocked(
+                    selected_samples, raw_observed_us, adc_headroom_active_ && !gain_settling);
             } else if (mode_ == mode && generation == conversation_generation_ &&
                        afe_data_ != nullptr && (afe_resync_pending_ || read_epoch != afe_stream_epoch_)) {
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
@@ -2059,7 +2080,8 @@ void VoiceAudioFrontend::SelectMainMicrophone(const std::vector<int16_t>& input,
 }
 
 void VoiceAudioFrontend::RecordConversationInputPowerLocked(const std::vector<int16_t>& samples,
-                                                            int64_t read_end_us) {
+                                                            int64_t read_end_us,
+                                                            bool settled_24db) {
     if (samples.empty()) return;
     // Remove DC like the barge-in output power does, so an ADC offset cannot pass as echo.
     int64_t sum = 0;
@@ -2070,7 +2092,7 @@ void VoiceAudioFrontend::RecordConversationInputPowerLocked(const std::vector<in
     }
     const int64_t n = static_cast<int64_t>(samples.size());
     const int64_t power = (squares - sum * sum / n) / n;
-    conversation_input_power_.Record(static_cast<uint32_t>(power), read_end_us);
+    conversation_input_power_.Record(static_cast<uint32_t>(power), read_end_us, settled_24db);
 }
 
 void VoiceAudioFrontend::FeedWakeSamples(const std::vector<int16_t>& tdm,
@@ -2085,6 +2107,7 @@ void VoiceAudioFrontend::FeedWakeSamples(const std::vector<int16_t>& tdm,
         xSemaphoreGive(mutex_);
         return;
     }
+    const int wake_backoff = mic_selector_.wake_gain_reduction_db();
     SelectMainMicrophone(tdm, selected);
     // Blocks carry the evaluation epoch they were produced in, so a chunk built before an
     // evaluation starts or stops is dropped instead of reaching the fresh MultiNet window.
@@ -2092,6 +2115,12 @@ void VoiceAudioFrontend::FeedWakeSamples(const std::vector<int16_t>& tdm,
     const uint32_t epoch = wake_evaluator_.epoch();
     const bool eval_active = wake_evaluator_.active();
     if (eval_active) wake_evaluator_.ObserveTdm(tdm);
+#if RODAKOS_VOICE_HAS_WAKE_AEC
+    if (wake_echo_onset_ &&
+        wake_echo_onset_->Observe(tdm.data(), tdm.size() / kInputChannels, wake_backoff)) {
+        wake_echo_onset_pending_.store(true, std::memory_order_release);
+    }
+#endif
     const bool eval_through_frontend = wake_evaluator_.through_frontend();
     const int32_t eval_echo_q12 = wake_evaluator_.echo_q12();
 #else
@@ -2313,13 +2342,16 @@ void VoiceAudioFrontend::ProcessConversationSamples(const int16_t* samples, size
     const bool frame_adc_headroom = adc_headroom_last_read_valid_ &&
         observed_us >= adc_headroom_last_read_us_ &&
         (observed_us - adc_headroom_last_read_us_) < kAdcHeadroomWindowUs;
+    const bool frame_gain_transition = adc_gain_transition_valid_ &&
+        observed_us >= adc_gain_transition_last_read_us_ &&
+        (observed_us - adc_gain_transition_last_read_us_) < kAdcHeadroomWindowUs;
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     aec_diagnostic_capture_.AppendAfe(samples, count, generation, observed_us);
 #endif
     conversation_assembler_.Append(samples, count, recorder_config_, observed_us,
                                    vad_valid, vad_speech, frames_, kMaxQueuedFrames,
-                                   conversation_input_power_.Peak(observed_us),
-                                   frame_adc_headroom);
+                                   conversation_input_power_.Peak(observed_us, frame_adc_headroom),
+                                   frame_adc_headroom, frame_gain_transition);
     xSemaphoreGive(mutex_);
 }
 
@@ -2331,6 +2363,10 @@ void VoiceAudioFrontend::ResetAdcHeadroomLocked() {
     adc_headroom_non_playback_since_us_ = 0;
     adc_headroom_last_read_valid_ = false;
     adc_headroom_last_read_us_ = 0;
+    adc_headroom_has_read_ = false;
+    adc_gain_settle_samples_ = 0;
+    adc_gain_transition_valid_ = false;
+    adc_gain_transition_last_read_us_ = 0;
 }
 
 size_t VoiceAudioFrontend::ResolveReadSamples(Mode mode) const {

@@ -140,7 +140,8 @@ private:
     void ProcessConversationSamples(const int16_t* samples, size_t count, uint32_t generation,
                                     bool vad_valid, bool vad_speech);
     void SelectMainMicrophone(const std::vector<int16_t>& input, std::vector<int16_t>& output);
-    void RecordConversationInputPowerLocked(const std::vector<int16_t>& samples, int64_t read_end_us);
+    void RecordConversationInputPowerLocked(const std::vector<int16_t>& samples, int64_t read_end_us,
+                                            bool settled_24db = false);
     void ResetAdcHeadroomLocked();
     size_t ResolveReadSamples(Mode mode) const;
     void SetErrorLocked(const char* error);
@@ -215,6 +216,10 @@ private:
     int64_t adc_headroom_non_playback_since_us_ = 0;
     bool adc_headroom_last_read_valid_ = false;
     int64_t adc_headroom_last_read_us_ = 0;
+    bool adc_headroom_has_read_ = false;
+    size_t adc_gain_settle_samples_ = 0;
+    bool adc_gain_transition_valid_ = false;
+    int64_t adc_gain_transition_last_read_us_ = 0;
     const esp_afe_sr_iface_t* afe_iface_ = nullptr;
     esp_afe_sr_data_t* afe_data_ = nullptr;
     TaskHandle_t afe_fetch_task_ = nullptr;

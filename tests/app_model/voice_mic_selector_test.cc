@@ -126,3 +126,38 @@ RODAK_TEST("mic selector ResetSession clears hold and lock while keeping chosen 
     Feed(selector, Read(50, 0, 600), 5);
     RODAK_CHECK_EQ(selector.selected_mic(), 2);
 }
+
+RODAK_TEST("mic selector shares main-mic overload headroom with conversation but ignores shouting during quiet reference") {
+    VoiceMicSelector selector;
+    // Loud human speech (±30,500) during quiet playback (reference = ±500, below 1024 RMS)
+    // holds microphone selection during playback but must NOT enter ADC headroom.
+    Feed(selector, Read(30500, 500, 200), 4);
+    RODAK_CHECK(selector.playback_hold());
+    RODAK_CHECK_FALSE(selector.needs_adc_headroom());
+    RODAK_CHECK_EQ(selector.wake_gain_reduction_db(), 0);
+
+    // Sustained strong playback (reference = ±2500, still below 0 dB MIC3 threshold 8720)
+    // where MIC1 saturates (±30,500) enters 30 -> 24 dB headroom for both conversation & wake.
+    auto overload = Read(1000, 2500, 1000);
+    overload[0] = 30500;
+    overload[4] = -30500;
+    selector.Update(overload.data(), overload.size() / 4, 8720);
+    RODAK_CHECK(selector.needs_adc_headroom());
+    RODAK_CHECK_EQ(selector.wake_gain_reduction_db(), 6);
+
+    // During the 1,024-sample (64 ms) RX DMA settling window, old-gain peaks do not step to 12 dB.
+    for (int i = 0; i < 4; ++i) {
+        selector.Update(overload.data(), overload.size() / 4, 8720);
+    }
+    RODAK_CHECK_EQ(selector.wake_gain_reduction_db(), 6);
+    selector.Update(overload.data(), overload.size() / 4, 8720);
+    RODAK_CHECK_EQ(selector.wake_gain_reduction_db(), 12);
+
+    // Echo tail (reference = 0) with loud human speech never steps down further, and 1 s clears all.
+    selector.ResetSession();
+    Feed(selector, Read(500, 2500, 500), 1);
+    Feed(selector, Read(31000, 0, 31000), 5);
+    RODAK_CHECK(selector.playback_hold());
+    RODAK_CHECK_FALSE(selector.needs_adc_headroom());
+    RODAK_CHECK_EQ(selector.wake_gain_reduction_db(), 0);
+}

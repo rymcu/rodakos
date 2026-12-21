@@ -199,3 +199,30 @@ RODAK_TEST("pcm assembly carries the ADC headroom flag across fetch boundaries a
     assembler.Append(full.data(), full.size(), Config(), 2124000, true, false, frames, 80);
     RODAK_CHECK_FALSE(frames.back().adc_headroom);
 }
+
+RODAK_TEST("pcm assembly normalizes mixed-gain input power to emitted scale and flags gain transition") {
+    VoicePcmAssembler assembler;
+    std::deque<VoicePcmFrame> frames;
+    const std::vector<int16_t> chunk(512, 100);
+    // Fetch A at 30 dB (power = 100,000), Fetch B at settled 24 dB (power = 20,000 = 80,000 at 30 dB).
+    // Frame 0 mixes 512 samples of A and 448 samples of B: adc_headroom=true, gain_transition=true,
+    // and input_power must be scaled to 24 dB (100,000 >> 2 = 25,000) rather than raw 100,000.
+    assembler.Append(chunk.data(), chunk.size(), Config(), 1032000, true, true, frames, 80,
+                     100000, false, false);
+    assembler.Append(chunk.data(), chunk.size(), Config(), 1064000, true, true, frames, 80,
+                     20000, true, false);
+    RODAK_CHECK_EQ(frames.size(), size_t{1});
+    RODAK_CHECK(frames[0].adc_headroom);
+    RODAK_CHECK(frames[0].gain_transition);
+    RODAK_CHECK_EQ(frames[0].input_power, uint32_t{25000});
+
+    // Subsequent settled 24 dB fetches (tail of B + C + D) are pure 24 dB -> gain_transition clears.
+    assembler.Append(chunk.data(), chunk.size(), Config(), 1096000, true, true, frames, 80,
+                     20000, true, false);
+    assembler.Append(chunk.data(), chunk.size(), Config(), 1128000, true, true, frames, 80,
+                     18000, true, false);
+    RODAK_CHECK_EQ(frames.size(), size_t{2});
+    RODAK_CHECK(frames[1].adc_headroom);
+    RODAK_CHECK_FALSE(frames[1].gain_transition);
+    RODAK_CHECK_EQ(frames[1].input_power, uint32_t{20000});
+}

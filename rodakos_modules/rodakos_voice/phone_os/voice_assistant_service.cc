@@ -2373,16 +2373,17 @@ bool VoiceAssistantService::SendNextAudioFrame() {
         !speaking_interrupted_ && !interrupt_pending_ &&
         barge_in_policy_.Observe(frame.timestamp_ms, frame.config.frame_duration_ms,
                                  fresh_vad, frame.vad_speech, pcm_power, frame.input_power,
-                                 onset_ms, frame.adc_headroom)) {
+                                 onset_ms, frame.adc_headroom, frame.gain_transition)) {
         interrupt_pending_ = true;
         interrupt_manual_ = false;
         interrupt_onset_ms_ = onset_ms;
         const auto& stats = barge_in_policy_.stats();
         ESP_LOGI(TAG, "AFE VAD confirmed: onset_ms=%" PRIu32 " frame_age_ms=%" PRId32
                      " pcm_power=%" PRIu32 " input_power=%" PRIu32 " vad_speech_ms=%" PRIu32
-                     " quiet_rejected_ms=%" PRIu32 " echo_rejected_ms=%" PRIu32,
+                     " quiet_rejected_ms=%" PRIu32 " echo_rejected_ms=%" PRIu32
+                     " transition_exempted_ms=%" PRIu32,
                  onset_ms, frame_age_ms, pcm_power, frame.input_power, stats.vad_speech_ms,
-                 stats.quiet_rejected_ms, stats.echo_rejected_ms);
+                 stats.quiet_rejected_ms, stats.echo_rejected_ms, stats.transition_exempted_ms);
     }
     xSemaphoreGive(mutex_);
 

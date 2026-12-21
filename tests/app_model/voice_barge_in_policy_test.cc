@@ -544,3 +544,69 @@ RODAK_TEST("barge in ADC headroom scales the strong speech tier but keeps both e
     RODAK_CHECK_FALSE(quiet_echo.fired);
     RODAK_CHECK_EQ(quiet_echo.stats.echo_rejected_ms, uint32_t{360});
 }
+
+RODAK_TEST("input power history normalizes 30 dB and settled 24 dB reads without inflating unsettled DMA blocks") {
+    rodakos::VoiceInputPowerHistory history;
+    // Read 0 at 30 dB: raw power = 120,000 -> 30 dB peak = 120,000, 24 dB peak = 30,000.
+    history.Record(120000, 1000000, false);
+    // Read 1 during 64 ms RX DMA settle after 30->24 dB: still carries 30 dB DMA tail (110,000),
+    // settled_24db=false prevents false 4x inflation to 440,000.
+    history.Record(110000, 1020000, false);
+    // Read 2 at settled 24 dB: raw power = 40,000 -> 30 dB equivalent = 160,000.
+    history.Record(40000, 1080000, true);
+    RODAK_CHECK_EQ(history.Peak(1100000, false), uint32_t{160000});
+    RODAK_CHECK_EQ(history.Peak(1100000, true), uint32_t{40000});
+
+    // After Read 2 ages out, a settled 24 dB read of 25,000 scales back up to 100,000 when
+    // the AFE output returns to 30 dB.
+    history.Record(25000, 1250000, true);
+    RODAK_CHECK_EQ(history.Peak(1300000, true), uint32_t{25000});
+    RODAK_CHECK_EQ(history.Peak(1300000, false), uint32_t{100000});
+}
+
+RODAK_TEST("barge in exempts gain transition frames without disarming and enforces 240 ms on loud residuals") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+
+    // 1. Loud residual burst (input >= 4096^2, pcm <= input / 8): 3 passing frames (180 ms) inside
+    //    360 ms VAD run are rejected; 4 passing frames (240 ms) confirm barge-in.
+    constexpr uint32_t kLoudInput = 5000U * 5000U;
+    constexpr uint32_t kResidualPassPcm = kLoudInput / 16;  // Passes 32x gate, but <= input / 8.
+    for (int i = 0; i < 3; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(policy.Observe(time, 60, true, true, kResidualPassPcm, kLoudInput, onset));
+    }
+    for (int i = 0; i < 3; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(policy.Observe(time, 60, true, true, kLoudInput / 128, kLoudInput, onset));
+    }
+    // Now 3 old passing frames aged out as 3 new ones enter; 4 consecutive passing frames = 240 ms -> confirms.
+    for (int i = 0; i < 3; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(policy.Observe(time, 60, true, true, kResidualPassPcm, kLoudInput, onset));
+    }
+    time += 60;
+    RODAK_CHECK(policy.Observe(time, 60, true, true, kResidualPassPcm, kLoudInput, onset));
+
+    // 2. Gain transition exemption: transition frames cannot confirm barge-in on echo transients,
+    //    yet keep armed_ intact so real speech continuing after settling confirms normally.
+    policy.StartPlayback(2000);
+    time = 2000;
+    Arm(policy, time, onset);
+    for (int i = 0; i < 6; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(
+            policy.Observe(time, 60, true, true, kLoud, kLoud * 2, onset, true, true));
+    }
+    RODAK_CHECK_EQ(policy.stats().transition_exempted_ms, uint32_t{360});
+    // Settled 24 dB speech continues immediately without silence gap: confirms after 3 clear frames.
+    for (int i = 0; i < 2; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(
+            policy.Observe(time, 60, true, true, 20000, 40000, onset, true, false));
+    }
+    time += 60;
+    RODAK_CHECK(policy.Observe(time, 60, true, true, 20000, 40000, onset, true, false));
+}

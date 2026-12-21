@@ -19,6 +19,7 @@ public:
     size_t selected_slot() const { return selected_mic_ == 1 ? 0 : 2; }
     bool playback_hold() const { return hold_samples_ > 0; }
     bool needs_adc_headroom() const { return needs_adc_headroom_; }
+    int wake_gain_reduction_db() const { return wake_gain_reduction_db_; }
 
 private:
     int selected_mic_ = 2;
@@ -28,6 +29,8 @@ private:
     bool speech_lock_ = false;
     size_t hold_samples_ = 0;
     bool needs_adc_headroom_ = false;
+    int wake_gain_reduction_db_ = 0;
+    size_t wake_settle_samples_ = 0;
 };
 
 }  // namespace rodakos
