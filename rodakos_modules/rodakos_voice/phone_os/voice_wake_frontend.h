@@ -1,29 +1,58 @@
 #pragma once
 
+#include "phone_os/voice_features.h"
+#if RODAKOS_VOICE_HAS_WAKE_AEC
+#include "phone_os/wake_echo_filter.h"
+#endif
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace rodakos {
 
+class WakeEchoOnset;
+
 // Echo cancellation and gain in front of the wake recognizer. The conversation path has
 // its own AFE; this one runs synchronously on the capture task between microphone reads,
-// so it adds no task, ring buffer or AFE output contract.
+// so both echo paths share the capture timeline and the existing wake task.
 class VoiceWakeFrontend {
 public:
+    enum class SpeechBand : uint8_t { kNormal = 0, kMasked = 1, kRestored = 2 };
+
+    enum class DualMicPolicy : uint8_t {
+        kAdaptiveStrongEcho = 0,
+        kAlwaysOnHeadroom = 1,
+        kEspSrOnly = 2,
+    };
+
+    // At 0 dB MIC3 gain, moderate Vol 60 playback stays below ~1,800 LSB RMS while
+    // Vol 80+ strong playback exceeds it and benefits from dual-mic suppression.
+    static constexpr uint64_t kStrongDualReferenceEnergy = 3200000ULL;
+
     struct Stats {
         uint32_t aec_frames = 0;
+        uint32_t dual_frames = 0;
+        uint32_t dual_max_us = 0;
+        uint32_t dual_fallbacks = 0;
+        uint32_t recovered_frames = 0;
         // Frames passed through because the loopback carried no playback.
         uint32_t bypassed_frames = 0;
         uint32_t agc_blocks = 0;
         uint32_t failures = 0;
         uint64_t reference_energy = 0;
-        // Mean-square energy into and out of AEC, for echo return loss enhancement.
+        // A silent gap can be hidden by the AEC tail even when no frame was bypassed.
+        uint64_t quiet_reference_samples = 0;
+        // Energy before and after the echo path. Near speech also contributes to these totals.
         uint64_t aec_in_energy = 0;
         uint64_t aec_out_energy = 0;
         // Wall time spent in Process(), including AEC and AGC.
         uint64_t process_us = 0;
         uint64_t processed_samples = 0;
+        uint64_t nlms_us = 0;
+        uint64_t fft_us = 0;
+        uint64_t mask_us = 0;
+        uint64_t hb_us = 0;
     };
 
     VoiceWakeFrontend() = default;
@@ -38,16 +67,33 @@ public:
     bool aec_active() const { return aec_ != nullptr; }
     bool agc_active() const { return agc_ != nullptr; }
 
-    // Takes `count` microphone samples and the matching loopback samples, each read with its
-    // own stride, and emits processed microphone samples into `output`. Samples are delayed
-    // by less than one AEC frame plus one AGC block, so output length can differ from input.
+    void SetDualMicPolicy(DualMicPolicy policy) { dual_mic_policy_ = policy; }
+    DualMicPolicy dual_mic_policy() const { return dual_mic_policy_; }
+
+#if RODAKOS_VOICE_HAS_WAKE_AEC
+    void SetFilterMode(WakeEchoFilter::Mode mode) { echo_filter_.SetMode(mode); }
+    WakeEchoFilter::Mode filter_mode() const { return echo_filter_.mode(); }
+#endif
+
+    // The optional second mic shares the loopback's TDM stride. AEC and AGC
+    // buffer whole blocks, so the output length can differ from the input.
+    // When output_bands is non-null, each emitted sample receives the exact SpeechBand
+    // produced by its originating AEC frame prior to AGC buffering.
     void Process(const int16_t* microphone, size_t microphone_stride, const int16_t* reference,
-                 size_t reference_stride, size_t count, std::vector<int16_t>& output);
+                 size_t reference_stride, size_t count, std::vector<int16_t>& output,
+                 const int16_t* other = nullptr, int gain_reduction_db = 0,
+                 WakeEchoOnset* trial = nullptr,
+                 std::vector<SpeechBand>* output_bands = nullptr);
     void Reset();
     Stats stats() const { return stats_; }
+    SpeechBand speech_band() const { return last_emitted_band_; }
 
 private:
     void ApplyGain(int16_t* samples, size_t count);
+#if RODAKOS_VOICE_HAS_WAKE_AEC
+    bool CancelStrongPlayback(const int16_t* frame, const int16_t* other, size_t stride,
+                              int gain_reduction_db);
+#endif
 
     // ESP-SR declares afe_aec_handle_t as an anonymous-struct typedef, which cannot be
     // forward-declared; the .cc owns the real type.
@@ -58,6 +104,18 @@ private:
     std::vector<int16_t> pending_;
     int16_t* aec_output_ = nullptr;
     std::vector<int16_t> agc_pending_;
+    std::vector<SpeechBand> agc_pending_bands_;
+    SpeechBand last_emitted_band_ = SpeechBand::kNormal;
+    DualMicPolicy dual_mic_policy_ = DualMicPolicy::kAdaptiveStrongEcho;
+#if RODAKOS_VOICE_HAS_WAKE_AEC
+    WakeEchoFilter echo_filter_;
+    bool strong_playback_ = false;
+    size_t dual_hangover_samples_ = 0;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    size_t restored_tail_samples_ = 0;
+#endif
+    unsigned slow_frames_ = 0;
+#endif
     Stats stats_;
 };
 

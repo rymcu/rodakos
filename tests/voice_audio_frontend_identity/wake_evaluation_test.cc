@@ -284,6 +284,55 @@ RODAK_TEST("Continuous 39 s periodic stream sweeps 12 utterances without manual 
 }
 
 #if RODAKOS_VOICE_HAS_WAKE_AEC && RODAKOS_VOICE_HAS_DIAGNOSTICS
+RODAK_TEST("Sample-synced SpeechBand window preserves masked scoring across post-utterance tail and blocks late single-chunk relaxation") {
+    Fixture fixture;
+    RODAK_CHECK(fixture.Listen());
+    using Band = rodakos::VoiceWakeFrontend::SpeechBand;
+
+    // 1. Utterance spoken during 360 ms of kMasked strong playback followed by 120 ms of
+    // post-phoneme kNormal tail before MultiNet returns DETECTED: still scored as kMasked.
+    for (int i = 0; i < 18; ++i) {
+        std::vector<int16_t> samples(kChunk, 600);
+        fixture.frontend.ProcessWakeSamples(
+            samples, fixture.frontend.wake_generation_, fixture.frontend.wake_evaluator_.epoch(),
+            false, static_cast<uint8_t>(Band::kMasked));
+    }
+    for (int i = 0; i < 5; ++i) {
+        std::vector<int16_t> samples(kChunk, 100);
+        fixture.frontend.ProcessWakeSamples(
+            samples, fixture.frontend.wake_generation_, fixture.frontend.wake_evaluator_.epoch(),
+            false, static_cast<uint8_t>(Band::kNormal));
+    }
+    // target=0.46 vs ge=0.42 fails kNormal (needs > 1.25 * 0.42 = 0.525) but passes kMasked.
+    SetWakeCompetition(.46F, .42F, 2);
+    {
+        std::vector<int16_t> samples(kChunk, 100);
+        fixture.frontend.ProcessWakeSamples(
+            samples, fixture.frontend.wake_generation_, fixture.frontend.wake_evaluator_.epoch(),
+            false, static_cast<uint8_t>(Band::kNormal));
+    }
+    RODAK_CHECK_EQ(fixture.frontend.mode_, VoiceAudioFrontend::Mode::kIdle);
+
+    // 2. Re-arm in quiet kNormal for 400 ms, then a single trailing kMasked chunk arrives right at
+    // DETECTED: window majority remains kNormal so "ni hao da ge" near-miss (0.46 vs 0.42) is rejected.
+    RODAK_CHECK(fixture.Listen());
+    SetDetection(false);
+    for (int i = 0; i < 20; ++i) {
+        std::vector<int16_t> samples(kChunk, 600);
+        fixture.frontend.ProcessWakeSamples(
+            samples, fixture.frontend.wake_generation_, fixture.frontend.wake_evaluator_.epoch(),
+            false, static_cast<uint8_t>(Band::kNormal));
+    }
+    SetWakeCompetition(.46F, .42F, 2);
+    {
+        std::vector<int16_t> samples(kChunk, 600);
+        fixture.frontend.ProcessWakeSamples(
+            samples, fixture.frontend.wake_generation_, fixture.frontend.wake_evaluator_.epoch(),
+            false, static_cast<uint8_t>(Band::kMasked));
+    }
+    RODAK_CHECK_EQ(fixture.frontend.mode_, VoiceAudioFrontend::Mode::kWakeOnly);
+}
+
 RODAK_TEST("Ducking monitor is opt-in and teardown clears pending events") {
     Fixture fixture;
     auto& input = fixture.frontend;
