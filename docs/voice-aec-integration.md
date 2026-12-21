@@ -20,15 +20,20 @@ the four-channel stream from `AudioCodecInput`
 (`rodakos_modules/rodakos_audio/rodakos_adapters/audio_codec_input.cc`), selects the active
 microphone and retains the loopback reference as `M/R`, then passes it to ESP-SR AFE with
 `AEC_MODE_VOIP_HIGH_PERF` and WebRTC VAD (`VAD_MODE_0`). Recorder uses its own input ownership and the default uniform
-gain profile. Conversation capture uses `InputGainProfile::kAecReference10Db`,
-keeping microphones at 30 dB while requesting 10 dB (9 dB after ES7210
-quantization) for the reference channel at normal levels. During conversation, four
-loopback samples at or beyond ±24,576 in one 20 ms read select 24 dB microphone gain
-and 0 dB reference gain for the next read. The driver changes the two gain masks
-on the open ADC. The lower gains stay in effect through playback and return to
-normal after one second of inactive loopback. Wake monitoring keeps the normal
-profile when its own echo canceller is enabled. It is a separate synchronous ESP-SR AEC
-in front of MultiNet, described in [wake word evaluation](voice-wake-evaluation.md#wake-frontend-aec-and-agc).
+gain profile. Conversation and wake capture step `MIC3` reference gain by system
+output volume (`0–68`: 9 dB / `±24,576` trip; `69–81`: 6 dB / `±17,398`;
+`82–93`: 3 dB / `±12,317`; `94–100`: 0 dB / `±8,720`, applied only when
+`AudioCodecInput::is_tdm_4slot_ == true` so ESP32-P4 2-slot ES8311 capture is
+untouched). Either four `MIC3` samples beyond the active volume-band threshold OR two
+main-microphone peaks at/beyond `±30,000` with sustained reference energy (`≥ 1024²`)
+enter first-stage `24 dB` microphone headroom (`0 dB` reference) for conversation;
+wake monitoring adds a second `18 dB` stage under persistent main-mic overload.
+`VoiceInputPowerHistory` normalizes settled 24 dB reads to the 30 dB power scale on
+ingest and scales once to the target frame's gain, while `VoicePcmAssembler` marks
+`gain_transition` across the 64 ms RX DMA settling window plus 200 ms AFE delay (or
+mixed-gain sub-chunks) so transitional frames continue normal Opus/VAD uplink without
+confirming local barge-in. Wake monitoring runs its synchronous canceller in front of
+MultiNet, described in [wake word evaluation](voice-wake-evaluation.md#wake-frontend-aec-and-agc).
 
 Fetched PCM, including silence, is the continuous Opus uplink source. Frames
 carry sample-weighted VAD metadata and a sample-clock timestamp. The service
@@ -51,12 +56,13 @@ the last 360 ms of that speech, frames totalling at least 180 ms must pass both
 energy gates:
 
 - DC-removed AFE output RMS of at least 256 (about -42.1 dBFS).
-- AFE output power at least 1/32 (−15 dB) of the loudest microphone input power
-  over the last 200 ms, measured before AEC. For strong output (RMS at least 512),
-  the existing ratio is 1/96. The fetch timestamp expires old raw reads even when
-  capture pauses. A frame below the applicable ratio is treated
-  as echo residual. A frame without input power (`input_power = 0`) skips this
-  gate.
+- AFE output power at least 1/32 (−15 dB) of the loudest gain-consistent microphone
+  input power over the last 200 ms, measured before AEC. For strong output (RMS at
+  least 512), the ratio is 1/96. When all qualifying frames in the 360 ms speech
+  window carry strong echo-residual characteristics (`strong_echo`), `VoiceBargeInPolicy`
+  extends required passing evidence from 180 ms to 240 ms while keeping 180 ms as soon
+  as any clean frame (`< 32x` ratio) appears. Frames flagged `gain_transition`
+  exempt local barge-in confirmation without interrupting PCM uplink.
 
 Short noise, invalid VAD, missing frames, and stale queued PCM do not trigger an
 interruption. A VAD silence frame ends the run and clears the energy evidence.

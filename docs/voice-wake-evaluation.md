@@ -61,11 +61,14 @@ tests show false wakes. **RodakOS keeps 你好达克.**
 MultiNet times out `kDetectionDurationMs` (3 s) after `clean()` and discards its buffered audio.
 With the previous static window, a phrase that began 2 s into the window matched 1/9 times, against
 9/9 at 0 s and 1 s. A phrase that starts at a random time therefore failed about one time in three
-on top of every acoustic loss. The window now restarts after 400 ms of silence once it is at least
-1 s old, so a phrase onset is always within the first second. The silence floor follows the
-quietest chunk at once and rises slowly, so pauses between syllables do not restart the window.
-It is kept in fixed point so it can still rise to very quiet steady noise, and an evaluation
-resets it so its test signal is not mistaken for the room.
+on top of every acoustic loss. In quiet rooms the window restarts after 400 ms of silence once it is
+at least 1 s old. During continuous modulated playback (where syllable valleys prevent the quiet-room
+silence ratio from holding for 400 ms), `TrackWakeWindowLocked` also realigns once the window is at
+least 1.2 s old and 400 ms of continuous verified pure-echo frames (`MIC3` active, `≥ 6 dB` echo
+attenuation, reference-normalized residual within pure-echo bounds, and no speech onset, gain switch,
+or slow-frame fallback) have elapsed. `wake_eval` supports continuous multi-utterance periodic stream
+phase sweeps (`<lead_ms>x<repeats>@<stride_ms>`, or `--continuous-repeats` / `--continuous-stride-ms`
+in `tools/run_wake_eval.py`) without per-trial manual `clean()`.
 
 With realignment, `ni hao da ke` matched 54/54 trials with onsets of 0, 0.5, 1, 1.5, 2 and 2.5 s,
 and 36/36 (onsets 0, 1, 2 and 2.5 s) on the final build. The near-miss false accepts stayed at 6/30
@@ -106,11 +109,20 @@ echo cancellation and WebRTC gain control on the capture task, in front of Multi
 synchronous: no extra task, ring buffer, or AFE output contract. The conversation AFE is unchanged.
 
 - **AEC** (`afe_aec_create("MR", 4, AFE_TYPE_SR, AFE_MODE_LOW_COST)`) uses the selected microphone
-  and the ES8311 loopback in TDM slot 1. Wake capture now opens the ADC with the conversation's
-  10 dB reference gain so the loopback is usable. AEC takes about 20% of one core, so it runs only
-  while the loopback carries playback (mean square above 1024, about −60 dBFS) and for 1 s after.
-  Otherwise the microphone passes straight through. A failed AEC frame passes the microphone
-  through too, so the timeline is never broken.
+  and the volume-stepped ES8311 loopback in TDM slot 1 while playback is active (mean square above
+  1024, about −60 dBFS, plus 1 s hangover). Under `DualMicPolicy::kAdaptiveStrongEcho`, moderate
+  24 dB headroom playback (e.g. Vol 60) stays on full-band 16 kHz ESP-SR AEC, whereas strong Vol 80+
+  playback or 18 dB second-stage protection engages `WakeEchoFilter` (`wake_echo_filter.cc`): a
+  delay-aligned ($D = 525$ samples) complementary dual-band canceller combining half-rate
+  double-talk-protected dual-NLMS + coherence mask (`0–4 kHz`) with pre-NLMS raw low-pass subtraction
+  $x_{\text{hb}}[n] = x_{\text{raw}}[n - D] - x_{\text{lp,raw}}[n]$ (`2.5–8 kHz`) and 4-stage
+  microsecond profiling (`nlms_us / fft_us / mask_us / hb_us`). Each sample emitted into
+  `wake_chunk_buffer_` carries its originating `SpeechBand` and verified pure-echo flag so MultiNet
+  candidate disambiguation (including competing rivals `"ni hao da ge"`, `"ni hao da ka"`,
+  `"ni hao da kai"`, and prefix rival ID 5 `"ni hao da ke ai"`) stays time-aligned across AGC and
+  gain transitions. Diagnostic-only ducking (`wake_echo <seconds> <db> duck`) remains strictly gated
+  behind `CONFIG_RODAKOS_VOICE_DIAGNOSTICS && CONFIG_RODAKOS_WAKE_AEC` and is never wired to
+  production TTS or media playback.
 - **AGC** (`esp_agc_open(AGC_MODE_2)`, 9 dB compression gain, −3 dBFS target, limiter on) runs on
   every 10 ms block and costs about 1% of one core.
 - `CONFIG_RODAKOS_WAKE_AEC` and `CONFIG_RODAKOS_WAKE_AGC`
