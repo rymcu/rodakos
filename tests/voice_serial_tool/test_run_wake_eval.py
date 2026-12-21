@@ -204,6 +204,11 @@ class EvaluateTest(unittest.TestCase):
             port.replies["wake_eval"] = [reply, old, done]
             device.evaluate(140, 0, "", 5)
             self.assertEqual(device.last_trial, {"wake_candidates": [scores]})
+            extended = old + " other=0.156 restored=0 prefix=0.512 top_id=5 rank=2"
+            port.replies["wake_eval"] = [reply, extended, done]
+            device.evaluate(140, 0, "", 5)
+            self.assertEqual(device.last_trial["wake_candidates"], [dict(
+                scores, other=0.156, restored=False, prefix_rival=0.512, top_id=5, target_rank=2)])
 
     def test_output_loss_after_a_match_invalidates_the_window_and_drains_the_reply(self):
         reply = f'{tool.RESULT_PREFIX}{{"ok":true,"command":"wake_eval"}}'

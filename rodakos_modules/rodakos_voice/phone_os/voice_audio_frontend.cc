@@ -110,32 +110,48 @@ constexpr int64_t kWakeMinNoiseEnergy = 16;
 constexpr size_t kSamplesPerMs = kSampleRate / 1000;
 constexpr int kWakeCommandId = 1;
 constexpr int kGeCommandId = 2;
+constexpr int kKaCommandId = 3;
+constexpr int kKaiCommandId = 4;
+constexpr int kPrefixRivalCommandId = 5;
 
 bool RegisterWakeCandidates(const std::string& command) {
     if (esp_mn_commands_add(kWakeCommandId, command.c_str()) != ESP_OK) return false;
-    // MultiNet uses toneless pinyin. Give it competing endings only for
-    // this pronunciation, so custom identities retain their original grammar.
+    // MultiNet uses toneless pinyin. Give it competing endings and the five-syllable
+    // prefix rival only for the default pronunciation, so custom identities retain
+    // their original grammar.
     if (command != "ni hao da ke") return true;
     return esp_mn_commands_add(kGeCommandId, "ni hao da ge") == ESP_OK &&
-           esp_mn_commands_add(3, "ni hao da ka") == ESP_OK &&
-           esp_mn_commands_add(4, "ni hao da kai") == ESP_OK;
+           esp_mn_commands_add(kKaCommandId, "ni hao da ka") == ESP_OK &&
+           esp_mn_commands_add(kKaiCommandId, "ni hao da kai") == ESP_OK &&
+           esp_mn_commands_add(kPrefixRivalCommandId, "ni hao da ke ai") == ESP_OK;
 }
 
 struct WakeMatch {
     float target = 0.f;
     float ge = 0.f;
     float other = 0.f;
+    float prefix_rival = 0.f;
+    int top_id = 0;
+    int target_rank = 0;
+
+    float max_alternative() const { return std::max({ge, other, prefix_rival}); }
 
     bool Accept(VoiceWakeFrontend::SpeechBand band, float threshold) const {
         if (target < threshold) return false;
+        if (top_id == kPrefixRivalCommandId || target <= 1.15f * prefix_rival) return false;
         if (band == VoiceWakeFrontend::SpeechBand::kMasked) {
-            const float ge_limit = std::max(.7f * ge, ge - .2f);
+            const float ge_limit = ge >= .50f
+                ? 1.15f * ge
+                : std::max(.82f * ge, ge - .12f);
             return target > std::max(other, ge_limit);
         }
-        const float ge_limit = band == VoiceWakeFrontend::SpeechBand::kRestored
-                                   ? std::max(.8f * ge, ge - .05f)
-                                   : 1.25f * ge;
-        return target > std::max(1.25f * other, ge_limit);
+        if (band == VoiceWakeFrontend::SpeechBand::kRestored) {
+            const float ge_limit = ge >= .50f
+                ? 1.18f * ge
+                : std::max(.85f * ge, ge - .05f);
+            return target > std::max(1.25f * other, ge_limit);
+        }
+        return target > std::max(1.25f * other, 1.25f * ge);
     }
 };
 
@@ -157,13 +173,35 @@ VoiceWakeFrontend::SpeechBand ResolveChunkBand(
 WakeMatch ScoreWakeCandidates(const esp_mn_results_t* results) {
     if (!results || results->num <= 0 || results->num > ESP_MN_RESULT_MAX_NUM) return {};
     WakeMatch match;
+    bool has_target = false;
+    float top_score = -1.f;
     for (int i = 0; i < results->num; ++i) {
         const int id = results->command_id[i];
         const float score = results->prob[i];
         if (!std::isfinite(score)) return {};
-        if (id == kWakeCommandId) match.target = std::max(match.target, score);
-        else if (id == kGeCommandId) match.ge = std::max(match.ge, score);
-        else match.other = std::max(match.other, score);
+        if (score > top_score || (score == top_score && id != kWakeCommandId)) {
+            top_score = score;
+            match.top_id = id;
+        }
+        if (id == kWakeCommandId) {
+            has_target = true;
+            match.target = std::max(match.target, score);
+        } else if (id == kGeCommandId) {
+            match.ge = std::max(match.ge, score);
+        } else if (id == kPrefixRivalCommandId) {
+            match.prefix_rival = std::max(match.prefix_rival, score);
+        } else {
+            match.other = std::max(match.other, score);
+        }
+    }
+    if (has_target) {
+        int rank = 1;
+        for (int i = 0; i < results->num; ++i) {
+            if (results->command_id[i] != kWakeCommandId && results->prob[i] > match.target) {
+                ++rank;
+            }
+        }
+        match.target_rank = rank;
     }
     return match;
 }
@@ -997,12 +1035,15 @@ void VoiceAudioFrontend::RecordWakeEvaluationLocked(esp_mn_state_t state,
     const auto match = ScoreWakeCandidates(results);
     const bool accepted = match.Accept(effective_band, wake_evaluator_.threshold());
     wake_evaluator_.RecordDetection(accepted);
-    ESP_LOGI(TAG, "Wake candidates: target=%.3f alternative=%.3f ge=%.3f strong=%d other=%.3f restored=%d",
-             static_cast<double>(match.target), static_cast<double>(std::max(match.ge, match.other)),
+    ESP_LOGI(TAG,
+             "Wake candidates: target=%.3f alternative=%.3f ge=%.3f strong=%d "
+             "other=%.3f restored=%d prefix=%.3f top_id=%d rank=%d",
+             static_cast<double>(match.target), static_cast<double>(match.max_alternative()),
              static_cast<double>(match.ge),
              effective_band != VoiceWakeFrontend::SpeechBand::kNormal ? 1 : 0,
              static_cast<double>(match.other),
-             effective_band == VoiceWakeFrontend::SpeechBand::kRestored ? 1 : 0);
+             effective_band == VoiceWakeFrontend::SpeechBand::kRestored ? 1 : 0,
+             static_cast<double>(match.prefix_rival), match.top_id, match.target_rank);
     ESP_LOGI(TAG, "Wake evaluation detected: at_ms=%u matched=%d prob=%.3f text=%s", at_ms,
              accepted ? 1 : 0, static_cast<double>(match.target),
              results != nullptr ? results->string : "");

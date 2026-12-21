@@ -255,9 +255,15 @@ RODAK_TEST("Wake evaluation counts physical clips by TDM slot and clears them fo
 RODAK_TEST("A stronger competing pronunciation keeps the listener armed and logs split candidates") {
     Fixture fixture;
     RODAK_CHECK(fixture.Listen());
+    RODAK_CHECK_EQ(RegisteredCommandCount(), 5);
     SetWakeCompetition(.72F, .80F, 2);
     fixture.Feed(1);
     SetWakeCompetition(.43F, .43F, 3);
+    fixture.Feed(1);
+    // ID 5 ("ni hao da ke ai") rejects "ni hao da ke" when prefix rival wins or stays within 15%.
+    SetWakeCompetition(.54F, .62F, 5);
+    fixture.Feed(1);
+    SetWakeCompetition(.52F, .48F, 5);
     fixture.Feed(1);
     RODAK_CHECK_EQ(fixture.frontend.mode_, VoiceAudioFrontend::Mode::kWakeOnly);
     RODAK_CHECK_FALSE(fixture.frontend.wake_notification_pending_);
@@ -265,6 +271,48 @@ RODAK_TEST("A stronger competing pronunciation keeps the listener armed and logs
     SetWakeCompetition(.26F, .17F, 2);
     fixture.Feed(1);
     RODAK_CHECK_EQ(fixture.frontend.mode_, VoiceAudioFrontend::Mode::kIdle);
+}
+
+RODAK_TEST("Calibrated SpeechBand margins reject high-confidence brother near-miss while keeping all positive hits") {
+    Fixture fixture;
+    RODAK_CHECK(fixture.Listen());
+    using Band = rodakos::VoiceWakeFrontend::SpeechBand;
+
+    auto eval_under_band = [&](Band band, float target, float rival, int rival_id) {
+        if (fixture.frontend.mode_ != VoiceAudioFrontend::Mode::kWakeOnly) {
+            RODAK_CHECK(fixture.Listen());
+        }
+        SetDetection(false);
+        for (int i = 0; i < 16; ++i) {
+            std::vector<int16_t> chunk(kChunk, 400);
+            fixture.frontend.ProcessWakeSamples(
+                chunk, fixture.frontend.wake_generation_, fixture.frontend.wake_evaluator_.epoch(),
+                false, static_cast<uint8_t>(band));
+        }
+        SetWakeCompetition(target, rival, rival_id);
+        std::vector<int16_t> chunk(kChunk, 400);
+        fixture.frontend.ProcessWakeSamples(
+            chunk, fixture.frontend.wake_generation_, fixture.frontend.wake_evaluator_.epoch(),
+            false, static_cast<uint8_t>(band));
+        return fixture.frontend.mode_ == VoiceAudioFrontend::Mode::kIdle;
+    };
+
+    // Measured "ni hao da ge" false-accept pair from BigSmart near-duck (0.702 vs 0.613) is rejected across all bands.
+    RODAK_CHECK_FALSE(eval_under_band(Band::kNormal, .702F, .613F, 2));
+    RODAK_CHECK_FALSE(eval_under_band(Band::kRestored, .702F, .613F, 2));
+    RODAK_CHECK_FALSE(eval_under_band(Band::kMasked, .702F, .613F, 2));
+
+    // Measured positive hits (0.194 vs 0.153 normal, 0.830 vs 0.664 slow, 0.328 vs 0.353 fast, 0.144 vs 0.0 fast) pass.
+    RODAK_CHECK(eval_under_band(Band::kNormal, .194F, .153F, 2));
+    RODAK_CHECK(eval_under_band(Band::kRestored, .830F, .664F, 2));
+    RODAK_CHECK(eval_under_band(Band::kRestored, .328F, .353F, 2));
+    RODAK_CHECK(eval_under_band(Band::kMasked, .328F, .353F, 2));
+    RODAK_CHECK(eval_under_band(Band::kNormal, .144F, .0F, 2));
+
+    // Prefix rival ID 5 ("ni hao da ke ai") rejects close prefix matches even in kMasked/kRestored,
+    // while passing genuine "ni hao da ke" when ID 1 clearly beats ID 5.
+    RODAK_CHECK_FALSE(eval_under_band(Band::kMasked, .55F, .50F, 5));
+    RODAK_CHECK(eval_under_band(Band::kMasked, .58F, .22F, 5));
 }
 
 RODAK_TEST("Continuous 39 s periodic stream sweeps 12 utterances without manual per-trial clean") {
