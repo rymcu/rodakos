@@ -7,6 +7,7 @@ async page => {
   const step = n => ui('.wiz-step[data-step="' + n + '"]').click();
   const requests = [];
   let mockImage = false;
+  let mockBuildSaved = false;
   let releaseOld;
   const delayed = new Promise(resolve => { releaseOld = resolve; });
   const intercept = async route => {
@@ -28,6 +29,14 @@ async page => {
       return route.fulfill({ response, json });
     }
     requests.push(request.postDataJSON());
+    if (path === "/api/build/start" && mockBuildSaved) {
+      const { action, draft } = request.postDataJSON();
+      return route.fulfill({ json: {
+        job_id: 99, state: "succeeded", action, target: draft.product, elapsed_seconds: 1, return_code: 0,
+        progress: { current: 0, total: 0, stage: "" }, log_count: 1, artifact: null,
+        logs: [{ seq: 1, stream: "system", line: "Saved declarative product '" + draft.product + "' -> a & b" }],
+      } });
+    }
     return route.fulfill({ status: 409, json: { error: "Test intercepted request" } });
   };
   const ready = () => page.waitForFunction(() => {
@@ -278,6 +287,39 @@ async page => {
     check(await ui("#wizInputProductId").inputValue() === "quota_safe_node", "Backup could not be restored after reload");
     check(await page.evaluate(() => localStorage.getItem("rodakos.studio.draft.v2:quota_case") === null), "Original backup not cleaned up after successful restore");
     await page.evaluate(() => localStorage.clear());
+
+    // Identical drafts left by a tab that restored another open tab's draft show as one entry.
+    await page.evaluate(draft => {
+      const entry = savedAt => JSON.stringify({
+        version: 2, savedAt, wizStep: 5, experience: "guided",
+        draft: { ...draft, product: "twin_node" }, selectedScenario: null,
+      });
+      localStorage.setItem("rodakos.studio.draft.v2:twin_a", entry(Date.now() - 2000));
+      localStorage.setItem("rodakos.studio.draft.v2:twin_b", entry(Date.now() - 1000));
+    }, baseDraft);
+    await page.reload();
+    await ui("#draftRestore").waitFor({ state: "visible" });
+    check(await ui("#draftRestoreSelect").isHidden(), "Identical drafts listed twice");
+    await ui("#btnDiscardDraft").click();
+    check(await page.evaluate(() => !Object.keys(localStorage).some(k => k.includes("twin_"))), "Discard left a duplicate copy");
+    check(await ui("#draftRestore").isHidden(), "Discarded duplicate surfaced again");
+
+    // A custom draft saved by a build is no longer selectable from the preset list.
+    await preset("product:env_display_node");
+    await step(5);
+    await edit("#wizInputDeviceName", "Saved custom draft");
+    mockBuildSaved = true;
+    try {
+      await ui("#btnWizCompile").click();
+      await ui("#confirmAccept").click();
+      await page.waitForResponse("**/api/bootstrap");
+      await ready();
+    } finally {
+      mockBuildSaved = false;
+    }
+    await ui("#btnHideConsoleInline").click();
+    await preset("board:rymcu_bigsmart");
+    check(await ui('#presetSelect option[value="__custom__"]').isDisabled(), "Saved custom draft still selectable");
 
     await ui("#btnModeGuided").click();
     await preset("product:env_display_node");

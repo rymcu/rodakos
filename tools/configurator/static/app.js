@@ -795,6 +795,7 @@
     ) {
       state.savedDraft = null;
     }
+    syncCustomPresetOption();
     persistDraft();
   }
 
@@ -848,7 +849,21 @@
       else drafts.push({ ...stored, savedAt, key });
     }
     drafts.sort((a, b) => b.savedAt - a.savedAt);
-    return drafts;
+    // Restoring a draft in a second tab while the first tab is open leaves two identical copies.
+    const unique = [];
+    const seen = new Map();
+    for (const item of drafts) {
+      const body = JSON.stringify([item.draft, item.selectedScenario ?? null]);
+      const kept = seen.get(body);
+      if (kept) {
+        kept.duplicateKeys.push(item.key);
+      } else {
+        const entry = { ...item, duplicateKeys: [] };
+        seen.set(body, entry);
+        unique.push(entry);
+      }
+    }
+    return unique;
   }
 
   function offerDraftRestore(initialDrafts) {
@@ -902,7 +917,7 @@
       loadPresetValue("__custom__");
       populatePresetSelect();
       if (persistDraft()) {
-        removeStoredDraft(selected.key);
+        [selected.key, ...selected.duplicateKeys].forEach(removeStoredDraft);
         showToast("已恢复草稿");
       } else {
         showToast("已恢复草稿，但浏览器存储写入失败，已保留原备份");
@@ -912,7 +927,7 @@
     $("btnDiscardDraft").onclick = () => {
       const selected = selectedDraft();
       if (!selected) return;
-      if (!removeStoredDraft(selected.key)) {
+      if (![selected.key, ...selected.duplicateKeys].map(removeStoredDraft).every(Boolean)) {
         showToast("浏览器存储操作失败，无法删除该草稿");
         return;
       }
@@ -1010,8 +1025,17 @@
       };
     }
     $("presetSelect").value = state.activePresetKey;
+    syncCustomPresetOption();
     syncInputsFromDraft();
     evaluateAndRender();
+  }
+
+  // The custom entry is only selectable while a custom draft is active or parked in savedDraft.
+  function syncCustomPresetOption() {
+    const option = $("presetSelect").options[0];
+    if (option?.value === "__custom__") {
+      option.disabled = !state.savedDraft && state.activePresetKey !== "__custom__";
+    }
   }
 
   function inferProfileFromFeatures(features = state.draft.features) {
