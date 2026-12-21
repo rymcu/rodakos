@@ -88,6 +88,7 @@ public:
     void Reset();
     Stats stats() const { return stats_; }
     SpeechBand speech_band() const { return last_emitted_band_; }
+    size_t buffered_samples() const { return pending_.size() / 2 + agc_pending_.size(); }
 
 private:
     void ApplyGain(int16_t* samples, size_t count);
@@ -111,7 +112,9 @@ private:
     DualMicPolicy dual_mic_policy_ = DualMicPolicy::kAdaptiveStrongEcho;
     int last_gain_reduction_db_ = 0;
     size_t gain_settle_samples_ = 0;
+    uint64_t prev_frame_in_energy_ = 0;
     uint64_t prev_mean_ref_energy_ = 0;
+    uint64_t prev2_mean_ref_energy_ = 0;
     float echo_res_ratio_ = 0.f;
     uint32_t echo_ratio_frames_ = 0;
     bool echo_ratio_initialized_ = false;

@@ -1560,27 +1560,37 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
     const auto reference = use_reference
         ? ReferenceForVolume(read_volume_, use_adc_headroom)
         : ReferenceSetting{GainProfile::kUniform, VoiceMicSelector::kReferenceHeadroomLevel};
+    const bool was_open = input_open_;
     const bool opened = input_.OpenForOwner(owner, priority, kSampleRate, kInputChannels,
                                             kBitsPerSample, mic_gain, kInputChannelMask,
                                             reference.profile);
-    input_open_ = opened;
+    const bool keep_streaming = !opened && was_open && input_.IsOpen();
+    input_open_ = opened || keep_streaming;
     if (mode == Mode::kConversation) {
-        const bool next_headroom = opened && use_adc_headroom;
-        if (opened && adc_headroom_has_read_ && adc_headroom_active_ != next_headroom) {
-            adc_gain_settle_samples_ = kAdcGainSettleSamples;
+        if (opened) {
+            const bool next_headroom = use_adc_headroom;
+            if (adc_headroom_has_read_ && adc_headroom_active_ != next_headroom) {
+                adc_gain_settle_samples_ = kAdcGainSettleSamples;
+            }
+            adc_headroom_active_ = next_headroom;
+        } else if (keep_streaming) {
+            if (adc_headroom_has_read_ && adc_headroom_active_ != use_adc_headroom) {
+                adc_gain_settle_samples_ = kAdcGainSettleSamples;
+            }
+        } else {
+            adc_headroom_active_ = false;
         }
-        adc_headroom_active_ = next_headroom;
     }
     if (opened) {
         reference_headroom_level_ = reference.headroom_level;
         last_error_.clear();
-    } else {
+    } else if (!keep_streaming) {
         last_error_ = mode == Mode::kWakeOnly
                           ? "Microphone unavailable for wake-word monitoring"
                           : "Microphone unavailable for assistant session";
     }
     xSemaphoreGive(mutex_);
-    return opened;
+    return input_open_;
 }
 
 void VoiceAudioFrontend::CaptureTask() {
@@ -2397,9 +2407,11 @@ void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint3
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     if (wake_evaluator_.active()) {
         if (!injected) wake_evaluator_.FillSamples(diagnostic_audio_, samples);
+        const size_t in_flight =
+            wake_chunk_buffer_.size() + (injected ? wake_frontend_.buffered_samples() : 0);
         const size_t mn_fed_end =
-            wake_evaluator_.fed_samples() >= wake_chunk_buffer_.size()
-                ? wake_evaluator_.fed_samples() - wake_chunk_buffer_.size()
+            wake_evaluator_.fed_samples() >= in_flight
+                ? wake_evaluator_.fed_samples() - in_flight
                 : 0;
         const size_t mn_fed_begin =
             mn_fed_end >= samples.size() ? mn_fed_end - samples.size() : 0;
@@ -2437,6 +2449,15 @@ void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint3
 
     const auto match = ScoreWakeCandidates(multinet_->get_results(multinet_data_));
     CleanWakeWindowLocked();
+    ESP_LOGI(TAG,
+             "Wake candidates: target=%.3f alternative=%.3f ge=%.3f strong=%d "
+             "other=%.3f restored=%d prefix=%.3f top_id=%d rank=%d",
+             static_cast<double>(match.target), static_cast<double>(match.max_alternative()),
+             static_cast<double>(match.ge),
+             resolved_band != VoiceWakeFrontend::SpeechBand::kNormal ? 1 : 0,
+             static_cast<double>(match.other),
+             resolved_band == VoiceWakeFrontend::SpeechBand::kRestored ? 1 : 0,
+             static_cast<double>(match.prefix_rival), match.top_id, match.target_rank);
     if (!match.Accept(resolved_band, kDetectionThreshold)) {
         xSemaphoreGive(mutex_);
         return;

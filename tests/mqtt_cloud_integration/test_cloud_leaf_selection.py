@@ -1230,6 +1230,36 @@ class CloudLeafSelectionTests(unittest.TestCase):
                 with self.subTest(lan=lan, serial=serial, release_tests=release):
                     self.assertEqual(self.unit_problems(BIGSMART_MAIN, lan, serial, release), [])
 
+    def test_bigsmart_wiring_omits_voice_diagnostic_symbols_when_voice_diagnostics_disabled(self):
+        feature_defines = (
+            "ESP_PLATFORM=1",
+            "RODAKOS_FEATURE_IOT_KIT=0",
+            "RODAKOS_FEATURE_STORAGE=1",
+            "RODAKOS_FEATURE_USB_MSC=1",
+            "RODAKOS_FEATURE_JPEG_ALLOC=1",
+            "RODAKOS_FEATURE_UI=1",
+            "RODAKOS_FEATURE_APPEARANCE=1",
+            "RODAKOS_FEATURE_MOTION=1",
+            "RODAKOS_FEATURE_AUDIO=1",
+            "RODAKOS_FEATURE_VOICE=1",
+            "RODAKOS_FEATURE_CAMERA=1",
+            "RODAKOS_FEATURE_RTC=1",
+            "RODAKOS_FEATURE_APPS=1",
+            "CONFIG_RODAKOS_VOICE_LOCAL_WAKE=1",
+        )
+        trimmed = self.preprocessed(BIGSMART_MAIN, lan=True, serial=True, defines=feature_defines)
+        for forbidden in ("voice_serial_diagnostics.h", "voice_wake_echo_diagnostic.h",
+                          "HandleVoiceSerialDiagnosticCommand", "StopWakeEchoDiagnostic"):
+            self.assertNotIn(forbidden, trimmed)
+        self.assertIn("SetBeforeTransportCallback", trimmed)
+        self.assertIn("SerialProvisioningService", trimmed)
+
+        enabled = self.preprocessed(BIGSMART_MAIN, lan=True, serial=True,
+                                    defines=(*feature_defines, "CONFIG_RODAKOS_VOICE_DIAGNOSTICS=1"))
+        for expected in ("voice_serial_diagnostics.h", "voice_wake_echo_diagnostic.h",
+                         "HandleVoiceSerialDiagnosticCommand", "StopWakeEchoDiagnostic"):
+            self.assertIn(expected, enabled)
+
     def test_standard_runtime_wiring_follows_each_channel_combination(self):
         for lan, serial in CHANNEL_COMBOS:
             with self.subTest(lan=lan, serial=serial):

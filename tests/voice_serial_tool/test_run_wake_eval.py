@@ -305,6 +305,25 @@ class SummaryTest(unittest.TestCase):
         cell = report["pos_stream"]["140"]
         self.assertEqual((cell["trials"], cell["woke"], cell["rate"]), (12, 10, 0.833))
 
+    def test_continuous_stream_deduplicates_multiple_hits_within_same_repeat_window(self):
+        rows = [{
+            "label": "pos_stream",
+            "threshold": 140,
+            "lead_ms": 0,
+            "repeats": 4,
+            "repeat_stride_ms": 3250,
+            # Repeat 0 triggers twice (780 ms and 1120 ms), repeat 1 misses, repeat 2 triggers
+            # slightly into repeat 3's early tail (6500 + 3350 = 9850 < 9750 + 250), repeat 3 misses.
+            "detections": [
+                {"at_ms": 780, "matched": True, "prob": 0.82},
+                {"at_ms": 1120, "matched": True, "prob": 0.41},
+                {"at_ms": 9850, "matched": True, "prob": 0.76},
+            ],
+        }]
+        report = tool.summarize(rows, [140])
+        cell = report["pos_stream"]["140"]
+        self.assertEqual((cell["trials"], cell["woke"], cell["rate"]), (4, 2, 0.5))
+
 
 if __name__ == "__main__":
     unittest.main()

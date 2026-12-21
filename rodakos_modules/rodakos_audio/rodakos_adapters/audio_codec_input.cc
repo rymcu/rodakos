@@ -164,10 +164,11 @@ bool AudioCodecInput::OpenForOwner(const char* owner,
     }
 
     if (codec_open_ && MatchesOpenFormat(sample_rate, channels, bits_per_sample, channel_mask)) {
+        const bool same_owner = owner_ == owner;
         owner_ = owner;
         owner_priority_ = priority;
         const bool gain_set = SetGainLocked(gain, gain_profile);
-        if (!gain_set) CloseLocked();
+        if (!gain_set && !same_owner) CloseLocked();
         xSemaphoreGive(mutex_);
         return gain_set;
     }

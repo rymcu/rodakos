@@ -157,3 +157,38 @@ RODAK_TEST("AudioCodecInput skips unchanged channel register writes and recovers
     RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes[0].first, uint16_t{0xB});
     RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes[1].first, uint16_t{0x4});
 }
+
+RODAK_TEST("AudioCodecInput preserves open stream on transient same-owner gain failure and closes on failed owner handoff") {
+    using Profile = rodakos::AudioCodecInput::InputGainProfile;
+    fake_codec::Reset();
+    rodakos::AudioCodecInput input;
+    RODAK_CHECK(input.OpenForOwner("voice-conversation-frontend", 30, 16000, 4, 16, 30, 0,
+                                   Profile::kAecReference9Db));
+    RODAK_CHECK_EQ(fake_codec::opens, 1);
+    RODAK_CHECK_EQ(fake_codec::closes, 0);
+
+    // Transient ES7210 I2C failure during an in-place same-owner 30 -> 24 dB step must NOT tear
+    // down the open I2S0 RX DMA stream or drop ownership, and must rewrite both masks on retry.
+    fake_codec::fail_in_channel_gain_mask = 0x4;
+    RODAK_CHECK_FALSE(input.OpenForOwner("voice-conversation-frontend", 30, 16000, 4, 16, 24, 0,
+                                         Profile::kAecReference0Db));
+    RODAK_CHECK(input.IsOpen());
+    RODAK_CHECK_EQ(fake_codec::closes, 0);
+    int16_t samples[16]{};
+    RODAK_CHECK(input.ReadForOwner("voice-conversation-frontend", samples, sizeof(samples)));
+
+    fake_codec::fail_in_channel_gain_mask = 0;
+    fake_codec::in_channel_gain_writes.clear();
+    RODAK_CHECK(input.OpenForOwner("voice-conversation-frontend", 30, 16000, 4, 16, 24, 0,
+                                   Profile::kAecReference0Db));
+    RODAK_CHECK_EQ(fake_codec::opens, 1);
+    RODAK_CHECK_EQ(fake_codec::closes, 0);
+    RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes.size(), size_t{2});
+
+    // A cross-owner handoff whose gain write fails still closes and rejects cleanly.
+    fake_codec::fail_in_channel_gain_mask = 0xB;
+    RODAK_CHECK_FALSE(input.OpenForOwner("higher-owner", 40, 16000, 4, 16, 30, 0,
+                                         Profile::kAecReference9Db));
+    RODAK_CHECK_FALSE(input.IsOpen());
+    RODAK_CHECK_EQ(fake_codec::closes, 1);
+}

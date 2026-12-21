@@ -90,7 +90,9 @@ endif()
 # it in ota_0 instead of changing the partition table.
 idf_component_get_property(ESP_SR_COMPONENT_DIR espressif__esp-sr COMPONENT_DIR)
 idf_component_get_property(ESP_DSP_COMPONENT_LIB espressif__esp-dsp COMPONENT_LIB)
-target_link_libraries(${COMPONENT_LIB} PRIVATE ${ESP_DSP_COMPONENT_LIB})
+if(CMAKE_BUILD_EARLY_EXPANSION OR (CONFIG_RODAKOS_VOICE_LOCAL_WAKE AND CONFIG_RODAKOS_WAKE_AEC))
+    target_link_libraries(${COMPONENT_LIB} PRIVATE ${ESP_DSP_COMPONENT_LIB})
+endif()
 idf_build_get_property(RODAKOS_BUILD_DIR BUILD_DIR)
 set(RODAKOS_SR_MODELS_BIN "${RODAKOS_BUILD_DIR}/srmodels/srmodels.bin")
 file(GLOB_RECURSE RODAKOS_SR_MODEL_INPUTS CONFIGURE_DEPENDS

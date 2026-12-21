@@ -103,7 +103,9 @@ void VoiceWakeFrontend::Reset() {
     last_emitted_band_ = SpeechBand::kNormal;
     last_gain_reduction_db_ = 0;
     gain_settle_samples_ = 0;
+    prev_frame_in_energy_ = 0;
     prev_mean_ref_energy_ = 0;
+    prev2_mean_ref_energy_ = 0;
     echo_res_ratio_ = 0.f;
     echo_ratio_frames_ = 0;
     echo_ratio_initialized_ = false;
@@ -160,7 +162,9 @@ void VoiceWakeFrontend::Process(const int16_t* microphone, size_t microphone_str
         echo_ratio_initialized_ = false;
         echo_ratio_frames_ = 0;
         echo_res_ratio_ = 0.f;
+        prev_frame_in_energy_ = 0;
         prev_mean_ref_energy_ = 0;
+        prev2_mean_ref_energy_ = 0;
     }
     if (aec_ == nullptr) {
         agc_pending_.reserve(agc_pending_.size() + count);
@@ -243,7 +247,9 @@ void VoiceWakeFrontend::Process(const int16_t* microphone, size_t microphone_str
                 echo_ratio_initialized_ = false;
                 echo_ratio_frames_ = 0;
                 echo_res_ratio_ = 0.f;
+                prev_frame_in_energy_ = 0;
                 prev_mean_ref_energy_ = 0;
+                prev2_mean_ref_energy_ = 0;
                 gain_settle_samples_ -= std::min(gain_settle_samples_, aec_frame_);
                 for (size_t i = 0; i < aec_frame_; ++i) {
                     agc_pending_.push_back(pending_[consumed + i * 2]);
@@ -277,6 +283,8 @@ void VoiceWakeFrontend::Process(const int16_t* microphone, size_t microphone_str
                 ++stats_.failures;
                 echo_ratio_initialized_ = false;
                 echo_ratio_frames_ = 0;
+                prev_frame_in_energy_ = 0;
+                prev2_mean_ref_energy_ = prev_mean_ref_energy_;
                 prev_mean_ref_energy_ = mean_ref_energy;
                 for (size_t i = 0; i < aec_frame_; ++i) {
                     agc_pending_.push_back(pending_[consumed - aec_frame_ * 2 + i * 2]);
@@ -320,18 +328,28 @@ void VoiceWakeFrontend::Process(const int16_t* microphone, size_t microphone_str
             stats_.aec_out_energy += frame_out_energy;
 
             bool pure_echo = false;
-            const bool ref_active = mean_ref_energy >= kReferenceActiveEnergy;
+            bool ref_active = mean_ref_energy >= kReferenceActiveEnergy;
             bool fallback_or_onset = gain_settling;
+            uint64_t aligned_in_energy = frame_in_energy;
+            uint64_t aligned_ref_denom = std::max(mean_ref_energy, prev_mean_ref_energy_) + 256ULL;
 #if RODAKOS_VOICE_HAS_WAKE_AEC
-            if (slow_frames_ > 0 || (allow_dual && !strong_playback_)) {
+            if (slow_frames_ > 0 || (allow_dual && !strong_playback_) ||
+                (strong_playback_ && !prev_strong)) {
                 fallback_or_onset = true;
+            }
+            if (strong_playback_ && prev_strong) {
+                // WakeEchoFilter has a 525-sample (~1 frame) pipeline delay, so aec_output_
+                // emitted on this call belongs to the previous 512-sample input frame.
+                ref_active = prev_mean_ref_energy_ >= kReferenceActiveEnergy;
+                aligned_in_energy = prev_frame_in_energy_;
+                aligned_ref_denom = std::max(prev_mean_ref_energy_, prev2_mean_ref_energy_) + 256ULL;
             }
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
             if (restored_tail_samples_ > 0) fallback_or_onset = true;
 #endif
 #endif
             if (ref_active && !fallback_or_onset) {
-                const float in_ms = static_cast<float>(frame_in_energy) / static_cast<float>(aec_frame_);
+                const float in_ms = static_cast<float>(aligned_in_energy) / static_cast<float>(aec_frame_);
                 const float out_ms = static_cast<float>(frame_out_energy) / static_cast<float>(aec_frame_);
                 float passband_power_gain = 1.f;
                 bool low_mask_ok = true;
@@ -340,13 +358,13 @@ void VoiceWakeFrontend::Process(const int16_t* microphone, size_t microphone_str
                     const float input_scale = gain_reduction_db == 12 ? 2.f : 1.f;
                     const float linear_gain = input_scale * 1.75f;
                     passband_power_gain = linear_gain * linear_gain;
-                    low_mask_ok = echo_filter_.last_mean_mask() < .20f;
+                    low_mask_ok = echo_filter_.last_mean_mask() < .20f &&
+                                  echo_filter_.last_hb_gain() < .35f;
                 }
 #endif
                 // At least 6 dB (4x power) true echo cancellation relative to passband gain.
                 const bool attenuated = out_ms * 4.f <= in_ms * passband_power_gain + 64.f;
-                const uint64_t ref_denom = std::max(mean_ref_energy, prev_mean_ref_energy_) + 256ULL;
-                const float r_res = (out_ms + 64.f) / static_cast<float>(ref_denom);
+                const float r_res = (out_ms + 64.f) / static_cast<float>(aligned_ref_denom);
                 if (echo_ratio_frames_ < kPureEchoWarmupFrames) {
                     if (attenuated && low_mask_ok) {
                         echo_res_ratio_ = echo_ratio_initialized_
@@ -363,6 +381,8 @@ void VoiceWakeFrontend::Process(const int16_t* microphone, size_t microphone_str
                     echo_res_ratio_ += .005f * (std::min(r_res, 1.5f * echo_res_ratio_) - echo_res_ratio_);
                 }
             }
+            prev_frame_in_energy_ = frame_in_energy;
+            prev2_mean_ref_energy_ = prev_mean_ref_energy_;
             prev_mean_ref_energy_ = mean_ref_energy;
 
             agc_pending_.insert(agc_pending_.end(), aec_output_, aec_output_ + aec_frame_);

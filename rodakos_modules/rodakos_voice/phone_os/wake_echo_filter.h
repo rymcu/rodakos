@@ -43,6 +43,7 @@ public:
     void ResetProfileStats() { profile_ = {}; }
     float last_unity_max_error() const { return last_unity_max_error_; }
     float last_mean_mask() const { return last_mean_mask_; }
+    float last_hb_gain() const { return last_hb_gain_; }
 
     // mr contains interleaved [selected microphone, MIC3]. The other mic
     // comes from the same read. Each successful call emits count samples.
@@ -59,6 +60,7 @@ private:
     ProfileStats profile_{};
     float last_unity_max_error_ = 0.f;
     float last_mean_mask_ = 0.f;
+    float last_hb_gain_ = 0.f;
 };
 
 }  // namespace rodakos

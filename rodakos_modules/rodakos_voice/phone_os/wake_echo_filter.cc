@@ -205,8 +205,24 @@ struct HalfBand {
     }
 };
 
+// Complementary 15-tap 16 kHz half-band high-pass (delta[n - 7] - h_lp[n]) matching
+// x_hb's stopband (< 3.2 kHz), 4 kHz crossover, and unity > 4.8 kHz passband gain.
+struct HalfBandHighPass {
+    float z[14];
+
+    float Filter(float sample) {
+        const float y = .49812708f * z[6] - .304947517f * (z[5] + z[7]) +
+                        .068411777f * (z[3] + z[9]) - .016179253f * (z[1] + z[11]) +
+                        .003651454f * (sample + z[13]);
+        for (size_t k = 13; k > 0; --k) z[k] = z[k - 1];
+        z[0] = sample;
+        return y;
+    }
+};
+
 struct alignas(16) HotDynamic {
     HalfBand mic, other, loopback, synthesis, raw_synthesis;
+    HalfBandHighPass ref_hp, other_hp;
     alignas(16) float samples[2 * kTaps];
     alignas(16) float path_x[kTaps];
     alignas(16) float path_y[kTaps];
@@ -236,8 +252,6 @@ struct History {
     size_t raw_mic_pos;
     float ref_hp_history[kHbHistoryHops];
     float other_hp_history[kHbHistoryHops];
-    float prev_ref_sample;
-    float prev_other_sample;
     float nlms_echo_err;
     float hb_echo_ratio;
     float hb_floor;
@@ -251,62 +265,37 @@ struct History {
 
 struct WakeEchoFilter::State {
     History h;
-    HotState embedded_hot;
-    HotState* hot = nullptr;
-    bool owns_internal_hot = false;
+    alignas(16) HotState hot;
     float frequency[kBins];
-
-    void BindHotState() {
-        if (!hot) {
-            void* internal = heap_caps_aligned_calloc(
-                16, 1, sizeof(HotState), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-            if (internal) {
-                hot = static_cast<HotState*>(internal);
-                owns_internal_hot = true;
-            } else {
-                hot = &embedded_hot;
-                owns_internal_hot = false;
-            }
-        }
-    }
-
-    void ReleaseHotState() {
-        if (owns_internal_hot && hot) {
-            heap_caps_free(hot);
-        }
-        hot = nullptr;
-        owns_internal_hot = false;
-    }
 
     void ResetDynamic() {
         std::memset(&h, 0, sizeof(h));
         h.hb_echo_ratio = 1.f;
         h.hb_floor = 64.f;
-        if (hot) std::memset(&hot->dyn, 0, sizeof(hot->dyn));
+        std::memset(&hot.dyn, 0, sizeof(hot.dyn));
     }
 
     void Init() {
-        BindHotState();
         for (size_t i = 0; i < kFft; ++i) {
-            hot->tables.window[i] = std::sin(kPi * (static_cast<float>(i) + .5f) / kFft);
+            hot.tables.window[i] = std::sin(kPi * (static_cast<float>(i) + .5f) / kFft);
             if (i < kSubHop) {
                 const float angle = -2.f * kPi * static_cast<float>(i) / kFft;
-                hot->tables.twiddle[i] = {std::cos(angle), std::sin(angle)};
+                hot.tables.twiddle[i] = {std::cos(angle), std::sin(angle)};
             }
             if (i < kBins) {
                 frequency[i] = LogPower(static_cast<float>(i) * 8000.f / (450.f * kFft));
             }
-            hot->tables.reversed[i] =
-                i ? static_cast<uint8_t>((hot->tables.reversed[i >> 1] >> 1) | ((i & 1) << 6)) : 0;
+            hot.tables.reversed[i] =
+                i ? static_cast<uint8_t>((hot.tables.reversed[i >> 1] >> 1) | ((i & 1) << 6)) : 0;
         }
         ResetDynamic();
     }
 
     // A private transform keeps the shared ESP-DSP FFT tables owned by ESP-SR.
     void Transform(bool inverse) {
-        auto* blk = hot->dyn.block;
-        const auto* rev = hot->tables.reversed;
-        const auto* tw = hot->tables.twiddle;
+        auto* blk = hot.dyn.block;
+        const auto* rev = hot.tables.reversed;
+        const auto* tw = hot.tables.twiddle;
         for (size_t i = 0; i < kFft; ++i) {
             if (i < rev[i]) std::swap(blk[i], blk[rev[i]]);
         }
@@ -327,14 +316,13 @@ struct WakeEchoFilter::State {
     float Cancel(const int16_t* mr, const int16_t* other, size_t stride, float scale,
                  Mode mode, float* raw_lp_hop, float* raw_mic_hop,
                  float& ref_hp_energy, float& other_hp_energy) {
-        auto& dyn = hot->dyn;
-        const auto* win = hot->tables.window;
+        auto& dyn = hot.dyn;
+        const auto* win = hot.tables.window;
         float energy = 0.f;
         for (size_t j = 0; j < kTaps; ++j) energy += dyn.samples[j] * dyn.samples[j];
         float power = 0.f;
         ref_hp_energy = 0.f;
         other_hp_energy = 0.f;
-        const float scale_sq = scale * scale;
         for (size_t i = 0; i < kSubHop; ++i) {
             const float m0 = static_cast<float>(mr[4 * i]);
             const float m1 = static_cast<float>(mr[4 * i + 2]);
@@ -343,17 +331,15 @@ struct WakeEchoFilter::State {
 
             const float r0 = static_cast<float>(mr[4 * i + 1]);
             const float r1 = static_cast<float>(mr[4 * i + 3]);
-            const float dr0 = r0 - h.prev_ref_sample;
-            const float dr1 = r1 - r0;
-            h.prev_ref_sample = r1;
-            ref_hp_energy += (dr0 * dr0 + dr1 * dr1) * scale_sq;
+            const float hr0 = dyn.ref_hp.Filter(r0 * scale);
+            const float hr1 = dyn.ref_hp.Filter(r1 * scale);
+            ref_hp_energy += hr0 * hr0 + hr1 * hr1;
 
             const float o0 = static_cast<float>(other[2 * i * stride]);
             const float o1 = static_cast<float>(other[(2 * i + 1) * stride]);
-            const float do0 = o0 * scale - h.prev_other_sample;
-            const float do1 = (o1 - o0) * scale;
-            h.prev_other_sample = o1 * scale;
-            other_hp_energy += do0 * do0 + do1 * do1;
+            const float ho0 = dyn.other_hp.Filter(o0 * scale);
+            const float ho1 = dyn.other_hp.Filter(o1 * scale);
+            other_hp_energy += ho0 * ho0 + ho1 * ho1;
 
             const float r = dyn.loopback.Decimate(r0, r1);
             power += .5f * (r0 * r0 + r1 * r1);
@@ -409,7 +395,7 @@ struct WakeEchoFilter::State {
     }
 
     void Analyze(Frame& f, float power, Mode mode) {
-        auto* blk = hot->dyn.block;
+        auto* blk = hot.dyn.block;
         h.count = .98f * h.count + 1.f;
         h.reference_power += .65f * (power - h.reference_power);
         h.reference_mean += (h.reference_power - h.reference_mean) / h.count;
@@ -447,7 +433,7 @@ struct WakeEchoFilter::State {
 
     void ApplyMask(const Frame& now, const Frame& next, const Frame& last, Mode mode,
                    float& upper_mid_mask, float& mean_mask) {
-        auto* blk = hot->dyn.block;
+        auto* blk = hot.dyn.block;
         float upper_sum = 0.f;
         size_t upper_count = 0;
         float all_sum = 0.f;
@@ -488,9 +474,10 @@ struct WakeEchoFilter::State {
 
     void SynthesizeBands(size_t j, Mode mode, const float* raw_lp_hop, const float* raw_mic_hop,
                          float ref_hp_energy, float other_hp_energy, float upper_mid_mask,
-                         int16_t* out, float& unity_max_err) {
-        auto& dyn = hot->dyn;
-        const auto* win = hot->tables.window;
+                         int16_t* out, float& unity_max_err, float& hop_hb_gain) {
+        auto& dyn = hot.dyn;
+        const auto* win = hot.tables.window;
+        hop_hb_gain = 0.f;
         float y_lp[kHop];
         float x_hb[kHop];
         float delayed_raw_buf[kHop];
@@ -566,20 +553,20 @@ struct WakeEchoFilter::State {
             const float expected_hb = h.hb_echo_ratio * aligned_ref_hp + h.hb_floor;
             const float post_snr = hb_power / (expected_hb + 1.f);
 
-            // Asymmetric dual-mic boost only: an axial talker in front of BigSmart
-            // produces equal energy on both mics and is never penalized.
+            // Asymmetric dual-mic boost only when the selected microphone leads `other`
+            // in the same >3.5 kHz complementary band: an axial talker produces equal
+            // energy on both mics (asym_ratio ~ 1, never penalized), and speaker-side
+            // excess on `other` never boosts loudspeaker echo on `x_hb`.
             const float aligned_other_hp = h.other_hp_history[(j - 4) % kHbHistoryHops];
-            const float asym_ratio = hb_power > aligned_other_hp
-                ? hb_power / (aligned_other_hp + 100.f)
-                : aligned_other_hp / (hb_power + 100.f);
+            const float asym_ratio = hb_power / (aligned_other_hp + 100.f);
             const float asym_boost = (asym_ratio > 2.2f && post_snr > 1.35f)
                 ? std::min(.35f, .15f * (asym_ratio - 2.2f))
                 : 0.f;
 
-            const float excess = std::max(0.f, post_snr - 1.35f) + asym_boost;
+            const float excess = std::min(12.f, std::max(0.f, post_snr - 1.35f)) + asym_boost;
             h.hb_snr = .55f * h.hb_snr + .45f * excess;
             hb_gain = h.hb_snr / (1.f + h.hb_snr);
-            if (aligned_ref_hp < 100.f) {
+            if (aligned_ref_hp < 100.f && post_snr > 1.35f) {
                 hb_gain = std::max(hb_gain, std::clamp(upper_mid_mask * 1.15f, 0.f, 1.f));
             }
             if (post_snr > 1.8f) {
@@ -590,6 +577,7 @@ struct WakeEchoFilter::State {
             }
             hb_gain = std::clamp(hb_gain, 0.f, 1.f);
         }
+        hop_hb_gain = hb_gain;
 
         const float prev_gain = j < 4 ? 0.f : h.prev_hb_gain;
         const float gain_step = (hb_gain - prev_gain) * (1.f / kHop);
@@ -619,7 +607,7 @@ struct WakeEchoFilter::State {
 
     void ProcessHop(const int16_t* mr, const int16_t* other, size_t stride, float scale,
                     Mode mode, int16_t* output, ProfileStats& profile,
-                    float& unity_max_err, float& mean_mask) {
+                    float& unity_max_err, float& mean_mask, float& hop_hb_gain) {
         float raw_lp_hop[kSubHop];
         float raw_mic_hop[kHop];
         float ref_hp_energy = 0.f;
@@ -640,7 +628,7 @@ struct WakeEchoFilter::State {
         Transform(true);
         const int64_t t4 = esp_timer_get_time();
         SynthesizeBands(j, mode, raw_lp_hop, raw_mic_hop, ref_hp_energy, other_hp_energy,
-                        upper_mid_mask, output, unity_max_err);
+                        upper_mid_mask, output, unity_max_err, hop_hb_gain);
         const int64_t t5 = esp_timer_get_time();
 
         profile.nlms_us += static_cast<uint64_t>(std::max<int64_t>(0, t1 - t0));
@@ -655,7 +643,6 @@ struct WakeEchoFilter::State {
 
 void WakeEchoFilter::FreeState::operator()(State* p) const {
     if (!p) return;
-    p->ReleaseHotState();
     p->~State();
     heap_caps_free(p);
 }
@@ -671,6 +658,7 @@ bool WakeEchoFilter::Init() {
     profile_ = {};
     last_unity_max_error_ = 0.f;
     last_mean_mask_ = 0.f;
+    last_hb_gain_ = 0.f;
     return true;
 }
 
@@ -682,6 +670,7 @@ void WakeEchoFilter::Reset() {
     if (state_) state_->ResetDynamic();
     last_unity_max_error_ = 0.f;
     last_mean_mask_ = 0.f;
+    last_hb_gain_ = 0.f;
 }
 
 bool WakeEchoFilter::Process(const int16_t* mr, const int16_t* other, size_t stride,
@@ -689,12 +678,15 @@ bool WakeEchoFilter::Process(const int16_t* mr, const int16_t* other, size_t str
     if (!state_ || !mr || !other || !stride || !output || count % kHop != 0) return false;
     float unity_max_err = 0.f;
     float mean_mask_sum = 0.f;
+    float max_hb_gain = 0.f;
     size_t hops = 0;
     for (size_t i = 0; i < count; i += kHop) {
         float hop_mask = 0.f;
+        float hop_hb_gain = 0.f;
         state_->ProcessHop(mr + 2 * i, other + stride * i, stride, input_scale,
-                           mode_, output + i, profile_, unity_max_err, hop_mask);
+                           mode_, output + i, profile_, unity_max_err, hop_mask, hop_hb_gain);
         mean_mask_sum += hop_mask;
+        max_hb_gain = std::max(max_hb_gain, hop_hb_gain);
         ++hops;
     }
     if (mode_ == Mode::kUnityReconstruction) {
@@ -702,6 +694,7 @@ bool WakeEchoFilter::Process(const int16_t* mr, const int16_t* other, size_t str
     }
     if (hops > 0) {
         last_mean_mask_ = mean_mask_sum / static_cast<float>(hops);
+        last_hb_gain_ = max_hb_gain;
     }
     return true;
 }

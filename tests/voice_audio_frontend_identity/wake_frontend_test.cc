@@ -265,11 +265,21 @@ RODAK_TEST("Complementary dual-band filter preserves 3.5 to 6.5 kHz aspirated sp
 
     rodakos_test::timer_read_step_us = 5;
     filter.SetMode(rodakos::WakeEchoFilter::Mode::kDualBandComplementary);
-    RODAK_CHECK(filter.Process(mr.data(), other.data(), 4, kCount, 1.f, out_dual.data()));
+    constexpr size_t kBurstCheck = 21120;  // Multiple of 128 inside [18000 + 525, 22000 + 525).
+    constexpr size_t kTailStart = 28160;   // Multiple of 128 well after burst + 525-sample delay.
+    RODAK_CHECK(filter.Process(mr.data(), other.data(), 4, kBurstCheck, 1.f, out_dual.data()));
+    const float burst_hb_gain = filter.last_hb_gain();
+    RODAK_CHECK(filter.Process(mr.data() + 2 * kBurstCheck, other.data() + 4 * kBurstCheck, 4,
+                               kTailStart - kBurstCheck, 1.f, out_dual.data() + kBurstCheck));
+    RODAK_CHECK(filter.Process(mr.data() + 2 * kTailStart, other.data() + 4 * kTailStart, 4,
+                               kCount - kTailStart, 1.f, out_dual.data() + kTailStart));
+    const float tail_echo_hb_gain = filter.last_hb_gain();
     const auto prof = filter.profile_stats();
     rodakos_test::timer_read_step_us = 0;
     RODAK_CHECK_EQ(prof.hops, static_cast<uint32_t>(kCount / rodakos::WakeEchoFilter::kHop));
     RODAK_CHECK(prof.nlms_us > 0 && prof.fft_us > 0 && prof.mask_us > 0 && prof.hb_us > 0);
+    RODAK_CHECK(burst_hb_gain > 0.35f);
+    RODAK_CHECK(tail_echo_hb_gain < 0.15f);
 
     filter.Reset();
     filter.SetMode(rodakos::WakeEchoFilter::Mode::kLowBandMaskOnly);
@@ -291,6 +301,27 @@ RODAK_TEST("Complementary dual-band filter preserves 3.5 to 6.5 kHz aspirated sp
     RODAK_CHECK(echo_only_dual < 150.0 * 150.0);
     RODAK_CHECK(aspirate_dual > 8.0 * aspirate_low_only);
     RODAK_CHECK(aspirate_dual > 1200.0 * 1200.0);
+
+    // Speaker-side stronger secondary mic (other ~1.5x amplitude / 2.25x power) with bass + 5.6 kHz
+    // loudspeaker treble echo must NOT trigger false asym_boost on x_hb, whereas near-end off-axis
+    // high-band speech louder on the selected mic opens hb_gain cleanly.
+    filter.Reset();
+    std::vector<int16_t> asym_mr(2 * kCount, 0), asym_other(4 * kCount, 0), asym_out(kCount, 0);
+    for (size_t i = 0; i < kCount; ++i) {
+        const double t = static_cast<double>(i);
+        const int ref = static_cast<int>(
+            3600.0 * std::sin(2.0 * 3.141592653589793 * 700.0 * t / 16000.0) +
+            1500.0 * std::sin(2.0 * 3.141592653589793 * 5600.0 * t / 16000.0));
+        asym_mr[i * 2 + 1] = static_cast<int16_t>(ref);
+        if (i < 16) continue;
+        asym_mr[i * 2] = static_cast<int16_t>(0.75 * asym_mr[(i - 8) * 2 + 1]);
+        asym_other[i * 4] = static_cast<int16_t>(-1.15 * asym_mr[(i - 12) * 2 + 1]);
+    }
+    RODAK_CHECK(filter.Process(asym_mr.data(), asym_other.data(), 4, 16384, 1.f, asym_out.data()));
+    RODAK_CHECK(filter.last_hb_gain() < 0.20f);
+    const double treble_echo_residual =
+        high_freq_power(asym_out, 8192 + kTotalDelay, 15000 + kTotalDelay);
+    RODAK_CHECK(treble_echo_residual < 350.0 * 350.0);
 }
 
 RODAK_TEST("Wake processing keeps the original AEC when a paired mic or matching block is unavailable") {

@@ -233,6 +233,24 @@ def wilson(successes, total):
     return (max(0.0, centre - margin), min(1.0, centre + margin))
 
 
+def count_row_wakes(row):
+    repeats = row.get("repeats", 1)
+    matched = [d for d in row.get("detections", []) if d.get("matched")]
+    if repeats <= 1:
+        return 1 if matched else 0
+    stride_ms = row.get("repeat_stride_ms", 0)
+    if stride_ms > 0 and all("at_ms" in d for d in matched):
+        lead_ms = row.get("lead_ms", 0)
+        # Attribute late tail detections up to 250 ms after the next onset to the
+        # finishing utterance while counting at most one wake per repeat window.
+        windows = {
+            min(repeats - 1, max(0, (int(d["at_ms"]) - lead_ms - 250) // stride_ms))
+            for d in matched
+        }
+        return len(windows)
+    return min(repeats, len(matched))
+
+
 def summarize(rows, thresholds):
     report = {}
     for label in sorted({row["label"] for row in rows}):
@@ -241,12 +259,7 @@ def summarize(rows, thresholds):
         for threshold in thresholds:
             hits = [row for row in group if row["threshold"] == threshold]
             total_trials = sum(row.get("repeats", 1) for row in hits)
-            woke = sum(
-                min(row.get("repeats", 1), sum(1 for d in row["detections"] if d["matched"]))
-                if row.get("repeats", 1) > 1
-                else (1 if any(d["matched"] for d in row["detections"]) else 0)
-                for row in hits
-            )
+            woke = sum(count_row_wakes(row) for row in hits)
             low, high = wilson(woke, total_trials)
             report[label][str(threshold)] = {
                 "trials": total_trials,
@@ -381,12 +394,7 @@ def main():
                     time.sleep(1.4)
                 clip_rows = rows[-len(thresholds) * len(leads):]
                 total_trials = sum(row.get("repeats", 1) for row in clip_rows)
-                woke = sum(
-                    min(row.get("repeats", 1), sum(1 for d in row["detections"] if d["matched"]))
-                    if row.get("repeats", 1) > 1
-                    else (1 if any(d["matched"] for d in row["detections"]) else 0)
-                    for row in clip_rows
-                )
+                woke = sum(count_row_wakes(row) for row in clip_rows)
                 print(f"[{index + 1}/{len(clips)}] {clip.name}: woke {woke}/{total_trials}",
                       flush=True)
             device.command("audio_clear")

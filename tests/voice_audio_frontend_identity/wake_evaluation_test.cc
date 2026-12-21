@@ -8,6 +8,7 @@
 
 #include <esp_timer.h>
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -448,6 +449,42 @@ RODAK_TEST("Pure-echo realignment stays inhibited across gain transitions and sl
     wake.Process(loud_block.data() + 2, 4, loud_block.data() + 1, 4, 512, out,
                  loud_block.data(), 12, nullptr, &bands, &pure_echo);
     RODAK_CHECK_EQ(pure_echo.front(), uint8_t{0});
+
+    // Under 12 dB dual-mic (525-sample = ~1 frame delay), Frame 0 priming zeros must not seed
+    // echo_res_ratio_, and near-end aspirated speech from Frame t-1 emerging at Frame t must not
+    // be mislabelled pure_echo when a 10x louder loudspeaker transient arrives on Frame t.
+    wake.Reset();
+    const auto mod_echo = make_echo(1200);
+    // Frame 0 primes the 4-hop pipeline with zeros; 8 more settled frames complete warmup,
+    // and Frame 9 qualifies as pure_echo.
+    wake.Process(mod_echo.data() + 2, 4, mod_echo.data() + 1, 4, 512, out,
+                 mod_echo.data(), 12, nullptr, &bands, &pure_echo);
+    RODAK_CHECK_EQ(wake.echo_ratio_frames_, 0U);
+    RODAK_CHECK_EQ(pure_echo.front(), uint8_t{0});
+    for (int i = 0; i < 12; ++i) {
+        wake.Process(mod_echo.data() + 2, 4, mod_echo.data() + 1, 4, 512, out,
+                     mod_echo.data(), 12, nullptr, &bands, &pure_echo);
+    }
+
+    // Frame t-1 carries near-end speech (3.8 + 5.9 kHz + voiced) over moderate reference 1200.
+    std::vector<int16_t> speech_tdm = mod_echo;
+    for (size_t i = 0; i < 512; ++i) {
+        const double t = static_cast<double>(i);
+        const int voice = static_cast<int>(
+            2600.0 * std::sin(2.0 * 3.141592653589793 * 950.0 * t / 16000.0) +
+            2800.0 * std::sin(2.0 * 3.141592653589793 * 5200.0 * t / 16000.0));
+        speech_tdm[i * 4 + 2] = static_cast<int16_t>(speech_tdm[i * 4 + 2] + voice);
+        speech_tdm[i * 4] = static_cast<int16_t>(speech_tdm[i * 4] + voice);
+    }
+    wake.Process(speech_tdm.data() + 2, 4, speech_tdm.data() + 1, 4, 512, out,
+                 speech_tdm.data(), 12, nullptr, &bands, &pure_echo);
+
+    // Frame t has a sudden loud loudspeaker hit (ref = 6500) while Frame t-1's speech emerges in out.
+    const auto drum_hit = make_echo(6500);
+    wake.Process(drum_hit.data() + 2, 4, drum_hit.data() + 1, 4, 512, out,
+                 drum_hit.data(), 12, nullptr, &bands, &pure_echo);
+    RODAK_CHECK_EQ(pure_echo.front(), uint8_t{0});
+
     wake.Stop();
     rodakos_test::wake_frontend::Reset();
 }
