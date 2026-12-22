@@ -1410,12 +1410,12 @@ class CloudLeafSelectionTests(unittest.TestCase):
         shared = (phone_os / "realtime_voice_contract.cc").read_text(encoding="utf-8")
         leaf = (phone_os / "realtime_voice_only.cc").read_text(encoding="utf-8")
         self.assertEqual(builders.findall(shared), [])
-        for literal in ('"device_vad_epoch"', '"turn_accepted"', '"turn_progress"'):
+        for literal in ('"device_vad_epoch"', '"turn_accepted"', '"turn_progress"', '"local-stop"'):
             self.assertNotIn(literal, shared)
             self.assertIn(literal, leaf)
         self.assertEqual(sorted(builders.findall(leaf)), sorted(
             f"BuildRealtimeVoice{name}Message"
-            for name in ("SessionOpen", "Input", "Wake", "PlaybackAbort", "Vad", "Mcp")))
+            for name in ("SessionOpen", "SessionEnd", "Input", "Wake", "PlaybackAbort", "Vad", "Mcp")))
         self.assertNotIn("bool IsKnownVadStrategy", leaf)
 
     def test_apps_and_voice_components_require_rodakos_cloud(self):
