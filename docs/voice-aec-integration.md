@@ -291,15 +291,19 @@ Each trial triggered a multi-clause Rodak TTS reply (`barge_count.wav`), called
 picked up the full acoustic box echo in an open room, and recorded completion,
 `24 dB` headroom latching, and codec write health:
 
-| Volume | Completed without interruption | Device AFE self-interruptions | Rodak ASR interruptions | Entered 24 dB headroom | Codec write failures |
+| Volume | Completed without device AFE self-interruption | Device AFE self-interruptions | Rodak server `"嗯嗯"` (`output.stop`) aborts | Entered 24 dB headroom | Codec write failures |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 90 | 9/10 (90.0%; 30/30 on `r7` quiet-room run) | 1 | 0 | 10/10 | 0 |
-| 100 | 28/30 (93.3%; 29/30 on `r10`) | 2 (at 27.32 s and 7.22 s) | 0 | 30/30 | 0 |
+| 90 | 9/10 (90.0% device-side; 7/10 end-to-end; 30/30 device-side on `r7`) | 1 | 2/10 (`0` logged on device; see `rymcu/rodak#408`) | 10/10 | 0 |
+| 100 | 28/30 (93.3% device-side; 16/30 end-to-end; 29/30 device-side on `r10`) | 2 (at 27.32 s and 7.22 s) | 12/30 (`0` logged on device; see `rymcu/rodak#408`) | 30/30 | 0 |
 
 Latching `24 dB` across inter-clause TTS pauses eliminated mid-reply
-`24 -> 30 -> 24 dB` self-interruptions and eliminated server-side ASR echo
-interruptions (`0` across all Vol 90 and Vol 100 trials, compared with `1/3` at
-Vol 100 and `2/3` at Vol 80 in the baseline sweep above). Extending
+`24 -> 30 -> 24 dB` device-side self-interruptions. Cross-checking Rodak's
+`server-device.ndjson` showed that while the device logged `0` server aborts
+(because `VoiceAssistantService` currently treats `output.stop` like a normal
+playback end), Rodak's uncalibrated `sensevoice-preview-streaming` preview ASR
+still hallucinated `"嗯嗯"` on `-41.4` to `-32.3 dBFS` residual echo peaks and
+issued unendorsed `output.stop` aborts on `2/10` Vol 90 and `12/30` Vol 100
+trials ([rymcu/rodak#408](https://github.com/rymcu/rodak/issues/408)). Extending
 `VoiceInputPowerHistory` with a `200–320 ms` room-reverberation decay tail
 eliminated late `>200 ms` post-burst reverb aborts (`pcm_power=18829` after
 `input_power=366684`), while the two remaining open-room Vol 100 interruptions
@@ -318,7 +322,7 @@ so every `barge_two_clause_700ms.wav` replay overlaps active TTS playback:
 | Volume | Single-clause USB (`barge_single`) | Two-clause 500 ms pause (`barge_two_clause_500ms`) | Two-clause 700 ms pause (`barge_two_clause_700ms`, active overlap) | Live acoustic room speaker (`acoustic_room_single`) |
 | ---: | ---: | ---: | ---: | ---: |
 | 90 | 2/2 (`next_reply=2/2`) | 2/2 (`next_reply=2/2`) | 2/2 (`vad_ends=2`, `next_reply=2/2`) | 2/2 (`next_reply=2/2`) |
-| 100 | 2/2 (`next_reply=2/2`) | 2/2 (`next_reply=2/2`) | 2/2 (`next_reply=1/2`) | 2/2 (`next_reply=2/2`) |
+| 100 | 2/2 (`next_reply=2/2`) | 2/2 (`next_reply=2/2`) | 2/2 (`next_reply=1/2`; rep 1 hit `rymcu/rodak#408` `voice-turn-no-reply`) | 2/2 (`next_reply=2/2`) |
 
 All 16/16 (`100%`) high-volume barge-in trials interrupted active TTS within a
 single WebSocket session, emitted `playback.abort` (`reason: "vad_detected"`),
