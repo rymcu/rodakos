@@ -1,0 +1,5 @@
+{
+  "event": "session.end",
+  "sessionId": "",
+  "reason": "local-stop"
+}

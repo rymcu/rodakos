@@ -17,7 +17,7 @@ The `realtimeVoice` descriptor that AIoT sends is in
 
 | Direction | Events | Schema describes |
 | --- | --- | --- |
-| Device → server | `session.open`, `wake.detected`, `input.start`, `input.stop`, `playback.abort`, `vad` | What RodakOS emits. Rodak accepts more where noted (for example any non-empty `playback.abort` reason). |
+| Device → server | `session.open`, `wake.detected`, `input.start`, `input.stop`, `playback.abort`, `vad`, `session.end` | Use `input.stop` to submit input and `session.end` to leave a realtime conversation. |
 | Server → device | `session.ready`, `output.start`, `output.stop`, `session.end`, `error` | What Rodak emits and RodakOS accepts. |
 | Server → device (draft) | `turn.accepted`, `turn.progress` | Contract §6.1. RodakOS implements both. Sent only after `session.open` `features.turn_accepted: 1` and `features.turn_progress: 1`. |
 | Server → device (draft) | `output.caption` | Contract §6.2. RodakOS and Rodak implement it. Sent only after `session.open` `features.output_caption: 1`. |
