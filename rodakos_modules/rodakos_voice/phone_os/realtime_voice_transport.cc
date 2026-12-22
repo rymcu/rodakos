@@ -922,6 +922,15 @@ bool RodakRealtimeVoiceTransport::SendStopListening(uint32_t expected_generation
     return sent;
 }
 
+bool RodakRealtimeVoiceTransport::SendSessionEnd(uint32_t expected_generation) {
+    std::string session_id;
+    if (!SnapshotSession(expected_generation, session_id)) return false;
+    const auto message = BuildRealtimeVoiceSessionEndMessage(session_id);
+    if (message.empty() || !SendText(message, expected_generation, session_id, true)) return false;
+    ESP_LOGI(TAG, "Sent realtime voice session.end: reason=local-stop");
+    return true;
+}
+
 bool RodakRealtimeVoiceTransport::SendWakeWordDetected(const std::string& wake_word,
                                                         uint32_t expected_generation) {
     std::string session_id;

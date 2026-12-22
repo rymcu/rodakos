@@ -98,6 +98,7 @@ public:
   }
 
   bool SendStopListening(uint32_t) override { return true; }
+  bool SendSessionEnd(uint32_t) override { return true; }
 
   bool SendWakeWordDetected(const std::string &,
                             uint32_t expected_generation) override {
