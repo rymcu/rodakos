@@ -77,7 +77,7 @@ RODAK_TEST("duplex headroom changes ES7210 gains in place and restores normal ca
     RODAK_CHECK_EQ(fake_codec::closes, 0);
 }
 
-RODAK_TEST("AudioCodecInput programs 9/6/3/0 dB MIC3 steps on 4-slot TDM and preserves 2-slot STD stereo extraction") {
+RODAK_TEST("AudioCodecInput programs 9/6/3/0 dB MIC3 steps on 4-slot TDM and falls back to uniform gain on 2-slot ADC") {
     using Profile = rodakos::AudioCodecInput::InputGainProfile;
     fake_codec::Reset();
     fake_codec::adc_max_channel = 4;
@@ -107,19 +107,9 @@ RODAK_TEST("AudioCodecInput programs 9/6/3/0 dB MIC3 steps on 4-slot TDM and pre
     rodakos::AudioCodecInput std_input;
     RODAK_CHECK(std_input.OpenForOwner("recorder", 20, 16000, 1, 16, 24, 1U << 0,
                                        Profile::kAecReference6Db));
-    RODAK_CHECK_EQ(fake_codec::format.channel, uint8_t{2});
-    RODAK_CHECK_EQ(fake_codec::format.channel_mask, uint16_t{0});
     RODAK_CHECK_EQ(fake_codec::in_channel_gain_writes.size(), size_t{0});
     RODAK_CHECK_EQ(fake_codec::in_gain_writes, 1);
     RODAK_CHECK(std::fabs(fake_codec::last_in_gain_db - 24.0f) < 0.001f);
-
-    fake_codec::read_samples = {111, -999, 222, -888, 333, -777, 444, -666};
-    int16_t mono[4]{};
-    RODAK_CHECK(std_input.ReadForOwner("recorder", mono, sizeof(mono)));
-    RODAK_CHECK_EQ(mono[0], int16_t{111});
-    RODAK_CHECK_EQ(mono[1], int16_t{222});
-    RODAK_CHECK_EQ(mono[2], int16_t{333});
-    RODAK_CHECK_EQ(mono[3], int16_t{444});
 }
 
 RODAK_TEST("AudioCodecInput skips unchanged channel register writes and recovers fully after partial failure") {

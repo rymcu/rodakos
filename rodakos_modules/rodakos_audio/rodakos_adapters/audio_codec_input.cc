@@ -28,17 +28,6 @@ bool UsesFourSlotTdmAdc() {
     }
     return false;
 }
-
-uint16_t SelectedChannelCount(uint16_t channels, uint16_t channel_mask) {
-    if (channel_mask == 0) {
-        return channels;
-    }
-    uint16_t count = 0;
-    for (uint16_t mask = channel_mask; mask != 0; mask >>= 1) {
-        count += static_cast<uint16_t>(mask & 1U);
-    }
-    return count;
-}
 int OpenCodecSuppressingBenignI2sDisable(esp_codec_dev_handle_t codec,
                                          esp_codec_dev_sample_info_t* sample_info) {
     const esp_log_level_t previous_level = esp_log_level_get(kI2sCommonTag);
@@ -290,12 +279,16 @@ bool AudioCodecInput::SetGainLocked(int gain, InputGainProfile gain_profile) {
         return true;
     }
 
+    const bool use_tdm_channel_gains =
+        gain_profile != InputGainProfile::kUniform && UsesFourSlotTdmAdc();
     const bool microphones_unchanged = gain_configured_ && gain_ == gain &&
-                                       gain_profile_ != InputGainProfile::kUniform;
+                                       gain_profile_ != InputGainProfile::kUniform &&
+                                       use_tdm_channel_gains;
     const bool reference_unchanged = gain_configured_ && gain_profile_ == gain_profile &&
-                                     gain_profile_ != InputGainProfile::kUniform;
+                                     gain_profile_ != InputGainProfile::kUniform &&
+                                     use_tdm_channel_gains;
     gain_configured_ = false;
-    if (gain_profile != InputGainProfile::kUniform) {
+    if (use_tdm_channel_gains) {
         // ES7210 gain masks address physical ADC channels: MIC3 is channel 2,
         // although its PCM is TDM slot 1. Configure microphones and loopback
         // independently so MIC3 never transients through microphone gain.
