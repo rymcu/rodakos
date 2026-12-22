@@ -38,6 +38,7 @@ public:
     virtual void Stop() = 0;
     virtual bool IsRunning() const = 0;
     virtual bool PopFrame(VoicePcmFrame& frame) = 0;
+    virtual void SetPlaybackActive(bool active) { (void)active; }
     virtual const char* name() const = 0;
     virtual const char* last_error() const = 0;
 };

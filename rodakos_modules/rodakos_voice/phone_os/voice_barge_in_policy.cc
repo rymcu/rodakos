@@ -15,6 +15,7 @@ constexpr uint32_t kSpeechEvidenceMs = 180;
 constexpr uint32_t kResidualEvidenceMs = 240;
 constexpr uint32_t kLoudInputPower = 4096U * 4096U;
 constexpr uint64_t kResidualPowerRatio = 8;
+constexpr uint64_t kMarginalResidualPowerRatio = 16;
 // AEC has only adapted to the wake chime when a reply starts, so the first echo
 // passes through it at nearly full level.
 constexpr uint32_t kPlaybackGraceMs = 400;
@@ -221,8 +222,13 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     speech_ms_ += duration_ms;
     // Speech energy dips between syllables, and AEC/NS cut it further during playback,
     // so the energy gates need only part of the recent VAD run, not every frame.
-    const bool loud_residual = input_power >= EffectiveSpeechPower(kLoudInputPower, adc_headroom) &&
-                               static_cast<uint64_t>(pcm_power) * kResidualPowerRatio <= input_power;
+    const bool below_strong_speech =
+        pcm_power < EffectiveSpeechPower(kStrongSpeechPower, adc_headroom);
+    const bool loud_residual =
+        (input_power >= EffectiveSpeechPower(kLoudInputPower, adc_headroom) &&
+         static_cast<uint64_t>(pcm_power) * kResidualPowerRatio <= input_power) ||
+        (below_strong_speech && input_power != 0 &&
+         static_cast<uint64_t>(pcm_power) * kMarginalResidualPowerRatio <= input_power);
     evidence_[evidence_index_] = {frame_end_ms, static_cast<uint16_t>(passed ? duration_ms : 0),
                                   loud_residual};
     evidence_index_ = (evidence_index_ + 1) % evidence_.size();

@@ -17,8 +17,10 @@ constexpr const char* TAG = "VoiceWakeFrontend";
 constexpr int kSampleRate = 16000;
 // esp_agc_process accepts exactly 10 ms per call.
 constexpr size_t kAgcBlockSamples = kSampleRate / 100;
-// The S3 header recommends filter length 4; it covers about 64 ms of echo path.
-constexpr int kAecFilterLength = 4;
+// BigSmart's measured speaker-to-mic acoustic path is <2 ms direct + <8 ms enclosure
+// reflection. Filter length 2 (64 ms) covers >8x that tail while keeping 16 kHz ESP-SR
+// AEC + AGC well within the <=15% single-core wake CPU budget.
+constexpr int kAecFilterLength = 2;
 // Skip both cancellers below about -60 dBFS once the echo tail has elapsed.
 constexpr uint64_t kReferenceActiveEnergy = 1024;
 constexpr size_t kAecHangoverSamples = kSampleRate;
@@ -358,8 +360,9 @@ void VoiceWakeFrontend::Process(const int16_t* microphone, size_t microphone_str
                     const float input_scale = gain_reduction_db == 12 ? 2.f : 1.f;
                     const float linear_gain = input_scale * 1.75f;
                     passband_power_gain = linear_gain * linear_gain;
-                    low_mask_ok = echo_filter_.last_mean_mask() < .20f &&
-                                  echo_filter_.last_hb_gain() < .35f;
+                    low_mask_ok = echo_filter_.last_mean_mask() < .16f &&
+                                  echo_filter_.last_peak_mask() < .42f &&
+                                  echo_filter_.last_hb_gain() < .30f;
                 }
 #endif
                 // At least 6 dB (4x power) true echo cancellation relative to passband gain.
@@ -374,7 +377,7 @@ void VoiceWakeFrontend::Process(const int16_t* microphone, size_t microphone_str
                         ++echo_ratio_frames_;
                     }
                 } else if (attenuated && low_mask_ok &&
-                           r_res <= 2.2f * echo_res_ratio_ + .02f) {
+                           r_res <= 1.85f * echo_res_ratio_ + 2.5e-4f) {
                     echo_res_ratio_ += .08f * (r_res - echo_res_ratio_);
                     pure_echo = true;
                 } else {

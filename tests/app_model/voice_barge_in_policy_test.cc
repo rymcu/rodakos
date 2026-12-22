@@ -609,4 +609,27 @@ RODAK_TEST("barge in exempts gain transition frames without disarming and enforc
     }
     time += 60;
     RODAK_CHECK(policy.Observe(time, 60, true, true, 20000, 40000, onset, true, false));
+
+    // 3. Marginal 24 dB post-transition echo residual below strong speech tier (pcm=17,062,
+    //    input=426,686, ratio=25x >= 16x) requires 240 ms (4 frames) instead of 180 ms (3 frames).
+    policy.StartPlayback(4000);
+    time = 4000;
+    Arm(policy, time, onset);
+    for (int i = 0; i < 3; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(
+            policy.Observe(time, 60, true, true, 17062, 426686, onset, true, false));
+    }
+    for (int i = 0; i < 3; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(
+            policy.Observe(time, 60, true, true, 2500, 426686, onset, true, false));
+    }
+    for (int i = 0; i < 3; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(
+            policy.Observe(time, 60, true, true, 17062, 426686, onset, true, false));
+    }
+    time += 60;
+    RODAK_CHECK(policy.Observe(time, 60, true, true, 17062, 426686, onset, true, false));
 }

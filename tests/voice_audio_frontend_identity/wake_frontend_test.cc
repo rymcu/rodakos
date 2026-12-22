@@ -324,6 +324,76 @@ RODAK_TEST("Complementary dual-band filter preserves 3.5 to 6.5 kHz aspirated sp
     RODAK_CHECK(treble_echo_residual < 350.0 * 350.0);
 }
 
+RODAK_TEST("46 s continuous echo with 14 repeated aspirated wake bursts avoids floor ratcheting") {
+    constexpr size_t kFrame = 512;
+    constexpr size_t kTotalFrames = 1440;  // 46.08 s at 32 ms/frame
+    rodakos::WakeEchoFilter filter;
+    RODAK_CHECK(filter.Init());
+    filter.SetMode(rodakos::WakeEchoFilter::Mode::kDualBandComplementary);
+
+    double repeat_hf_energy[14] = {};
+    size_t repeat_hf_samples[14] = {};
+    size_t pure_echo_qualified = 0;
+
+    for (size_t f = 0; f < kTotalFrames; ++f) {
+        const size_t base_sample = f * kFrame;
+        int16_t mr[2 * kFrame] = {};
+        int16_t other[4 * kFrame] = {};
+        int16_t out[kFrame] = {};
+        int active_repeat = -1;
+
+        for (size_t i = 0; i < kFrame; ++i) {
+            const size_t s = base_sample + i;
+            const double t = static_cast<double>(s);
+            const double env = 0.65 + 0.35 * std::sin(2.0 * 3.141592653589793 * 2.3 * t / 16000.0);
+            const int ref = static_cast<int>(env * (
+                3400.0 * std::sin(2.0 * 3.141592653589793 * 480.0 * t / 16000.0) +
+                4200.0 * std::sin(2.0 * 3.141592653589793 * 1650.0 * t / 16000.0) +
+                1400.0 * std::sin(2.0 * 3.141592653589793 * 4600.0 * t / 16000.0)));
+            mr[2 * i + 1] = static_cast<int16_t>(ref);
+            const int echo1 = static_cast<int>(0.80 * ref);
+            const int echo2 = static_cast<int>(-0.75 * ref);
+
+            int voice = 0;
+            if (s >= 16000) {
+                const size_t rel = (s - 16000) % 52000;  // 3.25 s stride
+                const size_t rep = (s - 16000) / 52000;
+                if (rep < 14 && rel < 12800) {  // 800 ms utterance
+                    active_repeat = static_cast<int>(rep);
+                    voice = static_cast<int>(
+                        2200.0 * std::sin(2.0 * 3.141592653589793 * 920.0 * t / 16000.0) +
+                        2100.0 * std::sin(2.0 * 3.141592653589793 * 2650.0 * t / 16000.0) +
+                        2400.0 * std::sin(2.0 * 3.141592653589793 * 5400.0 * t / 16000.0));
+                }
+            }
+            mr[2 * i] = static_cast<int16_t>(std::clamp(echo1 + voice, -32000, 32000));
+            other[4 * i] = static_cast<int16_t>(std::clamp(echo2 + voice, -32000, 32000));
+        }
+
+        RODAK_CHECK(filter.Process(mr, other, 4, kFrame, 1.f, out));
+        if (active_repeat >= 0) {
+            for (size_t i = 1; i < kFrame; ++i) {
+                const double diff = static_cast<double>(out[i]) - static_cast<double>(out[i - 1]);
+                repeat_hf_energy[active_repeat] += 0.25 * diff * diff;
+                ++repeat_hf_samples[active_repeat];
+            }
+        } else if (f > 20 &&
+                   filter.last_mean_mask() < .16f &&
+                   filter.last_peak_mask() < .42f &&
+                   filter.last_hb_gain() < .30f) {
+            ++pure_echo_qualified;
+        }
+    }
+
+    RODAK_CHECK(repeat_hf_samples[1] > 8000U && repeat_hf_samples[13] > 8000U);
+    const double early_hf = repeat_hf_energy[1] / static_cast<double>(repeat_hf_samples[1]);
+    const double late_hf = repeat_hf_energy[13] / static_cast<double>(repeat_hf_samples[13]);
+    RODAK_CHECK(early_hf > 800.0 * 800.0);
+    // Late repeats (42+ s) must retain >= 80% of early high-frequency [k^h] speech power.
+    RODAK_CHECK(late_hf >= 0.80 * early_hf);
+    RODAK_CHECK(pure_echo_qualified > 600U);
+}
+
 RODAK_TEST("Wake processing keeps the original AEC when a paired mic or matching block is unavailable") {
     runtime::Reset();
     runtime::SetAecFrame(512);
@@ -367,8 +437,8 @@ RODAK_TEST("DualMicPolicy keeps moderate 24 dB playback on full-band ESP-SR whil
     std::vector<int16_t> output;
     std::vector<VoiceWakeFrontend::SpeechBand> bands;
 
-    // Vol 60 moderate 6 dB headroom (MIC3 at 0 dB with RMS 1200 < ~1789 threshold) stays on ESP-SR AEC.
-    auto moderate = Tdm(512, 2000, 1200);
+    // Vol 60 moderate 6 dB headroom (BigSmart MIC3 at 0 dB measures ~2500-2850 RMS < 3800) stays on ESP-SR AEC.
+    auto moderate = Tdm(512, 2000, 2600);
     frontend.Process(moderate.data() + 2, 4, moderate.data() + 1, 4, 512, output,
                      moderate.data(), 6, nullptr, &bands);
     RODAK_CHECK_EQ(runtime::AecFrames(), 1U);
@@ -376,8 +446,8 @@ RODAK_TEST("DualMicPolicy keeps moderate 24 dB playback on full-band ESP-SR whil
     RODAK_CHECK_EQ(bands.size(), 512U);
     RODAK_CHECK(bands.front() == VoiceWakeFrontend::SpeechBand::kNormal);
 
-    // Vol 80+ strong 6 dB headroom (MIC3 RMS 2600) engages dual-mic and holds across brief musical dips.
-    auto strong = Tdm(512, 4000, 2600);
+    // Vol 80+ strong 6 dB headroom (BigSmart MIC3 RMS ~4200 >= 3800) engages dual-mic and holds across brief dips.
+    auto strong = Tdm(512, 4000, 4200);
     frontend.Process(strong.data() + 2, 4, strong.data() + 1, 4, 512, output,
                      strong.data(), 6, nullptr, &bands);
     RODAK_CHECK_EQ(runtime::AecFrames(), 1U);
@@ -459,7 +529,7 @@ RODAK_TEST("Sustained slow dual-mic frames fall back until the next playback bur
     runtime::SetAecFrame(512);
     VoiceWakeFrontend frontend;
     RODAK_CHECK(frontend.Start(true, false));
-    auto tdm = Tdm(512, 1000, 3000);
+    auto tdm = Tdm(512, 1000, 4200);
     std::vector<int16_t> output;
     auto feed = [&](int backoff, int64_t step) {
         rodakos_test::timer_read_step_us = step;
@@ -475,7 +545,7 @@ RODAK_TEST("Sustained slow dual-mic frames fall back until the next playback bur
     RODAK_CHECK_EQ(runtime::AecFrames(), 0U);
     feed(12, 0);
     RODAK_CHECK_EQ(runtime::AecFrames(), 1U);
-    RODAK_CHECK_EQ(output.front(), -2000);
+    RODAK_CHECK_EQ(output.front(), -3200);
     feed(0, 0);
     feed(6, 0);
     RODAK_CHECK_EQ(frontend.stats().dual_frames, 7U);

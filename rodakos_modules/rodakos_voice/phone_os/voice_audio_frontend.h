@@ -62,6 +62,7 @@ public:
     void Stop() override;
     bool IsRunning() const override;
     bool PopFrame(VoicePcmFrame& frame) override;
+    void SetPlaybackActive(bool active) override;
 
     // Production voice.announce tickets share the internal-stack wake_notify worker
     // because starting a session reads NVS and opens sockets with lwIP pre-init.
@@ -78,6 +79,8 @@ public:
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS && RODAKOS_VOICE_HAS_WAKE_AEC
     bool MonitorWakeEchoOnset(bool enable);
     bool TakeWakeEchoOnset();
+    bool SetWakeDualMicPolicy(VoiceWakeFrontend::DualMicPolicy policy);
+    bool SetWakeFilterMode(WakeEchoFilter::Mode mode);
 #endif
     bool ReplayDiagnosticAudio();
     void ClearDiagnosticAudio();
@@ -214,7 +217,10 @@ private:
     size_t wake_window_samples_ = 0;
     size_t wake_silent_samples_ = 0;
     size_t wake_pure_echo_samples_ = 0;
+    size_t wake_steady_ambient_samples_ = 0;
+    size_t wake_speech_cooldown_samples_ = 0;
     int64_t wake_noise_energy_q8_ = 0;
+    int64_t wake_ambient_energy_q8_ = 0;
     uint32_t wake_realignments_ = 0;
 #endif
     uint32_t wake_generation_ = 0;
@@ -232,8 +238,10 @@ private:
     int64_t adc_headroom_last_read_us_ = 0;
     bool adc_headroom_has_read_ = false;
     size_t adc_gain_settle_samples_ = 0;
+    size_t adc_aec_reconverge_samples_ = 0;
     bool adc_gain_transition_valid_ = false;
     int64_t adc_gain_transition_last_read_us_ = 0;
+    std::atomic<bool> conversation_playback_active_{false};
     const esp_afe_sr_iface_t* afe_iface_ = nullptr;
     esp_afe_sr_data_t* afe_data_ = nullptr;
     TaskHandle_t afe_fetch_task_ = nullptr;

@@ -15,11 +15,17 @@
 
 namespace rodakos {
 namespace {
-constexpr size_t kTaps = 76;
+constexpr size_t kTaps = 64;
+constexpr size_t kTapRing = kTaps + 4;
+constexpr size_t kHbTaps = 12;
+constexpr size_t kHbRing = kHbTaps + 4;
 constexpr size_t kSubHop = WakeEchoFilter::kHop / 2;
 constexpr size_t kFft = kSubHop * 2;
 constexpr size_t kBins = kSubHop + 1;
 constexpr size_t kRawLpDelaySamples = 4 * kSubHop;
+// RefHighPass3 has a 1-sample center tap delay; 2-sample pre-causal margin
+// places causal high-band NLMS taps 0..11 across lags [-2, +9] samples relative to x_hb.
+constexpr size_t kHbRefDelaySamples = WakeEchoFilter::kTotalDelay - 1 - 2;
 constexpr size_t kHbHistoryHops = 8;
 constexpr float kPi = 3.14159265358979323846f;
 // The calibration uses a 16 kHz, 256-sample power spectrum. Decimation
@@ -46,29 +52,71 @@ struct Complex {
     float power() const { return re * re + im * im; }
 };
 
-float DotProduct76(const float* a, const float* b) {
+float DotProduct(const float* a, const float* b, size_t len) {
 #ifdef ESP_PLATFORM
     float out = 0.f;
-    dsps_dotprod_f32(a, b, &out, static_cast<int>(kTaps));
+    dsps_dotprod_f32(a, b, &out, static_cast<int>(len));
     return out;
 #else
-    float acc = 0.f;
-    for (size_t i = 0; i < kTaps; ++i) acc += a[i] * b[i];
-    return acc;
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    for (size_t i = 0; i < len; i += 4) {
+        acc0 += a[i] * b[i];
+        acc1 += a[i + 1] * b[i + 1];
+        acc2 += a[i + 2] * b[i + 2];
+        acc3 += a[i + 3] * b[i + 3];
+    }
+    return (acc0 + acc1) + (acc2 + acc3);
 #endif
 }
 
-float LogPower(float value) {
+#define RODAKOS_WAKE_STAGE_NOINLINE __attribute__((noinline))
+
+inline uint32_t FloatToBits(float x) {
+    return __builtin_bit_cast(uint32_t, x);
+}
+
+inline float BitsToFloat(uint32_t bits) {
+    return __builtin_bit_cast(float, bits);
+}
+
+inline float FastRecip(float x) {
+    // Use __builtin_bit_cast rather than std::memcpy: ESP-IDF compiles with
+    // -fno-builtin-memcpy, which turns 4-byte std::memcpy into a ROM callx8 trap.
+    float r = BitsToFloat(0x7ef311c3u - FloatToBits(x));
+    r = r * (2.f - x * r);
+    return r * (2.f - x * r);
+}
+
+inline float FastInvSqrt(float x) {
+    const float xhalf = .5f * x;
+    float r = BitsToFloat(0x5f3759dfu - (FloatToBits(x) >> 1));
+    r = r * (1.5f - xhalf * r * r);
+    return r * (1.5f - xhalf * r * r);
+}
+
+inline float FastPow045(float x) {
+    // x is clamped to [0.04, 6.0]. Fast IEEE log2/exp2 avoids a Flash libm powf call.
+    const uint32_t bits = FloatToBits(x);
+    const float u = static_cast<float>(bits & 0x7fffffu) * (1.f / 8388608.f);
+    const float lg2 = static_cast<float>(static_cast<int32_t>(bits >> 23) - 127) +
+                      u * (1.3466f - .3466f * u);
+    const float y = .45f * lg2;
+    const int32_t yi = y >= 0.f ? static_cast<int32_t>(y) : static_cast<int32_t>(y) - 1;
+    const float yf = y - static_cast<float>(yi);
+    const float mant = 1.f + yf * (.69315f + yf * (.24023f + .06662f * yf));
+    const uint32_t ebits = static_cast<uint32_t>(yi + 127) << 23;
+    return BitsToFloat(ebits) * mant;
+}
+
+inline float LogPower(float value) {
     // All arguments are 1 + nonnegative power ratios. A quadratic on the
     // normalized mantissa avoids a libm call per feature on the capture task.
-    const float x = 1.f + value;
-    uint32_t bits;
-    std::memcpy(&bits, &x, sizeof(bits));
+    const uint32_t bits = FloatToBits(1.f + value);
     const float u = static_cast<float>(bits & 0x7fffffu) * (1.f / 8388608.f);
     return static_cast<float>(bits >> 23) - 127.f + u * (1.3466f - .3466f * u);
 }
 
-float Level(float energy) {
+inline float Level(float energy) {
     return std::min(9.f, .35f * LogPower(energy * (1.f / (10000.f * kSpectrumSize))));
 }
 
@@ -81,13 +129,18 @@ struct Channel {
     float noise, snr, mean;
     Spectrum Observe(float power, float ratio, float step, bool trained) {
         const float expected = noise * ratio + kFloor;
-        const float post = power / (expected + .1f);
+        const float post = power * FastRecip(expected + .1f);
         snr += .35f * (post - snr);
         const float b = LogPower(snr);
         mean += .2f * (b - mean);
-        // A brief independent voice must not immediately become the echo floor.
-        const float bounded = trained ? std::min(power, 3.f * (noise + expected)) : power;
-        noise += step * (bounded - noise);
+        if (!trained || power <= 2.5f * expected) {
+            noise += step * (power - noise);
+        } else {
+            // Modulated pure echo stays within ~2.5x expected; strong near-end speech bursts
+            // adapt slowly so repeated utterances over 45+ s never ratchet `noise` upward.
+            const float bounded = std::min(power, 2.2f * expected);
+            noise += (step * .08f) * (bounded - noise);
+        }
         return {std::min(9.f, LogPower(post)), std::min(9.f, b), std::min(9.f, mean),
                 Level(power), Level(expected), Level(noise)};
     }
@@ -122,27 +175,32 @@ struct Band {
         const Complex cross = x * y.conjugate();
         if (index >= 8) {
             weight *= std::clamp(4.f * (primary_power + secondary_power + 200.f * kSpectrumSize) *
-                                 std::max(.25f, rate) / (p + q + 1.f), .005f, 1.f);
+                                 std::max(.25f, rate) * FastRecip(p + q + 1.f), .005f, 1.f);
         }
         primary_power += weight * (p - primary_power);
         secondary_power += weight * (q - secondary_power);
         covariance = covariance + (cross - covariance) * weight;
         const float eps = .02f * (primary_power + secondary_power) + 150.f * kSpectrumSize;
-        const float a0 = 1.f / (primary_power + eps);
-        const float a1 = 1.f / (secondary_power + eps);
+        const float denom0 = primary_power + eps;
+        const float denom1 = secondary_power + eps;
+        const float a0 = FastRecip(denom0);
+        const float a1 = FastRecip(denom1);
         const float c = covariance.power();
+        const float coh = c * a0 * a1;
         const Complex dx = x - (covariance * a1) * y;
         const Complex dy = y - (covariance.conjugate() * a0) * x;
-        const float u = dx.power() / (std::max(0.f, primary_power - c * a1) * rate + kFloor);
-        const float v = dy.power() / (std::max(0.f, secondary_power - c * a0) * rate + kFloor);
+        const float u = dx.power() * FastRecip(std::max(0.f, primary_power - c * a1) * rate + kFloor);
+        const float v = dy.power() * FastRecip(std::max(0.f, secondary_power - c * a0) * rate + kFloor);
         error.x += .5f * (u - error.x);
         error.y += .5f * (v - error.y);
-        const float agree = 2.f * (cross.re * covariance.re + cross.im * covariance.im) /
-                            std::sqrt((p + eps) * (q + eps)) * std::sqrt(a0 * a1);
+        const float inv_pq = FastInvSqrt((p + eps) * (q + eps));
+        const float inv_ab = FastInvSqrt(denom0 * denom1);
+        const float agree = 2.f * (cross.re * covariance.re + cross.im * covariance.im) *
+                            inv_pq * inv_ab;
         return {x + dx * .5f, levels,
                 .5f * (std::min(9.f, LogPower(error.x)) + std::min(9.f, LogPower(error.y))),
                 .5f * (std::min(9.f, LogPower(u)) + std::min(9.f, LogPower(v))),
-                c * a0 * a1, std::clamp(agree, -2.f, 2.f)};
+                coh, std::clamp(agree, -2.f, 2.f)};
     }
 };
 
@@ -153,14 +211,26 @@ struct Peaks {
         if (p > second) std::swap(p, second);
         third = std::max(third, p);
     }
-    float mean() const { return (first + second + third) / 3.f; }
+    float mean() const { return (first + second + third) * (1.f / 3.f); }
 };
 
+// Contiguous arrays for instant/smoothed/trend keep neighbor lookups sequential in cache.
 struct Frame {
-    Features bands[kBins];
+    float instant[kBins];
+    float smoothed[kBins];
+    float trend[kBins];
+    float observed[kBins];
+    float expected[kBins];
+    float estimated[kBins];
+    float smooth_error[kBins];
+    float error[kBins];
+    float coherence[kBins];
+    float agreement[kBins];
+    Complex signal[kBins];
     float top, top_mean, mean, reference;
+
     float Adjacent(size_t k) const {
-        return .5f * (bands[k ? k - 1 : k].levels.smoothed + bands[k < kSubHop ? k + 1 : k].levels.smoothed);
+        return .5f * (smoothed[k ? k - 1 : k] + smoothed[k < kSubHop ? k + 1 : k]);
     }
 };
 
@@ -205,43 +275,53 @@ struct HalfBand {
     }
 };
 
-// Complementary 15-tap 16 kHz half-band high-pass (delta[n - 7] - h_lp[n]) matching
-// x_hb's stopband (< 3.2 kHz), 4 kHz crossover, and unity > 4.8 kHz passband gain.
-struct HalfBandHighPass {
-    float z[14];
+// Symmetric 3-tap second-difference 16 kHz high-pass ([-0.25, +0.50, -0.25], 1-sample
+// center delay) extracts > 3.5 kHz speaker treble reference in 3 FPU ops/sample.
+struct RefHighPass3 {
+    float z1, z2;
 
     float Filter(float sample) {
-        const float y = .49812708f * z[6] - .304947517f * (z[5] + z[7]) +
-                        .068411777f * (z[3] + z[9]) - .016179253f * (z[1] + z[11]) +
-                        .003651454f * (sample + z[13]);
-        for (size_t k = 13; k > 0; --k) z[k] = z[k - 1];
-        z[0] = sample;
+        const float y = .5f * z1 - .25f * (sample + z2);
+        z2 = z1;
+        z1 = sample;
         return y;
     }
 };
 
 struct alignas(16) HotDynamic {
     HalfBand mic, other, loopback, synthesis, raw_synthesis;
-    HalfBandHighPass ref_hp, other_hp;
-    alignas(16) float samples[2 * kTaps];
+    RefHighPass3 ref_hp;
+    float prev_other_scaled;
+    alignas(16) float samples[2 * kTapRing];
     alignas(16) float path_x[kTaps];
     alignas(16) float path_y[kTaps];
+    alignas(16) float hb_samples[2 * kHbRing];
+    alignas(16) float hb_path[kHbTaps];
     alignas(16) Complex block[kFft];
+};
+
+struct alignas(16) HotScratch {
+    alignas(16) float raw_lp_hop[kSubHop];
+    alignas(16) float raw_mic_hop[WakeEchoFilter::kHop];
+    alignas(16) float ref_hp_hop[WakeEchoFilter::kHop];
+    alignas(16) float y_lp[WakeEchoFilter::kHop];
+    alignas(16) float x_hb[WakeEchoFilter::kHop];
+    alignas(16) float delayed_ref_hp[WakeEchoFilter::kHop];
+    alignas(16) float masks[kBins];
+    alignas(16) float feat4[4][20];
 };
 
 struct alignas(16) HotTables {
     alignas(16) Complex twiddle[kSubHop];
     alignas(16) float window[kFft];
+    alignas(16) float frequency[kBins];
     uint8_t reversed[kFft];
-};
-
-struct alignas(16) HotState {
-    HotDynamic dyn;
-    HotTables tables;
+    alignas(16) wake_echo_mask::Weights mask_weights;
 };
 
 struct History {
     size_t pos;
+    size_t hb_pos;
     Pair previous[kSubHop];
     float previous_reference;
     Band bands[kBins];
@@ -250,174 +330,305 @@ struct History {
     float raw_lp_delay[kRawLpDelaySamples];
     float raw_mic_delay[WakeEchoFilter::kTotalDelay];
     size_t raw_mic_pos;
-    float ref_hp_history[kHbHistoryHops];
+    float ref_hp_delay[kHbRefDelaySamples];
+    size_t ref_hp_delay_pos;
     float other_hp_history[kHbHistoryHops];
+    float prev_aligned_ref_hp;
     float nlms_echo_err;
+    float hb_ref_energy;
+    float hb_nlms_err;
     float hb_echo_ratio;
     float hb_floor;
     float hb_snr;
     float prev_hb_gain;
     size_t frame_index;
+    bool masks_valid;
+    uint8_t speech_hold_hops;
+    float echo_top_base;
     float reference_power, reference_mean, joint_power, joint_mean, count, top_mean;
     float limiter;
 };
+
+inline void AddScaledQuad(float* __restrict__ px, float* __restrict__ py,
+                            const float* __restrict__ r0, const float* __restrict__ r1,
+                            const float* __restrict__ r2, const float* __restrict__ r3,
+                            float da0, float db0, float da1, float db1,
+                            float da2, float db2, float da3, float db3) {
+    for (size_t j = 0; j < kTaps; j += 4) {
+        const float a0 = r0[j], a1 = r0[j + 1], a2 = r0[j + 2], a3 = r0[j + 3];
+        const float b0 = r1[j], b1 = r1[j + 1], b2 = r1[j + 2], b3 = r1[j + 3];
+        const float c0 = r2[j], c1 = r2[j + 1], c2 = r2[j + 2], c3 = r2[j + 3];
+        const float d0 = r3[j], d1 = r3[j + 1], d2 = r3[j + 2], d3 = r3[j + 3];
+        px[j] += a0 * da0 + b0 * da1 + c0 * da2 + d0 * da3;
+        px[j + 1] += a1 * da0 + b1 * da1 + c1 * da2 + d1 * da3;
+        px[j + 2] += a2 * da0 + b2 * da1 + c2 * da2 + d2 * da3;
+        px[j + 3] += a3 * da0 + b3 * da1 + c3 * da2 + d3 * da3;
+        py[j] += a0 * db0 + b0 * db1 + c0 * db2 + d0 * db3;
+        py[j + 1] += a1 * db0 + b1 * db1 + c1 * db2 + d1 * db3;
+        py[j + 2] += a2 * db0 + b2 * db1 + c2 * db2 + d2 * db3;
+        py[j + 3] += a3 * db0 + b3 * db1 + c3 * db2 + d3 * db3;
+    }
+}
+
+inline float Dot12(const float* __restrict__ pw, const float* __restrict__ r) {
+    return (pw[0] * r[0] + pw[1] * r[1] + pw[2] * r[2] + pw[3] * r[3]) +
+           (pw[4] * r[4] + pw[5] * r[5] + pw[6] * r[6] + pw[7] * r[7]) +
+           (pw[8] * r[8] + pw[9] * r[9] + pw[10] * r[10] + pw[11] * r[11]);
+}
 }  // namespace
 
 struct WakeEchoFilter::State {
     History h;
-    alignas(16) HotState hot;
-    float frequency[kBins];
+    alignas(16) HotDynamic embedded_dyn;
+    alignas(16) HotTables embedded_tables;
+    alignas(16) HotScratch embedded_scratch;
+    HotDynamic* dyn_ptr = nullptr;
+    HotTables* tables_ptr = nullptr;
+    HotScratch* scratch_ptr = nullptr;
+    bool dyn_in_internal = false;
+    bool tables_in_internal = false;
+    bool scratch_in_internal = false;
+
+    HotDynamic& hot_dyn() { return *dyn_ptr; }
+    HotTables& hot_tables() { return *tables_ptr; }
+    HotScratch& hot_scratch() { return *scratch_ptr; }
 
     void ResetDynamic() {
         std::memset(&h, 0, sizeof(h));
         h.hb_echo_ratio = 1.f;
         h.hb_floor = 64.f;
-        std::memset(&hot.dyn, 0, sizeof(hot.dyn));
+        h.echo_top_base = 1.5f;
+        std::memset(&hot_dyn(), 0, sizeof(HotDynamic));
+        std::memset(&hot_scratch(), 0, sizeof(HotScratch));
+    }
+
+    void AttachHot(HotDynamic* internal_dyn, HotTables* internal_tables,
+                   HotScratch* internal_scratch) {
+        if (internal_dyn != nullptr) {
+            dyn_ptr = internal_dyn;
+            dyn_in_internal = true;
+        } else {
+            dyn_ptr = &embedded_dyn;
+            dyn_in_internal = false;
+        }
+        if (internal_tables != nullptr) {
+            tables_ptr = internal_tables;
+            tables_in_internal = true;
+        } else {
+            tables_ptr = &embedded_tables;
+            tables_in_internal = false;
+        }
+        if (internal_scratch != nullptr) {
+            scratch_ptr = internal_scratch;
+            scratch_in_internal = true;
+        } else {
+            scratch_ptr = &embedded_scratch;
+            scratch_in_internal = false;
+        }
+    }
+
+    void ReleaseHot() {
+        if (dyn_in_internal && dyn_ptr != nullptr && dyn_ptr != &embedded_dyn) {
+            heap_caps_free(dyn_ptr);
+        }
+        if (tables_in_internal && tables_ptr != nullptr && tables_ptr != &embedded_tables) {
+            heap_caps_free(tables_ptr);
+        }
+        if (scratch_in_internal && scratch_ptr != nullptr && scratch_ptr != &embedded_scratch) {
+            heap_caps_free(scratch_ptr);
+        }
+        dyn_ptr = &embedded_dyn;
+        tables_ptr = &embedded_tables;
+        scratch_ptr = &embedded_scratch;
+        dyn_in_internal = false;
+        tables_in_internal = false;
+        scratch_in_internal = false;
     }
 
     void Init() {
+        auto& tbl = hot_tables();
         for (size_t i = 0; i < kFft; ++i) {
-            hot.tables.window[i] = std::sin(kPi * (static_cast<float>(i) + .5f) / kFft);
+            tbl.window[i] = std::sin(kPi * (static_cast<float>(i) + .5f) / kFft);
             if (i < kSubHop) {
                 const float angle = -2.f * kPi * static_cast<float>(i) / kFft;
-                hot.tables.twiddle[i] = {std::cos(angle), std::sin(angle)};
+                tbl.twiddle[i] = {std::cos(angle), std::sin(angle)};
             }
             if (i < kBins) {
-                frequency[i] = LogPower(static_cast<float>(i) * 8000.f / (450.f * kFft));
+                tbl.frequency[i] = LogPower(static_cast<float>(i) * 8000.f / (450.f * kFft));
             }
-            hot.tables.reversed[i] =
-                i ? static_cast<uint8_t>((hot.tables.reversed[i >> 1] >> 1) | ((i & 1) << 6)) : 0;
+            tbl.reversed[i] =
+                i ? static_cast<uint8_t>((tbl.reversed[i >> 1] >> 1) | ((i & 1) << 6)) : 0;
         }
+        wake_echo_mask::InitWeights(tbl.mask_weights);
         ResetDynamic();
     }
 
     // A private transform keeps the shared ESP-DSP FFT tables owned by ESP-SR.
-    void Transform(bool inverse) {
-        auto* blk = hot.dyn.block;
-        const auto* rev = hot.tables.reversed;
-        const auto* tw = hot.tables.twiddle;
+    RODAKOS_WAKE_STAGE_NOINLINE void Transform(bool inverse) {
+        auto* __restrict__ blk = hot_dyn().block;
+        const auto* __restrict__ rev = hot_tables().reversed;
+        const auto* __restrict__ tw = hot_tables().twiddle;
         for (size_t i = 0; i < kFft; ++i) {
-            if (i < rev[i]) std::swap(blk[i], blk[rev[i]]);
+            const size_t r = rev[i];
+            if (i < r) std::swap(blk[i], blk[r]);
         }
         for (size_t half = 1; half < kFft; half *= 2) {
             const size_t step = kSubHop / half;
-            for (size_t i = 0; i < kFft; i += 2 * half) {
-                for (size_t j = 0; j < half; ++j) {
-                    const Complex w = tw[j * step];
-                    const auto a = blk[i + j];
-                    const auto b = blk[i + j + half] * (inverse ? w.conjugate() : w);
-                    blk[i + j] = a + b;
-                    blk[i + j + half] = a - b;
+            if (inverse) {
+                for (size_t i = 0; i < kFft; i += 2 * half) {
+                    for (size_t j = 0; j < half; ++j) {
+                        const Complex w = tw[j * step].conjugate();
+                        const auto a = blk[i + j];
+                        const auto b = blk[i + j + half] * w;
+                        blk[i + j] = a + b;
+                        blk[i + j + half] = a - b;
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < kFft; i += 2 * half) {
+                    for (size_t j = 0; j < half; ++j) {
+                        const Complex w = tw[j * step];
+                        const auto a = blk[i + j];
+                        const auto b = blk[i + j + half] * w;
+                        blk[i + j] = a + b;
+                        blk[i + j + half] = a - b;
+                    }
                 }
             }
         }
     }
 
-    float Cancel(const int16_t* mr, const int16_t* other, size_t stride, float scale,
-                 Mode mode, float* raw_lp_hop, float* raw_mic_hop,
-                 float& ref_hp_energy, float& other_hp_energy) {
-        auto& dyn = hot.dyn;
-        const auto* win = hot.tables.window;
+    RODAKOS_WAKE_STAGE_NOINLINE float Cancel(const int16_t* mr, const int16_t* other, size_t stride,
+                                             float scale, Mode mode, float& other_hp_energy) {
+        auto& dyn = hot_dyn();
+        auto& sc = hot_scratch();
+        const auto* __restrict__ win = hot_tables().window;
         float energy = 0.f;
-        for (size_t j = 0; j < kTaps; ++j) energy += dyn.samples[j] * dyn.samples[j];
+        for (size_t j = 0; j < kTaps; ++j) energy += dyn.samples[h.pos + j] * dyn.samples[h.pos + j];
         float power = 0.f;
-        ref_hp_energy = 0.f;
         other_hp_energy = 0.f;
-        for (size_t i = 0; i < kSubHop; ++i) {
-            const float m0 = static_cast<float>(mr[4 * i]);
-            const float m1 = static_cast<float>(mr[4 * i + 2]);
-            raw_mic_hop[2 * i] = m0 * scale;
-            raw_mic_hop[2 * i + 1] = m1 * scale;
+        const bool cancel_enabled = mode != Mode::kUnityReconstruction;
+        constexpr float base_mu = .14f;
 
-            const float r0 = static_cast<float>(mr[4 * i + 1]);
-            const float r1 = static_cast<float>(mr[4 * i + 3]);
-            const float hr0 = dyn.ref_hp.Filter(r0 * scale);
-            const float hr1 = dyn.ref_hp.Filter(r1 * scale);
-            ref_hp_energy += hr0 * hr0 + hr1 * hr1;
+        for (size_t i = 0; i < kSubHop; i += 4) {
+            const float* ref_quad[4] = {nullptr, nullptr, nullptr, nullptr};
+            float da_quad[4] = {0.f, 0.f, 0.f, 0.f};
+            float db_quad[4] = {0.f, 0.f, 0.f, 0.f};
 
-            const float o0 = static_cast<float>(other[2 * i * stride]);
-            const float o1 = static_cast<float>(other[(2 * i + 1) * stride]);
-            const float ho0 = dyn.other_hp.Filter(o0 * scale);
-            const float ho1 = dyn.other_hp.Filter(o1 * scale);
-            other_hp_energy += ho0 * ho0 + ho1 * ho1;
+            for (size_t s = 0; s < 4; ++s) {
+                const size_t idx = i + s;
+                const float m0 = static_cast<float>(mr[4 * idx]);
+                const float m1 = static_cast<float>(mr[4 * idx + 2]);
+                sc.raw_mic_hop[2 * idx] = m0 * scale;
+                sc.raw_mic_hop[2 * idx + 1] = m1 * scale;
 
-            const float r = dyn.loopback.Decimate(r0, r1);
-            power += .5f * (r0 * r0 + r1 * r1);
-            h.pos = h.pos ? h.pos - 1 : kTaps - 1;
-            const float old = dyn.samples[h.pos];
-            energy = std::max(0.f, energy + r * r - old * old);
-            dyn.samples[h.pos] = dyn.samples[h.pos + kTaps] = r;
-            const float* ref = dyn.samples + h.pos;
+                const float r0 = static_cast<float>(mr[4 * idx + 1]);
+                const float r1 = static_cast<float>(mr[4 * idx + 3]);
+                sc.ref_hp_hop[2 * idx] = dyn.ref_hp.Filter(r0 * scale);
+                sc.ref_hp_hop[2 * idx + 1] = dyn.ref_hp.Filter(r1 * scale);
 
-            // Pre-NLMS decimated primary microphone at identical input_scale feeds
-            // the complementary raw low-pass subtraction branch.
-            const float d_raw = dyn.mic.Decimate(m0, m1) * scale;
-            raw_lp_hop[i] = d_raw;
-            const float o_raw = dyn.other.Decimate(o0, o1) * scale;
+                const float o0 = static_cast<float>(other[2 * idx * stride]);
+                const float o1 = static_cast<float>(other[(2 * idx + 1) * stride]);
+                const float os0 = o0 * scale;
+                const float os1 = o1 * scale;
+                const float ho0 = os0 - dyn.prev_other_scaled;
+                const float ho1 = os1 - os0;
+                dyn.prev_other_scaled = os1;
+                other_hp_energy += .25f * (ho0 * ho0 + ho1 * ho1);
 
-            float a = d_raw;
-            float b = o_raw;
-            if (mode != Mode::kUnityReconstruction) {
-                const float pred_a = DotProduct76(dyn.path_x, ref);
-                const float pred_b = DotProduct76(dyn.path_y, ref);
-                a -= pred_a;
-                b -= pred_b;
-                const float pred_power = .5f * (pred_a * pred_a + pred_b * pred_b);
-                const float err_power = .5f * (a * a + b * b);
-                if (h.frame_index < 16) {
-                    h.nlms_echo_err += .1f * (err_power - h.nlms_echo_err);
-                } else {
-                    const float cap = 4.f * h.nlms_echo_err + 1.e4f;
-                    h.nlms_echo_err += .02f * (std::min(err_power, cap) - h.nlms_echo_err);
-                }
-                float dt_scale = 1.f;
-                if (h.frame_index >= 16 && pred_power > 2500.f) {
-                    const float bound = 4.f * (h.nlms_echo_err + 2500.f);
-                    if (err_power > bound) {
-                        dt_scale = std::clamp(bound / (err_power + 1.f), .05f, 1.f);
+                const float r = dyn.loopback.Decimate(r0, r1);
+                power += .5f * (r0 * r0 + r1 * r1);
+                const float old = dyn.samples[h.pos + kTaps - 1];
+                h.pos = h.pos ? h.pos - 1 : kTapRing - 1;
+                energy = std::max(0.f, energy + r * r - old * old);
+                dyn.samples[h.pos] = dyn.samples[h.pos + kTapRing] = r;
+                const float* ref = dyn.samples + h.pos;
+                ref_quad[s] = ref;
+
+                // Pre-NLMS decimated primary microphone at identical input_scale feeds
+                // the complementary raw low-pass subtraction branch.
+                const float d_raw = dyn.mic.Decimate(m0, m1) * scale;
+                sc.raw_lp_hop[idx] = d_raw;
+                const float o_raw = dyn.other.Decimate(o0, o1) * scale;
+
+                float a = d_raw;
+                float b = o_raw;
+                if (cancel_enabled) {
+                    const float pred_a = DotProduct(dyn.path_x, ref, kTaps);
+                    const float pred_b = DotProduct(dyn.path_y, ref, kTaps);
+                    a -= pred_a;
+                    b -= pred_b;
+                    const float pred_power = .5f * (pred_a * pred_a + pred_b * pred_b);
+                    const float err_power = .5f * (a * a + b * b);
+                    if (h.frame_index < 16) {
+                        h.nlms_echo_err += .1f * (err_power - h.nlms_echo_err);
+                    } else {
+                        const float cap = 4.f * h.nlms_echo_err + 1.e4f;
+                        h.nlms_echo_err += .02f * (std::min(err_power, cap) - h.nlms_echo_err);
                     }
+                    float dt_scale = 1.f;
+                    if (h.frame_index >= 16 && pred_power > 2500.f) {
+                        const float bound = 4.f * (h.nlms_echo_err + 2500.f);
+                        if (err_power > bound) {
+                            dt_scale = std::clamp(bound * FastRecip(err_power + 1.f), .05f, 1.f);
+                        }
+                    }
+                    const float step =
+                        (base_mu * dt_scale) * FastRecip(energy + kTaps * 500.f * 500.f);
+                    da_quad[s] = step * a;
+                    db_quad[s] = step * b;
                 }
-                const float step = (.15f * dt_scale) / (energy + kTaps * 500.f * 500.f);
-                const float da = step * a;
-                const float db = step * b;
-                for (size_t j = 0; j < kTaps; ++j) {
-                    dyn.path_x[j] += ref[j] * da;
-                    dyn.path_y[j] += ref[j] * db;
-                }
+                dyn.block[idx] = {h.previous[idx].x * win[idx], h.previous[idx].y * win[idx]};
+                dyn.block[kSubHop + idx] = {a * win[kSubHop + idx], b * win[kSubHop + idx]};
+                h.previous[idx] = {a, b};
             }
-            dyn.block[i] = {h.previous[i].x * win[i], h.previous[i].y * win[i]};
-            dyn.block[kSubHop + i] = {a * win[kSubHop + i], b * win[kSubHop + i]};
-            h.previous[i] = {a, b};
+
+            if (cancel_enabled) {
+                AddScaledQuad(dyn.path_x, dyn.path_y, ref_quad[0], ref_quad[1],
+                                ref_quad[2], ref_quad[3], da_quad[0], db_quad[0],
+                                da_quad[1], db_quad[1], da_quad[2], db_quad[2],
+                                da_quad[3], db_quad[3]);
+            }
         }
-        const float mean = (power + h.previous_reference) / kFft;
+        const float mean = (power + h.previous_reference) * (1.f / kFft);
         h.previous_reference = power;
         return mean;
     }
 
-    void Analyze(Frame& f, float power, Mode mode) {
-        auto* blk = hot.dyn.block;
+    RODAKOS_WAKE_STAGE_NOINLINE void Analyze(Frame& f, float power, Mode mode) {
+        const auto* __restrict__ blk = hot_dyn().block;
         h.count = .98f * h.count + 1.f;
+        const float inv_count = FastRecip(h.count);
         h.reference_power += .65f * (power - h.reference_power);
-        h.reference_mean += (h.reference_power - h.reference_mean) / h.count;
-        const float ratio = std::clamp((h.reference_power + 2500.f) / (h.reference_mean + 2500.f), .04f, 4.f);
+        h.reference_mean += (h.reference_power - h.reference_mean) * inv_count;
+        const float ratio = std::clamp(
+            (h.reference_power + 2500.f) * FastRecip(h.reference_mean + 2500.f), .04f, 4.f);
         h.joint_power += .7f * (power - h.joint_power);
-        h.joint_mean += (h.joint_power - h.joint_mean) / h.count;
-        const float rate = std::clamp(h.joint_power / (h.joint_mean + 1.f), .04f, 6.f);
-        const float spatial_weight = .5f * (std::pow(rate, .45f) + .6f) / h.count;
+        h.joint_mean += (h.joint_power - h.joint_mean) * inv_count;
+        const float rate = std::clamp(h.joint_power * FastRecip(h.joint_mean + 1.f), .04f, 6.f);
+        const float spatial_weight = .5f * (FastPow045(rate) + .6f) * inv_count;
         Peaks first{}, second{};
         float sum = 0.f;
         for (size_t k = 0; k < kBins; ++k) {
             // One FFT carries the two real microphone signals as real and imaginary parts.
             const Complex u = blk[k];
-            const Complex v = blk[(kFft - k) % kFft].conjugate();
+            const Complex v = blk[k ? (kFft - k) : 0].conjugate();
             const Complex x = u + v;
             const Complex y = {u.im - v.im, v.re - u.re};
             float a, b;
-            f.bands[k] = h.bands[k].Observe(x, y, ratio, 1.f / h.count, spatial_weight,
-                                            rate, h.frame_index, &a, &b);
-            if (mode == Mode::kUnityReconstruction) {
-                f.bands[k].signal = x;
-            }
+            const Features feat = h.bands[k].Observe(
+                x, y, ratio, inv_count, spatial_weight, rate, h.frame_index, &a, &b);
+            f.instant[k] = feat.levels.instant;
+            f.smoothed[k] = feat.levels.smoothed;
+            f.trend[k] = feat.levels.trend;
+            f.observed[k] = feat.levels.observed;
+            f.expected[k] = feat.levels.expected;
+            f.estimated[k] = feat.levels.estimated;
+            f.smooth_error[k] = feat.smooth_error;
+            f.error[k] = feat.error;
+            f.coherence[k] = feat.coherence;
+            f.agreement[k] = feat.agreement;
+            f.signal[k] = mode == Mode::kUnityReconstruction ? x : feat.signal;
             if (k >= 3 && k < 51) {
                 first.Add(a);
                 second.Add(b);
@@ -427,35 +638,119 @@ struct WakeEchoFilter::State {
         f.top = .5f * (first.mean() + second.mean());
         h.top_mean += .4f * (f.top - h.top_mean);
         f.top_mean = h.top_mean;
-        f.mean = sum / 48.f;
+        f.mean = sum * (1.f / 48.f);
         f.reference = LogPower(h.reference_power * 1.e-6f);
     }
 
-    void ApplyMask(const Frame& now, const Frame& next, const Frame& last, Mode mode,
-                   float& upper_mid_mask, float& mean_mask) {
-        auto* blk = hot.dyn.block;
+    RODAKOS_WAKE_STAGE_NOINLINE void ApplyMask(size_t j, const Frame& now, const Frame& next,
+                                               const Frame& last, Mode mode,
+                                               float& upper_mid_mask, float& mean_mask,
+                                               float& peak_mask) {
+        auto* __restrict__ blk = hot_dyn().block;
+        auto& sc = hot_scratch();
+        const auto& tbl = hot_tables();
+        if (mode == Mode::kUnityReconstruction) {
+            h.masks_valid = false;
+            for (size_t k = 0; k < kBins; ++k) {
+                blk[k] = now.signal[k];
+                if (k && k < kSubHop) blk[kFft - k] = blk[k].conjugate();
+            }
+            upper_mid_mask = 1.f;
+            mean_mask = 1.f;
+            peak_mask = 1.f;
+            return;
+        }
+
+        // Multi-bin lookahead-triggered MLP cadence: evaluate every 8 ms sub-hop during warmup,
+        // active speech, or any multi-bin top-SNR rise across `now`, `next` (+16 ms), or `last`
+        // (+24 ms), while refreshing every 8th sub-hop during settled pure echo.
+        auto frame_has_onset = [&](const Frame& fr) {
+            return fr.top > h.echo_top_base + .34f ||
+                   fr.top > fr.top_mean + .28f;
+        };
+        const bool speech_candidate =
+            j < 28 || h.speech_hold_hops > 0 ||
+            frame_has_onset(now) || frame_has_onset(next) || frame_has_onset(last);
+        if (h.speech_hold_hops > 0) --h.speech_hold_hops;
+
+        if (!h.masks_valid || speech_candidate || (j & 7u) == 0u) {
+            auto fill_features = [&](size_t k, float (&feat)[20]) {
+                feat[0] = now.instant[k];
+                feat[1] = now.smoothed[k];
+                feat[2] = now.trend[k];
+                feat[3] = now.Adjacent(k);
+                feat[4] = now.observed[k];
+                feat[5] = now.expected[k];
+                feat[6] = now.estimated[k];
+                feat[7] = now.top;
+                feat[8] = now.top_mean;
+                feat[9] = now.mean;
+                feat[10] = now.reference;
+                feat[11] = tbl.frequency[k];
+                feat[12] = next.smoothed[k];
+                feat[13] = next.instant[k];
+                feat[14] = next.Adjacent(k);
+                feat[15] = last.trend[k];
+                feat[16] = now.smooth_error[k];
+                feat[17] = now.error[k];
+                feat[18] = now.coherence[k];
+                feat[19] = now.agreement[k];
+            };
+
+            float raw_sum = 0.f;
+            float raw_upper_sum = 0.f;
+            for (size_t k = 0; k + 4 <= kBins; k += 4) {
+                for (size_t b = 0; b < 4; ++b) fill_features(k + b, sc.feat4[b]);
+                float m4[4];
+                wake_echo_mask::Predict4(tbl.mask_weights, sc.feat4[0], sc.feat4[1],
+                                         sc.feat4[2], sc.feat4[3], m4);
+                sc.masks[k] = m4[0];
+                sc.masks[k + 1] = m4[1];
+                sc.masks[k + 2] = m4[2];
+                sc.masks[k + 3] = m4[3];
+                for (size_t b = 0; b < 4; ++b) {
+                    const size_t bin = k + b;
+                    if (bin >= 3 && bin <= 58) raw_sum += m4[b];
+                    if (bin >= 24 && bin <= 60) raw_upper_sum += m4[b];
+                }
+            }
+            fill_features(kBins - 1, sc.feat4[0]);
+            sc.masks[kBins - 1] = wake_echo_mask::PredictWithWeights(tbl.mask_weights, sc.feat4[0]);
+            h.masks_valid = true;
+            const float raw_mean = raw_sum * (1.f / 56.f);
+            const float raw_upper_mean = raw_upper_sum * (1.f / 37.f);
+            if (raw_mean >= .095f || raw_upper_mean >= .090f) {
+                h.speech_hold_hops = 12;
+            } else if (j >= 12) {
+                const float alpha_base = j < 32 ? .18f : .05f;
+                h.echo_top_base += alpha_base * (now.top - h.echo_top_base);
+            }
+        }
+
         float upper_sum = 0.f;
         size_t upper_count = 0;
         float all_sum = 0.f;
         size_t all_count = 0;
+        float local_peak = 0.f;
         for (size_t k = 0; k < kBins; ++k) {
-            const auto& f = now.bands[k];
-            float mask = 1.f;
-            if (mode != Mode::kUnityReconstruction) {
-                const auto& a = f.levels;
-                const auto& b = next.bands[k].levels;
-                const float features[] = {
-                    a.instant, a.smoothed, a.trend, now.Adjacent(k), a.observed, a.expected, a.estimated,
-                    now.top, now.top_mean, now.mean, now.reference, frequency[k],
-                    b.smoothed, b.instant, next.Adjacent(k), last.bands[k].levels.trend,
-                    f.smooth_error, f.error, f.coherence, f.agreement};
-                mask = wake_echo_mask::Predict(features);
-                if (mode == Mode::kDualBandComplementary && k >= 36 &&
-                    f.coherence < .48f && a.instant > a.trend + .4f) {
-                    const float incoh = std::clamp((.48f - f.coherence) * 3.f, 0.f, 1.f);
-                    const float burst = std::clamp(a.instant - a.trend - .4f, 0.f, 1.2f);
+            float mask = sc.masks[k];
+            if (mode == Mode::kDualBandComplementary) {
+                if (k >= 36 && now.coherence[k] < .48f && now.instant[k] > now.trend[k] + .4f) {
+                    const float incoh = std::clamp((.48f - now.coherence[k]) * 3.f, 0.f, 1.f);
+                    const float burst = std::clamp(now.instant[k] - now.trend[k] - .4f, 0.f, 1.2f);
                     mask = std::max(mask, .24f * incoh * burst);
                 }
+                // Lift 1.5-3.8 kHz speech formants for axial talkers when the MLP has already
+                // cleared the pure-echo floor, without opening pure-echo bins (mask <= 0.06).
+                if (k >= 24 && k <= 60 && mask > .06f &&
+                    now.instant[k] > now.trend[k] + .40f &&
+                    now.smoothed[k] > now.mean + .20f) {
+                    const float tilt = 1.f + .026f * static_cast<float>(k - 20);
+                    mask = std::min(1.f, mask * tilt);
+                }
+            }
+            if (k >= 4 && k <= 56) {
+                local_peak = std::max(local_peak, mask);
             }
             if (k >= 3 && k <= 58) {
                 all_sum += mask;
@@ -465,24 +760,28 @@ struct WakeEchoFilter::State {
                 upper_sum += mask;
                 ++upper_count;
             }
-            blk[k] = f.signal * mask;
+            blk[k] = now.signal[k] * mask;
             if (k && k < kSubHop) blk[kFft - k] = blk[k].conjugate();
         }
-        upper_mid_mask = upper_count ? upper_sum / static_cast<float>(upper_count) : 0.f;
-        mean_mask = all_count ? all_sum / static_cast<float>(all_count) : 0.f;
+        upper_mid_mask = upper_count ? upper_sum * (1.f / 37.f) : 0.f;
+        mean_mask = all_count ? all_sum * (1.f / 56.f) : 0.f;
+        peak_mask = local_peak;
     }
 
-    void SynthesizeBands(size_t j, Mode mode, const float* raw_lp_hop, const float* raw_mic_hop,
-                         float ref_hp_energy, float other_hp_energy, float upper_mid_mask,
-                         int16_t* out, float& unity_max_err, float& hop_hb_gain) {
-        auto& dyn = hot.dyn;
-        const auto* win = hot.tables.window;
+    RODAKOS_WAKE_STAGE_NOINLINE void SynthesizeBands(
+        size_t j, Mode mode, float other_hp_energy, float upper_mid_mask, float mean_mask,
+        int16_t* out, float& unity_max_err, float& hop_hb_gain) {
+        auto& dyn = hot_dyn();
+        auto& sc = hot_scratch();
+        const auto* __restrict__ win = hot_tables().window;
         hop_hb_gain = 0.f;
-        float y_lp[kHop];
-        float x_hb[kHop];
-        float delayed_raw_buf[kHop];
+        float* __restrict__ y_lp = sc.y_lp;
+        float* __restrict__ x_hb = sc.x_hb;
+        float* __restrict__ delayed_ref_hp = sc.delayed_ref_hp;
         float* lp_slot = h.raw_lp_delay + (j % 4) * kSubHop;
 
+        float aligned_ref_hp_sum = 0.f;
+        float unity_err_local = 0.f;
         for (size_t i = 0; i < kSubHop; ++i) {
             const float sample =
                 dyn.block[i].re * win[i] * (1.f / kSpectrumSize) + h.overlap[i];
@@ -493,84 +792,128 @@ struct WakeEchoFilter::State {
             y_lp[2 * i + 1] = j < 4 ? 0.f : up.y;
 
             const float delayed_lp = lp_slot[i];
-            lp_slot[i] = raw_lp_hop[i];
+            lp_slot[i] = sc.raw_lp_hop[i];
             const Pair raw_up = dyn.raw_synthesis.Interpolate(delayed_lp);
 
             for (size_t sub = 0; sub < 2; ++sub) {
                 const size_t idx = 2 * i + sub;
                 const float delayed_raw = h.raw_mic_delay[h.raw_mic_pos];
-                h.raw_mic_delay[h.raw_mic_pos] = raw_mic_hop[idx];
+                h.raw_mic_delay[h.raw_mic_pos] = sc.raw_mic_hop[idx];
                 if (++h.raw_mic_pos == kTotalDelay) h.raw_mic_pos = 0;
-                delayed_raw_buf[idx] = delayed_raw;
-                x_hb[idx] = delayed_raw - (sub == 0 ? raw_up.x : raw_up.y);
+
+                const float d_hr = h.ref_hp_delay[h.ref_hp_delay_pos];
+                h.ref_hp_delay[h.ref_hp_delay_pos] = sc.ref_hp_hop[idx];
+                if (++h.ref_hp_delay_pos == kHbRefDelaySamples) h.ref_hp_delay_pos = 0;
+
+                delayed_ref_hp[idx] = d_hr;
+                aligned_ref_hp_sum += d_hr * d_hr;
+                const float hb_val = delayed_raw - (sub == 0 ? raw_up.x : raw_up.y);
+                x_hb[idx] = hb_val;
+                if (mode == Mode::kUnityReconstruction) {
+                    const float sum = y_lp[idx] + hb_val;
+                    unity_err_local = std::max(unity_err_local, std::abs(sum - delayed_raw));
+                    const float clamped = std::clamp(sum, -32768.f, 32767.f);
+                    out[idx] = static_cast<int16_t>(
+                        clamped >= 0.f ? (clamped + .5f) : (clamped - .5f));
+                }
             }
         }
 
-        h.ref_hp_history[j % kHbHistoryHops] = ref_hp_energy * (1.f / kHop);
         h.other_hp_history[j % kHbHistoryHops] = other_hp_energy * (1.f / kHop);
+        const float hop_ref_hp = aligned_ref_hp_sum * (1.f / kHop);
+        const float aligned_ref_hp = std::max(hop_ref_hp, h.prev_aligned_ref_hp);
+        h.prev_aligned_ref_hp = hop_ref_hp;
 
         if (mode == Mode::kUnityReconstruction) {
-            float max_err = 0.f;
-            for (size_t n = 0; n < kHop; ++n) {
-                const float sum = y_lp[n] + x_hb[n];
-                max_err = std::max(max_err, std::abs(sum - delayed_raw_buf[n]));
-                out[n] = static_cast<int16_t>(
-                    std::lround(std::clamp(sum, -32768.f, 32767.f)));
-            }
-            unity_max_err = std::max(unity_max_err, max_err);
+            unity_max_err = std::max(unity_max_err, unity_err_local);
             return;
         }
 
         float hb_gain = 0.f;
         if (mode == Mode::kDualBandComplementary && j >= 4) {
+            // Cancel linear high-frequency speaker echo (>3.2 kHz) from x_hb using the
+            // sample-aligned MIC3 high-pass reference before envelope gating.
+            float hb_energy = h.hb_ref_energy;
             float hb_power = 0.f;
-            for (size_t n = 0; n < kHop; ++n) hb_power += x_hb[n] * x_hb[n];
+            for (size_t n = 0; n < kHop; ++n) {
+                const float r_hp = delayed_ref_hp[n];
+                const float old = dyn.hb_samples[h.hb_pos + kHbTaps - 1];
+                h.hb_pos = h.hb_pos ? h.hb_pos - 1 : kHbRing - 1;
+                hb_energy = std::max(0.f, hb_energy + r_hp * r_hp - old * old);
+                dyn.hb_samples[h.hb_pos] = dyn.hb_samples[h.hb_pos + kHbRing] = r_hp;
+                const float* rptr = dyn.hb_samples + h.hb_pos;
+
+                const float pred = Dot12(dyn.hb_path, rptr);
+                const float e = x_hb[n] - pred;
+                x_hb[n] = e;
+                const float ep = e * e;
+                hb_power += ep;
+                if (j < 20) {
+                    h.hb_nlms_err += .04f * (ep - h.hb_nlms_err);
+                } else {
+                    const float cap = 4.f * h.hb_nlms_err + 1.e4f;
+                    h.hb_nlms_err += .008f * (std::min(ep, cap) - h.hb_nlms_err);
+                }
+                float dt = 1.f;
+                if (j >= 20 && pred * pred > 400.f) {
+                    const float bound = 3.5f * (h.hb_nlms_err + 400.f);
+                    if (ep > bound) {
+                        dt = std::clamp(bound * FastRecip(ep + 1.f), .05f, 1.f);
+                    }
+                }
+                const float step = (.10f * dt) * FastRecip(hb_energy + kHbTaps * 120.f * 120.f);
+                for (size_t t = 0; t < kHbTaps; ++t) dyn.hb_path[t] += (step * e) * rptr[t];
+            }
+            h.hb_ref_energy = hb_energy;
             hb_power *= (1.f / kHop);
 
-            float aligned_ref_hp = h.ref_hp_history[(j - 4) % kHbHistoryHops];
-            if (j >= 5) {
-                aligned_ref_hp = std::max(aligned_ref_hp, h.ref_hp_history[(j - 5) % kHbHistoryHops]);
-            }
-            if (j >= 6) {
-                aligned_ref_hp = std::max(aligned_ref_hp, h.ref_hp_history[(j - 6) % kHbHistoryHops]);
-            }
-
             if (aligned_ref_hp > 100.f) {
-                const float inst_ratio = hb_power / (aligned_ref_hp + 100.f);
-                if (j < 20 || upper_mid_mask < .20f) {
-                    const float target = j < 20
-                        ? std::min(inst_ratio, 8.f)
-                        : std::min(inst_ratio, 2.2f * h.hb_echo_ratio + .05f);
-                    const float alpha = j < 20 ? .25f : .06f;
+                const float inst_ratio = hb_power * FastRecip(aligned_ref_hp + 100.f);
+                if (j < 20) {
+                    const float target = std::min(inst_ratio, 6.f);
                     h.hb_echo_ratio = std::clamp(
-                        h.hb_echo_ratio + alpha * (target - h.hb_echo_ratio), .02f, 8.f);
+                        h.hb_echo_ratio + .25f * (target - h.hb_echo_ratio), .01f, 6.f);
+                } else if (inst_ratio <= h.hb_echo_ratio) {
+                    h.hb_echo_ratio = std::clamp(
+                        h.hb_echo_ratio + .06f * (inst_ratio - h.hb_echo_ratio), .01f, 6.f);
+                } else if (upper_mid_mask < .09f && mean_mask < .10f) {
+                    // Adapt upward slowly and only during verified pure-echo hops so voiceless
+                    // [k^h] / [h] high-band bursts never ratchet hb_echo_ratio over 45+ s.
+                    const float target = std::min(inst_ratio, 1.45f * h.hb_echo_ratio + .015f);
+                    h.hb_echo_ratio = std::clamp(
+                        h.hb_echo_ratio + .015f * (target - h.hb_echo_ratio), .01f, 6.f);
                 }
             }
-            h.hb_floor = std::clamp(
-                h.hb_floor + .03f * (std::min(hb_power, 3.f * h.hb_floor + 64.f) - h.hb_floor),
-                25.f, 2500.f);
+            if (j < 20 || (upper_mid_mask < .09f && mean_mask < .10f) || hb_power < h.hb_floor) {
+                const float alpha_f = hb_power < h.hb_floor ? .05f : .015f;
+                h.hb_floor = std::clamp(
+                    h.hb_floor + alpha_f * (std::min(hb_power, 2.f * h.hb_floor + 48.f) - h.hb_floor),
+                    25.f, 1800.f);
+            }
 
             const float expected_hb = h.hb_echo_ratio * aligned_ref_hp + h.hb_floor;
-            const float post_snr = hb_power / (expected_hb + 1.f);
+            const float post_snr = hb_power * FastRecip(expected_hb + 1.f);
 
             // Asymmetric dual-mic boost only when the selected microphone leads `other`
             // in the same >3.5 kHz complementary band: an axial talker produces equal
             // energy on both mics (asym_ratio ~ 1, never penalized), and speaker-side
             // excess on `other` never boosts loudspeaker echo on `x_hb`.
             const float aligned_other_hp = h.other_hp_history[(j - 4) % kHbHistoryHops];
-            const float asym_ratio = hb_power / (aligned_other_hp + 100.f);
+            const float asym_ratio = hb_power * FastRecip(aligned_other_hp + 100.f);
             const float asym_boost = (asym_ratio > 2.2f && post_snr > 1.35f)
                 ? std::min(.35f, .15f * (asym_ratio - 2.2f))
                 : 0.f;
 
-            const float excess = std::min(12.f, std::max(0.f, post_snr - 1.35f)) + asym_boost;
+            const float snr_thresh = upper_mid_mask > .18f ? 1.12f : 1.35f;
+            const float excess = std::min(12.f, std::max(0.f, post_snr - snr_thresh)) + asym_boost;
             h.hb_snr = .55f * h.hb_snr + .45f * excess;
-            hb_gain = h.hb_snr / (1.f + h.hb_snr);
+            hb_gain = h.hb_snr * FastRecip(1.f + h.hb_snr);
             if (aligned_ref_hp < 100.f && post_snr > 1.35f) {
                 hb_gain = std::max(hb_gain, std::clamp(upper_mid_mask * 1.15f, 0.f, 1.f));
             }
             if (post_snr > 1.8f) {
-                hb_gain = std::max(hb_gain, std::clamp((post_snr - 1.5f) / (post_snr + .5f), 0.f, .95f));
+                hb_gain = std::max(
+                    hb_gain, std::clamp((post_snr - 1.5f) * FastRecip(post_snr + .5f), 0.f, .95f));
             }
             if (post_snr < 1.30f && upper_mid_mask < .12f) {
                 hb_gain *= .15f;
@@ -583,52 +926,48 @@ struct WakeEchoFilter::State {
         const float gain_step = (hb_gain - prev_gain) * (1.f / kHop);
         h.prev_hb_gain = hb_gain;
 
-        float combined[kHop];
         float peak = 1.f;
         float g = prev_gain;
         for (size_t n = 0; n < kHop; ++n) {
             g += gain_step;
             const float sum = mode == Mode::kLowBandMaskOnly ? y_lp[n] : (y_lp[n] + g * x_hb[n]);
-            combined[n] = sum;
+            y_lp[n] = sum;
             peak = std::max(peak, std::abs(sum));
         }
 
         // Single post-sum limiter leaves room for speech AGC without inter-band pumping.
-        const float target_limiter = std::min(kOutputGain, kPeakLimit / peak);
+        const float target_limiter = std::min(kOutputGain, kPeakLimit * FastRecip(peak));
         h.limiter = h.limiter ? std::min(target_limiter, h.limiter * 1.03f) : target_limiter;
         if (j < 4) {
             std::fill_n(out, kHop, int16_t{0});
         } else {
             for (size_t n = 0; n < kHop; ++n) {
-                out[n] = static_cast<int16_t>(combined[n] * h.limiter);
+                out[n] = static_cast<int16_t>(y_lp[n] * h.limiter);
             }
         }
     }
 
     void ProcessHop(const int16_t* mr, const int16_t* other, size_t stride, float scale,
                     Mode mode, int16_t* output, ProfileStats& profile,
-                    float& unity_max_err, float& mean_mask, float& hop_hb_gain) {
-        float raw_lp_hop[kSubHop];
-        float raw_mic_hop[kHop];
-        float ref_hp_energy = 0.f;
+                    float& unity_max_err, float& mean_mask, float& peak_mask,
+                    float& hop_hb_gain) {
         float other_hp_energy = 0.f;
 
         const int64_t t0 = esp_timer_get_time();
-        const float power = Cancel(mr, other, stride, scale, mode, raw_lp_hop, raw_mic_hop,
-                                   ref_hp_energy, other_hp_energy);
+        const float power = Cancel(mr, other, stride, scale, mode, other_hp_energy);
         const int64_t t1 = esp_timer_get_time();
         Transform(false);
         const int64_t t2 = esp_timer_get_time();
         const size_t j = h.frame_index;
         Analyze(h.frames[j % 4], power, mode);
         float upper_mid_mask = 0.f;
-        ApplyMask(h.frames[(j + 1) % 4], h.frames[(j + 3) % 4], h.frames[j % 4],
-                  mode, upper_mid_mask, mean_mask);
+        ApplyMask(j, h.frames[(j + 1) % 4], h.frames[(j + 3) % 4], h.frames[j % 4],
+                  mode, upper_mid_mask, mean_mask, peak_mask);
         const int64_t t3 = esp_timer_get_time();
         Transform(true);
         const int64_t t4 = esp_timer_get_time();
-        SynthesizeBands(j, mode, raw_lp_hop, raw_mic_hop, ref_hp_energy, other_hp_energy,
-                        upper_mid_mask, output, unity_max_err, hop_hb_gain);
+        SynthesizeBands(j, mode, other_hp_energy, upper_mid_mask, mean_mask, output,
+                        unity_max_err, hop_hb_gain);
         const int64_t t5 = esp_timer_get_time();
 
         profile.nlms_us += static_cast<uint64_t>(std::max<int64_t>(0, t1 - t0));
@@ -643,6 +982,7 @@ struct WakeEchoFilter::State {
 
 void WakeEchoFilter::FreeState::operator()(State* p) const {
     if (!p) return;
+    p->ReleaseHot();
     p->~State();
     heap_caps_free(p);
 }
@@ -653,11 +993,45 @@ bool WakeEchoFilter::Init() {
             16, 1, sizeof(State), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!p) return false;
         state_.reset(new (p) State);
+
+        // Place hot NLMS taps, FFT buffer, and MLP weights in 1-cycle internal SRAM
+        // as two independent <2.8 KiB blocks while preserving >= 12 KiB largest block
+        // and >= 26 KiB free internal heap; sequential hop scratch stays in PSRAM DCache.
+        HotDynamic* internal_dyn = nullptr;
+        HotTables* internal_tables = nullptr;
+        HotScratch* internal_scratch = nullptr;
+#ifdef ESP_PLATFORM
+        constexpr size_t kMinFreeAfterAlloc = 26 * 1024;
+        constexpr size_t kMinLargestAfterAlloc = 12 * 1024;
+        auto alloc_hot = [](size_t bytes) -> void* {
+            if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) <
+                    kMinFreeAfterAlloc + bytes ||
+                heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) <
+                    kMinLargestAfterAlloc) {
+                return nullptr;
+            }
+            void* block = heap_caps_aligned_calloc(
+                16, 1, bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            if (block != nullptr &&
+                (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) <
+                     kMinLargestAfterAlloc ||
+                 heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) <
+                     kMinFreeAfterAlloc)) {
+                heap_caps_free(block);
+                return nullptr;
+            }
+            return block;
+        };
+        internal_dyn = static_cast<HotDynamic*>(alloc_hot(sizeof(HotDynamic)));
+        internal_tables = static_cast<HotTables*>(alloc_hot(sizeof(HotTables)));
+#endif
+        state_->AttachHot(internal_dyn, internal_tables, internal_scratch);
     }
     state_->Init();
     profile_ = {};
     last_unity_max_error_ = 0.f;
     last_mean_mask_ = 0.f;
+    last_peak_mask_ = 0.f;
     last_hb_gain_ = 0.f;
     return true;
 }
@@ -670,6 +1044,7 @@ void WakeEchoFilter::Reset() {
     if (state_) state_->ResetDynamic();
     last_unity_max_error_ = 0.f;
     last_mean_mask_ = 0.f;
+    last_peak_mask_ = 0.f;
     last_hb_gain_ = 0.f;
 }
 
@@ -678,14 +1053,18 @@ bool WakeEchoFilter::Process(const int16_t* mr, const int16_t* other, size_t str
     if (!state_ || !mr || !other || !stride || !output || count % kHop != 0) return false;
     float unity_max_err = 0.f;
     float mean_mask_sum = 0.f;
+    float max_peak_mask = 0.f;
     float max_hb_gain = 0.f;
     size_t hops = 0;
     for (size_t i = 0; i < count; i += kHop) {
         float hop_mask = 0.f;
+        float hop_peak = 0.f;
         float hop_hb_gain = 0.f;
         state_->ProcessHop(mr + 2 * i, other + stride * i, stride, input_scale,
-                           mode_, output + i, profile_, unity_max_err, hop_mask, hop_hb_gain);
+                           mode_, output + i, profile_, unity_max_err, hop_mask,
+                           hop_peak, hop_hb_gain);
         mean_mask_sum += hop_mask;
+        max_peak_mask = std::max(max_peak_mask, hop_peak);
         max_hb_gain = std::max(max_hb_gain, hop_hb_gain);
         ++hops;
     }
@@ -694,6 +1073,7 @@ bool WakeEchoFilter::Process(const int16_t* mr, const int16_t* other, size_t str
     }
     if (hops > 0) {
         last_mean_mask_ = mean_mask_sum / static_cast<float>(hops);
+        last_peak_mask_ = max_peak_mask;
         last_hb_gain_ = max_hb_gain;
     }
     return true;

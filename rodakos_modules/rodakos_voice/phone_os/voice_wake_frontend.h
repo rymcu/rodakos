@@ -26,9 +26,10 @@ public:
         kEspSrOnly = 2,
     };
 
-    // At 0 dB MIC3 gain, moderate Vol 60 playback stays below ~1,800 LSB RMS while
-    // Vol 80+ strong playback exceeds it and benefits from dual-mic suppression.
-    static constexpr uint64_t kStrongDualReferenceEnergy = 3200000ULL;
+    // On BigSmart at 0 dB MIC3 gain, Vol 60 playback measures ~2,500-2,850 LSB RMS
+    // (~6.2e6-8.1e6 mean square) and preserves higher recall on full-band 16 kHz ESP-SR AEC,
+    // while Vol 80+ strong playback (~4,200+ LSB RMS, >=1.76e7) engages dual-mic suppression.
+    static constexpr uint64_t kStrongDualReferenceEnergy = 14400000ULL;
 
     struct Stats {
         uint32_t aec_frames = 0;

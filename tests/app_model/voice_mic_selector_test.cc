@@ -160,4 +160,11 @@ RODAK_TEST("mic selector shares main-mic overload headroom with conversation but
     RODAK_CHECK(selector.playback_hold());
     RODAK_CHECK_FALSE(selector.needs_adc_headroom());
     RODAK_CHECK_EQ(selector.wake_gain_reduction_db(), 0);
+
+    // Sustained loud main-mic RMS (>=24e6, e.g. 5,200 square-wave = 2.7e7) under strong reference
+    // enters 24 dB headroom even before individual peaks cross 30,000, without stepping to 18 dB.
+    selector.ResetSession();
+    Feed(selector, Read(5200, 2500, 5200), 6);
+    RODAK_CHECK(selector.needs_adc_headroom());
+    RODAK_CHECK_EQ(selector.wake_gain_reduction_db(), 6);
 }

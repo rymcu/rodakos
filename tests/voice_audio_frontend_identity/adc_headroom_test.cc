@@ -529,3 +529,20 @@ RODAK_TEST("ADC headroom state injected after the internal stop clears on Deinit
     RODAK_CHECK(fired);
     RODAK_CHECK(fixture.Locked([&] { return HeadroomStateCleared(fixture.frontend); }));
 }
+
+RODAK_TEST("Active conversation TTS playback latches 24 dB across inter-clause pauses until playback ends") {
+    DirectFixture fixture;
+    auto& frontend = fixture.frontend;
+    RODAK_CHECK(OpenedAtNormalGain(frontend));
+    frontend.SetPlaybackActive(true);
+    RODAK_CHECK(OpenedAtNormalGain(frontend));
+
+    LoudPlayback(frontend);
+    RODAK_CHECK(OpenedAtHeadroom(frontend));
+    PlaybackStopped(frontend);
+    RODAK_CHECK_FALSE(frontend.mic_selector_.needs_adc_headroom());
+    RODAK_CHECK(OpenedAtHeadroom(frontend));
+
+    frontend.SetPlaybackActive(false);
+    RODAK_CHECK(OpenedAtNormalGain(frontend));
+}

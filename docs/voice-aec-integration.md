@@ -27,6 +27,8 @@ output volume (`0–68`: 9 dB / `±24,576` trip; `69–81`: 6 dB / `±17,398`;
 untouched). Either four `MIC3` samples beyond the active volume-band threshold OR two
 main-microphone peaks at/beyond `±30,000` with sustained reference energy (`≥ 1024²`)
 enter first-stage `24 dB` microphone headroom (`0 dB` reference) for conversation;
+conversation playback keeps `24 dB` latched across 1–2 s inter-clause TTS pauses so
+the linear AEC echo path does not toggle `24 -> 30 -> 24 dB` mid-reply, while
 wake monitoring adds a second `18 dB` stage under persistent main-mic overload.
 `VoiceInputPowerHistory` normalizes settled 24 dB reads to the 30 dB power scale on
 ingest and scales once to the target frame's gain, while `VoicePcmAssembler` marks
@@ -268,6 +270,72 @@ Physical double-talk with a human and other rooms remains open.
 The board finished on the development-signed production-flavor package with reported and
 desired volume restored to 30. Recovery handoff, local OTA confirmation and Home startup
 passed after flashing.
+
+## High-volume AEC and ducking acceptance on BigSmart, 2026-12-22
+
+One BigSmart on `COM6` (device `4de63b8e-3ceb-4fac-bca4-df5c84c33fd7`) ran the
+high-volume conversation stability, multi-clause barge-in, and concurrent
+ES8311/GT911 I2C stress suites on development-signed production-flavor package
+`20261222-100326` (`ota-20261222-aec-r7`, version `0.1.7`, app SHA-256
+`77e50454d6784f6a6310e321e58c9cfe640f1484730ae84f5286fa3164bcc5a8`, immutable
+Recovery SHA-256
+`5c82add6004da4f629f029dc2699fbaae9050952726f262d3ba008145e657919`).
+
+### Live-microphone conversation stability (30 trials per volume)
+
+Each trial triggered a multi-clause Rodak TTS reply (`barge_count.wav`), called
+`audio_live` at the first `Playback started` marker so physical `MIC1`/`MIC2`
+picked up the full acoustic box echo in a quiet room, and recorded completion,
+`24 dB` headroom latching, and codec write health:
+
+| Volume | Completed without interruption | Device AFE self-interruptions | Rodak ASR interruptions | Entered 24 dB headroom | Codec write failures |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 90 | 30/30 (100.0%) | 0 | 0 | 30/30 | 0 |
+| 100 | 29/30 (96.7%) | 1 (trial 04 at 10.77 s) | 0 | 30/30 | 0 |
+
+Latching `24 dB` across inter-clause TTS pauses eliminated the two mid-reply
+`24 -> 30 -> 24 dB` self-interruptions seen on the initial `2e9139d` build
+(`28/30` at Vol 100) and eliminated server-side ASR echo interruptions (`0/60`
+across Vol 90 and Vol 100, compared with `1/3` at Vol 100 and `2/3` at Vol 80 in
+the baseline sweep above). On Vol 100 trial 04, one late room-reverb tail frame
+(`pcm_power=18829`) arrived more than `200 ms` after the preceding loud TTS
+burst (`input_power=366684`), clearing the `-15 dB` lookback window; trials
+`05..30` then completed 26 consecutive Vol 100 replies without interruption.
+Two-and-a-half-second 4-channel diagnostic captures on trials 01–02 measured
+`0` `MIC3` reference clips at `±32,760` (`0` dB stepped reference gain at Vol
+94–100) and `22.4–25.1 dB` main-to-AFE RMS reduction.
+
+### Barge-in during high-volume playback
+
+| Volume | Single-clause USB (`barge_single`) | Two-clause 500 ms pause (`barge_two_clause_500ms`) | Two-clause 700 ms pause (`barge_two_clause_700ms`, active overlap) | Live acoustic room speaker (`acoustic_room_single`) |
+| ---: | ---: | ---: | ---: | ---: |
+| 90 | 2/2 (`next_reply=2/2`) | 2/2 (`vad_ends=2`, `next_reply=2/2`) | 1/1 (`vad_ends=2`, `next_reply=1/1`) | 1/2 (`next_reply=1/2`) |
+| 100 | 2/2 (`next_reply=2/2`) | 2/2 (`vad_ends=2`, `next_reply=2/2`) | harness reply-1 ended in 300 ms before 800 ms replay | 2/2 (`next_reply=2/2`) |
+
+Every confirmed interruption kept a single WebSocket session, emitted
+`playback.abort` (`reason: "vad_detected"`), completed the follow-up reply
+epoch, and re-armed local wake monitoring (`Always-on wake monitoring armed`).
+
+### Concurrent diagnostic ducking and GT911 I2C stress
+
+At Volume 100, `wake_echo 540 12 duck` ran one continuous `280,600 ms` playback
+stream across **105/105** completed `Wake duck attack` / `Wake duck release`
+cycles (`945` serialized ES8311 ceiling writes through `SetOutputVolumeCeiling`)
+concurrently with cached GT911 touch polling (`19` `Touch poll alive` intervals,
+`errors=0`):
+
+- `output_lost_due_to_volume_write = 0`
+- `i2c_error_count = 0`, `control_failures = 0`, `unapplied_attacks = 0`, `restore_failures = 0`
+- Post-suite 3-cycle `tools/run_serial_camera_smoke.py` check after 97 minutes
+  of continuous voice/wake testing passed `3/3` camera open/preview/close
+  recoveries (`internal_heap_median_drop = 0`, `internal_largest_min = 8,192 B`,
+  `supervisor_stack_min_free = 5,988 B`, `error = 0`), and the device was
+  restored to baseline Volume 80 (`shadow=(80, 80, ..., 1)`).
+
+**Evidence boundary**: These `2026-12-22` tests ran on a single BigSmart (`COM6`)
+against live Rodak TTS and a calibrated desktop loudspeaker in one room.
+Multi-board validation and live human talkers across multiple rooms/SNR tiers
+remain open.
 
 ## Acceptance boundary
 

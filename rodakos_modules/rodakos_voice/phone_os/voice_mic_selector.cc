@@ -17,6 +17,9 @@ constexpr size_t kHeadroomSamples = 4;
 // The ADC and RX DMA may still return samples from the old gain for the next reads.
 constexpr size_t kWakeGainSettleSamples = 1024;
 constexpr int kMicOverloadPeak = 30000;
+// Sustained -16.2 dBFS main-mic RMS during strong active speaker reference drives
+// 14 dB speech/music crest peaks into nonlinear ES7210/enclosure compression at 30 dB.
+constexpr int64_t kMicOverloadPower = 24000000;
 constexpr int kSustainedReferenceLevel = 1024;
 // Require sustained active playback loopback (-30 dBFS RMS across >=1/8 of the block)
 // before treating main-mic near-full-scale peaks as acoustic overload, so neither a
@@ -72,8 +75,10 @@ void VoiceMicSelector::Update(const int16_t* tdm, size_t frames, int headroom_le
         sq2 += b * b;
     }
     const int64_t n = static_cast<int64_t>(frames);
-    mic1_power_ = (mic1_power_ * 7 + AcPower(sum1, sq1, n) * 3) / 10;
-    mic2_power_ = (mic2_power_ * 7 + AcPower(sum2, sq2, n) * 3) / 10;
+    const int64_t block_power1 = AcPower(sum1, sq1, n);
+    const int64_t block_power2 = AcPower(sum2, sq2, n);
+    mic1_power_ = (mic1_power_ * 7 + block_power1 * 3) / 10;
+    mic2_power_ = (mic2_power_ * 7 + block_power2 * 3) / 10;
     const int64_t reference_power = AcPower(sum_ref, sq_ref, n);
     const bool playing = reference_power >= kReferenceActivePower;
     if (playing) {
@@ -86,12 +91,13 @@ void VoiceMicSelector::Update(const int16_t* tdm, size_t frames, int headroom_le
         // reference trip point. Share the first 6 dB step (30 -> 24 dB) with
         // Conversation; keep the second step (24 -> 18 dB) wake-only.
         const bool mic_peak = high_mic_samples >= 2;
+        const bool mic_high_rms = std::max(block_power1, block_power2) >= kMicOverloadPower;
         const bool sustained_strong_reference =
             reference_power >= kStrongReferencePower &&
             sustained_reference_samples >= std::max<size_t>(kHeadroomSamples, frames / 8);
         needs_adc_headroom_ = needs_adc_headroom_ ||
                               high_reference_samples >= kHeadroomSamples ||
-                              (mic_peak && sustained_strong_reference);
+                              ((mic_peak || mic_high_rms) && sustained_strong_reference);
         if (!wake_gain_reduction_db_ && needs_adc_headroom_) {
             wake_gain_reduction_db_ = 6;
             wake_settle_samples_ = kWakeGainSettleSamples;

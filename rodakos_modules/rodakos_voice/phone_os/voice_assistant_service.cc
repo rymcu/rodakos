@@ -313,6 +313,7 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
     vad_end_sequence_ = 0;
     vad_end_epoch_ = 0;
     playback_vad_started_ = false;
+    recorder_.SetPlaybackActive(false);
     barge_in_listening_vad_fallback_ = false;
     listening_speech_frames_ = 0;
     interrupt_onset_ms_ = 0;
@@ -614,6 +615,7 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq, int64_t claim_d
         vad_end_sequence_ = 0;
         vad_end_epoch_ = 0;
         playback_vad_started_ = false;
+        recorder_.SetPlaybackActive(false);
         barge_in_listening_vad_fallback_ = false;
         listening_speech_frames_ = 0;
         interrupt_onset_ms_ = 0;
@@ -842,6 +844,7 @@ void VoiceAssistantService::ProcessInterrupt() {
         playback_.ClearDeadline();
         barge_in_policy_.StopPlayback();
         playback_vad_started_ = false;
+        recorder_.SetPlaybackActive(false);
         listening_speech_frames_ = 0;
         playback_epoch_policy_.Interrupt();
         if (rearm_follow_up) {
@@ -1159,6 +1162,7 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     vad_end_epoch_ = 0;
     playback_epoch_policy_.Reset();
     playback_vad_started_ = false;
+    recorder_.SetPlaybackActive(false);
     barge_in_listening_vad_fallback_ = false;
     listening_speech_frames_ = 0;
     follow_up_rearm_pending_ = false;
@@ -1503,6 +1507,7 @@ void VoiceAssistantService::PlaybackTask() {
             if (playback_.CompleteDrain(interrupt_waiting)) {
                 barge_in_policy_.StopPlayback();
                 playback_vad_started_ = false;
+                recorder_.SetPlaybackActive(false);
                 close = true;
                 display_.EndReply();
                 if (!stopping_ && phase_ == VoiceAssistantPhase::kSpeaking &&
@@ -1758,6 +1763,7 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
         if (accepted && previous_epoch != playback_epoch_policy_.current_epoch()) {
             barge_in_policy_.StopPlayback();
             playback_vad_started_ = false;
+            recorder_.SetPlaybackActive(false);
         }
         xSemaphoreGive(mutex_);
         if (!accepted) {
@@ -1856,6 +1862,7 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
             if (!can_play || !tail_active) {
                 barge_in_policy_.StopPlayback();
                 playback_vad_started_ = false;
+                recorder_.SetPlaybackActive(false);
             }
             if (can_play) {
                 playback_.MarkEndPending();
@@ -2015,6 +2022,7 @@ void VoiceAssistantService::HandleTransportFailure(VoiceTransportFailure failure
             playback_.ClearDeadline();
             playback_epoch_policy_.Reset();
             playback_vad_started_ = false;
+            recorder_.SetPlaybackActive(false);
             barge_in_listening_vad_fallback_ = false;
             listening_speech_frames_ = 0;
             barge_in_policy_.Reset();
@@ -2464,6 +2472,7 @@ void VoiceAssistantService::RecordPlaybackFrameLocked(int frame_duration_ms, int
     if (!playback_vad_started_) {
         barge_in_policy_.StartPlayback(static_cast<uint32_t>(now_us / 1000));
         playback_vad_started_ = true;
+        recorder_.SetPlaybackActive(true);
         ESP_LOGI(TAG, "Playback started: playback_epoch=%" PRIu32,
                  playback_epoch_policy_.current_epoch());
     }

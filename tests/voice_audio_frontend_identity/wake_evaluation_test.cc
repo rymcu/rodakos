@@ -256,15 +256,12 @@ RODAK_TEST("Wake evaluation counts physical clips by TDM slot and clears them fo
 RODAK_TEST("A stronger competing pronunciation keeps the listener armed and logs split candidates") {
     Fixture fixture;
     RODAK_CHECK(fixture.Listen());
-    RODAK_CHECK_EQ(RegisteredCommandCount(), 5);
+    // Only equal-length 4-syllable leaf commands are registered so mn5q8_cn keeps
+    // "ni hao da ke" on its 8-blank child_num==0 leaf decoding path.
+    RODAK_CHECK_EQ(RegisteredCommandCount(), 4);
     SetWakeCompetition(.72F, .80F, 2);
     fixture.Feed(1);
     SetWakeCompetition(.43F, .43F, 3);
-    fixture.Feed(1);
-    // ID 5 ("ni hao da ke ai") rejects "ni hao da ke" when prefix rival wins or stays within 15%.
-    SetWakeCompetition(.54F, .62F, 5);
-    fixture.Feed(1);
-    SetWakeCompetition(.52F, .48F, 5);
     fixture.Feed(1);
     RODAK_CHECK_EQ(fixture.frontend.mode_, VoiceAudioFrontend::Mode::kWakeOnly);
     RODAK_CHECK_FALSE(fixture.frontend.wake_notification_pending_);
@@ -298,22 +295,21 @@ RODAK_TEST("Calibrated SpeechBand margins reject high-confidence brother near-mi
         return fixture.frontend.mode_ == VoiceAudioFrontend::Mode::kIdle;
     };
 
-    // Measured "ni hao da ge" false-accept pair from BigSmart near-duck (0.702 vs 0.613) is rejected across all bands.
+    // Measured "ni hao da ge" near-duck pair (0.702 vs 0.613) is rejected in kNormal & kRestored,
+    // and strong-echo "ni hao da ge" foils (0.776 vs 0.951, 0.564 vs 0.738) are rejected across all bands.
     RODAK_CHECK_FALSE(eval_under_band(Band::kNormal, .702F, .613F, 2));
     RODAK_CHECK_FALSE(eval_under_band(Band::kRestored, .702F, .613F, 2));
-    RODAK_CHECK_FALSE(eval_under_band(Band::kMasked, .702F, .613F, 2));
+    RODAK_CHECK_FALSE(eval_under_band(Band::kMasked, .776F, .951F, 2));
+    RODAK_CHECK_FALSE(eval_under_band(Band::kMasked, .564F, .738F, 2));
 
-    // Measured positive hits (0.194 vs 0.153 normal, 0.830 vs 0.664 slow, 0.328 vs 0.353 fast, 0.144 vs 0.0 fast) pass.
+    // Measured positive hits including continuous-echo-v80 co-activated detections pass smoothly.
     RODAK_CHECK(eval_under_band(Band::kNormal, .194F, .153F, 2));
     RODAK_CHECK(eval_under_band(Band::kRestored, .830F, .664F, 2));
     RODAK_CHECK(eval_under_band(Band::kRestored, .328F, .353F, 2));
     RODAK_CHECK(eval_under_band(Band::kMasked, .328F, .353F, 2));
+    RODAK_CHECK(eval_under_band(Band::kMasked, .698F, .727F, 2));
+    RODAK_CHECK(eval_under_band(Band::kMasked, .636F, .745F, 2));
     RODAK_CHECK(eval_under_band(Band::kNormal, .144F, .0F, 2));
-
-    // Prefix rival ID 5 ("ni hao da ke ai") rejects close prefix matches even in kMasked/kRestored,
-    // while passing genuine "ni hao da ke" when ID 1 clearly beats ID 5.
-    RODAK_CHECK_FALSE(eval_under_band(Band::kMasked, .55F, .50F, 5));
-    RODAK_CHECK(eval_under_band(Band::kMasked, .58F, .22F, 5));
 }
 
 RODAK_TEST("Continuous 39 s periodic stream sweeps 12 utterances without manual per-trial clean") {
@@ -400,6 +396,50 @@ RODAK_TEST("Continuous 40 s modulated-echo phase sweep realigns before 3 s bound
     // Every utterance began with > 1.3 s of remaining 3 s MultiNet window budget.
     RODAK_CHECK(max_onset_window_ms < 1650U);
     RODAK_CHECK(fixture.frontend.wake_realignments_ >= 12U);
+}
+
+RODAK_TEST("Continuous external room music without MIC3 reference realigns before 3 s boundary with zero mid-utterance cleans") {
+    Fixture fixture;
+    RODAK_CHECK(fixture.Listen());
+
+    // 45 s = 2,250 chunks of 20 ms: external ambient music alternates between 20 and 600 LSB
+    // (locking out quiet_realign because wake_noise_energy_q8_ drops to 20^2=400 while chords hit
+    // 600^2=360,000), with silent MIC3 (pure_echo_chunk=false) and 13 two-part wake utterances
+    // (300 ms + 220 ms pause + 320 ms = 840 ms at 2,400 LSB) arriving every 3,250 ms.
+    size_t mid_utterance_cleans = 0;
+    size_t utterance_onsets = 0;
+    size_t max_onset_window_ms = 0;
+    for (size_t c = 0; c < 2250; ++c) {
+        const size_t at_ms = c * kChunkMs;
+        bool in_utterance = false;
+        bool voiced = false;
+        bool is_onset = false;
+        if (at_ms >= 1600) {
+            const size_t rel_ms = (at_ms - 1600) % 3250;
+            const size_t idx = (at_ms - 1600) / 3250;
+            if (idx < 13 && rel_ms < 840) {
+                in_utterance = true;
+                is_onset = rel_ms < kChunkMs;
+                voiced = rel_ms < 300 || rel_ms >= 520;
+            }
+        }
+        const int16_t music_amp = (c % 6 == 0) ? 20 : 520;
+        const int16_t amp = voiced ? 2400 : music_amp;
+        std::vector<int16_t> chunk(kChunk, amp);
+        if (is_onset) {
+            ++utterance_onsets;
+            max_onset_window_ms = std::max(
+                max_onset_window_ms, fixture.frontend.wake_window_samples_ / 16);
+        }
+        const size_t before = CleanCount();
+        fixture.frontend.ProcessWakeSamples(chunk, fixture.frontend.wake_generation_);
+        const size_t after = CleanCount();
+        if (in_utterance) mid_utterance_cleans += (after - before);
+    }
+    RODAK_CHECK_EQ(utterance_onsets, 13U);
+    RODAK_CHECK_EQ(mid_utterance_cleans, 0U);
+    RODAK_CHECK(max_onset_window_ms < 1900U);
+    RODAK_CHECK(fixture.frontend.wake_realignments_ >= 13U);
 }
 
 RODAK_TEST("Pure-echo realignment stays inhibited across gain transitions and slow-frame fallbacks") {

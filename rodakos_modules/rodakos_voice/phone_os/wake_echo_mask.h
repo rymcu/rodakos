@@ -106,6 +106,28 @@ inline constexpr float kOutput[6] = {
 };
 inline constexpr float kBias = 1.28701776e-01f;
 
+struct alignas(16) Weights {
+    alignas(16) float input[12][20];
+    alignas(16) float first_bias[12];
+    alignas(16) float hidden[6][12];
+    alignas(16) float second_bias[6];
+    alignas(16) float output[6];
+    float bias;
+};
+
+inline void InitWeights(Weights& w) {
+    for (size_t r = 0; r < 12; ++r) {
+        for (size_t c = 0; c < 20; ++c) w.input[r][c] = kInput[r][c];
+        w.first_bias[r] = kFirstBias[r];
+    }
+    for (size_t r = 0; r < 6; ++r) {
+        for (size_t c = 0; c < 12; ++c) w.hidden[r][c] = kHidden[r][c];
+        w.second_bias[r] = kSecondBias[r];
+        w.output[r] = kOutput[r];
+    }
+    w.bias = kBias;
+}
+
 template<size_t N>
 inline float Affine(const float (&row)[N], const float (&x)[N], float b) {
     for (size_t i = 0; i < N; ++i) b += row[i] * x[i];
@@ -121,6 +143,71 @@ inline float Predict(const float (&x)[20]) {
         out[i] = std::max(0.f, Affine(kHidden[i], hidden, kSecondBias[i]));
     }
     return std::clamp(Affine(kOutput, out, kBias), .01f, 1.f);
+}
+
+inline float PredictWithWeights(const Weights& w, const float (&x)[20]) {
+    float hidden[12], out[6];
+    for (size_t i = 0; i < 12; ++i) {
+        hidden[i] = std::max(0.f, Affine(w.input[i], x, w.first_bias[i]));
+    }
+    for (size_t i = 0; i < 6; ++i) {
+        out[i] = std::max(0.f, Affine(w.hidden[i], hidden, w.second_bias[i]));
+    }
+    return std::clamp(Affine(w.output, out, w.bias), .01f, 1.f);
+}
+
+// Evaluates four frequency bins in lockstep so four independent FPU accumulators
+// hide the 4-cycle madd.s latency on Xtensa LX7 and amortize weight loads 4x.
+inline void Predict4(const Weights& w,
+                     const float (&x0)[20], const float (&x1)[20],
+                     const float (&x2)[20], const float (&x3)[20],
+                     float (&masks)[4]) {
+    float h0[12], h1[12], h2[12], h3[12];
+    for (size_t r = 0; r < 12; ++r) {
+        float s0 = w.first_bias[r];
+        float s1 = s0;
+        float s2 = s0;
+        float s3 = s0;
+        const float* row = w.input[r];
+        for (size_t c = 0; c < 20; ++c) {
+            const float wt = row[c];
+            s0 += wt * x0[c];
+            s1 += wt * x1[c];
+            s2 += wt * x2[c];
+            s3 += wt * x3[c];
+        }
+        h0[r] = std::max(0.f, s0);
+        h1[r] = std::max(0.f, s1);
+        h2[r] = std::max(0.f, s2);
+        h3[r] = std::max(0.f, s3);
+    }
+    float y0 = w.bias;
+    float y1 = y0;
+    float y2 = y0;
+    float y3 = y0;
+    for (size_t r = 0; r < 6; ++r) {
+        float s0 = w.second_bias[r];
+        float s1 = s0;
+        float s2 = s0;
+        float s3 = s0;
+        const float* row = w.hidden[r];
+        for (size_t c = 0; c < 12; ++c) {
+            const float wt = row[c];
+            s0 += wt * h0[c];
+            s1 += wt * h1[c];
+            s2 += wt * h2[c];
+            s3 += wt * h3[c];
+        }
+        const float ow = w.output[r];
+        y0 += ow * std::max(0.f, s0);
+        y1 += ow * std::max(0.f, s1);
+        y2 += ow * std::max(0.f, s2);
+        y3 += ow * std::max(0.f, s3);
+    }
+    masks[0] = std::clamp(y0, .01f, 1.f);
+    masks[1] = std::clamp(y1, .01f, 1.f);
+    masks[2] = std::clamp(y2, .01f, 1.f);
+    masks[3] = std::clamp(y3, .01f, 1.f);
 }
 
 }  // namespace rodakos::wake_echo_mask
