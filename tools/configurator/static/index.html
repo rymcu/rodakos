@@ -43,16 +43,16 @@
 
       <div id="layoutTogglesGroup" class="layout-toggles" title="点击可完全隐藏或显示对应窗口区域">
         <button id="btnToggleSidebar" class="layout-btn active" title="显示/完全隐藏左侧配置栏 (快捷键 [)">
-          ◧ 侧栏
+          <span aria-hidden="true">◧</span><span class="layout-label">侧栏</span>
         </button>
         <button id="btnToggleSummary" class="layout-btn active" title="显示/完全隐藏顶部状态与容量概览栏">
-          ⬒ 概览
+          <span aria-hidden="true">⬒</span><span class="layout-label">概览</span>
         </button>
         <button id="btnToggleConsole" class="layout-btn" title="显示/完全隐藏底部编译日志终端 (快捷键 `)">
-          <span id="topConsoleDot" class="console-mini-dot"></span>⬓ 终端
+          <span id="topConsoleDot" class="console-mini-dot"></span><span aria-hidden="true">⬓</span><span class="layout-label">终端</span>
         </button>
         <button id="btnZenCanvas" class="layout-btn" title="专注模式：一键隐藏周边面板，全屏放大主视图">
-          ⛶ 专注
+          <span aria-hidden="true">⛶</span><span id="zenLabel" class="layout-label">专注</span>
         </button>
       </div>
     </div>

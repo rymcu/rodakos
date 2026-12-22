@@ -3246,6 +3246,28 @@ label:has(> .choice-input:checked)::after {
   body:not(.guided) .topbar { gap: 6px 10px; padding: 6px 12px; }
   body:not(.guided) .topbar-actions { margin-left: auto; }
 }
+.layout-btn { display: inline-flex; align-items: center; gap: 4px; }
+/* Below this width the expert top bar keeps one row by dropping visible labels; tooltips and screen readers keep them. */
+@media (max-width: 1240px) {
+  body:not(.guided) .brand-text,
+  body:not(.guided) .layout-label,
+  body:not(.guided) .idf-badge:not(.idf-err) #idfBadgeText {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  body:not(.guided) .layout-btn { padding: 4px 7px; font-size: 13px; }
+  body:not(.guided) .idf-badge:not(.idf-err) { padding: 6px; }
+  body:not(.guided) .topbar { gap: 6px 8px; }
+}
+@media (max-width: 1000px) {
+  body:not(.guided) .preset-select { max-width: 128px; }
+  body:not(.guided) .port-select { width: 78px; }
+  body:not(.guided) .topbar { padding-inline: 10px; }
+}
 @media (max-width: 1120px) {
   .wizard-topbar { gap: 10px; }
   .wizard-live-meter { flex: 1; justify-content: space-between; }

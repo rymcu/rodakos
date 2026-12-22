@@ -142,6 +142,10 @@ async page => {
       .map(row => row.querySelector("input").disabled));
     check(psramRows.length === 2 && psramRows.every(Boolean), "Expert PSRAM switches are editable");
     check(await ui(".topbar").evaluate(el => el.getBoundingClientRect().height) < 70, "Expert top bar wraps at 1366 px");
+    await page.setViewportSize({ width: 1024, height: 768 });
+    check(await ui(".topbar").evaluate(el => el.getBoundingClientRect().height) < 70, "Expert top bar wraps at 1024 px");
+    check(await ui("#btnToggleConsole").evaluate(el => el.textContent.includes("终端")), "Icon-only layout button lost its name");
+    await page.setViewportSize({ width: 1366, height: 768 });
     await ui("#btnBuildMenu").focus();
     await page.keyboard.press("ArrowDown");
     check(await ui("#btnValidate:focus").count(), "Build menu does not focus its first item");

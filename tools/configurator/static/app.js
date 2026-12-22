@@ -557,7 +557,7 @@
 
     // Zen Canvas button highlight
     $("btnZenCanvas").classList.toggle("active", L.zenMode);
-    $("btnZenCanvas").textContent = L.zenMode ? "⛶ 退出专注" : "⛶ 专注";
+    $("zenLabel").textContent = L.zenMode ? "退出专注" : "专注";
 
     // Refit DAG smoothly after panel visibility changes
     if (!isGuided && state.activeView === "dag" && state.evaluation) {
