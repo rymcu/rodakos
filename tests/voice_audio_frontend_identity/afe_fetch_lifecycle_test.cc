@@ -247,3 +247,42 @@ RODAK_TEST("AFE diagnostic input EOF keeps zero feed and active errors remain ob
     RODAK_CHECK_EQ(control::LastSummary().current_failures, 1U);
     RODAK_CHECK_EQ(control::DestroyDuringOperationCount(), size_t{0});
 }
+
+RODAK_TEST("Conversation diagnostic clip replacement rejects mid-playback, feeds silence during upload, and replays") {
+    Fixture fixture;
+    RODAK_CHECK(fixture.frontend.StartListening([](const std::string&) {}));
+    RODAK_CHECK(fixture.frontend.LoadDiagnosticAudio("audio_begin 256"));
+    std::string first_chunk = "audio_chunk 0 ";
+    for (size_t i = 0; i < 256; ++i) first_chunk += "0700";
+    RODAK_CHECK(fixture.frontend.LoadDiagnosticAudio(first_chunk));
+    RODAK_CHECK(fixture.frontend.ArmDiagnosticAudio());
+    const auto sentinel = control::QueueFetch(Pcm(512, 1));
+    RODAK_CHECK(fixture.frontend.Start({}));
+
+    // Before the first 256-sample wake clip is consumed, replacement loading must be rejected.
+    RODAK_CHECK_FALSE(fixture.frontend.LoadDiagnosticAudio("audio_begin 256"));
+
+    frontend_host::SupplyAudioReads(2);
+    RODAK_CHECK(WaitUntil([] { return control::FedMicrophoneSamples().size() == 512; }));
+
+    // Once the initial clip reaches EOF, loading a replacement barge-in clip feeds zero silence until replay.
+    RODAK_CHECK(fixture.frontend.LoadDiagnosticAudio("audio_begin 256"));
+    RODAK_CHECK_FALSE(fixture.frontend.ReplayDiagnosticAudio());
+    frontend_host::SupplyAudioReads(1);
+    RODAK_CHECK(WaitUntil([] { return control::FedMicrophoneSamples().size() == 768; }));
+
+    std::string second_chunk = "audio_chunk 0 ";
+    for (size_t i = 0; i < 256; ++i) second_chunk += "1300";
+    RODAK_CHECK(fixture.frontend.LoadDiagnosticAudio(second_chunk));
+    RODAK_CHECK(fixture.frontend.ReplayDiagnosticAudio());
+    frontend_host::SupplyAudioReads(1);
+    RODAK_CHECK(WaitUntil([] { return control::FedMicrophoneSamples().size() == 1024; }));
+
+    control::ReleaseFetch(sentinel);
+    fixture.frontend.Stop();
+
+    auto expected = std::vector<int16_t>(256, 7);
+    expected.resize(768, 0);
+    expected.insert(expected.end(), 256, 19);
+    RODAK_CHECK(control::FedMicrophoneSamples() == expected);
+}

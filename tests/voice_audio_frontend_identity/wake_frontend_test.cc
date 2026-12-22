@@ -427,7 +427,7 @@ RODAK_TEST("Wake processing keeps the original AEC when a paired mic or matching
     runtime::Reset();
 }
 
-RODAK_TEST("DualMicPolicy keeps moderate 24 dB playback on full-band ESP-SR while engaging dual-mic on strong echo") {
+RODAK_TEST("DualMicPolicy keeps quiet 24 dB tails on ESP-SR while engaging dual-mic at Vol 60 and Vol 80") {
     runtime::Reset();
     runtime::SetAecFrame(512);
     VoiceWakeFrontend frontend;
@@ -437,38 +437,94 @@ RODAK_TEST("DualMicPolicy keeps moderate 24 dB playback on full-band ESP-SR whil
     std::vector<int16_t> output;
     std::vector<VoiceWakeFrontend::SpeechBand> bands;
 
-    // Vol 60 moderate 6 dB headroom (BigSmart MIC3 at 0 dB measures ~2500-2850 RMS < 3800) stays on ESP-SR AEC.
-    auto moderate = Tdm(512, 2000, 2600);
-    frontend.Process(moderate.data() + 2, 4, moderate.data() + 1, 4, 512, output,
-                     moderate.data(), 6, nullptr, &bands);
+    // Quiet <1,580 RMS 24 dB reference tail (1,200 RMS -> 1.44e6 < 2.50e6) stays on full-band ESP-SR AEC.
+    auto quiet_tail = Tdm(512, 900, 1200);
+    frontend.Process(quiet_tail.data() + 2, 4, quiet_tail.data() + 1, 4, 512, output,
+                     quiet_tail.data(), 6, nullptr, &bands);
     RODAK_CHECK_EQ(runtime::AecFrames(), 1U);
     RODAK_CHECK_EQ(frontend.stats().dual_frames, 0U);
     RODAK_CHECK_EQ(bands.size(), 512U);
     RODAK_CHECK(bands.front() == VoiceWakeFrontend::SpeechBand::kNormal);
 
-    // Vol 80+ strong 6 dB headroom (BigSmart MIC3 RMS ~4200 >= 3800) engages dual-mic and holds across brief dips.
-    auto strong = Tdm(512, 4000, 4200);
-    frontend.Process(strong.data() + 2, 4, strong.data() + 1, 4, 512, output,
-                     strong.data(), 6, nullptr, &bands);
+    // Vol 60 24 dB headroom (BigSmart 0 dB MIC3 measures ~2,450 RMS -> 6.00e6 >= 2.50e6) engages WakeEchoFilter.
+    auto vol60 = Tdm(512, 2000, 2450);
+    frontend.Process(vol60.data() + 2, 4, vol60.data() + 1, 4, 512, output,
+                     vol60.data(), 6, nullptr, &bands);
     RODAK_CHECK_EQ(runtime::AecFrames(), 1U);
     RODAK_CHECK_EQ(frontend.stats().dual_frames, 1U);
     RODAK_CHECK(bands.front() == VoiceWakeFrontend::SpeechBand::kMasked);
 
-    frontend.Process(moderate.data() + 2, 4, moderate.data() + 1, 4, 512, output,
-                     moderate.data(), 6, nullptr, &bands);
+    // Hangover holds dual-mic suppression across brief quiet dips and Vol 80+ playback (~4,200 RMS).
+    frontend.Process(quiet_tail.data() + 2, 4, quiet_tail.data() + 1, 4, 512, output,
+                     quiet_tail.data(), 6, nullptr, &bands);
     RODAK_CHECK_EQ(frontend.stats().dual_frames, 2U);
+    RODAK_CHECK(bands.front() == VoiceWakeFrontend::SpeechBand::kMasked);
+
+    auto vol80 = Tdm(512, 4000, 4200);
+    frontend.Process(vol80.data() + 2, 4, vol80.data() + 1, 4, 512, output,
+                     vol80.data(), 6, nullptr, &bands);
+    RODAK_CHECK_EQ(frontend.stats().dual_frames, 3U);
     RODAK_CHECK(bands.front() == VoiceWakeFrontend::SpeechBand::kMasked);
 
     // Ablation policy kEspSrOnly forces full-band ESP-SR even at 12 dB backoff.
     frontend.SetDualMicPolicy(VoiceWakeFrontend::DualMicPolicy::kEspSrOnly);
-    frontend.Process(strong.data() + 2, 4, strong.data() + 1, 4, 512, output,
-                     strong.data(), 12, nullptr, &bands);
+    frontend.Process(vol80.data() + 2, 4, vol80.data() + 1, 4, 512, output,
+                     vol80.data(), 12, nullptr, &bands);
     RODAK_CHECK_EQ(runtime::AecFrames(), 2U);
-    RODAK_CHECK_EQ(frontend.stats().dual_frames, 2U);
+    RODAK_CHECK_EQ(frontend.stats().dual_frames, 3U);
     RODAK_CHECK(bands.front() == VoiceWakeFrontend::SpeechBand::kNormal);
 
     frontend.Stop();
     runtime::Reset();
+}
+
+RODAK_TEST("Dual-band filter suppresses moderate nonlinear speaker THD bursts on weak far-field speech") {
+    constexpr size_t kCount = 16000;
+    std::vector<int16_t> mr(2 * kCount, 0), other(4 * kCount, 0);
+    std::vector<int16_t> out_dual(kCount, 0), out_low(kCount, 0);
+
+    for (size_t i = 0; i < kCount; ++i) {
+        const double t = static_cast<double>(i);
+        const double fund = std::sin(2.0 * 3.141592653589793 * 1550.0 * t / 16000.0);
+        const double treble_ref = std::sin(2.0 * 3.141592653589793 * 4650.0 * t / 16000.0);
+        const int ref = static_cast<int>(3200.0 * fund + 1100.0 * treble_ref);
+        mr[i * 2 + 1] = static_cast<int16_t>(ref);
+        if (i < 16) continue;
+        // Uncorrelated 3rd-harmonic speaker THD (~18% burst envelope) + weak far-field speech;
+        // a 40 ms [k^h]-like high-band burst (post_snr ~ 2.0) stays at hb_gain == 0 under
+        // 24 dB moderate headroom (scale=1.0) while opening under 18 dB heavy backoff (scale=2.0).
+        const double thd_env = (i >= 9600 && i < 13600) ? 1.30 : 1.0;
+        const int thd = static_cast<int>(thd_env * 280.0 * std::sin(2.0 * 3.141592653589793 * 4650.0 * t / 16000.0 + 1.1));
+        const int weak_far_speech = (i >= 9600 && i < 13600)
+            ? static_cast<int>(160.0 * std::sin(2.0 * 3.141592653589793 * 1100.0 * t / 16000.0))
+            : 0;
+        const int kh_plosive = (i >= 10000 && i < 10640)
+            ? static_cast<int>(140.0 * std::sin(2.0 * 3.141592653589793 * 5100.0 * t / 16000.0))
+            : 0;
+        mr[i * 2] = static_cast<int16_t>(0.78 * mr[(i - 8) * 2 + 1] + thd + weak_far_speech + kh_plosive);
+        other[i * 4] = static_cast<int16_t>(-0.72 * mr[(i - 12) * 2 + 1] + thd + weak_far_speech + kh_plosive);
+    }
+
+    rodakos::WakeEchoFilter filter;
+    RODAK_CHECK(filter.Init());
+    filter.SetMode(rodakos::WakeEchoFilter::Mode::kDualBandComplementary);
+    RODAK_CHECK(filter.Process(mr.data(), other.data(), 4, 13440, 1.f, out_dual.data()));
+    RODAK_CHECK_EQ(filter.last_hb_gain(), 0.f);
+    RODAK_CHECK(filter.Process(mr.data() + 2 * 13440, other.data() + 4 * 13440, 4,
+                               kCount - 13440, 1.f, out_dual.data() + 13440));
+
+    filter.Reset();
+    filter.SetMode(rodakos::WakeEchoFilter::Mode::kLowBandMaskOnly);
+    RODAK_CHECK(filter.Process(mr.data(), other.data(), 4, kCount, 1.f, out_low.data()));
+    for (size_t i = 9600; i < 13440; ++i) {
+        RODAK_CHECK_EQ(out_dual[i], out_low[i]);
+    }
+
+    // Under 18 dB heavy backoff (input_scale = 2.0f), attenuated aspirates still open hb_gain.
+    filter.Reset();
+    filter.SetMode(rodakos::WakeEchoFilter::Mode::kDualBandComplementary);
+    RODAK_CHECK(filter.Process(mr.data(), other.data(), 4, 13440, 2.f, out_dual.data()));
+    RODAK_CHECK(filter.last_hb_gain() > 0.10f);
 }
 
 RODAK_TEST("Sample-synced SpeechBand tags track AGC buffering, slow fallback, and bypass with zero sample gaps") {

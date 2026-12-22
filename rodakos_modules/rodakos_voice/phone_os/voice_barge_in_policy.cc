@@ -13,9 +13,11 @@ constexpr uint32_t kSpeechEvidenceMs = 180;
 // Require one more only when every pass follows loud input (at least -18 dBFS
 // at normal gain) and the AFE has removed at least 9 dB of its power.
 constexpr uint32_t kResidualEvidenceMs = 240;
+constexpr uint32_t kDeepResidualEvidenceMs = 360;
 constexpr uint32_t kLoudInputPower = 4096U * 4096U;
 constexpr uint64_t kResidualPowerRatio = 8;
 constexpr uint64_t kMarginalResidualPowerRatio = 16;
+constexpr uint64_t kDeepResidualPowerRatio = 48;
 // AEC has only adapted to the wake chime when a reply starts, so the first echo
 // passes through it at nearly full level.
 constexpr uint32_t kPlaybackGraceMs = 400;
@@ -119,6 +121,7 @@ VoiceBargeInPolicy::SpeechWindow VoiceBargeInPolicy::RecentSpeechEvidence(
                 static_cast<int32_t>(kSpeechConfirmMs)) {
             window.duration_ms += entry.evidence_ms;
             if (!entry.loud_residual) window.has_clear_frame = true;
+            if (!entry.deep_residual) window.has_non_deep_frame = true;
         }
     }
     return window;
@@ -195,7 +198,7 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
             onset_ms_ = frame_end_ms - duration_ms;
         }
         speech_ms_ += duration_ms;
-        evidence_[evidence_index_] = {frame_end_ms, 0, false};
+        evidence_[evidence_index_] = {frame_end_ms, 0, false, false};
         evidence_index_ = (evidence_index_ + 1) % evidence_.size();
         return false;
     }
@@ -224,17 +227,26 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     // so the energy gates need only part of the recent VAD run, not every frame.
     const bool below_strong_speech =
         pcm_power < EffectiveSpeechPower(kStrongSpeechPower, adc_headroom);
+    const bool deep_residual =
+        pcm_power < EffectiveSpeechPower(kVeryStrongSpeechPower, adc_headroom) &&
+        input_power != 0 &&
+        static_cast<uint64_t>(pcm_power) * kDeepResidualPowerRatio <= input_power;
     const bool loud_residual =
+        deep_residual ||
         (input_power >= EffectiveSpeechPower(kLoudInputPower, adc_headroom) &&
          static_cast<uint64_t>(pcm_power) * kResidualPowerRatio <= input_power) ||
         (below_strong_speech && input_power != 0 &&
          static_cast<uint64_t>(pcm_power) * kMarginalResidualPowerRatio <= input_power);
     evidence_[evidence_index_] = {frame_end_ms, static_cast<uint16_t>(passed ? duration_ms : 0),
-                                  loud_residual};
+                                  loud_residual, deep_residual};
     evidence_index_ = (evidence_index_ + 1) % evidence_.size();
     if (speech_ms_ < kSpeechConfirmMs) return false;
     const auto window = RecentSpeechEvidence(frame_end_ms);
-    if (window.duration_ms < (window.has_clear_frame ? kSpeechEvidenceMs : kResidualEvidenceMs)) {
+    const uint32_t required_evidence_ms =
+        window.has_clear_frame
+            ? kSpeechEvidenceMs
+            : (window.has_non_deep_frame ? kResidualEvidenceMs : kDeepResidualEvidenceMs);
+    if (window.duration_ms < required_evidence_ms) {
         return false;
     }
     uint32_t earliest_window_pass_ms = frame_end_ms;

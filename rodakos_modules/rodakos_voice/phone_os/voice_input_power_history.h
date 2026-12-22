@@ -32,7 +32,14 @@ public:
         uint32_t peak = 0;
         for (const auto& read : reads_) {
             const int64_t age_us = fetch_end_us - read.end_us;
-            if (age_us >= 0 && age_us < kHistoryUs) peak = std::max(peak, read.power_30db);
+            if (age_us < 0 || age_us >= kReverbTailEndUs) continue;
+            uint32_t candidate = read.power_30db;
+            if (age_us >= kMidDecayUs) {
+                candidate >>= 2;
+            } else if (age_us >= kDirectHistoryUs) {
+                candidate >>= 1;
+            }
+            peak = std::max(peak, candidate);
         }
         return peak;
     }
@@ -46,10 +53,12 @@ private:
         int64_t end_us = 0;
         uint32_t power_30db = 0;
     };
-    // The measured AFE envelope trails raw input by ~140 ms. Cover that delay and a
-    // 32 ms fetch block; extra slots tolerate capture bursts without extending the time window.
-    static constexpr int64_t kHistoryUs = 200000;
-    std::array<Read, 12> reads_{};
+    // The AFE output trails raw capture by ~140-160 ms; 200..320 ms adds a -3/-6 dB
+    // room-reverberation envelope so late max-volume TTS tails remain paired with their burst.
+    static constexpr int64_t kDirectHistoryUs = 200000;
+    static constexpr int64_t kMidDecayUs = 260000;
+    static constexpr int64_t kReverbTailEndUs = 320000;
+    std::array<Read, 24> reads_{};
     size_t next_ = 0;
 };
 

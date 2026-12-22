@@ -54,6 +54,7 @@ public:
     // Strong post-AEC speech (-36 dBFS, 4x the floor) gets a wider echo headroom (-19.8 dB)
     // so real human double-talk is not rejected when the speaker is loud.
     static constexpr uint32_t kStrongSpeechPower = 512 * 512;
+    static constexpr uint32_t kVeryStrongSpeechPower = 1024 * 1024;
 
     // Loud playback lowers the ES7210 microphone gain from 30 dB to 24 dB, which cuts
     // every digital power by 6 dB (1/4). Echo ratios need no change because the
@@ -80,10 +81,12 @@ private:
         uint32_t frame_end_ms = 0;
         uint16_t evidence_ms = 0;
         bool loud_residual = false;
+        bool deep_residual = false;
     };
     struct SpeechWindow {
         uint32_t duration_ms = 0;
         bool has_clear_frame = false;
+        bool has_non_deep_frame = false;
     };
 
     void ClearEvidence();

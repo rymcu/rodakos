@@ -26,10 +26,11 @@ public:
         kEspSrOnly = 2,
     };
 
-    // On BigSmart at 0 dB MIC3 gain, Vol 60 playback measures ~2,500-2,850 LSB RMS
-    // (~6.2e6-8.1e6 mean square) and preserves higher recall on full-band 16 kHz ESP-SR AEC,
-    // while Vol 80+ strong playback (~4,200+ LSB RMS, >=1.76e7) engages dual-mic suppression.
-    static constexpr uint64_t kStrongDualReferenceEnergy = 14400000ULL;
+    // Entering 24 dB headroom steps MIC3 reference gain to 0 dB, where Vol 60 playback
+    // measures ~2,450 LSB RMS (~6.0e6 mean square) and Vol 80+ measures ~4,200+ LSB RMS
+    // (~1.77e7). Keep quiet sub-1,580-RMS tails on full-band ESP-SR AEC while routing
+    // active Vol 60+ 24 dB playback through WakeEchoFilter.
+    static constexpr uint64_t kStrongDualReferenceEnergy = 2500000ULL;
 
     struct Stats {
         uint32_t aec_frames = 0;

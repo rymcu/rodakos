@@ -37,7 +37,14 @@ afe_aec_handle_t* Aec(void* handle) { return static_cast<afe_aec_handle_t*>(hand
 VoiceWakeFrontend::~VoiceWakeFrontend() { Stop(); }
 
 bool VoiceWakeFrontend::Start(bool aec, bool agc) {
-    Stop();
+    if (aec_ != nullptr) afe_aec_destroy(Aec(aec_));
+    aec_ = nullptr;
+    aec_frame_ = 0;
+    heap_caps_free(aec_output_);
+    aec_output_ = nullptr;
+    if (agc_ != nullptr) esp_agc_close(agc_);
+    agc_ = nullptr;
+    Reset();
     if (aec) {
         // Channel 0 is the selected microphone, channel 1 the ES8311 loopback (MIC3).
         aec_ = afe_aec_create("MR", kAecFilterLength, AFE_TYPE_SR, AFE_MODE_LOW_COST);
@@ -55,8 +62,12 @@ bool VoiceWakeFrontend::Start(bool aec, bool agc) {
         }
     }
 #if RODAKOS_VOICE_HAS_WAKE_AEC
-    if (aec_ && aec_frame_ == WakeEchoFilter::kDelay && !echo_filter_.Init()) {
-        ESP_LOGW(TAG, "Dual-mic echo filter unavailable, using ESP-SR AEC");
+    if (aec_ && aec_frame_ == WakeEchoFilter::kDelay) {
+        if (!echo_filter_.Init()) {
+            ESP_LOGW(TAG, "Dual-mic echo filter unavailable, using ESP-SR AEC");
+        }
+    } else {
+        echo_filter_.Stop();
     }
 #endif
     if (agc) {

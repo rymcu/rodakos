@@ -107,7 +107,8 @@ inline constexpr float kOutput[6] = {
 inline constexpr float kBias = 1.28701776e-01f;
 
 struct alignas(16) Weights {
-    alignas(16) float input[12][20];
+    alignas(16) float input_var[12][16];
+    alignas(16) float input_inv[12][4];
     alignas(16) float first_bias[12];
     alignas(16) float hidden[6][12];
     alignas(16) float second_bias[6];
@@ -116,8 +117,11 @@ struct alignas(16) Weights {
 };
 
 inline void InitWeights(Weights& w) {
+    constexpr size_t kVarCols[16] = {
+        0, 1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16, 17, 18, 19};
     for (size_t r = 0; r < 12; ++r) {
-        for (size_t c = 0; c < 20; ++c) w.input[r][c] = kInput[r][c];
+        for (size_t c = 0; c < 16; ++c) w.input_var[r][c] = kInput[r][kVarCols[c]];
+        for (size_t c = 0; c < 4; ++c) w.input_inv[r][c] = kInput[r][7 + c];
         w.first_bias[r] = kFirstBias[r];
     }
     for (size_t r = 0; r < 6; ++r) {
@@ -145,10 +149,28 @@ inline float Predict(const float (&x)[20]) {
     return std::clamp(Affine(kOutput, out, kBias), .01f, 1.f);
 }
 
+__attribute__((always_inline)) inline void ComputeHopBias(
+    const Weights& w, float top, float top_mean, float mean, float reference,
+    float (&hop_bias)[12]) {
+    for (size_t r = 0; r < 12; ++r) {
+        hop_bias[r] = w.first_bias[r] +
+                      w.input_inv[r][0] * top +
+                      w.input_inv[r][1] * top_mean +
+                      w.input_inv[r][2] * mean +
+                      w.input_inv[r][3] * reference;
+    }
+}
+
 inline float PredictWithWeights(const Weights& w, const float (&x)[20]) {
+    constexpr size_t kVarCols[16] = {
+        0, 1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16, 17, 18, 19};
+    float hop_bias[12];
+    ComputeHopBias(w, x[7], x[8], x[9], x[10], hop_bias);
     float hidden[12], out[6];
     for (size_t i = 0; i < 12; ++i) {
-        hidden[i] = std::max(0.f, Affine(w.input[i], x, w.first_bias[i]));
+        float acc = hop_bias[i];
+        for (size_t c = 0; c < 16; ++c) acc += w.input_var[i][c] * x[kVarCols[c]];
+        hidden[i] = std::max(0.f, acc);
     }
     for (size_t i = 0; i < 6; ++i) {
         out[i] = std::max(0.f, Affine(w.hidden[i], hidden, w.second_bias[i]));
@@ -156,25 +178,37 @@ inline float PredictWithWeights(const Weights& w, const float (&x)[20]) {
     return std::clamp(Affine(w.output, out, w.bias), .01f, 1.f);
 }
 
-// Evaluates four frequency bins in lockstep so four independent FPU accumulators
-// hide the 4-cycle madd.s latency on Xtensa LX7 and amortize weight loads 4x.
-inline void Predict4(const Weights& w,
-                     const float (&x0)[20], const float (&x1)[20],
-                     const float (&x2)[20], const float (&x3)[20],
-                     float (&masks)[4]) {
+inline float Predict1Var(const Weights& w, const float (&hop_bias)[12],
+                         const float (&feat_v)[16]) {
+    float hidden[12], out[6];
+    for (size_t i = 0; i < 12; ++i) {
+        hidden[i] = std::max(0.f, Affine(w.input_var[i], feat_v, hop_bias[i]));
+    }
+    for (size_t i = 0; i < 6; ++i) {
+        out[i] = std::max(0.f, Affine(w.hidden[i], hidden, w.second_bias[i]));
+    }
+    return std::clamp(Affine(w.output, out, w.bias), .01f, 1.f);
+}
+
+// Evaluates four frequency bins in lockstep from a transposed 16x4 feature block after
+// pre-folding the four hop-invariant features into hop_bias[12].
+__attribute__((always_inline)) inline void Predict4Var(
+    const Weights& w, const float (&hop_bias)[12],
+    const float (&feat_t)[16][4], float (&masks)[4]) {
     float h0[12], h1[12], h2[12], h3[12];
     for (size_t r = 0; r < 12; ++r) {
-        float s0 = w.first_bias[r];
+        float s0 = hop_bias[r];
         float s1 = s0;
         float s2 = s0;
         float s3 = s0;
-        const float* row = w.input[r];
-        for (size_t c = 0; c < 20; ++c) {
+        const float* __restrict__ row = w.input_var[r];
+        for (size_t c = 0; c < 16; ++c) {
             const float wt = row[c];
-            s0 += wt * x0[c];
-            s1 += wt * x1[c];
-            s2 += wt * x2[c];
-            s3 += wt * x3[c];
+            const float* __restrict__ fx = feat_t[c];
+            s0 += wt * fx[0];
+            s1 += wt * fx[1];
+            s2 += wt * fx[2];
+            s3 += wt * fx[3];
         }
         h0[r] = std::max(0.f, s0);
         h1[r] = std::max(0.f, s1);
@@ -190,7 +224,7 @@ inline void Predict4(const Weights& w,
         float s1 = s0;
         float s2 = s0;
         float s3 = s0;
-        const float* row = w.hidden[r];
+        const float* __restrict__ row = w.hidden[r];
         for (size_t c = 0; c < 12; ++c) {
             const float wt = row[c];
             s0 += wt * h0[c];

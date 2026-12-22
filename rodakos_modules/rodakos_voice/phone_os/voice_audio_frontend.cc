@@ -1211,7 +1211,15 @@ bool VoiceAudioFrontend::LoadDiagnosticAudio(const std::string& command) {
     if (mutex_ == nullptr || lifecycle_mutex_ == nullptr) return false;
     LifecycleLock lifecycle(lifecycle_mutex_);
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    if (!initialized_ || mode_ != Mode::kWakeOnly || diagnostic_audio_.active() ||
+    const auto capture_state = aec_diagnostic_capture_.GetStatus().state;
+    const bool capture_busy = capture_state == VoiceAecDiagnosticCapture::State::kArmed ||
+                              capture_state == VoiceAecDiagnosticCapture::State::kCapturing;
+    const bool wake_mode_ready = mode_ == Mode::kWakeOnly && !diagnostic_audio_.active();
+    const bool conversation_mode_ready =
+        mode_ == Mode::kConversation && !afe_fetch_stopping_ &&
+        diagnostic_audio_.IsIdleOrAtEnd();
+    if (!initialized_ || deinitializing_ || capture_busy ||
+        (!wake_mode_ready && !conversation_mode_ready) ||
         wake_notification_active_ || wake_notification_pending_ || pending_notification_work_) {
         xSemaphoreGive(mutex_);
         return false;
