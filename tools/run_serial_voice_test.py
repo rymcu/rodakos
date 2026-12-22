@@ -100,6 +100,16 @@ def _voice_test_results(text):
     return results
 
 
+def output_stop_counts(text):
+    # The wire reason identifies a server stop. Only Rodak's own trace can identify ASR.
+    reasons = re.findall(r"Realtime voice output\.stop: epoch=\d+ reason=(\w+)", text)
+    return {
+        "server_interruptions": reasons.count("interrupted"),
+        "completed_outputs": reasons.count("completed"),
+        "unknown_output_stops": reasons.count("unknown"),
+    }
+
+
 def validate_same_session_turns(text, turns):
     """Validate one synthetic same-session run without inferring success from a stats slice."""
 
@@ -154,6 +164,8 @@ def validate_same_session_turns(text, turns):
 
     ready_line, session_id = ready[0]
     stop_line = stopped[0] if stopped else len(lines)
+    if output_stop_counts("\n".join(lines[ready_line:stop_line]))["server_interruptions"]:
+        errors.append("server interrupted playback during the same-session test")
     inputs = [(line, value) for line, value in input_starts if ready_line <= line <= stop_line]
     plays = [(line, value) for line, value in playback if ready_line <= line <= stop_line]
     turn_stats = [(line, value) for line, value in stats if ready_line <= line <= stop_line]
@@ -323,6 +335,9 @@ def validate_cycle_sessions(text, cycles, *, expected_interruptions=None):
                 ("vad_ends", "VAD end sent:"),
             )
         }
+        output_stops = output_stop_counts("\n".join(window))
+        if output_stops["server_interruptions"]:
+            cycle_errors.append("server interrupted playback")
         if expected_interruptions is not None:
             for name, count in interruption_counts.items():
                 if count != expected_interruptions:
@@ -334,7 +349,7 @@ def validate_cycle_sessions(text, cycles, *, expected_interruptions=None):
                          "playback_start_events": len(plays), "playback_stats_events": len(stats),
                          "stop_line": stopped[0][0] if len(stopped) == 1 else None,
                          "rearm_lines": [index for index, _ in rearmed],
-                         **interruption_counts,
+                         **interruption_counts, **output_stops,
                          "passed": not cycle_errors, "errors": cycle_errors})
         errors.extend(f"cycle {cycle + 1}: {error}" for error in cycle_errors)
 
@@ -485,6 +500,7 @@ def main():
     summary["voice_ready_sessions"] = ready_sessions
     summary["follow_up_completed_turns"] = follow_up_turns
     summary["vad_interruptions"] = text.count("TTS interrupted:")
+    summary.update(output_stop_counts(text))
     summary["afe_vad_confirmations"] = text.count("AFE VAD confirmed:")
     summary["vad_ends"] = text.count("VAD end sent:")
     turn_trace = validate_same_session_turns(text, turns) if turns is not None else None
