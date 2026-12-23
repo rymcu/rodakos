@@ -2,6 +2,7 @@
 #include "host_runtime.h"
 #include "afe_fetch_control.h"
 #include "observation_control.h"
+#include "wake_frontend_runtime.h"
 #include "phone_os/voice_audio_frontend.h"
 
 #include <atomic>
@@ -147,6 +148,156 @@ template<class T> bool WaitUntil(T predicate) {
     }
     return true;
 }
+}
+
+RODAK_TEST("Conversation and wake AEC track volume and protect the same acoustic peaks at every gain") {
+    static int volume = 0;
+    for (auto mode : {Frontend::Mode::kConversation, Frontend::Mode::kWakeOnly}) {
+        host::Reset();
+        rodakos_test::wake_frontend::Reset();
+        rodakos::AudioCodecInput input;
+        Frontend frontend(input, [] { return volume; });
+        frontend.mode_ = mode;
+        if (mode == Frontend::Mode::kWakeOnly) {
+            RODAK_CHECK(frontend.wake_frontend_.Start(true, false));
+        }
+        auto check = [&](int mic, Profile reference) {
+            RODAK_CHECK(frontend.EnsureInputForMode(mode));
+            const auto open = host::InputOpens().back();
+            RODAK_CHECK_EQ(open.gain, mic);
+            RODAK_CHECK_EQ(open.profile, reference);
+        };
+        std::vector<int16_t> selected;
+        struct Step { int volume; Profile profile; int16_t threshold; };
+        constexpr Step steps[] = {
+            {0, Profile::kAecReference9Db, 24576}, {68, Profile::kAecReference9Db, 24576},
+            {69, Profile::kAecReference6Db, 17398}, {81, Profile::kAecReference6Db, 17398},
+            {82, Profile::kAecReference3Db, 12317}, {93, Profile::kAecReference3Db, 12317},
+            {94, Profile::kAecReference0Db, 8720}, {100, Profile::kAecReference0Db, 8720},
+        };
+        volume = 100;
+        check(30, Profile::kAecReference0Db);
+        for (const auto& step : steps) {
+            frontend.SelectMainMicrophone(Tdm(320, 500), selected);
+            RODAK_CHECK(frontend.mic_selector_.playback_hold());
+            volume = step.volume;
+            check(30, step.profile);
+            RODAK_CHECK_FALSE(frontend.adc_headroom_active_);
+        }
+        for (const auto& step : steps) {
+            volume = step.volume;
+            check(30, step.profile);
+            auto tdm = Tdm(320, step.threshold - 1);
+            tdm[1] = tdm[5] = tdm[9] = step.threshold;
+            frontend.SelectMainMicrophone(tdm, selected);
+            check(30, step.profile);
+            tdm[13] = -step.threshold;
+            frontend.SelectMainMicrophone(tdm, selected);
+            check(24, Profile::kAecReference0Db);
+            volume = 75;
+            frontend.SelectMainMicrophone(Tdm(320, 500), selected);
+            check(24, Profile::kAecReference0Db);
+            PlaybackStopped(frontend);
+            check(30, Profile::kAecReference6Db);
+        }
+        if (mode == Frontend::Mode::kWakeOnly) {
+            frontend.wake_frontend_.Stop();
+            LoudPlayback(frontend);
+            check(30, Profile::kUniform);
+        }
+    }
+}
+
+RODAK_TEST("Conversation opens at the current volume before the first read") {
+    host::Reset();
+    rodakos::AudioCodecInput input;
+    Frontend frontend(input, [] { return 100; });
+    RODAK_CHECK(frontend.Start({}));
+    const auto opens = host::InputOpens();
+    RODAK_CHECK_FALSE(opens.empty());
+    RODAK_CHECK_EQ(opens.front().gain, 30);
+    RODAK_CHECK_EQ(opens.front().profile, Profile::kAecReference0Db);
+    RODAK_CHECK_EQ(frontend.reference_headroom_level_, 8720);
+    frontend.Deinit();
+}
+
+RODAK_TEST("Main-mic overload below MIC3 threshold enters 24 dB for conversation and 18 dB only for wake") {
+    static int volume = 100;
+    for (const auto slot : {0, 2}) {
+        for (auto mode : {Frontend::Mode::kConversation, Frontend::Mode::kWakeOnly}) {
+            host::Reset();
+            rodakos_test::wake_frontend::Reset();
+            rodakos::AudioCodecInput input;
+            Frontend frontend(input, [] { return volume; });
+            frontend.mode_ = mode;
+            if (mode == Frontend::Mode::kWakeOnly) {
+                RODAK_CHECK(frontend.wake_frontend_.Start(true, true));
+            }
+            auto check = [&](int mic, Profile reference) {
+                RODAK_CHECK(frontend.EnsureInputForMode(mode));
+                const auto open = host::InputOpens().back();
+                RODAK_CHECK_EQ(open.gain, mic);
+                RODAK_CHECK_EQ(open.profile, reference);
+            };
+            std::vector<int16_t> selected;
+            // Reference amplitude 2000 is well below Vol 100 MIC3 threshold (8720),
+            // but sustained (>1024 RMS) while slot hits ±30,000.
+            auto tdm = Tdm(512, 2000);
+            tdm[slot] = INT16_MIN;
+            tdm[slot + 4] = 30000;
+            check(30, Profile::kAecReference0Db);
+            frontend.SelectMainMicrophone(tdm, selected);
+            check(24, Profile::kAecReference0Db);
+            // Two 512-sample blocks (1,024 samples = 64 ms) drain the RX DMA settling window.
+            for (int i = 0; i < 2; ++i) {
+                frontend.SelectMainMicrophone(tdm, selected);
+                check(24, Profile::kAecReference0Db);
+            }
+            tdm[slot + 4] = 29999;
+            frontend.SelectMainMicrophone(tdm, selected);
+            check(24, Profile::kAecReference0Db);
+            tdm[slot + 4] = -30000;
+            frontend.SelectMainMicrophone(tdm, selected);
+            check(mode == Frontend::Mode::kWakeOnly ? 18 : 24, Profile::kAecReference0Db);
+            PlaybackStopped(frontend);
+            check(30, Profile::kAecReference0Db);
+        }
+    }
+}
+
+RODAK_TEST("Conversation 30 to 24 dB switch marks gain_transition through AFE delay then clears") {
+    DirectFixture fixture;
+    auto& frontend = fixture.frontend;
+    RODAK_CHECK(OpenedAtNormalGain(frontend));
+    frontend.adc_headroom_has_read_ = true;
+    LoudPlayback(frontend);
+    RODAK_CHECK(OpenedAtHeadroom(frontend));
+    RODAK_CHECK_EQ(frontend.adc_gain_settle_samples_, size_t{1024});
+
+    // Simulate settled timestamp after the 64 ms DMA settle window.
+    frontend.adc_headroom_last_read_valid_ = true;
+    frontend.adc_headroom_last_read_us_ = observe::NowUs();
+    frontend.adc_gain_transition_valid_ = true;
+    frontend.adc_gain_transition_last_read_us_ = observe::NowUs();
+    Afe(frontend, true);
+    rodakos::VoicePcmFrame frame;
+    RODAK_CHECK(frontend.PopFrame(frame));
+    RODAK_CHECK(frame.adc_headroom);
+    RODAK_CHECK(frame.gain_transition);
+
+    observe::AdvanceUs(150 * kMs);
+    frontend.adc_headroom_last_read_us_ = observe::NowUs();
+    Afe(frontend, true);
+    RODAK_CHECK(frontend.PopFrame(frame));
+    RODAK_CHECK(frame.adc_headroom);
+    RODAK_CHECK(frame.gain_transition);
+
+    observe::AdvanceUs(60 * kMs);
+    frontend.adc_headroom_last_read_us_ = observe::NowUs();
+    Afe(frontend, true);
+    RODAK_CHECK(frontend.PopFrame(frame));
+    RODAK_CHECK(frame.adc_headroom);
+    RODAK_CHECK_FALSE(frame.gain_transition);
 }
 
 RODAK_TEST("ADC headroom holds 24 dB through AFE speech after playback and releases after 600 ms silence") {
@@ -377,4 +528,21 @@ RODAK_TEST("ADC headroom state injected after the internal stop clears on Deinit
     DisarmInjection();
     RODAK_CHECK(fired);
     RODAK_CHECK(fixture.Locked([&] { return HeadroomStateCleared(fixture.frontend); }));
+}
+
+RODAK_TEST("Active conversation TTS playback latches 24 dB across inter-clause pauses until playback ends") {
+    DirectFixture fixture;
+    auto& frontend = fixture.frontend;
+    RODAK_CHECK(OpenedAtNormalGain(frontend));
+    frontend.SetPlaybackActive(true);
+    RODAK_CHECK(OpenedAtNormalGain(frontend));
+
+    LoudPlayback(frontend);
+    RODAK_CHECK(OpenedAtHeadroom(frontend));
+    PlaybackStopped(frontend);
+    RODAK_CHECK_FALSE(frontend.mic_selector_.needs_adc_headroom());
+    RODAK_CHECK(OpenedAtHeadroom(frontend));
+
+    frontend.SetPlaybackActive(false);
+    RODAK_CHECK(OpenedAtNormalGain(frontend));
 }

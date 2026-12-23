@@ -30,6 +30,7 @@ class CodecPatchTests(unittest.TestCase):
         for name in (
             "esp_codec_dev.c",
             "platform/audio_codec_data_i2s.c",
+            "platform/audio_codec_ctrl_i2c.c",
             "device/es7210/es7210.c",
             "idf_component.yml",
             ".component_hash",
@@ -110,6 +111,23 @@ class CodecPatchTests(unittest.TestCase):
         es7210_output.unlink()
         self.assertTrue(self.generate())
         self.assertEqual(es7210_output.read_bytes(), original)
+
+    def test_i2c_ctrl_source_drift_rejects_all_outputs(self):
+        self.replace(self.component / "platform/audio_codec_ctrl_i2c.c", "(100)", "(200)")
+        self.assert_refused()
+        self.assertFalse((self.output.parent / "platform/audio_codec_data_i2s.c").exists())
+        self.assertFalse((self.output.parent / "device/es7210/es7210.c").exists())
+        self.assertFalse((self.output.parent / "platform/audio_codec_ctrl_i2c.c").exists())
+
+    def test_i2c_ctrl_copy_is_reproducible_and_recreated(self):
+        self.generate()
+        i2c_ctrl_output = self.output.parent / "platform/audio_codec_ctrl_i2c.c"
+        original = i2c_ctrl_output.read_bytes()
+        self.assertIn(b"elapsed_us=%lld", original)
+        self.assertIn(b"esp_err_to_name(ret)", original)
+        i2c_ctrl_output.unlink()
+        self.assertTrue(self.generate())
+        self.assertEqual(i2c_ctrl_output.read_bytes(), original)
 
     def test_source_drift_rejects_existing_output_without_overwriting_it(self):
         self.generate()

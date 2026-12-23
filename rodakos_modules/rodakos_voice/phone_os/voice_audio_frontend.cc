@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <utility>
 
 #include <esp_heap_caps.h>
@@ -49,6 +50,29 @@ constexpr uint16_t kBitsPerSample = 16;
 constexpr uint16_t kInputChannelMask = 0;
 constexpr int kInputGain = 30;
 constexpr int kHighPlaybackInputGain = 24;
+
+struct ReferenceSetting {
+    AudioCodecInput::InputGainProfile profile;
+    int headroom_level;
+};
+
+ReferenceSetting ReferenceForVolume(VoiceAudioFrontend::VolumeReader read_volume, bool headroom) {
+    using Profile = AudioCodecInput::InputGainProfile;
+    if (headroom) {
+        return {Profile::kAecReference0Db, 8720};
+    }
+    if (read_volume == nullptr) {
+        return {Profile::kAecReference10Db, VoiceMicSelector::kReferenceHeadroomLevel};
+    }
+    const int volume = read_volume();
+    // Invert the upper ES8311 curve (-12 dB at 50, 0 dB at 100) in 3 dB
+    // ES7210 steps, capped at 9 dB. Preserve the acoustic trip point for
+    // the main microphones: round(24576 * 10^((gain_db - 9) / 20)).
+    if (volume >= 94) return {Profile::kAecReference0Db, 8720};
+    if (volume >= 82) return {Profile::kAecReference3Db, 12317};
+    if (volume >= 69) return {Profile::kAecReference6Db, 17398};
+    return {Profile::kAecReference9Db, VoiceMicSelector::kReferenceHeadroomLevel};
+}
 // Returning to 30 dB while the user still talks after playback stops raises the input
 // by 6 dB mid-utterance. AFE VAD (after noise suppression) extends the 24 dB hold so
 // steady fan noise cannot latch it; the window matches the 600 ms end-of-speech silence.
@@ -57,6 +81,12 @@ constexpr int64_t kAdcHeadroomSpeechHoldUs = 600 * 1000;
 constexpr int64_t kAdcHeadroomMaxSpeechHoldUs = 15 * 1000 * 1000;
 // Same window as VoiceInputPowerHistory: ~140 ms AFE delay plus one 32 ms fetch.
 constexpr int64_t kAdcHeadroomWindowUs = 200 * 1000;
+// 64 ms RX DMA + ES7210 settling window after a 30 <-> 24 dB analog gain step.
+constexpr size_t kAdcGainSettleSamples = 1024;
+// Switching main mics 30 <-> 24 dB while MIC3 stays at 0 dB changes the MIC/MIC3 transfer
+// function by 2x; exempt local barge-in confirmation across 480 ms of active playback
+// reference while ESP-SR VOIP_HIGH_PERF linear NLMS re-converges.
+constexpr size_t kAdcAecReconvergeSamples = 7680;
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE
 constexpr int kDetectionDurationMs = 3000;
 // 0.2 is conservative for a quiet near-field lab. The lower threshold is paired
@@ -73,9 +103,110 @@ constexpr size_t kWakeEvaluationTailMs = 1500;
 // within the first second. The silence run must exceed a pause inside the wake phrase.
 constexpr size_t kWakeRealignAfterMs = 1000;
 constexpr size_t kWakeRealignSilenceMs = 400;
+// Continuous modulated playback pins wake_noise_energy_q8_ to syllable valleys so quiet-room
+// silence realignment never fires. Allow realignment once window age >= 1.2 s and >= 400 ms
+// of continuous verified pure-echo frames (active MIC3, strong cancellation, no onset/fallback)
+// have elapsed.
+constexpr size_t kWakeEchoRealignAfterMs = 1200;
+constexpr size_t kWakeEchoRealignDurationMs = 400;
+// External ambient room music carries no MIC3 loopback reference and modulates too deeply for
+// quiet-room silence realignment; realign during steady non-speech ambient spans after cooldown.
+constexpr size_t kWakeAmbientRealignAfterMs = 1300;
+constexpr size_t kWakeAmbientRealignDurationMs = 480;
+constexpr size_t kWakeAmbientSpeechCooldownMs = 640;
+constexpr int64_t kWakeMinAmbientEnergy = 256;
 constexpr int64_t kWakeSilenceRatio = 3;
 constexpr int64_t kWakeMinNoiseEnergy = 16;
 constexpr size_t kSamplesPerMs = kSampleRate / 1000;
+constexpr int kWakeCommandId = 1;
+constexpr int kGeCommandId = 2;
+constexpr int kKaCommandId = 3;
+constexpr int kKaiCommandId = 4;
+
+bool RegisterWakeCandidates(const std::string& command) {
+    if (esp_mn_commands_add(kWakeCommandId, command.c_str()) != ESP_OK) return false;
+    // MultiNet uses toneless pinyin. Register only equal-length 4-syllable leaf rivals:
+    // in mn5q8_cn get_results_from_beam_v2, adding a 5-syllable prefix child ("ni hao da ke ai")
+    // makes child_num != 0, excluding "ni hao da ke" from 8-blank leaf decoding without
+    // blocking 4th-syllable detections on "你好大可爱".
+    if (command != "ni hao da ke") return true;
+    return esp_mn_commands_add(kGeCommandId, "ni hao da ge") == ESP_OK &&
+           esp_mn_commands_add(kKaCommandId, "ni hao da ka") == ESP_OK &&
+           esp_mn_commands_add(kKaiCommandId, "ni hao da kai") == ESP_OK;
+}
+
+struct WakeMatch {
+    float target = 0.f;
+    float ge = 0.f;
+    float other = 0.f;
+    float prefix_rival = 0.f;
+    int top_id = 0;
+    int target_rank = 0;
+
+    float max_alternative() const { return std::max({ge, other, prefix_rival}); }
+
+    bool Accept(VoiceWakeFrontend::SpeechBand band, float threshold) const {
+        if (target < threshold) return false;
+        if (band == VoiceWakeFrontend::SpeechBand::kMasked) {
+            const float ge_limit = std::max({.82f * ge, ge - .12f, 1.35f * ge - .38f});
+            return target > std::max(other, ge_limit);
+        }
+        if (band == VoiceWakeFrontend::SpeechBand::kRestored) {
+            const float ge_limit = std::max({.85f * ge, ge - .05f, 1.50f * ge - .21f});
+            return target > std::max(1.25f * other, ge_limit);
+        }
+        return target > std::max(1.25f * other, 1.25f * ge);
+    }
+};
+
+constexpr size_t kWakeBandHistorySamples = 480 * kSamplesPerMs;
+constexpr size_t kWakeRestoredHistorySamples = 320 * kSamplesPerMs;
+
+VoiceWakeFrontend::SpeechBand ResolveChunkBand(
+    const VoiceWakeFrontend::SpeechBand* bands, size_t count) {
+    using Band = VoiceWakeFrontend::SpeechBand;
+    if (bands == nullptr || count == 0) return Band::kNormal;
+    size_t masked = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (bands[i] == Band::kRestored) return Band::kRestored;
+        if (bands[i] == Band::kMasked) ++masked;
+    }
+    return masked * 2 >= count ? Band::kMasked : Band::kNormal;
+}
+
+WakeMatch ScoreWakeCandidates(const esp_mn_results_t* results) {
+    if (!results || results->num <= 0 || results->num > ESP_MN_RESULT_MAX_NUM) return {};
+    WakeMatch match;
+    bool has_target = false;
+    float top_score = -1.f;
+    for (int i = 0; i < results->num; ++i) {
+        const int id = results->command_id[i];
+        const float score = results->prob[i];
+        if (!std::isfinite(score)) return {};
+        if (score > top_score || (score == top_score && id != kWakeCommandId)) {
+            top_score = score;
+            match.top_id = id;
+        }
+        if (id == kWakeCommandId) {
+            has_target = true;
+            match.target = std::max(match.target, score);
+        } else if (id == kGeCommandId) {
+            match.ge = std::max(match.ge, score);
+        } else {
+            match.other = std::max(match.other, score);
+        }
+    }
+    if (has_target) {
+        int rank = 1;
+        for (int i = 0; i < results->num; ++i) {
+            if (results->command_id[i] != kWakeCommandId && results->prob[i] > match.target) {
+                ++rank;
+            }
+        }
+        match.target_rank = rank;
+    }
+    return match;
+}
 #endif
 constexpr size_t kConversationReadSamples = 320;
 constexpr size_t kMaxQueuedFrames = 80;
@@ -166,7 +297,8 @@ private:
 
 }  // namespace
 
-VoiceAudioFrontend::VoiceAudioFrontend(AudioCodecInput& input) : input_(input) {
+VoiceAudioFrontend::VoiceAudioFrontend(AudioCodecInput& input, VolumeReader read_volume)
+    : input_(input), read_volume_(read_volume) {
     mutex_ = xSemaphoreCreateMutex();
     lifecycle_mutex_ = xSemaphoreCreateRecursiveMutex();
 }
@@ -288,7 +420,7 @@ void VoiceAudioFrontend::Deinit() {
     ReleaseModelLocked();
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE
     wake_frontend_.Stop();
-    wake_chunk_buffer_.clear();
+    ClearWakeChunksLocked();
 #endif
     mic_selector_.Reset();
     ResetAdcHeadroomLocked();
@@ -369,6 +501,12 @@ bool VoiceAudioFrontend::StartListening(
 
 void VoiceAudioFrontend::StopListeningStateLocked() {
     FinishWakeEvaluationLocked("stopped");
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    if (mode_ == Mode::kWakeOnly &&
+        aec_diagnostic_capture_.GetStatus().state == VoiceAecDiagnosticCapture::State::kCapturing) {
+        aec_diagnostic_capture_.Stop();
+    }
+#endif
     ++wake_generation_;
     if (mode_ == Mode::kWakeOnly) {
         mode_ = Mode::kIdle;
@@ -376,7 +514,7 @@ void VoiceAudioFrontend::StopListeningStateLocked() {
     on_wake_word_ = {};
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE
     wake_frontend_.Stop();
-    wake_chunk_buffer_.clear();
+    ClearWakeChunksLocked();
 #endif
     mic_selector_.ResetSession();
 }
@@ -409,7 +547,7 @@ void VoiceAudioFrontend::StopListening() {
 void VoiceAudioFrontend::StartWakeFrontendLocked() {
     mic_selector_.ResetSession();
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE
-    wake_chunk_buffer_.clear();
+    ClearWakeChunksLocked();
 #if defined(CONFIG_RODAKOS_WAKE_AEC) || defined(CONFIG_RODAKOS_WAKE_AGC)
 #if defined(CONFIG_RODAKOS_WAKE_AEC)
     constexpr bool kWakeAec = true;
@@ -516,6 +654,7 @@ bool VoiceAudioFrontend::Start(const VoiceRecorderConfig& config) {
         input_.CloseForOwner(kWakeAudioInputOwner);
         return false;
     }
+    const auto initial_reference = ReferenceForVolume(read_volume_, false);
     const bool input_opened = input_.OpenForOwner(
         kConversationAudioInputOwner,
         kConversationInputPriority,
@@ -524,7 +663,7 @@ bool VoiceAudioFrontend::Start(const VoiceRecorderConfig& config) {
         kBitsPerSample,
         kInputGain,
         kInputChannelMask,
-        AudioCodecInput::InputGainProfile::kAecReference10Db);
+        initial_reference.profile);
     if (!input_opened) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
         conversation_starting_ = false;
@@ -550,6 +689,7 @@ bool VoiceAudioFrontend::Start(const VoiceRecorderConfig& config) {
     input_open_ = true;
     last_error_.clear();
     mode_ = Mode::kConversation;
+    reference_headroom_level_ = initial_reference.headroom_level;
     mic_selector_.ResetSession();
     ResetAdcHeadroomLocked();
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
@@ -615,6 +755,10 @@ bool VoiceAudioFrontend::PopFrame(VoicePcmFrame& frame) {
     return true;
 }
 
+void VoiceAudioFrontend::SetPlaybackActive(bool active) {
+    conversation_playback_active_.store(active, std::memory_order_relaxed);
+}
+
 bool VoiceAudioFrontend::ArmAecDiagnosticCapture(uint32_t duration_ms) {
 #if !RODAKOS_VOICE_HAS_DIAGNOSTICS
     (void)duration_ms;
@@ -625,8 +769,11 @@ bool VoiceAudioFrontend::ArmAecDiagnosticCapture(uint32_t duration_ms) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
     const bool accepted = initialized_ && !deinitializing_ && !diagnostic_audio_.active() &&
                           aec_diagnostic_capture_.Arm(duration_ms);
-    if (accepted && mode_ == Mode::kConversation)
+    if (accepted && mode_ == Mode::kConversation) {
         aec_diagnostic_capture_.Begin(conversation_generation_);
+    } else if (accepted && mode_ == Mode::kWakeOnly) {
+        aec_diagnostic_capture_.Begin(wake_generation_);
+    }
     xSemaphoreGive(mutex_);
     return accepted;
 #endif
@@ -714,6 +861,45 @@ bool VoiceAudioFrontend::ArmDiagnosticAudio() {
 #endif
 }
 
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS && RODAKOS_VOICE_HAS_WAKE_AEC
+bool VoiceAudioFrontend::MonitorWakeEchoOnset(bool enable) {
+    if (!mutex_) return false;
+    std::unique_ptr<WakeEchoOnset> next;
+    if (enable) {
+        next.reset(new (std::nothrow) WakeEchoOnset);
+        if (!next) return false;
+    }
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool ready = !enable || (mode_ == Mode::kWakeOnly && wake_frontend_.aec_active());
+    if (ready) {
+        wake_echo_onset_.swap(next);
+        wake_echo_onset_pending_.store(false, std::memory_order_release);
+    }
+    xSemaphoreGive(mutex_);
+    return ready;
+}
+
+bool VoiceAudioFrontend::TakeWakeEchoOnset() {
+    return wake_echo_onset_pending_.exchange(false, std::memory_order_acq_rel);
+}
+
+bool VoiceAudioFrontend::SetWakeDualMicPolicy(VoiceWakeFrontend::DualMicPolicy policy) {
+    if (!mutex_) return false;
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    wake_frontend_.SetDualMicPolicy(policy);
+    xSemaphoreGive(mutex_);
+    return true;
+}
+
+bool VoiceAudioFrontend::SetWakeFilterMode(WakeEchoFilter::Mode mode) {
+    if (!mutex_) return false;
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    wake_frontend_.SetFilterMode(mode);
+    xSemaphoreGive(mutex_);
+    return true;
+}
+#endif
+
 bool VoiceAudioFrontend::StartWakeEvaluation(const std::string& raw_arguments) {
 #if !(RODAKOS_VOICE_HAS_LOCAL_WAKE && RODAKOS_VOICE_HAS_DIAGNOSTICS)
     (void)raw_arguments;
@@ -735,7 +921,9 @@ bool VoiceAudioFrontend::StartWakeEvaluation(const std::string& raw_arguments) {
                        wake_model_ready_ && multinet_ != nullptr && multinet_data_ != nullptr &&
                        !wake_evaluator_.active() && !diagnostic_audio_.active() &&
                        !wake_notification_pending_ && diagnostic_audio_.HasLoadedClip();
-    if (!ready || (config.through_frontend && !wake_frontend_.IsActive())) {
+    if (!ready || (config.through_frontend && !wake_frontend_.IsActive()) ||
+        (config.repeats > 1 &&
+         diagnostic_audio_.sample_count() > config.repeat_stride_ms * kSamplesPerMs)) {
         xSemaphoreGive(mutex_);
         ESP_LOGW(TAG, "Wake evaluation rejected: not listening, incomplete audio or no frontend");
         return false;
@@ -748,7 +936,7 @@ bool VoiceAudioFrontend::StartWakeEvaluation(const std::string& raw_arguments) {
     if (config.through_frontend) {
         wake_frontend_.Start(wake_frontend_.aec_active(), wake_frontend_.agc_active());
     }
-    wake_chunk_buffer_.clear();
+    ClearWakeChunksLocked();
     if (override_command && !ApplyWakeCommandLocked(config.command)) {
         FinishWakeEvaluationLocked("rejected_command");
         xSemaphoreGive(mutex_);
@@ -758,6 +946,7 @@ bool VoiceAudioFrontend::StartWakeEvaluation(const std::string& raw_arguments) {
                                  static_cast<float>(config.threshold_permille) / 1000.0F);
     CleanWakeWindowLocked();
     wake_noise_energy_q8_ = 0;
+    wake_ambient_energy_q8_ = 0;
     wake_realignments_ = 0;
     diagnostic_audio_.StartPlayback();
     ESP_LOGI(TAG, "Wake evaluation started: threshold_permille=%u lead_ms=%u audio_ms=%u frontend=%d echo_db=%s%d command=%s",
@@ -771,14 +960,58 @@ bool VoiceAudioFrontend::StartWakeEvaluation(const std::string& raw_arguments) {
 }
 
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE
+void VoiceAudioFrontend::ClearWakeChunksLocked() {
+    wake_chunk_buffer_.clear();
+    wake_chunk_bands_.clear();
+    wake_chunk_pure_echo_.clear();
+}
+
+VoiceWakeFrontend::SpeechBand VoiceAudioFrontend::ObserveWakeChunkBandLocked(
+    VoiceWakeFrontend::SpeechBand chunk_band, size_t count) {
+    using Band = VoiceWakeFrontend::SpeechBand;
+    if (count == 0) return chunk_band;
+    wake_recent_band_spans_.push_back({chunk_band, count});
+    size_t total = 0;
+    for (const auto& span : wake_recent_band_spans_) total += span.samples;
+    while (total > kWakeBandHistorySamples && !wake_recent_band_spans_.empty()) {
+        auto& front = wake_recent_band_spans_.front();
+        const size_t excess = total - kWakeBandHistorySamples;
+        if (front.samples <= excess) {
+            total -= front.samples;
+            wake_recent_band_spans_.pop_front();
+        } else {
+            front.samples -= excess;
+            total -= excess;
+        }
+    }
+    size_t trailing = 0;
+    size_t masked = 0;
+    bool has_restored = false;
+    for (auto it = wake_recent_band_spans_.rbegin(); it != wake_recent_band_spans_.rend(); ++it) {
+        if (trailing < kWakeRestoredHistorySamples && it->band == Band::kRestored) {
+            has_restored = true;
+        }
+        if (it->band != Band::kNormal) {
+            masked += it->samples;
+        }
+        trailing += it->samples;
+    }
+    if (has_restored) return Band::kRestored;
+    return total > 0 && masked * 2 >= total ? Band::kMasked : Band::kNormal;
+}
+
 void VoiceAudioFrontend::CleanWakeWindowLocked() {
     multinet_->clean(multinet_data_);
     wake_window_samples_ = 0;
     wake_silent_samples_ = 0;
+    wake_pure_echo_samples_ = 0;
+    wake_steady_ambient_samples_ = 0;
+    wake_speech_cooldown_samples_ = 0;
+    wake_recent_band_spans_.clear();
 }
 
 void VoiceAudioFrontend::TrackWakeWindowLocked(const std::vector<int16_t>& samples,
-                                               esp_mn_state_t state) {
+                                               esp_mn_state_t state, bool pure_echo_chunk) {
     if (state != ESP_MN_STATE_DETECTING) {
         CleanWakeWindowLocked();
         return;
@@ -796,11 +1029,41 @@ void VoiceAudioFrontend::TrackWakeWindowLocked(const std::vector<int16_t>& sampl
     } else {
         wake_noise_energy_q8_ += (energy_q8 - wake_noise_energy_q8_ + 255) / 256;
     }
+    if (wake_ambient_energy_q8_ == 0) {
+        wake_ambient_energy_q8_ = energy_q8;
+    } else if (energy_q8 < wake_ambient_energy_q8_) {
+        wake_ambient_energy_q8_ -= (wake_ambient_energy_q8_ - energy_q8 + 31) / 32;
+    } else {
+        wake_ambient_energy_q8_ +=
+            (std::min(energy_q8, wake_ambient_energy_q8_ * 8) - wake_ambient_energy_q8_ + 31) / 32;
+    }
     wake_window_samples_ += samples.size();
     const bool silent = energy_q8 <= wake_noise_energy_q8_ * kWakeSilenceRatio;
     wake_silent_samples_ = silent ? wake_silent_samples_ + samples.size() : 0;
-    if (wake_window_samples_ >= kWakeRealignAfterMs * kSamplesPerMs &&
-        wake_silent_samples_ >= kWakeRealignSilenceMs * kSamplesPerMs) {
+    wake_pure_echo_samples_ = pure_echo_chunk ? wake_pure_echo_samples_ + samples.size() : 0;
+    if (energy_q8 > wake_ambient_energy_q8_ * 3) {
+        wake_speech_cooldown_samples_ = kWakeAmbientSpeechCooldownMs * kSamplesPerMs;
+        wake_steady_ambient_samples_ = 0;
+    } else {
+        wake_speech_cooldown_samples_ -=
+            std::min(wake_speech_cooldown_samples_, samples.size());
+        const bool steady_ambient =
+            wake_speech_cooldown_samples_ == 0 &&
+            wake_ambient_energy_q8_ >= (kWakeMinAmbientEnergy << 8) &&
+            energy_q8 * 2 <= wake_ambient_energy_q8_ * 5;
+        wake_steady_ambient_samples_ =
+            steady_ambient ? wake_steady_ambient_samples_ + samples.size() : 0;
+    }
+    const bool quiet_realign =
+        wake_window_samples_ >= kWakeRealignAfterMs * kSamplesPerMs &&
+        wake_silent_samples_ >= kWakeRealignSilenceMs * kSamplesPerMs;
+    const bool echo_realign =
+        wake_window_samples_ >= kWakeEchoRealignAfterMs * kSamplesPerMs &&
+        wake_pure_echo_samples_ >= kWakeEchoRealignDurationMs * kSamplesPerMs;
+    const bool ambient_realign =
+        wake_window_samples_ >= kWakeAmbientRealignAfterMs * kSamplesPerMs &&
+        wake_steady_ambient_samples_ >= kWakeAmbientRealignDurationMs * kSamplesPerMs;
+    if (quiet_realign || echo_realign || ambient_realign) {
         ++wake_realignments_;
         CleanWakeWindowLocked();
     }
@@ -808,12 +1071,13 @@ void VoiceAudioFrontend::TrackWakeWindowLocked(const std::vector<int16_t>& sampl
 
 bool VoiceAudioFrontend::ApplyWakeCommandLocked(const std::string& command) {
     return esp_mn_commands_clear() == ESP_OK &&
-           esp_mn_commands_add(1, command.c_str()) == ESP_OK &&
+           RegisterWakeCandidates(command) &&
            esp_mn_commands_update() == nullptr;
 }
 
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
-void VoiceAudioFrontend::RecordWakeEvaluationLocked(esp_mn_state_t state) {
+void VoiceAudioFrontend::RecordWakeEvaluationLocked(esp_mn_state_t state,
+                                                    VoiceWakeFrontend::SpeechBand band) {
     const unsigned at_ms =
         static_cast<unsigned>(wake_evaluator_.fed_samples() / (kSampleRate / 1000));
     if (state == ESP_MN_STATE_TIMEOUT) {
@@ -823,19 +1087,23 @@ void VoiceAudioFrontend::RecordWakeEvaluationLocked(esp_mn_state_t state) {
     }
     if (state != ESP_MN_STATE_DETECTED) return;
     esp_mn_results_t* results = multinet_->get_results(multinet_data_);
-    bool matched = false;
-    float probability = 0.0F;
-    if (results != nullptr) {
-        for (int i = 0; i < results->num; ++i) {
-            if (results->command_id[i] == 1) {
-                matched = true;
-                probability = std::max(probability, results->prob[i]);
-            }
-        }
-    }
-    wake_evaluator_.RecordDetection(matched);
+    const auto effective_band = wake_evaluator_.through_frontend()
+        ? band
+        : VoiceWakeFrontend::SpeechBand::kNormal;
+    const auto match = ScoreWakeCandidates(results);
+    const bool accepted = match.Accept(effective_band, wake_evaluator_.threshold());
+    wake_evaluator_.RecordDetection(accepted);
+    ESP_LOGI(TAG,
+             "Wake candidates: target=%.3f alternative=%.3f ge=%.3f strong=%d "
+             "other=%.3f restored=%d prefix=%.3f top_id=%d rank=%d",
+             static_cast<double>(match.target), static_cast<double>(match.max_alternative()),
+             static_cast<double>(match.ge),
+             effective_band != VoiceWakeFrontend::SpeechBand::kNormal ? 1 : 0,
+             static_cast<double>(match.other),
+             effective_band == VoiceWakeFrontend::SpeechBand::kRestored ? 1 : 0,
+             static_cast<double>(match.prefix_rival), match.top_id, match.target_rank);
     ESP_LOGI(TAG, "Wake evaluation detected: at_ms=%u matched=%d prob=%.3f text=%s", at_ms,
-             matched ? 1 : 0, static_cast<double>(probability),
+             accepted ? 1 : 0, static_cast<double>(match.target),
              results != nullptr ? results->string : "");
 }
 #endif
@@ -851,6 +1119,7 @@ void VoiceAudioFrontend::FinishWakeEvaluationLocked(const char* reason) {
     bool restored = true;
     // The evaluation's dither and clips do not describe the room; relearn the floor.
     wake_noise_energy_q8_ = 0;
+    wake_ambient_energy_q8_ = 0;
     if (multinet_ != nullptr && multinet_data_ != nullptr) {
         multinet_->set_det_threshold(multinet_data_, kDetectionThreshold);
         CleanWakeWindowLocked();
@@ -859,6 +1128,25 @@ void VoiceAudioFrontend::FinishWakeEvaluationLocked(const char* reason) {
         }
     }
     const auto frontend_stats = wake_frontend_.stats();
+    ESP_LOGI(TAG, "Wake input: samples=%u mic1_clips=%u mic2_clips=%u ref_clips=%u",
+             static_cast<unsigned>(summary.input_samples),
+             static_cast<unsigned>(summary.mic1_clips), static_cast<unsigned>(summary.mic2_clips),
+             static_cast<unsigned>(summary.reference_clips));
+    ESP_LOGI(TAG, "Wake AEC: dual_frames=%u dual_max_us=%u dual_fallbacks=%u failures=%u nlms_us=%llu fft_us=%llu mask_us=%llu hb_us=%llu",
+             static_cast<unsigned>(frontend_stats.dual_frames),
+             static_cast<unsigned>(frontend_stats.dual_max_us),
+             static_cast<unsigned>(frontend_stats.dual_fallbacks),
+             static_cast<unsigned>(frontend_stats.failures),
+             static_cast<unsigned long long>(frontend_stats.nlms_us),
+             static_cast<unsigned long long>(frontend_stats.fft_us),
+             static_cast<unsigned long long>(frontend_stats.mask_us),
+             static_cast<unsigned long long>(frontend_stats.hb_us));
+    if (frontend_stats.processed_samples && frontend_stats.aec_frames + frontend_stats.bypassed_frames > 0) {
+        ESP_LOGI(TAG, "Wake reference: quiet_samples=%llu energy=%llu recovered_frames=%u",
+                 static_cast<unsigned long long>(frontend_stats.quiet_reference_samples),
+                 static_cast<unsigned long long>(frontend_stats.reference_energy),
+                 static_cast<unsigned>(frontend_stats.recovered_frames));
+    }
     const double erle_db = frontend_stats.aec_out_energy > 0
         ? 10.0 * std::log10(static_cast<double>(frontend_stats.aec_in_energy) /
                             static_cast<double>(frontend_stats.aec_out_energy))
@@ -879,7 +1167,7 @@ void VoiceAudioFrontend::FinishWakeEvaluationLocked(const char* reason) {
              restored ? 1 : 0);
     // Drop processed evaluation samples still waiting for a MultiNet chunk.
     wake_frontend_.Reset();
-    wake_chunk_buffer_.clear();
+    ClearWakeChunksLocked();
     if (!restored) {
         // A failed graph update leaves no trustworthy command. Going idle makes the wake
         // supervisor re-arm, and that rebuilds the model from the active identity.
@@ -923,7 +1211,15 @@ bool VoiceAudioFrontend::LoadDiagnosticAudio(const std::string& command) {
     if (mutex_ == nullptr || lifecycle_mutex_ == nullptr) return false;
     LifecycleLock lifecycle(lifecycle_mutex_);
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    if (!initialized_ || mode_ != Mode::kWakeOnly || diagnostic_audio_.active() ||
+    const auto capture_state = aec_diagnostic_capture_.GetStatus().state;
+    const bool capture_busy = capture_state == VoiceAecDiagnosticCapture::State::kArmed ||
+                              capture_state == VoiceAecDiagnosticCapture::State::kCapturing;
+    const bool wake_mode_ready = mode_ == Mode::kWakeOnly && !diagnostic_audio_.active();
+    const bool conversation_mode_ready =
+        mode_ == Mode::kConversation && !afe_fetch_stopping_ &&
+        diagnostic_audio_.IsIdleOrAtEnd();
+    if (!initialized_ || deinitializing_ || capture_busy ||
+        (!wake_mode_ready && !conversation_mode_ready) ||
         wake_notification_active_ || wake_notification_pending_ || pending_notification_work_) {
         xSemaphoreGive(mutex_);
         return false;
@@ -1091,7 +1387,7 @@ bool VoiceAudioFrontend::InitModelLocked() {
 
     multinet_->set_det_threshold(multinet_data_, kDetectionThreshold);
     // create 已创建命令表；此处只登记命令，失败时也统一由 destroy 释放。
-    if (esp_mn_commands_add(1, wake_identity_.wake_command.c_str()) != ESP_OK) {
+    if (!RegisterWakeCandidates(wake_identity_.wake_command)) {
         SetErrorLocked("Wake command registration failed");
         return fail();
     }
@@ -1294,11 +1590,18 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
         return false;
     }
     using GainProfile = AudioCodecInput::InputGainProfile;
-    int mic_gain = kInputGain;
-    GainProfile gain_profile = GainProfile::kUniform;
-    bool use_adc_headroom = false;
+    bool use_reference = mode == Mode::kConversation;
+#if RODAKOS_VOICE_HAS_LOCAL_WAKE
+    use_reference = use_reference || wake_frontend_.aec_active();
+#endif
+    bool use_adc_headroom = use_reference && mic_selector_.needs_adc_headroom();
     if (mode == Mode::kConversation) {
-        use_adc_headroom = mic_selector_.needs_adc_headroom();
+        if (!use_adc_headroom && adc_headroom_active_ &&
+            conversation_playback_active_.load(std::memory_order_relaxed)) {
+            // Keep 24 dB latched across 1-2 s inter-clause TTS pauses so the linear AEC
+            // echo path does not toggle 24 -> 30 -> 24 dB mid-reply.
+            use_adc_headroom = true;
+        }
         if (use_adc_headroom) {
             adc_headroom_non_playback_started_ = false;
             adc_headroom_non_playback_since_us_ = 0;
@@ -1321,32 +1624,48 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
                 adc_headroom_non_playback_since_us_ = 0;
             }
         }
-        if (use_adc_headroom) {
-            mic_gain = kHighPlaybackInputGain;
-            gain_profile = GainProfile::kAecReference0Db;
-        } else {
-            gain_profile = GainProfile::kAecReference10Db;
-        }
-    } else {
-#if RODAKOS_VOICE_HAS_LOCAL_WAKE
-        if (wake_frontend_.aec_active()) {
-            gain_profile = GainProfile::kAecReference10Db;
-        }
-#endif
     }
+    int mic_gain = use_adc_headroom ? kHighPlaybackInputGain : kInputGain;
+    if (mode == Mode::kWakeOnly && use_reference) {
+        mic_gain = kInputGain - mic_selector_.wake_gain_reduction_db();
+        use_adc_headroom = mic_gain < kInputGain;
+    }
+    const auto reference = use_reference
+        ? ReferenceForVolume(read_volume_, use_adc_headroom)
+        : ReferenceSetting{GainProfile::kUniform, VoiceMicSelector::kReferenceHeadroomLevel};
+    const bool was_open = input_open_;
     const bool opened = input_.OpenForOwner(owner, priority, kSampleRate, kInputChannels,
-                                            kBitsPerSample, mic_gain, kInputChannelMask, gain_profile);
-    input_open_ = opened;
-    if (mode == Mode::kConversation) adc_headroom_active_ = opened && use_adc_headroom;
+                                            kBitsPerSample, mic_gain, kInputChannelMask,
+                                            reference.profile);
+    const bool keep_streaming = !opened && was_open && input_.IsOpen();
+    input_open_ = opened || keep_streaming;
+    if (mode == Mode::kConversation) {
+        if (opened) {
+            const bool next_headroom = use_adc_headroom;
+            if (adc_headroom_has_read_ && adc_headroom_active_ != next_headroom) {
+                adc_gain_settle_samples_ = kAdcGainSettleSamples;
+                adc_aec_reconverge_samples_ = kAdcAecReconvergeSamples;
+            }
+            adc_headroom_active_ = next_headroom;
+        } else if (keep_streaming) {
+            if (adc_headroom_has_read_ && adc_headroom_active_ != use_adc_headroom) {
+                adc_gain_settle_samples_ = kAdcGainSettleSamples;
+                adc_aec_reconverge_samples_ = kAdcAecReconvergeSamples;
+            }
+        } else {
+            adc_headroom_active_ = false;
+        }
+    }
     if (opened) {
+        reference_headroom_level_ = reference.headroom_level;
         last_error_.clear();
-    } else {
+    } else if (!keep_streaming) {
         last_error_ = mode == Mode::kWakeOnly
                           ? "Microphone unavailable for wake-word monitoring"
                           : "Microphone unavailable for assistant session";
     }
     xSemaphoreGive(mutex_);
-    return opened;
+    return input_open_;
 }
 
 void VoiceAudioFrontend::CaptureTask() {
@@ -1453,13 +1772,30 @@ void VoiceAudioFrontend::CaptureTask() {
                     adc_headroom_last_read_valid_ = true;
                     adc_headroom_last_read_us_ = raw_observed_us;
                 }
+                adc_headroom_has_read_ = true;
+                const size_t read_frames = samples.size() / kInputChannels;
+                const bool gain_settling = adc_gain_settle_samples_ > 0;
+                if (gain_settling) {
+                    adc_gain_settle_samples_ -=
+                        std::min(adc_gain_settle_samples_, read_frames);
+                    adc_gain_transition_valid_ = true;
+                    adc_gain_transition_last_read_us_ = raw_observed_us;
+                }
                 SelectMainMicrophone(samples, selected_samples);
+                if (!gain_settling && adc_aec_reconverge_samples_ > 0 &&
+                    mic_selector_.playback_hold()) {
+                    adc_aec_reconverge_samples_ -=
+                        std::min(adc_aec_reconverge_samples_, read_frames);
+                    adc_gain_transition_valid_ = true;
+                    adc_gain_transition_last_read_us_ = raw_observed_us;
+                }
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
                 aec_diagnostic_capture_.AppendRaw(samples.data(), samples.size() / kInputChannels,
                     generation, raw_observed_us, mic_selector_.selected_slot());
                 diagnostic_audio_.ReplacePlaybackSamples(selected_samples);
 #endif
-                RecordConversationInputPowerLocked(selected_samples, raw_observed_us);
+                RecordConversationInputPowerLocked(
+                    selected_samples, raw_observed_us, adc_headroom_active_ && !gain_settling);
             } else if (mode_ == mode && generation == conversation_generation_ &&
                        afe_data_ != nullptr && (afe_resync_pending_ || read_epoch != afe_stream_epoch_)) {
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
@@ -1970,13 +2306,14 @@ void VoiceAudioFrontend::SelectMainMicrophone(const std::vector<int16_t>& input,
                                               std::vector<int16_t>& output) {
     const size_t count = input.size() / VoiceMicSelector::kChannels;
     output.resize(count);
-    mic_selector_.Update(input.data(), count);
+    mic_selector_.Update(input.data(), count, reference_headroom_level_);
     const size_t slot = mic_selector_.selected_slot();
     for (size_t i = 0; i < count; ++i) output[i] = input[i * VoiceMicSelector::kChannels + slot];
 }
 
 void VoiceAudioFrontend::RecordConversationInputPowerLocked(const std::vector<int16_t>& samples,
-                                                            int64_t read_end_us) {
+                                                            int64_t read_end_us,
+                                                            bool settled_24db) {
     if (samples.empty()) return;
     // Remove DC like the barge-in output power does, so an ADC offset cannot pass as echo.
     int64_t sum = 0;
@@ -1987,7 +2324,7 @@ void VoiceAudioFrontend::RecordConversationInputPowerLocked(const std::vector<in
     }
     const int64_t n = static_cast<int64_t>(samples.size());
     const int64_t power = (squares - sum * sum / n) / n;
-    conversation_input_power_.Record(static_cast<uint32_t>(power), read_end_us);
+    conversation_input_power_.Record(static_cast<uint32_t>(power), read_end_us, settled_24db);
 }
 
 void VoiceAudioFrontend::FeedWakeSamples(const std::vector<int16_t>& tdm,
@@ -2002,12 +2339,28 @@ void VoiceAudioFrontend::FeedWakeSamples(const std::vector<int16_t>& tdm,
         xSemaphoreGive(mutex_);
         return;
     }
+    const int wake_backoff = mic_selector_.wake_gain_reduction_db();
     SelectMainMicrophone(tdm, selected);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    const int64_t wake_observed_us = esp_timer_get_time();
+    if (aec_diagnostic_capture_.GetStatus().state == VoiceAecDiagnosticCapture::State::kCapturing) {
+        aec_diagnostic_capture_.AppendRaw(tdm.data(), tdm.size() / kInputChannels,
+                                          generation, wake_observed_us,
+                                          mic_selector_.selected_slot());
+    }
+#endif
     // Blocks carry the evaluation epoch they were produced in, so a chunk built before an
     // evaluation starts or stops is dropped instead of reaching the fresh MultiNet window.
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     const uint32_t epoch = wake_evaluator_.epoch();
     const bool eval_active = wake_evaluator_.active();
+    if (eval_active) wake_evaluator_.ObserveTdm(tdm);
+#if RODAKOS_VOICE_HAS_WAKE_AEC
+    if (wake_echo_onset_ &&
+        wake_echo_onset_->Observe(tdm.data(), tdm.size() / kInputChannels, wake_backoff)) {
+        wake_echo_onset_pending_.store(true, std::memory_order_release);
+    }
+#endif
     const bool eval_through_frontend = wake_evaluator_.through_frontend();
     const int32_t eval_echo_q12 = wake_evaluator_.echo_q12();
 #else
@@ -2036,28 +2389,74 @@ void VoiceAudioFrontend::FeedWakeSamples(const std::vector<int16_t>& tdm,
 #endif
     if (filtered) {
         // TDM slot 1 is the ES8311 loopback (MIC3), the AEC reference.
+        const auto* other = tdm.data() + (mic_selector_.selected_slot() == 0 ? 2 : 0);
+        WakeEchoOnset* trial = nullptr;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS && RODAKOS_VOICE_HAS_WAKE_AEC
+        trial = wake_echo_onset_.get();
+#endif
         wake_frontend_.Process(selected.data(), 1, tdm.data() + 1, kInputChannels,
-                               selected.size(), wake_frontend_output_);
+                               selected.size(), wake_frontend_output_, other, wake_backoff,
+                               trial, &wake_frontend_output_bands_,
+                               &wake_frontend_output_pure_echo_);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+        if (aec_diagnostic_capture_.GetStatus().state ==
+                VoiceAecDiagnosticCapture::State::kCapturing &&
+            !wake_frontend_output_.empty()) {
+            aec_diagnostic_capture_.AppendAfe(wake_frontend_output_.data(),
+                                              wake_frontend_output_.size(),
+                                              generation, wake_observed_us);
+        }
+#endif
         wake_chunk_buffer_.insert(wake_chunk_buffer_.end(), wake_frontend_output_.begin(),
                                   wake_frontend_output_.end());
+        wake_chunk_bands_.insert(wake_chunk_bands_.end(), wake_frontend_output_bands_.begin(),
+                                 wake_frontend_output_bands_.end());
+        wake_chunk_pure_echo_.insert(wake_chunk_pure_echo_.end(),
+                                     wake_frontend_output_pure_echo_.begin(),
+                                     wake_frontend_output_pure_echo_.end());
+        if (wake_chunk_bands_.size() != wake_chunk_buffer_.size()) {
+            wake_chunk_bands_.resize(wake_chunk_buffer_.size(), wake_frontend_.speech_band());
+        }
+        if (wake_chunk_pure_echo_.size() != wake_chunk_buffer_.size()) {
+            wake_chunk_pure_echo_.resize(wake_chunk_buffer_.size(), uint8_t{0});
+        }
     }
     xSemaphoreGive(mutex_);
     if (!filtered) {
-        ProcessWakeSamples(selected, generation, epoch, inject);
+        ProcessWakeSamples(selected, generation, epoch, inject,
+                           static_cast<uint8_t>(VoiceWakeFrontend::SpeechBand::kNormal), false);
         return;
     }
     while (true) {
         std::vector<int16_t> block;
+        VoiceWakeFrontend::SpeechBand block_band = VoiceWakeFrontend::SpeechBand::kNormal;
+        bool block_pure_echo = false;
         xSemaphoreTake(mutex_, portMAX_DELAY);
         if (wake_chunk_buffer_.size() >= chunk) {
             block.assign(wake_chunk_buffer_.begin(),
                          wake_chunk_buffer_.begin() + static_cast<std::ptrdiff_t>(chunk));
             wake_chunk_buffer_.erase(wake_chunk_buffer_.begin(),
                                      wake_chunk_buffer_.begin() + static_cast<std::ptrdiff_t>(chunk));
+            if (wake_chunk_bands_.size() >= chunk) {
+                block_band = ResolveChunkBand(wake_chunk_bands_.data(), chunk);
+                wake_chunk_bands_.erase(
+                    wake_chunk_bands_.begin(),
+                    wake_chunk_bands_.begin() + static_cast<std::ptrdiff_t>(chunk));
+            }
+            if (wake_chunk_pure_echo_.size() >= chunk) {
+                block_pure_echo = std::all_of(
+                    wake_chunk_pure_echo_.begin(),
+                    wake_chunk_pure_echo_.begin() + static_cast<std::ptrdiff_t>(chunk),
+                    [](uint8_t flag) { return flag != 0; });
+                wake_chunk_pure_echo_.erase(
+                    wake_chunk_pure_echo_.begin(),
+                    wake_chunk_pure_echo_.begin() + static_cast<std::ptrdiff_t>(chunk));
+            }
         }
         xSemaphoreGive(mutex_);
         if (block.empty()) return;
-        ProcessWakeSamples(block, generation, epoch, inject);
+        ProcessWakeSamples(block, generation, epoch, inject,
+                           static_cast<uint8_t>(block_band), block_pure_echo);
     }
 #endif
 }
@@ -2074,17 +2473,21 @@ void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint3
     const uint32_t epoch = 0;
 #endif
     xSemaphoreGive(mutex_);
-    ProcessWakeSamples(samples, generation, epoch, false);
+    ProcessWakeSamples(samples, generation, epoch, false,
+                       static_cast<uint8_t>(VoiceWakeFrontend::SpeechBand::kNormal), false);
 #endif
 }
 
 void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint32_t generation,
-                                            uint32_t epoch, bool injected) {
+                                            uint32_t epoch, bool injected, uint8_t chunk_band,
+                                            bool pure_echo_chunk) {
 #if !RODAKOS_VOICE_HAS_LOCAL_WAKE
     (void)samples;
     (void)generation;
     (void)epoch;
     (void)injected;
+    (void)chunk_band;
+    (void)pure_echo_chunk;
 #else
     xSemaphoreTake(mutex_, portMAX_DELAY);
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
@@ -2099,12 +2502,36 @@ void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint3
         xSemaphoreGive(mutex_);
         return;
     }
+    const auto resolved_band = ObserveWakeChunkBandLocked(
+        static_cast<VoiceWakeFrontend::SpeechBand>(chunk_band), samples.size());
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     if (wake_evaluator_.active()) {
         if (!injected) wake_evaluator_.FillSamples(diagnostic_audio_, samples);
+        const size_t in_flight =
+            wake_chunk_buffer_.size() + (injected ? wake_frontend_.buffered_samples() : 0);
+        const size_t mn_fed_end =
+            wake_evaluator_.fed_samples() >= in_flight
+                ? wake_evaluator_.fed_samples() - in_flight
+                : 0;
+        const size_t mn_fed_begin =
+            mn_fed_end >= samples.size() ? mn_fed_end - samples.size() : 0;
+        size_t onset_index = 0;
+        size_t onset_sample = 0;
+        while (wake_evaluator_.repeats() > 1 &&
+               wake_evaluator_.TakePendingOnset(mn_fed_end, onset_index, onset_sample)) {
+            const size_t phase_samples =
+                wake_window_samples_ +
+                (onset_sample > mn_fed_begin ? std::min(samples.size(), onset_sample - mn_fed_begin)
+                                             : 0);
+            ESP_LOGI(TAG, "Wake evaluation onset: index=%u at_ms=%u window_phase_ms=%u realignments=%u",
+                     static_cast<unsigned>(onset_index),
+                     static_cast<unsigned>(onset_sample / kSamplesPerMs),
+                     static_cast<unsigned>(phase_samples / kSamplesPerMs),
+                     static_cast<unsigned>(wake_realignments_));
+        }
         const esp_mn_state_t evaluation_state = multinet_->detect(multinet_data_, samples.data());
-        RecordWakeEvaluationLocked(evaluation_state);
-        TrackWakeWindowLocked(samples, evaluation_state);
+        RecordWakeEvaluationLocked(evaluation_state, resolved_band);
+        TrackWakeWindowLocked(samples, evaluation_state, pure_echo_chunk);
         if (wake_evaluator_.IsComplete(diagnostic_audio_.sample_count(),
                                        kWakeEvaluationTailMs * (kSampleRate / 1000))) {
             FinishWakeEvaluationLocked("complete");
@@ -2115,23 +2542,23 @@ void VoiceAudioFrontend::ProcessWakeSamples(std::vector<int16_t>& samples, uint3
 #endif
     const esp_mn_state_t state = multinet_->detect(multinet_data_, samples.data());
     if (state != ESP_MN_STATE_DETECTED) {
-        TrackWakeWindowLocked(samples, state);
+        TrackWakeWindowLocked(samples, state, pure_echo_chunk);
         xSemaphoreGive(mutex_);
         return;
     }
 
-    esp_mn_results_t* results = multinet_->get_results(multinet_data_);
-    bool detected = false;
-    if (results != nullptr) {
-        for (int i = 0; i < results->num; ++i) {
-            if (results->command_id[i] == 1) {
-                detected = true;
-                break;
-            }
-        }
-    }
+    const auto match = ScoreWakeCandidates(multinet_->get_results(multinet_data_));
     CleanWakeWindowLocked();
-    if (!detected) {
+    ESP_LOGI(TAG,
+             "Wake candidates: target=%.3f alternative=%.3f ge=%.3f strong=%d "
+             "other=%.3f restored=%d prefix=%.3f top_id=%d rank=%d",
+             static_cast<double>(match.target), static_cast<double>(match.max_alternative()),
+             static_cast<double>(match.ge),
+             resolved_band != VoiceWakeFrontend::SpeechBand::kNormal ? 1 : 0,
+             static_cast<double>(match.other),
+             resolved_band == VoiceWakeFrontend::SpeechBand::kRestored ? 1 : 0,
+             static_cast<double>(match.prefix_rival), match.top_id, match.target_rank);
+    if (!match.Accept(resolved_band, kDetectionThreshold)) {
         xSemaphoreGive(mutex_);
         return;
     }
@@ -2218,13 +2645,16 @@ void VoiceAudioFrontend::ProcessConversationSamples(const int16_t* samples, size
     const bool frame_adc_headroom = adc_headroom_last_read_valid_ &&
         observed_us >= adc_headroom_last_read_us_ &&
         (observed_us - adc_headroom_last_read_us_) < kAdcHeadroomWindowUs;
+    const bool frame_gain_transition = adc_gain_transition_valid_ &&
+        observed_us >= adc_gain_transition_last_read_us_ &&
+        (observed_us - adc_gain_transition_last_read_us_) < kAdcHeadroomWindowUs;
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     aec_diagnostic_capture_.AppendAfe(samples, count, generation, observed_us);
 #endif
     conversation_assembler_.Append(samples, count, recorder_config_, observed_us,
                                    vad_valid, vad_speech, frames_, kMaxQueuedFrames,
-                                   conversation_input_power_.Peak(observed_us),
-                                   frame_adc_headroom);
+                                   conversation_input_power_.Peak(observed_us, frame_adc_headroom),
+                                   frame_adc_headroom, frame_gain_transition);
     xSemaphoreGive(mutex_);
 }
 
@@ -2236,6 +2666,12 @@ void VoiceAudioFrontend::ResetAdcHeadroomLocked() {
     adc_headroom_non_playback_since_us_ = 0;
     adc_headroom_last_read_valid_ = false;
     adc_headroom_last_read_us_ = 0;
+    adc_headroom_has_read_ = false;
+    adc_gain_settle_samples_ = 0;
+    adc_aec_reconverge_samples_ = 0;
+    adc_gain_transition_valid_ = false;
+    adc_gain_transition_last_read_us_ = 0;
+    conversation_playback_active_.store(false, std::memory_order_relaxed);
 }
 
 size_t VoiceAudioFrontend::ResolveReadSamples(Mode mode) const {

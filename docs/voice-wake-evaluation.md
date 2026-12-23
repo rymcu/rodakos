@@ -61,11 +61,14 @@ tests show false wakes. **RodakOS keeps 你好达克.**
 MultiNet times out `kDetectionDurationMs` (3 s) after `clean()` and discards its buffered audio.
 With the previous static window, a phrase that began 2 s into the window matched 1/9 times, against
 9/9 at 0 s and 1 s. A phrase that starts at a random time therefore failed about one time in three
-on top of every acoustic loss. The window now restarts after 400 ms of silence once it is at least
-1 s old, so a phrase onset is always within the first second. The silence floor follows the
-quietest chunk at once and rises slowly, so pauses between syllables do not restart the window.
-It is kept in fixed point so it can still rise to very quiet steady noise, and an evaluation
-resets it so its test signal is not mistaken for the room.
+on top of every acoustic loss. In quiet rooms the window restarts after 400 ms of silence once it is
+at least 1 s old. During continuous modulated playback (where syllable valleys prevent the quiet-room
+silence ratio from holding for 400 ms), `TrackWakeWindowLocked` also realigns once the window is at
+least 1.2 s old and 400 ms of continuous verified pure-echo frames (`MIC3` active, `≥ 6 dB` echo
+attenuation, reference-normalized residual within pure-echo bounds, and no speech onset, gain switch,
+or slow-frame fallback) have elapsed. `wake_eval` supports continuous multi-utterance periodic stream
+phase sweeps (`<lead_ms>x<repeats>@<stride_ms>`, or `--continuous-repeats` / `--continuous-stride-ms`
+in `tools/run_wake_eval.py`) without per-trial manual `clean()`.
 
 With realignment, `ni hao da ke` matched 54/54 trials with onsets of 0, 0.5, 1, 1.5, 2 and 2.5 s,
 and 36/36 (onsets 0, 1, 2 and 2.5 s) on the final build. The near-miss false accepts stayed at 6/30
@@ -105,12 +108,35 @@ change is a configuration change plus this evaluation.
 echo cancellation and WebRTC gain control on the capture task, in front of MultiNet. It is
 synchronous: no extra task, ring buffer, or AFE output contract. The conversation AFE is unchanged.
 
-- **AEC** (`afe_aec_create("MR", 4, AFE_TYPE_SR, AFE_MODE_LOW_COST)`) uses the selected microphone
-  and the ES8311 loopback in TDM slot 1. Wake capture now opens the ADC with the conversation's
-  10 dB reference gain so the loopback is usable. AEC takes about 20% of one core, so it runs only
-  while the loopback carries playback (mean square above 1024, about −60 dBFS) and for 1 s after.
-  Otherwise the microphone passes straight through. A failed AEC frame passes the microphone
-  through too, so the timeline is never broken.
+- **AEC** (`afe_aec_create("MR", 2, AFE_TYPE_SR, AFE_MODE_LOW_COST)`, 64 ms filter length) uses the
+  selected microphone and the volume-stepped ES8311 loopback in TDM slot 1 while playback is active
+  (mean square above 1024, about −60 dBFS, plus 1 s hangover). Under
+  `DualMicPolicy::kAdaptiveStrongEcho`, quiet sub-1,580-RMS tails (`< 2.5e6` mean square at `0 dB`
+  `MIC3` headroom gain) stay on full-band 16 kHz ESP-SR AEC, whereas active Volume 60+ `24 dB`
+  headroom playback (`~6.0e6+` mean square) or `18 dB` second-stage protection engages
+  `WakeEchoFilter` (`wake_echo_filter.cc`): a delay-aligned ($D = 525$ samples, `kTaps = 64`,
+  `kHbTaps = 12`) complementary dual-band canceller combining half-rate double-talk-protected
+  dual-NLMS + coherence mask (`0–4 kHz`) with pre-NLMS raw low-pass subtraction
+  $x_{\text{hb}}[n] = x_{\text{raw}}[n - D] - x_{\text{lp,raw}}[n]$ (`2.5–8 kHz`) and 4-stage
+  microsecond profiling (`nlms_us / fft_us / mask_us / hb_us`). At `24 dB` moderate headroom
+  (`scale = 1.0`), `WakeEchoFilter` keeps weak far-field speech in pure low-band mask mode unless
+  post-cancellation high-band SNR clearly exceeds `>3.2 kHz` nonlinear speaker THD, while `18 dB`
+  heavy backoff (`scale = 2.0`) preserves `1.5–3.8 kHz` formant lift and high-band aspiration.
+  `WakeEchoFilter` holds `0 B` of internal SRAM during idle listening and camera preview
+  (`boot internal_free = 57,023 B`, `internal_largest = 28,672 B`), claiming `HotDynamic`
+  (`~2.5 KiB`), `HotTables` (`~2.8 KiB`), and `Band[65]` (`3,120 B`) in 1-cycle internal SRAM on
+  demand during active strong playback when at least `16 KiB` free and an `8 KiB` largest DMA block
+  remain afterward, then releasing them on `Reset()` / `Stop()`. Each sample emitted into
+  `wake_chunk_buffer_` carries its originating `SpeechBand` and verified pure-echo flag so MultiNet
+  candidate disambiguation across the four equal-length 4-syllable leaf commands (`"ni hao da ke"`,
+  `"ni hao da ge"`, `"ni hao da ka"`, `"ni hao da kai"`) stays time-aligned across AGC and gain
+  transitions. Hardware testing on `mn5q8_cn` showed that registering a 5-syllable extension ID 5
+  (`"ni hao da ke ai"`) activates an internal non-leaf beam-search penalty in `libmultinet.a` on
+  connected utterances (`"你好达克打开空调"`), so `"你好大可爱"` is intentionally excluded from the
+  MultiNet command table until post-wake ASR prefix rejection is needed. Diagnostic-only ducking
+  (`wake_echo <seconds> <db> duck`, plus runtime ablation overrides `wake_policy` and `wake_filter`)
+  remains strictly gated behind `CONFIG_RODAKOS_VOICE_DIAGNOSTICS && CONFIG_RODAKOS_WAKE_AEC` and is
+  never wired to production TTS or media playback.
 - **AGC** (`esp_agc_open(AGC_MODE_2)`, 9 dB compression gain, −3 dBFS target, limiter on) runs on
   every 10 ms block and costs about 1% of one core.
 - `CONFIG_RODAKOS_WAKE_AEC` and `CONFIG_RODAKOS_WAKE_AGC`
@@ -205,6 +231,107 @@ The original 0.1.5 package was `20261125-094038`, app SHA-256
 The original app matched flash before the experiment. After the trials the guarded
 incremental flash restored that package, checked the write, and checked Recovery
 handoff, Home startup, and local OTA boot confirmation.
+
+## High-volume wake AEC, phase sweep, and 24 dB ablation on BigSmart, 2026-12-22
+
+One BigSmart on `COM6` ran the wake profiling, five-volume sweep, 3-way `24 dB`
+ablation, 45.7 s continuous un-cleaned MultiNet phase sweeps, and near-miss /
+connected-speech suites on development-signed production-flavor package
+`20261222-165908` (`ota-20261222-aec-r11`, version `0.1.7`, `rodakos.bin`
+`7,735,504 B`, app SHA-256
+`8721f10730f867ff9270a0a52cdaaf8f35871d02eb45af487b8f30eaa24474bf`).
+
+### Four-stage microsecond profiling and ADC clipping at Volume 100
+
+Across 22 trials at Volume 100 (`18` positive windows across 3 speaking rates ×
+6 phase leads `200..750 ms`, plus `4` negative trials; `2,684` dual-band 32 ms
+frames, ~1.37 M samples per channel):
+
+- **Clipping (`±32,760`)**: `MIC1 = 0`, `MIC2 = 0`, `MIC3 reference = 0` (`0 dB`
+  stepped reference gain + `18 dB` second-stage microphone headroom).
+- **CPU and frame budget**: `mean_frontend_cpu_pct = 17.94%` (`5.741 ms` per
+  `32 ms` read, down **2.21×** from `39.7%` via Xtensa `rfr`/`wfr` hardware
+  bit-cast intrinsics, on-demand internal-SRAM hot blocks including `Band[65]`,
+  pre-folded `12×16` `Predict4Var` MLP evaluation, 3-tap high-pass, and
+  lookahead-gated cadence; `2.94` percentage points above the `≤ 15%` stretch
+  goal when retaining `kTaps = 64` + `kHbTaps = 12`). Mean `WakeEchoFilter`
+  stages per `32 ms` frame: `nlms_us = 1585.1`, `fft_us = 530.9`,
+  `mask_us = 2085.4`, `hb_us = 919.9` (`total_filter_ms = 5.121 ms`);
+  `dual_max_us` median **`7,459 us`** (`≤ 8 ms`), P99 `15,913 us` (`8,480 us`
+  pre-conversation), `dual_fallbacks = 0`, `failures = 0`.
+- **Fixed Volume 100 far-field physical ceiling**: fixed `wake_echo` room
+  playback scored `0/18` positive (`0/4` false wakes), whereas diagnostic
+  speech-onset ducking (`echo100_misses_duck`) scored `1/1` positive (`1/6`
+  foil false wake under ducking; `0/6` fixed). Raw 4-slot TDM capture at
+  Volume 100 (`18 dB` gain) measured `5,336` / `6,216` RMS echo on `MIC1` /
+  `MIC2` with `1,361` RMS (`18.9%` THD, magnitude-squared coherence `0.811` in
+  `1.2–2.5 kHz`) reference-uncorrelated nonlinear box-speaker distortion against
+  `193.2` RMS (`−39 dBFS`) desktop-speaker speech (`−25.8 dB` input SER,
+  `−17.0 dB` post-cancellation distortion SINR).
+
+### Continuous 45.7 s un-cleaned MultiNet phase sweep
+
+Fourteen consecutive utterances at `3,250 ms` stride (`45.7 s` continuous stream
+without per-trial `clean()`, sweeping across MultiNet's 3 s timeout boundary):
+
+| Condition | Volume 60 positive (realignments / timeouts) | Volume 60 negative | Volume 100 positive (realignments / timeouts) | Volume 100 negative |
+| --- | ---: | ---: | ---: | ---: |
+| Continuous modulated speech-band echo (`wake_echo`, `~0~`) | **14/14 (100%, 14 / 0)** | 0/14 | 9/14 (15 / 0; up to 14/14 depending on echo phase / selected mic) | 0/14 |
+| Continuous polyphonic acoustic music (`52 s` progression, live mic `~0~`) | **14/14 (100%, 14 / 0)** | 0/14 | **14/14 (100%, 14 / 0)** | 0/14 |
+
+Verified pure-echo realignment fired before utterances aged into MultiNet's 3 s
+timeout boundary (`1/1` hit in `[1800, 3000) ms` on Vol 100 music, `0` positive
+timeouts at Vol 60 and Vol 100), without adding false wakes (`0/56` across all
+four negative 45.7 s streams).
+
+### Five-volume sweep and 3-way 24 dB ablation (Volumes 60 and 80)
+
+Five-volume sweep under default `adaptive` / `dual` (`6` positive + `2` negative
+trials per mode at leads `200, 750 ms`, `--echo-db 12`):
+
+| Volume | Room positive | Room false wakes | USB (`~0~` live echo) positive | USB false wakes |
+| ---: | ---: | ---: | ---: | ---: |
+| 30 | **6/6** | 0/2 | **6/6** | 0/2 |
+| 60 | **4/6** | 0/2 | **6/6** | 0/2 |
+| 80 | 0/6 (`3/6` at 24 dB before `MIC2` 18 dB step) | 0/2 | **6/6** | 0/2 |
+| 90 | 0/6 | 0/2 | 3/6 | 0/2 |
+| 100 | 0/6 | 0/2 | 2/6 | 0/2 |
+
+Three-way `24 dB` hardware ablation (`20261222-100326`) comparing
+`fullband_espsr` (`policy=espsr`), `lowband_mask` (`policy=always, filter=low`),
+and `dualband_comp` (`policy=always, filter=dual`) motivated lowering
+`kStrongDualReferenceEnergy` to `2.5e6` and gating `24 dB` `hb_gain` against
+`>3.2 kHz` speaker THD:
+
+| Volume | `fullband_espsr` Room / USB (CPU) | `lowband_mask` Room / USB (CPU) | `dualband_comp` (pre-THD gate) Room / USB (CPU) |
+| ---: | ---: | ---: | ---: |
+| 60 | 0/6 / 3/6 (9.96%) | **6/6** / 4/6 (19.55%) | 3/6 / **5/6** (21.86%) |
+| 80 | 0/6 / 5/6 (10.04%) | **3/6** / **5/6** (18.19%) | 0/6 / 4/6 (20.62%) |
+
+All 18 ablation cells and all 10 five-volume sweep cells recorded `0` false
+wakes. Lowering `kStrongDualReferenceEnergy` (`14.4e6 -> 2.5e6`) and gating
+`24 dB` `hb_gain` lifted default Volume 60 recall from `0/6` room / `4/6` USB /
+`7/14` continuous echo to **`4/6` room / `6/6` USB / `14/14` continuous echo**.
+
+### Near-miss foils and connected command (`你好达克打开空调`)
+
+- **Original 6-foil `misses` set** (including `"你好大哥"`): `0/6` quiet room,
+  `0/6` Volume 60 fixed echo (`1/1` positive), `0/6` Volume 100 fixed echo, and
+  `1/6` Volume 100 diagnostic ducking (`1/1` positive).
+- **Three-voice 4-syllable foils** (`12` clips across Huihui/Kangkang/Yaoyao for
+  `你好大哥 / 你好打卡 / 你好打开 / 你好大咖`): **`0/12` quiet room, `0/12` quiet
+  USB, and `0/12` Volume 100 fixed echo**.
+- **Three-voice 5-syllable `"你好大可爱"`** (`3` clips): `2/3` quiet room, `3/3`
+  quiet USB (expected while post-wake ASR prefix rejection is deferred).
+- **Connected command `"你好达克打开空调"`** (`5` voices/speeds × leads `200, 750 ms`):
+  **`10/10` (`100%`) quiet USB and `10/10` (`100%`) quiet room**, with **`0 ms`**
+  wake confirmation delta at `lead = 200 ms` (`1504 ms` vs `1504 ms` normal,
+  `1344 ms` vs `1344 ms` fast) and `+160 ms` (one MultiNet chunk, `≤ 250 ms`) at
+  `lead = 750 ms`. In a live room standby test at Volume 80, playing
+  `pos_concat_normal.wav` without a comma pause woke immediately (`target=0.897`,
+  `ge=0.337`) and opened session `cfce5c08-9f0c-45a2-bb62-a6120420adea`; the
+  `137 ms` Volume 80 wake chime overlapped the `−39 dBFS` `"打开空调"` tail so
+  server Silero VAD discarded the post-chime tail as ambient noise.
 
 ## Not done yet
 

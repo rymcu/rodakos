@@ -32,7 +32,8 @@ public:
     bool HasLoadedClip() const {
         return samples_ != nullptr && sample_count_ > 0 && sample_count_ == loaded_;
     }
-    bool CanReplay() const { return HasLoadedClip() && position_ >= sample_count_; }
+    bool CanReplay() const { return HasLoadedClip() && (!active_ || position_ >= sample_count_); }
+    bool IsIdleOrAtEnd() const { return !active_ || position_ >= sample_count_; }
     size_t sample_count() const { return sample_count_; }
     const int16_t* data() const { return samples_; }
 

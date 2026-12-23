@@ -10,7 +10,14 @@ namespace rodakos {
 
 class AudioCodecInput {
 public:
-    enum class InputGainProfile { kUniform, kAecReference10Db, kAecReference0Db };
+    enum class InputGainProfile {
+        kUniform = -1,
+        kAecReference0Db = 0,
+        kAecReference3Db = 3,
+        kAecReference6Db = 6,
+        kAecReference9Db = 9,
+        kAecReference10Db = 10,
+    };
     AudioCodecInput();
     ~AudioCodecInput();
 

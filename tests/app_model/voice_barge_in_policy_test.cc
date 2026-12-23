@@ -42,7 +42,7 @@ RODAK_TEST("barge in rejects measured residual echo even when VAD labels speech"
     RODAK_CHECK(Frames(policy, time, true, kConfirmFrames, onset));
 }
 
-RODAK_TEST("delayed AFE echo uses the raw microphone peak from the same playback burst") {
+RODAK_TEST("delayed AFE echo uses the raw microphone peak and reverberation decay tail from the same playback burst") {
     rodakos::VoiceInputPowerHistory history;
     VoiceBargeInPolicy policy;
     uint32_t time = 0, onset = 0;
@@ -55,8 +55,18 @@ RODAK_TEST("delayed AFE echo uses the raw microphone peak from the same playback
     RODAK_CHECK_FALSE(policy.Observe(time + 60, 60, true, true, 1932486,
                                      history.Peak(1140000), onset));
     RODAK_CHECK_EQ(policy.stats().echo_rejected_ms, uint32_t{60});
-    RODAK_CHECK_EQ(history.Peak(1200000), uint32_t{1532522});
-    RODAK_CHECK_EQ(history.Peak(1340000), uint32_t{0});
+
+    // 200..260 ms (-3 dB) and 260..320 ms (-6 dB) reverberation decay tail keeps late Vol 100
+    // room-reverb residuals (e.g., 24 dB pcm_power=18829 after a loud burst) rejected, then expires at 320 ms.
+    RODAK_CHECK_EQ(history.Peak(1200000), uint32_t{415736931 >> 1});
+    RODAK_CHECK_EQ(history.Peak(1270000), uint32_t{415736931 >> 2});
+    RODAK_CHECK_FALSE(policy.Observe(time + 120, 60, true, true, 18829,
+                                     history.Peak(1270000, true), onset, true));
+    RODAK_CHECK_EQ(policy.stats().echo_rejected_ms, uint32_t{120});
+    RODAK_CHECK_EQ(history.Peak(1320000), uint32_t{1532522});
+    RODAK_CHECK_EQ(history.Peak(1360000), uint32_t{1532522 >> 1});
+    RODAK_CHECK_EQ(history.Peak(1420000), uint32_t{1532522 >> 2});
+    RODAK_CHECK_EQ(history.Peak(1460000), uint32_t{0});
 }
 
 RODAK_TEST("barge in ignores speech in the playback start grace window") {
@@ -543,4 +553,123 @@ RODAK_TEST("barge in ADC headroom scales the strong speech tier but keeps both e
     const auto quiet_echo = RunSpeech(20000, 20000U * 32 + 1, true);
     RODAK_CHECK_FALSE(quiet_echo.fired);
     RODAK_CHECK_EQ(quiet_echo.stats.echo_rejected_ms, uint32_t{360});
+}
+
+RODAK_TEST("input power history normalizes 30 dB and settled 24 dB reads without inflating unsettled DMA blocks") {
+    rodakos::VoiceInputPowerHistory history;
+    // Read 0 at 30 dB: raw power = 120,000 -> 30 dB peak = 120,000, 24 dB peak = 30,000.
+    history.Record(120000, 1000000, false);
+    // Read 1 during 64 ms RX DMA settle after 30->24 dB: still carries 30 dB DMA tail (110,000),
+    // settled_24db=false prevents false 4x inflation to 440,000.
+    history.Record(110000, 1020000, false);
+    // Read 2 at settled 24 dB: raw power = 40,000 -> 30 dB equivalent = 160,000.
+    history.Record(40000, 1080000, true);
+    RODAK_CHECK_EQ(history.Peak(1100000, false), uint32_t{160000});
+    RODAK_CHECK_EQ(history.Peak(1100000, true), uint32_t{40000});
+
+    // After Read 2 ages out, a settled 24 dB read of 25,000 scales back up to 100,000 when
+    // the AFE output returns to 30 dB.
+    history.Record(25000, 1250000, true);
+    RODAK_CHECK_EQ(history.Peak(1300000, true), uint32_t{25000});
+    RODAK_CHECK_EQ(history.Peak(1300000, false), uint32_t{100000});
+}
+
+RODAK_TEST("barge in exempts gain transition frames without disarming and enforces 240 ms on loud residuals") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+
+    // 1. Loud residual burst (input >= 4096^2, pcm <= input / 8): 3 passing frames (180 ms) inside
+    //    360 ms VAD run are rejected; 4 passing frames (240 ms) confirm barge-in.
+    constexpr uint32_t kLoudInput = 5000U * 5000U;
+    constexpr uint32_t kResidualPassPcm = kLoudInput / 16;  // Passes 32x gate, but <= input / 8.
+    for (int i = 0; i < 3; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(policy.Observe(time, 60, true, true, kResidualPassPcm, kLoudInput, onset));
+    }
+    for (int i = 0; i < 3; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(policy.Observe(time, 60, true, true, kLoudInput / 128, kLoudInput, onset));
+    }
+    // Now 3 old passing frames aged out as 3 new ones enter; 4 consecutive passing frames = 240 ms -> confirms.
+    for (int i = 0; i < 3; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(policy.Observe(time, 60, true, true, kResidualPassPcm, kLoudInput, onset));
+    }
+    time += 60;
+    RODAK_CHECK(policy.Observe(time, 60, true, true, kResidualPassPcm, kLoudInput, onset));
+
+    // 2. Gain transition exemption: transition frames cannot confirm barge-in on echo transients,
+    //    yet keep armed_ intact so real speech continuing after settling confirms normally.
+    policy.StartPlayback(2000);
+    time = 2000;
+    Arm(policy, time, onset);
+    for (int i = 0; i < 6; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(
+            policy.Observe(time, 60, true, true, kLoud, kLoud * 2, onset, true, true));
+    }
+    RODAK_CHECK_EQ(policy.stats().transition_exempted_ms, uint32_t{360});
+    // Settled 24 dB speech continues immediately without silence gap: confirms after 3 clear frames.
+    for (int i = 0; i < 2; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(
+            policy.Observe(time, 60, true, true, 20000, 40000, onset, true, false));
+    }
+    time += 60;
+    RODAK_CHECK(policy.Observe(time, 60, true, true, 20000, 40000, onset, true, false));
+
+    // 3. Marginal 24 dB post-transition echo residual below strong speech tier (pcm=17,062,
+    //    input=426,686, ratio=25x >= 16x) requires 240 ms (4 frames) instead of 180 ms (3 frames).
+    policy.StartPlayback(4000);
+    time = 4000;
+    Arm(policy, time, onset);
+    for (int i = 0; i < 3; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(
+            policy.Observe(time, 60, true, true, 17062, 426686, onset, true, false));
+    }
+    for (int i = 0; i < 3; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(
+            policy.Observe(time, 60, true, true, 2500, 426686, onset, true, false));
+    }
+    for (int i = 0; i < 3; ++i) {
+        time += 60;
+        RODAK_CHECK_FALSE(
+            policy.Observe(time, 60, true, true, 17062, 426686, onset, true, false));
+    }
+    time += 60;
+    RODAK_CHECK(policy.Observe(time, 60, true, true, 17062, 426686, onset, true, false));
+
+    // 4. Deep-attenuation Vol 100 THD residual barely above the 24 dB strong-speech cliff
+    //    (pcm=76,398 in [65,536..262,144), input=6,847,664, ratio=89.6x >= 48x) must not
+    //    confirm on 5-of-6 frames (300 ms), while 6-of-6 unbroken frames or real double-talk
+    //    above kVeryStrongSpeechPower (pcm=542,471, input=37,199,656, 4 frames) still confirm.
+    policy.StartPlayback(6000);
+    time = 6000;
+    Arm(policy, time, onset);
+    RODAK_CHECK_FALSE(
+        policy.Observe(time += 60, 60, true, true, 12000, 6847664, onset, true, false));
+    for (int i = 0; i < 5; ++i) {
+        RODAK_CHECK_FALSE(
+            policy.Observe(time += 60, 60, true, true, 76398, 6847664, onset, true, false));
+    }
+    RODAK_CHECK(
+        policy.Observe(time += 60, 60, true, true, 76398, 6847664, onset, true, false));
+
+    policy.StartPlayback(8000);
+    time = 8000;
+    Arm(policy, time, onset);
+    for (int i = 0; i < 2; ++i) {
+        RODAK_CHECK_FALSE(
+            policy.Observe(time += 60, 60, true, true, 12000, 37199656, onset, true, false));
+    }
+    for (int i = 0; i < 3; ++i) {
+        RODAK_CHECK_FALSE(
+            policy.Observe(time += 60, 60, true, true, 542471, 37199656, onset, true, false));
+    }
+    RODAK_CHECK(
+        policy.Observe(time += 60, 60, true, true, 542471, 37199656, onset, true, false));
 }

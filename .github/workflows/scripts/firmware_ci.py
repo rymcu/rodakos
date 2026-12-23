@@ -346,6 +346,7 @@ _VOICE = "rodakos_modules/rodakos_voice/phone_os/"
 _CAM = "rodakos_modules/rodakos_camera/phone_os/"
 # Extra Stage A feature and cross-module Stage B leaf prerequisites for feature-derived app leaves.
 STAGE_B_LEAF_PREREQUISITES = {
+    "CONFIG_RODAKOS_WAKE_AEC": (("voice",), ("CONFIG_RODAKOS_VOICE_LOCAL_WAKE",)),
     "CONFIG_RODAKOS_APP_ASSISTANT": (("ui", "apps", "audio", "voice"), ()),
     "CONFIG_RODAKOS_APP_CAMERA": (("ui", "apps", "storage", "jpeg_alloc", "camera"), ()),
     "CONFIG_RODAKOS_APP_FILES": (("ui", "apps", "storage", "jpeg_alloc"), ()),
@@ -394,6 +395,8 @@ STAGE_B_LEAF_UNITS = {
                                        (r"\brodakos::SetupQrScanService::",)),
     "CONFIG_RODAKOS_CAMERA_CALIBRATION": ((_CAM + "camera_calibration.cc", _CAM + "camera_calibration_service.cc"),
                                           (r"\brodakos::CameraCalibrationService::",)),
+    "CONFIG_RODAKOS_WAKE_AEC": ((_VOICE + "wake_echo_filter.cc",),
+                                (r"\brodakos::WakeEchoFilter::", r"\brodakos::wake_echo_mask::")),
     "CONFIG_RODAKOS_VOICE_LOCAL_WAKE": ((_VOICE + "voice_wake_frontend.cc", _VOICE + "voice_wake_service.cc",
                                          _VOICE + "voice_wake_settings.cc"),
                                         (r"\brodakos::VoiceWakeService::", r"\brodakos::VoiceWakeFrontend::",
@@ -405,7 +408,9 @@ STAGE_B_LEAF_UNITS = {
                                           _VOICE + "voice_wake_echo_diagnostic.cc",
                                           _VOICE + "voice_wake_evaluator.cc"),
                                          (r"\brodakos::VoiceWakeEvaluator::",
-                                          r"\brodakos::VoiceAecDiagnosticConsole::")),
+                                          r"\brodakos::VoiceAecDiagnosticConsole::",
+                                          r"\brodakos::HandleVoiceSerialDiagnosticCommand\b",
+                                          r"\brodakos::(?:Start|Stop|Is)WakeEchoDiagnostic\b")),
     # A trimmed app leaf leaves no member, vtable, typeinfo, thunk or registration of its class.
     "CONFIG_RODAKOS_APP_ASSISTANT": ((_APPS + "assistant/assistant_app.cc",),
                                      (r"^AssistantApp::", r"^RegisterAssistantApp\(",
@@ -450,6 +455,10 @@ STAGE_B_LEAF_UNITS = {
 # Cross-component units gated jointly by Stage A features and Stage B leaves:
 # (label, required_features, required_leaves, units, forbidden_patterns).
 CROSS_COMPONENT_STAGE_B_UNITS = (
+    ("local wake AEC diagnostics", ("voice",),
+     ("CONFIG_RODAKOS_VOICE_LOCAL_WAKE", "CONFIG_RODAKOS_WAKE_AEC", "CONFIG_RODAKOS_VOICE_DIAGNOSTICS"),
+     (_VOICE + "wake_echo_onset.cc",),
+     (r"\brodakos::WakeEchoOnset::", r"\brodakos::WakeEchoDuckController::", r"\brodakos::wake_echo_transfer::")),
     ("ui+apps+CONFIG_RODAKOS_APP_CALENDAR", ("ui", "apps"), ("CONFIG_RODAKOS_APP_CALENDAR",),
      ("rodakos_modules/rodakos_ui/phone_os/lunar_calendar.cc",),
      (r"\brodakos::SolarToLunar\(", r"\brodakos::FormatLunarDate\(")),

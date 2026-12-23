@@ -7,6 +7,9 @@
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
 #include "phone_os/voice_diagnostic_audio_buffer.h"
 #include "phone_os/voice_wake_evaluator.h"
+#if RODAKOS_VOICE_HAS_WAKE_AEC
+#include "phone_os/wake_echo_onset.h"
+#endif
 #endif
 #include "phone_os/voice_wake_service.h"
 #include "phone_os/task-retirement.h"
@@ -18,9 +21,11 @@
 #include "phone_os/voice_input_power_history.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -39,7 +44,8 @@ class AudioCodecInput;
 
 class VoiceAudioFrontend final : public VoiceWakeRuntime, public VoiceRecorderService {
 public:
-    explicit VoiceAudioFrontend(AudioCodecInput& input);
+    using VolumeReader = int (*)();
+    explicit VoiceAudioFrontend(AudioCodecInput& input, VolumeReader read_volume = nullptr);
     ~VoiceAudioFrontend() override;
 
     bool Init() override;
@@ -56,6 +62,7 @@ public:
     void Stop() override;
     bool IsRunning() const override;
     bool PopFrame(VoicePcmFrame& frame) override;
+    void SetPlaybackActive(bool active) override;
 
     // Production voice.announce tickets share the internal-stack wake_notify worker
     // because starting a session reads NVS and opens sockets with lwIP pre-init.
@@ -69,6 +76,12 @@ public:
     // microphone, logging every match with its probability. No session opens; threshold
     // and command are restored when the audio is exhausted or listening stops.
     bool StartWakeEvaluation(const std::string& arguments);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS && RODAKOS_VOICE_HAS_WAKE_AEC
+    bool MonitorWakeEchoOnset(bool enable);
+    bool TakeWakeEchoOnset();
+    bool SetWakeDualMicPolicy(VoiceWakeFrontend::DualMicPolicy policy);
+    bool SetWakeFilterMode(WakeEchoFilter::Mode mode);
+#endif
     bool ReplayDiagnosticAudio();
     void ClearDiagnosticAudio();
     bool ArmAecDiagnosticCapture(uint32_t duration_ms = 6000);
@@ -115,27 +128,38 @@ private:
     void ProcessWakeSamples(std::vector<int16_t>& samples, uint32_t generation);
     // `injected` means FeedWakeSamples already replaced the microphone with the clip.
     void ProcessWakeSamples(std::vector<int16_t>& samples, uint32_t generation, uint32_t epoch,
-                            bool injected);
+                            bool injected, uint8_t chunk_band = 0, bool pure_echo_chunk = false);
     void StartWakeFrontendLocked();
     void StopListeningStateLocked();
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE
+    struct WakeChunkBandSpan {
+        VoiceWakeFrontend::SpeechBand band = VoiceWakeFrontend::SpeechBand::kNormal;
+        size_t samples = 0;
+    };
+    void ClearWakeChunksLocked();
+    VoiceWakeFrontend::SpeechBand ObserveWakeChunkBandLocked(
+        VoiceWakeFrontend::SpeechBand chunk_band, size_t count);
     void CleanWakeWindowLocked();
-    void TrackWakeWindowLocked(const std::vector<int16_t>& samples, esp_mn_state_t state);
+    void TrackWakeWindowLocked(const std::vector<int16_t>& samples, esp_mn_state_t state,
+                               bool pure_echo_chunk = false);
     bool ApplyWakeCommandLocked(const std::string& command);
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
-    void RecordWakeEvaluationLocked(esp_mn_state_t state);
+    void RecordWakeEvaluationLocked(esp_mn_state_t state, VoiceWakeFrontend::SpeechBand band);
 #endif
 #endif
     void FinishWakeEvaluationLocked(const char* reason);
     void ProcessConversationSamples(const int16_t* samples, size_t count, uint32_t generation,
                                     bool vad_valid, bool vad_speech);
     void SelectMainMicrophone(const std::vector<int16_t>& input, std::vector<int16_t>& output);
-    void RecordConversationInputPowerLocked(const std::vector<int16_t>& samples, int64_t read_end_us);
+    void RecordConversationInputPowerLocked(const std::vector<int16_t>& samples, int64_t read_end_us,
+                                            bool settled_24db = false);
     void ResetAdcHeadroomLocked();
     size_t ResolveReadSamples(Mode mode) const;
     void SetErrorLocked(const char* error);
 
     AudioCodecInput& input_;
+    const VolumeReader read_volume_;
+    int reference_headroom_level_ = VoiceMicSelector::kReferenceHeadroomLevel;
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     VoiceAecDiagnosticCapture aec_diagnostic_capture_;
 #endif
@@ -156,6 +180,10 @@ private:
     VoiceDiagnosticAudioBuffer diagnostic_audio_;
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE
     VoiceWakeEvaluator wake_evaluator_;
+#if RODAKOS_VOICE_HAS_WAKE_AEC
+    std::unique_ptr<WakeEchoOnset> wake_echo_onset_;
+    std::atomic<bool> wake_echo_onset_pending_{false};
+#endif
 #endif
 #endif
     std::string pending_wake_word_;
@@ -180,10 +208,19 @@ private:
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE
     VoiceWakeFrontend wake_frontend_;
     std::vector<int16_t> wake_frontend_output_;
+    std::vector<VoiceWakeFrontend::SpeechBand> wake_frontend_output_bands_;
+    std::vector<uint8_t> wake_frontend_output_pure_echo_;
     std::vector<int16_t> wake_chunk_buffer_;
+    std::vector<VoiceWakeFrontend::SpeechBand> wake_chunk_bands_;
+    std::vector<uint8_t> wake_chunk_pure_echo_;
+    std::deque<WakeChunkBandSpan> wake_recent_band_spans_;
     size_t wake_window_samples_ = 0;
     size_t wake_silent_samples_ = 0;
+    size_t wake_pure_echo_samples_ = 0;
+    size_t wake_steady_ambient_samples_ = 0;
+    size_t wake_speech_cooldown_samples_ = 0;
     int64_t wake_noise_energy_q8_ = 0;
+    int64_t wake_ambient_energy_q8_ = 0;
     uint32_t wake_realignments_ = 0;
 #endif
     uint32_t wake_generation_ = 0;
@@ -199,6 +236,12 @@ private:
     int64_t adc_headroom_non_playback_since_us_ = 0;
     bool adc_headroom_last_read_valid_ = false;
     int64_t adc_headroom_last_read_us_ = 0;
+    bool adc_headroom_has_read_ = false;
+    size_t adc_gain_settle_samples_ = 0;
+    size_t adc_aec_reconverge_samples_ = 0;
+    bool adc_gain_transition_valid_ = false;
+    int64_t adc_gain_transition_last_read_us_ = 0;
+    std::atomic<bool> conversation_playback_active_{false};
     const esp_afe_sr_iface_t* afe_iface_ = nullptr;
     esp_afe_sr_data_t* afe_data_ = nullptr;
     TaskHandle_t afe_fetch_task_ = nullptr;

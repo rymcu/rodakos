@@ -20,6 +20,14 @@ esp_codec_dev_handle_t CodecFromHandle(void* adc_handle) {
     return handle != nullptr ? handle->codec_dev : nullptr;
 }
 
+bool UsesFourSlotTdmAdc() {
+    void* raw_cfg = nullptr;
+    if (esp_board_manager_get_device_config(kAudioAdcDeviceName, &raw_cfg) == ESP_OK && raw_cfg != nullptr) {
+        const auto* adc_cfg = static_cast<const dev_audio_codec_config_t*>(raw_cfg);
+        return adc_cfg->adc_max_channel == 4;
+    }
+    return false;
+}
 int OpenCodecSuppressingBenignI2sDisable(esp_codec_dev_handle_t codec,
                                          esp_codec_dev_sample_info_t* sample_info) {
     const esp_log_level_t previous_level = esp_log_level_get(kI2sCommonTag);
@@ -145,10 +153,11 @@ bool AudioCodecInput::OpenForOwner(const char* owner,
     }
 
     if (codec_open_ && MatchesOpenFormat(sample_rate, channels, bits_per_sample, channel_mask)) {
+        const bool same_owner = owner_ == owner;
         owner_ = owner;
         owner_priority_ = priority;
         const bool gain_set = SetGainLocked(gain, gain_profile);
-        if (!gain_set) CloseLocked();
+        if (!gain_set && !same_owner) CloseLocked();
         xSemaphoreGive(mutex_);
         return gain_set;
     }
@@ -270,8 +279,16 @@ bool AudioCodecInput::SetGainLocked(int gain, InputGainProfile gain_profile) {
         return true;
     }
 
+    const bool use_tdm_channel_gains =
+        gain_profile != InputGainProfile::kUniform && UsesFourSlotTdmAdc();
+    const bool microphones_unchanged = gain_configured_ && gain_ == gain &&
+                                       gain_profile_ != InputGainProfile::kUniform &&
+                                       use_tdm_channel_gains;
+    const bool reference_unchanged = gain_configured_ && gain_profile_ == gain_profile &&
+                                     gain_profile_ != InputGainProfile::kUniform &&
+                                     use_tdm_channel_gains;
     gain_configured_ = false;
-    if (gain_profile != InputGainProfile::kUniform) {
+    if (use_tdm_channel_gains) {
         // ES7210 gain masks address physical ADC channels: MIC3 is channel 2,
         // although its PCM is TDM slot 1. Configure microphones and loopback
         // independently so MIC3 never transients through microphone gain.
@@ -279,18 +296,22 @@ bool AudioCodecInput::SetGainLocked(int gain, InputGainProfile gain_profile) {
             ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0) |
             ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1) |
             ESP_CODEC_DEV_MAKE_CHANNEL_MASK(3);
-        const int mic_ret = esp_codec_dev_set_in_channel_gain(
-            codec, kMicrophoneAdcMask, static_cast<float>(gain));
-        if (mic_ret != ESP_CODEC_DEV_OK) {
-            ESP_LOGW(TAG, "Failed to set microphone channel gain to %d: %d", gain, mic_ret);
-            return false;
+        if (!microphones_unchanged) {
+            const int mic_ret = esp_codec_dev_set_in_channel_gain(
+                codec, kMicrophoneAdcMask, static_cast<float>(gain));
+            if (mic_ret != ESP_CODEC_DEV_OK) {
+                ESP_LOGW(TAG, "Failed to set microphone channel gain to %d: %d", gain, mic_ret);
+                return false;
+            }
         }
-        const int reference_gain = gain_profile == InputGainProfile::kAecReference0Db ? 0 : 10;
-        const int reference_ret = esp_codec_dev_set_in_channel_gain(
-            codec, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2), static_cast<float>(reference_gain));
-        if (reference_ret != ESP_CODEC_DEV_OK) {
-            ESP_LOGW(TAG, "Failed to request AEC reference gain: %d", reference_ret);
-            return false;
+        const int reference_gain = static_cast<int>(gain_profile);
+        if (!reference_unchanged) {
+            const int reference_ret = esp_codec_dev_set_in_channel_gain(
+                codec, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2), static_cast<float>(reference_gain));
+            if (reference_ret != ESP_CODEC_DEV_OK) {
+                ESP_LOGW(TAG, "Failed to request AEC reference gain: %d", reference_ret);
+                return false;
+            }
         }
         ESP_LOGI(TAG, "Input gain configured: microphones=%d dB, MIC3 reference=%d dB (ADC channel 2)",
                  gain, reference_gain);

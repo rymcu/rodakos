@@ -47,8 +47,6 @@ extern "C" void app_main(void) {
 #include "phone_os/webrtc_display_service.h"
 #include "phone_os/busy_gate_policy.h"
 #include "phone_os/voice_audio_frontend.h"
-#include "phone_os/voice_wake_echo_diagnostic.h"
-#include "phone_os/voice_serial_diagnostics.h"
 #include "phone_os/voice_announce_admission.h"
 #include "phone_os/voice_assistant_service.h"
 #include "phone_os/voice_assistant_transport.h"
@@ -123,6 +121,11 @@ extern "C" void app_main(void) {
 #else
 #define RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE 0
 #endif
+#if defined(CONFIG_RODAKOS_VOICE_DIAGNOSTICS) && CONFIG_RODAKOS_VOICE_DIAGNOSTICS
+#define RODAKOS_BIGSMART_HAS_VOICE_DIAGNOSTICS 1
+#else
+#define RODAKOS_BIGSMART_HAS_VOICE_DIAGNOSTICS 0
+#endif
 #else
 #if !defined(CONFIG_RODAKOS_APP_MESSAGES) || CONFIG_RODAKOS_APP_MESSAGES
 #define RODAKOS_BIGSMART_HAS_MESSAGES 1
@@ -164,6 +167,16 @@ extern "C" void app_main(void) {
 #else
 #define RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE 0
 #endif
+#if !defined(CONFIG_RODAKOS_VOICE_DIAGNOSTICS) || CONFIG_RODAKOS_VOICE_DIAGNOSTICS
+#define RODAKOS_BIGSMART_HAS_VOICE_DIAGNOSTICS 1
+#else
+#define RODAKOS_BIGSMART_HAS_VOICE_DIAGNOSTICS 0
+#endif
+#endif
+
+#if RODAKOS_BIGSMART_HAS_VOICE_DIAGNOSTICS
+#include "phone_os/voice_serial_diagnostics.h"
+#include "phone_os/voice_wake_echo_diagnostic.h"
 #endif
 
 #include <driver/gpio.h>
@@ -577,7 +590,8 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     unified_mqtt_service.SetAppearanceService(&appearance_service);
     RODAK_EXT_BSS static rodakos::RodakRealtimeVoiceTransport voice_assistant_transport(
         device_cloud_config_service);
-    RODAK_EXT_BSS static rodakos::VoiceAudioFrontend voice_audio_frontend(audio_input);
+    RODAK_EXT_BSS static rodakos::VoiceAudioFrontend voice_audio_frontend(
+        audio_input, +[]() { return audio_output_service.volume(); });
     RODAK_EXT_BSS static rodakos::VoiceAssistantService voice_assistant_service(
         audio_focus_service,
         voice_assistant_transport,
@@ -663,7 +677,9 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
 #if RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING
     static rodakos::SerialProvisioningService serial_provisioning_service(
         wifi, device_cloud_config_service,
-        []() { unified_mqtt_service.RequestCredentialRefresh(); },
+        []() { unified_mqtt_service.RequestCredentialRefresh(); }
+#if RODAKOS_BIGSMART_HAS_VOICE_DIAGNOSTICS
+        ,
         [](const std::string& command) {
 #if RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE
             return rodakos::HandleVoiceSerialDiagnosticCommand(
@@ -676,7 +692,9 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
                  static_cast<rodakos::VoiceWakeService*>(nullptr)},
                 command);
 #endif
-        });
+        }
+#endif
+        );
 #endif
 #if RODAKOS_BIGSMART_HAS_WOL
     static rodakos::WakeOnLanService wake_on_lan_service(wifi);
@@ -735,8 +753,10 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     // While Camera streams, the largest internal block is about 1.6 KB, too small for the
     // voice WebSocket task. Voice takes priority, so a new session stops the remote stream.
     voice_assistant_service.SetBeforeTransportCallback([]() {
+#if RODAKOS_BIGSMART_HAS_VOICE_DIAGNOSTICS
         // Diagnostic echo holds the speaker without focus; a real session takes it back.
         rodakos::StopWakeEchoDiagnostic(audio_output_service);
+#endif
         if (!web_rtc_camera_service.IsRunning()) return;
         ESP_LOGW(TAG, "Stopping remote Camera stream for voice: internal_free=%u internal_largest=%u",
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),

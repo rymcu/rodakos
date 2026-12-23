@@ -20,15 +20,22 @@ the four-channel stream from `AudioCodecInput`
 (`rodakos_modules/rodakos_audio/rodakos_adapters/audio_codec_input.cc`), selects the active
 microphone and retains the loopback reference as `M/R`, then passes it to ESP-SR AFE with
 `AEC_MODE_VOIP_HIGH_PERF` and WebRTC VAD (`VAD_MODE_0`). Recorder uses its own input ownership and the default uniform
-gain profile. Conversation capture uses `InputGainProfile::kAecReference10Db`,
-keeping microphones at 30 dB while requesting 10 dB (9 dB after ES7210
-quantization) for the reference channel at normal levels. During conversation, four
-loopback samples at or beyond ±24,576 in one 20 ms read select 24 dB microphone gain
-and 0 dB reference gain for the next read. The driver changes the two gain masks
-on the open ADC. The lower gains stay in effect through playback and return to
-normal after one second of inactive loopback. Wake monitoring keeps the normal
-profile when its own echo canceller is enabled. It is a separate synchronous ESP-SR AEC
-in front of MultiNet, described in [wake word evaluation](voice-wake-evaluation.md#wake-frontend-aec-and-agc).
+gain profile. Conversation and wake capture step `MIC3` reference gain by system
+output volume (`0–68`: 9 dB / `±24,576` trip; `69–81`: 6 dB / `±17,398`;
+`82–93`: 3 dB / `±12,317`; `94–100`: 0 dB / `±8,720`, applied only when
+`AudioCodecInput::is_tdm_4slot_ == true` so ESP32-P4 2-slot ES8311 capture is
+untouched). Either four `MIC3` samples beyond the active volume-band threshold OR two
+main-microphone peaks at/beyond `±30,000` with sustained reference energy (`≥ 1024²`)
+enter first-stage `24 dB` microphone headroom (`0 dB` reference) for conversation;
+conversation playback keeps `24 dB` latched across 1–2 s inter-clause TTS pauses so
+the linear AEC echo path does not toggle `24 -> 30 -> 24 dB` mid-reply, while
+wake monitoring adds a second `18 dB` stage under persistent main-mic overload.
+`VoiceInputPowerHistory` normalizes settled 24 dB reads to the 30 dB power scale on
+ingest and scales once to the target frame's gain, while `VoicePcmAssembler` marks
+`gain_transition` across the 64 ms RX DMA settling window plus 200 ms AFE delay (or
+mixed-gain sub-chunks) so transitional frames continue normal Opus/VAD uplink without
+confirming local barge-in. Wake monitoring runs its synchronous canceller in front of
+MultiNet, described in [wake word evaluation](voice-wake-evaluation.md#wake-frontend-aec-and-agc).
 
 Fetched PCM, including silence, is the continuous Opus uplink source. Frames
 carry sample-weighted VAD metadata and a sample-clock timestamp. The service
@@ -51,12 +58,15 @@ the last 360 ms of that speech, frames totalling at least 180 ms must pass both
 energy gates:
 
 - DC-removed AFE output RMS of at least 256 (about -42.1 dBFS).
-- AFE output power at least 1/32 (−15 dB) of the loudest microphone input power
-  over the last 200 ms, measured before AEC. For strong output (RMS at least 512),
-  the existing ratio is 1/96. The fetch timestamp expires old raw reads even when
-  capture pauses. A frame below the applicable ratio is treated
-  as echo residual. A frame without input power (`input_power = 0`) skips this
-  gate.
+- AFE output power at least 1/32 (−15 dB) of the loudest gain-consistent microphone
+  input power over the last 200 ms (plus a −3 dB / −6 dB room-reverberation decay tail
+  across 200–320 ms), measured before AEC. For strong output (RMS at least 512), the
+  ratio is 1/96. When all qualifying frames in the 360 ms speech window carry loud or
+  marginal echo-residual characteristics, `VoiceBargeInPolicy` extends required passing
+  evidence from 180 ms to 240 ms (and to the full 360 ms when every passing frame sits
+  below `kVeryStrongSpeechPower = 1024²` with ≥ 48× input-to-output attenuation), while
+  keeping 180 ms as soon as any clear frame appears. Frames flagged `gain_transition`
+  exempt local barge-in confirmation without interrupting PCM uplink.
 
 Short noise, invalid VAD, missing frames, and stale queued PCM do not trigger an
 interruption. A VAD silence frame ends the run and clears the energy evidence.
@@ -262,6 +272,83 @@ Physical double-talk with a human and other rooms remains open.
 The board finished on the development-signed production-flavor package with reported and
 desired volume restored to 30. Recovery handoff, local OTA confirmation and Home startup
 passed after flashing.
+
+## High-volume AEC and ducking acceptance on BigSmart, 2026-12-22
+
+One BigSmart on `COM6` (device `4de63b8e-3ceb-4fac-bca4-df5c84c33fd7`) ran the
+high-volume conversation stability, multi-clause barge-in, and concurrent
+ES8311/GT911 I2C stress suites on development-signed production-flavor package
+`20261222-165908` (`ota-20261222-aec-r11`, version `0.1.7`, `rodakos.bin`
+`7,735,504 B`, app SHA-256
+`8721f10730f867ff9270a0a52cdaaf8f35871d02eb45af487b8f30eaa24474bf`, immutable
+Recovery SHA-256
+`5c82add6004da4f629f029dc2699fbaae9050952726f262d3ba008145e657919`).
+
+### Live-microphone conversation stability
+
+Each trial triggered a multi-clause Rodak TTS reply (`barge_count.wav`), called
+`audio_live` at the first `Playback started` marker so physical `MIC1`/`MIC2`
+picked up the full acoustic box echo in an open room, and recorded completion,
+`24 dB` headroom latching, and codec write health:
+
+| Volume | Completed without device AFE self-interruption | Device AFE self-interruptions | Rodak server `"嗯嗯"` (`output.stop`) aborts | Entered 24 dB headroom | Codec write failures |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 90 | 9/10 (90.0% device-side; 7/10 end-to-end; 30/30 device-side on `r7`) | 1 | 2/10 (`0` logged on device; see `rymcu/rodak#408`) | 10/10 | 0 |
+| 100 | 28/30 (93.3% device-side; 16/30 end-to-end; 29/30 device-side on `r10`) | 2 (at 27.32 s and 7.22 s) | 12/30 (`0` logged on device; see `rymcu/rodak#408`) | 30/30 | 0 |
+
+Latching `24 dB` across inter-clause TTS pauses eliminated mid-reply
+`24 -> 30 -> 24 dB` device-side self-interruptions. Cross-checking Rodak's
+`server-device.ndjson` showed that while the device logged `0` server aborts
+(because `VoiceAssistantService` currently treats `output.stop` like a normal
+playback end), Rodak's uncalibrated `sensevoice-preview-streaming` preview ASR
+still hallucinated `"嗯嗯"` on `-41.4` to `-32.3 dBFS` residual echo peaks and
+issued unendorsed `output.stop` aborts on `2/10` Vol 90 and `12/30` Vol 100
+trials ([rymcu/rodak#408](https://github.com/rymcu/rodak/issues/408)). Extending
+`VoiceInputPowerHistory` with a `200–320 ms` room-reverberation decay tail
+eliminated late `>200 ms` post-burst reverb aborts (`pcm_power=18829` after
+`input_power=366684`), while the two remaining open-room Vol 100 interruptions
+occurred on a 27.3 s continuous reply (`pcm_power=76715`, `input_power=2411273`,
+`31.4×` ratio just inside the `32×` boundary) and an open-room transient
+(`pcm_power=350441`, `input_power=5778536`, `16.5×` ratio above the live
+acoustic barge-in speech level). Two-and-a-half-second 4-channel diagnostic
+captures measured `0` `MIC3` reference clips at `±32,760` (`0` dB stepped
+reference gain at Vol 94–100) and `22.4–25.1 dB` main-to-AFE RMS reduction.
+
+### Barge-in during high-volume playback
+
+Using conversation-EOF diagnostic clip replacement after waking on `story.wav`
+so every `barge_two_clause_700ms.wav` replay overlaps active TTS playback:
+
+| Volume | Single-clause USB (`barge_single`) | Two-clause 500 ms pause (`barge_two_clause_500ms`) | Two-clause 700 ms pause (`barge_two_clause_700ms`, active overlap) | Live acoustic room speaker (`acoustic_room_single`) |
+| ---: | ---: | ---: | ---: | ---: |
+| 90 | 2/2 (`next_reply=2/2`) | 2/2 (`next_reply=2/2`) | 2/2 (`vad_ends=2`, `next_reply=2/2`) | 2/2 (`next_reply=2/2`) |
+| 100 | 2/2 (`next_reply=2/2`) | 2/2 (`next_reply=2/2`) | 2/2 (`next_reply=1/2`; rep 1 hit `rymcu/rodak#408` `voice-turn-no-reply`) | 2/2 (`next_reply=2/2`) |
+
+All 16/16 (`100%`) high-volume barge-in trials interrupted active TTS within a
+single WebSocket session, emitted `playback.abort` (`reason: "vad_detected"`),
+and re-armed local wake monitoring (`Always-on wake monitoring armed`).
+
+### Concurrent diagnostic ducking and GT911 I2C stress
+
+At Volume 100, `wake_echo 540 12 duck` ran one continuous `282,240 ms` playback
+stream across **105/105** completed `Wake duck attack` / `Wake duck release`
+cycles (`945` serialized ES8311 ceiling writes through `SetOutputVolumeCeiling`)
+concurrently with cached GT911 touch polling (`19` `Touch poll alive` intervals,
+`errors=0`):
+
+- `output_lost_due_to_volume_write = 0`
+- `i2c_error_count = 0`, `control_failures = 0`, `unapplied_attacks = 0`, `restore_failures = 0`
+- Post-suite 3-cycle `tools/run_serial_camera_smoke.py` check after continuous
+  voice/wake testing passed `3/3` camera open/preview/close recoveries
+  (`internal_heap_median_drop = 0`, `internal_free_min = 45,247 B`,
+  `internal_largest_min = 12,800 B`, `supervisor_stack_min_free = 5,992 B`,
+  `error = 0`), and the device was restored to baseline Volume 80
+  (`shadow=(80, 80, 567, 1)`).
+
+**Evidence boundary**: These `2026-12-22` tests ran on a single BigSmart (`COM6`)
+against live Rodak TTS and a calibrated desktop loudspeaker in one room.
+Multi-board validation and live human talkers across multiple rooms/SNR tiers
+remain open.
 
 ## Acceptance boundary
 

@@ -2,6 +2,7 @@
 
 #include "phone_os/audio_output_service.h"
 #include "phone_os/audio_service.h"
+#include "phone_os/wake_echo_onset.h"
 #include "rodakos_adapters/audio_codec_output.h"
 
 #include <algorithm>
@@ -436,4 +437,146 @@ RODAK_TEST("Playback rejects formats the fixed codec frame cannot carry") {
     RODAK_CHECK(output.IsOpen());
     output.CloseForOwner("test");
     RODAK_CHECK_FALSE(output.IsOpen());
+}
+
+RODAK_TEST("Owner volume ceiling skips redundant I2C writes, defers higher user volume, and resets on handoff") {
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    RODAK_CHECK_FALSE(output.LimitVolumeForOwner("diag", 12));
+    RODAK_CHECK(output.SetVolume(60));
+    RODAK_CHECK(output.OpenForOwner("diag", 16000, 1, 16));
+    RODAK_CHECK_FALSE(output.LimitVolumeForOwner(nullptr, 12));
+    RODAK_CHECK_FALSE(output.LimitVolumeForOwner("other", 12));
+    RODAK_CHECK_FALSE(output.LimitVolumeForOwner("diag", -1));
+    RODAK_CHECK_FALSE(output.LimitVolumeForOwner("diag", 101));
+    RODAK_CHECK_EQ(codec_volume, Codec(60));
+
+    // Ceilings >= user volume (60) do not change effective hardware volume -> 0 I2C writes.
+    const int writes_after_open = volume_writes;
+    RODAK_CHECK(output.LimitVolumeForOwner("diag", 88));
+    RODAK_CHECK(output.LimitVolumeForOwner("diag", 63));
+    RODAK_CHECK_EQ(volume_writes, writes_after_open);
+
+    // Ducking to 12 writes once without changing user volume or revision.
+    RODAK_CHECK(output.LimitVolumeForOwner("diag", 12));
+    RODAK_CHECK_EQ(volume_writes, writes_after_open + 1);
+    RODAK_CHECK_EQ(codec_volume, Codec(12));
+    RODAK_CHECK_EQ(output.volume(), 60);
+
+    // Concurrent user volume increase above active ceiling (60 -> 85) is accepted as deferred
+    // without touching I2C, keeping speaker ducked at 12 until release.
+    const auto deferred_up = output.ApplyVolume(rodakos::AudioVolumeOperation::kSet, 85);
+    RODAK_CHECK(deferred_up.accepted);
+    RODAK_CHECK_EQ(deferred_up.volume, 85);
+    RODAK_CHECK(deferred_up.application == rodakos::AudioVolumeApplication::kDeferred);
+    RODAK_CHECK_EQ(volume_writes, writes_after_open + 1);
+    RODAK_CHECK_EQ(codec_volume, Codec(12));
+
+    // Lowering user volume below active ceiling (85 -> 8) applies to codec immediately.
+    const auto applied_down = output.ApplyVolume(rodakos::AudioVolumeOperation::kSet, 8);
+    RODAK_CHECK(applied_down.accepted);
+    RODAK_CHECK_EQ(applied_down.volume, 8);
+    RODAK_CHECK(applied_down.application == rodakos::AudioVolumeApplication::kCodecApplied);
+    RODAK_CHECK_EQ(codec_volume, Codec(8));
+
+    // Releasing ceiling to 100 while user volume is 8 needs 0 I2C writes.
+    const int writes_at_8 = volume_writes;
+    RODAK_CHECK(output.LimitVolumeForOwner("diag", 100));
+    RODAK_CHECK_EQ(volume_writes, writes_at_8);
+
+    // Re-ducking to 2 while user volume is raised to 70, then closing WITHOUT restoring 100,
+    // must atomically clear the ceiling so the next owner opens at 70 and old owner is fenced.
+    RODAK_CHECK(output.LimitVolumeForOwner("diag", 2));
+    RODAK_CHECK_EQ(codec_volume, Codec(2));
+    RODAK_CHECK(output.ApplyVolume(rodakos::AudioVolumeOperation::kSet, 70).accepted);
+    RODAK_CHECK_EQ(codec_volume, Codec(2));
+    output.CloseForOwner("diag");
+    RODAK_CHECK(output.OpenForOwner("assistant", 16000, 1, 16));
+    RODAK_CHECK_EQ(codec_volume, Codec(70));
+    RODAK_CHECK_FALSE(output.LimitVolumeForOwner("diag", 1));
+    RODAK_CHECK_EQ(codec_volume, Codec(70));
+}
+
+RODAK_TEST("WakeEchoDuckController decouples attack, mid-release, and final-release I2C failures from PCM") {
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    RODAK_CHECK(output.SetVolume(100));
+    RODAK_CHECK(output.OpenForOwner("wake-echo-diagnostic", 16000, 1, 16));
+    rodakos::WakeEchoDuckController controller;
+    const int16_t pcm_block[320] = {1234, -1234};
+    size_t blocks_written = 0;
+
+    auto run_block = [&](bool onset) {
+        const auto step = controller.Step(onset, [&](int ceiling) {
+            return output.LimitVolumeForOwner("wake-echo-diagnostic", ceiling);
+        });
+        RODAK_CHECK(output.WriteForOwner("wake-echo-diagnostic", pcm_block, sizeof(pcm_block)));
+        ++blocks_written;
+        return step;
+    };
+
+    // 1. Attack failure on onset block 0 marks attack_unapplied without dropping PCM, then
+    //    succeeds on block 1 retry.
+    fail_volume_write = true;
+    const auto attack0 = run_block(true);
+    RODAK_CHECK(attack0.triggered);
+    RODAK_CHECK(attack0.control_failed);
+    RODAK_CHECK(attack0.attack_unapplied);
+    RODAK_CHECK_EQ(controller.unapplied_attack_windows(), 1U);
+    RODAK_CHECK_EQ(codec_volume, Codec(100));
+
+    fail_volume_write = false;
+    const auto attack1 = run_block(false);
+    RODAK_CHECK(attack1.ceiling_applied);
+    RODAK_CHECK_EQ(attack1.applied_ceiling, 1);
+    RODAK_CHECK_EQ(codec_volume, Codec(1));
+
+    // Advance remaining 67 hold blocks (total 69 hold blocks).
+    for (int i = 0; i < 67; ++i) {
+        const auto hold = run_block(false);
+        RODAK_CHECK_EQ(hold.target_ceiling, 1);
+        RODAK_CHECK_FALSE(hold.control_failed);
+    }
+
+    // 2. Release ramp (8 blocks: 13, 25, 38, 50, 62, 75, 87, 100). Inject failure on step 6 (75):
+    //    PCM continues and block 7 merges straight to 87 without retrying 75.
+    for (int r = 1; r <= 5; ++r) {
+        const auto rel = run_block(false);
+        RODAK_CHECK(rel.ceiling_applied);
+    }
+    fail_volume_write = true;
+    const auto rel_75 = run_block(false);
+    RODAK_CHECK_EQ(rel_75.target_ceiling, 75);
+    RODAK_CHECK(rel_75.control_failed);
+    RODAK_CHECK_EQ(codec_volume, Codec(62));
+
+    fail_volume_write = false;
+    const auto rel_87 = run_block(false);
+    RODAK_CHECK_EQ(rel_87.target_ceiling, 87);
+    RODAK_CHECK(rel_87.ceiling_applied);
+    RODAK_CHECK_EQ(codec_volume, Codec(87));
+
+    // 3. Final release step (100) fails persistently: bounded to kMaxControlAttempts (4),
+    //    increments restore_failures once, never drops PCM, and CloseForOwner clears ceiling.
+    fail_volume_write = true;
+    int attempts_before = volume_writes;
+    bool saw_exhausted = false;
+    for (int extra = 0; extra < 10; ++extra) {
+        const auto rel_100 = run_block(false);
+        RODAK_CHECK_EQ(rel_100.target_ceiling, 100);
+        if (rel_100.restore_exhausted) {
+            RODAK_CHECK_FALSE(saw_exhausted);
+            saw_exhausted = true;
+        }
+    }
+    RODAK_CHECK(saw_exhausted);
+    RODAK_CHECK_EQ(volume_writes - attempts_before,
+                   rodakos::WakeEchoDuckController::kMaxControlAttempts);
+    RODAK_CHECK_EQ(controller.restore_failures(), 1U);
+    RODAK_CHECK_EQ(fake_codec::written.size(), blocks_written * 320 * 4);
+
+    output.CloseForOwner("wake-echo-diagnostic");
+    fail_volume_write = false;
+    RODAK_CHECK(output.OpenForOwner("next-owner", 16000, 1, 16));
+    RODAK_CHECK_EQ(codec_volume, Codec(100));
 }

@@ -23,6 +23,9 @@ struct VoicePcmFrame {
     uint32_t input_power = 0;
     // Some input in this frame was captured at the reduced 24 dB microphone gain.
     bool adc_headroom = false;
+    // Frame spans a 30<->24 dB analog gain step or RX DMA settling window; upstream
+    // PCM/VAD continues normally, while local barge-in confirmation is exempted.
+    bool gain_transition = false;
 };
 
 class VoiceRecorderService {
@@ -35,6 +38,7 @@ public:
     virtual void Stop() = 0;
     virtual bool IsRunning() const = 0;
     virtual bool PopFrame(VoicePcmFrame& frame) = 0;
+    virtual void SetPlaybackActive(bool active) { (void)active; }
     virtual const char* name() const = 0;
     virtual const char* last_error() const = 0;
 };

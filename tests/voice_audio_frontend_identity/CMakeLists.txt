@@ -13,6 +13,8 @@ rodak_resolve_source(_rodak_src_7_voice_diagnostic_audio_buffer "main/phone_os/v
 rodak_resolve_source(_rodak_src_8_voice_wake_evaluator "main/phone_os/voice_wake_evaluator.cc")
 rodak_resolve_source(_rodak_src_9_voice_wake_frontend "main/phone_os/voice_wake_frontend.cc")
 rodak_resolve_source(_rodak_src_10_voice_tick_observer "main/phone_os/voice_tick_observer.cc")
+rodak_resolve_source(_wake_echo_filter "main/phone_os/wake_echo_filter.cc")
+rodak_resolve_source(_wake_echo_onset "main/phone_os/wake_echo_onset.cc")
 rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_package(Threads REQUIRED)
@@ -80,6 +82,8 @@ add_executable(rodakos_voice_audio_frontend_identity_tests
     "${_rodak_src_7_voice_diagnostic_audio_buffer}"
     "${_rodak_src_8_voice_wake_evaluator}"
     "${_rodak_src_9_voice_wake_frontend}"
+    "${_wake_echo_filter}"
+    "${_wake_echo_onset}"
     wake_frontend_runtime.cc)
 if(NOT RODAK_FRONTEND_NEGATIVE_CHILD)
     target_sources(rodakos_voice_audio_frontend_identity_tests PRIVATE wake_frontend_test.cc)
@@ -122,6 +126,8 @@ if(RODAK_FRONTEND_TEST_OBSERVER_INTEGRATION)
         "${_rodak_src_7_voice_diagnostic_audio_buffer}"
         "${_rodak_src_8_voice_wake_evaluator}"
         "${_rodak_src_9_voice_wake_frontend}"
+        "${_wake_echo_filter}"
+        "${_wake_echo_onset}"
         wake_frontend_runtime.cc
         $<TARGET_OBJECTS:rodakos_frontend_observer_modules>)
     target_compile_features(rodakos_voice_frontend_observer_tests PRIVATE cxx_std_20)

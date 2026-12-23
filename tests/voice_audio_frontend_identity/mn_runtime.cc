@@ -38,6 +38,7 @@ std::vector<int16_t> last_detect_samples;
 rodakos_test::voice_frontend::CommandRegistryStats registry_stats{};
 std::string selected_model = "mn5q8_cn";
 std::string registered_command;
+int registered_command_count = 0;
 model_iface_data_t model_data;
 esp_mn_results_t results{};
 esp_mn_error_t command_error{};
@@ -92,6 +93,8 @@ esp_mn_error_t* SetCommands(model_iface_data_t* data, esp_mn_node_t* root) {
         rodak_mn_registry_matches(&iface, data) ? 0 : 1;
     if (command_error.num == 0 && root->next != nullptr) {
         registered_command = root->next->phrase->string;
+        registered_command_count = 0;
+        for (auto* entry = root->next; entry; entry = entry->next) ++registered_command_count;
     }
     return &command_error;
 }
@@ -143,6 +146,7 @@ void ResetMultiNet() {
     chunk_samples = 320;
     selected_model = "mn5q8_cn";
     registered_command.clear();
+    registered_command_count = 0;
     results = {};
 }
 void SetCommandUpdateResult(bool value) { std::lock_guard<std::mutex> lock(mn_mutex); command_update_succeeds = value; }
@@ -158,6 +162,16 @@ void SetDetection(bool detected) {
     results.command_id[0] = 1;
     std::strcpy(results.string, "wake");
 }
+void SetWakeCompetition(float target, float alternative, int alternative_id) {
+    std::lock_guard<std::mutex> lock(mn_mutex);
+    detection_enabled = true;
+    results.num = 2;
+    results.command_id[0] = alternative_id;
+    detection_probability = alternative;
+    results.command_id[1] = 1;
+    results.prob[1] = target;
+}
+int RegisteredCommandCount() { return registered_command_count; }
 bool LastDetectionRan() { std::lock_guard<std::mutex> lock(mn_mutex); return last_detection_ran; }
 size_t ModelCreateCount() { std::lock_guard<std::mutex> lock(mn_mutex); return model_create_count; }
 size_t ModelDestroyCount() { std::lock_guard<std::mutex> lock(mn_mutex); return model_destroy_count; }

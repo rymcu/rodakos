@@ -15,11 +15,13 @@ if(RODAKOS_CODEC_VOLUME_USE_UPSTREAM)
     set(RODAKOS_CODEC_SOURCE "${RODAKOS_CODEC_COMPONENT_DIR}/esp_codec_dev.c")
     set(RODAKOS_I2S_SOURCE "${RODAKOS_CODEC_COMPONENT_DIR}/platform/audio_codec_data_i2s.c")
     set(RODAKOS_ES7210_SOURCE "${RODAKOS_CODEC_COMPONENT_DIR}/device/es7210/es7210.c")
+    set(RODAKOS_I2C_CTRL_SOURCE "${RODAKOS_CODEC_COMPONENT_DIR}/platform/audio_codec_ctrl_i2c.c")
 else()
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     set(RODAKOS_CODEC_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/esp_codec_dev.c")
     set(RODAKOS_I2S_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/platform/audio_codec_data_i2s.c")
     set(RODAKOS_ES7210_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/device/es7210/es7210.c")
+    set(RODAKOS_I2C_CTRL_SOURCE "${CMAKE_CURRENT_BINARY_DIR}/platform/audio_codec_ctrl_i2c.c")
     execute_process(
         COMMAND "${Python3_EXECUTABLE}" "${RODAKOS_ROOT}/tools/prepare_codec_volume_patch.py"
             --component-dir "${RODAKOS_CODEC_COMPONENT_DIR}"
@@ -45,6 +47,7 @@ else()
         "${_rodak_dep_manifest}"
         "${RODAKOS_CODEC_COMPONENT_DIR}/esp_codec_dev.c"
         "${RODAKOS_CODEC_COMPONENT_DIR}/platform/audio_codec_data_i2s.c"
+        "${RODAKOS_CODEC_COMPONENT_DIR}/platform/audio_codec_ctrl_i2c.c"
         "${RODAKOS_CODEC_COMPONENT_DIR}/device/es7210/es7210.c"
         "${RODAKOS_CODEC_COMPONENT_DIR}/idf_component.yml"
         "${RODAKOS_CODEC_COMPONENT_DIR}/.component_hash"
@@ -58,6 +61,7 @@ add_executable(rodakos_codec_volume_tests
     "${RODAKOS_CODEC_SOURCE}"
     "${RODAKOS_I2S_SOURCE}"
     "${RODAKOS_ES7210_SOURCE}"
+    "${RODAKOS_I2C_CTRL_SOURCE}"
     "${RODAKOS_CODEC_COMPONENT_DIR}/audio_codec_sw_vol.c"
     "${RODAKOS_CODEC_COMPONENT_DIR}/esp_codec_dev_if.c"
 )
@@ -75,7 +79,7 @@ target_compile_definitions(rodakos_codec_volume_tests PRIVATE CONFIG_CODEC_ES721
 target_compile_features(rodakos_codec_volume_tests PRIVATE c_std_11 cxx_std_17)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(rodakos_codec_volume_tests PRIVATE -Wall -Wextra -Wpedantic)
-    set_source_files_properties("${RODAKOS_ES7210_SOURCE}" PROPERTIES
+    set_source_files_properties("${RODAKOS_ES7210_SOURCE}" "${RODAKOS_I2C_CTRL_SOURCE}" PROPERTIES
         COMPILE_OPTIONS "-Wno-sign-compare;-Wno-unused-parameter;-Wno-pedantic"
     )
 endif()

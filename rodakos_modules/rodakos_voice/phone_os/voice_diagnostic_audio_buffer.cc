@@ -53,7 +53,8 @@ bool VoiceDiagnosticAudioBuffer::LoadCommand(const std::string& command) {
                 heap_caps_free(samples_);
                 samples_ = replacement;
                 sample_count_ = count;
-                loaded_ = position_ = 0;
+                loaded_ = 0;
+                position_ = active_ ? count : 0;
                 return true;
             }
         }
@@ -107,8 +108,9 @@ void VoiceDiagnosticAudioBuffer::StopPlayback() {
 
 void VoiceDiagnosticAudioBuffer::ReplacePlaybackSamples(std::vector<int16_t>& samples) {
     if (!active_) return;
+    const bool ready = HasLoadedClip();
     for (auto& sample : samples) {
-        sample = position_ < sample_count_ ? samples_[position_++] : 0;
+        sample = (ready && position_ < sample_count_) ? samples_[position_++] : 0;
     }
 }
 

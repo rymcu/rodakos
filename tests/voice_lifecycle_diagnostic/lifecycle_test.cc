@@ -236,7 +236,8 @@ RODAK_TEST("voice mutations and other serial writes are denied throughout operat
     const std::vector<std::string> writes = {"RODAK_VOICE_TEST_V1 wake", "RODAK_VOICE_TEST_V1 stop",
         "RODAK_VOICE_TEST_V1 audio_clear", "RODAK_VOICE_TEST_V1 audio_live", "RODAK_VOICE_TEST_V1 audio_begin 1",
         "RODAK_VOICE_TEST_V1 audio_chunk 0 ff", "RODAK_VOICE_TEST_V1 aec_arm 10", "RODAK_VOICE_TEST_V1 aec_stop",
-        "RODAK_VOICE_TEST_V1 aec_clear", "RODAK_RELEASE_TEST_V1 fail_alloc voice_task",
+        "RODAK_VOICE_TEST_V1 aec_clear", "RODAK_VOICE_TEST_V1 wake_policy adaptive",
+        "RODAK_VOICE_TEST_V1 wake_filter dual", "RODAK_RELEASE_TEST_V1 fail_alloc voice_task",
         "RODAK_APP_LAUNCH_V1 assistant", "RODAK_PROVISION_V1 {}"};
     const auto check = [&] {
         for (const auto& line : writes) RODAK_CHECK(f.diagnostic.BlocksSerialMutation(line));

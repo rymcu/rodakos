@@ -14,12 +14,15 @@ public:
     void Append(const int16_t* samples, size_t count, const VoiceRecorderConfig& config,
                 int64_t fetched_at_us, bool vad_valid, bool vad_speech,
                 std::deque<VoicePcmFrame>& frames, size_t queue_limit,
-                uint32_t input_power = 0, bool adc_headroom = false);
+                uint32_t input_power = 0, bool adc_headroom = false,
+                bool gain_transition = false);
 
 private:
     std::vector<int16_t> samples_;
-    uint32_t input_power_ = 0;
-    bool adc_headroom_ = false;
+    uint32_t input_power_30db_ = 0;
+    bool saw_headroom_ = false;
+    bool saw_normal_gain_ = false;
+    bool gain_transition_ = false;
     size_t vad_valid_samples_ = 0;
     size_t vad_speech_samples_ = 0;
     int64_t clock_start_us_ = 0;

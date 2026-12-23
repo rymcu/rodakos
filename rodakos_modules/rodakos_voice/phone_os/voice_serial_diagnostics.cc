@@ -43,8 +43,25 @@ bool HandleVoiceSerialDiagnosticCommand(const VoiceSerialDiagnosticTargets& targ
             });
     }
     if (command.rfind("wake_echo ", 0) == 0) {
-        return StartWakeEchoDiagnostic(*audio_output, command.substr(10));
+        return StartWakeEchoDiagnostic(*audio_output, command.substr(10), audio_frontend);
     }
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS && RODAKOS_VOICE_HAS_LOCAL_WAKE && RODAKOS_VOICE_HAS_WAKE_AEC
+    if (command.rfind("wake_policy ", 0) == 0) {
+        const std::string arg = command.substr(12);
+        using Policy = VoiceWakeFrontend::DualMicPolicy;
+        if (arg == "adaptive") return audio_frontend->SetWakeDualMicPolicy(Policy::kAdaptiveStrongEcho);
+        if (arg == "always") return audio_frontend->SetWakeDualMicPolicy(Policy::kAlwaysOnHeadroom);
+        if (arg == "espsr") return audio_frontend->SetWakeDualMicPolicy(Policy::kEspSrOnly);
+        return false;
+    }
+    if (command.rfind("wake_filter ", 0) == 0) {
+        const std::string arg = command.substr(12);
+        using Mode = WakeEchoFilter::Mode;
+        if (arg == "dual") return audio_frontend->SetWakeFilterMode(Mode::kDualBandComplementary);
+        if (arg == "low") return audio_frontend->SetWakeFilterMode(Mode::kLowBandMaskOnly);
+        return false;
+    }
+#endif
     if (command == "wake") {
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE
         if (voice_wake == nullptr) return false;
