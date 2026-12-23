@@ -563,6 +563,53 @@ volume with no local or server interruptions. Both policies rejected all
 eight recorded traces. These small controls do not replace the ordinary
 60-trial gate. Restore the verified ordinary image before that gate.
 
+### Adaptive playback ducking A/B on COM6, 2026-12-23
+
+An experimental build (`20261223-165252`) ran both arms. A logged the
+candidate and left the samples unchanged. B applied a linear 10 ms attack
+to 25% amplitude (−12.04 dB), held for 1,000 ms, and extended the hold
+on renewed evidence up to 1,600 ms from attack. Release took four playback
+frames. New attacks were inhibited for 650 ms after the hold. The experiment
+only affected the first playback. It kept the configured volume, VAD mode
+and interruption policy unchanged.
+
+The candidate detector required fresh valid VAD, settled 24 dB gain, at
+least 650 ms of playback and input power in (0, 2,600,000]. A speech frame
+qualified at PCM power ≥16,384 and input/PCM ≤24×. A frame with PCM power
+≥65,536 and input/PCM ≤10× also qualified without a speech label. In a
+screen of eight earlier counting traces, a 6,000,000 input ceiling produced
+six false duck requests. The selected ceiling produced none and retained
+candidates in 12 of 13 earlier room traces. These traces informed tuning.
+
+Each volume had 12 pairs. Play the same 3.115 s room clip during a live
+story at delays of 1,200, 1,450, 1,750 and 1,950 ms, three pairs per delay.
+Alternate arm order and enable paired MIC3/AFE capture for the first four
+pairs per volume. The story audio varied. A USB disconnect interrupted
+volume 100 pair 2 arm B. Its partial record was retained separately and
+the arm repeated after reconnect, so this pair spans a board reset.
+
+| Volume | Arm | Local triggers | Local within clip | Server only | Completed second reply | Empty ASR / recorded second ASR |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 90 | A | 9/12 | 8/12 | 0/12 | 4/12 | 1/8 |
+| 90 | B | 9/12 | 9/12 | 1/12 | 8/12 | 0/10 |
+| 100 | A | 5/12 | 5/12 | 0/12 | 1/12 | 0/3 |
+| 100 | B | 8/12 | 7/12 | 1/12 | 5/12 | 1/7 |
+
+The within-clip column is a post hoc timing check from the PC playback
+command. One local trigger per arm fell outside that interval. Three A and
+two B interruptions lacked a second ASR result. Both arms had one confirmed
+empty transcript. Replaying the respective 5,260 ms and 2,920 ms inputs with
+Chinese SenseVoice INT8 reproduced both empty results. No first playback
+was counted as both a local and a server interruption.
+
+Of the 24 pairs, 11 completed a second reply only with B and three only
+with A. Local triggers favored B in six pairs and A in three. B requested
+ducking in 23 trials, but only 15 attenuated a frame whose original PCM
+peak exceeded 128. In nine of the 17 local hits that happened before
+confirmation. Natural pauses and late cues limit attribution. The observed
+reply improvement warrants more testing. This experiment does not establish
+a reduction in empty ASR or justify enabling ducking by default.
+
 ## Acceptance boundary
 
 Host tests cover barge-in timing, VAD end ownership, playback epochs, stale
