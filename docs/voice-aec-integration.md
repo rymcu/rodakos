@@ -499,6 +499,70 @@ largest free block fall to 7,936 B for both heaps. Sampling does not establish
 continuous peak usage. The final flash restored the exact mode-0
 application above, with reported and desired volume both 80.
 
+### Follow-up on missed room interruptions and empty ASR, 2026-12-23
+
+On the same COM6 board, start a story, switch to live microphones at playback
+start, arm a 5.5 s diagnostic capture about 220 ms later, then play
+`barge_single.wav` on the PC speaker 1.2–1.95 s after playback start.
+Stop and export even on a miss or reply timeout. All 16 trials yielded four
+TDM channels and AFE output at 16 kHz (88,000 samples per channel, zero
+reported discontinuities or mic switches). Keep recordings local.
+
+| Build | Volume | Trials | Local interrupt | Server interrupt only | Neither |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| #111 ordinary | 90 | 1 | 1 | 0 | 0 |
+| #111 ordinary | 100 | 2 | 1 | 0 | 1 |
+| #111 with temporary frame logging | 90 | 2 | 2 | 0 | 0 |
+| #111 with temporary frame logging | 100 | 11 | 3 | 2 | 6 |
+
+The diagnostic build logged playback start and each call to
+`VoiceBargeInPolicy::Observe`. Replay the original frame timestamps, duration,
+VAD validity and speech, PCM and input power, headroom and gain transition
+through both C++ versions (`afa3a69`, `0d86f4e`). Align each AFE recording
+by matching DC-removed power over 960 samples. All 938 complete aligned frames
+in the first playback matched the device power exactly. The policies made
+the same decisions on all 13 traces, including identical confirmation and
+onset times for the five local hits. Specific failures included:
+
+- At volume 100, 120 ms of VAD silence cleared the evidence without satisfying
+  the 180 ms rearm. The next run had PCM powers 70,691, 25,556 and 96,912
+  against input 1,591,748. With a 120 ms rearm the middle frame still failed
+  the weak 32× gate. Only 120 ms passed in the window.
+- In another miss the policy was armed but only two residual frames passed
+  together (120 ms of the required 240 ms). Even bypassing rearm at 24 dB
+  offline did not recover any of the six trials missed by both sides. It
+  advanced local detection in the two server-only trials. Do not relax rearm
+  on this evidence.
+- On one ordinary volume-100 miss, the forced-speech phase scan did show a
+  sensitivity difference. Start 40 frames at the measured speaker command
+  delay minus 220 ms plus each sample offset. At zero input shift #109
+  triggered on 872/960 offsets and #111 on 780/960. Restoring both the 96×
+  cap and deep evidence in short windows recovered the 92 offsets. Either
+  change alone recovered none. The actual VAD flags were unavailable in that
+  build. The 13 exact replays do not establish general recall equivalence.
+
+The follow-up did not produce a new empty second ASR result. For the earlier
+volume-100 timeout the server retained the original 64-packet Ogg but the
+four TDM channels were unavailable. Decode at 16 kHz and prepend the service's
+400 ms silence. Chinese SenseVoice INT8 greedy decoding reproduced the empty
+result (4,240 ms) and the successful control (4,420 ms). Varying the pad from
+0 to 400 ms in 100 ms steps preserved both outcomes.
+
+Align the uplinks to the speaker clip by cross-correlation. At 1.75–2.00 s
+of the clip, the failed sample had higher RMS (209 vs 38) but much lower
+absolute correlation with the stimulus (0.018 vs 0.469, peak within ±90
+samples). Exchange 500 ms between the recordings starting at 1.50 or
+1.75 s, using 10 ms ramps. The failed sample gained the time-query keyword
+and the control lost it, including after matching interval RMS and shifting
+the exchange by ±10 or ±20 ms. This implicates the acoustic content of the
+middle syllables. It does not identify where the masking originated or prove
+an encoder fault. No production threshold, VAD mode or EQ changed.
+
+The diagnostic build also completed four live-mic counting trials at each
+volume with no local or server interruptions. Both policies rejected all
+eight recorded traces. These small controls do not replace the ordinary
+60-trial gate. Restore the verified ordinary image before that gate.
+
 ## Acceptance boundary
 
 Host tests cover barge-in timing, VAD end ownership, playback epochs, stale
