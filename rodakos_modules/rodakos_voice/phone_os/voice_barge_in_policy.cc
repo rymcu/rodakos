@@ -10,8 +10,6 @@ constexpr uint32_t kSpeechConfirmMs = 360;
 // Speech may pass both energy gates in only three of six 60 ms frames.
 constexpr uint32_t kSpeechEvidenceMs = 180;
 // At high speaker levels the first echo burst can also pass three frames.
-// Require one more only when every pass follows loud input (at least -18 dBFS
-// at normal gain) and the AFE has removed at least 9 dB of its power.
 constexpr uint32_t kResidualEvidenceMs = 240;
 constexpr uint32_t kDeepResidualEvidenceMs = 360;
 constexpr uint32_t kLoudInputPower = 4096U * 4096U;
@@ -30,6 +28,11 @@ constexpr uint32_t kTimestampToleranceMs = 30;
 // the speech frames on hardware.
 constexpr uint64_t kEchoResidualRatio = 32;
 constexpr uint64_t kStrongSpeechEchoRatio = 96;
+// At 24 dB the Vol 90 echo tail reaches 3.1M, while measured far-field
+// double-talk stays below 2.6M. Harmonics can pass with as little as 5.5x attenuation.
+constexpr uint32_t kHeadroomLoudInputPower = 3000000;
+constexpr uint64_t kHeadroomResidualRatio = 5;
+constexpr uint64_t kHeadroomStrongEchoRatio = 64;
 }
 
 void VoiceVadEndPolicy::Reset() {
@@ -121,7 +124,7 @@ VoiceBargeInPolicy::SpeechWindow VoiceBargeInPolicy::RecentSpeechEvidence(
                 static_cast<int32_t>(kSpeechConfirmMs)) {
             window.duration_ms += entry.evidence_ms;
             if (!entry.loud_residual) window.has_clear_frame = true;
-            if (!entry.deep_residual) window.has_non_deep_frame = true;
+            if (!entry.deep_residual) window.non_deep_ms += entry.evidence_ms;
         }
     }
     return window;
@@ -206,9 +209,10 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     // WebRTC VAD also labels low-level residual playback as speech after AEC.
     // Require AC energy; DC offset must not turn a quiet frame into speech.
     const bool quiet = pcm_power < EffectiveSpeechPower(kMinimumSpeechPower, adc_headroom);
-    const uint64_t allowed_ratio =
-        pcm_power >= EffectiveSpeechPower(kStrongSpeechPower, adc_headroom)
-            ? kStrongSpeechEchoRatio : kEchoResidualRatio;
+    const bool below_strong_speech =
+        pcm_power < EffectiveSpeechPower(kStrongSpeechPower, adc_headroom);
+    const uint64_t strong_ratio = adc_headroom ? kHeadroomStrongEchoRatio : kStrongSpeechEchoRatio;
+    const uint64_t allowed_ratio = below_strong_speech ? kEchoResidualRatio : strong_ratio;
     const bool echo = !quiet && input_power != 0 &&
                       static_cast<uint64_t>(pcm_power) * allowed_ratio < input_power;
     if (quiet) stats_.quiet_rejected_ms += duration_ms;
@@ -225,16 +229,16 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     speech_ms_ += duration_ms;
     // Speech energy dips between syllables, and AEC/NS cut it further during playback,
     // so the energy gates need only part of the recent VAD run, not every frame.
-    const bool below_strong_speech =
-        pcm_power < EffectiveSpeechPower(kStrongSpeechPower, adc_headroom);
+    const uint32_t loud_input = adc_headroom ? kHeadroomLoudInputPower : kLoudInputPower;
+    const uint64_t residual_ratio = adc_headroom ? kHeadroomResidualRatio : kResidualPowerRatio;
     const bool deep_residual =
-        pcm_power < EffectiveSpeechPower(kVeryStrongSpeechPower, adc_headroom) &&
+        (adc_headroom || pcm_power < kVeryStrongSpeechPower) &&
         input_power != 0 &&
         static_cast<uint64_t>(pcm_power) * kDeepResidualPowerRatio <= input_power;
     const bool loud_residual =
         deep_residual ||
-        (input_power >= EffectiveSpeechPower(kLoudInputPower, adc_headroom) &&
-         static_cast<uint64_t>(pcm_power) * kResidualPowerRatio <= input_power) ||
+        (input_power >= loud_input &&
+         static_cast<uint64_t>(pcm_power) * residual_ratio <= input_power) ||
         (below_strong_speech && input_power != 0 &&
          static_cast<uint64_t>(pcm_power) * kMarginalResidualPowerRatio <= input_power);
     evidence_[evidence_index_] = {frame_end_ms, static_cast<uint16_t>(passed ? duration_ms : 0),
@@ -242,16 +246,18 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     evidence_index_ = (evidence_index_ + 1) % evidence_.size();
     if (speech_ms_ < kSpeechConfirmMs) return false;
     const auto window = RecentSpeechEvidence(frame_end_ms);
-    const uint32_t required_evidence_ms =
-        window.has_clear_frame
-            ? kSpeechEvidenceMs
-            : (window.has_non_deep_frame ? kResidualEvidenceMs : kDeepResidualEvidenceMs);
-    if (window.duration_ms < required_evidence_ms) {
+    // A single less attenuated syllable must not promote deep 24 dB echo
+    // into the shorter window. Independent speech can still interrupt over it.
+    const uint32_t required_ms = window.has_clear_frame ? kSpeechEvidenceMs : kResidualEvidenceMs;
+    const bool exclude_deep = adc_headroom && window.non_deep_ms >= required_ms;
+    const bool normal_pass = !adc_headroom && window.non_deep_ms > 0 &&
+                             window.duration_ms >= required_ms;
+    if (!exclude_deep && !normal_pass && window.duration_ms < kDeepResidualEvidenceMs) {
         return false;
     }
     uint32_t earliest_window_pass_ms = frame_end_ms;
     for (const auto& entry : evidence_) {
-        if (entry.evidence_ms == 0 ||
+        if (entry.evidence_ms == 0 || (exclude_deep && entry.deep_residual) ||
             static_cast<int32_t>(frame_end_ms - entry.frame_end_ms) >=
                 static_cast<int32_t>(kSpeechConfirmMs)) {
             continue;

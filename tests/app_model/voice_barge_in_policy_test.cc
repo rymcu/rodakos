@@ -526,10 +526,10 @@ RODAK_TEST("barge in accepts -6 dB speech under ADC headroom that the 30 dB floo
     RODAK_CHECK_EQ(policy.stats().quiet_rejected_ms, uint32_t{60});
 }
 
-RODAK_TEST("barge in ADC headroom scales the strong speech tier but keeps both echo ratios") {
+RODAK_TEST("barge in ADC headroom limits strong echo at 64x and keeps the weak 32x ratio") {
     constexpr uint32_t kStrongHeadroom = 65536;
-    constexpr uint32_t kEchoAtStrongRatio = kStrongHeadroom * 96;
-    // Strong tier at 24 dB: 96x echo headroom applies from 65,536.
+    constexpr uint32_t kEchoAtStrongRatio = kStrongHeadroom * 64;
+    // Strong tier at 24 dB: 64x echo headroom applies from 65,536.
     const auto strong = RunSpeech(kStrongHeadroom, kEchoAtStrongRatio, true);
     RODAK_CHECK(strong.fired);
     RODAK_CHECK_EQ(strong.stats.echo_rejected_ms, uint32_t{0});
@@ -538,14 +538,14 @@ RODAK_TEST("barge in ADC headroom scales the strong speech tier but keeps both e
     RODAK_CHECK_FALSE(normal.fired);
     RODAK_CHECK_EQ(normal.stats.echo_rejected_ms, uint32_t{360});
     // Just below the scaled strong tier, the 32x residual ratio still applies.
-    const auto weak = RunSpeech(kStrongHeadroom - 1, (kStrongHeadroom - 1) * 96, true);
+    const auto weak = RunSpeech(kStrongHeadroom - 1, (kStrongHeadroom - 1) * 64, true);
     RODAK_CHECK_FALSE(weak.fired);
     RODAK_CHECK_EQ(weak.stats.echo_rejected_ms, uint32_t{360});
     RODAK_CHECK(RunSpeech(kStrongHeadroom - 1, (kStrongHeadroom - 1) * 32, true).fired);
     const auto weak_echo = RunSpeech(kStrongHeadroom - 1, (kStrongHeadroom - 1) * 32 + 1, true);
     RODAK_CHECK_FALSE(weak_echo.fired);
     RODAK_CHECK_EQ(weak_echo.stats.echo_rejected_ms, uint32_t{360});
-    // Pure echo just beyond the 96x ratio is still rejected exactly.
+    // Pure echo just beyond the 64x ratio is still rejected exactly.
     const auto echo = RunSpeech(kStrongHeadroom, kEchoAtStrongRatio + 1, true);
     RODAK_CHECK_FALSE(echo.fired);
     RODAK_CHECK_EQ(echo.stats.echo_rejected_ms, uint32_t{360});
@@ -643,35 +643,14 @@ RODAK_TEST("barge in exempts gain transition frames without disarming and enforc
     time += 60;
     RODAK_CHECK(policy.Observe(time, 60, true, true, 17062, 426686, onset, true, false));
 
-    // 4. Deep-attenuation Vol 100 THD residual barely above the 24 dB strong-speech cliff
-    //    (pcm=76,398 in [65,536..262,144), input=6,847,664, ratio=89.6x >= 48x) must not
-    //    confirm on 5-of-6 frames (300 ms), while 6-of-6 unbroken frames or real double-talk
-    //    above kVeryStrongSpeechPower (pcm=542,471, input=37,199,656, 4 frames) still confirm.
-    policy.StartPlayback(6000);
-    time = 6000;
-    Arm(policy, time, onset);
-    RODAK_CHECK_FALSE(
-        policy.Observe(time += 60, 60, true, true, 12000, 6847664, onset, true, false));
-    for (int i = 0; i < 5; ++i) {
-        RODAK_CHECK_FALSE(
-            policy.Observe(time += 60, 60, true, true, 76398, 6847664, onset, true, false));
-    }
-    RODAK_CHECK(
-        policy.Observe(time += 60, 60, true, true, 76398, 6847664, onset, true, false));
+}
 
-    policy.StartPlayback(8000);
-    time = 8000;
-    Arm(policy, time, onset);
-    for (int i = 0; i < 2; ++i) {
-        RODAK_CHECK_FALSE(
-            policy.Observe(time += 60, 60, true, true, 12000, 37199656, onset, true, false));
+RODAK_TEST("barge in rejects deep 24 dB echo beyond 64x on either side of the old exemption") {
+    for (const auto run : {RunSpeech(76398, 6847664, true), RunSpeech(542471, 37199656, true)}) {
+        RODAK_CHECK_FALSE(run.fired);
+        RODAK_CHECK_EQ(run.stats.echo_rejected_ms, uint32_t{360});
     }
-    for (int i = 0; i < 3; ++i) {
-        RODAK_CHECK_FALSE(
-            policy.Observe(time += 60, 60, true, true, 542471, 37199656, onset, true, false));
-    }
-    RODAK_CHECK(
-        policy.Observe(time += 60, 60, true, true, 542471, 37199656, onset, true, false));
+    RODAK_CHECK(RunSpeech(542471, 37199656, false).fired);
 }
 
 namespace {
@@ -718,4 +697,43 @@ RODAK_TEST("barge in separates sparse low ERLE echo from far field double talk a
     constexpr PowerFrame far1{167000, 2321300};
     constexpr PowerFrame far2{179000, 2523900};
     RODAK_CHECK(ConfirmHeadroomWindow({{far1, gap, far2, gap, gap, far1}}));
+}
+
+RODAK_TEST("barge in keeps deep headroom peaks out of shorter mixed windows") {
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame deep{300000, 14400000};
+    constexpr PowerFrame loud{300000, 14399999};
+    constexpr PowerFrame clear{167000, 2321300};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{deep, gap, deep, loud, loud, loud}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{deep, gap, loud, loud, loud, loud}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{deep, gap, deep, gap, deep, clear}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{deep, gap, deep, clear, clear, clear}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{deep, deep, deep, deep, deep, deep}}));
+}
+
+RODAK_TEST("barge in headroom loud input and low ERLE boundaries are inclusive") {
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame echo{600000, 3000000};
+    constexpr PowerFrame below{500000, 2999999};
+    constexpr PowerFrame strong{600001, 3000000};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{echo, gap, echo, gap, gap, echo}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{echo, gap, echo, gap, echo, echo}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{below, gap, below, gap, gap, below}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{strong, gap, strong, gap, gap, strong}}));
+}
+
+RODAK_TEST("barge in anchors a short headroom interruption after the deep echo prefix") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int i = 0; i < 3; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 408965, 22995099, onset, true));
+    }
+    const uint32_t start = time;
+    for (int i = 0; i < 3; ++i) {
+        RODAK_CHECK_EQ(policy.Observe(time += 60, 60, true, true, 167000, 2321300, onset, true),
+                       i == 2);
+    }
+    RODAK_CHECK_EQ(onset, start);
 }

@@ -51,14 +51,14 @@ public:
     static constexpr uint32_t kMinimumSpeechPower = 256 * 256;
     static constexpr uint32_t kMinimumListeningSpeechPower = 128 * 128;
     // At high speaker volume the raw microphone is dominated by acoustic echo before AEC.
-    // Strong post-AEC speech (-36 dBFS, 4x the floor) gets a wider echo headroom (-19.8 dB)
+    // Strong post-AEC speech (-36 dBFS, 4x the floor) gets a wider echo allowance
     // so real human double-talk is not rejected when the speaker is loud.
     static constexpr uint32_t kStrongSpeechPower = 512 * 512;
     static constexpr uint32_t kVeryStrongSpeechPower = 1024 * 1024;
 
     // Loud playback lowers the ES7210 microphone gain from 30 dB to 24 dB, which cuts
-    // every digital power by 6 dB (1/4). Echo ratios need no change because the
-    // microphone input power is attenuated by the same amount.
+    // every digital power by 6 dB (1/4). The ratios are dimensionless, but the
+    // louder speaker produces more nonlinear echo downstream of the reference.
     static constexpr uint32_t EffectiveSpeechPower(uint32_t base_power, bool adc_headroom) {
         return adc_headroom ? (base_power >> 2) : base_power;
     }
@@ -86,7 +86,7 @@ private:
     struct SpeechWindow {
         uint32_t duration_ms = 0;
         bool has_clear_frame = false;
-        bool has_non_deep_frame = false;
+        uint32_t non_deep_ms = 0;
     };
 
     void ClearEvidence();
