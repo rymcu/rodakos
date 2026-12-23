@@ -53,9 +53,9 @@ clock, so in most sessions no frame could reach it.
 After actual playback starts, `VoiceBargeInPolicy`
 (`rodakos_modules/rodakos_voice/phone_os/voice_barge_in_policy.h`) ignores the first 400 ms,
 while AEC is still adapting to the new reply. It then requires at least 180 ms
-of fresh silence, followed by at least 360 ms of continuous VAD speech. Inside
-the last 360 ms of that speech, frames totalling at least 180 ms must pass both
-energy gates:
+of fresh VAD silence to arm. The normal confirmation run lasts at least
+360 ms, with a 240 ms fast path for measured clear speech at 24 dB. Within
+the most recent 360 ms, at least 180 ms must pass both energy gates:
 
 - DC-removed AFE output RMS of at least 256 at 30 dB or 128 at 24 dB.
 - A microphone-to-AFE power ratio of at most 32× for weak output. Strong output
@@ -72,13 +72,20 @@ Weak output at ≥16× is also residual. At 24 dB, deep frames only count
 toward a full 360 ms of passing evidence. Non-deep residual frames require
 300 ms independently (5 of 6 frames) to block four-frame Vol 100 nonlinear
 harmonic bursts, while a window containing clear speech requires 180 ms.
-Verified clear 24 dB speech (`input_power > 0` and not residual) can also
-confirm once the run reaches 240 ms with 180 ms of clear evidence, and up to
-two contiguous clear frames (120 ms) observed while ESP-SR `vad_min_speech_ms`
-still holds `vad_speech=false` carry over when VAD transitions to speech. Once
-24 dB mode has armed after the initial post-grace silence, a brief `<180 ms`
+At 24 dB a run can confirm at 240 ms with 180 ms of measured clear
+evidence (passes both gates, known input power, no residual classification).
+Only frames **after** initial arming can enter the pre-onset buffer.
+It retains the latest contiguous suffix of measured clear, VAD-negative
+frames at settled 24 dB, limited to two whole frames and 120 ms total.
+The prefix contributes neither duration nor energy until a VAD-positive
+frame in the same run independently passes as measured clear. A quiet
+first speech frame can therefore wait for a later clear frame. A new
+silence dip, invalid VAD, capture gap or gain transition drops a pending
+prefix. Only frames still in the 360 ms window count.
+
+Once the initial post-grace silence has armed the policy, a brief `<180 ms`
 VAD silence dip clears the current speech run and evidence without disarming
-the policy for an immediately following utterance. A short confirmation skips
+the policy for an immediately following 24 dB utterance. A short confirmation skips
 any deep prefix when choosing the onset. At 30 dB, all passing frames count
 toward 180 ms with a clear frame, 240 ms with only residual frames, or 360 ms
 if all are deep, and `<180 ms` silence dips still require 180 ms silence
@@ -618,7 +625,7 @@ peak exceeded 128. In nine of the 17 local hits that happened before
 confirmation. Natural pauses and late cues limit attribution. In the matching
 pure-playback counting controls, the stock `20261223-123246` package had 0/30
 local self-interruptions at Vol 90 and 3/30 at Vol 100 (at +7.43 s, +11.95 s,
-and +11.93 s, all four-frame loud/marginal residuals; 0/60 server), while B
+and +11.93 s, 0/60 server), while B
 had 0/30 at each volume (interleaved A control 0/10, 0 server) but entered
 ducking on 20/60 counting trials and attenuated non-quiet frames on 15/60.
 The observed reply improvement warrants more testing, but these side effects
@@ -626,26 +633,28 @@ do not justify enabling ducking by default.
 
 ### 24 dB onset carryover, sticky arming, and 300 ms residual gate, 2026-12-23
 
-Frame traces from the missed room trials and the three stock Vol 100 counting
-leaks identified three policy bottlenecks under 24 dB headroom:
+Room traces and stock counting logs motivated three changes under 24 dB
+headroom:
 
 - Brief 60–120 ms `vad=0` dips immediately before user speech disarmed an
   already-armed 24 dB policy (`tx05`, `tx08`).
-- ESP-SR `vad_min_speech_ms = 128 ms` held `vad=0` across the first two 60 ms
-  frames of clear near-end speech (`tx02`, `tx03`, `room-90-01-A`,
-  `room-90-02-A`), delaying confirmation past the first clause of
-  `barge_single.wav` so TTS masked the middle syllables of the second clause.
-- All four stock counting leaks across the prior 180 trials (`prod-count-90-15`,
-  `stock-100-11`, `stock-100-24`, `stock-100-30`) passed via 240 ms (4 frames)
-  of `loud_residual` / marginal residual rather than clear frames.
+- Two clear 60 ms frames preceded the VAD rising edge in `tx02`, `tx03`,
+  `room-90-01-A` and `room-90-02-A`. This is consistent with the configured
+  ESP-SR `vad_min_speech_ms = 128 ms`. The traces do not isolate its effect
+  on recognition of the second clause.
+- Four stock counting leaks across 180 trials (`prod-count-90-15`,
+  `stock-100-11`, `stock-100-24`, `stock-100-30`) ended on loud or marginal
+  residual frames. Their logs provide final-frame powers and cumulative
+  statistics, not the last six frame classifications. A four-frame residual
+  trigger is a hypothesis. The synthetic four-frame tests cover that risk
+  without claiming to reproduce the exact historical windows.
 
-Keeping 30 dB behavior unchanged, `VoiceBargeInPolicy` under 24 dB now retains
+The initial implementation (`e16e550`) kept 30 dB behavior unchanged. At 24 dB it retained
 armed state across `<180 ms` silence dips (still clearing `speech_ms_` and
-evidence on every `vad=0`), carries up to 120 ms of contiguous measured clear
-pre-onset frames across a `vad=0 -> 1` edge (never echoing `loud_residual` or
-unknown-input frames, and never firing without VAD speech), confirms verified
-clear speech once 240 ms of run has 180 ms of measured clear evidence, and
-raises pure-residual 24 dB evidence from 240 ms to 300 ms.
+evidence on every `vad=0`), carried two measured clear pre-onset frames
+across a `vad=0 -> 1` edge, enabled the fast path and raised the pure-residual
+threshold from 240 ms to 300 ms. The review follow-up below tightens when
+those frames qualify.
 
 Offline C++ ASan/UBSan replay of the updated policy passed 481/481 `app_model`
 tests (including 44 policy tests), 4/4 `voice_identity_integration`, and
@@ -683,6 +692,37 @@ at `vad-interrupt-started` without running a second ASR turn. Post-voice
 `internal_free >= 45,363 B`, `dma_free >= 37,119 B`, `internal_largest >= 20,480 B`,
 `supervisor_stack_min_free = 5,992 B`), and device volume returned to 80.
 Controlled live-human 0.5 m and 1.5 m double-talk on COM6 remains open.
+
+### Review follow-up: separate arming and pre-onset evidence, 2026-12-24
+
+The review found two ways to count unverified speech. The initial silence
+could also supply the first two speech frames. Later, the prefix could
+shorten the residual gate without any measured clear VAD-positive frame.
+The revised policy separates arming from buffering and waits for that
+independent confirmation. Two 120 ms input frames can no longer supply
+240 ms of prefix credit. The ordinary device frame remains 60 ms.
+
+Replay the same recorded frame inputs through `e16e550` and `55675fb`
+using WSL ASan/UBSan. The room A/B rows count first-playback confirmations
+within 3,115 ms of the PC stimulus command. The failure-study row keeps
+its original first-playback criterion.
+
+| Recorded inputs | Before | After |
+| --- | ---: | ---: |
+| Room failure study | 8/13 | 8/13 |
+| Room A, no ducking | 15/24 | 15/24 |
+| Room B, with experimental ducking | 20/24 | 20/24 |
+| Counting false triggers, failure study | 0/8 | 0/8 |
+| Counting false triggers, A/B study | 0/70 | 0/70 |
+
+Only `room-100-09-A` changed timing. Two VAD-negative frames followed by
+one marginal pass no longer confirm at 3,106 ms from playback start.
+The next clear onset confirms at 3,706 ms, still within the stimulus.
+Median stimulus-to-confirmation time changed from 1,751 to 1,753 ms in A
+and remained 1,756 ms in B. The six forced-speech counting sweeps remained
+at 0/960 each. The three room sweeps retained 960/960, 673/960 and 960/960.
+The sweeps vary alignment within recordings and do not measure independent
+trials. The historical ducking input does not enable ducking in this build.
 
 ## Acceptance boundary
 
