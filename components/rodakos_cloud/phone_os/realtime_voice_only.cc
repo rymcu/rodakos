@@ -681,6 +681,16 @@ std::string BuildRealtimeVoiceInputMessage(const char* event,
     return message;
 }
 
+std::string BuildRealtimeVoiceSessionEndMessage(const std::string& session_id) {
+    if (session_id.empty()) return {};
+    cJSON* root = cJSON_CreateObject();
+    AddEnvelope(root, kRealtimeVoiceEventSessionEnd, session_id);
+    cJSON_AddStringToObject(root, "reason", "local-stop");
+    std::string message = JsonToString(root);
+    cJSON_Delete(root);
+    return message;
+}
+
 std::string BuildRealtimeVoiceWakeMessage(const std::string& session_id,
                                           const std::string& wake_word) {
     if (session_id.empty() || wake_word.empty()) {

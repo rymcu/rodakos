@@ -194,7 +194,7 @@ a schema in [`contracts/rodak-realtime-voice/v1/schemas/`](../contracts/rodak-re
 | server → device | `output.start` | `sessionId`, optional `text` and `playbackEpoch` |
 | server → device | `output.caption` (draft, §6.2) | `sessionId`, `playbackEpoch`, `captionSeq`, `firstAudioSeq`, `lastAudioSeq`, `text` |
 | server → device | `output.stop` | `sessionId`, optional `reason` and `playbackEpoch` |
-| server → device | `session.end` | `sessionId`, optional `reason` |
+| either direction | `session.end` | `sessionId`, optional `reason` |
 | server → device | `error` | optional `sessionId`, non-empty `code`, non-empty `message`, boolean `retryable` |
 
 The initial wake turn is `wake.detected` followed by
@@ -206,6 +206,17 @@ means no more audio for that utterance. The device drains the local TTS tail
 before sending the next `input.start`. A user saying “再见” is an application
 action that causes the server to send `session.end`. `goodbye` is not a wire
 event in this contract.
+
+When the device leaves an established realtime conversation locally, it sends
+`session.end` with reason `local-stop` before closing the transport. This ends
+the conversation without submitting the microphone tail for recognition.
+`input.stop` still submits an utterance. A peer receiving `session.end` closes
+locally without echoing the event.
+
+The server can mark an early `output.stop` with reason `interrupted`. Count a
+device-initiated interruption and its acknowledgement for the same playback
+epoch once. An absent reason is compatible with older senders. It cannot by
+itself prove that the entire reply played.
 
 `session.end.reason` is informational. The device handles every reason as an ordinary session
 end and re-arms local wake. Rodak currently sends these reasons: `goodbye-intent` (the user said
@@ -309,6 +320,9 @@ Rules:
   not an error.
 - A barge-in (`playback.abort`), `session.end`, a reconnect or a local stop cancels the accepted turn.
   The device ignores a late `turn.accepted` for a cancelled turn under the rule above.
+- If the server accepts a new utterance before the previous reply starts, the
+  higher `turnId` replaces the previous turn. Cancellation does not produce a
+  `voice-turn-no-reply` error. A rejected speech candidate leaves the turn active.
 - `output.start` without a preceding `turn.accepted` stays valid. The device then goes straight from
   listening to speaking.
 - An announce session (§8) has no user turn and never carries `turn.accepted`.
@@ -558,6 +572,7 @@ events and RAV1 frames against `contracts/rodak-realtime-voice/v1/`.
 
 | Date | Change |
 | --- | --- |
+| 2026-12-22 | Documented the device's `session.end` for local realtime exit, the `interrupted` playback reason and replacement of a pending reply by a new accepted turn. |
 | 2026-11-27 | Draft `output.caption` (§6.2): the descriptor lists `output_caption`, `session.open` asks with `features.output_caption: 1`, and each caption names the RAV1 frames of one sentence. RodakOS implements it, shows turn progress and captions in one Shell bar, and no longer shows progress in the Home status bar. |
 | 2026-11-24 | RodakOS implements `turn.progress`: an ordinary `session.open` also sends `features.turn_progress: 1`, the device drops events outside the current accepted turn or with an old `seq`, and the Home status bar shows the step until `output.start`. |
 | 2026-11-23 | RodakOS implements `turn.accepted`: an ordinary `session.open` sends `features.turn_accepted: 1`, the device drops out-of-order or mistimed events and waits 130 s for `output.start`. |

@@ -10,6 +10,8 @@
 
 namespace rodakos {
 
+const char* VoiceOutputStopLabel(const std::string& reason);
+
 enum class VoiceListeningMode {
     kAutoStop,
     kManualStop,
@@ -151,6 +153,7 @@ public:
     virtual bool SendAudio(const VoiceAudioPacket& packet, uint32_t expected_generation) = 0;
     virtual bool SendStartListening(VoiceListeningMode mode, uint32_t expected_generation) = 0;
     virtual bool SendStopListening(uint32_t expected_generation) = 0;
+    virtual bool SendSessionEnd(uint32_t expected_generation) = 0;
     virtual bool SendWakeWordDetected(const std::string& wake_word,
                                       uint32_t expected_generation) = 0;
     virtual bool SendAbortSpeaking(VoiceAbortReason reason, uint32_t expected_generation,
@@ -189,6 +192,7 @@ public:
     bool SendAudio(const VoiceAudioPacket& packet, uint32_t expected_generation) override;
     bool SendStartListening(VoiceListeningMode mode, uint32_t expected_generation) override;
     bool SendStopListening(uint32_t expected_generation) override;
+    bool SendSessionEnd(uint32_t expected_generation) override;
     bool SendWakeWordDetected(const std::string& wake_word,
                               uint32_t expected_generation) override;
     bool SendAbortSpeaking(VoiceAbortReason reason, uint32_t expected_generation,

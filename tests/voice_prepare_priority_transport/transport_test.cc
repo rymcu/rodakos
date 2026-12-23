@@ -834,6 +834,35 @@ RODAK_TEST("Inbound output state follows the session gate without mirrored field
     RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kError,f.transport->connection_generation()),0U);
 }
 
+RODAK_TEST("Local realtime exit emits session.end and manual input still emits input.stop") {
+    SocketFixture f;
+    RODAK_CHECK(f.Open());
+    const auto generation = f.transport->connection_generation();
+    RODAK_CHECK(f.transport->SendStartListening(rodakos::VoiceListeningMode::kManualStop, generation));
+    RODAK_CHECK(f.transport->SendStopListening(generation));
+    RODAK_CHECK_EQ(prepare_host::SentTexts().back(),
+                   R"({"event":"input.stop","sessionId":")" + Session() + R"("})");
+    RODAK_CHECK(f.transport->SendStartListening(rodakos::VoiceListeningMode::kRealtime, generation));
+    const auto count = prepare_host::SentTexts().size();
+    RODAK_CHECK_FALSE(f.transport->SendSessionEnd(generation + 1));
+    RODAK_CHECK(f.transport->SendSessionEnd(generation));
+    RODAK_CHECK_EQ(prepare_host::SentTexts().size(), count + 1);
+    RODAK_CHECK_EQ(prepare_host::SentTexts().back(),
+                   R"({"event":"session.end","sessionId":")" + Session() + R"(","reason":"local-stop"})");
+}
+
+RODAK_TEST("A server interruption carries the paired playback epoch and reason") {
+    SocketFixture f;
+    RODAK_CHECK(f.Open());
+    StartOutput(f, 1);
+    prepare_host::DeliverFrame(prepare_host::CurrentClient(), kText, true,
+        Text(R"({"event":"output.stop","sessionId":")" + Session() +
+             R"(","playbackEpoch":1,"reason":"interrupted"})"));
+    RODAK_CHECK_EQ(f.recorder.Count(VoiceInboundEventType::kSpeakingStopped), 1U);
+    RODAK_CHECK_EQ(f.recorder.Last().playback_epoch, 1U);
+    RODAK_CHECK_EQ(f.recorder.Last().payload, std::string("interrupted"));
+}
+
 RODAK_TEST("SendAudio numbers RAV1 frames from one per connection") {
     SocketFixture f;
     RODAK_CHECK(f.Open());

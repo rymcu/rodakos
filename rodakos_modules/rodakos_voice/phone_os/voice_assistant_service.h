@@ -149,7 +149,8 @@ private:
                            const std::string& message,
                            uint32_t expected_generation = 0,
                            CloudDiagnosticCode diagnostic = CloudDiagnosticCode::kVoiceUnavailable,
-                           uint32_t expected_recording_transport_generation = 0);
+                           uint32_t expected_recording_transport_generation = 0,
+                           bool local_stop = false);
     void FinishTransportFailure(const VoiceTransportFailure& failure, uint32_t expected_generation);
     // Returns the deferred announce whose ownership the completed cleanup transfers; the
     // caller passes it to HandOffDeferredAnnounce after releasing mutex_.

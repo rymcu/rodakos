@@ -454,11 +454,12 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
 }
 
 void VoiceAssistantService::StopInteraction() {
-    FinishInteraction(VoiceAssistantPhase::kIdle, "Ready");
+    StopInteractionIfCurrent(0);
 }
 
 void VoiceAssistantService::StopInteractionIfCurrent(uint32_t generation) {
-    FinishInteraction(VoiceAssistantPhase::kIdle, "Ready", generation);
+    FinishInteraction(VoiceAssistantPhase::kIdle, "Ready", generation,
+                      CloudDiagnosticCode::kReady, 0, true);
 }
 
 bool VoiceAssistantService::IsIdleForAnnounce() {
@@ -1078,7 +1079,8 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
                                                const std::string& message,
                                                uint32_t expected_generation,
                                                CloudDiagnosticCode diagnostic,
-                                               uint32_t expected_recording_transport_generation) {
+                                               uint32_t expected_recording_transport_generation,
+                                               bool local_stop) {
     if (mutex_ == nullptr) {
         return;
     }
@@ -1089,7 +1091,7 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     uint32_t transport_generation = 0;
     uint32_t token = 0;
     bool should_release = false;
-    bool should_stop_transport = false;
+    bool should_end_session = false;
     bool should_stop_recorder = false;
     bool called_from_io_task = false;
     bool called_from_start_task = false;
@@ -1140,7 +1142,8 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     diagnostic_revision_ = NextCloudDiagnosticRevision();
     token = focus_token_;
     should_release = focus_active_;
-    should_stop_transport = transport_active_ && !announce_;
+    // Ordinary interactions commit a realtime input. input.stop would submit its silent tail.
+    should_end_session = local_stop && transport_active_ && !announce_;
     should_stop_recorder = recorder_active_;
     announce_ = false;
     transport_generation = transport_generation_;
@@ -1176,8 +1179,8 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     // disabling wake must stop ADC ownership immediately.
     StopRecorderIfNeeded(should_stop_recorder);
     DiscardPendingRecorderFrames();
-    if (should_stop_transport) {
-        transport_.SendStopListening(transport_generation);
+    if (should_end_session) {
+        transport_.SendSessionEnd(transport_generation);
     }
     // Closing before joining assistant_io wakes a reconnect attempt that is blocked
     // in OpenAudioChannel.
@@ -1869,6 +1872,10 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
                 if (playback_task_ != nullptr) xTaskNotifyGive(playback_task_);
             }
             xSemaphoreGive(mutex_);
+            if (can_play) {
+                ESP_LOGI(TAG, "Realtime voice output.stop: epoch=%" PRIu32 " reason=%s",
+                         event.playback_epoch, VoiceOutputStopLabel(event.payload));
+            }
             ESP_LOGI(TAG, "Playback audio stats: packets=%" PRIu32
                      " decoded_frames=%" PRIu32 " pcm_bytes=%" PRIu64
                      " write_failures=%" PRIu32 " pcm_peak_dbfs=%.1f pcm_rms_dbfs=%.1f"
@@ -1892,7 +1899,7 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
         case VoiceInboundEventType::kSessionFinished:
             WaitForPlaybackIdle();
             DrainPlayback();
-            StopInteraction();
+            FinishInteraction(VoiceAssistantPhase::kIdle, "Ready");
             break;
         case VoiceInboundEventType::kTurnAccepted: {
             // 契约 §6.1：服务端已决定回答。停掉追问窗口，开始 130 s 的回复时限。

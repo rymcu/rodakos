@@ -132,8 +132,19 @@ bool NoopVoiceAssistantTransport::SendStartListening(VoiceListeningMode,
     return Reject("start listening", expected_generation);
 }
 
+const char* VoiceOutputStopLabel(const std::string& reason) {
+    // This value reaches serial logs. Never expose arbitrary server-provided text.
+    if (reason.empty() || reason == "completed") return "completed";
+    if (reason == "interrupted") return "interrupted";
+    return "unknown";
+}
+
 bool NoopVoiceAssistantTransport::SendStopListening(uint32_t expected_generation) {
     return Reject("stop listening", expected_generation);
+}
+
+bool NoopVoiceAssistantTransport::SendSessionEnd(uint32_t expected_generation) {
+    return Reject("end session", expected_generation);
 }
 
 bool NoopVoiceAssistantTransport::SendWakeWordDetected(

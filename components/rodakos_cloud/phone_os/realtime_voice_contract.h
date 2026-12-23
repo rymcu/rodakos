@@ -238,6 +238,8 @@ std::string BuildRealtimeVoiceInputMessage(const char* event,
                                            const std::string& session_id,
                                            const std::string& mode = {});
 
+std::string BuildRealtimeVoiceSessionEndMessage(const std::string& session_id);
+
 std::string BuildRealtimeVoiceWakeMessage(const std::string& session_id,
                                           const std::string& wake_word);
 

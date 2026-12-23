@@ -143,7 +143,17 @@ public:
         ++listen_starts;
         return Current(expected);
     }
-    bool SendStopListening(uint32_t expected) override { return Current(expected); }
+    std::atomic<unsigned> input_stops{0};
+    std::atomic<unsigned> session_ends{0};
+    bool SendStopListening(uint32_t expected) override {
+        ++input_stops;
+        return Current(expected);
+    }
+    bool SendSessionEnd(uint32_t expected) override {
+        if (!Current(expected)) return false;
+        ++session_ends;
+        return true;
+    }
     bool SendWakeWordDetected(const std::string&, uint32_t expected) override {
         return Current(expected);
     }
@@ -434,6 +444,25 @@ RODAK_TEST("empty capture queue keeps the real assistant listening while recorde
     RODAK_CHECK_FALSE(state.stopping);
 }
 
+RODAK_TEST("local realtime exit ends only the active session without submitting the tail") {
+    Fixture f;
+    f.StartInitialized();
+    f.service.StopInteraction();
+    f.service.StopInteraction();
+    RODAK_CHECK_EQ(f.transport.session_ends.load(), 1U);
+    RODAK_CHECK_EQ(f.transport.input_stops.load(), 0U);
+}
+
+RODAK_TEST("peer session end closes without echoing a session or input stop") {
+    Fixture f;
+    f.StartInitialized();
+    f.transport.EndSession();
+    RODAK_CHECK(WaitUntil([&] { return !f.service.GetState().transport_active; }));
+    f.service.StopInteraction();
+    RODAK_CHECK_EQ(f.transport.session_ends.load(), 0U);
+    RODAK_CHECK_EQ(f.transport.input_stops.load(), 0U);
+}
+
 RODAK_TEST("terminal capture failure exits real listening and speaking then permits restart") {
     for (const bool speaking : {false, true}) {
         Fixture f;
@@ -450,6 +479,8 @@ RODAK_TEST("terminal capture failure exits real listening and speaking then perm
         RODAK_CHECK_EQ(state.diagnostic, rodakos::CloudDiagnosticCode::kVoiceUnavailable);
         RODAK_CHECK_FALSE(state.recorder_active || state.transport_active || state.focus_active);
         RODAK_CHECK_FALSE(f.transport.IsAudioChannelOpen());
+        RODAK_CHECK_EQ(f.transport.session_ends.load(), 0U);
+        RODAK_CHECK_EQ(f.transport.input_stops.load(), 0U);
         RODAK_CHECK(f.Start());
         RODAK_CHECK_EQ(f.service.GetPhaseSnapshot(), rodakos::VoiceAssistantPhase::kListening);
     }
@@ -669,6 +700,8 @@ RODAK_TEST("resource observation follows announce flags without a recorder claim
     RODAK_CHECK(SettledAndMatches(f.service, state,
                                   Observation::kFocus | Observation::kTransport));
     f.service.StopInteraction();
+    RODAK_CHECK_EQ(f.transport.session_ends.load(), 0U);
+    RODAK_CHECK_EQ(f.transport.input_stops.load(), 0U);
     RODAK_CHECK(SettledAndMatches(f.service, f.service.GetState(), 0U));
 }
 
@@ -1507,6 +1540,30 @@ RODAK_TEST("output.start text captions a short reply and an interrupt clears it 
     RODAK_CHECK_EQ(shown, std::string("好的，马上打开。"));
     RODAK_CHECK(interrupted);
     RODAK_CHECK(cleared);
+}
+
+RODAK_TEST("output stop diagnostics are allowlisted and never include server text") {
+    RODAK_CHECK_EQ(std::string(rodakos::VoiceOutputStopLabel("")), std::string("completed"));
+    RODAK_CHECK_EQ(std::string(rodakos::VoiceOutputStopLabel("completed")), std::string("completed"));
+    RODAK_CHECK_EQ(std::string(rodakos::VoiceOutputStopLabel("interrupted")), std::string("interrupted"));
+    RODAK_CHECK_EQ(std::string(rodakos::VoiceOutputStopLabel("private text\nreason=interrupted")),
+                   std::string("unknown"));
+}
+
+RODAK_TEST("all output stop reasons preserve the queued tail and re-arm without a local abort") {
+    for (const char* reason : {"interrupted", "completed", "unknown-future-reason"}) {
+        Fixture f;
+        f.StartInitialized();
+        f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 3);
+        f.transport.SpeakingAudio(9, 3);
+        f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStopped, 3, reason);
+        RODAK_CHECK(WaitUntil([] { return CountMarker(9) == 960 * 4 && !fake_codec::open; }));
+        RODAK_CHECK(WaitUntil([&] {
+            return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
+        }));
+        RODAK_CHECK_EQ(f.transport.aborts.load(), 0U);
+        RODAK_CHECK_EQ(f.transport.session_ends.load(), 0U);
+    }
 }
 
 RODAK_TEST("epochless output.stop after tagged output.start drains and re-arms follow-up") {

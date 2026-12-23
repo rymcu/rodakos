@@ -169,6 +169,35 @@ class SerialVoiceToolTests(unittest.TestCase):
 
 
 class CycleSessionTests(unittest.TestCase):
+    def test_server_interruptions_are_distinct_from_local_vad_and_scoped_to_one_cycle(self):
+        marker = "I (111) VoiceAssistantService: Realtime voice output.stop: epoch=1 reason="
+        stats = "I (111) VoiceAssistantService: Playback audio stats:"
+        first = cycle_log().replace(stats, marker + "interrupted\n" + stats)
+        second = cycle_log(1, 2, True).replace(stats, marker + "completed\n" + stats)
+        text = first + with_interruptions(second, (1, 1, 1))
+        self.assertEqual(tool.output_stop_counts(text), {
+            "server_interruptions": 1, "completed_outputs": 1, "unknown_output_stops": 0,
+        })
+        trace = validate_cycle_sessions(text, 2)
+        self.assertFalse(trace["passed"])
+        a, b = trace["sessions"]
+        self.assertFalse(a["passed"])
+        self.assertTrue(b["passed"])
+        self.assertEqual((a["server_interruptions"], a["vad_interruptions"]), (1, 0))
+        self.assertEqual((b["server_interruptions"], b["vad_interruptions"]), (0, 1))
+        self.assertFalse(validate_same_session_turns(valid_log().replace(
+            stats, marker + "interrupted\n" + stats), 2)["passed"])
+
+    def test_legacy_and_unfamiliar_stop_reasons_do_not_imply_a_server_interruption(self):
+        self.assertEqual(tool.output_stop_counts(valid_log())["server_interruptions"], 0)
+        text = cycle_log(final=True).replace(
+            "I (111)", "I (110) VoiceAssistantService: Realtime voice output.stop: "
+            "epoch=1 reason=unknown\nI (111)")
+        trace = validate_cycle_sessions(text, 1)
+        self.assertTrue(trace["passed"], trace)
+        self.assertEqual(trace["sessions"][0]["unknown_output_stops"], 1)
+        self.assertEqual(trace["sessions"][0]["completed_outputs"], 0)
+
     def test_each_cycle_allows_multiple_completed_playbacks(self):
         trace = validate_cycle_sessions(cycle_log(2) + cycle_log(3, 2, True), 2)
         self.assertTrue(trace["passed"], trace)
