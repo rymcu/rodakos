@@ -57,16 +57,24 @@ of fresh silence, followed by at least 360 ms of continuous VAD speech. Inside
 the last 360 ms of that speech, frames totalling at least 180 ms must pass both
 energy gates:
 
-- DC-removed AFE output RMS of at least 256 (about -42.1 dBFS).
-- AFE output power at least 1/32 (−15 dB) of the loudest gain-consistent microphone
-  input power over the last 200 ms (plus a −3 dB / −6 dB room-reverberation decay tail
-  across 200–320 ms), measured before AEC. For strong output (RMS at least 512), the
-  ratio is 1/96. When all qualifying frames in the 360 ms speech window carry loud or
-  marginal echo-residual characteristics, `VoiceBargeInPolicy` extends required passing
-  evidence from 180 ms to 240 ms (and to the full 360 ms when every passing frame sits
-  below `kVeryStrongSpeechPower = 1024²` with ≥ 48× input-to-output attenuation), while
-  keeping 180 ms as soon as any clear frame appears. Frames flagged `gain_transition`
-  exempt local barge-in confirmation without interrupting PCM uplink.
+- DC-removed AFE output RMS of at least 256 at 30 dB or 128 at 24 dB.
+- A microphone-to-AFE power ratio of at most 32× for weak output. Strong output
+  uses the limits below. The input is the loudest gain-consistent microphone
+  power over the last 200 ms, with a −3 dB / −6 dB decay tail across 200–320 ms.
+  Unknown input power skips the ratio check.
+
+| Microphone gain | Strong RMS | Strong ratio limit | Loud residual (both conditions) | Deep residual |
+| --- | ---: | ---: | --- | --- |
+| 30 dB | ≥512 | 96× | input ≥16,777,216 and ratio ≥8× | ratio ≥48× and PCM power <1,048,576 |
+| 24 dB | ≥256 | 64× | input ≥3,000,000 and ratio ≥5× | ratio ≥48× at any PCM power |
+
+Weak output at ≥16× is also residual. At 24 dB, deep frames only count
+toward a full 360 ms of passing evidence. Other passing frames can confirm
+independently with 240 ms, or 180 ms if at least one is clear. A short
+confirmation skips any deep prefix when choosing the onset. At 30 dB, all
+passing frames count toward 180 ms with a clear frame, 240 ms with only
+residual frames, or 360 ms if all are deep. Gain transitions contribute
+no evidence and cannot confirm a local interruption. PCM uplink continues.
 
 Short noise, invalid VAD, missing frames, and stale queued PCM do not trigger an
 interruption. A VAD silence frame ends the run and clears the energy evidence.
@@ -349,6 +357,70 @@ concurrently with cached GT911 touch polling (`19` `Touch poll alive` intervals,
 against live Rodak TTS and a calibrated desktop loudspeaker in one room.
 Multi-board validation and live human talkers across multiple rooms/SNR tiers
 remain open.
+
+## High-volume counting regression (#110)
+
+The COM6 baseline after the server interruption changes had 15/30 local
+interruptions at volume 90 and 16/30 at 100. Of these, 26 occurred 11.9–12.6 s
+into the reply. MIC3 samples the ES8311 output before the amplifier. Distortion
+introduced after that tap can leave strong AFE peaks even when the input
+is 56–64 times stronger. The policy uses no timer or transcript rule for counting.
+
+### Offline comparison
+
+The last six 60 ms AFE frames of capture `5015a3a1` include a 408,965-power
+peak against an estimated 22,995,099 input. The last frame matches the logged
+254,782 / 4,179,120 output and input powers. The old policy counted three
+passing frames, including the deep peak. The two remaining frames alone
+cannot confirm. The new loud-input threshold sits above the 2.32–2.52 million
+far-field examples and below the 3.1 million echo samples. A 5× lower bound
+includes the observed 5.5–7.7× low-attenuation bursts.
+
+The following stress test holds VAD at speech after arming and runs the C++
+policy at each of 960 possible sample offsets. Each run uses 13 frames starting
+seven frames before AFE sample 78,400 (volume 90) or 64,023 (volume 100),
+plus the offset. Reconstruct MIC1 peaks from DC-removed 320-sample reads ending
+at or before the AFE frame end, with the normal 200/260/320 ms decay boundaries.
+Shift the last read by −2, 0 or +1 blocks to test timing sensitivity.
+
+| Capture | Policy | −40 ms | 0 ms | +20 ms |
+| --- | --- | ---: | ---: | ---: |
+| Volume 90 | #109 | 677/960 | 677/960 | 682/960 |
+| Volume 90 | #110 | 0/960 | 0/960 | 0/960 |
+| Volume 100 | #109 | 0/960 | 0/960 | 55/960 |
+| Volume 100 | #110 | 0/960 | 0/960 | 0/960 |
+
+These counts describe overlapping alignments of two recordings. They do not
+estimate the probability of a live interruption or measure ESP-SR VAD recall.
+
+### Downlink damping estimate
+
+For a first estimate, cascade two −2 dB peaking filters (925 Hz, Q=6 and
+1,700 Hz, Q=4) on the DC-removed 16 kHz MIC3 loopback. Compare the first
+83,200 samples of the volume-90 capture (before interruption) and all 96,000
+samples of the volume-100 capture. Sum squared FFT magnitudes over 960-sample
+Hann windows with a 320-sample hop, including both band edges.
+
+| Volume | Full-band power change | Peak level change | 850–1,000 Hz | 1,500–1,900 Hz |
+| ---: | ---: | ---: | ---: | ---: |
+| 90 | −0.28 dB | −0.67 dB | −1.54 dB | −1.54 dB |
+| 100 | −0.38 dB | −0.76 dB | −1.66 dB | −1.63 dB |
+
+The calculation only estimates the change at the electrical reference.
+The playback path stays unchanged. Measuring acoustic distortion and perceived
+loudness requires a speaker test with and without the filters. The enclosure
+and amplifier contributions have not been isolated.
+
+### Build and host checks
+
+WSL Debian ASan/UBSan passed the 41 policy tests within the 478-test app
+model, 111 frontend tests with four negative-control groups, and 108 voice
+service tests. ESP-IDF 6.0.2 built the default signed BigSmart application
+(7,662,368 B in 13,959,168 B) with immutable Recovery (338,864 B in 2,621,440 B).
+The separate 5,249,584 B Stage B build omits local wake, wake AEC, AGC,
+chime and voice diagnostics. Its source list retains the interruption policy
+and excludes the wake service, serial diagnostics and AEC capture. Camera
+teardown and screen JPEG link checks passed in both configurations.
 
 ## Acceptance boundary
 
