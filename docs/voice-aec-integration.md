@@ -422,6 +422,83 @@ chime and voice diagnostics. Its source list retains the interruption policy
 and excludes the wake service, serial diagnostics and AEC capture. Camera
 teardown and screen JPEG link checks passed in both configurations.
 
+### COM6 results, 2026-12-23
+
+BigSmart ran the development-signed production flavor `20261223-123246`
+from `0d86f4e` (application SHA-256
+`6a83fc79ecbc819fe502a0692613926b9fe6113f093c46439ec9374cabd7c99e`).
+The device passed the read-only bootloader, partition and Recovery comparison
+and all nine boot markers after the NVS-preserving update.
+
+For each `barge_count.wav` prompt, switch to physical microphones at the first
+playback marker. Match each device log to the server by session ID. All 60
+sessions entered 24 dB headroom, retained the expected prompt digest, logged
+one completed output, closed normally and had zero codec write failures.
+
+| Volume | Local interruptions before | Local interruptions after | Server interruptions after |
+| ---: | ---: | ---: | ---: |
+| 90 | 15/30 | 0/30 | 0/30 |
+| 100 | 16/30 | 0/30 | 0/30 |
+
+The 11.9–12.6 s cluster disappeared in this run. Active interruption results
+were less consistent. Each USB case below used two replays per volume during
+an active story. Each room case played the single-clause clip through the
+PC speaker with physical microphones enabled. Counts show local confirmations
+and completed replies on the original connection, respectively.
+
+| Stimulus | Volume 90 | Volume 100 |
+| --- | --- | --- |
+| USB single clause | 2/2, 2/2 | 2/2, 2/2 |
+| USB two clauses, 500 ms | 2/2, 2/2 | 2/2, 2/2 |
+| USB two clauses, 700 ms | 2/2, 2/2 | 2/2, 2/2 |
+| Room, AEC capture armed, nominal +1.2 s | 2/2, 2/2 | 2/2, 1/2 |
+
+There were no duplicate local abort / interrupted `output.stop` counts.
+For the last volume-100 trial the server received the device abort and
+completed ASR on 4,240 ms of audio with an empty transcript. The device timed
+out without a second playback. A short-packet diagnostic in that trace
+describes a single packet. Only three of the four armed trials produced
+saved waveforms because the last run exited while waiting for a reply.
+
+Replaying the three saved room recordings through both policies gave
+identical decisions, confirmation frames and onset times for each sample
+offset. The two volume-90 clips triggered at 960/960 and 673/960 offsets,
+and the volume-100 clip at 960/960. This uses the same forced-speech test
+as above, with zero input shift and 30 frames starting at sample 9,600 plus
+the offset. All three captures came from successful interruptions. They
+cannot explain misses in the separate trials below.
+
+**The active-interruption gate remains open.** Outside the capture protocol,
+two initial volume-90 trials with muted PC output were excluded. The first
+two unmuted attempts at +1.2 s both missed. Starting 850 ms after the 24 dB
+gain log gave 2/2 local interruptions with replies at 90 and 0/2 at 100.
+The table below keeps a separate fixed-delay comparison with no recording,
+using +1.2 s from the switch to live microphones. A miss ended the trial after
+15 s. A server stop was counted separately and did not qualify as a local hit.
+
+| Policy and conversation VAD | Additional counting interruptions | Room local hits (90, 100) | Same-session replies (90, 100) |
+| --- | --- | --- | --- |
+| #109 control, mode 0 | Not repeated | 1/2, 1/2 | 1/2, 1/2 |
+| #110, mode 0 | See 60 trials above | 0/2, 1/2 | 0/2, 1/2 |
+| #110, mode 1 | 0/4 | 1/1, 1/1 | 1/1, 0/1 |
+| #110, mode 2 | 0/4 | 0/1, 0/1 | 0/1, 0/1 |
+
+One #110 mode-0 volume-90 trial had a server interruption during the
+stimulus. The harness ended that trial on return to listening, so there is
+no evidence of a subsequent answer. Each alternate mode ran two counting
+trials per volume. The small samples and varying story audio cannot establish
+equivalent recall or isolate a gain-transition effect. Keep mode 0 pending
+matched speaker and live 0.5 m / 1.5 m human tests.
+
+During voice tests the largest free internal and DMA blocks both stayed
+at or above 12,800 B, also seen on the #109 control. The post-voice
+Camera smoke completed three preview/close cycles with zero errors and zero
+median internal heap drop. Main-task health samples had at least 46,499 B
+internal and 38,299 B DMA free. During Camera the MQTT task observed the
+largest free block fall to 7,936 B for both heaps. Sampling does not establish
+continuous peak usage. The final flash restored the exact mode-0
+application above, with reported and desired volume both 80.
+
 ## Acceptance boundary
 
 Host tests cover barge-in timing, VAD end ownership, playback epochs, stale
