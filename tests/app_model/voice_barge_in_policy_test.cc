@@ -793,3 +793,128 @@ RODAK_TEST("barge in rejects Vol 100 four-frame loud residual harmonic bursts at
     RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{h1, h2, gap, h3, h1, gap}}));
     RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{h1, h2, h3, h1, gap, gap}}));
 }
+
+RODAK_TEST("barge in does not reuse the frames that complete initial arming") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Frames(policy, time, false, kArmFrames - 2, onset);
+    for (int i = 0; i < 2; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 108856, 292818, onset, true));
+    }
+    const uint32_t speech_start = time;
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 0, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true));
+    RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true));
+    RODAK_CHECK_EQ(onset, speech_start);
+}
+
+RODAK_TEST("barge in pre-onset cannot promote residual or unmeasured speech") {
+    for (const uint32_t input : {9041238U, 0U}) {
+        VoiceBargeInPolicy policy;
+        uint32_t time = 0, onset = 0;
+        policy.StartPlayback(time);
+        Arm(policy, time, onset);
+        for (int i = 0; i < 2; ++i) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 108856, 292818, onset, true));
+        }
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 532886, input, onset, true));
+        for (int i = 0; i < 5; ++i) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 0, onset, true));
+        }
+    }
+}
+
+RODAK_TEST("barge in counts only VAD-positive residuals toward residual confirmation") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int i = 0; i < 2; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 108856, 292818, onset, true));
+    }
+    const uint32_t speech_start = time;
+    for (int i = 0; i < 5; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 532886, 9041238, onset, true));
+    }
+    RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 532886, 9041238, onset, true));
+    RODAK_CHECK_EQ(onset, speech_start);
+}
+
+RODAK_TEST("barge in caps pre-onset at 120 ms even with longer frames") {
+    for (const uint32_t first : {60U, 120U}) {
+        VoiceBargeInPolicy policy;
+        uint32_t time = 0, onset = 0;
+        policy.StartPlayback(time);
+        Arm(policy, time, onset);
+        RODAK_CHECK_FALSE(policy.Observe(time += first, first, true, false, 108856, 292818, onset, true));
+        const uint32_t last_pre_start = time;
+        RODAK_CHECK_FALSE(policy.Observe(time += 120, 120, true, false, 108856, 292818, onset, true));
+        RODAK_CHECK_FALSE(policy.Observe(time += 120, 120, true, true, 0, 0, onset, true));
+        RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true));
+        RODAK_CHECK_EQ(onset, last_pre_start);
+    }
+}
+
+RODAK_TEST("barge in drops unverified pre-onset at a new silence dip") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 108856, 292818, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 0, onset, true));
+    const uint32_t last_pre_start = time;
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 108856, 292818, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true));
+    RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 0, 0, onset, true));
+    RODAK_CHECK_EQ(onset, last_pre_start);
+}
+
+RODAK_TEST("barge in waits for the clear second onset in the Vol 100 room trace") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    auto next = [&](bool vad, uint32_t pcm, uint32_t input) {
+        return policy.Observe(time += 60, 60, true, vad, pcm, input, onset, true);
+    };
+    // room-100-09-A: the two strong preframes precede a single marginal pass.
+    RODAK_CHECK_FALSE(next(false, 177136, 532896));
+    RODAK_CHECK_FALSE(next(false, 206352, 532896));
+    RODAK_CHECK_FALSE(next(true, 31608, 532896));
+    RODAK_CHECK_FALSE(next(true, 520, 266448));
+    RODAK_CHECK_FALSE(next(true, 115, 133224));
+    RODAK_CHECK_FALSE(next(true, 76, 25869));
+    RODAK_CHECK_FALSE(next(true, 57, 679));
+    RODAK_CHECK_FALSE(next(false, 37, 348));
+    RODAK_CHECK_FALSE(next(false, 29, 328));
+    RODAK_CHECK_FALSE(next(false, 47, 32514));
+    RODAK_CHECK_FALSE(next(false, 30, 95628));
+    RODAK_CHECK_FALSE(next(false, 258, 95628));
+    const uint32_t second_start = time;
+    RODAK_CHECK_FALSE(next(false, 68652, 95628));
+    RODAK_CHECK_FALSE(next(true, 62624, 288985));
+    RODAK_CHECK_FALSE(next(true, 4294, 331667));
+    RODAK_CHECK(next(true, 67035, 331667));
+    RODAK_CHECK_EQ(onset, second_start);
+}
+
+RODAK_TEST("barge in cannot verify a pending prefix across a gain transition") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = UINT32_MAX - 780, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int i = 0; i < 2; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 108856, 292818, onset, true));
+    }
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 0, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true, true));
+    const uint32_t settled_start = time;
+    for (int i = 0; i < 2; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true));
+    }
+    RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true));
+    RODAK_CHECK_EQ(onset, settled_start);
+}

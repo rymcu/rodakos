@@ -15,6 +15,7 @@ constexpr uint32_t kResidualEvidenceMs = 240;
 constexpr uint32_t kHeadroomResidualEvidenceMs = 300;
 // Verified low-attenuation near-end speech at 24 dB can confirm earlier to cut TTS masking.
 constexpr uint32_t kHeadroomFastClearConfirmMs = 240;
+constexpr uint32_t kMaxPreOnsetMs = 120;
 constexpr uint32_t kDeepResidualEvidenceMs = 360;
 constexpr uint32_t kLoudInputPower = 4096U * 4096U;
 constexpr uint64_t kResidualPowerRatio = 8;
@@ -234,29 +235,25 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     have_frame_ = true;
     last_frame_ms_ = frame_end_ms;
     if (!vad_speech) {
+        if (speech_ms_ != 0) pre_onset_count_ = 0;
         speech_ms_ = 0;
         ClearSpeechEvidence();
         silence_ms_ = std::min(kSilenceRearmMs, silence_ms_ + duration_ms);
         armed_ = silence_ms_ >= kSilenceRearmMs;
-        if (armed_) armed_headroom_ = true;
-        if (adc_headroom && !gain_transition &&
+        // The frame completing the initial silence belongs exclusively to arming.
+        if (armed_headroom_ && adc_headroom && !gain_transition &&
             ClassifyFrame(pcm_power, input_power, true).measured_clear(input_power)) {
             if (pre_onset_count_ > 0) {
-                const int32_t gap = static_cast<int32_t>(
-                    frame_end_ms - pre_onset_[pre_onset_count_ - 1].frame_end_ms);
-                if (gap <= 0 ||
-                    gap > static_cast<int32_t>(duration_ms + kTimestampToleranceMs)) {
-                    pre_onset_count_ = 0;
-                }
-            }
-            if (pre_onset_count_ == pre_onset_.size()) {
-                pre_onset_[0] = pre_onset_[1];
-                pre_onset_count_ = 1;
+                const auto last = pre_onset_[pre_onset_count_ - 1];
+                // Power was measured over whole frames, so keep only a whole-frame suffix.
+                pre_onset_count_ = last.duration_ms + duration_ms <= kMaxPreOnsetMs ? 1 : 0;
+                if (pre_onset_count_) pre_onset_[0] = last;
             }
             pre_onset_[pre_onset_count_++] = {frame_end_ms, static_cast<uint16_t>(duration_ms)};
         } else {
             pre_onset_count_ = 0;
         }
+        if (armed_) armed_headroom_ = true;
         return false;
     }
     stats_.vad_speech_ms += duration_ms;
@@ -286,24 +283,25 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
         pre_onset_count_ = 0;
         return false;
     }
-    if (speech_ms_ == 0 && adc_headroom && pre_onset_count_ > 0) {
-        const int32_t gap = static_cast<int32_t>(
-            frame_end_ms - pre_onset_[pre_onset_count_ - 1].frame_end_ms);
-        if (gap > 0 && gap <= static_cast<int32_t>(duration_ms + kTimestampToleranceMs)) {
-            onset_ms_ = pre_onset_[0].frame_end_ms - pre_onset_[0].duration_ms;
-            for (size_t i = 0; i < pre_onset_count_; ++i) {
-                speech_ms_ += pre_onset_[i].duration_ms;
-                evidence_[evidence_index_] = {pre_onset_[i].frame_end_ms,
-                                              pre_onset_[i].duration_ms, false, false, true};
-                evidence_index_ = (evidence_index_ + 1) % evidence_.size();
-            }
-        }
-    }
-    pre_onset_count_ = 0;
-
     const bool passed = energy.passed();
     if (speech_ms_ == 0 || (passed && RecentSpeechEvidence(frame_end_ms).duration_ms == 0)) {
         onset_ms_ = frame_end_ms - duration_ms;
+    }
+    // A delayed VAD edge can start with a quiet frame. Wait for independent clear
+    // speech in this run before crediting either the prefix time or its energy.
+    if (!adc_headroom) pre_onset_count_ = 0;
+    if (pre_onset_count_ > 0 && energy.measured_clear(input_power)) {
+        bool have_prefix = false;
+        for (size_t i = 0; i < pre_onset_count_; ++i) {
+            const auto& frame = pre_onset_[i];
+            if (frame_end_ms - frame.frame_end_ms >= kSpeechConfirmMs) continue;
+            if (!have_prefix) onset_ms_ = frame.frame_end_ms - frame.duration_ms;
+            have_prefix = true;
+            speech_ms_ += frame.duration_ms;
+            evidence_[evidence_index_] = {frame.frame_end_ms, frame.duration_ms, false, false, true};
+            evidence_index_ = (evidence_index_ + 1) % evidence_.size();
+        }
+        pre_onset_count_ = 0;
     }
     speech_ms_ += duration_ms;
     // Speech energy dips between syllables, and AEC/NS cut it further during playback,
