@@ -673,3 +673,49 @@ RODAK_TEST("barge in exempts gain transition frames without disarming and enforc
     RODAK_CHECK(
         policy.Observe(time += 60, 60, true, true, 542471, 37199656, onset, true, false));
 }
+
+namespace {
+struct PowerFrame {
+    uint32_t pcm;
+    uint32_t input;
+};
+
+bool ConfirmHeadroomWindow(const std::array<PowerFrame, kConfirmFrames>& frames) {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (const auto& frame : frames) {
+        if (policy.Observe(time += 60, 60, true, true, frame.pcm, frame.input, onset, true)) {
+            return true;
+        }
+    }
+    return false;
+}
+}
+
+RODAK_TEST("barge in rejects the Vol 90 counting tail at 24 dB") {
+    // 5015a3a1: aligned 60 ms AFE powers and reconstructed MIC1 peaks, ending at the logged trigger.
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{
+        {408965, 22995099}, {53083, 21107497}, {3825, 10553748},
+        {13798, 5276874}, {223801, 4179120}, {254782, 4179120},
+    }}));
+}
+
+RODAK_TEST("barge in requires a full window for high power deep echo at 24 dB") {
+    constexpr PowerFrame low{522000, 33600000};
+    constexpr PowerFrame high{567000, 33600000};
+    constexpr PowerFrame gap{0, 33600000};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{low, high, gap, high, low, high}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{high, high, gap, high, high, high}}));
+}
+
+RODAK_TEST("barge in separates sparse low ERLE echo from far field double talk at 24 dB") {
+    constexpr PowerFrame gap{};
+    for (const PowerFrame echo : {PowerFrame{600000, 3300000}, PowerFrame{1000000, 7700000}}) {
+        RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{echo, gap, gap, echo, gap, echo}}));
+    }
+    constexpr PowerFrame far1{167000, 2321300};
+    constexpr PowerFrame far2{179000, 2523900};
+    RODAK_CHECK(ConfirmHeadroomWindow({{far1, gap, far2, gap, gap, far1}}));
+}
