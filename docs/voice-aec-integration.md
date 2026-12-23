@@ -69,12 +69,21 @@ energy gates:
 | 24 dB | ≥256 | 64× | input ≥3,000,000 and ratio ≥5× | ratio ≥48× at any PCM power |
 
 Weak output at ≥16× is also residual. At 24 dB, deep frames only count
-toward a full 360 ms of passing evidence. Other passing frames can confirm
-independently with 240 ms, or 180 ms if at least one is clear. A short
-confirmation skips any deep prefix when choosing the onset. At 30 dB, all
-passing frames count toward 180 ms with a clear frame, 240 ms with only
-residual frames, or 360 ms if all are deep. Gain transitions contribute
-no evidence and cannot confirm a local interruption. PCM uplink continues.
+toward a full 360 ms of passing evidence. Non-deep residual frames require
+300 ms independently (5 of 6 frames) to block four-frame Vol 100 nonlinear
+harmonic bursts, while a window containing clear speech requires 180 ms.
+Verified clear 24 dB speech (`input_power > 0` and not residual) can also
+confirm once the run reaches 240 ms with 180 ms of clear evidence, and up to
+two contiguous clear frames (120 ms) observed while ESP-SR `vad_min_speech_ms`
+still holds `vad_speech=false` carry over when VAD transitions to speech. Once
+24 dB mode has armed after the initial post-grace silence, a brief `<180 ms`
+VAD silence dip clears the current speech run and evidence without disarming
+the policy for an immediately following utterance. A short confirmation skips
+any deep prefix when choosing the onset. At 30 dB, all passing frames count
+toward 180 ms with a clear frame, 240 ms with only residual frames, or 360 ms
+if all are deep, and `<180 ms` silence dips still require 180 ms silence
+rearm. Gain transitions contribute no evidence and cannot confirm a local
+interruption. PCM uplink continues.
 
 Short noise, invalid VAD, missing frames, and stale queued PCM do not trigger an
 interruption. A VAD silence frame ends the run and clears the energy evidence.
@@ -606,9 +615,74 @@ Of the 24 pairs, 11 completed a second reply only with B and three only
 with A. Local triggers favored B in six pairs and A in three. B requested
 ducking in 23 trials, but only 15 attenuated a frame whose original PCM
 peak exceeded 128. In nine of the 17 local hits that happened before
-confirmation. Natural pauses and late cues limit attribution. The observed
-reply improvement warrants more testing. This experiment does not establish
-a reduction in empty ASR or justify enabling ducking by default.
+confirmation. Natural pauses and late cues limit attribution. In the matching
+pure-playback counting controls, the stock `20261223-123246` package had 0/30
+local self-interruptions at Vol 90 and 3/30 at Vol 100 (at +7.43 s, +11.95 s,
+and +11.93 s, all four-frame loud/marginal residuals; 0/60 server), while B
+had 0/30 at each volume (interleaved A control 0/10, 0 server) but entered
+ducking on 20/60 counting trials and attenuated non-quiet frames on 15/60.
+The observed reply improvement warrants more testing, but these side effects
+do not justify enabling ducking by default.
+
+### 24 dB onset carryover, sticky arming, and 300 ms residual gate, 2026-12-23
+
+Frame traces from the missed room trials and the three stock Vol 100 counting
+leaks identified three policy bottlenecks under 24 dB headroom:
+
+- Brief 60–120 ms `vad=0` dips immediately before user speech disarmed an
+  already-armed 24 dB policy (`tx05`, `tx08`).
+- ESP-SR `vad_min_speech_ms = 128 ms` held `vad=0` across the first two 60 ms
+  frames of clear near-end speech (`tx02`, `tx03`, `room-90-01-A`,
+  `room-90-02-A`), delaying confirmation past the first clause of
+  `barge_single.wav` so TTS masked the middle syllables of the second clause.
+- All four stock counting leaks across the prior 180 trials (`prod-count-90-15`,
+  `stock-100-11`, `stock-100-24`, `stock-100-30`) passed via 240 ms (4 frames)
+  of `loud_residual` / marginal residual rather than clear frames.
+
+Keeping 30 dB behavior unchanged, `VoiceBargeInPolicy` under 24 dB now retains
+armed state across `<180 ms` silence dips (still clearing `speech_ms_` and
+evidence on every `vad=0`), carries up to 120 ms of contiguous measured clear
+pre-onset frames across a `vad=0 -> 1` edge (never echoing `loud_residual` or
+unknown-input frames, and never firing without VAD speech), confirms verified
+clear speech once 240 ms of run has 180 ms of measured clear evidence, and
+raises pure-residual 24 dB evidence from 240 ms to 300 ms.
+
+Offline C++ ASan/UBSan replay of the updated policy passed 481/481 `app_model`
+tests (including 44 policy tests), 4/4 `voice_identity_integration`, and
+108/108 `voice_wake_service` tests. On recorded hardware traces it produced
+0/960 false triggers across all six forced-speech echo sweeps (`v90_-2/0/+1`,
+`v100_-2/0/+1`), preserved 960/960, 673/960, and 960/960 on the three saved
+room captures, produced 0/8 on failure-study counting traces and 0/70 on the
+`duck-ab` counting traces, and raised room recall from 5/13 to 8/13 on the
+failure-study traces (recovering `tx03`, `tx05`, `tx08`; −120 to −180 ms on
+`tx06`/`tx07`) and from 13/24 to 15/24 on `duck-ab` Arm A (median latency
+1,751 ms vs 1,933 ms).
+
+ESP-IDF 6.0.2 built signed BigSmart package `20261223-205835`
+(`ota-20261223-voice110-v2`, `rodakos.bin` 7,663,728 B in 13,959,168 B `ota_0`,
+app SHA-256 `5a83b338afe287a59bf204e8ea78f43ac95bf95683ebe914ab49fff0baf78871`,
+immutable Recovery 338,864 B) and the Stage B trimmed target (`5,250,768 B`);
+JPEG allocator and Camera teardown link audits passed in both builds. After
+NVS-preserving flash on COM6, read-only partition/Recovery verification and
+all 9/9 boot markers passed.
+
+| COM6 suite (`20261223-205835`) | Volume 90 | Volume 100 |
+| --- | --- | --- |
+| Live-mic pure-playback counting (`barge_count.wav`) | 0/30 local, 0/30 server | 0/30 local, 0/30 server |
+| USB barge-in (`single`, `500 ms`, `700 ms`, 2 reps each) | 6/6 local, 6/6 replies | 6/6 local, 6/6 replies |
+| Live room speaker (`barge_single.wav`, 4 delays × 2) | 6/8 local, 3/8 replies (0 server-only) | 6/8 local, 3/8 replies (1 server-only) |
+
+All 60 counting trials completed normally with zero codec write failures. In
+the 16 live desktop-speaker trials, local recall rose to 12/16 (75.0%; 13/16
+including one Vol 100 server abort) with four first-clause early interrupts at
+1,012–1,219 ms (zero duplicate local/server counts). Server traces on the six
+local hits that timed out before a second reply showed `VAD_START`,
+`PLAYBACK_ABORT`, and `VAD_END` arriving cleanly on the server, which stopped
+at `vad-interrupt-started` without running a second ASR turn. Post-voice
+3-cycle Camera smoke passed 3/3 (`error = 0`, `internal_heap_median_drop = 0.0`,
+`internal_free >= 45,363 B`, `dma_free >= 37,119 B`, `internal_largest >= 20,480 B`,
+`supervisor_stack_min_free = 5,992 B`), and device volume returned to 80.
+Controlled live-human 0.5 m and 1.5 m double-talk on COM6 remains open.
 
 ## Acceptance boundary
 

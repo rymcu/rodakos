@@ -11,6 +11,10 @@ constexpr uint32_t kSpeechConfirmMs = 360;
 constexpr uint32_t kSpeechEvidenceMs = 180;
 // At high speaker levels the first echo burst can also pass three frames.
 constexpr uint32_t kResidualEvidenceMs = 240;
+// At 24 dB, nonlinear speaker harmonics can span four 60 ms residual frames at Vol 100.
+constexpr uint32_t kHeadroomResidualEvidenceMs = 300;
+// Verified low-attenuation near-end speech at 24 dB can confirm earlier to cut TTS masking.
+constexpr uint32_t kHeadroomFastClearConfirmMs = 240;
 constexpr uint32_t kDeepResidualEvidenceMs = 360;
 constexpr uint32_t kLoudInputPower = 4096U * 4096U;
 constexpr uint64_t kResidualPowerRatio = 8;
@@ -33,6 +37,49 @@ constexpr uint64_t kStrongSpeechEchoRatio = 96;
 constexpr uint32_t kHeadroomLoudInputPower = 3000000;
 constexpr uint64_t kHeadroomResidualRatio = 5;
 constexpr uint64_t kHeadroomStrongEchoRatio = 64;
+
+struct FrameEnergy {
+    bool quiet = false;
+    bool echo = false;
+    bool deep_residual = false;
+    bool loud_residual = false;
+
+    bool passed() const { return !quiet && !echo; }
+    bool measured_clear(uint32_t input_power) const {
+        return passed() && !loud_residual && input_power != 0;
+    }
+};
+
+FrameEnergy ClassifyFrame(uint32_t pcm_power, uint32_t input_power, bool adc_headroom) {
+    FrameEnergy energy;
+    // WebRTC VAD also labels low-level residual playback as speech after AEC.
+    // Require AC energy; DC offset must not turn a quiet frame into speech.
+    energy.quiet =
+        pcm_power < VoiceBargeInPolicy::EffectiveSpeechPower(
+                        VoiceBargeInPolicy::kMinimumSpeechPower, adc_headroom);
+    const bool below_strong_speech =
+        pcm_power < VoiceBargeInPolicy::EffectiveSpeechPower(
+                        VoiceBargeInPolicy::kStrongSpeechPower, adc_headroom);
+    const uint64_t strong_ratio =
+        adc_headroom ? kHeadroomStrongEchoRatio : kStrongSpeechEchoRatio;
+    const uint64_t allowed_ratio = below_strong_speech ? kEchoResidualRatio : strong_ratio;
+    energy.echo = !energy.quiet && input_power != 0 &&
+                  static_cast<uint64_t>(pcm_power) * allowed_ratio < input_power;
+    const uint32_t loud_input = adc_headroom ? kHeadroomLoudInputPower : kLoudInputPower;
+    const uint64_t residual_ratio =
+        adc_headroom ? kHeadroomResidualRatio : kResidualPowerRatio;
+    energy.deep_residual =
+        (adc_headroom || pcm_power < VoiceBargeInPolicy::kVeryStrongSpeechPower) &&
+        input_power != 0 &&
+        static_cast<uint64_t>(pcm_power) * kDeepResidualPowerRatio <= input_power;
+    energy.loud_residual =
+        energy.deep_residual ||
+        (input_power >= loud_input &&
+         static_cast<uint64_t>(pcm_power) * residual_ratio <= input_power) ||
+        (below_strong_speech && input_power != 0 &&
+         static_cast<uint64_t>(pcm_power) * kMarginalResidualPowerRatio <= input_power);
+    return energy;
+}
 }
 
 void VoiceVadEndPolicy::Reset() {
@@ -104,9 +151,11 @@ void VoicePlaybackEpochPolicy::Interrupt() {
 
 void VoiceBargeInPolicy::ClearEvidence() {
     armed_ = false;
+    armed_headroom_ = false;
     have_frame_ = false;
     silence_ms_ = 0;
     speech_ms_ = 0;
+    pre_onset_count_ = 0;
     ClearSpeechEvidence();
 }
 
@@ -125,6 +174,7 @@ VoiceBargeInPolicy::SpeechWindow VoiceBargeInPolicy::RecentSpeechEvidence(
             window.duration_ms += entry.evidence_ms;
             if (!entry.loud_residual) window.has_clear_frame = true;
             if (!entry.deep_residual) window.non_deep_ms += entry.evidence_ms;
+            if (entry.measured_clear) window.clear_measured_ms += entry.evidence_ms;
         }
     }
     return window;
@@ -188,71 +238,97 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
         ClearSpeechEvidence();
         silence_ms_ = std::min(kSilenceRearmMs, silence_ms_ + duration_ms);
         armed_ = silence_ms_ >= kSilenceRearmMs;
+        if (armed_) armed_headroom_ = true;
+        if (adc_headroom && !gain_transition &&
+            ClassifyFrame(pcm_power, input_power, true).measured_clear(input_power)) {
+            if (pre_onset_count_ > 0) {
+                const int32_t gap = static_cast<int32_t>(
+                    frame_end_ms - pre_onset_[pre_onset_count_ - 1].frame_end_ms);
+                if (gap <= 0 ||
+                    gap > static_cast<int32_t>(duration_ms + kTimestampToleranceMs)) {
+                    pre_onset_count_ = 0;
+                }
+            }
+            if (pre_onset_count_ == pre_onset_.size()) {
+                pre_onset_[0] = pre_onset_[1];
+                pre_onset_count_ = 1;
+            }
+            pre_onset_[pre_onset_count_++] = {frame_end_ms, static_cast<uint16_t>(duration_ms)};
+        } else {
+            pre_onset_count_ = 0;
+        }
         return false;
     }
     stats_.vad_speech_ms += duration_ms;
+    const bool is_armed = armed_ || (adc_headroom && armed_headroom_);
     if (gain_transition) {
         stats_.transition_exempted_ms += duration_ms;
         silence_ms_ = 0;
-        if (!armed_) {
+        pre_onset_count_ = 0;
+        if (!is_armed) {
             return false;
         }
         if (speech_ms_ == 0) {
             onset_ms_ = frame_end_ms - duration_ms;
         }
         speech_ms_ += duration_ms;
-        evidence_[evidence_index_] = {frame_end_ms, 0, false, false};
+        evidence_[evidence_index_] = {frame_end_ms, 0, false, false, false};
         evidence_index_ = (evidence_index_ + 1) % evidence_.size();
         return false;
     }
 
-    // WebRTC VAD also labels low-level residual playback as speech after AEC.
-    // Require AC energy; DC offset must not turn a quiet frame into speech.
-    const bool quiet = pcm_power < EffectiveSpeechPower(kMinimumSpeechPower, adc_headroom);
-    const bool below_strong_speech =
-        pcm_power < EffectiveSpeechPower(kStrongSpeechPower, adc_headroom);
-    const uint64_t strong_ratio = adc_headroom ? kHeadroomStrongEchoRatio : kStrongSpeechEchoRatio;
-    const uint64_t allowed_ratio = below_strong_speech ? kEchoResidualRatio : strong_ratio;
-    const bool echo = !quiet && input_power != 0 &&
-                      static_cast<uint64_t>(pcm_power) * allowed_ratio < input_power;
-    if (quiet) stats_.quiet_rejected_ms += duration_ms;
-    if (echo) stats_.echo_rejected_ms += duration_ms;
+    const FrameEnergy energy = ClassifyFrame(pcm_power, input_power, adc_headroom);
+    if (energy.quiet) stats_.quiet_rejected_ms += duration_ms;
+    if (energy.echo) stats_.echo_rejected_ms += duration_ms;
 
     silence_ms_ = 0;
-    if (!armed_) {
+    if (!is_armed) {
+        pre_onset_count_ = 0;
         return false;
     }
-    const bool passed = !quiet && !echo;
+    if (speech_ms_ == 0 && adc_headroom && pre_onset_count_ > 0) {
+        const int32_t gap = static_cast<int32_t>(
+            frame_end_ms - pre_onset_[pre_onset_count_ - 1].frame_end_ms);
+        if (gap > 0 && gap <= static_cast<int32_t>(duration_ms + kTimestampToleranceMs)) {
+            onset_ms_ = pre_onset_[0].frame_end_ms - pre_onset_[0].duration_ms;
+            for (size_t i = 0; i < pre_onset_count_; ++i) {
+                speech_ms_ += pre_onset_[i].duration_ms;
+                evidence_[evidence_index_] = {pre_onset_[i].frame_end_ms,
+                                              pre_onset_[i].duration_ms, false, false, true};
+                evidence_index_ = (evidence_index_ + 1) % evidence_.size();
+            }
+        }
+    }
+    pre_onset_count_ = 0;
+
+    const bool passed = energy.passed();
     if (speech_ms_ == 0 || (passed && RecentSpeechEvidence(frame_end_ms).duration_ms == 0)) {
         onset_ms_ = frame_end_ms - duration_ms;
     }
     speech_ms_ += duration_ms;
     // Speech energy dips between syllables, and AEC/NS cut it further during playback,
     // so the energy gates need only part of the recent VAD run, not every frame.
-    const uint32_t loud_input = adc_headroom ? kHeadroomLoudInputPower : kLoudInputPower;
-    const uint64_t residual_ratio = adc_headroom ? kHeadroomResidualRatio : kResidualPowerRatio;
-    const bool deep_residual =
-        (adc_headroom || pcm_power < kVeryStrongSpeechPower) &&
-        input_power != 0 &&
-        static_cast<uint64_t>(pcm_power) * kDeepResidualPowerRatio <= input_power;
-    const bool loud_residual =
-        deep_residual ||
-        (input_power >= loud_input &&
-         static_cast<uint64_t>(pcm_power) * residual_ratio <= input_power) ||
-        (below_strong_speech && input_power != 0 &&
-         static_cast<uint64_t>(pcm_power) * kMarginalResidualPowerRatio <= input_power);
     evidence_[evidence_index_] = {frame_end_ms, static_cast<uint16_t>(passed ? duration_ms : 0),
-                                  loud_residual, deep_residual};
+                                  energy.loud_residual, energy.deep_residual,
+                                  energy.measured_clear(input_power)};
     evidence_index_ = (evidence_index_ + 1) % evidence_.size();
-    if (speech_ms_ < kSpeechConfirmMs) return false;
     const auto window = RecentSpeechEvidence(frame_end_ms);
     // A single less attenuated syllable must not promote deep 24 dB echo
     // into the shorter window. Independent speech can still interrupt over it.
-    const uint32_t required_ms = window.has_clear_frame ? kSpeechEvidenceMs : kResidualEvidenceMs;
-    const bool exclude_deep = adc_headroom && window.non_deep_ms >= required_ms;
-    const bool normal_pass = !adc_headroom && window.non_deep_ms > 0 &&
-                             window.duration_ms >= required_ms;
-    if (!exclude_deep && !normal_pass && window.duration_ms < kDeepResidualEvidenceMs) {
+    const bool fast_clear = adc_headroom && speech_ms_ >= kHeadroomFastClearConfirmMs &&
+                            window.clear_measured_ms >= kSpeechEvidenceMs;
+    const uint32_t headroom_required_ms =
+        window.has_clear_frame ? kSpeechEvidenceMs : kHeadroomResidualEvidenceMs;
+    const bool exclude_deep =
+        fast_clear || (adc_headroom && speech_ms_ >= kSpeechConfirmMs &&
+                       window.non_deep_ms >= headroom_required_ms);
+    const uint32_t normal_required_ms =
+        window.has_clear_frame ? kSpeechEvidenceMs : kResidualEvidenceMs;
+    const bool normal_pass = !adc_headroom && speech_ms_ >= kSpeechConfirmMs &&
+                             window.non_deep_ms > 0 && window.duration_ms >= normal_required_ms;
+    const bool full_deep =
+        speech_ms_ >= kSpeechConfirmMs && window.duration_ms >= kDeepResidualEvidenceMs;
+    if (!exclude_deep && !normal_pass && !full_deep) {
         return false;
     }
     uint32_t earliest_window_pass_ms = frame_end_ms;

@@ -82,11 +82,17 @@ private:
         uint16_t evidence_ms = 0;
         bool loud_residual = false;
         bool deep_residual = false;
+        bool measured_clear = false;
+    };
+    struct PreOnsetFrame {
+        uint32_t frame_end_ms = 0;
+        uint16_t duration_ms = 0;
     };
     struct SpeechWindow {
         uint32_t duration_ms = 0;
         bool has_clear_frame = false;
         uint32_t non_deep_ms = 0;
+        uint32_t clear_measured_ms = 0;
     };
 
     void ClearEvidence();
@@ -95,6 +101,7 @@ private:
     bool playing_ = false;
     bool fired_ = false;
     bool armed_ = false;
+    bool armed_headroom_ = false;
     bool have_frame_ = false;
     uint32_t playback_start_ms_ = 0;
     uint32_t last_frame_ms_ = 0;
@@ -105,6 +112,10 @@ private:
     // undercount evidence.
     std::array<SpeechEvidence, 18> evidence_{};
     size_t evidence_index_ = 0;
+    // Retains up to 120 ms of contiguous clear 24 dB frames while ESP-SR vad_min_speech_ms holds
+    // vad_speech=false at utterance onset.
+    std::array<PreOnsetFrame, 2> pre_onset_{};
+    size_t pre_onset_count_ = 0;
     Stats stats_;
 };
 

@@ -621,21 +621,21 @@ RODAK_TEST("barge in exempts gain transition frames without disarming and enforc
     RODAK_CHECK(policy.Observe(time, 60, true, true, 20000, 40000, onset, true, false));
 
     // 3. Marginal 24 dB post-transition echo residual below strong speech tier (pcm=17,062,
-    //    input=426,686, ratio=25x >= 16x) requires 240 ms (4 frames) instead of 180 ms (3 frames).
+    //    input=426,686, ratio=25x >= 16x) requires 300 ms (5 frames) at 24 dB instead of 180 ms.
     policy.StartPlayback(4000);
     time = 4000;
     Arm(policy, time, onset);
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         time += 60;
         RODAK_CHECK_FALSE(
             policy.Observe(time, 60, true, true, 17062, 426686, onset, true, false));
     }
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 2; ++i) {
         time += 60;
         RODAK_CHECK_FALSE(
             policy.Observe(time, 60, true, true, 2500, 426686, onset, true, false));
     }
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         time += 60;
         RODAK_CHECK_FALSE(
             policy.Observe(time, 60, true, true, 17062, 426686, onset, true, false));
@@ -704,8 +704,8 @@ RODAK_TEST("barge in keeps deep headroom peaks out of shorter mixed windows") {
     constexpr PowerFrame deep{300000, 14400000};
     constexpr PowerFrame loud{300000, 14399999};
     constexpr PowerFrame clear{167000, 2321300};
-    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{deep, gap, deep, loud, loud, loud}}));
-    RODAK_CHECK(ConfirmHeadroomWindow({{deep, gap, loud, loud, loud, loud}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{deep, gap, loud, loud, loud, loud}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{deep, loud, loud, loud, loud, loud}}));
     RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{deep, gap, deep, gap, deep, clear}}));
     RODAK_CHECK(ConfirmHeadroomWindow({{deep, gap, deep, clear, clear, clear}}));
     RODAK_CHECK(ConfirmHeadroomWindow({{deep, deep, deep, deep, deep, deep}}));
@@ -716,8 +716,8 @@ RODAK_TEST("barge in headroom loud input and low ERLE boundaries are inclusive")
     constexpr PowerFrame echo{600000, 3000000};
     constexpr PowerFrame below{500000, 2999999};
     constexpr PowerFrame strong{600001, 3000000};
-    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{echo, gap, echo, gap, gap, echo}}));
-    RODAK_CHECK(ConfirmHeadroomWindow({{echo, gap, echo, gap, echo, echo}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{echo, gap, echo, gap, echo, echo}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{echo, gap, echo, echo, echo, echo}}));
     RODAK_CHECK(ConfirmHeadroomWindow({{below, gap, below, gap, gap, below}}));
     RODAK_CHECK(ConfirmHeadroomWindow({{strong, gap, strong, gap, gap, strong}}));
 }
@@ -736,4 +736,60 @@ RODAK_TEST("barge in anchors a short headroom interruption after the deep echo p
                        i == 2);
     }
     RODAK_CHECK_EQ(onset, start);
+}
+
+RODAK_TEST("barge in stays armed across brief 24 dB silence dips while clearing run evidence") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 26211, 51504, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 29906, 51504, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 192, 3413218, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 57885, 3413218, onset, true));
+    const uint32_t utterance_start = time;
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 26211, 51504, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 29906, 51504, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 5558, 46913, onset, true));
+    RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 18253, 44338, onset, true));
+    RODAK_CHECK_EQ(onset, utterance_start);
+}
+
+RODAK_TEST("barge in folds clear 24 dB pre-onset frames on VAD start and ignores echo pre-onset") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    const uint32_t pre_start = time;
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 108856, 292818, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 91025, 787400, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 15180, 1052268, onset, true));
+    RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 211675, 2452129, onset, true));
+    RODAK_CHECK_EQ(onset, pre_start);
+
+    policy.StartPlayback(2000);
+    time = 2000;
+    Arm(policy, time, onset);
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 493018, 10195611, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 234083, 10195611, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 35880, 8739502, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 20370, 4369751, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 4180, 2184875, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 24334, 214946, onset, true));
+
+    policy.StartPlayback(4000);
+    time = 4000;
+    Arm(policy, time, onset);
+    for (int i = 0; i < 6; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 108856, 292818, onset, true));
+    }
+}
+
+RODAK_TEST("barge in rejects Vol 100 four-frame loud residual harmonic bursts at 24 dB") {
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame h1{532886, 9041238};
+    constexpr PowerFrame h2{578379, 6553037};
+    constexpr PowerFrame h3{424561, 5345815};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{h1, h2, gap, h3, h1, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{h1, h2, h3, h1, gap, gap}}));
 }
