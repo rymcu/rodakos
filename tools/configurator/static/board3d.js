@@ -39,6 +39,7 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
       this.fullscreen = false;
       this.inlineHeight = 380;
       this.autoSpin = false;
+      this.reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
       this.showLabels = true;
       this.exploded = false;
       this.viewPreset = "iso";
@@ -848,7 +849,7 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
           this.boardRoot.rotation.y += 0.006;
         }
 
-        const pulse = 0.55 + 0.45 * Math.sin(now * 0.009);
+        const pulse = this.reducedMotion ? 0.75 : 0.55 + 0.45 * Math.sin(now * 0.009);
         for (const rec of this.pinRecords) {
           if (rec.stateKey === "conflict") {
             rec.postMat.emissiveIntensity = 0.45 + 0.8 * pulse;
