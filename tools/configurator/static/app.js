@@ -1946,7 +1946,7 @@
           <div class="card">
             <div class="card-header">
               <h3>1. 外接显示屏幕配置</h3>
-              <span class="muted" style="font-size:11px">devices_amend.yaml</span>
+              <span class="muted amend-file-tag" style="font-size:11px">devices_amend.yaml</span>
             </div>
             <div class="display-mode-pills">
               <div class="disp-pill ${p.display.kind === "none" ? "active" : ""}" data-disp-kind="none">无外接扩展屏</div>
@@ -2071,7 +2071,7 @@
           <div class="card">
             <div class="card-header">
               <h3>2. I²C 主总线与板载 RGB 灯引脚重映射</h3>
-              <span class="muted" style="font-size:11px">peripherals_amend.yaml</span>
+              <span class="muted amend-file-tag" style="font-size:11px">peripherals_amend.yaml</span>
             </div>
             <label class="wiz-switch-row" style="margin-bottom:8px">
               <div>
@@ -3352,7 +3352,7 @@
         : []),
       ...(ev.features.includes("storage")
         ? [
-            ["CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY", "保留 SD 卡暂存 Recovery OTA 后端 (~18 KiB)", "4MB Direct A/B 分区设备无需此后端，建议关闭"],
+            ["CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY", "保留 SD 卡暂存 Recovery OTA 后端 (~18 KiB)", "使用双备份分区的 4MB 设备无需此后端，建议关闭"],
             ["CONFIG_RODAKOS_STORAGE_WEB_FILES", "保留局域网 HTTP 网页文件管理 (~24 KiB)", "仅需本地 SD 读写时可关闭"],
           ]
         : []),
@@ -4052,7 +4052,9 @@
     const natW = state.dagView.lastNaturalW;
     const natH = state.dagView.lastNaturalH;
 
-    if (state.dagView.mode === "read") state.dagView.scale = 1;
+    if (state.dagView.mode === "read") {
+      state.dagView.scale = Math.min(1, Math.max(240, wrap.clientWidth - 18) / natW);
+    }
     if (state.dagView.mode === "fit") {
       const availW = Math.max(240, wrap.clientWidth - 18);
       const availH = Math.max(160, wrap.clientHeight - 18);
@@ -4571,8 +4573,32 @@
     ];
 
     const current = binReady && art.recipe_matches;
-    $("wizFlashMode").replaceChildren(...modeDefs.map(m => new Option(flashLabels[m.id], m.id)));
-    $("wizFlashMode").value = state.flashConfig.flashMode;
+    const wizModes = $("wizFlashModes");
+    if (wizModes) {
+      wizModes.innerHTML = modeDefs
+        .map((m) => {
+          const activeCls = state.flashConfig.flashMode === m.id ? "active" : "";
+          const dangerCls = m.danger ? "danger" : "";
+          return `
+            <label class="flash-mode-card ${activeCls} ${dangerCls}" data-fmode="${escapeHtml(m.id)}">
+              <div class="flash-mode-title">
+                <span>${m.danger ? "⚠ " : ""}${escapeHtml(m.title)}</span>
+                <span class="badge">${escapeHtml(m.tag)}</span>
+              </div>
+              <div class="flash-mode-desc">${escapeHtml(m.desc)}</div>
+            </label>
+          `;
+        })
+        .join("");
+      wizModes.querySelectorAll(".flash-mode-card").forEach((card) => {
+        choice(card, "wiz-flash-mode", card.dataset.fmode, card.dataset.fmode === state.flashConfig.flashMode, () => {
+          const restore = rememberFocus();
+          state.flashConfig.flashMode = card.dataset.fmode;
+          renderFlashStudioPanel();
+          restore();
+        });
+      });
+    }
 
     const modeCardsHtml = modeDefs
       .map((m) => {
@@ -4581,7 +4607,7 @@
         return `
           <label class="flash-mode-card ${activeCls} ${dangerCls}" data-fmode="${escapeHtml(m.id)}">
             <div class="flash-mode-title">
-              <span>${escapeHtml(m.title)}</span>
+              <span>${m.danger ? "⚠ " : ""}${escapeHtml(m.title)}</span>
               <span class="badge">${escapeHtml(m.tag)}</span>
             </div>
             <div class="flash-mode-desc">${escapeHtml(m.desc)}</div>
@@ -5015,10 +5041,6 @@
     });
     $("btnWizCompile").addEventListener("click", () => startLocalAction("build"));
     $("btnWizBuildAndFlash").addEventListener("click", () => triggerFlashJob("build_and_flash"));
-    $("wizFlashMode").addEventListener("change", e => {
-      state.flashConfig.flashMode = e.target.value;
-      renderFlashStudioPanel();
-    });
     $("wizInputProductId").addEventListener("input", e => {
       markCustomPresetIfChanged();
       state.draft.product = e.target.value.trim();
@@ -5124,7 +5146,7 @@
     if (typeof ResizeObserver !== "undefined") {
       let rafId = 0;
       const ro = new ResizeObserver(() => {
-        if (state.dagView.mode === "fit" && state.activeView === "dag") {
+        if (state.activeView === "dag") {
           if (rafId) cancelAnimationFrame(rafId);
           rafId = requestAnimationFrame(() => {
             rafId = 0;

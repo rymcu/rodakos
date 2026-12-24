@@ -59,6 +59,7 @@ async page => {
     await page.reload();
     await ui(".scenario-card").first().waitFor();
     check(await ui("#draftRestore").isHidden(), "Restore prompt without a stored draft");
+    check(Boolean(await ui("#presetSelect").getAttribute("aria-label")), "Preset select has no accessible name");
     const cancelShown = await ui("#btnCancelBuild").evaluate(el => {
       el.classList.remove("hidden");
       const shown = getComputedStyle(el).display !== "none";
@@ -104,6 +105,7 @@ async page => {
     await page.keyboard.press("Tab");
     check(await ui('input[name=scenario]:focus').count(), "Scenario skipped by Tab");
     await step(3);
+    check(await ui(".amend-file-tag:visible").count() === 0, "Guided wiring shows amend file names");
     const cs = ui("#wizPeriphMount [data-lcd-field=cs]");
     await cs.fill("11");
     await cs.press("Tab");
@@ -112,6 +114,10 @@ async page => {
     check(await ui("#wizPeriphMount [aria-invalid=true]").count() === 2, "Missing conflict indicators");
     check(await ui("#btnQuickFlash").isDisabled(), "Invalid draft allows quick flash");
     await step(5);
+    check(await ui("#wizFlashModes .flash-mode-card").count() === 4, "Wizard flash cards missing");
+    await ui("#wizFlashModes [data-fmode=VerifyOnly]").click();
+    await ready();
+    check(await ui("#artifactFlashStudioMount .flash-mode-card.active").getAttribute("data-fmode") === "VerifyOnly", "Wizard flash mode not shared with flash panel");
     await ui("#wizValidDot").click();
     check(await ui("#wizPeriphMount [aria-invalid=true]:focus").count(), "No jump to conflict");
     check(await ui('.wiz-step[data-step="3"].has-error').count(), "Conflict step not flagged");
@@ -152,7 +158,7 @@ async page => {
     await page.keyboard.press("Escape");
     check(await ui("#buildMenu").isHidden() && await ui("#btnBuildMenu:focus").count(), "Escape does not close the build menu");
     await ui("[data-view=artifact]").click();
-    await ui("[data-fmode=VerifyOnly]").click();
+    await ui("#artifactFlashStudioMount [data-fmode=VerifyOnly]").click();
     await ui("#studioPortCustomInput").fill("COM99");
     check(await ui("[data-port]").evaluateAll(es => es.every(e => e.value === "COM99")), "Port mismatch");
     const submit = async () => {
@@ -166,7 +172,7 @@ async page => {
     const read = (await submit()).flash_options;
     check(read.port === "COM99" && read.flash_mode === "VerifyOnly" && !read.verify_boot, "Unsafe override");
     mockImage = true;
-    await ui("[data-fmode=PreserveNvs]").click();
+    await ui("#artifactFlashStudioMount [data-fmode=PreserveNvs]").click();
     await edit("#inputDeviceName", "New draft");
     check((await submit()).action === "build_and_flash", "Old image reused");
     mockImage = false;
@@ -175,6 +181,10 @@ async page => {
     await ui("[data-view=dag]").click();
     const size = await ui(".dag-node text").first().evaluate(el => parseFloat(getComputedStyle(el).fontSize) * el.getScreenCTM().a);
     check(size >= 12, "Unreadable graph");
+    await page.setViewportSize({ width: 1280, height: 768 });
+    await page.waitForTimeout(250);
+    check(await page.evaluate(() => document.querySelector("#dagSvg").getBoundingClientRect().width <= document.querySelector("#dagCanvasWrap").clientWidth), "Dependency graph clipped at 1280 px");
+    await page.setViewportSize({ width: 1366, height: 768 });
 
     // Multi-draft restore/discard isolation and storage write-failure recovery.
     await ui("#btnModeGuided").click();

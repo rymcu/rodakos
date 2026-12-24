@@ -39,7 +39,7 @@
     <!-- Preset & Window Region Visibility Controls -->
     <div class="topbar-center">
       <span id="draftBadge" class="hidden">自定义草稿</span>
-      <select id="presetSelect" class="preset-select" title="切换产品、开发板或还原自定义草稿"></select>
+      <select id="presetSelect" class="preset-select" aria-label="预设：产品、开发板或自定义草稿" title="切换产品、开发板或还原自定义草稿"></select>
 
       <div id="layoutTogglesGroup" class="layout-toggles" title="点击可完全隐藏或显示对应窗口区域">
         <button id="btnToggleSidebar" class="layout-btn active" title="显示/完全隐藏左侧配置栏 (快捷键 [)">
@@ -223,7 +223,7 @@
                   <h3>Flash 容量与字库/编译优化</h3>
                   <span id="wizStep3Pct" class="pct-badge">80%</span>
                 </div>
-                <p class="card-desc">双备份 Direct A/B 单槽上限随模组 Flash 自动匹配（4MB 为 <strong>1.81 MiB</strong>、8MB 为 <strong>3.81 MiB</strong>、16MB 为 <strong>7.81 MiB</strong>；16MB BigSmart 主槽位为 <strong>13.31 MiB</strong>）。</p>
+                <p class="card-desc">固件存放在两个备份槽位中，新固件写入空闲槽位，升级失败时仍可启动旧版本。单个槽位的容量上限随模组 Flash 自动匹配（4MB 为 <strong>1.81 MiB</strong>、8MB 为 <strong>3.81 MiB</strong>、16MB 为 <strong>7.81 MiB</strong>；16MB BigSmart 主槽位为 <strong>13.31 MiB</strong>）。</p>
                 <div id="wizSlimToggles" class="wiz-switch-list"></div>
               </div>
 
@@ -267,10 +267,14 @@
               </div>
             </div>
 
+            <div class="wiz-subheading">
+              <h3>刷写方式</h3>
+              <span class="muted">编译完成后对设备执行的操作；刷写前会再次确认串口与方式。</span>
+            </div>
+            <div id="wizFlashModes" class="wiz-flash-modes" role="radiogroup" aria-label="设备操作"></div>
             <div class="wiz-device-row">
               <label>目标串口 <input id="wizPort" class="port-select" data-port list="serialPorts" placeholder="选择或输入串口" autocomplete="off" /></label>
               <span data-port-state></span>
-              <label>设备操作 <select id="wizFlashMode"></select></label>
               <span id="wizArtifactState"></span>
             </div>
             <div id="wizReviewSummary" class="wiz-review-card"></div>
