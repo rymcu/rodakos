@@ -724,6 +724,39 @@ at 0/960 each. The three room sweeps retained 960/960, 673/960 and 960/960.
 The sweeps vary alignment within recordings and do not measure independent
 trials. The historical ducking input does not enable ducking in this build.
 
+#### COM6 retest with the reviewed changes
+
+Seven new boundary cases cover initial arming, missing clear speech,
+residual-only confirmation, mixed and 120 ms frames, replacement of a
+pending prefix, the delayed second onset and a gain transition across
+clock rollover. Six failed against `e16e550`. All 51 policy cases passed
+against `55675fb` under ASan/UBSan.
+
+ESP-IDF 6.0.2 produced the development-signed production flavor
+`20261224-070502` (7,663,872 B, SHA-256
+`55c1c124444ea2287efd70124cecfa5135668aeb23f3f6bba82d3bb5e95f7c60`),
+using the same 338,864 B immutable Recovery. The Stage B trimmed build was
+5,250,928 B. Both builds passed the camera teardown and JPEG allocator link
+checks. The incremental flash retained NVS and passed all nine startup checks.
+
+| COM6, ordinary image | Volume 90 | Volume 100 |
+| --- | ---: | ---: |
+| Counting, local / server false interruptions | 0/30, 0/30 | 0/30, 0/30 |
+| USB, local / completed same-session replies | 6/6, 6/6 | 6/6, 6/6 |
+| Room speaker, local / completed same-session replies | 4/8, 1/8 | 5/8, 2/8 |
+
+All 60 counting prompts matched the expected digest. There were no codec
+write failures or duplicate local/server interruptions of the first playback.
+The room test repeated the four PC speaker delays twice per volume. Local
+confirmations fell from 12/16 to 9/16 and completed replies from 6/16 to
+3/16 between live batches. The six local hits without a reply each had a
+server-side speech end but no second ASR start. This differs from a completed
+ASR call returning empty text. Seven other trials had no interruption.
+The live stories and room input differed between batches, so the fixed-input
+replay and live results must be interpreted separately. Room recall and
+follow-up reliability remain open. The three-cycle post-voice Camera smoke
+completed with zero errors and no median internal heap drop.
+
 ## Acceptance boundary
 
 Host tests cover barge-in timing, VAD end ownership, playback epochs, stale
