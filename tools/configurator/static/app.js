@@ -11,6 +11,7 @@
     persistedDraftJson: null,
     draftStorageOk: true,
     pendingPersist: null,
+    pendingAdopt: null,
     layout: {
       sidebarVisible: true,
       summaryVisible: true,
@@ -800,17 +801,33 @@
   }
 
   function adoptSavedProductPreset(savedDraft) {
+    if (!savedDraft) return false;
     if (
       state.activePresetKey !== "__custom__" ||
-      JSON.stringify(savedDraft) !== JSON.stringify(state.draft) ||
-      !state.bootstrap?.products?.some((p) => p.product === savedDraft.product)
+      JSON.stringify(savedDraft) !== JSON.stringify(state.draft)
     ) {
+      state.pendingAdopt = null;
       return false;
     }
+    if (!state.bootstrap?.products?.some((p) => p.product === savedDraft.product)) {
+      return false;
+    }
+    state.pendingAdopt = null;
     state.activePresetKey = "product:" + savedDraft.product;
     populatePresetSelect();
     syncActions();
     return true;
+  }
+
+  function refreshBootstrapProducts() {
+    apiGet("/api/bootstrap")
+      .then((boot) => {
+        state.bootstrap.products = boot.products;
+        if (!adoptSavedProductPreset(state.pendingAdopt)) {
+          populatePresetSelect();
+        }
+      })
+      .catch((err) => showToast(err.message));
   }
 
   function removeStoredDraft(key) {
@@ -4821,7 +4838,7 @@
     $("btnBuild").classList.toggle("hidden", running);
     renderFlashStudioPanel();
 
-    let pendingAdopt = null;
+    let productSavedInBatch = false;
     if (Array.isArray(snapshot.logs)) {
       for (const entry of snapshot.logs) {
         if (entry.seq > state.lastLogSeq) {
@@ -4833,9 +4850,10 @@
               JSON.stringify(savedDraft) === JSON.stringify(state.draft);
             markDraftPersisted(savedDraft, savedFromCustom);
             if (savedFromCustom && !adoptSavedProductPreset(savedDraft)) {
-              pendingAdopt = savedDraft;
+              state.pendingAdopt = savedDraft;
             }
             state.pendingPersist = null;
+            productSavedInBatch = true;
           }
         }
       }
@@ -4845,20 +4863,10 @@
       state.pendingPersist = null;
       evaluateAndRender();
       if (["configure", "build", "build_and_flash"].includes(snapshot.action)) {
-        apiGet("/api/bootstrap").then(boot => {
-          state.bootstrap.products = boot.products;
-          if (!pendingAdopt || !adoptSavedProductPreset(pendingAdopt)) {
-            populatePresetSelect();
-          }
-        }).catch(err => showToast(err.message));
+        refreshBootstrapProducts();
       }
-    } else if (pendingAdopt) {
-      apiGet("/api/bootstrap").then(boot => {
-        state.bootstrap.products = boot.products;
-        if (!adoptSavedProductPreset(pendingAdopt)) {
-          populatePresetSelect();
-        }
-      }).catch(err => showToast(err.message));
+    } else if (productSavedInBatch) {
+      refreshBootstrapProducts();
     }
   }
 
@@ -4954,6 +4962,7 @@
         return;
       }
       if (action === "save") {
+        state.pendingAdopt = null;
         const res = await apiPost("/api/products/save", draft);
         state.bootstrap.products = res.products;
         if (JSON.stringify(draft) === JSON.stringify(state.draft)) {
@@ -4969,6 +4978,7 @@
       if (!state.layout.consoleVisible) toggleConsole(true);
       $("consoleOutput").innerHTML = "";
       state.lastLogSeq = 0;
+      state.pendingAdopt = null;
       const status = await apiPost("/api/build/start", { action, draft, flash_options: flashOptions });
       // builder.py writes products/<id>/ inside the job thread and logs the save when it succeeds.
       state.pendingPersist = draft.mode === "product" && ["configure", "build", "build_and_flash"].includes(action)

@@ -8,17 +8,41 @@ async page => {
   const requests = [];
   let mockImage = false;
   let mockBuildSaved = false;
+  let mockRunningBuild = false;
   let mockNewProduct = null;
+  let mockUpdatedDeviceName = null;
+  let failNextBootstrap = false;
+  let finishRunningStream = null;
   let releaseOld;
   const delayed = new Promise(resolve => { releaseOld = resolve; });
   const intercept = async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
-    if (request.method() === "GET" && path === "/api/bootstrap" && mockNewProduct) {
-      const response = await route.fetch();
-      const json = await response.json();
-      json.products.push({ ...json.products[0], product: mockNewProduct });
-      return route.fulfill({ response, json });
+    if (request.method() === "GET" && path === "/api/bootstrap") {
+      if (failNextBootstrap) {
+        failNextBootstrap = false;
+        return route.fulfill({ status: 500, json: { error: "Bootstrap transient failure" } });
+      }
+      if (mockNewProduct || mockUpdatedDeviceName) {
+        const response = await route.fetch();
+        const json = await response.json();
+        if (mockUpdatedDeviceName) {
+          const existing = json.products.find(p => p.product === "env_display_node");
+          if (existing) existing.device_name = mockUpdatedDeviceName;
+        }
+        if (mockNewProduct) {
+          json.products.push({ ...json.products[0], product: mockNewProduct });
+        }
+        return route.fulfill({ response, json });
+      }
+    }
+    if (request.method() === "GET" && path === "/api/build/stream" && finishRunningStream) {
+      const snap = await finishRunningStream;
+      return route.fulfill({
+        status: 200,
+        contentType: "text/event-stream; charset=utf-8",
+        body: "event: status\ndata: " + JSON.stringify(snap) + "\n\n",
+      });
     }
     if (request.method() !== "POST") return route.continue();
     if (path === "/api/products/preview") return route.continue();
@@ -39,7 +63,8 @@ async page => {
     if (path === "/api/build/start" && mockBuildSaved) {
       const { action, draft } = request.postDataJSON();
       return route.fulfill({ json: {
-        job_id: 99, state: "succeeded", action, target: draft.product, elapsed_seconds: 1, return_code: 0,
+        job_id: 99, state: mockRunningBuild ? "running" : "succeeded", action, target: draft.product,
+        elapsed_seconds: 1, return_code: mockRunningBuild ? null : 0,
         progress: { current: 0, total: 0, stage: "" }, log_count: 1, artifact: null,
         logs: [{ seq: 1, stream: "system", line: "Saved declarative product '" + draft.product + "' -> a & b" }],
       } });
@@ -360,6 +385,73 @@ async page => {
     check(await ui("#draftBadge").isHidden(), "Draft badge stayed visible after saving a new product");
     check(await ui('#presetSelect option[value="__custom__"]').isDisabled(), "New build-saved custom draft still selectable");
     await ui("#btnHideConsoleInline").click();
+
+    // Existing product build-save refreshes bootstrap products while the build is still running.
+    await preset("product:env_display_node");
+    await step(5);
+    await edit("#wizInputDeviceName", "Mid-build saved name");
+    mockBuildSaved = true;
+    mockRunningBuild = true;
+    mockUpdatedDeviceName = "Mid-build saved name";
+    let resolveRunningStream;
+    finishRunningStream = new Promise(resolve => { resolveRunningStream = resolve; });
+    try {
+      await ui("#btnWizCompile").click();
+      await ui("#confirmAccept").click();
+      await page.waitForResponse("**/api/bootstrap");
+      await ready();
+      await preset("board:rymcu_bigsmart");
+      await preset("product:env_display_node");
+      check(await ui("#wizInputDeviceName").inputValue() === "Mid-build saved name", "Mid-build product snapshot was stale before build finished");
+      const doneBoot = page.waitForResponse("**/api/bootstrap");
+      resolveRunningStream({
+        job_id: 99, state: "succeeded", action: "build", target: "env_display_node",
+        elapsed_seconds: 2, return_code: 0, progress: { current: 1, total: 1, stage: "" },
+        log_count: 1, artifact: null, logs: [],
+      });
+      await doneBoot;
+      await ready();
+    } finally {
+      mockBuildSaved = false;
+      mockRunningBuild = false;
+      mockUpdatedDeviceName = null;
+      finishRunningStream = null;
+    }
+    await ui("#btnHideConsoleInline").click();
+
+    // Pending preset adoption retries across SSE frames if the initial /api/bootstrap fails.
+    await edit("#wizInputProductId", "studio_retry_node");
+    mockBuildSaved = true;
+    mockRunningBuild = true;
+    mockNewProduct = "studio_retry_node";
+    failNextBootstrap = true;
+    let resolveRetryStream;
+    finishRunningStream = new Promise(resolve => { resolveRetryStream = resolve; });
+    try {
+      const failedBoot = page.waitForResponse(r => r.url().includes("/api/bootstrap") && r.status() === 500);
+      await ui("#btnWizCompile").click();
+      await ui("#confirmAccept").click();
+      await failedBoot;
+      const retryBoot = page.waitForResponse(r => r.url().includes("/api/bootstrap") && r.status() === 200);
+      resolveRetryStream({
+        job_id: 99, state: "succeeded", action: "build", target: "studio_retry_node",
+        elapsed_seconds: 2, return_code: 0, progress: { current: 1, total: 1, stage: "" },
+        log_count: 1, artifact: null, logs: [],
+      });
+      await retryBoot;
+      await ready();
+    } finally {
+      mockBuildSaved = false;
+      mockRunningBuild = false;
+      mockNewProduct = null;
+      failNextBootstrap = false;
+      finishRunningStream = null;
+    }
+    check(await ui("#presetSelect").inputValue() === "product:studio_retry_node", "Pending preset adoption did not retry after transient bootstrap failure");
+    check(await ui("#draftBadge").isHidden(), "Draft badge stayed visible after retried preset adoption");
+    check(await ui('#presetSelect option[value="__custom__"]').isDisabled(), "Custom preset stayed enabled after retried preset adoption");
+    await ui("#btnHideConsoleInline").click();
+
     await preset("board:rymcu_bigsmart");
     check(await ui('#presetSelect option[value="__custom__"]').isDisabled(), "Saved custom draft still selectable");
     await step(5);
