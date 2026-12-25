@@ -65,6 +65,11 @@ const server = createServer((req, res) => {
     res.end()
     return
   }
+  if (rawUrl === '/en/docs' || rawUrl === '/en/docs/') {
+    res.writeHead(302, { Location: '/en/docs/getting-started' })
+    res.end()
+    return
+  }
 
   const filePath = resolveFile(rawUrl)
   if (!filePath) {

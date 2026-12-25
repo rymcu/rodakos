@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import type { AccordionItem, ButtonProps } from '@nuxt/ui'
-import { SITE_LINKS } from '~/config/links'
+import { getLocalizedSiteLinks } from '~/config/links'
 
-const { copy } = useLandingCopy()
+const { locale, copy } = useLandingCopy()
+const localizedLinks = computed(() => getLocalizedSiteLinks(locale.value))
 
 const accordionItems = computed<AccordionItem[]>(() =>
   copy.value.faq.items.map((item) => ({
@@ -16,7 +17,7 @@ const ctaLinks = computed<ButtonProps[]>(() => [
   {
     label: copy.value.faq.primaryCta,
     icon: 'i-simple-icons-github',
-    to: SITE_LINKS.github,
+    to: localizedLinks.value.github,
     target: '_blank',
     color: 'primary',
     variant: 'solid',
@@ -25,7 +26,7 @@ const ctaLinks = computed<ButtonProps[]>(() => [
   {
     label: copy.value.faq.secondaryCta,
     icon: 'i-lucide-book-open',
-    to: SITE_LINKS.docsStart,
+    to: localizedLinks.value.docsStart,
     color: 'neutral',
     variant: 'outline',
     size: 'lg'
@@ -33,7 +34,7 @@ const ctaLinks = computed<ButtonProps[]>(() => [
   {
     label: copy.value.faq.tertiaryCta,
     icon: 'i-lucide-flask-conical',
-    to: SITE_LINKS.protocolsLabPath,
+    to: localizedLinks.value.protocolsLabPath,
     color: 'neutral',
     variant: 'ghost',
     size: 'lg'

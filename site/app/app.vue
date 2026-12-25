@@ -1,30 +1,85 @@
 <script setup lang="ts">
-const { locale, hydrateLocale } = useSiteLocale()
+import type { ContentNavigationItem } from '@nuxt/content'
+import { isDocsRoutePath } from '~/config/links'
+import type { SiteLocale } from '~/types/landing'
+
+const route = useRoute()
+const { locale, setLocale, hydrateLocale } = useSiteLocale()
 const { withBase } = useSiteAssetUrl()
 
-const { data: navigation } = await useAsyncData('docs-navigation', () =>
-  queryCollectionNavigation('docs')
+const { data: navigationZh } = await useAsyncData('docs-navigation-zh', () =>
+  queryCollectionNavigation('docsZh')
+)
+const { data: navigationEn } = await useAsyncData('docs-navigation-en', () =>
+  queryCollectionNavigation('docsEn')
 )
 
-const { data: files } = useLazyAsyncData(
-  'docs-search-sections',
-  () => queryCollectionSearchSections('docs'),
+const { data: filesZh } = useLazyAsyncData(
+  'docs-search-sections-zh',
+  () => queryCollectionSearchSections('docsZh'),
+  { server: false }
+)
+const { data: filesEn } = useLazyAsyncData(
+  'docs-search-sections-en',
+  () => queryCollectionSearchSections('docsEn'),
   { server: false }
 )
 
-provide('docs-navigation', computed(() => {
-  const items = navigation.value ?? []
-  const root = items.length === 1 ? items[0] : undefined
-  return root?.path === '/docs' && root.children?.length ? root.children : items
-}))
+const activeLocale = computed<SiteLocale>(() => {
+  const clean = route.path.replace(/\/+$/, '') || '/'
+  if (clean === '/en/docs' || clean.startsWith('/en/docs/')) return 'en'
+  if (clean === '/docs' || clean.startsWith('/docs/')) return 'zh'
+  return locale.value
+})
+
+function unwrapDocsNavigation(
+  items: ContentNavigationItem[] | null | undefined
+): ContentNavigationItem[] {
+  let current = items ?? []
+  while (
+    current.length === 1 &&
+    (current[0]?.path === '/docs' ||
+      current[0]?.path === '/en' ||
+      current[0]?.path === '/en/docs') &&
+    current[0].children?.length
+  ) {
+    current = current[0].children
+  }
+  return current
+}
+
+const rawActiveNavigation = computed(() =>
+  activeLocale.value === 'en' ? navigationEn.value : navigationZh.value
+)
+const activeDocsNavigation = computed(() => unwrapDocsNavigation(rawActiveNavigation.value))
+const activeSearchFiles = computed(() =>
+  activeLocale.value === 'en' ? filesEn.value : filesZh.value
+)
+
+provide('docs-navigation', activeDocsNavigation)
+
+watch(
+  () => route.path,
+  (nextPath) => {
+    const clean = nextPath.replace(/\/+$/, '') || '/'
+    if (clean === '/en/docs' || clean.startsWith('/en/docs/')) {
+      setLocale('en')
+    } else if (clean === '/docs' || clean.startsWith('/docs/')) {
+      setLocale('zh')
+    }
+  },
+  { immediate: true }
+)
 
 onMounted(() => {
-  hydrateLocale()
+  if (!isDocsRoutePath(route.path)) {
+    hydrateLocale()
+  }
 })
 
 useHead(() => ({
   htmlAttrs: {
-    lang: locale.value === 'en' ? 'en' : 'zh-CN'
+    lang: activeLocale.value === 'en' ? 'en' : 'zh-CN'
   },
   meta: [{ property: 'og:image', content: withBase('icon.png') }],
   link: [{ rel: 'icon', type: 'image/png', href: withBase('favicon.png') }]
@@ -46,7 +101,7 @@ useHead(() => ({
     </div>
 
     <ClientOnly>
-      <LazyUContentSearch :files="files" :navigation="navigation" />
+      <LazyUContentSearch :files="activeSearchFiles" :navigation="rawActiveNavigation" />
     </ClientOnly>
   </UApp>
 </template>
