@@ -5,6 +5,12 @@ on:
     paths:
       - 'site/**'
       - 'contracts/**'
+      - 'docs/**'
+      - 'README.md'
+      - 'TROUBLESHOOTING.md'
+      - 'scripts/**'
+      - 'components/rodakos_hal_boards/README.md'
+      - 'tools/*/README.md'
       - 'tools/build_site_data.py'
       - '.github/workflows/docs-pages.yml'
   push:
@@ -12,6 +18,12 @@ on:
     paths:
       - 'site/**'
       - 'contracts/**'
+      - 'docs/**'
+      - 'README.md'
+      - 'TROUBLESHOOTING.md'
+      - 'scripts/**'
+      - 'components/rodakos_hal_boards/README.md'
+      - 'tools/*/README.md'
       - 'tools/build_site_data.py'
       - '.github/workflows/docs-pages.yml'
   workflow_dispatch:
@@ -48,11 +60,12 @@ jobs:
           cache: 'pnpm'
           cache-dependency-path: site/pnpm-lock.yaml
 
-      - name: Refresh protocol fixtures and run protocol lab tests
+      - name: Refresh protocol fixtures and run protocol lab and bilingual docs tests
         run: |
           python -I tools/build_site_data.py
           node site/tests/protocol-logic.test.mjs
           node --test site/tests/flowchart.test.mjs
+          node --test site/tests/bilingual-docs-guard.test.mjs
 
       - name: Install site dependencies and generate static Nuxt site
         working-directory: site
@@ -74,6 +87,13 @@ jobs:
           test -f site/.output/public/docs/aiot-protocol/binding-auth-and-security/index.html
           test -f site/.output/public/docs/realtime-voice/audio-rav1-vad-and-announce/index.html
           test -f site/.output/public/docs/advanced-guides/protocol-minimal-simulator/index.html
+          test -f site/.output/public/en/docs/getting-started/index.html
+          test -f site/.output/public/en/docs/architecture/feature-selection/index.html
+          test -f site/.output/public/en/docs/hardware/custom-peripherals/index.html
+          test -f site/.output/public/en/docs/protocols/onboarding-index/index.html
+          test -f site/.output/public/en/docs/aiot-protocol/binding-auth-and-security/index.html
+          test -f site/.output/public/en/docs/realtime-voice/audio-rav1-vad-and-announce/index.html
+          test -f site/.output/public/en/docs/advanced-guides/protocol-minimal-simulator/index.html
           test -f site/.output/public/protocols/index.html
           test -f site/.output/public/protocols/onboarding/index.html
           test -f site/.output/public/protocols/mqtt/index.html

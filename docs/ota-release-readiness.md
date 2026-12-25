@@ -44,9 +44,9 @@ preservation. Its hash, boot log and two provisioning rounds are recorded in
 [serial provisioning evidence](serial-provisioning.md#2026-10-06-hotspot-and-binding-proof-gate).
 Later trusted-network packages and COM3 observations are recorded separately in
 [trusted server discovery](trusted-server-discovery.md#validation), including 007's failed NVS
-gate, 008's diagnostic run and compact-authority 009 hardware observations. The paired Rodak workflow and
-evidence are [trusted provisioning](https://github.com/rymcu/rodak/blob/master/docs/serial-provisioning.md)
-and [network verification](https://github.com/rymcu/rodak/blob/master/docs/trusted-network-verification.md).
+gate, 008's diagnostic run and compact-authority 009 hardware observations. The paired workflow and
+evidence are [trusted provisioning](serial-provisioning.md)
+and [trusted server discovery](trusted-server-discovery.md).
 These newer development-signed network runs do not replace the appearance baseline above or
 close production-key deployment, physical power-cut or eight-hour signed-OTA soak gates.
 The historical 025 package (`20261007-200215`, source `8d5cf99`) preserved the original
@@ -428,8 +428,8 @@ Identity-gate RodakOS source SHA-256:
 Rodak stores the 77 changed source/config/test hashes in `.codex-temp/voice-identity-source-snapshot.json`,
 the five coverage fixtures in `voice-identity-coverage-fixtures.json`, firmware identity in
 `voice-identity-firmware.json`, and gate reports/logs under `.codex-temp/voice-identity-*`.
-Documentation and commits follow this software freeze. Reproduction is documented in Rodak
-`scripts/rodakos-voice-identity-conformance.md` and this repository's host-test READMEs.
+Documentation and commits follow this software freeze. Reproduction is documented in the companion
+conformance record and this repository's host-test READMEs.
 
 No packaging, flashing, serial or device NVS operation was performed. Real wake accuracy, physical
 clock synchronization, Flash power cuts, resource-pressure recovery, two-device isolation and the
@@ -955,7 +955,7 @@ MQTT reports internal free 30,203 B / largest 7,680 B and PSRAM free 2,550,776 B
 largest 2,359,296 B; historical internal minimum is 151 B. Original binding/token4
 remain, MQTT is connected, the voice connection is inactive and wake listening remains enabled; COM3 is released. **NO_GO** remains.
 
-Full sequence and boundaries are in the [media record](https://github.com/rymcu/rodak/blob/master/docs/media-browsing-verification.md#020-控制入口分段与资源失败).
+Full sequence and boundaries are in the companion media verification record and [media browsing](media-browsing.md).
 Raw evidence: Rodak `.codex-temp/resource-window-020/`; build/package/verify/flash logs:
 `build/logs/media-peer-timing-020-*.log`. Neither this run nor its separate allocator
 proposal closes 018's stall, arbitrary OOM, physical touch/audio or eight-hour soak.
@@ -1399,8 +1399,8 @@ off, while MQTT/wake remain live. Candidate limits and resource gates remain ope
 
 Evidence is Rodak `.codex-temp/mqtt-refresh-025/` and
 `.codex-temp/project5-mqtt-refresh-025/hardware-analysis/`; the paired
-[hardware record](https://github.com/rymcu/rodak/blob/master/docs/mqtt-credential-refresh-verification.md)
-keeps each window separate. The 024 restart failures remain historical failures. SDK candidate
+hardware verification record and [MQTT credential refresh](mqtt-credential-refresh.md)
+keep each window separate. The 024 restart failures remain historical failures. SDK candidate
 capacity, Camera STREAMOFF, late control, real SD/touch/audio, arbitrary OOM, production root,
 OTA power-cut and eight-hour soak remain **NO_GO**.
 
@@ -1442,7 +1442,7 @@ The initial desktop main/preload implementation is
 is `25b8a41f07b348fd33792372ccabc1d43fd9a65b`; its frozen production inputs match the last two
 device windows below. The initial local coverage result and later renderer/test-fixture changes
 are separate runs. Final desktop test/build outcomes belong to the paired
-[Stop verification record](https://github.com/rymcu/rodak/blob/master/docs/video-stop-confirmation.md);
+Stop verification record;
 the earlier full-run pass must not be represented as a pass of every later change.
 
 Six independent captures use the same 026 package and preserve their own action, identity,
@@ -1538,7 +1538,7 @@ A fresh 17:40:33 UTC snapshot confirms original bound/token4 and uptime 455,201 
 
 Evidence lives in Rodak `.codex-temp/candidate-capacity-027/`, with separate sealed analyses for
 normal Display, Camera failure, fault DRAM and USB recovery. See the
-[complete cross-project record](https://github.com/rymcu/rodak/blob/master/docs/video-candidate-resource-verification.md)
+companion cross-project verification record
 and [diagnostic contract](camera-teardown-diagnostics.md).
 
 After USB recovery, eight separate capacity-only Display sessions test both trickle and SDP:
@@ -1753,7 +1753,7 @@ do not form a leak test or demonstrate net recovery. Final device state retains 
 MQTT online and uptime 5,675,116 ms. These are 028 observations, not 029 AES hardware results.
 The independent startup-order analysis rehashes 78 inputs; its SHA-256 is
 `2732f6417698fd9774a0c26c9a9ed9d1c70c5eb6d32fa71032bf8636c2571654`.
-See [the full cross-project startup-order record](https://github.com/rymcu/rodak/blob/master/docs/video-startup-order-verification.md).
+See the companion cross-project startup-order verification record.
 
 The guarded NVS-preserving flash writes the 7,139,584-byte main at `0x2a0000`, verifies its
 hash and passes Recovery/main/local OTA/Home boot gates. The closed cold-baseline capture
@@ -1816,7 +1816,7 @@ generation-owned external WithCaps retirement; serial/Camera Home use the precre
 queue. The [implementation contract](task-retirement.md) records the focused software checks.
 This section adds the subsequent package and device evidence; the preceding 028/029 sections
 remain unchanged history. Detailed images, timings and limitations are in the
-[cross-repository 030 record](https://github.com/rymcu/rodak/blob/master/docs/video-task-retirement-verification.md).
+companion 030 verification record and [task retirement](task-retirement.md).
 
 The development-signed main image is **7,147,584 B**, SHA-256
 `ee0223caef8588250b17e6f08b0f8765b732ca8618621071bbd37c2c54f31637`;
@@ -1908,7 +1908,7 @@ ESP-IDF 6.0.2 local build succeeds: main **7,148,928 B**, SHA-256
 The eight production source/header inputs match their build-time hashes. This image has not
 been packaged or flashed; the installed package remains 030 `20261008-055334`.
 
-Evidence is under `D:/workspace/rodak/.codex-temp/voice-retirement-031/`, including
+Evidence is under `.codex-temp/voice-retirement-031/`, including
 `assistant/sealed-final/software-verification.json`, `frontend-evidence/review.json`,
 `wake/verification.json`, and `idf-build-result.json`. No Actions query or repair was performed.
 
@@ -2345,7 +2345,7 @@ audio_clear已ACK；UI串口disconnected、无活跃屏幕/相机媒体，captur
 inFlight/blocked、无COM/JTAG helper。桌面运行身份按进程/既有构建证据解释，不以
 本轮仓库HEAD替代运行时二进制，也不因已有Electron PID认定可复现构建。
 
-原件根为`D:/workspace/rodak/.codex-temp/voice-health-034/`。TEST硬件独审SHA
+原件根为`.codex-temp/voice-health-034/`。TEST硬件独审SHA
 `8dff6fc8548fe9dd56b48b305a1bc0965f12f9e6c3923c1550d22e83be845669`；
 普通硬件独审SHA为`0a94af3a6f0816d6f77f8d44168176be0e576756210202822a4ea6c7a9a976e2`，
 双窗总审SHA为`7d55b9798f3d95ae1bdf470c9bb3f00300f3d1b7441effe67db32b452cde9141`，
@@ -2476,7 +2476,7 @@ openBlockingFindings=[]；SHA256
 TEST/OFF观测internal最小值分别4499/4743B；既有USB诊断worker的生命周期栈最小值分别
 为2460/2460/1308/1308B与2348/2348B，重复值为累计水位，不是独立测量，也不表示
 实际余量充足。两flavor属不同boot，不能相减为净收益。独审通过范围是闭合证据完整性，
-不是零stall、声学或物理资源验收。原件根`D:/workspace/rodak/.codex-temp/voice-stall-035/`。
+不是零stall、声学或物理资源验收。原件根`.codex-temp/voice-stall-035/`。
 
 后续只在现有五个gap证据上规划有界的任务调度/中断/cache停顿与API内部等待观测，
 区分API执行前抢占、内部等待、返回后发布及两次read之间的producer推进；先定义成本和
@@ -2503,7 +2503,7 @@ TEST/OFF观测internal最小值分别4499/4743B；既有USB诊断worker的生命
 
 两处旧断言经固定 035/036 OFF 受控对照后修正：gap-stop 用例只禁止旧 generation 被 recovered，同时强制新代确实恢复；非法 feed 返回用例明确门控 resync 排空，核验允许的 partial drain、lease 退出后 reset 和后续完整帧，保留零返回、不重叠 reset 与保守 discontinuity/VAD 约束。两版本对照行为一致。原失败报告保留，初次 `/tmp` 二进制未留存的限制已记录；不将它们改写为设备 gap 修复。
 
-软件总报告 SHA-256 为 `e78e99a3b0ad90fc58fa83a13afc56e1c7b80b5ef3fc8f2d5c8a5e530089fff0`，构建/实机前的软件独审快照标识为 `PASS_SOFTWARE_CANDIDATE_HARDWARE_PENDING`，其后制品与硬件按下文独立报告闭合。证据根为 `D:/workspace/rodak/.codex-temp/voice-scheduling-036/`；observer 原 seal 继续保持 `PASS_NEW_OBSERVER_MODULE_ONLY` 与原历史备注。
+软件总报告 SHA-256 为 `e78e99a3b0ad90fc58fa83a13afc56e1c7b80b5ef3fc8f2d5c8a5e530089fff0`，构建/实机前的软件独审快照标识为 `PASS_SOFTWARE_CANDIDATE_HARDWARE_PENDING`，其后制品与硬件按下文独立报告闭合。证据根为 `.codex-temp/voice-scheduling-036/`；observer 原 seal 继续保持 `PASS_NEW_OBSERVER_MODULE_ONLY` 与原历史备注。
 
 ### 两份制品与普通 OFF 恢复
 
@@ -2603,7 +2603,7 @@ SDK Feed 调用点前 arm、返回后业务锁等待前 close、Stop/Deinit、ep
 隔离 target 独审 `software-independent-review/final-review.json` SHA-256
 `01b4b2b1840a57810e0b1c2d14e90ba664538bed8f980949df0302db0992bdf7`。两份报告原有
 hardware-pending 状态保留，不因后来硬件取证重写。证据根为
-`D:/workspace/rodak/.codex-temp/voice-progress-037/`。
+`.codex-temp/voice-progress-037/`。
 
 ### 固定观察预算与解释范围
 
@@ -2815,7 +2815,7 @@ relocations 等于 037，observer/链接片段缺席，getter 位于 flash，内
 038 的定点静态排查约束 scheduler、mutex/日志与 SDK 等待分支的候选解释，未把 opaque
 other 端点映射到具体任务，也未识别 037 三个 gap 的统一根因。观察顺序修正只去除
 明确的日志先行间隔，不能把 event/freeze 两个时间包络合并为原子事件。
-本地证据目录为 `D:/workspace/rodak/.codex-temp/voice-wait-038/`：
+本地证据目录为 `.codex-temp/voice-wait-038/`：
 
 | 证据 | 报告 | SHA-256 |
 | --- | --- | --- |
@@ -2916,7 +2916,7 @@ bundle SHA-256 `acdf8859141f53c4eac04a2651206f823cb8c324ab2f01efb11d4ac7782c106f
 独审绑定实际执行输入；最终控制审核103次续租、最大间隔15.2668499秒，
 目标请求515=转发479+抑制36，错误0。最终硬件与控制两份独审通过各自有界闭合，
 不授予物理资源或生产验收。没有查询、依赖、修复或重跑 GitHub Actions。
-完整本地证据位于 `D:/workspace/rodak/.codex-temp/voice-wait-039/`：
+完整本地证据位于 `.codex-temp/voice-wait-039/`：
 
 | 证据 | 报告 / 文件 | SHA-256 |
 | --- | --- | --- |
@@ -2956,7 +2956,7 @@ NVS、Recovery 或 OTA journal。设备 `44:1b:f6:c3:b4:30` 的一次真实 USB 
 将端点快照解释为优先级继承或声学/资源通过。恢复后设备仍 `bound`、`tokenVersion=4`、
 MQTT 在线、语音连接关闭，普通 OFF boot confirmation 成功。
 
-040 本地证据位于 `D:/workspace/rodak/.codex-temp/voice-wait-040/`，其中目标叙述
+040 本地证据位于 `.codex-temp/voice-wait-040/`，其中目标叙述
 `final-target040-review.json` SHA-256 为
 `e27442e10cc32913c769dc83980d85f32ecdbb18d1781d78f0a2ac92a362ac0b`，TEST 快照的
 `lifecycle.json` 使用采集器 SHA-256
@@ -3468,7 +3468,7 @@ RGB 值 `(23, 28, 24)`，三个通道标准差均为 0。因此真实 sensor →
 资源与生产仍为 **NO_GO**：本包没有在硬件上重现失败 STREAMON，不能用成功并发倒推失败
 清理已获实机证明；任意 OOM、均匀暗帧根因、异常媒体/SD/音频/TLS/MQTT/cache-off/NVS/OTA
 并发、生产签名/readback/power-cut 和长期资格测试仍未完成，没有启动新的八小时长稳。
-Rodak 证据位于 `D:\workspace\rodak\.codex-temp\camera-physical-058\`；两份串口 SHA-256
+Rodak 证据位于 `.codex-temp\camera-physical-058\`；两份串口 SHA-256
 分别为 `521a8340080f555dc1f0c59c3f554c725513d9e8cdc08a1716bf07f36329d766` 和
 `0823322787681d09cafa16037f8d52ca1b6b3b300b53e9a54e5f5e6bacd34d4a`，首启日志为
 `build/logs/first-boot-20261009-234849.log`。
@@ -3536,7 +3536,7 @@ JPEG SHA-256 为 `7b68a3de4667b8288ebd434177f0344b58e198e53c67bef7fc51dfb5851b5f
 普通包通过验签、COM3 VerifyOnly、保留 NVS 刷写、Recovery → Main → OTA confirmation →
 Home、自动联网和 MQTT 恢复；无 fault marker，未使用 `-Erase`。原始 062 串口为
 `.codex-temp/camera-register-062/serial-062.log`，Rodak 侧帧证据位于
-`D:\workspace\rodak\.codex-temp\camera-physical-058\camera-stream-*-062-settled.*`。
+`.codex-temp\camera-physical-058\camera-stream-*-062-settled.*`。
 本条不关闭任意 OOM、异常并发、生产签名/readback/power-cut 或资格长稳，发布继续 **NO_GO**，
 未启动新的八小时长稳。
 
@@ -4050,9 +4050,8 @@ Camera 由既有终止路径在 0.5 秒内完整关闭。内存失败可复现�
    `dtls_srtp_try_gen_cert` 先 seed 一次 `ctr_drbg`，首次连接无缓存证书时 `dtls_srtp_selfsign_cert`
    又对同一上下文 seed；`mbedtls_ctr_drbg_seed` 无条件初始化互斥量，第一个 84 B 队列被覆盖而泄漏
    （每次开机一次，后续连接复用缓存证书）。Mbed TLS 文档明确禁止未 free+init 就再次 seed。修复：
-   `components/esp_peer/src/dtls_srtp_v6.c` 在自签名路径前 `mbedtls_ctr_drbg_free` +
-   `mbedtls_ctr_drbg_init`。上游同一代码位于 `espressif/esp-webrtc-solution` 的
-   `components/esp_peer/src/dtls_srtp_v6.c`，应在该仓库报告（尚未报告）。
+   `rodakos_modules/esp_peer/src/dtls_srtp_v6.c`（已迁出旧路径 `components/esp_peer/src/dtls_srtp_v6.c`）在自签名路径前 `mbedtls_ctr_drbg_free` +
+   `mbedtls_ctr_drbg_init`。上游同一代码位于 `espressif/esp-webrtc-solution` 的 `components/esp_peer/src/dtls_srtp_v6.c`，应在该仓库报告（尚未报告）。
 2. **392 B：GPIO ISR 服务表（091）**。开机时无驱动安装 GPIO ISR 服务（按键轮询、触摸中断脚未接），
    DVP 驱动在首次 `VIDIOC_STREAMON` 的 `esp_cam_new_dvp_ctlr_ext` 中调用
    `gpio_install_isr_service`，`GPIO_NUM_MAX × 8 = 392 B` 表从内部 RAM 分配且永不释放。完整 heap
@@ -4234,8 +4233,7 @@ Rodak 任务 `succeeded`（"新固件已通过启动与联网确认"），401、
 
 ## 2026-10-12 Rodak 按任务签名与固件版本同步 099
 
-Rodak 关闭 098 遗留的两处服务端缺口（[rymcu/rodak `d7c41b3e`](https://github.com/rymcu/rodak/commit/d7c41b3e)、
-[`dd8bad4c`](https://github.com/rymcu/rodak/commit/dd8bad4c)）。
+Rodak 关闭 098 遗留的两处服务端缺口（服务端提交 `d7c41b3e`、`dd8bad4c`）。
 
 **固件版本。** Rodak 原先只在注册时写入设备 `firmwareVersion`。现在读取 telemetry 与 reported shadow 已有的
 `firmware` 字段，OTA、Recovery 回滚或线刷后无需重新注册即可更新记录；`unknown`、空值、控制字符和超长值不写入。
@@ -4271,7 +4269,7 @@ Rodak 关闭 098 遗留的两处服务端缺口（[rymcu/rodak `d7c41b3e`](https
 
 m100a 暴露一处服务端缺陷：设备在 journal 记录任务前复位后会忘记该任务，而 Rodak 只重发
 `pending`/`notified` 任务，任务永远停在 `in_progress`。Rodak 现在在设备重新订阅时重发进行中的任务
-（[rymcu/rodak `bfdbe0c2`](https://github.com/rymcu/rodak/commit/bfdbe0c2)）；设备 journal 仍拒绝已暂存、
+（服务端提交 `bfdbe0c2`）；设备 journal 仍拒绝已暂存、
 正在安装或待上报的同一任务。
 
 m100d 作废：设备重启进 Recovery 时 USB 重新枚举，串口采集退出，没有证据。采集脚本已改为掉线重连，

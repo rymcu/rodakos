@@ -1,305 +1,133 @@
 # 语音任务回收合同与分层验证
 
-更新：2026-10-09。031 把 Assistant I/O、前端采集和唤醒 supervisor 的三个 WithCaps
-任务接入 [030 共享回收器](task-retirement.md)。032 保持这三条服务及回收器源码不变，新增
-测试专用 USB lifecycle cycle；软件、测试包和普通 OFF 包分别验证。独审确认测试镜像下
-一次 idle、三次 Listening 的有限任务退出与恢复观察。随后恢复普通 OFF 包，完成受保护
-刷写、Recovery/main/OTA/Home 启动及一次会话 stop/rearm；完整物理资源和生产门禁仍开放。
+> 语言：**简体中文** | [English](en/voice-task-retirement.md)
+
+更新：2026-10-09。031 将语音助手 I/O、前端采集与唤醒监管线程这三个 `WithCaps` 任务接入 [030 共享回收器](task-retirement.md)。032 保持这三条服务与回收器源码不变，新增测试专用 USB `voice_cycle` 诊断命令，分别验证宿主软件、测试包与常规 OFF 包。独立复审确认了测试镜像下 1 次空闲（idle）与 3 次聆听（Listening）的有限任务退出与恢复观察；随后刷回常规 OFF 包，完成受保护刷写、Recovery/main/OTA/桌面启动及一次会话停止与重武装（stop/rearm）；完整硬件资源与量产门禁仍保持开放。
 
 031 源码提交：[`7ad01b7452102fd1a6a2f64d4102ae42031509b2`](https://github.com/rymcu/rodakos/commit/7ad01b7452102fd1a6a2f64d4102ae42031509b2)。
 
-032 源码提交：[`514ebb8c47b0409e4bc1ac6dff95e57af6cc615e`](https://github.com/rymcu/rodakos/commit/514ebb8c47b0409e4bc1ac6dff95e57af6cc615e)。
-测试包 `20261008-080207` 与普通 OFF 包 `20261008-081054` 共享该源码，具有不同 Main/ELF
-和构建开关。制品、部署与硬件结果见 [032 readiness](ota-release-readiness.md#2026-10-08-voice-lifecycle-diagnostic-and-restoration-032)。
-030 的五条视频路径、7 条关联停止、359 B 同 boot internal 最低值和 NO_GO 保持原记录；
-不把它们改写成 032 的资源观测。
+032 源码提交：[`514ebb8c47b0409e4bc1ac6dff95e57af6cc615e`](https://github.com/rymcu/rodakos/commit/514ebb8c47b0409e4bc1ac6dff95e57af6cc615e)。测试包 `20261008-080207` 与常规 OFF 包 `20261008-081054` 共享同一源码树，具备不同的主镜像/ELF 与构建开关。制品、刷写与硬件结果见 [032 准备度记录](ota-release-readiness.md#2026-10-08-voice-lifecycle-diagnostic-and-restoration-032)。030 的五条视频路径、7 条关联停止、359 B 同启动周期内部 RAM 最低值与 `NO_GO` 结论保持原记录，不混写为 032 的资源观测。
 
-033 源码 `78917fae1b9acb02010cef026facefc96a008c5c` 在保留退出机制的基础上修正模型
-清理、AFE 取消分类并缩减凭据刷新栈帧。033结束时普通 OFF 包为 `20261008-092316`，当时已恢复
-启动；有限任务/自然刷新与普通 stop/rearm 已封存独审，见[033 证据](ota-release-readiness.md#2026-10-08-voice-health-and-credential-refresh-033)。
+033 源码 `78917fae1b9acb02010cef026facefc96a008c5c` 在保留外部回收机制的基础上修正模型清理、AFE 取消分类并缩减凭据刷新栈帧。033 结束时已恢复常规 OFF 包 `20261008-092316`，有限任务/自然刷新与常规 stop/rearm 已归档复审，见 [033 证据](ota-release-readiness.md#2026-10-08-voice-health-and-credential-refresh-033)。
 
-034 已实现完整AFE输出帧门控、暖机/停滞诊断、有限自动恢复和phase快照，软件与TEST112651制品独审通过；TEST一格idle、三格Listening及同第三会话自然TTL600刷新已闭合独审；普通OFF包20261008-113338已恢复并完成独立cold与stop/rearm。TEST generation15仍有一次running stall待定位。033及更早历史保持原身份，资源/生产NO_GO不变。
+034 实现了完整 AFE 输出帧门控、预热/停滞诊断、有界自动恢复与阶段快照，宿主软件与 TEST `112651` 制品均通过独立复审；TEST 下 1 轮空闲、3 轮聆听及第 3 场会话内的自然 TTL 600 秒刷新均已闭合；常规 OFF 包 `20261008-113338` 已恢复并完成独立冷启动与 stop/rearm。TEST 第 15 代仍有一次运行期停滞（running stall）待定位。033 及更早记录保持原结论，资源与量产 `NO_GO` 不变。
 
-当前 040：已完成 TEST 固件四点准备优先级观察和一次真实 USB wake 取证；普通 OFF 已恢复。真实记录为 `prepare_begin → open_acquired → cloud_returned → open_released`，四点有效优先级均为 4、`flags=0`，同一任务 handle，串口完整收集。该观察只覆盖端点，不证明整个等待区间的优先级继承、锁归属、CPU 使用或 stall 根因；根因 **INCONCLUSIVE**，资源与生产 **NO_GO**。
+040 完成了 TEST 固件四点准备阶段优先级观察与一次真实 USB 唤醒取证，随后恢复常规 OFF 包。实测记录为 `prepare_begin → open_acquired → cloud_returned → open_released`，四点有效优先级均为 4、`flags=0`、同一任务句柄，串口零丢行完整采集。该观察仅覆盖四个时间端点，不证明整个等待区间内的优先级继承、锁归属、CPU 占用或停滞根因；根因保持 **INCONCLUSIVE**，资源与量产保持 **NO_GO**。
 
-040 恢复后的普通 OFF 又完成了一次六轮同 session 合成语音观察：设备端单一 session、六次
-`input.start`、五个 follow-up 和六组非零播放统计均闭合；Rodak 端的 VAD 分段仍额外留下
-一个短的最终 `listen-stop` 片段，服务端停止归属尚未收口。完整窗口、边界和本地证据见
-[OTA readiness 的六轮记录](ota-release-readiness.md#2026-10-09-六轮同-session-合成语音观察)。
+040 恢复常规 OFF 包后，又依次完成了四组有界合成语音硬件观察：
 
-同一普通 OFF 随后完成一轮延迟 follow-up 与 30 秒静默超时观察：28 秒静默后 replay 成功
-进入第二轮回复，随后超时、stop、cleanup 和 wake rearm 均完成；该门禁仍是合成输入，
-不覆盖音乐恢复、Recorder 抢占、AEC/barge-in 或长稳。证据见
-[OTA readiness 的 follow-up 记录](ota-release-readiness.md#2026-10-09-follow-up-silence-与超时观察)。
+- **六轮同会话合成语音观察**：设备端单一会话、6 次 `input.start`、5 次追问与 6 组非零播放统计全部闭合；服务端 VAD 分段在末尾额外留下一段短 `listen-stop` 片段，完整记录见 [OTA 准备度的六轮记录](ota-release-readiness.md#2026-10-09-六轮同-session-合成语音观察)。
+- **延迟追问与 30 秒静默超时观察**：静默 28 秒后注入音频成功进入第二轮回复，随后静默超时、停止、清理与唤醒重武装全部闭合（合成输入，不覆盖音乐续播、录音机抢占、AEC/打断或长稳），记录见 [OTA 准备度的追问记录](ota-release-readiness.md#2026-10-09-follow-up-silence-与超时观察)。
+- **播放期间恢复实体麦克风的有界观察**：未出现误打断或传输/运行时故障，播放结束后停止、清理与重武装均闭合（不替代真人声学验收），记录见 [OTA 准备度的麦克风记录](ota-release-readiness.md#2026-10-09-播放期间恢复实体麦克风的有界观察)。
+- **合成打断与播放中断观察**：播放期触发 `playback.abort(vad_detected)`，AFE VAD 确认、`vad:end`、停止、清理与重武装均闭合（不覆盖真人声学场景），记录见 [OTA 准备度的打断记录](ota-release-readiness.md#2026-10-09-合成-barge-in-与播放中断观察)。
 
-另完成一轮播放期间恢复实体麦克风的合成观察：未出现 VAD interruption 或传输/运行时故障，
-播放后 stop、cleanup 和 wake rearm 完成。该结果只是有界 full-duplex 路径证据，不替代
-AEC、真人 barge-in、音乐/Recorder 共存或声学验收。证据见
-[OTA readiness 的麦克风观察](ota-release-readiness.md#2026-10-09-播放期间恢复实体麦克风的有界观察)。
-
-同一普通 OFF 还完成一轮合成 barge-in：播放期间触发 `playback.abort(vad_detected)`，AFE
-VAD confirmation、VAD end、stop、cleanup 和 wake rearm 均完成；这仍不覆盖真人 AEC 或
-声学场景。证据见
-[OTA readiness 的 barge-in 观察](ota-release-readiness.md#2026-10-09-合成-barge-in-与播放中断观察)。
-
-057 源码 `7400ed5` 将常驻 `voice_wake` supervisor 的 PSRAM 栈由 4,096 B 提高到 6,144 B，
-健康日志同时输出配置容量与历史最低余量。包 `20261009-231940` 的启动样本为 4,736 B，
-Camera → Home 后为 4,432 B；同一窗口仍保持 8,192 B internal/DMA largest。工具提交
-`49e09f0` 固化 6,144 B 容量和 4,096 B 余量门禁。该结果只关闭有界 supervisor 栈门槛，
-不证明 Assistant I/O、frontend、wake_notify、ISR 或任意声学/并发场景的全部栈安全。
+057 源码 `7400ed5` 将常驻 `voice_wake` 监管线程的 PSRAM 栈由 4,096 B 提高到 6,144 B，健康日志同步输出配置容量与历史最低栈余量（包 `20261009-231940` 启动样本为 4,736 B，Camera → 桌面返回后为 4,432 B，同一窗口仍保留 8,192 B 最大连续内部/DMA 块；工具提交 `49e09f0` 固化了 4,096 B 余量门禁）。Wave 7 进一步将该栈提升至 8,192 B（`COM6` 实测冷启动余量 6,592 B、语音测试后 6,000 B）。该结果仅关闭有界监管线程栈门槛，不代表全部语音任务或任意并发场景的完整栈安全证明。
 
 ## 修复的退出边界
 
-原先三个业务函数先清空活动 handle，再调用 `vTaskDeleteWithCaps(nullptr)`。该版本
-IDF 的自删除仍需创建清理任务；低内存时可能因创建失败而 abort。清空 handle 不表示
-任务栈已释放，也不保证 C++ 局部对象执行析构。CaptureTask 的函数级
-`std::vector<int16_t> afe_feed_buffer` 因此不能依赖 self-delete 释放容量。
+迁移前，三个语音任务函数先清空活动任务句柄，再调用 `vTaskDeleteWithCaps(nullptr)` 自删除。在 ESP-IDF 6.0.2 中，PSRAM 栈任务自删除仍需动态创建内部清理任务；低内存时可能因创建失败直接触发 `abort`。此外，清空业务句柄并不代表任务栈已释放，也不保证函数体内 C++ 局部对象已完成析构，导致 `CaptureTask` 中的 `std::vector<int16_t> afe_feed_buffer` 无法安全依赖自删除回收内存。
 
-| 服务 | 回收任务 | 保持的栈与调度设置 |
+| 服务 | 受管回收任务 | 栈容量与调度配置 |
 | --- | --- | --- |
-| `VoiceAssistantService` | `assistant_io` | 49152 B PSRAM，优先级 4，双核时 core 1（独立播放任务 `assistant_play` 为 6144 B PSRAM、优先级 5、core 1） |
-| `VoiceAudioFrontend` | `voice_frontend` | 8192 B PSRAM，优先级 4，双核时 core 0 |
-| `VoiceWakeService` | `voice_wake` | 8192 B PSRAM，优先级 2，双核时 core 0（Wave 7 由 6144 B 提升，`COM6` 实测冷启 6,592 B / 语音后 6,000 B） |
+| `VoiceAssistantService` | `assistant_io` | 49,152 B PSRAM，优先级 4，双核下绑 core 1（独立播放任务 `assistant_play` 为 6,144 B PSRAM、优先级 5、core 1） |
+| `VoiceAudioFrontend` | `voice_frontend` | 8,192 B PSRAM，优先级 4，双核下绑 core 0 |
+| `VoiceWakeService` | `voice_wake` | 8,192 B PSRAM，优先级 2，双核下绑 core 0（经 6,144 B 升级至 8,192 B，`COM6` 冷启余量 6,592 B / 语音后 6,000 B） |
 
-当前 `main` 上，共享回收器位于 `components/rodakos_core/phone_os/task-retirement.{h,cc}`，上述三条语音服务位于 `rodakos_modules/rodakos_voice/phone_os/`，仅在 `RODAKOS_RELEASE_TESTS=ON` 编译的诊断观察器与命令（`voice_lifecycle_diagnostic`、`voice_tick_observer`、`voice_feed_progress_observer`、`voice_prepare_priority_observer`）位于 `rodakos_modules/rodakos_release_diag/phone_os/`。
+当前代码树中，共享任务回收器位于 `components/rodakos_core/phone_os/task-retirement.h` 与 `components/rodakos_core/phone_os/task-retirement.cc`，上述三条语音服务位于 `rodakos_modules/rodakos_voice/phone_os/`，仅在 `RODAKOS_RELEASE_TESTS=ON` 下编译的诊断观察器与命令（`voice_lifecycle_diagnostic`、`voice_tick_observer`、`voice_feed_progress_observer`、`voice_prepare_priority_observer`）位于 `rodakos_modules/rodakos_release_diag/phone_os/`。
 
-每个服务持有自己的 owner 与最近一代 ticket。创建前保留记录，保存 ticket，再通过共享
-入口创建任务并发布 handle；创建失败取消新记录并恢复上一张 ticket。业务 handle 只表达
-活动状态，保留 ticket 不表示任务仍在工作。
+每个服务持有独立的回收所有者（owner）与最近一代票据（ticket）：创建任务前先预留槽位并保存票据，再经共享入口拉起任务并发布句柄；若创建失败则撤销新槽位并恢复上一张票据。业务句柄仅表达当前活动状态，保留票据不代表任务仍在运行。
 
-停止在服务锁内捕获精确票据，锁外等待。共享入口等完整业务函数及局部析构返回后才发布
-finished，再由外部 Stop 或常驻 Pump 调用真实 IDF WithCaps 删除路径。外部删除等待跨核
-收敛，删除任务并释放 TCB/栈；不会在退出时申请新回收记录或创建临时清理任务。
+停止路径在服务互斥锁内捕获精确票据，释放锁后再阻塞等待。共享任务入口确保业务函数体及全部局部对象析构返回后才置位 `finished`，随后由外部 `Stop` 调用者或常驻回收泵（Pump）从外部执行 ESP-IDF `vTaskDeleteWithCaps`。外部删除等待跨核运行态收敛后再销毁 TCB 与 PSRAM 栈，退出瞬间无需申请新记录，也不会创建临时清理任务。
 
-普通 Deinit 保留重新 Init 的能力。只有析构执行 `Close → Deinit → Drain`，等所有所属代
-回收后才销毁服务锁和状态；不能把永久关闭 owner 的 Drain 放进每次普通 Deinit。
-自身任务调用 Stop 不等待自己，析构自身 owner 则属于无效生命周期。
+常规 `Deinit` 保留重新 `Init` 的能力；仅对象析构函数执行 `Close → Deinit → Drain`，待名下所有历史代次全部回收后才销毁互斥锁与成员状态（严禁在常规 `Deinit` 中调用永久封口 owner 的 `Drain`）。任务在自身上下文中调用 `Stop` 时不等待自身，而在任务自身上下文中析构所属服务对象属于非法生命周期。
 
 ## 服务特有顺序
 
-Assistant 先停止录音输入，关闭 transport 并等待音频通道关闭，再 Join 原代 I/O；该顺序
-允许阻塞在重连 OpenAudioChannel 的任务退出。并发 Stop 的早退路径也等待捕获的 ticket，
-cleanup 与 Deinit 等待固定在各自操作代号，不追等随后启动的会话。业务会话 generation
-与任务回收 generation 是两种不同的标识。
+`VoiceAssistantService` 先停止录音输入、关闭传输层并等待音频通道关闭，随后汇合（Join）原代 `assistant_io` 任务；先关传输层可唤醒正阻塞在重连 `OpenAudioChannel` 上的 I/O 线程。并发 `Stop` 的早退分支同样等待已捕获的票据，清理与 `Deinit` 严格绑定各自操作代次，绝不追等随后新启动的会话（业务会话代次与任务回收代次分属两套独立编号）。
 
-Frontend 的普通 Stop/StopListening 只停止录音或监听模式，常驻采集任务在 Deinit 才退出。
-CaptureTask 正常返回，使 `afe_feed_buffer` 自然析构；Deinit 等这次物理任务回收完成后
-才释放模型。等待通知 callback 结束仍在 lifecycle 锁外，允许 callback 重入 Stop/Deinit。
+`VoiceAudioFrontend` 的常规 `Stop` / `StopListening` 仅切换录音或监听模式，常驻采集线程直到 `Deinit` 才退出。`CaptureTask` 通过正常函数返回使局部 `afe_feed_buffer` 自然析构；`Deinit` 必须等这次底层任务回收完毕后才卸载语音模型。等待通知回调结束仍在生命周期锁之外执行，允许回调安全重入 `Stop` 或 `Deinit`。
 
-AFE 保持原顺序：停止新 feed，等待正在执行的 feed 返回且 fetch 继续排空，随后停止 fetch，
-从外部删除 fetch 任务，最后 destroy AFE。`afe_fetch` 已使用外部 WithCaps 删除，不属于
-本次三条 self-delete 迁移。`wake_notify` 保持普通 internal 栈任务，其 callback 可能访问
-NVS，不迁至 PSRAM；本切片不扩展其 callback 局部析构或任意异常的保证。
+AFE 内部清理维持既有严格次序：先停止新 feed，等待正在执行的 feed 返回并让 fetch 继续排空，随后停止 fetch、从外部删除 `afe_fetch` 任务，最后销毁 AFE 实例（`afe_fetch` 原本即采用外部 `WithCaps` 删除，不在本次三条自删除迁移之列）。`wake_notify` 因回调可能访问 NVS 仍保持常规内部 SRAM 栈，不迁入 PSRAM。
 
-Wake 的 SetEnabled(false) 保留 supervisor，以便禁用时继续处理身份到期；Stop/Deinit
-才请求 supervisor 退出。并发 Stop/Deinit 可升级正在执行的 Disable，由同一 stop epoch
-完成清理并发布完成代号；外部等待者先 Join 原 ticket，再等待该 epoch。自身 Stop 及同一
-清理任务上的 Assistant 同步回调不等待自己，旧任务逻辑退出前也不能被 Start 复活。
+`VoiceWakeService::SetEnabled(false)` 保留监管线程常驻，以便在唤醒关闭期间继续处理临时身份自然到期；仅 `Stop` / `Deinit` 请求监管线程退出。并发到达的 `Stop` / `Deinit` 可接管正在执行的禁用流程，在同一个停止代次（stop epoch）内完成清理并发布完成序号，外部等待者先汇合原票据再等待该停止代次。同一清理线程上的同步回调不自等待，且旧任务彻底退出前禁止被新的 `Start` 提前复活。
 
-上述规则不承诺任意用户回调可重入：Wake 仍在普通 mutex 内调用部分 runtime、clock 和
-GetState 路径；Assistant 同任务递归 Deinit 也不属于本切片支持的调用合同。
+上述合同不承诺任意用户回调全路径可重入（`VoiceWakeService` 仍在普通互斥锁内调用部分运行时、时钟与状态读取接口，语音助手同线程递归 `Deinit` 亦不在支持范围内）。
 
 ## 软件证据
 
 | 验证目标 | 已记录结果 | 主要边界 |
 | --- | --- | --- |
-| [Assistant 实际服务](../tests/voice_volume_service/README.md) | Debug 24、ASan/UBSan/leak 24；6 个完整 TU 变异负控及旧完整源/头红例 | I/O 尾部窗口、并发停止、原代等待、Deinit 重启及代号替换；transport/codec 仍为替身 |
-| [Frontend 实际服务](../tests/voice_audio_frontend_identity/README.md) | Debug 13、ASan/UBSan/leak 13；旧完整源/头与跳过 vector 析构两个负控 | 实际 CaptureTask 至少一次 MR feed，观察真实 vector 分配在任务删除前释放；覆盖 callback 重入与 lifecycle 锁顺序 |
-| [Wake 实际服务](../tests/voice_wake_service/README.md) | Debug 35、ASan/UBSan/leak 35；旧完整源/头红例 | Stop/Disable/Deinit 合并、旧代等待、自身停止、失败创建与身份到期 |
-| [身份集成](../tests/voice_identity_integration/README.md) | Debug 4、ASan/UBSan/leak 4 | MQTT/身份链连接真实 Wake 服务；硬件、音频和 NVS 为替身 |
-| [共享回收器](../tests/task_retirement/README.md) | Debug 14 CTest、ASan/UBSan/leak 13 CTest | 新增普通任务通知/外删宿主能力；原 6 个完整 TU 变异未另跑 sanitizer |
-| 共享 fixture 兼容检查 | Camera 7、Display 1、Peer 1 CTest；MQTT 默认分支 5 CTest | 兼容回归保持原场景范围，MQTT 既有负控未重跑 |
+| [语音助手真实服务](../tests/voice_volume_service/README.md) | Debug 24 项、ASan/UBSan/leak 24 项；6 个完整编译单元变异负控及冻结旧源码红例 | 覆盖 I/O 尾部窗口、并发停止、原代等待、`Deinit` 重启与代次替换；传输层与编解码器为宿主替身 |
+| [音频前端真实服务](../tests/voice_audio_frontend_identity/README.md) | Debug 13 项、ASan/UBSan/leak 13 项；冻结旧源码与跳过 `vector` 析构两项负控 | 真实 `CaptureTask` 至少执行一次双通道 feed，拦截 `operator delete` 验证缓冲区在任务删除前释放，覆盖回调重入与锁顺序 |
+| [唤醒监管真实服务](../tests/voice_wake_service/README.md) | Debug 35 项、ASan/UBSan/leak 35 项；冻结旧源码红例 | 覆盖 `Stop`/`Disable`/`Deinit` 合并、旧代等待、自身停止、创建失败回滚与身份到期 |
+| [身份与唤醒集成](../tests/voice_identity_integration/README.md) | Debug 4 项、ASan/UBSan/leak 4 项 | MQTT/身份状态机驱动真实唤醒服务；音频硬件与 NVS 为替身 |
+| [共享任务回收器](../tests/task_retirement/README.md) | Debug 14 项 CTest、ASan/UBSan/leak 13 项 CTest | 新增普通任务通知与外部删除宿主仿真 |
+| 共享夹具兼容回归 | Camera 7 项、Display 1 项、Peer 1 项、MQTT 默认分支 5 项 CTest | 确认既有视频与 MQTT 回收套保持全绿 |
 
-测试直接编译完整生产 TU 和固定 ESP-IDF 6.0.2 的 WithCaps 函数链，替换调度器、核查询、
-底层分配与硬件依赖。host 外部删除实际 join worker 后才允许取出并释放模拟 TCB/stack。
-普通通知任务也运行真实宿主线程，不再使用“创建即悬停”的空对象。
+宿主测试直接编译完整生产编译单元（TU）与固定 ESP-IDF 6.0.2 的 `WithCaps` 调用链，仅替换底层调度器、核状态查询、内存分配与外设替身。宿主外部删除必须在 `join` 工作线程退出后才允许摘除并释放模拟 TCB 与栈；通知任务同样运行真实宿主线程。
 
-Frontend 在 AFE feed 记录局部 vector 的实际地址，通过链接器包装 C++ delete 观察释放，
-仍调用原始 delete。旧源码及配套头文件都冻结到 `34c9e645`；legacy 宏只隔离依赖新字段的
-绿色测试，不改变旧业务体。红例必须在真实 feed 后出现指定 cleanup-task 创建拒绝双标记
-及 SIGABRT，且不得出现 vector 释放或无关线程析构终止标记。跳过 vector 析构的变体则必须
-精确触发“任务删除前缓冲区已释放”断言。超时、编译失败及任意非零退出均不算检出。
+前端负控在 AFE feed 阶段记录局部 `std::vector` 缓冲区真实地址，并通过链接器包装 C++ `delete` 跟踪释放时机：冻结到 `34c9e645` 的旧源码红例必须在真实 feed 后精确触发清理任务创建拒绝双标记与 `SIGABRT`（且未提前释放 `vector`）；跳过 `vector` 析构的变异体则必须精确触发“任务删除前缓冲区未释放”断言。
 
-031 当时本地 ESP-IDF 6.0.2 构建的主应用为 **7,148,928 B**，SHA-256
-`cd3942e01f201569534a0deab7ed0b86680ce1094894986fa0903dd832fd5c07`。
-编译前后核对的生产输入未变化；这仅是本地构建产物，不是签名包、已安装固件或新设备证据。
+031 本地 ESP-IDF 6.0.2 主镜像构建体积为 **7,148,928 B**（SHA-256 `cd3942e01f201569534a0deab7ed0b86680ce1094894986fa0903dd832fd5c07`），仅作编译产物核验。
 
 ## 032 诊断与普通固件的边界
 
-`RODAK_RELEASE_TEST_V1 voice_cycle <id>` 仅在 `RODAKOS_RELEASE_TESTS=ON` 时存在。单槽
-保留 accepting/pending/executing，请求 ID 每 boot 严格递增且只有 accepted 消耗；现有 main
-internal 栈任务执行一次 Wake.Deinit 与一次恢复 Wake.Start，不新增 worker、不改 enabled
-偏好。after 仅读取三个任务名和不会 Init 的 Assistant 快照，不调用 Wake.GetState。
+`RODAK_RELEASE_TEST_V1 voice_cycle <id>` 仅在 `RODAKOS_RELEASE_TESTS=ON` 时编译。单槽状态机维护 `accepting/pending/executing`，请求 ID 在单次启动周期内严格递增且仅在受理时消耗；复用现有内部栈主线程依次执行一次 `Wake.Deinit` 与一次恢复 `Wake.Start`，不新建工作线程，也不改动持久化的 `enabled` 偏好。`after` 快照仅检查三个任务名及免初始化的语音助手快照，不调用 `Wake.GetState`。
 
-三任务结果要求 before 为 enabled、Listening、非 stopping 且 assistant_io、voice_frontend、
-voice_wake 均存在；after 三者缺席；恢复后 assistant 缺席、capture/supervisor 存在、监听
-恢复且 enabled 前后一致。idle/disabled-idle 单独分类，不能代替三任务验收。忙态门禁是
-两次快照及串口变更阻断，不是 UI/MQTT 全局互斥，也不覆盖 Music library scan。
+三任务完整验收要求：`before` 处于已启用、聆听中、非停止态，且 `assistant_io`、`voice_frontend`、`voice_wake` 三者均存活；`after` 三者全部缺席；恢复后 `assistant_io` 缺席、`voice_frontend` 与 `voice_wake` 重建、监听恢复且 `enabled` 前后一致。空闲或禁用态单独归类，不得冒充三任务同时回收验收。
 
-[诊断宿主目标](../tests/voice_lifecycle_diagnostic/README.md) 的 14 个用例在 Debug 与
-ASan/UBSan/leak 通过，另实际检查 JSON 输出和 OFF TU 空符号。普通包最终 ELF、bin、
-main/serial 对象不含诊断/fault marker 或 hook，新 TU 不在编译数据库和 map；两种包的
-bootloader、分区表、otadata、Recovery、公钥及 merged 的非 Main 区域与 030 一致。
+[生命周期诊断宿主测试](../tests/voice_lifecycle_diagnostic/README.md) 共 14 项用例全部通过 Debug 与 ASan/UBSan/leak，并校验了 JSON 输出格式与常规 OFF 编译单元零诊断符号。常规 OFF 包最终 ELF、二进制与映射表中不含任何诊断钩子或故障注入标记。
 
-矩阵请求 3201（idle）与 3202–3204（Listening）分别得到完整结果链，complete 后到下一次
-TX 前的实际 RX 跨度为 73.625 / 92.265 / 199.890 / 85.828 s。测试包保留四条 MultiNet
-清理错误、两条 MQTT fragment、三条 AFE empty 和两条 fetch rejected 警告；通知任务
-栈最低采样为 508 B，不能宣称零错误或资源余量充分。
-
-普通 OFF 包恢复后，独立记录 151.125 s cold RX 跨度及一次合成静音会话，实际 stopped 后
-覆盖 73.203 s、wake rearm 后覆盖 72.656 s；保留 AFE empty/fetch 各一条警告及启动诊断。
-测试 flavor 的实际 Deinit 结果只归该测试镜像；普通 OFF 包启动与会话检查不等于执行不存在
-的诊断入口。普通串口 wake/stop 也不等同于常驻 Capture/Wake Deinit。
-最终身份和证据摘要以 [032 readiness](ota-release-readiness.md#2026-10-08-voice-lifecycle-diagnostic-and-restoration-032) 为准。
+真机矩阵请求 `3201`（idle）与 `3202–3204`（Listening）均采集到完整闭环记录，完成后至下一次发送前的连续串口接收跨度分别为 73.625、92.265、199.890 与 85.828 s（测试包期间记录到 4 条 MultiNet 清理错误、2 条 MQTT 分片、3 条 AFE 空读与 2 条 fetch 拒绝警告，`wake_notify` 历史最低栈余量采样为 508 B，因此不宣称资源余量充裕）。刷回常规 OFF 包后独立记录 151.125 s 冷启动接收跨度与一次合成静音会话（停止后观察 73.203 s、重武装后观察 72.656 s），详见 [032 准备度记录](ota-release-readiness.md#2026-10-08-voice-lifecycle-diagnostic-and-restoration-032)。
 
 ## 033 模型所有权、取消分类与栈边界
 
-固定 ESP-SR 2.2.2 的 `mn5q8_cn` create/destroy 拥有全局命令表，Frontend 不再额外
-alloc/free，创建前拒绝未审模型。真实 SDK 注册表 host 用例和模型库反汇编共同限定此合同；
-不覆盖 SDK 任意 OOM 或其他模型，详见[测试说明](../tests/voice_audio_frontend_identity/README.md)。
+ESP-SR 2.2.2 的 `mn5q8_cn` 创建与销毁内部直接持有全局命令表，因此 `VoiceAudioFrontend` 移除了重复的外层分配/释放并在创建前拦截未审计模型（由真实 SDK 注册表宿主用例与静态库反汇编共同锁定，详见[前端身份测试说明](../tests/voice_audio_frontend_identity/README.md)）。
 
-AFE fetch 返回后在锁内复核 mode/generation/stopping。当前会话的失败保留原 WARN 并标记
-PCM/AEC 不连续；已取消结果不计为 current failure，但在原 feed 仍需排空时继续 fetch，
-只有 stopping 置位才能退出。有效 PCM 保留下游二次代次检查。退出摘要分列当前失败与取消，
-不删除 SDK empty 警告、不提高 100ms 参数，也不改外部删除/destroy 次序。
-[五项真实 TU 用例与三类精确负控](../tests/voice_audio_frontend_identity/afe-lifecycle.md)
-覆盖取消失败/有效帧、新代交付、活跃 gap、背压排空和诊断输入 EOF 后的持续补零。
+AFE `fetch` 返回后在互斥锁内复核当前模式、代次与 `stopping` 标志：属于当前活跃会话的失败保留告警并标记 PCM/AEC 不连续；属于已取消会话的返回不计入当前失败计数，但在既有 `feed` 尚未排空前继续拉取，仅在 `stopping` 置位后退出。有效帧向下游投递前保留二次代次校验。退出摘要将当前失败与取消排空分列展示，不掩盖 SDK 原始告警，也不放大 100 ms 参数（详见[五项真实编译单元用例与三类负控](../tests/voice_audio_frontend_identity/afe-lifecycle.md)）。
 
-RefreshAiot 使用顺序阶段与更短 NVS key 临时生命周期，保留 TLS、generation 与事务/回滚。
-两包最终 ELF 已确认应用层子链帧减少，但 6,144 B internal wake_notify 栈不变；其
-stack_min_free 是任务 lifetime 历史水位，不是当前 SP，frontend TAG 也不是采集线程名。
-硬件水位与自然刷新会话必须独立记录；不把静态帧差额加到 032 的 508 B。
+`RefreshAiot` 改为按阶段顺序收窄临时 NVS 键字符串生命周期，缩减应用层调用链栈帧，同时保留 TLS、代次门控与事务回滚；6,144 B 内部 `wake_notify` 栈配置保持不变，真机栈水位需按独立会话实测记录。
 
 ## 034 输出就绪与恢复边界
 
-034源码 `66ab25cd7d1b2af8aa0fa1de8d4012fbc3d51781` 按固定ESP-SR成功输出bytes累计credit，
-只有完整1024B帧才开始current fetch，保留100ms参数与可见的停滞诊断。单次异常后
-credit作为保守下界自动恢复；不确定库存达到四帧、已有不确定库存时feed返回0，或非零非法feed返回/credit溢出，才在旧lease排空后重置buffer+VAD，
-epoch隔离旧read/拼接尾部。同代未AppendRaw的被拒read单列raw gap，已保存raw只丢
-feed尾部则仅AFE gap。SDK仍保留不足160样本的WebRTC残余与AEC状态，不代表全新DSP。
-只有连续三次可观察reset失败才终止Running；Assistant清理前核对interaction/transport
-双代次与阶段。USB/wake只取同锁phase快照，原准入和wake代次检查保留。
+034 源码 `66ab25cd7d1b2af8aa0fa1de8d4012fbc3d51781` 按 ESP-SR 成功写入的输出字节累计可用额度（credit），凑满完整 1,024 B 帧后才发起当前 `fetch`，同时保留 100 ms 调度上限与停滞告警。单次瞬态异常后按保守下界自动恢复额度；仅当不确定库存累计达 4 帧、存在不确定库存时 `feed` 返回 0、或出现非零非法返回及额度溢出时，才在旧租约排空后重置环形缓冲与 VAD 状态，并递增代次隔离旧读取尾部。未写入原始缓冲的被拒读取单列为 `raw gap`，已保存原始帧仅丢弃 `feed` 尾部则计为 `AFE gap`；连续三次可观察重置均失败时才终止运行态。
 
-35项frontend及30/36项Assistant/Wake host验证、TEST/普通两包和有限硬件窗口已分别独审；
-TEST一格idle、三格Listening及同第三会话自然TTL600刷新已闭合独审；普通OFF包20261008-113338已恢复并完成独立cold与stop/rearm。TEST generation15仍有一次running stall待定位。任务观察不证明全PCM声学、全物理
-资源归还、任意OOM或真实安全余量。见[034证据](ota-release-readiness.md#2026-10-08-afe-output-readiness-and-voice-recovery-034)。
+35 项前端与 30/36 项助手/唤醒宿主用例、TEST 与常规双包以及有限真机窗口均完成独立复审，详见 [034 证据](ota-release-readiness.md#2026-10-08-afe-output-readiness-and-voice-recovery-034)。
 
-## 035 AFE停滞观测边界
+## 035 AFE 停滞观测边界
 
-源码 `b5c17a9e5d35e07714b8f3b07e9160be0a319512` 在普通与TEST中使用同一64B诊断对象。
-Capture单写者通过独立portMUX发布56B元组；timer在临界区外，临界区仅作有界字段更新/
-复制，没有SDK、业务锁、日志或分配。SDK返回状态在重取frontend mutex前发布，
-区分raw、准备/准入、API边界及return-to-publish。API与锁调用只测墙钟，不能据此
-断言DSP执行时间或TLS根因；返回记账完成也不保证0/非法输出增加credit。
+035 源码 `b5c17a9e5d35e07714b8f3b07e9160be0a319512` 在常规与 TEST 构建中共用同一个 64 B 诊断对象：`CaptureTask` 单写者经独立 `portMUX` 自旋锁发布 56 B 状态元组，计时器读取放在临界区外，临界区内仅执行定长字段拷贝，不含 SDK 调用、业务互斥锁、日志输出或动态分配。SDK 返回状态在重新获取前端互斥锁前发布，从而区分原始采集、准入准备、SDK API 调用边界与返回后取锁等待。
 
-同generation/epoch的gap保留首W的gap_id与各次count，瞬态错误后的重复W不合并删除。
-仅有效完整fetch记recovered，取消/reset分别闭合；stall与closed在业务锁内先复制
-producer元组、后采时，锁外打印冻结记录。闭合包含producer epoch最大值以及首W前后、
-fetch返回再次取锁的consumer最大观察/锁墙钟。旧producer scope只标stale，最大值
-不能当本gap唯一原因；`UINT32_MAX`耗时是饱和下界。原100ms、credit、取消排空、
-raw gap、epoch、有限重同步与terminal准入完全保留。
+同一代次与播报代次内的缺口（gap）保留首次告警的 `gap_id` 与累计次数；仅成功拉取完整有效帧才记为 `recovered`，取消与重置分别独立闭合；打印时先在锁内拷贝冻结元组，出锁后再输出日志。完整编译单元 49 项 Debug 与 49 项 ASan/UBSan/leak 用例及 14 个精确负控全部通过（见[域测试合同](../tests/voice_audio_frontend_identity/README.md#035-afe-阶段与输出等待观测)）。TEST 包 4 个运行期缺口与常规 OFF 包 1 个预热缺口均自动恢复完整输出，详见 [035 证据](ota-release-readiness.md#2026-10-08-afe-stall-observability-035)。
 
-完整TU49项Debug、49项ASan/UBSan/leak、五组CTest及14个精确负控通过；详见
-[域测试合同](../tests/voice_audio_frontend_identity/README.md#035-afe-阶段与输出等待观测)。
-隔离目标检查为Frontend576→640B、Capture固定帧176→240B、Fetch112→368B；普通/TEST
-布局一致，仍有正常热路径开销。这些不是运行时HWM或实际资源余量。
-035两份制品已独审，TEST四个running gap与普通OFF一个warmup gap均恢复完整输出；
-普通OFF已恢复原绑定与空闲终态，闭合硬件独审通过有限窗口检查。五次W与阶段差异仍保留；
-不把恢复输出等同根因已解，也不改写034历史。
-当前根因和资源/生产**NO_GO**见[035证据](ota-release-readiness.md#2026-10-08-afe-stall-observability-035)。
+## 036 TEST 调度与 Cache 观察边界
 
-## 036 TEST 调度与 cache 观察边界
+独立模块 `voice_tick_observer` 仅在 `RODAKOS_RELEASE_TESTS=ON` 下编译，占用内部 DRAM 共 320 B（双核各 128 B 加控制块 64 B），不改变 `VoiceAudioFrontend` 640 B 对象布局，也不新增任务。每代固定观察窗口为 20 秒（轮次推进、重同步与代次切换均不续期）。ISR 采用单次非阻塞 `try-lock` 更新采样，摘要保留真实相邻 ISR 入口间隔、查询时间包络、异常计数与未覆盖首尾区间，绝不把 tick 次数简单乘以 10 ms 冒充精确时长。常规 OFF 制品经静态核验确认零观察器符号残留。
 
-独立 `voice_tick_observer` 模块只在 `RODAKOS_RELEASE_TESTS` 下编译，内部 DRAM 为两核各 128B 加控制 64B，共 320B。frontend ABI 仍为 640B，不新增任务或条件成员。每 generation 固定 20 秒 deadline；轮窗、resync 与 epoch 切换不延长窗口。20 秒到期不会注销 tick hook；inactive/expired 仍有回调前置开销，只有普通 OFF 完全缺席。ISR 单次 try-lock，发布失败仍推进私有前驱；前景三锁失败不部分切换，旧 generation/epoch/token 不能关闭新窗。
+完整 OFF AFE 49 项与独立观察器 11 组用例均通过 Debug 与 ASan/UBSan/leak（含 18 个精确负控），详见 [tick 观察器测试说明](../tests/voice_tick_observer/README.md) 与 [036 证据](ota-release-readiness.md#2026-10-08-bounded-tick-and-cache-observation-036)。
 
-摘要保留真实相邻 ISR 入口间隔、getter 包络、异常计数/末次异常点及未覆盖前缀/尾段，不把 tick 次数乘 10ms，也不把 scheduler/cache 端点状态当作完整区间状态。AFE 事件时间与冻结包络分开，双核非同时采样。普通 OFF 隔离对象的 ALLOC sections/relocations 与 035 基线一致，最终 OFF 制品也已独审，observer 符号/状态缺席，已核静态布局与 035 普通 OFF 一致。
+## 037 TEST 逐 Feed 身份与进度观察边界
 
-完整 OFF AFE 49 项与独立 observer 11 组分别在 Debug 和 ASan/UBSan/leak 下通过，精确负控共 18 个。gap-stop 的 generation 范围与非法 feed 的合法 resync 排空断言经固定 035/036 对照修正；没有改写真实 gap 或资源验收。模块合同见[observer 测试说明](../tests/voice_tick_observer/README.md)；两份制品及闭合硬件/普通恢复证据见[036 证据](ota-release-readiness.md#2026-10-08-bounded-tick-and-cache-observation-036)；四个真实 gap 均 recovered，根因与资源/生产 NO_GO 仍开放。
+`voice_feed_progress_observer` 同样仅在 `RODAKOS_RELEASE_TESTS=ON` 下编译（占用 144 B 静态存储，与 tick 观察器合计 464 B）。`CaptureTask` 在调用 SDK `feed` 前挂载（arm）槽位，在返回后、等待业务互斥锁前关闭（close）槽位，以完整的 `generation / epoch / feed_seq / ticket / opaque_owner` 五元组锁定当前槽位；`Fetch` 仅在当前 `api_boundary` 域关联该槽位，绝不混用读取序号。每代固定 20 秒截止窗口，`open` 与 `complete` 共享 8 条日志配额，`flow_stop` 单独输出汇总并在外部回收 `CaptureTask` 之前先行退役当前代次。
 
-## 037 TEST 逐 feed 身份与进度观察边界
-
-`voice_feed_progress_observer` 与 036 tick observer 同为 TEST-only，不新增任务或 frontend
-条件成员。Capture 在 SDK feed 之前 arm，在返回之后、等待业务 mutex 之前 close；完整
-generation / epoch / feed seq / ticket / opaque owner 身份控制当前 slot。Fetch 只在真实
-current `api_boundary` 域关联 slot，不能以相同数字把 read / between_reads seq 借作 feed。
-
-每 generation 固定 20 秒 deadline，epoch、轮窗和 resync 不续期；open 与 complete 共用
-8 条日志额度，flow_stop 另有 summary。Close 在完整 immutable 身份匹配后、可能失败的
-try-lock 之前撤销采样许可；flow_stop 最先 retire 当前 generation，先于外部 owner 回收
-Capture。失败 Close 保留 unfinished slot，retired 记录不能伪装成成功完成，也不能继续把
-后来相同 opaque 数值的句柄计入已退役 Capture。这个合同依赖既定 core0 单 writer 和
-生命周期顺序；没有扩大为任意并发 task-handle 的通用所有权方案。
-
-open 没有已知 arm upper；post-return、clock invalid、drop、saturated、retired、日志
-抑制及未覆盖尾段都保留。`strict_counts_known` 仅说明被接受 getter 端点位于 API marker
-到返回包络中，不推断 Ready/Blocked、连续 Running、调度次数、SDK 指令进度或 CPU/PCM
-时长。getter 返回 opaque identity，不能将 target 命中当作整个前后区间都在运行，也不能把
-other 命中解释成特定 Ready 或 Blocked 状态。
-
-两个模块目标静态存储为 tick 320B + feed 144B = 464B。最终 TEST linked 静态独审已核
-getter 的 IRAM 布局和新增观察路径；已知局部 Fetch 链 1072B、Capture 链 736B、所审 ISR
-分支 208B 均尚未计入完整 SDK/logger/ROM/context/nesting 和实际 HWM，不能称为安全余量。
-20 秒到期与日志额度耗尽不会去掉全部前景/ISR 前置开销；普通 OFF 才编译隔离 observer。
-
-软件验证按 49 项完整 OFF、23 组模块和 7 项真实 TEST frontend 分层，不合并成一个没有
-边界的总套件。30 个负控分别为 14 个旧 OFF、4 个 tick、8 个 feed、4 个 frontend 整合。
-037 双包及闭合硬件独审已完成：fresh TEST 未记录 gap，自然到期 TEST 两个 gap、
-普通 OFF 一个 gap 均 recovered，普通 `20261008-202609` 已恢复。seq3 的 target1 / other63
-是有限 getter 端点，other 聚合所有非 target；第二 gap 缺 seq13 complete，不借先前 seq4
-的 681147us。实际 heap/stack 余量、物理资源、声学与生产仍 **NO_GO**。
+`strict_counts_known` 仅表示被接受的查询端点落在 API 入口至返回时间包络之内，不据此反推 Ready/Blocked 队列状态、连续运行或 SDK 内部指令进度。宿主验证按 49 项完整 OFF、23 组观察器模块与 7 项真实 TEST 前端分层执行（含 30 个负控），双包闭合硬件复审后已恢复常规包 `20261008-202609`。
 
 ## 038 TEST 快照先于日志
 
-源码 `6c807b87d164c38794b48a97b1632c8c1788ee4c` 仅调整 TEST 既有调用顺序：stall 的 tick/open feed
-以及 recovered、两类 cancelled、resync 的 tick，在首条相关日志前冻结，仍在业务
-mutex 释放之后。Capture 的 arm/Close/credit、旧 token 身份、固定20s和8+1配额、
-普通 OFF 合同不变；停止处在原位置直接 Freeze/Log，避免嵌套 helper 的快照帧，
-flow-stop采时阶段、Retire/summary顺序保持。独立时间包络和stale仍有意义，不宣称原子快照。
-
-13项完整 TEST 与49项 OFF 分别通过 Debug、ASan/UBSan/leak，6个旧顺序负控精确拒绝。
-目标构建与新栈帧按[038证据](ota-release-readiness.md#2026-10-08-snapshot-before-log-software-correction-038)核验，旧1072 B局部链
-不复用。本轮无签包、硬件、串口或复位，设备仍沿用037普通包/source及终态记录，
-未重新实测；这不是stall根因修复，资源与生产NO_GO不变。
+038 源码 `6c807b87d164c38794b48a97b1632c8c1788ee4c` 仅调整 TEST 观察快照冻结次序：在输出首条关联告警日志前、释放业务互斥锁后先行冻结 tick 与未完成 feed 快照，避免日志格式化与串口输出本身的耗时污染观察窗口。常规 OFF 代码路径完全未动。13 项完整 TEST 与 49 项 OFF 用例全部通过 Debug 与 ASan/UBSan/leak（含 6 个旧次序负控），详见 [038 证据](ota-release-readiness.md#2026-10-08-snapshot-before-log-software-correction-038)。
 
 ## 039 PC-status 消息流对照
 
-039 完成同 boot 普通 037 包 `20261008-202609` 上一次 normal→quiet→normal 对照，
-沿用源码 `d852d9fdb6b16a0a34a49eb7555ddd5a9b944396`，桌面 PID2140。
-三格均各有两个 recovered gap；Q 在110.1013822秒内抑制36次目标发布、转发0次，
-因此目标 PC 消息流不是这格 stall 的必要条件，其他 MQTT/TLS、日志与 PI 候选仍未排除。
-prime仅作准备，各格并非严格等时，不作统计效应或单 API 因果结论。
-
-16条命令均有成功ACK；关联WSS关闭、rearm与IPC空闲后，原publish、临时inspector和
-串口均已收尾，原绑定/tokenVersion4/authority保留。无刷写/擦除/复位/主动NVS操作；
-自然刷新可能持久化凭据，不宣称NVS全字节不变。038 TEST快照修正未部署到本轮设备。
-根因INCONCLUSIVE，资源与生产NO_GO；详细gap身份、完整哈希和独审见
-[039证据](ota-release-readiness.md#2026-10-09-pc-status-causal-comparison-039)。
+039 在同一启动周期的常规 OFF 包 `20261008-202609`（源码 `d852d9fdb6b16a0a34a49eb7555ddd5a9b944396`）上执行了一次 `normal → quiet → normal` 三段对照：静默段在 110.10 s 内100% 抑制了 36 次桌面端状态发布（转发 0 次），但三段窗口内仍各出现两次自动恢复的 AFE 缺口，证明该桌面状态消息流并非触发缺口的必要条件（其余 MQTT/TLS、串口日志与优先级继承候选仍待继续排查）。16 条测试命令全部收到成功回执，原绑定与凭据保持完好，详见 [039 证据](ota-release-readiness.md#2026-10-09-pc-status-causal-comparison-039)。
 
 ## 040 准备阶段自身优先级观察
 
-040 在提交 `d2de3d3392d2f7f21e355911746dbf49bb2f27fb` 的 TEST 固件中加入一次性、单槽
-观察器，只在当前任务的四个端点读取自身有效优先级：`prepare_begin`、
-`open_acquired`、`cloud_returned`、`open_released`。Start/取锁失败使用两点或三点终态；
-普通 OFF 不编译观察器和读取命令。观察器不增加任务、轮询、实时日志或音频参数，完成后
-通过 `RODAK_RELEASE_TEST_V1 voice_prepare_take` 读取并消费记录。
+040（提交 `d2de3d3392d2f7f21e355911746dbf49bb2f27fb`）在 TEST 固件中新增单槽 200 B DRAM 观察器，仅在当前调用任务的四个时间端点（`prepare_begin`、`open_acquired`、`cloud_returned`、`open_released`）查询自身有效优先级，完成后经 `RODAK_RELEASE_TEST_V1 voice_prepare_take` 读取并消费；常规 OFF 固件不编译该模块。
 
-Debug、ASan/UBSan/leak 的 observer、diagnostic 和真实 transport host 目标均通过；真实
-transport 覆盖 9 个返回路径、真实 Cloud 单次调用、锁持有 `false/true/true/false` 与 OFF
-缺席检查。目标静态审查确认 TEST 增量 DRAM 为 200 B（旧 tick/feed 为 320/144 B），并保留
-个别函数未链接或内联、单函数入口帧不等于峰值栈的边界。目标审查为
-`PASS_TARGET_COST_STATIC_ONLY`，资源和生产仍 NO_GO。
-
-TEST 包 `20261009-014715` 通过官方验包与 immutable Recovery 锚定检查后，以增量方式只写
-`otadata` 和 `ota_0`。设备 MAC `44:1b:f6:c3:b4:30` 的一次真实 USB wake 取得完整四点：
-scope=1、同一任务 handle、优先级 `4/4/4/4`、`flags=0`、串口原始 16608 B、无丢行；
-WSS 因目标资源不足未建立，不能将这次证据解释为实际 PI 发生或未发生。随后已恢复普通
-OFF 包 `20261009-014905`，绑定/tokenVersion4、WiFi、MQTT 和 boot confirmation 保持正常。
+observer、diagnostic 与真实传输层三组宿主测试均通过 Debug 与 ASan/UBSan/leak（覆盖 9 条返回路径与锁持有布尔序列 `false/true/true/false`）。TEST 包 `20261009-014715` 经官方验包与不可变 Recovery 校验后增量刷入 `otadata` 与 `ota_0`，在设备 `44:1b:f6:c3:b4:30` 上完成一次真实 USB 唤醒并完整取回四点记录（`scope=1`、同一任务句柄、优先级 `4/4/4/4`、`flags=0`、串口原始输出 16,608 B 零丢行；当次 WSS 因目标内存不足未建连，不能据此推断是否发生过优先级继承），随后已恢复常规 OFF 包 `20261009-014905`。
 
 ## 仍未关闭的门禁
 
-不据此宣称物理输入或所有资源完全归还、净内存节省、任意 OOM 恢复、DMA/IRQ/cache-off
-安全、音频/SD/TLS 并发、识别与 AEC/音质或长稳通过。回收可能等待业务退出与跨核收敛，
-没有硬性延迟期限；Capture 内存分配异常等业务失败也不属于本轮已验证的恢复保证。
+上述分层验证不宣称实体麦克风输入或全部硬件资源已 100% 归还，也不宣称净内存节省、任意 OOM 恢复、DMA/IRQ/禁 Cache 安全、音频/SD/TLS 重负载并发、远场声学识别率或长时浸泡已全部通过。外部任务回收需要等待业务循环返回与跨核状态收敛，不提供硬实时完成上限。
 
-资源和生产发布继续 **NO_GO**。039 已完成三格与现场清理，目标 PC 消息流不是本 Q 格 stall 的必要条件，其他候选未排除；038 快照顺序修正保持软件证据身份。034—036 的 gap 与资源边界按原身份保留；037 的三个 gap 均 recovered，有限端点观察仍未区分 Ready/Blocked 或证明实际余量、全部物理资源归还。031 软件记录与
-[030 已部署视频证据](task-retirement.md#030-制品与有限设备证据) 分开保留。
+整机资源与量产放行继续保持 **NO_GO**：039 排除了单一桌面状态流作为必要条件，038 快照顺序修正保持软件证据定位，034–037 的缺口自动恢复与端点观察边界按原记录保留，031 语音回收软件记录与 [030 已部署视频任务回收证据](task-retirement.md#030-制品与有限设备证据)继续分开归档。

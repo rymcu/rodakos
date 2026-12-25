@@ -1,149 +1,76 @@
-# Appearance Verification
+# 外观定制实机核验记录
 
-As of 2026-10-02, source implementation, host gates, and the COM3 wireless custom-resource
-acceptance pass. The latest device state is revision 14 with a remote Dark theme and the retained
-wallpaper.
+> [English](en/appearance-verification.md)
 
-## Software evidence
+截至 2026-10-02，外观定制的固件源码实现、主机测试门禁与 COM3 无线自定义资源实机验收均已通过。设备最终保持在修订号 14，启用远程深色（Dark）主题并保留自定义桌面壁纸。
 
-| Gate | Result |
+## 软件与构建证据
+
+| 门禁项 | 结果 |
 | --- | --- |
-| Appearance codec / RSA / policy / allocator host suite | 26 tests, 0 failures |
-| App-model host suite | 221 tests, 0 failures |
-| Production Home / animation LVGL suite | 43 tests, 0 failures, Debug and ASan/UBSan with leak checks |
-| Real desktop package contract | 5 packages accepted by the latest production codec |
-| ESP-IDF 6.0.2 build | Passed, `build/logs/appearance-idf-budget.log` |
+| 外观编解码 / RSA / 策略 / 私有分配器主机测试套件 | 26 项测试，0 失败 |
+| 应用模型（app-model）主机测试套件 | 221 项测试，0 失败 |
+| 生产级桌面 / 开机动画 LVGL 测试套件 | 43 项测试，0 失败（Debug 与带泄漏检查的 ASan/UBSan） |
+| 桌面端真实编译包契约核验 | 最新生产解码器全部通过 5 份资源包 |
+| ESP-IDF 6.0.2 固件构建 | 通过，日志见 `build/logs/appearance-idf-budget.log` |
 
-Cross-repository input came from real Electron compilation. Its default EDIX is 5306 bytes on wire
-/ 8008 decoded bytes. Four preset wallpaper packages decode to 161608 bytes. Evidence:
-`build/logs/appearance-contract-check-384k-1790868599392-0595ffbe.jsonl`.
+跨仓输入取自桌面端真实编译产物：默认 EDIX 包线上大小 5306 字节，解码后 8008 字节；4 份预设壁纸包解码后均为 161608 字节，核验记录见 `build/logs/appearance-contract-check-384k-1790868599392-0595ffbe.jsonl`。
 
-The decoder caps pixels at 384 KiB and the private parser at 96 KiB. These are controlled resource
-budgets. Shared MQTT, STL/LVGL, and SDK overhead sit outside these counters. No test has proven a
-total physical-PSRAM hard bound. Custom-resource peak use still needs device measurement.
+解码器将像素缓冲限制在 384 KiB 以内，将私有 JSON 解析限制在 96 KiB 以内。这两项属于受控资源预算，共享 MQTT、STL / LVGL 与 SDK 运行开销位于计数器之外。现有测试并未建立整机总 PSRAM 占用的硬上限，自定义资源的内存峰值仍需在真机上实测。
 
-## Latest COM3 package and boot
+## COM3 最新刷机包与启动基线
 
-Package: `build/packages/ota/20261001-234748`, development-signed, production Home population. The
-guarded non-erasing refresh writes only otadata and ota_0 and retains NVS, OTA journal, partition
-table, bootloader, and the matched immutable Recovery from `20261001-062518`.
+测试包为开发签名包 `build/packages/ota/20261001-234748`（生产级桌面应用列表）。带保护的非擦除刷新仅写入 `otadata` 与 `ota_0`，完整保留 NVS、OTA 日志、分区表、Bootloader，以及来自 `20261001-062518` 的配套不可变 Recovery。
 
-| Artifact | Size / SHA-256 |
+| 制品 | 大小 / SHA-256 |
 | --- | --- |
-| Main | 6897584 bytes, `ec7f8d726f34d3a1a75681fa365304c407f9aeec0fda906f8d80e1daafc304d0` |
-| Recovery | `ffa412ebe30c714c691bba73c8ab6e4efcaaab14fce5229f595707a8a08f75fd` |
-| Main slot | 0xd50000 bytes, 51% free |
+| 主固件镜像（Main） | 6897584 字节，`ec7f8d726f34d3a1a75681fa365304c407f9aeec0fda906f8d80e1daafc304d0` |
+| Recovery 镜像 | `ffa412ebe30c714c691bba73c8ab6e4efcaaab14fce5229f595707a8a08f75fd` |
+| 主分区槽位 | `0xd50000` 字节，剩余空间 51% |
 
-Flash and first-boot gates passed: `build/logs/appearance-flash-final.log` and
-`build/logs/first-boot-20261001-234802.log`. Logs showed Board Manager, cached touch, LVGL,
-backlight, PhoneSystem, Home, OTA local confirmation, and `RodakOS started successfully`.
+刷机与首启门禁均通过，记录见 `build/logs/appearance-flash-final.log` 与 `build/logs/first-boot-20261001-234802.log`。串口日志完整呈现 Board Manager、缓存触控、LVGL、背光、PhoneSystem、桌面（Home）、本地 OTA 启动确认以及 `RodakOS started successfully`。
 
-Ten further controlled boots used one persistent USB serial session. Every boot showed builtin
-EDIX, reached Home, completed its animation, and restored input. Durations were 2505–2605 ms, mean
-2563 ms. Startup free PSRAM samples were 2982424–2983444 bytes. These are baseline samples, not a
-custom-resource peak measurement. Records: `build/logs/appearance-builtin-ten-boots.json` and
-`appearance-builtin-ten-boots.log`.
+随后在单条持久 USB 串口会话上连续执行 10 次受控重启：每次启动均正常显示内置 EDIX 动画、进入桌面、播完动画并恢复触控输入，动画耗时 2505–2605 ms（均值 2563 ms），开机剩余 PSRAM 采样值为 2982424–2983444 字节（仅作内置基线样本，不代表自定义资源峰值），记录见 `build/logs/appearance-builtin-ten-boots.json` 与 `appearance-builtin-ten-boots.log`。
 
-Windows `usbser.sys` requires a DTR update after changing RTS to send the new USB control state.
-The repeated-reset collector and desktop hardware runner use that order. Opening the port can also
-cause a reset. Never describe serial open as reset-free.
+Windows `usbser.sys` 在修改 RTS 后必须再更新一次 DTR 才能下发新的 USB 控制线状态，连续复位采集脚本与桌面端硬件测试执行器均遵循该顺序。打开串口本身也可能触发硬件复位，因此绝不能把打开串口描述为“无复位操作”。
 
-## COM3 wireless acceptance
+## COM3 无线分发实机验收
 
-The complete real-device runner passed with `hardwareVerified=true`:
-`D:\workspace\rodak\build\logs\appearance-hardware\1790897257641\result.json`. The run reused the
-trusted publisher fingerprint `23bc b548 aa3e cb68 31f6 0253 62fb bc62`.
+桌面端真机验收执行器完整跑通并返回 `hardwareVerified=true`，桌面测试主机日志位于 `build/logs/appearance-hardware/1790897257641/result.json`。本轮复用了已信任的发布端指纹 `23bc b548 aa3e cb68 31f6 0253 62fb bc62`。
 
-- Ten online EDIX boots used revision 10, with 2.52–2.61 s animation duration and 105–108 ms
-  appearance loading. Home and input recovered on every boot.
-- Revision 11 applied the 320×240 wallpaper and Blue theme with the native `#1976d2` primary. The
-  saved device frame measured 22,726 blue wallpaper pixels, 16,370 green wallpaper pixels, and 75
-  primary-blue pixels.
-- Two Rodak-offline boots kept revision 11 active and healthy. After reconnect, revision 12
-  restored EDIX and the device firmware version remained unchanged.
-- The device frame is a Home desktop, not a lock screen. The runner checks the decoded frame before
-  applying wallpaper thresholds, and accounts for Home's 50% wallpaper overlay.
+- 10 次在线 EDIX 启动使用修订号 10，动画耗时 2.52–2.61 s，外观加载耗时 105–108 ms，每次均正常恢复桌面与触控输入。
+- 修订号 11 应用了 320×240 壁纸与蓝色（Blue）主题（原生主色 `#1976d2`），抓取的设备帧测得蓝色壁纸像素 22,726 个、绿色壁纸像素 16,370 个、主色蓝像素 75 个。
+- 关闭 Rodak 服务端后的 2 次离线启动仍保持修订号 11 生效且健康；重连后发布修订号 12 恢复内置 EDIX，设备固件版本号全程未变。
+- 采集到的设备画面为桌面（Home）而非锁屏；验收脚本先校验解码帧完整性，并在核对壁纸色彩阈值时计入了桌面 50% 半透明遮罩。
 
-## Fresh live desktop acceptance
+## 独立实时桌面画面复核
 
-On 2026-10-02 a second, independent live session captured the first decoded frame without sending
-the Home shortcut first. Six samples contained three distinct browser `blob:` URLs, proving
-renderer source replacement. The later Settings-to-Home interaction also checks changing content.
-All samples were 320×240 and contained the complete twelve-icon Home grid. The raw frame and
-metrics live in `D:\workspace\rodak\build\logs\live-display-verification-frame.png` and
-`D:\workspace\rodak\build\logs\live-display-verification.json`.
+2026-10-02 的第二轮独立实时会话在不预先发送回桌面快捷键的前提下直接抓取首帧解码图像。6 次采样包含 3 个不同的浏览器 `blob:` 地址，证实渲染端确实在持续替换图像源；随后的“设置 → 桌面”交互也验证了动态画面变化。全部样本均为 320×240 分辨率并呈现完整的 12 宫格桌面图标，原始帧与指标记录位于桌面主机 `build/logs/live-display-verification-frame.png` 与 `build/logs/live-display-verification.json`。
 
-The same report carried `activeRevision=12`, `status=applied`, `pendingRevision=0`, and
-`themeSource=local`. The decoded frame measured `bg=[8,24,40]`, 10,791 blue-dominant pixels, zero
-magenta pixels, and 3,184 purple-classified pixels. The purple pixels come from the fixed
-multicolour Home icon palette. The Settings capture shows the Blue (`B`) preset selected and no
-magenta primary. This proves the live screen is blue, while also proving that revision 12's remote
-theme is not the current source of the colours.
+同一份状态报告携带 `activeRevision=12`、`status=applied`、`pendingRevision=0` 与 `themeSource=local`。解码帧实测背景 `bg=[8,24,40]`、蓝色主导像素 10,791 个、品红像素 0 个、归入紫色的像素 3,184 个（源自固定多色桌面图标调色板）。设置页截图显示当前选中的是蓝色（`B`）预设，不存在品红主色。这既证实实时屏幕呈现蓝色主题，也证实当前配色来自本地覆盖而非修订号 12 的远程主题。
 
-The final cleanup session restored Home and saved
-`D:\workspace\rodak\build\logs\live-home-final.png`. It shows the status bar and twelve Home icons,
-with no Lock Screen overlay. `PhoneShell` reads `lock_boot` with a default of `false`. A startup
-lock therefore requires enabling **Settings → System Shell → Lock after startup**. The live result
-matches that preference and does not indicate a boot-animation failure.
+收尾清理会话恢复了桌面并保存桌面主机截图 `build/logs/live-home-final.png`，画面包含顶栏状态栏与 12 个桌面图标，无锁屏遮罩。`PhoneShell` 读取的 `lock_boot` 默认值为 `false`（需开启 **设置 → 系统外壳 → 启动后锁定** 才会开机锁屏），因此实测画面符合配置预期，并非开机动画异常。
 
-## Theme and wallpaper editor recheck
+## 主题与壁纸编辑器全链路复测
 
-On 2026-10-02 at 08:29–08:33 CST, the paired COM3 device updated again through the real Rodak
-editor: import a 320×240 PNG, reset crop/scale, select Blue with primary `#1976d2`, generate the
-compiled wallpaper preview, and publish that preview. The test harness supplied only the desktop
-file-picker selection. Compilation, persistence, signing, publication, device download, boot
-adoption, and reported state were real. The run reused existing publisher trust.
+2026-10-02 08:29–08:33 CST，已配对的 COM3 设备经真实 Rodak 外观编辑器再次更新：导入 320×240 PNG、重置裁切与缩放、选择蓝色主题与主色 `#1976d2`、生成编译后壁纸预览并正式发布。测试夹具仅代填了桌面文件选择框路径，编译、落盘、签名、发布、设备下载、重启采纳与状态上报全为真实生产链路，并复用既有发布端信任。
 
-Revision 13 published as deployment `e74c5cfa-9d70-4617-9e52-4ac670ad1f39`. Before the controlled
-restart, the device reported `activeRevision=12`, `pendingRevision=13`, `status=pending_reboot`.
-After the restart it reported `activeRevision=13`, `pendingRevision=0`, `status=applied`,
-`themeSource=remote`. This newer deployment cleared the local theme override. Firmware stayed
-`0.1.2-dev.1`. No firmware image wrote to flash.
+修订号 13 的部署单 ID 为 `e74c5cfa-9d70-4617-9e52-4ac670ad1f39`。受控重启前，设备上报 `activeRevision=12`、`pendingRevision=13`、`status=pending_reboot`；重启后上报 `activeRevision=13`、`pendingRevision=0`、`status=applied`、`themeSource=remote`，新在线部署自动清除了此前的本地主题覆盖。固件版本保持 `0.1.2-dev.1`，全程未向 Flash 刷写任何固件镜像。
 
-The compiled wallpaper and device frames have the same left-blue/right-green/bottom-gold regions.
-Six successive 320×240 frames used six distinct JPEG ObjectURLs and retained the same Home body
-hash. The last session measured 22,724 blue and 16,357 green wallpaper pixels. Remote control
-opened Settings, and its primary brightness slider sampled `[25,117,216]`, matching the RGB565/JPEG
-rendering of the Blue primary. Returning to Home restored the original body hash. Remote control
-then stopped. The final frame contains the wallpaper and twelve Home icons. Resource loading took
-182 ms and the animation took 2545 ms on the final boot.
+编译后壁纸与设备实拍帧呈现一致的左蓝、右绿、底金分区。连续 6 帧 320×240 画面使用了 6 个不同的 JPEG ObjectURL 且保持同一桌面主体哈希，末轮会话测得蓝色壁纸像素 22,724 个、绿色壁纸像素 16,357 个。远程控制打开设置页后，亮度滑块主色采样为 `[25,117,216]`，与蓝色主色经 RGB565 / JPEG 编码后的色值一致；返回桌面后主体哈希恢复原值，随后关闭远程控制。最终画面完整包含自定义壁纸与 12 个桌面图标，末次启动资源加载耗时 182 ms，动画播放耗时 2545 ms。
 
-Publication/preview evidence lives in
-`D:\workspace\rodak\build\logs\appearance-recheck\1790900963872\result.json`. That run retained a
-failed extra Settings predicate: its global green-pixel limit also counted the green theme
-selector. A subsequent whole-frame magenta check counted JPEG colour bleed from the red
-remote-control status. These are harness false negatives, not claims of a passing original run. The
-completed follow-up uses the actual slider colour and Home-return frame. It reports
-`status=passed`, `hardwareVerified=true`, with server, application, and serial cleanup complete:
-`D:\workspace\rodak\build\logs\appearance-recheck-followup\1790901200050\result.json`. Its
-`07-settings-remote-theme.png` and `08-final-home-readonly.png` are the final visual evidence.
-Revision 13 and its wallpaper stayed active instead of publishing an EDIX-only restore.
+初轮发布与预览证据保存在桌面主机 `build/logs/appearance-recheck/1790900963872/result.json`。该轮保留了一条失败的附加设置页断言：全局绿色像素上限把设置页本身的绿色主题色块也算了进去，随后的全帧品红检查又把红色远控状态条的 JPEG 色度溢出一并计入。这两处均为测试脚本断言误报，本文不将该初轮记录算作通过。修正后的复测改对滑块实测色值与返回桌面帧做断言，最终在桌面主机 `build/logs/appearance-recheck-followup/1790901200050/result.json` 中记录 `status=passed`、`hardwareVerified=true`，且服务端、应用与串口全部清理完毕；同目录下的 `07-settings-remote-theme.png` 与 `08-final-home-readonly.png` 为最终视觉证据，修订号 13 及其壁纸保持生效，未再额外发布仅含 EDIX 的还原包。
 
-## Dark theme switch
+## 深色主题切换核验
 
-At 08:56 CST, the editor published revision 14 with `preset=dark` and its default `#79cbff`
-primary, retaining the existing wallpaper asset and 2500 ms EDIX animation. The device reported
-active 13 / pending 14 / `pending_reboot` before a controlled restart, then active 14 / pending 0 /
-`applied` / `themeSource=remote`. Loading took 182 ms. Animation completion took 2520 ms.
+08:56 CST，编辑器再次发布修订号 14：切换为 `preset=dark` 与默认主色 `#79cbff`，同时保留既有壁纸素材与 2500 ms EDIX 动画。受控重启前设备上报生效 13 / 待生效 14 / `pending_reboot`，重启后变为生效 14 / 待生效 0 / `applied` / `themeSource=remote`，资源加载耗时 182 ms，动画完成耗时 2520 ms。
 
-Six new live Home frames checked wallpaper retention. The independent Settings frame sampled black
-background `[0,0,0]`, dark-grey card `[24,24,24]`, and the light-blue primary slider
-`[115,205,255]`. The Settings-to-Home return restored the original Home body hash, and remote
-control stopped afterward. Black refers to the theme background. The colourful wallpaper and fixed
-preset selectors remain visible.
+6 帧新的实时桌面画面确认自定义壁纸完整保留；独立抓取的设置页帧测得纯黑背景 `[0,0,0]`、深灰卡片 `[24,24,24]` 与浅蓝主色滑块 `[115,205,255]`。从设置返回桌面后恢复原桌面主体哈希，并关闭远程控制。此处的黑色指主题背景色，彩色壁纸与固定主题色块仍正常可见。
 
-`D:\workspace\rodak\build\logs\appearance-dark-test\1790902564325\result.json` records
-`status=passed`, `hardwareVerified=true`, and completed test cleanup. The independent theme image
-is `07-settings-remote-theme.png`. The final Home image is `08-final-home-readonly.png`. The device
-remains on revision 14 with unchanged firmware `0.1.2-dev.1`.
+桌面主机 `build/logs/appearance-dark-test/1790902564325/result.json` 记录 `status=passed`、`hardwareVerified=true` 及完整收尾清理，独立主题截图为 `07-settings-remote-theme.png`，最终桌面截图为 `08-final-home-readonly.png`。设备最终停留在修订号 14，固件版本仍为 `0.1.2-dev.1`。
 
-## Remaining physical limits
+## 剩余硬件验证边界
 
-Device IP: `192.168.1.59`. Persisted cloud endpoint: `http://192.168.1.5:9080`. The inspection read
-only endpoint strings from NVS in RAM. Private credential contents were never printed or stored.
-Rodak listens on HTTP 9080 / MQTT 1883. Earlier attempts timed out and firewall-rule creation
-failed. The later wireless and editor recheck sessions used both services successfully.
+实测期间设备 IP 为 `192.168.1.59`，持久化的云端端点为 `http://192.168.1.5:9080`（检查仅在内存中读取了 NVS 端点字符串，从未打印或落盘任何私有凭据）。Rodak 监听 HTTP 9080 与 MQTT 1883；早期连接尝试曾超时且自动创建防火墙规则失败，后续无线验收与编辑器复测会话均已正常连通两项服务。
 
-Power-cut boundaries, missing/slow SD, and abnormal-start rollback remain outside this run. The
-wireless run proves the signed download, next-boot adoption, offline reuse, wallpaper/theme
-rendering, and EDIX restoration paths on COM3. It does not replace those fault-injection gates.
+写入中途断电、SD 卡缺失或慢速响应以及异常启动回滚仍在本轮测试范围之外。本轮 COM3 无线实测验证的是签名包下载、次轮启动采纳、离线复用、壁纸与主题渲染以及内置 EDIX 还原链路，不替代上述硬件故障注入门禁。

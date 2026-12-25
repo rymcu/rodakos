@@ -1,0 +1,97 @@
+{
+  "zhNominalizedVerbBaseline": 0,
+  "enStrictFiles": [
+    "contracts/README.md",
+    "contracts/rodak-aiot/v1/README.md",
+    "contracts/rodak-realtime-voice/v1/README.md"
+  ],
+  "tier1Pairs": [
+    { "zh": "README.md", "en": "docs/en/README.md" },
+    { "zh": "TROUBLESHOOTING.md", "en": "docs/en/TROUBLESHOOTING.md" },
+    { "zh": "site/README.md", "en": "docs/en/site.md" },
+    {
+      "zh": "components/rodakos_hal_boards/README.md",
+      "en": "docs/en/components/rodakos_hal_boards.md"
+    },
+    { "zh": "tools/configurator/README.md", "en": "docs/en/tools/configurator.md" },
+    { "zh": "tools/icon_preview/README.md", "en": "docs/en/tools/icon_preview.md" },
+    {
+      "zh": "docs/aiot-implementation-notes.md",
+      "en": "docs/en/aiot-implementation-notes.md"
+    },
+    {
+      "zh": "docs/appearance-customization.md",
+      "en": "docs/en/appearance-customization.md"
+    },
+    { "zh": "docs/appearance-verification.md", "en": "docs/en/appearance-verification.md" },
+    { "zh": "docs/architecture.md", "en": "docs/en/architecture.md" },
+    {
+      "zh": "docs/architecture-v2-blueprint.md",
+      "en": "docs/en/architecture-v2-blueprint.md"
+    },
+    {
+      "zh": "docs/camera-teardown-diagnostics.md",
+      "en": "docs/en/camera-teardown-diagnostics.md"
+    },
+    { "zh": "docs/dependency-maintenance.md", "en": "docs/en/dependency-maintenance.md" },
+    { "zh": "docs/esp-peer-integration.md", "en": "docs/en/esp-peer-integration.md" },
+    { "zh": "docs/firmware-ci.md", "en": "docs/en/firmware-ci.md" },
+    { "zh": "docs/firmware-download.md", "en": "docs/en/firmware-download.md" },
+    { "zh": "docs/home-layout-design.md", "en": "docs/en/home-layout-design.md" },
+    { "zh": "docs/host-ci.md", "en": "docs/en/host-ci.md" },
+    { "zh": "docs/icon-visual-refresh.md", "en": "docs/en/icon-visual-refresh.md" },
+    { "zh": "docs/lan-onboarding-design.md", "en": "docs/en/lan-onboarding-design.md" },
+    { "zh": "docs/media-browsing.md", "en": "docs/en/media-browsing.md" },
+    { "zh": "docs/media-save.md", "en": "docs/en/media-save.md" },
+    { "zh": "docs/modular-aiot-design.md", "en": "docs/en/modular-aiot-design.md" },
+    { "zh": "docs/mqtt-command-semantics.md", "en": "docs/en/mqtt-command-semantics.md" },
+    { "zh": "docs/mqtt-credential-refresh.md", "en": "docs/en/mqtt-credential-refresh.md" },
+    { "zh": "docs/mqtt-light-effects.md", "en": "docs/en/mqtt-light-effects.md" },
+    { "zh": "docs/mqtt-ota-sd-recovery.md", "en": "docs/en/mqtt-ota-sd-recovery.md" },
+    { "zh": "docs/mqtt-volume-effects.md", "en": "docs/en/mqtt-volume-effects.md" },
+    { "zh": "docs/music-playback.md", "en": "docs/en/music-playback.md" },
+    { "zh": "docs/openos-comparison.md", "en": "docs/en/openos-comparison.md" },
+    { "zh": "docs/production-signing.md", "en": "docs/en/production-signing.md" },
+    { "zh": "docs/qr-provisioning.md", "en": "docs/en/qr-provisioning.md" },
+    { "zh": "docs/roadmap.md", "en": "docs/en/roadmap.md" },
+    { "zh": "docs/rodak-aiot-contract-v1.md", "en": "docs/en/rodak-aiot-contract-v1.md" },
+    {
+      "zh": "docs/rodak-realtime-voice-contract-v1.md",
+      "en": "docs/en/rodak-realtime-voice-contract-v1.md"
+    },
+    { "zh": "docs/serial-provisioning.md", "en": "docs/en/serial-provisioning.md" },
+    { "zh": "docs/smart-home-design.md", "en": "docs/en/smart-home-design.md" },
+    { "zh": "docs/task-retirement.md", "en": "docs/en/task-retirement.md" },
+    { "zh": "docs/theme-store-design.md", "en": "docs/en/theme-store-design.md" },
+    {
+      "zh": "docs/trusted-server-discovery.md",
+      "en": "docs/en/trusted-server-discovery.md"
+    },
+    { "zh": "docs/voice-aec-integration.md", "en": "docs/en/voice-aec-integration.md" },
+    { "zh": "docs/voice-assistant.md", "en": "docs/en/voice-assistant.md" },
+    {
+      "zh": "docs/voice-identity-wake-word.md",
+      "en": "docs/en/voice-identity-wake-word.md"
+    },
+    { "zh": "docs/voice-task-retirement.md", "en": "docs/en/voice-task-retirement.md" },
+    { "zh": "docs/voice-wake-evaluation.md", "en": "docs/en/voice-wake-evaluation.md" }
+  ],
+  "siteDocsPairRoot": {
+    "zhDir": "site/content/zh/docs",
+    "enDir": "site/content/en/docs"
+  },
+  "tier3Exempt": [
+    "docs/ota-release-readiness.md",
+    "docs/archive/**",
+    "patches/**",
+    "tests/**/README.md",
+    "components/esp_board_manager/**",
+    "components/cmake_utilities/**",
+    "third_party/**",
+    "rodakos_modules/rodakos_fonts/NOTICE.md",
+    ".agents/**",
+    ".arch-gov/**",
+    "AGENTS.md",
+    "CLAUDE.md"
+  ]
+}

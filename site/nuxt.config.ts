@@ -85,7 +85,7 @@ export default defineNuxtConfig({
     prerender: {
       crawlLinks: true,
       concurrency: 1,
-      routes: ['/', '/docs']
+      routes: ['/', '/docs', '/en/docs']
     }
   },
 

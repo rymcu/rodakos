@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { SITE_LINKS } from '~/config/links'
+import { getLocalizedSiteLinks } from '~/config/links'
 import type { BuildProfile } from '~/types/landing'
 
-const { copy } = useLandingCopy()
+const { locale, copy } = useLandingCopy()
+const localizedLinks = computed(() => getLocalizedSiteLinks(locale.value))
 const { copiedKey, copyText } = useClipboardCopy()
 const labels = computed(() => copy.value.highlights)
 
@@ -133,14 +134,14 @@ const remaining = (bytes: number) => bytes >= 1024 ** 2 ? megabytes(bytes) : Mat
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <UButton :to="SITE_LINKS.docsTrimming" :label="labels.guide" trailing-icon="i-lucide-arrow-right" />
+        <UButton :to="localizedLinks.docsTrimming" :label="labels.guide" trailing-icon="i-lucide-arrow-right" />
         <UButton
-          :to="SITE_LINKS.docsPeripherals"
+          :to="localizedLinks.docsPeripherals"
           :label="labels.peripherals"
           variant="soft"
           trailing-icon="i-lucide-arrow-right"
         />
-        <ULink :to="SITE_LINKS.firmwareBuild" target="_blank" class="text-xs leading-relaxed">
+        <ULink :to="localizedLinks.firmwareBuild" target="_blank" class="text-xs leading-relaxed">
           {{ labels.evidence }} <UIcon name="i-lucide-arrow-up-right" />
         </ULink>
       </div>

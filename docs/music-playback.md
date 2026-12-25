@@ -1,116 +1,47 @@
-# Music scanning and playback results
+# 音乐曲库扫描与播放状态
 
-Music uses the shared `MusicPlayerService` and asynchronous `AudioService` in
-`rodakos_modules/rodakos_audio/phone_os/`. The app lives in
-`rodakos_modules/rodakos_apps/apps/music/` and compiles when the build enables both `audio` and
-`storage` Stage A features (`RODAKOS_APP_MUSIC` in
-`rodakos_modules/rodakos_apps/apps/app_features.h`).
-Accepting a play request means the service started a worker. Playback completion comes from the
-audio state. Neither result proves audible output, successful SD-card recovery, or persisted
-playback preferences.
+> 语言：**简体中文** | [English](en/music-playback.md)
 
-## Library and retry
+音乐应用基于 `rodakos_modules/rodakos_audio/phone_os/` 中的共享 `MusicPlayerService` 与异步 `AudioService` 构建。应用界面源码位于 `rodakos_modules/rodakos_apps/apps/music/`，仅在 Stage A 同时启用 `audio` 与 `storage` 特性时编译注册（见 `rodakos_modules/rodakos_apps/apps/app_features.h` 中的 `RODAKOS_APP_MUSIC`）。播放请求获准仅表示后台工作线程已启动；完播状态由底层音频输出状态机驱动，两者本身均不等同于扬声器声学发声、SD 卡拔插恢复或播放偏好掉电持久化证明。
 
-Library state distinguishes an unscanned/scanning library, a ready library, a genuinely empty
-library, missing `FileService`, unavailable storage, and directory read failure. Scanning prefers
-`/music` and then uses the existing shallow root fallback, accepting WAV and MP3 names. A
-supported extension does not prove that the file is decodable.
+## 曲库扫描与重试
 
-`FileService` (`rodakos_modules/rodakos_storage/rodakos_adapters/file_service.cc`) publishes
-directory entries only after `opendir`, `readdir`, all metadata reads, and `closedir` succeed. A
-failure discards partial and stale results. Music also rejects a failed subdirectory scan and
-removes its old playable list. It cannot silently offer a partial library as a successful refresh.
+曲库状态机严格区分未扫描/扫描中、就绪曲库、真实空曲库、`FileService` 未注册、存储未挂载以及目录读取失败。扫描优先读取 `/music` 目录，若为空则回退既有的根目录浅层扫描，接纳 `.wav` 与 `.mp3` 扩展名（扩展名匹配不代表文件一定可正常解码）。
 
-## Music app UI
+`FileService`（`rodakos_modules/rodakos_storage/rodakos_adapters/file_service.cc`）仅在 `opendir`、`readdir`、全部条目元数据读取与 `closedir` 完整成功后才一次性发布目录列表；中途任何错误均会丢弃残缺结果。音乐服务同样拒绝失败的子目录扫描并清空旧的可播列表，绝不把残缺目录静默当作刷新成功。
 
-The player follows the approved 320x240 design. A 96 px media-colored cover sits beside the song
-name and, below it, the artist. Both come from a 「歌名-歌手」 file name. A name without a dash
-appears as the song only. Under the names, three chips set the playback mode, open the volume
-sheet with the current volume, and stop playback. Shuffle and repeat-one turn the accent color,
-and repeat-one adds a small 「1」. A read-only progress bar shows elapsed and total time. The
-transport row contains previous, a solid circular play key, and next. While a track loads or
-plays, a crossed microphone in the header shows that wake listening is paused. It disappears
-when playback pauses.
+## 音乐播放器界面
 
-`AudioPlaybackState` reports `position_ms` and `duration_ms`. WAV time is exact. MP3 length comes
-from the Xing/Info frame count in the first frame when present, otherwise from the first frame's
-bitrate. Variable-bitrate files without that tag therefore show an estimate.
+播放器遵循 `320×240` 规范布局：左侧为 `96 px` 媒体珊瑚色封面块，右侧上下排布歌名与歌手（按 `歌名-歌手` 文件名拆分，无连字符时仅显示歌名）。名称下方三枚胶囊分别切换循环模式、弹出带当前百分比的音量抽屉以及停止播放；随机播放与单曲循环激活时高亮为主题强调色，单曲循环附加角标 `1`。只读进度条显示已播时长与总时长，底部控制栏依次排列上一曲、实心圆形播放键与下一曲。曲目加载或播放期间，顶栏显示带斜杠麦克风图标，明确提示本地语音唤醒已暂停；暂停或停止后该图标自动消失。
 
-Errors appear in the error color on the artist line and turn the play key into a retry icon.
-Playback retry resolves the failed track by path and checks the library revision before playing
-it. A request rejected while a track plays or pauses only shows the message. The play key keeps
-its pause/play meaning so the next tap cannot restart the song. An empty library, a missing card,
-and a read failure use the same layout with a grey cover, and the play key rescans.
+`AudioPlaybackState` 上报 `position_ms` 与 `duration_ms`：WAV 时长由帧头精确计算；MP3 时长优先读取首帧 Xing/Info 总帧数标签，无标签时按首帧比特率估算（因此无标签 VBR 文件显示估算时长）。
 
-The Songs page title shows the track count. Rows show the number, song, and artist. The current
-track uses the accent color and a play icon in place of its number. Seven row slots rebind while
-scrolling, so the object count does not grow with the library. The page takes a track snapshot on
-open and when the library revision changes, and releases it on close. A rebind or revision change
-cancels a held selection. The UI disables Refresh while the monitor worker scans outside LVGL.
-Library failures show the reason and 「重试」, including when the worker cannot start.
+发生播放错误时，歌手行以告警色显示具体原因，播放键切换为重试图标；点击重试按文件路径重新定位曲目并在开播前校验曲库修订号。若在正常播放或暂停期间新请求被拒，界面仅提示错误信息，播放键维持暂停/续播语义，避免下一次点击误将当前歌曲从头重播。空曲库、缺卡与读取失败共用灰色封面状态页，此时点击主按钮触发重新扫描。
 
-The volume control is a bottom sheet over the dimmed player. The app creates it on open and
-removes it on close. It checks changes through the shared service and restores its last saved
-value if a write fails. Tapping outside the sheet, header back, or system back closes it without
-changing playback.
+歌曲列表页标题展示总曲目数，列表行展示序号、歌名与歌手（当前曲目高亮为强调色并以播放图标替代序号）。滚动列表采用 7 个固定 LVGL 行槽位循环重绑，控件数量不随曲库规模增长。页面打开及曲库修订号变化时拍摄快照，关闭时释放；后台扫描线程运行在 LVGL 锁之外，扫描期间禁用刷新按钮，扫描失败（含工作线程启动失败）均显示具体原因与“重试”入口。
 
-## Playback and errors
+音量面板为覆盖在变暗播放器上方的底部抽屉，打开应用时预建、关闭时销毁；调节结果经共享输出服务校验，写入失败时立即回滚滑杆与百分比文本；点击抽屉外部、顶栏返回或系统返回均可收起抽屉且不打断播放。
 
-- Playback admission, storage failure, empty library, another app's audio ownership, decoder
-  failure, and output failure have separate messages. An asynchronous error takes precedence over
-  sample-rate or progress output. A failed request is not automatically called "No tracks".
-- WAV parsing checks RIFF/chunk boundaries, PCM format, and complete sample frames. Early EOF and
-  read failures cannot turn into 100% completion. Only successfully written PCM advances playback
-  progress.
-- MP3 reads distinguish errors from end-of-input. Incomplete frames and decoder failures cannot
-  claim completion. The parser handles standard ID3 and APE metadata separately from audio frames.
-  Host tests use the pinned Helix decoder, not a fake successful decoder.
-- The decoder drops a single rejected MP3 frame (for example `ERR_MP3_INVALID_SCALEFACT` from a
-  bad bit-reservoir claim), about 26 ms of audio, and continues playback. More than eight
-  consecutive bad frames still end the track with "MP3 decode failed". The MP3 PCM staging buffer
-  prefers PSRAM, because wake listening fragments internal RAM while resident.
-- Failed hardware resume cancels the paused worker and retains its error so a new request can
-  retry. The service coordinates stop and automatic next-track handling. Observing state does not
-  start another track. Shutdown retains task-owned state until in-flight I/O exits.
-- A rejected volume change restores the slider and percentage text from the shared output
-  configuration. The configuration itself retains the existing volume-receipt boundary.
+## 播放与错误处理
 
-## Shared I2S bus and wake listening
+- 播放准入拒绝、存储故障、空曲库、音频焦点被占、解码失败与编解码器输出失败拥有各自独立提示文案；异步运行期错误优先级高于采样率与进度显示，绝不把读取失败笼统显示为“无曲目”。
+- WAV 解析严格校验 RIFF 与子块边界、PCM 编码格式及完整采样帧；文件提前截断（EOF）或读取报错绝不会伪装成 `100%` 完播，仅成功写入编解码器的 PCM 字节才推进播放进度。
+- MP3 读取区分底层 I/O 错误与文件正常结束，残缺帧与解码器错误均不能上报完播；解析器将 ID3 与 APE 标签同音频帧隔离，宿主测试直接链接真实 Helix 解码器而非恒成功的空替身。
+- 遇到单帧损坏的 MP3 数据（如比特池异常触发 `ERR_MP3_INVALID_SCALEFACT`）时，解码器仅丢弃该单帧（约 26 ms）并继续播放；连续超过 8 帧损坏才以“MP3 解码失败”终止当前曲目。鉴于常驻唤醒监听会切碎内部 RAM，MP3 PCM 暂存缓冲优先从 PSRAM 分配。
+- 硬件恢复续播失败时立即取消挂起的工作线程并保留错误状态供下次重试；观察状态查询绝不会隐式触发切歌；服务析构前必须等待在途存储与音频 I/O 完整退出。
 
-ES8311 playback and ES7210 capture share one I2S clock. Always-on wake capture holds it at
-16 kHz, and `esp_codec_dev` refuses a playback open at any other rate (`conflict sample_rate`),
-which surfaced as "Codec open failed" for 44.1 kHz songs. Music therefore takes the bus instead
-of resampling:
+## 共享 I2S 总线与唤醒监听互斥
 
-- Every playback output open first calls `VoiceWakeService::ReleaseInputForMedia()`, which closes
-  the wake microphone synchronously.
-- While a track loads or plays, or while the playback output remains open, the wake supervisor
-  keeps wake listening paused. "你好达克" is not available during music.
-- Pausing closes the playback output at the worker's next pause poll. Resume reopens it with the
-  retained format and continues from the paused position. Completion, stop, and errors also close
-  it. Wake listening re-arms on the next supervisor tick, about one second later.
+BigSmart 上的 ES8311 播放与 ES7210 采集共用同一套 I2S 时钟：常驻语音唤醒将总线锁定在 `16 kHz`，此时直接按 `44.1 kHz` 打开音乐播放会被 `esp_codec_dev` 以采样率冲突（`conflict sample_rate`）拒绝。音乐服务不做有损重采样，而是按所有权接管总线：
 
-The service deliberately waits for in-flight storage/audio I/O during destruction. This avoids
-freeing state underneath a task. It does not promise a bounded shutdown when a hardware driver
-never returns. Playback preferences still use the existing Settings writes and are not a new
-durable device-effect contract. This change introduces no remote music or backlight MCP endpoint.
+- 每次打开音乐播放输出前先同步调用 `VoiceWakeService::ReleaseInputForMedia()` 关闭唤醒麦克风。
+- 在曲目加载、播放或输出通道打开期间，唤醒监管线程维持暂停态，此时不响应本地 `"你好达克"` 唤醒。
+- 用户点击暂停后，播放工作线程在下一个轮询点关闭输出通道；点击续播时按原采样格式重开通道并从保留偏移处继续解码；完播、停止与报错同样立即关闭通道，唤醒监管线程在约 1 秒后的下一轮节拍自动重新武装本地唤醒监听。
 
-## Software verification and remaining gates
+## 软件验证与未关闭门禁
 
-- [Directory tests](../tests/file_directory/README.md) use actual host directories with injected
-  POSIX operation failures and exercise the same directory reader as `FileService`.
-- [Audio tests](../tests/audio_playback_service/README.md) compile the production asynchronous
-  audio service with real files and the managed Helix decoder. Codec and RTOS boundaries are
-  fakes.
-- [Music UI tests](../tests/music_ui/README.md) compile `MusicApp`, its services, and real LVGL.
-  The software screen and storage/codec fakes do not check the BigSmart touch panel, SD card,
-  speaker, physical resource pressure, or wake/Recorder audio-focus integration.
+- [目录读取测试](../tests/file_directory/README.md)：在真实宿主目录上注入 POSIX 文件系统故障，检验与 `FileService` 共用的目录读取器。
+- [音频播放服务测试](../tests/audio_playback_service/README.md)：编译生产级异步 `AudioService`、真实音频文件与受管 Helix MP3 解码器（编解码驱动与 RTOS 为替身）。
+- [音乐界面测试](../tests/music_ui/README.md)：编译真实 `MusicApp`、业务服务与 LVGL 9.3 验证状态渲染、行池重绑与错误重试。
 
-[Release evidence](ota-release-readiness.md) records exact source/build identity and dated
-results. Real SD removal/slow-card and low-memory runs, physical music/Recorder/voice preemption,
-and audible playback remain open in the [roadmap](roadmap.md). On 2026-11-21 a BigSmart device
-played 44.1 kHz stereo MP3s through pause, wake detection while paused, and resume from the paused
-position. Photos, File Manager, Camera, and Recorder still need physical SD, touch, audio, and
-resource acceptance. Host software suites cover Recorder's final header/flush/close errors and
-Camera's failed completion delivery. Those tests do not replace device-side recovery or acoustic
-checks.
+各候选包的构建哈希与实测记录归档在 [OTA 发布准备度](ota-release-readiness.md)，开放的真机拔卡/慢卡、低内存并发与音频抢占门禁统一由[路线图](roadmap.md)跟踪（2026-11-21 已在 BigSmart 真机验证 `44.1 kHz` 立体声 MP3 播放、暂停期间正常语音唤醒以及从断点续播）。

@@ -5777,6 +5777,18 @@
     "contract": "rodak-realtime-voice/v1",
     "kind": "valid",
     "schema": "output-stop.schema.json",
+    "filename": "output-stop.interrupted.json",
+    "content": {
+      "event": "output.stop",
+      "sessionId": "rv-7f3c2a9e1b4d4c6a",
+      "playbackEpoch": 1,
+      "reason": "interrupted"
+    }
+  },
+  {
+    "contract": "rodak-realtime-voice/v1",
+    "kind": "valid",
+    "schema": "output-stop.schema.json",
     "filename": "output-stop.reply.json",
     "content": {
       "event": "output.stop",
@@ -5830,6 +5842,17 @@
       "event": "session.end",
       "sessionId": "rv-7f3c2a9e1b4d4c6a",
       "reason": "goodbye-intent"
+    }
+  },
+  {
+    "contract": "rodak-realtime-voice/v1",
+    "kind": "valid",
+    "schema": "session-end.schema.json",
+    "filename": "session-end.local-stop.json",
+    "content": {
+      "event": "session.end",
+      "sessionId": "rv-7f3c2a9e1b4d4c6a",
+      "reason": "local-stop"
     }
   },
   {
@@ -6380,6 +6403,17 @@
     "schema": "rav1-frame.schema.json",
     "filename": "rav1-frame.zero-sequence.json",
     "content": "52415631000000000000000400000000"
+  },
+  {
+    "contract": "rodak-realtime-voice/v1",
+    "kind": "invalid",
+    "schema": "session-end.schema.json",
+    "filename": "session-end.local-stop-empty-session.json",
+    "content": {
+      "event": "session.end",
+      "sessionId": "",
+      "reason": "local-stop"
+    }
   },
   {
     "contract": "rodak-realtime-voice/v1",

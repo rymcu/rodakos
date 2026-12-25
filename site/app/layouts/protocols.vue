@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { SITE_LINKS } from '~/config/links'
+import { getLocalizedSiteLinks } from '~/config/links'
 
 const route = useRoute()
-const { t } = useProtocolFixtures()
+const { isEn, t } = useProtocolFixtures()
+const localizedLinks = computed(() => getLocalizedSiteLinks(isEn.value ? 'en' : 'zh'))
 
 const tabs = computed(() => [
   { label: t('总览', 'Overview'), to: '/protocols', icon: 'i-lucide-compass', exact: true },
@@ -47,7 +48,7 @@ function isActive(to: string, exact?: boolean): boolean {
             :label="t('14 篇协议手册', 'Protocol Handbook')"
             icon="i-lucide-book-open"
             trailing-icon="i-lucide-arrow-right"
-            :to="SITE_LINKS.docsHandbook"
+            :to="localizedLinks.docsHandbook"
             color="neutral"
             variant="outline"
             size="xs"
@@ -72,13 +73,13 @@ function isActive(to: string, exact?: boolean): boolean {
         </span>
         <div class="flex flex-wrap items-center gap-3">
           <NuxtLink
-            :to="SITE_LINKS.docsHandbook"
+            :to="localizedLinks.docsHandbook"
             class="font-medium text-primary hover:underline"
           >
             {{ t('阅读 14 篇协议开发者手册 →', 'Read 14-Chapter Handbook →') }}
           </NuxtLink>
           <a
-            :href="SITE_LINKS.contracts"
+            :href="localizedLinks.contracts"
             target="_blank"
             rel="noopener noreferrer"
             class="inline-flex items-center gap-1 font-mono text-primary hover:underline"

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { SITE_LINKS } from '~/config/links'
+import { getLocalizedSiteLinks } from '~/config/links'
 
-const { copy } = useLandingCopy()
+const { locale, copy } = useLandingCopy()
+const localizedLinks = computed(() => getLocalizedSiteLinks(locale.value))
 const { withBase } = useSiteAssetUrl()
 
 const enclosureImgSrc = computed(() => withBase('hardware/enclosure-exploded.webp'))
@@ -64,14 +65,14 @@ const enclosureImgSrc = computed(() => withBase('hardware/enclosure-exploded.web
         {
           label: copy.hardware.enclosureCta,
           trailingIcon: 'i-lucide-arrow-right',
-          to: SITE_LINKS.docsHardware,
+          to: localizedLinks.docsHardware,
           color: 'primary',
           variant: 'soft'
         },
         {
           label: 'BigSmart-Open / v6_parametric',
           icon: 'i-simple-icons-github',
-          to: SITE_LINKS.enclosure,
+          to: localizedLinks.enclosure,
           target: '_blank',
           color: 'neutral',
           variant: 'outline'

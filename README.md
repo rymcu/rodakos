@@ -1,159 +1,104 @@
 # RodakOS
 
-RodakOS is ESP-IDF firmware for ESP32-family boards. Its default flagship target is the RYMCU
-BigSmart board (ESP32-S3, 320x240 touch Phone OS). The same repository also builds 4 MiB headless
-and compact-display AIoT nodes across ESP32, ESP32-C3, and ESP32-S3 through two-stage compile-time
-trimming. It uses ESP-IDF 6.0.2, LVGL 9.3, and Espressif Board Manager.
+[English](docs/en/README.md)
 
-## Choose a build
+RodakOS 是面向 ESP32 系列开发板的 ESP-IDF 固件。默认旗舰目标为 RYMCU BigSmart（ESP32-S3，320×240 触控 Phone OS）。同一仓库利用两阶段编译期裁剪，同时在 ESP32、ESP32-C3 与 ESP32-S3 上构建 4 MiB 无屏及紧凑屏 AIoT 节点。固件基于 ESP-IDF 6.0.2、LVGL 9.3 与 Espressif Board Manager 构建。
 
-| Device | Board or product | Features | Update layout |
+## 选择构建目标
+
+| 设备形态 | 板型或声明式产品 | Stage A 模块 | OTA 分区布局 |
 | --- | --- | --- | --- |
-| Sensor node | ESP32, ESP32-C3 or ESP32-S3 DevKit | `iot_kit` | 4 MiB Direct A/B |
-| Sensor node with Octal PSRAM | `esp32s3_devkitc_psram_node` | `iot_kit` | 4 MiB Direct A/B |
-| 128×64 OLED and button | [`esp32_oled_button_node`](products/esp32_oled_button_node) | `iot_kit` | 4 MiB Direct A/B |
-| 240×240 sensor display | `env_display_node` | `iot_kit` and `ui` | 4 MiB Direct A/B |
-| 320×240 touchscreen | `rymcu_bigsmart` | Phone OS, voice, camera and media | 16 MiB with SD and Recovery |
+| 通用传感节点 | `rymcu_esp32_devkitc`、`rymcu_esp32c3_devkitm_1`、`rymcu_esp32s3_devkitc_1` | `iot_kit` | 4 MiB Direct A/B |
+| Octal PSRAM 传感节点 | [`esp32s3_devkitc_psram_node`](products/esp32s3_devkitc_psram_node/product.json) | `iot_kit` | 4 MiB Direct A/B |
+| 128×64 OLED 与按键节点 | [`esp32_oled_button_node`](products/esp32_oled_button_node/product.json) | `iot_kit` | 4 MiB Direct A/B |
+| 240×240 环境显示节点 | [`env_display_node`](products/env_display_node/product.json) | `iot_kit`、`ui` | 4 MiB Direct A/B |
+| 320×240 触控整机 | `rymcu_bigsmart` | 完整 Phone OS、语音、相机与多媒体 | 16 MiB SD + Recovery |
 
-Select modules in `board.json` or `product.json`. Then select drivers and fonts in Kconfig.
-For example, the [display product](products/env_display_node/product.json) uses LVGL without
-the desktop, motion service or appearance packages. Its [defaults](products/env_display_node/sdkconfig.defaults.user)
-omit the CJK font. See [build sizes and pending hardware tests](docs/roadmap.md#architecture-v21-trimming-closure).
+先在 `board.json` 或 `product.json` 中选择 Stage A 模块（共 12 项：`iot_kit`、`storage`、`usb_msc`、`jpeg_alloc`、`ui`、`appearance`、`motion`、`audio`、`voice`、`camera`、`rtc`、`apps`），再在 Kconfig（Stage B）中裁剪驱动、字库与内置应用。例如，[环境显示产品](products/env_display_node/product.json) 仅启用 LVGL 与传感器，不编译桌面外壳、姿态服务与外观包，其 [用户默认配置](products/env_display_node/sdkconfig.defaults.user) 关闭了 CJK 中文字库。各目标体积与待测硬件门禁见 [路线图](docs/roadmap.md)。
 
-The [OLED product](products/esp32_oled_button_node/product.json) uses a 1 KiB framebuffer
-and runs without LVGL. The [peripheral guide](site/content/docs/3.hardware/2.custom-peripherals.md)
-covers wiring, button events and telemetry.
+[OLED 按键产品](products/esp32_oled_button_node/product.json) 采用 1 KiB 帧缓冲直接驱动 SSD1306，无需挂载 LVGL。接线方式、按键事件与遥测上报见 [自定义外设手册](site/content/zh/docs/3.hardware/2.custom-peripherals.md)。你也可以使用本地零依赖 Web 工作台 [RodakOS Studio](tools/configurator/README.md)（`rodakos_studio.ps1`）可视化完成模组选型、2D/3D 引脚冲突定位、草稿恢复、两阶段裁剪与一键编译刷写。
 
-## Features
+## 核心能力
 
-- **Phone OS shell**: static app registry, single lifecycle host, navigation, and a Shell-owned
-  Lock Screen and Control Center above the current app.
-- **Home**: versioned exact-ID layout in `home/layout`, folders, and an Arrange mode with one
-  guarded save. Home supports up to eight pages plus a read-only `All Apps` page. Only the active
-  page and its two neighbors keep their widgets. See [Home layout](docs/home-layout-design.md).
-- **Built-in apps**: Home, Settings, Photos, Camera, Clock, Calendar, Files, Gyro, System,
-  Music, Recorder, Assistant, Smart, Wake (Wake-on-LAN), Themes, and Messages. Messages provides a
-  message center with todo complete and snooze on a draft server API. See
-  [AIoT §7.6](docs/rodak-aiot-contract-v1.md). Stage A feature trimming drops apps whose modules
-  are absent.
-- **Hardware services**: LCD, backlight, cached GT911 touch polling, WiFi, SD card with
-  path-scoped leases, early-boot USB MSC mode, audio playback and recording, GC0308 camera,
-  QMI8658 motion, RGB light, and battery monitor. The firmware opens heavy devices on demand, not
-  at boot.
-- **Modular AIoT nodes**: declarative `products/<product>/product.json` targets and 4 MiB
-  `rymcu/ESP32-Open` boards run `UserApp` callbacks on `app_main` through `AppActorLoop` with zero
-  extra task stacks. Optional `rodakos_iot_kit` adds hot-plug `AHT20` and `SHT3x` sensors,
-  `ActuatorHub` with `GpioRelayDriver`, and `HeadlessStatusLed`. See
-  [Architecture V2 blueprint](docs/architecture-v2-blueprint.md) and
-  [modular AIoT design](docs/modular-aiot-design.md).
-- **IO10 key**: a single click toggles Control Center, a double click opens Smart, and a long
-  press locks the device. Custom bindings in NVS replace these defaults.
-- **Voice**: local MultiNet wake word with a wake-time echo canceller, gain control, and a wake
-  chime. It runs `rodak-realtime-voice/v1` sessions over pinned WSS with AEC, barge-in, a separate
-  playback task for replies, playback-only announcements (`voice.announce`), reply captions, turn
-  progress in a Shell bar, and versioned voice identity. The firmware registers no MCP tools. Rodak
-  controls volume and light through MQTT effects. See [voice assistant](docs/voice-assistant.md).
-- **Rodak cloud**: MQTT provisioning and same-authority credential refresh, shadow and
-  telemetry, correlated volume and light effects, command results bound to their original
-  connection, and Camera or screen-share WebRTC peers with MQTT signaling. See the
-  [AIoT contract](docs/rodak-aiot-contract-v1.md).
-- **Trusted server**: a server identity pins HTTPS, MQTTS, and WSS to a stable `.local` name. USB
-  installs this identity, or a LAN first setup installs it with a 6-digit code that the device
-  displays on its screen (SRP6a). The firmware authenticates each DNS-SD candidate before it promotes
-  a route. The device registers its own `rodakos-xxxxxx` mDNS and DHCP host name. See
-  [trusted server discovery](docs/trusted-server-discovery.md) and
-  [LAN first setup](docs/lan-onboarding-design.md).
-- **OTA**: BigSmart uses immutable Recovery, an isolated A/B OTA journal, SD-staged updates into
-  one 13.3125 MiB `ota_0` slot, per-task RSA-2048 manifests, and offline production signing. See
-  [Rodak MQTT and SD Recovery OTA](docs/mqtt-ota-sd-recovery.md). 4 MiB AIoT boards use Direct A/B
-  OTA (`ota_0`/`ota_1`, `partitions_4m_ab.csv`, `rodakos-ota-v2`).
-- **Appearance**: signed SD packages for boot logo, wallpaper, and theme with publisher
-  confirmation and next-boot trial. See [appearance customization](docs/appearance-customization.md).
+- **Phone OS 外壳**：静态应用注册表、单一生命周期宿主、统一导航，以及挂载在当前应用上方的 Shell 锁屏与控制中心。
+- **Home 桌面**：在 `home/layout` 中持久化带版本号的精确 ID 布局，支持文件夹与单次受保护保存的整理模式。桌面最多支持 8 个常规页加 1 个只读 `All Apps` 页，仅当前页及左右相邻页保留 LVGL 控件实例。详见 [Home 桌面布局设计](docs/home-layout-design.md)。
+- **内置应用**：Home、Settings、Photos、Camera、Clock、Calendar、Files、Gyro、System、Music、Recorder、Assistant、Smart、Wake（Wake-on-LAN）、Themes 与 Messages。Messages 提供消息中心及待办完成与延后操作（见 [AIoT 契约 §7.6](docs/rodak-aiot-contract-v1.md)）。Stage A 模块缺席或 Stage B 关闭 `CONFIG_RODAKOS_APP_*` 时会自动剔除对应应用。
+- **硬件服务按需开启**：覆盖 LCD、背光、GT911 缓存轮询触控、WiFi、带路径租约的 SD 卡、启动早期 USB MSC 模式、音频播放与录音、GC0308 摄像头、QMI8658 姿态（由 `motion` 特性控制）、RGB 灯效与电池监测。高开销外设一律按需打开，不在开机时常驻占用。
+- **模块化 AIoT 节点**：声明式 `products/<product>/product.json` 产品与 4 MiB `rymcu/ESP32-Open` 开发板在 `app_main` 栈上经 `AppActorLoop` 驱动 `UserApp` 回调，不额外分配后台任务栈。可选 `rodakos_iot_kit` 提供热插拔 `AHT20`/`SHT3x` 温湿度传感器、带 `GpioRelayDriver` 的 `ActuatorHub`、`SSD1306` OLED 驱动与 `HeadlessStatusLed`。详见 [Architecture V2 蓝图](docs/architecture-v2-blueprint.md) 与 [模块化 AIoT 设计](docs/modular-aiot-design.md)。
+- **IO10 硬件按键**：单击切换控制中心，双击打开 Smart，长按锁屏；写入 NVS 的自定义按键绑定可覆盖默认行为。
+- **实时语音与本地唤醒**：内置 MultiNet 本地唤醒（命令串 `ni hao da ke`）、双频段唤醒回声消除（Wake AEC）、会话 ADC 动态余量归一化、音量上限仲裁、自动增益控制与唤醒提示音。唤醒后经绑定证书的 WSS 建立 `rodak-realtime-voice/v1` 会话，支持全双工 AEC 与打断（barge-in）、独立播放任务、纯播报模式（`voice.announce`）、本地停止时区分打断与正常结束并关闭实时会话、回复字幕、顶部轮次进度条及版本化语音身份。固件端不注册 MCP 工具，音量与灯光由服务端下发关联 MQTT 效果控制。详见 [语音助手](docs/voice-assistant.md) 与 [语音 AEC 集成](docs/voice-aec-integration.md)。
+- **Rodak 设备云协同**：支持 MQTT 配网与同信任根凭据刷新、设备影子与遥测、带关联 ID 的音量与灯光效果、绑定原连接生命周期的命令回执，以及经 MQTT 信令协商的摄像头或屏幕共享 WebRTC 会话。详见 [Rodak AIoT v1 契约](docs/rodak-aiot-contract-v1.md)。
+- **可信服务端发现**：服务端身份将 HTTPS、MQTTS 与 WSS 绑定到稳定的 `.local` 主机名。可通过 USB 串口写入信任根，也可在无 USB 场景下结合屏幕显示的 6 位配对码（SRP6a）完成局域网首次接入。固件在提升任何 DNS-SD 候选路由前先完成双向或服务端认证，并注册 `rodakos-xxxxxx` mDNS 与 DHCP 主机名。详见 [可信服务端发现](docs/trusted-server-discovery.md) 与 [无 USB 局域网首次接入](docs/lan-onboarding-design.md)。
+- **双架构 OTA**：BigSmart 采用不可变 Recovery、独立 `ota_state` 日志分区、SD 卡暂存至单一 13.3125 MiB `ota_0` 槽位、单任务 RSA-2048 清单与离线生产签名（见 [MQTT 与 SD Recovery OTA](docs/mqtt-ota-sd-recovery.md)）。4/8/16 MiB AIoT 开发板与声明式产品采用 Direct A/B 双槽 OTA（`ota_0`/`ota_1`，`partitions_4m_ab.csv`、`partitions_8m_ab.csv`、`partitions_16m_ab.csv`，`rodakos-ota-v2`）。
+- **签名外观包**：支持从 SD 卡安装带发布者确认与下次启动试运行保护的开机 Logo、壁纸与主题签名包。详见 [外观定制](docs/appearance-customization.md)。
 
-Production release is still **NO_GO**. The open gates are the production signing root, real power
-cuts, the eight-hour qualification soak, and the remaining physical checks. The
-[roadmap](docs/roadmap.md) lists them. [OTA release readiness](docs/ota-release-readiness.md)
-keeps the dated device evidence.
+当前生产发布结论仍为 **NO_GO**。未闭环门禁包括生产签名根密钥替换、真实断电验证、8 小时稳定性烤机及剩余真机物理核验。当前进度见 [路线图](docs/roadmap.md)，带日期的真机验证记录保存在 [OTA 发布就绪记录](docs/ota-release-readiness.md)。
 
-## Hardware And Frameworks
+## 硬件与基础框架
 
-- RYMCU BigSmart: ESP32-S3, 16 MiB flash, 8 MiB PSRAM, 320x240 ST7789 LCD, GT911 touch,
-  PCA9557 IO expander, ES8311/ES7210 audio codecs, GC0308 DVP camera, WS2812 RGB light,
-  LEDC backlight.
-- `rymcu/ESP32-Open` 4 MiB boards: `rymcu_esp32_devkitc` (ESP32), `rymcu_esp32c3_devkitm_1`
-  (ESP32-C3), and `rymcu_esp32s3_devkitc_1` (ESP32-S3), plus declarative products
-  `env_display_node` (ST7789 + AHT20/SHT3x), `esp32_oled_button_node` (SSD1306 + button),
-  and `esp32s3_devkitc_psram_node`.
-- ESP-IDF 6.0.2 with its recommended Xtensa and RISC-V GCC toolchains, LVGL 9.3,
-  `esp_lvgl_port` 2.8, Espressif Board Manager, and `rodakos_hal_boards`.
+- **RYMCU BigSmart**：ESP32-S3、16 MiB Flash、8 MiB Octal PSRAM、320×240 ST7789 LCD、GT911 触控、PCA9557 IO 扩展、ES8311/ES7210 音频编解码器、GC0308 DVP 摄像头、WS2812 RGB 灯与 LEDC 背光。
+- **`rymcu/ESP32-Open` 开发板与声明式产品**：`rymcu_esp32_devkitc`（ESP32）、`rymcu_esp32c3_devkitm_1`（ESP32-C3）、`rymcu_esp32s3_devkitc_1`（ESP32-S3），以及声明式产品 `env_display_node`（ST7789 + AHT20/SHT3x）、`esp32_oled_button_node`（SSD1306 + 按键）与 `esp32s3_devkitc_psram_node`。参见 [HAL 板级定义](components/rodakos_hal_boards/README.md)。
+- **基础工具链与框架**：ESP-IDF 6.0.2（锁定配套 Xtensa 与 RISC-V GCC 工具链）、LVGL 9.3、`esp_lvgl_port` 2.8、Espressif Board Manager 与 `rodakos_hal_boards`。
 
-## Build
+## 构建与刷写
 
-Activate the project-local ESP-IDF 6.0.2 environment once per shell. The build, package, and flash
-scripts reject other IDF versions. You do not need a global PowerShell profile.
-[Firmware build and flash](docs/firmware-download.md) gives the full procedure.
+每个终端会话先激活一次仓库本地的 ESP-IDF 6.0.2 环境。构建、打包与刷写脚本会拒绝其他 IDF 版本，无需修改全局 PowerShell 配置文件。完整流程见 [固件构建与刷写指南](docs/firmware-download.md)。
 
 ```powershell
-# Choose one target per build. Save local edits to the root sdkconfig before switching boards.
-# The default BigSmart build clears build/, including isolated subdirectories.
+# 切换板型前先保存根目录 sdkconfig 的本地改动；默认 BigSmart 冷启动构建会清理整个 build/ 目录。
 
-# Activate ESP-IDF. The script prefers the installed 6.0.2. -List shows all installed versions.
+# 激活 ESP-IDF（默认优先选择已安装的 6.0.2，-List 可列出本机全部版本）
 . .\activate_idf.ps1
 . .\activate_idf.ps1 -Version v6.0.2
 
-# First build, board changes, or after deleting generated board files (default: rymcu_bigsmart)
+# 可选：启动本地可视化裁剪、3D 引脚预览与一键编译刷写工作台（RodakOS Studio）
+.\rodakos_studio.ps1
+
+# 首次构建、切换板型或清理生成代码后构建（默认板型：rymcu_bigsmart）
 .\build_rodakos.ps1
 
-# Build headless AIoT firmware for rymcu/ESP32-Open 4 MiB Direct A/B boards (add -Isolated for build/<board>/)
+# 构建 4 MiB Direct A/B 无屏 AIoT 开发板固件（传入 -Isolated 输出至 build/<board>/）
 .\build_rodakos.ps1 -Board rymcu_esp32_devkitc -Isolated
 .\build_rodakos.ps1 -Board rymcu_esp32c3_devkitm_1 -Isolated
 .\build_rodakos.ps1 -Board rymcu_esp32s3_devkitc_1 -Isolated
 
-# Build declarative products into isolated build/<product>/ directories
+# 构建声明式产品（默认隔离输出至 build/<product>/）
 .\build_rodakos.ps1 -Product env_display_node
 .\build_rodakos.ps1 -Product esp32_oled_button_node
 .\build_rodakos.ps1 -Product esp32s3_devkitc_psram_node
 
-# Daily incremental build of the BigSmart ota_0 application
+# BigSmart ota_0 主应用日常增量编译
 idf.py build
 
-# Build main + Recovery and a signed package (development key on this host)
+# 统一保留 NVS 增量刷写（同时支持 BigSmart Recovery 布局与 Direct A/B 开发板/产品）
+.\flash_rodakos.ps1 -Port COM3 -Product env_display_node -Mode PreserveNvs
+
+# 构建主镜像 + Recovery 并生成开发签名包
 .\build_ota_bundle.ps1 -SigningKeyPath C:\secure\ota-private.pem `
   -VerificationKeyPath C:\secure\ota-public.pem `
   -SigningTaskNo <rodak-task> -SigningVersion <compiled-version>
 
-# Production: keep the private key offline. Package with the public key only.
+# 生产模式：私钥保留在离线签名机，仅用公钥打包并导出待签请求
 .\build_ota_bundle.ps1 -VerificationKeyPath C:\secure\ota-public.pem `
   -SigningTaskNo <rodak-task> -SigningVersion <compiled-version> -OfflineSigning
 
-# Refresh a Recovery-layout device, preserving NVS and the OTA journal
+# 刷新已部署 Recovery 布局的 BigSmart 设备（保留 NVS 与 OTA 日志）
 .\flash_and_test.ps1 -Port COM3 -NoMonitor
 
-# First Recovery-layout migration. This clears all device state.
+# 首次迁移至 Recovery 布局（擦除整片设备状态）
 .\flash_and_test.ps1 -Port COM3 -Erase -NoMonitor
 ```
 
-- Do not use root `idf.py flash` or `idf.py app-flash` on BigSmart. They write to the small
-  factory (Recovery) partition. A normal BigSmart Rodak OTA uploads only `build/rodakos.bin`.
-- Without `-Erase`, the flash script checks that the installed partition table and immutable
-  Recovery match the package. It then writes only `otadata` and `ota_0`. Then it checks the
-  Recovery handoff, the boot confirmation, and Home startup.
-- [Production signing](docs/production-signing.md) gives the steps for offline signing,
-  signature attachment, and readback.
-- Board Manager generates `components/gen_bmgr_codes/`, and Git ignores it.
-  `generate_board_config.ps1` runs Board Manager generation (including `-Amend` `board_amend.yaml`),
-  normalizes paths, and reconfigures the project.
-- `dependencies.lock` is the authoritative resolved component graph for the default BigSmart build.
-  Isolated targets keep their own `build/<target>/dependencies.lock`. Each component pins its own
-  managed versions in its `idf_component.yml`, checked by `tools/check_dependency_pins.py`.
-- The CMake build generates reviewed overlays for managed components (codec, MQTT, cJSON,
-  WebSocket, LVGL/LodePNG, camera/DVP, AES DMA, and screen JPEG allocator) from `cmake/` and
-  `patches/`. The build stops if the upstream source changes. See
-  [dependency maintenance](docs/dependency-maintenance.md).
+- **严禁在 BigSmart 上直接运行根目录 `idf.py flash` 或 `idf.py app-flash`**：这两条命令会把主镜像写入容量较小的 `factory`（Recovery）槽位。常规 BigSmart OTA 仅上传 `build/rodakos.bin`。
+- 不传 `-Erase` 时，`flash_and_test.ps1` 与 `flash_rodakos.ps1` 会先核对设备端分区表和不可变 Recovery 摘要，再仅刷写 `otadata` 与 `ota_0`，并校验启动交接日志。
+- 离线生产签名、签名回填与回读核验步骤见 [生产签名流程](docs/production-signing.md)。
+- Board Manager 生成的 `components/gen_bmgr_codes/` 不纳入版本控制。`generate_board_config.ps1` 负责运行板级代码生成（含 `-Amend` 叠加 `board_amend.yaml`）、规范化路径并重配工程。
+- `dependencies.lock` 是默认 BigSmart 构建的唯一权威依赖锁文件，隔离构建目标在 `build/<target>/dependencies.lock` 下维护各自锁文件。各组件在 `idf_component.yml` 中显式锁定托管包版本，并由 `tools/check_dependency_pins.py` 校验。
+- CMake 构建期间会从 `cmake/` 与 `patches/` 向托管组件（编解码器、MQTT、cJSON、WebSocket、LVGL/LodePNG、摄像头/DVP、AES DMA 与屏幕 JPEG 分配器）注入经审阅的补丁覆盖层；一旦上游源码与预期哈希不符即刻中止构建。详见 [依赖与补丁维护](docs/dependency-maintenance.md)。
 
-## Host Tests
+## 宿主机测试
 
-Host tests run under WSL or Linux, outside the firmware build. This command runs one suite:
+宿主机测试独立于固件交叉编译，在 WSL 或 Linux 下运行。单跑一个测试套件：
 
 ```powershell
 wsl -d Debian -- bash -lc '
@@ -164,91 +109,80 @@ wsl -d Debian -- bash -lc '
 '
 ```
 
-The full release regression runs all suites with ASan/UBSan and leak checks, cJSON TSan, `ruff`,
-and the Python tests. It needs the reviewed ESP-IDF 6.0.2 source tree:
+全量发布回归以 ASan/UBSan、泄漏检查、原生 cJSON TSan、`ruff` 与 Python 单元测试运行全部套件，需提供经审阅的 ESP-IDF 6.0.2 源码树路径：
 
 ```bash
 export RODAKOS_IDF_PATH=/path/to/esp-idf-v6.0.2
 bash tools/run_release_host_checks.sh "$HOME/.cache/rodakos-release"
 ```
 
-Each `tests/<suite>/README.md` states what the suite compiles and what it does not prove.
-[Host CI](docs/host-ci.md) describes the dependencies and the CI workflow.
+每个 `tests/<suite>/README.md` 均注明该套件编译的真实生产源文件与未覆盖边界。依赖项与 CI 流水线说明见 [宿主机 CI](docs/host-ci.md)。PC 端桌面图标字形对比工具见 [桌面图标预览工具](tools/icon_preview/README.md)。
 
-## Project Layout
+## 仓库目录结构
 
 ```text
 main/
-├── main.cc                    # BigSmart entry (rodak::Run) and headless fallback entry
-├── headless_runtime.{h,cc}    # Headless board wrapper delegating to RunStandardProduct
-├── standard_product_runtime.* # Tier 1 Standard runtime and CompactDisplaySession
-└── CMakeLists.txt             # Product/board entry wiring and generate_product_compose hook
+├── main.cc                    # BigSmart 入口（rodak::Run）与无屏板回退入口
+├── headless_runtime.{h,cc}    # 无屏开发板包装层，委托至 RunStandardProduct
+├── standard_product_runtime.* # Tier 1 Standard 产品运行时与 CompactDisplaySession
+└── CMakeLists.txt             # 产品/板型入口装配与 generate_product_compose 钩子
 
 products/
-├── esp32_oled_button_node/    # ESP32-DevKitC with an I2C OLED and a GPIO button
-├── env_display_node/          # Hybrid 4 MiB compact ST7789 + AHT20/SHT3x product
-└── esp32s3_devkitc_psram_node/ # Headless ESP32-S3 PSRAM product
+├── esp32_oled_button_node/    # ESP32-DevKitC + I2C SSD1306 OLED + GPIO 按键产品
+├── env_display_node/          # 4 MiB 紧凑屏 ST7789 + AHT20/SHT3x 混合产品
+└── esp32s3_devkitc_psram_node/ # 无屏 ESP32-S3 Octal PSRAM 产品
 
-recovery/                      # Immutable Recovery (factory) application
+recovery/                      # 不可变 Recovery（factory 分区）应用
 
-components/                    # Always-discovered mandatory core and HAL foundation
-├── rodakos_core/              # Stage runner, platform helpers, WiFi, time, light, battery
-├── rodakos_cloud/             # UnifiedMqtt, provisioning, server trust, OTA, UserApp runtime
-├── rodak_ota_state/           # OTA journal, signature format, and release-test fault points
-├── rodakos_hal_boards/        # Four board definitions (board.json, YAML, BigSmart PCA9557)
-├── esp_board_manager/         # Espressif Board Manager
-├── cmake_utilities/           # CMake helper utilities
-├── json/                      # IDF 5 `json` name re-exported to managed cJSON for ESP-SR
-└── gen_bmgr_codes/            # Generated board config (gitignored)
+components/                    # 始终参与发现的必选核心与 HAL 基础组件
+├── rodakos_core/              # 阶段运行器、平台辅助、WiFi、时间、灯效与电池监测
+├── rodakos_cloud/             # UnifiedMqtt、配网、服务端信任、OTA 与 UserApp 运行时
+├── rodak_ota_state/           # OTA 状态日志、签名格式与发布测试故障注入点
+├── rodakos_hal_boards/        # 四款板型定义（board.json、YAML 与 BigSmart PCA9557）
+├── esp_board_manager/         # Espressif Board Manager 组件
+├── cmake_utilities/           # CMake 辅助工具组件
+├── json/                      # 兼容 ESP-SR 的 IDF 5 `json` 组件转发包装
+└── gen_bmgr_codes/            # 构建期生成的板级代码（Git 忽略）
 
-rodakos_modules/               # Opt-in Stage A feature modules (added before project())
-├── rodakos_iot_kit/           # SensorHub (AHT20/SHT3x), ActuatorHub (Relay), HeadlessStatusLed
-├── rodakos_storage/           # FileService, path leases, SD OTA staging, WebFileSystemService
-├── rodakos_usb_msc/           # Early-boot TinyUSB mass-storage gate
-├── rodakos_jpeg_alloc/        # Shared JPEG allocator linker shim and JpegEncodeGate
-├── rodakos_ui/                # LVGL wrapper, PhoneShell, InputRouter, Display/Appearance/Motion
-├── rodakos_fonts/             # Font subset (Chinese glyphs, Ionicons UI icons, EDIX logo)
-├── rodak_appearance/          # Signed appearance package parsing and policy
-├── rodakos_audio/             # Codec adapters, AudioOutputService, Music, Recorder
-├── rodakos_voice/             # MultiNet wake, AEC/AGC, VoiceAssistantService, realtime WSS
-├── rodakos_camera/            # GC0308 camera service and setup QR scanner
-├── quirc/                     # QR decoder library for setup QR
-├── rodakos_rtc/               # Camera and screen-share WebRTC peer services
-├── esp_peer/                  # WebRTC peer library (local copy with RodakOS fixes)
-├── rodakos_apps/              # Feature-trimmed built-in Phone OS apps
-└── rodakos_release_diag/      # Test-only diagnostics (compiled only if RODAKOS_RELEASE_TESTS=ON)
+rodakos_modules/               # Stage A 可选特性模块（在 project() 前按需挂载）
+├── rodakos_iot_kit/           # SensorHub（AHT20/SHT3x）、ActuatorHub（Relay）、SSD1306、状态灯
+├── rodakos_storage/           # FileService、路径租约、SD OTA 暂存与 WebFileSystemService
+├── rodakos_usb_msc/           # 启动早期 TinyUSB 大容量存储门禁
+├── rodakos_jpeg_alloc/        # 共享 JPEG 分配器链接垫片与 JpegEncodeGate
+├── rodakos_ui/                # LVGL 封装、PhoneShell、InputRouter、显示/外观/QMI8658 姿态
+├── rodakos_fonts/             # 字库子集（中文字形、Ionicons 图标与 EDIX 启动标志）
+├── rodak_appearance/          # 签名外观包解析与策略校验
+├── rodakos_audio/             # 编解码器适配、AudioOutputService、音乐播放与录音
+├── rodakos_voice/             # MultiNet 唤醒、双频段 Wake AEC/AGC、VoiceAssistantService、实时 WSS
+├── rodakos_camera/            # GC0308 相机服务与配网二维码扫描
+├── quirc/                     # 配网二维码解码库
+├── rodakos_rtc/               # 相机与屏幕共享 WebRTC 对端服务
+├── esp_peer/                  # 带 RodakOS 修复的本地 WebRTC 对端库
+├── rodakos_apps/              # 按 Stage A/B 裁剪的内置 Phone OS 应用
+└── rodakos_release_diag/      # 仅在 RODAKOS_RELEASE_TESTS=ON 时编译的发布诊断模块
 
-third_party/cjson/             # Vendored cJSON source for host and appearance builds
-cmake/, patches/               # Reviewed overlays applied to managed components at build time
-tools/                         # OTA signing, compose generator, overlay scripts, serial tools
-tests/                         # Host test suites, one directory per suite
-docs/                          # Architecture, contracts, evidence, and roadmap
-site/                          # Nuxt documentation site
+third_party/cjson/             # 供宿主机测试与外观模块直接编译的内置 cJSON 源码
+cmake/, patches/               # 构建期校验并注入托管组件的补丁覆盖层
+tools/                         # Studio 工作台、图标预览、OTA 签名、代码生成与串口工具
+tests/                         # 宿主机测试套件（每目录一套独立工程）
+docs/                          # 中文核心文档与 docs/en/ 英文镜像文档
+site/                          # Nuxt 中英双语文档与协议实验室静态站点
 ```
 
-## Hardware Configuration
+## 硬件配置
 
-Board configuration lives under `components/rodakos_hal_boards/boards/rymcu/<board>/`. For
-`rymcu_bigsmart`:
+板级定义位于 `components/rodakos_hal_boards/boards/rymcu/<board>/`。以 `rymcu_bigsmart` 为例：
 
-- `board.json`: board metadata, Stage A features, partition file, and defaults.
-- `board_devices.yaml`: LCD, touch, audio codecs, SD card, camera, buttons, and RGB light.
-- `board_peripherals.yaml`: GPIO, I2C, SPI, SDMMC, ADC, DVP, and LEDC/RMT pins.
-- `board_info.yaml` and `sdkconfig.defaults.board`: board identity and build defaults.
-- `setup_device.c`: board-specific initialization hooks, including the camera `DVP_EN` power reset.
-- `components/esp_io_expander_pca9557/`: the board's local IO-expander driver.
+- `board.json`：板型元数据、默认 Stage A 特性列表、分区表与默认配置链。
+- `board_devices.yaml`：LCD、触控、音频编解码器、SD 卡、摄像头、按键与 RGB 灯设备声明。
+- `board_peripherals.yaml`：GPIO、I2C、SPI、SDMMC、ADC、DVP 及 LEDC/RMT 引脚映射。
+- `board_info.yaml` 与 `sdkconfig.defaults.board`：板型身份与编译默认项。
+- `setup_device.c`：板级初始化钩子（含摄像头 `DVP_EN` 电源复位时序）。
+- `components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart/components/esp_io_expander_pca9557/`：板载 PCA9557 IO 扩展芯片本地驱动。
 
-BigSmart is the default full Phone OS board (`16 MiB` flash, `partitions_16m.csv`, SD and Recovery
-OTA). Headless AIoT node boards (`rymcu_esp32_devkitc`, `rymcu_esp32c3_devkitm_1`,
-`rymcu_esp32s3_devkitc_1`) live alongside it using `4 MiB` Direct A/B flash
-(`partitions_4m_ab.csv`), UART0 (`CH343P`) or USB provisioning, WS2812 status RGB, and `AHT20` or
-`SHT3x` I2C temperature-humidity reporting. The [products](products/) directory contains three example configurations. See
-[modular AIoT design](docs/modular-aiot-design.md). Board schematics live in `images/`. The
-open-source 3D parametric enclosure (`build123d`, STL/STEP, and assembly guide) lives in
-[BigSmart-Open (`enclosure/v6_parametric`)](https://github.com/rymcu/BigSmart-Open/tree/main/enclosure/v6_parametric).
+BigSmart 是默认完整 Phone OS 板型（`16 MiB` Flash，`partitions_16m.csv`，SD + Recovery OTA）。三款无屏 AIoT 开发板（`rymcu_esp32_devkitc`、`rymcu_esp32c3_devkitm_1`、`rymcu_esp32s3_devkitc_1`）默认采用 `4 MiB` Direct A/B 分区（`partitions_4m_ab.csv`，Studio 另支持 `partitions_8m_ab.csv` 与 `partitions_16m_ab.csv`），支持 UART0（`CH343P`）或 USB 配网、WS2812 状态灯及 `AHT20`/`SHT3x` I2C 温湿度上报。`products/` 目录收录了三款声明式示例产品，详见 [模块化 AIoT 设计](docs/modular-aiot-design.md)。硬件原理图存放在 `images/`，开源 3D 参数化外壳（`build123d`、STL/STEP 与装配说明）发布于 [BigSmart-Open（`enclosure/v6_parametric`）](https://github.com/rymcu/BigSmart-Open/tree/main/enclosure/v6_parametric)。
 
-BigSmart uses `partitions_16m.csv`. The firmware stages OTA payloads on the SD card. Internal
-flash therefore holds an immutable Recovery and one large main application slot:
+BigSmart 使用 `partitions_16m.csv`，将 OTA 载荷暂存在 SD 卡上，片内 Flash 仅保留不可变 Recovery 与单一大容量主应用槽位：
 
 ```csv
 # Name,    Type, SubType, Offset,   Size,     Flags
@@ -261,64 +195,40 @@ app,       app,  ota_0,   0x2a0000, 0xd50000,
 coredump,  data, coredump,0xff0000, 0x10000,
 ```
 
-Use hexadecimal partition sizes. Shorthand such as `1M` or `15M` caused capacity errors before.
+分区大小必须使用精确十六进制字节值，简写 `1M` 或 `15M` 会引发容量越界错误。
 
-## Documentation
+## 文档导航
 
-Core guides:
+核心架构与工程指南：
 
-- [Architecture](docs/architecture.md): layers, services, and app model
-- [Architecture V2 blueprint](docs/architecture-v2-blueprint.md): two-stage trimming, module DAG,
-  and V2.1 Stage A/B gates
-- [Modular AIoT design](docs/modular-aiot-design.md): 4 MiB boards, Direct A/B OTA, and `UserApp`
-  products
-- [Firmware build and flash](docs/firmware-download.md) and [Troubleshooting](TROUBLESHOOTING.md)
-- [Roadmap](docs/roadmap.md): current baseline and open work
-- [OTA release readiness](docs/ota-release-readiness.md): release gates and dated device evidence
+- [系统架构](docs/architecture.md)：分层边界、硬件服务与应用模型
+- [Architecture V2 蓝图](docs/architecture-v2-blueprint.md)：两阶段裁剪、模块 DAG 与 Stage A/B 失败关闭门禁
+- [模块化 AIoT 设计](docs/modular-aiot-design.md)：4 MiB 开发板、Direct A/B OTA 与 `UserApp` 声明式产品
+- [固件构建与刷写](docs/firmware-download.md)、[RodakOS Studio 工作台](tools/configurator/README.md) 与 [故障排查](TROUBLESHOOTING.md)
+- [路线图](docs/roadmap.md)：当前基线与待闭环事项
+- [OTA 发布就绪记录](docs/ota-release-readiness.md)：发布门禁与带日期的设备实测证据
 
-Design and contracts:
+协议契约与子系统设计：
 
-- [Rodak AIoT v1 contract](docs/rodak-aiot-contract-v1.md) with its
-  [command semantics](docs/mqtt-command-semantics.md),
-  [implementation notes](docs/aiot-implementation-notes.md), and
-  [machine-readable schemas](contracts/rodak-aiot/v1/README.md)
-- [Rodak realtime voice v1 contract](docs/rodak-realtime-voice-contract-v1.md) with its
-  [machine-readable schemas](contracts/rodak-realtime-voice/v1/README.md)
-- [Rodak MQTT and SD Recovery OTA](docs/mqtt-ota-sd-recovery.md) and
-  [production signing](docs/production-signing.md)
-- [Serial provisioning](docs/serial-provisioning.md),
-  [trusted server and LAN discovery](docs/trusted-server-discovery.md),
-  [LAN first setup without USB](docs/lan-onboarding-design.md),
-  [QR code provisioning format](docs/qr-provisioning.md), and
-  [MQTT credential refresh](docs/mqtt-credential-refresh.md)
-- [Home layout and folder design](docs/home-layout-design.md),
-  [icon visual refresh](docs/icon-visual-refresh.md),
-  [appearance customization](docs/appearance-customization.md),
-  [theme store design](docs/theme-store-design.md), and
-  [OpenOS comparison](docs/openos-comparison.md)
-- [Dependency maintenance](docs/dependency-maintenance.md)
+- [Rodak AIoT v1 契约](docs/rodak-aiot-contract-v1.md)，配套 [MQTT 命令语义](docs/mqtt-command-semantics.md)、[AIoT 实现说明](docs/aiot-implementation-notes.md) 与 [机器可读 Schema](contracts/rodak-aiot/v1/README.md)
+- [Rodak 实时语音 v1 契约](docs/rodak-realtime-voice-contract-v1.md) 与 [机器可读 Schema](contracts/rodak-realtime-voice/v1/README.md)
+- [MQTT 与 SD Recovery OTA](docs/mqtt-ota-sd-recovery.md) 与 [生产签名](docs/production-signing.md)
+- [串口配网](docs/serial-provisioning.md)、[可信服务端与局域网发现](docs/trusted-server-discovery.md)、[无 USB 局域网首次接入](docs/lan-onboarding-design.md)、[二维码配网载荷格式](docs/qr-provisioning.md) 与 [MQTT 凭据刷新](docs/mqtt-credential-refresh.md)
+- [Home 布局与文件夹设计](docs/home-layout-design.md)、[图标视觉更新](docs/icon-visual-refresh.md)、[桌面图标预览工具](tools/icon_preview/README.md)、[外观定制](docs/appearance-customization.md)、[主题商店设计](docs/theme-store-design.md)、[智能家居控制应用设计](docs/smart-home-design.md) 与 [OpenOS 对比分析](docs/openos-comparison.md)
+- [依赖与补丁维护](docs/dependency-maintenance.md) 与 [HAL 板级定义](components/rodakos_hal_boards/README.md)
 
-Features and their verification boundaries:
+特性边界与持续集成：
 
-- Voice: [assistant](docs/voice-assistant.md), [AEC and barge-in](docs/voice-aec-integration.md),
-  [identity and wake word](docs/voice-identity-wake-word.md),
-  [wake word evaluation](docs/voice-wake-evaluation.md), and
-  [task retirement](docs/voice-task-retirement.md)
-- MQTT effects: [volume](docs/mqtt-volume-effects.md) and [light](docs/mqtt-light-effects.md)
-- Media: [music playback](docs/music-playback.md), [Photos/Files browsing](docs/media-browsing.md),
-  and [media save](docs/media-save.md)
-- Video: [WebRTC peer integration](docs/esp-peer-integration.md),
-  [Camera teardown diagnostics](docs/camera-teardown-diagnostics.md), and
-  [video task retirement](docs/task-retirement.md)
-- Appearance hardware evidence: [appearance verification](docs/appearance-verification.md)
-- CI: [host CI](docs/host-ci.md) and [firmware CI](docs/firmware-ci.md)
-- [Historical plans](docs/archive/README.md) and [agent notes](AGENTS.md)
+- 语音：[语音助手](docs/voice-assistant.md)、[AEC 与打断集成](docs/voice-aec-integration.md)、[语音身份与唤醒词](docs/voice-identity-wake-word.md)、[唤醒词评测](docs/voice-wake-evaluation.md) 与 [语音任务回收](docs/voice-task-retirement.md)
+- MQTT 关联效果：[音量效果](docs/mqtt-volume-effects.md) 与 [灯光效果](docs/mqtt-light-effects.md)
+- 媒体与存储：[音乐播放](docs/music-playback.md)、[相册与文件浏览](docs/media-browsing.md) 与 [媒体保存边界](docs/media-save.md)
+- 视频与任务生命周期：[WebRTC 对端集成](docs/esp-peer-integration.md)、[相机释放诊断](docs/camera-teardown-diagnostics.md) 与 [任务回收与导航](docs/task-retirement.md)
+- 外观真机证据：[外观硬件验证](docs/appearance-verification.md)
+- CI 与站点：[宿主机 CI](docs/host-ci.md)、[固件构建 CI](docs/firmware-ci.md) 与 [文档站点说明](site/README.md)
+- 归档与协作规范：[历史归档计划](docs/archive/README.md) 与 [代理工程规范](AGENTS.md)
 
-Each dated hardware record names the exact package that it observed. Write new evidence in the
-document that owns the feature, not in this README.
+每条带日期的硬件记录均标明实测包摘要；新增实测证据请写入对应特性文档，不直接堆叠在本 README 中。
 
-## Acknowledgments
+## 致谢
 
-The hardware abstraction uses Espressif Board Manager and the `rodakos_hal_boards` definitions.
-The UI uses the RodakOS-owned font subset in `rodakos_modules/rodakos_fonts` for Chinese glyphs
-and Ionicons UI icons (MIT).
+硬件抽象层基于 Espressif Board Manager 与 `components/rodakos_hal_boards` 构建。图形界面使用 `rodakos_modules/rodakos_fonts` 维护的中文字形子集与 Ionicons UI 图标集（MIT 许可证）。

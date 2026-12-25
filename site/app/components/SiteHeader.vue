@@ -1,14 +1,25 @@
 <script setup lang="ts">
 import type { ContentNavigationItem } from '@nuxt/content'
+import type { ComputedRef, Ref } from 'vue'
 import type { NavigationMenuItem } from '@nuxt/ui'
-import { SITE_LINKS } from '~/config/links'
+import {
+  getLocalizedSiteLinks,
+  isDocsRoutePath,
+  SITE_LINKS,
+  switchDocsLocalePath
+} from '~/config/links'
 
 const route = useRoute()
-const docs = inject<Ref<ContentNavigationItem[] | null>>('docs-navigation')
-const { copy, toggleLocale } = useLandingCopy()
+const docs = inject<
+  | Ref<ContentNavigationItem[] | null | undefined>
+  | ComputedRef<ContentNavigationItem[] | null | undefined>
+>('docs-navigation')
+const { locale, copy, setLocale, toggleLocale } = useLandingCopy()
+
+const localizedLinks = computed(() => getLocalizedSiteLinks(locale.value))
 
 const navItems = computed<NavigationMenuItem[]>(() => {
-  const sections = copy.value.nav.links.map(item => ({
+  const sections = copy.value.nav.links.map((item) => ({
     label: item.label,
     to: item.to,
     active: route.path === '/' && route.hash === item.hash
@@ -18,16 +29,27 @@ const navItems = computed<NavigationMenuItem[]>(() => {
     ...sections,
     {
       label: copy.value.nav.docsLabel,
-      to: SITE_LINKS.docsStart,
-      active: route.path.startsWith('/docs')
+      to: localizedLinks.value.docsStart,
+      active: isDocsRoutePath(route.path)
     },
     {
       label: copy.value.nav.protocolsLabel,
-      to: SITE_LINKS.protocolsLabPath,
+      to: localizedLinks.value.protocolsLabPath,
       active: route.path.startsWith('/protocols')
     }
   ]
 })
+
+async function handleToggleLocale(): Promise<void> {
+  const nextLocale = locale.value === 'zh' ? 'en' : 'zh'
+  const switchedDocsPath = switchDocsLocalePath(route.path, nextLocale)
+  if (switchedDocsPath && switchedDocsPath !== route.path) {
+    setLocale(nextLocale)
+    await navigateTo({ path: switchedDocsPath, query: route.query })
+    return
+  }
+  toggleLocale()
+}
 </script>
 
 <template>
@@ -60,7 +82,7 @@ const navItems = computed<NavigationMenuItem[]>(() => {
         size="sm"
         class="font-mono"
         aria-label="切换语言 / Switch language"
-        @click="toggleLocale"
+        @click="handleToggleLocale"
       />
 
       <UColorModeButton color="neutral" variant="ghost" size="sm" />
@@ -80,7 +102,7 @@ const navItems = computed<NavigationMenuItem[]>(() => {
     <template #body>
       <div class="space-y-4 py-2">
         <UNavigationMenu :items="navItems" orientation="vertical" class="-mx-2.5" />
-        <template v-if="route.path.startsWith('/docs') && docs?.length">
+        <template v-if="isDocsRoutePath(route.path) && docs?.length">
           <USeparator />
           <UContentNavigation :navigation="docs" highlight default-open />
         </template>

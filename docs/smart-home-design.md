@@ -1,12 +1,14 @@
 # Smart 应用接入「我的家」全设备展示与控制设计
 
+> 语言：**简体中文** | [English](en/smart-home-design.md)
+
 状态：提案（RFC），尚未实现（跟踪条目：[#84](https://github.com/rymcu/rodakos/issues/84)）。本文定义 RodakOS `Smart` 应用展示与控制 Rodak「我的家」全品类设备的跨仓架构、内存与线程预算、安全门禁及分阶段验收边界。
 
 > 规范边界声明：本文是架构设计提案，不是现行线上协议规范。现行设备协议以 [Rodak AIoT v1 契约](rodak-aiot-contract-v1.md) 为准；待 Phase 0 契约评审通过后，再在契约文档新增 §7.7（草案）及对应 `contracts/rodak-aiot/v1/` 机器可读 Schema。在功能合入前，不修改 `README.md` 与 `docs/architecture.md` 的现状描述。
 
 ## 目标
 
-在不新增常驻内部 SRAM 任务栈、不在固件内维护第三方厂商私有协议、不破坏 Camera 与语音会话 `internal_largest >= 8,192 B` 连续内存门禁的前提下，将 `Smart` 应用（`main/apps/smart/`，双击 `IO10` 默认入口）从「仅控制本机板载彩灯」扩展为：
+在不新增常驻内部 SRAM 任务栈、不在固件内维护第三方厂商私有协议、不破坏 Camera 与语音会话 `internal_largest >= 8,192 B` 连续内存门禁的前提下，将 `Smart` 应用（`rodakos_modules/rodakos_apps/apps/smart/`，双击 `IO10` 默认入口）从「仅控制本机板载彩灯」扩展为：
 
 1. 按「我的家」空间与房间展示家庭内全部可见设备（同时覆盖 Rodak 原生 AIoT 设备与米家、小佩、鸟语花香等第三方接入设备）。
 2. 通过服务端归一化的 **6 类有限 UI 能力原语**完成状态查看与控制，后续 Rodak 新增第三方厂商扩展无需升级固件。
@@ -24,14 +26,14 @@
 
 | 领域 | 当前实现 | 源码与文档 |
 | --- | --- | --- |
-| `SmartApp` | 仅绑定本地 `LightService`，硬编码 `kMaxTiles = 4` 非滚动网格与单灯 RGB 控制页（开关 + 亮度 + 6 色预设） | `main/apps/smart/smart_app.{h,cc}`, `main/phone_os/light_service.h` |
-| 云端配置预留 | 已解析并持久化 `mqtt_home_enabled` 与 `mqtt_topic_home_prefix`（默认 `rymcu/home/v1`），但固件未使用 | `main/phone_os/device_cloud_config.h`, `docs/rodak-aiot-contract-v1.md` §7.1 |
-| 消息中心同步 | `inbox/changed` 脏信号 + `inbox_sync`（`7 KiB` 内部栈）拉取快照与提交幂等 `opId` 动作 | `main/phone_os/inbox_service.{h,cc}`, `docs/rodak-aiot-contract-v1.md` §7.6 |
-| MQTT 路由表 | `MqttDispatchTable` 容量为 `kMaxTopicRoutes = 2`、`kMaxConnectedHooks = 2`，`InboxService` 已各占 1 槽 | `main/phone_os/mqtt_dispatch_handler.h`, `main/main.cc` |
-| 后台避让门禁 | `ResourceArbiter` 定义 `kAppearanceUpdate` 与 `kInboxSync`，后者让行于全部前台流/语音/OTA 及 Appearance 下载 | `main/phone_os/resource_arbiter.h`, `main/phone_os/busy_gate_policy.h` |
-| 堆分配阈值 | `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512`，默认 `malloc`/`new` 中 `<= 512 B` 的小块一律落入内部 SRAM；LVGL 自有堆经 `lvgl_psram_alloc.c` 优先走 PSRAM | `sdkconfig`, `main/phone_ui/lvgl_psram_alloc.c`, `TROUBLESHOOTING.md` |
-| 远程输入路由 | `InputRouter` 将远程控制指针合并注入主 LVGL 输入设备，UI 控件回调无法区分手指触摸与远控点击 | `main/phone_os/input_router.cc`, `main/phone_os/phone_services.h` |
-| 字体与图标 | `font_puhui_16_4.c`（5.0 MB 常用汉字集）支持中文房间/设备名；Ionicons 图标由 `icons.json` 生成 | `components/rodakos_fonts/icons.json`, `main/phone_ui/phone_fonts.cc` |
+| `SmartApp` | 仅绑定本地 `LightService`，硬编码 `kMaxTiles = 4` 非滚动网格与单灯 RGB 控制页（开关 + 亮度 + 6 色预设） | `rodakos_modules/rodakos_apps/apps/smart/smart_app.h`, `rodakos_modules/rodakos_apps/apps/smart/smart_app.cc`, `components/rodakos_core/phone_os/light_service.h` |
+| 云端配置预留 | 已解析并持久化 `mqtt_home_enabled` 与 `mqtt_topic_home_prefix`（默认 `rymcu/home/v1`），但固件未使用 | `components/rodakos_cloud/phone_os/device_cloud_config.h`, `docs/rodak-aiot-contract-v1.md` §7.1 |
+| 消息中心同步 | `inbox/changed` 脏信号 + `inbox_sync`（`7 KiB` 内部栈）拉取快照与提交幂等 `opId` 动作 | `components/rodakos_cloud/phone_os/inbox_service.h`, `components/rodakos_cloud/phone_os/inbox_service.cc`, `docs/rodak-aiot-contract-v1.md` §7.6 |
+| MQTT 路由表 | `MqttDispatchTable` 容量为 `kMaxTopicRoutes = 2`、`kMaxConnectedHooks = 2`，`InboxService` 已各占 1 槽 | `components/rodakos_cloud/phone_os/mqtt_dispatch_handler.h`, `main/main.cc` |
+| 后台避让门禁 | `ResourceArbiter` 定义 `kAppearanceUpdate` 与 `kInboxSync`，后者让行于全部前台流/语音/OTA 及 Appearance 下载 | `components/rodakos_core/phone_os/resource_arbiter.h`, `components/rodakos_core/phone_os/busy_gate_policy.h` |
+| 堆分配阈值 | `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512`，默认 `malloc`/`new` 中 `<= 512 B` 的小块一律落入内部 SRAM；LVGL 自有堆经 `lvgl_psram_alloc.c` 优先走 PSRAM | `sdkconfig`, `rodakos_modules/rodakos_ui/phone_ui/lvgl_psram_alloc.c`, `TROUBLESHOOTING.md` |
+| 远程输入路由 | `InputRouter` 将远程控制指针合并注入主 LVGL 输入设备，UI 控件回调无法区分手指触摸与远控点击 | `rodakos_modules/rodakos_ui/phone_os/input_router.cc`, `rodakos_modules/rodakos_ui/phone_os/phone_services.h` |
+| 字体与图标 | `font_puhui_16_4.c`（5.0 MB 常用汉字集）支持中文房间/设备名；Ionicons 图标由 `icons.json` 生成 | `rodakos_modules/rodakos_fonts/icons.json`, `rodakos_modules/rodakos_ui/phone_ui/phone_fonts.cc` |
 
 ## 核心设计决策
 
@@ -107,7 +109,7 @@ flowchart LR
 
 为实现**零新增内部 SRAM 任务栈**，将现有 `InboxService` 的 `inbox_sync`（`7 KiB` 内部栈）重构为共享 `CloudSyncWorker`，统一调度 `HomeDeviceService` 与 `InboxService`：
 
-1. **新增两类 `ResourceConsumer`（`main/phone_os/resource_arbiter.h`）**：
+1. **新增两类 `ResourceConsumer`（`components/rodakos_core/phone_os/resource_arbiter.h`）**：
    - `kHomeSync`（后台列表同步）：与 `kInboxSync` 相同，让行于 `kForegroundResources | kAppearanceUpdate`。
    - `kHomeInteractive`（前台控制动作与当前详情页拉取）：仅让行于真正争抢内部 DMA / TLS 堆的占用者，即 `kOtaUpdate | kVoiceTransport | kVoiceRecorder | kRemoteCameraStream`；**不让行于 `kAppearanceUpdate`、`kRemoteDisplayStream` 或空闲唤醒监听态 `kVoiceFocus`**。两者均不被 `AppearanceService` 反向读取，保持单向无环。
 2. **按类别独立过门禁与老化防饿死**：
@@ -137,15 +139,15 @@ flowchart LR
 - **固定行对象池与安全刷新**：列表采用约 `8` 行的固定 LVGL 对象池按 `uid` 绑定复用，严禁每次刷新 `lv_obj_clean` 重建全量设备行。按 `view_revision` 驱动刷新；**当手指按下、滑杆拖动、列表滚动或二次确认弹窗打开时延后结构刷新**，防止 GT911 缓存轮询的释放事件落到已销毁对象上。
 - **防误触细节**：列表右侧快捷开关仅响应 `LV_EVENT_CLICKED` 且在 `lv_indev_get_scroll_obj() != nullptr` 时丢弃；滑杆释放后 `300 ms` 内抑制同区域点击穿透；二次确认弹窗在 `OnPause`、`OnThemeChanged`、换绑、设备消失或远控开启时强制关闭。
 - **返回键与主题重建**：`OnBackRequested` 顺序为「关闭确认弹窗 → 取消拖动 → 详情页返回列表并恢复房间筛选与滚动位置 → 列表页返回 `false` 退出应用」；`OnThemeChanged` 从 `SmartApp` 成员恢复当前房间筛选、选中 `uid` 与滚动偏移。
-- **字形清洗与图标增补**：服务端按 UTF-8 码点截断名称，固件端二次兜底并通过 `lv_font_get_glyph_dsc` 将缺字及 Emoji 替换为安全占位符；在 `components/rodakos_fonts/icons.json` 增补插座、空调/温控、水/加湿、宠物、传感器、窗帘等 20 px Ionicons 图标（预计 Flash 增量 `< 6 KiB`）。
+- **字形清洗与图标增补**：服务端按 UTF-8 码点截断名称，固件端二次兜底并通过 `lv_font_get_glyph_dsc` 将缺字及 Emoji 替换为安全占位符；在 `rodakos_modules/rodakos_fonts/icons.json` 增补插座、空调/温控、水/加湿、宠物、传感器、窗帘等 20 px Ionicons 图标（预计 Flash 增量 `< 6 KiB`）。
 
 ## 实施阶段与验证门禁
 
-| 阶段 | 仓库范围 | 核心交付 | 必过验证门禁 |
+| 阶段 | 范围 | 核心交付 | 必过验证门禁 |
 | --- | --- | --- | --- |
 | **Phase 0：契约与 Schema** | `rodakos` (`contracts/`, `docs/`) | 新增 AIoT 契约 §7.7（草案）、`home-changed` / `home-snapshot` / `home-device-detail` / `home-action` JSON Schema，将 `home_prefix` 标为保留 | Python 契约 Schema 正反例校验与 `site` 协议测试通过 |
-| **Phase 1：Rodak 服务端聚合** | `rodak` | 「我的家」原生设备 + `home-devices` 统一投影、慢动作 `2 s` 转 `accepted`、7 天 `opId` 幂等账本、Pin + `homeTrusted` 强制鉴权、`home_prefix` ACL 收紧 | Rodak 单元与集成测试（覆盖本机标识、离线、第三方重登提示、并发写与幂等重放） |
-| **Phase 2：系统服务与调度底座** | `rodakos` (`main/phone_os/`) | `ResourceArbiter` 新增两类消费者、`MqttDispatchTable` 扩至 4 槽、抽离共享 `CloudSyncWorker`、实现 `HomeDeviceModel`（PSRAM Slab）与 `HomeDeviceService` | 新增 `tests/home_device_service` 主机套件（Debug + ASan/UBSan + 泄漏检测），回归 `resource_arbiter`、`mqtt_dispatch`、`inbox` |
-| **Phase 3A：列表与基础原语 UI** | `rodakos` (`main/apps/smart/`, `rodakos_fonts`) | 品类图标增补、房间筛选、行对象池、`metric` + `toggle`、本机合并与离线/单灯降级、同传遮罩与远控门禁 | 扩展 `tests/smart_ui` 截图与交互回归，ESP-IDF 6.0.2 构建通过 |
-| **Phase 3B：连续与枚举原语 UI** | `rodakos` (`main/apps/smart/`) | 详情页按需拉取与 4 槽 LRU、`range`（滑杆 + 步进）、`enum`、`color_rgb` 控件及在途乐观覆盖 | `tests/smart_ui` 覆盖拖动中外部刷新、并发合并与超时回滚 |
-| **Phase 3C：动作原语与实机门禁** | `rodakos` + `rodak` 联调 | `action` 原语 + 全屏二次确认弹窗 + 「待核对」手动重试；BigSmart 实机全链路联调 | 实机验证列表/控制/断网恢复，且在 Camera 启停、语音多轮及连续 50 次家庭同步前后核验 `internal_largest >= 8,192 B` |
+| **Phase 1：服务端设备聚合** | 服务端 | 「我的家」原生设备与第三方接入设备统一投影、慢动作 `2 s` 转 `accepted`、7 天 `opId` 幂等账本、Pin + `homeTrusted` 强制鉴权、`home_prefix` ACL 收紧 | 服务端单元与集成测试（覆盖本机标识、离线、第三方重登提示、并发写与幂等重放） |
+| **Phase 2：系统服务与调度底座** | `rodakos` (`components/rodakos_core/phone_os/`, `components/rodakos_cloud/phone_os/`) | `ResourceArbiter` 新增两类消费者、`MqttDispatchTable` 扩至 4 槽、抽离共享 `CloudSyncWorker`、实现 `HomeDeviceModel`（PSRAM Slab）与 `HomeDeviceService` | 新增计划宿主套件 `home_device_service`（Debug + ASan/UBSan + 泄漏检测），回归 `tests/resource_arbiter`、`tests/mqtt_dispatch`、`tests/messages_ui` |
+| **Phase 3A：列表与基础原语 UI** | `rodakos` (`rodakos_modules/rodakos_apps/apps/smart/`, `rodakos_modules/rodakos_fonts/`) | 品类图标增补、房间筛选、行对象池、`metric` + `toggle`、本机合并与离线/单灯降级、同传遮罩与远控门禁 | 扩展 `tests/smart_ui` 截图与交互回归，ESP-IDF 6.0.2 构建通过 |
+| **Phase 3B：连续与枚举原语 UI** | `rodakos` (`rodakos_modules/rodakos_apps/apps/smart/`) | 详情页按需拉取与 4 槽 LRU、`range`（滑杆 + 步进）、`enum`、`color_rgb` 控件及在途乐观覆盖 | `tests/smart_ui` 覆盖拖动中外部刷新、并发合并与超时回滚 |
+| **Phase 3C：动作原语与实机门禁** | 设备与服务端联调 | `action` 原语 + 全屏二次确认弹窗 + 「待核对」手动重试；BigSmart 实机全链路联调 | 实机验证列表/控制/断网恢复，且在 Camera 启停、语音多轮及连续 50 次家庭同步前后核验 `internal_largest >= 8,192 B` |
