@@ -1,5 +1,7 @@
 # 媒体保存与异步结果边界
 
+> 语言：**简体中文** | [English](en/media-save.md)
+
 本轮媒体保存一致性工作从 RodakOS `b29d8375` 开始，覆盖录音、相机抓拍、FileService 文件写入和 Web 文件上传。实现把“任务已接受”“文件已完成”和“列表刷新成功”分成独立结果；任何一个结果都不会替代另外两个结果。
 
 ## 共同的文件写入约束
@@ -8,7 +10,7 @@
 
 录音 worker 在租约回调中完成排他创建、PCM 写入、最终 WAV 头、flush、close 和失败清理；Web 上传保留已有的替换写入语义，并在同一租约内完成接收、写入和清理。租约释放前不能有协作的 FileService 写操作替换文件，因此失败清理不会删除同一 FileService 协作路径上后来创建的同名文件；外部绕过 FileService 的裸文件操作不在保证范围内。录音遇到已有文件或活跃路径时最多尝试原名及 256 个后缀，全部占用则报告错误。
 
-固件的 `FileService` 和 `CameraService` 由 `main/main.cc` 持有静态实例，必须晚于所有使用它们的 worker 退出。路径租约本身不等待 `FileService::Deinit()`，也不宣称任意服务并发卸载安全。源码位置现位于 `rodakos_modules/rodakos_storage/`（`FileService`、`WebFileSystemService`）、`rodakos_modules/rodakos_audio/`（`RecordingService`）、`rodakos_modules/rodakos_camera/`（`CameraService`）和 `rodakos_modules/rodakos_jpeg_alloc/`（`JpegEncodeGate`）。在 Architecture V2.1 中，`rodakos_modules/rodakos_apps/apps/app_features.h` 按 Stage A 特性裁剪对应入口：Camera 需要 `camera+audio+storage+jpeg_alloc`，Recorder 需要 `audio+storage`，Settings 的 Web Files 页面需要 `storage`。
+固件的 `FileService` 和 `CameraService` 由 `main/main.cc` 持有静态实例，必须晚于所有使用它们的 worker 退出。路径租约本身不等待 `FileService::Deinit()`，也不宣称任意服务并发卸载安全。源码位置现位于 `rodakos_modules/rodakos_storage/`（`FileService`、`WebFileSystemService`）、`rodakos_modules/rodakos_audio/`（`RecordingService`）、`rodakos_modules/rodakos_camera/`（`CameraService`）和 `rodakos_modules/rodakos_jpeg_alloc/`（`JpegEncodeGate`）。在 Architecture V2.3 中，`rodakos_modules/rodakos_apps/apps/app_features.h` 按 Stage A 特性与 Stage B Kconfig 叶子裁剪对应入口：Camera 需要 `camera + storage + jpeg_alloc` 与 `CONFIG_RODAKOS_APP_CAMERA`（`audio` 焦点为可选），Recorder 需要 `audio + storage`、`CONFIG_RODAKOS_AUDIO_RECORDER` 与 `CONFIG_RODAKOS_APP_RECORDER`，Settings 的 Web Files 页面需要 `storage` 与 `CONFIG_RODAKOS_STORAGE_WEB_FILES`。
 
 ## 录音
 

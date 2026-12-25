@@ -1,110 +1,59 @@
-# Serial Provisioning
+# 串口配网
 
-This document defines the serial provisioning path for WiFi and
-Device Cloud bootstrap configuration (`components/rodakos_cloud/phone_os/serial_provisioning_service.{h,cc}`
-and `serial_console_transport.{h,cc}`). It is intentionally separate from the
-runtime voice protocol. Device binding starts only after serial provisioning
-supplies enough network configuration to reach the Rodak server API.
-[Rodak AIoT v1](rodak-aiot-contract-v1.md) defines the AIoT endpoint and credential rules.
-[Rodak realtime voice v1](rodak-realtime-voice-contract-v1.md) defines the voice wire format.
+> [English](en/serial-provisioning.md)
 
-## Scope
+本文定义用于配置 Wi-Fi 与设备云引导地址的串口配网通道（`components/rodakos_cloud/phone_os/serial_provisioning_service.h`、`components/rodakos_cloud/phone_os/serial_provisioning_service.cc`、`components/rodakos_cloud/phone_os/serial_console_transport.h` 与 `components/rodakos_cloud/phone_os/serial_console_transport.cc`）。该通道与运行时语音协议相互独立。只有在串口配网写入足以访问 Rodak 服务端接口的网络配置之后，设备绑定才会启动。AIoT 接口与凭据规则见 [Rodak AIoT v1](rodak-aiot-contract-v1.md)，实时语音线路格式见 [Rodak realtime voice v1](rodak-realtime-voice-contract-v1.md)。
 
-Rodak is the operator-side sender. RodakOS is the device-side receiver. The
-network configuration supplied by a provisioning request contains only:
+## 范围
 
-- WiFi SSID and password to the existing `wifi` NVS namespace.
-- Device Cloud bootstrap URL to the existing `device_cloud` NVS namespace
-  (`prov_url` key).
-- Optional USB-installed `server_trust` certificate, name, and identity. Trusted endpoints
-  use the atomic authority record instead of replacing `prov_url`. See
-  [trusted server discovery](trusted-server-discovery.md).
+Rodak 是操作侧发送方，RodakOS 是设备侧接收方。配网请求携带的网络配置只包含：
 
-A request carrying a binding nonce may also initialize the device-owned random
-secret in `device_cloud` if no identity exists. It never accepts that secret from
-the desktop, marks the device registered, or grants cloud access by itself.
+- 写入既有 `wifi` NVS 命名空间的 Wi-Fi SSID 与密码。
+- 写入既有 `device_cloud` NVS 命名空间（`prov_url` 键）的设备云引导地址。
+- 可选经 USB 安装的 `server_trust` 证书、名称与身份标识。可信端点使用原子权威记录，而不是直接覆盖 `prov_url`。详见 [可信服务器发现](trusted-server-discovery.md)。
 
-MQTT credentials, realtime voice descriptors, broker settings, and topic names are not
-sent over serial. RodakOS obtains those values from the configured canonical AIoT bootstrap
-endpoint after WiFi connects.
+若设备尚未生成身份，携带绑定随机数的配网请求还可在 `device_cloud` 中初始化由设备自主生成的随机密钥。固件绝不从桌面端接收该密钥，也不会仅凭串口请求将设备标为已注册或授予云端访问权限。
 
-The existing Settings pages remain supported for legacy configuration and pairing status.
-After server trust is installed, an unverified manual URL edit cannot replace that authority.
-Use the trusted USB flow or authenticated discovery instead. RodakOS rejects a USB request
-carrying a different server trust. To move a pinned device to another server, first run
-**Settings → 恢复出厂设置** (approved by holding the IO10 key), which erases the default NVS
-partition at the next boot.
+MQTT 凭据、实时语音描述符、代理服务器参数与主题名称均不经串口下发。Wi-Fi 连通后，RodakOS 从已配置的标准 AIoT `bootstrap` 接口获取上述配置。
 
-### NVS namespace ownership
+既有设置页继续支持传统配置与配对状态展示。安装服务器信任记录后，未经校验的手动地址修改无法替换该权威记录，必须走可信 USB 下发或带认证的服务发现。若 USB 请求携带另一台服务器的信任记录，RodakOS 会拒绝。要把已固定证书的设备迁往另一台服务器，须先在设备上执行 **设置 → 恢复出厂设置**（长按 IO10 键确认），在下次启动时擦除默认 NVS 分区。
 
-The service label is **Device Cloud**, but the persisted NVS namespace is
-`device_cloud` (not `cloud`). Related namespaces are:
+### NVS 命名空间归属
 
-| Namespace      | Keys written or refreshed          | Source                      |
-| -------------- | ---------------------------------- | --------------------------- |
-| `wifi`         | `ssid`, `password`                 | Serial provisioning request |
-| `device_cloud` | `prov_url`                         | Serial provisioning request |
-| `device_cloud` | `server_pinned`, `server_auth`      | Explicit USB trust and authenticated promotion |
-| `device_cloud` | AIoT identity and pairing state    | Device-owned binding flow   |
-| `realtime_voice` | Canonical endpoint and audio limits | AIoT bootstrap/token response |
-| `unified_mqtt` | Broker, credential, and topic keys | Bootstrap response          |
+界面与服务名称为 **设备云（Device Cloud）**，持久化 NVS 命名空间为 `device_cloud`（不是 `cloud`）。相关命名空间如下：
 
-For legacy configurations without a server pin, changing `device_cloud/prov_url`
-clears cached `realtime_voice` and `unified_mqtt` values before the next bootstrap.
-When the canonical URL is unchanged, the
-provisioning refresh preserves the registered/activated device identity and only
-refreshes transport credentials. A different origin remains an explicit migration
-boundary that requires the operator to explicitly select a trusted bootstrap URL.
-After that change, RodakOS uses the existing device secret to request pairing at the new
-origin. This legacy flow does not discover or authorize another origin automatically.
-With a USB-installed pin, only the same trusted authority may be discovered: HTTPS,
-MQTTS and WSS use its certificate and constant name. An already bound device uses its
-existing secret over TLS before promoting the candidate. Rejection does not re-pair.
-Stable-name resolution handles ordinary address changes, while bounded DNS-SD queries
-can find changed HTTPS ports. Individual A/AAAA candidates are not yet probed independently.
-Cross-network hardware, explicit damaged-trust recovery and physical power-cut acceptance
-remain open in [trusted server discovery](trusted-server-discovery.md#validation).
-MQTT and voice credentials are never accepted as serial request fields.
+| 命名空间 | 写入或刷新的键 | 来源 |
+| --- | --- | --- |
+| `wifi` | `ssid`、`password` | 串口配网请求 |
+| `device_cloud` | `prov_url` | 串口配网请求 |
+| `device_cloud` | `server_pinned`、`server_auth` | 显式 USB 信任下发与带认证的候选晋升 |
+| `device_cloud` | AIoT 身份与配对状态 | 设备自主发起的绑定流程 |
+| `realtime_voice` | 标准端点与音频限制 | AIoT `bootstrap` / 令牌响应 |
+| `unified_mqtt` | 代理地址、凭据与主题键 | `bootstrap` 响应 |
 
-The firmware does not expose textual commands such as `cloud bootstrap set` or
-`wifi provision`. Provisioning uses only the framed `RODAK_PROVISION_V1` line
-below. The namespace names above describe persistence only. The separate
-runtime app-start command (`RODAK_APP_LAUNCH_V1`) does not read or write provisioning state.
+在未固定服务器证书的传统配置下，修改 `device_cloud/prov_url` 会在下次 `bootstrap` 前清空缓存的 `realtime_voice` 与 `unified_mqtt`。规范化地址未变化时，配网刷新保留已注册/已激活的设备身份，只刷新传输层凭据。不同源地址则构成明确的迁移边界，需由操作员显式选定可信引导地址；变更后，RodakOS 使用既有设备密钥向新源地址重新申请配对，不会自动发现或授权其他源地址。
 
-## Wire Format
+安装 USB 证书固定记录后，设备只允许发现同一可信权威：HTTPS、MQTTS 与 WSS 均使用该证书与固定主机名。已绑定设备在晋升候选路由前，先在 TLS 上用既有密钥完成认证；认证被拒不会触发重新配对。固定名称解析可处理常规 IP 变更，有界 DNS-SD 查询可定位变更后的 HTTPS 端口，但固件目前尚未逐一探测多个 A/AAAA 候选地址。跨网实机切换、显式损坏信任恢复与硬件断电验收仍是 [可信服务器发现](trusted-server-discovery.md) 中的待闭环项。串口请求字段绝不接受 MQTT 与语音凭据。
 
-The first implementation uses newline-delimited UTF-8 JSON with an explicit
-framing marker:
+固件不提供 `cloud bootstrap set` 或 `wifi provision` 这类文本命令，配网只接受下文的 `RODAK_PROVISION_V1` 帧行。上表中的命名空间仅描述持久化结构。独立的运行时应用启动命令（`RODAK_APP_LAUNCH_V1`）不读写配网状态。
+
+## 线路格式
+
+当前实现采用带显式帧前缀的换行分隔 UTF-8 JSON：
 
 ```text
 RODAK_PROVISION_V1 {"ssid":"...","password":"...","bootstrap_url":"..."}\n
 ```
 
-The device replies with one JSON result per line. Because ESP-IDF log output and
-the provisioning stream share the serial console, the host must also recognize a
-marker that is adjacent to a log prefix in the same packet or line:
+设备每行回复一条 JSON 结果。由于 ESP-IDF 日志输出与配网数据流共用串口控制台，主机端还必须能识别同一数据包或同一行中紧邻日志前缀的帧标记。
 
-When the service is running it emits `RODAK_PROVISION_READY {"version":1,"server_trust":1}`
-immediately and approximately every five seconds. The sender must wait for this
-marker (a plain `RODAK_PROVISION_READY` is also accepted) before sending a
-legacy request. A request carrying `server_trust` requires the explicit numeric
-capability `server_trust:1`. A desktop must not send that request to older firmware
-which could ignore an unknown JSON field. The service uses `SerialConsoleTransport` over the
-board's configured serial console (USB Serial/JTAG, UART, or dual UART plus USB Serial/JTAG)
-and does not install a duplicate driver on an already owned port.
-Do not start an ESP-IDF REPL or another reader on the same console while a
-provisioning session is active. Both readers would consume the same RX stream.
+配网服务启动后会立即输出 `RODAK_PROVISION_READY {"version":1,"server_trust":1}`，此后约每 5 秒重复广播一次。发送传统配网请求前，主机必须等待该标记（纯文本 `RODAK_PROVISION_READY` 也可接受）。携带 `server_trust` 的请求要求设备明确声明数值能力 `server_trust:1`；桌面端不得向可能忽略未知 JSON 字段的旧固件发送该请求。配网服务通过板级串口控制台上的 `SerialConsoleTransport`（USB Serial/JTAG、UART 或双路 UART + USB Serial/JTAG）收发数据，不会在已被占用的端口上重复安装驱动。配网会话期间不得在同一控制台启动 ESP-IDF REPL 或其他读取器，否则两个读取器会争抢同一 RX 输入流。
 
 ```text
 RODAK_PROVISION_RESULT {"ok":true,"deviceKey":"44:1b:f6:c3:b4:30"}\n
 ```
 
-For an operator-authorized automatic binding attempt, Rodak may include an optional
-`binding_nonce`: 32 random bytes encoded as exactly 64 hexadecimal ASCII characters.
-The firmware rejects an invalid nonce before changing WiFi or cloud configuration.
-It ensures the same random device secret used by AIoT pairing is persisted, then adds
-`bindingProof` to the success reply. A request without the field remains compatible
-and receives no binding proof.
+在操作员授权的自动绑定流程中，Rodak 可附带可选字段 `binding_nonce`（32 字节随机数，编码为正好 64 个十六进制 ASCII 字符）。若随机数格式非法，固件在修改 Wi-Fi 或云端配置前直接拒绝。校验通过后，固件确保 AIoT 配对所用的随机设备密钥已落盘，并在成功响应中附带 `bindingProof`。不带该字段的请求保持兼容，响应不含 `bindingProof`。
 
 ```text
 bindingProof = lowercaseHex(HMAC-SHA256(
@@ -113,259 +62,114 @@ bindingProof = lowercaseHex(HMAC-SHA256(
 ))
 ```
 
-The HMAC key is the raw 32-byte digest, not its hexadecimal spelling. Nonce case is
-preserved when computing the proof. The nonce and proof are not persisted in NVS.
-The long-term secret is never returned over serial. A nonce is scoped to one desktop
-provisioning attempt: Rodak must not authorize binding from a MAC address alone or
-reuse a prior successful proof for another attempt.
+HMAC 密钥为 32 字节原始摘要，而非十六进制字符串。计算证明时保留随机数原始大小写。随机数与证明均不写入 NVS，长期设备密钥也绝不经串口返回。每个随机数仅绑定单次桌面端配网尝试：Rodak 不得仅凭 MAC 地址批准绑定，也不得把先前成功的证明复用于后续尝试。
 
-Secret creation distinguishes an absent NVS value from a read/type/size error. Errors
-abort without replacing the stored identity. The serial cloud save holds the same
-refresh lock as pairing and unbind while it creates the proof and saves the URL.
-An active cloud refresh causes a retryable provisioning failure instead of waiting
-past the serial response deadline. WiFi changes roll back through the normal
-provisioning transaction failure path.
+密钥初始化会区分“NVS 键不存在”与“读取/类型/长度错误”，遇到错误时立即中止，不覆盖已存身份。串口保存云端配置并生成证明期间，持有与配对及解绑相同的刷新锁；若后台云端刷新正在运行，配网立即返回可重试错误，不会阻塞至超过串口响应时限，Wi-Fi 改动则循常规事务失败路径回滚。
 
-Errors use a stable code and do not echo credentials:
+错误响应使用稳定错误码，不回显凭据：
 
 ```text
 RODAK_PROVISION_RESULT {"ok":false,"error":"invalid_bootstrap_url"}\n
 ```
 
-The receiver must reject oversized frames, malformed JSON, control characters
-inside values, unknown protocol versions, and URLs using schemes other than
-`http` or `https`. Bootstrap URLs also require a non-empty authority, a valid
-port when present, and no embedded user information. The receiver accepts only the canonical
-`/api/v1/aiot/devices/bootstrap` path, an HTTP(S) origin, or the exact legacy alias
-`/xiaozhi/ota/`. It normalizes the alias to the canonical AIoT path.
-It rejects other legacy paths, query strings, and fragments. Credentials must never be
-printed in replies or logs.
-An empty `password` is valid for an open WiFi network. Non-empty passwords are
-limited to 63 bytes and SSIDs to 32 bytes.
+接收方必须拒绝超长帧、格式损坏的 JSON、值内含控制字符的字段、未知协议版本，以及非 `http` / `https` 协议的地址。引导地址还要求主机名非空、端口合法（若有）且不含内嵌用户信息。接收方只接受标准路径 `/api/v1/aiot/devices/bootstrap`、纯 HTTP(S) 源地址或精确旧别名 `/xiaozhi/ota/`（自动规范化为标准 AIoT 路径），拒绝其他旧路径、查询串与片段。响应与日志绝不打印凭据。开放 Wi-Fi 网络允许空字符串 `password`；非空密码上限为 63 字节，SSID 上限为 32 字节。
 
-The 2048-byte frame limit is the complete wire size: prefix, JSON payload, and
-terminating LF are all included. Both LF and CRLF work. With CRLF, both line
-ending bytes count toward the same limit. After rejecting an oversized line,
-the receiver discards bytes through its terminating LF and then accepts the
-next frame normally.
+2048 字节帧上限计入完整线路字节数，包括前缀、JSON 载荷与结尾换行符。LF 与 CRLF 均可识别；使用 CRLF 时两个换行字节均计入同一上限。拒绝超长行后，接收方丢弃直至行尾 LF 的剩余字节，随后正常接收下一帧。
 
-## Runtime App Start (`RODAK_APP_LAUNCH_V1`)
+## 运行时应用启动（`RODAK_APP_LAUNCH_V1`）
 
-On builds that include `PhoneSystem` and `rodakos_apps` (such as BigSmart), after `PhoneSystem`
-starts, a local serial client can request a registered app by exact ID or alias:
+在包含 `PhoneSystem` 与 `rodakos_apps` 的固件（如 BigSmart）上，`PhoneSystem` 启动完成后，本地串口客户端可按精确应用 ID 或别名请求打开已注册应用：
 
 ```text
 RODAK_APP_LAUNCH_V1 camera\n
 ```
 
-The service resolves aliases through `PhoneAppRegistry` and queues navigation
-on the LVGL thread. Acceptance and completion report separately:
+服务经 `PhoneAppRegistry` 解析别名，并在 LVGL 线程排队执行导航。入队结果与完成结果分两行独立上报：
 
 ```text
 RODAK_APP_LAUNCH_RESULT {"queued":true}
 RODAK_APP_LAUNCH_COMPLETE {"ok":true}
 ```
 
-An unknown identity or a request that cannot be queued returns
-`RODAK_APP_LAUNCH_RESULT` with `queued:false`. A navigation failure after a
-successful queue returns `RODAK_APP_LAUNCH_COMPLETE` with `ok:false`. This is a
-physically local diagnostic/control path and does not grant new app privileges.
+未知应用标识或无法入队的请求返回 `queued:false` 的 `RODAK_APP_LAUNCH_RESULT`。入队成功后若导航失败，则返回 `ok:false` 的 `RODAK_APP_LAUNCH_COMPLETE`。该命令仅作本地连线诊断与控制通道，不授予额外应用权限。
 
-### 030 bounded navigation admission
+<a id="030-bounded-navigation-admission"></a>
+### 030 有界导航准入
 
-`PhoneSystem::Start()` preallocates four pending requests in PSRAM and one
-30 ms LVGL timer before registering the serial app-start callback. Registration
-happens only after system startup succeeds. Alias lookup compares the finalized
-registry without allocating a normalized temporary string. The queue copies the
-canonical ID, so it does not borrow the serial input buffer. IDs longer than
-63 bytes or containing NUL are rejected.
+`PhoneSystem::Start()` 在注册串口启动回调前，先于 PSRAM 预分配 4 个待处理请求槽位，并创建 1 个 30 ms LVGL 定时器。仅当系统启动成功后才注册回调。别名查找直接比对定型后的注册表，不分配临时归一化字符串；队列复制规范化应用 ID，不借用串口输入缓冲。长度超过 63 字节或包含 NUL 的 ID 直接拒绝。
 
-The producer no longer acquires the LVGL lock or allocates an `lv_async_call`
-request for each app-start request. A full, unavailable or closed queue returns `queued:false`
-without overwriting accepted work or automatically retrying. The timer dispatches
-at most one request per callback on the LVGL thread. Once a request is executing,
-its slot is available again: four pending requests may coexist with one executing
-request.
+生产者不再抢占 LVGL 锁，也不再按次动态分配 `lv_async_call` 请求。队列已满、未就绪或已关闭时直接返回 `queued:false`，不覆盖已入队任务，也不自动重试。定时器每次回调在 LVGL 线程最多派发 1 个请求；请求开始执行后即释放槽位，因此最多可同时存在 4 个排队请求与 1 个执行中请求。
 
-`queued:true` is admission only. The 30 ms period is not a completion deadline:
-rendering, Camera Start/Stop, prior requests and app lifecycle callbacks can delay
-execution. Shutdown cancels pending requests with failed completion. An already
-executing request finishes independently. Recoverable failures are limited to
-factory/preallocation and `OnCreate` failures whose partial UI/timers are successfully
-destroyed. The host restores its transition guard with RAII. Unknown lifecycle
-exceptions or teardown failures abort to avoid continuing with dangling timer
-userdata. An admitted request may then have no completion line. Completion-notification
-exceptions are contained without replaying the request. Admission remains distinct
-from successful navigation.
+`queued:true` 只代表准入成功，30 ms 周期不是完成时限：渲染、相机启停、前序请求及应用生命周期回调都可能延后实际执行。系统关停会取消排队请求并上报失败完成，已在执行中的请求则独立跑完。可恢复失败仅限于工厂创建/预分配失败，以及局部 UI 与定时器已成功销毁的 `OnCreate` 失败；宿主通过 RAII 恢复切换守卫。遇到未知生命周期异常或销毁失败时，固件直接中止，避免携带悬垂定时器用户数据继续运行（此时已准入请求可能不再输出完成行）。完成通知回调的异常在内部消化，不会重放请求。准入与导航成功始终严格区分。
 
-Camera Back/Home uses the same queue and reports rejection with a retry toast.
-Other apps and other asynchronous LVGL paths retain their existing implementation.
-The timer still uses real LVGL allocation at startup, including the configured
-malloc assertion. This change does not establish arbitrary UI OOM recovery.
+Camera 应用的返回/桌面动作共用同一队列，被拒时弹出重试提示。其余应用与其他异步 LVGL 路径保持原有实现。启动时创建定时器仍走带配置断言的真实 LVGL 内存分配，本改动不承诺任意 UI 内存耗尽恢复。
 
-The 028 `home queued:false` hardware result remains a failure with a separate later
-recovery. Its original logs did not distinguish an LVGL-lock timeout from async
-enqueue failure. The 030 real-LVGL host cases check the new admission path, not
-that historical root cause or a new device result. See
-[030 task retirement and navigation](task-retirement.md) and
-[navigation host coverage](../tests/navigation_ui/README.md).
+028 批次实机出现的 `home queued:false` 仍记为独立历史故障（其后另行恢复），当时的原始日志无法区分 LVGL 锁超时与异步入队失败。030 真实 LVGL 主机用例验证的是新准入通道，而非复盘该历史根因或替代新一轮实机结果。详见 [030 任务退役与导航](task-retirement.md) 与 [导航主机测试覆盖](../tests/navigation_ui/README.md)。
 
-## Transaction Rules
+## 事务规则
 
-1. Check the complete request before changing NVS.
-2. Save WiFi credentials and bootstrap URL as one provisioning transaction.
-3. Invalidate cached realtime voice and MQTT capabilities for every accepted request,
-   including a repeat request for the same bootstrap URL. Legacy mode clears caches.
-   Trusted mode stages a candidate and suppresses caches until authenticated promotion.
-4. Return success only after NVS commit succeeds.
-5. Start or restart WiFi connection using the saved credentials.
-6. Once connected, wait until the success result has drained to the serial transport, then call
-   the cloud refresh callback. When the unified MQTT service is already running,
-   that callback restarts the device so an in-flight old bootstrap task and MQTT
-   outbox cannot cross the new configuration boundary.
-7. After the restart, call Device Cloud bootstrap and persist its canonical realtime voice
-   descriptor and unified MQTT response.
+1. 修改 NVS 前先完整校验整条请求。
+2. 在同一配网事务内保存 Wi-Fi 凭据与引导地址。
+3. 每次接受配网请求（含相同引导地址的重复请求）均使缓存的实时语音与 MQTT 能力失效：传统模式直接清空缓存；可信模式暂存候选记录，并在认证晋升前屏蔽旧缓存。
+4. 仅在 NVS 提交成功后返回 `ok:true`。
+5. 用新保存的凭据启动或重连 Wi-Fi。
+6. Wi-Fi 连通后，先等待成功响应完整排空至串口传输层，再调用云端刷新回调。若统一 MQTT 服务已在运行，回调会重启设备，防止在途旧 `bootstrap` 任务与 MQTT 发件箱跨越新配置边界。
+7. 重启后调用设备云 `bootstrap`，持久化标准实时语音描述符与统一 MQTT 配置。
 
-When MQTT authentication is rejected later, RodakOS refreshes bootstrap credentials
-without accepting any secret over serial. Since 025, an unchanged effect authority
-uses complete SDK-client replacement, including connected clients and nonempty outboxes:
-revoke old work, wait for SDK stop/destroy, then attach a new client using an exact persisted
-credential check. An initialization failure retries offline without repeating a successful
-HTTP refresh. Changed authority or unconfirmed SDK stop retain restart isolation.
-Explicit serial provisioning keeps the restart boundary described above. See
-[MQTT credential refresh](mqtt-credential-refresh.md) for callback generations, voice
-deferral, failure limits and validation.
+后续运行中若 MQTT 鉴权被拒，RodakOS 会直接刷新 `bootstrap` 凭据，无需经串口重新传入任何密钥。自 025 起，作用权威未变化时采用完整 SDK 客户端替换（含已连接客户端与非空发件箱）：撤销旧工作项、等待 SDK 停止并销毁，再按持久化凭据精确校验后挂载新客户端；初始化失败时转入离线重试，不重复发起已成功的 HTTP 刷新。权威变更或 SDK 停止未确认时仍保留重启隔离，显式串口配网也保留上述重启边界。回调代数、语音延后、失败上限与验证记录见 [MQTT 凭据刷新](mqtt-credential-refresh.md)。
 
-Partial requests must not erase an existing working configuration. A failed
-bootstrap refresh may retain the previous cloud credentials. An accepted legacy
-request clears them. A trusted request keeps the prior identity and active authority
-but prevents its caches from being used while the candidate awaits authentication.
+残缺请求不得擦除既有可用配置。`bootstrap` 刷新失败时可保留上一份云端凭据；已接受的传统配网请求会清空旧凭据；可信配网请求保留既有身份与当前生效权威，但在候选记录完成认证前禁止使用旧缓存。
 
-### Interrupted transaction recovery
+### 中断事务恢复
 
-Before the first provisioning NVS mutation, RodakOS commits
-`serial_prov/pending=true`. It clears that marker only after the WiFi credentials,
-bootstrap URL, and cloud credential invalidation have all committed. If power is
-lost while the marker is set, the next boot does not try to combine old and new
-fields: it clears the saved WiFi credentials, restores the default bootstrap URL,
-invalidates cached realtime voice descriptor and MQTT credentials, and then clears the marker.
-An installed server pin changes this cleanup: WiFi is cleared, but the authority and
-its candidate remain intact instead of restoring a plaintext default. An unreadable
-trust record keeps recovery pending and cloud transports disabled.
-If any recovery write fails, the marker remains set so the same conservative
-cleanup is retried on the next boot.
+在执行第一处配网 NVS 写入前，RodakOS 先提交 `serial_prov/pending=true`。只有 Wi-Fi 凭据、引导地址与云端缓存失效全部提交完毕后，才清除该标记。若标记置位期间掉电，下次启动不会混用新旧字段，而是清空已存 Wi-Fi 凭据、恢复默认引导地址、使缓存的实时语音描述符与 MQTT 凭据失效，最后清除标记。
 
-This recovery deliberately requires the operator to provision the device again.
-It prevents a partially written WiFi/cloud pair from reaching the server. A
-failure after the marker has been cleared, such as a live WiFi disconnect timeout
-or connection-start failure, does not erase the fully committed new values. The
-next normal boot can use them.
+已安装服务器证书固定记录时，清理策略随之收紧：清空 Wi-Fi，但完整保留既有权威及其候选记录，绝不回退到明文默认地址；若信任记录无法读取，则保持恢复标记挂起并禁用所有云端传输。任何恢复写入失败都会保留该标记，确保下次启动继续重试同一保守清理。
 
-## Security and Console Transport
+该恢复机制有意要求操作员重新配网，防止半写入的 Wi-Fi 与云端组合连向服务器。标记清除之后发生的运行期错误（如实时断开 Wi-Fi 超时或发起连接失败）不会擦除已完整提交的新配置，下次正常启动可直接使用。
 
-The serial link is assumed to be physically local. It is not an authenticated
-remote management channel. The sender must require an explicit operator action
-and should use a short-lived provisioning session. The device must not echo the
-WiFi password, MQTT password, JWT, or realtime voice token. Serial provisioning does
-not authorize Device Cloud access by itself. The device-owned pairing request still
-requires owner approval before it obtains an AIoT access token or enables MQTT
-and realtime voice capabilities. Rodak may complete that approval for an explicit
-serial provisioning action only when the session nonce/HMAC matches the pending
-pairing identity. Otherwise the short-code approval remains required.
+## 安全边界与控制台传输
 
-`SerialConsoleTransport` (`components/rodakos_cloud/phone_os/serial_console_transport.{h,cc}`)
-reuses the board's ESP-IDF console VFS without creating an extra serial interface. It supports
-three backends selected from chip and board console configuration:
+串口链路假定为近端有线物理连接，并非带认证的远程管理信道。发送端必须要求操作员显式触发，并使用短生命周期的配网会话。设备不得回显 Wi-Fi 密码、MQTT 密码、JWT 或实时语音令牌。串口配网本身不授予设备云访问权：设备自主发起的配对申请仍须经所有者批准，才能领到 AIoT 访问令牌并启用 MQTT 与实时语音。仅当显式串口配网会话中的随机数与 HMAC 证明匹配待处理配对身份时，Rodak 才可自动批准该配对；否则仍须走屏幕短码确认。
 
-- `kUsbSerialJtag`: backs the USB Serial/JTAG console VFS with Espressif's ring-buffer driver
-  (4096-byte RX ring, 512-byte TX buffer) because the no-driver hardware RX FIFO is only 64 bytes
-  while a provisioning JSON frame can reach 2048 bytes. Provisioning RX reads the driver ring
-  directly with a zero-wait call instead of `/dev/console` or `stdin`, while stdout and logs keep
-  using the console VFS on the same COM port.
-- `kUart`: installs the UART console driver on UART boards without USB Serial/JTAG (such as
-  `rymcu_esp32_devkitc`) with the same 4096-byte RX ring and attaches UART VFS to that driver.
-- `kDualUartAndUsbJtag`: used on dual-port boards such as `rymcu_esp32s3_devkitc_1` where UART is
-  the primary console and USB Serial/JTAG is also present. It polls both channels with independent
-  frame accumulators and routes each reply back to the channel that received the request.
+`SerialConsoleTransport`（`components/rodakos_cloud/phone_os/serial_console_transport.h` 与 `components/rodakos_cloud/phone_os/serial_console_transport.cc`）直接复用板级 ESP-IDF 控制台 VFS，不额外创建串口接口，并按芯片与板级控制台配置选择三种后端：
 
-RodakOS refuses to take over a USB Serial/JTAG or UART driver already owned by another service.
-The `serial_prov` task is pinned to the core that installs the driver so shutdown drains and
-uninstalls the driver on the same core, as required by ESP-IDF.
+- `kUsbSerialJtag`：用乐鑫环形缓冲驱动（4096 字节 RX 环、512 字节 TX 缓冲）托管 USB Serial/JTAG 控制台 VFS。无驱动硬件 RX FIFO 仅 64 字节，而配网 JSON 帧最长可达 2048 字节。配网 RX 以零等待方式直接读取驱动环形缓冲，不走 `/dev/console` 或 `stdin`，标准输出与日志则继续经同一 COM 口使用控制台 VFS。
+- `kUart`：在无 USB Serial/JTAG 的纯 UART 开发板（如 `rymcu_esp32_devkitc`）上安装同样带 4096 字节 RX 环的 UART 控制台驱动，并将 UART VFS 挂载到该驱动。
+- `kDualUartAndUsbJtag`：用于 `rymcu_esp32s3_devkitc_1` 等以 UART 为主控制台、同时具备 USB Serial/JTAG 的双口开发板，使用独立帧累加器轮询双通道，并将响应原路发回收到请求的通道。
 
-### Task stack budget (PR #96)
+若 USB Serial/JTAG 或 UART 驱动已被其他服务占用，RodakOS 拒绝强行接管。`serial_prov` 任务固定在安装驱动的同一 CPU 核上，确保关停时按 ESP-IDF 要求在同一核上排空并卸载驱动。
 
-`kProvisioningTaskStackBytes` in `components/rodakos_cloud/phone_os/serial_provisioning_service.cc`
-is 8192 bytes. Earlier builds used 6144 bytes, which overflowed on `rymcu_esp32_devkitc` (ESP32
-Xtensa LX6) during fresh `server_trust` provisioning (NVS decode, `ServerAuthority` encode, and
-nested X.509/PSA public-key import). PR #96 raised `kProvisioningTaskStackBytes` to 8192 bytes
-(observed `stack_min_free=1944 B` on COM7) and raised `CONFIG_ESP_MAIN_TASK_STACK_SIZE` in
-`sdkconfig.defaults.headless` from 8192 to 10240 bytes.
+### 任务栈预算（PR #96）
 
-## Device Binding
+`components/rodakos_cloud/phone_os/serial_provisioning_service.cc` 中的 `kProvisioningTaskStackBytes` 为 8192 字节。早期构建使用 6144 字节，在 `rymcu_esp32_devkitc`（ESP32 Xtensa LX6）首次下发 `server_trust`（涉及 NVS 解码、`ServerAuthority` 编码及嵌套 X.509 / PSA 公钥导入）时发生栈溢出。PR #96 将 `kProvisioningTaskStackBytes` 提升至 8192 字节（COM7 实测 `stack_min_free=1944 B`），并将 `sdkconfig.defaults.headless` 中的 `CONFIG_ESP_MAIN_TASK_STACK_SIZE` 从 8192 字节提升至 10240 字节。
 
-The binding flow is device-owned and starts after WiFi is connected. Secrets
-are never copied from Rodak over serial.
+## 设备绑定
 
-1. RodakOS generates a random device secret on first use and commits it to the
-   `device_cloud` namespace before sending it to a server.
-2. It posts the device identity to
-   `/api/v1/aiot/devices/binding/request`. A successful response supplies a
-   request ID, request token, 8-digit pairing code, expiry time, and optional
-   status. Both camel-case and snake-case response field names are accepted.
-3. RodakOS persists the request fields and shows the pairing code on the
-   Settings Device Cloud page. A reset can therefore resume the same request
-   without generating another secret or code.
-4. Device Cloud refresh polls
-   `/api/v1/aiot/devices/binding/requests/{requestId}/status`, authenticating
-   with the request token. `pending` keeps cloud access disabled.
-5. Only `confirmed` or `approved` may consume the access token and MQTT
-   configuration returned by the status endpoint and commit them transactionally.
-   Unknown status values fail closed.
-6. An expired request, including HTTP 404 or 410 from the status endpoint,
-   clears the saved request so Settings can start a new one. A rejected or
-   revoked request is shown as rejected and must also be explicitly restarted.
-   It must never reuse the rejected request to enable cloud access.
+绑定流程由设备主导，在 Wi-Fi 连通后启动，绝不经串口从 Rodak 复制密钥。
 
-The request token authorizes only status lookup. The device access token is
-issued after owner approval and is the credential used for authenticated
-device operations. Neither token nor the device secret is shown in Settings
-or written to logs.
+1. RodakOS 首次使用时生成随机设备密钥，先提交到 `device_cloud` 命名空间，再发往服务器。
+2. 设备将身份信息 POST 至 `/api/v1/aiot/devices/binding/request`。成功响应返回申请 ID、申请令牌、8 位配对码、过期时间与可选状态，同时兼容小驼峰（camelCase）与下划线（snake_case）字段名。
+3. RodakOS 持久化申请字段，并在设置页的设备云页面显示配对码，因此重启后可恢复同一申请，无需重新生成密钥或配对码。
+4. 设备云刷新任务携带申请令牌轮询 `/api/v1/aiot/devices/binding/requests/{requestId}/status`。`pending` 状态下云端访问保持关闭。
+5. 只有 `confirmed` 或 `approved` 状态才能消费状态接口返回的访问令牌与 MQTT 配置，并以事务方式落盘；未知状态值一律按拒绝（fail-closed）处理。
+6. 申请过期（含状态接口返回 HTTP 404 或 410）时清空已存申请，供设置页发起新申请。被拒绝或被撤销（`revoked`）的申请显示为已拒绝，同样必须显式重新发起，绝不复用已拒绝申请启用云端访问。
 
-### Unbinding
+申请令牌仅授权查询绑定状态；设备访问令牌在所有者批准后签发，用于已认证的设备业务操作。设置界面与日志均不显示任何令牌或设备密钥。
 
-Settings offers **解除设备绑定** only after AIoT configuration is complete. With
-WiFi connected, RodakOS posts to `/api/v1/aiot/devices/binding/unbind` using the
-current device access token. It clears local AIoT access state, pairing request,
-MQTT credentials, and the realtime voice descriptor only after the server approves the
-request. WiFi credentials and the configured provisioning URL remain available
-so the operator can bind the same device again.
+### 解除绑定
 
-If the network request or server response fails, RodakOS keeps the local
-credentials and reports the failure. If the server succeeds but local NVS
-cleanup fails, Settings reports that cleanup failed. This state requires a
-retry or recovery rather than claiming a successful local unbind.
+仅当 AIoT 配置完成后，设置页才提供 **解除设备绑定**。在 Wi-Fi 已连接状态下，RodakOS 携带当前设备访问令牌请求 `/api/v1/aiot/devices/binding/unbind`。仅在服务器批准解绑后，固件才清除本地 AIoT 访问状态、配对申请、MQTT 凭据与实时语音描述符；Wi-Fi 凭据与已配置的引导地址保留不变，便于操作员重新绑定同一设备。
 
-### Binding Response Host Tests
+若网络请求或服务端响应失败，RodakOS 保留本地凭据并提示失败；若服务端已解绑但本地 NVS 清理失败，设置页明确提示清理失败，要求重试或恢复，绝不谎报本地解绑成功。
 
-`tests/app_model/device_pairing_protocol_test.cc` exercises the production
-pairing response parser without ESP-IDF hardware. It covers the standard Rodak
-response envelope, flat responses, camel-case and snake-case aliases, status
-normalization, required create/status fields, server rejection, malformed JSON,
-and failure without partial output mutation. `device_pairing_policy_test.cc`
-separately checks that only `confirmed` or `approved` states can enable Device Cloud.
+### 绑定响应主机测试
 
-These tests do not replace an HTTP/NVS integration fixture or the hardware gate.
-The remaining integration coverage should inject a fake HTTP transport and NVS
-store into `DeviceCloudConfigService`, then check request persistence across a
-service restart, pending-to-`confirmed` polling, rejected/expired restart, the
-transactional credential commit, and server-approved unbind cleanup.
+`tests/app_model/device_pairing_protocol_test.cc` 在无 ESP-IDF 硬件环境下测试生产级配对响应解析器，覆盖标准 Rodak 响应信封、扁平响应、小驼峰与下划线别名、状态归一化、创建/状态必填字段、服务端拒绝、损坏 JSON 以及失败零半写。`tests/app_model/device_pairing_policy_test.cc` 独立验证仅 `confirmed` 或 `approved` 状态可启用设备云。
 
-`tests/serial_provisioning` builds the production URL/frame parser, binding-proof
-implementation, and `SerialConsoleTransport` against host Mbed TLS. Its 23 tests
-(15 frame/URL, 4 binding-proof, and 4 `SerialConsoleTransport`) cover the exact legacy alias,
-invalid URL boundaries, frame recovery, independent HMAC vectors, nonce checks,
-case-sensitive nonce bytes, separation across device identities/sessions, and
-USB-JTAG/UART/dual-channel console routing:
+上述测试不替代 HTTP/NVS 集成夹具或实机门禁。后续集成覆盖应向 `DeviceCloudConfigService` 注入假 HTTP 传输与假 NVS 存储，验证跨服务重启的申请持久化、`pending` 到 `confirmed` 轮询、拒绝/过期重开、凭据事务提交及服务端批准后的解绑清理。
+
+`tests/serial_provisioning` 基于主机端 Mbed TLS 编译生产级 URL/帧解析器、绑定证明实现与 `SerialConsoleTransport`。共 23 项测试（15 项帧与 URL、4 项绑定证明、4 项 `SerialConsoleTransport`），覆盖精确旧路径别名、非法 URL 边界、超长帧恢复、独立 HMAC 向量、随机数格式校验、区分大小写的随机数字节、跨设备/跨会话隔离，以及 USB-JTAG / UART / 双通道控制台路由：
 
 ```sh
 cmake -S tests/serial_provisioning -B ~/.cache/rodakos-serial-provisioning -G Ninja
@@ -373,134 +177,69 @@ cmake --build ~/.cache/rodakos-serial-provisioning
 ctest --test-dir ~/.cache/rodakos-serial-provisioning --output-on-failure
 ```
 
-The host proof tests do not exercise the live USB/UART hardware driver, real NVS persistence,
-HTTP approval or a device reboot. Those remain part of the integrated hardware gate.
+主机证明测试不驱动真实 USB/UART 硬件驱动、真实 NVS 落盘、HTTP 批准或设备重启，这些路径由集成实机门禁验证。
 
-## Rodak Integration
+## Rodak 桌面端集成
 
-Rodak's Serial Lab provides a provisioning form with the target serial port,
-WiFi credentials and bootstrap URL. An explicit operator action starts a fresh
-nonce challenge. The main process may approve the matching pending pairing request
-only against the local running server. The UI distinguishes configuration acceptance
-from the later binding result and does not expose the nonce, proof or device secret.
+Rodak 的串口实验室（Serial Lab）提供包含目标串口、Wi-Fi 凭据与引导地址的配网表单。操作员显式发起操作时生成全新随机数挑战，主进程仅针对本地运行中的服务端自动批准匹配的待处理配对申请。界面将“配置已写入”与后续“绑定已完成”区分展示，不暴露随机数、证明或设备密钥。
 
-The `.env` helper remains a compatibility path: it reads `WIFI_SSID`,
-`WIFI_PASSWORD`, and `RODAK_BOOTSTRAP_URL` from a local, ignored file and requires
-approval before sending. It does not perform the server-side automatic binding
-approval, so the device may still require the ordinary short-code flow.
+`.env` 辅助脚本保留为兼容路径：从本地忽略文件中读取 `WIFI_SSID`、`WIFI_PASSWORD` 与 `RODAK_BOOTSTRAP_URL`，经确认后下发。该脚本不触发服务端自动绑定批准，因此设备仍可能走常规屏幕短码确认流程。
 
-The server-side bootstrap endpoint remains the source of truth for MQTT and
-realtime voice capabilities. It must not accept MQTT secrets from the desktop
-provisioning flow.
+服务端 `bootstrap` 接口仍是 MQTT 与实时语音能力的唯一权威配置来源，绝不接受桌面端配网流程传入的 MQTT 密钥。
 
-## Acceptance
+## 验收标准
 
-- A wiped device accepts a valid frame and auto-connects to WiFi.
-- A valid bootstrap URL is persisted and used after reboot.
-- After a successful result, the running device schedules the cloud refresh only
-  after the result has drained to the serial transport, then performs one device-owned restart.
-- A malformed or oversized frame leaves existing NVS unchanged.
-- A reset during NVS mutation is detected on the next boot and cannot bring up a
-  mixed WiFi/cloud configuration.
-- Every accepted provisioning request refreshes stale network/transport state. A proven
-  existing binding is preserved. Rejected authentication must not silently re-pair.
-- Serial output contains no password or token.
-- Rodak reports the device result and subsequently observes the device's
-  bootstrap request and MQTT connection.
+- 擦除 NVS 的全新设备接受合法配网帧并自动连上 Wi-Fi。
+- 合法引导地址持久化落盘，重启后继续生效。
+- 返回成功结果后，运行中的设备先等待结果完整排空至串口传输层，再触发云端刷新并执行一次设备自主重启。
+- 格式损坏或超长帧不改动既有 NVS 内容。
+- NVS 写入中途复位可在下次开机时检出，绝不带着新旧混杂的 Wi-Fi / 云端配置启动。
+- 每次接受配网请求都会刷新陈旧网络与传输状态；已验证的既有绑定保持有效，鉴权被拒时绝不静默重新配对。
+- 串口输出不含任何密码或令牌。
+- Rodak 显示设备返回结果，并随后观测到设备的 `bootstrap` 请求与 MQTT 连接。
 
-## Historical Hardware Acceptance
+## 历史实机验收
 
-The following earlier gate predates the nonce/HMAC extension. It establishes the
-serial, bootstrap and MQTT behavior observed in that run. It does not check the
-current automatic-binding proof, its NVS failure paths, or a newly built firmware.
+以下早期门禁早于随机数 / HMAC 自动绑定扩展，用于记录当次实测确立的串口、`bootstrap` 与 MQTT 行为，不覆盖当前自动绑定证明、NVS 故障路径或后续新构建固件。
 
-The wired BigSmart gate checked settings-preserving firmware updates and
-serial provisioning on the board's USB Serial/JTAG port. The captured boot log
-contained `RODAK_PROVISION_READY`, a successful provisioning result, a WiFi
-address, and `Unified MQTT connected`. Rodak subsequently received periodic
-telemetry for the device, establishing the bootstrap and MQTT path.
+有线 BigSmart 门禁在板载 USB Serial/JTAG 端口上检验了保留设置的固件更新与串口配网。抓取的启动日志包含 `RODAK_PROVISION_READY`、成功的配网结果、Wi-Fi 地址以及 `Unified MQTT connected`，随后 Rodak 收到该设备的周期遥测，确认 `bootstrap` 与 MQTT 通路正常。
 
-The firmware log also reports MultiNet loaded with TDM slot 2 (MIC2) and
-`listening=1`. No one was at the device to speak the wake phrase during this
-gate, so this is an armed/listening result, not a claim of a successful
-real-person wake. A Rodak near-field recording preset is not required for the local
-MultiNet gate. Audio fixtures only exercise the post-wake cloud path.
+固件日志同时报告 MultiNet 已在 TDM 槽位 2（MIC2）加载且 `listening=1`。该轮测试现场无人说出唤醒词，因此这只代表唤醒引擎处于就绪监听状态，不代表真人语音唤醒验收通过。本地 MultiNet 门禁不依赖 Rodak 近场录音预设；音频夹具仅测试唤醒后的云端链路。
 
-## Hardware gate
+## 实机门禁记录
 
-### 2026-10-06 hotspot and binding-proof gate
+<a id="2026-10-06-hotspot-and-binding-proof-gate"></a>
+### 2026-10-06 热点与绑定证明门禁
 
-Source baseline `b8d8f8a` plus this serial provisioning change, built with ESP-IDF 6.0.2.
-Development-signed package `build/packages/ota/20261006-225642`, task
-`serial-binding-20261006-001`, version `0.1.2-dev.1`. Normal application flavor with no fault
-injection or Home test population. Main image is 7,015,312 bytes, SHA-256
-`ad93a118807ac909066d91229302d22fee46f9a16ccaf3da69cec835d9e7c7a3`.
-The 16 MiB merged image SHA-256 is
-`0dffd4a47c53b45767157f23cdf4b735ec922dd0109d1d1ab91b6408e3935428`.
+源码基线为 `b8d8f8a` 加本次串口配网改动，由 ESP-IDF 6.0.2 构建。开发签名包为 `build/packages/ota/20261006-225642`，任务 `serial-binding-20261006-001`，版本 `0.1.2-dev.1`，采用无故障注入且无桌面测试填充数据的常规应用配置。主镜像大小 7,015,312 字节，SHA-256 为 `ad93a118807ac909066d91229302d22fee46f9a16ccaf3da69cec835d9e7c7a3`；16 MiB 合并镜像 SHA-256 为 `0dffd4a47c53b45767157f23cdf4b735ec922dd0109d1d1ab91b6408e3935428`。
 
-The supported `flash_and_test.ps1 -Port COM3 -NoMonitor -AllowDevelopmentPackage` refresh
-preserved NVS and reused checked immutable Recovery package `20260930-231358`.
-`build/logs/first-boot-20261006-225704.log` passed Recovery, main, Home and OTA boot confirmation.
+标准刷新命令 `flash_and_test.ps1 -Port COM3 -NoMonitor -AllowDevelopmentPackage` 保留了 NVS，并复用了经校验的不可变 Recovery 包 `20260930-231358`。`build/logs/first-boot-20261006-225704.log` 通过了 Recovery、主程序、桌面（Home）与本地 OTA 启动确认。
 
-Device `44:1b:f6:c3:b4:30` joined the Windows `RodakOS-Lab` hotspot (2.4 GHz/WPA2), received
-`192.168.137.24`, and used canonical bootstrap at `192.168.137.1:9080`. The laptop's upstream
-was Ethernet. Simultaneous WiFi upstream/hotspot operation was not tested. Rodak Serial Lab IPC
-returned `bound` at 15:00:14 UTC after checking the device-secret proof. Repeating the same
-configuration returned `not_needed` at 15:00:53 UTC, with tokenVersion unchanged at 4. Both rounds
-observed a new MQTT connection, reported shadow and at least two telemetry reports. The normal
-desktop instance was restored and the device reconnected. Desktop evidence is
-`D:/workspace/rodak/.codex-temp/serial-binding-hardware.log` and
-`D:/workspace/rodak/docs/serial-provisioning-verification.md`.
+设备 `44:1b:f6:c3:b4:30` 接入 Windows 热点 `RodakOS-Lab`（2.4 GHz / WPA2），取得 `192.168.137.24`，标准引导地址为 `192.168.137.1:9080`（宿主机上行链路为有线以太网，未测 Wi-Fi 上行与热点并发）。Rodak 串口实验室校验设备密钥证明后，于 15:00:14 UTC 返回 `bound`；重复下发同一配置于 15:00:53 UTC 返回 `not_needed`，`tokenVersion` 保持 4 不变。两轮均观测到新的 MQTT 连接、已上报设备影子（Shadow）及至少两条遥测上报。恢复常规桌面端实例后设备正常重连。桌面测试主机留存了串口绑定实机日志与核验记录。
 
-The existing appearance revision reported `fallback/package_unavailable`. No appearance package
-was redeployed or publisher trust granted. This dated gate predates the subsequently implemented
-[trusted server transport and DNS-SD path](trusted-server-discovery.md). It does not cover server-key
-migration, power cuts, rejected pairing, credential rotation, production signing or acoustic tests.
+既有外观版本上报 `fallback/package_unavailable`（本轮未重新部署外观包，也未授予发布端信任）。该次门禁早于后续实现的 [可信服务器传输与 DNS-SD 发现通道](trusted-server-discovery.md)，未覆盖服务端密钥迁移、断电、配对拒绝、凭据轮换、生产签名及声学测试。
 
-Host checks (at that date): 19 protocol/proof tests in Debug and ASan/UBSan with leak detection,
-and 278 app-model tests. The real USB/NVS/HTTP/MQTT path is supported by the two hardware rounds
-above. The host tests alone do not establish it.
+当期主机检查：Debug 与开启泄漏检测的 ASan/UBSan 下通过 19 项协议与证明测试，以及 278 项应用模型测试。真实 USB / NVS / HTTP / MQTT 通路由上述两轮实机测试支撑，单靠主机测试不足以证明。
 
-### 2026-10-07 trusted-network gate
+### 2026-10-07 可信网络门禁
 
-Development-signed package `20261007-010516`, task `trusted-server-tls-headroom-006`,
-passed the strict COM3 gate on the same device and hotspot. Two trusted USB refreshes
-returned `not_needed`, preserving the device ID and token version 4. Both produced
-new MQTTS connections, current shadow and repeated telemetry. HTTPS/MQTTS ports
-9443/8883 → 9444/8884 → 9443/8883 recovered through authenticated discovery and
-controlled device restarts without another USB configuration or pairing.
+开发签名包 `20261007-010516`（任务 `trusted-server-tls-headroom-006`）在同一设备与热点上通过严格 COM3 门禁。两次可信 USB 刷新均返回 `not_needed`，保留既有设备 ID 与令牌版本 4，并各自建立新的 MQTTS 连接、同步当前影子及持续上报遥测。HTTPS / MQTTS 端口经 `9443/8883 → 9444/8884 → 9443/8883` 切换时，设备通过带认证的服务发现与受控重启自动找回，无需再次插 USB 配置或重新配对。
 
-The complete run retained wake `listening=1`, healthy Home/OTA startup, and at least
-1024 bytes of observed free stack for main, serial provisioning, MQTT worker, MQTT
-SDK and wake supervisor. The gate rejected panic, task-allocation and crypto-allocation
-errors. None occurred. Serial minimum free stack was 1904 bytes out of 6144 (before PR #96
-raised the budget to 8192 bytes).
-See [package identity and full measurements](trusted-server-discovery.md#sixth-hardware-attempt-bounded-strict-gate-passed).
+全程保持唤醒 `listening=1`、桌面与 OTA 正常启动，且 `main`、串口配网、MQTT 工作线程、MQTT SDK 与唤醒监控任务的实测最小剩余栈均不少于 1024 字节。门禁严查 panic、任务分配失败与密码学内存分配错误，全程零发生；串口任务在 6144 字节总栈下最小剩余 1904 字节（早于 PR #96 扩容至 8192 字节）。完整包标识与测量数据见 [可信服务器发现](trusted-server-discovery.md)。
 
-This five-minute run covers retained-binding serial refresh and same-LAN port
-recovery. It does not cover an actual WiFi/subnet/address change, WSS interaction,
-long soak, independent A/AAAA probes, physical damaged-trust recovery or power cuts.
-A separate HTTPS wrong-certificate gate rejected a same-name/different-key server
-before any HTTP request, then recovered the genuine server with the original
-binding/token and fresh telemetry. See [negative evidence](trusted-server-discovery.md#https-wrong-certificate-hardware-rejection).
-Replay, expiry and other protocol negative cases are not implied by that result.
+这轮 5 分钟测试覆盖了保留绑定的串口刷新与同网段端口迁移恢复，未覆盖真实跨 Wi-Fi / 跨子网 / 跨 IP 切换、WSS 交互、长时烤机、独立 A/AAAA 探测、损坏信任硬件恢复及断电测试。另一项独立 HTTPS 错证门禁验证了设备在发出任何 HTTP 请求前即拒绝同名异钥服务器，并在切回真服务器后凭原绑定与原令牌恢复连接与遥测（详见 [可信服务器发现](trusted-server-discovery.md)），但该结果不自动代表重放、过期等其余协议负向用例已覆盖。
 
-### Full regression requirements
+### 完整回归要求
 
-Use the Recovery-safe refresh flow before testing provisioning. Check the
-installed partition table and immutable Recovery image, then capture the full
-serial sequence with the monitor attached using `--no-reset`.
+测试配网前须使用保留 Recovery 的安全刷机流程，核对已安装的分区表与不可变 Recovery 镜像，并以 `--no-reset` 挂载串口监视器抓取完整启动与配网序列。
 
-The gate is green only when it observes, in order:
+仅当按顺序观测到以下全部事件时，实机门禁才算通过：
 
-1. `RODAK_PROVISION_READY`.
-2. A successful provisioning result with no credential echo.
-3. WiFi association and the configured AIoT bootstrap request.
-4. Owner-approved binding or a valid bound-device token refresh.
-5. `Unified MQTT connected`, a reported shadow, and at least two telemetry reports.
-6. Normal Home startup and local OTA boot confirmation.
+1. 输出 `RODAK_PROVISION_READY`。
+2. 返回成功的配网结果，且零凭据回显。
+3. 完成 Wi-Fi 关联并发起已配置的 AIoT `bootstrap` 请求。
+4. 完成所有者批准的设备绑定，或完成已绑定设备的令牌刷新。
+5. 输出 `Unified MQTT connected`、上报设备影子并至少收到两条遥测上报。
+6. 桌面（Home）正常启动并完成本地 OTA 启动确认。
 
-Repeat the flow after a controlled reboot, an interrupted NVS transaction, an
-expired/rejected pairing request, and a server token rotation. These checks cover
-serial/AIoT/MQTT persistence and recovery only. They do not claim a real-person
-MultiNet wake or acoustic voice quality.
+在受控重启、中断的 NVS 事务、过期/被拒的配对申请以及服务端令牌轮换之后，需分别重复上述流程。这些检查仅覆盖串口 / AIoT / MQTT 持久化与恢复，不代表真人 MultiNet 语音唤醒或声学音质验收。
