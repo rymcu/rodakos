@@ -41,6 +41,7 @@ rodak_resolve_source(_rodak_src_33_realtime_voice_reconnect_policy "main/phone_o
 rodak_resolve_source(_rodak_src_34_realtime_voice_transport_harness "main/phone_os/realtime_voice_transport_harness.cc")
 rodak_resolve_source(_rodak_src_35_battery_level_model "main/phone_os/battery_level_model.cc")
 rodak_resolve_source(_rodak_src_36_product_stage_runner "main/phone_os/product_stage_runner.cc")
+rodak_resolve_source(_rodak_src_57_crash_record "main/phone_os/crash_record.cc")
 rodak_resolve_source(_rodak_src_37_audio_output_service "main/phone_os/audio_output_service.cc")
 rodak_resolve_source(_rodak_src_38_audio_service "main/phone_os/audio_service.cc")
 rodak_resolve_source(_rodak_src_39_mqtt_volume_effect "main/phone_os/mqtt_volume_effect.cc")
@@ -104,6 +105,7 @@ add_executable(rodakos_app_model_tests
     ota_signature_format_test.cc
     board_identity_platform_test.cc
     product_stage_runner_test.cc
+    crash_record_test.cc
     audio_output_service_test.cc
     audio_codec_input_test.cc
     mqtt_volume_effect_test.cc
@@ -147,6 +149,7 @@ add_executable(rodakos_app_model_tests
     "${_rodak_src_34_realtime_voice_transport_harness}"
     "${_rodak_src_35_battery_level_model}"
     "${_rodak_src_36_product_stage_runner}"
+    "${_rodak_src_57_crash_record}"
     "${_rodak_src_37_audio_output_service}"
     "${_rodak_src_38_audio_service}"
     "${_rodak_src_39_mqtt_volume_effect}"
