@@ -35,14 +35,20 @@ except ImportError as exc:  # pragma: no cover - environment message only
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONTRACTS = {
-    "rodak-aiot/v1": ROOT / "docs" / "rodak-aiot-contract-v1.md",
-    "rodak-realtime-voice/v1": ROOT / "docs" / "rodak-realtime-voice-contract-v1.md",
+    "rodak-aiot/v1": [
+        ROOT / "docs" / "rodak-aiot-contract-v1.md",
+        ROOT / "docs" / "en" / "rodak-aiot-contract-v1.md",
+    ],
+    "rodak-realtime-voice/v1": [
+        ROOT / "docs" / "rodak-realtime-voice-contract-v1.md",
+        ROOT / "docs" / "en" / "rodak-realtime-voice-contract-v1.md",
+    ],
 }
 # Defaults used by tests and by older callers: the AIoT contract.
 CONTRACT = ROOT / "contracts" / "rodak-aiot" / "v1"
 SCHEMAS = CONTRACT / "schemas"
 EXAMPLES = CONTRACT / "examples"
-DOC = CONTRACTS["rodak-aiot/v1"]
+DOC = CONTRACTS["rodak-aiot/v1"][0]
 
 
 def load_json(path: pathlib.Path):
@@ -229,7 +235,10 @@ def extension_errors(schema, value, schemas, path="<root>"):
             yield from extension_errors(schema["items"], item, schemas, f"{path}/{idx}")
 
 
-def check_contract(contract_name: str, doc: pathlib.Path) -> tuple[list[str], int, int]:
+def check_contract(
+    contract_name: str,
+    docs: pathlib.Path | list[pathlib.Path] | tuple[pathlib.Path, ...],
+) -> tuple[list[str], int, int]:
     contract = ROOT / "contracts" / contract_name
     schema_dir = contract / "schemas"
     examples = contract / "examples"
@@ -290,9 +299,18 @@ def check_contract(contract_name: str, doc: pathlib.Path) -> tuple[list[str], in
                 errors.append(f"{spec}: references missing schema {ref}")
 
     pattern = r"contracts/" + re.escape(contract_name) + r"/([A-Za-z0-9_./-]+)"
-    for ref in sorted(set(re.findall(pattern, doc.read_text(encoding="utf-8")))):
-        if not (contract / ref.rstrip(").")).exists():
-            errors.append(f"{doc.name}: link to missing {ref}")
+    doc_paths = [docs] if isinstance(docs, pathlib.Path) else list(docs)
+    docs_en_dir = ROOT / "docs" / "en"
+    for doc_path in doc_paths:
+        is_en_mirror = docs_en_dir in doc_path.parents
+        if not doc_path.exists():
+            if not is_en_mirror:
+                errors.append(f"missing contract doc {doc_path.relative_to(ROOT).as_posix()}")
+            continue
+        doc_label = doc_path.relative_to(ROOT).as_posix()
+        for ref in sorted(set(re.findall(pattern, doc_path.read_text(encoding="utf-8")))):
+            if not (contract / ref.rstrip(").")).exists():
+                errors.append(f"{doc_label}: link to missing {ref}")
 
     for manifest in sorted((examples / "valid").glob("ota-manifest.*.json")):
         errors += verify_ota_signature(manifest, examples / "ota-signing-public-key.pem")
@@ -328,21 +346,25 @@ PUBLIC_TEXT_FILES = [
     *sorted((ROOT / "contracts").rglob("*.yaml")),
     *sorted((ROOT / "contracts").rglob("*.md")),
     ROOT / "docs" / "rodak-aiot-contract-v1.md",
+    ROOT / "docs" / "en" / "rodak-aiot-contract-v1.md",
     ROOT / "docs" / "rodak-realtime-voice-contract-v1.md",
+    ROOT / "docs" / "en" / "rodak-realtime-voice-contract-v1.md",
     ROOT / "docs" / "mqtt-command-semantics.md",
+    ROOT / "docs" / "en" / "mqtt-command-semantics.md",
     ROOT / "docs" / "aiot-implementation-notes.md",
+    ROOT / "docs" / "en" / "aiot-implementation-notes.md",
 ]
 SERVER_REFERENCE = re.compile(
     r"\b[\w.-]+\.(?:ts|tsx|mts|vue)(?::\d+(?:-\d+)?)?\b"  # TypeScript/Vue source, optionally with lines
     r"|\bsrc/(?:main|shared|renderer)/"                  # server source tree
     r"|\btests/main(?:-integration)?/"                   # server test tree
-    r"|\brymcu/rodak\b(?!os)"                            # private repository
+    r"|\brymcu/rodak(?!os\b|-releases\b)\b"              # private repository
     r"|\brodak#\d+"                                      # private issue/PR reference
 )
 SERVER_REFERENCE_SELF_TEST = {
     "rejected": ["see http-api.ts:77-88", "src/main/server/", "rymcu/rodak#228", "tests/main-integration/x",
                  "device-state.ts", "rodak#12"],
-    "accepted": ["rymcu/rodakos", "rodak-aiot/v1", "main/phone_os/realtime_voice_contract.cc",
+    "accepted": ["rymcu/rodakos", "rymcu/rodak-releases", "rodak-aiot/v1", "main/phone_os/realtime_voice_contract.cc",
                  "tests/app_model/contract_fixture_test.cc", "rodak.mqtt-volume-effect.v1", "#39"],
 }
 
