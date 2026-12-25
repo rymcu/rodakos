@@ -465,10 +465,18 @@ function(rodak_load_resolved_sdkconfig path out_names)
         message(FATAL_ERROR "Resolved sdkconfig '${path}' declares no CONFIGS_LIST")
     endif()
     set(_names "")
+    foreach(_sdk_sym IN ITEMS
+            CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY
+            CONFIG_LV_USE_TJPGD)
+        set(rodak_sdk_${_sdk_sym} "" PARENT_SCOPE)
+    endforeach()
     foreach(_name IN LISTS CONFIGS_LIST)
         if(_name MATCHES "^CONFIG_(RODAKOS_[A-Z0-9_]+|ESP_BOARD_PERIPH_ADC_SUPPORT)$")
             list(APPEND _names "${_name}")
             set(rodak_resolved_${_name} "${${_name}}" PARENT_SCOPE)
+        elseif(_name STREQUAL "CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY"
+                OR _name STREQUAL "CONFIG_LV_USE_TJPGD")
+            set(rodak_sdk_${_name} "${${_name}}" PARENT_SCOPE)
         endif()
     endforeach()
     set(${out_names} "${_names}" PARENT_SCOPE)
@@ -740,6 +748,18 @@ if("${rodak_resolved_CONFIG_RODAKOS_BATTERY_ADC}" STREQUAL "y"
     message(FATAL_ERROR
         "Post-project violation on ${rodak_gate_subject}: CONFIG_RODAKOS_BATTERY_ADC is resolved "
         "on without CONFIG_ESP_BOARD_PERIPH_ADC_SUPPORT")
+endif()
+# ESP-IDF releases before 6.0.3 leak heap on every TLS handshake (and reject bundle-anchored chains
+# once system time is set) when cross-signed certificate bundle verification is enabled.
+if(DEFINED IDF_VERSION_MAJOR AND DEFINED IDF_VERSION_MINOR AND DEFINED IDF_VERSION_PATCH)
+    set(_rodak_idf_version "${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH}")
+    if("${rodak_sdk_CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY}" STREQUAL "y"
+            AND _rodak_idf_version VERSION_LESS "6.0.3")
+        message(FATAL_ERROR
+            "Post-project violation on ${rodak_gate_subject}: "
+            "CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY=y requires ESP-IDF v6.0.3 or "
+            "later (current v${_rodak_idf_version}); earlier releases leak heap on every TLS handshake")
+    endif()
 endif()
 
 # The capabilities the firmware will claim. Products declare them, with the same defaults as
@@ -1065,4 +1085,8 @@ if("ui" IN_LIST RODAKOS_FEATURES)
     # makes a remaining LVGL assert trap, so it ends in a panic and a reboot with a backtrace.
     target_compile_definitions(${rodak_lvgl_target} PRIVATE
         "LV_ASSERT_HANDLER_INCLUDE=\"${PROJECT_DIR}/cmake/lvgl_assert/rodak_lvgl_assert.h\"")
+    if("${rodak_sdk_CONFIG_LV_USE_TJPGD}" STREQUAL "y")
+        include(cmake/rom_tjpgd_guard.cmake)
+        rodak_register_rom_tjpgd_guard("${PROJECT_DIR}" "${rodak_patch_python}")
+    endif()
 endif()
