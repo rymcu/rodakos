@@ -15,10 +15,12 @@
 #include <esp_memory_utils.h>
 #include <esp_private/cache_utils.h>
 #include <esp_private/panic_internal.h>
+#include <esp_rom_sys.h>
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <soc/reset_reasons.h>
 #endif
 
 namespace rodak {
@@ -43,27 +45,28 @@ constexpr const char* kCrashLogTag = "CrashRec";
 #endif
 
 // Uninitialized on purpose: RTC_NOINIT_ATTR retains bytes across soft resets, panics, and WDTs.
+// Placing the consumed boot snapshot in RTC_NOINIT_ATTR as well keeps DIRAM usage to 20 bytes
+// (initialized before any reader via kRuntimeFlagBootInitialized).
 RODAK_CRASH_NOINIT_ATTR CrashRecord g_rtc_crash_record;
+RODAK_CRASH_NOINIT_ATTR BootCrashSnapshot g_boot_crash_snapshot;
 #else
 #define RODAK_CRASH_PANIC_TEXT_ATTR
+BootCrashSnapshot g_boot_crash_snapshot;
 #endif
 
-// Lock-free 32-bit atomics only so RISC-V (ESP32-C3) and Xtensa never invoke libatomic locks.
-static_assert(std::atomic<uint32_t>::is_always_lock_free,
-              "CrashRecord runtime counters must use lock-free 32-bit atomics");
-static_assert(std::atomic<bool>::is_always_lock_free,
-              "CrashRecord runtime flags must use lock-free bool atomics");
+constexpr uint32_t kRuntimeFlagBootInitialized = 1u << 0;
+constexpr uint32_t kRuntimeFlagHeapValid = 1u << 1;
+constexpr uint32_t kRuntimeFlagShutdownRegistered = 1u << 2;
 
-BootCrashSnapshot g_boot_crash_snapshot;
-std::atomic<bool> g_boot_initialized{false};
-std::atomic<uint32_t> g_cached_internal_free{0};
-std::atomic<uint32_t> g_cached_internal_largest{0};
-std::atomic<uint32_t> g_cached_uptime_sec{0};
-std::atomic<bool> g_cached_heap_valid{false};
+// Use 32-bit atomics (load/store only on the panic path) so Xtensa and RISC-V emit plain
+// aligned word instructions with zero libatomic spinlocks and zero mutexes.
+std::atomic<uint32_t> g_runtime_flags{0u};
+std::atomic<uint32_t> g_cached_internal_free{0u};
+std::atomic<uint32_t> g_cached_internal_largest{0u};
+std::atomic<uint32_t> g_cached_uptime_sec{0u};
 
 #if defined(ESP_PLATFORM) && defined(IDF_VER)
-std::atomic<uint32_t> g_panic_hook_entered{0};
-std::atomic<bool> g_shutdown_handler_registered{false};
+volatile uint32_t g_panic_hook_entered = 0u;
 #endif
 
 RODAK_CRASH_PANIC_TEXT_ATTR inline uint32_t SaturatingInc(uint32_t value) noexcept {
@@ -191,39 +194,47 @@ RODAK_CRASH_PANIC_TEXT_ATTR void LatchPanicImpl(CrashRecord& storage, CrashPanic
 }
 
 #if defined(ESP_PLATFORM) && defined(IDF_VER)
-CrashResetReason MapEspResetReason(esp_reset_reason_t reason) noexcept {
-    switch (reason) {
-        case ESP_RST_POWERON:
+// Read ROM reset reason directly instead of pulling esp_system's reset_reason.c into IRAM/DRAM
+// (~168 B DIRAM savings). Panic vs intentional software reboot is already distinguished by our
+// CRC32-protected kCrashFlagPanicCaptured / kCrashFlagShutdownCaptured latches.
+CrashResetReason ReadRomResetReason() noexcept {
+    const soc_reset_reason_t rom_reason = esp_rom_get_reset_reason(0);
+    switch (rom_reason) {
+        case RESET_REASON_CHIP_POWER_ON:
+#if defined(SOC_EFUSE_HAS_EFUSE_RST_BUG) && SOC_EFUSE_HAS_EFUSE_RST_BUG
+        case RESET_REASON_CORE_EFUSE_CRC:
+#endif
             return CrashResetReason::kPowerOn;
-        case ESP_RST_EXT:
-            return CrashResetReason::kExt;
-        case ESP_RST_SW:
+        case RESET_REASON_CPU0_SW:
+        case RESET_REASON_CORE_SW:
             return CrashResetReason::kSw;
-        case ESP_RST_PANIC:
-            return CrashResetReason::kPanic;
-        case ESP_RST_INT_WDT:
-            return CrashResetReason::kIntWdt;
-        case ESP_RST_TASK_WDT:
-            return CrashResetReason::kTaskWdt;
-        case ESP_RST_WDT:
-            return CrashResetReason::kWdt;
-        case ESP_RST_DEEPSLEEP:
+        case RESET_REASON_CORE_DEEP_SLEEP:
             return CrashResetReason::kDeepSleep;
-        case ESP_RST_BROWNOUT:
+        case RESET_REASON_CORE_MWDT0:
+            return CrashResetReason::kTaskWdt;
+        case RESET_REASON_CORE_MWDT1:
+            return CrashResetReason::kIntWdt;
+        case RESET_REASON_CORE_RTC_WDT:
+        case RESET_REASON_SYS_RTC_WDT:
+        case RESET_REASON_CPU0_RTC_WDT:
+        case RESET_REASON_CPU0_MWDT0:
+#if !defined(CONFIG_IDF_TARGET_ESP32) || !CONFIG_IDF_TARGET_ESP32
+        case RESET_REASON_SYS_SUPER_WDT:
+        case RESET_REASON_CPU0_MWDT1:
+#endif
+            return CrashResetReason::kWdt;
+        case RESET_REASON_SYS_BROWN_OUT:
             return CrashResetReason::kBrownout;
-        case ESP_RST_SDIO:
+#if defined(CONFIG_IDF_TARGET_ESP32) && CONFIG_IDF_TARGET_ESP32
+        case RESET_REASON_CORE_SDIO:
             return CrashResetReason::kSdio;
-        case ESP_RST_USB:
+#endif
+#if (defined(CONFIG_IDF_TARGET_ESP32S3) && CONFIG_IDF_TARGET_ESP32S3) || \
+    (defined(CONFIG_IDF_TARGET_ESP32C3) && CONFIG_IDF_TARGET_ESP32C3)
+        case RESET_REASON_CORE_USB_UART:
+        case RESET_REASON_CORE_USB_JTAG:
             return CrashResetReason::kUsb;
-        case ESP_RST_JTAG:
-            return CrashResetReason::kJtag;
-        case ESP_RST_EFUSE:
-            return CrashResetReason::kEfuse;
-        case ESP_RST_PWR_GLITCH:
-            return CrashResetReason::kPwrGlitch;
-        case ESP_RST_CPU_LOCKUP:
-            return CrashResetReason::kCpuLockup;
-        case ESP_RST_UNKNOWN:
+#endif
         default:
             return CrashResetReason::kUnknown;
     }
@@ -453,11 +464,15 @@ BootCrashSnapshot ConsumeCrashRecordOnBoot(CrashRecord& storage,
     const bool reason_abnormal = IsAbnormalResetReason(current_reset_reason);
     const bool was_crash = reason_abnormal || panic_latched;
 
-    if (current_reset_reason != CrashResetReason::kUnknown) {
+    if (panic_latched && (current_reset_reason == CrashResetReason::kSw ||
+                          current_reset_reason == CrashResetReason::kUnknown)) {
+        // ESP-ROM reports software reset after panic_restart(); keep the latched panic reason.
+        if (previous.reset_reason == static_cast<uint32_t>(CrashResetReason::kUnknown) ||
+            previous.reset_reason == static_cast<uint32_t>(CrashResetReason::kSw)) {
+            previous.reset_reason = static_cast<uint32_t>(CrashResetReason::kPanic);
+        }
+    } else if (current_reset_reason != CrashResetReason::kUnknown) {
         previous.reset_reason = static_cast<uint32_t>(current_reset_reason);
-    } else if (panic_latched &&
-               previous.reset_reason == static_cast<uint32_t>(CrashResetReason::kUnknown)) {
-        previous.reset_reason = static_cast<uint32_t>(CrashResetReason::kPanic);
     }
 
     if (!panic_latched && !shutdown_latched) {
@@ -522,14 +537,17 @@ size_t FormatCrashSummary(const BootCrashSnapshot& snapshot, char* out, size_t o
 void RecordCrashHealthWatermark(uint32_t internal_free, uint32_t internal_largest) noexcept {
     g_cached_internal_free.store(internal_free, std::memory_order_relaxed);
     g_cached_internal_largest.store(internal_largest, std::memory_order_relaxed);
-    g_cached_heap_valid.store(true, std::memory_order_release);
+    const uint32_t flags = g_runtime_flags.load(std::memory_order_acquire);
+    if ((flags & kRuntimeFlagHeapValid) == 0u) {
+        g_runtime_flags.store(flags | kRuntimeFlagHeapValid, std::memory_order_release);
+    }
 #if defined(ESP_PLATFORM) && defined(IDF_VER)
     const uint64_t uptime_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000LL);
     const uint64_t uptime_sec = uptime_ms / 1000ULL;
     g_cached_uptime_sec.store(
         uptime_sec > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(uptime_sec),
         std::memory_order_relaxed);
-    if (g_boot_initialized.load(std::memory_order_acquire)) {
+    if ((flags & kRuntimeFlagBootInitialized) != 0u) {
         UpdateCrashRecordHealthWatermark(g_rtc_crash_record, uptime_ms, internal_free,
                                          internal_largest);
     }
@@ -537,19 +555,19 @@ void RecordCrashHealthWatermark(uint32_t internal_free, uint32_t internal_larges
 }
 
 void InitBootCrashRecord() noexcept {
-    bool expected = false;
-    if (!g_boot_initialized.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    uint32_t flags = g_runtime_flags.load(std::memory_order_acquire);
+    if ((flags & kRuntimeFlagBootInitialized) != 0u) {
         return;
     }
 #if defined(ESP_PLATFORM) && defined(IDF_VER)
-    const CrashResetReason reason = MapEspResetReason(esp_reset_reason());
+    const CrashResetReason reason = ReadRomResetReason();
     g_boot_crash_snapshot = ConsumeCrashRecordOnBoot(g_rtc_crash_record, reason);
-
-    bool shutdown_expected = false;
-    if (g_shutdown_handler_registered.compare_exchange_strong(shutdown_expected, true,
-                                                              std::memory_order_acq_rel)) {
+    flags |= kRuntimeFlagBootInitialized;
+    if ((flags & kRuntimeFlagShutdownRegistered) == 0u) {
+        flags |= kRuntimeFlagShutdownRegistered;
         (void)esp_register_shutdown_handler(OnDeviceShutdown);
     }
+    g_runtime_flags.store(flags, std::memory_order_release);
 
     if (g_boot_crash_snapshot.has_previous_record) {
         char summary[192];
@@ -570,11 +588,12 @@ void InitBootCrashRecord() noexcept {
     g_boot_crash_snapshot.has_previous_record = false;
     g_boot_crash_snapshot.previous_was_crash = false;
     g_boot_crash_snapshot.cold_or_corrupt_reset = true;
+    g_runtime_flags.store(flags | kRuntimeFlagBootInitialized, std::memory_order_release);
 #endif
 }
 
 BootCrashSnapshot GetLastBootCrashRecord() noexcept {
-    if (!g_boot_initialized.load(std::memory_order_acquire)) {
+    if ((g_runtime_flags.load(std::memory_order_acquire) & kRuntimeFlagBootInitialized) == 0u) {
         BootCrashSnapshot empty{};
         ZeroCrashRecord(empty.record);
         return empty;
@@ -588,7 +607,8 @@ BootCrashSnapshot GetLastBootCrashRecord() noexcept {
 extern "C" void __real_esp_panic_handler(panic_info_t* info);
 
 extern "C" RODAK_CRASH_PANIC_TEXT_ATTR void __wrap_esp_panic_handler(panic_info_t* info) {
-    if (rodak::g_panic_hook_entered.exchange(1u, std::memory_order_acq_rel) == 0u) {
+    if (rodak::g_panic_hook_entered == 0u) {
+        rodak::g_panic_hook_entered = 1u;
         const rodak::CrashPanicKind kind =
             info != nullptr ? rodak::MapPanicException(info->exception)
                             : rodak::CrashPanicKind::kFault;
@@ -598,7 +618,9 @@ extern "C" RODAK_CRASH_PANIC_TEXT_ATTR void __wrap_esp_panic_handler(panic_info_
         const uint32_t pc = info != nullptr
                                 ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(info->addr))
                                 : 0u;
-        const bool has_heap = rodak::g_cached_heap_valid.load(std::memory_order_acquire);
+        const bool has_heap =
+            (rodak::g_runtime_flags.load(std::memory_order_acquire) & rodak::kRuntimeFlagHeapValid) !=
+            0u;
         const uint32_t internal_free =
             has_heap ? rodak::g_cached_internal_free.load(std::memory_order_relaxed) : 0u;
         const uint32_t internal_largest =

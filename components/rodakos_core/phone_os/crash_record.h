@@ -68,7 +68,8 @@ struct CrashRecord {
 
 static_assert(sizeof(CrashRecord) == 72, "CrashRecord layout must stay compact without padding");
 static_assert(sizeof(CrashRecord) <= 128, "CrashRecord must stay <= 128 bytes");
-static_assert(std::is_trivial_v<CrashRecord>,
+static_assert(std::is_trivially_default_constructible_v<CrashRecord> &&
+                  std::is_trivially_copyable_v<CrashRecord>,
               "CrashRecord must remain trivial so RTC_NOINIT storage has zero startup init");
 static_assert(std::is_standard_layout_v<CrashRecord>, "CrashRecord must be standard layout");
 static_assert(std::is_trivially_copyable_v<CrashRecord>, "CrashRecord must be trivially copyable");

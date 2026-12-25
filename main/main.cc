@@ -14,6 +14,7 @@ extern "C" void app_main(void) {
 #include "apps/built_in_apps.h"
 #include "phone_os/phone_system.h"
 #include "phone_os/phone_navigation.h"
+#include "phone_os/crash_record.h"
 #include "phone_os/product_stage_runner.h"
 #include "phone_os/rodakos_platform.h"
 #include "phone_os/task-retirement.h"
@@ -518,10 +519,15 @@ void RunBigSmartMainLoop(void* raw_state) {
         }
         if (++main_health_ticks >= 30) {
             main_health_ticks = 0;
+            const uint32_t internal_free =
+                static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+            const uint32_t internal_largest =
+                static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+            rodak::RecordCrashHealthWatermark(internal_free, internal_largest);
             ESP_LOGI(TAG, "Main health: stack_min_free=%u internal_free=%u internal_largest=%u dma_free=%u dma_largest=%u",
                      static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)),
-                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(internal_free),
+                     static_cast<unsigned>(internal_largest),
                      static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
                      static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
         }

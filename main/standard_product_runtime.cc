@@ -2,6 +2,7 @@
 
 #include "factory_reset.h"
 #include "phone_os/app_actor_loop.h"
+#include "phone_os/crash_record.h"
 #include "phone_os/device_cloud_config.h"
 #include "phone_os/internal_work_slot.h"
 #include "phone_os/light_service.h"
@@ -479,6 +480,11 @@ void OnStandardLedTick(void* ctx, int64_t now_us) {
 
 void OnStandardHealthTick(void* ctx, int64_t, uint32_t lowest_stack_free) {
     auto& state = *static_cast<StandardRuntimeState*>(ctx);
+    const uint32_t internal_free =
+        static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    const uint32_t internal_largest =
+        static_cast<uint32_t>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    RecordCrashHealthWatermark(internal_free, internal_largest);
 #if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
     if (state.sensor_hub != nullptr) {
         const rodakos::TempHumiditySnapshot sensor = state.sensor_hub->GetTempHumiditySnapshot();
@@ -492,8 +498,8 @@ void OnStandardHealthTick(void* ctx, int64_t, uint32_t lowest_stack_free) {
                  "sensor_model=%s sensor_addr=%s temp_c=%.1f hum_rh=%.1f sensor_seq=%" PRIu32,
                  static_cast<unsigned>(DeviceReadStackMinFreeBytes(nullptr)),
                  static_cast<unsigned>(lowest_stack_free),
-                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(internal_free),
+                 static_cast<unsigned>(internal_largest),
                  static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DEFAULT)),
                  (state.unified_mqtt != nullptr && state.unified_mqtt->IsConnected()) ? 1 : 0,
                  rodakos::SensorReadStatusName(sensor.status),
@@ -510,8 +516,8 @@ void OnStandardHealthTick(void* ctx, int64_t, uint32_t lowest_stack_free) {
              "internal_largest=%u default_free=%u mqtt_connected=%d",
              static_cast<unsigned>(DeviceReadStackMinFreeBytes(nullptr)),
              static_cast<unsigned>(lowest_stack_free),
-             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(internal_free),
+             static_cast<unsigned>(internal_largest),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DEFAULT)),
              (state.unified_mqtt != nullptr && state.unified_mqtt->IsConnected()) ? 1 : 0);
 }

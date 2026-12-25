@@ -188,3 +188,20 @@ RODAK_TEST("CrashRecord preserves health watermark across unhooked brownout and 
     RODAK_CHECK_EQ(storage.crash_count, UINT32_MAX);
     RODAK_CHECK_EQ(storage.boot_count, UINT32_MAX);
 }
+
+RODAK_TEST("CrashRecord preserves latched panic reason when ROM reports software reset after panic_restart") {
+    rodak::CrashRecord storage;
+    rodak::ResetCrashRecordSession(storage, rodak::CrashResetReason::kPowerOn);
+    rodak::LatchPanicIntoCrashRecord(storage, rodak::CrashPanicKind::kTaskWdt, 0, 0x4202BEEFu,
+                                     "mqtt_task", 81000u, 72000u, 20480u, true);
+
+    const rodak::BootCrashSnapshot snap =
+        rodak::ConsumeCrashRecordOnBoot(storage, rodak::CrashResetReason::kSw);
+    RODAK_CHECK(snap.has_previous_record);
+    RODAK_CHECK(snap.previous_was_crash);
+    RODAK_CHECK_EQ(snap.record.reset_reason,
+                   static_cast<uint32_t>(rodak::CrashResetReason::kTaskWdt));
+    RODAK_CHECK_EQ(snap.record.crash_count, 1u);
+    RODAK_CHECK_EQ(snap.record.pc, 0x4202BEEFu);
+    RODAK_CHECK_EQ(std::string(snap.record.task_name), std::string("mqtt_task"));
+}
