@@ -799,6 +799,20 @@
     persistDraft();
   }
 
+  function adoptSavedProductPreset(savedDraft) {
+    if (
+      state.activePresetKey !== "__custom__" ||
+      JSON.stringify(savedDraft) !== JSON.stringify(state.draft) ||
+      !state.bootstrap?.products?.some((p) => p.product === savedDraft.product)
+    ) {
+      return false;
+    }
+    state.activePresetKey = "product:" + savedDraft.product;
+    populatePresetSelect();
+    syncActions();
+    return true;
+  }
+
   function removeStoredDraft(key) {
     try {
       localStorage.removeItem(key);
@@ -4807,15 +4821,20 @@
     $("btnBuild").classList.toggle("hidden", running);
     renderFlashStudioPanel();
 
+    let pendingAdopt = null;
     if (Array.isArray(snapshot.logs)) {
       for (const entry of snapshot.logs) {
         if (entry.seq > state.lastLogSeq) {
           state.lastLogSeq = entry.seq;
           appendConsoleLine(entry.stream, entry.line);
           if (state.pendingPersist && entry.stream === "system" && entry.line.startsWith("Saved declarative product")) {
+            const savedDraft = state.pendingPersist;
             const savedFromCustom = state.activePresetKey === "__custom__" &&
-              JSON.stringify(state.pendingPersist) === JSON.stringify(state.draft);
-            markDraftPersisted(state.pendingPersist, savedFromCustom);
+              JSON.stringify(savedDraft) === JSON.stringify(state.draft);
+            markDraftPersisted(savedDraft, savedFromCustom);
+            if (savedFromCustom && !adoptSavedProductPreset(savedDraft)) {
+              pendingAdopt = savedDraft;
+            }
             state.pendingPersist = null;
           }
         }
@@ -4828,9 +4847,18 @@
       if (["configure", "build", "build_and_flash"].includes(snapshot.action)) {
         apiGet("/api/bootstrap").then(boot => {
           state.bootstrap.products = boot.products;
-          populatePresetSelect();
+          if (!pendingAdopt || !adoptSavedProductPreset(pendingAdopt)) {
+            populatePresetSelect();
+          }
         }).catch(err => showToast(err.message));
       }
+    } else if (pendingAdopt) {
+      apiGet("/api/bootstrap").then(boot => {
+        state.bootstrap.products = boot.products;
+        if (!adoptSavedProductPreset(pendingAdopt)) {
+          populatePresetSelect();
+        }
+      }).catch(err => showToast(err.message));
     }
   }
 

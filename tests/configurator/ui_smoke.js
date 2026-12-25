@@ -8,12 +8,19 @@ async page => {
   const requests = [];
   let mockImage = false;
   let mockBuildSaved = false;
+  let mockNewProduct = null;
   let releaseOld;
   const delayed = new Promise(resolve => { releaseOld = resolve; });
   const intercept = async route => {
     const request = route.request();
-    if (request.method() !== "POST") return route.continue();
     const path = new URL(request.url()).pathname;
+    if (request.method() === "GET" && path === "/api/bootstrap" && mockNewProduct) {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.products.push({ ...json.products[0], product: mockNewProduct });
+      return route.fulfill({ response, json });
+    }
+    if (request.method() !== "POST") return route.continue();
     if (path === "/api/products/preview") return route.continue();
     if (path === "/api/evaluate") {
       const response = await route.fetch();
@@ -318,7 +325,7 @@ async page => {
     check(await page.evaluate(() => !Object.keys(localStorage).some(k => k.includes("twin_"))), "Discard left a duplicate copy");
     check(await ui("#draftRestore").isHidden(), "Discarded duplicate surfaced again");
 
-    // A custom draft saved by a build is no longer selectable from the preset list.
+    // A custom draft saved by a build switches back to the saved product preset and disables __custom__.
     await preset("product:env_display_node");
     await step(5);
     await edit("#wizInputDeviceName", "Saved custom draft");
@@ -331,9 +338,36 @@ async page => {
     } finally {
       mockBuildSaved = false;
     }
+    check(await ui("#presetSelect").inputValue() === "product:env_display_node", "Build-saved draft did not switch preset selection");
+    check(await ui("#draftBadge").isHidden(), "Draft badge stayed visible after build save");
+    check(await ui('#presetSelect option[value="__custom__"]').isDisabled(), "Saved custom draft still selectable after build save");
+    await ui("#btnHideConsoleInline").click();
+
+    // A brand-new product saved by a build adopts the new preset once /api/bootstrap refreshes.
+    await edit("#wizInputProductId", "studio_new_node");
+    mockBuildSaved = true;
+    mockNewProduct = "studio_new_node";
+    try {
+      await ui("#btnWizCompile").click();
+      await ui("#confirmAccept").click();
+      await page.waitForResponse("**/api/bootstrap");
+      await ready();
+    } finally {
+      mockBuildSaved = false;
+      mockNewProduct = null;
+    }
+    check(await ui("#presetSelect").inputValue() === "product:studio_new_node", "New build-saved product did not switch preset selection");
+    check(await ui("#draftBadge").isHidden(), "Draft badge stayed visible after saving a new product");
+    check(await ui('#presetSelect option[value="__custom__"]').isDisabled(), "New build-saved custom draft still selectable");
     await ui("#btnHideConsoleInline").click();
     await preset("board:rymcu_bigsmart");
     check(await ui('#presetSelect option[value="__custom__"]').isDisabled(), "Saved custom draft still selectable");
+    await step(5);
+    const bigsmartFlashRow = await ui("#wizFlashModes").evaluate(el => {
+      const tops = [...el.querySelectorAll(".flash-mode-card")].map(c => Math.round(c.getBoundingClientRect().top));
+      return tops.length === 5 && tops.every(t => Math.abs(t - tops[0]) <= 2) && el.scrollWidth <= el.clientWidth + 1;
+    });
+    check(bigsmartFlashRow, "BigSmart 5 wizard flash cards did not stay on one row");
 
     await ui("#btnModeGuided").click();
     await preset("product:env_display_node");

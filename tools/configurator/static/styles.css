@@ -3180,8 +3180,9 @@ label:has(> .choice-input:checked)::after {
 #draftRestore span { flex: 1 1 260px; overflow-wrap: anywhere; }
 #draftRestore:has(#draftRestoreSelect:not(.hidden)) span { flex: 0 1 auto; }
 .guided .amend-file-tag { display: none; }
-.wiz-flash-modes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+.wiz-flash-modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(196px, 1fr)); gap: 8px; margin-bottom: 12px; }
 .wiz-flash-modes .flash-mode-card { padding: 9px 10px; }
+.wiz-flash-modes .flash-mode-title { flex-wrap: wrap; row-gap: 4px; }
 .wiz-flash-modes .flash-mode-desc { font-size: 12px; line-height: 1.5; color: var(--text-muted); }
 #draftRestoreSelect { flex: 1 1 240px; min-width: 0; max-width: 520px; background: var(--bg-input); color: var(--text-main); border: 1px solid rgba(56, 189, 248, 0.45); border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 12.5px; }
 .wiz-step { position: relative; }
