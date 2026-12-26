@@ -2841,5 +2841,43 @@ class D2FixtureCompatibilityTests(unittest.TestCase):
                     )
 
 
+    def test_release_diag_and_screen_mirror_artifacts_are_refused_in_production_off_audits(self):
+        self.assertEqual(firmware_ci.release_diag_problems(["rodakos_core", "main"], ["main/main.cc"], {}), [])
+        for bad_comp in ("rodakos_release_diag", "idf::rodakos_release_diag"):
+            probs = firmware_ci.release_diag_problems([bad_comp], [], {})
+            self.assertTrue(any("forbidden diagnostic component" in p for p in probs), probs)
+        for bad_src in (
+            "rodakos_modules/rodakos_release_diag/phone_os/screen_mirror_diagnostic.cc",
+            "other/screen_mirror_codec.cc",
+        ):
+            probs = firmware_ci.release_diag_problems(["main"], [bad_src], {})
+            self.assertTrue(any("release diagnostic sources compiled" in p for p in probs), probs)
+        for bad_hdr in (
+            "rodakos_modules/rodakos_release_diag/phone_os/screen_mirror_diagnostic.h",
+            "include/release_test_wiring.h",
+        ):
+            probs = firmware_ci.release_diag_problems(["main"], [], {}, [bad_hdr])
+            self.assertTrue(any("release diagnostic headers" in p for p in probs), probs)
+        for bad_sym in (
+            "rodakos::ScreenMirrorDiagnostic::HandleSerialLine(std::basic_string_view<char>)",
+            "rodakos::ScreenMirrorStreamParser::PushBytes(unsigned char const*, unsigned int)",
+            "rodakos::Rle565StreamEncoder::PushPixel(unsigned short)",
+            "rodakos::EncodeScreenMirrorBinaryPacket(unsigned int, unsigned short, unsigned short)",
+            "rodakos::InstallReleaseTestDiagnostics(rodakos::ReleaseTestServices const&)",
+            "rodakos::InstallCompactReleaseScreenMirror(rodakos::CompactReleaseScreenMirrorConfig const&)",
+            "rodakos::PumpReleaseTestDiagnostics()",
+        ):
+            probs = firmware_ci.release_diag_problems(["main"], [], {bad_sym: "T"})
+            self.assertTrue(any("forbidden diagnostic symbol" in p for p in probs), (bad_sym, probs))
+        for marker in (b"RODAK_SCREEN_MIRROR_CTL", b"<<RSM1:1:0:1:AAAA>>"):
+            self.assertTrue(firmware_ci.has_non_production_marker(b"\x00\xe9" + marker))
+        self.assertFalse(firmware_ci.has_non_production_marker(b"\x00\xe9ordinary_firmware_bytes"))
+        with self.assertRaisesRegex(RuntimeError, r"release diagnostic component"):
+            firmware_ci.verify_headless_build_components(
+                ["rodakos_core", "rodakos_cloud", "rodakos_iot_kit", "rodakos_release_diag", "main"],
+                "rymcu_esp32s3_devkitc_1",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
