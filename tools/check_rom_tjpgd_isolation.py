@@ -206,7 +206,7 @@ def check_header_dependencies(build_dir: Path, ninja: str | None) -> int:
             require(process.wait() == 0, "Could not read Ninja header dependencies")
     else:
         for dep in build_dir.rglob("*.obj.d"):
-            if "bootloader" in dep.relative_to(build_dir).parts:
+            if dep.is_relative_to(build_dir / "bootloader"):
                 continue
             count += 1
             for token in dep.read_text(encoding="utf-8", errors="replace").split():

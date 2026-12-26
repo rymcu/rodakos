@@ -164,6 +164,18 @@ class RomTjpgdIsolationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "main/app.cc.obj"):
                     guard.check_header_dependencies(root, "ninja")
 
+    def test_depfile_scan_checks_nested_bootloader_directory_in_app(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "main.c.obj.d").write_text("main.c.obj: main.c\n", encoding="utf-8")
+            app = root / "esp-idf" / "main" / "CMakeFiles" / "__idf_main.dir" / "bootloader"
+            app.mkdir(parents=True)
+            (app / "probe.c.obj.d").write_text(
+                "probe.c.obj: probe.c /idf/esp32s3/rom/tjpgd.h\n", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, r"ROM TJpgDec dependency in .*probe\.c\.obj\.d"):
+                guard.check_header_dependencies(root, None)
+
     def test_linked_audit_accepts_clean_lvgl_only_map_and_elf(self):
         elf_symbols = {"jd_prepare": {"address": 0x42115764, "type": "T"}}
         summary = guard.audit_linked_tjpgd(
