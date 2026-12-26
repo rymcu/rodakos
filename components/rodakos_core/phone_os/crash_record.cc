@@ -16,7 +16,7 @@
 #include <esp_private/cache_utils.h>
 #include <esp_private/panic_internal.h>
 #include <esp_rom_sys.h>
-#if CONFIG_ESP_BROWNOUT_USE_INTR
+#if defined(CONFIG_ESP_BROWNOUT_USE_INTR) && CONFIG_ESP_BROWNOUT_USE_INTR
 #include <esp_brownout.h>
 #endif
 #include <esp_system.h>
@@ -25,7 +25,7 @@
 #include <freertos/task.h>
 #include <soc/reset_reasons.h>
 
-#if CONFIG_ESP_TASK_WDT_EN
+#if defined(CONFIG_ESP_TASK_WDT_EN) && CONFIG_ESP_TASK_WDT_EN
 // IDF 6.0.2 also uses this flag in espcoredump to identify a TWDT abort.
 extern "C" bool g_twdt_isr;
 #endif
@@ -202,7 +202,7 @@ RODAK_CRASH_PANIC_TEXT_ATTR void LatchPanicImpl(CrashRecord& storage, CrashPanic
 }
 
 #if defined(ESP_PLATFORM) && defined(IDF_VER)
-#if CONFIG_ESP_BROWNOUT_USE_INTR
+#if defined(CONFIG_ESP_BROWNOUT_USE_INTR) && CONFIG_ESP_BROWNOUT_USE_INTR
 // IDF's brownout ISR restarts in software. A single RTC word avoids touching
 // the CRC-protected health sample or pulling reset_reason.c into DIRAM.
 constexpr uint32_t kBrownoutMarker = 0x424F4452u;
@@ -259,7 +259,7 @@ CrashResetReason ReadRomResetReason() noexcept {
 RODAK_CRASH_PANIC_TEXT_ATTR CrashPanicKind MapPanicException(panic_exception_t exception) noexcept {
     // The real handler normalizes aborts only after our wrapper runs.
     if (g_panic_abort) {
-#if CONFIG_ESP_TASK_WDT_EN
+#if defined(CONFIG_ESP_TASK_WDT_EN) && CONFIG_ESP_TASK_WDT_EN
         if (g_twdt_isr) {
             return CrashPanicKind::kTaskWdt;
         }
@@ -586,7 +586,7 @@ void InitBootCrashRecord() noexcept {
     }
 #if defined(ESP_PLATFORM) && defined(IDF_VER)
     CrashResetReason reason = ReadRomResetReason();
-#if CONFIG_ESP_BROWNOUT_USE_INTR
+#if defined(CONFIG_ESP_BROWNOUT_USE_INTR) && CONFIG_ESP_BROWNOUT_USE_INTR
     if (reason == CrashResetReason::kSw && g_brownout_marker == kBrownoutMarker) {
         reason = CrashResetReason::kBrownout;
     }

@@ -242,6 +242,13 @@ foreach(header IN ITEMS sdkconfig.h esp_attr.h esp_cpu.h esp_heap_caps.h esp_log
     file(WRITE "${crash_shims}/${header}" "#pragma once\n")
 endforeach()
 add_executable(crash_hook_tests test_main.cc crash_hook_test.cc)
-target_include_directories(crash_hook_tests PRIVATE "${crash_shims}" ${_rodak_inc_MAIN})
+target_include_directories(crash_hook_tests BEFORE PRIVATE "${crash_shims}" ${_rodak_inc_MAIN})
 target_compile_features(crash_hook_tests PRIVATE cxx_std_17)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(crash_hook_tests PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+    )
+endif()
 add_test(NAME crash_hooks COMMAND crash_hook_tests)

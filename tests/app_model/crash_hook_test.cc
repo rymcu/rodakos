@@ -28,7 +28,8 @@ int esp_brownout_register_callback(void (*callback)()) {
     brownout = callback;
     return ESP_OK;
 }
-soc_reset_reason_t esp_rom_get_reset_reason(int) { return RESET_REASON_CORE_SW; }
+soc_reset_reason_t fake_reset_reason = RESET_REASON_CORE_SW;
+soc_reset_reason_t esp_rom_get_reset_reason(int) { return fake_reset_reason; }
 enum panic_exception_t {
     PANIC_EXCEPTION_DEBUG, PANIC_EXCEPTION_IWDT, PANIC_EXCEPTION_TWDT,
     PANIC_EXCEPTION_ABORT, PANIC_EXCEPTION_FAULT,
@@ -63,6 +64,7 @@ bool esp_ptr_byte_accessible(const void*) { return false; }
 extern "C" void __real_esp_panic_handler(panic_info_t*) { delegated = true; }
 
 RODAK_TEST("Boot honors the IDF brownout reason after a software reset") {
+    fake_reset_reason = RESET_REASON_CORE_SW;
     rodak::g_runtime_flags.store(0);
     rodak::ResetCrashRecordSession(rodak::g_rtc_crash_record, rodak::CrashResetReason::kPowerOn);
     rodak::InitBootCrashRecord();
@@ -79,6 +81,39 @@ RODAK_TEST("Boot honors the IDF brownout reason after a software reset") {
     rodak::g_runtime_flags.store(0);
     rodak::InitBootCrashRecord();
     RODAK_CHECK_FALSE(rodak::GetLastBootCrashRecord().previous_was_crash);
+}
+
+RODAK_TEST("Power-on boot clears stale brownout marker without misclassifying cold reset") {
+    rodak::ResetCrashRecordSession(rodak::g_rtc_crash_record, rodak::CrashResetReason::kPowerOn);
+    rodak::g_brownout_marker = rodak::kBrownoutMarker;
+    fake_reset_reason = RESET_REASON_CHIP_POWER_ON;
+    rodak::g_runtime_flags.store(0);
+    rodak::InitBootCrashRecord();
+    const auto cold = rodak::GetLastBootCrashRecord();
+    RODAK_CHECK_FALSE(cold.has_previous_record);
+    RODAK_CHECK_FALSE(cold.previous_was_crash);
+    RODAK_CHECK(cold.cold_or_corrupt_reset);
+    RODAK_CHECK_EQ(rodak::g_brownout_marker, 0u);
+
+    fake_reset_reason = RESET_REASON_CORE_SW;
+    rodak::g_runtime_flags.store(0);
+    rodak::InitBootCrashRecord();
+    RODAK_CHECK_FALSE(rodak::GetLastBootCrashRecord().previous_was_crash);
+}
+
+RODAK_TEST("Corrupt RTC crash record is silently reset even when brownout marker is set") {
+    std::memset(&rodak::g_rtc_crash_record, 0xA5, sizeof(rodak::g_rtc_crash_record));
+    rodak::g_brownout_marker = rodak::kBrownoutMarker;
+    fake_reset_reason = RESET_REASON_CORE_SW;
+    rodak::g_runtime_flags.store(0);
+    rodak::InitBootCrashRecord();
+    const auto boot = rodak::GetLastBootCrashRecord();
+    RODAK_CHECK_FALSE(boot.has_previous_record);
+    RODAK_CHECK_FALSE(boot.previous_was_crash);
+    RODAK_CHECK(boot.cold_or_corrupt_reset);
+    RODAK_CHECK_EQ(rodak::g_brownout_marker, 0u);
+    RODAK_CHECK(rodak::ValidateCrashRecord(rodak::g_rtc_crash_record));
+    RODAK_CHECK_EQ(rodak::g_rtc_crash_record.crash_count, 0u);
 }
 
 RODAK_TEST("Panic wrapper resolves Xtensa frames and distinguishes task watchdog aborts") {
