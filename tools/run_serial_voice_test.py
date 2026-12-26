@@ -28,7 +28,7 @@ def load_pcm(path):
 
 
 class Session:
-    def __init__(self, port, log):
+    def __init__(self, port, log=None):
         self.port = port
         self.log = log
         self.pending = bytearray()
@@ -42,15 +42,19 @@ class Session:
                 return line.decode("utf-8", errors="replace").strip()
             data = self.port.read(self.port.in_waiting or 1)
             if data:
-                self.log.write(data)
-                self.log.flush()
+                if self.log is not None:
+                    self.log.write(data)
+                    self.log.flush()
                 self.pending.extend(data)
         return None
 
-    def command(self, command):
-        expected_command = command.split(maxsplit=1)[0]
+    def send(self, command):
         self.port.write(("RODAK_VOICE_TEST_V1 " + command + "\n").encode("ascii"))
         self.port.flush()
+
+    def command(self, command):
+        expected_command = command.split(maxsplit=1)[0]
+        self.send(command)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             line = self.line(deadline)

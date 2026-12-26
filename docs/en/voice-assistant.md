@@ -228,6 +228,21 @@ Read `status` in `RODAK_VOICE_DIAG_RESULT` for the outcome. The separate `RODAK_
 
 To check memory recovery, query `voice_diag startup` while the device is idle. After playback, wait for both workers to exit and repeat the query. Compare `internal_free_bytes` and `psram_free_bytes` at query time. Keep other apps and network activity unchanged to limit background variation.
 
+In the ESP-IDF Python environment, run `python tools/run_serial_voice_replay.py --port COM8 --rounds 2`. Replace `COM8` with your device port. Each round plays `jitter` and then `burst`. The script reads an initial idle snapshot. After each replay, it waits for two consecutive matching memory samples and compares them with the previous idle snapshot. It exits with a nonzero code if frames drop, the generation stays unchanged, or either memory reading fails to recover.
+
+#### BigSmart offline playback results, 2026-12-26
+
+The board ran firmware 0.1.7. A temporary test build skipped Wi-Fi auto-connect and deferred wake monitoring to simulate startup without saved credentials. With `--warmup`, the script first plays an extra `jitter` tone and records first-use costs separately in the JSON `warmup` field. Frame and timing checks still apply. Each subsequent replay must restore both memory readings exactly.
+
+The first replay reduced free internal SRAM by 5,792 bytes and free PSRAM by 452 bytes. Cancellation before the first frame entered the queue reduced only free PSRAM by 452 bytes. This matches the initial allocation for the shared task retirement table. Internal SRAM decreased when I2S transmission first switched to two 32-bit slots. The system retains both resources. After warmup, free internal SRAM measured 77,031 bytes and free PSRAM measured 4,614,280 bytes before and after each replay.
+
+| Mode | Frames written / submitted in two rounds | Drops | Underruns / reprimes per round | Peak queue age (µs) | Peak decode time (µs) | Peak speaker write time (µs) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `jitter` | 600 / 600 | 0 | 1 / 1 | 5,056 | 1,109 | 29,934 |
+| `burst` | 600 / 600 | 0 | 2 / 2 | 25,396 | 1,265 | 29,940 |
+
+Each peak is the larger value from the two rounds. A separate test kept local wake monitoring active with Wi-Fi auto-connect disabled. Two simulated wakes with USB silence reached capture readiness in 47 ms and 50 ms. The board rejected `burst` during the first startup and `jitter` during the second. Both requests returned `busy` and preserved the session snapshot. Neither session connected to the cloud.
+
 ### BigSmart Full-Length RAV1 TTS Playback, 2026-11-25
 
 One BigSmart on COM4 ran four realtime voice conversations using the same 2.69 s USB-injected request asking to recite *Preface to the Prince of Teng's Pavilion* (pinyin `lang song teng wang ge xu`). The device streamed Opus uplink to Rodak for ASR, Agent response generation, and TTS, then played the full RAV1 reply. For this benchmark, the server returned a fixed public-domain text matching all seven prose paragraphs and eight closing verse lines in order ([Wang Bo's classical text, Wikisource revision 12697774](https://zh.wikisource.org/w/index.php?title=%E6%BB%95%E7%8E%8B%E9%96%A3%E5%BA%8F&oldid=12697774)).
