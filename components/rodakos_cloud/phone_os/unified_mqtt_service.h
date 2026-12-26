@@ -29,6 +29,8 @@
 #include <freertos/task.h>
 #include <freertos/timers.h>
 
+class WiFiAdapter;
+
 namespace rodakos {
 
 class DeviceCloudConfigService;
@@ -87,6 +89,7 @@ public:
     bool RegisterCommandRoute(const MqttCommandRoute& route);
     bool RegisterConnectedHook(const MqttConnectedHook& hook);
     bool RegisterDisconnectedHook(const MqttDisconnectedHook& hook);
+    bool SetWiFiTrialObserver(WiFiAdapter* wifi);
     bool SetUserCommandDispatcher(const MqttUserCommandDispatcher& dispatcher);
     bool SetUserShadowContributor(const MqttUserShadowContributor& contributor);
     bool SetUserTelemetryContributor(const MqttUserTelemetryContributor& contributor);
@@ -136,6 +139,12 @@ private:
 
     using OutboundQueue = MqttOutboundQueue<PendingCommandPublication, PendingEffectReceipt>;
 
+    struct PendingConnection {
+        uint32_t client_generation = 0;
+        uint32_t wifi_generation = 0;
+        uint64_t connection_epoch = 0;
+    };
+
     static void NetworkEventHandler(void* arg, esp_event_base_t event_base,
                                     int32_t event_id, void* event_data);
     static void MqttEventHandler(void* arg, esp_event_base_t event_base,
@@ -144,7 +153,7 @@ private:
     void WorkerLoop();
     void RunConnection();
     void RefreshCredentials();
-    void OnConnected(uint32_t generation);
+    void OnConnected(const PendingConnection& connection);
     static void TelemetryTimerCallback(TimerHandle_t timer);
 
     void StartConnectionAsync();
@@ -300,9 +309,9 @@ private:
     std::atomic<bool> worker_running_{false};
     std::atomic<bool> telemetry_pending_{false};
     std::atomic<bool> shadow_report_pending_{false};
-    bool connected_pending_ = false;
     bool disconnected_pending_ = false;
-    uint32_t connected_pending_generation_ = 0;
+    WiFiAdapter* wifi_trial_observer_ = nullptr;
+    PendingConnection pending_connection_;
 };
 
 }  // namespace rodakos

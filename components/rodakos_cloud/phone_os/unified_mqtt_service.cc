@@ -2,6 +2,7 @@
 #include "phone_os/unified_mqtt_service.h"
 
 #include "phone_os/realtime_voice_contract.h"
+#include "rodakos_adapters/wifi_adapter.h"
 
 #include <cJSON.h>
 #include <esp_app_desc.h>
@@ -256,6 +257,13 @@ bool UnifiedMqttService::RegisterDisconnectedHook(const MqttDisconnectedHook& ho
     return dispatch_.AddDisconnected(hook);
 }
 
+bool UnifiedMqttService::SetWiFiTrialObserver(WiFiAdapter* wifi) {
+    std::lock_guard<std::recursive_mutex> lifecycle_lock(lifecycle_mutex_);
+    if (dispatch_.sealed()) return false;
+    wifi_trial_observer_ = wifi;
+    return true;
+}
+
 bool UnifiedMqttService::SetUserCommandDispatcher(
     const MqttUserCommandDispatcher& dispatcher) {
     std::lock_guard<std::recursive_mutex> lifecycle_lock(lifecycle_mutex_);
@@ -379,7 +387,7 @@ void UnifiedMqttService::Stop() {
     telemetry_pending_.store(false);
     shadow_report_pending_.store(false);
     shadow_effects_.ForgetIdentityReport();
-    connected_pending_ = false;
+    pending_connection_ = {};
     disconnected_pending_ = false;
     pending_credential_config_.reset();
     credential_refresh_.Reset();
@@ -501,8 +509,7 @@ void UnifiedMqttService::WorkerLoop() {
             !credential_refresh_.restart_pending() && !client_lifecycle_failed_.load()) {
             RunConnection();
         }
-        uint32_t generation = 0;
-        bool connected_work = false;
+        PendingConnection connection;
         bool disconnected_work = false;
         MqttStreamHandler::ControlGateTiming control_timing;
         bool log_control_timing = false;
@@ -510,9 +517,7 @@ void UnifiedMqttService::WorkerLoop() {
             std::lock_guard<std::mutex> lock(mqtt_mutex_);
             disconnected_work = disconnected_pending_;
             disconnected_pending_ = false;
-            connected_work = connected_pending_;
-            generation = connected_pending_generation_;
-            connected_pending_ = false;
+            connection = std::exchange(pending_connection_, {});
             log_control_timing = stream_.TakeControlGateTimingLocked(control_timing);
         }
         if (log_control_timing) {
@@ -528,8 +533,8 @@ void UnifiedMqttService::WorkerLoop() {
                 hook.handle(hook.context);
             }
         }
-        if (connected_work) {
-            OnConnected(generation);
+        if (connection.connection_epoch != 0) {
+            OnConnected(connection);
             ESP_LOGI(TAG, "MQTT worker stack minimum free=%u bytes",
                      static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
         }
@@ -715,7 +720,7 @@ std::unique_ptr<UnifiedMqttService::ClientInstance> UnifiedMqttService::DetachCl
     client_ = nullptr;
     if (++client_generation_ == 0) ++client_generation_;
     AdvanceConnectionEpochLocked();
-    connected_pending_ = false;
+    pending_connection_ = {};
     outbound_.ResetWakeup();
     reliable_publish_.ResetOnDetach();
     if (auth_refresh_generation_ == retired_generation) {
@@ -1246,6 +1251,9 @@ void UnifiedMqttService::HandleMqttEvent(esp_mqtt_event_handle_t event, uint32_t
     bool report_sdk_stack = false;
     uint32_t sdk_stack_free = 0;
     const esp_mqtt_client_handle_t event_client = event->client;
+    // The worker may run after Wi-Fi has already switched to a different AP.
+    const uint32_t wifi_generation = event->event_id == MQTT_EVENT_CONNECTED && wifi_trial_observer_
+        ? wifi_trial_observer_->CloudLinkGeneration() : 0;
     uint32_t event_generation = 0;
     uint64_t event_epoch = 0;
     std::string completed_topic;
@@ -1266,8 +1274,7 @@ void UnifiedMqttService::HandleMqttEvent(esp_mqtt_event_handle_t event, uint32_t
             AdvanceConnectionEpochLocked();
             connected_.store(true);
             transport_recovery_.MarkConnected();
-            connected_pending_ = true;
-            connected_pending_generation_ = client_generation_;
+            pending_connection_ = {client_generation_, wifi_generation, connection_epoch_};
         } else if (event->event_id == MQTT_EVENT_DISCONNECTED) {
             if (connected_.exchange(false)) {
                 disconnected_pending_ = true;
@@ -1425,29 +1432,35 @@ void UnifiedMqttService::HandleMqttEvent(esp_mqtt_event_handle_t event, uint32_t
     if (drain_command_publications) DrainCommandPublications(event_client);
 }
 
-void UnifiedMqttService::OnConnected(uint32_t generation) {
-    auto* service = this;
-    if (service != nullptr && service->IsCurrentClientGeneration(generation)) {
-        service->SubscribeTopics();
-        for (const auto& hook : service->dispatch_.connected_hooks()) hook.handle(hook.context);
-        if (service->IsCurrentClientGeneration(generation)) {
-            service->ota_appearance_.OnConnected();
-            service->PublishTelemetry();
-            service->shadow_report_pending_.store(false);
-            service->PublishShadowReport();
-        }
-        std::lock_guard<std::mutex> lock(service->mqtt_mutex_);
-        if (service->started_.load() && service->connected_.load() &&
-            service->client_generation_ == generation) {
-            if (service->telemetry_timer_ == nullptr) {
-                service->telemetry_timer_ = xTimerCreate(
-                    "mqtt_telemetry", pdMS_TO_TICKS(kTelemetryIntervalMs), pdTRUE,
-                    service, TelemetryTimerCallback);
-            }
-            if (service->telemetry_timer_ != nullptr) {
-                xTimerStart(service->telemetry_timer_, 0);
-            }
-        }
+void UnifiedMqttService::OnConnected(const PendingConnection& connection) {
+    const auto current = [&]() {
+        return IsCurrentClientGeneration(connection.client_generation, connection.connection_epoch);
+    };
+    if (!current()) return;
+    SubscribeTopics();
+    for (const auto& hook : dispatch_.connected_hooks()) {
+        if (!current()) return;
+        hook.handle(hook.context);
+    }
+    if (!current()) return;
+    if (wifi_trial_observer_ != nullptr && connection.wifi_generation != 0) {
+        wifi_trial_observer_->NotifyCloudReachable(connection.wifi_generation);
+    }
+    if (!current()) return;
+    ota_appearance_.OnConnected();
+    PublishTelemetry();
+    shadow_report_pending_.store(false);
+    PublishShadowReport();
+    std::lock_guard<std::mutex> lock(mqtt_mutex_);
+    if (!started_.load() || !connected_.load() || client_generation_ != connection.client_generation ||
+        connection_epoch_ != connection.connection_epoch) return;
+    if (telemetry_timer_ == nullptr) {
+        telemetry_timer_ = xTimerCreate(
+            "mqtt_telemetry", pdMS_TO_TICKS(kTelemetryIntervalMs), pdTRUE,
+            this, TelemetryTimerCallback);
+    }
+    if (telemetry_timer_ != nullptr) {
+        xTimerStart(telemetry_timer_, 0);
     }
 }
 

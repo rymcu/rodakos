@@ -1,4 +1,5 @@
 #include "rodakos_adapters/wifi_adapter.h"
+#include "rodakos_adapters/wifi_config.h"
 #include "rodakos_adapters/wifi_connection_policy.h"
 
 #include <esp_event.h>
@@ -89,6 +90,17 @@ bool APMatchesSSID(const wifi_ap_record_t& ap, const uint8_t* ssid, size_t lengt
            (length == 32 || ap.ssid[length] == 0);
 }
 
+void WipePassword(std::string& password) {
+    if (!password.empty()) {
+        std::fill(password.begin(), password.end(), '\0');
+        password.clear();
+    }
+}
+
+void WipeWifiConfigPassword(wifi_config_t& config) {
+    std::memset(config.sta.password, 0, sizeof(config.sta.password));
+}
+
 }  // namespace
 
 /**
@@ -113,6 +125,13 @@ public:
     WiFiLinkInfo GetLinkInfo() const override;
     bool LastFailureWasAuthRejected() const override;
     std::string AuthRejectedSSID() const override;
+    void SetTrialRequiresCloudCheck(std::function<bool()> probe) override;
+    uint32_t CloudLinkGeneration() const override;
+    void NotifyCloudReachable(uint32_t generation) override;
+    void SyncTrialFromStorage(const std::string& password) override;
+    void SetRollbackIPCallback(std::function<void()> callback) override;
+    void SetTrialRollbackCallback(
+        std::function<void(const std::string&, const std::string&)> callback) override;
 
 private:
     void AnnounceLocalHostname(esp_netif_t* sta_netif);
@@ -152,10 +171,31 @@ private:
     bool last_failure_auth_rejected_ = false;
     std::string auth_rejected_ssid_;
     enum class RecoveryPhase { kIdle, kBackoff, kConnecting, kStopping };
+    static constexpr int32_t kRecoveryEventTick = 0;
+    static constexpr int32_t kTrialEventTick = 1;
     bool connection_established_ = false;
     RecoveryPhase recovery_phase_ = RecoveryPhase::kIdle;
     uint32_t recovery_retry_count_ = 0;
     int64_t recovery_due_us_ = 0;
+
+    std::function<bool()> trial_requires_cloud_probe_;
+    std::function<void(const std::string&, const std::string&)> trial_rollback_callback_;
+    std::function<void()> rollback_ip_callback_;
+    uint32_t link_generation_ = 0;
+    bool cloud_reachable_ = false;
+    uint32_t trial_revision_ = 0;
+    bool trial_requires_cloud_ = false;
+    bool trial_attempt_pending_ = false;
+    WiFiTrialDecision trial_decision_ = WiFiTrialDecision::kNone;
+    int32_t trial_prior_attempts_ = 0;
+    int64_t trial_started_us_ = 0;
+    int64_t trial_due_us_ = 0;
+    bool rollback_pending_ = false;
+    uint32_t rollback_generation_ = 0;
+    int64_t rollback_due_us_ = 0;
+    std::string rollback_failed_ssid_;
+    std::string rollback_ssid_;
+    std::string rollback_password_;
 
     bool disconnect_pending_ = false;
     bool disconnect_command_pending_ = false;
@@ -188,13 +228,28 @@ private:
                          uint32_t expected_generation = 0);
     static void RecoveryTimerCallback(TimerHandle_t timer);
     void HandleRecoveryTick(uint32_t generation);
+    void HandleTrialTick(uint32_t generation);
     bool HandleRecoveryDisconnect(const wifi_event_sta_disconnected_t& event);
     void ScheduleRecoveryLocked();
     void CancelRecoveryLocked();
+    void ClearTrialStateLocked();
+    void WipeRollbackSecretsLocked();
+    void ArmTrialLocked(const WiFiTrialState& trial, bool requires_cloud);
+    void RetryTrialWrite(uint32_t revision);
+    void TryCompletePendingRollback(uint32_t expected_generation,
+                                    bool issue_disconnect_if_unclear);
+    bool CompleteRollbackConnectWithApiLock(
+        uint32_t expected_generation,
+        std::string& out_failed_ssid,
+        std::string& out_restored_ssid,
+        std::function<void(const std::string&, const std::string&)>& out_callback);
 };
 
 uint32_t ESP32WiFiAdapter::NextConnectionGenerationLocked() {
     CancelRecoveryLocked();
+    ClearTrialStateLocked();
+    WipeRollbackSecretsLocked();
+    cloud_reachable_ = false;
     ++connection_generation_;
     if (connection_generation_ == 0) {
         ++connection_generation_;
@@ -207,6 +262,32 @@ void ESP32WiFiAdapter::CancelRecoveryLocked() {
     recovery_phase_ = RecoveryPhase::kIdle;
     recovery_retry_count_ = 0;
     recovery_due_us_ = 0;
+}
+
+void ESP32WiFiAdapter::ClearTrialStateLocked() {
+    trial_revision_ = 0;
+    trial_decision_ = WiFiTrialDecision::kNone;
+    trial_attempt_pending_ = false;
+    trial_due_us_ = 0;
+}
+
+void ESP32WiFiAdapter::ArmTrialLocked(const WiFiTrialState& trial, bool requires_cloud) {
+    trial_revision_ = trial.revision;
+    trial_requires_cloud_ = requires_cloud;
+    trial_prior_attempts_ = trial.failed_attempts;
+    trial_attempt_pending_ = true;
+    trial_decision_ = WiFiTrialDecision::kNone;
+    trial_started_us_ = esp_timer_get_time();
+    trial_due_us_ = trial_started_us_ + static_cast<int64_t>(kWiFiTrialTimeoutMs) * 1000;
+}
+
+void ESP32WiFiAdapter::WipeRollbackSecretsLocked() {
+    rollback_pending_ = false;
+    rollback_generation_ = 0;
+    rollback_due_us_ = 0;
+    rollback_failed_ssid_.clear();
+    rollback_ssid_.clear();
+    WipePassword(rollback_password_);
 }
 
 void ESP32WiFiAdapter::ScheduleRecoveryLocked() {
@@ -224,17 +305,247 @@ void ESP32WiFiAdapter::ScheduleRecoveryLocked() {
 
 void ESP32WiFiAdapter::RecoveryTimerCallback(TimerHandle_t timer) {
     auto* self = static_cast<ESP32WiFiAdapter*>(pvTimerGetTimerID(timer));
-    uint32_t generation = 0;
+    uint32_t recovery_generation = 0;
+    bool post_recovery = false;
+    uint32_t trial_generation = 0;
+    bool post_trial = false;
     {
         std::lock_guard<std::mutex> lock(self->state_mutex_);
-        if (!self->initialized_ || !self->connection_established_ ||
-            self->disconnect_pending_ || self->recovery_phase_ == RecoveryPhase::kIdle ||
-            esp_timer_get_time() < self->recovery_due_us_) return;
-        generation = self->connection_generation_;
+        if (!self->initialized_ || self->disconnect_pending_) return;
+        const int64_t now_us = esp_timer_get_time();
+        if (self->connection_established_ &&
+            self->recovery_phase_ != RecoveryPhase::kIdle &&
+            now_us >= self->recovery_due_us_) {
+            recovery_generation = self->connection_generation_;
+            post_recovery = true;
+        }
+        if (self->rollback_pending_) {
+            if (now_us >= self->rollback_due_us_) {
+                trial_generation = self->rollback_generation_;
+                post_trial = true;
+            }
+        } else if (self->trial_revision_ != 0 && now_us >= self->trial_due_us_) {
+            trial_generation = self->connection_generation_;
+            post_trial = true;
+        }
     }
     // Never run driver APIs or block the shared timer daemon. A full event
     // queue is retried on the next tick, with the same generation/deadline.
-    (void)esp_event_post(RODAK_WIFI_RECOVERY_EVENT, 0, &generation, sizeof(generation), 0);
+    if (post_recovery) {
+        (void)esp_event_post(RODAK_WIFI_RECOVERY_EVENT, kRecoveryEventTick,
+                             &recovery_generation, sizeof(recovery_generation), 0);
+    }
+    if (post_trial) {
+        (void)esp_event_post(RODAK_WIFI_RECOVERY_EVENT, kTrialEventTick,
+                             &trial_generation, sizeof(trial_generation), 0);
+    }
+}
+
+// The driver owner lock serializes terminal decisions with a new Connect or Disconnect.
+// Storage also checks the revision because provisioning can save before disconnecting.
+void ESP32WiFiAdapter::RetryTrialWrite(uint32_t revision) {
+    WiFiTrialState current;
+    WiFiConfig store;
+    const bool replaced = store.GetTrialState(current) &&
+                          (!current.active || current.revision != revision);
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (trial_revision_ != revision) return;
+    if (replaced) {
+        ClearTrialStateLocked();
+    } else {
+        trial_due_us_ = esp_timer_get_time() + kRecoveryStopPollUs;
+    }
+}
+
+void ESP32WiFiAdapter::HandleTrialTick(uint32_t generation) {
+    std::unique_lock<std::mutex> api_lock(api_mutex_);
+    WiFiTrialDecision decision;
+    uint32_t revision = 0;
+    std::string target;
+    bool needs_disconnect = false;
+    bool record_attempt = false;
+    {
+        std::unique_lock<std::mutex> lock(state_mutex_);
+        if (!initialized_ || disconnect_pending_ || generation != connection_generation_) return;
+        if (rollback_pending_) {
+            if (esp_timer_get_time() < rollback_due_us_) return;
+            lock.unlock();
+            api_lock.unlock();
+            TryCompletePendingRollback(generation, true);
+            return;
+        }
+        if (trial_revision_ == 0) return;
+        if (trial_decision_ == WiFiTrialDecision::kNone) {
+            WiFiTrialEvaluationInput input;
+            input.trial_active = true;
+            input.has_backup = true;
+            input.requires_cloud_confirmation = trial_requires_cloud_;
+            input.has_ip = status_ == WiFiStatus::kConnected;
+            input.cloud_confirmed = cloud_reachable_;
+            input.failed_attempts = trial_prior_attempts_;
+            input.elapsed_ms = (esp_timer_get_time() - trial_started_us_) / 1000;
+            trial_decision_ = EvaluateWiFiTrial(input);
+        }
+        decision = trial_decision_;
+        revision = trial_revision_;
+        record_attempt = trial_attempt_pending_;
+        target = target_ssid_;
+        needs_disconnect = status_ == WiFiStatus::kConnecting || status_ == WiFiStatus::kConnected;
+    }
+
+    WiFiConfig store;
+    if (decision == WiFiTrialDecision::kNone) {
+        if (!record_attempt) return;
+        int32_t attempts = 0;
+        if (!store.RecordTrialAttempt(attempts, revision)) {
+            RetryTrialWrite(revision);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        trial_attempt_pending_ = false;
+        trial_due_us_ = trial_started_us_ + static_cast<int64_t>(kWiFiTrialTimeoutMs) * 1000;
+        return;
+    }
+    if (decision == WiFiTrialDecision::kPromote) {
+        if (!store.ConfirmTrial(target, revision)) {
+            RetryTrialWrite(revision);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        ClearTrialStateLocked();
+        return;
+    }
+
+    std::string ssid;
+    std::string password;
+    if (!store.RollbackTrial(ssid, password, target, revision)) {
+        RetryTrialWrite(revision);
+        return;
+    }
+
+    uint32_t rollback_gen;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        rollback_gen = NextConnectionGenerationLocked();
+        rollback_pending_ = true;
+        retry_count_ = 0;
+        rollback_generation_ = rollback_gen;
+        rollback_due_us_ = esp_timer_get_time() + kRecoveryStopPollUs;
+        rollback_failed_ssid_ = target;
+        rollback_ssid_ = std::move(ssid);
+        rollback_password_ = std::move(password);
+        sta_connected_generation_ = 0;
+        connect_command_pending_ = false;
+        connect_callback_notified_ = false;
+        connect_callback_ = nullptr;
+        target_ssid_ = rollback_ssid_;
+        connected_ssid_.clear();
+        ip_address_.clear();
+        status_ = WiFiStatus::kConnecting;
+    }
+    WipePassword(password);
+
+    if (needs_disconnect && !IsExplicitlyDisconnected(esp_wifi_disconnect())) return;
+
+    std::string failed;
+    std::string restored;
+    std::function<void(const std::string&, const std::string&)> callback;
+    const bool completed = CompleteRollbackConnectWithApiLock(rollback_gen, failed, restored, callback);
+    api_lock.unlock();
+    if (completed && callback) callback(failed, restored);
+}
+
+bool ESP32WiFiAdapter::CompleteRollbackConnectWithApiLock(
+    uint32_t expected_generation,
+    std::string& out_failed_ssid,
+    std::string& out_restored_ssid,
+    std::function<void(const std::string&, const std::string&)>& out_callback) {
+    wifi_config_t config = {};
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!initialized_ || disconnect_pending_ || !rollback_pending_ ||
+            rollback_generation_ != expected_generation) return false;
+        if (rollback_ssid_.empty() || rollback_ssid_.size() > sizeof(config.sta.ssid) ||
+            rollback_password_.size() >= sizeof(config.sta.password)) {
+            WipeRollbackSecretsLocked();
+            target_ssid_.clear();
+            status_ = WiFiStatus::kFailed;
+            return false;
+        }
+        std::memcpy(config.sta.ssid, rollback_ssid_.data(), rollback_ssid_.size());
+        std::memcpy(config.sta.password, rollback_password_.data(), rollback_password_.size());
+    }
+
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &config);
+    WipeWifiConfigPassword(config);
+    if (err == ESP_OK) err = esp_wifi_connect();
+
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to start restored WiFi: %s", esp_err_to_name(err));
+            if (retry_count_ < kMaxRetries) {
+                rollback_due_us_ = esp_timer_get_time() +
+                    static_cast<int64_t>(WiFiRecoveryBackoffMs(retry_count_++)) * 1000;
+            } else {
+                WipeRollbackSecretsLocked();
+                target_ssid_.clear();
+                status_ = WiFiStatus::kFailed;
+            }
+            return false;
+        }
+        out_failed_ssid = std::move(rollback_failed_ssid_);
+        out_restored_ssid = std::move(rollback_ssid_);
+        out_callback = trial_rollback_callback_;
+        NextConnectionGenerationLocked();
+        // The original callback may save the failed credentials (Settings/serial).
+        connect_callback_ = [on_ip = rollback_ip_callback_](WiFiStatus status) {
+            if (status == WiFiStatus::kConnected && on_ip) on_ip();
+        };
+        retry_count_ = 0;
+    }
+    ESP_LOGW(TAG, "WiFi trial rolled back from '%s' to '%s'",
+             out_failed_ssid.c_str(), out_restored_ssid.c_str());
+    return true;
+}
+
+void ESP32WiFiAdapter::TryCompletePendingRollback(uint32_t expected_generation,
+                                                  bool issue_disconnect_if_unclear) {
+    bool completed = false;
+    std::string cb_failed_ssid;
+    std::string cb_restored_ssid;
+    std::function<void(const std::string&, const std::string&)> rollback_cb;
+    {
+        std::lock_guard<std::mutex> api_lock(api_mutex_);
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (!initialized_ || disconnect_pending_ || !rollback_pending_ ||
+                rollback_generation_ != expected_generation) {
+                return;
+            }
+        }
+        wifi_ap_record_t current_ap = {};
+        const esp_err_t ap_err = esp_wifi_sta_get_ap_info(&current_ap);
+        bool driver_disconnected = IsExplicitlyDisconnected(ap_err);
+        if (!driver_disconnected && (ap_err == ESP_OK || issue_disconnect_if_unclear)) {
+            const esp_err_t disc_err = esp_wifi_disconnect();
+            driver_disconnected = IsExplicitlyDisconnected(disc_err);
+        }
+        if (driver_disconnected) {
+            completed = CompleteRollbackConnectWithApiLock(
+                expected_generation, cb_failed_ssid, cb_restored_ssid, rollback_cb);
+        } else {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (initialized_ && !disconnect_pending_ && rollback_pending_ &&
+                rollback_generation_ == expected_generation) {
+                rollback_due_us_ = esp_timer_get_time() + kRecoveryStopPollUs;
+            }
+        }
+    }
+
+    if (completed && rollback_cb) {
+        rollback_cb(cb_failed_ssid, cb_restored_ssid);
+    }
 }
 
 void ESP32WiFiAdapter::HandleRecoveryTick(uint32_t generation) {
@@ -331,6 +642,9 @@ bool ESP32WiFiAdapter::IsEventTaskContext() const {
 }
 
 bool ESP32WiFiAdapter::HasActiveAttemptLocked() const {
+    if (rollback_pending_) {
+        return true;
+    }
     // A failed attempt was already torn down by the disconnect event that failed it.
     if (status_ == WiFiStatus::kFailed && target_ssid_.empty() && connected_ssid_.empty() &&
         !connect_command_pending_ && sta_connected_generation_ == 0 && !connect_callback_) {
@@ -345,6 +659,9 @@ bool ESP32WiFiAdapter::HasActiveAttemptLocked() const {
 }
 
 void ESP32WiFiAdapter::CompleteDisconnectLocked() {
+    ClearTrialStateLocked();
+    WipeRollbackSecretsLocked();
+    cloud_reachable_ = false;
     disconnect_pending_ = false;
     disconnect_command_pending_ = false;
     disconnect_event_seen_ = false;
@@ -505,6 +822,9 @@ bool ESP32WiFiAdapter::Init() {
         recovery_event_instance_ = recovery_instance;
         recovery_timer_ = recovery_timer;
         CancelRecoveryLocked();
+        ClearTrialStateLocked();
+        WipeRollbackSecretsLocked();
+        cloud_reachable_ = false;
         wifi_driver_initialized_ = true;
         wifi_driver_started_ = true;
         initialized_ = true;
@@ -722,7 +1042,8 @@ bool ESP32WiFiAdapter::StartScan(
                 ESP_LOGW(TAG, "WiFi scan already in progress");
                 return false;
             }
-            if (disconnect_pending_ || status_ == WiFiStatus::kConnecting ||
+            if (disconnect_pending_ || rollback_pending_ ||
+                status_ == WiFiStatus::kConnecting ||
                 connect_command_pending_) {
                 ESP_LOGW(TAG, "Cannot scan while WiFi operation is in progress");
                 return false;
@@ -771,18 +1092,19 @@ bool ESP32WiFiAdapter::Connect(const std::string& ssid,
                                const std::string& password,
                                std::function<void(WiFiStatus)> callback) {
     wifi_config_t wifi_config = {};
-    if (ssid.empty() || ssid.size() > sizeof(wifi_config.sta.ssid) ||
-        password.size() >= sizeof(wifi_config.sta.password)) {
-        ESP_LOGE(TAG, "WiFi credentials exceed ESP-IDF limits");
+    if (ssid.empty() || ssid.size() > sizeof(wifi_config.sta.ssid)) {
+        ESP_LOGE(TAG, "WiFi SSID exceeds ESP-IDF limits");
         return false;
     }
 
-    // Preserve all 32 SSID octets.  STA events carry an explicit length, so
-    // truncating to 31 bytes would reject a legal full-length network.
-    memcpy(wifi_config.sta.ssid, ssid.data(), ssid.size());
-    if (!password.empty()) {
-        memcpy(wifi_config.sta.password, password.data(), password.size());
-    }
+    // A previous firmware may have saved a 64-character QR PSK. A malformed
+    // trial must remain recoverable even though it cannot be sent to this driver.
+    const bool valid_password = password.size() < sizeof(wifi_config.sta.password);
+    WiFiConfig store;
+    WiFiTrialState trial;
+    if (!store.GetTrialState(trial, &password)) return false;
+    const bool matches_trial = trial.active && trial.active_ssid == ssid;
+    if (!valid_password && !matches_trial) return false;
 
     std::unique_lock<std::mutex> operation_lock(operation_mutex_);
     {
@@ -801,18 +1123,35 @@ bool ESP32WiFiAdapter::Connect(const std::string& ssid,
     // A prior attempt (including a timed-out barrier) must settle before IDF
     // accepts a new station configuration.
     if (!DisconnectAndWaitWithOperation(kConnectDisconnectTimeoutMs)) {
+        WipeWifiConfigPassword(wifi_config);
         ESP_LOGW(TAG, "Cannot start WiFi connection before prior disconnect settles");
         return false;
     }
     CancelPendingScan();
 
+    const bool skip_attempt = matches_trial &&
+        (!valid_password || trial.failed_attempts >= kWiFiTrialMaxAttempts);
+    bool requires_cloud = false;
+    bool recorded = false;
+    if (matches_trial && !skip_attempt) {
+        int32_t attempts = 0;
+        recorded = store.RecordTrialAttempt(attempts, trial.revision);
+        std::function<bool()> probe;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            probe = trial_requires_cloud_probe_;
+        }
+        requires_cloud = probe && probe();
+    }
+
     uint32_t generation = 0;
     esp_err_t err = ESP_OK;
     {
-        std::lock_guard<std::mutex> api_lock(api_mutex_);
+        std::unique_lock<std::mutex> api_lock(api_mutex_);
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             if (!initialized_ || disconnect_pending_) {
+                WipeWifiConfigPassword(wifi_config);
                 return false;
             }
             generation = NextConnectionGenerationLocked();
@@ -826,8 +1165,30 @@ bool ESP32WiFiAdapter::Connect(const std::string& ssid,
             connect_callback_ = std::move(callback);
             retry_count_ = 0;
             status_ = WiFiStatus::kConnecting;
+            if (matches_trial) {
+                ArmTrialLocked(trial, requires_cloud);
+                trial_attempt_pending_ = !recorded;
+                if (skip_attempt) {
+                    status_ = WiFiStatus::kFailed;
+                    trial_decision_ = WiFiTrialDecision::kRollback;
+                    connect_command_pending_ = false;
+                } else if (!recorded) {
+                    trial_due_us_ = esp_timer_get_time() + kRecoveryStopPollUs;
+                }
+            }
         }
+        if (skip_attempt) {
+            api_lock.unlock();
+            operation_lock.unlock();
+            HandleTrialTick(generation);
+            return true;
+        }
+
+        // ESP-IDF accepts 32 SSID octets without a trailing NUL.
+        std::memcpy(wifi_config.sta.ssid, ssid.data(), ssid.size());
+        std::memcpy(wifi_config.sta.password, password.data(), password.size());
         err = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+        WipeWifiConfigPassword(wifi_config);
         if (err == ESP_OK) {
             err = esp_wifi_connect();
         }
@@ -837,8 +1198,12 @@ bool ESP32WiFiAdapter::Connect(const std::string& ssid,
             if (connection_generation_ == generation) {
                 connect_command_pending_ = false;
                 if (err != ESP_OK) {
+                    if (trial_revision_ != 0) {
+                        trial_decision_ = WiFiTrialDecision::kRollback;
+                        trial_due_us_ = esp_timer_get_time() + kRecoveryStopPollUs;
+                    }
                     status_ = WiFiStatus::kFailed;
-                    connect_callback_ = nullptr;
+                    callback = std::move(connect_callback_);
                 }
             }
         }
@@ -846,7 +1211,12 @@ bool ESP32WiFiAdapter::Connect(const std::string& ssid,
 
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Failed to start WiFi connection: %s", esp_err_to_name(err));
-        return false;
+        if (!matches_trial) return false;
+        // The timer owns rollback now. Reporting a rejected request would make
+        // serial/QR provisioning immediately disconnect and cancel that rollback.
+        operation_lock.unlock();
+        if (callback) callback(WiFiStatus::kFailed);
+        return true;
     }
     ESP_LOGI(TAG, "Connecting to WiFi: %s", ssid.c_str());
     return true;
@@ -1135,6 +1505,66 @@ std::string ESP32WiFiAdapter::AuthRejectedSSID() const {
     return last_failure_auth_rejected_ ? auth_rejected_ssid_ : std::string();
 }
 
+void ESP32WiFiAdapter::SetTrialRequiresCloudCheck(std::function<bool()> probe) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    trial_requires_cloud_probe_ = std::move(probe);
+}
+
+void ESP32WiFiAdapter::SetTrialRollbackCallback(
+    std::function<void(const std::string&, const std::string&)> callback) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    trial_rollback_callback_ = std::move(callback);
+}
+
+void ESP32WiFiAdapter::SetRollbackIPCallback(std::function<void()> callback) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    rollback_ip_callback_ = std::move(callback);
+}
+
+uint32_t ESP32WiFiAdapter::CloudLinkGeneration() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return initialized_ && !disconnect_pending_ && status_ == WiFiStatus::kConnected
+               ? link_generation_ : 0;
+}
+
+void ESP32WiFiAdapter::NotifyCloudReachable(uint32_t generation) {
+    uint32_t connection;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!initialized_ || disconnect_pending_ || status_ != WiFiStatus::kConnected ||
+            generation == 0 || generation != link_generation_) return;
+        // Settings may still be waiting for its UI callback to save this network.
+        cloud_reachable_ = true;
+        if (trial_revision_ == 0) return;
+        connection = connection_generation_;
+    }
+    HandleTrialTick(connection);
+}
+
+void ESP32WiFiAdapter::SyncTrialFromStorage(const std::string& password) {
+    std::function<bool()> probe;
+    uint32_t generation;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        generation = connection_generation_;
+        probe = trial_requires_cloud_probe_;
+    }
+    const bool requires_cloud = probe && probe();
+    {
+        std::lock_guard<std::mutex> api_lock(api_mutex_);
+        WiFiConfig store;
+        WiFiTrialState trial;
+        if (!store.GetTrialState(trial, &password) || !trial.active) return;
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!initialized_ || disconnect_pending_ || rollback_pending_ ||
+            generation != connection_generation_ || target_ssid_ != trial.active_ssid) return;
+        if (trial_revision_ != trial.revision) {
+            ArmTrialLocked(trial, requires_cloud);
+        }
+    }
+    HandleTrialTick(generation);
+}
+
 void ESP32WiFiAdapter::ProcessScanDone(const wifi_event_sta_scan_done_t* event,
                                        uint32_t expected_generation) {
     uint32_t generation = 0;
@@ -1252,7 +1682,14 @@ void ESP32WiFiAdapter::WiFiEventHandler(void* arg, esp_event_base_t event_base,
 void ESP32WiFiAdapter::HandleWiFiEvent(esp_event_base_t event_base,
                                        int32_t event_id, void* event_data) {
     if (event_base == RODAK_WIFI_RECOVERY_EVENT) {
-        if (event_data != nullptr) HandleRecoveryTick(*static_cast<uint32_t*>(event_data));
+        if (event_data != nullptr) {
+            const uint32_t generation = *static_cast<uint32_t*>(event_data);
+            if (event_id == kRecoveryEventTick) {
+                HandleRecoveryTick(generation);
+            } else if (event_id == kTrialEventTick) {
+                HandleTrialTick(generation);
+            }
+        }
     } else if (event_base == WIFI_EVENT) {
         switch (event_id) {
             case WIFI_EVENT_STA_START:
@@ -1277,7 +1714,7 @@ void ESP32WiFiAdapter::HandleWiFiEvent(esp_event_base_t event_base,
                 std::string connected_ssid;
                 {
                     std::lock_guard<std::mutex> lock(state_mutex_);
-                    if (initialized_ && !disconnect_pending_ &&
+                    if (initialized_ && !disconnect_pending_ && !rollback_pending_ &&
                         !connect_command_pending_ && status_ == WiFiStatus::kConnecting &&
                         recovery_phase_ != RecoveryPhase::kBackoff &&
                         recovery_phase_ != RecoveryPhase::kStopping &&
@@ -1305,6 +1742,10 @@ void ESP32WiFiAdapter::HandleWiFiEvent(esp_event_base_t event_base,
                 bool verify_disconnect = false;
                 uint32_t verify_generation = 0;
                 uint32_t verify_serial = 0;
+                bool complete_rollback = false;
+                uint32_t pending_rollback_generation = 0;
+                bool trigger_trial_rollback = false;
+                uint32_t rollback_source_generation = 0;
                 bool retry = false;
                 int retry_count = 0;
                 uint32_t retry_generation = 0;
@@ -1334,6 +1775,15 @@ void ESP32WiFiAdapter::HandleWiFiEvent(esp_event_base_t event_base,
                             verify_generation = connection_generation_;
                             verify_serial = disconnect_event_serial_;
                         }
+                    } else if (rollback_pending_) {
+                        const bool matches =
+                            rollback_failed_ssid_.empty() ||
+                            EventSSIDMatchesOrUnknown(
+                                rollback_failed_ssid_, event->ssid, event->ssid_len);
+                        if (matches) {
+                            complete_rollback = true;
+                            pending_rollback_generation = rollback_generation_;
+                        }
                     } else {
                         if (connect_command_pending_ ||
                             !EventSSIDMatchesOrUnknown(
@@ -1361,23 +1811,48 @@ void ESP32WiFiAdapter::HandleWiFiEvent(esp_event_base_t event_base,
                             connect_command_pending_ = true;
                             connect_callback_notified_ = false;
                         } else {
-                            status_ = WiFiStatus::kFailed;
                             last_failure_auth_rejected_ = auth_rejected;
                             auth_rejected_ssid_ = auth_rejected ? target_ssid_ : std::string();
-                            callback = std::move(connect_callback_);
+                            callback = !connect_callback_notified_
+                                           ? std::move(connect_callback_)
+                                           : std::function<void(WiFiStatus)>{};
+                            connect_callback_ = nullptr;
                             connect_callback_notified_ = false;
-                            // This disconnect event ends the attempt: the station is no longer
-                            // associated and the driver posts no further event. Clearing the
-                            // target lets the next Connect or scan start at once, instead of
-                            // waiting 2 s on a disconnect barrier that can never complete.
-                            target_ssid_.clear();
-                            connect_command_pending_ = false;
+
+                            if (trial_revision_ != 0) {
+                                status_ = WiFiStatus::kFailed;
+                                trigger_trial_rollback = true;
+                                rollback_source_generation = connection_generation_;
+                                if (trial_decision_ == WiFiTrialDecision::kNone) {
+                                    trial_decision_ = WiFiTrialDecision::kRollback;
+                                }
+                                connect_command_pending_ = false;
+                            } else {
+                                status_ = WiFiStatus::kFailed;
+                                // This disconnect event ends the attempt: the station is no longer
+                                // associated and the driver posts no further event. Clearing the
+                                // target lets the next Connect or scan start at once, instead of
+                                // waiting 2 s on a disconnect barrier that can never complete.
+                                target_ssid_.clear();
+                                connect_command_pending_ = false;
+                            }
                         }
                     }
                 }
 
                 if (verify_disconnect) {
                     VerifyDisconnect(verify_generation, verify_serial);
+                    break;
+                }
+                if (complete_rollback) {
+                    TryCompletePendingRollback(pending_rollback_generation, false);
+                    break;
+                }
+                if (trigger_trial_rollback) {
+                    HandleTrialTick(rollback_source_generation);
+                    if (callback) {
+                        callback(WiFiStatus::kFailed);
+                    }
                     break;
                 }
                 if (retry) {
@@ -1404,6 +1879,10 @@ void ESP32WiFiAdapter::HandleWiFiEvent(esp_event_base_t event_base,
                             connect_command_pending_) {
                             connect_command_pending_ = false;
                             if (connect_error != ESP_OK) {
+                                if (trial_revision_ != 0) {
+                                    trial_decision_ = WiFiTrialDecision::kRollback;
+                                    trial_due_us_ = esp_timer_get_time() + kRecoveryStopPollUs;
+                                }
                                 status_ = WiFiStatus::kFailed;
                                 callback = std::move(connect_callback_);
                             }
@@ -1438,11 +1917,13 @@ void ESP32WiFiAdapter::HandleWiFiEvent(esp_event_base_t event_base,
         char ip_str[16] = {};
         snprintf(ip_str, sizeof(ip_str), IPSTR, IP2STR(&event->ip_info.ip));
         std::function<void(WiFiStatus)> callback;
+        uint32_t trial_generation = 0;
         {
             std::lock_guard<std::mutex> api_lock(api_mutex_);
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
-                if (!initialized_ || disconnect_pending_ || event->esp_netif != sta_netif_) return;
+                if (!initialized_ || disconnect_pending_ || rollback_pending_ ||
+                    event->esp_netif != sta_netif_) return;
             }
             wifi_ap_record_t current_ap = {};
             esp_netif_ip_info_t current_ip = {};
@@ -1453,7 +1934,7 @@ void ESP32WiFiAdapter::HandleWiFiEvent(esp_event_base_t event_base,
             std::lock_guard<std::mutex> lock(state_mutex_);
             const bool active_status = status_ == WiFiStatus::kConnecting ||
                                        status_ == WiFiStatus::kConnected;
-            if (!initialized_ || disconnect_pending_ || !active_status ||
+            if (!initialized_ || disconnect_pending_ || rollback_pending_ || !active_status ||
                 recovery_phase_ == RecoveryPhase::kBackoff ||
                 recovery_phase_ == RecoveryPhase::kStopping ||
                 (event->esp_netif != nullptr && event->esp_netif != sta_netif_) ||
@@ -1463,6 +1944,10 @@ void ESP32WiFiAdapter::HandleWiFiEvent(esp_event_base_t event_base,
                     connection_generation_, sta_connected_generation_, true)) {
                 return;
             }
+            if (status_ != WiFiStatus::kConnected || ip_address_ != ip_str) {
+                if (++link_generation_ == 0) ++link_generation_;
+                cloud_reachable_ = false;
+            }
             ip_address_ = ip_str;
             status_ = WiFiStatus::kConnected;
             retry_count_ = 0;
@@ -1470,10 +1955,18 @@ void ESP32WiFiAdapter::HandleWiFiEvent(esp_event_base_t event_base,
             recovery_phase_ = RecoveryPhase::kIdle;
             recovery_retry_count_ = 0;
             recovery_due_us_ = 0;
+            if (trial_revision_ != 0) trial_generation = connection_generation_;
             if (connect_callback_ != nullptr && !connect_callback_notified_) {
                 connect_callback_notified_ = true;
                 callback = connect_callback_;
             }
+        }
+
+        if (trial_generation != 0) {
+            HandleTrialTick(trial_generation);
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (connection_generation_ != trial_generation || status_ != WiFiStatus::kConnected ||
+                trial_decision_ == WiFiTrialDecision::kRollback) return;
         }
 
         ESP_LOGI(TAG, "Got IP address: %s", ip_str);

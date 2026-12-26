@@ -113,13 +113,6 @@ bool TokenizeFields(std::string_view body, Fields& fields) {
     }
 }
 
-bool IsHexString(std::string_view value) {
-    for (const unsigned char character : value) {
-        if (!std::isxdigit(character)) return false;
-    }
-    return true;
-}
-
 // Public DNS name only: certificate validation against the public CA bundle needs a name, so
 // IP literals, single-label names and mDNS `.local` names are rejected.
 bool IsPublicDomainName(std::string_view host) {
@@ -225,10 +218,8 @@ SetupQrError ParseFields(std::string_view text, SetupQrPayload& payload) {
     if (HasControl(password)) return SetupQrError::kPasswordInvalid;
     if (open_network) {
         if (!password.empty()) return SetupQrError::kPasswordInvalid;
-    } else {
-        const bool passphrase = password.size() >= 8 && password.size() <= 63;
-        const bool raw_psk = password.size() == 64 && IsHexString(password);
-        if (!passphrase && !raw_psk) return SetupQrError::kPasswordInvalid;
+    } else if (password.size() < 8 || password.size() > 63) {
+        return SetupQrError::kPasswordInvalid;
     }
 
     if (rodak) {

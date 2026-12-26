@@ -11,6 +11,7 @@
 #include "phone_os/internal_work_slot.h"
 #include "phone_os/lan_onboarding_service.h"
 #include "phone_os/setup_qr_scan_service.h"
+#include "rodakos_adapters/wifi_adapter.h"
 #include "task_retirement_host.h"
 
 #include <atomic>
@@ -223,17 +224,54 @@ void LanBound() {
     retirement_host::JoinTasks();
 }
 
+class QrWiFiAdapter final : public WiFiAdapter {
+public:
+    bool DisconnectAndWait(uint32_t timeout_ms) override {
+        Check(!esp_ptr_internal(esp_cpu_get_sp()) && timeout_ms > 0,
+              "QR disconnect wait stays on the worker");
+        ++waits;
+        return true;
+    }
+    bool Connect(const std::string& ssid, const std::string& password,
+                 std::function<void(WiFiStatus)>) override {
+        work_host::RecordCall("Connect");
+        Check(ssid == "HomeNet" && password == "s3cret-pass", "QR reconnect uses saved credentials");
+        Check(waits == connects + 1, "each QR reconnect waits for the previous attempt");
+        return ++connects == 2;
+    }
+    int waits = 0;
+    int connects = 0;
+
+    bool Init() override { return true; }
+    void Deinit() override {}
+    bool StartScan(std::function<void(const std::vector<WiFiScanResult>&)>) override { return false; }
+    void Disconnect() override {}
+    WiFiStatus GetStatus() const override { return WiFiStatus::kDisconnected; }
+    std::string GetConnectedSSID() const override { return {}; }
+    std::string GetIPAddress() const override { return {}; }
+    WiFiLinkInfo GetLinkInfo() const override { return {}; }
+    bool LastFailureWasAuthRejected() const override { return false; }
+    std::string AuthRejectedSSID() const override { return {}; }
+};
+
 void QrBound() {
     DeviceCloudConfigService cloud;
     LanOnboardingService lan(cloud);
     rodakos::CameraService camera(nullptr);
-    SetupQrScanService qr(&camera, nullptr, nullptr, cloud);
+    QrWiFiAdapter wifi;
+    SetupQrScanService qr(&camera, nullptr, &wifi, cloud);
     InternalWorkSlot ota;
     {
         AppMain app(ota, lan, qr, true);
+        work_host::SetQrText("WIFI:T:WPA;S:HomeNet;P:" + std::string(64, 'a') + ";;");
+        Check(qr.StartScan(), "raw PSK scan admitted");
+        Await([&] { return qr.Snapshot().phase == SetupQrScanPhase::kFailed; },
+              "raw PSK rejected before confirmation");
+        Check(qr.Snapshot().code == "qr_password_invalid" && work_host::StorageCalls().empty() &&
+                  wifi.waits == 0, "unsupported PSK leaves storage and WiFi unchanged");
         work_host::SetCurrentProvisioningUrl(kRodakBootstrap);
         work_host::SetQrText(kRodakQr);
-        Check(qr.StartScan(), "bound QR scan admitted");
+        AwaitAdmitted([&] { return qr.StartScan(); }, "bound QR scan admitted");
         Await([&] { return qr.Snapshot().phase == SetupQrScanPhase::kConfirm; },
               "bound RODAK scan reaches confirm");
         Check(!qr.Snapshot().will_restart, "unchanged bootstrap URL keeps the binding");
@@ -243,7 +281,9 @@ void QrBound() {
         Await([&] { return qr.Snapshot().phase == SetupQrScanPhase::kCompleted; },
               "bound save completes");
         Check(qr.Snapshot().code == "qr_server_unchanged", "bound save keeps the server");
-        Check(AllInternalOn(app.task()), "every QR store call runs on app_main");
+        Check(qr.Snapshot().wifi_connect_started && wifi.connects == 2,
+              "QR retries a failed connection start");
+        Check(AllInternalOn(app.task()), "QR store and trial connection calls run on app_main");
 
         work_host::SetStoreSaveWifiFails(true);
         work_host::SetQrText(kWifiQr);
@@ -264,6 +304,7 @@ void QrBound() {
         retirement_host::JoinTasks();
         Check(qr.Snapshot().code == "qr_storage_failed",
               "store failure rolls back and a refused scan during a live save publishes nothing");
+        Check(wifi.waits == 2 && wifi.connects == 2, "failed save does not reconnect");
     }
     retirement_host::JoinTasks();
 }

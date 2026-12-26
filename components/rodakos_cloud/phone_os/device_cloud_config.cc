@@ -995,6 +995,17 @@ uint32_t DeviceCloudConfigService::BindingEpoch() const {
     return binding_transition_ || binding_rejected_ ? 0 : binding_epoch_;
 }
 
+bool DeviceCloudConfigService::WiFiTrialRequiresCloudConfirmation() const {
+    std::lock_guard<std::recursive_mutex> lock(config_mutex_);
+    if (binding_transition_) return true;
+    bool registered = false;
+    bool activated = false;
+    // An unreadable or partial identity must retain the fallback. The durable markers
+    // suffice here, even if the secret cannot be read or the last refresh was rejected.
+    if (!ReadCloudIdentityMarkers(registered, activated)) return true;
+    return (registered || activated) && !ReadCloudUnbindPending();
+}
+
 bool DeviceCloudConfigService::RunIfBindingCurrent(uint32_t binding_epoch, void (*commit)(void*),
                                                    void* context) const {
     std::lock_guard<std::recursive_mutex> lock(config_mutex_);

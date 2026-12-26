@@ -211,6 +211,11 @@ BootOutcome Run(const ProductHooks& hooks, const ProductSystemOps* custom_ops) {
 
     // 11. [System] Wi-Fi auto-connect
     EnterStage(ops, BootStage::kWifiAutoConnect);
+#if defined(ESP_PLATFORM) && defined(IDF_VER)
+    if (auto* wifi = static_cast<WiFiAdapter*>(ctx.wifi_adapter)) {
+        wifi->SetRollbackIPCallback([]() { ::TimeServiceStartSavedSync(); });
+    }
+#endif
     if (ctx.auto_connect_wifi != nullptr) {
         ctx.auto_connect_wifi(ctx.wifi_connect_ctx);
     } else if (ops.default_auto_connect_wifi != nullptr) {

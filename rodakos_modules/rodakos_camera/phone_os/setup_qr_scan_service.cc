@@ -357,11 +357,14 @@ void SetupQrScanService::RunSave() {
 
     bool connect_started = false;
     if (IsSetupQrApplySuccess(status) && wifi_ != nullptr) {
-        // Same as USB provisioning: a fresh association also starts the cloud client on IP.
-        if (wifi_->DisconnectAndWait(2000)) {
-            for (int attempt = 0; attempt < 3 && !connect_started; ++attempt) {
+        // Keep the disconnect wait off app_main. Connect reads and updates the trial in NVS,
+        // which must never run on the scan worker's PSRAM stack.
+        for (int attempt = 0; attempt < 3 && !connect_started; ++attempt) {
+            if (!wifi_->DisconnectAndWait(2000)) break;
+            const bool handed_over = internal_work_.RunWithInternalStack([&]() {
                 connect_started = wifi_->Connect(payload.ssid, payload.password, [](WiFiStatus) {});
-            }
+            });
+            if (!handed_over) break;
         }
         if (!connect_started) ESP_LOGW(TAG, "WiFi reconnect did not start; credentials remain saved");
     }

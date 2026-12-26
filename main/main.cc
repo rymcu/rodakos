@@ -811,6 +811,13 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
         ESP_LOGE(TAG, "Inbox MQTT connect hook was not registered");
     }
 #endif
+    wifi->SetTrialRequiresCloudCheck([&device_cloud_config_service]() {
+        return device_cloud_config_service.WiFiTrialRequiresCloudConfirmation();
+    });
+    if (!unified_mqtt_service.SetWiFiTrialObserver(wifi)) {
+        ESP_LOGE(TAG, "WiFi trial MQTT observer was not registered");
+        return false;
+    }
     ESP_LOGI(TAG, "WebRTC display service ready - starts on MQTT display.stream.start");
 
 #ifdef RODAKOS_RELEASE_TESTS

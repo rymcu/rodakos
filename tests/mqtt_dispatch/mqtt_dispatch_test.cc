@@ -2,6 +2,7 @@
 #include "phone_os/appearance_service.h"
 #include "phone_os/mqtt_dispatch_handler.h"
 #include "phone_os/mqtt_ota_appearance_handler.h"
+#include "rodakos_adapters/wifi_adapter.h"
 
 #include <atomic>
 #include <chrono>
@@ -14,6 +15,32 @@ using namespace mqtt_host;
 
 namespace {
 const std::string kInboxTopic = "devices/test-device/inbox/changed";
+
+struct WiFiTrialProbe final : WiFiAdapter {
+    std::atomic<uint32_t> generation{1};
+    std::atomic<uint32_t> reported{0};
+    std::atomic<unsigned> calls{0};
+
+    uint32_t CloudLinkGeneration() const override { return generation.load(); }
+    void NotifyCloudReachable(uint32_t link) override {
+        reported = link;
+        ++calls;
+    }
+    bool Init() override { return true; }
+    void Deinit() override {}
+    bool StartScan(std::function<void(const std::vector<WiFiScanResult>&)>) override { return false; }
+    bool Connect(const std::string&, const std::string&, std::function<void(WiFiStatus)>) override {
+        return false;
+    }
+    void Disconnect() override {}
+    bool DisconnectAndWait(uint32_t) override { return false; }
+    WiFiStatus GetStatus() const override { return WiFiStatus::kConnected; }
+    std::string GetConnectedSSID() const override { return {}; }
+    std::string GetIPAddress() const override { return {}; }
+    WiFiLinkInfo GetLinkInfo() const override { return {}; }
+    bool LastFailureWasAuthRejected() const override { return false; }
+    std::string AuthRejectedSSID() const override { return {}; }
+};
 
 struct Probe {
     std::mutex mutex;
@@ -256,6 +283,48 @@ RODAK_TEST("connected hooks run in registration order after every successful con
     RODAK_CHECK_EQ(first.connected.load(), 1u);
     Connect();
     RODAK_CHECK(WaitUntil([&]() { return first.connected.load() == 2 && second.connected.load() == 2; }));
+}
+
+RODAK_TEST("WiFi trial receives the link at MQTT connect even when worker delivery is delayed") {
+    WiFiTrialProbe wifi;
+    Fixture fixture;
+    RODAK_CHECK(fixture.service.SetWiFiTrialObserver(&wifi));
+    fixture.Start();
+    RODAK_CHECK_FALSE(fixture.service.SetWiFiTrialObserver(nullptr));
+    RODAK_CHECK_EQ(wifi.reported.load(), 1u);
+    PauseDequeue(true);
+    Message("unused", "{}");
+    RODAK_CHECK(WaitDequeued());
+    Disconnect();
+    wifi.generation = 2;
+    Connect();
+    wifi.generation = 3;
+    PauseDequeue(false);
+    RODAK_CHECK(WaitUntil([&]() { return wifi.calls.load() == 2; }));
+    RODAK_CHECK_EQ(wifi.reported.load(), 2u);
+    Disconnect();
+    Connect();
+    RODAK_CHECK(WaitUntil([&]() { return wifi.reported.load() == 3; }));
+}
+
+RODAK_TEST("WiFi trial ignores an MQTT epoch superseded during connected hooks") {
+    WiFiTrialProbe wifi;
+    Fixture fixture;
+    RODAK_CHECK(fixture.service.SetWiFiTrialObserver(&wifi));
+    RODAK_CHECK(fixture.service.RegisterConnectedHook({
+        .handle = [](void* context) {
+            auto& probe = *static_cast<WiFiTrialProbe*>(context);
+            if (probe.generation.load() == 1) {
+                Disconnect();
+                probe.generation = 2;
+                Connect();
+            }
+        },
+        .context = &wifi,
+    }));
+    fixture.Start();
+    RODAK_CHECK(WaitUntil([&]() { return wifi.reported.load() == 2; }));
+    RODAK_CHECK_EQ(wifi.calls.load(), 1u);
 }
 
 RODAK_TEST("command route runs once per ledger admission and replays raw-byte results") {
