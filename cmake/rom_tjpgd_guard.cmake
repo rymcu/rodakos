@@ -20,6 +20,15 @@ function(rodak_register_rom_tjpgd_guard rodak_root python)
     endif()
 
     set(_tjpgd_scan_args "")
+    idf_build_get_property(_tjpgd_product_dir RODAKOS_PRODUCT_DIR)
+    if(_tjpgd_product_dir)
+        list(APPEND _tjpgd_scan_args --scan-dir "${_tjpgd_product_dir}")
+    endif()
+
+    set(_tjpgd_dep_args "")
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        list(APPEND _tjpgd_dep_args --ninja "${CMAKE_MAKE_PROGRAM}")
+    endif()
     set(_tjpgd_exclude_args "")
     foreach(_rel IN ITEMS
             "components/esp_board_manager"
@@ -74,7 +83,8 @@ function(rodak_register_rom_tjpgd_guard rodak_root python)
         message(FATAL_ERROR "Cannot derive ROM TJpgDec audit tool prefix from CMAKE_OBJDUMP")
     endif()
 
-    set_property(TARGET ${_tjpgd_elf} APPEND PROPERTY LINK_DEPENDS "${_tjpgd_script}")
+    set_property(TARGET ${_tjpgd_elf} APPEND PROPERTY LINK_DEPENDS
+        "${_tjpgd_script}" "${rodak_root}/tools/ld_cref.py")
     add_custom_command(TARGET ${_tjpgd_elf} POST_BUILD
         COMMAND "${python}" "${_tjpgd_script}"
             --mode linked
@@ -82,6 +92,7 @@ function(rodak_register_rom_tjpgd_guard rodak_root python)
             --tool-prefix "${_tjpgd_tool_prefix}"
             --elf "$<TARGET_FILE:${_tjpgd_elf}>"
             --map "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.map"
+            ${_tjpgd_dep_args}
             --compile-commands "${CMAKE_BINARY_DIR}/compile_commands.json"
             ${_tjpgd_scan_args}
             ${_tjpgd_exclude_args}

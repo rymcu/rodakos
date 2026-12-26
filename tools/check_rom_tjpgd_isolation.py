@@ -26,6 +26,8 @@ import re
 import subprocess
 import sys
 
+from ld_cref import parse_cref_table
+
 ROM_TJPGD_TARGETS = frozenset(("esp32", "esp32s3", "esp32c3"))
 TJPGD_SYMBOLS = ("jd_prepare", "jd_decomp")
 ROM_ADDR_RANGES = {
@@ -179,46 +181,36 @@ def scan_compile_commands_for_rom_tjpgd(
     return scanned, violations
 
 
-def parse_cref_table(map_text: str, symbols: tuple[str, ...] = TJPGD_SYMBOLS) -> dict[str, list[str]]:
-    """Parse GNU ld `--cref` Cross Reference Table entries for the named symbols.
+def check_header_dependencies(build_dir: Path, ninja: str | None) -> int:
+    """Check resolved header paths, including indirect and macro includes."""
+    def check_path(path: str, owner: str) -> None:
+        if ("/" + path).replace("\\", "/").endswith("/rom/tjpgd.h"):
+            raise ValueError(f"ROM TJpgDec dependency in {owner}: {path}")
 
-    Returns `{symbol: [defining_file, ref_file_1, ref_file_2, ...]}` for each symbol
-    present in the Cross Reference Table. Raises ValueError if the map file has no
-    Cross Reference Table.
-    """
-    lines = map_text.splitlines()
-    table_start = -1
-    for idx, line in enumerate(lines):
-        if line.strip() == "Cross Reference Table":
-            table_start = idx + 1
-            break
-    require(table_start >= 0, "Linker map does not contain a GNU ld 'Cross Reference Table'")
-
-    wanted = set(symbols)
-    entries: dict[str, list[str]] = {}
-    active_symbol: str | None = None
-
-    for line in lines[table_start:]:
-        if not line.strip():
-            continue
-        if line.startswith("Symbol") and "File" in line:
-            continue
-        if line[0].isspace():
-            if active_symbol is not None:
-                entries[active_symbol].append(line.strip())
-            continue
-        parts = line.split(None, 1)
-        if len(parts) != 2:
-            active_symbol = None
-            continue
-        sym, file_ref = parts[0], parts[1].strip()
-        if sym in wanted:
-            active_symbol = sym
-            entries.setdefault(sym, []).append(file_ref)
-        else:
-            active_symbol = None
-
-    return entries
+    count = 0
+    if ninja:
+        # Ninja consumes GCC's .d files. Only inspect objects in the current graph.
+        with subprocess.Popen(
+            [ninja, "-t", "deps"], cwd=build_dir, stdout=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+        ) as process:
+            assert process.stdout is not None
+            owner = None
+            for line in process.stdout:
+                if ": #deps " in line and not line.startswith(" "):
+                    owner = line.split(": #deps ", 1)[0] if line.rstrip().endswith("(VALID)") else None
+                    if owner:
+                        count += 1
+                elif owner and "tjpgd.h" in line:
+                    check_path(line.strip(), owner)
+            require(process.wait() == 0, "Could not read Ninja header dependencies")
+    else:
+        for dep in build_dir.rglob("*.obj.d"):
+            count += 1
+            for path in dep.read_text(encoding="utf-8", errors="replace").split():
+                check_path(path, str(dep))
+    require(count > 0, f"No compiler dependency records in {build_dir}")
+    return count
 
 
 def query_elf_symbols(
@@ -278,11 +270,11 @@ def audit_linked_tjpgd(
             )
 
         if not files:
-            require(
-                elf_info is None,
-                f"Symbol '{sym}' is present in ELF at 0x{int(elf_info['address']):08x} "
-                "but missing from linker Cross Reference Table",
-            )
+            if elf_info is not None:
+                raise ValueError(
+                    f"Symbol '{sym}' is present in ELF at 0x{int(elf_info['address']):08x} "
+                    "but missing from linker Cross Reference Table"
+                )
             symbol_reports[sym] = {
                 "defined_by": None,
                 "referenced_by": [],
@@ -334,6 +326,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--elf", type=Path)
     parser.add_argument("--map", dest="map_path", type=Path)
     parser.add_argument("--tool-prefix", default="")
+    parser.add_argument("--ninja")
     parser.add_argument("--compile-commands", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
@@ -391,6 +384,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     require(bool(args.tool_prefix), "--tool-prefix is required in linked mode")
 
+    dependency_records = check_header_dependencies(args.elf.parent, args.ninja)
     map_text = args.map_path.read_text(encoding="utf-8", errors="replace")
     elf_symbols = query_elf_symbols(args.tool_prefix, args.elf, TJPGD_SYMBOLS)
     linked_summary = audit_linked_tjpgd(
@@ -402,6 +396,7 @@ def main(argv: list[str] | None = None) -> int:
         "success": True,
         "mode": "linked",
         "target": args.target,
+        "dependency_records": dependency_records,
         "elf_sha256": sha256_file(args.elf),
         "map_sha256": sha256_file(args.map_path),
         "scanned_files": scanned_files,

@@ -467,6 +467,7 @@ function(rodak_load_resolved_sdkconfig path out_names)
     set(_names "")
     foreach(_sdk_sym IN ITEMS
             CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY
+            CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL
             CONFIG_LV_USE_TJPGD)
         set(rodak_sdk_${_sdk_sym} "" PARENT_SCOPE)
     endforeach()
@@ -475,6 +476,7 @@ function(rodak_load_resolved_sdkconfig path out_names)
             list(APPEND _names "${_name}")
             set(rodak_resolved_${_name} "${${_name}}" PARENT_SCOPE)
         elseif(_name STREQUAL "CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY"
+                OR _name STREQUAL "CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL"
                 OR _name STREQUAL "CONFIG_LV_USE_TJPGD")
             set(rodak_sdk_${_name} "${${_name}}" PARENT_SCOPE)
         endif()
@@ -1047,6 +1049,17 @@ if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL 
 endif()
 
 idf_build_get_property(rodak_patch_python PYTHON)
+if(rodak_sdk_CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL GREATER 0)
+    idf_build_get_property(_dma_elf EXECUTABLE)
+    set(_dma_guard "${PROJECT_DIR}/tools/check_dma_reserve.py")
+    set_property(TARGET ${_dma_elf} APPEND PROPERTY LINK_DEPENDS
+        "${_dma_guard}" "${PROJECT_DIR}/tools/ld_cref.py")
+    add_custom_command(TARGET ${_dma_elf} POST_BUILD
+        COMMAND "${rodak_patch_python}" "${_dma_guard}" "${CMAKE_BINARY_DIR}/${PROJECT_NAME}.map"
+        COMMENT "Check for duplicate internal DMA pool reservations"
+        VERBATIM
+    )
+endif()
 if("audio" IN_LIST RODAKOS_FEATURES)
     include(cmake/codec_volume_patch.cmake)
 endif()

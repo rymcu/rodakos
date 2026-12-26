@@ -14,6 +14,22 @@
 - **`DEPENDENCIES_LOCK` 锁隔离**：4 MiB 无屏板型与声明式产品隔离构建传入 `-DRODAKOS_DEPENDENCIES_LOCK=build/<target>/dependencies.lock`。根 `CMakeLists.txt` 将该值映射至 `DEPENDENCIES_LOCK`，并经 `LOCK_FILE` 转发给 `rodak_apply_cjson_patch`，使裁剪构建在各自目录内独立解析依赖，绝不改动受跟踪的根目录 `dependencies.lock`。
 - **受跟踪的 cJSON 副本（`third_party/cjson/`）**：`third_party/cjson/cJSON.c`、`third_party/cjson/cJSON.h` 与 `third_party/cjson/LICENSE` 镜像打补丁后的 `espressif/cjson` `1.7.19~2`，供主机 `app_model` 测试与 `rodakos_modules/rodak_appearance/rodak_appearance_json.c` 直接编译。固件配置阶段与 `tests/cjson_patch` 均传入 `--vendored` 逐字节校验 `third_party/cjson/cJSON.c` 与生成补丁完全一致。
 
+## ESP-IDF 6.0.2 构建门禁与 4 MiB CA 包
+
+三块 4 MiB DevKit 与 `esp32_oled_button_node`、`env_display_node`、`esp32s3_devkitc_psram_node`
+共用 [ConfigureServerTrustHttp](../components/rodakos_cloud/phone_os/server_trust_transport.cc)。
+未设置私有 `server_trust` 且未覆盖连接地址时，公网 HTTPS 使用 `esp_crt_bundle_attach`。
+保留完整 CA 包。ESP-IDF 低于 6.0.3 时，根 CMake 禁止打开交叉签名验证。
+
+`env_display_node` 在 ESP-IDF 6.0.2 下构建得到 1,718,800 字节主镜像，单个 1,900,544 字节槽位剩余
+181,744 字节。链接图中 `_binary_x509_crt_bundle_start` 到 `_binary_x509_crt_bundle_end`
+相差 67,532 字节，与 `build/env_display_node/esp-idf/mbedtls/x509_crt_bundle` 文件大小一致。
+该数字只计证书数据，未测量关闭验证后的镜像差值。其他目标共享验证策略，镜像大小需分别测量。
+
+当 `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL` 大于零时，ESP-IDF 已在 FreeRTOS 启动阶段预留内部
+DMA 池。链接检查会拒绝对 `esp_psram_extram_reserve_dma_pool` 的额外调用方。
+启用 LVGL TJpgDec 时，门禁还会检查产品目录、编译器依赖和链接图，避免间接引用 ROM 头文件。
+
 ## esp_lvgl_port 2.8.0~1 部分 DMA 分配边界
 
 `rodakos_modules/rodakos_ui/idf_component.yml` 将 `espressif/esp_lvgl_port` 锁定在 `2.8.0~1`。在该版本中，若第二块显示 DMA 缓冲区申请失败，第一块已申请缓冲区可能保持未释放，其大小取决于显示配置（例如 `env_display_node` 在 240 x 12 RGB565 双缓冲共 11,520 B 配置下，单块 5,760 B 缓冲区可能驻留）。Architecture V2.1 已如实记录该上游 SDK 边界且不打补丁；实机观测仍保留在[路线图](roadmap.md)待办项中。

@@ -124,6 +124,13 @@ function(target_compile_definitions target)
 endfunction()
 function(target_compile_options)
 endfunction()
+function(set_property)
+endfunction()
+function(add_custom_command)
+    if("POST_BUILD" IN_LIST ARGV AND "${PROJECT_DIR}/tools/check_dma_reserve.py" IN_LIST ARGV)
+        message(STATUS "RODAK_FAKE_DMA_GUARD")
+    endif()
+endfunction()
 '''
 OVERLAY_STUBS = {
     "lodepng_patch.cmake": "function(rodak_apply_lodepng_patch)\nendfunction()\n",
@@ -1596,6 +1603,16 @@ class MutationControls(unittest.TestCase):
             )
             code, output = harness.run(board="rymcu_bigsmart", components=components, config=cross_on)
             self.assertEqual(code, 0, output)
+
+    def test_dma_reserve_guard_requires_a_positive_idf_reservation(self):
+        components = components_for(BIGSMART_FULL)
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-dma-") as work:
+            harness = Harness(Path(work) / "h", ROOT / "CMakeLists.txt")
+            for reserve in ("", "0", "65536"):
+                config = resolved_config(components, adc=True, CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=reserve)
+                code, output = harness.run(board="rymcu_bigsmart", components=components, config=config)
+                self.assertEqual(code, 0, output)
+                self.assertEqual("RODAK_FAKE_DMA_GUARD" in output, reserve == "65536", output)
 
     def test_rom_tjpgd_guard_registers_only_when_ui_and_lv_tjpgd_are_enabled(self):
         components = components_for(BIGSMART_FULL)

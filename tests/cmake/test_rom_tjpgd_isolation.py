@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tools"))
+from check_dma_reserve import check_dma_reserve  # noqa: E402
 import check_rom_tjpgd_isolation as guard  # noqa: E402
 
 CLEAN_MAP = """\
@@ -27,6 +28,20 @@ jd_prepare                                        esp-idf/lvgl__lvgl/liblvgl__lv
                                                   esp-idf/lvgl__lvgl/liblvgl__lvgl.a(lv_tjpgd.c.obj)
 jpeg_calloc                                       managed_components/espressif__esp_new_jpeg/lib/esp32s3/libesp_new_jpeg.a(esp_jpeg_memory.c.obj)
 """
+
+
+class DmaReserveTests(unittest.TestCase):
+    def test_only_idf_startup_may_reserve_the_dma_pool(self):
+        table = (
+            "Cross Reference Table\n"
+            "esp_psram_extram_reserve_dma_pool    esp-idf/esp_psram/libesp_psram.a(esp_psram.c.obj)\n"
+            "                                      esp-idf/freertos/libfreertos.a(app_startup.c.obj)\n"
+        )
+        check_dma_reserve(table)
+        with self.assertRaisesRegex(ValueError, "extra.c.obj"):
+            check_dma_reserve(table + "    esp-idf/main/libmain.a(extra.c.obj)\n")
+        with self.assertRaisesRegex(ValueError, "only caller"):
+            check_dma_reserve(CLEAN_MAP)
 
 
 class RomTjpgdIsolationTests(unittest.TestCase):
@@ -102,6 +117,35 @@ class RomTjpgdIsolationTests(unittest.TestCase):
             self.assertTrue(payload["success"])
             self.assertEqual(payload["scanned_files"], 1)
 
+    def test_pruned_symbol_may_be_absent_from_both_elf_and_cref(self):
+        trimmed = "\n".join(line for line in CLEAN_MAP.splitlines() if "jd_decomp" not in line)
+        elf = {"jd_prepare": {"address": 0x42115764, "type": "T"}}
+        result = guard.audit_linked_tjpgd(target="esp32s3", map_text=trimmed, elf_symbols=elf)
+        self.assertIsNone(result["symbols"]["jd_decomp"]["defined_by"])
+        elf["jd_decomp"] = {"address": 0x42113000, "type": "T"}
+        with self.assertRaisesRegex(ValueError, "jd_decomp.*missing from linker"):
+            guard.audit_linked_tjpgd(target="esp32s3", map_text=trimmed, elf_symbols=elf)
+
+    def test_indirect_product_header_dependency(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "No compiler dependency"):
+                guard.check_header_dependencies(root, None)
+            dep = root / "app.cc.obj.d"
+            dep.write_text("app.cc.obj: app.cc jpeg.h /idf/esp32s3/rom/tjpgd.h\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "ROM TJpgDec dependency"):
+                guard.check_header_dependencies(root, None)
+            with patch.object(guard.subprocess, "Popen") as popen:
+                proc = popen.return_value.__enter__.return_value
+                proc.wait.return_value = 0
+                proc.stdout = [
+                    "main/app.cc.obj: #deps 3, deps mtime 123 (VALID)\n",
+                    "    products/test/app.cc\n", "    products/test/jpeg.h\n",
+                    "    C:\\idf\\esp32s3\\rom\\tjpgd.h\n",
+                ]
+                with self.assertRaisesRegex(ValueError, "main/app.cc.obj"):
+                    guard.check_header_dependencies(root, "ninja")
+
     def test_linked_audit_accepts_clean_lvgl_only_map_and_elf(self):
         elf_symbols = {"jd_prepare": {"address": 0x42115764, "type": "T"}}
         summary = guard.audit_linked_tjpgd(
@@ -162,6 +206,7 @@ class RomTjpgdIsolationTests(unittest.TestCase):
             map_path.write_text(CLEAN_MAP, encoding="utf-8")
             src = root / "good.c"
             src.write_text("int ok(void) { return 0; }\n", encoding="utf-8")
+            (root / "good.c.obj.d").write_text("good.c.obj: good.c\n", encoding="utf-8")
             cc = root / "compile_commands.json"
             cc.write_text(
                 json.dumps([{"directory": str(root), "file": str(src), "command": "cc -c good.c"}]),
