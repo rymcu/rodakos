@@ -140,6 +140,9 @@ public:
     // Current binding stamp, 0 while an unbind is in progress. Takes the configuration lock;
     // safe to call from a voice open guard, which may already hold it.
     uint32_t BindingEpoch() const;
+    // Lightweight check for whether the device currently holds a settled, active cloud binding
+    // (registered, activated, non-empty secret, and not unbinding or rejected).
+    bool HasBoundCloudIdentity() const;
     // Announce commit fence: runs commit(context) synchronously under the configuration lock
     // only while binding_epoch is the live, eligible stamp, and returns whether it ran. Every
     // binding invalidation takes the same lock, so it lands wholly before or after the commit.

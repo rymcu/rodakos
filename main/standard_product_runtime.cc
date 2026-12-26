@@ -915,6 +915,22 @@ bool ComposeStandardStage(ProductContext& boot_ctx) {
         return false;
     }
 
+    if (state.wifi != nullptr) {
+        auto* cloud_config = state.cloud_config;
+        state.wifi->SetTrialRequiresCloudCheck([cloud_config]() {
+            return cloud_config != nullptr && cloud_config->HasBoundCloudIdentity();
+        });
+        if (state.unified_mqtt != nullptr &&
+            !state.unified_mqtt->RegisterConnectedHook({
+                .handle = [](void* context) {
+                    static_cast<WiFiAdapter*>(context)->NotifyCloudReachable();
+                },
+                .context = state.wifi,
+            })) {
+            ESP_LOGE(TAG, "WiFi trial MQTT connect hook was not registered");
+        }
+    }
+
     boot_ctx.wifi_adapter = state.wifi;
 #if RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING
     boot_ctx.serial_provisioning_ctx = state.serial_provisioning;

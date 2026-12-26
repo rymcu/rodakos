@@ -528,11 +528,13 @@ bool SerialProvisioningService::HandleLine(const std::string& line) {
         const std::string ssid = arguments.substr(0, split);
         const std::string password = split == std::string::npos ? std::string() : arguments.substr(split + 1);
         const bool started = !ssid.empty() && wifi_->DisconnectAndWait(2000) &&
-            wifi_->Connect(ssid, password, [ssid, password](WiFiStatus status) {
+            wifi_->Connect(ssid, password, [wifi = wifi_, ssid, password](WiFiStatus status) {
                 if (status != WiFiStatus::kConnected) return;
                 WiFiConfig config;
                 if (!config.SaveCredentials(ssid, password)) {
                     ESP_LOGW(TAG, "Release test WiFi switch connected but credentials were not saved");
+                } else if (wifi != nullptr) {
+                    wifi->SyncTrialFromStorage();
                 }
             });
         std::fprintf(stdout, "RODAK_RELEASE_TEST_RESULT {\"wifi_switch\":%s}\n",

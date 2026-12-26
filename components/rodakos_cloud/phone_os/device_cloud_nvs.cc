@@ -490,6 +490,13 @@ bool ReadCloudIdentityMarkers(bool& registered, bool& activated) {
     return readable(registered_status) && readable(activated_status);
 }
 
+bool ReadCloudUnbindPending() {
+    Settings settings(kCloudNamespace, false);
+    bool unbind_pending = false;
+    return settings.ReadBool(kUnbindPendingKey, unbind_pending) == SettingsBoolReadStatus::kOk &&
+           unbind_pending;
+}
+
 std::string ReadOrCreateCloudBoardUuid(const std::function<std::string()>& generator) {
     Settings settings(kBoardNamespace, true);
     std::string uuid = settings.GetString(kUuidKey, "");

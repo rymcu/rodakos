@@ -31,8 +31,16 @@ int IPInfoCalls();
 int LiveTimers();
 bool TimerDeletionRequested();
 std::string ConfiguredSSID();
+std::string ConfiguredPassword();
 std::string NetifHostname();
 std::string MdnsHostname();
 std::string MdnsInstanceName();
 void SetMdnsInitResult(esp_err_t error);
+void SeedLegacyNvsWifi(const std::string& ssid, const std::string& password);
+void FailNextNvsWriteKey(const std::string& key);
+void FailNextNvsCommit(bool fail);
+std::string NvsGetString(const std::string& ns, const std::string& key);
+bool NvsGetBool(const std::string& ns, const std::string& key, bool default_value = false);
+int32_t NvsGetInt(const std::string& ns, const std::string& key, int32_t default_value = 0);
+bool NvsHasKey(const std::string& ns, const std::string& key);
 }

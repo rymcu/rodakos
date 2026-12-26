@@ -534,6 +534,8 @@ void SettingsApp::OnWiFiConnectAsyncComplete(WiFiStatus status,
     if (status == WiFiStatus::kConnected) {
         if (!wifi_config_.SaveCredentials(ssid, password)) {
             ui_->ShowToastUnlocked("已连接，但密码没有保存");
+        } else if (auto* wifi = context_->services().wifi(); wifi != nullptr) {
+            wifi->SyncTrialFromStorage();
         }
     }
     OnConnectResult(status, ssid);

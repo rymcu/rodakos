@@ -7,7 +7,18 @@ using esp_err_t = int;
 inline constexpr esp_err_t ESP_OK = 0, ESP_FAIL = -1, ESP_ERR_INVALID_STATE = -2,
     ESP_ERR_NOT_FOUND = -3, ESP_ERR_NO_MEM = -4, ESP_ERR_WIFI_NOT_CONNECT = -5,
     ESP_ERR_WIFI_NOT_INIT = -6, ESP_ERR_WIFI_STATE = -7, ESP_ERR_NVS_NO_FREE_PAGES = -8,
-    ESP_ERR_NVS_NEW_VERSION_FOUND = -9, ESP_ERR_WIFI_NOT_STARTED = -10;
+    ESP_ERR_NVS_NEW_VERSION_FOUND = -9, ESP_ERR_WIFI_NOT_STARTED = -10,
+    ESP_ERR_INVALID_ARG = -11, ESP_ERR_NVS_NOT_FOUND = -12,
+    ESP_ERR_NVS_TYPE_MISMATCH = -13, ESP_ERR_NVS_REMOVE_FAILED = -14;
+using nvs_handle_t = uint32_t;
+enum nvs_open_mode_t { NVS_READONLY = 0, NVS_READWRITE = 1 };
+struct nvs_stats_t {
+    size_t used_entries = 0;
+    size_t free_entries = 0;
+    size_t available_entries = 0;
+    size_t total_entries = 0;
+    size_t namespace_count = 0;
+};
 using esp_event_base_t = const char*;
 using esp_event_handler_instance_t = void*;
 using esp_event_handler_t = void (*)(void*, esp_event_base_t, int32_t, void*);
@@ -46,6 +57,16 @@ inline constexpr TickType_t portMAX_DELAY = UINT32_MAX;
 const char* esp_err_to_name(esp_err_t);
 esp_err_t nvs_flash_init();
 esp_err_t nvs_flash_erase();
+esp_err_t nvs_open(const char* name, nvs_open_mode_t open_mode, nvs_handle_t* out_handle);
+void nvs_close(nvs_handle_t handle);
+esp_err_t nvs_commit(nvs_handle_t handle);
+esp_err_t nvs_get_str(nvs_handle_t handle, const char* key, char* out_value, size_t* length);
+esp_err_t nvs_set_str(nvs_handle_t handle, const char* key, const char* value);
+esp_err_t nvs_get_i32(nvs_handle_t handle, const char* key, int32_t* out_value);
+esp_err_t nvs_set_i32(nvs_handle_t handle, const char* key, int32_t value);
+esp_err_t nvs_get_u8(nvs_handle_t handle, const char* key, uint8_t* out_value);
+esp_err_t nvs_set_u8(nvs_handle_t handle, const char* key, uint8_t value);
+esp_err_t nvs_get_stats(const char* part_name, nvs_stats_t* nvs_stats);
 esp_err_t esp_netif_init();
 esp_err_t esp_event_loop_create_default();
 esp_netif_t* esp_netif_create_default_wifi_sta();

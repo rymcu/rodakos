@@ -995,6 +995,28 @@ uint32_t DeviceCloudConfigService::BindingEpoch() const {
     return binding_transition_ || binding_rejected_ ? 0 : binding_epoch_;
 }
 
+bool DeviceCloudConfigService::HasBoundCloudIdentity() const {
+    std::lock_guard<std::recursive_mutex> lock(config_mutex_);
+    if (binding_transition_ || binding_rejected_) {
+        return false;
+    }
+    bool registered = false;
+    bool activated = false;
+    if (!ReadCloudIdentityMarkers(registered, activated) || !registered || !activated) {
+        return false;
+    }
+    if (ReadCloudUnbindPending()) {
+        return false;
+    }
+    std::string secret;
+    const bool has_secret =
+        ReadCloudDeviceSecret(secret) == SettingsStringReadStatus::kOk && !secret.empty();
+    if (!secret.empty()) {
+        std::fill(secret.begin(), secret.end(), '\0');
+    }
+    return has_secret;
+}
+
 bool DeviceCloudConfigService::RunIfBindingCurrent(uint32_t binding_epoch, void (*commit)(void*),
                                                    void* context) const {
     std::lock_guard<std::recursive_mutex> lock(config_mutex_);

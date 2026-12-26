@@ -34,6 +34,7 @@ bool WriteCloudProvisioningUrl(const std::string& url);
 SettingsStringReadStatus ReadCloudDeviceSecret(std::string& secret);
 bool WriteCloudDeviceSecret(const std::string& secret);
 bool ReadCloudIdentityMarkers(bool& registered, bool& activated);
+bool ReadCloudUnbindPending();
 std::string ReadOrCreateCloudBoardUuid(const std::function<std::string()>& generator);
 
 }  // namespace rodakos
