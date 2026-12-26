@@ -113,7 +113,106 @@ RODAK_TEST("WAV read faults after progress retain error and retry completes") {
     }
 }
 
-RODAK_TEST("real Helix decodes generated valid MP3 silence") {
+struct BitWriter {
+    Bytes& out;
+    size_t bit_pos = 0;
+    void Put(uint32_t value, unsigned bits) {
+        for (unsigned i = 0; i < bits; ++i) {
+            const uint32_t bit = (value >> (bits - 1 - i)) & 1U;
+            if (bit != 0U) {
+                out[bit_pos / 8] |= static_cast<uint8_t>(1U << (7U - (bit_pos % 8)));
+            }
+            ++bit_pos;
+        }
+    }
+};
+
+Bytes Mp3Tone(unsigned frames = 8, bool stereo = false, bool with_xing = false,
+              uint32_t xing_frames = 100) {
+    Bytes bytes;
+    if (with_xing) {
+        Bytes xing_frame(417, 0);
+        xing_frame[0] = 0xff; xing_frame[1] = 0xfb; xing_frame[2] = 0x90;
+        xing_frame[3] = stereo ? 0x00 : 0xc0;
+        const size_t xing_at = 4 + (stereo ? 32 : 17);
+        Text(xing_frame, xing_at, "Xing", 4);
+        xing_frame[xing_at + 7] = 1;  // FRAMES_FLAG
+        xing_frame[xing_at + 8] = static_cast<uint8_t>((xing_frames >> 24) & 0xff);
+        xing_frame[xing_at + 9] = static_cast<uint8_t>((xing_frames >> 16) & 0xff);
+        xing_frame[xing_at + 10] = static_cast<uint8_t>((xing_frames >> 8) & 0xff);
+        xing_frame[xing_at + 11] = static_cast<uint8_t>(xing_frames & 0xff);
+        bytes.insert(bytes.end(), xing_frame.begin(), xing_frame.end());
+    }
+    for (unsigned frame = 0; frame < frames; ++frame) {
+        Bytes f(417, 0);
+        f[0] = 0xff; f[1] = 0xfb; f[2] = 0x90; f[3] = stereo ? 0x00 : 0xc0;
+        BitWriter bw{f, 32};
+        bw.Put(0, 9);                        // main_data_begin
+        bw.Put(0, stereo ? 3 : 5);           // private_bits
+        bw.Put(0, stereo ? 8 : 4);           // scfsi
+        const unsigned gr_ch = stereo ? 4 : 2;
+        for (unsigned g = 0; g < gr_ch; ++g) {
+            bw.Put(8, 12);                   // part_23_length: 1 count1 quad + 4 signs
+            bw.Put(0, 9);                    // big_values
+            bw.Put((stereo && (g & 1U) != 0U) ? 192U : 200U, 8);  // global_gain
+            bw.Put(0, 4);                    // scalefac_compress
+            bw.Put(0, 1);                    // window_switching_flag
+            bw.Put(0, 15);                   // table_select
+            bw.Put(0, 4);                    // region0_count
+            bw.Put(0, 3);                    // region1_count
+            bw.Put(0, 1);                    // preflag
+            bw.Put(0, 1);                    // scalefac_scale
+            bw.Put(1, 1);                    // count1_table = tab33 (0000 -> +1,+1,+1,+1)
+        }
+        bytes.insert(bytes.end(), f.begin(), f.end());
+    }
+    return bytes;
+}
+
+Bytes Mp3Mpeg25Mixed8kHz(unsigned frames = 4, bool stereo = false) {
+    // MPEG-2.5 Layer III, 8 kHz: mono 8 kbps (72 B/frame) or stereo 24 kbps (216 B/frame),
+    // mixed short blocks (window_switching_flag=1, block_type=2, mixed_block_flag=1).
+    const size_t frame_bytes = stereo ? 216 : 72;
+    const uint8_t br_sr = stereo ? 0x38 : 0x18;
+    Bytes bytes;
+    for (unsigned frame = 0; frame < frames; ++frame) {
+        Bytes f(frame_bytes, 0);
+        f[0] = 0xff; f[1] = 0xe3; f[2] = br_sr; f[3] = stereo ? 0x00 : 0xc0;
+        BitWriter bw{f, 32};
+        bw.Put(0, 8);                        // main_data_begin
+        bw.Put(0, stereo ? 2 : 1);           // private_bits
+        const unsigned ch_count = stereo ? 2 : 1;
+        for (unsigned ch = 0; ch < ch_count; ++ch) {
+            bw.Put(8, 12);                   // part_23_length
+            bw.Put(0, 9);                    // big_values
+            bw.Put(200, 8);                  // global_gain
+            bw.Put(0, 9);                    // scalefac_compress
+            bw.Put(1, 1);                    // window_switching_flag
+            bw.Put(2, 2);                    // block_type = SHORT_BLOCK_TYPE
+            bw.Put(1, 1);                    // mixed_block_flag = 1 (exercises g_scf_mixed[1])
+            bw.Put(0, 10);                   // table_select
+            bw.Put(0, 9);                    // subblock_gain[0..2]
+            bw.Put(0, 1);                    // scalefac_scale
+            bw.Put(1, 1);                    // count1_table = tab33
+        }
+        bytes.insert(bytes.end(), f.begin(), f.end());
+    }
+    return bytes;
+}
+
+uint16_t PeakAbs16(const std::vector<uint8_t>& pcm) {
+    uint16_t peak = 0;
+    for (size_t i = 0; i + 1 < pcm.size(); i += 2) {
+        const int16_t sample = static_cast<int16_t>(
+            static_cast<uint16_t>(pcm[i]) | (static_cast<uint16_t>(pcm[i + 1]) << 8));
+        const int32_t v = sample;
+        const uint16_t a = static_cast<uint16_t>(v < 0 ? -v : v);
+        if (a > peak) peak = a;
+    }
+    return peak;
+}
+
+RODAK_TEST("real minimp3 decodes generated valid MP3 silence") {
     Fixture f; File file(Mp3(), ".mp3");
     const auto state = f.Play(file);
     RODAK_CHECK_EQ(state.status, AudioPlaybackStatus::kCompleted);
@@ -271,7 +370,7 @@ RODAK_TEST("Pause before MP3 task starts stays paused after metadata and can res
     RODAK_CHECK_EQ(f.Wait().status, AudioPlaybackStatus::kCompleted);
 }
 
-RODAK_TEST("MP3 final incomplete header and side info at the allocation boundary never enter Helix") {
+RODAK_TEST("MP3 final incomplete header and side info at the allocation boundary never enter minimp3") {
     for (const uint8_t version : {uint8_t{0xfb}, uint8_t{0xfa}, uint8_t{0xf3}, uint8_t{0xe3}}) {
         for (const uint8_t channels : {uint8_t{0xc0}, uint8_t{0x00}}) {
             const int side_bytes = ((version >> 3) & 3) == 3 ? (channels == 0xc0 ? 17 : 32)
@@ -306,8 +405,8 @@ RODAK_TEST("valid MP3 frames crossing the input buffer boundary still complete")
 }
 
 namespace {
-// Side-info claims 4095 Huffman bits in granule 0 while the frame carries about 3168, so Helix
-// returns ERR_MP3_INVALID_SCALEFACT for this frame only.
+// Side-info claims 4095 Huffman bits in granule 0 while the frame carries about 3168, so minimp3
+// rejects side-info validation for this frame only.
 void CorruptMp3Frame(Bytes& bytes, unsigned frame) {
     bytes[frame * 417 + 6] = 0x3f; bytes[frame * 417 + 7] = 0xff;
 }
@@ -358,4 +457,57 @@ RODAK_TEST("every playback output open first runs the capture release hook") {
     RODAK_CHECK_EQ(hook_calls.load(), f.output.open_calls.load());
     RODAK_CHECK(hook_calls.load() >= 1u);
     RODAK_CHECK_FALSE(f.output.IsOpenForOwner("audio-playback"));
+}
+
+RODAK_TEST("real minimp3 decodes non-zero mono and stereo MP3 frames with Xing duration") {
+    for (const bool stereo : {false, true}) {
+        Fixture f;
+        File file(Mp3Tone(8, stereo, true, 100), ".mp3");
+        const auto state = f.Play(file);
+        RODAK_CHECK_EQ(state.status, AudioPlaybackStatus::kCompleted);
+        RODAK_CHECK_EQ(state.sample_rate, 44100u);
+        RODAK_CHECK_EQ(state.channels, stereo ? 2u : 1u);
+        RODAK_CHECK_EQ(state.duration_ms, 2612u);
+        RODAK_CHECK_EQ(f.output.write_calls.load(), 9u);
+        RODAK_CHECK_EQ(f.output.written.size(), 9u * 1152u * (stereo ? 2u : 1u) * 2u);
+        RODAK_CHECK(PeakAbs16(f.output.written) > 100u);
+        RODAK_CHECK_FALSE(f.output.IsOpenForOwner("audio-playback"));
+    }
+}
+
+RODAK_TEST("MPEG-2.5 8 kHz mixed-block mono and stereo frames decode safely") {
+    for (const bool stereo : {false, true}) {
+        Fixture f;
+        File file(Mp3Mpeg25Mixed8kHz(4, stereo), ".mp3");
+        const auto state = f.Play(file);
+        RODAK_CHECK_EQ(state.status, AudioPlaybackStatus::kCompleted);
+        RODAK_CHECK_EQ(state.sample_rate, 8000u);
+        RODAK_CHECK_EQ(state.channels, stereo ? 2u : 1u);
+        RODAK_CHECK_EQ(f.output.write_calls.load(), 4u);
+        RODAK_CHECK_EQ(f.output.written.size(), 4u * 576u * (stereo ? 2u : 1u) * 2u);
+        RODAK_CHECK(PeakAbs16(f.output.written) > 0u);
+        RODAK_CHECK_FALSE(f.output.IsOpenForOwner("audio-playback"));
+    }
+}
+
+RODAK_TEST("MP3 garbage stream fails cleanly and mid-stream Stop releases resources") {
+    {
+        Bytes garbage(1024, 0x5a);
+        Fixture f; File file(garbage, ".mp3");
+        CheckError(f.Play(file));
+        RODAK_CHECK_EQ(f.output.open_calls.load(), 0u);
+        RODAK_CHECK_FALSE(f.output.IsOpenForOwner("audio-playback"));
+    }
+    {
+        Fixture f; File file(Mp3Tone(16, true), ".mp3");
+        f.output.write_hook = [&]() {
+            if (f.output.write_calls.load() == 2u) {
+                f.audio.Stop();
+            }
+        };
+        const auto state = f.Play(file);
+        RODAK_CHECK_EQ(state.status, AudioPlaybackStatus::kStopped);
+        RODAK_CHECK_EQ(f.output.write_calls.load(), 2u);
+        RODAK_CHECK_FALSE(f.output.IsOpenForOwner("audio-playback"));
+    }
 }

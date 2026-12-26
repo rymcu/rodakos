@@ -2,8 +2,7 @@
 
 本目标编译生产 MusicApp、MusicPlayerService、AudioService、AudioOutputService、codec adapter
 和 LVGL 9.3，使用真实工作线程、临时 WAV 文件和软件显示。FileService、Settings、Board Manager、
-codec 和 UI 字体使用 host fake，不打开实际设备或写入设备 NVS。MP3 解码不在此 UI target 内；
-真实 Helix 覆盖见 [audio_playback_service](../audio_playback_service/README.md)。
+codec 和 UI 字体使用 host fake，不打开实际设备或写入设备 NVS。MP3 解码行为回归见 [audio_playback_service](../audio_playback_service/README.md)。
 
 ```sh
 cmake -S tests/music_ui -B build-host-music-ui -G Ninja -DCMAKE_BUILD_TYPE=Debug
