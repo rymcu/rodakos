@@ -581,6 +581,100 @@ The live stories and room input differed between batches. The fixed-input replay
 This run left room recall and reply reliability open.
 The post-voice Camera test passed 3/3 cycles with zero errors and no median internal heap drop.
 
+### Joint COM6 regression, 2026-12-26
+
+The same BigSmart ran the ordinary image from package `20261224-070502`.
+Read-only comparisons matched the bootloader, partition table, Recovery and application to the package.
+The test used the installed firmware without reflashing the board.
+A normal reset started the application directly. All nine main system boot markers appeared.
+The first-flash tool also expects a Recovery handoff, which this normal reset skipped.
+The original first-boot log for this package includes that handoff.
+
+The server used the mainline revision for the test date and `rodak-realtime-voice/v1`.
+The startup record indicated local changes.
+A clean rebuild with the same startup metadata matched all 161 JavaScript files in the running main process.
+The dependency lockfiles also matched.
+The selected local Qwen3-ASR 0.6B model was unavailable during setup. Three volume requests failed at ASR before formal trials started.
+The regression used SenseVoice, Silero and Kokoro as in the previous run.
+
+Each trial matched device and server events by session ID and checked the first transcript digest.
+Counting trials switched to live microphones at playback start.
+Each volume had two USB trials per stimulus, with a single clause or two clauses separated by 500 or 700 ms.
+The desktop speaker played the same 3.115 s single clause at delays of 1,200, 1,450, 1,750 and 1,950 ms.
+Each volume had two trials per delay.
+
+#### Counting with live microphones
+
+| Volume | Device self-interruptions | Limit in #110 | Server false interruptions | Completed playback |
+| ---: | ---: | ---: | ---: | ---: |
+| 90 | 1/30 | 1/30 | 0/30 | 29/30 |
+| 100 | 2/30 | 2/30 | 0/30 | 28/30 |
+
+All 60 initial transcript digests matched.
+Device self-interruptions fell from 31/60 in the historical baseline to 3/60 in this batch.
+Each volume reached its allowed limit.
+Times below measure milliseconds from playback start to the `AFE VAD confirmed:` log entry. Frame age is also in milliseconds.
+
+| Volume | Trial | Time to decision | Final PCM power | Input power | Frame age |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 90 | 23 | 12,550 | 3,283 | 2,697,899 | 47 |
+| 100 | 2 | 4,060 | 901 | 1,838,839 | 228 |
+| 100 | 18 | 4,060 | 1,624 | 2,385,295 | 57 |
+
+The device sent `playback.abort` in all three trials. The server did not duplicate these interruptions.
+One event remained in the original 11.9–12.6 s interval. Both events at volume 100 occurred at 4.06 s.
+The policy uses evidence from the last 360 ms. Final-frame power cannot reconstruct the window or identify the cause.
+All 57 completed playbacks reported zero write failures. The three interrupted trials lacked final playback statistics.
+
+#### Active interruptions and same-session replies
+
+Each USB stimulus passed 4/4 trials. The stimuli were a single clause and two clauses with a 500 or 700 ms gap.
+All 12 interrupted the first playback locally and completed the reply on the original connection.
+In three 700 ms trials, the second clause interrupted provisional playback at epoch 2. Epoch 3 then completed.
+The other trial went directly to epoch 3. None counted the first interruption twice.
+
+| Volume | Speaker trials | Local triggers | Within 3,115 ms | ASR started after abort | Same-session replies |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 90 | 8 | 6/8 | 5/8 | 6/8 | 5/8 |
+| 100 | 8 | 3/8 | 3/8 | 3/8 | 2/8 |
+| Total | 16 | 9/16 | 8/16 | 9/16 | 7/16 |
+
+The timing check uses the PC playback command as the start of the stimulus.
+All 16 trials switched to live microphones during playback.
+The PC used 100% volume only for the single-clause clip. Readback showed 50% after each clip.
+The device reported both actual and desired volume at 80 after the test.
+
+- Neither side interrupted in trials 1 and 4 at volume 90 or trials 3–7 at volume 100.
+  The device sent no `playback.abort` in those seven trials. The test ended each session after the timeout.
+- At volume 90, trial 7 triggered 10,080 ms after the cue, outside the clip.
+  The second ASR result contained one character. The device received no reply.
+- At volume 100, trial 1 triggered 1,922 ms after the cue.
+  The server received the speech end. The second ASR processed 4,240 ms of audio and returned empty text.
+
+Each of the nine local aborts led to one additional ASR start.
+Two used the delayed speech-end fallback. ASR started 766 ms and 796 ms after the respective end events.
+No speech end after a local abort lacked an ASR start in this run.
+No speaker trial had a server-only interruption or a duplicate first-playback count.
+
+Seven of the nine aborts had a unique uplink recording that matched the segment timing and ASR input duration.
+The replay decoded each Ogg at 16 kHz and prepended 400 ms of silence.
+Chinese greedy decoding with the matching SenseVoice INT8 model reproduced all seven transcript digests.
+These included the empty result at volume 100 in trial 1 and the single character at volume 90 in trial 7.
+The other two lacked a unique duration match. Replay does not measure word accuracy.
+
+#### Resources and acceptance decision
+
+Across the 88 voice trials, the largest free internal and DMA blocks each measured at least 12,800 B at the sampling points.
+All three Camera preview and close cycles returned to Home.
+The software smoke test reported zero errors and a median internal heap drop of 0 B.
+These samples and short tests do not measure continuous peaks, image quality or long-term reliability.
+
+**Active interruption did not meet the acceptance criteria in #110.**
+Counting reached both allowed limits. The USB cases passed.
+Only 8/16 speaker trials triggered within the clip, and 7/16 completed a same-session reply. The target was 16/16.
+Story content and room acoustics varied across batches, so these results cannot isolate the effect of one revision.
+This run did not cover controlled human double-talk at 0.5 m and 1.5 m.
+
 ## Acceptance Boundary
 
 Host tests cover barge-in windowing, `vad:end` ownership, playback epochs, stale audio rejection, PCM continuity across AFE fetch timeouts, and session cleanup. Hardware qualification covers the following requirements.
