@@ -86,9 +86,8 @@ bool HandleVoiceSerialDiagnosticCommand(const VoiceSerialDiagnosticTargets& targ
     }
     if (command == "voice_diag jitter" || command == "voice_diag burst") {
         const auto mode = command == "voice_diag burst" ? VoiceReplayMode::kBurst : VoiceReplayMode::kJitter;
-        const auto status = voice_assistant->StartPlaybackDiagnostic(mode, PrintVoiceReplayResult);
-        if (status != VoiceReplayStatus::kRunning) PrintVoiceReplayResult({mode, status});
-        return status == VoiceReplayStatus::kRunning;
+        return voice_assistant->StartPlaybackDiagnostic(mode, PrintVoiceReplayResult) ==
+               VoiceReplayStatus::kRunning;
     }
     if (command.rfind("aec_", 0) == 0) {
         return HandleVoiceAecDiagnosticCommand(*audio_frontend, command);

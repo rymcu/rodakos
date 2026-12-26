@@ -433,6 +433,25 @@ struct ReplayEncoder {
 };
 using Mode = rodakos::VoiceReplayMode;
 using Status = rodakos::VoiceReplayStatus;
+
+// The production callback is a plain function pointer. Keep its target alive until
+// the fixture has joined both workers, even if an assertion unwinds the test.
+struct ReplayResult {
+    ReplayResult() { active = this; }
+    ~ReplayResult() { active = nullptr; }
+
+    static void Receive(const rodakos::VoiceReplayStats& result) {
+        auto& self = *active;
+        if (self.on_result) self.on_result();
+        self.stats = result;
+        ++self.calls;
+    }
+
+    inline static ReplayResult* active = nullptr;
+    std::function<void()> on_result;
+    rodakos::VoiceReplayStats stats;
+    std::atomic<unsigned> calls{0};
+};
 }
 
 RODAK_TEST("offline replay rejects active wake and announce without changing their generation") {
@@ -457,7 +476,19 @@ RODAK_TEST("offline replay rejects active wake and announce without changing the
 
 RODAK_TEST("offline replay preencodes 300 packets and drains both profiles without capture or cloud") {
     ReplayEncoder encoder;
+    ReplayResult result;
+    rodakos::VoiceStartupMilestones completed;
+    Status retry = Status::kIdle;
+    bool settled = false;
     Fixture f;
+    result.on_result = [&] {
+        completed = f.service.GetStartupMilestones();
+        settled = f.service.IsIdleForAnnounce() && f.service.ObserveResources().bits == 0;
+        // Fail before encoding so the next replay cannot add samples to the completed one.
+        fake_heap::fail_next = true;
+        retry = f.service.StartPlaybackDiagnostic(Mode::kJitter);
+        if (retry != Status::kRunning) fake_heap::fail_next = false;
+    };
     rodakos::VoiceAudioFrontend frontend;
     const rodakos::VoiceSerialDiagnosticTargets targets{frontend, f.output, f.service};
     RODAK_CHECK_FALSE(rodakos::HandleVoiceSerialDiagnosticCommand(targets, "voice_diag burst 9"));
@@ -476,17 +507,27 @@ RODAK_TEST("offline replay preencodes 300 packets and drains both profiles witho
         });
         const auto baseline = fake_heap::live.load();
         const auto psram = fake_heap::psram_requests.load();
-        const auto cmd = mode == Mode::kBurst ? "voice_diag burst" : "voice_diag jitter";
-        RODAK_CHECK(rodakos::HandleVoiceSerialDiagnosticCommand(targets, cmd));
+        if (mode == Mode::kBurst) {
+            RODAK_CHECK_EQ(f.service.StartPlaybackDiagnostic(mode, ReplayResult::Receive), Status::kRunning);
+        } else {
+            RODAK_CHECK(rodakos::HandleVoiceSerialDiagnosticCommand(targets, "voice_diag jitter"));
+        }
         RODAK_CHECK_EQ(f.service.StartPlaybackDiagnostic(mode), Status::kBusy);
         RODAK_CHECK_FALSE(f.Start());
         RODAK_CHECK_FALSE(f.service.StartAnnounce(35));
         const auto until = std::chrono::steady_clock::now() + 12s;
-        while (!f.service.IsIdleForAnnounce() && std::chrono::steady_clock::now() < until) {
+        while (((mode == Mode::kBurst && result.calls == 0) || !f.service.IsIdleForAnnounce()) &&
+               std::chrono::steady_clock::now() < until) {
             std::this_thread::sleep_for(10ms);
         }
         fake_codec::SetOnWrite({});
-        const auto s = f.service.GetPlaybackDiagnostic();
+        if (mode == Mode::kBurst) {
+            RODAK_CHECK_EQ(result.calls.load(), 1U);
+            RODAK_CHECK(settled);
+            RODAK_CHECK_EQ(retry, Status::kRunning);
+            RODAK_CHECK_EQ(f.service.GetPlaybackDiagnostic().status, Status::kNoMemory);
+        }
+        const auto s = mode == Mode::kBurst ? result.stats : f.service.GetPlaybackDiagnostic();
         RODAK_CHECK_EQ(s.status, Status::kComplete);
         RODAK_CHECK_EQ(s.mode, mode);
         RODAK_CHECK_EQ(first_write.load(), 300U);
@@ -509,7 +550,7 @@ RODAK_TEST("offline replay preencodes 300 packets and drains both profiles witho
         RODAK_CHECK_EQ(fake_heap::live.load(), baseline);
         RODAK_CHECK_EQ(f.output.IsReady(), mode == Mode::kBurst);
         using M = rodakos::VoiceStartupMilestones;
-        const auto m = f.service.GetStartupMilestones();
+        const auto m = mode == Mode::kBurst ? completed : f.service.GetStartupMilestones();
         RODAK_CHECK_EQ(m.ms[M::kCaptureReady], M::kMissing);
         RODAK_CHECK_EQ(m.ms[M::kSessionReady], M::kMissing);
         RODAK_CHECK(m.ms[M::kFirstAudioRx] <= m.ms[M::kFirstCodecWrite]);
@@ -519,6 +560,75 @@ RODAK_TEST("offline replay preencodes 300 packets and drains both profiles witho
     RODAK_CHECK_EQ(f.transport.prepare_calls, 0U);
     RODAK_CHECK_EQ(f.transport.audio_sends.load(), 0U);
     RODAK_CHECK_EQ(cloud.load(), 0U);
+}
+
+RODAK_TEST("offline replay reports a failed I/O task creation once after cleanup") {
+    ReplayResult result;
+    bool idle = false;
+    Fixture f;
+    result.on_result = [&] { idle = f.service.IsIdleForAnnounce(); };
+    retirement_host::SetCreationAllowed(false);
+    const auto status = f.service.StartPlaybackDiagnostic(Mode::kBurst, ReplayResult::Receive);
+    retirement_host::SetCreationAllowed(true);
+    RODAK_CHECK_EQ(status, Status::kTaskError);
+    RODAK_CHECK(idle);
+    RODAK_CHECK_EQ(result.calls.load(), 1U);
+    RODAK_CHECK_EQ(result.stats.status, Status::kTaskError);
+    RODAK_CHECK_EQ(result.stats.mode, Mode::kBurst);
+    RODAK_CHECK_EQ(f.service.ObserveResources().bits, 0U);
+    f.StartInitialized();
+    RODAK_CHECK_EQ(f.service.StartPlaybackDiagnostic(Mode::kJitter, ReplayResult::Receive), Status::kBusy);
+    RODAK_CHECK_EQ(result.calls.load(), 2U);
+    RODAK_CHECK_EQ(result.stats.status, Status::kBusy);
+    RODAK_CHECK_EQ(result.stats.mode, Mode::kJitter);
+    f.service.StopInteraction();
+    RODAK_CHECK_EQ(result.calls.load(), 2U);
+}
+
+RODAK_TEST("cold offline replay defers an announce and hands it off on stop") {
+    ReplayEncoder encoder;
+    std::atomic<unsigned> calls{0};
+    rodakos::VoiceAnnounceRecord handed_off;
+    Fixture f;
+    f.service.SetDeferredAnnounceCallback([&](const rodakos::VoiceAnnounceRecord& record) {
+        handed_off = record;
+        ++calls;
+    });
+    RODAK_CHECK_EQ(f.service.StartPlaybackDiagnostic(Mode::kBurst), Status::kRunning);
+    const rodakos::VoiceAnnounceRecord record{35, 7, 12, esp_timer_get_time()};
+    RODAK_CHECK_EQ(f.service.DeferAnnounceUnlessIdle(record), rodakos::VoiceAnnounceDeferResult::kDeferred);
+    RODAK_CHECK_EQ(calls.load(), 0U);
+    RODAK_CHECK(f.service.RequestPlaybackDiagnosticStop());
+    RODAK_CHECK(WaitUntil([&] { return calls.load() != 0; }));
+    RODAK_CHECK(f.service.IsIdleForAnnounce());
+    RODAK_CHECK_EQ(calls.load(), 1U);
+    RODAK_CHECK_EQ(handed_off.seq, record.seq);
+    RODAK_CHECK_EQ(handed_off.binding_epoch, record.binding_epoch);
+    RODAK_CHECK_EQ(handed_off.admission, record.admission);
+    RODAK_CHECK_EQ(handed_off.admitted_us, record.admitted_us);
+}
+
+RODAK_TEST("deinit cancels replay once and drops deferred announcements before a restart") {
+    ReplayEncoder encoder;
+    ReplayResult result;
+    Status retry = Status::kIdle;
+    std::atomic<unsigned> announcements{0};
+    Fixture f;
+    f.service.SetDeferredAnnounceCallback([&](const rodakos::VoiceAnnounceRecord&) { ++announcements; });
+    result.on_result = [&] { retry = f.service.StartPlaybackDiagnostic(Mode::kJitter); };
+    RODAK_CHECK_EQ(f.service.StartPlaybackDiagnostic(Mode::kBurst, ReplayResult::Receive), Status::kRunning);
+    RODAK_CHECK(WaitUntil([&] { return f.service.GetPlaybackDiagnostic().written > 0; }));
+    RODAK_CHECK_EQ(f.service.DeferAnnounceUnlessIdle({42, 7, 12, esp_timer_get_time()}),
+                   rodakos::VoiceAnnounceDeferResult::kDeferred);
+    f.service.Deinit();
+    RODAK_CHECK_EQ(result.calls.load(), 1U);
+    RODAK_CHECK_EQ(result.stats.status, Status::kCancelled);
+    RODAK_CHECK_EQ(retry, Status::kBusy);
+    RODAK_CHECK_EQ(f.service.ObserveResources().bits, 0U);
+    f.StartInitialized();
+    f.service.StopInteraction();
+    RODAK_CHECK_EQ(announcements.load(), 0U);
+    RODAK_CHECK_EQ(result.calls.load(), 1U);
 }
 
 RODAK_TEST("offline replay releases PSRAM after encoder error, allocation failure and cancellation") {
@@ -565,12 +675,13 @@ RODAK_TEST("offline replay reports output failure and restores a cold output bef
 RODAK_TEST("blocked offline speaker counts queue drops and a cancelled write never marks startup") {
     using M = rodakos::VoiceStartupMilestones;
     ReplayEncoder encoder;
+    ReplayResult result;
     Fixture f;
     const auto baseline = fake_heap::live.load();
     retirement_host::Gate write_gate;
     std::atomic<bool> hold{true};
     fake_codec::SetOnWrite([&] { if (hold.exchange(false)) write_gate.Enter(); });
-    const auto started = f.service.StartPlaybackDiagnostic(Mode::kBurst);
+    const auto started = f.service.StartPlaybackDiagnostic(Mode::kBurst, ReplayResult::Receive);
     const bool writing = write_gate.Wait();
     rodakos::VoiceReplayStats stalled;
     const bool overflow = WaitUntil([&] {
@@ -580,11 +691,15 @@ RODAK_TEST("blocked offline speaker counts queue drops and a cancelled write nev
     });
     std::thread stop([&] { f.service.StopInteraction(); });
     const bool stopping = WaitUntil([&] { return f.service.GetState().stopping; });
+    const bool io_exited = WaitUntil([] { return retirement_host::Snapshot().task_deletes == 1; });
+    const auto calls_before_write_returned = result.calls.load();
     write_gate.Release();
     stop.join();
     fake_codec::SetOnWrite({});
     RODAK_CHECK_EQ(started, Status::kRunning);
-    RODAK_CHECK(writing && overflow && stopping);
+    RODAK_CHECK(writing && overflow && stopping && io_exited);
+    RODAK_CHECK_EQ(calls_before_write_returned, 0U);
+    RODAK_CHECK_EQ(result.calls.load(), 1U);
     RODAK_CHECK_EQ(stalled.rx_drops, 0U);
     RODAK_CHECK_EQ(stalled.underruns, 0U);
     RODAK_CHECK_EQ(stalled.written, 0U);
@@ -593,6 +708,9 @@ RODAK_TEST("blocked offline speaker counts queue drops and a cancelled write nev
     RODAK_CHECK_EQ(stopped.status, Status::kCancelled);
     RODAK_CHECK_EQ(stopped.written, 0U);
     RODAK_CHECK(stopped.speaker_write_max_us > 0);
+    RODAK_CHECK_EQ(result.stats.status, stopped.status);
+    RODAK_CHECK_EQ(result.stats.written, stopped.written);
+    RODAK_CHECK_EQ(result.stats.speaker_write_max_us, stopped.speaker_write_max_us);
     RODAK_CHECK_EQ(f.service.GetStartupMilestones().ms[M::kFirstCodecWrite], M::kMissing);
     RODAK_CHECK_EQ(fake_heap::live.load(), baseline);
     RODAK_CHECK_EQ(f.service.ObserveResources().bits, 0U);
@@ -2971,7 +3089,16 @@ RODAK_TEST("announce committed in the fence is not expired or stopped by later t
             });
         };
     }
-    RODAK_CHECK(h.RunWake());
+    // after_commit also fires on a contended try-lock. Keep the two audio workers
+    // off the Assistant lock until this single-attempt commit has published Speaking.
+    retirement_host::SetAutoStart(false);
+    auto wake = std::async(std::launch::async, [&] { return h.RunWake(); });
+    const auto committed = wake.wait_for(1s);
+    // A failed start joins its workers, so release them even on timeout.
+    retirement_host::SetAutoStart(true);
+    retirement_host::RunTasks();
+    RODAK_CHECK(committed == std::future_status::ready);
+    RODAK_CHECK(wake.get());
     RODAK_CHECK(seen_by_invalidation.wait_for(3s) == std::future_status::ready);
     const auto at_invalidation = seen_by_invalidation.get();
     RODAK_CHECK(at_invalidation.transport_active);

@@ -23,19 +23,15 @@ AudioOutputService::~AudioOutputService() {
 }
 
 bool AudioOutputService::Init() {
-    bool initialized_now = false;
-    if (mutex_ != nullptr) {
-        xSemaphoreTake(mutex_, portMAX_DELAY);
+    if (mutex_ == nullptr) {
+        return false;
     }
-    if (!initialized_) {
-        initialized_ = output_.Init();
-        initialized_now = initialized_;
-    }
-    const bool initialized = initialized_;
-    if (mutex_ != nullptr) {
-        xSemaphoreGive(mutex_);
-    }
-    if (initialized_now) {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool was_ready = output_.IsReady();
+    // AudioService caches a successful Init beyond the temporary owner's close.
+    const bool initialized = restore_ != RestoreState::kCold && (was_ready || output_.Init());
+    xSemaphoreGive(mutex_);
+    if (initialized && !was_ready) {
         ESP_LOGI(TAG, "Audio output initialized");
     }
     return initialized;
@@ -46,9 +42,8 @@ void AudioOutputService::Deinit() {
         xSemaphoreTake(mutex_, portMAX_DELAY);
     }
     CloseLocked();
-    if (initialized_) {
+    if (output_.IsReady()) {
         output_.Deinit();
-        initialized_ = false;
         ESP_LOGI(TAG, "Audio output deinitialized");
     }
     if (mutex_ != nullptr) {
@@ -69,11 +64,16 @@ bool AudioOutputService::ReserveOwner(const char* owner, bool temporary) {
             owner_ceiling_ = 100;
             applied_effective_volume_ = -1;
         }
-        owner_ = owner;
-        if (temporary) {
-            deinit_on_close_ = !initialized_;
-            release_buffer_on_close_ = !output_.HasFrameBuffer();
+        if (!temporary) {
+            restore_ = RestoreState::kNone;
+        } else if (owner_ != owner || restore_ == RestoreState::kNone) {
+            if (!output_.IsReady()) {
+                restore_ = RestoreState::kCold;
+            } else {
+                restore_ = output_.HasFrameBuffer() ? RestoreState::kBuffered : RestoreState::kReady;
+            }
         }
+        owner_ = owner;
     }
     xSemaphoreGive(mutex_);
     if (!available) {
@@ -87,17 +87,12 @@ bool AudioOutputService::OpenForOwner(const char* owner,
                                       uint32_t sample_rate,
                                       uint16_t channels,
                                       uint16_t bits_per_sample) {
-    if (owner == nullptr || owner[0] == '\0') {
-        return false;
-    }
-    if (!Init()) {
+    if (owner == nullptr || owner[0] == '\0' || mutex_ == nullptr) {
         return false;
     }
 
     bool ok = false;
-    if (mutex_ != nullptr) {
-        xSemaphoreTake(mutex_, portMAX_DELAY);
-    }
+    xSemaphoreTake(mutex_, portMAX_DELAY);
     if (owner_.empty() || owner_ == owner) {
         if (owner_ != owner) {
             owner_ceiling_ = 100;
@@ -110,12 +105,11 @@ bool AudioOutputService::OpenForOwner(const char* owner,
             owner_ = owner;
             applied_effective_volume_ = effective;
         } else if (!output_.IsOpen()) {
-            CloseLocked();
+            // Queued frames may retry before the focus owner can stop the worker.
+            CloseLocked(restore_ == RestoreState::kNone);
         }
     }
-    if (mutex_ != nullptr) {
-        xSemaphoreGive(mutex_);
-    }
+    xSemaphoreGive(mutex_);
     return ok;
 }
 
@@ -232,6 +226,16 @@ int AudioOutputService::volume() const {
     return volume_.load(std::memory_order_acquire);
 }
 
+bool AudioOutputService::IsReady() const {
+    if (mutex_ == nullptr) {
+        return false;
+    }
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool ready = output_.IsReady();
+    xSemaphoreGive(mutex_);
+    return ready;
+}
+
 bool AudioOutputService::IsOpen() {
     if (mutex_ == nullptr) {
         return false;
@@ -252,17 +256,17 @@ bool AudioOutputService::IsOpenForOwner(const char* owner) {
     return open;
 }
 
-void AudioOutputService::CloseLocked() {
+void AudioOutputService::CloseLocked(bool release_owner) {
     output_.Close();
-    if (deinit_on_close_) {
+    if (restore_ == RestoreState::kCold) {
         output_.Deinit();
-        initialized_ = false;
-    } else if (release_buffer_on_close_) {
+    } else if (restore_ == RestoreState::kReady) {
         output_.ReleaseIdleFrameBuffer();
     }
-    deinit_on_close_ = false;
-    release_buffer_on_close_ = false;
-    owner_.clear();
+    if (release_owner) {
+        restore_ = RestoreState::kNone;
+        owner_.clear();
+    }
     owner_ceiling_ = 100;
     applied_effective_volume_ = -1;
 }

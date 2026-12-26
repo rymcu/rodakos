@@ -119,6 +119,7 @@ public:
     VoiceAssistantState GetState();
     VoiceStartupMilestones GetStartupMilestones();
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    // A supplied handler receives one result, including synchronous refusals.
     VoiceReplayStatus StartPlaybackDiagnostic(VoiceReplayMode mode,
                                               VoiceReplayResultHandler handler = nullptr);
     bool RequestPlaybackDiagnosticStop();
@@ -161,6 +162,7 @@ private:
     bool ReplayCurrentLocked(uint32_t generation) const;
     void RunPlaybackDiagnostic(uint32_t generation, VoiceReplayMode mode);
     VoiceReplayStatus ReplayDiagnosticFrames(uint32_t generation, VoiceReplayMode mode);
+    std::unique_ptr<VoicePlaybackQueue> saved_playback_queue_;
     VoiceReplayStats replay_;
     VoiceReplayResultHandler replay_handler_ = nullptr;
     bool replay_active_ = false;
@@ -177,10 +179,15 @@ private:
                            uint32_t expected_recording_transport_generation = 0,
                            bool local_stop = false);
     void FinishTransportFailure(const VoiceTransportFailure& failure, uint32_t expected_generation);
-    // Returns the deferred announce whose ownership the completed cleanup transfers; the
-    // caller passes it to HandOffDeferredAnnounce after releasing mutex_.
-    VoiceAnnounceRecord CompleteInteractionCleanupLocked(uint32_t generation);
-    void HandOffDeferredAnnounce(const VoiceAnnounceRecord& record);
+    struct InteractionCompletion {
+        VoiceAnnounceRecord deferred{};
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+        VoiceReplayResultHandler handler = nullptr;
+        VoiceReplayStats replay{};
+#endif
+    };
+    InteractionCompletion CompleteInteractionCleanupLocked(uint32_t generation);
+    void DispatchCompletion(const InteractionCompletion& completion);
     struct AnnounceCommit;
     // Runs inside the announce commit fence; see StartAnnounce.
     static void TryCommitAnnounce(void* attempt);

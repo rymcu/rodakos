@@ -11,7 +11,6 @@
 #include <cstring>
 #include <inttypes.h>
 #include <new>
-#include <optional>
 #include <utility>
 #include <vector>
 
@@ -516,8 +515,13 @@ VoiceAnnounceDeferResult VoiceAssistantService::DeferAnnounceUnlessIdle(
     const bool idle = IdleLocked();
     auto result = VoiceAnnounceDeferResult::kIdle;
     if (!idle) {
-        result = initialized_ && !deinitializing_ ? VoiceAnnounceDeferResult::kDeferred
-                                                  : VoiceAnnounceDeferResult::kUnavailable;
+        bool available = initialized_;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+        // An offline replay can defer an announcement before the first microphone use.
+        available = available || replay_active_;
+#endif
+        result = available && !deinitializing_ ? VoiceAnnounceDeferResult::kDeferred
+                                                : VoiceAnnounceDeferResult::kUnavailable;
         if (result == VoiceAnnounceDeferResult::kDeferred) {
             deferred_announce_ = record;
         }
@@ -1263,36 +1267,49 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     ReleaseFocusIfNeeded(token, should_release);
 
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    VoiceAnnounceRecord deferred{};
+    InteractionCompletion completion{};
     if (stopping_ && cleanup_generation_ == cleanup_generation) {
         focus_active_ = false;
         transport_active_ = false;
         recorder_active_ = false;
         focus_token_ = 0;
         playback_.ClearDeadline();
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+        // External Stop can own teardown while assistant_play still has a write in flight.
+        if (saved_playback_queue_) {
+            playback_.SwapQueue(*saved_playback_queue_);
+            saved_playback_queue_.reset();
+        }
+#endif
         cleanup_resources_released_ = true;
         // One store inside the generation check: readers never see one flag dropped without
         // the others, and a stale cleanup publishes nothing.
         PublishObservationLocked();
-        deferred = CompleteInteractionCleanupLocked(cleanup_generation);
+        completion = CompleteInteractionCleanupLocked(cleanup_generation);
     }
     xSemaphoreGive(mutex_);
-    HandOffDeferredAnnounce(deferred);
+    DispatchCompletion(completion);
     if (!called_from_io_task && !called_from_start_task) {
         WaitForCleanupComplete(cleanup_generation);
     }
 }
 
-VoiceAnnounceRecord VoiceAssistantService::CompleteInteractionCleanupLocked(uint32_t generation) {
+VoiceAssistantService::InteractionCompletion
+VoiceAssistantService::CompleteInteractionCleanupLocked(uint32_t generation) {
     if (!stopping_ || start_in_progress_ || !cleanup_resources_released_ ||
         io_task_ != nullptr || playback_task_ != nullptr ||
         cleanup_generation_ != generation) {
         return {};
     }
 
+    InteractionCompletion completion{};
     SetPhaseLocked(cleanup_.final_phase, cleanup_.message.c_str());
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
-    replay_active_ = false;
+    if (replay_active_) {
+        completion.handler = std::exchange(replay_handler_, nullptr);
+        completion.replay = replay_;
+        replay_active_ = false;
+    }
 #endif
     diagnostic_ = cleanup_.diagnostic;
     stopping_ = false;
@@ -1302,15 +1319,18 @@ VoiceAnnounceRecord VoiceAssistantService::CompleteInteractionCleanupLocked(uint
     PublishObservationLocked();
     LogVoiceMemorySnapshot("Interaction memory end", generation);
     // 只在锁内转移所有权；回调由调用方在释放服务锁后执行，不在锁内建立会话或登记。
-    const VoiceAnnounceRecord deferred = deferred_announce_;
+    if (!deinitializing_) completion.deferred = deferred_announce_;
     deferred_announce_ = {};
-    return deferred.seq != 0 && !deinitializing_ ? deferred : VoiceAnnounceRecord{};
+    return completion;
 }
 
-void VoiceAssistantService::HandOffDeferredAnnounce(const VoiceAnnounceRecord& record) {
+void VoiceAssistantService::DispatchCompletion(const InteractionCompletion& completion) {
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    if (completion.handler) completion.handler(completion.replay);
+#endif
     // The callback is set once before Init, so reading it here without mutex_ is safe.
-    if (record.seq != 0 && deferred_announce_callback_) {
-        deferred_announce_callback_(record);
+    if (completion.deferred.seq != 0 && deferred_announce_callback_) {
+        deferred_announce_callback_(completion.deferred);
     }
 }
 
@@ -1319,17 +1339,17 @@ void VoiceAssistantService::CompleteStartAttempt(TaskHandle_t task) {
         return;
     }
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    VoiceAnnounceRecord deferred{};
+    InteractionCompletion completion{};
     if (start_in_progress_ && start_task_ == task) {
         start_in_progress_ = false;
         start_task_ = nullptr;
         PublishObservationLocked();
         if (stopping_ && cleanup_resources_released_) {
-            deferred = CompleteInteractionCleanupLocked(cleanup_generation_);
+            completion = CompleteInteractionCleanupLocked(cleanup_generation_);
         }
     }
     xSemaphoreGive(mutex_);
-    HandOffDeferredAnnounce(deferred);
+    DispatchCompletion(completion);
 }
 
 void VoiceAssistantService::WaitForCleanupComplete(uint32_t generation) {
@@ -1669,12 +1689,12 @@ void VoiceAssistantService::PlaybackTask() {
     xSemaphoreTake(mutex_, portMAX_DELAY);
     playback_.ReleaseWriter();
     playback_task_ = nullptr;
-    VoiceAnnounceRecord deferred{};
+    InteractionCompletion completion{};
     if (stopping_ && cleanup_resources_released_) {
-        deferred = CompleteInteractionCleanupLocked(cleanup_generation_);
+        completion = CompleteInteractionCleanupLocked(cleanup_generation_);
     }
     xSemaphoreGive(mutex_);
-    HandOffDeferredAnnounce(deferred);
+    DispatchCompletion(completion);
 }
 
 void VoiceAssistantService::ClearPlaybackLocked() {
@@ -1723,30 +1743,36 @@ bool VoiceAssistantService::RequestPlaybackDiagnosticStop() {
 
 VoiceReplayStatus VoiceAssistantService::StartPlaybackDiagnostic(VoiceReplayMode mode,
                                                                  VoiceReplayResultHandler handler) {
+    const auto reject = [mode, handler](VoiceReplayStatus status) {
+        if (handler) handler({mode, status});
+        return status;
+    };
     if (mutex_ == nullptr || (mode != VoiceReplayMode::kJitter && mode != VoiceReplayMode::kBurst)) {
-        return VoiceReplayStatus::kTaskError;
+        return reject(VoiceReplayStatus::kTaskError);
     }
     const TaskHandle_t task = xTaskGetCurrentTaskHandle();
-    uint32_t generation;
-    {
-        SemaphoreLock lock(mutex_);
-        if (!IdleLocked() || io_retirement_owner_.IsClosed()) return VoiceReplayStatus::kBusy;
-        start_in_progress_ = true;
-        start_task_ = task;
-        replay_active_ = true;
-        replay_stop_requested_ = false;
-        replay_ = {mode, VoiceReplayStatus::kRunning};
-        replay_handler_ = handler;
-        generation = NextRealtimeVoiceGeneration(interaction_generation_);
-        interaction_generation_ = generation;
-        startup_.Begin(generation, esp_timer_get_time());
-        speaking_interrupted_ = false;
-        playback_.ClearDeadline();
-        playback_.ClearFailure();
-        playback_.BeginReply();
-        SetPhaseLocked(VoiceAssistantPhase::kConnecting, "Voice test");
-        PublishObservationLocked();
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    if (!IdleLocked() || io_retirement_owner_.IsClosed()) {
+        xSemaphoreGive(mutex_);
+        return reject(VoiceReplayStatus::kBusy);
     }
+    start_in_progress_ = true;
+    start_task_ = task;
+    replay_active_ = true;
+    replay_stop_requested_ = false;
+    replay_ = {mode, VoiceReplayStatus::kRunning};
+    replay_handler_ = handler;
+    const uint32_t generation = NextRealtimeVoiceGeneration(interaction_generation_);
+    interaction_generation_ = generation;
+    startup_.Begin(generation, esp_timer_get_time());
+    speaking_interrupted_ = false;
+    playback_.ClearDeadline();
+    playback_.ClearFailure();
+    playback_.BeginReply();
+    SetPhaseLocked(VoiceAssistantPhase::kConnecting, "Voice test");
+    PublishObservationLocked();
+    xSemaphoreGive(mutex_);
+
     const bool started = StartIoTask();
     VoiceReplayStatus status = VoiceReplayStatus::kRunning;
     if (!started) {
@@ -1763,7 +1789,6 @@ VoiceReplayStatus VoiceAssistantService::StartPlaybackDiagnostic(VoiceReplayMode
 
 void VoiceAssistantService::RunPlaybackDiagnostic(uint32_t generation, VoiceReplayMode mode) {
     // Opus needs the assistant_io PSRAM stack. Neither USB nor wake_notify can host it.
-    std::optional<VoicePlaybackQueue> saved_queue;
     const auto run = [&]() {
         if (!StartPlaybackTask()) return VoiceReplayStatus::kTaskError;
         AudioFocusRequest request;
@@ -1795,10 +1820,12 @@ void VoiceAssistantService::RunPlaybackDiagnostic(uint32_t generation, VoiceRepl
         }
         try {
             // Clearing a deque can retain a larger block map after a stalled write.
-            saved_queue.emplace(kMaxQueuedPlaybackFrames);
+            auto saved_queue = std::make_unique<VoicePlaybackQueue>(kMaxQueuedPlaybackFrames);
             {
                 SemaphoreLock lock(mutex_);
+                if (!ReplayCurrentLocked(generation)) return VoiceReplayStatus::kCancelled;
                 playback_.SwapQueue(*saved_queue);
+                saved_playback_queue_ = std::move(saved_queue);
             }
             return ReplayDiagnosticFrames(generation, mode);
         } catch (const std::bad_alloc&) {
@@ -1817,14 +1844,6 @@ void VoiceAssistantService::RunPlaybackDiagnostic(uint32_t generation, VoiceRepl
         replay_.status = result;
     }
     FinishInteraction(VoiceAssistantPhase::kIdle, "Ready", generation);
-    if (saved_queue) {
-        {
-            SemaphoreLock lock(mutex_);
-            playback_.SwapQueue(*saved_queue);
-        }
-        saved_queue.reset();
-    }
-    if (replay_handler_) replay_handler_(GetPlaybackDiagnostic());
 }
 
 VoiceReplayStatus VoiceAssistantService::ReplayDiagnosticFrames(uint32_t generation, VoiceReplayMode mode) {
@@ -2039,12 +2058,12 @@ void VoiceAssistantService::IoTask() {
              stack_min_free);
     xSemaphoreTake(mutex_, portMAX_DELAY);
     io_task_ = nullptr;
-    VoiceAnnounceRecord deferred{};
+    InteractionCompletion completion{};
     if (stopping_ && cleanup_resources_released_) {
-        deferred = CompleteInteractionCleanupLocked(cleanup_generation_);
+        completion = CompleteInteractionCleanupLocked(cleanup_generation_);
     }
     xSemaphoreGive(mutex_);
-    HandOffDeferredAnnounce(deferred);
+    DispatchCompletion(completion);
 }
 
 void VoiceAssistantService::HandleInbound(VoiceInboundEvent&& event) {

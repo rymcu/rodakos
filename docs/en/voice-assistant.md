@@ -220,11 +220,11 @@ Enable `CONFIG_RODAKOS_VOICE_DIAGNOSTICS=y` and send one command per line over U
 
 The seven `*_ms` fields measure time from request acceptance through capture, credentials, WSS connection, `session.ready`, first audio enqueue, and first successful PCM write. A missing or inapplicable stage reads `4294967295`. Subtract adjacent timestamps to locate the delay.
 
-The `credential_path` field reports a cache hit (`cached`), a wait for an existing refresh (`waited`), or a refresh by this request (`refreshed`). It reads `unknown` until credentials are ready. Reconnection keeps the session `generation` and replaces timestamps from WSS connection onward for the new `transport_generation`. The snapshot survives termination or failure until the service accepts another session or replay.
+The `credential_path` field reports a cache hit (`cached`), a wait for an existing refresh (`waited`), or a refresh by this request (`refreshed`). It reads `unknown` until credentials are ready. Reconnection keeps the session `generation` and the original acceptance time. The new `transport_generation` replaces the WSS connection timestamp and all subsequent timestamps. The snapshot survives termination or failure until the service accepts another session or replay.
 
 Neither replay requires Wi-Fi or a cloud session. The device pre-encodes 300 Opus frames of 20 ms each in temporary PSRAM. It feeds the receive queue on the selected schedule and uses the normal decoder and `assistant_play` worker. An active session or replay returns `busy`. Send `RODAK_VOICE_TEST_V1 stop` to cancel playback.
 
-Read `status` in `RODAK_VOICE_DIAG_RESULT` for the outcome. The separate `RODAK_VOICE_TEST_RESULT` only acknowledges the command. Compare `submitted`, `written`, `rx_drops`, and `playback_drops` to account for frames. Refilling an empty queue after its estimated playback deadline increments `underruns`. The next successful write increments `reprimes`. Both counters estimate starvation in software without observing I2S interrupts. Check `rx_queue_age_max_us`, `decode_max_us`, and `speaker_write_max_us` for peak receive queue residence, decode time, and speaker write time.
+Read `status` in `RODAK_VOICE_DIAG_RESULT` for the outcome. The device reports a refusal immediately. For an accepted replay, it reports the result once after the last speaker write returns and cleanup finishes. The separate `RODAK_VOICE_TEST_RESULT` only acknowledges the command. Compare `submitted`, `written`, `rx_drops`, and `playback_drops` to account for frames. Refilling an empty queue after its estimated playback deadline increments `underruns`. The next successful write increments `reprimes`. Both counters estimate starvation in software without observing I2S interrupts. Check `rx_queue_age_max_us`, `decode_max_us`, and `speaker_write_max_us` for peak receive queue residence, decode time, and speaker write time.
 
 To check memory recovery, query `voice_diag startup` while the device is idle. After playback, wait for both workers to exit and repeat the query. Compare `internal_free_bytes` and `psram_free_bytes` at query time. Keep other apps and network activity unchanged to limit background variation.
 
@@ -232,16 +232,18 @@ In the ESP-IDF Python environment, run `python tools/run_serial_voice_replay.py 
 
 #### BigSmart offline playback results, 2026-12-26
 
-The board ran firmware 0.1.7. A temporary test build skipped Wi-Fi auto-connect and deferred wake monitoring to simulate startup without saved credentials. With `--warmup`, the script first plays an extra `jitter` tone and records first-use costs separately in the JSON `warmup` field. Frame and timing checks still apply. Each subsequent replay must restore both memory readings exactly.
+The board ran firmware 0.1.7. A temporary test build skipped Wi-Fi auto-connect and deferred wake monitoring. It kept the saved credentials. After each of two independent restarts, the board idled for 32 seconds before measurement began at `generation=0`. Each test ran two rounds without `--warmup`. Free internal SRAM measured 77,087 bytes and free PSRAM measured 4,614,268 bytes before and after all eight replays, including the first replay on each boot.
 
-The first replay reduced free internal SRAM by 5,792 bytes and free PSRAM by 452 bytes. Cancellation before the first frame entered the queue reduced only free PSRAM by 452 bytes. This matches the initial allocation for the shared task retirement table. Internal SRAM decreased when I2S transmission first switched to two 32-bit slots. The system retains both resources. After warmup, free internal SRAM measured 77,031 bytes and free PSRAM measured 4,614,280 bytes before and after each replay.
-
-| Mode | Frames written / submitted in two rounds | Drops | Underruns / reprimes per round | Peak queue age (µs) | Peak decode time (µs) | Peak speaker write time (µs) |
+| Mode | Frames written / submitted in four rounds | Drops | Underruns / reprimes per round | Peak queue age (µs) | Peak decode time (µs) | Peak speaker write time (µs) |
 | --- | --- | --- | --- | --- | --- | --- |
-| `jitter` | 600 / 600 | 0 | 1 / 1 | 5,056 | 1,109 | 29,934 |
-| `burst` | 600 / 600 | 0 | 2 / 2 | 25,396 | 1,265 | 29,940 |
+| `jitter` | 1,200 / 1,200 | 0 | 1–2 / 1–2 | 5,061 | 1,692 | 29,931 |
+| `burst` | 1,200 / 1,200 | 0 | 1–2 / 1–2 | 25,719 | 1,677 | 29,941 |
 
-Each peak is the larger value from the two rounds. A separate test kept local wake monitoring active with Wi-Fi auto-connect disabled. Two simulated wakes with USB silence reached capture readiness in 47 ms and 50 ms. The board rejected `burst` during the first startup and `jitter` during the second. Both requests returned `busy` and preserved the session snapshot. Neither session connected to the cloud.
+Each peak is the maximum across four rounds. A separate test started sampling about 10 seconds after boot. Free PSRAM increased by 8 bytes after the first replay, so the script reported a failure. Wait for background activity to settle before taking the initial snapshot. The optional `--warmup` flag plays an extra `jitter` tone and reports first-use costs separately in the JSON `warmup` field. Omit it when testing cold starts.
+
+On revision `919894c`, the first replay reduced free internal SRAM by 5,792 bytes and free PSRAM by 452 bytes. BigSmart now reserves I2S DMA buffers for two 32-bit TX slots at boot and keeps the task retirement table in PSRAM. This uses memory earlier. The codec still opens on demand. The driver checks channel state to avoid redundant disables and leaves the global I2S log level unchanged.
+
+A separate test on the earlier revision kept local wake monitoring active with Wi-Fi auto-connect disabled. Two simulated wakes with USB silence reached capture readiness in 47 ms and 50 ms. The board rejected `burst` during the first startup and `jitter` during the second. Both requests returned `busy` and preserved the session snapshot. Neither session connected to the cloud.
 
 ### BigSmart Full-Length RAV1 TTS Playback, 2026-11-25
 
