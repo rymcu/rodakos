@@ -112,6 +112,29 @@ public:
      * 密码被拒的网络名；没有密码被拒时为空。界面只应对这个网络显示「密码错误」
      */
     virtual std::string AuthRejectedSSID() const = 0;
+
+    /**
+     * 声明试用期晋升是否需要云端可达确认（已绑定设备返回 true，未绑定设备返回 false）
+     */
+    virtual void SetTrialRequiresCloudCheck(std::function<bool()> probe) { (void)probe; }
+
+    /**
+     * 通知 WiFi 适配器当前连接已确认可达受信任云端（如 MQTT 建连成功）
+     */
+    virtual void NotifyCloudReachable() {}
+
+    /**
+     * 当凭据在连接建立之后写入存储时（如设置页配网），同步激活试用期状态机
+     */
+    virtual void SyncTrialFromStorage() {}
+
+    /**
+     * 注册试用期自动回滚通知回调，参数为 (失败网络 SSID, 恢复后的备份网络 SSID)
+     */
+    virtual void SetTrialRollbackCallback(
+        std::function<void(const std::string&, const std::string&)> callback) {
+        (void)callback;
+    }
 };
 
 /**
