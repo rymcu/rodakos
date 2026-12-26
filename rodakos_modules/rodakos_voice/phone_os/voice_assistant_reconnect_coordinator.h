@@ -47,7 +47,7 @@ public:
   Attempt(uint32_t interaction_generation, int64_t now_ms,
           VoiceAssistantTransport &transport, const std::string &wake_word,
           VoiceOpenGuard can_continue = {}, VoiceReconnectClock clock = {},
-          VoiceReconnectOpened on_opened = {});
+          VoiceReconnectOpened on_opened = {}, VoiceStartupObserver startup = {});
   bool Cancel(uint32_t interaction_generation);
 
   uint32_t interaction_generation() const { return interaction_generation_; }

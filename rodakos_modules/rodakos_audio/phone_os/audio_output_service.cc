@@ -56,7 +56,7 @@ void AudioOutputService::Deinit() {
     }
 }
 
-bool AudioOutputService::ReserveOwner(const char* owner) {
+bool AudioOutputService::ReserveOwner(const char* owner, bool temporary) {
     if (owner == nullptr || owner[0] == '\0' || mutex_ == nullptr) {
         return false;
     }
@@ -70,6 +70,10 @@ bool AudioOutputService::ReserveOwner(const char* owner) {
             applied_effective_volume_ = -1;
         }
         owner_ = owner;
+        if (temporary) {
+            deinit_on_close_ = !initialized_;
+            release_buffer_on_close_ = !output_.HasFrameBuffer();
+        }
     }
     xSemaphoreGive(mutex_);
     if (!available) {
@@ -106,9 +110,7 @@ bool AudioOutputService::OpenForOwner(const char* owner,
             owner_ = owner;
             applied_effective_volume_ = effective;
         } else if (!output_.IsOpen()) {
-            owner_.clear();
-            owner_ceiling_ = 100;
-            applied_effective_volume_ = -1;
+            CloseLocked();
         }
     }
     if (mutex_ != nullptr) {
@@ -252,6 +254,14 @@ bool AudioOutputService::IsOpenForOwner(const char* owner) {
 
 void AudioOutputService::CloseLocked() {
     output_.Close();
+    if (deinit_on_close_) {
+        output_.Deinit();
+        initialized_ = false;
+    } else if (release_buffer_on_close_) {
+        output_.ReleaseIdleFrameBuffer();
+    }
+    deinit_on_close_ = false;
+    release_buffer_on_close_ = false;
     owner_.clear();
     owner_ceiling_ = 100;
     applied_effective_volume_ = -1;

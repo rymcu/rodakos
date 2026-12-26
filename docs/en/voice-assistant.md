@@ -208,6 +208,41 @@ Stage B Kconfig leaf trimming in `rodakos_modules/rodakos_voice/Kconfig.projbuil
 
 ## Verification Gates
 
+### Check startup latency and offline playback
+
+Enable `CONFIG_RODAKOS_VOICE_DIAGNOSTICS=y` and send one command per line over USB serial. Lower the volume before playing the test tone.
+
+| Serial command | Action |
+| --- | --- |
+| `RODAK_VOICE_TEST_V1 voice_diag startup` | Read the latest session or replay snapshot from `RODAK_VOICE_STARTUP`. |
+| `RODAK_VOICE_TEST_V1 voice_diag jitter` | Hold four frames each second. After 80 ms, enqueue them with the next frame. |
+| `RODAK_VOICE_TEST_V1 voice_diag burst` | Hold 24 frames each second. After 480 ms, enqueue all 25 frames together. |
+
+The seven `*_ms` fields measure time from request acceptance through capture, credentials, WSS connection, `session.ready`, first audio enqueue, and first successful PCM write. A missing or inapplicable stage reads `4294967295`. Subtract adjacent timestamps to locate the delay.
+
+The `credential_path` field reports a cache hit (`cached`), a wait for an existing refresh (`waited`), or a refresh by this request (`refreshed`). It reads `unknown` until credentials are ready. Reconnection keeps the session `generation` and replaces timestamps from WSS connection onward for the new `transport_generation`. The snapshot survives termination or failure until the service accepts another session or replay.
+
+Neither replay requires Wi-Fi or a cloud session. The device pre-encodes 300 Opus frames of 20 ms each in temporary PSRAM. It feeds the receive queue on the selected schedule and uses the normal decoder and `assistant_play` worker. An active session or replay returns `busy`. Send `RODAK_VOICE_TEST_V1 stop` to cancel playback.
+
+Read `status` in `RODAK_VOICE_DIAG_RESULT` for the outcome. The separate `RODAK_VOICE_TEST_RESULT` only acknowledges the command. Compare `submitted`, `written`, `rx_drops`, and `playback_drops` to account for frames. Refilling an empty queue after its estimated playback deadline increments `underruns`. The next successful write increments `reprimes`. Both counters estimate starvation in software without observing I2S interrupts. Check `rx_queue_age_max_us`, `decode_max_us`, and `speaker_write_max_us` for peak receive queue residence, decode time, and speaker write time.
+
+To check memory recovery, query `voice_diag startup` while the device is idle. After playback, wait for both workers to exit and repeat the query. Compare `internal_free_bytes` and `psram_free_bytes` at query time. Keep other apps and network activity unchanged to limit background variation.
+
+In the ESP-IDF Python environment, run `python tools/run_serial_voice_replay.py --port COM8 --rounds 2`. Replace `COM8` with your device port. Each round plays `jitter` and then `burst`. The script reads an initial idle snapshot. After each replay, it waits for two consecutive matching memory samples and compares them with the previous idle snapshot. It exits with a nonzero code if frames drop, the generation stays unchanged, or either memory reading fails to recover.
+
+#### BigSmart offline playback results, 2026-12-26
+
+The board ran firmware 0.1.7. A temporary test build skipped Wi-Fi auto-connect and deferred wake monitoring to simulate startup without saved credentials. With `--warmup`, the script first plays an extra `jitter` tone and records first-use costs separately in the JSON `warmup` field. Frame and timing checks still apply. Each subsequent replay must restore both memory readings exactly.
+
+The first replay reduced free internal SRAM by 5,792 bytes and free PSRAM by 452 bytes. Cancellation before the first frame entered the queue reduced only free PSRAM by 452 bytes. This matches the initial allocation for the shared task retirement table. Internal SRAM decreased when I2S transmission first switched to two 32-bit slots. The system retains both resources. After warmup, free internal SRAM measured 77,031 bytes and free PSRAM measured 4,614,280 bytes before and after each replay.
+
+| Mode | Frames written / submitted in two rounds | Drops | Underruns / reprimes per round | Peak queue age (µs) | Peak decode time (µs) | Peak speaker write time (µs) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `jitter` | 600 / 600 | 0 | 1 / 1 | 5,056 | 1,109 | 29,934 |
+| `burst` | 600 / 600 | 0 | 2 / 2 | 25,396 | 1,265 | 29,940 |
+
+Each peak is the larger value from the two rounds. A separate test kept local wake monitoring active with Wi-Fi auto-connect disabled. Two simulated wakes with USB silence reached capture readiness in 47 ms and 50 ms. The board rejected `burst` during the first startup and `jitter` during the second. Both requests returned `busy` and preserved the session snapshot. Neither session connected to the cloud.
+
 ### BigSmart Full-Length RAV1 TTS Playback, 2026-11-25
 
 One BigSmart on COM4 ran four realtime voice conversations using the same 2.69 s USB-injected request asking to recite *Preface to the Prince of Teng's Pavilion* (pinyin `lang song teng wang ge xu`). The device streamed Opus uplink to Rodak for ASR, Agent response generation, and TTS, then played the full RAV1 reply. For this benchmark, the server returned a fixed public-domain text matching all seven prose paragraphs and eight closing verse lines in order ([Wang Bo's classical text, Wikisource revision 12697774](https://zh.wikisource.org/w/index.php?title=%E6%BB%95%E7%8E%8B%E9%96%A3%E5%BA%8F&oldid=12697774)).

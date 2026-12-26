@@ -20,7 +20,8 @@ public:
     bool Init();
     void Deinit();
 
-    bool ReserveOwner(const char* owner);
+    // Temporary playback returns the DAC and staging buffer to their previous state.
+    bool ReserveOwner(const char* owner, bool temporary = false);
     bool OpenForOwner(const char* owner,
                       uint32_t sample_rate,
                       uint16_t channels,
@@ -46,6 +47,8 @@ private:
 
     SemaphoreHandle_t mutex_ = nullptr;
     bool initialized_ = false;
+    bool release_buffer_on_close_ = false;
+    bool deinit_on_close_ = false;
     std::atomic<int> volume_{60};
     int owner_ceiling_ = 100;
     int applied_effective_volume_ = -1;

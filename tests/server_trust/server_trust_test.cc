@@ -787,6 +787,7 @@ RODAK_TEST("Background renewal refreshes the token before expiry so voice prepar
     DeviceCloudConfig config;
     RODAK_CHECK(service.PrepareVoiceConfig(config));
     RODAK_CHECK(trust_test::requests.empty());
+    RODAK_CHECK_EQ(config.voice_credential_path, rodakos::VoiceCredentialPath::kCached);
     RODAK_CHECK_EQ(config.aiot_access_token, "renewed-in-background");
     RODAK_CHECK_FALSE(service.RenewAccessTokenIfDue());
 }
@@ -799,6 +800,7 @@ RODAK_TEST("A failed background renewal keeps the valid token, hides the error a
     service.InvalidateAccessTokenFreshness("new-token");
     DeviceCloudConfig config;
     RODAK_CHECK(service.PrepareVoiceConfig(config));
+    RODAK_CHECK_EQ(config.voice_credential_path, rodakos::VoiceCredentialPath::kRefreshed);
     RODAK_CHECK_EQ(service.diagnostic(), CloudDiagnosticCode::kReady);
     const auto before = trust_test::strings;
     trust_test::AdvanceTimeMs(3300000);
@@ -907,6 +909,7 @@ RODAK_TEST("A preparation that waited out a renewal never publishes a false refr
         RODAK_CHECK_EQ(prepared, renewal_ok);
         if (renewal_ok) {
             RODAK_CHECK_EQ(waiter.aiot_access_token, "renewed-while-appearance-waits");
+            RODAK_CHECK_EQ(waiter.voice_credential_path, rodakos::VoiceCredentialPath::kWaitedForRefresh);
         } else {
             RODAK_CHECK_EQ(waiter_failure, CloudDiagnosticCode::kRefreshFailed);
         }

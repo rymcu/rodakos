@@ -24,6 +24,8 @@ public:
 
     bool IsReady() const { return initialized_; }
     bool IsOpen() const { return codec_open_; }
+    bool HasFrameBuffer() const { return frame_buffer_ != nullptr; }
+    void ReleaseIdleFrameBuffer();
 
 private:
     bool MatchesOpenFormat(uint32_t sample_rate, uint16_t channels, uint16_t bits_per_sample) const;

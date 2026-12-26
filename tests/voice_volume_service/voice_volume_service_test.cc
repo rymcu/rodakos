@@ -9,7 +9,15 @@
 #include "phone_os/voice_assistant_service.h"
 #include "phone_os/voice_inbound_event_queue.h"
 #include "phone_os/voice_status_light_tracker.h"
+#ifndef RODAK_ASSISTANT_LEGACY_BASELINE
+#include "phone_os/voice_audio_frontend.h"
+#include "phone_os/voice_serial_diagnostics.h"
+#include <esp_heap_caps.h>
+#include <opus_decoder.h>
+#include <opus_encoder.h>
+#endif
 
+#include <algorithm>
 #include <cJSON.h>
 #include <esp_codec_dev.h>
 #include <esp_timer.h>
@@ -26,6 +34,13 @@
 #include <vector>
 
 namespace rodakos { class MusicPlayerService {}; }
+
+#ifndef RODAK_ASSISTANT_LEGACY_BASELINE
+namespace rodakos {
+bool HandleVoiceAecDiagnosticCommand(VoiceAudioFrontend&, const std::string&) { return false; }
+bool StartWakeEchoDiagnostic(AudioOutputService&, const std::string&, VoiceAudioFrontend*) { return false; }
+}  // namespace rodakos
+#endif
 
 namespace {
 using namespace std::chrono_literals;
@@ -100,18 +115,22 @@ private:
 
 class Transport final : public rodakos::VoiceAssistantTransport {
 public:
+    rodakos::VoiceCredentialPath path = rodakos::VoiceCredentialPath::kCached;
     bool Start() override { return true; }
-    bool PrepareInteraction(rodakos::VoiceOpenGuard can_continue = {}) override {
+    bool PrepareInteraction(rodakos::VoiceOpenGuard can_continue = {},
+                            rodakos::VoiceStartupObserver startup = {}) override {
         ++prepare_calls;
         if (on_prepare) on_prepare();
         if (can_continue && !can_continue()) return false;
+        if (prepare_ok) startup.Mark(rodakos::VoiceStartupObserver::Stage::kCredentialReady, 0, path);
         return prepare_ok;
     }
     void SetSessionAnnounce(uint32_t announce_seq) override {
         if (announce_seq != 0) opened_announces.push_back(announce_seq);
     }
     std::vector<uint32_t> opened_announces;
-    bool OpenAudioChannel(rodakos::VoiceOpenGuard can_continue = {}) override {
+    bool OpenAudioChannel(rodakos::VoiceOpenGuard can_continue = {},
+                          rodakos::VoiceStartupObserver startup = {}) override {
         if (can_continue && !can_continue()) return false;
         ++generation;
         open = true;
@@ -120,8 +139,10 @@ public:
             session_gate.Clear();
             session_gate.Establish(generation, SessionId(generation));
         }
+        startup.Mark(rodakos::VoiceStartupObserver::Stage::kTransportConnected, generation);
         if (on_open) on_open();
         const bool current = !can_continue || can_continue();
+        if (current) startup.Mark(rodakos::VoiceStartupObserver::Stage::kSessionReady, generation);
         // Runs after the transport's own last guard check, before the service commits.
         if (after_open) after_open();
         return current;
@@ -295,10 +316,10 @@ public:
     }
     // One 60 ms TTS frame; the host decoder fills it with `marker`.
     void SpeakingAudio(uint8_t marker, uint32_t epoch = 1, int sample_rate = 16000,
-                       uint32_t sequence = 0) {
+                       uint32_t sequence = 0, uint32_t connection = 0) {
         VoiceInboundEvent event;
         event.type = VoiceInboundEventType::kAudio;
-        event.transport_generation = generation;
+        event.transport_generation = connection ? connection : generation.load();
         event.playback_epoch = epoch;
         event.audio_sequence = sequence;
         event.audio.sample_rate = sample_rate;
@@ -398,6 +419,255 @@ struct Fixture {
 }
 
 #ifndef RODAK_ASSISTANT_LEGACY_BASELINE
+namespace {
+struct ReplayEncoder {
+    ReplayEncoder() {
+        fake_opus_encoder::encoded = 0;
+        fake_opus_encoder::emit_payload = true;
+        fake_opus_decoder::samples_per_byte = 320;
+    }
+    ~ReplayEncoder() {
+        fake_opus_encoder::emit_payload = false;
+        fake_opus_decoder::samples_per_byte = 960;
+    }
+};
+using Mode = rodakos::VoiceReplayMode;
+using Status = rodakos::VoiceReplayStatus;
+}
+
+RODAK_TEST("offline replay rejects active wake and announce without changing their generation") {
+    using M = rodakos::VoiceStartupMilestones;
+    Fixture f;
+    rodakos::VoiceAudioFrontend frontend;
+    const rodakos::VoiceSerialDiagnosticTargets targets{frontend, f.output, f.service};
+    for (bool announce : {false, true}) {
+        RODAK_CHECK(announce ? f.service.StartAnnounce(20) : f.Start());
+        const auto before = f.service.GetStartupMilestones();
+        RODAK_CHECK_EQ(before.ms[M::kCaptureReady] == M::kMissing, announce);
+        RODAK_CHECK(before.ms[M::kSessionReady] != M::kMissing);
+        RODAK_CHECK_FALSE(rodakos::HandleVoiceSerialDiagnosticCommand(targets, "voice_diag jitter"));
+        RODAK_CHECK_FALSE(rodakos::HandleVoiceSerialDiagnosticCommand(targets, "voice_diag burst"));
+        RODAK_CHECK(rodakos::HandleVoiceSerialDiagnosticCommand(targets, "voice_diag startup"));
+        RODAK_CHECK_EQ(before.generation, f.service.GetStartupMilestones().generation);
+        RODAK_CHECK_EQ(before.ms, f.service.GetStartupMilestones().ms);
+        RODAK_CHECK(f.service.GetState().transport_active);
+        f.service.StopInteraction();
+    }
+}
+
+RODAK_TEST("offline replay preencodes 300 packets and drains both profiles without capture or cloud") {
+    ReplayEncoder encoder;
+    Fixture f;
+    rodakos::VoiceAudioFrontend frontend;
+    const rodakos::VoiceSerialDiagnosticTargets targets{frontend, f.output, f.service};
+    RODAK_CHECK_FALSE(rodakos::HandleVoiceSerialDiagnosticCommand(targets, "voice_diag burst 9"));
+    std::atomic<unsigned> cloud{0}, captures{0};
+    f.transport.on_open = f.transport.on_close = [&] { ++cloud; };
+    f.recorder.on_init = [&] { ++captures; };
+    for (auto mode : {Mode::kJitter, Mode::kBurst}) {
+        if (mode == Mode::kBurst) {
+            RODAK_CHECK(f.output.OpenForOwner("warm", 16000, 1, 16));
+            f.output.CloseForOwner("warm");
+        }
+        fake_opus_encoder::encoded = 0;
+        std::atomic<unsigned> first_write{0};
+        fake_codec::SetOnWrite([&] {
+            if (!first_write.load()) first_write = fake_opus_encoder::encoded.load();
+        });
+        const auto baseline = fake_heap::live.load();
+        const auto psram = fake_heap::psram_requests.load();
+        const auto cmd = mode == Mode::kBurst ? "voice_diag burst" : "voice_diag jitter";
+        RODAK_CHECK(rodakos::HandleVoiceSerialDiagnosticCommand(targets, cmd));
+        RODAK_CHECK_EQ(f.service.StartPlaybackDiagnostic(mode), Status::kBusy);
+        RODAK_CHECK_FALSE(f.Start());
+        RODAK_CHECK_FALSE(f.service.StartAnnounce(35));
+        const auto until = std::chrono::steady_clock::now() + 12s;
+        while (!f.service.IsIdleForAnnounce() && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(10ms);
+        }
+        fake_codec::SetOnWrite({});
+        const auto s = f.service.GetPlaybackDiagnostic();
+        RODAK_CHECK_EQ(s.status, Status::kComplete);
+        RODAK_CHECK_EQ(s.mode, mode);
+        RODAK_CHECK_EQ(first_write.load(), 300U);
+        RODAK_CHECK_EQ(s.submitted, 300U);
+        RODAK_CHECK_EQ(s.written, 300U);
+        RODAK_CHECK_EQ(s.rx_drops + s.playback_drops, 0U);
+        {
+            std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+            RODAK_CHECK_EQ(fake_codec::format.sample_rate, 16000U);
+            RODAK_CHECK_EQ(fake_codec::written.size(), 6U * 16000U * fake_codec::format.channel);
+            RODAK_CHECK(std::any_of(fake_codec::written.begin(), fake_codec::written.end(),
+                                   [](int16_t sample) { return sample != 0; }));
+            fake_codec::written.clear();
+        }
+        RODAK_CHECK_EQ(s.underruns, s.reprimes);
+        RODAK_CHECK(s.rx_queue_age_max_us && s.decode_max_us && s.speaker_write_max_us);
+        RODAK_CHECK_FALSE(fake_codec::open);
+        RODAK_CHECK_EQ(f.service.ObserveResources().bits, 0U);
+        RODAK_CHECK(fake_heap::psram_requests > psram);
+        RODAK_CHECK_EQ(fake_heap::live.load(), baseline);
+        RODAK_CHECK_EQ(f.output.IsReady(), mode == Mode::kBurst);
+        using M = rodakos::VoiceStartupMilestones;
+        const auto m = f.service.GetStartupMilestones();
+        RODAK_CHECK_EQ(m.ms[M::kCaptureReady], M::kMissing);
+        RODAK_CHECK_EQ(m.ms[M::kSessionReady], M::kMissing);
+        RODAK_CHECK(m.ms[M::kFirstAudioRx] <= m.ms[M::kFirstCodecWrite]);
+        RODAK_CHECK(m.ms[M::kFirstCodecWrite] != M::kMissing);
+    }
+    RODAK_CHECK_EQ(captures.load(), 0U);
+    RODAK_CHECK_EQ(f.transport.prepare_calls, 0U);
+    RODAK_CHECK_EQ(f.transport.audio_sends.load(), 0U);
+    RODAK_CHECK_EQ(cloud.load(), 0U);
+}
+
+RODAK_TEST("offline replay releases PSRAM after encoder error, allocation failure and cancellation") {
+    Fixture f;
+    const auto baseline = fake_heap::live.load();
+    for (auto expected : {Status::kEncodeError, Status::kNoMemory}) {
+        fake_heap::fail_next = expected == Status::kNoMemory;
+        RODAK_CHECK_EQ(f.service.StartPlaybackDiagnostic(Mode::kBurst), Status::kRunning);
+        RODAK_CHECK(WaitUntil([&] { return f.service.IsIdleForAnnounce(); }));
+        RODAK_CHECK_EQ(f.service.GetPlaybackDiagnostic().status, expected);
+        RODAK_CHECK_EQ(fake_heap::live.load(), baseline);
+    }
+    ReplayEncoder encoder;
+    rodakos::VoiceAudioFrontend frontend;
+    const rodakos::VoiceSerialDiagnosticTargets targets{frontend, f.output, f.service};
+    RODAK_CHECK_EQ(f.service.StartPlaybackDiagnostic(Mode::kBurst), Status::kRunning);
+    RODAK_CHECK(WaitUntil([&] { return f.service.GetPlaybackDiagnostic().written > 0; }));
+    RODAK_CHECK(rodakos::HandleVoiceSerialDiagnosticCommand(targets, "stop"));
+    RODAK_CHECK(WaitUntil([&] { return f.service.IsIdleForAnnounce(); }));
+    RODAK_CHECK_EQ(f.service.GetPlaybackDiagnostic().status, Status::kCancelled);
+    RODAK_CHECK_EQ(fake_heap::live.load(), baseline);
+    f.StartInitialized();
+    RODAK_CHECK_FALSE(f.service.RequestPlaybackDiagnosticStop());
+    RODAK_CHECK(f.service.GetState().transport_active);
+}
+
+RODAK_TEST("offline replay reports output failure and restores a cold output before retry") {
+    ReplayEncoder encoder;
+    Fixture f;
+    const auto baseline = fake_heap::live.load();
+    fake_codec::required_sample_rate = 48000;
+    RODAK_CHECK_EQ(f.service.StartPlaybackDiagnostic(Mode::kJitter), Status::kRunning);
+    RODAK_CHECK(WaitUntil([&] { return f.service.IsIdleForAnnounce(); }));
+    fake_codec::required_sample_rate = 0;
+    const auto result = f.service.GetPlaybackDiagnostic();
+    RODAK_CHECK_EQ(result.status, Status::kOutputError);
+    RODAK_CHECK_EQ(result.written, 0U);
+    RODAK_CHECK_FALSE(f.output.IsReady());
+    RODAK_CHECK_EQ(fake_heap::live.load(), baseline);
+    RODAK_CHECK_EQ(f.service.ObserveResources().bits, 0U);
+    f.StartInitialized();
+}
+
+RODAK_TEST("blocked offline speaker counts queue drops and a cancelled write never marks startup") {
+    using M = rodakos::VoiceStartupMilestones;
+    ReplayEncoder encoder;
+    Fixture f;
+    const auto baseline = fake_heap::live.load();
+    retirement_host::Gate write_gate;
+    std::atomic<bool> hold{true};
+    fake_codec::SetOnWrite([&] { if (hold.exchange(false)) write_gate.Enter(); });
+    const auto started = f.service.StartPlaybackDiagnostic(Mode::kBurst);
+    const bool writing = write_gate.Wait();
+    rodakos::VoiceReplayStats stalled;
+    const bool overflow = WaitUntil([&] {
+        stalled = f.service.GetPlaybackDiagnostic();
+        // Wait until the current arrival batch has also finished decoding.
+        return stalled.playback_drops && stalled.submitted == 1U + 50U + stalled.playback_drops;
+    });
+    std::thread stop([&] { f.service.StopInteraction(); });
+    const bool stopping = WaitUntil([&] { return f.service.GetState().stopping; });
+    write_gate.Release();
+    stop.join();
+    fake_codec::SetOnWrite({});
+    RODAK_CHECK_EQ(started, Status::kRunning);
+    RODAK_CHECK(writing && overflow && stopping);
+    RODAK_CHECK_EQ(stalled.rx_drops, 0U);
+    RODAK_CHECK_EQ(stalled.underruns, 0U);
+    RODAK_CHECK_EQ(stalled.written, 0U);
+    RODAK_CHECK_EQ(stalled.submitted, 1U + 50U + stalled.playback_drops);
+    const auto stopped = f.service.GetPlaybackDiagnostic();
+    RODAK_CHECK_EQ(stopped.status, Status::kCancelled);
+    RODAK_CHECK_EQ(stopped.written, 0U);
+    RODAK_CHECK(stopped.speaker_write_max_us > 0);
+    RODAK_CHECK_EQ(f.service.GetStartupMilestones().ms[M::kFirstCodecWrite], M::kMissing);
+    RODAK_CHECK_EQ(fake_heap::live.load(), baseline);
+    RODAK_CHECK_EQ(f.service.ObserveResources().bits, 0U);
+}
+
+RODAK_TEST("startup timestamps are first-only, allocation free and retained across shutdown") {
+    using M = rodakos::VoiceStartupMilestones;
+    Fixture f;
+    RODAK_CHECK_EQ(f.service.GetStartupMilestones().ms[M::kAccepted], M::kMissing);
+    f.transport.path = rodakos::VoiceCredentialPath::kRefreshed;
+    f.transport.on_open = [&] {
+        const auto s = f.service.GetStartupMilestones();
+        RODAK_CHECK(s.ms[M::kTransportConnected] != M::kMissing);
+        RODAK_CHECK_EQ(s.ms[M::kSessionReady], M::kMissing);
+        std::this_thread::sleep_for(2ms);
+    };
+    f.StartInitialized();
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted);
+    f.transport.SpeakingAudio(1);
+    RODAK_CHECK(WaitUntil([&] {
+        return f.service.GetStartupMilestones().ms[M::kFirstCodecWrite] != M::kMissing;
+    }));
+    rodakos_test::BeginAllocationProbe();
+    const auto s = f.service.GetStartupMilestones();
+    const auto allocations = rodakos_test::EndAllocationProbe();
+    RODAK_CHECK_EQ(allocations.count, 0U);
+    RODAK_CHECK_EQ(s.credential_path, rodakos::VoiceCredentialPath::kRefreshed);
+    RODAK_CHECK_EQ(s.ms[M::kAccepted], 0U);
+    RODAK_CHECK(std::is_sorted(s.ms.begin(), s.ms.end()));
+    RODAK_CHECK(s.ms[M::kSessionReady] > s.ms[M::kTransportConnected]);
+    f.transport.SpeakingAudio(2);
+    f.service.StopInteraction();
+    RODAK_CHECK_EQ(f.service.GetStartupMilestones().ms, s.ms);
+}
+
+RODAK_TEST("cancelled handshake and reconnect isolate startup timestamps and stale audio") {
+    using M = rodakos::VoiceStartupMilestones;
+    Fixture f;
+    f.transport.on_open = [&] { f.service.StopInteraction(); };
+    RODAK_CHECK_FALSE(f.Start());
+    const auto cancelled = f.service.GetStartupMilestones();
+    RODAK_CHECK(cancelled.ms[M::kTransportConnected] != M::kMissing);
+    RODAK_CHECK_EQ(cancelled.ms[M::kSessionReady], M::kMissing);
+    f.transport.on_open = {};
+    f.StartInitialized();
+    const auto before = f.service.GetStartupMilestones();
+    RODAK_CHECK(before.generation != cancelled.generation);
+    RODAK_CHECK_EQ(before.credential_path, rodakos::VoiceCredentialPath::kCached);
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted);
+    f.transport.SpeakingAudio(3);
+    RODAK_CHECK(WaitUntil([&] {
+        return f.service.GetStartupMilestones().ms[M::kFirstCodecWrite] != M::kMissing;
+    }));
+    f.transport.FailConnection();
+    RODAK_CHECK(WaitUntil([&] {
+        return f.transport.connection_generation() != before.transport_generation &&
+               f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
+    }));
+    f.transport.SpeakingAudio(4, 1, 16000, 1, before.transport_generation);
+    const auto next = f.service.GetStartupMilestones();
+    RODAK_CHECK_EQ(next.generation, before.generation);
+    RODAK_CHECK_EQ(next.transport_generation, f.transport.connection_generation());
+    RODAK_CHECK_EQ(next.ms[M::kCredentialReady], before.ms[M::kCredentialReady]);
+    RODAK_CHECK(next.ms[M::kSessionReady] != M::kMissing);
+    RODAK_CHECK_EQ(next.ms[M::kFirstAudioRx], M::kMissing);
+    RODAK_CHECK_EQ(next.ms[M::kFirstCodecWrite], M::kMissing);
+    f.service.StopInteraction();
+    f.transport.prepare_ok = false;
+    RODAK_CHECK_FALSE(f.Start());
+    const auto failed = f.service.GetStartupMilestones();
+    RODAK_CHECK(failed.ms[M::kCaptureReady] != M::kMissing);
+    RODAK_CHECK_EQ(failed.ms[M::kCredentialReady], M::kMissing);
+    RODAK_CHECK_EQ(failed.transport_generation, 0U);
+}
+
 RODAK_TEST("phase snapshot follows real assistant phases without allocating diagnostic strings") {
     Fixture f;
     const std::string long_message(1024, 'm');

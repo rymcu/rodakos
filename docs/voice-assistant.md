@@ -208,6 +208,41 @@ Stage B Kconfig 叶子裁剪通过 `rodakos_modules/rodakos_voice/Kconfig.projbu
 
 ## 验证门禁
 
+### 查看启动耗时和离线回放结果
+
+启用 `CONFIG_RODAKOS_VOICE_DIAGNOSTICS=y`，再通过 USB 串口逐行发送命令。离线回放会从扬声器播放测试音。先调低音量。
+
+| 串口命令 | 作用 |
+| --- | --- |
+| `RODAK_VOICE_TEST_V1 voice_diag startup` | 读取最近一次会话或回放的 `RODAK_VOICE_STARTUP` 快照。 |
+| `RODAK_VOICE_TEST_V1 voice_diag jitter` | 每秒延迟 4 帧，80 ms 后连同准时到达的 1 帧一起入队。 |
+| `RODAK_VOICE_TEST_V1 voice_diag burst` | 每秒延迟 24 帧，480 ms 后一次入队 25 帧。 |
+
+快照以请求受理时刻为零点。七个 `*_ms` 字段依次记录受理、采集就绪、凭据就绪、WSS 连接、`session.ready`、首帧入队和首帧 PCM 写入成功的时间。未到达或不适用的阶段显示 `4294967295`。用相邻阶段的差值定位延迟。
+
+`credential_path` 的 `cached` 表示命中缓存，`waited` 表示等待已有刷新，`refreshed` 表示本次请求刷新了凭据。未取得凭据时显示 `unknown`。重连沿用会话的 `generation`，从 WSS 建连起按新的 `transport_generation` 重新计时。会话结束或失败后仍可读取快照。下一次会话或离线回放受理时才会重置快照。
+
+两种回放均不需要 Wi-Fi 或云端会话。设备先在临时 PSRAM 中备好 300 帧 Opus 测试音，每帧 20 ms。随后，设备按表中时序送入接收队列，经正常解码路径交给 `assistant_play`。已有会话或回放占用服务时，设备返回 `busy`。发送 `RODAK_VOICE_TEST_V1 stop` 可中止回放。
+
+查看 `RODAK_VOICE_DIAG_RESULT` 的 `status` 判断回放结果。`RODAK_VOICE_TEST_RESULT` 只确认命令受理情况。对照 `submitted`、`written`、`rx_drops` 和 `playback_drops` 检查收发帧数。若空队列在预计播放截止时间后才补入新帧，`underruns` 加一。随后首次成功写入时，`reprimes` 加一。这两项是软件估算值，无法直接反映 I2S 硬件中断。查看 `rx_queue_age_max_us`、`decode_max_us` 和 `speaker_write_max_us`，分别核对接收队列驻留、解码和扬声器写入的峰值耗时。
+
+检查内存回收时，先在设备空闲时发送 `voice_diag startup`。回放结束后，等工作任务退出，再发送同一命令。比较两次查询时的 `internal_free_bytes` 和 `psram_free_bytes`。保持其他应用和网络状态不变，以免后台任务影响读数。
+
+使用 ESP-IDF 的 Python 环境，运行 `python tools/run_serial_voice_replay.py --port COM8 --rounds 2`。将 `COM8` 换成设备端口。每轮依次播放 `jitter` 和 `burst`。脚本先读取空闲快照。每次播放结束后，脚本等两次连续采样的内存读数相同，再与上一次空闲快照比较。若丢帧、会话代次未更新或任一内存读数未恢复，脚本返回非零退出码。
+
+#### BigSmart 离线回放实测（2026-12-26）
+
+测试板运行 0.1.7 固件。测试时临时跳过 Wi-Fi 自动连接，并模拟未保存 Wi-Fi 凭据的启动状态，延后启动唤醒监听。加上 `--warmup` 后，脚本先播放一次 `jitter`，在 JSON 的 `warmup` 中单列首次开销。该次仍检查帧数和时序。后续各次均严格检查内存。
+
+首次播放后，可用内部 SRAM 减少 5,792 字节，PSRAM 减少 452 字节。在首帧入队前取消回放，只有 PSRAM 减少了 452 字节，与系统首次分配的任务回收表大小相符。内部 SRAM 在 I2S 发送端首次切换到两个 32 位槽后减少。系统保留这两项资源。预热后，每次回放前后的可用内部 SRAM 均为 77,031 字节，可用 PSRAM 均为 4,614,280 字节。
+
+| 模式 | 两轮写入 / 提交（帧） | 丢帧 | 每轮欠载 / 重预充 | 队列驻留峰值（µs） | 解码峰值（µs） | 扬声器写入峰值（µs） |
+| --- | --- | --- | --- | --- | --- | --- |
+| `jitter` | 600 / 600 | 0 | 1 / 1 | 5,056 | 1,109 | 29,934 |
+| `burst` | 600 / 600 | 0 | 2 / 2 | 25,396 | 1,265 | 29,940 |
+
+表中各峰值取两轮中的较大值。另一次测试保留了本地唤醒监听，仍跳过 Wi-Fi 自动连接。通过 USB 注入静音并触发两次唤醒，采集分别在 47 ms 和 50 ms 就绪。两次会话启动期间分别请求 `burst` 和 `jitter`，设备均返回 `busy`，并保留原会话的快照。两次会话均未连接云端。
+
 ### BigSmart 全长 RAV1 TTS 播放对照（2026-11-25）
 
 COM4 上的一台 BigSmart 连续运行四轮常规实时语音对话，经 USB 注入同一段 2.69 秒语音请求“朗诵滕王阁序”。设备将音频上传至 Rodak 完成 ASR、Agent 生成与 TTS 合成，并完整播放 RAV1 回复。测试期间服务端对该设备固定返回公有领域文本，四轮回复正文均按顺序完整匹配七段散文与八句结语（参照[王勃《滕王阁序》维基文库修订版 12697774](https://zh.wikisource.org/w/index.php?title=%E6%BB%95%E7%8E%8B%E9%96%A3%E5%BA%8F&oldid=12697774)）。
