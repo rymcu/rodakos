@@ -152,6 +152,7 @@ class HeaderIsolationTests(unittest.TestCase):
             "dev_audio_codec.h",
             "esp_codec_dev.h",
             "mp3dec.h",
+            "minimp3.h",
             "voice_wake_service.h",
             "voice_identity.h",
             "realtime_voice_service.h",

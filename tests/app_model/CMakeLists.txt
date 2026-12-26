@@ -44,6 +44,7 @@ rodak_resolve_source(_rodak_src_36_product_stage_runner "main/phone_os/product_s
 rodak_resolve_source(_rodak_src_57_crash_record "main/phone_os/crash_record.cc")
 rodak_resolve_source(_rodak_src_37_audio_output_service "main/phone_os/audio_output_service.cc")
 rodak_resolve_source(_rodak_src_38_audio_service "main/phone_os/audio_service.cc")
+rodak_resolve_source(_rodak_src_58_minimp3 "rodakos_modules/rodakos_audio/third_party/minimp3/minimp3.c")
 rodak_resolve_source(_rodak_src_39_mqtt_volume_effect "main/phone_os/mqtt_volume_effect.cc")
 rodak_resolve_source(_rodak_src_40_audio_codec_output "main/rodakos_adapters/audio_codec_output.cc")
 rodak_resolve_source(_rodak_src_41_audio_codec_input "main/rodakos_adapters/audio_codec_input.cc")
@@ -178,6 +179,8 @@ target_compile_definitions(rodakos_app_model_tests PRIVATE
 set(TEST_CJSON_DIR "${RODAK_THIRD_PARTY_CJSON_DIR}")
 target_sources(rodakos_app_model_tests PRIVATE "${TEST_CJSON_DIR}/cJSON.c")
 target_include_directories(rodakos_app_model_tests PRIVATE "${TEST_CJSON_DIR}")
+add_library(app_model_minimp3 STATIC "${_rodak_src_58_minimp3}")
+target_link_libraries(rodakos_app_model_tests PRIVATE app_model_minimp3)
 
 if(UNIX)
     find_package(Threads REQUIRED)

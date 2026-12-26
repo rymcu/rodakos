@@ -3372,7 +3372,7 @@
         : []),
       ...(ev.features.includes("audio")
         ? [
-            ["CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER", "保留 WAV/MP3 播放器与 Helix 解码 (~64 KiB)", "仅提示音或纯实时语音设备可关闭"],
+            ["CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER", "保留 WAV/MP3 播放器与 minimp3 解码 (~64 KiB)", "仅提示音或纯实时语音设备可关闭"],
             ["CONFIG_RODAKOS_AUDIO_RECORDER", "保留麦克风 WAV 录音文件服务 (~14 KiB)", "不需要本地录音机时可关闭"],
           ]
         : []),

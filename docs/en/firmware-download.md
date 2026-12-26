@@ -45,7 +45,7 @@ echo $env:IDF_PATH
 idf.py --version
 ```
 
-Owning component manifests (`components/*/idf_component.yml` and `rodakos_modules/*/idf_component.yml`) hold 22 single-owner managed pins enforced by `tools/check_dependency_pins.py`. Keep `dependencies.lock` under review as the authoritative resolved graph. Upgrade dependencies explicitly, never as a side effect of board generation. Root `CMakeLists.txt` generates checked build-copy overlays after dependency resolution. Each generator checks source provenance and rejects unreviewed drift. Never edit `managed_components/` manually. See [dependency maintenance](dependency-maintenance.md).
+Owning component manifests (`components/*/idf_component.yml` and `rodakos_modules/*/idf_component.yml`) hold 21 single-owner managed pins enforced by `tools/check_dependency_pins.py`. Keep `dependencies.lock` under review as the authoritative resolved graph. Upgrade dependencies explicitly, never as a side effect of board generation. Root `CMakeLists.txt` generates checked build-copy overlays after dependency resolution. Each generator checks source provenance and rejects unreviewed drift. Never edit `managed_components/` manually. See [dependency maintenance](dependency-maintenance.md).
 
 ## First Build, Multi-Board, and Product Builds
 

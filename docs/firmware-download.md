@@ -45,7 +45,7 @@ echo $env:IDF_PATH
 idf.py --version
 ```
 
-各归属组件清单（`components/*/idf_component.yml` 与 `rodakos_modules/*/idf_component.yml`）声明了由 `tools/check_dependency_pins.py` 强制校验的 22 项单归属托管依赖版本。`dependencies.lock` 记录完整解析依赖图并纳入评审，升级依赖必须显式提交，不得在板级配置生成时顺带漂移。根 `CMakeLists.txt` 在依赖解析后于构建目录内生成受检源码补丁，所有生成器均校验上游源码摘要并拒绝未评审漂移，切勿手工修改 `managed_components/`。详见[依赖维护](dependency-maintenance.md)。
+各归属组件清单（`components/*/idf_component.yml` 与 `rodakos_modules/*/idf_component.yml`）声明了由 `tools/check_dependency_pins.py` 强制校验的 21 项单归属托管依赖版本。`dependencies.lock` 记录完整解析依赖图并纳入评审，升级依赖必须显式提交，不得在板级配置生成时顺带漂移。根 `CMakeLists.txt` 在依赖解析后于构建目录内生成受检源码补丁，所有生成器均校验上游源码摘要并拒绝未评审漂移，切勿手工修改 `managed_components/`。详见[依赖维护](dependency-maintenance.md)。
 
 ## 首次构建、多板卡与产品构建
 
