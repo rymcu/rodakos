@@ -256,9 +256,12 @@ void TestStreamParserInterleavedLogsStickySplitAndCorruptCrc() {
     // Truncated p3 (first 32 bytes) glued directly onto valid p4 (sticky collision!):
     binary_stream.insert(binary_stream.end(), p3.begin(), p3.begin() + 32);
     binary_stream.insert(binary_stream.end(), p4.begin(), p4.end());
-    // Corrupt CRC p2 glued directly onto valid p3:
+    // Corrupt CRC p2 glued directly onto valid p3, followed by large truncated p3 glued onto
+    // tiny RLE p1 (smaller than p3's declared payload_len!):
     binary_stream.insert(binary_stream.end(), p2_bad_crc.begin(), p2_bad_crc.end());
     binary_stream.insert(binary_stream.end(), p3.begin(), p3.end());
+    binary_stream.insert(binary_stream.end(), p3.begin(), p3.begin() + 28);
+    binary_stream.insert(binary_stream.end(), p1.begin(), p1.end());
     append_str("I (201) Boot: done\n");
 
     got_frames.clear();
@@ -270,11 +273,13 @@ void TestStreamParserInterleavedLogsStickySplitAndCorruptCrc() {
     }
     parser.FlushPendingText();
 
-    CHECK(got_frames.size() == 3);
+    CHECK(got_frames.size() == 4);
     CHECK(got_frames[0].header.seq == 1 && got_frames[0].rgb565 == f1);
     CHECK(got_frames[1].header.seq == 4 && got_frames[1].rgb565 == f4);
     CHECK(got_frames[2].header.seq == 3 && got_frames[2].rgb565 == f3);
-    CHECK(parser.stats().crc_errors >= 2);  // Truncated sticky header + p2_bad_crc.
+    CHECK(got_frames[3].header.seq == 1 && got_frames[3].rgb565 == f1);
+    CHECK(parser.stats().crc_errors >= 1);
+    CHECK(parser.stats().dropped_frames >= 2);
 }
 
 struct FakeMirrorHarness {

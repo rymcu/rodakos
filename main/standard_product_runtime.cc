@@ -66,6 +66,9 @@
 #include <dev_display_lcd.h>
 #include <esp_board_manager.h>
 #include <esp_lvgl_port.h>
+#if defined(RODAKOS_RELEASE_TESTS)
+#include "phone_os/release_test_wiring.h"
+#endif
 #endif
 
 #if defined(RODAK_MAIN_HAS_STORAGE) && RODAK_MAIN_HAS_STORAGE
@@ -122,6 +125,10 @@ constexpr uint32_t kFactoryResetFlashTicks = 10;
 #if RODAKOS_STANDARD_HAS_IOT_KIT && RODAKOS_IOT_ENABLE_TEMP_HUMIDITY_SENSOR
 constexpr uint32_t kFirstSampleWaitMaxMs = 300;
 constexpr uint32_t kFirstSamplePollStepMs = 10;
+#endif
+
+#if defined(RODAKOS_RELEASE_TESTS) && RODAK_STANDARD_HAS_COMPACT_DISPLAY
+lv_display_t* g_release_compact_display = nullptr;
 #endif
 
 struct StandardRuntimeState {
@@ -343,6 +350,9 @@ bool PumpStandardInternalWork(void* ctx) {
         ran = true;
     }
 #endif
+#if defined(RODAKOS_RELEASE_TESTS) && RODAK_STANDARD_HAS_COMPACT_DISPLAY
+    rodakos::PumpReleaseTestDiagnostics();
+#endif
     return ran;
 }
 
@@ -405,6 +415,9 @@ void OnStandardAfterDispatch(void* ctx, int64_t now_us) {
     if (state.display_hooks != nullptr && state.display_hooks->on_tick != nullptr) {
         state.display_hooks->on_tick(state.display_hooks->context, now_us);
     }
+#if defined(RODAKOS_RELEASE_TESTS) && RODAK_STANDARD_HAS_COMPACT_DISPLAY
+    rodakos::PumpReleaseTestDiagnostics();
+#endif
 }
 
 void OnStandardLedTick(void* ctx, int64_t now_us) {
@@ -476,6 +489,9 @@ void OnStandardLedTick(void* ctx, int64_t now_us) {
     if (state.display_hooks != nullptr && state.display_hooks->on_tick != nullptr) {
         state.display_hooks->on_tick(state.display_hooks->context, now_us);
     }
+#if defined(RODAKOS_RELEASE_TESTS) && RODAK_STANDARD_HAS_COMPACT_DISPLAY
+    rodakos::PumpReleaseTestDiagnostics();
+#endif
 }
 
 void OnStandardHealthTick(void* ctx, int64_t, uint32_t lowest_stack_free) {
@@ -915,6 +931,22 @@ bool ComposeStandardStage(ProductContext& boot_ctx) {
         return false;
     }
 
+#if defined(RODAKOS_RELEASE_TESTS) && RODAK_STANDARD_HAS_COMPACT_DISPLAY
+    if (g_release_compact_display != nullptr) {
+        rodakos::InstallCompactReleaseScreenMirror({
+#if RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING
+            .serial_provisioning = state.serial_provisioning,
+#else
+            .serial_provisioning = nullptr,
+#endif
+            .ui = nullptr,
+            .lvgl_display = g_release_compact_display,
+            .wake_main_loop = DeviceRingDoorbell,
+            .wake_main_loop_context = &state,
+        });
+    }
+#endif
+
     if (state.wifi != nullptr) {
         auto* cloud_config = state.cloud_config;
         state.wifi->SetTrialRequiresCloudCheck([cloud_config]() {
@@ -1042,6 +1074,9 @@ void* OpenEspLvglCompactDisplay(void*, const CompactDisplayConfig& config) {
              static_cast<unsigned>(lcd_cfg->lcd_width),
              static_cast<unsigned>(lcd_cfg->lcd_height),
              static_cast<unsigned>(disp_cfg.buffer_size * sizeof(uint16_t) * 2));
+#if defined(RODAKOS_RELEASE_TESTS)
+    g_release_compact_display = disp;
+#endif
     return disp;
 }
 

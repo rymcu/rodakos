@@ -6,7 +6,7 @@ import sys
 
 
 def main() -> int:
-    objects = sys.argv[1:]
+    objects = [item for arg in sys.argv[1:] for item in arg.split(";") if item]
     if not objects:
         raise AssertionError("Expected at least one compiled macro-off object file")
     for obj in objects:

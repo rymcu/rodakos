@@ -40,5 +40,6 @@ add_test(
     NAME serial_screen_mirror_production_absence
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/verify_macro_off.py"
             $<TARGET_OBJECTS:serial_screen_mirror_production_off>
+    COMMAND_EXPAND_LISTS
 )
 set_tests_properties(serial_screen_mirror_production_absence PROPERTIES TIMEOUT 20)

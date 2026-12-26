@@ -742,6 +742,36 @@ bool ScreenMirrorStreamParser::TryConsumeBase64Chunk(size_t start_pos, size_t& c
     return true;
 }
 
+bool ScreenMirrorStreamParser::FindCompleteInnerFrame(size_t search_from,
+                                                      size_t& out_pos) const {
+    const size_t total_len = buffer_.size();
+    for (size_t i = search_from; i < total_len; ++i) {
+        const size_t rem = total_len - i;
+        if (buffer_[i] == '<' && rem >= kChunkPrefix.size() + kChunkSuffix.size() &&
+            std::memcmp(buffer_.data() + i, kChunkPrefix.data(), kChunkPrefix.size()) == 0) {
+            const size_t limit = std::min(total_len, i + kMaxChunkEnvelopeBytes);
+            for (size_t j = i + kChunkPrefix.size(); j + 1 < limit; ++j) {
+                if (buffer_[j] == '\r' || buffer_[j] == '\n') break;
+                if (buffer_[j] == '>' && buffer_[j + 1] == '>') {
+                    out_pos = i;
+                    return true;
+                }
+            }
+        }
+        if (buffer_[i] == kScreenMirrorMagic[0] && rem >= kScreenMirrorFramingBytes &&
+            std::memcmp(buffer_.data() + i, kScreenMirrorMagic, sizeof(kScreenMirrorMagic)) == 0 &&
+            buffer_[i + 4] == kScreenMirrorVersion) {
+            ScreenMirrorDecodedFrame probe;
+            if (DecodeScreenMirrorBinaryPacket(buffer_.data() + i, rem, probe) ==
+                ScreenMirrorDecodeStatus::kOk) {
+                out_pos = i;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void ScreenMirrorStreamParser::PushBytes(const uint8_t* data, size_t length) {
     if (data == nullptr || length == 0) return;
     buffer_.insert(buffer_.end(), data, data + length);
@@ -798,6 +828,13 @@ void ScreenMirrorStreamParser::PushBytes(const uint8_t* data, size_t length) {
                     const ScreenMirrorDecodeStatus status = DecodeScreenMirrorBinaryPacket(
                         buffer_.data() + cursor, rem, decoded, &packet_consumed);
                     if (status == ScreenMirrorDecodeStatus::kNeedMoreData) {
+                        size_t inner_pos = 0;
+                        if (FindCompleteInnerFrame(cursor + 4u, inner_pos)) {
+                            ++stats_.corrupt_chunks;
+                            ++stats_.dropped_frames;
+                            cursor = inner_pos;
+                            continue;
+                        }
                         break;  // Valid header; wait for remaining payload + CRC32 bytes.
                     }
                     if (status == ScreenMirrorDecodeStatus::kOk) {

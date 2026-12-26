@@ -179,6 +179,7 @@ public:
 
 private:
     bool TryConsumeBase64Chunk(size_t start_pos, size_t& consumed_end);
+    bool FindCompleteInnerFrame(size_t search_from, size_t& out_pos) const;
     void HandleParsedBase64Chunk(uint32_t seq,
                                  uint32_t idx,
                                  uint32_t total,
