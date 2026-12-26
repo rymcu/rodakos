@@ -904,7 +904,7 @@ set(__component____@NAME@_COMPONENT_SOURCE "project_extra_components")
 # REQUIRES of each module at 0539871, in order. esp_psram stays only where the chip supports PSRAM.
 PSRAM_TARGETS = ("esp32", "esp32s2", "esp32s3", "esp32p4")
 BASELINE_MODULE_REQUIRES = {
-    "rodakos_audio": ("rodakos_core", "rodakos_cloud", "espressif__esp_codec_dev", "chmorgan__esp-libhelix-mp3",
+    "rodakos_audio": ("rodakos_core", "rodakos_cloud", "espressif__esp_codec_dev",
                       "esp_board_manager", "esp_psram"),
     "rodakos_voice": ("rodakos_core", "rodakos_cloud", "rodakos_audio", "espressif__esp_websocket_client",
                       "espressif__esp-sr", "78__esp-opus", "78__esp-opus-encoder", "esp_psram"),

@@ -4,7 +4,7 @@ config RODAKOS_AUDIO_MUSIC_PLAYER
     bool "Compile MP3/WAV file playback and music library player"
     default y
     help
-        Compiles AudioService (WAV and Helix MP3 file playback) and
+        Compiles AudioService (WAV and minimp3 MP3 file playback) and
         MusicPlayerService into rodakos_audio. Disable when a product only needs
         AudioOutputService, AudioCodecInput, or AudioFocusService for voice or
         tones.
