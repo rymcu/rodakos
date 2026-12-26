@@ -1,0 +1,18 @@
+RodakOS Portable Open-Source WebRTC Peer Stack
+Copyright 2026 RodakOS Contributors
+
+This component provides a 100% C11 source-built WebRTC DataChannel peer
+transport for ESP-IDF 6.0.2 and POSIX/Linux hosts under the Apache License,
+Version 2.0 (see LICENSE). No prebuilt binary archives or chip-restricted
+Espressif Modified MIT files are included.
+
+Protocol architecture, STUN/SDP/ICE framing concepts, and security hardening
+patterns reference:
+- libpeer (https://github.com/sepfy/libpeer), Copyright (c) 2021 sepfy,
+  licensed under the MIT License (retained in LICENSE.libpeer).
+- openai-live-esp32 packages/peer (https://github.com/openai/openai-live-esp32),
+  Copyright 2026 OpenAI, licensed under the Apache License, Version 2.0.
+
+Cryptographic primitives are provided by Mbed TLS (Apache-2.0) and optional
+SRTP media key protection on ESP32-S3 links against Cisco libSRTP via the
+pinned `espressif/esp_libsrtp` package (BSD-3-Clause).

@@ -1,237 +1,246 @@
 /*
- * SPDX-FileCopyrightText: 2025 Espressif Systems (Shanghai) CO., LTD
- * SPDX-License-Identifier: LicenseRef-Espressif-Modified-MIT
- *
- * See LICENSE file for details.
+ * SPDX-FileCopyrightText: 2026 RodakOS Contributors
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #include "esp_peer.h"
-#include <stdlib.h>
-#include <string.h>
-#include "dtls_srtp.h"
+#include "esp_peer_default.h"
+#include "peer_default.h"
+#include "peer_dtls.h"
+#include "peer_pal.h"
 
-#define WEAK __attribute__((weak))
+#define ESP_PEER_HANDLE_MAGIC 0x45505248u /* 'EPRH' */
 
 typedef struct {
-    esp_peer_ops_t    ops;
-    esp_peer_handle_t handle;
-} peer_wrapper_t;
+    uint32_t              magic;
+    const esp_peer_ops_t *ops;
+    esp_peer_handle_t     impl;
+} esp_peer_wrapper_t;
 
-int esp_peer_open(esp_peer_cfg_t *cfg, const esp_peer_ops_t *ops, esp_peer_handle_t *handle)
+static esp_peer_wrapper_t *unwrap_peer(esp_peer_handle_t peer)
 {
-    if (cfg == NULL || ops == NULL || handle == NULL || ops->open == NULL) {
+    esp_peer_wrapper_t *w = (esp_peer_wrapper_t *)peer;
+    if (w == NULL || w->magic != ESP_PEER_HANDLE_MAGIC || w->ops == NULL) {
+        return NULL;
+    }
+    return w;
+}
+
+int esp_peer_open(esp_peer_cfg_t *cfg, const esp_peer_ops_t *ops,
+                  esp_peer_handle_t *peer)
+{
+    if (cfg == NULL || ops == NULL || ops->open == NULL || peer == NULL) {
         return ESP_PEER_ERR_INVALID_ARG;
     }
-    peer_wrapper_t *peer = calloc(1, sizeof(peer_wrapper_t));
-    if (peer == NULL) {
+    *peer = NULL;
+    esp_peer_wrapper_t *w =
+        (esp_peer_wrapper_t *)peer_pal_calloc(1u, sizeof(esp_peer_wrapper_t));
+    if (w == NULL) {
         return ESP_PEER_ERR_NO_MEM;
     }
-    memcpy(&peer->ops, ops, sizeof(esp_peer_ops_t));
-    int ret = ops->open(cfg, &peer->handle);
-    if (ret != ESP_PEER_ERR_NONE) {
-        free(peer);
-        return ret;
+    int rc = ops->open(cfg, &w->impl);
+    if (rc != ESP_PEER_ERR_NONE) {
+        peer_pal_free(w);
+        return rc;
     }
-    *handle = peer;
-    return ret;
+    w->magic = ESP_PEER_HANDLE_MAGIC;
+    w->ops = ops;
+    *peer = (esp_peer_handle_t)w;
+    return ESP_PEER_ERR_NONE;
 }
 
-int esp_peer_new_connection(esp_peer_handle_t handle)
+int esp_peer_new_connection(esp_peer_handle_t peer)
 {
-    if (handle == NULL) {
+    esp_peer_wrapper_t *w = unwrap_peer(peer);
+    if (w == NULL) {
         return ESP_PEER_ERR_INVALID_ARG;
     }
-    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
-    if (peer->ops.new_connection) {
-        return peer->ops.new_connection(peer->handle);
+    if (w->ops->new_connection == NULL) {
+        return ESP_PEER_ERR_NOT_SUPPORT;
+    }
+    return w->ops->new_connection(w->impl);
+}
+
+int esp_peer_create_data_channel(esp_peer_handle_t peer,
+                                 esp_peer_data_channel_cfg_t *ch_cfg)
+{
+    esp_peer_wrapper_t *w = unwrap_peer(peer);
+    if (w == NULL || ch_cfg == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    if (w->ops->create_data_channel == NULL) {
+        return ESP_PEER_ERR_NOT_SUPPORT;
+    }
+    return w->ops->create_data_channel(w->impl, ch_cfg);
+}
+
+int esp_peer_close_data_channel(esp_peer_handle_t peer, const char *label)
+{
+    esp_peer_wrapper_t *w = unwrap_peer(peer);
+    if (w == NULL || label == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    if (w->ops->close_data_channel == NULL) {
+        return ESP_PEER_ERR_NOT_SUPPORT;
+    }
+    return w->ops->close_data_channel(w->impl, label);
+}
+
+int esp_peer_update_ice_info(esp_peer_handle_t peer, esp_peer_role_t role,
+                             esp_peer_ice_server_cfg_t *server, int server_num)
+{
+    esp_peer_wrapper_t *w = unwrap_peer(peer);
+    if (w == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    if (w->ops->update_ice_info == NULL) {
+        return ESP_PEER_ERR_NOT_SUPPORT;
+    }
+    return w->ops->update_ice_info(w->impl, role, server, server_num);
+}
+
+int esp_peer_set_rtp_transformer(esp_peer_handle_t handle,
+                                 esp_peer_rtp_transform_role_t role,
+                                 esp_peer_rtp_transform_cb_t *transform_cb,
+                                 void *ctx)
+{
+    esp_peer_wrapper_t *w = unwrap_peer(handle);
+    if (w == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    if (w->ops->set_rtp_transformer == NULL) {
+        return ESP_PEER_ERR_NOT_SUPPORT;
+    }
+    return w->ops->set_rtp_transformer(w->impl, role, transform_cb, ctx);
+}
+
+int esp_peer_send_msg(esp_peer_handle_t peer, esp_peer_msg_t *msg)
+{
+    esp_peer_wrapper_t *w = unwrap_peer(peer);
+    if (w == NULL || msg == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    if (w->ops->send_msg == NULL) {
+        return ESP_PEER_ERR_NOT_SUPPORT;
+    }
+    return w->ops->send_msg(w->impl, msg);
+}
+
+int esp_peer_send_video(esp_peer_handle_t peer, esp_peer_video_frame_t *frame)
+{
+    esp_peer_wrapper_t *w = unwrap_peer(peer);
+    if (w == NULL || frame == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    if (w->ops->send_video == NULL) {
+        return ESP_PEER_ERR_NOT_SUPPORT;
+    }
+    return w->ops->send_video(w->impl, frame);
+}
+
+int esp_peer_send_audio(esp_peer_handle_t peer, esp_peer_audio_frame_t *info)
+{
+    esp_peer_wrapper_t *w = unwrap_peer(peer);
+    if (w == NULL || info == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    if (w->ops->send_audio == NULL) {
+        return ESP_PEER_ERR_NOT_SUPPORT;
+    }
+    return w->ops->send_audio(w->impl, info);
+}
+
+int esp_peer_send_data(esp_peer_handle_t peer, esp_peer_data_frame_t *frame)
+{
+    esp_peer_wrapper_t *w = unwrap_peer(peer);
+    if (w == NULL || frame == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    if (w->ops->send_data == NULL) {
+        return ESP_PEER_ERR_NOT_SUPPORT;
+    }
+    return w->ops->send_data(w->impl, frame);
+}
+
+int esp_peer_main_loop(esp_peer_handle_t peer)
+{
+    esp_peer_wrapper_t *w = unwrap_peer(peer);
+    if (w == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    if (w->ops->main_loop == NULL) {
+        return ESP_PEER_ERR_NOT_SUPPORT;
+    }
+    return w->ops->main_loop(w->impl);
+}
+
+int esp_peer_wait_event(esp_peer_handle_t peer, uint32_t timeout_ms)
+{
+    esp_peer_wrapper_t *w = unwrap_peer(peer);
+    if (w == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    if (w->ops == esp_peer_get_default_impl()) {
+        return peer_default_wait_event(w->impl, timeout_ms);
     }
     return ESP_PEER_ERR_NOT_SUPPORT;
 }
 
-int esp_peer_create_data_channel(esp_peer_handle_t handle, esp_peer_data_channel_cfg_t *ch_cfg)
+int esp_peer_disconnect(esp_peer_handle_t peer)
 {
-    if (handle == NULL) {
+    esp_peer_wrapper_t *w = unwrap_peer(peer);
+    if (w == NULL) {
         return ESP_PEER_ERR_INVALID_ARG;
     }
-    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
-    if (peer->ops.create_data_channel) {
-        return peer->ops.create_data_channel(peer->handle, ch_cfg);
+    if (w->ops->disconnect == NULL) {
+        return ESP_PEER_ERR_NOT_SUPPORT;
     }
-    return ESP_PEER_ERR_NOT_SUPPORT;
+    return w->ops->disconnect(w->impl);
 }
 
-int esp_peer_close_data_channel(esp_peer_handle_t handle, const char *label)
+int esp_peer_query(esp_peer_handle_t peer)
 {
-    if (handle == NULL) {
+    esp_peer_wrapper_t *w = unwrap_peer(peer);
+    if (w == NULL) {
         return ESP_PEER_ERR_INVALID_ARG;
     }
-    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
-    if (peer->ops.close_data_channel) {
-        return peer->ops.close_data_channel(peer->handle, label);
+    if (w->ops->query == NULL) {
+        return ESP_PEER_ERR_NOT_SUPPORT;
     }
-    return ESP_PEER_ERR_NOT_SUPPORT;
-}
-
-int esp_peer_update_ice_info(esp_peer_handle_t handle, esp_peer_role_t role, esp_peer_ice_server_cfg_t* server, int server_num)
-{
-    if (handle == NULL) {
-        return ESP_PEER_ERR_INVALID_ARG;
-    }
-    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
-    if (peer->ops.update_ice_info) {
-        return peer->ops.update_ice_info(peer->handle, role, server, server_num);
-    }
-    return ESP_PEER_ERR_NOT_SUPPORT;
-}
-
-int esp_peer_send_msg(esp_peer_handle_t handle, esp_peer_msg_t *msg)
-{
-    if (handle == NULL) {
-        return ESP_PEER_ERR_INVALID_ARG;
-    }
-    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
-    if (peer->ops.send_msg) {
-        return peer->ops.send_msg(peer->handle, msg);
-    }
-    return ESP_PEER_ERR_NOT_SUPPORT;
-}
-
-int esp_peer_send_video(esp_peer_handle_t handle, esp_peer_video_frame_t *info)
-{
-    if (handle == NULL || info == NULL) {
-        return ESP_PEER_ERR_INVALID_ARG;
-    }
-    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
-    if (peer->ops.send_video) {
-        return peer->ops.send_video(peer->handle, info);
-    }
-    return ESP_PEER_ERR_NOT_SUPPORT;
-}
-
-int esp_peer_send_audio(esp_peer_handle_t handle, esp_peer_audio_frame_t *info)
-{
-    if (handle == NULL || info == NULL) {
-        return ESP_PEER_ERR_INVALID_ARG;
-    }
-    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
-    if (peer->ops.send_audio) {
-        return peer->ops.send_audio(peer->handle, info);
-    }
-    return ESP_PEER_ERR_NOT_SUPPORT;
-}
-
-int esp_peer_send_data(esp_peer_handle_t handle, esp_peer_data_frame_t *info)
-{
-    if (handle == NULL || info == NULL) {
-        return ESP_PEER_ERR_INVALID_ARG;
-    }
-    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
-    if (peer->ops.send_data) {
-        return peer->ops.send_data(peer->handle, info);
-    }
-    return ESP_PEER_ERR_NOT_SUPPORT;
-}
-
-int esp_peer_set_rtp_transformer(esp_peer_handle_t handle, esp_peer_rtp_transform_role_t role,
-                                 esp_peer_rtp_transform_cb_t *transform_cb, void *ctx)
-{
-    if (handle == NULL) {
-        return ESP_PEER_ERR_INVALID_ARG;
-    }
-    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
-    if (peer->ops.set_rtp_transformer) {
-        return peer->ops.set_rtp_transformer(peer->handle, role, transform_cb, ctx);
-    }
-    return ESP_PEER_ERR_NOT_SUPPORT;
-}
-
-int esp_peer_main_loop(esp_peer_handle_t handle)
-{
-    if (handle == NULL) {
-        return ESP_PEER_ERR_INVALID_ARG;
-    }
-    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
-    if (peer->ops.main_loop) {
-        return peer->ops.main_loop(peer->handle);
-    }
-    return ESP_PEER_ERR_NOT_SUPPORT;
-}
-
-int esp_peer_disconnect(esp_peer_handle_t handle)
-{
-    if (handle == NULL) {
-        return ESP_PEER_ERR_INVALID_ARG;
-    }
-    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
-    if (peer->ops.disconnect) {
-        return peer->ops.disconnect(peer->handle);
-    }
-    return ESP_PEER_ERR_NOT_SUPPORT;
-}
-
-int esp_peer_query(esp_peer_handle_t handle)
-{
-    if (handle == NULL) {
-        return ESP_PEER_ERR_INVALID_ARG;
-    }
-    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
-    if (peer->ops.query) {
-        peer->ops.query(peer->handle);
-        return ESP_PEER_ERR_NONE;
-    }
-    return ESP_PEER_ERR_NOT_SUPPORT;
-}
-
-int esp_peer_close(esp_peer_handle_t handle)
-{
-    if (handle == NULL) {
-        return ESP_PEER_ERR_INVALID_ARG;
-    }
-    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
-    int ret = ESP_PEER_ERR_NOT_SUPPORT;
-    if (peer->ops.close) {
-        ret = peer->ops.close(peer->handle);
-    }
-    free(peer);
-    return ret;
-}
-
-/**
- * @brief  Following API may specially supported by peer default
- *         Add Weak implementation to avoid build issue if using other PeerConnection implement
- */
-int WEAK peer_default_get_paired_addr(esp_peer_handle_t handle, esp_peer_addr_t *addr)
-{
-    return ESP_PEER_ERR_NOT_SUPPORT;
+    w->ops->query(w->impl);
+    return ESP_PEER_ERR_NONE;
 }
 
 int esp_peer_get_paired_addr(esp_peer_handle_t handle, esp_peer_addr_t *addr)
 {
-    if (handle == NULL) {
+    esp_peer_wrapper_t *w = unwrap_peer(handle);
+    if (w == NULL || addr == NULL) {
         return ESP_PEER_ERR_INVALID_ARG;
     }
-    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
-    return peer_default_get_paired_addr(peer->handle, addr);
+    if (w->ops == esp_peer_get_default_impl()) {
+        return peer_default_get_paired_addr(w->impl, addr);
+    }
+    return ESP_PEER_ERR_NOT_SUPPORT;
+}
+
+int esp_peer_close(esp_peer_handle_t peer)
+{
+    esp_peer_wrapper_t *w = unwrap_peer(peer);
+    if (w == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    int rc = ESP_PEER_ERR_NONE;
+    if (w->ops->close != NULL) {
+        rc = w->ops->close(w->impl);
+    }
+    w->magic = 0;
+    peer_pal_zeroize(w, sizeof(*w));
+    peer_pal_free(w);
+    return rc;
 }
 
 int esp_peer_pre_generate_cert(void)
 {
-    int ret = dtls_srtp_gen_cert();
-    return ret == 0 ? ESP_PEER_ERR_NONE : ESP_PEER_ERR_FAIL;
-}
-
-int WEAK peer_default_set_peer_prefer_codec(esp_peer_handle_t handle, esp_peer_codec_caps_t codec_caps)
-{
-    (void)handle;
-    (void)codec_caps;
-    return ESP_PEER_ERR_NOT_SUPPORT;
-}
-
-int esp_peer_set_peer_prefer_codec(esp_peer_handle_t handle, esp_peer_codec_caps_t codec_caps)
-{
-    if (handle == NULL) {
-        return ESP_PEER_ERR_INVALID_ARG;
-    }
-    peer_wrapper_t *w = (peer_wrapper_t *)handle;
-    return peer_default_set_peer_prefer_codec(w->handle, codec_caps);
+    return peer_dtls_pre_generate_cert() == 0 ? ESP_PEER_ERR_NONE
+                                              : ESP_PEER_ERR_FAIL;
 }
