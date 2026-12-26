@@ -1,6 +1,7 @@
 #include "test_framework.h"
 #include "host_runtime.h"
 #include "rodakos_adapters/wifi_adapter.h"
+#include "rodakos_adapters/wifi_config.h"
 #include "rodakos_adapters/wifi_connection_policy.h"
 #include <atomic>
 #include <condition_variable>
@@ -354,4 +355,393 @@ RODAK_TEST("WiFi scanning works after a failed attempt with no fallback") {
     RODAK_CHECK_EQ(fixture.wifi->GetStatus(), WiFiStatus::kFailed);
     RODAK_CHECK(fixture.wifi->DisconnectAndWait(2000));
     RODAK_CHECK(fixture.wifi->StartScan([](const std::vector<WiFiScanResult>&) {}));
+}
+
+RODAK_TEST("WiFiConfig upgrades legacy single-slot NVS and preserves confirmed backup across trial writes") {
+    Reset();
+    SeedLegacyNvsWifi("legacy-ap", "legacy-pass");
+
+    WiFiConfig config;
+    WiFiTrialState state;
+    RODAK_CHECK(config.GetTrialState(state));
+    RODAK_CHECK_FALSE(state.active);
+    RODAK_CHECK_FALSE(state.has_backup);
+    RODAK_CHECK_EQ(state.active_ssid, std::string("legacy-ap"));
+
+    RODAK_CHECK(config.SaveCredentials("trial-one", "pass-one"));
+    RODAK_CHECK(config.GetTrialState(state));
+    RODAK_CHECK(state.active);
+    RODAK_CHECK(state.has_backup);
+    RODAK_CHECK_EQ(state.active_ssid, std::string("trial-one"));
+    RODAK_CHECK_EQ(state.backup_ssid, std::string("legacy-ap"));
+
+    // A second reprovisioning while still unconfirmed must keep the confirmed backup slot.
+    RODAK_CHECK(config.SaveCredentials("trial-two", "pass-two"));
+    RODAK_CHECK(config.GetTrialState(state));
+    RODAK_CHECK(state.active);
+    RODAK_CHECK_EQ(state.active_ssid, std::string("trial-two"));
+    RODAK_CHECK_EQ(state.backup_ssid, std::string("legacy-ap"));
+
+    std::string backup_ssid;
+    std::string backup_pass;
+    RODAK_CHECK(config.LoadBackupCredentials(backup_ssid, backup_pass));
+    RODAK_CHECK_EQ(backup_ssid, std::string("legacy-ap"));
+    RODAK_CHECK_EQ(backup_pass, std::string("legacy-pass"));
+}
+
+RODAK_TEST("WiFi first provisioning saves directly as confirmed and never rolls back") {
+    Fixture f;
+    WiFiConfig config;
+    RODAK_CHECK(config.SaveCredentials("first-ap", "first-pass"));
+
+    WiFiTrialState state;
+    RODAK_CHECK(config.GetTrialState(state));
+    RODAK_CHECK_FALSE(state.active);
+    RODAK_CHECK_FALSE(state.has_backup);
+
+    bool rollback_called = false;
+    f.wifi->SetTrialRollbackCallback([&](const std::string&, const std::string&) {
+        rollback_called = true;
+    });
+    RODAK_CHECK(f.wifi->Connect("first-ap", "first-pass", [&](WiFiStatus s) {
+        f.callbacks.push_back(s);
+    }));
+    Disconnected("first-ap", false, 202);
+    RODAK_CHECK_FALSE(rollback_called);
+    RODAK_CHECK_EQ(f.wifi->GetStatus(), WiFiStatus::kFailed);
+    RODAK_CHECK_EQ(config.GetSavedSSID(), std::string("first-ap"));
+}
+
+RODAK_TEST("WiFi trial promotes immediately on IP for unbound devices and clears backup") {
+    Fixture f;
+    WiFiConfig config;
+    RODAK_CHECK(config.SaveCredentials("home-ap", "home-pass"));
+    RODAK_CHECK(config.SaveCredentials("office-ap", "office-pass"));
+    f.wifi->SetTrialRequiresCloudCheck([]() { return false; });
+
+    RODAK_CHECK(f.wifi->Connect("office-ap", "office-pass", [&](WiFiStatus s) {
+        f.callbacks.push_back(s);
+    }));
+    Connected("office-ap");
+    GotIP();
+
+    WiFiTrialState state;
+    RODAK_CHECK(config.GetTrialState(state));
+    RODAK_CHECK_FALSE(state.active);
+    RODAK_CHECK_FALSE(state.has_backup);
+    RODAK_CHECK_EQ(state.active_ssid, std::string("office-ap"));
+    RODAK_CHECK(NvsGetString("wifi", "prev_ssid").empty());
+    RODAK_CHECK(NvsGetString("wifi", "prev_pass").empty());
+    RODAK_CHECK_EQ(NvsGetInt("wifi", "trial_fails", -1), 0);
+}
+
+RODAK_TEST("WiFi trial waits for cloud confirmation on bound devices and promotes on MQTT reachability") {
+    Fixture f;
+    WiFiConfig config;
+    RODAK_CHECK(config.SaveCredentials("home-ap", "home-pass"));
+    RODAK_CHECK(config.SaveCredentials("office-ap", "office-pass"));
+    f.wifi->SetTrialRequiresCloudCheck([]() { return true; });
+
+    RODAK_CHECK(f.wifi->Connect("office-ap", "office-pass", [&](WiFiStatus s) {
+        f.callbacks.push_back(s);
+    }));
+    Connected("office-ap");
+    GotIP();
+
+    WiFiTrialState state;
+    RODAK_CHECK(config.GetTrialState(state));
+    RODAK_CHECK(state.active);
+    RODAK_CHECK_EQ(state.backup_ssid, std::string("home-ap"));
+
+    Advance(kWiFiTrialTimeoutMs - 1000);
+    RODAK_CHECK(config.GetTrialState(state));
+    RODAK_CHECK(state.active);
+    RODAK_CHECK_EQ(f.wifi->GetConnectedSSID(), std::string("office-ap"));
+
+    f.wifi->NotifyCloudReachable();
+    RODAK_CHECK(config.GetTrialState(state));
+    RODAK_CHECK_FALSE(state.active);
+    RODAK_CHECK_FALSE(state.has_backup);
+    RODAK_CHECK_EQ(state.active_ssid, std::string("office-ap"));
+    RODAK_CHECK(NvsGetString("wifi", "prev_pass").empty());
+
+    // Advancing well past the old deadline cannot roll back a promoted network.
+    Advance(kWiFiTrialTimeoutMs);
+    RODAK_CHECK_EQ(f.wifi->GetStatus(), WiFiStatus::kConnected);
+    RODAK_CHECK_EQ(ConfiguredSSID(), std::string("office-ap"));
+}
+
+RODAK_TEST("WiFi Settings save-after-connect flow activates trial and handles early or late cloud confirmation") {
+    // Case 1: MQTT connects before Settings persists the trial credentials.
+    {
+        Fixture f;
+        WiFiConfig config;
+        RODAK_CHECK(config.SaveCredentials("home-ap", "home-pass"));
+        f.wifi->SetTrialRequiresCloudCheck([]() { return true; });
+
+        RODAK_CHECK(f.wifi->Connect("office-ap", "office-pass", [&](WiFiStatus s) {
+            f.callbacks.push_back(s);
+        }));
+        Connected("office-ap");
+        GotIP();
+        f.wifi->NotifyCloudReachable();
+
+        RODAK_CHECK(config.SaveCredentials("office-ap", "office-pass"));
+        f.wifi->SyncTrialFromStorage();
+
+        WiFiTrialState state;
+        RODAK_CHECK(config.GetTrialState(state));
+        RODAK_CHECK_FALSE(state.active);
+        RODAK_CHECK_FALSE(state.has_backup);
+        RODAK_CHECK_EQ(state.active_ssid, std::string("office-ap"));
+    }
+
+    // Case 2: Settings saves a captive portal after IP; trial rolls back after 120 s.
+    {
+        Fixture f;
+        WiFiConfig config;
+        RODAK_CHECK(config.SaveCredentials("home-ap", "home-pass"));
+        f.wifi->SetTrialRequiresCloudCheck([]() { return true; });
+
+        std::string rolled_from;
+        std::string rolled_to;
+        f.wifi->SetTrialRollbackCallback([&](const std::string& from, const std::string& to) {
+            rolled_from = from;
+            rolled_to = to;
+        });
+
+        RODAK_CHECK(f.wifi->Connect("captive-ap", "captive-pass", [&](WiFiStatus s) {
+            f.callbacks.push_back(s);
+        }));
+        Connected("captive-ap");
+        GotIP();
+        RODAK_CHECK(config.SaveCredentials("captive-ap", "captive-pass"));
+        f.wifi->SyncTrialFromStorage();
+
+        WiFiTrialState state;
+        RODAK_CHECK(config.GetTrialState(state));
+        RODAK_CHECK(state.active);
+        RODAK_CHECK_EQ(state.failed_attempts, 1);
+
+        Advance(kWiFiTrialTimeoutMs);
+        RODAK_CHECK_EQ(rolled_from, std::string("captive-ap"));
+        RODAK_CHECK_EQ(rolled_to, std::string("home-ap"));
+        RODAK_CHECK_EQ(ConfiguredSSID(), std::string("home-ap"));
+        RODAK_CHECK_EQ(ConfiguredPassword(), std::string("home-pass"));
+        Connected("home-ap");
+        GotIP();
+        RODAK_CHECK_EQ(f.wifi->GetStatus(), WiFiStatus::kConnected);
+        RODAK_CHECK_EQ(f.wifi->GetConnectedSSID(), std::string("home-ap"));
+        RODAK_CHECK_EQ(DriverOverlaps(), 0);
+    }
+}
+
+RODAK_TEST("WiFi trial rolls back a bound captive portal after 120 s including async disconnect barrier") {
+    Fixture f;
+    WiFiConfig config;
+    RODAK_CHECK(config.SaveCredentials("home-ap", "home-pass"));
+    RODAK_CHECK(config.SaveCredentials("captive-ap", "captive-pass"));
+    f.wifi->SetTrialRequiresCloudCheck([]() { return true; });
+
+    std::string rolled_from;
+    std::string rolled_to;
+    f.wifi->SetTrialRollbackCallback([&](const std::string& from, const std::string& to) {
+        rolled_from = from;
+        rolled_to = to;
+    });
+
+    RODAK_CHECK(f.wifi->Connect("captive-ap", "captive-pass", [&](WiFiStatus s) {
+        f.callbacks.push_back(s);
+    }));
+    Connected("captive-ap");
+    GotIP();
+
+    // Driver returns ESP_OK on disconnect and settles asynchronously on DISCONNECTED.
+    SetDisconnectResult(ESP_OK);
+    Advance(kWiFiTrialTimeoutMs - 1);
+    RODAK_CHECK_EQ(ConfiguredSSID(), std::string("captive-ap"));
+    RODAK_CHECK(rolled_to.empty());
+
+    Advance(1);
+    RODAK_CHECK_EQ(DisconnectCalls(), 1);
+    // Still waiting for driver disconnect confirmation before switching SSID.
+    RODAK_CHECK_EQ(ConfiguredSSID(), std::string("captive-ap"));
+
+    // Late GOT_IP for the captive portal cannot reopen the rolled-back generation.
+    StaleGotIP(0xc0000201);
+    RODAK_CHECK_EQ(f.wifi->GetStatus(), WiFiStatus::kConnecting);
+
+    // Driver confirms disconnect: adapter now switches to the backup credentials.
+    Disconnected("captive-ap");
+    RODAK_CHECK_EQ(rolled_from, std::string("captive-ap"));
+    RODAK_CHECK_EQ(rolled_to, std::string("home-ap"));
+    RODAK_CHECK_EQ(ConfiguredSSID(), std::string("home-ap"));
+    RODAK_CHECK_EQ(ConfiguredPassword(), std::string("home-pass"));
+
+    Connected("home-ap");
+    GotIP(0xc0000209);
+    RODAK_CHECK_EQ(f.wifi->GetStatus(), WiFiStatus::kConnected);
+    RODAK_CHECK_EQ(f.wifi->GetConnectedSSID(), std::string("home-ap"));
+    RODAK_CHECK_EQ(f.wifi->GetIPAddress(), std::string("192.0.2.9"));
+    // Trial callback must not receive a second kConnected for the backup network.
+    RODAK_CHECK_EQ(f.callbacks.size(), static_cast<size_t>(1));
+    RODAK_CHECK_EQ(DriverOverlaps(), 0);
+
+    std::string saved_ssid;
+    std::string saved_pass;
+    RODAK_CHECK(config.LoadCredentials(saved_ssid, saved_pass));
+    RODAK_CHECK_EQ(saved_ssid, std::string("home-ap"));
+    RODAK_CHECK_EQ(saved_pass, std::string("home-pass"));
+    WiFiTrialState state;
+    RODAK_CHECK(config.GetTrialState(state));
+    RODAK_CHECK_FALSE(state.active);
+    RODAK_CHECK_FALSE(state.has_backup);
+    SetDisconnectResult(ESP_ERR_WIFI_NOT_CONNECT);
+}
+
+RODAK_TEST("WiFi trial rolls back immediately on wrong password without waiting 120 s") {
+    Fixture f;
+    WiFiConfig config;
+    RODAK_CHECK(config.SaveCredentials("home-ap", "home-pass"));
+    RODAK_CHECK(config.SaveCredentials("wrong-pass-ap", "bad-secret"));
+    f.wifi->SetTrialRequiresCloudCheck([]() { return true; });
+
+    std::string rolled_from;
+    std::string rolled_to;
+    f.wifi->SetTrialRollbackCallback([&](const std::string& from, const std::string& to) {
+        rolled_from = from;
+        rolled_to = to;
+    });
+
+    RODAK_CHECK(f.wifi->Connect("wrong-pass-ap", "bad-secret", [&](WiFiStatus s) {
+        f.callbacks.push_back(s);
+    }));
+    Disconnected("wrong-pass-ap", false, 202);
+
+    RODAK_CHECK_EQ(rolled_from, std::string("wrong-pass-ap"));
+    RODAK_CHECK_EQ(rolled_to, std::string("home-ap"));
+    RODAK_CHECK(f.wifi->LastFailureWasAuthRejected());
+    RODAK_CHECK_EQ(f.wifi->AuthRejectedSSID(), std::string("wrong-pass-ap"));
+    RODAK_CHECK_EQ(f.callbacks.size(), static_cast<size_t>(1));
+    RODAK_CHECK_EQ(f.callbacks[0], WiFiStatus::kFailed);
+    RODAK_CHECK_EQ(ConfiguredSSID(), std::string("home-ap"));
+    RODAK_CHECK_EQ(ConfiguredPassword(), std::string("home-pass"));
+
+    Connected("home-ap");
+    GotIP();
+    RODAK_CHECK_EQ(f.wifi->GetStatus(), WiFiStatus::kConnected);
+    RODAK_CHECK_EQ(f.wifi->GetConnectedSSID(), std::string("home-ap"));
+    RODAK_CHECK_EQ(DriverOverlaps(), 0);
+}
+
+RODAK_TEST("WiFi trial rolls back when AP-not-found exhausts initial connect retries") {
+    Fixture f;
+    WiFiConfig config;
+    RODAK_CHECK(config.SaveCredentials("home-ap", "home-pass"));
+    RODAK_CHECK(config.SaveCredentials("missing-ap", "some-pass"));
+    f.wifi->SetTrialRequiresCloudCheck([]() { return false; });
+
+    std::string rolled_to;
+    f.wifi->SetTrialRollbackCallback([&](const std::string&, const std::string& to) {
+        rolled_to = to;
+    });
+
+    RODAK_CHECK(f.wifi->Connect("missing-ap", "some-pass", [&](WiFiStatus s) {
+        f.callbacks.push_back(s);
+    }));
+    for (int i = 0; i < 4; ++i) {
+        Disconnected("missing-ap", false, 201);
+    }
+
+    RODAK_CHECK_EQ(rolled_to, std::string("home-ap"));
+    RODAK_CHECK_EQ(ConfiguredSSID(), std::string("home-ap"));
+    RODAK_CHECK_EQ(ConfiguredPassword(), std::string("home-pass"));
+    Connected("home-ap");
+    GotIP();
+    RODAK_CHECK_EQ(f.wifi->GetStatus(), WiFiStatus::kConnected);
+    RODAK_CHECK_EQ(f.wifi->GetConnectedSSID(), std::string("home-ap"));
+}
+
+RODAK_TEST("WiFi trial persists attempt counts across power-loss reboots and rolls back after budget") {
+    Reset();
+    WiFiConfig config;
+    RODAK_CHECK(config.SaveCredentials("home-ap", "home-pass"));
+    RODAK_CHECK(config.SaveCredentials("blackhole-ap", "blackhole-pass"));
+
+    for (int boot = 1; boot <= kWiFiTrialMaxAttempts; ++boot) {
+        std::unique_ptr<WiFiAdapter> wifi(CreateWiFiAdapter());
+        RODAK_CHECK(wifi->Init());
+        wifi->SetTrialRequiresCloudCheck([]() { return true; });
+        RODAK_CHECK(wifi->Connect("blackhole-ap", "blackhole-pass", [](WiFiStatus) {}));
+        RODAK_CHECK_EQ(ConfiguredSSID(), std::string("blackhole-ap"));
+        WiFiTrialState state;
+        RODAK_CHECK(config.GetTrialState(state));
+        RODAK_CHECK(state.active);
+        RODAK_CHECK_EQ(state.failed_attempts, boot);
+        // Simulate sudden power cut before the 120 s timeout completes.
+        wifi->Deinit();
+    }
+
+    // Boot #6 sees trial_fails == kWiFiTrialMaxAttempts and rolls back immediately.
+    std::unique_ptr<WiFiAdapter> wifi(CreateWiFiAdapter());
+    RODAK_CHECK(wifi->Init());
+    std::string rolled_from;
+    std::string rolled_to;
+    wifi->SetTrialRollbackCallback([&](const std::string& from, const std::string& to) {
+        rolled_from = from;
+        rolled_to = to;
+    });
+    RODAK_CHECK(wifi->Connect("blackhole-ap", "blackhole-pass", [](WiFiStatus) {}));
+    RODAK_CHECK_EQ(rolled_from, std::string("blackhole-ap"));
+    RODAK_CHECK_EQ(rolled_to, std::string("home-ap"));
+    RODAK_CHECK_EQ(ConfiguredSSID(), std::string("home-ap"));
+    RODAK_CHECK_EQ(ConfiguredPassword(), std::string("home-pass"));
+
+    Connected("home-ap");
+    GotIP();
+    RODAK_CHECK_EQ(wifi->GetStatus(), WiFiStatus::kConnected);
+    RODAK_CHECK_EQ(wifi->GetConnectedSSID(), std::string("home-ap"));
+
+    WiFiTrialState state;
+    RODAK_CHECK(config.GetTrialState(state));
+    RODAK_CHECK_FALSE(state.active);
+    RODAK_CHECK_FALSE(state.has_backup);
+    RODAK_CHECK_EQ(state.active_ssid, std::string("home-ap"));
+}
+
+RODAK_TEST("WiFiConfig ClearCredentials wipes backup slot and NVS write failure restores prior snapshot") {
+    Reset();
+    WiFiConfig config;
+    RODAK_CHECK(config.SaveCredentials("home-ap", "home-pass"));
+
+    // Inject a partial NVS write failure mid-snapshot and verify atomic restore.
+    FailNextNvsWriteKey("prev_pass");
+    RODAK_CHECK_FALSE(config.SaveCredentials("broken-ap", "broken-pass"));
+    std::string ssid;
+    std::string password;
+    RODAK_CHECK(config.LoadCredentials(ssid, password));
+    RODAK_CHECK_EQ(ssid, std::string("home-ap"));
+    RODAK_CHECK_EQ(password, std::string("home-pass"));
+    WiFiTrialState state;
+    RODAK_CHECK(config.GetTrialState(state));
+    RODAK_CHECK_FALSE(state.active);
+    RODAK_CHECK_FALSE(state.has_backup);
+
+    // Enter trial, then verify ClearCredentials leaves zero residual keys/secrets.
+    RODAK_CHECK(config.SaveCredentials("trial-ap", "trial-pass"));
+    RODAK_CHECK(config.GetTrialState(state));
+    RODAK_CHECK(state.active);
+    RODAK_CHECK(config.ClearCredentials());
+
+    RODAK_CHECK_FALSE(config.LoadCredentials(ssid, password));
+    RODAK_CHECK(config.GetTrialState(state));
+    RODAK_CHECK_FALSE(state.active);
+    RODAK_CHECK_FALSE(state.has_backup);
+    RODAK_CHECK(NvsGetString("wifi", "ssid").empty());
+    RODAK_CHECK(NvsGetString("wifi", "password").empty());
+    RODAK_CHECK(NvsGetString("wifi", "prev_ssid").empty());
+    RODAK_CHECK(NvsGetString("wifi", "prev_pass").empty());
+    RODAK_CHECK_FALSE(NvsGetBool("wifi", "confirmed", true));
+    RODAK_CHECK_FALSE(NvsGetBool("wifi", "trial", true));
+    RODAK_CHECK_EQ(NvsGetInt("wifi", "trial_fails", -1), 0);
 }

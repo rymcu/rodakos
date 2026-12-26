@@ -62,3 +62,66 @@ RODAK_TEST("WiFi disconnect reasons map wrong passwords to an auth rejection") {
         RODAK_CHECK(ClassifyWiFiDisconnectReason(reason) == WiFiFailureKind::kOther);
     }
 }
+
+RODAK_TEST("WiFi trial evaluation requires an active trial with a backup slot") {
+    WiFiTrialEvaluationInput input;
+    input.auth_rejected = true;
+    input.elapsed_ms = kWiFiTrialTimeoutMs;
+    input.failed_attempts = kWiFiTrialMaxAttempts;
+    RODAK_CHECK(EvaluateWiFiTrial(input) == WiFiTrialDecision::kNone);
+
+    input.trial_active = true;
+    input.has_backup = false;
+    RODAK_CHECK(EvaluateWiFiTrial(input) == WiFiTrialDecision::kNone);
+}
+
+RODAK_TEST("WiFi trial promotes unbound devices on IP and bound devices only on cloud confirmation") {
+    WiFiTrialEvaluationInput unbound;
+    unbound.trial_active = true;
+    unbound.has_backup = true;
+    unbound.requires_cloud_confirmation = false;
+    unbound.has_ip = false;
+    RODAK_CHECK(EvaluateWiFiTrial(unbound) == WiFiTrialDecision::kNone);
+    unbound.has_ip = true;
+    RODAK_CHECK(EvaluateWiFiTrial(unbound) == WiFiTrialDecision::kPromote);
+
+    WiFiTrialEvaluationInput bound;
+    bound.trial_active = true;
+    bound.has_backup = true;
+    bound.requires_cloud_confirmation = true;
+    bound.has_ip = true;
+    bound.cloud_confirmed = false;
+    bound.elapsed_ms = static_cast<int64_t>(kWiFiTrialTimeoutMs) - 1;
+    RODAK_CHECK(EvaluateWiFiTrial(bound) == WiFiTrialDecision::kNone);
+
+    bound.cloud_confirmed = true;
+    RODAK_CHECK(EvaluateWiFiTrial(bound) == WiFiTrialDecision::kPromote);
+}
+
+RODAK_TEST("WiFi trial rolls back on auth failure, retry exhaustion, timeout, or reboot budget") {
+    WiFiTrialEvaluationInput base;
+    base.trial_active = true;
+    base.has_backup = true;
+    base.requires_cloud_confirmation = true;
+
+    WiFiTrialEvaluationInput auth_fail = base;
+    auth_fail.auth_rejected = true;
+    RODAK_CHECK(EvaluateWiFiTrial(auth_fail) == WiFiTrialDecision::kRollback);
+
+    WiFiTrialEvaluationInput exhausted = base;
+    exhausted.connect_exhausted = true;
+    RODAK_CHECK(EvaluateWiFiTrial(exhausted) == WiFiTrialDecision::kRollback);
+
+    WiFiTrialEvaluationInput timed_out = base;
+    timed_out.has_ip = true;
+    timed_out.elapsed_ms = kWiFiTrialTimeoutMs;
+    RODAK_CHECK(EvaluateWiFiTrial(timed_out) == WiFiTrialDecision::kRollback);
+
+    WiFiTrialEvaluationInput attempts_under = base;
+    attempts_under.failed_attempts = kWiFiTrialMaxAttempts - 1;
+    RODAK_CHECK(EvaluateWiFiTrial(attempts_under) == WiFiTrialDecision::kNone);
+
+    WiFiTrialEvaluationInput attempts_over = base;
+    attempts_over.failed_attempts = kWiFiTrialMaxAttempts;
+    RODAK_CHECK(EvaluateWiFiTrial(attempts_over) == WiFiTrialDecision::kRollback);
+}

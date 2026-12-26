@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -26,8 +27,23 @@ std::atomic<int> connect_calls{0}, disconnect_calls{0}, driver_calls{0}, overlap
 std::atomic<int> ip_info_calls{0};
 int timers_in_flight = 0;
 bool timer_deletion = false, associated = false, event_post_failure = false;
-std::string configured_ssid, associated_ssid;
+std::string configured_ssid, configured_password, associated_ssid;
 std::string netif_hostname, mdns_hostname, mdns_instance_name;
+struct NvsEntry {
+    enum class Kind { kString, kI32, kU8 } kind = Kind::kString;
+    std::string str_val;
+    int32_t i32_val = 0;
+    uint8_t u8_val = 0;
+};
+struct NvsHandleState {
+    std::string ns;
+    bool read_write = false;
+};
+std::map<std::string, std::map<std::string, NvsEntry>> nvs_store;
+std::map<nvs_handle_t, NvsHandleState> nvs_handles;
+nvs_handle_t next_nvs_handle = 1;
+std::string fail_next_nvs_write_key;
+bool fail_next_nvs_commit = false;
 esp_err_t mdns_init_result = ESP_OK;
 esp_err_t connect_result = ESP_OK, disconnect_result = ESP_ERR_WIFI_NOT_CONNECT;
 esp_err_t ap_info_result = ESP_OK;
@@ -54,7 +70,9 @@ void Reset() {
     handlers.clear(); timers.clear(); events.clear();
     now = 0; connect_calls = 0; disconnect_calls = 0; overlaps = 0; driver_calls = 0;
     timer_deletion = associated = event_post_failure = false;
-    configured_ssid.clear(); associated_ssid.clear();
+    configured_ssid.clear(); configured_password.clear(); associated_ssid.clear();
+    nvs_store.clear(); nvs_handles.clear(); next_nvs_handle = 1;
+    fail_next_nvs_write_key.clear(); fail_next_nvs_commit = false;
     connect_result = ESP_OK; disconnect_result = ESP_ERR_WIFI_NOT_CONNECT;
     ap_info_result = ESP_OK; ip_info_result = ESP_OK; live_ip = 0; ip_info_calls = 0;
     before_connect = {}; before_timer = {}; timers_in_flight = 0;
@@ -159,14 +177,185 @@ int IPInfoCalls() { return ip_info_calls; }
 int LiveTimers() { std::lock_guard<std::mutex> lock(mutex); return static_cast<int>(timers.size()); }
 bool TimerDeletionRequested() { std::lock_guard<std::mutex> lock(mutex); return timer_deletion; }
 std::string ConfiguredSSID() { std::lock_guard<std::mutex> lock(mutex); return configured_ssid; }
+std::string ConfiguredPassword() { std::lock_guard<std::mutex> lock(mutex); return configured_password; }
 std::string NetifHostname() { std::lock_guard<std::mutex> lock(mutex); return netif_hostname; }
 std::string MdnsHostname() { std::lock_guard<std::mutex> lock(mutex); return mdns_hostname; }
 std::string MdnsInstanceName() { std::lock_guard<std::mutex> lock(mutex); return mdns_instance_name; }
 void SetMdnsInitResult(esp_err_t error) { std::lock_guard<std::mutex> lock(mutex); mdns_init_result = error; }
+void SeedLegacyNvsWifi(const std::string& ssid, const std::string& password) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& ns = nvs_store["wifi"];
+    ns.clear();
+    ns["ssid"] = NvsEntry{NvsEntry::Kind::kString, ssid, 0, 0};
+    ns["password"] = NvsEntry{NvsEntry::Kind::kString, password, 0, 0};
+}
+void FailNextNvsWriteKey(const std::string& key) {
+    std::lock_guard<std::mutex> lock(mutex);
+    fail_next_nvs_write_key = key;
+}
+void FailNextNvsCommit(bool fail) {
+    std::lock_guard<std::mutex> lock(mutex);
+    fail_next_nvs_commit = fail;
+}
+std::string NvsGetString(const std::string& ns_name, const std::string& key) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto ns_it = nvs_store.find(ns_name);
+    if (ns_it == nvs_store.end()) return {};
+    auto key_it = ns_it->second.find(key);
+    if (key_it == ns_it->second.end() || key_it->second.kind != NvsEntry::Kind::kString) return {};
+    return key_it->second.str_val;
+}
+bool NvsGetBool(const std::string& ns_name, const std::string& key, bool default_value) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto ns_it = nvs_store.find(ns_name);
+    if (ns_it == nvs_store.end()) return default_value;
+    auto key_it = ns_it->second.find(key);
+    if (key_it == ns_it->second.end() || key_it->second.kind != NvsEntry::Kind::kU8) return default_value;
+    return key_it->second.u8_val != 0;
+}
+int32_t NvsGetInt(const std::string& ns_name, const std::string& key, int32_t default_value) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto ns_it = nvs_store.find(ns_name);
+    if (ns_it == nvs_store.end()) return default_value;
+    auto key_it = ns_it->second.find(key);
+    if (key_it == ns_it->second.end() || key_it->second.kind != NvsEntry::Kind::kI32) return default_value;
+    return key_it->second.i32_val;
+}
+bool NvsHasKey(const std::string& ns_name, const std::string& key) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto ns_it = nvs_store.find(ns_name);
+    return ns_it != nvs_store.end() && ns_it->second.find(key) != ns_it->second.end();
+}
 }
 const char* esp_err_to_name(esp_err_t) { return "fake-error"; }
 esp_err_t nvs_flash_init() { return ESP_OK; }
-esp_err_t nvs_flash_erase() { return ESP_OK; }
+esp_err_t nvs_flash_erase() {
+    std::lock_guard<std::mutex> lock(mutex);
+    nvs_store.clear();
+    return ESP_OK;
+}
+esp_err_t nvs_open(const char* name, nvs_open_mode_t open_mode, nvs_handle_t* out_handle) {
+    if (name == nullptr || out_handle == nullptr) return ESP_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (open_mode == NVS_READONLY && nvs_store.find(name) == nvs_store.end()) {
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
+    if (open_mode == NVS_READWRITE) {
+        (void)nvs_store[name];
+    }
+    const nvs_handle_t handle = next_nvs_handle++;
+    nvs_handles[handle] = NvsHandleState{name, open_mode == NVS_READWRITE};
+    *out_handle = handle;
+    return ESP_OK;
+}
+void nvs_close(nvs_handle_t handle) {
+    std::lock_guard<std::mutex> lock(mutex);
+    nvs_handles.erase(handle);
+}
+esp_err_t nvs_commit(nvs_handle_t handle) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = nvs_handles.find(handle);
+    if (it == nvs_handles.end() || !it->second.read_write) return ESP_ERR_INVALID_ARG;
+    if (fail_next_nvs_commit) {
+        fail_next_nvs_commit = false;
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+esp_err_t nvs_get_str(nvs_handle_t handle, const char* key, char* out_value, size_t* length) {
+    if (key == nullptr || length == nullptr) return ESP_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto hit = nvs_handles.find(handle);
+    if (hit == nvs_handles.end()) return ESP_ERR_INVALID_ARG;
+    auto ns_it = nvs_store.find(hit->second.ns);
+    if (ns_it == nvs_store.end()) return ESP_ERR_NVS_NOT_FOUND;
+    auto kit = ns_it->second.find(key);
+    if (kit == ns_it->second.end()) return ESP_ERR_NVS_NOT_FOUND;
+    if (kit->second.kind != NvsEntry::Kind::kString) return ESP_ERR_NVS_TYPE_MISMATCH;
+    const size_t required = kit->second.str_val.size() + 1;
+    if (out_value == nullptr) {
+        *length = required;
+        return ESP_OK;
+    }
+    if (*length < required) return ESP_ERR_NO_MEM;
+    std::memcpy(out_value, kit->second.str_val.c_str(), required);
+    *length = required;
+    return ESP_OK;
+}
+esp_err_t nvs_set_str(nvs_handle_t handle, const char* key, const char* value) {
+    if (key == nullptr || value == nullptr) return ESP_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto hit = nvs_handles.find(handle);
+    if (hit == nvs_handles.end() || !hit->second.read_write) return ESP_ERR_INVALID_ARG;
+    if (!fail_next_nvs_write_key.empty() && fail_next_nvs_write_key == key) {
+        fail_next_nvs_write_key.clear();
+        return ESP_FAIL;
+    }
+    nvs_store[hit->second.ns][key] = NvsEntry{NvsEntry::Kind::kString, value, 0, 0};
+    return ESP_OK;
+}
+esp_err_t nvs_get_i32(nvs_handle_t handle, const char* key, int32_t* out_value) {
+    if (key == nullptr || out_value == nullptr) return ESP_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto hit = nvs_handles.find(handle);
+    if (hit == nvs_handles.end()) return ESP_ERR_INVALID_ARG;
+    auto ns_it = nvs_store.find(hit->second.ns);
+    if (ns_it == nvs_store.end()) return ESP_ERR_NVS_NOT_FOUND;
+    auto kit = ns_it->second.find(key);
+    if (kit == ns_it->second.end()) return ESP_ERR_NVS_NOT_FOUND;
+    if (kit->second.kind != NvsEntry::Kind::kI32) return ESP_ERR_NVS_TYPE_MISMATCH;
+    *out_value = kit->second.i32_val;
+    return ESP_OK;
+}
+esp_err_t nvs_set_i32(nvs_handle_t handle, const char* key, int32_t value) {
+    if (key == nullptr) return ESP_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto hit = nvs_handles.find(handle);
+    if (hit == nvs_handles.end() || !hit->second.read_write) return ESP_ERR_INVALID_ARG;
+    if (!fail_next_nvs_write_key.empty() && fail_next_nvs_write_key == key) {
+        fail_next_nvs_write_key.clear();
+        return ESP_FAIL;
+    }
+    nvs_store[hit->second.ns][key] = NvsEntry{NvsEntry::Kind::kI32, {}, value, 0};
+    return ESP_OK;
+}
+esp_err_t nvs_get_u8(nvs_handle_t handle, const char* key, uint8_t* out_value) {
+    if (key == nullptr || out_value == nullptr) return ESP_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto hit = nvs_handles.find(handle);
+    if (hit == nvs_handles.end()) return ESP_ERR_INVALID_ARG;
+    auto ns_it = nvs_store.find(hit->second.ns);
+    if (ns_it == nvs_store.end()) return ESP_ERR_NVS_NOT_FOUND;
+    auto kit = ns_it->second.find(key);
+    if (kit == ns_it->second.end()) return ESP_ERR_NVS_NOT_FOUND;
+    if (kit->second.kind != NvsEntry::Kind::kU8) return ESP_ERR_NVS_TYPE_MISMATCH;
+    *out_value = kit->second.u8_val;
+    return ESP_OK;
+}
+esp_err_t nvs_set_u8(nvs_handle_t handle, const char* key, uint8_t value) {
+    if (key == nullptr) return ESP_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto hit = nvs_handles.find(handle);
+    if (hit == nvs_handles.end() || !hit->second.read_write) return ESP_ERR_INVALID_ARG;
+    if (!fail_next_nvs_write_key.empty() && fail_next_nvs_write_key == key) {
+        fail_next_nvs_write_key.clear();
+        return ESP_FAIL;
+    }
+    nvs_store[hit->second.ns][key] = NvsEntry{NvsEntry::Kind::kU8, {}, 0, value};
+    return ESP_OK;
+}
+esp_err_t nvs_get_stats(const char*, nvs_stats_t* nvs_stats) {
+    if (nvs_stats == nullptr) return ESP_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lock(mutex);
+    size_t used = 0;
+    for (const auto& entry : nvs_store) used += entry.second.size();
+    nvs_stats->used_entries = used;
+    nvs_stats->free_entries = 1000;
+    nvs_stats->available_entries = 1000;
+    nvs_stats->total_entries = used + 1000;
+    nvs_stats->namespace_count = nvs_store.size();
+    return ESP_OK;
+}
 esp_err_t esp_netif_init() { return ESP_OK; }
 esp_err_t esp_event_loop_create_default() { return ESP_OK; }
 esp_netif_t* esp_netif_create_default_wifi_sta() { DriverCall call; return &netif; }
@@ -201,6 +390,7 @@ esp_err_t esp_wifi_set_mode(int) { DriverCall call; return ESP_OK; }
 esp_err_t esp_wifi_set_config(int, const wifi_config_t* config) {
     DriverCall call; std::lock_guard<std::mutex> lock(mutex);
     configured_ssid.assign(reinterpret_cast<const char*>(config->sta.ssid), strnlen(reinterpret_cast<const char*>(config->sta.ssid), 32));
+    configured_password.assign(reinterpret_cast<const char*>(config->sta.password), strnlen(reinterpret_cast<const char*>(config->sta.password), 64));
     return ESP_OK;
 }
 esp_err_t esp_wifi_connect() {
