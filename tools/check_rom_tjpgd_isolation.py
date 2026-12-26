@@ -184,7 +184,7 @@ def scan_compile_commands_for_rom_tjpgd(
 def check_header_dependencies(build_dir: Path, ninja: str | None) -> int:
     """Check resolved header paths, including indirect and macro includes."""
     def check_path(path: str, owner: str) -> None:
-        if ("/" + path).replace("\\", "/").endswith("/rom/tjpgd.h"):
+        if ("/" + path).replace("\\", "/").lower().endswith("/rom/tjpgd.h"):
             raise ValueError(f"ROM TJpgDec dependency in {owner}: {path}")
 
     count = 0
@@ -201,14 +201,18 @@ def check_header_dependencies(build_dir: Path, ninja: str | None) -> int:
                     owner = line.split(": #deps ", 1)[0] if line.rstrip().endswith("(VALID)") else None
                     if owner:
                         count += 1
-                elif owner and "tjpgd.h" in line:
+                elif owner and "tjpgd.h" in line.lower():
                     check_path(line.strip(), owner)
             require(process.wait() == 0, "Could not read Ninja header dependencies")
     else:
         for dep in build_dir.rglob("*.obj.d"):
+            if "bootloader" in dep.relative_to(build_dir).parts:
+                continue
             count += 1
-            for path in dep.read_text(encoding="utf-8", errors="replace").split():
-                check_path(path, str(dep))
+            for token in dep.read_text(encoding="utf-8", errors="replace").split():
+                if token == "\\":
+                    continue
+                check_path(token, str(dep))
     require(count > 0, f"No compiler dependency records in {build_dir}")
     return count
 

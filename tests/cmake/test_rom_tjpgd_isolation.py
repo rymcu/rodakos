@@ -40,7 +40,14 @@ class DmaReserveTests(unittest.TestCase):
         check_dma_reserve(table)
         with self.assertRaisesRegex(ValueError, "extra.c.obj"):
             check_dma_reserve(table + "    esp-idf/main/libmain.a(extra.c.obj)\n")
-        with self.assertRaisesRegex(ValueError, "only caller"):
+        spoofed_def = (
+            "Cross Reference Table\n"
+            "esp_psram_extram_reserve_dma_pool    esp-idf/main/libmain.a(fake_psram.c.obj)\n"
+            "                                      esp-idf/freertos/libfreertos.a(app_startup.c.obj)\n"
+        )
+        with self.assertRaisesRegex(ValueError, "esp_psram to define"):
+            check_dma_reserve(spoofed_def)
+        with self.assertRaisesRegex(ValueError, "esp_psram to define"):
             check_dma_reserve(CLEAN_MAP)
 
 
@@ -132,16 +139,27 @@ class RomTjpgdIsolationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "No compiler dependency"):
                 guard.check_header_dependencies(root, None)
             dep = root / "app.cc.obj.d"
-            dep.write_text("app.cc.obj: app.cc jpeg.h /idf/esp32s3/rom/tjpgd.h\n", encoding="utf-8")
+            dep.write_text(
+                "app.cc.obj: app.cc \\\n  jpeg.h /idf/esp32s3/rom/tjpgd.h\n",
+                encoding="utf-8",
+            )
             with self.assertRaisesRegex(ValueError, "ROM TJpgDec dependency"):
                 guard.check_header_dependencies(root, None)
+            dep.write_text("app.cc.obj: app.cc \\\n  jpeg.h\n", encoding="utf-8")
+            bl_dir = root / "bootloader" / "esp-idf" / "main"
+            bl_dir.mkdir(parents=True)
+            (bl_dir / "boot.c.obj.d").write_text(
+                "boot.c.obj: boot.c /idf/esp32s3/rom/tjpgd.h\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.check_header_dependencies(root, None), 1)
             with patch.object(guard.subprocess, "Popen") as popen:
                 proc = popen.return_value.__enter__.return_value
                 proc.wait.return_value = 0
                 proc.stdout = [
                     "main/app.cc.obj: #deps 3, deps mtime 123 (VALID)\n",
                     "    products/test/app.cc\n", "    products/test/jpeg.h\n",
-                    "    C:\\idf\\esp32s3\\rom\\tjpgd.h\n",
+                    "    C:\\IDF\\ESP32S3\\ROM\\TJPGD.H\n",
                 ]
                 with self.assertRaisesRegex(ValueError, "main/app.cc.obj"):
                     guard.check_header_dependencies(root, "ninja")
