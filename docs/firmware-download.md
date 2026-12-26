@@ -1,63 +1,62 @@
-# RodakOS Firmware Build And Flash
+# RodakOS 固件构建与烧录指南
 
-This guide explains how to build RodakOS for supported boards and products, flash firmware, and check serial logs.
+> [English](en/firmware-download.md)
 
-## Supported Targets And Partition Layouts
+本指南说明如何在 ESP-IDF 6.0.2 下为受支持开发板与声明式产品构建 RodakOS 固件、打包或烧录镜像，并核验串口启动日志。你也可以运行 `rodakos_studio.ps1` 启动本地[可视化配置工作台](../tools/configurator/README.md)，完成两级裁剪配置、隔离构建与安全刷写。
 
-RodakOS builds two partition layouts under ESP-IDF 6.0.2:
+## 受支持目标与分区方案
 
-| Target | Class | Chip & Toolchain | Flash Layout | Default Build Directory |
+RodakOS 在 ESP-IDF 6.0.2 下采用两类分区架构：
+
+| 目标 | 类别 | 芯片与工具链 | 默认分区表 | 默认构建目录 |
 | --- | --- | --- | --- | --- |
-| `rymcu_bigsmart` | Flagship board (`board.json`) | `esp32s3` (`xtensa-esp32s3-elf-gcc`) | 16 MiB Recovery (`partitions_16m.csv`) | `build/` (or `build/rymcu_bigsmart/` with `-Isolated`) |
-| `rymcu_esp32_devkitc` | Headless board (`board.json`) | `esp32` (`xtensa-esp32-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/` (use `-Isolated` for `build/<board>/`) |
-| `rymcu_esp32c3_devkitm_1` | Headless board (`board.json`) | `esp32c3` (`riscv32-esp-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/` (use `-Isolated` for `build/<board>/`) |
-| `rymcu_esp32s3_devkitc_1` | Headless board (`board.json`) | `esp32s3` (`xtensa-esp32s3-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/` (use `-Isolated` for `build/<board>/`) |
-| `esp32s3_devkitc_psram_node` | Declarative product (`products/*/product.json`) | `esp32s3` (`xtensa-esp32s3-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/esp32s3_devkitc_psram_node/` (always isolated) |
-| `esp32_oled_button_node` | OLED and button product | `esp32` (`xtensa-esp32-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/esp32_oled_button_node/` (isolated) |
-| `env_display_node` | Declarative hybrid product (`products/*/product.json`) | `esp32s3` (`xtensa-esp32s3-elf-gcc`) | 4 MiB Direct A/B (`partitions_4m_ab.csv`) | `build/env_display_node/` (always isolated) |
+| `rymcu_bigsmart` | 旗舰板型（`board.json`） | `esp32s3`（`xtensa-esp32s3-elf-gcc`） | 16 MiB Recovery（`partitions_16m.csv`） | `build/`（加 `-Isolated` 时为 `build/rymcu_bigsmart/`） |
+| `rymcu_esp32_devkitc` | 无屏板型（`board.json`） | `esp32`（`xtensa-esp32-elf-gcc`） | 4 MiB Direct A/B（`partitions_4m_ab.csv`） | `build/`（建议加 `-Isolated` 输出至 `build/<board>/`） |
+| `rymcu_esp32c3_devkitm_1` | 无屏板型（`board.json`） | `esp32c3`（`riscv32-esp-elf-gcc`） | 4 MiB Direct A/B（`partitions_4m_ab.csv`） | `build/`（建议加 `-Isolated` 输出至 `build/<board>/`） |
+| `rymcu_esp32s3_devkitc_1` | 无屏板型（`board.json`） | `esp32s3`（`xtensa-esp32s3-elf-gcc`） | 4 MiB Direct A/B（`partitions_4m_ab.csv`） | `build/`（建议加 `-Isolated` 输出至 `build/<board>/`） |
+| `esp32s3_devkitc_psram_node` | 声明式产品（`products/*/product.json`） | `esp32s3`（`xtensa-esp32s3-elf-gcc`） | 4 MiB Direct A/B（`partitions_4m_ab.csv`） | `build/esp32s3_devkitc_psram_node/`（始终隔离） |
+| `esp32_oled_button_node` | OLED 按键声明式产品（`products/*/product.json`） | `esp32`（`xtensa-esp32-elf-gcc`） | 4 MiB Direct A/B（`partitions_4m_ab.csv`） | `build/esp32_oled_button_node/`（始终隔离） |
+| `env_display_node` | 声明式混合显示产品（`products/*/product.json`） | `esp32s3`（`xtensa-esp32s3-elf-gcc`） | 4 MiB Direct A/B（`partitions_4m_ab.csv`） | `build/env_display_node/`（始终隔离） |
 
-Layout comparison:
+分区布局对比：
 
-- **16 MiB Recovery (`partitions_16m.csv`, BigSmart)**: reserves immutable `recovery` (`factory`, `0x20000`, `0x280000`, 2.5 MiB) and isolated `ota_state` (`0x12000`, `0x6000`). It also reserves one `app` slot (`ota_0`, `0x2a0000`, `0xd50000`, 13.3125 MiB). Package and flash this layout with `build_ota_bundle.ps1` and `flash_and_test.ps1`. Do not run root `idf.py flash` or `idf.py app-flash` on this layout.
-- **4 MiB Direct A/B (`partitions_4m_ab.csv`, headless boards and 4 MiB products)**: reserves `nvs` (`0x9000`, `0x6000`), `otadata` (`0xf000`, `0x2000`), and `phy_init` (`0x11000`, `0x1000`). It also reserves symmetric `ota_0` (`0x20000`, `0x1d0000`, 1,900,544 B), `ota_1` (`0x1f0000`, `0x1d0000`, 1,900,544 B), and `coredump` (`0x3c0000`, `0x10000`). Direct A/B OTA uploads `build/<target>/rodakos.bin`.
+- **16 MiB 不可变出厂恢复布局（`partitions_16m.csv`，BigSmart）**：保留不可变 `recovery`（`factory`，`0x20000`，`0x280000`，2.5 MiB）、独立 `ota_state`（`0x12000`，`0x6000`）与单主槽位 `app`（`ota_0`，`0x2a0000`，`0xd50000`，13.3125 MiB）。该布局必须用 `build_ota_bundle.ps1` 与 `flash_and_test.ps1`（或 `flash_rodakos.ps1`）打包刷写，严禁在根目录直接运行 `idf.py flash` 或 `idf.py app-flash`。
+- **直刷双槽布局（`partitions_4m_ab.csv`，无屏板型与 4 MiB 产品）**：保留 `nvs`（`0x9000`，`0x6000`）、`otadata`（`0xf000`，`0x2000`）、`phy_init`（`0x11000`，`0x1000`）、对称双槽 `ota_0`（`0x20000`，`0x1d0000`，1,900,544 B）与 `ota_1`（`0x1f0000`，`0x1d0000`，1,900,544 B），以及 `coredump`（`0x3c0000`，`0x10000`）。8 MiB 与 16 MiB 模组还可在 `products/<product>/sdkconfig.defaults.user` 或 RodakOS Studio 中选用 `partitions_8m_ab.csv` 或 `partitions_16m_ab.csv`。Direct A/B 无线升级直接上传 `build/<target>/rodakos.bin`。
 
-## Environment
+## 环境准备
 
-- Project path: `D:\workspace\rodakos`
-- Default flagship target: `rymcu_bigsmart` (`esp32s3`, 16 MiB flash, default port `COM3`)
-- Baseline toolchain: ESP-IDF 6.0.2 with its recommended Xtensa and RISC-V GCC toolchains from `tools/tools.json`
+- 默认旗舰目标：`rymcu_bigsmart`（`esp32s3`，16 MiB Flash，默认串口 `COM3`）
+- 基线工具链：ESP-IDF 6.0.2 及其 `$IDF_PATH/tools/tools.json` 指定的推荐 Xtensa 与 RISC-V GCC 工具链
 
-Activate the project-local script once per PowerShell session:
+在每个 PowerShell 会话中激活一次仓库本地环境脚本：
 
 ```powershell
-. .\activate_idf.ps1                 # prefer the installed 6.0.2 baseline
-. .\activate_idf.ps1 -Version v6.0.2 # pin the baseline explicitly
-. .\activate_idf.ps1 -List           # show what's installed
+. .\activate_idf.ps1                 # 优先激活已安装的 6.0.2 基线
+. .\activate_idf.ps1 -Version v6.0.2 # 显式锁定 v6.0.2
+. .\activate_idf.ps1 -List           # 列出本机已安装版本
 ```
 
-The activator scans `C:\esp\<vX.Y.Z>\esp-idf\`, reads `C:\Espressif\tools\eim_idf.json`, and falls back to `$env:IDF_PATH`. It selects tool versions from the chosen IDF `tools/tools.json`. After activation, `idf.py` is on `PATH` and `$env:IDF_PATH` points to ESP-IDF 6.0.2. The project scripts (`build_rodakos.ps1`, `generate_board_config.ps1`, `build_ota_bundle.ps1`, `flash_and_test.ps1`, `flash_rodakos.ps1`) then work directly without the official Microsoft `*PowerShell_profile.ps1`.
+激活脚本依次扫描 `C:\esp\<vX.Y.Z>\esp-idf\`、读取 `C:\Espressif\tools\eim_idf.json`，并回退到 `$env:IDF_PATH`，再按所选 ESP-IDF 的 `tools/tools.json` 注入推荐工具路径。激活后，`idf.py` 已位于 `PATH` 且 `$env:IDF_PATH` 指向 ESP-IDF 6.0.2，仓库脚本（`build_rodakos.ps1`、`generate_board_config.ps1`、`build_ota_bundle.ps1`、`flash_and_test.ps1`、`flash_rodakos.ps1`）无需依赖系统全局 `*PowerShell_profile.ps1` 即可直接运行。
 
-Check the environment:
+核验当前环境：
 
 ```powershell
 echo $env:IDF_PATH
 idf.py --version
 ```
 
-Owning component manifests (`components/*/idf_component.yml` and `rodakos_modules/*/idf_component.yml`) hold 22 single-owner managed pins enforced by `tools/check_dependency_pins.py`. Keep `dependencies.lock` under review as the authoritative resolved graph. Make dependency upgrades explicitly, never as a side effect of board generation.
-The root CMake build generates checked build-copy overlays for pinned components after dependency resolution. Each generator checks source provenance and rejects unreviewed dependency drift. Do not patch `managed_components/` manually. See [dependency maintenance](dependency-maintenance.md).
+各归属组件清单（`components/*/idf_component.yml` 与 `rodakos_modules/*/idf_component.yml`）声明了由 `tools/check_dependency_pins.py` 强制校验的 22 项单归属托管依赖版本。`dependencies.lock` 记录完整解析依赖图并纳入评审，升级依赖必须显式提交，不得在板级配置生成时顺带漂移。根 `CMakeLists.txt` 在依赖解析后于构建目录内生成受检源码补丁，所有生成器均校验上游源码摘要并拒绝未评审漂移，切勿手工修改 `managed_components/`。详见[依赖维护](dependency-maintenance.md)。
 
-## First Build, Multi-Board, And Product Builds
+## 首次构建、多板卡与产品构建
 
-Build the default flagship BigSmart target in `build/`:
+在默认 `build/` 目录构建旗舰 BigSmart 目标：
 
 ```powershell
-cd D:\workspace\rodakos
 . .\activate_idf.ps1
 .\build_rodakos.ps1
 ```
 
-Build a 4 MiB headless board in an isolated `build/<board>/` directory:
+在隔离目录 `build/<board>/` 构建 4 MiB 无屏开发板：
 
 ```powershell
 .\build_rodakos.ps1 -Board rymcu_esp32_devkitc -Isolated
@@ -65,7 +64,7 @@ Build a 4 MiB headless board in an isolated `build/<board>/` directory:
 .\build_rodakos.ps1 -Board rymcu_esp32s3_devkitc_1 -Isolated
 ```
 
-Build a declarative product in its isolated `build/<product>/` directory:
+在隔离目录 `build/<product>/` 构建声明式产品：
 
 ```powershell
 .\build_rodakos.ps1 -Product esp32s3_devkitc_psram_node
@@ -73,61 +72,52 @@ Build a declarative product in its isolated `build/<product>/` directory:
 .\build_rodakos.ps1 -Product esp32_oled_button_node
 ```
 
-Use `-Isolated` for a board build or `-Product` for a product build. Each target gets its own
-`sdkconfig` and `dependencies.lock` in `build/<target>/`. Use `-BuildDir` to choose another
-isolated directory. The root `dependencies.lock` stays unchanged.
+传入 `-Isolated`（板型构建）或 `-Product`（产品构建）后，每个目标都会在 `build/<target>/` 下维护独立的 `sdkconfig` 与 `dependencies.lock`，也可传入 `-BuildDir` 指定其他隔离目录，根目录 `dependencies.lock` 保持不变。
 
-**Save local changes to the root `sdkconfig` before switching boards.** Board Manager can move
-that file to `components/gen_bmgr_codes/sdkconfig.bmgr_board.old`. Later generation can clear
-that shared directory. Build one target at a time in each checkout.
+**切换板型前请先保存根目录 `sdkconfig` 的本地改动。** Board Manager 会将该文件移至 `components/gen_bmgr_codes/sdkconfig.bmgr_board.old`，后续重新生成时可能清空该共享目录。同一工作树内每次只构建一个目标。
 
-Each clean build removes its output directory first. The default BigSmart build clears all
-of `build/`, including other targets under it. Use `-Board rymcu_bigsmart -Isolated` to keep
-those outputs. Pass `-BuildDir build/rymcu_bigsmart` to `build_ota_bundle.ps1`,
-`flash_and_test.ps1`, or `flash_rodakos.ps1` when packaging or flashing an isolated BigSmart build.
+每次全新构建都会先清空对应输出目录。默认 BigSmart 构建会清空整个 `build/`（包括其下的其他隔离目标子目录）；如需保留其他目标产物，请改用 `-Board rymcu_bigsmart -Isolated`，并在打包或刷写时向 `build_ota_bundle.ps1`、`flash_and_test.ps1` 或 `flash_rodakos.ps1` 传入 `-BuildDir build/rymcu_bigsmart`。
 
-The build script runs five steps:
+`build_rodakos.ps1` 按以下 5 步执行：
 
-1. Check the ESP-IDF 6.0.2 environment, target compiler, partition file, and required defaults.
-2. Clear the target build directory.
-3. Run `generate_board_config.ps1` for Board Manager generation, path normalization, and reconfiguration.
-4. Check `components/gen_bmgr_codes/CMakeLists.txt` and `<buildDir>/rodakos_selected_board.cmake`.
-5. Run `idf.py build` for the selected target.
+1. 核验 ESP-IDF 6.0.2 环境、目标芯片编译器、分区表文件与默认配置层。
+2. 清理目标构建目录。
+3. 调用 `generate_board_config.ps1` 执行 Board Manager 生成、路径归一化与 `idf.py reconfigure`。
+4. 检查 `components/gen_bmgr_codes/CMakeLists.txt` 与 `<buildDir>/rodakos_selected_board.cmake`。
+5. 调用 `idf.py build` 编译所选目标。
 
-### Board Manager Generation And Protection Diagnostics
+### Board Manager 配置生成与保护诊断
 
-`generate_board_config.ps1` accepts `-Board`, `-Product`, `-Amend`, `-ValidateOnly`, `-BuildDir`, and `-Isolated`.
+`generate_board_config.ps1` 支持 `-Board`、`-Product`、`-Amend`、`-ValidateOnly`、`-BuildDir`、`-UserDefaults` 与 `-Isolated` 参数：
 
-- With `-Product`, the script reads `products/<product>/product.json` and loads its `board`, optional `amend_dir`, and optional `sdkconfig_defaults_user`.
-- With `-Amend <dir>` (or `amend_dir`), the script requires `<dir>/board_amend.yaml` and hashes every file in that directory with SHA-256 (`RODAKOS_AMEND_HASH`, or `none`). It then passes `-a <amendDir>` to `idf.py bmgr`.
-- Before regeneration, a read-only protection diagnostic ("Board Manager guard") checks eight recorded fields across three sources. It checks `rodakos_selected_board.cmake` (`RODAKOS_BOARD`, `RODAKOS_AMEND_HASH`, `RODAKOS_PRODUCT`), `sdkconfig` (`CONFIG_ESP_BOARD_NAME`, `CONFIG_IDF_TARGET`, `CONFIG_PARTITION_TABLE_CUSTOM_FILENAME`), and `components/gen_bmgr_codes/` (`gen_board_info.c` board name and `.rodakos_amend_hash`).
-- If any recorded value differs from the selected target, the script prints `Board Manager guard: <field> recorded '<old>', selected '<new>'`. It then clears the stale generated board directory or build directory before running Board Manager.
-- Run `.\generate_board_config.ps1 -Board <board> -ValidateOnly` (or `-Product <product> -ValidateOnly`) to check board metadata, defaults, and amendment paths without changing files or activating ESP-IDF.
+- 传入 `-Product` 时，脚本读取 `products/<product>/product.json`，自动加载其 `board`、可选 `"amend_dir"` 与可选 `"sdkconfig_defaults_user"`（且支持识别自定义 `CONFIG_PARTITION_TABLE_CUSTOM_FILENAME` 分区覆盖）。
+- 传入 `-Amend <dir>`（或清单声明 `"amend_dir"`）时，脚本要求 `<dir>/board_amend.yaml` 存在，计算该目录全部文件的 SHA-256（记录为 `RODAKOS_AMEND_HASH`，无补丁时为 `none`），并向 `idf.py bmgr` 传入 `-a <amendDir>`。
+- 重新生成前，只读保护诊断（`Board Manager guard`）核对三处共 8 项记录字段：`<buildDir>/rodakos_selected_board.cmake`（`RODAKOS_BOARD`、`RODAKOS_AMEND_HASH`、`RODAKOS_PRODUCT`）、目标 `sdkconfig`（`CONFIG_ESP_BOARD_NAME`、`CONFIG_IDF_TARGET`、`CONFIG_PARTITION_TABLE_CUSTOM_FILENAME`）以及 `components/gen_bmgr_codes/`（`gen_board_info.c` 板名与 `.rodakos_amend_hash`）。
+- 任一记录值与当前所选目标不一致时，脚本打印 `Board Manager guard: <field> recorded '<old>', selected '<new>'`，并先清理陈旧的生成目录或构建目录再运行 Board Manager。
+- 运行 `.\generate_board_config.ps1 -Board <board> -ValidateOnly`（或 `-Product <product> -ValidateOnly`）可在不激活 ESP-IDF、不改动任何文件的前提下静态校验板级清单、默认配置层与补丁目录。
 
-Manual equivalent for BigSmart:
+BigSmart 手工等价命令：
 
 ```powershell
-cd D:\workspace\rodakos
 . .\activate_idf.ps1
 .\generate_board_config.ps1
 idf.py build
 ```
 
-For an isolated 4 MiB board or product, pass the same `-B`, `-DSDKCONFIG`, `-DRODAKOS_DEPENDENCIES_LOCK`, and `-DRODAKOS_PRODUCT` flags to `idf.py` that `generate_board_config.ps1` prints and writes to `build/<target>/rodakos_selected_board.cmake`.
+对隔离构建的 4 MiB 板型或产品，请向 `idf.py` 传入 `generate_board_config.ps1` 输出并写入 `build/<target>/rodakos_selected_board.cmake` 的相同 `-B`、`-DSDKCONFIG`、`-DRODAKOS_DEPENDENCIES_LOCK` 与 `-DRODAKOS_PRODUCT` 参数。
 
-## Daily Build
+## 日常增量构建
 
-For ordinary BigSmart app or service changes after board generation:
+完成板级生成后，日常修改 BigSmart 应用或服务源码可直接运行：
 
 ```powershell
-cd D:\workspace\rodakos
 . .\activate_idf.ps1
 idf.py build
 ```
 
-This builds the main `ota_0` application in `build/`. It is not a safe first-flash command for the 16 MiB Recovery partition layout.
+该命令在 `build/` 下编译主槽位 `ota_0` 镜像，不能用作 16 MiB Recovery 分区布局的首次刷机命令。
 
-For incremental rebuilds of an isolated 4 MiB product:
+对隔离 4 MiB 产品执行增量重编译：
 
 ```powershell
 idf.py -B build/env_display_node `
@@ -136,22 +126,17 @@ idf.py -B build/env_display_node `
   -DRODAKOS_PRODUCT=env_display_node build
 ```
 
-Flash the 4 MiB Direct A/B target over USB or UART immediately after the build.
-If you built another target in between, run `build_rodakos.ps1` again for the intended target.
-The flash command can rebuild sources from the shared Board Manager directory.
+构建完成后立即通过 USB 或 UART 刷写 4 MiB Direct A/B 目标；若中途构建过其他目标，请先为当前目标重跑 `build_rodakos.ps1`，因为烧录命令可能从共享的 `components/gen_bmgr_codes/` 目录触发重编译：
 
 ```powershell
 idf.py -B build/env_display_node -p COM7 flash monitor
 ```
 
-## Recovery And OTA Package (BigSmart 16 MiB)
+## Recovery 与 OTA 打包（BigSmart 16 MiB）
 
-Activate ESP-IDF 6.0.2, then build both images and create the handoff package with the signing
-arguments below.
+激活 ESP-IDF 6.0.2 后，传入下方签名参数同时构建主应用与 Recovery，并生成交付升级包。
 
-Signed packaging requires explicit private/public keys, a Rodak task, and the exact compiled
-application version. This form signs on the build host and is for development keys only. Private
-key material never enters the firmware or package:
+签名打包要求显式传入公私钥、Rodak 任务号以及与固件编译描述符严格一致的版本号。以下示例在构建主机本地使用开发测试密钥签名，私钥绝不写入固件或升级包：
 
 ```powershell
 .\build_ota_bundle.ps1 `
@@ -161,35 +146,20 @@ key material never enters the firmware or package:
   -SigningVersion 0.1.7 -DevelopmentPackage
 ```
 
-For the production root, the private key stays on an offline host: package with
-`-OfflineSigning` and the public key only, then sign and attach as described in
-[production signing](production-signing.md).
+使用生产信任根时，私钥保留在离线签名主机上：在构建主机传入 `-OfflineSigning` 与公钥生成待签请求，再按[生产环境 OTA 离线签名](production-signing.md)完成离线签署与合入。
 
-Use `-DevelopmentPackage` for isolated test keys. To flash those packages, you must also give
-`-AllowDevelopmentPackage`. Neither switch bypasses signature or Recovery trust-anchor checks.
-The main application and Recovery both receive the public key through CMake. `-SkipBuild` still
-checks the compiled fingerprints and refuses mismatched or unconfigured images. The manifest
-endpoint must return `manifestVersion: 2`, `signatureType`, and `signatureValue` along with the
-unchanged OTA task fields. Existing unsigned packages cannot be reused as signed Recovery baselines.
+开发测试密钥必须显式携带 `-DevelopmentPackage`，刷写该类测试包时也必须同步传入 `-AllowDevelopmentPackage`；两个开关均不会跳过签名校验或 Recovery 信任锚点比对。主应用与 Recovery 均在 CMake 编译期嵌入公钥指纹，传入 `-SkipBuild` 时脚本仍会校验已编译镜像内的公钥指纹并拒绝不匹配或未配置镜像。服务端清单接口必须返回 `manifestVersion: 2`、`signatureType` 与 `signatureValue` 以及原有 OTA 任务字段，旧版未签名包不能复用作签名版 Recovery 基线。
 
-The packaging script always regenerates the Board Manager component before building so a stale
-gitignored generated component cannot enter a release package.
+`build_ota_bundle.ps1` 构建前始终重新生成 Board Manager 组件（支持 `-BuildDir` 指定隔离主构建目录），防止陈旧的未跟踪生成文件混入发布包。首次有线迁移使用包内生成的 16 MiB 合并镜像；日常无线 Rodak OTA 仅上传 `rodakos.bin`，不上传合并镜像。
 
-Use the generated merged image for the first wired migration. Normal Rodak OTA releases upload only
-the generated `rodakos.bin`, never the merged flash image.
+根目录 `idf.py flash` 与 `idf.py app-flash` 会误选 2.5 MiB `factory` 分区，严禁用于该布局。详见 [Rodak MQTT 与 SD Recovery OTA](mqtt-ota-sd-recovery.md)。
 
-Root `idf.py flash` and `idf.py app-flash` are unsafe for this layout because they select the small
-factory partition. See [Rodak MQTT and SD Recovery OTA](mqtt-ota-sd-recovery.md).
+<a id="three-page-home-hardware-gate"></a>
+### 三页桌面硬件门禁
 
-### Three-page Home hardware gate
+下方命令中的 `$signing` 为包含上述四项签名参数的 PowerShell 哈希表（使用本次测试构建的新任务号与编译版本号）。
 
-In these commands, `$signing` is a PowerShell hashtable containing the four signing arguments
-shown above, with a new task number and the compiled version for this test build.
-
-The production-off `RODAKOS_HOME_HARDWARE_TEST_POPULATION` CMake option adds isolated test tiles
-until Home has 25 visible apps. It uses the separate `home_hwtest` NVS namespace, so Arrange tests
-do not change the production `home/layout` value. The packaging script marks test packages in `manifest.json`, and
-`flash_and_test.ps1` refuses them unless you pass `-AllowHomeHardwareTestPopulation`.
+生产环境默认关闭的 `RODAKOS_HOME_HARDWARE_TEST_POPULATION` CMake 选项会补充隔离测试图标，直到主屏幕达到 25 个可见应用，并使用独立的 `home_hwtest` NVS 命名空间，避免图标编排测试污染正式 `home/layout` 数据。打包脚本会在 `manifest.json` 中标记该测试风味，未传入 `-AllowHomeHardwareTestPopulation` 时 `flash_and_test.ps1` 会拒绝刷写：
 
 ```powershell
 idf.py -DRODAKOS_HOME_HARDWARE_TEST_POPULATION=ON reconfigure
@@ -201,7 +171,7 @@ idf.py build
 .\flash_and_test.ps1 -Port COM3 -NoMonitor -AllowHomeHardwareTestPopulation
 ```
 
-After the gate, restore and rebuild the production flavor before leaving the device in normal use:
+完成硬件门禁测试后，必须关闭该开关并重新构建恢复普通生产风味，再将设备投入日常使用：
 
 ```powershell
 idf.py -DRODAKOS_HOME_HARDWARE_TEST_POPULATION=OFF reconfigure
@@ -212,72 +182,60 @@ idf.py build
 .\flash_and_test.ps1 -Port COM3 -NoMonitor
 ```
 
-## Flash And Monitor (BigSmart 16 MiB)
+## 烧录与串口监视（BigSmart 16 MiB）
 
-The examples in this section assume a standard signed package. For the development package above,
-add `-AllowDevelopmentPackage` to each `flash_and_test.ps1` command, including `-VerifyOnly`.
+本节命令默认针对标准签名包；若刷写上节生成的开发签名包，请在每条 `flash_and_test.ps1` 命令（含 `-VerifyOnly`）后追加 `-AllowDevelopmentPackage`。
 
-Before changing device state, check whether the installed partition table and immutable Recovery
-match the latest package:
+改写设备 Flash 前，先只读核验板端已安装的分区表与不可变 Recovery 是否与最新固件包一致：
 
 ```powershell
 .\flash_and_test.ps1 -Port COM3 -VerifyOnly
 ```
 
-This mode reads and hashes both regions, writes nothing, resets the device, and exits. A mismatch
-requires the explicit first-migration `-Erase` path below.
+该模式只回读并计算两处区域哈希，不写入任何字节，随后复位设备并退出。若摘要不一致，必须走下方显式 `-Erase` 首次迁移路径。
 
 ```powershell
-cd D:\workspace\rodakos
 . .\activate_idf.ps1
 .\flash_and_test.ps1
 ```
 
-The default path targets a device that already has the current Recovery layout. It reads and
-checks the installed partition table and immutable Recovery, then writes only the packaged
-`ota_data_initial.bin` at `0xF000` and `rodakos.bin` at `0x2A0000`. It does not touch default NVS,
-the isolated OTA journal, Recovery, or coredump.
+默认路径面向已完成当前 Recovery 布局迁移的设备：它先回读校验板端分区表与不可变 Recovery，通过后仅将包内 `ota_data_initial.bin` 写入 `0xF000`、将 `rodakos.bin` 写入 `0x2A0000`，保留默认 `nvs`、独立 `ota_state` 日志、不可变 Recovery 与 `coredump`。
 
-For the first Recovery-layout migration, explicitly erase and write the complete 16 MiB image:
+首次迁移至 Recovery 分区布局时，显式擦除并写入完整 16 MiB 合并镜像：
 
 ```powershell
 .\flash_and_test.ps1 -Port COM3 -Erase -NoMonitor
 ```
 
-Both paths flash with `--after no-reset`, open one serial connection before releasing reset, and
-check the Recovery-to-main handoff. The script starts the interactive monitor only after all boot
-health markers and the local OTA confirmation marker appear. A failure or timeout exits
-nonzero without causing a second reset.
+两种刷写路径均使用 `--after no-reset`，在释放硬件复位前先独占打开串口并采集完整的 Recovery 到主应用交接过程。仅当全部启动健康标记与本地 OTA 确认标记均命中后，脚本才切换到交互式监视器；一旦失败或超时则直接返回非零退出码，不会触发二次复位。
 
-For automated checks without an interactive monitor:
+自动化验收无需进入交互监视器时可传入 `-NoMonitor`：
 
 ```powershell
 .\flash_and_test.ps1 -Port COM3 -NoMonitor
 ```
 
-`-CaptureSeconds` changes the first-boot timeout. Its default is 45 seconds.
-
-Choose another port:
+`-CaptureSeconds` 控制首次启动采集超时，默认值为 45 秒。可通过 `-Port` 指定其他串口：
 
 ```powershell
 .\flash_and_test.ps1 -Port COM5
 ```
 
-After a checked boot, attach the ESP-IDF monitor without resetting the device:
+设备完成受检启动后，可在不复位设备的前提下挂载 ESP-IDF 串口监视器：
 
 ```powershell
 idf.py -p COM3 monitor --no-reset
 ```
 
-Exit monitor with:
+退出串口监视器快捷键：
 
 ```text
 Ctrl+]
 ```
 
-## Expected Boot Signals (BigSmart)
+## 预期启动日志（BigSmart）
 
-Healthy BigSmart boot logs should include messages like:
+健康的 BigSmart 冷启动串口输出应依次包含以下关键标记：
 
 ```text
 RodakOS: Starting RodakOS with Board Manager HAL
@@ -294,54 +252,40 @@ OtaUpdate: Local boot confirmation complete
 RodakOS: RodakOS started successfully
 ```
 
-`N` depends on which apps `rodakos_modules/rodakos_apps/apps/built_in_apps.cc` registers.
+其中 `N` 取决于 `rodakos_modules/rodakos_apps/apps/built_in_apps.cc` 在当前 Stage A/Stage B 配置下注册的可见内置应用数量。
 
-## Firmware Artifacts
+## 固件构建产物
 
-After a successful BigSmart build in `build/` (or an isolated build in `build/<target>/`):
+BigSmart 在 `build/`（或隔离目标在 `build/<target>/`）构建成功后输出以下核心产物：
 
-- `build\bootloader\bootloader.bin`
-- `build\partition_table\partition-table.bin`
-- `build\rodakos.bin`
-- `build\rodakos.elf`
+- `build/bootloader/bootloader.bin`
+- `build/partition_table/partition-table.bin`
+- `build/rodakos.bin`
+- `build/rodakos.elf`
 
-Historical signed device package `20261001-234748` contains a 6,897,584-byte main image
-(about 6.58 MiB). See [appearance verification](appearance-verification.md). [OTA release
-readiness](ota-release-readiness.md) records the current source, package identities, and
-deployment evidence. A later local build has its own size and hash
-and does not replace an earlier device observation. The BigSmart `ota_0` partition is 13.3125 MiB,
-and its Recovery image must fit the 2.5 MiB `factory` partition. Each 4 MiB Direct A/B target must
-fit its 1,900,544-byte (`0x1d0000`) `ota_0` and `ota_1` slots.
+历史签名实机包 `20261001-234748` 的主镜像体积为 6,897,584 字节（约 6.58 MiB），详见[外观包校验](appearance-verification.md)。当前源码基线、固件包摘要与各批次上板证据统一记录在 [OTA 发布就绪记录](ota-release-readiness.md)中；后续本地构建拥有各自的体积与哈希，不替代既有实机观测记录。BigSmart 的 `ota_0` 主分区容量为 13.3125 MiB，Recovery 镜像不得超出 2.5 MiB `factory` 分区；各 4 MiB Direct A/B 目标镜像必须装入 1,900,544 字节（`0x1d0000`）的 `ota_0` 与 `ota_1` 槽位。
 
-## Unified Cross-Layout Safe Flash (`flash_rodakos.ps1`)
+## 跨分区统一安全刷写（flash_rodakos.ps1）
 
-For isolated Studio builds (`build/<board>/`, `build/<product>/`, `build/studio_<id>/`) and Direct
-A/B boards/products (`partitions_4m_ab.csv`, `partitions_8m_ab.csv`, `partitions_16m_ab.csv`), use
-`flash_rodakos.ps1` (also invoked by `rodakos_studio.ps1`):
+对于 Studio 隔离构建目录（`build/<board>/`、`build/<product>/`、`build/studio_<id>/`）以及 4/8/16 MiB Direct A/B 板卡与产品（`partitions_4m_ab.csv`、`partitions_8m_ab.csv`、`partitions_16m_ab.csv`），推荐使用 `flash_rodakos.ps1`（`rodakos_studio.ps1` 内部同样调用该脚本）：
 
 ```powershell
-# Smart NVS-preserving incremental flash + first-boot verification (Direct A/B or migrated BigSmart):
+# 智能保留 NVS 增量刷写 + 首次启动标记核验（适用于 Direct A/B 或已迁移的 BigSmart）：
 .\flash_rodakos.ps1 -BuildDir build/env_display_node -Port COM8 -Mode PreserveNvs -VerifyBoot
 .\flash_rodakos.ps1 -BuildDir build/rymcu_bigsmart -Port COM6 -Mode PreserveNvs -VerifyBoot
 
-# Fast app-slot-only refresh (requires device bootloader + partition table to match already):
+# 仅刷新应用槽位的快速增量模式（要求板端 Bootloader 与分区表已匹配）：
 .\flash_rodakos.ps1 -Product env_display_node -Port COM8 -Mode AppOnly -VerifyBoot
 
-# Package isolated BigSmart build with dev keys and run flash_and_test.ps1 guarded refresh:
+# 使用开发密钥打包隔离 BigSmart 构建并调用 flash_and_test.ps1 守卫刷写：
 .\flash_rodakos.ps1 -BuildDir build/rymcu_bigsmart -Port COM6 -Mode SignedBundle -DevelopmentPackage
 ```
 
-`flash_rodakos.ps1` inspects `<BuildDir>/partition_table/partition-table.bin` with `parttool.py` so
-`partitions_16m.csv` builds write `rodakos.bin` only to `0x2a0000` (`app` / `ota_0`, never `0x20000`
-`recovery`) after verifying the installed partition table and Recovery header, while Direct A/B
-builds skip `0x9000` (`nvs`) and automatically omit redundant Bootloader/partition-table writes when
-the device already matches. With `-Erase`, it backs up `0x9000` NVS to `build/device-backup/` before
-erasing.
+`flash_rodakos.ps1` 使用 `parttool.py` 解析 `<BuildDir>/partition_table/partition-table.bin`：遇到 `partitions_16m.csv` 构建时，先校验板端已安装的分区表与 `0x20000` Recovery 镜像头，通过后仅将 `rodakos.bin` 写入 `0x2a0000`（`app` / `ota_0`，绝不覆写 `0x20000` `recovery`）；遇到 Direct A/B 构建时，全程跳过 `0x9000`（`nvs`），并在板端 Bootloader 与分区表已匹配时自动省去冗余引导写入。传入 `-Erase` 执行整片擦除前，脚本默认先将板端 `0x9000` NVS 自动备份至 `build/device-backup/`。
 
-## Direct Esptool Flash
+## 直接使用 esptool 刷写
 
-For the legacy single-image layout, `idf.py -p COM3 flash` was sufficient. The first Recovery-layout
-migration uses the merged package generated above:
+早期单镜像布局曾可直接使用 `idf.py -p COM3 flash`。当前 16 MiB Recovery 布局首次有线迁移也可直接用 `esptool` 刷写包内合并镜像：
 
 ```powershell
 python -m esptool --chip esp32s3 -p COM3 -b 460800 `
@@ -349,22 +293,18 @@ python -m esptool --chip esp32s3 -p COM3 -b 460800 `
   0x0 build\packages\ota\<timestamp>\rodakos_sd_recovery_merged.bin
 ```
 
-On an already migrated device, the equivalent settings-preserving refresh writes only the OTA
-selector and main slot after checking the installed partition table and Recovery. Prefer
-`flash_and_test.ps1` because it runs those checks and captures the complete first boot.
+在已完成迁移的设备上，保留配网与设置参数的增量刷新必须先核验分区表与 Recovery，再仅写入 `otadata` 与主槽位。日常操作优先使用 `flash_and_test.ps1` 或 `flash_rodakos.ps1`，以自动完成前置校验与首次启动日志采集。
 
-## Resetting Device State
+## 重置设备状态
 
-To clear NVS settings, WiFi credentials, and OTA state, erase and restore the complete merged
-image:
+如需主动清空 NVS 设置、Wi-Fi 凭据与 OTA 状态并恢复完整合并镜像，可运行：
 
 ```powershell
 .\flash_and_test.ps1 -Port COM3 -Erase
 ```
 
-Use this only when you intentionally want to reset device state.
+仅在明确需要重置整机状态时使用该命令。
 
-## Common Problems
+## 常见问题
 
-See [TROUBLESHOOTING.md](../TROUBLESHOOTING.md) for Board Manager recovery, toolchain checks,
-partition errors, touch polling notes, SD card errors, and runtime diagnostics.
+有关 Board Manager 恢复、工具链核验、分区错误、触控轮询、SD 卡报错与运行时诊断的排查步骤，请参阅 [TROUBLESHOOTING.md](../TROUBLESHOOTING.md)。

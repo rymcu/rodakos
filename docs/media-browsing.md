@@ -1,5 +1,7 @@
 # Photos 与 Files 的读取失败和重试
 
+> 语言：**简体中文** | [English](en/media-browsing.md)
+
 Photos 和 Files 将扫描失败与正常空列表分别显示。失败时清除旧列表和部分结果，保留明确错误及重试入口；缺失服务、SD 不可用、目录不可用和一般读取失败不再统一显示为空目录。没有足够错误信息时使用一般失败提示，不推断为文件损坏或内存不足。
 
 当前设备已更新至 025，见[凭据刷新与后续屏幕验证](ota-release-readiness.md#2026-10-07-mqtt-credential-client-replacement-025)。以下保留媒体基线 024（`aebd5e6` / `20261007-180119`），新增 MQTT 丢弃原因诊断。普通信令突发下确认了 4 次入站队列拒绝和 10 次出站条数上限。临时 200 ms 对照之后，桌面主进程按 ACK 串行派送的独立生产路径实测也取得 19/19 ACK、真实 320×240 首帧，停流回 Home 后观察 79.967 秒且没有队列告警或 reset/panic 标记；该轮没有固定候选延时，仍有 8 条 SDK 候选超限日志。另一次桌面重启窗口出现固件凭据恢复重启及旧持久信令补发的 41 次队列拒绝，成功窗口不能覆盖这项失败，也不证明 SDK 接纳全部候选。023 首帧、022 Camera 窗口与 021 停滞历史保留，发布仍为 **NO_GO**。见 [024 诊断与对照](ota-release-readiness.md#2026-10-07-mqtt-queue-diagnostics-and-pacing-comparison-024)、[023 首帧](ota-release-readiness.md#2026-10-07-static-screen-first-frame-validation-023)、[022 窗口](ota-release-readiness.md#2026-10-07-camera-teardown-diagnostics-022)与[021 历史实测](#021-屏幕-jpeg-作用域-psram-分配与实测边界)。
@@ -38,8 +40,8 @@ PNG 完整读取后直接通过真实 `lodepng_decode32` 生成像素，并由 L
 
 ## 当前源码位置与 Stage A 裁剪（Architecture V2.1）
 
-- 应用与服务位置：Photos 与 Files 位于 `rodakos_modules/rodakos_apps/apps/photos/` 与 `rodakos_modules/rodakos_apps/apps/file_manager/`；图像解码与缩略图缓存位于 `rodakos_modules/rodakos_ui/phone_ui/image_library.{h,cc}`；SD 存储适配与目录读取位于 `rodakos_modules/rodakos_storage/rodakos_adapters/`；共享 JPEG 门禁与作用域分配器位于 `rodakos_modules/rodakos_jpeg_alloc/phone_os/`。
-- Stage A 裁剪边界：`rodakos_modules/rodakos_apps/apps/app_features.h` 通过 `RODAKOS_APP_PHOTOS` 和 `RODAKOS_APP_FILES` 将两个应用门控在 `storage` + `jpeg_alloc` 特性上，缺少任一特性时不编译也不注册；Settings 中的 Web Files 与 USB Disk 页面分别门控在 `storage` 与 `usb_msc` + `storage`。
+- 应用与服务位置：Photos 与 Files 位于 `rodakos_modules/rodakos_apps/apps/photos/` 与 `rodakos_modules/rodakos_apps/apps/file_manager/`；图像解码与缩略图缓存位于 `rodakos_modules/rodakos_ui/phone_ui/image_library.h` 与 `rodakos_modules/rodakos_ui/phone_ui/image_library.cc`；SD 存储适配与目录读取位于 `rodakos_modules/rodakos_storage/rodakos_adapters/`；共享 JPEG 门禁与作用域分配器位于 `rodakos_modules/rodakos_jpeg_alloc/phone_os/`。
+- Stage A 与 Stage B 裁剪边界：`rodakos_modules/rodakos_apps/apps/app_features.h` 通过 `RODAKOS_APP_PHOTOS` 和 `RODAKOS_APP_FILES` 将两个应用门控在 `storage` + `jpeg_alloc` 特性及 `CONFIG_RODAKOS_APP_PHOTOS`、`CONFIG_RODAKOS_APP_FILES` 上，缺少任一条件时不编译也不注册；Settings 中的 Web Files 与 USB Disk 页面分别门控在 `storage` + `CONFIG_RODAKOS_STORAGE_WEB_FILES` 与 `usb_msc` + `storage`。
 - JPEG 编码输出复用（PR #97）与审计作用域（PR #98）：`JpegEncodeGate`（`rodakos_modules/rodakos_jpeg_alloc/phone_os/jpeg_encode_gate.h`）在 `ScratchLease` 下向 `DisplayService::EncodeJpeg` 和 `CameraService::CaptureJpeg` 共享 16 字节对齐的 PSRAM 输出缓冲，避免 100 KiB 逐帧分配抖动。`cmake/screen_jpeg_allocator.cmake` 与 `tools/check_screen_jpeg_allocator.py` 在全部产品构建中继续按 `full` 上下文强制审计 `DisplayService::EncodeJpeg`、`CameraService::CaptureJpeg` 和 `ImageLibrary::LoadMemoryImage` 三个调用者，仅对 CI 专用 `rtc_display_probe`（`ui+rtc+jpeg_alloc`）开放 `display-encoder` 单调用者审计。
 
 ## 2026-10-07 初始软件验证
@@ -63,7 +65,7 @@ PNG 完整读取后直接通过真实 `lodepng_decode32` 生成像素，并由 L
 
 013（`20261007-055040` / `media-browsing-layout-013`）的 main 为 **7,106,528 B**，SHA-256 **`91344e3508c4bada6f6dd05c5ec2145016317dc3d367c46333c93ea5460bbc60`**。真实画面确认长目录名及文件信息不再重叠，JPEG 打开/Retry 成功并返回相册。后续对 crash ELF 和终止路径的核对表明，`A3.PNG` Retry 已实际触发，但终止点是并发 `DisplayService` JPEG 路径未处理的 `std::bad_alloc`，随后进入 abort；它不是 `A3.PNG` 已被证明为 16 位 PNG 的证据，也不能把 abort 归因于 PNG 位深或 LodePNG 覆盖层。013 未得到成功或失败后的稳定 PNG 画面。
 
-013 在后续 A3 Retry abort 探测之前，退出屏幕后两轮 WSS 静音、MQTT 共存、唤醒监听恢复及两条新遥测通过；原 ID、bound 和 tokenVersion=4 保持，COM3 释放。这一历史窗口不能作为后续 abort 后恢复证据。内部堆历史最低 **335 B** 在首次 WebSocket 任务创建/握手前已有记录，此时语音准备及 HTTPS 刷新已进行；现有采样无法定位低点所属阶段。停止后可观察到资源回升，但不能证明容量充足、无泄漏或全并发安全。真实触摸/声学、SD/慢卡/OOM/soak 继续开放。完整包身份、画面、串口与结束状态见 [012–017 联合验收记录](https://github.com/rymcu/rodak/blob/master/docs/media-browsing-verification.md)。
+013 在后续 A3 Retry abort 探测之前，退出屏幕后两轮 WSS 静音、MQTT 共存、唤醒监听恢复及两条新遥测通过；原 ID、bound 和 tokenVersion=4 保持，COM3 释放。这一历史窗口不能作为后续 abort 后恢复证据。内部堆历史最低 **335 B** 在首次 WebSocket 任务创建/握手前已有记录，此时语音准备及 HTTPS 刷新已进行；现有采样无法定位低点所属阶段。停止后可观察到资源回升，但不能证明容量充足、无泄漏或全并发安全。真实触摸/声学、SD/慢卡/OOM/soak 继续开放。包身份与结束状态汇总见 [OTA 发布准备度](ota-release-readiness.md)。
 
 ## 014–016 软件修复、包身份与实机结果
 
@@ -162,8 +164,7 @@ RemoteInput **30 项 Debug/ASan/UBSan/leak**、ACK **21 项 ASan**、Home **43 �
 Camera 预览 77.997 秒/1,197 帧并完整退出，但启动屏幕流时出现 AES 分配失败和
 MQTT 断线后恢复；静态 Photos 后续首帧未就绪。最终内部连续块仍为 7,680 B，
 原绑定/tokenVersion=4 保持，NO_GO 不变。包身份、资源值和未执行项见
-[020 发布记录](ota-release-readiness.md#2026-10-07-peer-timing-diagnostics-020)及
-[联合媒体证据](https://github.com/rymcu/rodak/blob/master/docs/media-browsing-verification.md#020-控制入口分段与资源失败)。
+[020 发布记录](ota-release-readiness.md#2026-10-07-peer-timing-diagnostics-020)。
 
 ## 021 屏幕 JPEG 作用域 PSRAM 分配与实测边界
 

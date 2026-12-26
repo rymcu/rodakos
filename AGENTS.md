@@ -18,7 +18,7 @@ Do not repeat content from those files here. Keep this file focused on agent wor
 
 - Default flagship target: `rymcu_bigsmart` (ESP32-S3, 16 MiB flash, 8 MiB PSRAM, `partitions_16m.csv`). It uses an immutable 2.5 MiB factory Recovery, an isolated `ota_state` journal, and a 13.3125 MiB `ota_0` main slot.
 - Multi-board targets: three 4 MiB Direct A/B boards (`rymcu_esp32_devkitc`, `rymcu_esp32c3_devkitm_1`, `rymcu_esp32s3_devkitc_1`) use `partitions_4m_ab.csv`. Build them with `.\build_rodakos.ps1 -Board <board>` (add `-Isolated` for `build/<board>/`).
-- Declarative products: `products/<product>/product.json` targets (`esp32s3_devkitc_psram_node`, `env_display_node`). Build them with `.\build_rodakos.ps1 -Product <product>` into isolated `build/<product>/`. Two CI-only probes live under `tests/product_compose/fixtures/`.
+- Declarative products: `products/<product>/product.json` targets (`esp32_oled_button_node`, `esp32s3_devkitc_psram_node`, `env_display_node`). Build them with `.\build_rodakos.ps1 -Product <product>` into isolated `build/<product>/`. Two CI-only probes live under `tests/product_compose/fixtures/`.
 - Toolchain: ESP-IDF 6.0.2 with Xtensa and RISC-V toolchains from `tools/tools.json`. Project scripts reject other IDF versions. See `TROUBLESHOOTING.md`.
 - Generated files: Git ignores `components/gen_bmgr_codes/` and `build/`. Run `.\generate_board_config.ps1` for Board Manager generation (including `-Amend` with `board_amend.yaml`), path normalization, and reconfiguration.
 - Partition tables: `partitions_16m.csv` and `partitions_4m_ab.csv` live in the repo root and use hexadecimal sizes. Shorthand such as `1M` causes errors.
@@ -104,6 +104,14 @@ After non-trivial changes, run these steps:
 If you cannot flash or observe the device, state that explicitly in your final report. Do not claim hardware success.
 
 `RODAKOS_HOME_HARDWARE_TEST_POPULATION` is a test-only CMake option. Its package needs `-AllowHomeHardwareTestPopulation` and uses isolated Home NVS. Disable it and rebuild before you leave a device on the production flavor.
+
+## Documentation & Bilingual Governance
+
+Load `.agents/skills/rodakos-bilingual-docs/SKILL.md` whenever you add or edit repository documentation, `site/content/**`, `README.md`, `TROUBLESHOOTING.md`, component/tool READMEs, or `contracts/**`:
+
+- **Directory isolation (zero language-suffix files)**: never create `*.en.md`, `*.zh.md`, `*_CN.md`, or `*_EN.md` files. Root entry docs, `docs/<name>.md`, and `site/content/zh/docs/**` use controlled Chinese (`ste-zh` with zero calques, zero fake `物理` on software constructs, and `0` `zh-nominalized-verb`). Counterparts live 1:1 under `docs/en/**` and `site/content/en/docs/**` in controlled English (`ASD-STE100` `en-flavored`, `<= 30` words per sentence, zero `;` in prose/lists), registered in `docs/bilingual-manifest.json` with matching `h1Count`, `h2Count`, and `codeFenceCount`.
+- **Wire-only public contracts**: `contracts/**/*.md` uses `ASD-STE100` `en-strict` (`<= 25` words per sentence, zero synonym verb rotation). Because `rymcu/rodakos` is public, `contracts/**` and repository docs must describe wire behavior and firmware sources only—never cite private `rymcu/rodak` server `.ts`/`.vue` paths or `src/main/`.
+- **Mandatory doc verification**: run `node scripts/check-doc-text.mjs <paths...>`, `node --test site/tests/bilingual-docs-guard.test.mjs`, and `python -I tools/check_aiot_contract.py` before finishing any documentation or contract change.
 
 ## Git Workflow
 

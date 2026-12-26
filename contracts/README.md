@@ -1,23 +1,17 @@
 # Rodak machine-readable contracts
 
-Machine-readable form of the Rodak ↔ RodakOS wire contracts. Rodak maintains the authoritative copy
-and validates real server responses against it; this repository mirrors it byte for byte.
+Machine-readable form of the Rodak and RodakOS wire contracts. Rodak maintains the authoritative copy and checks real server responses against it. This repository mirrors that copy byte for byte.
 
 | Directory | Contract |
 | --- | --- |
-| `rodak-aiot/v1/` | [Rodak AIoT v1](../docs/rodak-aiot-contract-v1.md) |
-| `rodak-realtime-voice/v1/` | [Rodak realtime voice v1](../docs/rodak-realtime-voice-contract-v1.md) |
+| `rodak-aiot/v1/` | [Rodak AIoT v1](../docs/en/rodak-aiot-contract-v1.md) |
+| `rodak-realtime-voice/v1/` | [Rodak realtime voice v1](../docs/en/rodak-realtime-voice-contract-v1.md) |
 
-In this repository the files feed `tools/check_aiot_contract.py` and the firmware host tests
-`tests/app_model/contract_fixture_test.cc` and `voice_contract_fixture_test.cc`.
+In this repository, these files feed `tools/check_aiot_contract.py`. They also feed the host tests `tests/app_model/contract_fixture_test.cc` and `tests/app_model/voice_contract_fixture_test.cc`.
 
 ## Sync rule
 
-- A wire change is made on the server side first, together with its schema and fixtures.
-- The changed files are copied here unchanged (LF line endings). Then run
-  `python3 -I tools/check_aiot_contract.py` and the `tests/app_model` host tests.
-- `x-` extension keywords are implemented twice (the server's validator and
-  `tools/check_aiot_contract.py`). A new keyword is added to both, with a fixture that only the new
-  rule rejects.
-- Text in these files describes wire behavior only: fields, values, codes, topics, timings.
-  `tools/check_aiot_contract.py` rejects references to server source code.
+- Make any wire change on the server side first, together with its schema and fixtures.
+- Copy the changed files here unchanged with LF line endings. Run `python3 -I tools/check_aiot_contract.py` and the `tests/app_model/` host tests.
+- Implement every `x-` extension keyword in both the server checker and `tools/check_aiot_contract.py`. Add a fixture that only the new rule rejects.
+- Keep text in these files limited to wire behavior: fields, values, codes, topics, and timings. `tools/check_aiot_contract.py` rejects references to server source code.

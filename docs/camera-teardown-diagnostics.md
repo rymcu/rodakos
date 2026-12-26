@@ -1,5 +1,7 @@
 # Camera 关闭阶段诊断
 
+> 语言：**简体中文** | [English](en/camera-teardown-diagnostics.md)
+
 021 在 Camera → Photos 时最后输出 `CloseStream: STREAMOFF begin`，之后串口静默
 127.583 秒。仅凭这条日志，不能确定 `ioctl` 尚未返回：实际使用的
 `esp_cam_sensor` 2.3.0 extended DVP 驱动会直接删除 worker，后续普通日志也可能阻塞。
@@ -140,11 +142,10 @@ semihosting/cache-error panic 路径。原故障与调试干预后的 panic 分�
 则恢复同一已安装 027 的 main/Home/OTA/MQTT，没有重新刷写或擦除。首启脚本 exit 5 只因
 缺少 Recovery 标记，不适用于已确认镜像直接 main 启动；新快照确认原 ID、bound、token4。
 
-证据位于相邻 Rodak 仓库 `.codex-temp/candidate-capacity-027/`：`normal-camera/`、
+证据位于本地验证目录 `.codex-temp/candidate-capacity-027/`：`normal-camera/`、
 `camera-post-debug/`、`usb-reset-recovery/` 和 `independent-review/fault-dram/analysis.json`
-（SHA-256 `e685929a360c7629132afec2306c85a7f93137515782e070943c0968401c106c`）。
-完整窗口与制品身份见
-[跨仓验证](https://github.com/rymcu/rodak/blob/master/docs/video-candidate-resource-verification.md)。
+（SHA-256 `e685929a360c7629132afec2306c85a7f93137515782e070943c0968401c106c`），包摘要见
+[OTA 发布准备度](ota-release-readiness.md)。
 
 软件验证分别覆盖记录发布协议、真实 C 驱动函数的原语义与漂移拒绝，以及生产
 CameraService 在 ioctl 内和返回后日志处受控阻塞的区别。它们不关闭 Camera 退出、
@@ -676,7 +677,7 @@ SD 异常：当前所有 SD 调用方先 `IsMounted()`/`Init()`，缺卡时各�
 
 上述 021–097 历史测量和发布边界保持原记录不变；以下仅同步当前 `main` 上的源码位置与软件实现变更，不替代新的实机硬件验证或八小时长稳。
 
-- **模块位置**：Camera 诊断与服务代码现位于 `rodakos_modules/rodakos_camera/phone_os/`（`camera-teardown-diagnostics.{h,cc}`、`camera_service.{h,cc}`），共享 JPEG 门禁与作用域分配器位于 `rodakos_modules/rodakos_jpeg_alloc/phone_os/`（`jpeg_encode_gate.h`、`screen_jpeg_allocation.{h,cc}`），WebRTC 传输与配置位于 `rodakos_modules/rodakos_rtc/phone_os/` 与 `rodakos_modules/esp_peer/`，Display 编码位于 `rodakos_modules/rodakos_ui/phone_os/display_service.cc`。
+- **模块位置**：Camera 诊断与服务代码现位于 `rodakos_modules/rodakos_camera/phone_os/`（`camera-teardown-diagnostics.h`、`camera-teardown-diagnostics.cc`、`camera_service.h`、`camera_service.cc`），共享 JPEG 门禁与作用域分配器位于 `rodakos_modules/rodakos_jpeg_alloc/phone_os/`（`jpeg_encode_gate.h`、`screen_jpeg_allocation.h`、`screen_jpeg_allocation.cc`），WebRTC 传输与配置位于 `rodakos_modules/rodakos_rtc/phone_os/` 与 `rodakos_modules/esp_peer/`，Display 编码位于 `rodakos_modules/rodakos_ui/phone_os/display_service.cc`。
 - **PR #97（远程屏幕控制期间相机抓拍 PSRAM 峰值与碎片收敛）**：
   - `rodakos_modules/rodakos_rtc/phone_os/webrtc-peer-config.h` 将 WebRTC DataChannel 的 SCTP 收发缓存配置由 `800 KiB`（`400 KiB / 400 KiB`）降至 `224 KiB`（`160 KiB` 发送 / `64 KiB` 接收）；最大连续 PSRAM 块的实际变化待 COM6 实测。
   - `rodakos_modules/rodakos_camera/phone_os/camera_service.cc` 在 `CameraService::PreviewTask` 中复用 `latest_frame_.rgb565` 并原地执行 180 度旋转，消除每帧 150 KiB 的临时分配与峰值叠加。
@@ -684,4 +685,4 @@ SD 异常：当前所有 SD 调用方先 `IsMounted()`/`Init()`，缺卡时各�
 - **PR #98（Architecture V2.1 JPEG 分配器审计作用域与 Stage A 门禁）**：
   - `cmake/screen_jpeg_allocator.cmake` 与 `tools/check_screen_jpeg_allocator.py` 支持显式 `full` 与 `display-encoder` 两种审计上下文。所有产品构建默认执行 `full` 审计，强制校验 `DisplayService::EncodeJpeg`、`CameraService::CaptureJpeg` 与 `ImageLibrary::LoadMemoryImage` 三个带 `noinline` 边界的调用者。
   - `display-encoder` 上下文仅审计 `DisplayService::EncodeJpeg`，且仅允许用于 CI 规范探针 `tests/product_compose/fixtures/rtc_display_probe/product.json`（目标板 `rymcu_esp32s3_devkitc_1`、配方 `ui+rtc+jpeg_alloc`），在 CMake 配置和最终 ELF 校验阶段对规范路径、符号链接和闭合组件图执行 fail-closed 检查。
-  - `rodakos_modules/rodakos_apps/apps/app_features.h` 按 Stage A 特性裁剪内置应用：Camera 应用需要 `camera` + `audio` + `storage` + `jpeg_alloc`，Settings 的扫码配网页需要 `camera`。
+  - `rodakos_modules/rodakos_apps/apps/app_features.h` 按 Stage A 特性与 Stage B Kconfig 叶子裁剪内置应用：Camera 应用在 Architecture V2.3 下需要 `camera + storage + jpeg_alloc` 与 `CONFIG_RODAKOS_APP_CAMERA`（`audio` 焦点为可选），Settings 的扫码配网页需要 `camera` 与 `CONFIG_RODAKOS_CAMERA_SETUP_QR`。

@@ -1,11 +1,17 @@
 <script setup lang="ts">
-import { SITE_LINKS } from '~/config/links'
+import { getLocalizedSiteLinks } from '~/config/links'
 
 definePageMeta({
   layout: 'protocols'
 })
 
-const { t } = useProtocolFixtures()
+const { isEn, t } = useProtocolFixtures()
+const localizedLinks = computed(() => getLocalizedSiteLinks(isEn.value ? 'en' : 'zh'))
+const docsRepoBase = computed(() =>
+  isEn.value
+    ? 'https://github.com/rymcu/rodakos/blob/main/docs/en'
+    : 'https://github.com/rymcu/rodakos/blob/main/docs'
+)
 const { copiedKey, copyText } = useClipboardCopy()
 
 useSeoMeta({
@@ -22,25 +28,25 @@ const normativeDocs = computed(() => [
     title: 'Rodak AIoT v1',
     description: t('身份、配对、凭据、统一 MQTT、消息中心、影子、命令与 OTA。', 'Identity, pairing, credentials, unified MQTT, inbox, shadow, commands & OTA.'),
     icon: 'i-lucide-file-text',
-    to: 'https://github.com/rymcu/rodakos/blob/main/docs/rodak-aiot-contract-v1.md'
+    to: `${docsRepoBase.value}/rodak-aiot-contract-v1.md`
   },
   {
     title: 'Rodak realtime voice v1',
     description: t('WebSocket 会话、RAV1 音频帧、回复字幕、门控与主动播报。', 'WebSocket session, RAV1 frames, captions, gates & server announcements.'),
     icon: 'i-lucide-audio-waveform',
-    to: 'https://github.com/rymcu/rodakos/blob/main/docs/rodak-realtime-voice-contract-v1.md'
+    to: `${docsRepoBase.value}/rodak-realtime-voice-contract-v1.md`
   },
   {
     title: 'MQTT command semantics',
     description: t('64 条重放账本、精确串流 Stop 与串流租约。', '64-entry replay ledger, exact stream Stop & stream leases.'),
     icon: 'i-lucide-history',
-    to: 'https://github.com/rymcu/rodakos/blob/main/docs/mqtt-command-semantics.md'
+    to: `${docsRepoBase.value}/mqtt-command-semantics.md`
   },
   {
     title: 'LAN onboarding (SRP6a)',
     description: t('免 USB 局域网 6 位码与 SRP-6a 可信建网设计。', 'USB-free 6-digit SRP-6a LAN trust setup design.'),
     icon: 'i-lucide-shield-check',
-    to: 'https://github.com/rymcu/rodakos/blob/main/docs/lan-onboarding-design.md'
+    to: `${docsRepoBase.value}/lan-onboarding-design.md`
   }
 ])
 
@@ -104,7 +110,7 @@ const verifyCmd = 'python3 -I tools/check_aiot_contract.py'
         {
           label: t('14 篇协议开发者手册', '14-Chapter Handbook'),
           icon: 'i-lucide-book-open',
-          to: SITE_LINKS.docsHandbook,
+          to: localizedLinks.docsHandbook,
           color: 'primary',
           variant: 'soft',
           size: 'sm'
@@ -112,7 +118,7 @@ const verifyCmd = 'python3 -I tools/check_aiot_contract.py'
         {
           label: t('第 13 篇 Python 模拟器实战', 'Ch 13 Python Simulator'),
           icon: 'i-lucide-terminal',
-          to: '/docs/advanced-guides/protocol-minimal-simulator',
+          to: localizedLinks.docsSimulator,
           color: 'neutral',
           variant: 'outline',
           size: 'sm'
@@ -213,7 +219,7 @@ const verifyCmd = 'python3 -I tools/check_aiot_contract.py'
         <UButton
           :label="t('查看完整 Python 代码', 'Full Python walkthrough')"
           trailing-icon="i-lucide-arrow-right"
-          to="/docs/advanced-guides/protocol-minimal-simulator"
+          :to="localizedLinks.docsSimulator"
           color="primary"
           variant="soft"
           size="xs"

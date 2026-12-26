@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { SITE_LINKS } from '~/config/links'
+import { getLocalizedSiteLinks } from '~/config/links'
 
 definePageMeta({
   layout: 'protocols'
 })
 
-const { t } = useProtocolFixtures()
+const { isEn, t } = useProtocolFixtures()
+const localizedLinks = computed(() => getLocalizedSiteLinks(isEn.value ? 'en' : 'zh'))
 
 useSeoMeta({
   title: () => `${t('协议交互实验室', 'Protocol Lab')} · RodakOS`,
@@ -132,7 +133,7 @@ const labs = computed(() => [
         {
           label: t('阅读 14 篇协议手册', 'Read 14-Chapter Handbook'),
           icon: 'i-lucide-book-open',
-          to: SITE_LINKS.docsHandbook,
+          to: localizedLinks.docsHandbook,
           color: 'primary',
           variant: 'soft',
           size: 'sm'
@@ -251,7 +252,7 @@ const labs = computed(() => [
       :actions="[
         {
           label: t('打开 14 篇协议手册', 'Open Handbook Index'),
-          to: SITE_LINKS.docsHandbook,
+          to: localizedLinks.docsHandbook,
           color: 'primary',
           variant: 'soft',
           size: 'xs'

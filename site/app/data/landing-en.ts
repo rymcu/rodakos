@@ -1,4 +1,4 @@
-import { SITE_LINKS } from '~/config/links'
+import { SITE_LINKS_EN } from '~/config/links'
 import type { LandingCopy } from '~/types/landing'
 
 export const LANDING_COPY_EN: LandingCopy = {
@@ -356,7 +356,7 @@ export const LANDING_COPY_EN: LandingCopy = {
   },
   voice: {
     headline: 'Voice assistant',
-    title: 'Just say “你好达克”',
+    title: 'Just say "Ni Hao Da Ke"',
     description:
       'BigSmart recognizes the wake word locally. Interrupt at any time and follow the reply with captions.',
     diagramNote: 'Connect to Rodak for voice chat and reminders.',
@@ -430,7 +430,7 @@ export const LANDING_COPY_EN: LandingCopy = {
         title: 'BigSmart board',
         description: 'A 2.8-inch touchscreen, two microphones, a speaker and a camera in one device.',
         icon: 'i-lucide-circuit-board',
-        to: SITE_LINKS.hardware,
+        to: SITE_LINKS_EN.hardware,
         ctaLabel: 'Visit BigSmart-Open Repo'
       },
       {
@@ -440,7 +440,7 @@ export const LANDING_COPY_EN: LandingCopy = {
         title: 'ESP32-Open boards',
         description: 'Three starter boards for ESP32, C3 and S3, with EasyEDA projects and pinout diagrams.',
         icon: 'i-lucide-cpu',
-        to: SITE_LINKS.esp32Open,
+        to: SITE_LINKS_EN.esp32Open,
         ctaLabel: 'Visit ESP32-Open'
       },
       {
@@ -450,7 +450,7 @@ export const LANDING_COPY_EN: LandingCopy = {
         title: 'Rodak desktop app',
         description: 'Flash over USB, set up Wi-Fi, chat by voice and view the screen remotely.',
         icon: 'i-lucide-monitor',
-        to: SITE_LINKS.rodakReleases,
+        to: SITE_LINKS_EN.rodakReleases,
         ctaLabel: 'Open Rodak Releases'
       }
     ],
@@ -473,7 +473,7 @@ export const LANDING_COPY_EN: LandingCopy = {
     partitionTitle: 'Recover from a failed update',
     partitionBadge: 'BigSmart · System updates',
     partitionSummary: 'BigSmart saves the update to the SD card and verifies it before writing. If the new version fails to start, Recovery restores the previous version.',
-    partitionNote: 'Recovery needs a valid backup on the SD card. Software resets have been tested. Power cut tests are pending. Partitions are shown out of scale.',
+    partitionNote: 'Recovery needs a valid backup on the SD card. Host and device checks cover software resets. Power cut tests remain pending. The partition diagram is not to scale.',
     partitions: [
       {
         name: 'sys',
@@ -532,10 +532,10 @@ export const LANDING_COPY_EN: LandingCopy = {
         'A connected BigSmart can also pair over the LAN with a six-digit code.'
       ],
       primaryLabel: 'Download Rodak Desktop',
-      primaryTo: SITE_LINKS.rodakReleases,
+      primaryTo: SITE_LINKS_EN.rodakReleases,
       primaryExternal: true,
       secondaryLabel: 'Read Getting Started',
-      secondaryTo: SITE_LINKS.docsStart
+      secondaryTo: SITE_LINKS_EN.docsStart
     },
     developer: {
       badge: 'Developer tools',
@@ -547,9 +547,9 @@ export const LANDING_COPY_EN: LandingCopy = {
         'Use the BigSmart flash script to protect the Recovery partition.'
       ],
       primaryLabel: 'Read Build & Flash Guide',
-      primaryTo: SITE_LINKS.docsFlash,
+      primaryTo: SITE_LINKS_EN.docsFlash,
       secondaryLabel: 'Browse Source on GitHub',
-      secondaryTo: SITE_LINKS.github,
+      secondaryTo: SITE_LINKS_EN.github,
       secondaryExternal: true
     },
     commandTabs: {
@@ -575,17 +575,17 @@ ctest --test-dir ~/.cache/rodakos-app-model --output-on-failure`,
     readinessGates: [
       {
         issue: '#30',
-        url: SITE_LINKS.issueSigning,
+        url: SITE_LINKS_EN.issueSigning,
         label: 'Production-signed update'
       },
       {
         issue: '#29',
-        url: SITE_LINKS.issuePowerCut,
+        url: SITE_LINKS_EN.issuePowerCut,
         label: 'Power cut tests'
       },
       {
         issue: '#28',
-        url: SITE_LINKS.issueSoak,
+        url: SITE_LINKS_EN.issueSoak,
         label: 'Eight hours of continuous operation'
       }
     ],
@@ -602,7 +602,7 @@ ctest --test-dir ~/.cache/rodakos-app-model --output-on-failure`,
       {
         label: 'Can I install new apps?',
         icon: 'i-lucide-package',
-        content: 'Apps are compiled into the firmware. Rebuild and flash the firmware to add an app.'
+        content: 'The build compiles apps into the firmware. Rebuild and flash the firmware to add an app.'
       },
       {
         label: 'Can I use RodakOS without BigSmart?',
@@ -633,27 +633,27 @@ ctest --test-dir ~/.cache/rodakos-app-model --output-on-failure`,
       {
         label: 'Get Started',
         children: [
-          { label: 'Boards and features', to: SITE_LINKS.docsTrimming },
-          { label: 'Introduction to RodakOS', to: SITE_LINKS.docsStart },
-          { label: 'Build & Safe Flashing', to: SITE_LINKS.docsFlash },
-          { label: 'BigSmart & 3D Enclosure', to: SITE_LINKS.docsHardware }
+          { label: 'Boards and features', to: SITE_LINKS_EN.docsTrimming },
+          { label: 'Introduction to RodakOS', to: SITE_LINKS_EN.docsStart },
+          { label: 'Build & Safe Flashing', to: SITE_LINKS_EN.docsFlash },
+          { label: 'BigSmart & 3D Enclosure', to: SITE_LINKS_EN.docsHardware }
         ]
       },
       {
         label: 'Architecture & Protocols',
         children: [
-          { label: 'Layers & Boot Order', to: SITE_LINKS.docsArchitecture },
-          { label: 'Protocols Overview', to: SITE_LINKS.docsProtocols },
-          { label: 'Protocol handbook', to: SITE_LINKS.docsHandbook },
-          { label: 'Interactive Protocol Lab', to: SITE_LINKS.protocolsLabPath }
+          { label: 'Layers & Boot Order', to: SITE_LINKS_EN.docsArchitecture },
+          { label: 'Protocols Overview', to: SITE_LINKS_EN.docsProtocols },
+          { label: 'Protocol handbook', to: SITE_LINKS_EN.docsHandbook },
+          { label: 'Interactive Protocol Lab', to: SITE_LINKS_EN.protocolsLabPath }
         ]
       },
       {
         label: 'Ecosystem & Repos',
         children: [
-          { label: 'RodakOS on GitHub', to: SITE_LINKS.github, target: '_blank' },
-          { label: 'BigSmart-Open Hardware', to: SITE_LINKS.hardware, target: '_blank' },
-          { label: 'Rodak Desktop & NAS', to: SITE_LINKS.rodakReleases, target: '_blank' }
+          { label: 'RodakOS on GitHub', to: SITE_LINKS_EN.github, target: '_blank' },
+          { label: 'BigSmart-Open Hardware', to: SITE_LINKS_EN.hardware, target: '_blank' },
+          { label: 'Rodak Desktop & NAS', to: SITE_LINKS_EN.rodakReleases, target: '_blank' }
         ]
       }
     ]

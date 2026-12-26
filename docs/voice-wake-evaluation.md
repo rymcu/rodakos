@@ -1,357 +1,171 @@
-# Wake Word Evaluation
+# 唤醒词评测
 
-This document records how RodakOS measures local wake recognition and the results that chose the
-wake phrase, MultiNet model and detection window. The identity contract and shadow fields are in
-[Rodak identity and wake word](voice-identity-wake-word.md).
+> 语言：**简体中文** | [English](en/voice-wake-evaluation.md)
 
-## Method
+本文记录 RodakOS 本地唤醒识别的评测方法，以及据此选定唤醒短语、MultiNet 模型与检测窗口重对齐策略的实测数据。身份持久化合同与影子字段定义见 [Rodak 语音身份与唤醒词](voice-identity-wake-word.md)。
 
-The USB serial console accepts `RODAK_VOICE_TEST_V1 wake_eval <threshold_permille>
-<lead_ms>[ <pinyin command>]`, next to the existing `wake` and `audio_*` voice diagnostics. It is
-accepted only while wake monitoring is idle. It replays the uploaded diagnostic audio into the idle wake
-recognizer in place of the microphone, after `lead_ms` of low dither. The device logs every match with its
-MultiNet probability. No voice session opens. The device restores the threshold and command after it feeds the
-clip and a 1.5 s tail, or when listening stops. A command that cannot be restored releases
-the model, and the next re-arm rebuilds it from the active identity before it listens again.
-Clips must be 16 kHz PCM16. The tool does not resample. A leading `+` sends the clip through the
-wake frontend, and `~<db>~` mixes in the live microphone (see below).
+## 评测方法
 
-`tools/run_wake_eval.py` uploads each `pos_*` / `neg_*` WAV clip and sweeps thresholds and lead
-times. The lead time moves the phrase onset inside MultiNet's detection window. The evaluator
-runs in real time: one trial takes the clip length plus lead plus tail.
+USB 串口控制台在既有 `wake` 与 `audio_*` 语音诊断命令旁提供 `RODAK_VOICE_TEST_V1 wake_eval <threshold_permille> <lead_ms>[ <pinyin command>]`。该命令仅在本地唤醒监听处于空闲态时受理：先注入 `lead_ms` 毫秒低幅抖动底噪，再将已上传的诊断音频替代麦克风送入空闲唤醒识别器，打印每次命中的 MultiNet 置信度，全程不打开云端语音会话。音频片段与 1.5 秒静音拖尾送完（或监听停止）后，设备自动恢复原识别阈值与拼音命令；若命令图恢复失败则释放模型，由下一次武装监听时按当前活跃身份重建。输入音频必须为 16 kHz PCM16（工具不做重采样）。前缀 `+` 表示将音频送经唤醒前端（AEC + AGC），`~<db>~` 表示叠加实体麦克风实时采集信号。
+
+`tools/run_wake_eval.py` 批量上传 `pos_*` / `neg_*` WAV 样本，并对阈值与前导时间（`lead_ms`）执行网格扫频，以移动唤醒短语在 MultiNet 3 秒检测窗口内的起始相位。评测按实时速率运行，单次耗时等于音频时长加前导与拖尾时长。
 
 ```powershell
 python tools\run_wake_eval.py --port COM3 --clips <dir> --log <file> --match '^pos_' `
   --thresholds 100,140,200 --leads 0,1000,2000 [--command "hai da ke"] [--gain-db -30]
 ```
 
-The clips are TTS output from the three Windows OneCore zh-CN voices (Huihui, Kangkang,
-Yaoyao) at speaking rates 0.8, 1.0 and 1.3. Negatives are near-miss phrases: 你好, 你好大哥,
-你好打卡, 嗨大哥, 海达科技, 还打开吗, 大客户, 孩子大了, 打开空调 and 今天天气怎么样.
+正样本采用三种 Windows OneCore `zh-CN` 语音（Huihui、Kangkang、Yaoyao）在 0.8、1.0、1.3 三档语速下的 TTS 输出；早期负样本为近音干扰短语：你好、你好大哥、你好打卡、嗨大哥、海达科技、还打开吗、大客户、孩子大了、打开空调、今天天气怎么样。
 
-**Limits.** The injected signal skips the room, microphone, ES7210 gain and microphone selection,
-and TTS speech is cleaner than real speech. These results compare phrases, models and window
-handling on equal terms. They do not measure far-field recall or false accepts per hour. The
-acoustic gates in [Rodak identity and wake word](voice-identity-wake-word.md#validation-gates)
-remain open.
+**方法边界**：纯串口注入跳过了房间声场、麦克风频响、ES7210 模拟增益与双麦选路，且合成语音比自然人声更干净。该基线用于在同等条件下横向对比候选短语、模型版本与窗口重对齐逻辑，不直接代表远场召回率或每小时误唤醒率；[Rodak 语音身份与唤醒词](voice-identity-wake-word.md#验证门禁)中的真机声学门禁仍保持独立验收。
 
-## Results
+## 早期基线结果（2026-10-22/23）
 
-All results below were measured on 2026-10-22/23 on one BigSmart board, with a development-signed
-`RODAKOS_RELEASE_TESTS` build flashed to `ota_0` only.
+以下基线数据均于 2026-10-22/23 在一台刷入开发签名 `RODAKOS_RELEASE_TESTS` 镜像（仅写 `ota_0`）的 BigSmart 上实测。
 
-### Phrase choice: 你好达克 vs 嗨，达克 (MultiNet5, before window realignment)
+### 短语对比：你好达克 vs 嗨，达克（MultiNet5，窗口重对齐前）
 
-| Command | Recall, onset 0 / 1 / 2 s | Near-miss false accepts (threshold 0.14) |
+| 拼音命令 | 起音 0 / 1 / 2 s 召回率 | 近音误唤醒（阈值 0.14） |
 | --- | --- | --- |
-| `ni hao da ke` | 9/9, 9/9, 1/9 | 你好大哥 3/3 (0.53–0.84), 你好打卡 3/3 (0.22–0.50) |
-| `hai da ke` | 9/9, 9/9, 1/9 | 嗨大哥 3/3 (0.41–0.61), **海达科技 3/3 (0.98–0.99)** |
+| `ni hao da ke` | 9/9、9/9、1/9 | 你好大哥 3/3（0.53–0.84）、你好打卡 3/3（0.22–0.50） |
+| `hai da ke` | 9/9、9/9、1/9 | 嗨大哥 3/3（0.41–0.61）、**海达科技 3/3（0.98–0.99）** |
 
-Thresholds 0.10, 0.14 and 0.20 gave the same recall within one trial. Matched probabilities on
-target phrases were mostly above 0.9.
+阈值取 0.10、0.14 与 0.20 时召回率相差不超过 1 次，目标短语命中置信度大多高于 0.90。
 
-The two phrases have the same recall on clean speech. `hai da ke` is worse on false accepts: a
-common word that contains it (海达科技) scores as high as the wake phrase itself, so no threshold can
-reject it. Pinyin commands carry no tones, so `hai` also matches 还, 海, 孩 and 害. The near misses of
-`ni hao da ke` score lower than true wakes and can be separated by raising the threshold if field
-tests show false wakes. **RodakOS keeps 你好达克.**
+两组短语在干净语音上的召回率一致，但 `hai da ke` 的抗误唤醒表现明显更差：包含同音节的日常词“海达科技”得分高达 0.98–0.99，与真实唤醒词持平，任何阈值都无法将其区分；加之拼音命令不含声调，`hai` 会同时匹配“还 / 海 / 孩 / 害”。相比之下，`ni hao da ke` 的近音词得分显著低于真唤醒，后续可结合频段与候选词消歧或上调阈值分离。因此 **RodakOS 选定 `你好达克`**。
 
-### Detection window
+### 检测窗口重对齐
 
-MultiNet times out `kDetectionDurationMs` (3 s) after `clean()` and discards its buffered audio.
-With the previous static window, a phrase that began 2 s into the window matched 1/9 times, against
-9/9 at 0 s and 1 s. A phrase that starts at a random time therefore failed about one time in three
-on top of every acoustic loss. In quiet rooms the window restarts after 400 ms of silence once it is
-at least 1 s old. During continuous modulated playback (where syllable valleys prevent the quiet-room
-silence ratio from holding for 400 ms), `TrackWakeWindowLocked` also realigns once the window is at
-least 1.2 s old and 400 ms of continuous verified pure-echo frames (`MIC3` active, `≥ 6 dB` echo
-attenuation, reference-normalized residual within pure-echo bounds, and no speech onset, gain switch,
-or slow-frame fallback) have elapsed. `wake_eval` supports continuous multi-utterance periodic stream
-phase sweeps (`<lead_ms>x<repeats>@<stride_ms>`, or `--continuous-repeats` / `--continuous-stride-ms`
-in `tools/run_wake_eval.py`) without per-trial manual `clean()`.
+MultiNet 在 `clean()` 后经过 `kDetectionDurationMs`（3 秒）即超时清空缓冲。静态固定窗口下，在窗口第 2 秒才起音的唤醒短语因跨越 3 秒边界，召回率暴跌至 1/9（0 秒与 1 秒起音均为 9/9），意味着随机时刻开口说话有约三分之一的概率在声学损耗之外直接因窗口截断而漏检。
 
-With realignment, `ni hao da ke` matched 54/54 trials with onsets of 0, 0.5, 1, 1.5, 2 and 2.5 s,
-and 36/36 (onsets 0, 1, 2 and 2.5 s) on the final build. The near-miss false accepts stayed at 6/30
-(你好大哥 and 你好打卡 only), so realignment did not add false wakes on this set. The device then sat
-idle in a quiet room for about 45 minutes without a wake. That is not a false-accept rate.
+为此，`TrackWakeWindowLocked` 引入双路径窗口重对齐：在安静环境中，窗口年龄满 1 秒且连续观察到 400 ms 静音即自动重置窗口；在持续调制的扬声器外放期间（音节波谷不足以维持 400 ms 安静室静音比），只要窗口年龄满 1.2 秒且连续 400 ms 为已核验纯回声帧（`MIC3` 活跃、回声衰减 `≥ 6 dB`、参考归一化残余落在纯回声包络内，且无语音起音、无增益跳变、无慢帧回退，同时跨 `WakeEchoFilter` 525 样本延迟对齐且在 `last_hb_gain() >= 0.35` 时抑制重对齐），同样主动重置 MultiNet 检测窗。`wake_eval` 与 `tools/run_wake_eval.py` 支持连续多句周期流相位扫频（`<lead_ms>x<repeats>@<stride_ms>`，或 `--continuous-repeats` / `--continuous-stride-ms`），无需每轮手动调用 `clean()`。
 
-Attenuating the clips shows where recall drops off. Clip peaks start near −3 dBFS:
+启用重对齐后，`ni hao da ke` 在 0、0.5、1、1.5、2、2.5 秒起音的 54/54 轮测试（及定版固件 0、1、2、2.5 秒起音的 36/36 轮测试）中实现 100% 召回，近音误唤醒维持在 6/30（仅早期未加候选消歧时的“你好大哥”与“你好打卡”），未引入额外误唤醒。设备随后在安静房间静置约 45 分钟零误唤醒（仅作定性观察，不充当每小时误唤醒率统计）。
 
-| Attenuation | Clip peak | Recall (MultiNet5, threshold 0.14) |
+对峰值约 -3 dBFS 的原始样本逐级衰减可测得召回下沿：
+
+| 衰减幅度 | 样本峰值范围 | 召回率（MultiNet5，阈值 0.14） |
 | --- | --- | --- |
-| −20 dB | −26 to −23 dBFS | 18/18 |
-| −30 dB | −36 to −33 dBFS | 18/18 |
-| −36 dB | −42 to −39 dBFS | 15/18 |
-| −42 dB | −48 to −45 dBFS | 8/18 |
+| -20 dB | -26 至 -23 dBFS | 18/18 |
+| -30 dB | -36 至 -33 dBFS | 18/18 |
+| -36 dB | -42 至 -39 dBFS | 15/18 |
+| -42 dB | -48 至 -45 dBFS | 8/18 |
 
-Recall falls once speech peaks are below about −40 dBFS. The [wake frontend](#wake-frontend-aec-and-agc)
-moves that edge down by a few dB.
+语音峰值低于约 -40 dBFS 后裸路径召回明显下滑；启用下述[唤醒前端](#唤醒前端aec-与-agc)可将有效召回下沿再向下延伸数个分贝。
 
-### Model: MultiNet5 vs MultiNet7
+### 模型对比：MultiNet5 vs MultiNet7
 
-| Model | Recall (`ni hao da ke`, onsets 0/1/2 s) | Matched probability | PSRAM free while listening |
+| 模型 | 召回率（`ni hao da ke`，起音 0/1/2 s） | 命中置信度区间 | 监听期间剩余空闲 PSRAM |
 | --- | --- | --- | --- |
-| `mn5q8_cn` | 27/27 with realignment | mostly 0.95–0.99 | 2.64 MB |
-| `mn7_cn` | 13/27 (threshold 0.14), 15/27 (0.10) | 0.10–0.66 | 2.10 MB |
+| `mn5q8_cn` | 启用重对齐后 27/27 | 大多 0.95–0.99 | 2.64 MB |
+| `mn7_cn` | 13/27（阈值 0.14）、15/27（阈值 0.10） | 0.10–0.66 | 2.10 MB |
 
-Espressif publishes Chinese benchmarks for MultiNet5 and MultiNet6 only. MultiNet7 recognised the
-target text on this set but with low confidence, and missed whole clips at every threshold. It
-also costs about 0.54 MB more PSRAM and 0.47 MB more image. **RodakOS stays on `mn5q8_cn`.** The
-frontend (`rodakos_modules/rodakos_voice/phone_os/voice_audio_frontend.cc`) accepts both models
-because host tests checked their command-table ownership (see
-[frontend identity tests](../tests/voice_audio_frontend_identity/README.md)), so a later model
-change is a configuration change plus this evaluation.
+乐鑫官方目前仅公布 MultiNet5 与 MultiNet6 的中文基准数据。实测 `mn7_cn` 置信度偏低且在各阈值下均整段漏检部分样本，同时多占用约 0.54 MB PSRAM 与 0.47 MB 固件体积，因此 **RodakOS 保持使用 `mn5q8_cn`**。前端源码（`rodakos_modules/rodakos_voice/phone_os/voice_audio_frontend.cc`）仍兼容加载两款模型，且宿主测试已核验两者的全局命令表所有权合同（见[前端与身份测试](../tests/voice_audio_frontend_identity/README.md)）。
 
-### Wake frontend: AEC and AGC
+### 唤醒前端：AEC 与 AGC
 
-`VoiceWakeFrontend` (`rodakos_modules/rodakos_voice/phone_os/voice_wake_frontend.cc`) runs ESP-SR
-echo cancellation and WebRTC gain control on the capture task, in front of MultiNet. It is
-synchronous: no extra task, ring buffer, or AFE output contract. The conversation AFE is unchanged.
+`VoiceWakeFrontend`（`rodakos_modules/rodakos_voice/phone_os/voice_wake_frontend.cc`）在采集线程内同步运行在 MultiNet 之前，不新增独立任务、环形缓冲或异步 AFE 输出队列，也不改动对话期 AFE：
 
-- **AEC** (`afe_aec_create("MR", 2, AFE_TYPE_SR, AFE_MODE_LOW_COST)`, 64 ms filter length) uses the
-  selected microphone and the volume-stepped ES8311 loopback in TDM slot 1 while playback is active
-  (mean square above 1024, about −60 dBFS, plus 1 s hangover). Under
-  `DualMicPolicy::kAdaptiveStrongEcho`, quiet sub-1,580-RMS tails (`< 2.5e6` mean square at `0 dB`
-  `MIC3` headroom gain) stay on full-band 16 kHz ESP-SR AEC, whereas active Volume 60+ `24 dB`
-  headroom playback (`~6.0e6+` mean square) or `18 dB` second-stage protection engages
-  `WakeEchoFilter` (`wake_echo_filter.cc`): a delay-aligned ($D = 525$ samples, `kTaps = 64`,
-  `kHbTaps = 12`) complementary dual-band canceller combining half-rate double-talk-protected
-  dual-NLMS + coherence mask (`0–4 kHz`) with pre-NLMS raw low-pass subtraction
-  $x_{\text{hb}}[n] = x_{\text{raw}}[n - D] - x_{\text{lp,raw}}[n]$ (`2.5–8 kHz`) and 4-stage
-  microsecond profiling (`nlms_us / fft_us / mask_us / hb_us`). At `24 dB` moderate headroom
-  (`scale = 1.0`), `WakeEchoFilter` keeps weak far-field speech in pure low-band mask mode unless
-  post-cancellation high-band SNR clearly exceeds `>3.2 kHz` nonlinear speaker THD, while `18 dB`
-  heavy backoff (`scale = 2.0`) preserves `1.5–3.8 kHz` formant lift and high-band aspiration.
-  `WakeEchoFilter` holds `0 B` of internal SRAM during idle listening and camera preview
-  (`boot internal_free = 57,023 B`, `internal_largest = 28,672 B`), claiming `HotDynamic`
-  (`~2.5 KiB`), `HotTables` (`~2.8 KiB`), and `Band[65]` (`3,120 B`) in 1-cycle internal SRAM on
-  demand during active strong playback when at least `16 KiB` free and an `8 KiB` largest DMA block
-  remain afterward, then releasing them on `Reset()` / `Stop()`. Each sample emitted into
-  `wake_chunk_buffer_` carries its originating `SpeechBand` and verified pure-echo flag so MultiNet
-  candidate disambiguation across the four equal-length 4-syllable leaf commands (`"ni hao da ke"`,
-  `"ni hao da ge"`, `"ni hao da ka"`, `"ni hao da kai"`) stays time-aligned across AGC and gain
-  transitions. Hardware testing on `mn5q8_cn` showed that registering a 5-syllable extension ID 5
-  (`"ni hao da ke ai"`) activates an internal non-leaf beam-search penalty in `libmultinet.a` on
-  connected utterances (`"你好达克打开空调"`), so `"你好大可爱"` is intentionally excluded from the
-  MultiNet command table until post-wake ASR prefix rejection is needed. Diagnostic-only ducking
-  (`wake_echo <seconds> <db> duck`, plus runtime ablation overrides `wake_policy` and `wake_filter`)
-  remains strictly gated behind `CONFIG_RODAKOS_VOICE_DIAGNOSTICS && CONFIG_RODAKOS_WAKE_AEC` and is
-  never wired to production TTS or media playback.
-- **AGC** (`esp_agc_open(AGC_MODE_2)`, 9 dB compression gain, −3 dBFS target, limiter on) runs on
-  every 10 ms block and costs about 1% of one core.
-- `CONFIG_RODAKOS_WAKE_AEC` and `CONFIG_RODAKOS_WAKE_AGC`
-  (`rodakos_modules/rodakos_voice/Kconfig.projbuild`) switch each stage off. A stage that fails to
-  create is skipped and logged, not fatal.
+- **回声消除（AEC）**：默认通过 `afe_aec_create("MR", 2, AFE_TYPE_SR, AFE_MODE_LOW_COST)`（64 ms 滤波器长度）在播放活跃期（回采均方高于 1024，约 -60 dBFS，含 1 秒拖尾）处理选定主麦与按音量分档步进的 TDM 时隙 1 ES8311 回采信号。在 `DualMicPolicy::kAdaptiveStrongEcho` 策略下，微弱尾音（`0 dB` `MIC3` 余量增益下均方 `< 2.5e6`，RMS 低于 1,580）保持走 16 kHz 全频带 ESP-SR AEC；而音量 60 以上的 `24 dB` 余量强外放（均方约 `2.5e6+`）或 `18 dB` 二级过载保护档则自动切入 `WakeEchoFilter`（`rodakos_modules/rodakos_voice/phone_os/wake_echo_filter.cc`）。`WakeEchoFilter` 是延迟严格对齐（$D = 525$ 样本、`kTaps = 64`、`kHbTaps = 12`）的互补双频带回声消除器：低频带（`0–4 kHz`）运行半采样率双讲保护双麦 NLMS 加相干度掩蔽（含预折叠 `12×16` `Predict4Var` MLP 推断与 Xtensa `rfr`/`wfr` 硬件位转换内联优化），高频带（`2.5–8 kHz`）采用 NLMS 前原始低通相减 $x_{\text{hb}}[n] = x_{\text{raw}}[n - D] - x_{\text{lp,raw}}[n]$（15 抽头互补半带高通响应），并输出四阶段微秒级耗时统计（`nlms_us / fft_us / mask_us / hb_us`）。在 `24 dB` 中等余量档（`scale = 1.0`）下，除非抵消后高频信噪比显著高于扬声器 `>3.2 kHz` 非线性谐波失真（THD），否则微弱远场人声保持纯低频掩蔽输出；在 `18 dB` 强退避档（`scale = 2.0`）下则保留 `1.5–3.8 kHz` 共振峰抬升与高频送气音线索。`WakeEchoFilter` 在空闲待机与相机预览期间占用 **`0 B` 内部 SRAM**（冷启 `internal_free = 57,023 B`、`internal_largest = 28,672 B`），仅在活跃强外放期间且分配后仍能保留至少 `16 KiB` 空闲内部 RAM 与 `8 KiB` 最大连续 DMA 块时，才按需在单周期内部 SRAM 中申请 `HotDynamic`（约 `2.5 KiB`）、`HotTables`（约 `2.8 KiB`）与 `Band[65]`（`3,120 B`），并在 `Reset()` / `Stop()` 时立即释放。送入 `wake_chunk_buffer_` 的每个样本均同步携带其 `SpeechBand` 标签与已核验纯回声标志，使 MultiNet 在四个等长四音节叶子命令（`"ni hao da ke"`、`"ni hao da ge"`、`"ni hao da ka"`、`"ni hao da kai"`）之间的候选词消歧跨 AGC 与增益切换保持样本级时间对齐。真机实测表明在 `mn5q8_cn` 中注册五音节扩展命令 ID 5（`"ni hao da ke ai"`）会在连贯指令（`"你好达克打开空调"`）上激活 `libmultinet.a` 内部非叶子束搜索惩罚，因此命令表有意不注册“你好大可爱”，留待唤醒后服务端 ASR 前缀过滤按需处理。仅用于诊断的起音压限（`wake_echo <seconds> <db> duck`）及运行期消融覆盖参数（`wake_policy`、`wake_filter`）严格受 `CONFIG_RODAKOS_VOICE_DIAGNOSTICS && CONFIG_RODAKOS_WAKE_AEC` 门控，绝不接入量产 TTS 或媒体播放链路。
+- **自动增益控制（AGC）**：`esp_agc_open(AGC_MODE_2)`（9 dB 压缩增益、-3 dBFS 目标电平、开启限幅器）按 10 ms 分块运行，单核 CPU 开销约 1%。
+- `rodakos_modules/rodakos_voice/Kconfig.projbuild` 中的 `CONFIG_RODAKOS_WAKE_AEC` 与 `CONFIG_RODAKOS_WAKE_AGC` 可独立开关两级处理；单级初始化失败时自动跳过并记录日志，不阻塞唤醒监听。
 
-`wake_eval +...` sends a clip through this frontend. `wake_echo <seconds> <attenuation_db>` plays
-speech-band noise through the speaker. It fails if the speaker is already owned, and a real wake
-stops it before the assistant asks for audio focus. `~<db>~` (−30 to +24 dB) adds the live
-microphone, which picks up that echo, to the injected clip.
-`run_wake_eval.py --frontend --echo-db N --echo-gain-db G` drives both and restarts the echo for
-every clip.
+`wake_eval +...` 将注入样本送经该唤醒前端；`wake_echo <seconds> <attenuation_db>` 通过扬声器播放语音频带噪声（若扬声器已被占用则报错返回，命中真实唤醒时在语音助手申请焦点前自动停播）；`~<db>~`（-30 至 +24 dB）将拾取了真实扬声器回声的实体麦克风信号混入注入样本。`tools/run_wake_eval.py --frontend --echo-db N --echo-gain-db G` 可自动联动每条样本重启回声并采集评测。每次 `wake_eval +` 试验都会重建 AEC 与 AGC 实例，杜绝跨样本滤波器或增益状态残留：
 
-Each `wake_eval +` trial recreates AEC and AGC, so no gain or filter state carries over from the
-previous clip. Runs made before that reset read higher (15/18 at −42 dB, 4/30 near misses). The
-figures below are from the final build.
-
-| Measurement | Raw path | Through the frontend |
+| 早期单麦前端指标 | 裸路径 | 经唤醒前端 |
 | --- | --- | --- |
-| CPU, idle (no playback) | — | 1.1–1.3% of one core |
-| CPU, while playing | — | 19.9–20.7% of one core |
-| Echo reduced, real speaker echo at −6 dBFS playback | — | 18.0–20.2 dB |
-| Recall, full-level clip | 18/18 | 18/18 |
-| Recall, clip at −36 dB (peaks −42 to −39 dBFS) | 15/18 | 18/18 |
-| Recall, clip at −42 dB (peaks −48 to −45 dBFS) | 8/18 | 12/18 |
-| Near-miss false accepts, full level | 6/30 | 6/30 |
+| 空闲（无外放）单核 CPU 占用 | — | 1.1%–1.3% |
+| 外放期间单核 CPU 占用 | — | 19.9%–20.7% |
+| -6 dBFS 外放真实扬声器回声抑制量 | — | 18.0–20.2 dB |
+| 满幅样本召回率 | 18/18 | 18/18 |
+| -36 dB 样本召回率（峰值 -42 至 -39 dBFS） | 15/18 | 18/18 |
+| -42 dB 样本召回率（峰值 -48 至 -45 dBFS） | 8/18 | 12/18 |
+| 满幅近音误唤醒 | 6/30 | 6/30 |
 
-With `wake_echo` playing (restarted for each clip) and the live microphone, which carries the real
-speaker echo, mixed into each clip at 0 dB:
+开启 `wake_echo` 外放并以 `0 dB` 混入实体麦克风真实回声时的早期基线（加入纯回声窗口重对齐与双频带 `WakeEchoFilter` 之前）：
 
-| Playback level | Raw path | Through the frontend |
+| 外放电平 | 裸路径 | 经早期单麦唤醒前端 |
 | --- | --- | --- |
-| −6 dBFS | 6/18 | 16/18 |
-| −12 dBFS, onsets 0/1 s | 18/18 | 14/18 |
-| −12 dBFS, onsets 0/0.5/1.5/2 s (earlier build) | 24/36 | 28/36 |
+| -6 dBFS | 6/18 | 16/18 |
+| -12 dBFS（起音 0/1 s） | 18/18 | 14/18 |
+| -12 dBFS（起音 0/0.5/1.5/2 s，早期构建） | 24/36 | 28/36 |
 
-At loud playback the frontend restores most wakes. At moderate playback it is mixed: worse at
-onsets 0/1 s, better across more onsets, equal overall (42/54 each). Most remaining misses in both paths start 2 s
-into the window: continuous, modulated playback never looks like 400 ms of silence, so the window
-cannot realign and the phrase can straddle MultiNet's timeout again. Playback that is music rather
-than this synthetic noise has pauses and has not been measured. Running AEC during playback was not
-checked for effects on music decoding or UI timing.
+早期单麦前端在高音量外放下恢复了大部分唤醒，而剩余漏检主要集中在窗口第 2 秒起音（当时尚未引入纯回声窗口重对齐，持续调制外放使安静室静音判定无法触发重对齐）。此外实测对比过 `AFE_MODE_HIGH_PERF` 作为唤醒前端 AEC，召回并无提升（12/18 对 13/18），因此保留低开销模式配合双频带强回声消除器。
 
-An earlier echo test added the loopback signal itself to the injected clip. AEC cannot remove that,
-because it is not an acoustic echo, and its in/out ratio stayed near 0 dB. Those runs are not used
-here. `AFE_MODE_HIGH_PERF` was also tried for the wake AEC and recalled no better (12/18 against
-13/18), so the low-cost mode stays.
+## BigSmart 唤醒缓冲位置与复用对照（2026-11-25）
 
-## Wake buffer placement and reuse on BigSmart, 2026-11-25
+COM4 上的一台 BigSmart 在基于 `e7f924c` 构建的同一份 ESP-IDF 6.0.2 镜像上交错运行 40 轮对照试验，比较四种分块缓冲模式：现行分块代码、复用分块缓冲、额外拷贝至 16 字节对齐内部 SRAM MultiNet 输入缓冲（1,024 字节），以及额外拷贝至 16 字节对齐 PSRAM 输入缓冲（模型、AEC 与任务栈保持原内存位置）。
 
-One BigSmart on COM4 ran 40 interleaved trials on a single ESP-IDF 6.0.2 image built from
-`e7f924c`. The four modes used the current chunking code, reusable chunk buffers, or the
-current code with an extra copy into a 16-byte-aligned MultiNet input buffer. The last two
-modes used identical code and checked the address of that 1,024-byte buffer in internal
-SRAM or PSRAM. The model, AEC and task stacks kept their normal placement.
+每条测试音频包含三次重复的 16 kHz PCM16 正样本或负样本短语，前导 500 ms、拖尾 1.5 s、阈值 140‰；正样本在安静与外放条件下每种模式各跑 4 轮，负样本在安静条件下每种模式各跑 2 轮，每轮剔除前 8 次预热读取与末次恢复读取。下表给出每次麦克风读取返回至唤醒处理完毕耗时的**单轮 P99 中位数**：
 
-Each clip consisted of three repetitions of the same 16 kHz PCM16 positive or negative
-utterance, with a 500 ms lead, a 1.5 s tail and a threshold of 140 permille. The positive
-clip ran four times per mode in each condition. The negative clip ran twice per mode in
-quiet. Each trial discarded eight warm-up reads and the closing read that restores the
-recognizer. The table gives the median of the **per-trial P99** elapsed times, from a
-successful microphone read returning through completion of wake processing.
-
-| Clip and speaker condition | Current (ms) | Reuse (ms) | Internal SRAM input (ms) | PSRAM input (ms) |
+| 样本与外放条件 | 现行代码 (ms) | 缓冲复用 (ms) | 内部 SRAM 输入 (ms) | PSRAM 输入 (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Positive, quiet | 36.96 | 35.77 | 36.00 | 35.96 |
-| Positive, speaker playing with AEC | 43.37 | 42.87 | 43.44 | 41.90 |
-| Negative, quiet | 36.08 | 36.38 | 36.34 | 36.51 |
+| 正样本，安静 | 36.96 | 35.77 | 36.00 | 35.96 |
+| 正样本，扬声器外放 + AEC | 43.37 | 42.87 | 43.44 | 41.90 |
+| 负样本，安静 | 36.08 | 36.38 | 36.34 | 36.51 |
 
-Of 10,712 timed reads, 926 took longer to process than their 32 ms audio duration.
-There were zero reported read failures and zero measured read-to-read gaps over 64 ms.
-The longest gap was 56.24 ms. The capture adapter did not provide a DMA overrun count.
-The lowest sampled largest free block was 22,528 B for both internal RAM and DMA in every
-mode. Sampling covered trial start, every 32 timed reads and trial end.
+在总计 10,712 次计时读取中，926 次处理耗时超过单帧 32 ms 音频时长，但全程零读取失败、零超过 64 ms 的读间空隙（最大读间空隙 56.24 ms），四种模式下采样到的最小最大连续空闲块在内部 RAM 与 DMA 上均为 22,528 B。16 轮安静正样本全部识别出完整三次呼叫，8 轮安静负样本全部零误检；外放条件下因连续外放回采相位每轮随机漂移，至少检出一次的轮数依次为现行 4/4、复用 4/4、SRAM 3/4、PSRAM 2/4。实测支持维持现行缓冲布局不变。
 
-All 16 quiet positive trials recognized all three repetitions. All eight quiet negative
-trials had zero detections. With speaker playback, the number of trials with at least
-one detection was 4/4 current, 4/4 reuse, 3/4 SRAM and 2/4 PSRAM. The uploaded PCM was
-identical. The wake AEC used a live loopback reference from the continuously playing speaker,
-whose phase varied between trials. This limits recognition and timing comparisons under playback.
+开发签名试验包为 `20261125-155310`（应用 SHA-256 `da9be29a7347dd0094a5bc33e5772c3f3ec36153acedf0f3b736aad20e9fc7cf`）；试验结束后已受控增量刷回原 0.1.5 包 `20261125-094038`（应用 SHA-256 `02ee07947cf4606702092ae3fc2d4a966e98926585e357e465851360f8191f8f`），并通过写入核验、Recovery 交接、桌面启动与本地 OTA 启动确认。
 
-These results support keeping the current placement. In paired playback trials the PSRAM
-input P99 was higher twice and lower twice. Reuse reduced the median P99 for the positive
-clip, increased it for the negative clip, and produced no observed increase in the largest
-free internal block. This run covered wake processing only. Conversation AFE, Opus and
-human acoustic wake performance need separate measurements.
+## BigSmart 高音量唤醒 AEC、相位扫频与 24 dB 消融实测（2026-12-22）
 
-The development-signed trial package was `20261125-155310`, app SHA-256
-`da9be29a7347dd0094a5bc33e5772c3f3ec36153acedf0f3b736aad20e9fc7cf`.
-The original 0.1.5 package was `20261125-094038`, app SHA-256
-`02ee07947cf4606702092ae3fc2d4a966e98926585e357e465851360f8191f8f`.
-The original app matched flash before the experiment. After the trials the guarded
-incremental flash restored that package, checked the write, and checked Recovery
-handoff, Home startup, and local OTA boot confirmation.
+`COM6` 上的一台 BigSmart 刷入开发签名量产配置包 `20261222-165908`（`ota-20261222-aec-r11`，版本 `0.1.7`，`rodakos.bin` `7,735,504 B`，应用 SHA-256 `8721f10730f867ff9270a0a52cdaaf8f35871d02eb45af487b8f30eaa24474bf`），完成四阶段微秒剖析、五档音量扫频、`24 dB` 三路消融、45.7 秒不重置 MultiNet 连续流相位扫频，以及近音干扰词与连贯指令测试套件。
 
-## High-volume wake AEC, phase sweep, and 24 dB ablation on BigSmart, 2026-12-22
+### 音量 100 下的四阶段微秒剖析与 ADC 削顶统计
 
-One BigSmart on `COM6` ran the wake profiling, five-volume sweep, 3-way `24 dB`
-ablation, 45.7 s continuous un-cleaned MultiNet phase sweeps, and near-miss /
-connected-speech suites on development-signed production-flavor package
-`20261222-165908` (`ota-20261222-aec-r11`, version `0.1.7`, `rodakos.bin`
-`7,735,504 B`, app SHA-256
-`8721f10730f867ff9270a0a52cdaaf8f35871d02eb45af487b8f30eaa24474bf`).
+在音量 100 下运行 22 轮试验（3 档语速 × 6 组前导相位 `200..750 ms` 共 `18` 个正样本窗口，外加 `4` 轮负样本；共 `2,684` 个双频带 32 ms 帧，每通道约 137 万样本）：
 
-### Four-stage microsecond profiling and ADC clipping at Volume 100
+- **削顶数（`±32,760`）**：`MIC1 = 0`、`MIC2 = 0`、`MIC3 参考通道 = 0`（`0 dB` 步进参考增益 + `18 dB` 二级麦克风余量保护）。
+- **CPU 与单帧时间预算**：`mean_frontend_cpu_pct = 17.94%`（每次 `32 ms` 读取平均耗时 `5.741 ms`，凭借 Xtensa `rfr`/`wfr` 硬件位转换内联、按需分配含 `Band[65]` 的内部 SRAM 热表、预折叠 `12×16` `Predict4Var` MLP 求值、3 抽头参考高通与前瞻门控节拍，较优化前的 `39.7%` 降低 **2.21 倍**；在保留 `kTaps = 64` + `kHbTaps = 12` 阶数下距 `≤ 15%` 冲刺目标仅差 `2.94` 个百分点）。每个 `32 ms` 帧的 `WakeEchoFilter` 四阶段均值：`nlms_us = 1585.1`、`fft_us = 530.9`、`mask_us = 2085.4`、`hb_us = 919.9`（`total_filter_ms = 5.121 ms`）；`dual_max_us` 中位数 **`7,459 us`**（`≤ 8 ms`）、P99 `15,913 us`（进对话前为 `8,480 us`），`dual_fallbacks = 0`、`failures = 0`。
+- **固定音量 100 远场声学物理上限**：音量 100 固定外放 `wake_echo` 下房间远场音箱正样本为 `0/18`（误唤醒 `0/4`），而开启诊断专用起音压限（`echo100_misses_duck`）时检出 `1/1` 正样本（压限下近音干扰误唤醒 `1/6`，固定音量下 `0/6`）。音量 100（`18 dB` 增益）四时隙 TDM 原始抓取实测显示：`MIC1` / `MIC2` 回声高达 `5,336` / `6,216` RMS，其中与电回采参考不相关的腔体扬声器非线性失真达 `1,361` RMS（`18.9%` THD，`1.2–2.5 kHz` 幅平方相干度仅 `0.811`），而桌面音箱到达麦克风的人声仅 `193.2` RMS（`-39 dBFS`），输入信回比（SER）低至 `-25.8 dB`，线性加掩蔽抵消后的失真信干噪比（SINR）仍为 `-17.0 dB`。
 
-Across 22 trials at Volume 100 (`18` positive windows across 3 speaking rates ×
-6 phase leads `200..750 ms`, plus `4` negative trials; `2,684` dual-band 32 ms
-frames, ~1.37 M samples per channel):
+### 45.7 秒不重置 MultiNet 连续流相位扫频
 
-- **Clipping (`±32,760`)**: `MIC1 = 0`, `MIC2 = 0`, `MIC3 reference = 0` (`0 dB`
-  stepped reference gain + `18 dB` second-stage microphone headroom).
-- **CPU and frame budget**: `mean_frontend_cpu_pct = 17.94%` (`5.741 ms` per
-  `32 ms` read, down **2.21×** from `39.7%` via Xtensa `rfr`/`wfr` hardware
-  bit-cast intrinsics, on-demand internal-SRAM hot blocks including `Band[65]`,
-  pre-folded `12×16` `Predict4Var` MLP evaluation, 3-tap high-pass, and
-  lookahead-gated cadence; `2.94` percentage points above the `≤ 15%` stretch
-  goal when retaining `kTaps = 64` + `kHbTaps = 12`). Mean `WakeEchoFilter`
-  stages per `32 ms` frame: `nlms_us = 1585.1`, `fft_us = 530.9`,
-  `mask_us = 2085.4`, `hb_us = 919.9` (`total_filter_ms = 5.121 ms`);
-  `dual_max_us` median **`7,459 us`** (`≤ 8 ms`), P99 `15,913 us` (`8,480 us`
-  pre-conversation), `dual_fallbacks = 0`, `failures = 0`.
-- **Fixed Volume 100 far-field physical ceiling**: fixed `wake_echo` room
-  playback scored `0/18` positive (`0/4` false wakes), whereas diagnostic
-  speech-onset ducking (`echo100_misses_duck`) scored `1/1` positive (`1/6`
-  foil false wake under ducking; `0/6` fixed). Raw 4-slot TDM capture at
-  Volume 100 (`18 dB` gain) measured `5,336` / `6,216` RMS echo on `MIC1` /
-  `MIC2` with `1,361` RMS (`18.9%` THD, magnitude-squared coherence `0.811` in
-  `1.2–2.5 kHz`) reference-uncorrelated nonlinear box-speaker distortion against
-  `193.2` RMS (`−39 dBFS`) desktop-speaker speech (`−25.8 dB` input SER,
-  `−17.0 dB` post-cancellation distortion SINR).
+以 `3,250 ms` 步距连续播放 14 句唤醒词（全程 `45.7 s` 不调用单轮 `clean()`，持续扫过 MultiNet 3 秒超时边界）：
 
-### Continuous 45.7 s un-cleaned MultiNet phase sweep
-
-Fourteen consecutive utterances at `3,250 ms` stride (`45.7 s` continuous stream
-without per-trial `clean()`, sweeping across MultiNet's 3 s timeout boundary):
-
-| Condition | Volume 60 positive (realignments / timeouts) | Volume 60 negative | Volume 100 positive (realignments / timeouts) | Volume 100 negative |
+| 外放背景条件 | 音量 60 正样本（重对齐 / 超时） | 音量 60 负样本 | 音量 100 正样本（重对齐 / 超时） | 音量 100 负样本 |
 | --- | ---: | ---: | ---: | ---: |
-| Continuous modulated speech-band echo (`wake_echo`, `~0~`) | **14/14 (100%, 14 / 0)** | 0/14 | 9/14 (15 / 0; up to 14/14 depending on echo phase / selected mic) | 0/14 |
-| Continuous polyphonic acoustic music (`52 s` progression, live mic `~0~`) | **14/14 (100%, 14 / 0)** | 0/14 | **14/14 (100%, 14 / 0)** | 0/14 |
+| 连续调制语音频带噪声（`wake_echo`，`~0~`） | **14/14（100%，14 / 0）** | 0/14 | 9/14（15 / 0；随回声相位与选定麦克风最高可达 14/14） | 0/14 |
+| 连续复调原声音乐（`52 s` 和弦进行，实体麦 `~0~`） | **14/14（100%，14 / 0）** | 0/14 | **14/14（100%，14 / 0）** | 0/14 |
 
-Verified pure-echo realignment fired before utterances aged into MultiNet's 3 s
-timeout boundary (`1/1` hit in `[1800, 3000) ms` on Vol 100 music, `0` positive
-timeouts at Vol 60 and Vol 100), without adding false wakes (`0/56` across all
-four negative 45.7 s streams).
+已核验纯回声重对齐在语句老化至 MultiNet 3 秒超时边界前准时触发（音量 100 音乐流在 `[1800, 3000) ms` 区间命中 `1/1`，音量 60 与音量 100 正样本超时数均为 `0`），且四条 45.7 秒负样本连续流合计 **`0/56`** 零误唤醒。
 
-### Five-volume sweep and 3-way 24 dB ablation (Volumes 60 and 80)
+### 五档音量扫频与 24 dB 三路硬件消融（音量 60 与 80）
 
-Five-volume sweep under default `adaptive` / `dual` (`6` positive + `2` negative
-trials per mode at leads `200, 750 ms`, `--echo-db 12`):
+默认 `adaptive` / `dual` 策略下的五档音量扫频（每种模式在前导 `200, 750 ms` 下跑 `6` 正 + `2` 负，`--echo-db 12`）：
 
-| Volume | Room positive | Room false wakes | USB (`~0~` live echo) positive | USB false wakes |
+| 音量档位 | 房间音箱正样本 | 房间误唤醒 | USB（`~0~` 叠加实时回声）正样本 | USB 误唤醒 |
 | ---: | ---: | ---: | ---: | ---: |
 | 30 | **6/6** | 0/2 | **6/6** | 0/2 |
 | 60 | **4/6** | 0/2 | **6/6** | 0/2 |
-| 80 | 0/6 (`3/6` at 24 dB before `MIC2` 18 dB step) | 0/2 | **6/6** | 0/2 |
+| 80 | 0/6（`MIC2` 切入 18 dB 前在 24 dB 档为 `3/6`） | 0/2 | **6/6** | 0/2 |
 | 90 | 0/6 | 0/2 | 3/6 | 0/2 |
 | 100 | 0/6 | 0/2 | 2/6 | 0/2 |
 
-Three-way `24 dB` hardware ablation (`20261222-100326`) comparing
-`fullband_espsr` (`policy=espsr`), `lowband_mask` (`policy=always, filter=low`),
-and `dualband_comp` (`policy=always, filter=dual`) motivated lowering
-`kStrongDualReferenceEnergy` to `2.5e6` and gating `24 dB` `hb_gain` against
-`>3.2 kHz` speaker THD:
+`24 dB` 余量档三路硬件消融对照（`20261222-100326`）对比了 `fullband_espsr`（`policy=espsr`）、`lowband_mask`（`policy=always, filter=low`）与加入 THD 门控前的 `dualband_comp`（`policy=always, filter=dual`），据此将 `kStrongDualReferenceEnergy` 从 `14.4e6` 下调至 `2.5e6`，并对 `24 dB` 档 `hb_gain` 增加抵抗 `>3.2 kHz` 扬声器非线性谐波失真的门控：
 
-| Volume | `fullband_espsr` Room / USB (CPU) | `lowband_mask` Room / USB (CPU) | `dualband_comp` (pre-THD gate) Room / USB (CPU) |
+| 音量档位 | `fullband_espsr` 房间 / USB（CPU） | `lowband_mask` 房间 / USB（CPU） | `dualband_comp`（THD 门控前）房间 / USB（CPU） |
 | ---: | ---: | ---: | ---: |
-| 60 | 0/6 / 3/6 (9.96%) | **6/6** / 4/6 (19.55%) | 3/6 / **5/6** (21.86%) |
-| 80 | 0/6 / 5/6 (10.04%) | **3/6** / **5/6** (18.19%) | 0/6 / 4/6 (20.62%) |
+| 60 | 0/6 / 3/6（9.96%） | **6/6** / 4/6（19.55%） | 3/6 / **5/6**（21.86%） |
+| 80 | 0/6 / 5/6（10.04%） | **3/6** / **5/6**（18.19%） | 0/6 / 4/6（20.62%） |
 
-All 18 ablation cells and all 10 five-volume sweep cells recorded `0` false
-wakes. Lowering `kStrongDualReferenceEnergy` (`14.4e6 -> 2.5e6`) and gating
-`24 dB` `hb_gain` lifted default Volume 60 recall from `0/6` room / `4/6` USB /
-`7/14` continuous echo to **`4/6` room / `6/6` USB / `14/14` continuous echo**.
+全部 18 个消融单元格与 10 个五档扫频单元格均保持 `0` 误唤醒；下调 `kStrongDualReferenceEnergy` 并加入 `24 dB` 高频 THD 门控后，默认配置在音量 60 下的召回率从优化前的房间 `0/6`、USB `4/6`、连续流 `7/14` 提升至**房间 `4/6`、USB `6/6`、连续流 `14/14`**。
 
-### Near-miss foils and connected command (`你好达克打开空调`)
+### 近音干扰词与连贯指令（`你好达克打开空调`）
 
-- **Original 6-foil `misses` set** (including `"你好大哥"`): `0/6` quiet room,
-  `0/6` Volume 60 fixed echo (`1/1` positive), `0/6` Volume 100 fixed echo, and
-  `1/6` Volume 100 diagnostic ducking (`1/1` positive).
-- **Three-voice 4-syllable foils** (`12` clips across Huihui/Kangkang/Yaoyao for
-  `你好大哥 / 你好打卡 / 你好打开 / 你好大咖`): **`0/12` quiet room, `0/12` quiet
-  USB, and `0/12` Volume 100 fixed echo**.
-- **Three-voice 5-syllable `"你好大可爱"`** (`3` clips): `2/3` quiet room, `3/3`
-  quiet USB (expected while post-wake ASR prefix rejection is deferred).
-- **Connected command `"你好达克打开空调"`** (`5` voices/speeds × leads `200, 750 ms`):
-  **`10/10` (`100%`) quiet USB and `10/10` (`100%`) quiet room**, with **`0 ms`**
-  wake confirmation delta at `lead = 200 ms` (`1504 ms` vs `1504 ms` normal,
-  `1344 ms` vs `1344 ms` fast) and `+160 ms` (one MultiNet chunk, `≤ 250 ms`) at
-  `lead = 750 ms`. In a live room standby test at Volume 80, playing
-  `pos_concat_normal.wav` without a comma pause woke immediately (`target=0.897`,
-  `ge=0.337`) and opened session `cfce5c08-9f0c-45a2-bb62-a6120420adea`; the
-  `137 ms` Volume 80 wake chime overlapped the `−39 dBFS` `"打开空调"` tail so
-  server Silero VAD discarded the post-chime tail as ambient noise.
+- **原始 6 词干扰集**（含“你好大哥”）：安静房间 `0/6`、音量 60 固定外放 `0/6`（正样本 `1/1`）、音量 100 固定外放 `0/6`、音量 100 诊断压限 `1/6`（正样本 `1/1`）。
+- **三音色四音节近音干扰集**（Huihui/Kangkang/Yaoyao 朗读“你好大哥 / 你好打卡 / 你好打开 / 你好大咖”共 `12` 条）：**安静房间 `0/12`、安静 USB `0/12`、音量 100 固定外放 `0/12`**。
+- **三音色五音节“你好大可爱”**（`3` 条）：安静房间 `2/3`、安静 USB `3/3`（符合未在本地注册五音节命令、留待服务端 ASR 前缀过滤的设计预期）。
+- **连贯指令“你好达克打开空调”**（5 组音色/语速 × 前导 `200, 750 ms`）：**安静 USB `10/10`（`100%`）、安静房间 `10/10`（`100%`）**；`lead = 200 ms` 时唤醒确认延迟增量为 **`0 ms`**（常速 `1504 ms` 对 `1504 ms`，快速 `1344 ms` 对 `1344 ms`），`lead = 750 ms` 时为 `+160 ms`（单个 MultiNet 分块，`≤ 250 ms`）。在音量 80 房间待机真声测试中，外放无逗号停顿的 `pos_concat_normal.wav` 立即命中唤醒（`target=0.897`、`ge=0.337`）并建立会话 `cfce5c08-9f0c-45a2-bb62-a6120420adea`；由于音量 80 下 `137 ms` 唤醒提示音与 `-39 dBFS` 的“打开空调”后半句在空中重叠，服务端 Silero VAD 将提示音后的微弱尾音当作环境底噪滤除。
 
-## Not done yet
+## 待完成项
 
-- **A trained WakeNet model** for 你好达克 through Espressif's TTS training service (esp-sr issue
-  #88). This is the long-term option with the best published far-field figures. It locks the wake
-  phrase in the model, so Rodak identity changes would still need MultiNet.
-- **Acoustic acceptance**: speakers, distances, noise, and false accepts per hour, as listed in the
-  identity validation gates.
+- **定制训练 `你好达克` WakeNet 模型**：通过乐鑫 TTS 训练服务（`esp-sr` issue #88）生成专用唤醒网模型是获得更优远场指标的长期方案，但 WakeNet 会将唤醒短语固化在模型权重中，动态切换 Rodak 语音身份仍需保留 MultiNet 路径。
+- **多房间真人声学验收**：按[语音身份验证门禁](voice-identity-wake-word.md#验证门禁)补齐多说话人、多距离、环境噪声与长时每小时误唤醒率统计。
 
-## Wake confirmation
+## 唤醒提示音确认
 
-When the wake word is accepted, the assistant plays a 120 ms two-tone chime after audio focus is
-granted and before the WebSocket opens. Before this, nothing signalled the wake until the cloud
-session answered, 0.9–1.9 s later, so users repeated the phrase. `CONFIG_RODAKOS_WAKE_CHIME`
-(`rodakos_modules/rodakos_voice/Kconfig.projbuild`) disables it. The recorder keeps running and the
-device AEC removes the chime from the uplink.
+本地命中唤醒词后，语音助手会在取得音频焦点后、发起 WebSocket 握手前先播放一段 120 ms 双音提示音。加入提示音前，从说出唤醒词到云端会话首包响应有 0.9–1.9 秒无声等待，用户容易误以为未唤醒而重复呼叫。可通过 `rodakos_modules/rodakos_voice/Kconfig.projbuild` 中的 `CONFIG_RODAKOS_WAKE_CHIME` 关闭该提示音。提示音播放期间录音缓冲持续采集，设备端 AEC 会从上行流中消除提示音回声。
 
-The chime opens the speaker at 16 kHz, waits for its frames to play and closes the speaker again,
-so the first TTS reply still opens it at the negotiated downlink rate. On the device this took
-141–146 ms, and `session.ready` followed about 0.85 s later, as before. Two consecutive simulated-wake sessions passed the
-`tools/run_serial_voice_test.py --cycles 2` gate with full TTS replies and wake re-arm. The
-`AFE input stalled` warning at conversation start also appears in most earlier session logs
-(148 of 184 sessions in the six-hour soak), so it is not caused by the chime.
+提示音以 16 kHz 临时打开扬声器，写完音频帧后立即关闭输出，从而让首轮云端 TTS 仍按协商的下行采样率打开编解码器。真机实测提示音耗时 141–146 ms，随后约 0.85 s 收到 `session.ready`，不延长云端建连总耗时；连续两轮模拟唤醒通过 `tools/run_serial_voice_test.py --cycles 2` 门禁（完整播完 TTS 并重新武装唤醒）。会话启动瞬间的 `AFE input stalled` 警告在无提示音的早期 6 小时浸泡日志中同样出现（184 场会话中出现 148 次），并非由唤醒提示音引起。

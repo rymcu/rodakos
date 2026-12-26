@@ -8,6 +8,9 @@
     selectedScenario: "compact_display",
     activePresetKey: "product:env_display_node",
     savedDraft: null,
+    persistedDraftJson: null,
+    draftStorageOk: true,
+    pendingPersist: null,
     layout: {
       sidebarVisible: true,
       summaryVisible: true,
@@ -554,7 +557,7 @@
 
     // Zen Canvas button highlight
     $("btnZenCanvas").classList.toggle("active", L.zenMode);
-    $("btnZenCanvas").textContent = L.zenMode ? "⛶ 退出专注" : "⛶ 专注";
+    $("zenLabel").textContent = L.zenMode ? "退出专注" : "专注";
 
     // Refit DAG smoothly after panel visibility changes
     if (!isGuided && state.activeView === "dag" && state.evaluation) {
@@ -574,6 +577,7 @@
       }
     }
     syncBoard3DHost();
+    persistDraft();
   }
 
   function toggleSidebar(forceVal) {
@@ -736,9 +740,224 @@
     $("presetSelect").value = "__custom__";
   }
 
+  // ================= Unsaved Draft Persistence =================
+  // Each page load writes its own key, so tabs and the restore prompt never overwrite or
+  // delete another page's backup.
+  const DRAFT_KEY_PREFIX = "rodakos.studio.draft.v2:";
+  const DRAFT_MAX_AGE_MS = 14 * 24 * 3600 * 1000;
+  const draftKey = DRAFT_KEY_PREFIX + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+
+  function customDraftSnapshot() {
+    if (state.activePresetKey === "__custom__") {
+      return { draft: state.draft, selectedScenario: state.selectedScenario };
+    }
+    return state.savedDraft;
+  }
+
+  function hasUnsavedDraft() {
+    const snap = customDraftSnapshot();
+    return Boolean(snap) && JSON.stringify(snap.draft) !== state.persistedDraftJson;
+  }
+
+  function persistDraft() {
+    if (!state.bootstrap) return false;
+    try {
+      if (!hasUnsavedDraft()) {
+        localStorage.removeItem(draftKey);
+        state.draftStorageOk = true;
+        return true;
+      }
+      const snap = customDraftSnapshot();
+      const payload = JSON.stringify({
+        version: 2,
+        savedAt: Date.now(),
+        wizStep: state.wizStep,
+        experience: state.experience,
+        draft: snap.draft,
+        selectedScenario: snap.selectedScenario,
+      });
+      localStorage.setItem(draftKey, payload);
+      const ok = localStorage.getItem(draftKey) === payload;
+      state.draftStorageOk = ok;
+      return ok;
+    } catch {
+      state.draftStorageOk = false;
+      return false;
+    }
+  }
+
+  // A custom draft parked in savedDraft is stale once the custom draft itself is saved.
+  function markDraftPersisted(draft, savedFromCustom) {
+    state.persistedDraftJson = JSON.stringify(draft);
+    if (
+      savedFromCustom ||
+      (state.savedDraft && JSON.stringify(state.savedDraft.draft) === state.persistedDraftJson)
+    ) {
+      state.savedDraft = null;
+    }
+    syncCustomPresetOption();
+    persistDraft();
+  }
+
+  function adoptSavedProductPreset(savedDraft) {
+    if (
+      state.activePresetKey !== "__custom__" ||
+      JSON.stringify(savedDraft) !== JSON.stringify(state.draft) ||
+      !state.bootstrap?.products?.some((p) => p.product === savedDraft.product)
+    ) {
+      return false;
+    }
+    state.activePresetKey = "product:" + savedDraft.product;
+    populatePresetSelect();
+    syncActions();
+    return true;
+  }
+
+  function removeStoredDraft(key) {
+    try {
+      localStorage.removeItem(key);
+      return true;
+    } catch {
+      state.draftStorageOk = false;
+      return false;
+    }
+  }
+
+  function formatStoredDraftLabel(stored) {
+    const when = new Date(stored.savedAt).toLocaleString();
+    return `${stored.draft.product || "未命名"} · ${stored.draft.board}（${when}）`;
+  }
+
+  function readStoredDrafts(boot) {
+    const found = [];
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key?.startsWith(DRAFT_KEY_PREFIX) && key !== draftKey) found.push(key);
+      }
+      localStorage.removeItem("rodakos.studio.draft.v1");
+    } catch {
+      state.draftStorageOk = false;
+      return [];
+    }
+    const drafts = [];
+    for (const key of found) {
+      let raw = null;
+      try {
+        raw = localStorage.getItem(key);
+      } catch {
+        state.draftStorageOk = false;
+        continue;
+      }
+      let stored = null;
+      try {
+        stored = JSON.parse(raw);
+      } catch {
+        stored = null;
+      }
+      const savedAt = Number(stored?.savedAt);
+      const valid = stored?.version === 2 && stored.draft && typeof stored.draft === "object" &&
+        boot.boards.some((b) => b.board === stored.draft.board) &&
+        Number.isFinite(savedAt) && Date.now() - savedAt < DRAFT_MAX_AGE_MS;
+      if (!valid) removeStoredDraft(key);
+      else drafts.push({ ...stored, savedAt, key });
+    }
+    drafts.sort((a, b) => b.savedAt - a.savedAt);
+    // Restoring a draft in a second tab while the first tab is open leaves two identical copies.
+    const unique = [];
+    const seen = new Map();
+    for (const item of drafts) {
+      const body = JSON.stringify([item.draft, item.selectedScenario ?? null]);
+      const kept = seen.get(body);
+      if (kept) {
+        kept.duplicateKeys.push(item.key);
+      } else {
+        const entry = { ...item, duplicateKeys: [] };
+        seen.set(body, entry);
+        unique.push(entry);
+      }
+    }
+    return unique;
+  }
+
+  function offerDraftRestore(initialDrafts) {
+    const bar = $("draftRestore");
+    const label = bar.querySelector("span");
+    const select = $("draftRestoreSelect");
+    const drafts = [...initialDrafts];
+
+    const selectedDraft = () => {
+      if (!drafts.length) return null;
+      if (drafts.length === 1) return drafts[0];
+      return drafts.find((item) => item.key === select.value) || drafts[0];
+    };
+
+    const renderBar = () => {
+      if (!drafts.length) {
+        bar.classList.add("hidden");
+        select.classList.add("hidden");
+        select.replaceChildren();
+        return;
+      }
+      if (drafts.length === 1) {
+        label.textContent = `发现未保存的草稿：${formatStoredDraftLabel(drafts[0])}`;
+        select.classList.add("hidden");
+        select.replaceChildren();
+      } else {
+        const prevKey = select.value;
+        label.textContent = `发现 ${drafts.length} 份未保存的草稿：`;
+        select.replaceChildren(
+          ...drafts.map((item) => new Option(formatStoredDraftLabel(item), item.key))
+        );
+        select.value = drafts.some((item) => item.key === prevKey) ? prevKey : drafts[0].key;
+        select.classList.remove("hidden");
+      }
+      bar.classList.remove("hidden");
+    };
+
+    renderBar();
+
+    $("btnRestoreDraft").onclick = () => {
+      const selected = selectedDraft();
+      if (!selected) return;
+      bar.classList.add("hidden");
+      select.classList.add("hidden");
+      select.replaceChildren();
+      state.savedDraft = structuredClone({ draft: selected.draft, selectedScenario: selected.selectedScenario ?? null });
+      // Switch views first: setWizardStep re-renders from the previous evaluation.
+      const targetExp = selected.experience === "expert" ? "expert" : "guided";
+      if (state.experience !== targetExp) setExperienceMode(targetExp);
+      setWizardStep(Number(selected.wizStep) || 1);
+      loadPresetValue("__custom__");
+      populatePresetSelect();
+      if (persistDraft()) {
+        [selected.key, ...selected.duplicateKeys].forEach(removeStoredDraft);
+        showToast("已恢复草稿");
+      } else {
+        showToast("已恢复草稿，但浏览器存储写入失败，已保留原备份");
+      }
+    };
+
+    $("btnDiscardDraft").onclick = () => {
+      const selected = selectedDraft();
+      if (!selected) return;
+      if (![selected.key, ...selected.duplicateKeys].map(removeStoredDraft).every(Boolean)) {
+        showToast("浏览器存储操作失败，无法删除该草稿");
+        return;
+      }
+      const idx = drafts.findIndex((item) => item.key === selected.key);
+      if (idx >= 0) drafts.splice(idx, 1);
+      renderBar();
+    };
+  }
+
   function loadPresetValue(val) {
     if (!val || !state.bootstrap) return;
-    if (state.activePresetKey === "__custom__" && val !== "__custom__") {
+    if (
+      state.activePresetKey === "__custom__" &&
+      val !== "__custom__" &&
+      JSON.stringify(state.draft) !== state.persistedDraftJson
+    ) {
       state.savedDraft = structuredClone({ draft: state.draft, selectedScenario: state.selectedScenario });
     }
     if (val === "__custom__" && state.savedDraft) {
@@ -820,8 +1039,17 @@
       };
     }
     $("presetSelect").value = state.activePresetKey;
+    syncCustomPresetOption();
     syncInputsFromDraft();
     evaluateAndRender();
+  }
+
+  // The custom entry is only selectable while a custom draft is active or parked in savedDraft.
+  function syncCustomPresetOption() {
+    const option = $("presetSelect").options[0];
+    if (option?.value === "__custom__") {
+      option.disabled = !state.savedDraft && state.activePresetKey !== "__custom__";
+    }
   }
 
   function inferProfileFromFeatures(features = state.draft.features) {
@@ -1040,19 +1268,6 @@
     state.draft.stage_b.CONFIG_SPIRAM = nextPsram !== "none";
     state.draft.stage_b.CONFIG_SPIRAM_MODE_OCT = nextPsram === "octal";
     evaluateAndRender();
-  }
-
-  function syncModuleSpecFromStageB(chip) {
-    const curFlash = Number(state.draft.module_spec?.flash_mb || state.evaluation?.module_spec?.flash_mb || 4);
-    let nextPsram = "none";
-    if (chip !== "esp32c3" && Boolean(state.draft.stage_b.CONFIG_SPIRAM)) {
-      nextPsram =
-        chip === "esp32s3" && Boolean(state.draft.stage_b.CONFIG_SPIRAM_MODE_OCT) ? "octal" : "quad";
-    }
-    state.draft.module_spec = {
-      flash_mb: curFlash,
-      psram_mode: nextPsram,
-    };
   }
 
   function renderModuleSpecPicker(mountEl, ev, compact = false) {
@@ -1550,6 +1765,25 @@
     return `${count} 项自定义`;
   }
 
+  const ISSUE_TRANSLATIONS = [
+    [/^(.+): GPIO(\d+) is wired to internal SPI Flash on (\w+) and cannot be used$/,
+      (m) => `${m[1]}：GPIO${m[2]} 连接 ${m[3]} 内部 SPI Flash，不能使用。请换一个引脚。`],
+    [/^(.+): GPIO(\d+) is occupied by Octal SPI PSRAM on (\w+)$/,
+      (m) => `${m[1]}：GPIO${m[2]} 被八线 PSRAM 占用。请换一个引脚，或在第 1 步更换模组规格。`],
+    [/^(.+): GPIO(\d+) is occupied by SPI PSRAM on (\w+)$/,
+      (m) => `${m[1]}：GPIO${m[2]} 被 PSRAM 占用。请换一个引脚，或在第 1 步更换模组规格。`],
+    [/^(.+): GPIO(\d+) on (\w+) is input-only and cannot drive outputs$/,
+      (m) => `${m[1]}：GPIO${m[2]} 只能输入，不能用作输出。`],
+    [/^(.+): GPIO(\d+) does not exist on (.+)$/, (m) => `${m[1]}：${m[3]} 没有 GPIO${m[2]}。`],
+    [/^(.+): invalid GPIO number (.+)$/, (m) => `${m[1]}：GPIO 编号 ${m[2]} 无效。`],
+    [/^(.+) requires? Stage A feature '(\w+)'.*$/, (m) => `${m[1]} 需要在第 2 步启用功能模块 ${m[2]}。`],
+    [/^(.+) requires? Stage B (CONFIG_\w+)=y$/, (m) => `${m[1]} 需要开启 ${m[2]}。`],
+    [/^I2C 7-bit address (\S+) on '(.+)' is shared by multiple devices: (.+)$/,
+      (m) => `I2C 总线 ${m[2]} 上的地址 ${m[1]} 被多个设备共用：${m[3]}。`],
+    [/^(.+) name '(.+)' must be lowercase snake_case$/, (m) => `${m[1]} 的名称 ${m[2]} 须为小写字母加下划线。`],
+    [/^Duplicate (?:or colliding )?(?:[\w/ ]+ )?name '(.+)'$/, (m) => `名称 ${m[1]} 重复。`],
+  ];
+
   function describeIssue(issue) {
     if (issue.message.startsWith("Both LAN onboarding")) {
       return "两种首次配网通道均已关闭。请启用局域网或串口配网，除非设备已有凭据或支持扫码配网。";
@@ -1557,7 +1791,69 @@
     if (issue.message.startsWith("Product ID")) return "产品标识须以小写字母开头，只能包含小写字母、数字和下划线。";
     const match = issue.message.match(/^GPIO(\d+) is assigned to multiple peripherals: (.+)$/);
     if (match) return "GPIO" + match[1] + " 重复分配给 " + match[2].split(" vs ").join(" 和 ") + "，请更换其中一个引脚。";
+    for (const [pattern, render] of ISSUE_TRANSLATIONS) {
+      const m = issue.message.match(pattern);
+      if (m) return render(m);
+    }
     return issue.message;
+  }
+
+  // Stage names come from model.py and peripherals.py; unknown stages fall back to step 2.
+  const ISSUE_STEP_BY_STAGE = {
+    "Board": 1, "Module Flash Spec": 1, "Module PSRAM Spec": 1, "WROVER PSRAM Pin Note": 1,
+    "Flash Slot Overflow Risk": 4, "Tight Flash Headroom": 4, "4 MiB UI Recommendation": 4,
+    "Provisioning Channel Warning": 4, "PSRAM Runtime Warning": 4,
+    "Product Manifest": 5, "Profile Mismatch": 5,
+    "External Driver Requires": 3, "Stage A Guarded Requires": 3, "Extra Component Dirs": 3,
+  };
+  const PERIPHERAL_STAGE = /GPIO|Peripheral|PSRAM Pin|Electrical|I2C|SPI LCD|OLED|Relay|Custom|UART|ADC2|Display Override|YAML|Chip Reserved Pin/;
+
+  function issueStep(issue) {
+    if (ISSUE_STEP_BY_STAGE[issue.stage]) return ISSUE_STEP_BY_STAGE[issue.stage];
+    return PERIPHERAL_STAGE.test(issue.stage || "") ? 3 : 2;
+  }
+
+  function issuesByStep(ev) {
+    const steps = {};
+    for (const [kind, list] of [["errors", ev.errors], ["warnings", ev.warnings]]) {
+      for (const issue of list) {
+        const s = issueStep(issue);
+        steps[s] ??= { errors: 0, warnings: 0 };
+        steps[s][kind] += 1;
+      }
+    }
+    return steps;
+  }
+
+  function wiringFieldFor(issue) {
+    const pin = issue.message.match(/GPIO(\d+)/)?.[1];
+    if (pin == null) return null;
+    return [...$("wizPeriphMount").querySelectorAll('[aria-invalid="true"]')].find((el) => el.value === pin) || null;
+  }
+
+  function focusWiringField(issue) {
+    const field = wiringFieldFor(issue) ||
+      (issue.message ? null : $("wizPeriphMount").querySelector('[aria-invalid="true"]'));
+    if (!field) return;
+    const group = field.closest("details");
+    if (group) group.open = true;
+    field.focus({ preventScroll: true });
+    field.scrollIntoView({ block: "center" });
+  }
+
+  function showWiringIssues(root, issues) {
+    root.replaceChildren(...issues.map((issue) => {
+      const linked = Boolean(wiringFieldFor(issue));
+      const row = document.createElement(linked ? "button" : "div");
+      row.className = "msg-item msg-err" + (linked ? " issue-link" : "");
+      row.textContent = describeIssue(issue);
+      if (linked) {
+        row.type = "button";
+        row.title = "定位到出错字段";
+        row.addEventListener("click", () => focusWiringField(issue));
+      }
+      return row;
+    }));
   }
 
   function showIssues(root, issues, style) {
@@ -1591,21 +1887,16 @@
   function locateIssue() {
     const ev = state.evaluation;
     if (!ev) return;
-    const wiring = ev.peripherals.pin_matrix.some(pin => pin.state === "conflict") ||
-      ev.errors.some(issue => /GPIO|peripheral|I2C/i.test(issue.message));
+    const first = ev.errors[0] || ev.warnings[0];
+    const wiring = ev.peripherals.pin_matrix.some(pin => pin.state === "conflict") || (first && issueStep(first) === 3);
     if (!wiring) {
-      setWizardStep(ev.valid ? 4 : 5);
-      if (ev.errors.some(issue => issue.message.startsWith("Product ID"))) $("wizInputProductId").focus();
+      const target = first ? issueStep(first) : 4;
+      setWizardStep(target);
+      if (target === 5 && ev.errors.some(issue => issue.message.startsWith("Product ID"))) $("wizInputProductId").focus();
       return;
     }
     setWizardStep(3);
-    const field = $("wizPeriphMount").querySelector('[aria-invalid="true"]');
-    if (field) {
-      const group = field.closest("details");
-      if (group) group.open = true;
-      field.focus({ preventScroll: true });
-      field.scrollIntoView({ block: "center" });
-    }
+    focusWiringField(ev.errors.find(issue => issueStep(issue) === 3) || { message: "" });
   }
 
   function renderPeripheralsWorkbench(mountEl, ev) {
@@ -1669,7 +1960,7 @@
           <div class="card">
             <div class="card-header">
               <h3>1. 外接显示屏幕配置</h3>
-              <span class="muted" style="font-size:11px">devices_amend.yaml</span>
+              <span class="muted amend-file-tag" style="font-size:11px">devices_amend.yaml</span>
             </div>
             <div class="display-mode-pills">
               <div class="disp-pill ${p.display.kind === "none" ? "active" : ""}" data-disp-kind="none">无外接扩展屏</div>
@@ -1794,7 +2085,7 @@
           <div class="card">
             <div class="card-header">
               <h3>2. I²C 主总线与板载 RGB 灯引脚重映射</h3>
-              <span class="muted" style="font-size:11px">peripherals_amend.yaml</span>
+              <span class="muted amend-file-tag" style="font-size:11px">peripherals_amend.yaml</span>
             </div>
             <label class="wiz-switch-row" style="margin-bottom:8px">
               <div>
@@ -2153,7 +2444,7 @@
       });
       advanced.append(...grid.querySelectorAll(":scope > .card-span-full"));
       grid.append(advanced);
-      showIssues($("wizWiringErrors"), ev.errors, "msg-err");
+      showWiringIssues($("wizWiringErrors"), ev.errors.filter((issue) => issueStep(issue) === 3));
     }
 
     // Bidirectional hover sync between 2D GPIO Matrix tiles and 3D PCB pins
@@ -2737,6 +3028,7 @@
     }
     if (state.evaluation) renderGuidedWizard(state.evaluation);
     syncBoard3DHost();
+    persistDraft();
   }
 
   function syncBoard3DHost() {
@@ -2813,6 +3105,15 @@
     }
     dot.disabled = ev.valid && !ev.warnings.length && ev.budget.estimated_remaining_bytes >= 0;
     dot.title = dot.disabled ? "配置就绪" : "定位问题";
+    const stepIssues = issuesByStep(ev);
+    document.querySelectorAll(".wiz-step").forEach((btn) => {
+      const found = stepIssues[Number(btn.dataset.step)];
+      btn.classList.toggle("has-error", Boolean(found?.errors));
+      btn.classList.toggle("has-warning", Boolean(found && !found.errors && found.warnings));
+      const label = btn.querySelector(".wiz-label").textContent;
+      btn.setAttribute("aria-label", found?.errors ? `${label}（${found.errors} 项冲突）`
+        : found?.warnings ? `${label}（${found.warnings} 项提示）` : label);
+    });
     showIssues($("wizWarnings"), ev.warnings, "msg-warn");
     $("scenarioHint").textContent = state.selectedScenario ? "" : "当前为自定义配置或板级预设。选择模板将替换当前配置。";
 
@@ -3065,7 +3366,7 @@
         : []),
       ...(ev.features.includes("storage")
         ? [
-            ["CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY", "保留 SD 卡暂存 Recovery OTA 后端 (~18 KiB)", "4MB Direct A/B 分区设备无需此后端，建议关闭"],
+            ["CONFIG_RODAKOS_STORAGE_OTA_SD_RECOVERY", "保留 SD 卡暂存 Recovery OTA 后端 (~18 KiB)", "使用双备份分区的 4MB 设备无需此后端，建议关闭"],
             ["CONFIG_RODAKOS_STORAGE_WEB_FILES", "保留局域网 HTTP 网页文件管理 (~24 KiB)", "仅需本地 SD 读写时可关闭"],
           ]
         : []),
@@ -3114,9 +3415,6 @@
     const provItems = [
       ["CONFIG_RODAKOS_CLOUD_LAN_ONBOARDING", "局域网免线首次配网 (mDNS + 6位配对码)", "无需插数据线即可在同局域网绑定服务器"],
       ["CONFIG_RODAKOS_CLOUD_SERIAL_PROVISIONING", "USB / UART 串口配网与诊断指令", "支持通过串口工具写入 Wi-Fi 与证书"],
-      ...(ev.board.chip !== "esp32c3"
-        ? [["CONFIG_SPIRAM", "启用外部 PSRAM 内存扩展", "开发板焊接了 PSRAM (如 N8R8 / BigSmart) 时开启"]]
-        : []),
     ];
     for (const [k, title, sub] of provItems) {
       const on = Boolean(ev.stage_b[k]);
@@ -3132,14 +3430,33 @@
       row.querySelector("input").addEventListener("change", (e) => {
         markCustomPresetIfChanged();
         state.draft.stage_b[k] = e.target.checked;
-        if (k === "CONFIG_SPIRAM") {
-          syncModuleSpecFromStageB(ev.board.chip);
-        }
         evaluateAndRender();
       });
       row.querySelector("input").dataset.key = k;
       provList.appendChild(row);
     }
+    const psramMode = ev.module_spec?.psram_mode || "none";
+    const psramText = { none: "无外部 PSRAM", quad: "四线 Quad PSRAM", octal: "八线 Octal PSRAM" }[psramMode] || psramMode;
+    const psramChoices = state.bootstrap.module_capabilities?.[ev.board.chip]?.psram_modes || [];
+    const psramEditable = !ev.module_spec?.fixed && psramChoices.length > 1;
+    const psramRow = document.createElement("div");
+    psramRow.className = "wiz-switch-row wiz-derived-row";
+    psramRow.innerHTML = `
+      <div>
+        <div style="font-weight:600;font-size:12.5px">外部 PSRAM：${escapeHtml(psramText)}</div>
+        <div class="muted" style="font-size:11px">${ev.module_spec?.fixed
+          ? "由开发板固定"
+          : !psramEditable
+          ? `${escapeHtml(ev.board.chip)} 不支持外部 PSRAM`
+          : "由第 1 步的模组规格决定" + (ev.module_spec?.code ? `（${escapeHtml(ev.module_spec.code)}）` : "")}</div>
+      </div>
+      ${psramEditable ? '<button type="button" class="btn btn-xs btn-ghost">修改</button>' : ""}
+    `;
+    psramRow.querySelector("button")?.addEventListener("click", () => {
+      setWizardStep(1);
+      $("wizModuleSpecBox").scrollIntoView({ block: "center" });
+    });
+    provList.appendChild(psramRow);
 
     // STEP 4: Save Strategy & Review Summary
     const saveModesEl = $("wizSaveModes");
@@ -3421,16 +3738,13 @@
       const body = grp.querySelector(".sb-group-body");
       for (const item of items) {
         const adcBlocked = item.requires_board_adc && !ev.board.effective_has_adc && !ev.board.has_adc;
-        const spiramBlocked =
-          item.key === "CONFIG_SPIRAM" && (ev.board.chip === "esp32c3" || Boolean(ev.module_spec?.fixed));
-        const octBlocked =
-          item.key === "CONFIG_SPIRAM_MODE_OCT" &&
-          (!ev.stage_b.CONFIG_SPIRAM || ev.board.chip !== "esp32s3" || Boolean(ev.module_spec?.fixed));
-        const disabled = !ownerActive || adcBlocked || spiramBlocked || octBlocked;
+        // model.py derives both PSRAM keys from module_spec; the module spec picker is the only editor.
+        const psramDerived = item.key === "CONFIG_SPIRAM" || item.key === "CONFIG_SPIRAM_MODE_OCT";
+        const disabled = !ownerActive || adcBlocked || psramDerived;
         const val = ev.stage_b[item.key];
         const row = document.createElement("div");
         row.className = "sb-row";
-        row.title = item.help;
+        row.title = psramDerived ? "由「核心板模组规格」中的 PSRAM 选项决定" : item.help;
 
         const deltaLabel =
           item.flash_delta_bytes !== 0
@@ -3449,9 +3763,6 @@
             markCustomPresetIfChanged();
             const checked = e.target.checked;
             state.draft.stage_b[item.key] = checked;
-            if (item.key === "CONFIG_SPIRAM" || item.key === "CONFIG_SPIRAM_MODE_OCT") {
-              syncModuleSpecFromStageB(ev.board.chip);
-            }
             if ($("chkAutoDeps").checked) {
               if (item.key === "CONFIG_RODAKOS_CAMERA_SETUP_QR" && !checked) {
                 state.draft.stage_b.CONFIG_RODAKOS_CAMERA_CALIBRATION = false;
@@ -3755,7 +4066,9 @@
     const natW = state.dagView.lastNaturalW;
     const natH = state.dagView.lastNaturalH;
 
-    if (state.dagView.mode === "read") state.dagView.scale = 1;
+    if (state.dagView.mode === "read") {
+      state.dagView.scale = Math.min(1, Math.max(240, wrap.clientWidth - 18) / natW);
+    }
     if (state.dagView.mode === "fit") {
       const availW = Math.max(240, wrap.clientWidth - 18);
       const availH = Math.max(160, wrap.clientHeight - 18);
@@ -4015,6 +4328,7 @@
   }
 
   async function evaluateAndRender() {
+    persistDraft();
     const version = ++state.evaluationVersion;
     state.evaluating = true;
     $("evaluationFailure").classList.add("hidden");
@@ -4124,11 +4438,15 @@
     const combined = compile + " · " + label;
     $("btnBuild").textContent = compile;
     $("btnWizCompile").textContent = compile;
-    $("btnConfigure").textContent = product ? "保存并配置" : "配置";
+    $("btnConfigure").querySelector("span").textContent = product ? "保存并配置" : "配置";
+    $("btnSaveProduct").classList.toggle("hidden", !product);
     for (const id of ["btnBuild", "btnWizCompile", "btnConfigure", "btnValidate", "btnSaveProduct"]) {
       $(id).disabled = Boolean(disabled || (id === "btnSaveProduct" && !product));
     }
-    $("btnQuickFlash").textContent = useExisting ? label : combined;
+    $("btnBuildMenu").disabled = Boolean(disabled);
+    if (disabled) closeBuildMenu();
+    // The confirmation dialog lists the save step, so the top bar keeps the shorter label.
+    $("btnQuickFlash").textContent = useExisting ? label : "编译并" + label;
     $("btnQuickFlash").title = (useExisting ? label : combined) + target + " · " + hint;
     $("btnWizBuildAndFlash").textContent = combined + target;
     $("wizArtifactState").textContent = !existing ? "待编译" : current ? "镜像匹配" : "镜像未匹配，需重新编译";
@@ -4143,6 +4461,49 @@
       btn.disabled = Boolean(disabled || !validPort || (btn === direct && !existing));
       btn.classList.toggle("destructive", flashMode === "EraseAll");
     }
+  }
+
+  function closeBuildMenu(restoreFocus = false) {
+    const menu = $("buildMenu");
+    if (menu.classList.contains("hidden")) return;
+    menu.classList.add("hidden");
+    $("btnBuildMenu").setAttribute("aria-expanded", "false");
+    if (restoreFocus) $("btnBuildMenu").focus();
+  }
+
+  function bindBuildMenu() {
+    const toggle = $("btnBuildMenu");
+    const menu = $("buildMenu");
+    const items = () => [...menu.querySelectorAll(".menu-item")].filter((el) => !el.disabled && el.getClientRects().length > 0);
+    const open = () => {
+      menu.classList.remove("hidden");
+      toggle.setAttribute("aria-expanded", "true");
+      items()[0]?.focus();
+    };
+    toggle.addEventListener("click", () => (menu.classList.contains("hidden") ? open() : closeBuildMenu()));
+    toggle.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        open();
+      }
+    });
+    menu.addEventListener("keydown", (e) => {
+      const list = items();
+      const idx = list.indexOf(document.activeElement);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeBuildMenu(true);
+      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const step = e.key === "ArrowDown" ? 1 : -1;
+        list[(idx + step + list.length) % list.length]?.focus();
+      } else if (e.key === "Tab") {
+        closeBuildMenu();
+      }
+    });
+    document.addEventListener("pointerdown", (e) => {
+      if (!$("buildActions").contains(e.target)) closeBuildMenu();
+    });
   }
 
   async function refreshSerialPorts(silent = false) {
@@ -4226,8 +4587,32 @@
     ];
 
     const current = binReady && art.recipe_matches;
-    $("wizFlashMode").replaceChildren(...modeDefs.map(m => new Option(flashLabels[m.id], m.id)));
-    $("wizFlashMode").value = state.flashConfig.flashMode;
+    const wizModes = $("wizFlashModes");
+    if (wizModes) {
+      wizModes.innerHTML = modeDefs
+        .map((m) => {
+          const activeCls = state.flashConfig.flashMode === m.id ? "active" : "";
+          const dangerCls = m.danger ? "danger" : "";
+          return `
+            <label class="flash-mode-card ${activeCls} ${dangerCls}" data-fmode="${escapeHtml(m.id)}">
+              <div class="flash-mode-title">
+                <span>${m.danger ? "⚠ " : ""}${escapeHtml(m.title)}</span>
+                <span class="badge">${escapeHtml(m.tag)}</span>
+              </div>
+              <div class="flash-mode-desc">${escapeHtml(m.desc)}</div>
+            </label>
+          `;
+        })
+        .join("");
+      wizModes.querySelectorAll(".flash-mode-card").forEach((card) => {
+        choice(card, "wiz-flash-mode", card.dataset.fmode, card.dataset.fmode === state.flashConfig.flashMode, () => {
+          const restore = rememberFocus();
+          state.flashConfig.flashMode = card.dataset.fmode;
+          renderFlashStudioPanel();
+          restore();
+        });
+      });
+    }
 
     const modeCardsHtml = modeDefs
       .map((m) => {
@@ -4236,7 +4621,7 @@
         return `
           <label class="flash-mode-card ${activeCls} ${dangerCls}" data-fmode="${escapeHtml(m.id)}">
             <div class="flash-mode-title">
-              <span>${escapeHtml(m.title)}</span>
+              <span>${m.danger ? "⚠ " : ""}${escapeHtml(m.title)}</span>
               <span class="badge">${escapeHtml(m.tag)}</span>
             </div>
             <div class="flash-mode-desc">${escapeHtml(m.desc)}</div>
@@ -4436,23 +4821,44 @@
     $("btnBuild").classList.toggle("hidden", running);
     renderFlashStudioPanel();
 
+    let pendingAdopt = null;
     if (Array.isArray(snapshot.logs)) {
       for (const entry of snapshot.logs) {
         if (entry.seq > state.lastLogSeq) {
           state.lastLogSeq = entry.seq;
           appendConsoleLine(entry.stream, entry.line);
+          if (state.pendingPersist && entry.stream === "system" && entry.line.startsWith("Saved declarative product")) {
+            const savedDraft = state.pendingPersist;
+            const savedFromCustom = state.activePresetKey === "__custom__" &&
+              JSON.stringify(savedDraft) === JSON.stringify(state.draft);
+            markDraftPersisted(savedDraft, savedFromCustom);
+            if (savedFromCustom && !adoptSavedProductPreset(savedDraft)) {
+              pendingAdopt = savedDraft;
+            }
+            state.pendingPersist = null;
+          }
         }
       }
     }
 
     if (!running && snapshot.job_id > 0) {
+      state.pendingPersist = null;
       evaluateAndRender();
       if (["configure", "build", "build_and_flash"].includes(snapshot.action)) {
         apiGet("/api/bootstrap").then(boot => {
           state.bootstrap.products = boot.products;
-          populatePresetSelect();
+          if (!pendingAdopt || !adoptSavedProductPreset(pendingAdopt)) {
+            populatePresetSelect();
+          }
         }).catch(err => showToast(err.message));
       }
+    } else if (pendingAdopt) {
+      apiGet("/api/bootstrap").then(boot => {
+        state.bootstrap.products = boot.products;
+        if (!adoptSavedProductPreset(pendingAdopt)) {
+          populatePresetSelect();
+        }
+      }).catch(err => showToast(err.message));
     }
   }
 
@@ -4551,7 +4957,9 @@
         const res = await apiPost("/api/products/save", draft);
         state.bootstrap.products = res.products;
         if (JSON.stringify(draft) === JSON.stringify(state.draft)) {
+          const savedFromCustom = state.activePresetKey === "__custom__";
           state.activePresetKey = "product:" + res.product;
+          markDraftPersisted(draft, savedFromCustom);
           populatePresetSelect();
         }
         showToast("已保存至 " + res.manifest_path);
@@ -4562,6 +4970,10 @@
       $("consoleOutput").innerHTML = "";
       state.lastLogSeq = 0;
       const status = await apiPost("/api/build/start", { action, draft, flash_options: flashOptions });
+      // builder.py writes products/<id>/ inside the job thread and logs the save when it succeeds.
+      state.pendingPersist = draft.mode === "product" && ["configure", "build", "build_and_flash"].includes(action)
+        ? draft
+        : null;
       updateBuildStatusUI(status);
       if (status.state === "running") attachBuildStream(state.lastLogSeq);
     } catch (err) {
@@ -4646,17 +5058,17 @@
       btn.addEventListener("click", () => setWizardStep(Number(btn.dataset.step)));
     });
     $("btnWizPrev").addEventListener("click", () => setWizardStep(state.wizStep - 1));
-    $("btnWizNext").addEventListener("click", () => setWizardStep(state.wizStep + 1));
+    $("btnWizNext").addEventListener("click", () => {
+      const pending = state.evaluation ? issuesByStep(state.evaluation)[state.wizStep] : null;
+      if (pending?.errors) showToast(`第 ${state.wizStep} 步还有 ${pending.errors} 项冲突，编译前需要处理。`);
+      setWizardStep(state.wizStep + 1);
+    });
     $("btnWizToExpert").addEventListener("click", () => {
       setExperienceMode("expert");
       switchView(state.wizStep === 5 ? "files" : "dag");
     });
     $("btnWizCompile").addEventListener("click", () => startLocalAction("build"));
     $("btnWizBuildAndFlash").addEventListener("click", () => triggerFlashJob("build_and_flash"));
-    $("wizFlashMode").addEventListener("change", e => {
-      state.flashConfig.flashMode = e.target.value;
-      renderFlashStudioPanel();
-    });
     $("wizInputProductId").addEventListener("input", e => {
       markCustomPresetIfChanged();
       state.draft.product = e.target.value.trim();
@@ -4762,7 +5174,7 @@
     if (typeof ResizeObserver !== "undefined") {
       let rafId = 0;
       const ro = new ResizeObserver(() => {
-        if (state.dagView.mode === "fit" && state.activeView === "dag") {
+        if (state.activeView === "dag") {
           if (rafId) cancelAnimationFrame(rafId);
           rafId = requestAnimationFrame(() => {
             rafId = 0;
@@ -4774,10 +5186,11 @@
     }
 
     // Build / Save / Console actions
-    $("btnSaveProduct").addEventListener("click", () => startLocalAction("save"));
-    $("btnValidate").addEventListener("click", () => startLocalAction("validate"));
-    $("btnConfigure").addEventListener("click", () => startLocalAction("configure"));
+    $("btnSaveProduct").addEventListener("click", () => { closeBuildMenu(true); startLocalAction("save"); });
+    $("btnValidate").addEventListener("click", () => { closeBuildMenu(true); startLocalAction("validate"); });
+    $("btnConfigure").addEventListener("click", () => { closeBuildMenu(true); startLocalAction("configure"); });
     $("btnBuild").addEventListener("click", () => startLocalAction("build"));
+    bindBuildMenu();
     document.addEventListener("input", e => {
       if (!e.target.matches("[data-port]")) return;
       state.portEdited = true;
@@ -4816,6 +5229,14 @@
       });
     });
     window.addEventListener("rodak-board3d-ready", () => syncBoard3DHost());
+    // If another tab discards this open tab's backup key, write it back so unsaved work stays protected.
+    window.addEventListener("storage", (event) => {
+      if (event.key === draftKey && event.newValue === null && hasUnsavedDraft()) persistDraft();
+    });
+    // The restore prompt covers reloads; only warn when the draft could not be stored.
+    window.addEventListener("beforeunload", (event) => {
+      if (!state.draftStorageOk && hasUnsavedDraft()) event.preventDefault();
+    });
   }
 
   async function init() {
@@ -4829,6 +5250,9 @@
       renderIdfBadge(boot.idf_environment);
       populatePortSelectors(boot.serial_ports?.ports || []);
       populatePresetSelect();
+
+      const storedDrafts = readStoredDrafts(boot);
+      if (storedDrafts.length) offerDraftRestore(storedDrafts);
 
       if (boot.products.some((p) => p.product === "env_display_node")) {
         loadPresetValue("product:env_display_node");

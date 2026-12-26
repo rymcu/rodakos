@@ -39,20 +39,20 @@
     <!-- Preset & Window Region Visibility Controls -->
     <div class="topbar-center">
       <span id="draftBadge" class="hidden">自定义草稿</span>
-      <select id="presetSelect" class="preset-select" title="切换产品、开发板或还原自定义草稿"></select>
+      <select id="presetSelect" class="preset-select" aria-label="预设：产品、开发板或自定义草稿" title="切换产品、开发板或还原自定义草稿"></select>
 
       <div id="layoutTogglesGroup" class="layout-toggles" title="点击可完全隐藏或显示对应窗口区域">
         <button id="btnToggleSidebar" class="layout-btn active" title="显示/完全隐藏左侧配置栏 (快捷键 [)">
-          ◧ 侧栏
+          <span aria-hidden="true">◧</span><span class="layout-label">侧栏</span>
         </button>
         <button id="btnToggleSummary" class="layout-btn active" title="显示/完全隐藏顶部状态与容量概览栏">
-          ⬒ 概览
+          <span aria-hidden="true">⬒</span><span class="layout-label">概览</span>
         </button>
         <button id="btnToggleConsole" class="layout-btn" title="显示/完全隐藏底部编译日志终端 (快捷键 `)">
-          <span id="topConsoleDot" class="console-mini-dot"></span>⬓ 终端
+          <span id="topConsoleDot" class="console-mini-dot"></span><span aria-hidden="true">⬓</span><span class="layout-label">终端</span>
         </button>
         <button id="btnZenCanvas" class="layout-btn" title="专注模式：一键隐藏周边面板，全屏放大主视图">
-          ⛶ 专注
+          <span aria-hidden="true">⛶</span><span id="zenLabel" class="layout-label">专注</span>
         </button>
       </div>
     </div>
@@ -63,30 +63,43 @@
         <span class="dot"></span>
         <span id="idfBadgeText">IDF...</span>
       </div>
-      <button id="btnSaveProduct" class="btn btn-secondary" title="保存 product.json 与 sdkconfig.defaults.user 到 products/<id>/">
-        保存
-      </button>
-      <button id="btnValidate" class="btn btn-secondary" title="在隔离目录校验草稿，不会修改产品目录">
-        校验
-      </button>
-      <button id="btnConfigure" class="btn btn-secondary" title="运行 Board Manager 生成与 ESP-IDF CMake 门禁配置">
-        配置
-      </button>
-      <button id="btnBuild" class="btn btn-primary" title="激活本地 ESP-IDF 6.0.2 并编译固件 rodakos.bin">
-        编译固件
-      </button>
+      <div id="buildActions" class="split-btn">
+        <button id="btnBuild" class="btn btn-primary" title="激活本地 ESP-IDF 6.0.2 并编译固件 rodakos.bin">
+          编译固件
+        </button>
+        <button id="btnCancelBuild" class="btn btn-danger hidden" title="终止当前编译或刷写进程树">
+          停止
+        </button>
+        <button id="btnBuildMenu" class="btn btn-secondary split-toggle" aria-haspopup="menu" aria-expanded="false" aria-controls="buildMenu" title="校验、保存与配置">
+          <span class="split-toggle-text">更多操作</span><span aria-hidden="true">▾</span>
+        </button>
+        <div id="buildMenu" class="action-menu hidden" role="menu" aria-label="构建操作">
+          <button id="btnValidate" role="menuitem" class="menu-item" title="在隔离目录校验草稿，不会修改产品目录">
+            <span>校验</span><small>在隔离目录检查，不修改产品文件</small>
+          </button>
+          <button id="btnSaveProduct" role="menuitem" class="menu-item" title="保存 product.json 与 sdkconfig.defaults.user 到 products/<id>/">
+            <span>保存</span><small>写入 products/&lt;id&gt;/，不编译</small>
+          </button>
+          <button id="btnConfigure" role="menuitem" class="menu-item" title="运行 Board Manager 生成与 ESP-IDF CMake 门禁配置">
+            <span>配置</span><small>生成 Board Manager 代码并运行 CMake 门禁</small>
+          </button>
+        </div>
+      </div>
       <div class="topbar-flash-group">
         <input id="topPortSelect" class="port-select" data-port list="serialPorts" aria-label="目标串口" placeholder="选择串口" spellcheck="false" autocomplete="off" />
         <datalist id="serialPorts"></datalist>
-        <button id="btnRefreshPorts" class="btn btn-xs btn-ghost port-refresh-btn" title="重新扫描本机 COM / USB 串口">↻</button>
+        <button id="btnRefreshPorts" class="btn btn-xs btn-ghost port-refresh-btn" title="重新扫描本机 COM / USB 串口" aria-label="重新扫描串口">↻</button>
         <button id="btnQuickFlash" class="btn btn-flash" disabled>烧录</button>
       </div>
-      <button id="btnCancelBuild" class="btn btn-danger hidden" title="终止当前编译或刷写进程树">
-        停止
-      </button>
     </div>
   </header>
 
+  <div id="draftRestore" class="hidden" role="status">
+    <span></span>
+    <select id="draftRestoreSelect" class="hidden" aria-label="选择要恢复的未保存草稿"></select>
+    <button class="btn btn-primary btn-xs" id="btnRestoreDraft">恢复草稿</button>
+    <button class="btn btn-ghost btn-xs" id="btnDiscardDraft">丢弃</button>
+  </div>
   <div id="evaluationFailure" class="hidden" role="alert">
     <span></span> <button class="btn btn-secondary" id="retryEvaluation">重新校验</button>
   </div>
@@ -210,7 +223,7 @@
                   <h3>Flash 容量与字库/编译优化</h3>
                   <span id="wizStep3Pct" class="pct-badge">80%</span>
                 </div>
-                <p class="card-desc">双备份 Direct A/B 单槽上限随模组 Flash 自动匹配（4MB 为 <strong>1.81 MiB</strong>、8MB 为 <strong>3.81 MiB</strong>、16MB 为 <strong>7.81 MiB</strong>；16MB BigSmart 主槽位为 <strong>13.31 MiB</strong>）。</p>
+                <p class="card-desc">固件存放在两个备份槽位中，新固件写入空闲槽位，升级失败时仍可启动旧版本。单个槽位的容量上限随模组 Flash 自动匹配（4MB 为 <strong>1.81 MiB</strong>、8MB 为 <strong>3.81 MiB</strong>、16MB 为 <strong>7.81 MiB</strong>；16MB BigSmart 主槽位为 <strong>13.31 MiB</strong>）。</p>
                 <div id="wizSlimToggles" class="wiz-switch-list"></div>
               </div>
 
@@ -254,10 +267,14 @@
               </div>
             </div>
 
+            <div class="wiz-subheading">
+              <h3>刷写方式</h3>
+              <span class="muted">编译完成后对设备执行的操作；刷写前会再次确认串口与方式。</span>
+            </div>
+            <div id="wizFlashModes" class="wiz-flash-modes" role="radiogroup" aria-label="设备操作"></div>
             <div class="wiz-device-row">
               <label>目标串口 <input id="wizPort" class="port-select" data-port list="serialPorts" placeholder="选择或输入串口" autocomplete="off" /></label>
               <span data-port-state></span>
-              <label>设备操作 <select id="wizFlashMode"></select></label>
               <span id="wizArtifactState"></span>
             </div>
             <div id="wizReviewSummary" class="wiz-review-card"></div>

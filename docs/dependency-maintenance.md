@@ -1,92 +1,82 @@
-# Dependency Maintenance
+# 依赖维护
 
-Owning component manifests (`components/*/idf_component.yml` and `rodakos_modules/*/idf_component.yml`) hold direct dependency pins. `dependencies.lock` records the complete resolved graph. `tools/check_dependency_pins.py` enforces 22 single-owner managed pins and rejects duplicate or empty pins. It also checks parity with `dependencies.lock`, excluding `idf` and three HAL-owned entries (`esp_io_expander_pca9557`, `espressif/esp_io_expander`, and `espressif/esp_lcd_touch`). In addition, it enforces exact versions for the seven reviewed overlay pins: `espressif/mqtt` (`1.0.0`), `espressif/cjson` (`1.7.19~2`), `lvgl/lvgl` (`9.3.0`), `espressif/esp_new_jpeg` (`0.6.1`), `espressif/esp_codec_dev` (`1.5.7`), `espressif/esp_websocket_client` (`1.8.0`), and `espressif/esp_video` (`2.3.0`).
+> [English](en/dependency-maintenance.md)
 
-The 2026-10-09 board-component migration moved BigSmart and its PCA9557 driver into `components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart/`. Dependency resolution changed only that local driver path and the generated top-level manifest hash. All versions and package hashes stayed unchanged. The Camera overlay updated its reviewed graph digest for this path change while keeping its full-graph rejection policy intact. The migration kept the board sources and license unchanged. Cold generation also keeps `CONFIG_LV_USE_IMGFONT=y` through `sdkconfig.defaults`.
+各归属组件清单（`components/*/idf_component.yml` 与 `rodakos_modules/*/idf_component.yml`）声明直接依赖固定版本，`dependencies.lock` 记录完整解析依赖图。`tools/check_dependency_pins.py` 强制校验 22 项单归属托管依赖版本，拒绝重复声明、空版本或任何用本地 `path`/`override_path`/`git` 顶替 27 个受管 Registry 包的写法。该脚本同时核对板级层 `components/rodakos_hal_boards/idf_component.yml` 锁定的 `espressif/esp_lcd_touch_gt911`（`1.2.0~3`），在剔除 `idf` 与 3 项由 Board Manager 独占声明的条目（`esp_io_expander_pca9557`、`espressif/esp_io_expander` 与 `espressif/esp_lcd_touch`）后与 `dependencies.lock` 比对一致，并强制核验 7 项受检源码补丁依赖的精确版本：`espressif/mqtt`（`1.0.0`）、`espressif/cjson`（`1.7.19~2`）、`lvgl/lvgl`（`9.3.0`）、`espressif/esp_new_jpeg`（`0.6.1`）、`espressif/esp_codec_dev`（`1.5.7`）、`espressif/esp_websocket_client`（`1.8.0`）与 `espressif/esp_video`（`2.3.0`）。
 
-Migration checks passed the [board-generation regression](../tests/board_generation/README.md) (4 tests), existing Board Manager generator tests (55), and Camera overlay tests (11). Two-pass cold generation kept the generated C tables and final `sdkconfig` unchanged. Only the source path comment changed in the generated board defaults. The ESP-IDF 6.0.2 isolated build under `build/hal-boards-rename/` produced a 7,157,216-byte main image (SHA-256 `866e97e38a42b4c1027057a3c06c3d0088ab45dca01680e974af6f2416204d4c`). That build kept an unchanged partition table, one BigSmart setup source, and three strong factory symbols. The linked JPEG and Camera audits passed. This is local build evidence, not a signed OTA package or hardware acceptance. The ongoing soak retains its original firmware identity.
-Keep ESP-IDF 6.0.2 and the existing SDK versions unless a dependency change passes review. The component manager owns `managed_components/`. Local edits there are not a durable fix.
+2026-10-09 的板级组件迁移将 BigSmart 及其 PCA9557 驱动移入 `components/rodakos_hal_boards/boards/rymcu/rymcu_bigsmart/`。依赖解析仅变更该本地驱动路径与跨平台顶层 `manifest_hash`，其余组件版本与包哈希全部保持不变；Camera 补丁同步更新了已审核依赖图摘要并维持全图漂移拒绝策略。迁移保留原有板级源码与许可证，冷启动生成仍经 `sdkconfig.defaults` 保持 `CONFIG_LV_USE_IMGFONT=y`。
 
-## Opt-in modules, lock isolation, and vendored cJSON
+迁移核验通过了[板级生成回归](../tests/board_generation/README.md)（当时 4 项）、Board Manager 生成器测试（55 项）与 Camera 补丁测试（11 项）。两遍冷生成保持生成的 C 表与最终 `sdkconfig` 不变，仅生成的默认配置源路径注释更新。`build/hal-boards-rename/` 下的 ESP-IDF 6.0.2 隔离构建产出 7,157,216 字节主镜像（SHA-256 `866e97e38a42b4c1027057a3c06c3d0088ab45dca01680e974af6f2416204d4c`），分区表、单一 BigSmart 初始化源与三项强工厂符号未变，JPEG 与 Camera 链接审计均通过。该记录仅属本地构建证据，非签名 OTA 包或实机验收。未经专门评审，请保持 ESP-IDF 6.0.2 与既有 SDK 版本不变；`managed_components/` 归组件管理器所有，切勿在其中直接手工改码。
 
-- **Relocated opt-in modules (`rodakos_modules/*`)**: `esp_peer`, `quirc`, `rodakos_fonts`, `rodak_appearance`, `rodakos_iot_kit`, `rodakos_storage`, `rodakos_usb_msc`, `rodakos_jpeg_alloc`, `rodakos_ui`, `rodakos_audio`, `rodakos_voice`, `rodakos_camera`, `rodakos_rtc`, `rodakos_apps`, and `rodakos_release_diag` live under `rodakos_modules/`. Root `CMakeLists.txt` adds selected modules to `EXTRA_COMPONENT_DIRS` before `project()` only when Stage A `features` enable them.
-- **`DEPENDENCIES_LOCK` isolation**: isolated 4 MiB board and product builds pass `-DRODAKOS_DEPENDENCIES_LOCK=build/<target>/dependencies.lock`. Root `CMakeLists.txt` maps that value to `DEPENDENCIES_LOCK` and forwards it to `rodak_apply_cjson_patch` via `LOCK_FILE`. Trimmed builds resolve into their own build directory without changing the tracked root `dependencies.lock`.
-- **Tracked cJSON copy (`third_party/cjson/`)**: `third_party/cjson/cJSON.c`, `cJSON.h`, and `LICENSE` mirror the patched `espressif/cjson` `1.7.19~2` revision for host app-model tests and `rodakos_modules/rodak_appearance/rodak_appearance_json.c`. Firmware configure and `tests/cjson_patch` compare `third_party/cjson/cJSON.c` byte-for-byte against the generated overlay via `--vendored`.
+## 按需启用模块、锁隔离与跟踪副本 cJSON
 
-## esp_lvgl_port 2.8.0~1 partial DMA boundary
+- **按需启用特性模块（`rodakos_modules/*`）**：`esp_peer`、`quirc`、`rodakos_fonts`、`rodak_appearance`、`rodakos_iot_kit`、`rodakos_storage`、`rodakos_usb_msc`、`rodakos_jpeg_alloc`、`rodakos_ui`、`rodakos_audio`、`rodakos_voice`、`rodakos_camera`、`rodakos_rtc`、`rodakos_apps` 与 `rodakos_release_diag` 集中存放在 `rodakos_modules/` 下。根 `CMakeLists.txt` 仅在 Stage A `features` 启用对应特性时，于 `project()` 之前将其加入 `EXTRA_COMPONENT_DIRS`。
+- **`DEPENDENCIES_LOCK` 锁隔离**：4 MiB 无屏板型与声明式产品隔离构建传入 `-DRODAKOS_DEPENDENCIES_LOCK=build/<target>/dependencies.lock`。根 `CMakeLists.txt` 将该值映射至 `DEPENDENCIES_LOCK`，并经 `LOCK_FILE` 转发给 `rodak_apply_cjson_patch`，使裁剪构建在各自目录内独立解析依赖，绝不改动受跟踪的根目录 `dependencies.lock`。
+- **受跟踪的 cJSON 副本（`third_party/cjson/`）**：`third_party/cjson/cJSON.c`、`third_party/cjson/cJSON.h` 与 `third_party/cjson/LICENSE` 镜像打补丁后的 `espressif/cjson` `1.7.19~2`，供主机 `app_model` 测试与 `rodakos_modules/rodak_appearance/rodak_appearance_json.c` 直接编译。固件配置阶段与 `tests/cjson_patch` 均传入 `--vendored` 逐字节校验 `third_party/cjson/cJSON.c` 与生成补丁完全一致。
 
-`rodakos_modules/rodakos_ui/idf_component.yml` pins `esp_lvgl_port` at `2.8.0~1`. In this locked release, if the second display DMA buffer allocation fails, the first buffer can remain allocated. Its size depends on the display configuration. For `env_display_node` at Gate 3 (240 x 12 RGB565, two internal DMA buffers totaling 11,520 B), one 5,760 B buffer can remain allocated. Architecture V2.1 records this upstream SDK boundary and does not patch it. Physical device observation remains open in [roadmap.md](roadmap.md).
+## esp_lvgl_port 2.8.0~1 部分 DMA 分配边界
 
-## LAN discovery
+`rodakos_modules/rodakos_ui/idf_component.yml` 将 `espressif/esp_lvgl_port` 锁定在 `2.8.0~1`。在该版本中，若第二块显示 DMA 缓冲区申请失败，第一块已申请缓冲区可能保持未释放，其大小取决于显示配置（例如 `env_display_node` 在 240 x 12 RGB565 双缓冲共 11,520 B 配置下，单块 5,760 B 缓冲区可能驻留）。Architecture V2.1 已如实记录该上游 SDK 边界且不打补丁；实机观测仍保留在[路线图](roadmap.md)待办项中。
 
-`components/rodakos_core/idf_component.yml` pins `espressif/mdns` at 1.14.0 (registry component hash `b5b30022c46302eab89c1d2e3b6fb5918a627563a7462f0ee284b22b9a934967`). Its only added dependency is the existing ESP-IDF baseline (`>=5.0`, resolved to 6.0.2). The reviewed lock change adds this component and updates `manifest_hash`. It does not upgrade other components. DNS-SD responses provide bounded routing hints that the USB-installed TLS pin authenticates before use. See [trusted server discovery](trusted-server-discovery.md).
+## 局域网发现依赖
 
-## LVGL LodePNG decode overlay
+`components/rodakos_core/idf_component.yml` 将 `espressif/mdns` 锁定在 `1.14.0`（Registry 组件哈希 `b5b30022c46302eab89c1d2e3b6fb5918a627563a7462f0ee284b22b9a934967`），其唯一上游依赖为既有 ESP-IDF 基线（`>=5.0`，解析为 `6.0.2`）。该受审锁文件变更仅新增此组件并更新 `manifest_hash`，未升级任何其他组件。DNS-SD 响应仅提供有界路由提示，设备发起连接前仍以已安装的 TLS 证书指纹鉴权为准，详见[可信服务端发现](trusted-server-discovery.md)。
 
-RodakOS pins `lvgl/lvgl` at 9.3.0 in `rodakos_modules/rodakos_ui/idf_component.yml`. Its bundled LodePNG integration allocates the final ARGB8888 row width before PNG unfiltering. A 16-bit RGB or RGBA source needs six or eight bytes per pixel during unfiltering. The upstream buffer can therefore be too small even though the final image uses four bytes per pixel. The project-owned overlay allocates the larger raw or final stride. It rejects dimensions or strides outside LVGL 16-bit image fields and preserves compact ARGB8888 output. For non-interlaced RGBA8 input with matching raw output, it unfilters and compacts in the decompression allocation. It then adopts that allocation as the LVGL draw buffer. Normal and Adam7 inputs remain supported.
+<a id="lvgl-lodepng-decode-overlay"></a>
+## LVGL LodePNG 解码补丁
 
-The predicted inflate reserve also includes the pinned Huffman loop 260-byte spare requirement. The loop checks that spare room even after its end symbol. Without this spare capacity, the valid 471 x 423 RGBA8 host fixture grows from 797,355 to 1,196,213 bytes near completion. The overlay reserves 797,615 bytes once, checks both size additions for overflow, and returns error 83 immediately if that reserve fails. It does not change pixel format or narrow the supported PNG variants.
+RodakOS 在 `rodakos_modules/rodakos_ui/idf_component.yml` 中将 `lvgl/lvgl` 锁定在 `9.3.0`。上游内置的 LodePNG 集成在执行 PNG 逆滤波前按最终 ARGB8888 行宽申请缓冲区；然而 16 位 RGB 或 RGBA 源图在逆滤波阶段每像素需要 6 或 8 字节，导致上游缓冲区不足。项目受检补丁取原始行跨度与最终行跨度的较大值申请内存，拒绝超出 LVGL 16 位图像字段上限的尺寸或跨度，并保持紧凑 ARGB8888 输出。遇到非隔行 RGBA8 输入且原始输出布局匹配时，补丁直接在解压缓冲区内原地完成逆滤波与紧凑化，并将该内存块移交为 LVGL 绘制缓冲区；普通与 Adam7 隔行 PNG 均保持兼容。
 
-This reviewed decoder defect is separate from the package-013 `A3.PNG` incident. The recorded Retry abort failed in the `DisplayService` JPEG path on `std::bad_alloc`. The package-014 hardware rerun later established that `A3.PNG` is a 69,200-byte, 471 x 423, 8-bit color-type-6 (RGBA) image. Its first open and two Retry attempts all returned LodePNG error 83 while the display JPEG stream continued and the device kept running. The 16-bit fix therefore does not describe this input. Package 015 then used the RGBA8 in-place path. Its first open and two Retries displayed `A3.PNG`, but the retained image left the old display JPEG peak unable to encode sustained frames. Package 016 keeps that decoder path and fixes the separate display-stream peak.
+预测解压预留容量同时计入该锁定版本 Huffman 循环所需的 260 字节尾部余量（上游循环在读到结束符号后仍会检查该余量）。缺少该余量时，合法的 471 x 423 RGBA8 主机夹具在接近解压完成时会从 797,355 字节扩容至 1,196,213 字节。补丁一次性预留 797,615 字节，检查两次加法溢出，预留失败时立即返回错误码 `83`，不改变像素格式也不缩窄受支持 PNG 变体。
 
-`patches/lvgl/9.3.0/provenance.json` records LF-normalized SHA-256 values for exactly 11 reviewed upstream files:
+该解码器缺陷独立于历史 013 包的 `A3.PNG` 故障：013 包的 Retry 中止源于 `DisplayService` JPEG 路径抛出 `std::bad_alloc`；014 包复测确认 `A3.PNG` 为 69,200 字节、471 x 423、8 位颜色类型 6（RGBA）图像，首次打开与两次重试均返回 LodePNG 错误码 `83` 且设备继续正常运行；015 包启用 RGBA8 原地路径后成功显示 `A3.PNG`，但驻留大图令旧版显示流峰值无法连续编码；016 包在保留该解码路径的同时收敛了独立的显示流内存峰值。
 
-- `CMakeLists.txt` and `env_support/cmake/esp.cmake`
-- `src/draw/lv_draw_buf.c`, `src/draw/lv_draw_buf.h`, and `src/draw/lv_image_dsc.h`
-- `src/libs/lodepng/lodepng.c`, `src/libs/lodepng/lodepng.h`, and `src/libs/lodepng/lv_lodepng.c`
-- `src/lv_api_map_v9_0.h`, `idf_component.yml`, and `LICENCE.txt`
+`patches/lvgl/9.3.0/provenance.json` 记录了 11 个上游审核文件的 LF 归一化 SHA-256：
 
-`tools/prepare_lodepng_patch.py` checks that exact file set, every digest, and the 9.3.0 pin in `rodakos_modules/rodakos_ui/idf_component.yml`. It also checks the lock version, registry source, component hash, and resolved `.component_hash`. Before writing output, it requires exact allocation, dimension-check, and inflate-reserve boundaries, including the Huffman loop 260-byte requirement.
-`cmake/lodepng_patch.cmake` writes `<build>/rodak_patches/lvgl/lodepng.c` and replaces exactly one LodePNG source on the resolved LVGL target. It leaves managed component files, remaining LVGL sources, headers, and compile settings unchanged. The build rule regenerates missing output. Any version, source-set, digest, or target-layout drift stops configuration instead of compiling an unchecked fallback.
+- `managed_components/lvgl__lvgl/CMakeLists.txt` 与 `managed_components/lvgl__lvgl/env_support/cmake/esp.cmake`
+- `managed_components/lvgl__lvgl/src/draw/lv_draw_buf.c`、`managed_components/lvgl__lvgl/src/draw/lv_draw_buf.h` 与 `managed_components/lvgl__lvgl/src/draw/lv_image_dsc.h`
+- `managed_components/lvgl__lvgl/src/libs/lodepng/lodepng.c`、`managed_components/lvgl__lvgl/src/libs/lodepng/lodepng.h` 与 `managed_components/lvgl__lvgl/src/libs/lodepng/lv_lodepng.c`
+- `managed_components/lvgl__lvgl/src/lv_api_map_v9_0.h`、`managed_components/lvgl__lvgl/idf_component.yml` 与 `managed_components/lvgl__lvgl/LICENCE.txt`
 
-The focused software evidence passes in Debug and ASan/UBSan with leak detection. It covers 11 valid PNG variants plus 2 geometry rejections in `tests/lodepng_decode`, 24 Photos/ImageLibrary cases, 43 Home/LVGL cases, and 24 `DisplayService` cases. That last suite covers the package-013 abort boundary and the package-016 allocation layout, not decoder provenance. At that historical baseline, the release host runner passed 30 suites and 42 CTest cases. It also passed four Python groups of 17, 15, 8, and 12 cases, and ESP-IDF 6.0.2 built cleanly.
+`tools/prepare_lodepng_patch.py` 逐一核对上述文件集合、全部摘要、`rodakos_modules/rodakos_ui/idf_component.yml` 中的 `9.3.0` 版本、锁文件版本、Registry 来源、组件哈希及 `.component_hash`，并定位精确的分配、尺寸校验与 260 字节解压余量边界后再写出 `<build>/rodak_patches/lvgl/lodepng.c`。`cmake/lodepng_patch.cmake` 仅在解析后的 LVGL 目标上替换这一份源文件，保持 `managed_components/` 与其余 LVGL 源文件、头文件及编译选项不变；任何版本、摘要或目标结构漂移都会直接终止配置。
 
-The 471 x 423 synthetic fixture also exercises the production decoder with a 1,081,344-byte maximum allocation request. It tests three independent rejection points: IDAT aggregation, inflate reserve, and the adopted-buffer descriptor. Each rejection returns 83, releases every tracked allocation, and recovers on the next decode with exact pixels. Restoring only the old reserve logic in the generated build source acts as a negative control: it requests 1,196,213 bytes and fails the same ceiling. The new maximum request is 797,615 bytes. Its 818,804-byte decoder-ledger peak belongs to the 9,673-byte synthetic PNG. That figure excludes caller-owned input and other services. Operators must not reuse it as a peak measurement for the real 69,200-byte A3 image or hardware.
+专项主机测试在 Debug 与 ASan/UBSan（含泄漏检查）下全部通过，覆盖 `tests/lodepng_decode` 的 11 种合法 PNG 变体与 2 项几何尺寸拒绝、24 项相册/图库用例、43 项主屏幕/LVGL 用例及 24 项 `DisplayService` 用例。471 x 423 合成夹具在 1,081,344 字节上限下验证了 IDAT 聚合、解压预留与缓冲区描述符三处拒绝点：每处均返回 `83`、释放全部已跟踪分配，并在下一次解码时精确恢复像素；回退旧预留逻辑的负对照则会申请 1,196,213 字节并在同一上限处失败。新路径最大单次申请降至 797,615 字节（9,673 字节合成夹具的解码账本峰值为 818,804 字节，不含调用方输入与其他服务，不得直接折算为真实 69,200 字节 `A3.PNG` 的整机峰值）。
 
-`DisplayService` no longer allocates a 153,600-byte JPEG-worker `DisplayFrame` copy. It allocates one 230,400-byte buffer and copies the RGB565 snapshot into its first 153,600 bytes while holding the service lock. After releasing the lock, it expands RGB565 to RGB888 backwards in place. The JPEG output scratch uses a constant 100 KiB bound, matching the upstream 320 x 240 RGB888 example. Output beyond that bound safely drops the frame so a later frame can recover. The application-owned heap-caps peak therefore falls from about 614,400 bytes to 332,800 bytes. The real codec uses about another 46,080 bytes of PSRAM outside that application peak.
+`DisplayService` 不再额外申请 153,600 字节的 `DisplayFrame` 副本，而是只申请一块 230,400 字节缓冲区：持锁期间将 RGB565 快照拷入前 153,600 字节，释锁后自后向前原地展开为 RGB888；JPEG 输出暂存区固定为 100 KiB 上限，超限帧安全丢弃以便后续帧恢复，使应用侧峰值从约 614,400 字节降至 332,800 字节（底层编码器另占用约 46,080 字节 PSRAM）。016 包冷启动实机测试中，5 次 `A3.PNG` 解码耗时 186、180、202、191 与 184 ms，显示流累计编码 34/34 帧零失败、零重启；图片常驻期间空闲 PSRAM 约 532 KiB，最大连续块通常为 360–426 KiB（替换前曾有单次样本低至 229,376 字节，低于 230,400 字节 RGB888 需求）。该有界实测不关闭任意内存压力、相机/语音/MQTT 并发或长时浸泡门禁。
 
-Package 016 adds bounded device evidence after a clean restart. Five `A3.PNG` decodes completed in 186, 180, 202, 191, and 184 ms. Screenshots captured the first open, two Retries, and two extra pressure repetitions. Display JPEG statistics accumulated 34 attempts, 34 encoded frames, and zero failures, with no abort, panic, or reboot. With the PNG resident, PSRAM free was about 532 KiB and the largest block was usually 360-426 KiB. One pre-replacement sample was only 229,376 bytes, below the 230,400-byte RGB888 allocation. That result checks the targeted sequence, but does not close arbitrary resource pressure, camera/voice/MQTT concurrency, or soak. The retained PNG remains ARGB8888. RGB565 retention is not part of this change.
+如需主动升级 LVGL 版本：
 
-For an intentional LVGL upgrade:
+1. 修改 `rodakos_modules/rodakos_ui/idf_component.yml`，重新解析 `dependencies.lock`，确认组件管理器选中经评审的 Registry 包。
+2. 重新审查新版解码器分配与转换逻辑以及全部 11 份溯源文件，同步更新包哈希、上游提交与归一化源码哈希，严禁沿用旧哈希。
+3. 定位新版唯一源码变换边界后再迁移或移除补丁，生成文件必须保持在 `managed_components/` 之外且仅替换单一目标源文件。
+4. 在 Debug 与 ASan/UBSan 下运行 `tests/lodepng_decode`、`tests/photos_ui`、`tests/home_ui` 与 `tests/display_service`，再跑全量主机检查与 ESP-IDF 6.0.2 固件构建，记录镜像体积与哈希，并在具名固件包上复测首次打开、重试显示与屏幕 JPEG 采集共存。
 
-1. Change `rodakos_modules/rodakos_ui/idf_component.yml`, resolve a fresh `dependencies.lock`, and check that the component manager selected the reviewed registry package.
-2. Review the new decoder allocation and conversion behavior plus all 11 provenance files. Update the package hash, repository ref, and normalized source hashes together. Never copy forward old hashes.
-3. Rebase or remove the transformation only after locating the new unique source boundaries. Keep the generated output outside `managed_components/` and require exactly one target substitution.
-4. Run `tests/lodepng_decode`, `tests/photos_ui`, `tests/home_ui`, and `tests/display_service` in Debug and ASan/UBSan. Then run the release host checks and an ESP-IDF 6.0.2 firmware build. Record the resulting image size and hash, and repeat first-open and Retry display with JPEG capture active on an identified package. Keep the wider resource, concurrency, and soak gates open after that bounded sequence passes.
+仅当经评审的上游 LVGL 版本原生保留同等原始行宽安全与几何尺寸拒绝语义时，方可移除该补丁，并保留主机回归测试。
 
-Remove the overlay only when a reviewed LVGL release preserves the same raw-row safety and geometry rejection semantics. Keep the host regressions when switching their default source to that release.
+## 编解码器音量与 I2S 故障补丁
 
-## Codec volume and I2S failure overlay
+RodakOS 在 `rodakos_modules/rodakos_audio/idf_component.yml` 中将 `espressif/esp_codec_dev` 锁定在 `1.5.7`。上游 `esp_codec_dev_set_out_vol` 会丢弃硬件与软件 `set_vol` 的返回值，并在调用底层驱动前提前提交缓存音量。项目在 `patches/esp_codec_dev/1.5.7/` 下维护保留 Apache-2.0 署名的受检替换片段：保持软件音量优先级、无硬件编解码器时的自动软件增益、音量曲线与就绪检查不变，原样返回底层驱动错误码（含负值），且仅在返回 `ESP_CODEC_DEV_OK` 时提交缓存音量；选中的软件处理器失败时不会回退到硬件，未支持路径保留原缓存。
 
-RodakOS pins `espressif/esp_codec_dev` at 1.5.7 in `rodakos_modules/rodakos_audio/idf_component.yml`. That upstream release's `esp_codec_dev_set_out_vol` discards both hardware and software `set_vol` return values and commits its cached volume before either call. The project owns checked replacements under `patches/esp_codec_dev/1.5.7/`, retaining the upstream Apache-2.0 source attribution.
+同一补丁还传递 `esp_codec_dev_open` 中的数据格式、数据使能、编解码器格式、编解码器使能与软件音量打开错误：仅在全部步骤成功后置位打开标志，失败时回滚本次尝试已使能的资源并保留首个错误码。`20261007-004058` 实机运行曾暴露出一条 I2S 故障路径：配对 TX 标准槽位重配置因 DMA 内存不足失败后，上游 `set_fs` 仍继续使能 TX；而 ESP-IDF 6.0.2 已释放其 DMA 描述符却保留了请求缓冲区大小，导致同格式重试可能跳过分配并启用空 DMA 链。补丁核验配对重配置结果并在双工初始化中保留首错；一旦底层驱动格式配置失败，即原子锁存整个硬件 I2S 端口并关闭已知通道，后续所有格式变更、使能、读写请求一律拒绝，直至**系统重启**（仅关闭或重建编解码器接口不会清除该锁存）。端口边界使用 ESP-IDF 6.0.2 HAL `I2S_LL_GET(INST_NUM)`，主机替身不得恢复已废弃的 `SOC_I2S_NUM` 宏。
 
-The replacement preserves software-volume priority, automatic software volume with no hardware codec, volume curves, and the existing readiness checks. It returns the selected driver's exact error code, including negative codes, and commits the cached volume only on `ESP_CODEC_DEV_OK`. Failure of a selected software handler does not fall back to hardware. Unsupported paths retain the previous cache. Standalone mute and gain setters retain their upstream behavior.
+当 Stage A 包含 `audio` 时，`cmake/codec_volume_patch.cmake` 在根 `project()` 解析依赖后调用 `tools/prepare_codec_volume_patch.py`，先核对以下全部条件再写出文件：
 
-The same overlay propagates `esp_codec_dev_open` data-format, data-enable, codec-format, codec-enable, and software-volume-open failures. It commits the opened flags only after these steps succeed, cleans resources already enabled by the attempt, and preserves the first failure. This does not establish transactional recovery from every hardware cleanup failure. Initial mute/gain application and the standalone close API remain separate boundaries.
+- `rodakos_modules/rodakos_audio/idf_component.yml` 中的 `1.5.7` 锁定版本，以及锁文件版本、Registry 来源与组件哈希。
+- 解析目录内的 `.component_hash` 与组件清单（含上游仓库提交）。
+- 原始 `esp_codec_dev.c`、`platform/audio_codec_data_i2s.c` 与 `device/es7210/es7210.c` 三份完整源码的 LF 归一化 SHA-256（对照 `patches/esp_codec_dev/1.5.7/provenance.json`）。
 
-The `20261007-004058` device run exposed an I2S failure path: paired TX standard-slot reconfiguration ran out of DMA memory, yet codec `set_fs` still enabled TX. ESP-IDF 6.0.2 had already freed its DMA descriptors while keeping the requested buffer size. A same-format retry could therefore skip allocation and enable a missing DMA chain. The overlay checks the paired reconfiguration result and preserves the first error in duplex setup. On a driver format failure, it atomically latches the entire physical I2S port and disables its known channels. It then rejects future format changes, enable, read, and write until a **system restart**. Closing or recreating only the codec/data interface does not clear this latch. This produces a controlled failure rather than automatic channel reconstruction or a claim that audio stays available under arbitrary memory pressure.
+生成文件输出至 `<build>/rodak_patches/esp_codec_dev/esp_codec_dev.c`、`platform/audio_codec_data_i2s.c` 与 `device/es7210/es7210.c`，CMake 精确替换编解码器目标上的这三项源文件。同时，`esp_codec_dev_set_in_gain` 与 `esp_codec_dev_set_in_channel_gain` 保留小数 dB 精度并向上传递驱动错误，`es7210_update_reg_bit` 与 ES7210 格式读改写路径在寄存器读取失败时立即中止，避免写入清零控制位。重复运行保持输出内容与时间戳幂等，任何未评审漂移都会令配置直接失败。
 
-Port bounds use the pinned IDF 6.0.2 HAL `I2S_LL_GET(INST_NUM)`. Host fakes must not restore the removed `SOC_I2S_NUM` macro. Build scripts never edit ESP-IDF or managed component files in place.
+<a id="mqtt-custom-event-queue-overlay"></a>
+## MQTT 自定义事件队列补丁
 
-When Stage A includes `audio`, `cmake/codec_volume_patch.cmake` runs `tools/prepare_codec_volume_patch.py` after root CMake `project()` resolves dependencies. The generator checks all of these before writing output:
+`components/rodakos_cloud/idf_component.yml` 锁定的 `espressif/mqtt` `1.0.0` 将原生生命周期事件与自定义事件共用同一个默认单槽事件队列：排队中的自定义事件可能占满断开通知所需的槽位，而其同步派发分支又忽略投递失败，导致应用层连接状态停留在陈旧在线态；单纯调大队列容量并不能为生命周期事件建立保留额度。
 
-- The exact 1.5.7 pin in `rodakos_modules/rodakos_audio/idf_component.yml`, plus the lock version, registry source, and component hash.
-- The resolved `.component_hash` and component manifest, including the upstream repository commit.
-- The LF-normalized SHA-256 of complete original `esp_codec_dev.c`, `platform/audio_codec_data_i2s.c`, and `device/es7210/es7210.c`. The generator checks all three files before writing any generated file.
+`cmake/mqtt_event_patch.cmake` 与 `tools/prepare_mqtt_event_patch.py` 从 `patches/esp_mqtt/1.0.0/` 生成受检构建副本，不改动 `managed_components/`。补丁为自定义事件建立独立的有界队列：SDK 事件循环在 API 锁内每次取出一条自定义事件，经原本专供原生事件的队列立即派发，使自定义生产者无法抢占原生生命周期槽位。生成器先核验源文件与私有头摘要及组件溯源，再由 CMake 替换生成的实现文件与私有头。
 
-Reviewed provenance and hashes live in `patches/esp_codec_dev/1.5.7/provenance.json`. The original managed files remain untouched. The generated sources live at `<build>/rodak_patches/esp_codec_dev/esp_codec_dev.c`, `platform/audio_codec_data_i2s.c`, and `device/es7210/es7210.c`, and CMake replaces exactly those three entries on the resolved codec component target. `esp_codec_dev_set_in_gain` and `esp_codec_dev_set_in_channel_gain` preserve fractional dB values and propagate driver errors. `es7210_update_reg_bit` and ES7210 format read-update-write paths abort on register read failure instead of writing zeroed control bits. Other codec sources, headers, and compile settings remain those of the resolved component. Fresh dependency resolution and existing dependency builds use the same hook. You do not run any manual pre-build patch command.
+RodakOS 在命令结果与设备效果回执之间复用单条待处理唤醒通知；结果负载保留各自的队列上限与连接代次校验，旧唤醒通知无权发布过期结果。命令 ACK 直接走 QoS 0 发布，效果回执保留原有发件箱与服务端关联规则。
 
-Repeated generation preserves identical output and its modification time. Patch/provenance, manifest, lock, and upstream source changes trigger CMake configuration again. The build rule recreates any missing generated file. Any unreviewed version, source, or target-layout drift stops configuration rather than compiling an unpatched fallback.
-
-## MQTT custom-event queue overlay
-
-The resolved `espressif/mqtt` 1.0.0 (pinned in `components/rodakos_cloud/idf_component.yml`) uses one event-loop queue for native lifecycle events and custom events. With the default one-slot queue, a queued custom event can occupy the slot needed by a disconnect notification. Its synchronous dispatch ignores a failed post, so application connection state can remain stale. Raising capacity alone does not establish a lifecycle reserve.
-
-`cmake/mqtt_event_patch.cmake` and `tools/prepare_mqtt_event_patch.py` generate checked build copies from `patches/esp_mqtt/1.0.0/`. Managed sources stay untouched. The overlay gives custom events a separate bounded queue. The SDK event loop takes one custom event under its API lock and dispatches it immediately through the otherwise native event queue. Custom producers therefore cannot occupy the native lifecycle slot. The generator checks source/header identities and resolved component provenance before CMake substitutes the generated implementation and private header.
-
-RodakOS shares one pending wake notification between command results and effect receipts. Result payloads retain their own queue limits and connection checks. An old wake notification carries no authority to publish an old result. Command ACKs use direct QoS 0 publishing, while effect receipts retain their existing outbox and server-side correlation rules. This overlay does not turn network delivery, allocation failures, or device hardware into guaranteed outcomes.
-
-The independent `tests/mqtt_event_patch` target compiles native/custom dispatch and event-pump functions extracted from the generated SDK copy. Seven scenarios include the upstream failure control, split queues, nested disconnect, and allocation-failure retry, using host fakes for FreeRTOS and event-loop facilities. Nine Python checks test source drift rejection, generation, and the task storage hooks. The service-level fake remains in `tests/mqtt_volume_service`. Full SDK compilation is a firmware build check, not a host network test.
+独立主机套件 `tests/mqtt_event_patch` 从生成副本中提取原生/自定义派发与事件泵函数编译测试：7 个场景覆盖上游故障对照、双队列隔离、嵌套断连与分配失败重试，另有 9 项 Python 测试校验源码漂移拒绝、生成幂等与任务存储钩子；服务层替身保留在 `tests/mqtt_volume_service` 中：
 
 ```powershell
 $env:RODAKOS_IDF_PATH = 'C:/esp/v6.0.2/esp-idf'
@@ -98,95 +88,66 @@ wsl -d Debian -- cmake --build /home/ronger/.cache/rodakos-mqtt-event-patch
 wsl -d Debian -- ctest --test-dir /home/ronger/.cache/rodakos-mqtt-event-patch --output-on-failure
 ```
 
-The release host script also runs this target with sanitizers and the Python checks. Pass the Linux-visible `RODAKOS_IDF_PATH` (or `IDF_PATH`) when running that script in WSL. It refuses an unavailable source tree instead of skipping the gate. Retain the source pin when upgrading MQTT or ESP-IDF, review event-loop semantics again, and rerun these checks plus a firmware build.
+`tools/run_release_host_checks.sh` 在启用 sanitizer 的环境下自动运行该套件与 Python 校验（WSL 下需传入 Linux 可见的 `RODAKOS_IDF_PATH` 或 `IDF_PATH`，源码树缺失时直接报错拒绝而非跳过）。升级 MQTT 或 ESP-IDF 时必须保留版本锁定、重新审查事件循环语义并重跑上述测试与固件编译。
 
-### Task stack placement
+### 任务栈布局与生命周期
 
-Upstream `esp_mqtt_client_start` creates the 6 KiB task stack dynamically and the task removes itself, so the idle task frees that stack later. On a WiFi route change, RodakOS replaces the client. RodakOS creates the replacement before the idle task runs. Its stack therefore goes into the largest free internal block while the retired stack is still allocated. The freed span stays split by long-lived neighbours. One such replacement left the largest internal block at 5,888 B. The voice WebSocket task needs 6,144 B, so every later wake failed with "Device memory low".
+上游 `esp_mqtt_client_start` 动态申请 6 KiB 任务栈并在任务退出时自行删除，交由空闲任务延后回收。Wi-Fi 路由切换时，RodakOS 会在空闲任务运行前创建新客户端，导致新任务栈落入最大空闲内部 SRAM 块，而刚退役的旧栈仍未释放，随后的碎片被长生命周期邻居切碎；实机曾因此将最大连续内部块压低至 5,888 B，导致需要 6,144 B 的语音 WebSocket 任务每次唤醒均报内存不足。
 
-`patches/esp_mqtt/1.0.0/task_storage.c` changes the task lifecycle:
+`patches/esp_mqtt/1.0.0/task_storage.c` 重构了任务栈生命周期：
 
-- `esp_mqtt_client_init` allocates the task stack and TCB first, directly after the client struct. Destroy frees them last, so the replacement allocates from the retired span.
-- The task is static. On exit it suspends itself. Start or destroy removes it from another task, and only then reuses or frees its storage. The idle task never frees this stack.
-- Start sets `run` and clears `STOPPED_BIT` before creating the task, so a stop or destroy before the task first runs is not lost. Start refuses while the old task has not stopped.
-- Destroy from the MQTT task itself returns `ESP_FAIL` and frees nothing.
-- The overlay rejects a stack size larger than the reserved stack.
+- `esp_mqtt_client_init` 在紧随客户端结构体之后率先申请任务栈与 TCB，`destroy` 最后释放二者，使替换客户端稳定复用原退役区段。
+- 任务改为静态创建，退出时自行挂起；仅由外部任务在 `start` 或 `destroy` 中将其移除后才复用或释放存储，空闲任务不再参与回收该栈。
+- `start` 在创建任务前先置位 `run` 并清除 `STOPPED_BIT`，防止任务首次运行前的 `stop` 或 `destroy` 丢失；旧任务未停妥前 `start` 直接拒绝。
+- 在 MQTT 任务自身内部调用 `destroy` 会直接返回 `ESP_FAIL` 且不释放任何内存；超出预留栈大小的栈配置会被补丁直接拒绝。
 
-`tests/mqtt_event_patch/task_storage_layout_test.cc` replays six replacements on the unmodified ESP-IDF 6.0.2 TLSF heap (`multi_heap.c`, `tlsf.c`) with the client allocation sizes from the firmware heap trace. The upstream order acts as the negative control: the largest block drops from 11,776 B to 6,144 B. With reserved storage the stack returns to the same address every time and the largest block stays at 11,776 B. The Python checks inspect the lifecycle hook order in the generated source. [Trusted server discovery](trusted-server-discovery.md) records the device evidence.
+`tests/mqtt_event_patch/task_storage_layout_test.cc` 在未修改的 ESP-IDF 6.0.2 TLSF 堆（`multi_heap.c`、`tlsf.c`）上按固件堆跟踪实测尺寸回放 6 轮客户端替换：上游顺序负对照下最大连续块从 11,776 B 跌至 6,144 B，而预留存储方案每次均回到同一栈地址，最大连续块稳定保持 11,776 B。实机验证证据见[可信服务端发现](trusted-server-discovery.md)。
 
-## WebSocket redirects
+## WebSocket 重定向拦截补丁
 
-The checked `espressif/esp_websocket_client` 1.8.0 overlay (pinned in `rodakos_modules/rodakos_voice/idf_component.yml`) rejects every 3xx handshake before the SDK can replace its URI and reconnect with the original authorization header. It also checks the underlying HTTP status when the transport reports success. Disabling automatic reconnect alone does not disable the upstream redirect branch. The pinned logical-origin and numeric-route contract requires this behavior.
+`rodakos_modules/rodakos_voice/idf_component.yml` 锁定的 `espressif/esp_websocket_client` `1.8.0` 受检补丁在 SDK 改写目标 URI 并携带原 `Authorization` 头重连前，拦截所有 `3xx` 握手响应，并在底层传输返回成功时复核 HTTP 状态码（仅关闭自动重连无法屏蔽上游重定向分支），以守护固定逻辑源与数值路由安全契约。
 
-The generator checks the resolved package, full upstream source/header metadata, and ESP-IDF 6.0.2 transport identity. It then replaces exactly one target source with a generated build copy. Managed sources stay unchanged. The production task/abort/stop host harness includes three unpatched negative controls. Generator drift tests and sanitizers run through `tools/run_release_host_checks.sh`. See the [overlay contract and commands](../patches/esp_websocket_client/1.8.0/README.md). Real TLS handshakes and device reconnect behavior remain hardware gates.
+生成器校验解析包、完整上游源码与头元数据及 ESP-IDF 6.0.2 传输层身份后，仅替换目标上的单一生成源文件，不改动 `managed_components/`。主机测试套件包含 3 项未打补丁负对照，并随 `tools/run_release_host_checks.sh` 执行漂移与 sanitizer 检查，详见[补丁契约与命令](../patches/esp_websocket_client/1.8.0/README.md)。
 
-## Screen JPEG allocation boundary
+## 屏幕 JPEG 分配边界
 
-`DisplayService::EncodeJpeg`, `CameraService::CaptureJpeg`, and `ImageLibrary::LoadMemoryImage` use `ScreenJpegAllocationScope` around the pinned `espressif/esp_new_jpeg` 0.6.1 codec (pinned in `rodakos_modules/rodakos_jpeg_alloc/idf_component.yml`). Linker wrappers intercept four allocator entry points: `jpeg_calloc`, `jpeg_calloc_inner`, `jpeg_calloc_align`, and `jpeg_calloc_align_inner`. Inside the scope they require PSRAM/8BIT and return null on allocation failure. They do not fall back to internal SRAM. Compilation and preflight reject builds with heap-abort enabled. Outside the scope they forward the original arguments and allocation policy. Existing codec free functions remain authoritative, and callers keep `task_enable=false`.
+`DisplayService::EncodeJpeg`、`CameraService::CaptureJpeg` 与 `ImageLibrary::LoadMemoryImage` 在调用 `rodakos_modules/rodakos_jpeg_alloc/idf_component.yml` 锁定的 `espressif/esp_new_jpeg` `0.6.1` 前后均构造 `ScreenJpegAllocationScope`。链接器 `--wrap` 拦截 `jpeg_calloc`、`jpeg_calloc_inner`、`jpeg_calloc_align` 与 `jpeg_calloc_align_inner` 四个分配入口：在作用域内强制要求 `PSRAM/8BIT`，失败时返回空指针，绝不回退至内部 SRAM（编译期与预检均拒绝开启 heap-abort 的配置）；在作用域外原样转发参数与分配策略，释放函数保持上游权威实现且调用方固定 `task_enable=false`。
 
-This boundary covers those four codec entries only. `DisplayService` RGB888 and output scratch allocations, its compact JPEG vector, Camera buffers, decoders, and other tasks keep their existing policies. Each caller constructs the scope before the encoder or decoder owner and ends it after cleanup. Its trivial native TLS flag lives in each task's aligned TLS area. Record the final ELF per-task alignment change when comparing resource measurements.
+该边界仅约束上述四个编解码器入口；`DisplayService` 的 RGB888 与输出暂存区、紧凑 JPEG 向量、Camera 帧缓冲及其他任务保持原有分配策略。每个调用方均在编解码器对象构造前开启作用域并在清理后退出，其轻量原生 TLS 标志位于各任务对齐的 TLS 区。
 
-`cmake/screen_jpeg_allocator.cmake` runs the ABI preflight and mandatory final ELF/map audit (`tools/check_screen_jpeg_allocator.py`). It pins the target, IDF version, archive, headers, component manifest, lock identity, and allocator signatures, and checks retained codec call sites, wrappers, and native TLS. Every production build runs in `scope_context=full` (requiring all three callers). Only the CI display-only RTC link probe (`ci_rtc_display_probe` at `tests/product_compose/fixtures/rtc_display_probe/product.json`, with no `camera` or `apps`) runs in `scope_context=display-encoder` (`DisplayService::EncodeJpeg` alone). The probe does not relax any production `full` audit. The audit does not change the flashable ELF or managed archive. A passing preflight alone does not pass the link gate. Dependency upgrades require a new ABI and call-site review, not just replacement hashes.
+`cmake/screen_jpeg_allocator.cmake` 执行 ABI 预检与强制最终 ELF/map 审计（`tools/check_screen_jpeg_allocator.py`），核对目标芯片、ESP-IDF 版本、静态库、头文件、组件清单、锁身份、分配器签名、保留调用点、`--wrap` 包装器与原生 TLS。所有生产与板卡构建均运行在 `scope_context=full`（要求全部三个调用方同时在场）；仅不含 `camera` 与 `apps` 的 CI 纯显示 RTC 探针（`tests/product_compose/fixtures/rtc_display_probe/product.json` 下的 `ci_rtc_display_probe`）在自身 ELF 上使用 `scope_context=display-encoder`，绝不放宽任何生产构建的 `full` 门禁。主机测试与变异负对照见[屏幕 JPEG 测试](../tests/screen_jpeg_allocator/README.md)，实机编解码与内存恢复证据见[媒体浏览](media-browsing.md)。
 
-Host tests, failure mutations, and audit details live in [screen JPEG tests](../tests/screen_jpeg_allocator/README.md). Real codec output, DMA/PSRAM recovery, TLS concurrency, and task-stack headroom require separately identified hardware evidence in [media browsing](media-browsing.md).
+<a id="cjson-parse-error-overlay"></a>
+## cJSON 解析错误补丁
 
-## cJSON parse-error overlay
+`components/rodakos_cloud/idf_component.yml` 锁定的 `espressif/cjson` `1.7.19~2` 在每次 `cJSON_Parse*` 调用时都会写文件级静态全局变量 `global_error`，导致不同任务或核心即使解析互不相关的输入也会触发数据竞争。`cmake/cjson_patch.cmake` 与 `tools/prepare_cjson_patch.py` 生成 `<build>/rodak_patches/cjson/cJSON.c` 并在组件目标上替换原文件，绝不修改 `managed_components/`。调用方改经 `return_parse_end` 获取错误位置，`cJSON_GetErrorPtr()` 保留原有 ABI 并固定返回 `NULL`，解析语法、BOM、`require_null_terminated` 与 AST 输出保持不变。
 
-`espressif/cjson` 1.7.19~2 (pinned in `components/rodakos_cloud/idf_component.yml`) wrote a file-static `global_error` on every `cJSON_Parse*` call, so parses on different tasks or cores raced even on unrelated input. `cmake/cjson_patch.cmake` and `tools/prepare_cjson_patch.py` generate `<build>/rodak_patches/cjson/cJSON.c` and swap it in for the component source. The build never edits `managed_components/`. Callers get the error position through `return_parse_end`. `cJSON_GetErrorPtr()` keeps its ABI and returns `NULL`. Parse syntax, BOM, `require_null_terminated`, and AST results stay unchanged.
-
-The generator checks `patches/cjson/1.7.19~2/provenance.json` against `dependencies.lock` (or `RODAKOS_DEPENDENCIES_LOCK` via `LOCK_FILE` on isolated builds), `components/rodakos_cloud/idf_component.yml`, the component `.component_hash`, and the LF-normalized SHA-256 of each upstream source. It also compares the tracked copy at `third_party/cjson/cJSON.c`. Any version or digest drift fails at configure time. `tests/cjson_patch` covers the generator, a concurrent success/failure parse stress test, and a negative control on the unpatched source. `tools/run_release_host_checks.sh` (scope `cjson-tsan`) requires both named TSan tests to register and pass under `setarch -R`. Update or remove it as described in [Updating or removing the overlay](#updating-or-removing-the-overlay).
+生成器对照 `patches/cjson/1.7.19~2/provenance.json` 核验 `dependencies.lock`（隔离构建经 `LOCK_FILE` 核验 `RODAKOS_DEPENDENCIES_LOCK`）、`components/rodakos_cloud/idf_component.yml`、`.component_hash`、上游源码 LF 归一化 SHA-256 以及受跟踪副本 `third_party/cjson/cJSON.c`，任何漂移在配置期直接报错。`tests/cjson_patch` 覆盖生成器测试、并发成功/失败解析压测与未打补丁竞态负对照；`tools/run_release_host_checks.sh` 的 `cjson-tsan` 阶段要求两项具名 TSan 测试在 `setarch -R` 下同时注册并通过。升级或移除流程见[更新或移除补丁](#updating-or-removing-the-overlay)。
 
 ## AES DMA 分配失败清理补丁
 
-ESP-IDF 6.0.2 的 AES DMA 路径在输入需要搬入 DMA 缓冲区、输出需要对齐缓冲区时，
-先申请 input bounce buffer，再申请 output bounce buffer。第二次申请失败后，原代码
-清零输出并直接返回 `-1`，遗漏已经申请的 input buffer。项目补丁将该分支改为返回
-相同错误并进入现有 cleanup，释放已申请的缓冲区。输出清零、外层硬件锁与时钟释放、
-正常分块处理和分配能力保持原有行为；没有扩大 DMA 配额或修改 1600 字节分块上限。
+ESP-IDF 6.0.2 的 AES DMA 路径在输入需拷入 DMA 弹跳缓冲区且输出需对齐缓冲区时，先申请输入缓冲区，再申请输出缓冲区；若第二次申请失败，上游代码清零输出后直接返回 `-1`，泄漏已申请的输入缓冲区。项目补丁将该失败分支导向既有 `cleanup` 标签以释放输入缓冲区并返回相同错误码，输出清零、外层硬件锁与时钟释放、正常分块处理与 1,600 字节分块上限均保持不变。
 
-来源及生成合同记录于
-[`patches/aes_dma_cleanup/6.0.2/provenance.json`](../patches/aes_dma_cleanup/6.0.2/provenance.json)。
-[`tools/prepare_aes_dma_cleanup_patch.py`](../tools/prepare_aes_dma_cleanup_patch.py)
-先核对九个 ESP-IDF 文件的 LF 归一化 SHA-256，包括完整 AES 源文件、相关接口头、
-版本头、ESP32-S3 能力头和 mbedTLS CMake 配置，再核对唯一变换位置及生成结果摘要。
-生成文件位于 `<build>/rodak_patches/aes_dma_cleanup/esp_aes_dma_core.c`；生成器拒绝
-写入 ESP-IDF 安装目录或 `managed_components/`。
+溯源清单记录于 [`patches/aes_dma_cleanup/6.0.2/provenance.json`](../patches/aes_dma_cleanup/6.0.2/provenance.json)。[`tools/prepare_aes_dma_cleanup_patch.py`](../tools/prepare_aes_dma_cleanup_patch.py) 先核对 9 份 ESP-IDF 文件（完整 AES 源文件、接口头、版本头、ESP32-S3 能力头与 mbedTLS CMake 脚本）的 LF 归一化 SHA-256，再校验唯一变换锚点与输出摘要，写出 `<build>/rodak_patches/aes_dma_cleanup/esp_aes_dma_core.c`，并拒绝写入 ESP-IDF 安装目录或 `managed_components/`。[`cmake/aes_dma_cleanup_patch.cmake`](../cmake/aes_dma_cleanup_patch.cmake) 在依赖解析后仅替换 ESP32-S3 `tfpsacrypto` 静态库中的这一份源文件。
 
-[`cmake/aes_dma_cleanup_patch.cmake`](../cmake/aes_dma_cleanup_patch.cmake)
-在依赖解析后，仅替换 `tfpsacrypto` 静态库内的一份原始 AES DMA 源文件。配置必须为
-ESP32-S3，目标名称、输出名称、非导入静态库属性及唯一源文件匹配均需通过检查。
-源或来源记录变化触发重新配置，缺失的生成文件由构建规则恢复；未审核的来源或目标
-结构使配置失败。其余 AES 源文件、头文件和编译设置继续由原目标提供。
+[`tests/aes_dma_cleanup`](../tests/aes_dma_cleanup/README.md) 编译 `esp_aes_dma_core.c`、`esp_aes.c` 与 `esp_aes_common.c` 三个完整生产翻译单元，在 Debug、Release 与 ASan/UBSan 下各通过 6 项 CTest（含上游泄漏负对照、正常路径差分、分配失败清理与生成器漂移校验），并已纳入 `tools/run_release_host_checks.sh`。升级 ESP-IDF 时必须重新审查分配失败清理语义与目标归属；仅当上游版本保留同等清理行为时方可移除补丁并保留回归用例。
 
-[`tests/aes_dma_cleanup`](../tests/aes_dma_cleanup/README.md) 编译三个完整生产翻译单元：
-`esp_aes_dma_core.c`、`esp_aes.c` 和 `esp_aes_common.c`，使用真实公共 AES context/API 头。
-Debug、Release 和 ASan/UBSan 各通过六项 CTest，包括原源泄漏负控、正常路径差分、
-分配失败清理和生成器校验；统一 host 入口已登记该目标。原源负控必须以明确的未释放
-分配断言失败，只有这个故意泄漏的子进程关闭 leak detection；修复正例和正常路径
-保留 leak 检查。SDK 分配器、地址分类、缓存、RTOS 和 HAL 由 host fake 提供，
-HAL 字节变换只核对数据流和边界，不属于真实 AES 算法或硬件 DMA 验证。
+## 相机卸载诊断与 DVP 补丁
 
-这项修复尚不证明固件已部署，也不解释历史实机故障的具体分支或锁 owner。目标固件
-编译与链接、真实低内存恢复、DMA 峰值、并发和持续运行仍需独立证据；host 分配账本
-不能换算成设备资源预算。升级 ESP-IDF 时应重新审核分配失败与调用方清理语义、来源
-文件及目标归属，再更新摘要并重跑测试与固件构建。只有审核过的上游版本保留同等
-清理语义后才能移除补丁，并应保留回归测试。
+`rodakos_modules/rodakos_camera/idf_component.yml` 锁定的 `espressif/esp_video` 与 `espressif/esp_cam_sensor` `2.3.0` 受检补丁将停流与扩展 DVP 卸载边界写入单次启动期内部 DRAM 表，同时加固 DVP 传感器先于控制器的启动顺序、VSYNC 中断使能竞态、自旋锁保护的 `stream_generation` 与 IRAM 队列投递。两份生成翻译单元均要求通过上游源码、元数据、ESP-IDF 版本与完整锁定依赖图核验（仅豁免顶层 `manifest_hash`），不改动 `managed_components/`。
 
-## Camera teardown diagnostics and DVP overlays
+仅诊断记录器自身为固定内部 DRAM 对象开启原生原子指令，全局 ESP-IDF SPIRAM 原子指令绕过保持开启，并由强制最终 ELF 审计核对存储区间、机器码与单条有界原生 CAS 指令，详见[相机卸载诊断](camera-teardown-diagnostics.md)与[补丁契约](../patches/camera_teardown/2.3.0/README.md)。
 
-The checked `espressif/esp_video` / `espressif/esp_cam_sensor` 2.3.0 overlay (pinned in `rodakos_modules/rodakos_camera/idf_component.yml`) records stop and extended-DVP removal boundaries into a boot-local DRAM table. It preserves upstream lifecycle, return/error handling, and cleanup order. Both generated translation units require reviewed source, metadata, and IDF identities plus the full locked graph, excluding only the platform-generated top-level `manifest_hash`. Managed sources stay unchanged.
+当 Stage A 启用 `camera` 时，根 `CMakeLists.txt` 还会应用两项 DVP 构建期补丁（同样不改动 `managed_components/` 或 ESP-IDF）：
 
-The recorder alone opts into native atomics for its constant internal-DRAM object. The global ESP-IDF SPIRAM atomic workaround remains enabled. A mandatory final-ELF audit checks the storage, instruction bytes, and bounded native CAS implementation. See [Camera diagnostics](camera-teardown-diagnostics.md) and the [overlay contract](../patches/camera_teardown/2.3.0/README.md). These diagnostics do not establish a teardown fix or replace hardware resource acceptance.
+- [DVP 分阶段反初始化](../patches/dvp_deinit/2.3.0/README.md)（`cmake/dvp_deinit_patch.cmake`）：在 `esp_video_init.c` 中先注销 video/VFS 节点，再依次释放 SCCB、传感器与 DVP 端口。
+- [DVP RCC 引用计数](../patches/dvp_rcc/2.3.0/README.md)（`cmake/dvp_rcc_patch.cmake`）：将 `esp_cam_ctlr_dvp_deinit()` 中失配的 `PERIPH_RCC_ACQUIRE_ATOMIC` 修正为 `PERIPH_RCC_RELEASE_ATOMIC`。
 
-When Stage A includes `camera`, root `CMakeLists.txt` also applies two DVP overlays without editing `managed_components/` or ESP-IDF:
-- [DVP staged deinit](../patches/dvp_deinit/2.3.0/README.md) (`cmake/dvp_deinit_patch.cmake`): unregisters video/VFS before releasing SCCB, sensor, and DVP port in `esp_video_init.c`.
-- [DVP RCC refcount](../patches/dvp_rcc/2.3.0/README.md) (`cmake/dvp_rcc_patch.cmake`): replaces the unmatched `PERIPH_RCC_ACQUIRE_ATOMIC` in `esp_cam_ctlr_dvp_deinit()` with `PERIPH_RCC_RELEASE_ATOMIC`.
+## 编解码器主机验证
 
-## Codec checks
+先按常规[固件构建](firmware-download.md)解析锁定依赖。专用主机目标 `tests/codec_volume` 编译生成的完整 `esp_codec_dev.c` 与 `platform/audio_codec_data_i2s.c`，以及真实 `audio_codec_sw_vol.c` 与 `esp_codec_dev_if.c`，由主机替身提供 I2S/RTOS 与硬件回调。无硬件编解码器用例走真实软件 PCM 增益；I2S 夹具复现 DMA 耗尽与同格式重试假成功，核验双工首错保留、重使能拦截、读写拒绝及接口重建后锁存不丢失；另一用例验证 `AudioCodecOutput` 采集形态播放帧在采集与放音切换间保持共享 TX 环形缓冲尺寸。
 
-Resolve the pinned dependencies through the normal [firmware build](firmware-download.md) first. The dedicated host target compiles the generated full `esp_codec_dev.c` and `platform/audio_codec_data_i2s.c`, plus real `audio_codec_sw_vol.c` and `esp_codec_dev_if.c`, using upstream codec headers. Host fakes provide I2S/RTOS facilities and hardware callbacks. The no-codec case exercises real software PCM gain. The I2S fixture models DMA loss and a misleadingly successful same-format retry. It checks paired/duplex failure propagation, blocked re-enable, read/write rejection, and the latch surviving interface recreation. A separate case models IDF TX DMA buffer sizing. It checks that `AudioCodecOutput` capture-shaped playback frames keep the shared TX ring size across capture and playback opens. That fix lives in RodakOS rather than the overlay, so this case also passes against upstream.
-
-The current 20 cases pass in Debug and ASan/UBSan with leak detection. Fifteen Python checks test source drift rejection and generation. Running the same cases on the untouched upstream source produces 11 expected failures, including both I2S failure cases. Host allocation injection does not prove real DMA recovery or acoustic behavior. Firmware build, identified-device startup, Wake/MQTT coexistence, and hardware fault acceptance remain separate evidence.
+当前 20 项 C/C++ 用例在 Debug 与 ASan/UBSan（含泄漏检查）下全部通过，另有 15 项 Python 测试核验源码漂移拒绝与生成幂等；在未打补丁的上游原文件上运行同一组用例会触发 11 项预期失败（含两项 I2S 故障用例）：
 
 ```powershell
 wsl -d Debian -- bash -lc '
@@ -198,12 +159,11 @@ wsl -d Debian -- bash -lc '
 python -m unittest discover -s tests/codec_volume -p 'test_*.py'
 ```
 
-`tools/run_release_host_checks.sh` includes this target with ASan/UBSan and leak detection plus the generator rejection and idempotence tests. For diagnosis, a separate host build with `-DRODAKOS_CODEC_VOLUME_USE_UPSTREAM=ON` deliberately uses the original source and reproduces the regression. This option exists only in the host test project, not the firmware build. The application service/adapter fixture remains in `tests/app_model/`.
+`tools/run_release_host_checks.sh` 默认包含该目标的 sanitizer 测试与生成器测试；诊断时可在主机测试工程中单独传入 `-DRODAKOS_CODEC_VOLUME_USE_UPSTREAM=ON` 复现上游回归（固件工程不提供该开关）。应用层服务与适配器夹具保留在 `tests/app_model/` 中。
 
-## Updating or removing the overlay
+<a id="updating-or-removing-the-overlay"></a>
+## 更新或移除补丁
 
-When a generator refuses a build, inspect its diagnostic and compare the owning component manifest, lock, resolved component metadata, and source with the reviewed provenance. Restore the pinned dependency through the component manager if the change was accidental. Do not disable the hook, edit checksum files, or copy an old generated output to bypass the failure.
+当任一补丁生成器拒绝配置构建时，请阅读其报错诊断，逐项核对归属组件清单、`dependencies.lock`、解析组件元数据、上游源文件与 `provenance.json`。若属误改依赖，请用组件管理器恢复锁定版本；严禁禁用 CMake 钩子、篡改校验和文件或拷贝旧生成文件绕过门禁。
 
-For an intentional update, review the upstream code and callers, then update the owning manifest, lock, and patch provenance together. Next run both host suites, sanitizers, and a firmware build. Check that the component compile command still uses the generated source. Remove an overlay only when an upstream release demonstrably preserves the tested semantics. Keep the runtime regressions while switching their default source to that reviewed release.
-
-Driver success remains software evidence. It does not establish I2C register state, speaker output, or a correlated MQTT effect receipt. Hardware failure/retry and acoustic checks remain open in the [roadmap](roadmap.md).
+如需主动升级依赖版本，请先审查新版上游源码及全部调用点，同步更新归属组件清单、`dependencies.lock` 与对应 `provenance.json`，随后运行专项主机套件、全量 sanitizer 检查与 ESP-IDF 6.0.2 固件构建，并确认 `compile_commands.json` 仍实际编译生成的补丁源文件。仅当经评审的上游版本确证原生保留全部受测语义时，方可移除补丁并保留运行时回归测试。软件驱动返回成功不等同于实机 I2C 寄存器状态、扬声器放音或关联 MQTT 效果回执，硬件故障重试与声学验收仍见[路线图](roadmap.md)。

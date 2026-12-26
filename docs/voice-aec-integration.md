@@ -1,191 +1,121 @@
-# Voice AEC and barge-in integration
+# 语音 AEC 与打断集成
 
-RodakOS keeps the microphone path active while assistant TTS is playing. The
-BigSmart audio path uses the ES7210/ES8311 loopback reference, ESP-SR AFE, and
-WebRTC VAD to decide whether a speaking-time interruption is real. The wire
-messages and stale-result rules are defined in the
-[realtime voice v1 contract](rodak-realtime-voice-contract-v1.md).
+> 语言：**简体中文** | [English](en/voice-aec-integration.md)
 
-## Device path
+RodakOS 在语音助手播放 TTS 回复期间保持麦克风采集链路常开。BigSmart 音频通路结合 ES7210/ES8311 硬件回采参考、ESP-SR AFE 与 WebRTC VAD 判定播报期人声打断是否真实发生。线级消息格式与过期事件丢弃规则定义在 [Rodak 实时语音协议 v1](rodak-realtime-voice-contract-v1.md)。
 
-The BigSmart ES7210 exposes four 16 kHz TDM slots. The board wiring maps the
-physical microphones as follows:
+## 设备端音频链路
 
-- physical `MIC1` is `ADC_MIC2P/N`.
-- physical `MIC2` is `ADC_MIC1P/N`.
-- `MIC3` is the ES8311 speaker loopback and is the AEC reference.
+BigSmart 板载 ES7210 输出四路 16 kHz TDM 时隙，板级走线与实体麦克风对应关系如下：
 
-The conversation frontend (`rodakos_modules/rodakos_voice/phone_os/voice_audio_frontend.cc`) reads
-the four-channel stream from `AudioCodecInput`
-(`rodakos_modules/rodakos_audio/rodakos_adapters/audio_codec_input.cc`), selects the active
-microphone and retains the loopback reference as `M/R`, then passes it to ESP-SR AFE with
-`AEC_MODE_VOIP_HIGH_PERF` and WebRTC VAD (`VAD_MODE_0`). Recorder uses its own input ownership and the default uniform
-gain profile. Conversation and wake capture step `MIC3` reference gain by system
-output volume (`0–68`: 9 dB / `±24,576` trip; `69–81`: 6 dB / `±17,398`;
-`82–93`: 3 dB / `±12,317`; `94–100`: 0 dB / `±8,720`, applied only when
-`AudioCodecInput::is_tdm_4slot_ == true` so ESP32-P4 2-slot ES8311 capture is
-untouched). Either four `MIC3` samples beyond the active volume-band threshold OR two
-main-microphone peaks at/beyond `±30,000` with sustained reference energy (`≥ 1024²`)
-enter first-stage `24 dB` microphone headroom (`0 dB` reference) for conversation;
-conversation playback keeps `24 dB` latched across 1–2 s inter-clause TTS pauses so
-the linear AEC echo path does not toggle `24 -> 30 -> 24 dB` mid-reply, while
-wake monitoring adds a second `18 dB` stage under persistent main-mic overload.
-`VoiceInputPowerHistory` normalizes settled 24 dB reads to the 30 dB power scale on
-ingest and scales once to the target frame's gain, while `VoicePcmAssembler` marks
-`gain_transition` across the 64 ms RX DMA settling window plus 200 ms AFE delay (or
-mixed-gain sub-chunks) so transitional frames continue normal Opus/VAD uplink without
-confirming local barge-in. Wake monitoring runs its synchronous canceller in front of
-MultiNet, described in [wake word evaluation](voice-wake-evaluation.md#wake-frontend-aec-and-agc).
+- 实体 `MIC1` 接 `ADC_MIC2P/N`。
+- 实体 `MIC2` 接 `ADC_MIC1P/N`。
+- `MIC3` 接 ES8311 扬声器回采信号，充当 AEC 参考通道。
 
-Fetched PCM, including silence, is the continuous Opus uplink source. Frames
-carry sample-weighted VAD metadata and a sample-clock timestamp. The service
-does not append AFE `vad_cache` samples because those onset samples already
-exist in the continuous stream.
+对话前端（`rodakos_modules/rodakos_voice/phone_os/voice_audio_frontend.cc`）从 `AudioCodecInput`（`rodakos_modules/rodakos_audio/rodakos_adapters/audio_codec_input.cc`）读取四通道音频流，选出当前主麦克风并将回采参考排成 `M/R` 双通道送入 ESP-SR AFE（配置 `AEC_MODE_VOIP_HIGH_PERF` 与 WebRTC VAD `VAD_MODE_0`）。录音机应用使用独立的输入所有权与默认统一增益。对话与唤醒采集则按系统输出音量分档步进 `MIC3` 参考增益（音量 `0–68` 为 9 dB / 触发门限 `±24,576`；`69–81` 为 6 dB / `±17,398`；`82–93` 为 3 dB / `±12,317`；`94–100` 为 0 dB / `±8,720`，仅在 `AudioCodecInput::is_tdm_4slot_ == true` 的四时隙板卡上启用，不影响 ESP32-P4 双时隙 ES8311 采集）。当出现 4 个超出当前音量档位门限的 `MIC3` 采样点，或在参考能量持续活跃（`≥ 1024²`）时出现 2 个达到 `±30,000` 的主麦克风峰值，对话链路即切入第一级 `24 dB` 麦克风余量档（参考增益 `0 dB`）。对话播放期间在 1–2 秒的分句停顿内保持 `24 dB` 增益锁存，避免线性 AEC 回声路径在单条回复中途反复发生 `24 -> 30 -> 24 dB` 跳变；空闲唤醒监听则在主麦持续过载时进一步提供第二级 `18 dB` 保护档。
 
-The sample clock is anchored at the first fetch. When a later fetch shows that a
-timestamp would be later than the fetch time, the anchor moves back. Before this
-correction, a late first fetch put most frames 30–85 ms in the future for the
-whole session. Barge-in rejects frames more than 30 ms ahead of the device
-clock, so in most sessions no frame could reach it.
+`VoiceInputPowerHistory` 在摄入已稳定的 `24 dB` 采样时将其统一折算回 `30 dB` 功率标尺，并在比对时按目标帧增益单次缩放；`VoicePcmAssembler` 在 64 ms RX DMA 稳定窗口加 200 ms AFE 群延迟期间（或跨增益混合子块上）标记 `gain_transition`，使增益切换过渡帧正常维持 Opus 与 VAD 上行，但豁免触发设备本地打断确认。空闲唤醒监听在 MultiNet 前端运行同步回声消除器，详见[唤醒词评测](voice-wake-evaluation.md#唤醒前端aec-与-agc)。
 
-## Interruption policy
+包含静音帧在内的连续 AFE 输出 PCM 直接作为 Opus 持续上行源，每帧携带按样本加权的 VAD 元数据与样本时钟时间戳。由于起音样本本就存在于连续流中，服务不再重复拼接 AFE `vad_cache` 样本。
 
-After actual playback starts, `VoiceBargeInPolicy`
-(`rodakos_modules/rodakos_voice/phone_os/voice_barge_in_policy.h`) ignores the first 400 ms,
-while AEC is still adapting to the new reply. It then requires at least 180 ms
-of fresh VAD silence to arm. The normal confirmation run lasts at least
-360 ms, with a 240 ms fast path for measured clear speech at 24 dB. Within
-the most recent 360 ms, at least 180 ms must pass both energy gates:
+样本时钟锚定在首次 fetch 时刻；若后续某次 fetch 推算出的时间戳超前于当前系统时间，锚点自动回移校正。加入该校正前，首次 fetch 偏晚会导致整场会话大多数帧时间戳超前系统时钟 30–85 ms，而打断策略会拒绝超前超过 30 ms 的帧，曾导致大部分会话无法进入本地打断判定。
 
-- DC-removed AFE output RMS of at least 256 at 30 dB or 128 at 24 dB.
-- A microphone-to-AFE power ratio of at most 32× for weak output. Strong output
-  uses the limits below. The input is the loudest gain-consistent microphone
-  power over the last 200 ms, with a −3 dB / −6 dB decay tail across 200–320 ms.
-  Unknown input power skips the ratio check.
+## 打断策略
 
-| Microphone gain | Strong RMS | Strong ratio limit | Loud residual (both conditions) | Deep residual |
-| --- | ---: | ---: | --- | --- |
-| 30 dB | ≥512 | 96× | input ≥16,777,216 and ratio ≥8× | ratio ≥48× and PCM power <1,048,576 |
-| 24 dB | ≥256 | 64× | input ≥3,000,000 and ratio ≥5× | ratio ≥48× at any PCM power |
+扬声器开始播放后，`VoiceBargeInPolicy` 先留出 400 ms 让 AEC 适应新回复。
+此后，VAD 必须先连续报告 180 ms 有效静音，设备才允许打断。
+固件在最近 360 ms 内检查每帧的能量和回声。
+策略接口见 `rodakos_modules/rodakos_voice/phone_os/voice_barge_in_policy.h`。
 
-Weak output at ≥16× is also residual. At 24 dB, deep frames only count
-toward a full 360 ms of passing evidence. Non-deep residual frames require
-300 ms independently (5 of 6 frames) to block four-frame Vol 100 nonlinear
-harmonic bursts, while a window containing clear speech requires 180 ms.
-At 24 dB a run can confirm at 240 ms with 180 ms of measured clear
-evidence (passes both gates, known input power, no residual classification).
-Only frames **after** initial arming can enter the pre-onset buffer.
-It retains the latest contiguous suffix of measured clear, VAD-negative
-frames at settled 24 dB, limited to two whole frames and 120 ms total.
-The prefix contributes neither duration nor energy until a VAD-positive
-frame in the same run independently passes as measured clear. A quiet
-first speech frame can therefore wait for a later clear frame. A new
-silence dip, invalid VAD, capture gap or gain transition drops a pending
-prefix. Only frames still in the 360 ms window count.
+下表的功率比为麦克风输入功率除以 AFE 输出功率。
+固件取最近 200 ms 内同一增益下的最大输入功率。
+对 200–320 ms 内的混响尾音，固件分段衰减 3 dB 和 6 dB。
+AFE 输出先去除直流分量，再计算 RMS。
 
-Once the initial post-grace silence has armed the policy, a brief `<180 ms`
-VAD silence dip clears the current speech run and evidence without disarming
-the policy for an immediately following 24 dB utterance. A short confirmation skips
-any deep prefix when choosing the onset. At 30 dB, all passing frames count
-toward 180 ms with a clear frame, 240 ms with only residual frames, or 360 ms
-if all are deep, and `<180 ms` silence dips still require 180 ms silence
-rearm. Gain transitions contribute no evidence and cannot confirm a local
-interruption. PCM uplink continues.
+| 麦克风增益 | 最低 RMS | 强信号 RMS | 强信号功率比上限 | 大音量残余回声（两项需同时满足） | 深度衰减的残余回声 |
+| --- | ---: | ---: | ---: | --- | --- |
+| 30 dB | 256 | ≥512 | 96 倍 | 输入 ≥16,777,216 且功率比 ≥8 倍 | 功率比 ≥48 倍且 PCM 功率 <1,048,576 |
+| 24 dB | 128 | ≥256 | 64 倍 | 输入 ≥3,000,000 且功率比 ≥5 倍 | 功率比 ≥48 倍，与 PCM 功率无关 |
 
-Short noise, invalid VAD, missing frames, and stale queued PCM do not trigger an
-interruption. A VAD silence frame ends the run and clears the energy evidence.
-A speech frame that fails a gate does not end the run, because speech energy
-dips between syllables.
+弱信号的功率比上限为 32 倍，达到 16 倍就按残余回声处理。
+输入功率未知时跳过比值检查，此帧不能作为实测清晰人声。
+增益切换帧不计入有效时长，也不能触发打断。PCM 继续上行。
 
-Each `output.stop` logs
-`Barge-in gate stats: vad_speech_ms=… quiet_rejected_ms=… echo_rejected_ms=…`,
-and `AFE VAD confirmed:` adds `input_power` and the same counters.
+普通判定要求语音段至少持续 360 ms。
+下表列出各增益下，最近 360 ms 内达到两项能量要求的最短累计时长。
 
-### Hardware calibration (BigSmart, 2026-11-24)
+| 增益 | 含清晰帧 | 仅有残余回声 | 全为深度衰减帧 |
+| --- | --- | --- | --- |
+| 30 dB | 180 ms | 240 ms | 360 ms |
+| 24 dB | 180 ms，排除深度衰减帧 | 300 ms，排除深度衰减帧 | 360 ms |
 
-These values come from serial tests on one BigSmart at volume 40, with the
-device speaker playing real TTS from a local Rodak. The tests used
-`tools/run_serial_voice_test.py`. Injected speech came from `--barge-in`.
-Echo-only sessions came from `--live-mic-playback` with a quiet room. No human
-spoke during the tests.
+24 dB 下，深度衰减帧仅可计入完整的 360 ms。
+较短的判定也会跳过开头的深度衰减帧。
+若语音段已满 240 ms，且实测清晰人声累计满 180 ms，固件可提前打断。
+清晰人声帧必须通过两项检查、输入功率已知且未归为残余回声。
 
-| Signal after AEC+NS | Measured |
-| ------------------- | -------- |
-| Injected speech, input/output ratio of loud speech frames | 4–29 dB, median 12 dB |
-| Injected speech, frames passing both gates in a VAD run | 3–4 of 6 frames per 360 ms |
-| Echo only, longest VAD speech run | 480 ms |
-| Echo only, frames passing both gates at −15 dB | at most 1 per run |
+初次静音结束后，24 dB 增益稳定时才开始缓存。
+固件最多保留紧邻起音的两帧实测清晰信号，合计不超过 120 ms。
+此时 VAD 仍判为静音。初次静音的末帧不能重复计时。
+同一语音段内须另有一帧实测清晰人声，且 VAD 判为语音。
+这时固件才计入仍在窗口内的前置帧，修正起点和有效时长。
+若首帧过弱，固件可等待后续清晰帧。
+再次静音、VAD 无效、采集丢帧或增益切换都会清除待确认的前置帧。
 
-| Rule on hardware | Injected interruptions detected | Echo-only false interruptions |
-| ---------------- | -------------------------------- | ----------------------------- |
-| Every frame passes, −9 dB (first #57 version) | 0 of 5 | 0 of 7 |
-| 180 ms in window, −12 dB | 6 of 9 | not run |
-| 180 ms in window, −15 dB (current) | 9 of 10 | 0 of 6 |
+一帧静音即可结束当前语音段并清空累计时长。
+短于 180 ms 的静音后，24 dB 仍允许打断，30 dB 须重新等满 180 ms。
+音节间的低能量语音帧不会结束语音段。
+短促噪声、无效 VAD、丢帧和积压过期的 PCM 均不能触发打断。
 
-In the one missed run, the VAD labelled no frame as speech during the replay, so
-no energy gate was reached. In the echo-only runs at −15 dB, the VAD labelled
-1.3–2.0 s of each reply as speech. The quiet gate rejected 87–100 % of that time
-and the echo gate rejected the rest.
+每次 `output.stop` 都记录 `Barge-in gate stats: vad_speech_ms=… quiet_rejected_ms=… echo_rejected_ms=…`。
+`AFE VAD confirmed:` 还会输出 `input_power` 和相同的计数。
 
-The calibration does not cover a human talker, other volumes, or other rooms.
+### 硬件标定（BigSmart，2026-11-24）
 
-While the ES8311 loopback carries playback (mean square above 1024, about
-−60 dBFS) and for 1 s after it, `VoiceMicSelector` does not switch between MIC1
-and MIC2. A switch would change the echo path under a converged AEC.
+以下数据采自音量 40 下的一台 BigSmart，扬声器外放本地服务端合成的真实 TTS，通过 `tools/run_serial_voice_test.py` 驱动：`--barge-in` 注入打断人声，`--live-mic-playback` 在安静房间内采集纯回声对照，测试全程无真人发声。
 
-When the policy detects speech, the service:
+| AEC+NS 后的信号指标 | 实测值 |
+| --- | --- |
+| 注入人声：响亮语音帧的输入/输出功率比 | 4–29 dB，中位数 12 dB |
+| 注入人声：单个 360 ms VAD 窗口内双门限通过帧数 | 每 6 帧通过 3–4 帧 |
+| 纯扬声器回声：最长连续 VAD 语音判定时长 | 480 ms |
+| 纯扬声器回声：-15 dB 门限下每次连续段通过帧数 | 最多 1 帧 |
 
-1. sends `vad` with `state: "start"`, source `esp-sr`, a positive sequence, and
-   the current playback epoch when the negotiated strategy permits device VAD.
-2. sends `playback.abort` with `reason: "vad_detected"` on the same session and
-   epoch.
-3. closes the local decoder and DAC output, while retaining the WebSocket,
-   recorder, AFE, and Opus uplink.
-4. rejects late TTS frames until the next `output.start`.
-5. sends one matching `vad` `state: "end"` after 600 ms of fresh silence, so a
-   pause between words does not end the utterance.
+| 真机判定规则版本 | 注入打断检出次数 | 纯回声误打断次数 |
+| --- | --- | --- |
+| 要求窗口内每帧均通过、-9 dB（早期 #57 首版） | 0 / 5 | 0 / 7 |
+| 窗口内累计 180 ms 通过、-12 dB | 6 / 9 | 未跑 |
+| 窗口内累计 180 ms 通过、-15 dB（现行基线） | 9 / 10 | 0 / 6 |
 
-The tagged interruption does not call the local wake service and does not open a
-second session or send a new `input.start`. Manual wake interruption uses
-`reason: "wake-word"` and follows the normal same-session input restart. A
-pending VAD end owns its original sequence and epoch until cleanup, so a later
-local event cannot overwrite it.
+唯一漏检的那一轮中，重放期间 VAD 未将任何帧标为语音，因而未走到能量门限。在 -15 dB 纯回声对照中，每轮回复有 1.3–2.0 秒被 VAD 标为语音，其中 87%–100% 被静音底噪门限拦截，其余全部被回声功率比门限拦截。该轮标定未覆盖真人双讲、更高音量档位或其他房间声学环境。
 
-`features.device_vad_epoch: 1` in `session.open` advertises that the device can
-correlate VAD and playback epochs. If the server selects
-`server-authoritative`, the device continues uploading audio but suppresses
-device VAD control events. `hybrid-fallback` permits device boundaries when
-server-side boundaries do not arrive.
+当 ES8311 回采通道存在播放能量（均方值高于 1024，约 -60 dBFS）及其后 1 秒拖尾期内，`VoiceMicSelector` 锁定当前麦克风，禁止在 `MIC1` 与 `MIC2` 之间切换，以免突变回声路径破坏已收敛的 AEC 滤波器。
 
-Status (2026-10-24, COM3): the uplink no longer falls behind during playback. Two causes were
-fixed. Reply playback moved to its own task, and the capture loop no longer sleeps one tick after
-each full read. Before the second fix, the I2S RX ring overflowed and the uplink frame age reached
-about 4.7 s after 70 s of playback. The frame age now stays at 0 ms. Server-side barge-in works.
-On that October build, device-side barge-in rarely met the energy gate after AEC/NS.
-The November calibration above records the later windowed policy and device results.
+打断策略确认人声后，服务按序执行：
 
-## Audio ownership and memory
+1. 若协商的 VAD 策略允许设备上报边界，发送 `state: "start"`、`source: "esp-sr"`、正递增序号且绑定当前播报代次的 `vad` 事件。
+2. 在当前会话与播报代次上发送 `reason: "vad_detected"` 的 `playback.abort`。
+3. 关闭本地 Opus 解码器与 DAC 输出，同时保留 WebSocket、录音缓冲、AFE 与 Opus 上行流。
+4. 丢弃迟到的下行 TTS 音频帧，直至下一个 `output.start` 到达。
+5. 在观察到连续 600 ms 新鲜静音后发送配对的 `vad`（`state: "end"`），避免词语间短暂停顿提前截断整句语音。
 
-The assistant owns the ADC with priority 30 through
-`voice-conversation-frontend`. Wake monitoring uses priority 10 and Recorder
-uses priority 20. `StopRecorderForPlayback()` is intentionally a no-op: keeping
-capture alive is required for AEC/VAD barge-in and preserves pre-roll while a
-reply is playing.
+带播报代次的打断不会调用本地唤醒服务，也不会新建第二条会话或补发 `input.start`。手动唤醒打断则携带 `reason: "wake-word"` 并走常规同会话输入重启。待发送的 `vad:end` 独占其原始序号与播报代次直至清理完成，后续本地事件不得将其覆盖。
 
-AFE capture/fetch work and the cleanup path use PSRAM where the ESP-SR and
-WebSocket components permit it. Provisioning and wake notification keep their
-internal stacks because they access NVS. The MQTT worker reserves a separate
-8 KiB internal stack. Its resource notes are in
-[MQTT worker resources](mqtt-ota-sd-recovery.md#mqtt-worker-resources).
+`session.open` 中的 `features.device_vad_epoch: 1` 用于声明设备具备关联 VAD 与播报代次的能力。服务端选定 `server-authoritative` 时设备仅上传音频而不发设备端 VAD 事件；选定 `hybrid-fallback` 时在服务端边界缺席时由设备端补发边界。
 
-The wake-to-cloud recorder retains the newest 80 frames, about 4.8 seconds at
-60 ms per frame. If DNS/TLS/WebSocket setup exceeds that window, the recorder
-discards the oldest frames.
+早期上行延迟修复记录（2026-10-24，COM3）：通过将回复播放拆入独立线程，并取消采集循环每次满读后的 1 tick 休眠，彻底消除了播放期 I2S RX 环形缓冲溢出（修复前播放 70 秒后上行帧龄滞后达 4.7 秒，修复后稳定保持 0 ms）。
 
-## USB diagnostics
+## 音频所有权与内存布局
 
-The local `RODAK_VOICE_TEST_V1` fixture exercises the AFE/Opus/WebSocket/TTS
-lifecycle without changing settings:
+语音助手对话期间通过 `voice-conversation-frontend` 以优先级 30 独占 ADC（空闲唤醒监听优先级为 10，录音机应用优先级为 20）。`StopRecorderForPlayback()` 保持为空操作：播报期间维持采集常开既是 AEC/VAD 打断的前提，也能保留打断起音预卷帧。
+
+在 ESP-SR 与 WebSocket 组件允许的范围内，AFE 采集/拉取与清理路径优先使用 PSRAM；配网与唤醒通知任务因需访问 NVS 仍保留内部 SRAM 栈；MQTT 工作线程独立保留 8 KiB 内部栈，资源说明见 [MQTT、OTA 与 SD 恢复](mqtt-ota-sd-recovery.md)。
+
+唤醒至云端建连期间的录音缓冲保留最新 80 帧（每帧 60 ms，约 4.8 秒）；若 DNS/TLS/WebSocket 握手超出该窗口，录音器自动淘汰最早的旧帧。
+
+## USB 串口诊断
+
+本地 `RODAK_VOICE_TEST_V1` 串口夹具可在不改动持久化设置的前提下演练完整的 AFE/Opus/WebSocket/TTS 生命周期：
 
 ```text
 audio_begin <sample_count>
@@ -195,17 +125,9 @@ stop
 audio_clear
 ```
 
-The fixture stores input in PSRAM, accepts at most 256 samples per sequential
-upload chunk, and is limited to ten seconds. It replaces only microphone input.
-the electrical reference remains connected. It checks transport, lifecycle,
-playback gating, repeated cleanup, and Rodak event correlation. It cannot prove
-real-person wake accuracy, echo attenuation, double-talk performance, or room
-noise rejection.
+夹具将注入音频存入 PSRAM，单次顺序上传块最多 256 个样本，总长上限 10 秒。注入信号仅替换麦克风通道，硬件电回采参考仍保持真实连接。该夹具用于检验传输层、会话生命周期、播放门控、重复清理与云端事件关联，不能证明真人唤醒率、真实声学回声衰减、双讲表现或环境抗噪能力。
 
-For acoustic capture, use the diagnostic commands below. Send each command on
-the serial console with the `RODAK_VOICE_TEST_V1 ` prefix. The device replies
-with `RODAK_AEC_DATA {...}` lines and then one
-`RODAK_VOICE_TEST_RESULT {"ok":...}` line:
+声学通道抓取可通过以下串口命令执行（每条命令前加 `RODAK_VOICE_TEST_V1 ` 前缀，设备返回多行 `RODAK_AEC_DATA {...}` 并以一行 `RODAK_VOICE_TEST_RESULT {"ok":...}` 收尾）：
 
 ```text
 aec_arm <milliseconds>
@@ -215,561 +137,426 @@ aec_read <channel> <sample-offset> <sample-count>
 aec_clear
 ```
 
-Capture is limited to six seconds of four-channel TDM plus AFE output in PSRAM.
-Readback is available only after capture stops and is limited to 256 samples per
-request. These samples are not hardware-synchronised timestamps and do not by
-themselves establish ERLE.
+单次最多在 PSRAM 中抓取 6 秒的四通道 TDM 原始流加 AFE 输出流，仅在停止抓取后开放分段回读（每次最多 256 个样本）。回读样本不含硬件级跨通道同步时间戳，单独使用不构成标准 ERLE 声学验收结论。
 
-`tools/capture_aec_diagnostics.py` runs this sequence. It waits for playback,
-arms a capture, reads every channel back and writes one WAV per channel plus
-`metadata.json`. `tools/analyze_aec_diagnostics.py <directory>` then reports
-levels, clipping and lag correlation against the `tdm-slot-1` reference. Its
-output is a diagnostic, not an acoustic acceptance score.
+`tools/capture_aec_diagnostics.py` 自动串联等待播放、触发抓取、全通道回读并落盘每通道 WAV 与 `metadata.json`；随后可运行 `tools/analyze_aec_diagnostics.py <目录>` 输出电平、削顶率以及相对 `tdm-slot-1` 参考通道的延迟相关性分析：
 
 ```powershell
 python tools/capture_aec_diagnostics.py --port COM3 --output build/logs/aec-<stamp>
 python tools/analyze_aec_diagnostics.py build/logs/aec-<stamp>
 ```
 
-## Live microphone volume sweep on BigSmart, 2026-11-25
+## BigSmart 实体麦克风音量扫频（2026-11-25）
 
-For [issue #63](https://github.com/rymcu/rodakos/issues/63), one BigSmart running
-0.1.5 on COM4 made three ordinary Rodak voice requests at each volume. Every trial
-started with the same injected recording requesting a one-minute story. At the first
-playback marker the harness sent `audio_live` to restore the physical microphones.
-It injected no barge-in speech. Rodak generated a new story for each trial. The
-reported and desired volumes matched before and after every trial.
+针对 [issue #63](https://github.com/rymcu/rodakos/issues/63)，COM4 上运行 0.1.5 固件的一台 BigSmart 在三档音量下各执行三次常规语音请求：先通过同一段注入录音请求讲一段一分钟故事，在出现首个播放标记时立即下发 `audio_live` 切回实体麦克风，全程不注入打断语音；每轮前后均校验影子期望音量与上报音量一致。
 
-| Volume | Replies completed | Device AFE abort | Rodak ASR interruption |
+| 音量档位 | 完整播完轮数 | 设备端 AFE 打断 | 服务端 ASR 打断 |
 | ---: | ---: | ---: | ---: |
 | 60 | 3/3 | 0/3 | 0/3 |
-| 80 | 1/3 | 0/3 | 2/3 at 15.10 s and 23.08 s |
-| 100 | 1/3 | 1/3 at 3.72 s | 1/3 at 2.30 s |
+| 80 | 1/3 | 0/3 | 2/3（分别在 15.10 s 与 23.08 s） |
+| 100 | 1/3 | 1/3（3.72 s） | 1/3（2.30 s） |
 
-Times are relative to the device playback-start marker. For Rodak ASR interruptions
-the endpoint is the device's playback statistics line. In all three server-side
-cases the server interrupted playback after its ASR recognized the transcript “嗯嗯”. The device returned to follow-up listening in these cases too.
-Completed replies were checked against the number of TTS segments sent by Rodak
-and the number of packets received by the device.
+表中时间均相对设备播放启动标记计算；三次服务端打断均因服务端流式 ASR 将残余回声误识为语气词“嗯嗯”而提前结束播放并切回追问聆听。完整播完的轮次均核对了服务端下发分段数与设备实收包数一致。
 
-At volume 100, trial 3, the device detected local VAD at 3.65 s
-(`frame_age_ms=52`, `pcm_power=206001`, `input_power=182884`). At 3.72 s it
-logged `TTS interrupted`, `vad_sent=yes`, `abort_sent=yes`, `source=esp-sr`.
-Rodak recorded receipt of `playback.abort` with reason `vad_detected` for the same
-session. The harness sent its cleanup stop only after this event. Issue #63 used
-IntelliConnect and reported `vad_sent=suppressed`. Both captures show a device
-abort. This sweep did not independently record room sound or isolate acoustic echo.
-The board's reported and desired volumes returned to 30 after the last trial.
+在音量 100 第 3 轮中，设备于 3.65 s 检出本地 VAD（`frame_age_ms=52`、`pcm_power=206001`、`input_power=182884`），于 3.72 s 记录 `TTS interrupted`（`vad_sent=yes`、`abort_sent=yes`、`source=esp-sr`），服务端同步收到同一会话 `reason: "vad_detected"` 的 `playback.abort`。测试结束后设备期望与上报音量均恢复为 30。
 
-### High-level capture and delayed AFE input-power comparison
+### 高电平削顶抓取与延迟 AFE 输入功率窗口对比
 
-Package `20261125-193609` was built from `e7f924c` with the ADC headroom and input-power
-history changes (0.1.5, app SHA-256
-`ba8716079b910d993ed3525c37857f12c459c1e335fe0aaece8c23a652215e40`). A six-second
-stock capture at volume 100 had 5.67% of MIC3 reference samples and 0.77% of the selected
-microphone samples at or beyond ±32,760. A six-second capture on the final build measured
-0.057% and 0.143%, respectively. Each capture contained 96,000 samples per channel,
-no recorded discontinuities and no mic switch. They used different generated stories.
+基于 `e7f924c` 叠加 ADC 余量降增益与输入功率历史窗口扩展构建包 `20261125-193609`（0.1.5，应用 SHA-256 `ba8716079b910d993ed3525c37857f12c459c1e335fe0aaece8c23a652215e40`）。音量 100 下抓取 6 秒（每通道 96,000 样本，零断流、零麦克风切换）：旧基线中 `MIC3` 参考通道与主麦克风达到 `±32,760` 削顶的比例分别为 5.67% 与 0.77%，新固件分别降至 0.057% 与 0.143%。
 
-The stock capture's microphone and AFE RMS envelopes correlated most strongly at roughly
-140 ms of delay (10 ms blocks). The old four-read, 80 ms peak could therefore compare an
-echo with the quieter input *after* the corresponding speaker burst. In one 60 ms slice
-the AFE power was 1,932,486, the recent 80 ms raw peak was 1,532,522, and the 200 ms peak
-was 415,736,931. The wider history rejects this residual with the existing power ratio.
-It resets at session stop and AFE buffer resynchronization.
+旧基线抓取数据显示，麦克风原始包络与 AFE 输出 RMS 包络在约 140 ms 延迟处（10 ms 分块）相关性最强；原先仅看 4 次读取（80 ms）的输入峰值，会把延后到达的回声残余去和扬声器爆发结束后的安静输入作比对（例如某 60 ms 切片 AFE 输出功率达 `1,932,486`，最近 80 ms 输入峰值仅 `1,532,522`，而 200 ms 窗口内真实输入峰值达 `415,736,931`）。将历史峰值窗口扩至 200 ms 并在会话停止与 AFE 重同步时清零后，原有功率比门限即可稳定拦截该延迟残余：
 
-| Volume | Complete replies on fixed build | Device AFE aborts | Server ASR interruptions | Injected speech interrupted and next reply finished |
+| 音量档位 | 修复包完整播完轮数 | 设备端 AFE 自打断 | 服务端 ASR 打断 | 注入人声成功打断且下一轮完整播完 |
 | ---: | ---: | ---: | ---: | ---: |
 | 60 | 3/3 | 0 | 0 | 1/1 |
 | 80 | 5/5 | 0 | 0 | 1/1 |
 | 100 | 6/6 | 0 | 0 | 1/1 |
 
-The 14 physical-microphone trials used the same request as the stock sweep. Rodak's
-completed segment packet totals matched device reception, and the codec reported zero
-write failures. One volume-80 reply lasted only 2.76 s. Four other volume-80 replies lasted
-39–47 s. At volume 100 the six trials lasted 29–70 s. The separate interruption trials
-injected speech during playback and checked local confirmation, `playback.abort`, VAD end,
-the next playback epoch, and natural return to follow-up. An initial fixed 12 s observation
-ended before the next story finished. The table uses the later natural-completion checks.
-Physical double-talk with a human and other rooms remains open.
+14 轮实体麦克风测试中服务端分段包数与设备实收包数全部吻合，编解码器零写入失败（音量 80 四轮长回复持续 39–47 s、一轮短回复 2.76 s；音量 100 六轮持续 29–70 s）。独立打断轮次均验证了本地确认、`playback.abort`、`vad:end`、下一播报代次以及自然回到追问聆听。测试完成后设备恢复至音量 30，并通过 Recovery 交接、本地 OTA 确认与桌面启动核验。
 
-The board finished on the development-signed production-flavor package with reported and
-desired volume restored to 30. Recovery handoff, local OTA confirmation and Home startup
-passed after flashing.
+## BigSmart 高音量 AEC 与压限验收（2026-12-22）
 
-## High-volume AEC and ducking acceptance on BigSmart, 2026-12-22
+`COM6` 上的一台 BigSmart（设备 `4de63b8e-3ceb-4fac-bca4-df5c84c33fd7`）刷入开发签名量产配置包 `20261222-165908`（`ota-20261222-aec-r11`，版本 `0.1.7`，`rodakos.bin` `7,735,504 B`，应用 SHA-256 `8721f10730f867ff9270a0a52cdaaf8f35871d02eb45af487b8f30eaa24474bf`，不可变 Recovery SHA-256 `5c82add6004da4f629f029dc2699fbaae9050952726f262d3ba008145e657919`），依次执行高音量对话稳定性、多分句打断与并发 ES8311/GT911 I2C 压力套件。
 
-One BigSmart on `COM6` (device `4de63b8e-3ceb-4fac-bca4-df5c84c33fd7`) ran the
-high-volume conversation stability, multi-clause barge-in, and concurrent
-ES8311/GT911 I2C stress suites on development-signed production-flavor package
-`20261222-165908` (`ota-20261222-aec-r11`, version `0.1.7`, `rodakos.bin`
-`7,735,504 B`, app SHA-256
-`8721f10730f867ff9270a0a52cdaaf8f35871d02eb45af487b8f30eaa24474bf`, immutable
-Recovery SHA-256
-`5c82add6004da4f629f029dc2699fbaae9050952726f262d3ba008145e657919`).
+### 实体麦克风高音量对话稳定性
 
-### Live-microphone conversation stability
+每轮通过 `barge_count.wav` 触发多句 TTS 回复，并在首个 `Playback started` 标记处调用 `audio_live` 让实体 `MIC1`/`MIC2` 在开放房间内拾取完整腔体声学回声，记录完播率、`24 dB` 余量锁存与编解码器写入健康度：
 
-Each trial triggered a multi-clause Rodak TTS reply (`barge_count.wav`), called
-`audio_live` at the first `Playback started` marker so physical `MIC1`/`MIC2`
-picked up the full acoustic box echo in an open room, and recorded completion,
-`24 dB` headroom latching, and codec write health:
-
-| Volume | Completed without device AFE self-interruption | Device AFE self-interruptions | Rodak server `"嗯嗯"` (`output.stop`) aborts | Entered 24 dB headroom | Codec write failures |
+| 音量档位 | 无设备端 AFE 自打断完播数 | 设备端 AFE 自打断 | 服务端流式预览 ASR 误识 `"嗯嗯"` 提前下发 `output.stop` | 进入 24 dB 余量档 | 编解码器写入失败 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 90 | 9/10 (90.0% device-side; 7/10 end-to-end; 30/30 device-side on `r7`) | 1 | 2/10 (`0` logged on device; see `rymcu/rodak#408`) | 10/10 | 0 |
-| 100 | 28/30 (93.3% device-side; 16/30 end-to-end; 29/30 device-side on `r10`) | 2 (at 27.32 s and 7.22 s) | 12/30 (`0` logged on device; see `rymcu/rodak#408`) | 30/30 | 0 |
+| 90 | 9/10（设备侧 90.0%；端到端 7/10；`r7` 轮次设备侧 30/30） | 1 | 2/10 | 10/10 | 0 |
+| 100 | 28/30（设备侧 93.3%；端到端 16/30；`r10` 轮次设备侧 29/30） | 2（27.32 s 与 7.22 s） | 12/30 | 30/30 | 0 |
 
-Latching `24 dB` across inter-clause TTS pauses eliminated mid-reply
-`24 -> 30 -> 24 dB` device-side self-interruptions. Cross-checking Rodak's
-`server-device.ndjson` showed that while the device logged `0` server aborts
-(because `VoiceAssistantService` currently treats `output.stop` like a normal
-playback end), Rodak's uncalibrated `sensevoice-preview-streaming` preview ASR
-still hallucinated `"嗯嗯"` on `-41.4` to `-32.3 dBFS` residual echo peaks and
-issued unendorsed `output.stop` aborts on `2/10` Vol 90 and `12/30` Vol 100
-trials ([rymcu/rodak#408](https://github.com/rymcu/rodak/issues/408)). Extending
-`VoiceInputPowerHistory` with a `200–320 ms` room-reverberation decay tail
-eliminated late `>200 ms` post-burst reverb aborts (`pcm_power=18829` after
-`input_power=366684`), while the two remaining open-room Vol 100 interruptions
-occurred on a 27.3 s continuous reply (`pcm_power=76715`, `input_power=2411273`,
-`31.4×` ratio just inside the `32×` boundary) and an open-room transient
-(`pcm_power=350441`, `input_power=5778536`, `16.5×` ratio above the live
-acoustic barge-in speech level). Two-and-a-half-second 4-channel diagnostic
-captures measured `0` `MIC3` reference clips at `±32,760` (`0` dB stepped
-reference gain at Vol 94–100) and `22.4–25.1 dB` main-to-AFE RMS reduction.
+在 TTS 分句停顿期间保持 `24 dB` 增益锁存，消除了回复中途 `24 -> 30 -> 24 dB` 跳变诱发的设备端自打断。交叉核对服务端事件日志可见：当日 `0.1.7` 测试固件尚未按原因分类打印 `output.stop`（现行固件已通过 `VoiceOutputStopLabel` 输出 `Realtime voice output.stop: epoch=<n> reason=interrupted`，由 `tools/run_serial_voice_test.py` 独立统计 `server_interruptions`），而服务端未针对高音量回声校准的流式预览 ASR 在 `-41.4` 至 `-32.3 dBFS` 残余回声波峰上仍会幻觉出语气词 `"嗯嗯"` 并主动下发 `output.stop`（音量 90 出现 `2/10`，音量 100 出现 `12/30`）。
 
-### Barge-in during high-volume playback
+在 `VoiceInputPowerHistory` 中加入 `200–320 ms` 房间混响衰减尾后，消除了爆发音结束 200 ms 之后的晚到混响误打断（如 `input_power=366684` 后的 `pcm_power=18829`）；音量 100 仅剩的两次开放房间设备自打断分别发生在一段 27.3 s 连续长播报中（`pcm_power=76715`、`input_power=2411273`，`31.4×` 比值恰好贴近 `32×` 边界）以及一次开放房间环境瞬态声（`pcm_power=350441`、`input_power=5778536`，`16.5×` 比值已高于真实声学打断人声电平）。2.5 秒四通道诊断抓取显示音量 94–100 下 `0 dB` 步进参考增益实现 `MIC3` 参考通道 `±32,760` 削顶数为 `0`，主麦到 AFE 输出的 RMS 回声抑制达 `22.4–25.1 dB`。
 
-Using conversation-EOF diagnostic clip replacement after waking on `story.wav`
-so every `barge_two_clause_700ms.wav` replay overlaps active TTS playback:
+### 高音量播放期间的语音打断
 
-| Volume | Single-clause USB (`barge_single`) | Two-clause 500 ms pause (`barge_two_clause_500ms`) | Two-clause 700 ms pause (`barge_two_clause_700ms`, active overlap) | Live acoustic room speaker (`acoustic_room_single`) |
+先以 `story.wav` 唤醒进入长播报，再利用对话流 EOF 诊断片段替换机制使每次回放均与活跃 TTS 播放重叠：
+
+| 音量档位 | 单句 USB 注入（`barge_single`） | 双句 500 ms 停顿（`barge_two_clause_500ms`） | 双句 700 ms 停顿重叠播放（`barge_two_clause_700ms`） | 房间外放音箱真声（`acoustic_room_single`） |
 | ---: | ---: | ---: | ---: | ---: |
-| 90 | 2/2 (`next_reply=2/2`) | 2/2 (`next_reply=2/2`) | 2/2 (`vad_ends=2`, `next_reply=2/2`) | 2/2 (`next_reply=2/2`) |
-| 100 | 2/2 (`next_reply=2/2`) | 2/2 (`next_reply=2/2`) | 2/2 (`next_reply=1/2`; rep 1 hit `rymcu/rodak#408` `voice-turn-no-reply`) | 2/2 (`next_reply=2/2`) |
+| 90 | 2/2（`next_reply=2/2`） | 2/2（`next_reply=2/2`） | 2/2（`vad_ends=2`，`next_reply=2/2`） | 2/2（`next_reply=2/2`） |
+| 100 | 2/2（`next_reply=2/2`） | 2/2（`next_reply=2/2`） | 2/2（`next_reply=1/2`；第 1 次遇服务端 `voice-turn-no-reply`） | 2/2（`next_reply=2/2`） |
 
-All 16/16 (`100%`) high-volume barge-in trials interrupted active TTS within a
-single WebSocket session, emitted `playback.abort` (`reason: "vad_detected"`),
-and re-armed local wake monitoring (`Always-on wake monitoring armed`).
+全部 `16/16`（`100%`）高音量打断轮次均在同一条 WebSocket 会话内成功打断活跃 TTS、发出 `playback.abort`（`reason: "vad_detected"`），并在会话收口后重新武装本地唤醒监听（`Always-on wake monitoring armed`）。
 
-### Concurrent diagnostic ducking and GT911 I2C stress
+### 并发诊断压限与 GT911 I2C 总线压力
 
-At Volume 100, `wake_echo 540 12 duck` ran one continuous `282,240 ms` playback
-stream across **105/105** completed `Wake duck attack` / `Wake duck release`
-cycles (`945` serialized ES8311 ceiling writes through `SetOutputVolumeCeiling`)
-concurrently with cached GT911 touch polling (`19` `Touch poll alive` intervals,
-`errors=0`):
+音量 100 下运行 `wake_echo 540 12 duck`，在长达 `282,240 ms` 的连续外放流中完成 **105/105** 轮 `Wake duck attack` / `Wake duck release` 循环（经 `SetOutputVolumeCeiling` 串行下发 `945` 次 ES8311 音量上限写入），同时并行运行带缓存的 GT911 触控轮询（`19` 个 `Touch poll alive` 周期，`errors=0`）：
 
 - `output_lost_due_to_volume_write = 0`
-- `i2c_error_count = 0`, `control_failures = 0`, `unapplied_attacks = 0`, `restore_failures = 0`
-- Post-suite 3-cycle `tools/run_serial_camera_smoke.py` check after continuous
-  voice/wake testing passed `3/3` camera open/preview/close recoveries
-  (`internal_heap_median_drop = 0`, `internal_free_min = 45,247 B`,
-  `internal_largest_min = 12,800 B`, `supervisor_stack_min_free = 5,992 B`,
-  `error = 0`), and the device was restored to baseline Volume 80
-  (`shadow=(80, 80, 567, 1)`).
+- `i2c_error_count = 0`、`control_failures = 0`、`unapplied_attacks = 0`、`restore_failures = 0`
+- 连续语音与唤醒测试结束后紧接着运行 3 轮 `tools/run_serial_camera_smoke.py`，`3/3` 轮相机打开、预览与关闭回收全部通过（`internal_heap_median_drop = 0`、`internal_free_min = 45,247 B`、`internal_largest_min = 12,800 B`、`supervisor_stack_min_free = 5,992 B`、`error = 0`），设备最终恢复至基线音量 80（`shadow=(80, 80, 567, 1)`）。
 
-**Evidence boundary**: These `2026-12-22` tests ran on a single BigSmart (`COM6`)
-against live Rodak TTS and a calibrated desktop loudspeaker in one room.
-Multi-board validation and live human talkers across multiple rooms/SNR tiers
-remain open.
+**证据边界**：上述 `2026-12-22` 结果采自单一房间内的一台 BigSmart（`COM6`），搭配真实服务端 TTS 与经校准的桌面外放音箱；多板卡一致性以及多房间、多信噪比下的真人自然双讲仍待扩充核验。
 
-## High-volume counting regression (#110)
+## 高音量数数回归（#110）
 
-The COM6 baseline after the server interruption changes had 15/30 local
-interruptions at volume 90 and 16/30 at 100. Of these, 26 occurred 11.9–12.6 s
-into the reply. MIC3 samples the ES8311 output before the amplifier. Distortion
-introduced after that tap can leave strong AFE peaks even when the input
-is 56–64 times stronger. The policy uses no timer or transcript rule for counting.
+在 COM6 上，服务端更新打断逻辑后，设备仍会打断自己的播报。
+音量 90 误触 15/30 次，音量 100 误触 16/30 次。
+其中 26 次集中在开播后 11.9–12.6 秒。
+MIC3 在功放前采集 ES8311 输出。此后的失真没有进入参考信号。
+输入功率即使达到输出的 56–64 倍，AFE 输出仍可能有较高峰值。
+固件不按播报时刻或识别文本判断回声。
 
-### Offline comparison
+### 录波回放
 
-The last six 60 ms AFE frames of capture `5015a3a1` include a 408,965-power
-peak against an estimated 22,995,099 input. The last frame matches the logged
-254,782 / 4,179,120 output and input powers. The old policy counted three
-passing frames, including the deep peak. The two remaining frames alone
-cannot confirm. The new loud-input threshold sits above the 2.32–2.52 million
-far-field examples and below the 3.1 million echo samples. A 5× lower bound
-includes the observed 5.5–7.7× low-attenuation bursts.
+录波 `5015a3a1` 的末六帧各长 60 ms。
+其中一帧的 AFE 输出功率为 408,965，估算输入为 22,995,099。
+末帧输出为 254,782，输入为 4,179,120，与设备日志一致。
+旧策略计入三帧，其中一帧属于深度衰减。其余两帧不足以触发打断。
+新策略把大音量输入门限设为 3,000,000。
+它高于远场样本的 232 万至 252 万，低于回声样本的 310 万。
+功率比下限为 5 倍，可覆盖实测 5.5–7.7 倍的低衰减回声。
 
-The following stress test holds VAD at speech after arming and runs the C++
-policy at each of 960 possible sample offsets. Each run uses 13 frames starting
-seven frames before AFE sample 78,400 (volume 90) or 64,023 (volume 100),
-plus the offset. Reconstruct MIC1 peaks from DC-removed 320-sample reads ending
-at or before the AFE frame end, with the normal 200/260/320 ms decay boundaries.
-Shift the last read by −2, 0 or +1 blocks to test timing sensitivity.
+设备就绪后，回放程序把 VAD 固定为语音。
+C++ 策略逐一检查 960 个采样偏移，每次取 13 帧。
+音量 90 和 100 分别以 AFE 采样点 78,400 和 64,023 为基准。
+起点从基准前移七帧，再加上各次偏移。
+每次读取 320 个 MIC1 采样并去除直流分量。
+只取不晚于 AFE 帧末的读数，按 200、260、320 ms 边界折算峰值。
+末次读数分别偏移 −2、0、+1 个数据块。
 
-| Capture | Policy | −40 ms | 0 ms | +20 ms |
+| 录波 | 策略 | −40 ms | 0 ms | +20 ms |
 | --- | --- | ---: | ---: | ---: |
-| Volume 90 | #109 | 677/960 | 677/960 | 682/960 |
-| Volume 90 | #110 | 0/960 | 0/960 | 0/960 |
-| Volume 100 | #109 | 0/960 | 0/960 | 55/960 |
-| Volume 100 | #110 | 0/960 | 0/960 | 0/960 |
+| 音量 90 | #109 | 677/960 | 677/960 | 682/960 |
+| 音量 90 | #110 | 0/960 | 0/960 | 0/960 |
+| 音量 100 | #109 | 0/960 | 0/960 | 55/960 |
+| 音量 100 | #110 | 0/960 | 0/960 | 0/960 |
 
-These counts describe overlapping alignments of two recordings. They do not
-estimate the probability of a live interruption or measure ESP-SR VAD recall.
+同一段录波的各次取样互相重叠，不能当作独立试次。
+这些数据不能估算实机误触率或 ESP-SR 的语音检出率。
 
-### Downlink damping estimate
+### 下行滤波估算
 
-For a first estimate, cascade two −2 dB peaking filters (925 Hz, Q=6 and
-1,700 Hz, Q=4) on the DC-removed 16 kHz MIC3 loopback. Compare the first
-83,200 samples of the volume-90 capture (before interruption) and all 96,000
-samples of the volume-100 capture. Sum squared FFT magnitudes over 960-sample
-Hann windows with a 320-sample hop, including both band edges.
+对去除直流分量的 16 kHz MIC3 回采信号串联两个峰值滤波器。
+两个滤波器均衰减 2 dB，参数分别为 925 Hz、Q=6 和 1,700 Hz、Q=4。
+音量 90 取打断前 83,200 个采样，音量 100 取全部 96,000 个采样。
+汉宁窗长 960 个采样，步长 320 个采样。
+对频带内各 FFT 幅值求平方和，包含频带两端。
 
-| Volume | Full-band power change | Peak level change | 850–1,000 Hz | 1,500–1,900 Hz |
+| 音量 | 全频段功率变化 | 峰值变化 | 850–1,000 Hz | 1,500–1,900 Hz |
 | ---: | ---: | ---: | ---: | ---: |
 | 90 | −0.28 dB | −0.67 dB | −1.54 dB | −1.54 dB |
 | 100 | −0.38 dB | −0.76 dB | −1.66 dB | −1.63 dB |
 
-The calculation only estimates the change at the electrical reference.
-The playback path stays unchanged. Measuring acoustic distortion and perceived
-loudness requires a speaker test with and without the filters. The enclosure
-and amplifier contributions have not been isolated.
+该估算仅适用于电气参考点。实际播放链路未启用滤波。
+声学失真和主观响度仍需对比扬声器启用与关闭滤波时的表现。
+功放与腔体各自的影响尚未分离。
 
-### Build and host checks
+### 构建和宿主测试
 
-WSL Debian ASan/UBSan passed the 41 policy tests within the 478-test app
-model, 111 frontend tests with four negative-control groups, and 108 voice
-service tests. ESP-IDF 6.0.2 built the default signed BigSmart application
-(7,662,368 B in 13,959,168 B) with immutable Recovery (338,864 B in 2,621,440 B).
-The separate 5,249,584 B Stage B build omits local wake, wake AEC, AGC,
-chime and voice diagnostics. Its source list retains the interruption policy
-and excludes the wake service, serial diagnostics and AEC capture. Camera
-teardown and screen JPEG link checks passed in both configurations.
+首版策略在 WSL Debian 下通过 ASan/UBSan 检查。
+应用模型的 478 项测试含 41 项打断策略测试。
+前端 111 项测试、四组反向对照和语音服务 108 项测试均通过。
+ESP-IDF 6.0.2 构建的 BigSmart 主固件占 7,662,368 / 13,959,168 B。
+只读 Recovery 占 338,864 / 2,621,440 B。
+单独构建的 Stage B 裁剪固件占 5,249,584 B。
+该固件保留打断策略，去掉本地唤醒、唤醒 AEC、AGC、提示音和语音诊断。
+源文件清单不含唤醒服务、串口诊断和 AEC 录波模块。
+两种构建均通过相机资源回收和屏幕 JPEG 分配器链接检查。
 
-### COM6 results, 2026-12-23
+### COM6 初测（2026-12-23）
 
-BigSmart ran the development-signed production flavor `20261223-123246`
-from `0d86f4e` (application SHA-256
-`6a83fc79ecbc819fe502a0692613926b9fe6113f093c46439ec9374cabd7c99e`).
-The device passed the read-only bootloader, partition and Recovery comparison
-and all nine boot markers after the NVS-preserving update.
+BigSmart 使用开发密钥签名的常规包 `20261223-123246`，代码为 `0d86f4e`。
+主固件 SHA-256 为 `6a83fc79ecbc819fe502a0692613926b9fe6113f093c46439ec9374cabd7c99e`。
+引导程序、分区表和 Recovery 均通过只读比对。
+增量刷写保留 NVS，九个启动标志齐全。
 
-For each `barge_count.wav` prompt, switch to physical microphones at the first
-playback marker. Match each device log to the server by session ID. All 60
-sessions entered 24 dB headroom, retained the expected prompt digest, logged
-one completed output, closed normally and had zero codec write failures.
+用 `barge_count.wav` 发起请求，在开播时切回实体麦克风。
+按会话 ID 核对设备和服务端的记录。
+60 次均切到 24 dB，首轮请求摘要全部匹配。
+每次仅有一次播报完成，连接正常关闭，编解码器写入均成功。
 
-| Volume | Local interruptions before | Local interruptions after | Server interruptions after |
+| 音量 | 修改前板端误触 | 修改后板端误触 | 修改后服务端误触 |
 | ---: | ---: | ---: | ---: |
 | 90 | 15/30 | 0/30 | 0/30 |
 | 100 | 16/30 | 0/30 | 0/30 |
 
-The 11.9–12.6 s cluster disappeared in this run. Active interruption results
-were less consistent. Each USB case below used two replays per volume during
-an active story. Each room case played the single-clause clip through the
-PC speaker with physical microphones enabled. Counts show local confirmations
-and completed replies on the original connection, respectively.
+本批次未再出现集中在 11.9–12.6 秒的误触。
+播报故事期间，每档音量的每种 USB 样本各回放两次。
+音箱组用电脑播放单句，设备从实体麦克风收音。
+表中每格依次给出板端打断和原连接续答完成次数。
 
-| Stimulus | Volume 90 | Volume 100 |
+| 插话样本 | 音量 90 | 音量 100 |
 | --- | --- | --- |
-| USB single clause | 2/2, 2/2 | 2/2, 2/2 |
-| USB two clauses, 500 ms | 2/2, 2/2 | 2/2, 2/2 |
-| USB two clauses, 700 ms | 2/2, 2/2 | 2/2, 2/2 |
-| Room, AEC capture armed, nominal +1.2 s | 2/2, 2/2 | 2/2, 1/2 |
+| USB 单句 | 2/2，2/2 | 2/2，2/2 |
+| USB 双分句，间隔 500 ms | 2/2，2/2 | 2/2，2/2 |
+| USB 双分句，间隔 700 ms | 2/2，2/2 | 2/2，2/2 |
+| 桌面音箱，开启 AEC 录波，计划延时 1.2 秒 | 2/2，2/2 | 2/2，1/2 |
 
-There were no duplicate local abort / interrupted `output.stop` counts.
-For the last volume-100 trial the server received the device abort and
-completed ASR on 4,240 ms of audio with an empty transcript. The device timed
-out without a second playback. A short-packet diagnostic in that trace
-describes a single packet. Only three of the four armed trials produced
-saved waveforms because the last run exited while waiting for a reply.
+板端取消与服务端 `output.stop` 未重复计数。
+音量 100 最后一轮，设备已取消播放，服务端对 4,240 ms 音频识别出空文本。
+设备等待续答超时。短包告警只涉及单个包。
+四次仅存下三段录波，最后一轮在等待续答时退出。
 
-Replaying the three saved room recordings through both policies gave
-identical decisions, confirmation frames and onset times for each sample
-offset. The two volume-90 clips triggered at 960/960 and 673/960 offsets,
-and the volume-100 clip at 960/960. This uses the same forced-speech test
-as above, with zero input shift and 30 frames starting at sample 9,600 plus
-the offset. All three captures came from successful interruptions. They
-cannot explain misses in the separate trials below.
+两版策略回放这三段录音时，各偏移下的判定、确认帧和起点一致。
+固定 VAD 为语音，输入不偏移，从采样点 9,600 加偏移量开始取 30 帧。
+音量 90 两段分别触发 960/960 和 673/960 次。
+音量 100 触发 960/960 次。三段录音均来自已成功打断的试次。
 
-**The active-interruption gate remains open.** Outside the capture protocol,
-two initial volume-90 trials with muted PC output were excluded. The first
-two unmuted attempts at +1.2 s both missed. Starting 850 ms after the 24 dB
-gain log gave 2/2 local interruptions with replies at 90 and 0/2 at 100.
-The table below keeps a separate fixed-delay comparison with no recording,
-using +1.2 s from the switch to live microphones. A miss ended the trial after
-15 s. A server stop was counted separately and did not qualify as a local hit.
+未开启录波时，先剔除电脑静音的两次音量 90 试测。
+取消静音后，延时 1.2 秒的两次试测均未打断。
+改为记录 24 dB 切换后再等 850 ms，音量 90 打断并续答 2/2，音量 100 为 0/2。
+下表另列不开录波的固定延时对照。
+切回实体麦克风后等 1.2 秒播放插话，15 秒未触发则结束。
+仅服务端打断的试次单独统计。
 
-| Policy and conversation VAD | Additional counting interruptions | Room local hits (90, 100) | Same-session replies (90, 100) |
+| 策略与对话 VAD 模式 | 额外数数误触 | 板端打断（90，100） | 原连接续答（90，100） |
 | --- | --- | --- | --- |
-| #109 control, mode 0 | Not repeated | 1/2, 1/2 | 1/2, 1/2 |
-| #110, mode 0 | See 60 trials above | 0/2, 1/2 | 0/2, 1/2 |
-| #110, mode 1 | 0/4 | 1/1, 1/1 | 1/1, 0/1 |
-| #110, mode 2 | 0/4 | 0/1, 0/1 | 0/1, 0/1 |
+| #109 对照，模式 0 | 未重测 | 1/2，1/2 | 1/2，1/2 |
+| #110，模式 0 | 见上方 60 次记录 | 0/2，1/2 | 0/2，1/2 |
+| #110，模式 1 | 0/4 | 1/1，1/1 | 1/1，0/1 |
+| #110，模式 2 | 0/4 | 0/1，0/1 | 0/1，0/1 |
 
-One #110 mode-0 volume-90 trial had a server interruption during the
-stimulus. The harness ended that trial on return to listening, so there is
-no evidence of a subsequent answer. Each alternate mode ran two counting
-trials per volume. The small samples and varying story audio cannot establish
-equivalent recall or isolate a gain-transition effect. Keep mode 0 pending
-matched speaker and live 0.5 m / 1.5 m human tests.
+模式 0 在音量 90 有一次仅服务端打断。
+测试在设备恢复收听时结束，未核实是否续答。
+模式 1 和 2 每档音量各测两次数数。
+样本较少，故事内容也不同，无法据此判定召回率相同或区分增益切换的影响。
+保留模式 0，另验桌面音箱和 0.5 m、1.5 m 真人双讲。
 
-During voice tests the largest free internal and DMA blocks both stayed
-at or above 12,800 B, also seen on the #109 control. The post-voice
-Camera smoke completed three preview/close cycles with zero errors and zero
-median internal heap drop. Main-task health samples had at least 46,499 B
-internal and 38,299 B DMA free. During Camera the MQTT task observed the
-largest free block fall to 7,936 B for both heaps. Sampling does not establish
-continuous peak usage. The final flash restored the exact mode-0
-application above, with reported and desired volume both 80.
+语音期间，内部堆与 DMA 的最大连续空闲块均至少为 12,800 B，与 #109 对照一致。
+语音后相机预览与关闭通过 3/3，错误数和内部堆下降中位数均为零。
+主任务采样中，内部空闲至少 46,499 B，DMA 空闲至少 38,299 B。
+相机运行时，MQTT 任务测得两类最大连续空闲块均降至 7,936 B。
+离散采样无法确定连续运行时的峰值。
+测试结束时已恢复上述模式 0 的固件，设备上报音量与目标音量均为 80。
 
-### Follow-up on missed room interruptions and empty ASR, 2026-12-23
+### 音箱漏检和空识别排查（2026-12-23）
 
-On the same COM6 board, start a story, switch to live microphones at playback
-start, arm a 5.5 s diagnostic capture about 220 ms later, then play
-`barge_single.wav` on the PC speaker 1.2–1.95 s after playback start.
-Stop and export even on a miss or reply timeout. All 16 trials yielded four
-TDM channels and AFE output at 16 kHz (88,000 samples per channel, zero
-reported discontinuities or mic switches). Keep recordings local.
+在同一块 COM6 设备上播放故事。开播时切到实体麦克风。
+约 220 ms 后启动 5.5 秒诊断录波。
+开播后 1.2–1.95 秒，用电脑音箱播放 `barge_single.wav`。
+即使设备漏检或续答超时，也停止录波并导出。
+16 次均得到四路 TDM 和一路 AFE 输出。
+每路采样率为 16 kHz，共 88,000 个采样，未报告断流或麦克风切换。
+所有录音只保存在本机。
 
-| Build | Volume | Trials | Local interrupt | Server interrupt only | Neither |
+| 固件 | 音量 | 次数 | 板端打断 | 仅服务端打断 | 两端均未打断 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| #111 ordinary | 90 | 1 | 1 | 0 | 0 |
-| #111 ordinary | 100 | 2 | 1 | 0 | 1 |
-| #111 with temporary frame logging | 90 | 2 | 2 | 0 | 0 |
-| #111 with temporary frame logging | 100 | 11 | 3 | 2 | 6 |
+| #111 常规包 | 90 | 1 | 1 | 0 | 0 |
+| #111 常规包 | 100 | 2 | 1 | 0 | 1 |
+| #111 临时逐帧日志包 | 90 | 2 | 2 | 0 | 0 |
+| #111 临时逐帧日志包 | 100 | 11 | 3 | 2 | 6 |
 
-The diagnostic build logged playback start and each call to
-`VoiceBargeInPolicy::Observe`. Replay the original frame timestamps, duration,
-VAD validity and speech, PCM and input power, headroom and gain transition
-through both C++ versions (`afa3a69`, `0d86f4e`). Align each AFE recording
-by matching DC-removed power over 960 samples. All 938 complete aligned frames
-in the first playback matched the device power exactly. The policies made
-the same decisions on all 13 traces, including identical confirmation and
-onset times for the five local hits. Specific failures included:
+诊断包记录开播时刻和每次 `VoiceBargeInPolicy::Observe` 的输入。
+用 `afa3a69` 和 `0d86f4e` 回放原始时间戳、帧长、VAD 状态、输入与输出功率、增益及其切换标志。
+按每 960 个采样的去直流功率对齐 AFE 录音。
+首轮播放有 938 帧完整数据，逐帧功率与设备记录完全相同。
+两版对 13 条轨迹的判定一致，五次板端打断的起点和确认时刻也相同。
 
-- At volume 100, 120 ms of VAD silence cleared the evidence without satisfying
-  the 180 ms rearm. The next run had PCM powers 70,691, 25,556 and 96,912
-  against input 1,591,748. With a 120 ms rearm the middle frame still failed
-  the weak 32× gate. Only 120 ms passed in the window.
-- In another miss the policy was armed but only two residual frames passed
-  together (120 ms of the required 240 ms). Even bypassing rearm at 24 dB
-  offline did not recover any of the six trials missed by both sides. It
-  advanced local detection in the two server-only trials. Do not relax rearm
-  on this evidence.
-- On one ordinary volume-100 miss, the forced-speech phase scan did show a
-  sensitivity difference. Start 40 frames at the measured speaker command
-  delay minus 220 ms plus each sample offset. At zero input shift #109
-  triggered on 872/960 offsets and #111 on 780/960. Restoring both the 96×
-  cap and deep evidence in short windows recovered the 92 offsets. Either
-  change alone recovered none. The actual VAD flags were unavailable in that
-  build. The 13 exact replays do not establish general recall equivalence.
+- 音量 100 有一次静音仅 120 ms，证据已清空，尚未等满 180 ms。
+  后三帧 PCM 功率为 70,691、25,556 和 96,912，输入为 1,591,748。
+  即使把静音要求改为 120 ms，中间帧仍超过 32 倍上限，只有 120 ms 达标。
+- 另一次已允许打断，但同时达标的残余帧只有两帧，累计 120 ms，未满 240 ms。
+  离线取消 24 dB 的静音要求后，六次两端漏检仍未恢复。
+  仅服务端打断的两次，板端判定提前。该结果不足以支持取消静音要求。
+- 音量 100 的一次常规包漏检对采样偏移较敏感。
+  从音箱指令的实测延时减去 220 ms，再加各采样偏移，取 40 帧并固定 VAD 为语音。
+  输入不偏移时，#109 触发 872/960 次，#111 触发 780/960 次。
+  同时恢复 96 倍上限和短窗口中的深度衰减帧后，才恢复这 92 次。
+  单改任一条件均未恢复。该固件没有记录实际 VAD 标志。
+  13 条回放结果一致仍不足以证明其他输入的召回率相同。
 
-The follow-up did not produce a new empty second ASR result. For the earlier
-volume-100 timeout the server retained the original 64-packet Ogg but the
-four TDM channels were unavailable. Decode at 16 kHz and prepend the service's
-400 ms silence. Chinese SenseVoice INT8 greedy decoding reproduced the empty
-result (4,240 ms) and the successful control (4,420 ms). Varying the pad from
-0 to 400 ms in 100 ms steps preserved both outcomes.
+本批次未再出现第二轮 ASR 空文本。
+此前音量 100 的超时样本保留了 64 包原始 Ogg，缺少四路 TDM。
+按 16 kHz 解码，前置 400 ms 静音后，用中文 SenseVoice INT8 贪心解码。
+失败样本为 4,240 ms，对照为 4,420 ms，分别复现空文本和成功识别。
+把静音从 0 至 400 ms 按 100 ms 步长调整，结论不变。
 
-Align the uplinks to the speaker clip by cross-correlation. At 1.75–2.00 s
-of the clip, the failed sample had higher RMS (209 vs 38) but much lower
-absolute correlation with the stimulus (0.018 vs 0.469, peak within ±90
-samples). Exchange 500 ms between the recordings starting at 1.50 or
-1.75 s, using 10 ms ramps. The failed sample gained the time-query keyword
-and the control lost it, including after matching interval RMS and shifting
-the exchange by ±10 or ±20 ms. This implicates the acoustic content of the
-middle syllables. It does not identify where the masking originated or prove
-an encoder fault. No production threshold, VAD mode or EQ changed.
+用互相关对齐上行音频和音箱样本。
+在 1.75–2.00 秒内，失败样本的 RMS 更高（209 对 38）。
+在正负 90 个采样内，其最大绝对相关系数更低（0.018 对 0.469）。
+从 1.50 或 1.75 秒开始，互换两段录音中的 500 ms，接缝渐变 10 ms。
+原失败样本识别出询问时间的关键词，对照样本则丢失该词。
+匹配区间 RMS 或把替换位置前后移动 10、20 ms，结果相同。
+中间音节会影响识别。现有证据无法定位遮蔽来源，也无法判定编码器异常。
+常规固件的门限、VAD 模式和均衡器均未改动。
 
-The diagnostic build also completed four live-mic counting trials at each
-volume with no local or server interruptions. Both policies rejected all
-eight recorded traces. These small controls do not replace the ordinary
-60-trial gate. Restore the verified ordinary image before that gate.
+诊断包每档音量各播报四次，设备和服务端均未误触。
+两版策略回放这八条轨迹时也都未误触。
+正式验收仍用常规包重测 60 次。
 
-### Adaptive playback ducking A/B on COM6, 2026-12-23
+### COM6 自适应降低播报音量的配对试验（2026-12-23）
 
-An experimental build (`20261223-165252`) ran both arms. A logged the
-candidate and left the samples unchanged. B applied a linear 10 ms attack
-to 25% amplitude (−12.04 dB), held for 1,000 ms, and extended the hold
-on renewed evidence up to 1,600 ms from attack. Release took four playback
-frames. New attacks were inhibited for 650 ms after the hold. The experiment
-only affected the first playback. It kept the configured volume, VAD mode
-and interruption policy unchanged.
+两组均使用实验包 `20261223-165252`。
+A 组仅记录触发条件，B 组在 10 ms 内把振幅线性降至 25%（−12.04 dB）。
+保持 1,000 ms，若有新证据，可延长至从开始衰减起的 1,600 ms。
+音量用四个播放帧恢复，保持期结束后的 650 ms 内不再次衰减。
+试验仅作用于首次播报，设备音量设置、VAD 模式和打断策略均不变。
 
-The candidate detector required fresh valid VAD, settled 24 dB gain, at
-least 650 ms of playback and input power in (0, 2,600,000]. A speech frame
-qualified at PCM power ≥16,384 and input/PCM ≤24×. A frame with PCM power
-≥65,536 and input/PCM ≤10× also qualified without a speech label. In a
-screen of eight earlier counting traces, a 6,000,000 input ceiling produced
-six false duck requests. The selected ceiling produced none and retained
-candidates in 12 of 13 earlier room traces. These traces informed tuning.
+候选帧必须有最新有效 VAD，增益稳定在 24 dB，开播已满 650 ms。
+输入功率必须大于 0 且不超过 2,600,000。
+语音帧的 PCM 功率至少为 16,384，输入与输出功率比最多为 24 倍。
+不带语音标记的帧须满足 PCM 功率至少 65,536、功率比最多 10 倍。
+把输入上限设为 6,000,000 时，八条数数轨迹有六条误触衰减。
+所选上限无误触，且保留了 13 条音箱轨迹中的 12 条候选。
+这些轨迹曾用于调参。
 
-Each volume had 12 pairs. Play the same 3.115 s room clip during a live
-story at delays of 1,200, 1,450, 1,750 and 1,950 ms, three pairs per delay.
-Alternate arm order and enable paired MIC3/AFE capture for the first four
-pairs per volume. The story audio varied. A USB disconnect interrupted
-volume 100 pair 2 arm B. Its partial record was retained separately and
-the arm repeated after reconnect, so this pair spans a board reset.
+每档音量测试 12 对，交替安排 A、B 先后顺序。
+电脑在故事开播后 1,200、1,450、1,750、1,950 ms 播放同一段 3.115 秒的单句。
+每个延时各三对，每档前四对同步记录 MIC3 和 AFE。
+故事内容随轮次变化。音量 100 第 2 对 B 组发生 USB 断连。
+保留中断记录后重连并补测该组，此对跨越一次设备复位。
 
-| Volume | Arm | Local triggers | Local within clip | Server only | Completed second reply | Empty ASR / recorded second ASR |
+| 音量 | 分组 | 板端打断 | 样本时长内打断 | 仅服务端打断 | 续答完成 | 空文本 / 有结果的第二轮 ASR |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
 | 90 | A | 9/12 | 8/12 | 0/12 | 4/12 | 1/8 |
 | 90 | B | 9/12 | 9/12 | 1/12 | 8/12 | 0/10 |
 | 100 | A | 5/12 | 5/12 | 0/12 | 1/12 | 0/3 |
 | 100 | B | 8/12 | 7/12 | 1/12 | 5/12 | 1/7 |
 
-The within-clip column is a post hoc timing check from the PC playback
-command. One local trigger per arm fell outside that interval. Three A and
-two B interruptions lacked a second ASR result. Both arms had one confirmed
-empty transcript. Replaying the respective 5,260 ms and 2,920 ms inputs with
-Chinese SenseVoice INT8 reproduced both empty results. No first playback
-was counted as both a local and a server interruption.
+事后以电脑播放指令为起点复核样本时长，两组各有一次板端打断超出该时段。
+A 组三次、B 组两次未返回第二轮 ASR 结果。
+两组各有一次确认的空文本，分别用 5,260 ms 和 2,920 ms 音频复现。
+复现使用中文 SenseVoice INT8。首次播报没有重复计数。
 
-Of the 24 pairs, 11 completed a second reply only with B and three only
-with A. Local triggers favored B in six pairs and A in three. B requested
-ducking in 23 trials, but only 15 attenuated a frame whose original PCM
-peak exceeded 128. In nine of the 17 local hits that happened before
-confirmation. Natural pauses and late cues limit attribution. In the matching
-pure-playback counting controls, the stock `20261223-123246` package had 0/30
-local self-interruptions at Vol 90 and 3/30 at Vol 100 (at +7.43 s, +11.95 s,
-and +11.93 s, 0/60 server), while B
-had 0/30 at each volume (interleaved A control 0/10, 0 server) but entered
-ducking on 20/60 counting trials and attenuated non-quiet frames on 15/60.
-The observed reply improvement warrants more testing, but these side effects
-do not justify enabling ducking by default.
+24 对中，11 对仅 B 组完成续答，三对仅 A 组完成续答。
+六对仅 B 组在板端打断，三对仅 A 组在板端打断。
+B 组 23 次请求衰减，15 次实际衰减了原始 PCM 峰值超过 128 的帧。
+17 次板端打断中，九次在确认前已衰减。自然停顿和触发偏晚都会影响归因。
 
-### 24 dB onset carryover, sticky arming, and 300 ms residual gate, 2026-12-23
+纯播报对照包 `20261223-123246` 在音量 90 和 100 分别误触 0/30 和 3/30 次。
+三次分别在开播后 7.43、11.95、11.93 秒，服务端误触 0/60。
+B 组两档均为 0/30，穿插的 A 组为 0/10，服务端均未误触。
+但 B 组 20/60 次进入衰减，15/60 次实际压低了有声帧。
+常规包不默认启用这项实验功能。
 
-Room traces and stock counting logs motivated three changes under 24 dB
-headroom:
+### 24 dB 起音与 300 ms 残余回声判定（2026-12-23）
 
-- Brief 60–120 ms `vad=0` dips immediately before user speech disarmed an
-  already-armed 24 dB policy (`tx05`, `tx08`).
-- Two clear 60 ms frames preceded the VAD rising edge in `tx02`, `tx03`,
-  `room-90-01-A` and `room-90-02-A`. This is consistent with the configured
-  ESP-SR `vad_min_speech_ms = 128 ms`. The traces do not isolate its effect
-  on recognition of the second clause.
-- Four stock counting leaks across 180 trials (`prod-count-90-15`,
-  `stock-100-11`, `stock-100-24`, `stock-100-30`) ended on loud or marginal
-  residual frames. Their logs provide final-frame powers and cumulative
-  statistics, not the last six frame classifications. A four-frame residual
-  trigger is a hypothesis. The synthetic four-frame tests cover that risk
-  without claiming to reproduce the exact historical windows.
+三组记录促成了 `e16e550` 的修改。
 
-The initial implementation (`e16e550`) kept 30 dB behavior unchanged. At 24 dB it retained
-armed state across `<180 ms` silence dips (still clearing `speech_ms_` and
-evidence on every `vad=0`), carried two measured clear pre-onset frames
-across a `vad=0 -> 1` edge, enabled the fast path and raised the pure-residual
-threshold from 240 ms to 300 ms. The review follow-up below tightens when
-those frames qualify.
+- `tx05` 和 `tx08` 在用户开口前有 60–120 ms 的 VAD 静音。
+  当时的策略因此重新等待初始静音。
+- `tx02`、`tx03`、`room-90-01-A` 和 `room-90-02-A` 在 VAD 起音前已有两帧清晰信号。
+  每帧 60 ms，与 ESP-SR 的 `vad_min_speech_ms = 128 ms` 相符。
+  无法单独确定该参数对第二分句识别的影响。
+- 180 次常规包数数中有四次误触，末帧属于大音量或临界残余回声。
+  对应记录为 `prod-count-90-15`、`stock-100-11`、`stock-100-24`、`stock-100-30`。
+  这些日志仅含末帧功率和累计计数，缺少最后六帧的分类。
+  四帧残余回声触发打断是一种假设。合成测试仅验证这一风险。
 
-Offline C++ ASan/UBSan replay of the updated policy passed 481/481 `app_model`
-tests (including 44 policy tests), 4/4 `voice_identity_integration`, and
-108/108 `voice_wake_service` tests. On recorded hardware traces it produced
-0/960 false triggers across all six forced-speech echo sweeps (`v90_-2/0/+1`,
-`v100_-2/0/+1`), preserved 960/960, 673/960, and 960/960 on the three saved
-room captures, produced 0/8 on failure-study counting traces and 0/70 on the
-`duck-ab` counting traces, and raised room recall from 5/13 to 8/13 on the
-failure-study traces (recovering `tx03`, `tx05`, `tx08`; −120 to −180 ms on
-`tx06`/`tx07`) and from 13/24 to 15/24 on `duck-ab` Arm A (median latency
-1,751 ms vs 1,933 ms).
+`e16e550` 保留 30 dB 的判定规则。
+24 dB 下，短于 180 ms 的静音清空语音段和证据，保留允许打断的状态。
+固件可沿用起音前两帧实测清晰信号，支持清晰人声提前打断。
+纯残余帧的时长要求从 240 ms 提至 300 ms。
+下一节列出评审后增加的前置帧限制。
 
-ESP-IDF 6.0.2 built signed BigSmart package `20261223-205835`
-(`ota-20261223-voice110-v2`, `rodakos.bin` 7,663,728 B in 13,959,168 B `ota_0`,
-app SHA-256 `5a83b338afe287a59bf204e8ea78f43ac95bf95683ebe914ab49fff0baf78871`,
-immutable Recovery 338,864 B) and the Stage B trimmed target (`5,250,768 B`);
-JPEG allocator and Camera teardown link audits passed in both builds. After
-NVS-preserving flash on COM6, read-only partition/Recovery verification and
-all 9/9 boot markers passed.
+WSL ASan/UBSan 下，应用模型通过 481/481，其中打断策略 44 项。
+语音身份集成通过 4/4，语音服务通过 108/108。
+两档音量各三个偏移，六组数数回放分别误触 0/960 次。
+三段音箱录波的各偏移检出数仍为 960/960、673/960 和 960/960。
+漏检排查和配对试验的数数轨迹分别误触 0/8 和 0/70 次。
+漏检排查的音箱轨迹从 5/13 提高到 8/13。
+其中 `tx03`、`tx05`、`tx08` 恢复检出，`tx06` 和 `tx07` 提前 120–180 ms。
+A 组从 13/24 提高到 15/24，延迟中位数从 1,933 ms 降至 1,751 ms。
 
-| COM6 suite (`20261223-205835`) | Volume 90 | Volume 100 |
+ESP-IDF 6.0.2 构建签名包 `20261223-205835`，任务号 `ota-20261223-voice110-v2`。
+主固件占 7,663,728 / 13,959,168 B，SHA-256 为 `5a83b338afe287a59bf204e8ea78f43ac95bf95683ebe914ab49fff0baf78871`。
+Recovery 占 338,864 B，Stage B 裁剪固件占 5,250,768 B。
+两种构建均通过 JPEG 分配器和相机资源回收链接检查。
+COM6 增量刷写保留 NVS，分区表、Recovery 只读校验和九个启动标志均通过。
+
+| COM6 常规包 `20261223-205835` | 音量 90 | 音量 100 |
 | --- | --- | --- |
-| Live-mic pure-playback counting (`barge_count.wav`) | 0/30 local, 0/30 server | 0/30 local, 0/30 server |
-| USB barge-in (`single`, `500 ms`, `700 ms`, 2 reps each) | 6/6 local, 6/6 replies | 6/6 local, 6/6 replies |
-| Live room speaker (`barge_single.wav`, 4 delays × 2) | 6/8 local, 3/8 replies (0 server-only) | 6/8 local, 3/8 replies (1 server-only) |
+| 实体麦克风数数，板端 / 服务端误触 | 0/30，0/30 | 0/30，0/30 |
+| USB 单句、500 ms 和 700 ms 双分句，各 2 次 | 6/6 打断，6/6 续答 | 6/6 打断，6/6 续答 |
+| 桌面音箱（`barge_single.wav`，4 种延时 × 2） | 6/8 板端打断，3/8 续答，仅服务端打断 0 次 | 6/8 板端打断，3/8 续答，仅服务端打断 1 次 |
 
-All 60 counting trials completed normally with zero codec write failures. In
-the 16 live desktop-speaker trials, local recall rose to 12/16 (75.0%; 13/16
-including one Vol 100 server abort) with four first-clause early interrupts at
-1,012–1,219 ms (zero duplicate local/server counts). Server traces on the six
-local hits that timed out before a second reply showed `VAD_START`,
-`PLAYBACK_ABORT`, and `VAD_END` arriving cleanly on the server, which stopped
-at `vad-interrupt-started` without running a second ASR turn. Post-voice
-3-cycle Camera smoke passed 3/3 (`error = 0`, `internal_heap_median_drop = 0.0`,
-`internal_free >= 45,363 B`, `dma_free >= 37,119 B`, `internal_largest >= 20,480 B`,
-`supervisor_stack_min_free = 5,992 B`), and device volume returned to 80.
-Controlled live-human 0.5 m and 1.5 m double-talk on COM6 remains open.
+60 次数数均完成，编解码器无写入失败。
+音箱组 12/16 次由板端打断。音量 100 另有一次仅服务端打断，合计 13/16。
+其中四次在第一分句提前打断，延时为 1,012–1,219 ms，未重复计数。
+六次板端打断后未续答。服务端均收到语音开始、取消播报和语音结束事件。
+这些会话停在 `vad-interrupt-started`，没有启动第二轮 ASR。
 
-### Review follow-up: separate arming and pre-onset evidence, 2026-12-24
+语音后相机测试通过 3/3，错误数和内部堆下降中位数均为零。
+内部空闲至少 45,363 B，DMA 空闲至少 37,119 B。
+最大连续内部空闲块至少 20,480 B，监督任务栈至少剩余 5,992 B。
+设备已恢复音量 80，0.5 m 和 1.5 m 的受控真人双讲仍待测。
 
-The review found two ways to count unverified speech. The initial silence
-could also supply the first two speech frames. Later, the prefix could
-shorten the residual gate without any measured clear VAD-positive frame.
-The revised policy separates arming from buffering and waits for that
-independent confirmation. Two 120 ms input frames can no longer supply
-240 ms of prefix credit. The ordinary device frame remains 60 ms.
+### 评审后分离初始静音和前置帧（2026-12-24）
 
-Replay the same recorded frame inputs through `e16e550` and `55675fb`
-using WSL ASan/UBSan. The room A/B rows count first-playback confirmations
-within 3,115 ms of the PC stimulus command. The failure-study row keeps
-its original first-playback criterion.
+旧实现可能把初始静音的末两帧计入语音段。
+即使 VAD 尚未检测到实测清晰人声，前置帧也可能缩短残余回声判定时间。
+`55675fb` 要求初始静音结束后再缓存，并等待同段的独立清晰语音帧。
+两帧各长 120 ms 时，只保留最新一帧。常规硬件帧长仍为 60 ms。
 
-| Recorded inputs | Before | After |
+在 WSL ASan/UBSan 下，用相同输入回放 `e16e550` 和 `55675fb`。
+A、B 两组仅统计电脑发出播放指令后 3,115 ms 内的首次播报打断。
+漏检排查组仍按原有的首次播报范围统计。
+
+| 录制输入 | 修改前 | 修改后 |
 | --- | ---: | ---: |
-| Room failure study | 8/13 | 8/13 |
-| Room A, no ducking | 15/24 | 15/24 |
-| Room B, with experimental ducking | 20/24 | 20/24 |
-| Counting false triggers, failure study | 0/8 | 0/8 |
-| Counting false triggers, A/B study | 0/70 | 0/70 |
+| 音箱漏检排查，检出 | 8/13 | 8/13 |
+| 音箱 A 组，未衰减，检出 | 15/24 | 15/24 |
+| 音箱 B 组，实验衰减，检出 | 20/24 | 20/24 |
+| 漏检排查的数数误触 | 0/8 | 0/8 |
+| 配对试验的数数误触 | 0/70 | 0/70 |
 
-Only `room-100-09-A` changed timing. Two VAD-negative frames followed by
-one marginal pass no longer confirm at 3,106 ms from playback start.
-The next clear onset confirms at 3,706 ms, still within the stimulus.
-Median stimulus-to-confirmation time changed from 1,751 to 1,753 ms in A
-and remained 1,756 ms in B. The six forced-speech counting sweeps remained
-at 0/960 each. The three room sweeps retained 960/960, 673/960 and 960/960.
-The sweeps vary alignment within recordings and do not measure independent
-trials. The historical ducking input does not enable ducking in this build.
+139 条轨迹中仅 `room-100-09-A` 的确认时刻改变。
+两帧 VAD 静音接一帧临界信号不再足以确认打断。
+确认时刻从开播后 3,106 ms 推迟至下一次清晰起音的 3,706 ms，仍在样本时长内。
+从播放插话到确认的延迟中位数，A 组从 1,751 ms 变为 1,753 ms，B 组仍为 1,756 ms。
+六组强制语音的数数回放各为 0/960。
+三段音箱录音仍为 960/960、673/960 和 960/960。
+这些偏移来自同一批录音。常规包未启用 B 组的实验衰减。
 
-#### COM6 retest with the reviewed changes
+#### 评审后 COM6 复测
 
-Seven new boundary cases cover initial arming, missing clear speech,
-residual-only confirmation, mixed and 120 ms frames, replacement of a
-pending prefix, the delayed second onset and a gain transition across
-clock rollover. Six failed against `e16e550`. All 51 policy cases passed
-against `55675fb` under ASan/UBSan.
+七项新增测试覆盖初始静音、缺少清晰人声、纯残余回声、混合帧长和 120 ms 帧。
+另含替换前置帧、第二次起音延迟及计时器回绕时的增益切换。
+`e16e550` 有六项失败，`55675fb` 在 ASan/UBSan 下通过全部 51 项策略测试。
 
-ESP-IDF 6.0.2 produced the development-signed production flavor
-`20261224-070502` (7,663,872 B, SHA-256
-`55c1c124444ea2287efd70124cecfa5135668aeb23f3f6bba82d3bb5e95f7c60`),
-using the same 338,864 B immutable Recovery. The Stage B trimmed build was
-5,250,928 B. Both builds passed the camera teardown and JPEG allocator link
-checks. The incremental flash retained NVS and passed all nine startup checks.
+ESP-IDF 6.0.2 构建开发密钥签名的常规包 `20261224-070502`。
+主固件占 7,663,872 B，SHA-256 为 `55c1c124444ea2287efd70124cecfa5135668aeb23f3f6bba82d3bb5e95f7c60`。
+沿用 338,864 B 的只读 Recovery，Stage B 裁剪固件占 5,250,928 B。
+两种构建均通过相机资源回收和 JPEG 分配器链接检查。
+增量刷写保留 NVS，九个启动标志齐全。
 
-| COM6, ordinary image | Volume 90 | Volume 100 |
-| --- | ---: | ---: |
-| Counting, local / server false interruptions | 0/30, 0/30 | 0/30, 0/30 |
-| USB, local / completed same-session replies | 6/6, 6/6 | 6/6, 6/6 |
-| Room speaker, local / completed same-session replies | 4/8, 1/8 | 5/8, 2/8 |
+| COM6 常规包 | 音量 90 | 音量 100 |
+| --- | --- | --- |
+| 数数，板端 / 服务端误触 | 0/30，0/30 | 0/30，0/30 |
+| USB，板端打断 / 原连接续答完成 | 6/6，6/6 | 6/6，6/6 |
+| 桌面音箱，板端打断 / 原连接续答完成 | 4/8，1/8 | 5/8，2/8 |
 
-All 60 counting prompts matched the expected digest. There were no codec
-write failures or duplicate local/server interruptions of the first playback.
-The room test repeated the four PC speaker delays twice per volume. Local
-confirmations fell from 12/16 to 9/16 and completed replies from 6/16 to
-3/16 between live batches. The six local hits without a reply each had a
-server-side speech end but no second ASR start. This differs from a completed
-ASR call returning empty text. Seven other trials had no interruption.
-The live stories and room input differed between batches, so the fixed-input
-replay and live results must be interpreted separately. Room recall and
-follow-up reliability remain open. The three-cycle post-voice Camera smoke
-completed with zero errors and no median internal heap drop.
+60 次数数的请求摘要均匹配，编解码器无写入错误，首次播报没有重复计数。
+音箱组每档各测四种延时，每种两次。
+与前一批相比，板端打断从 12/16 降至 9/16，续答完成从 6/16 降至 3/16。
+七次未触发打断。其余六次失败中，服务端收到语音结束事件，却未启动第二轮 ASR。
+这六次不能归为空文本。两批的故事和声场不同，不能据此判定策略导致召回率变化。
+语音后相机测试通过 3/3，错误数与内部堆下降中位数均为零。
 
-## Acceptance boundary
+## 验收边界
 
-Host tests cover barge-in timing, VAD end ownership, playback epochs, stale
-audio rejection, PCM continuity across AFE fetch timeouts, and cleanup. The
-hardware gate must additionally demonstrate:
+宿主测试已覆盖打断窗口时序、`vad:end` 所有权、播报代次隔离、过期音频丢弃、跨 AFE fetch 超时的 PCM 连续性以及资源清理。真机硬件门禁还须证明：
 
-- no false interruption during controlled silent playback.
-- proper microphone/reference gain and no reference clipping.
-- complete speech capture after a barge-in, including the spoken tail.
-- repeated same-session interruptions without a second WebSocket or reset.
-- recovery to local wake monitoring after `session.end`, timeout, or error.
-- a controlled real-person test with silence, speech overlap, fan/noise, and
-  reverberation.
+- 受控安静环境持续播报期间零误打断。
+- 麦克风与参考通道增益分档合理且参考通道零削顶。
+- 打断触发后完整保留后续指令人声及句尾尾音。
+- 同一会话内连续多次打断不新建第二条 WebSocket，也不触发意外复位。
+- 收到 `session.end`、超时或报错后可靠恢复本地唤醒监听。
+- 覆盖安静、人声重叠、风扇/底噪与房间混响场景的受控真人双讲验收。
 
-USB-injected protocol passes are lifecycle evidence only. They do not replace
-the acoustic gate.
+经 USB 串口注入通过的协议轮次仅构成软件生命周期证据，不能替代真机声学门禁。

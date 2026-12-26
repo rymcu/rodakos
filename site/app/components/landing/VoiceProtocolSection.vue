@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { SITE_LINKS } from '~/config/links'
+import { getLocalizedSiteLinks } from '~/config/links'
 
-const { copy } = useLandingCopy()
+const { locale, copy } = useLandingCopy()
+const localizedLinks = computed(() => getLocalizedSiteLinks(locale.value))
 </script>
 
 <template>
@@ -36,8 +37,8 @@ const { copy } = useLandingCopy()
     <div class="flex flex-wrap items-center justify-between gap-3 border-t border-muted pt-6">
       <p class="text-sm text-muted">{{ copy.voice.diagramNote }}</p>
       <div class="flex flex-wrap gap-2">
-        <UButton :to="SITE_LINKS.docsHandbook" :label="copy.voice.handbookCta" icon="i-lucide-book-open" color="neutral" variant="outline" />
-        <UButton :to="SITE_LINKS.protocolsLabPath" :label="copy.voice.labCta" icon="i-lucide-flask-conical" variant="soft" />
+        <UButton :to="localizedLinks.docsHandbook" :label="copy.voice.handbookCta" icon="i-lucide-book-open" color="neutral" variant="outline" />
+        <UButton :to="localizedLinks.protocolsLabPath" :label="copy.voice.labCta" icon="i-lucide-flask-conical" variant="soft" />
       </div>
     </div>
     <UPageGrid>

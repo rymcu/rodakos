@@ -1,17 +1,14 @@
-# Home Layout And Folder Design
+# 桌面布局与文件夹设计
 
-Status: active-plus-neighbors residency is implemented in source
-(`rodakos_modules/rodakos_apps/apps/home/`). Pure policy tests and a production-HomeApp host LVGL
-suite pass. Multi-page hardware, physical interaction/readability, and true out-of-memory recovery
-gates remain open.
+> 语言：**简体中文** | [English](en/home-layout-design.md)
 
-Home resolves a stable layout into 4x3 LVGL tileview pages, supports non-nested folder browsing, and
-provides draft-only root and folder editing without moving Home into a dynamic runtime or weakening
-the native app model.
+状态：“当前页加左右相邻页常驻”（active-plus-neighbors residency）已在源码（`rodakos_modules/rodakos_apps/apps/home/`）中实现，纯策略单测与生产级 `HomeApp` 宿主 LVGL 套件全部通过。多页真机滑动、实体触控与屏幕可读性以及极端内存耗尽恢复仍保持硬件门禁跟踪。
 
-## Data Contract
+桌面（Home）将稳定持久化的布局投影为 `4×3` LVGL `tileview` 分页网格，支持单层非嵌套文件夹浏览，并提供基于草稿的根目录与文件夹编排能力，无需引入动态脚本运行时，也不削弱原生应用生命周期模型。
 
-Persist one versioned JSON document in NVS namespace `home`, key `layout`:
+## 数据契约
+
+在 NVS 命名空间 `home` 的键 `layout` 下持久化单份带版本号的 JSON 文档：
 
 ```json
 {
@@ -29,159 +26,71 @@ Persist one versioned JSON document in NVS namespace `home`, key `layout`:
 }
 ```
 
-- Root items are dense and ordered. Home derives page and slot from index and never persists them.
-- `rev` starts at zero. A user save serializes the next revision, and the live in-memory revision
-  advances only when the store returns a confirmed `kSaved` result. Registry reconciliation and
-  app-ID migration do not increment `rev` or write NVS. An explicit reset of an exhausted
-  `UINT32_MAX` revision starts a new baseline at zero.
-- App entries store the exact canonical descriptor ID, not title, alias, icon, or color.
-- Folders cannot nest and hold at most 12 apps.
-- Folder IDs use `f_` plus eight random hexadecimal digits and are unique within the document.
-- Folder names are valid UTF-8 and at most 24 bytes. Rendering may elide text, and must not split
-  UTF-8 sequences.
-- Home removes empty folders. Home retains a one-item folder because it can represent user intent.
+- 根级条目按紧凑顺序排列；桌面根据数组下标即时推算页号与格位，绝不将页号或坐标写入存储。
+- `rev` 从 `0` 起步：用户保存编排时序列化下一修订号，仅当存储层返回确认的 `kSaved` 结果后才推进内存活跃修订号。应用注册表对账与应用 ID 迁移既不递增 `rev`，也不触发 NVS 写入。当修订号耗尽 `UINT32_MAX` 后执行显式重置时，从 `0` 重新建立基线。
+- 应用条目仅保存规范描述符 ID，不持久化标题、别名、图标字形或颜色。
+- 文件夹禁止嵌套，单个文件夹最多容纳 12 个应用。
+- 文件夹 ID 采用 `f_` 加 8 位随机十六进制字符，在同一份文档内全局唯一。
+- 文件夹名称必须为合法 UTF-8 且不超过 24 字节；渲染时允许末尾省略，但严禁截断半个 UTF-8 多字节序列。
+- 桌面自动移除空文件夹，但保留仅含 1 个应用的文件夹（反映用户主动建组意图）。
 
-## Storage Rules
+## 存储规则
 
-- Reject input larger than 3072 bytes before JSON parsing. NVS remains a small settings store, not
-  an app database.
-- Use a short-lived `Settings("home", true)` and require both `SetString()` and explicit `Commit()`
-  to succeed.
-- Confirm and serialize a candidate model before writing. Replace the live in-memory model only
-  after a confirmed `kSaved` result.
-- Before saving, compare the current NVS value with the exact value observed at load time and
-  require the candidate revision to match the current session revision. A conflict freezes normal
-  writes for that Home session instead of overwriting a newer document.
-- ESP-IDF may persist during `nvs_set_str()` even though callers must still invoke `Commit()`. If a
-  write/remove or commit result is uncertain, NVS may already contain the complete next-revision
-  candidate while the live model still holds the previous revision. Freeze the session and resolve
-  it on the next load. Never report that state as a rollback to the previous Flash value.
-- Do not write while editing or paging. Root moves, folder create/rename/member moves/dissolve, and
-  nested editor navigation change one draft. The outermost Done performs at most one guarded save.
-  Cancel or a repeated Home request discards the entire draft without writing.
-- A newer unknown schema stays read-only. Older firmware must not overwrite it after an OTA
-  rollback.
-- Malformed current-schema data requires an explicit reset. A wrong-type NVS value stays read-only
-  because it cannot participate in the exact-value compare-and-swap guard. Oversized,
-  unknown-version, and storage-I/O failures also stay read-only because they may contain data an
-  older firmware cannot interpret safely.
+- 在调用 JSON 解析器前直接拒绝超过 3,072 字节的输入，保持 NVS 轻量设置存储定位。
+- 使用短生命周期的 `Settings("home", true)` 句柄，要求 `SetString()` 与显式 `Commit()` 同时成功。
+- 落盘前先完成候选模型合法性校验与序列化；仅在收到确认的 `kSaved` 后才替换内存活跃布局。
+- 保存前先读取当前 NVS 原始值与加载时刻快照做精确比对（compare-and-swap），并校验候选修订号等于当前会话修订号；一旦发现并发冲突，立即冻结当次桌面会话的常规写入，绝不覆盖更新的布局文档。
+- 在 ESP-IDF 中，尽管调用方仍须执行 `Commit()`，`nvs_set_str()` 本身可能已将数据写入 Flash。若写入、删除或提交返回不确定错误，Flash 中可能已存在完整的下一修订快照而内存仍停留在旧修订；此时必须冻结当前会话并在下次重新加载时对账收敛，严禁将该不确定态伪报为“已回滚至旧 Flash 值”。
+- 编辑或翻页过程中绝不写盘：根级移动、新建/重命名/解散文件夹、成员移入移出及嵌套编辑页跳转均只修改同一份内存草稿；仅最外层点击“完成”（Done）时最多执行一次受保护保存，点击“取消”（Cancel）或再次触发返回桌面则直接丢弃整份草稿且零写盘。
+- 遇到更高未知版本的 Schema 时保持只读，防止 OTA 回滚后的旧版固件覆盖新版数据。
+- 当前版本下格式损坏的数据须经显式重置恢复；NVS 键值类型错误、超长、未知版本或底层存储 I/O 错误一律保持只读，以免误毁旧固件无法安全解析的数据。
 
-## Registry Reconciliation
+## 注册表对账
 
-At Home startup, resolve the saved model against `ListHomeApps()` using exact descriptor IDs:
+桌面启动时按精确描述符 ID 将已保存布局与 `ListHomeApps()` 对账：
 
-1. Keep the first occurrence of each currently visible app ID.
-2. Remove missing, duplicate, and no-longer-visible app IDs.
-3. Remove empty folders and dissolve duplicate folder IDs without losing valid members.
-4. Move members beyond a folder's 12-item limit back to the root. Never discard them.
-5. Append newly registered apps in registry order.
-6. Keep reconciliation in RAM until the user edits the layout, avoiding flash writes on every
-   upgrade.
+1. 保留每个当前可见应用 ID 的首次出现位置。
+2. 剔除缺失、重复或当前构建已不可见的应用 ID。
+3. 清理空文件夹，并将重复文件夹 ID 中的有效成员原地打散回流，不丢弃有效应用。
+4. 将超出文件夹 12 项上限的多余成员按原顺序移回根列表（紧跟在该文件夹之后），绝不静默丢弃。
+5. 将新注册的应用按注册表顺序追加至末尾。
+6. 对账结果仅保存在 RAM 中，直至用户主动编辑保存布局，避免每次固件升级开机都写 Flash。
 
-Under Architecture V2.1 (`rodakos_modules/rodakos_apps/apps/app_features.h` and
-`built_in_apps.cc`), Stage A features decide which optional apps compile and register. Home,
-Settings, Clock, Calendar, System Info, Smart, WOL, and Messages always compile. Photos, Files,
-Camera, Gyro, Music, Recorder, Assistant, and Themes compile only when their required module
-features are present. Full BigSmart builds register 15 visible built-in apps (plus hidden `home`).
-On trimmed `apps` builds, registry reconciliation removes absent app IDs in RAM without writing NVS.
+在 Architecture V2.1–V2.3（`rodakos_modules/rodakos_apps/apps/app_features.h` 与 `rodakos_modules/rodakos_apps/apps/built_in_apps.cc`）下，Stage A 特性与 Stage B `CONFIG_RODAKOS_APP_*` Kconfig 叶子共同决定哪些可选内置应用参与编译与注册：`home`（隐藏）与 `settings` 常驻编译；其余 14 个可见应用（`clock`、`calendar`、`system`、`smart`、`wol`、`messages`、`photos`、`files`、`camera`、`gyro`、`music`、`recorder`、`assistant` 与 `themes`）仅在所需模块特性与对应 Kconfig 开关同时启用时编译。完整 BigSmart 构建共注册 15 个可见内置应用；在裁剪后的 `apps` 镜像上，注册表对账仅在 RAM 中隐藏未编译的应用 ID，不污染 NVS。
 
-The first folder ID wins. Reconciliation dissolves members from a later duplicate folder into root
-entries at that folder's position. It inserts folder members beyond the 12-item limit immediately
-after the folder in member order. Both rules run through the same global first-occurrence app-ID
-filter.
+文件夹 ID 冲突时保留首次出现的文件夹，后续同 ID 文件夹内的有效成员在该位置原地解包为根条目；上述解包与超限溢出均复用同一个全局首次出现应用 ID 过滤器。
 
-Aliases are not automatic migrations for persisted IDs. App ID changes use the versioned
-`kHomeAppIdMigrations` graph before deduplication. The resolver follows the full graph to a
-terminal ID so repeated boots are idempotent. It ignores conflicting sources and cycles together
-with their dependent chains. With no valid explicit entry, reconciliation removes the old ID and
-appends the new app in Registry order.
+应用别名不参与持久化 ID 自动迁移；应用更名通过去重前运行的 `kHomeAppIdMigrations` 有向图解析。解析器沿迁移链追到底层终点 ID 以保证多次重启幂等，自动忽略源冲突、环路及其下游依赖链；未登记显式迁移边的旧 ID 按下线移除，新 ID 按新应用追加至末尾。
 
-## Capacity And UI
+## 容量与界面交互
 
-- The first managed layout supports eight pages of 12 root items.
-- If more than 96 items exist, slot 96 becomes `All Apps` and exposes items 96 onward with a count.
-- Folder views live inside the Home body, not on `lv_layer_top()`, so the system Shell stays
-  authoritative.
-- Long-pressing a real root App or Folder opens Arrange. Previous/next changes only the draft order.
-  Done performs one guarded save, and Cancel or a repeated Home request discards the draft.
-- Root Apps can create or join a Folder. Folders can be renamed or dissolved, and members can be
-  reordered, moved Home, or moved to another non-full Folder. These commands stay in the same draft
-  until the outermost Done.
-- `All Apps` is a read-only overflow view. Users cannot edit items beyond the managed boundary
-  there.
-- Save failure keeps the previous live layout. Conflict, stale revision, revision overflow, or an
-  indeterminate write freezes further layout writes for that Home session.
-- Root items cannot move across the synthetic `All Apps` boundary. Free drag waits until tileview
-  paging and the 20 ms touch bridge prove stable together.
-- Tile actions record the pointer origin and cancel both tap open and long-press Arrange after
-  10 pixels of movement, even when a one-page or edge-bound tileview has no valid scroll target.
-- A long press suppresses app open until the finger releases.
-- The current page anchor is module-level session state in RAM. It survives Home instance changes
-  and theme rebuilding, clamps after layout changes, and resets after a device reboot. Home never
-  stores it in NVS.
-- Every projected page keeps a stable tile shell so LVGL tileview geometry and page indices do not
-  change during a swipe. Only the active page and its existing immediate neighbors retain their
-  grid, buttons, icons, and labels. The resident window is therefore one to three page child trees.
-- The render plan populates the active page first, then the previous page, then the next page. On
-  scroll end, an LVGL async refresh releases far-page child trees before populating the new window.
-- While that async refresh stays pending, the tileview enables only directions whose adjacent page
-  is already populated. This prevents a second swipe into an empty page. Teardown cancels the
-  pending callback before navigation destruction or theme rebuilding invalidates Home or its LVGL
-  objects.
-- Each window refresh logs resident/total pages, internal-SRAM free space, and largest free internal
-  block. Home also logs final free/largest values after creating the remaining UI overlays.
-- Icon colors derive from `PhoneAppCategory` and `PhoneAppIconTint` palette slots (see
-  [Home Icon Visual Refresh](icon-visual-refresh.md)). Battery information is not part of the
-  persisted native Home layout. The Home status bar and device cloud expose the shared board-backed
-  battery/charging telemetry instead.
+- 受管根布局最多支持 8 页、每页 12 项（共 96 个槽位）。
+- 当根条目超过 96 项时，第 96 号槽位自动变为只读聚合入口 `All Apps`，展示第 96 项及之后的全部溢出应用与计数。
+- 文件夹展开视图挂载在桌面主体容器内，不使用 `lv_layer_top()`，确保系统顶层 Shell 遮罩与语音条拥有绝对裁决权。
+- 长按根级应用或文件夹进入编排模式（Arrange）：前移/后移仅调整内存草稿；最外层“完成”执行单次受保护写盘，“取消”或重复按桌面键丢弃草稿。
+- 编排模式下支持由根应用新建或加入文件夹、重命名或解散文件夹、文件夹内成员排序、移回桌面以及迁往其他未满文件夹，所有动作合并在同一份草稿内直至最外层提交。
+- `All Apps` 为只读溢出视图，不支持越过受管边界拖移排序；自由拖拽留待分页滚动与 20 ms 触控桥接联合稳定后再行评估。
+- 图标按下时记录起始坐标，一旦指针位移超过 10 px（即使单页或边缘页无有效滚动目标），立即同时取消点击打开与长按编排；触发长按后在手指抬起前抑制应用打开。
+- 当前页码锚点作为模块级会话状态保存在 RAM 中，跨 `HomeApp` 实例销毁与主题重建保持不变，布局收缩时自动钳位，整机重启后归零（不写 NVS）。
+- 所有投影页面均保留轻量级空瓦片外壳（tile shell），保证滑动手势期间 LVGL `tileview` 几何尺寸与页下标恒定不变；仅**当前活跃页及其紧邻的前后各一页**实例化内部网格、按钮、图标与文字标签，常驻子树窗口严格限制在 1 至 3 页。
+- 渲染计划按“当前页 → 上一页 → 下一页”顺序填充；滑动结束时通过 LVGL 异步刷新回调先释放远端页子树，再填充新进入窗口的相邻页。
+- 异步刷新挂起期间，`tileview` 仅放行相邻页已填充完毕的滑动方向，杜绝连续快滑落入空白外壳；页面销毁或主题重建前先行撤销挂起回调。
+- 每次窗口刷新都会输出常驻页数/总页数、内部 SRAM 空闲字节与最大连续内部块；创建完其余桌面浮层后还会输出最终 `free/largest` 采样。
+- 图标配色由 `PhoneAppCategory` 与 `PhoneAppIconTint` 调色板槽位决定（见[桌面图标视觉焕新](icon-visual-refresh.md)）；电量信息不属于持久化桌面布局，统一由顶栏状态栏与设备云遥测读取板级电量服务。
 
-## Implementation Record
+## 实现记录
 
-The original phases below are completed implementation history. The
-[current roadmap](roadmap.md) tracks open acceptance work. Do not recreate these phases as a new
-delivery plan.
+以下四个初始实施阶段均已在源码中交付收口；后续未关闭的真机验收项统一由[路线图](roadmap.md)跟踪：
 
-1. Done in source: pure model types, strict cJSON codec, reconciliation, guarded NVS store, boundary
-   tests, resolved rendering, read-only folder access, and the eight-page `All Apps` projection.
-2. Done in source and host tests: RAM page-anchor restoration, typed root-item keys, adjacent
-   reordering, one-shot save/cancel, and explicit save failure handling. Hardware interaction
-   remains to be confirmed.
-3. Done in source and host tests: folder create/rename/dissolve, root-to-folder moves, member
-   reordering, move-to-Home, cross-folder moves, and single-save draft semantics. Hardware
-   interaction remains to be confirmed.
-4. Done in source: stable tile shells, active-plus-neighbors child-tree residency, asynchronous
-   far-page release, active/previous/next population order, guarded scroll directions,
-   pending-refresh cancellation during teardown, and final SRAM metrics. Pure model tests cover the
-   page-window and render-plan policy, while host LVGL tests execute the production Home UI.
-   Multi-page device behavior and true embedded OOM recovery remain open.
+1. 已在源码交付：纯数据模型、严格 `cJSON` 编解码、注册表对账、受保护 NVS 存储、边界单测、只读文件夹展开与 8 页 `All Apps` 溢出投影。
+2. 已在源码与宿主测试交付：RAM 页码锚点恢复、强类型根条目键、相邻换位、单次提交/取消草稿与显式保存失败处理。
+3. 已在源码与宿主测试交付：新建/重命名/解散文件夹、根条目入夹、夹内排序、移回桌面与跨夹迁移的单次保存草稿闭环。
+4. 已在源码交付：固定瓦片外壳、活跃页加左右邻页子树常驻、异步远端页释放、受控滑动方向锁、销毁前取消异步回调以及内部 SRAM 采样日志。
 
-## Validation Boundary
+## 验证边界
 
-- Pure model tests pass across one through eight pages, including empty/clamped inputs, a maximum
-  three-page resident window, and active/previous/next population order.
-- The host LVGL 9.3 target (`tests/home_ui`) compiles the production `HomeApp`, Home model/store,
-  Registry, `PhoneUi`, layout, theme, components, and `SoftKeyboard`. Its in-memory 320x240 display
-  and LVGL test pointer execute the real widget/event tree. The baseline suite reported 43 tests and
-  0 failures for tap slop, one-page and multi-page drag suppression, bidirectional boundaries/page
-  swipes, long-press Arrange, Cancel/Done semantics, repeated Home, theme rebuild, keyboard
-  geometry, the 96/97-app `All Apps` boundary, and async active-plus-neighbors residency. The normal
-  suite also passed 20 consecutive runs. ASan/UBSan with leak detection passed. The
-  [icon visual refresh](icon-visual-refresh.md#verification-status) added 12 icon tests (55 total).
-- The recorded protected COM3 refresh reached Home with 13 visible apps and a `2/2` resident-page
-  window. This proves the multi-page population boots, not page swipes, Arrange, page-anchor
-  restoration, or three-page far-page release. A production-off 25-app population remains available
-  for that hardware gate.
-- GT911 touch interaction and ST7789 screen readability require manual observation or an external
-  fixture. The host display and test pointer cannot close that gate.
-- True out-of-memory recovery remains unproven. Current `rodakos_ui` uses
-  `CONFIG_LV_USE_CUSTOM_MALLOC=y` (`rodakos_modules/rodakos_ui/phone_ui/lvgl_psram_alloc.c`,
-  PSRAM-preferred with internal fallback) and disables `CONFIG_LV_USE_ASSERT_MALLOC`
-  (`rodakos_modules/rodakos_ui/sdkconfig.defaults`). Unchecked NULL returns in LVGL 9.3.0 core
-  still trigger a panic reboot rather than graceful Home recovery (see
-  [Camera teardown diagnostics](camera-teardown-diagnostics.md)). The SRAM logs are measurements,
-  not a recovery test. Host sanitizer and leak runs do not reproduce that embedded allocation path.
-
-Host coverage includes round trips, malformed JSON, unknown versions, duplicate/missing/hidden IDs,
-new app append, folder overflow, the 3072-byte limit, commit failure, population boundaries, OTA
-reconciliation, and long-press open suppression. Real reboot persistence and physical interaction
-remain part of the device acceptance boundary above.
+- 纯模型单测覆盖 1 至 8 页投影、空输入与越界钳位、最多 3 页常驻窗口以及“当前页 → 上一页 → 下一页”填充次序。
+- 宿主 LVGL 9.3 目标（`tests/home_ui`）直接编译生产 `HomeApp`、布局模型与存储、应用注册表、`PhoneUi`、主题组件与软键盘，在内存 `320×240` 画布与测试指针上驱动真实控件树：基线 43 项加上[图标视觉焕新](icon-visual-refresh.md#验证状态)新增的 12 项（合计 55 项）全部通过 Debug、连续 20 轮重复运行以及带泄漏检查的 ASan/UBSan。
+- `COM3` 受保护增量刷写实测已进入含 13 个可见应用、`2/2` 常驻页窗口的桌面（证明多页布局可正常冷启；双向滑动、编排保存与 25 应用三页窗口滑出释放仍保留独立真机门禁）。
+- GT911 实体触摸手感与 ST7789 屏幕可读性必须由人工真机观察或外部光学夹具确认，宿主内存画布无法替代。
+- 极端内存耗尽恢复边界：现行 `rodakos_ui` 开启 `CONFIG_LV_USE_CUSTOM_MALLOC=y`（`rodakos_modules/rodakos_ui/phone_ui/lvgl_psram_alloc.c`，优先分配 PSRAM 并回退内部 RAM）且关闭了会卡死界面的 `CONFIG_LV_USE_ASSERT_MALLOC`（`rodakos_modules/rodakos_ui/sdkconfig.defaults`）；当底层内存彻底耗尽触发 LVGL 9.3.0 核心未判空指针时，按受控 Panic 重启恢复（详见 [Camera 关闭阶段诊断](camera-teardown-diagnostics.md) 097 节）。

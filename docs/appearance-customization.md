@@ -1,186 +1,104 @@
-# Device Appearance Resources
+# 设备外观资源定制
 
-RodakOS loads a signed local package containing a boot logo, Home wallpaper, and theme. Rodak
-compiles text/TTF/PNG sources on the desktop. ESP32-S3 receives pixels and a bounded timeline. The
-firmware retains its built-in EDIX `RODAKOS` animation. Appearance resources do not change the main
-firmware, immutable Recovery, or partitions.
+> [English](en/appearance-customization.md)
 
-Under Architecture V2.1 (`rodakos_modules/rodakos_ui/CMakeLists.txt`), `appearance` is a Stage A
-feature separate from light `ui` and `motion`. Enabling `appearance` compiles `boot_animation.cc`,
-`theme_presets.cc`, and `appearance_service.cc`, links `rodakos_modules/rodak_appearance/`, and
-enables `RODAKOS_APP_THEMES` and `RODAKOS_SETTINGS_THEMES`
-(`rodakos_modules/rodakos_apps/apps/app_features.h`). The default `rymcu_bigsmart` board recipe
-includes `appearance` and `motion`. Declarative products must list `appearance` explicitly.
+RodakOS 支持加载经签名的本地外观资源包，包含开机标志、桌面壁纸与主题配色。Rodak 在桌面端将文本、TTF 字体与 PNG/JPEG 素材编译为像素与有界时间轴，ESP32-S3 直接接收编译后的像素与时间轴数据。固件保留内置 EDIX `RODAKOS` 开机动画；外观资源不会改动主固件、不可变 Recovery 或分区表。
 
-This describes the current implementation. Host tests, compiler checks, and a firmware build do not
-prove wireless hardware acceptance. Physical trust approval, download, reboot adoption,
-interruption recovery, SD timing, and display readability need separate device evidence.
+在 V2.1 架构（`rodakos_modules/rodakos_ui/CMakeLists.txt`）下，`appearance` 是独立于轻量 `ui` 与 `motion` 的 Stage A 特性。启用 `appearance` 会编译 `rodakos_modules/rodakos_ui/phone_ui/boot_animation.cc`、`rodakos_modules/rodakos_ui/phone_ui/theme_presets.cc` 与 `rodakos_modules/rodakos_ui/phone_os/appearance_service.cc`，链接 `rodakos_modules/rodak_appearance/`，并开启 `RODAKOS_APP_THEMES` 与 `RODAKOS_SETTINGS_THEMES`（`rodakos_modules/rodakos_apps/apps/app_features.h`）。默认 `rymcu_bigsmart` 板级配方已包含 `appearance` 与 `motion`；声明式产品配方须显式列出 `appearance`。
 
-## Device workflow and publisher pinning
+本文描述当前固件实现。主机测试、编译检查与固件构建不能替代无线实机验收；触屏信任确认、资源下载、重启生效、中断恢复、SD 卡耗时与屏幕可读性均需独立的真机证据。
 
-1. Pair BigSmart with Rodak and configure a reachable device-service origin. The supported product
-   key is `rymcu-bigsmart`.
-2. In Rodak, design, generate a preview, and publish the previewed release. The default is EDIX
-   `RODAKOS`, 2500 ms, with a letter entrance.
-3. Open the device **Themes** app (主题), tap **发布端**, tap **读取/刷新**, and compare
-   **发布端指纹** with Rodak. Exit remote control, then physically touch **指纹一致，确认信任**.
-   Both press and click must originate from physical touch, and the displayed key must remain
-   unchanged. Remote pointer and serial events cannot grant trust.
-4. Wait for `pending_reboot`, then restart. Downloading does not restart an active application. Use
-   the device's `applied` and `activeRevision` report to check adoption.
+<a id="device-workflow-and-publisher-pinning"></a>
+## 设备端流程与发布端公钥固定
 
-RSA-2048/SHA-256 signs deployments. `keyId` is SHA-256 of SPKI DER. The displayed fingerprint
-contains the first 32 hex characters in groups of four. The device persists the full key ID, public
-key, and origin in `appearance` NVS. This is public-key pinning, not a numeric PIN. A new key or
-origin requires another physical approval. Identity revocation forgets publisher trust.
+1. 将 BigSmart 与 Rodak 配对，并配置可达的设备服务端地址。当前支持的产品标识（Product Key）为 `rymcu-bigsmart`。
+2. 在 Rodak 中编辑外观、生成预览并发布该预览版本。默认配置为 EDIX `RODAKOS`、时长 2500 ms、逐字母入场。
+3. 打开设备端 **主题** 应用，依次点击 **发布端**、**读取/刷新**，核对屏幕上的 **发布端指纹** 与 Rodak 显示值一致。退出远程控制后，在设备屏幕上用手指真机触控点击 **指纹一致，确认信任**。按下与抬起事件都必须来自真实触屏硬件，且屏幕展示的公钥不得在确认中途变化；远程指针与串口注入事件均无法授予信任。
+4. 等待状态变为 `pending_reboot` 后重启设备。下载过程不会打断或重启当前正在运行的应用；重启后可根据设备上报的 `applied` 与 `activeRevision` 核对生效情况。
 
-Rodak's legacy service uses HTTP on a trusted LAN. Signatures authenticate resources but do not
-encrypt Bearer tokens, download tickets, or contents. No private-IP enforcement exists. Public HTTP
-is not an accepted production transport. The optional
-[trusted server transport](trusted-server-discovery.md) provides a direct Rodak HTTPS listener and
-a USB-installed certificate/name pin. In this mode every Appearance API/artifact request uses the
-pinned HTTPS origin, without a public-CA or plaintext fallback.
+部署清单采用 RSA-2048 / SHA-256 签名，`keyId` 为 SPKI DER 的 SHA-256 摘要，界面指纹展示前 32 位十六进制字符（每 4 位一组）。设备在 `appearance` NVS 命名空间持久化完整 `keyId`、公钥与服务端源地址。该机制是公钥固定（public-key pinning），而非数字 PIN 码。更换密钥或变更源地址都必须重新在真机触屏确认；设备身份撤销会一并清除发布端信任。
 
-The first HTTP-to-HTTPS transition changes the publisher origin and still needs physical approval.
-Ordinary IP changes preserve the stable logical hostname. Changing the HTTPS port changes the
-origin again. Server discovery never updates `appearance` trust on the owner's behalf.
+Rodak 传统服务模式在受信任局域网内使用 HTTP：RSA 签名能够认证资源包完整性与来源，但不会加密 Bearer 令牌、下载票据或包内容，也未强制限制私有 IP 网段，因此公网明文 HTTP 不可用于生产环境。可选的 [可信服务器传输](trusted-server-discovery.md) 提供 Rodak 直连 HTTPS 监听与经 USB 安装的证书/主机名固定记录；启用该模式后，所有外观接口与制品下载均强制走已固定的 HTTPS 源地址，不回退公共 CA 或明文 HTTP。
 
-Every request requires device authentication. Tickets bind device, deployment, and `tokenVersion`,
-expire after ten minutes, and reject superseded deployments. The firmware constructs fixed paths
-under its configured origin and disables redirects:
+首次从 HTTP 切换到 HTTPS 会改变发布端源地址，仍需一次真机触屏确认。常规局域网 IP 变动因保持稳定逻辑主机名而无需重认，但修改 HTTPS 端口会再次改变源地址。服务器自动发现绝不会越过设备所有者自行改写 `appearance` 发布端信任。
+
+所有请求均须携带设备身份认证。下载票据同时绑定设备、部署单与 `tokenVersion`，10 分钟后过期，并自动拒绝已被新版本取代的部署单。固件在已配置的源地址下拼接固定路径，并关闭 HTTP 自动重定向：
 
 - `GET /api/v1/aiot/appearance/publisher`
 - `POST /api/v1/aiot/appearance/download-ticket`
 - `GET /api/v1/aiot/appearance/manifests/:deploymentId?ticketId=…`
 - `GET /api/v1/aiot/appearance/artifacts/:deploymentId?ticketId=…`
 
-The server supports a single Range. The firmware starts with a full GET, then resumes a valid
-partial with `Range: bytes=N-`. A 206 must match exact start/end/total and the remaining length. A
-200 resets the file before restarting. Transient failures retry at 5/15/60 seconds, at most three
-retries. A 401 refreshes authentication once. A second rejection is terminal. Exhaustion requires a
-new published revision after fixing the cause.
+服务端支持单段 `Range` 请求。固件首次发起完整 `GET`，中断后对合法半成品以 `Range: bytes=N-` 断点续传。HTTP 206 响应的起止偏移、总长度与剩余字节数必须精确吻合；收到 HTTP 200 时先重置本地临时文件再重新写入。临时网络错误按 5 / 15 / 60 秒退避重试，最多重试 3 次。遇到 HTTP 401 时刷新一次设备认证，第二次仍被拒绝则视为终态失败；重试耗尽后需排查原因并在桌面端重新发布新修订号。
 
-## RAP1 and signed manifest
+## RAP1 容器与签名清单
 
-A package has a 16-byte header, UTF-8 JSON metadata, and contiguous pixels. Resource offsets are
-relative to the pixel payload. All header fields after the ASCII magic are little-endian.
+每个资源包由 16 字节定长包头、UTF-8 JSON 元数据与连续像素区组成。资源偏移量均相对于像素区起点计算，ASCII 魔数之后的包头字段均为小端序。
 
-| Offset | Bytes | Value |
+| 偏移 | 字节数 | 取值 |
 | --- | ---: | --- |
 | 0 | 4 | ASCII `RAP1` |
-| 4 | 2 | Version `1` |
-| 6 | 2 | Width `320` |
-| 8 | 2 | Height `240` |
-| 10 | 2 | Resource count |
-| 12 | 4 | JSON byte count |
+| 4 | 2 | 版本 `1` |
+| 6 | 2 | 宽度 `320` |
+| 8 | 2 | 高度 `240` |
+| 10 | 2 | 资源条目数 |
+| 12 | 4 | JSON 字节长度 |
 
-Schema `rodak-appearance-v1` defines animation kind/template/colors/duration, units, optional
-wallpaper, theme, and resources. Units contain `resourceId/x/y/startMs/durationMs`, with upper-left
-coordinates. Entrance uses SmoothStep. `letters` and `rise` move from `y + 10`. `fade` does not
-move. The root fades for 220 ms after its configured display interval and system readiness. The LVGL
-timer uses actual elapsed ticks, every 33 ms. Preview timing is not a startup-time guarantee.
+`rodak-appearance-v1` 模式（Schema）定义动画类别、模板、配色、时长、图元列表、可选壁纸、主题与资源表。每个图元包含 `resourceId/x/y/startMs/durationMs`（左上角坐标），入场插值采用 SmoothStep：`letters` 与 `rise` 从 `y + 10` 平移入场，`fade` 原地淡入。达到设定展示时长且系统就绪后，根图层执行 220 ms 淡出。LVGL 定时器按 33 ms 周期读取真实流逝节拍推进画面；桌面端预览时长不构成开机总耗时的硬实时承诺。
 
-| Format | Layout |
+| 像素格式 | 内存布局 |
 | --- | --- |
-| `a4` | `ceil(width/2)` bytes per row. Left pixel in high nibble. Expand each nibble × 17 to A8. |
-| `rgb565` | Little-endian RGB565, two bytes per pixel |
-| `rgb565a8` | Full RGB565 color plane, then full one-byte alpha plane |
+| `a4` | 每行 `ceil(width/2)` 字节，左像素占高 4 位，解码时每个半字节乘以 17 展开为 A8 |
+| `rgb565` | 小端序 RGB565，每像素 2 字节 |
+| `rgb565a8` | 先存放完整 RGB565 颜色平面，再紧接完整单字节 Alpha 平面 |
 
-Manifest envelope `{ signedPayload, signature, keyId }` signs the original Base64-decoded UTF-8
-payload bytes with RSA-2048/SHA-256. Do not parse and reserialize before checking the signature.
-Payload binds deployment, device ID/Key, product, revision, mode, release, package size/SHA-256,
-dimensions, and key. The firmware checks digest and metadata bounds again when loading from SD.
+清单信封 `{ signedPayload, signature, keyId }` 直接针对 Base64 解码后的原始 UTF-8 载荷字节做 RSA-2048 / SHA-256 签名；验签前严禁先解析再重序列化。载荷绑定部署 ID、设备 ID/Key、产品标识、修订号、模式、发布版本 ID、资源包大小与 SHA-256、屏幕尺寸及签名公钥标识。从 SD 卡加载资源时，固件会再次复核文件摘要与元数据边界。
 
-Desired shadow carries `appearance.{deploymentId,releaseId,revision,mode,keyId}`. Reported shadow
-carries capabilities, active/pending revision, status/progress, publisher, failure reason, theme
-source, and timings. Partial desired updates preserve appearance when light controls change.
-Resource state and keys are independent of firmware OTA.
+期望影子（Desired Shadow）下发 `appearance.{deploymentId,releaseId,revision,mode,keyId}`；上报影子（Reported Shadow）回传设备能力、当前生效/待生效修订号、状态与下载进度、已信任发布端、失败原因、主题来源及耗时指标。局部期望影子更新（如调节灯光）会保留既有外观字段。外观资源状态与签名密钥同固件 OTA 完全独立。
 
-## Startup, memory and SD budgets
+## 启动、内存与 SD 卡预算
 
-| Limit | Value |
+| 限制项 | 预算值 |
 | --- | --- |
-| Display | 320 × 240 |
-| Package / JSON | 512 KiB / 16 KiB |
-| Decoded resource data | ≤384 KiB, including animation and wallpaper |
-| Private JSON allocations | ≤96 KiB shared across appearance JSON nodes and print buffers, including the 16-byte allocation headers |
-| Input / staging buffers | Metadata ≤16 KiB, small file / HTTP input ≤8193 bytes each, download IO 4096 bytes |
-| Desired appearance JSON | ≤1024 bytes, exactly five protocol fields, projected by MQTT into a fixed 384-byte buffer |
-| Animation units | 32, plus one wallpaper |
-| Duration | 1000–5000 ms, default 2500 ms |
-| Wallpaper | RGB565, 153600 bytes (150 KiB) |
-| Boot-load acceptance | 1500 ms from `BeginBootLoad()` |
-| Free SD space before download | Remaining package bytes + 8192 bytes |
+| 显示分辨率 | 320 × 240 |
+| 资源包 / JSON 上限 | 512 KiB / 16 KiB |
+| 解码后资源总字节数 | ≤ 384 KiB（含开机动画与桌面壁纸） |
+| 私有 JSON 分配上限 | ≤ 96 KiB（外观 JSON 节点与序列化缓冲共用，含每次分配 16 字节头部） |
+| 输入与暂存缓冲 | 元数据 ≤ 16 KiB，小文件 / HTTP 响应各 ≤ 8193 字节，下载分块 IO 4096 字节 |
+| 期望影子外观 JSON | ≤ 1024 字节，严格限定 5 个协议字段，由 MQTT 投影进 384 字节定长缓冲 |
+| 动画图元数 | 最多 32 个图元，外加 1 张壁纸 |
+| 动画时长 | 1000–5000 ms，默认 2500 ms |
+| 桌面壁纸 | RGB565，153600 字节（150 KiB） |
+| 开机加载准入窗口 | 自 `BeginBootLoad()` 起 1500 ms |
+| 下载前 SD 卡可用空间 | 剩余待下载字节数 + 8192 字节 |
 
-Desktop imports allow 16 MiB per source and images up to 4096 × 4096. Text is a single line of at
-most 32 Unicode code points, 16–80 px, with a font covering every character. PNG is required for a
-logo. Wallpaper accepts PNG or JPEG. No font parser or script engine runs on the device.
+桌面端导入单文件上限为 16 MiB、分辨率最高 4096 × 4096；文本限制单行最多 32 个 Unicode 码点、字号 16–80 px，且所选字体须覆盖全部字符。开机标志必须使用 PNG，壁纸支持 PNG 或 JPEG。设备端不运行任何字体解析器或脚本引擎。
 
-`BeginBootLoad()` starts after Board Manager and overlaps display setup. Built-in mode does not
-wait for SD. `WaitBootAssets()` uses only the remaining budget. Missing, invalid, or slow resources
-fall back for the current boot. Late results cannot replace the current UI. This budget limits
-waiting and acceptance, not cancellation of blocking SD-driver calls. Resources allocate in PSRAM.
-Non-wallpaper buffers release after playback. `PhoneUi` keeps the shared Home wallpaper.
+`BeginBootLoad()` 在 Board Manager 初始化后立即启动，与显示屏初始化并行推进；内置模式不等待 SD 卡。`WaitBootAssets()` 只等待剩余预算窗口，缺失、损坏或超时未就绪的资源在当次启动直接回退内置外观，迟到的加载结果绝不中途替换已呈现的界面。该时间预算限制的是主流程等待与采纳窗口，不强行中断底层阻塞式 SD 驱动调用。像素缓冲分配在 PSRAM 中，非壁纸动画缓冲在播放结束后立即释放，仅由 `PhoneUi` 继续持有共享桌面壁纸。
 
-The private, bounded JSON allocator does not change process-wide cJSON hooks. RGB resources read
-directly into final PSRAM buffers. A4 expands with a ≤160-byte internal row buffer. Decoding does
-not retain an entire package or package JSON tree. Boot verification also releases its cloud
-configuration, manifest, and signature result before allocating pixels. The download worker waits
-until boot loading and animation playback finish, so HTTP/download buffers do not overlap the
-complete boot animation data. State persistence and reporting can still allocate private JSON while
-pixels remain retained. The two controlled budgets sum to 480 KiB. Full-screen RGB565A8 logo plus
-RGB565 wallpaper uses 384000 bytes, within the decoded limit.
+带上限的私有 JSON 分配器不改动进程全局 cJSON 钩子。RGB 资源直接读入最终 PSRAM 缓冲，A4 格式通过 ≤ 160 字节的内部行缓冲流式展开，解码全程不驻留整包字节或完整包 JSON 树。开机验签在分配像素前还会先行释放云端配置副本、清单文本与验签临时对象。后台下载工作线程会等待开机加载与动画播放全部结束后才启动，使 HTTP 下载缓冲与开机动画像素绝不重叠占用内存；状态持久化与影子上报则仍可在保留壁纸像素期间使用私有 JSON 预算。两项受控预算合计 480 KiB：全屏 RGB565A8 标志加全屏 RGB565 壁纸共占 384000 字节，恰好落在解码上限之内。
 
-These are resource and private-JSON allocation limits, not a hard limit on total physical PSRAM
-use. Descriptors, STL strings/containers, serialized JSON copies, global MQTT JSON, SDK transport,
-allocator bookkeeping, and other firmware services are outside those counters. This build permits
-ordinary malloc allocations over 512 bytes to use PSRAM. Actual heap overhead and peak use need
-device free-PSRAM measurements.
+上述数值是外观像素与私有 JSON 计数器的受控上限，而非整机总 PSRAM 占用的硬边界：描述符、STL 字符串与容器、JSON 序列化副本、全局 MQTT JSON、SDK 传输层、堆分配器元数据及其他固件服务均在计数器之外（当前构建允许超过 512 字节的常规 `malloc` 进入 PSRAM），真实堆开销与峰值仍须以真机剩余 PSRAM 实测为准。
 
-SD directory `/rodakos/appearance/` contains `a.rap/b.rap`, matching `.manifest` files, and
-temporary `.rap.part` files. `a.part.meta/b.part.meta` store origin and a signed manifest. The
-worker checks new tickets against that binding before resuming. A durable prefix can survive retries
-and reboots. Invalid signatures, hashes, ranges, or superseded deployments discard it. The worker
-checks, syncs, and renames the inactive slot before saving pending NVS state. Two packages take up
-to about 1 MiB plus manifests. A temporary download may require one more package. Namespace
-`appearance`, key `state`, stores publisher, active/pending/previous revision, trial/rejected
-revision, and local theme.
+SD 卡目录 `/rodakos/appearance/` 存放双槽位 `a.rap` / `b.rap`、配套 `.manifest` 清单与临时 `.rap.part` 文件，`a.part.meta` / `b.part.meta` 保存源地址与签名清单。下载工作线程在断点续传前先校验新票据是否仍与该元数据绑定：合法前缀可跨重试与跨重启续传，签名不符、摘要不符、区间异常或部署被取代时立即丢弃重下。工作线程先对非活动槽位完成校验、`fsync` 与原子重命名，最后才将待生效状态写入 NVS。双槽位常驻包约占 1 MiB 加清单，下载临时文件最多再占 1 份包空间。NVS 命名空间 `appearance` 下的 `state` 键保存发布端信息、当前生效/待生效/上一可用修订号、试运行/已拒绝修订号及本地主题覆盖。
 
-A pending version becomes a persisted boot trial before use. The main loop marks it healthy after
-system startup and animation completion. An unconfirmed trial recovers at the next boot. Invalid
-resources can use the prior valid package or built-in resources. File-pair/NVS transitions still
-require hardware power-interruption verification.
+待生效版本在开机启用前先落盘为启动试运行（boot trial）状态，待系统完成启动且开机动画播放完毕后，由主循环确认为健康状态。未获确认的试运行版本会在下次启动自动回退，损坏资源可回退至上一份合法外观包或内置资源。文件对与 NVS 切换边界的断电容错仍需专门的硬件断电实测闭环。
 
-## States and local theme
+## 状态机与本地主题
 
-States are `idle`, `awaiting_trust`, `waiting_device`, `deferred_busy`, `downloading`,
-`pending_reboot`, `applied`, `failed`, `fallback`, `superseded`. Only `applied` proves adoption.
-Inspect `error` and `fallbackReason` on failure. Downloads defer during boot trials, OTA,
-voice/recording, screen/camera streams, or when the largest free internal block is below 8192 bytes.
-The MQTT-connected main loop retries scheduling periodically.
+外观状态集合包括 `idle`、`awaiting_trust`、`waiting_device`、`deferred_busy`、`downloading`、`pending_reboot`、`applied`、`failed`、`fallback` 与 `superseded`，只有 `applied` 代表新外观已正式采纳生效；失败或回退时可查看 `error` 与 `fallbackReason`。处于启动试运行、固件 OTA、语音/录音、屏幕/相机推流期间，或内部 RAM 最大连续空闲块低于 8192 字节时，下载任务自动延后，待 MQTT 连通的主循环周期性重新调度。
 
-Selecting a preset in the Themes app immediately applies that preset/default primary and saves a
-local override without removing animation or wallpaper. Ordinary later boots retain it. A newer
-online version clears that override on adoption. Global RodakOS and `PhoneUi` share colors. Primary
-button foreground selects for contrast.
+在设备端 **主题** 应用中选择预设主题会立即套用该预设及其默认主色，并保存为本地主题覆盖，同时保留当前开机动画与桌面壁纸；常规重启会保留该本地覆盖，而后续采纳更新的在线外观版本时会自动清除该覆盖。全局 RodakOS 控件与 `PhoneUi` 共用同一套语义配色，主按钮前景色按对比度自动择优。
 
-Restore Built-in is a signed builtin deployment without a package download. Current built-in
-appearance is EDIX, no custom wallpaper, dark preset, and primary `#79cbff`. It clears a previous
-local theme override. A user can select a local theme again afterward.
+“恢复内置外观”是一条无需下载资源包的签名内置部署指令。当前内置外观为 EDIX 动画、无自定义壁纸、深色（Dark）预设与主色 `#79cbff`；执行后会清除此前的本地主题覆盖，之后用户仍可再次手动选择本地预设主题。
 
-## Implementation and verification
+## 代码实现与验证边界
 
-- [AppearanceService](../rodakos_modules/rodakos_ui/phone_os/appearance_service.h): worker,
-  pinning, SD and NVS state.
-- [AppearanceStatusSnapshot](../components/rodakos_cloud/phone_os/appearance_status.h): shared
-  snapshot fields exposed to UI and cloud layers.
-- `rodakos_modules/rodak_appearance/`: metadata, signature, and revision policy.
-- [BootAnimation](../rodakos_modules/rodakos_ui/phone_ui/boot_animation.h): LVGL surface and
-  elapsed-time rendering.
-- [PhoneUi](../rodakos_modules/rodakos_ui/phone_ui/phone_ui.h), Home, Themes, and Settings:
-  wallpaper, unified theme, physical trust.
-- `tests/home_ui/`: production LVGL rendering/lifetime tests. The built-in logo font is a host
-  fake.
+- [AppearanceService](../rodakos_modules/rodakos_ui/phone_os/appearance_service.h)：后台下载线程、发布端公钥固定、SD 双槽位与 NVS 状态机。
+- [AppearanceStatusSnapshot](../components/rodakos_cloud/phone_os/appearance_status.h)：向界面层与设备云层暴露的共享状态快照字段。
+- `rodakos_modules/rodak_appearance/`：RAP1 元数据解析、RSA 验签与修订号策略。
+- [BootAnimation](../rodakos_modules/rodakos_ui/phone_ui/boot_animation.h)：LVGL 动画图层与按真实流逝时间渲染。
+- [PhoneUi](../rodakos_modules/rodakos_ui/phone_ui/phone_ui.h) 及桌面、主题、设置应用：桌面壁纸、统一主题配色与真机触屏信任确认。
+- `tests/home_ui/`：生产级 LVGL 渲染与生命周期主机测试（内置标志字体在主机测试中使用桩字体）。
 
-Rodak's `docs/appearance-customization.md` contains the desktop usage guide. Host suites do not
-prove physical approval, ST7789 output, slow-card timing, or wireless delivery.
+Rodak 桌面端提供外观编辑与发布界面。主机测试套件不能替代真机触屏授权、ST7789 屏幕实显、慢速 SD 卡时序及无线分发验收。
