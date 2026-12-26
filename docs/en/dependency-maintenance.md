@@ -14,6 +14,26 @@ Migration checks passed the [board-generation regression](../../tests/board_gene
 - **`DEPENDENCIES_LOCK` isolation.** Isolated 4 MiB board and product builds pass `-DRODAKOS_DEPENDENCIES_LOCK=build/<target>/dependencies.lock`. Root `CMakeLists.txt` maps that variable to `DEPENDENCIES_LOCK` and forwards it to `rodak_apply_cjson_patch` via `LOCK_FILE`. Trimmed builds resolve inside their own build directory without modifying the tracked root `dependencies.lock`.
 - **Tracked cJSON copy (`third_party/cjson/`).** `third_party/cjson/cJSON.c`, `third_party/cjson/cJSON.h`, and `third_party/cjson/LICENSE` mirror the patched `espressif/cjson` `1.7.19~2` source for host `app_model` tests and `rodakos_modules/rodak_appearance/rodak_appearance_json.c`. Firmware configuration and `tests/cjson_patch` compare `third_party/cjson/cJSON.c` byte for byte against the generated overlay via `--vendored`.
 
+## ESP-IDF 6.0.2 build checks and the CA bundle on 4 MiB targets
+
+The three 4 MiB DevKits, `esp32_oled_button_node`, `env_display_node` and
+`esp32s3_devkitc_psram_node` share [ConfigureServerTrustHttp](../../components/rodakos_cloud/phone_os/server_trust_transport.cc).
+Public HTTPS uses `esp_crt_bundle_attach` when both private `server_trust` and the connection
+address override are empty. Keep the full CA bundle. Root CMake rejects cross-signed bundle
+verification on ESP-IDF versions before 6.0.3.
+
+On ESP-IDF 6.0.2, the `env_display_node` image used 1,718,800 bytes of a 1,900,544-byte slot,
+leaving 181,744 bytes. The difference between `_binary_x509_crt_bundle_start` and
+`_binary_x509_crt_bundle_end` in the link map was 67,532 bytes, matching
+`build/env_display_node/esp-idf/mbedtls/x509_crt_bundle`. This measures the certificate data
+alone. We did not disable verification to measure the image difference. Other targets use
+the same trust policy and need separate size measurements.
+
+When `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL` is positive, ESP-IDF reserves the internal DMA
+pool during FreeRTOS startup. The link check rejects additional callers of
+`esp_psram_extram_reserve_dma_pool`. With LVGL TJpgDec enabled, the build also checks the product
+directory, compiler dependencies and link map for incompatible uses of the ROM decoder.
+
 ## esp_lvgl_port 2.8.0~1 partial DMA boundary
 
 `rodakos_modules/rodakos_ui/idf_component.yml` pins `espressif/esp_lvgl_port` at `2.8.0~1`. In this release, if the second display DMA buffer allocation fails, the first buffer can stay allocated. Its size depends on the display configuration. For `env_display_node` (240 x 12 RGB565, two internal DMA buffers totaling 11,520 B), one 5,760 B buffer can remain allocated. Architecture V2.1 records this upstream SDK boundary without patching it, and device observation stays open in the [roadmap](roadmap.md).
