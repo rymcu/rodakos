@@ -16,11 +16,19 @@
 #include <esp_private/cache_utils.h>
 #include <esp_private/panic_internal.h>
 #include <esp_rom_sys.h>
+#if CONFIG_ESP_BROWNOUT_USE_INTR
+#include <esp_brownout.h>
+#endif
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <soc/reset_reasons.h>
+
+#if CONFIG_ESP_TASK_WDT_EN
+// IDF 6.0.2 also uses this flag in espcoredump to identify a TWDT abort.
+extern "C" bool g_twdt_isr;
+#endif
 #endif
 
 namespace rodak {
@@ -45,7 +53,7 @@ constexpr const char* kCrashLogTag = "CrashRec";
 #endif
 
 // Uninitialized on purpose: RTC_NOINIT_ATTR retains bytes across soft resets, panics, and WDTs.
-// Placing the consumed boot snapshot in RTC_NOINIT_ATTR as well keeps DIRAM usage to 20 bytes
+// Placing the consumed boot snapshot in RTC_NOINIT_ATTR as well saves DIRAM
 // (initialized before any reader via kRuntimeFlagBootInitialized).
 RODAK_CRASH_NOINIT_ATTR CrashRecord g_rtc_crash_record;
 RODAK_CRASH_NOINIT_ATTR BootCrashSnapshot g_boot_crash_snapshot;
@@ -194,9 +202,17 @@ RODAK_CRASH_PANIC_TEXT_ATTR void LatchPanicImpl(CrashRecord& storage, CrashPanic
 }
 
 #if defined(ESP_PLATFORM) && defined(IDF_VER)
-// Read ROM reset reason directly instead of pulling esp_system's reset_reason.c into IRAM/DRAM
-// (~168 B DIRAM savings). Panic vs intentional software reboot is already distinguished by our
-// CRC32-protected kCrashFlagPanicCaptured / kCrashFlagShutdownCaptured latches.
+#if CONFIG_ESP_BROWNOUT_USE_INTR
+// IDF's brownout ISR restarts in software. A single RTC word avoids touching
+// the CRC-protected health sample or pulling reset_reason.c into DIRAM.
+constexpr uint32_t kBrownoutMarker = 0x424F4452u;
+RODAK_CRASH_NOINIT_ATTR volatile uint32_t g_brownout_marker;
+
+void IRAM_ATTR OnBrownout() {
+    g_brownout_marker = kBrownoutMarker;
+}
+#endif
+
 CrashResetReason ReadRomResetReason() noexcept {
     const soc_reset_reason_t rom_reason = esp_rom_get_reset_reason(0);
     switch (rom_reason) {
@@ -241,6 +257,15 @@ CrashResetReason ReadRomResetReason() noexcept {
 }
 
 RODAK_CRASH_PANIC_TEXT_ATTR CrashPanicKind MapPanicException(panic_exception_t exception) noexcept {
+    // The real handler normalizes aborts only after our wrapper runs.
+    if (g_panic_abort) {
+#if CONFIG_ESP_TASK_WDT_EN
+        if (g_twdt_isr) {
+            return CrashPanicKind::kTaskWdt;
+        }
+#endif
+        return CrashPanicKind::kAbort;
+    }
     switch (exception) {
         case PANIC_EXCEPTION_DEBUG:
             return CrashPanicKind::kDebug;
@@ -560,7 +585,16 @@ void InitBootCrashRecord() noexcept {
         return;
     }
 #if defined(ESP_PLATFORM) && defined(IDF_VER)
-    const CrashResetReason reason = ReadRomResetReason();
+    CrashResetReason reason = ReadRomResetReason();
+#if CONFIG_ESP_BROWNOUT_USE_INTR
+    if (reason == CrashResetReason::kSw && g_brownout_marker == kBrownoutMarker) {
+        reason = CrashResetReason::kBrownout;
+    }
+    g_brownout_marker = 0u;
+    if (esp_brownout_register_callback(OnBrownout) != ESP_OK) {
+        ESP_LOGW(kCrashLogTag, "Brownout callback unavailable");
+    }
+#endif
     g_boot_crash_snapshot = ConsumeCrashRecordOnBoot(g_rtc_crash_record, reason);
     flags |= kRuntimeFlagBootInitialized;
     if ((flags & kRuntimeFlagShutdownRegistered) == 0u) {
@@ -615,9 +649,13 @@ extern "C" RODAK_CRASH_PANIC_TEXT_ATTR void __wrap_esp_panic_handler(panic_info_
         const int32_t core_id =
             info != nullptr ? static_cast<int32_t>(info->core)
                             : static_cast<int32_t>(esp_cpu_get_core_id());
-        const uint32_t pc = info != nullptr
-                                ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(info->addr))
-                                : 0u;
+        uint32_t pc = info != nullptr
+                          ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(info->addr))
+                          : 0u;
+        // Xtensa pseudo-exceptions (including IWDT) only populate the frame.
+        if (pc == 0u && info != nullptr && info->frame != nullptr) {
+            pc = panic_get_address(info->frame);
+        }
         const bool has_heap =
             (rodak::g_runtime_flags.load(std::memory_order_acquire) & rodak::kRuntimeFlagHeapValid) !=
             0u;

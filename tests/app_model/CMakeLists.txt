@@ -233,3 +233,15 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 add_test(NAME rodakos_app_model COMMAND rodakos_app_model_tests)
+
+# Compile the device hooks separately so the codec tests retain their SDK-free build.
+set(crash_shims "${CMAKE_CURRENT_BINARY_DIR}/crash_shims")
+foreach(header IN ITEMS sdkconfig.h esp_attr.h esp_cpu.h esp_heap_caps.h esp_log.h
+        esp_memory_utils.h esp_private/cache_utils.h esp_private/panic_internal.h
+        esp_brownout.h esp_rom_sys.h soc/reset_reasons.h esp_system.h esp_timer.h freertos/FreeRTOS.h freertos/task.h)
+    file(WRITE "${crash_shims}/${header}" "#pragma once\n")
+endforeach()
+add_executable(crash_hook_tests test_main.cc crash_hook_test.cc)
+target_include_directories(crash_hook_tests PRIVATE "${crash_shims}" ${_rodak_inc_MAIN})
+target_compile_features(crash_hook_tests PRIVATE cxx_std_17)
+add_test(NAME crash_hooks COMMAND crash_hook_tests)
