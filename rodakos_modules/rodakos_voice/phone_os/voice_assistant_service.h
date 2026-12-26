@@ -8,9 +8,14 @@
 #include "phone_os/voice_conversation_policy.h"
 #include "phone_os/voice_barge_in_policy.h"
 #include "phone_os/voice_display_state.h"
+#include "phone_os/voice_features.h"
 #include "phone_os/voice_inbound_event_queue.h"
 #include "phone_os/voice_playback_buffer.h"
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+#include "phone_os/voice_playback_diagnostic.h"
+#endif
 #include "phone_os/voice_recorder_service.h"
+#include "phone_os/voice_startup_milestones.h"
 #include "phone_os/voice_status_light_tracker.h"
 
 #include <atomic>
@@ -112,6 +117,13 @@ public:
     // Observation only; commands still validate their current state under the service lock.
     VoiceAssistantPhase GetPhaseSnapshot();
     VoiceAssistantState GetState();
+    VoiceStartupMilestones GetStartupMilestones();
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    VoiceReplayStatus StartPlaybackDiagnostic(VoiceReplayMode mode,
+                                              VoiceReplayResultHandler handler = nullptr);
+    bool RequestPlaybackDiagnosticStop();
+    VoiceReplayStats GetPlaybackDiagnostic();
+#endif
     // Read by the status light about 30 times a second; copies no strings.
     VoiceStatusLightSnapshot GetStatusLightSnapshot();
     // Read by the Shell voice overlay when GetVoiceDisplayRevision changes. Stage and label are
@@ -141,6 +153,19 @@ public:
     ResourceObservation ObserveResources() const;
 
 private:
+    VoiceStartupObserver StartupObserver(uint32_t generation);
+    bool IdleLocked() const;
+    bool AudioWorkerAllowedLocked() const;
+    bool DecodeAndQueue(VoiceInboundEvent&& event);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    bool ReplayCurrentLocked(uint32_t generation) const;
+    void RunPlaybackDiagnostic(uint32_t generation, VoiceReplayMode mode);
+    VoiceReplayStatus ReplayDiagnosticFrames(uint32_t generation, VoiceReplayMode mode);
+    VoiceReplayStats replay_;
+    VoiceReplayResultHandler replay_handler_ = nullptr;
+    bool replay_active_ = false;
+    bool replay_stop_requested_ = false;
+#endif
     void SetPhaseLocked(VoiceAssistantPhase phase, const char* message);
     // Called with mutex_ held after any change to the flags ObserveResources reports.
     void PublishObservationLocked(bool transition = false);
@@ -238,6 +263,7 @@ private:
     uint32_t vad_end_sequence_ = 0;
     uint32_t vad_end_epoch_ = 0;
     uint32_t interaction_generation_ = 0;
+    VoiceStartupMilestones startup_;
     uint32_t cleanup_generation_ = 0;
     TaskHandle_t start_task_ = nullptr;
     // The interaction cleanup in progress while stopping_; cleanup_generation_ names it and

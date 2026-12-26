@@ -72,6 +72,8 @@ struct DeviceCloudConfig {
     std::string realtime_voice_preferred_vad_strategy = "server-authoritative";
     // The descriptor lists output_caption (realtime voice contract section 6.2).
     bool realtime_voice_caption = false;
+    // Per-call observation from PrepareVoiceConfig, never persisted.
+    VoiceCredentialPath voice_credential_path = VoiceCredentialPath::kUnknown;
     int mqtt_protocol_version = 1;
     std::string mqtt_broker_address;
     int mqtt_broker_port = 1883;

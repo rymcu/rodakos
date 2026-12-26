@@ -410,6 +410,10 @@ STAGE_B_LEAF_UNITS = {
                                          (r"\brodakos::VoiceWakeEvaluator::",
                                           r"\brodakos::VoiceAecDiagnosticConsole::",
                                           r"\brodakos::HandleVoiceSerialDiagnosticCommand\b",
+                                          r"\brodakos::VoiceAssistantService::(?:StartPlaybackDiagnostic|"
+                                          r"RunPlaybackDiagnostic|GetPlaybackDiagnostic|ReplayDiagnosticFrames|"
+                                          r"RequestPlaybackDiagnosticStop|ReplayCurrentLocked)\b",
+                                          r"\brodakos::VoiceReplay(?:Schedule|Stats)::",
                                           r"\brodakos::(?:Start|Stop|Is)WakeEchoDiagnostic\b")),
     # A trimmed app leaf leaves no member, vtable, typeinfo, thunk or registration of its class.
     "CONFIG_RODAKOS_APP_ASSISTANT": ((_APPS + "assistant/assistant_app.cc",),

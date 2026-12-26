@@ -8,7 +8,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <inttypes.h>
+#include <new>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -159,6 +162,12 @@ bool VoiceAssistantService::Init() {
         xSemaphoreGive(mutex_);
         return false;
     }
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    if (replay_active_) {
+        xSemaphoreGive(mutex_);
+        return false;
+    }
+#endif
     if (!initialized_) {
         PublishObservationLocked(true);
         recorder_.Init();
@@ -226,6 +235,12 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
     bool already_active = false;
     bool interaction_busy = true;
     xSemaphoreTake(mutex_, portMAX_DELAY);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    if (replay_active_) {
+        xSemaphoreGive(mutex_);
+        return false;
+    }
+#endif
     if (io_retirement_owner_.IsClosed()) {
         xSemaphoreGive(mutex_);
         return false;
@@ -322,6 +337,7 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
     playback_epoch_policy_.Reset();
     interaction_generation = NextRealtimeVoiceGeneration(interaction_generation_);
     interaction_generation_ = interaction_generation;
+    startup_.Begin(interaction_generation, esp_timer_get_time());
     status_light_.OnInteractionStarted();
     SetPhaseLocked(VoiceAssistantPhase::kConnecting, "Connecting");
     diagnostic_ = CloudDiagnosticCode::kRefreshing;
@@ -353,7 +369,7 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
     if (!transport_.PrepareInteraction([this, interaction_generation, can_start]() {
             return IsInteractionCurrent(interaction_generation) &&
                    (!can_start || can_start());
-        })) {
+        }, StartupObserver(interaction_generation))) {
         FinishTransportFailure(transport_.last_failure(), interaction_generation);
         return false;
     }
@@ -462,15 +478,19 @@ void VoiceAssistantService::StopInteractionIfCurrent(uint32_t generation) {
                       CloudDiagnosticCode::kReady, 0, true);
 }
 
+bool VoiceAssistantService::IdleLocked() const {
+    return !deinitializing_ && !stopping_ && !start_in_progress_ &&
+           !focus_active_ && !transport_active_ && io_task_ == nullptr &&
+           playback_task_ == nullptr &&
+           (phase_ == VoiceAssistantPhase::kIdle || phase_ == VoiceAssistantPhase::kError);
+}
+
 bool VoiceAssistantService::IsIdleForAnnounce() {
     if (mutex_ == nullptr) {
         return false;
     }
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool idle = !deinitializing_ && !stopping_ && !start_in_progress_ &&
-                      !focus_active_ && !transport_active_ && io_task_ == nullptr &&
-                      playback_task_ == nullptr &&
-                      (phase_ == VoiceAssistantPhase::kIdle || phase_ == VoiceAssistantPhase::kError);
+    const bool idle = IdleLocked();
     xSemaphoreGive(mutex_);
     return idle;
 }
@@ -493,10 +513,7 @@ VoiceAnnounceDeferResult VoiceAssistantService::DeferAnnounceUnlessIdle(
     xSemaphoreTake(mutex_, portMAX_DELAY);
     // IsIdleForAnnounce's snapshot, taken in the same critical section as the store: an
     // interaction ending between a separate check and the store could never hand it over.
-    const bool idle = !deinitializing_ && !stopping_ && !start_in_progress_ &&
-                      !focus_active_ && !transport_active_ && io_task_ == nullptr &&
-                      playback_task_ == nullptr &&
-                      (phase_ == VoiceAssistantPhase::kIdle || phase_ == VoiceAssistantPhase::kError);
+    const bool idle = IdleLocked();
     auto result = VoiceAnnounceDeferResult::kIdle;
     if (!idle) {
         result = initialized_ && !deinitializing_ ? VoiceAnnounceDeferResult::kDeferred
@@ -584,6 +601,12 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq, int64_t claim_d
     const TaskHandle_t start_task = xTaskGetCurrentTaskHandle();
     uint32_t interaction_generation = 0;
     xSemaphoreTake(mutex_, portMAX_DELAY);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    if (replay_active_) {
+        xSemaphoreGive(mutex_);
+        return false;
+    }
+#endif
     // 和 StartInteraction 一样按需初始化：开机后还没唤醒过也能播报。
     if (!deinitializing_ && !initialized_ && !io_retirement_owner_.IsClosed()) {
         PublishObservationLocked(true);
@@ -594,10 +617,7 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq, int64_t claim_d
         PublishObservationLocked();
     }
     const bool expired = !claim_open();
-    const bool idle = !expired && !io_retirement_owner_.IsClosed() && initialized_ &&
-                      !deinitializing_ && !stopping_ && !start_in_progress_ && !focus_active_ &&
-                      !transport_active_ && io_task_ == nullptr && playback_task_ == nullptr &&
-                      (phase_ == VoiceAssistantPhase::kIdle || phase_ == VoiceAssistantPhase::kError);
+    const bool idle = !expired && !io_retirement_owner_.IsClosed() && initialized_ && IdleLocked();
     if (idle) {
         start_in_progress_ = true;
         start_task_ = start_task;
@@ -625,6 +645,7 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq, int64_t claim_d
         playback_epoch_policy_.Reset();
         interaction_generation = NextRealtimeVoiceGeneration(interaction_generation_);
         interaction_generation_ = interaction_generation;
+        startup_.Begin(interaction_generation, esp_timer_get_time());
         SetPhaseLocked(VoiceAssistantPhase::kConnecting, "Connecting");
         diagnostic_ = CloudDiagnosticCode::kRefreshing;
         PublishObservationLocked();
@@ -649,7 +670,7 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq, int64_t claim_d
     // Credential preparation also calls this guard under the cloud lock after its load.
     if (!transport_.PrepareInteraction([this, interaction_generation, &still_admitted]() {
             return IsInteractionCurrent(interaction_generation) && still_admitted();
-        })) {
+        }, StartupObserver(interaction_generation))) {
         const auto failure = transport_.last_failure();
         log_announce_failure("prepare", failure);
         FinishTransportFailure(failure, interaction_generation);
@@ -941,6 +962,40 @@ VoiceAssistantPhase VoiceAssistantService::GetPhaseSnapshot() {
     return phase;
 }
 
+VoiceStartupMilestones VoiceAssistantService::GetStartupMilestones() {
+    if (mutex_ == nullptr) return {};
+    SemaphoreLock lock(mutex_);
+    return startup_;
+}
+
+VoiceStartupObserver VoiceAssistantService::StartupObserver(uint32_t generation) {
+    using Stage = VoiceStartupObserver::Stage;
+    return {this, generation, [](void* context, uint32_t interaction, Stage stage,
+                                 uint32_t connection, VoiceCredentialPath path) {
+        auto& service = *static_cast<VoiceAssistantService*>(context);
+        const int64_t now_us = esp_timer_get_time();
+        SemaphoreLock lock(service.mutex_);
+        auto& startup = service.startup_;
+        if (service.interaction_generation_ != interaction || service.stopping_ ||
+            service.deinitializing_ || service.phase_ != VoiceAssistantPhase::kConnecting ||
+            startup.generation != interaction) return;
+        switch (stage) {
+            case Stage::kCredentialReady:
+                startup.credential_path = path;
+                startup.Mark(VoiceStartupMilestones::kCredentialReady, now_us);
+                break;
+            case Stage::kTransportConnected:
+                startup.BeginConnection(connection, now_us);
+                break;
+            case Stage::kSessionReady:
+                if (connection == startup.transport_generation) {
+                    startup.Mark(VoiceStartupMilestones::kSessionReady, now_us);
+                }
+                break;
+        }
+    }};
+}
+
 VoiceAssistantState VoiceAssistantService::GetState() {
     VoiceAssistantState state;
     if (mutex_ == nullptr) {
@@ -1038,6 +1093,9 @@ void VoiceAssistantService::PublishObservationLocked(bool transition) {
     if (focus_active_) bits |= ResourceObservation::kFocus;
     if (transport_active_) bits |= ResourceObservation::kTransport;
     if (recorder_active_) bits |= ResourceObservation::kRecorder;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    if (replay_active_) bits |= ResourceObservation::kUnsettled;
+#endif
     if (transition || deinitializing_ || stopping_ || start_in_progress_ || reconnect_pending_) {
         bits |= ResourceObservation::kUnsettled;
     }
@@ -1145,6 +1203,11 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     // Ordinary interactions commit a realtime input. input.stop would submit its silent tail.
     should_end_session = local_stop && transport_active_ && !announce_;
     should_stop_recorder = recorder_active_;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    const bool offline = replay_active_;
+#else
+    constexpr bool offline = false;
+#endif
     announce_ = false;
     transport_generation = transport_generation_;
     called_from_io_task = io_task_ != nullptr && io_task_ == current_task;
@@ -1165,7 +1228,7 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     vad_end_epoch_ = 0;
     playback_epoch_policy_.Reset();
     playback_vad_started_ = false;
-    recorder_.SetPlaybackActive(false);
+    if (!offline) recorder_.SetPlaybackActive(false);
     barge_in_listening_vad_fallback_ = false;
     listening_speech_frames_ = 0;
     follow_up_rearm_pending_ = false;
@@ -1178,14 +1241,16 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     // Release capture first. Network shutdown may wait for the websocket task, but
     // disabling wake must stop ADC ownership immediately.
     StopRecorderIfNeeded(should_stop_recorder);
-    DiscardPendingRecorderFrames();
+    if (!offline) DiscardPendingRecorderFrames();
     if (should_end_session) {
         transport_.SendSessionEnd(transport_generation);
     }
     // Closing before joining assistant_io wakes a reconnect attempt that is blocked
     // in OpenAudioChannel.
-    transport_.CloseAudioChannel();
-    transport_.WaitForAudioChannelClosed();
+    if (!offline) {
+        transport_.CloseAudioChannel();
+        transport_.WaitForAudioChannelClosed();
+    }
     retirement.Join();
     // The speaker must be quiet before its output closes and focus returns to music.
     playback_retirement.Join();
@@ -1226,6 +1291,9 @@ VoiceAnnounceRecord VoiceAssistantService::CompleteInteractionCleanupLocked(uint
     }
 
     SetPhaseLocked(cleanup_.final_phase, cleanup_.message.c_str());
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    replay_active_ = false;
+#endif
     diagnostic_ = cleanup_.diagnostic;
     stopping_ = false;
     cleanup_resources_released_ = false;
@@ -1297,7 +1365,7 @@ bool VoiceAssistantService::OpenTransportForInteraction(VoiceAssistantTrigger tr
     }
     if (!transport_.OpenAudioChannel([this, generation, &can_open]() {
             return IsInteractionCurrent(generation) && (!can_open || can_open());
-        })) {
+        }, StartupObserver(generation))) {
         return false;
     }
     if (!IsInteractionCurrent(generation)) {
@@ -1346,6 +1414,7 @@ bool VoiceAssistantService::StartRecorderForInteraction(uint32_t generation) {
                   phase_ == VoiceAssistantPhase::kConnecting;
         if (current) {
             recorder_active_ = true;
+            startup_.Mark(VoiceStartupMilestones::kCaptureReady, esp_timer_get_time());
             PublishObservationLocked();
         }
         xSemaphoreGive(mutex_);
@@ -1366,13 +1435,21 @@ void VoiceAssistantService::IoTaskEntry(void* arg) {
     static_cast<VoiceAssistantService*>(arg)->IoTask();
 }
 
+bool VoiceAssistantService::AudioWorkerAllowedLocked() const {
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    // The offline player never initializes a microphone or wake model.
+    if (replay_active_) return !deinitializing_ && !stopping_;
+#endif
+    return initialized_ && !deinitializing_ && !stopping_;
+}
+
 bool VoiceAssistantService::StartIoTask() {
     if (mutex_ == nullptr) {
         return false;
     }
 
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    if (!initialized_ || deinitializing_ || stopping_ || io_retirement_owner_.IsClosed() ||
+    if (!AudioWorkerAllowedLocked() || io_retirement_owner_.IsClosed() ||
         phase_ != VoiceAssistantPhase::kConnecting) {
         xSemaphoreGive(mutex_);
         return false;
@@ -1438,7 +1515,7 @@ void VoiceAssistantService::PlaybackTaskEntry(void* arg) {
 
 bool VoiceAssistantService::StartPlaybackTask() {
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    if (!initialized_ || deinitializing_ || stopping_ || playback_retirement_owner_.IsClosed() ||
+    if (!AudioWorkerAllowedLocked() || playback_retirement_owner_.IsClosed() ||
         phase_ != VoiceAssistantPhase::kConnecting) {
         xSemaphoreGive(mutex_);
         return false;
@@ -1489,6 +1566,9 @@ void VoiceAssistantService::PlaybackTask() {
         VoicePlaybackQueue::Frame frame;
         xSemaphoreTake(mutex_, portMAX_DELAY);
         const VoicePlaybackBuffer::Claim claim = playback_.ClaimNext(frame);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+        const bool replay = replay_active_;
+#endif
         xSemaphoreGive(mutex_);
         if (!claim.running) {
             break;
@@ -1542,17 +1622,38 @@ void VoiceAssistantService::PlaybackTask() {
 
         // Open on first use so a reply plays at the rate its decoder produced.
         bool written = false;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+        int64_t write_us = 0;
+#endif
         if (audio_output_.IsOpenForOwner(kFocusOwner) ||
             audio_output_.OpenForOwner(kFocusOwner, frame.sample_rate, 1, 16)) {
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+            const int64_t write_start = replay ? esp_timer_get_time() : 0;
+#endif
             written = audio_output_.WriteForOwner(
                 kFocusOwner, frame.pcm.data(),
                 static_cast<int>(frame.pcm.size() * sizeof(int16_t)));
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+            if (replay) write_us = esp_timer_get_time() - write_start;
+#endif
         }
         xSemaphoreTake(mutex_, portMAX_DELAY);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+        if (replay) VoiceReplayStats::Peak(replay_.speaker_write_max_us, write_us);
+#endif
         // A frame written after an interrupt cleared the queue is not counted, so the
         // drain deadline and barge-in window only follow audio that is still wanted.
         if (playback_.FinishWrite(written, claim.clear_generation)) {
             const int64_t now_us = esp_timer_get_time();
+            startup_.Mark(VoiceStartupMilestones::kFirstCodecWrite, now_us);
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+            if (replay) {
+                replay_.OnWritten();
+                playback_.ExtendDeadline(frame.frame_duration_ms, now_us);
+                xSemaphoreGive(mutex_);
+                continue;
+            }
+#endif
             status_light_.OnPlaybackFrame(light_level, now_us);
             RecordPlaybackFrameLocked(frame.frame_duration_ms, now_us);
             if (display_.OnFrameWritten(frame.playback_epoch, frame.audio_seq)) {
@@ -1595,7 +1696,229 @@ void VoiceAssistantService::WaitForPlaybackIdle() {
     }
 }
 
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+VoiceReplayStats VoiceAssistantService::GetPlaybackDiagnostic() {
+    if (mutex_ == nullptr) return {};
+    SemaphoreLock lock(mutex_);
+    return replay_;
+}
+
+bool VoiceAssistantService::ReplayCurrentLocked(uint32_t generation) const {
+    return !stopping_ && !deinitializing_ && !replay_stop_requested_ &&
+           generation == interaction_generation_;
+}
+
+bool VoiceAssistantService::RequestPlaybackDiagnosticStop() {
+    if (mutex_ == nullptr) return false;
+    SemaphoreLock lock(mutex_);
+    if (!replay_active_) return false;
+    // The offline run may have no wake_notify task. Let assistant_io perform cleanup.
+    replay_stop_requested_ = true;
+    playback_.set_running(false);
+    ClearPlaybackLocked();
+    playback_.ClearDeadline();
+    if (playback_task_) xTaskNotifyGive(playback_task_);
+    return true;
+}
+
+VoiceReplayStatus VoiceAssistantService::StartPlaybackDiagnostic(VoiceReplayMode mode,
+                                                                 VoiceReplayResultHandler handler) {
+    if (mutex_ == nullptr || (mode != VoiceReplayMode::kJitter && mode != VoiceReplayMode::kBurst)) {
+        return VoiceReplayStatus::kTaskError;
+    }
+    const TaskHandle_t task = xTaskGetCurrentTaskHandle();
+    uint32_t generation;
+    {
+        SemaphoreLock lock(mutex_);
+        if (!IdleLocked() || io_retirement_owner_.IsClosed()) return VoiceReplayStatus::kBusy;
+        start_in_progress_ = true;
+        start_task_ = task;
+        replay_active_ = true;
+        replay_stop_requested_ = false;
+        replay_ = {mode, VoiceReplayStatus::kRunning};
+        replay_handler_ = handler;
+        generation = NextRealtimeVoiceGeneration(interaction_generation_);
+        interaction_generation_ = generation;
+        startup_.Begin(generation, esp_timer_get_time());
+        speaking_interrupted_ = false;
+        playback_.ClearDeadline();
+        playback_.ClearFailure();
+        playback_.BeginReply();
+        SetPhaseLocked(VoiceAssistantPhase::kConnecting, "Voice test");
+        PublishObservationLocked();
+    }
+    const bool started = StartIoTask();
+    VoiceReplayStatus status = VoiceReplayStatus::kRunning;
+    if (!started) {
+        {
+            SemaphoreLock lock(mutex_);
+            status = ReplayCurrentLocked(generation) ? VoiceReplayStatus::kTaskError : VoiceReplayStatus::kCancelled;
+            replay_.status = status;
+        }
+        FinishInteraction(VoiceAssistantPhase::kIdle, "Ready", generation);
+    }
+    CompleteStartAttempt(task);
+    return status;
+}
+
+void VoiceAssistantService::RunPlaybackDiagnostic(uint32_t generation, VoiceReplayMode mode) {
+    // Opus needs the assistant_io PSRAM stack. Neither USB nor wake_notify can host it.
+    std::optional<VoicePlaybackQueue> saved_queue;
+    const auto run = [&]() {
+        if (!StartPlaybackTask()) return VoiceReplayStatus::kTaskError;
+        AudioFocusRequest request;
+        request.owner = kFocusOwner;
+        request.gain = AudioFocusGain::kExclusive;
+        request.resume_on_release = true;
+        request.release_playback_hardware = true;
+        uint32_t token = 0;
+        if (!audio_focus_.RequestFocus(request, token)) return VoiceReplayStatus::kFocusBusy;
+        if (!audio_output_.ReserveOwner(kFocusOwner, true)) {
+            audio_focus_.ReleaseFocus(token);
+            return VoiceReplayStatus::kFocusBusy;
+        }
+        bool current;
+        {
+            SemaphoreLock lock(mutex_);
+            current = ReplayCurrentLocked(generation);
+            if (current) {
+                focus_active_ = true;
+                focus_token_ = token;
+                SetPhaseLocked(VoiceAssistantPhase::kSpeaking, "Voice test");
+                PublishObservationLocked();
+            }
+        }
+        if (!current) {
+            audio_output_.CloseForOwner(kFocusOwner);
+            audio_focus_.ReleaseFocus(token);
+            return VoiceReplayStatus::kCancelled;
+        }
+        try {
+            // Clearing a deque can retain a larger block map after a stalled write.
+            saved_queue.emplace(kMaxQueuedPlaybackFrames);
+            {
+                SemaphoreLock lock(mutex_);
+                playback_.SwapQueue(*saved_queue);
+            }
+            return ReplayDiagnosticFrames(generation, mode);
+        } catch (const std::bad_alloc&) {
+            return VoiceReplayStatus::kNoMemory;
+        }
+    };
+    auto result = run();
+    if (result == VoiceReplayStatus::kComplete) {
+        WaitForPlaybackIdle();
+        DrainPlayback();
+    }
+    {
+        SemaphoreLock lock(mutex_);
+        if (playback_.failed()) result = VoiceReplayStatus::kOutputError;
+        if (!ReplayCurrentLocked(generation)) result = VoiceReplayStatus::kCancelled;
+        replay_.status = result;
+    }
+    FinishInteraction(VoiceAssistantPhase::kIdle, "Ready", generation);
+    if (saved_queue) {
+        {
+            SemaphoreLock lock(mutex_);
+            playback_.SwapQueue(*saved_queue);
+        }
+        saved_queue.reset();
+    }
+    if (replay_handler_) replay_handler_(GetPlaybackDiagnostic());
+}
+
+VoiceReplayStatus VoiceAssistantService::ReplayDiagnosticFrames(uint32_t generation, VoiceReplayMode mode) {
+    using Schedule = VoiceReplaySchedule;
+    constexpr size_t kMaxPacket = 1000;
+    constexpr uint32_t kRate = VoiceAssistantAudioCodec::kPlaybackSampleRate;
+    constexpr uint32_t kSamples = kRate * Schedule::kFrameMs / 1000;
+    std::unique_ptr<uint8_t, decltype(&heap_caps_free)> packets(
+        static_cast<uint8_t*>(heap_caps_malloc(Schedule::kFrames * kMaxPacket,
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+        heap_caps_free);
+    if (!packets) return VoiceReplayStatus::kNoMemory;
+    std::array<uint16_t, Schedule::kFrames> sizes;
+    {
+        VoiceAssistantAudioCodec encoder;
+        std::vector<int16_t> tone(kSamples);
+        for (uint32_t i = 0; i < kSamples; ++i) {
+            tone[i] = static_cast<int16_t>(1400.0F * std::sin(6.2831853F * 400.0F * i / kRate));
+        }
+        for (uint32_t i = 0; i < Schedule::kFrames; ++i) {
+            {
+                SemaphoreLock lock(mutex_);
+                if (!ReplayCurrentLocked(generation)) return VoiceReplayStatus::kCancelled;
+            }
+            VoicePcmFrame frame;
+            frame.config.frame_duration_ms = Schedule::kFrameMs;
+            frame.samples = tone;
+            VoiceAudioPacket packet;
+            if (!encoder.Encode(std::move(frame), packet) || packet.payload.size() > kMaxPacket) {
+                return VoiceReplayStatus::kEncodeError;
+            }
+            sizes[i] = static_cast<uint16_t>(packet.payload.size());
+            std::memcpy(packets.get() + i * kMaxPacket, packet.payload.data(), sizes[i]);
+        }
+    }
+
+    // Keep the receive deque local: its burst-sized allocation must not outlive the test.
+    VoiceInboundEventQueue rx;
+    std::array<int64_t, Schedule::kFrames> received_us;
+    const int64_t start_us = esp_timer_get_time();
+    uint32_t next = 0;
+    while (next < Schedule::kFrames || !rx.empty()) {
+        {
+            SemaphoreLock lock(mutex_);
+            if (!ReplayCurrentLocked(generation)) return VoiceReplayStatus::kCancelled;
+            if (playback_.failed()) return VoiceReplayStatus::kOutputError;
+        }
+        const int64_t now_us = esp_timer_get_time();
+        const uint32_t first = next;
+        const size_t pending = rx.size();
+        while (next < Schedule::kFrames &&
+               Schedule::ArrivalMs(mode, next) * 1000 <= now_us - start_us) {
+            VoiceInboundEvent event;
+            event.type = VoiceInboundEventType::kAudio;
+            event.audio_sequence = next;
+            event.audio.sample_rate = kRate;
+            event.audio.frame_duration_ms = Schedule::kFrameMs;
+            const auto* data = packets.get() + next * kMaxPacket;
+            event.audio.payload.assign(data, data + sizes[next]);
+            received_us[next] = now_us;
+            rx.Admit(std::move(event));
+            ++next;
+        }
+        if (first != next) {
+            SemaphoreLock lock(mutex_);
+            if (!ReplayCurrentLocked(generation)) return VoiceReplayStatus::kCancelled;
+            replay_.submitted = next;
+            replay_.rx_drops += static_cast<uint32_t>(pending + (next - first) - rx.size());
+            startup_.Mark(VoiceStartupMilestones::kFirstAudioRx, now_us);
+        }
+        VoiceInboundEvent event;
+        if (!rx.Pop(event)) {
+            vTaskDelay(1);
+            continue;
+        }
+        {
+            SemaphoreLock lock(mutex_);
+            VoiceReplayStats::Peak(replay_.rx_queue_age_max_us,
+                                   esp_timer_get_time() - received_us[event.audio_sequence]);
+        }
+        if (!DecodeAndQueue(std::move(event))) return VoiceReplayStatus::kDecodeError;
+    }
+    return VoiceReplayStatus::kComplete;
+}
+#endif
+
 void VoiceAssistantService::IoTask() {
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const auto mode = replay_active_ ? replay_.mode : VoiceReplayMode::kNone;
+    const uint32_t generation = startup_.generation;
+    xSemaphoreGive(mutex_);
+    if (mode != VoiceReplayMode::kNone) RunPlaybackDiagnostic(generation, mode);
+#endif
     bool first_audio_frame_logged = false;
     while (true) {
         VoiceInboundEvent event;
@@ -1733,8 +2056,57 @@ void VoiceAssistantService::HandleInbound(VoiceInboundEvent&& event) {
     const bool active = io_running_ && transport_generation_ != 0 &&
                         event.transport_generation == transport_generation_;
     if (active) {
-        inbound_events_.Admit(std::move(event));
+        const bool first_audio = event.type == VoiceInboundEventType::kAudio &&
+            startup_.ms[VoiceStartupMilestones::kFirstAudioRx] == VoiceStartupMilestones::kMissing;
+        if (inbound_events_.Admit(std::move(event)) && first_audio) {
+            startup_.Mark(VoiceStartupMilestones::kFirstAudioRx, esp_timer_get_time());
+        }
     }
+}
+
+bool VoiceAssistantService::DecodeAndQueue(VoiceInboundEvent&& event) {
+    const int frame_duration_ms = event.audio.frame_duration_ms;
+    std::vector<int16_t> pcm;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    // Only local packets have no transport generation.
+    const int64_t started_us = !event.transport_generation ? esp_timer_get_time() : 0;
+#endif
+    if (audio_codec_ == nullptr || !audio_codec_->Decode(std::move(event.audio), pcm)) {
+        return false;
+    }
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    const int64_t decode_us = !event.transport_generation ? esp_timer_get_time() - started_us : 0;
+#endif
+    ++playback_.stats.audio_events;
+    ++playback_.stats.decoded_frames;
+    playback_.stats.decoded_pcm_bytes += pcm.size() * sizeof(int16_t);
+    playback_.stats.level.Add(pcm.data(), pcm.size());
+    VoicePlaybackQueue::Frame frame;
+    frame.sample_rate = static_cast<uint32_t>(VoiceAssistantAudioCodec::kPlaybackSampleRate);
+    frame.frame_duration_ms = frame_duration_ms;
+    frame.playback_epoch = event.playback_epoch;
+    frame.audio_seq = event.audio_sequence;
+    frame.pcm = std::move(pcm);
+    bool queued = false;
+    {
+        SemaphoreLock lock(mutex_);
+        if (!stopping_ && playback_.running() && !speaking_interrupted_ &&
+            event.transport_generation == transport_generation_) {
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+            if (replay_active_) {
+                VoiceReplayStats::Peak(replay_.decode_max_us, decode_us);
+                replay_.OnRefill(esp_timer_get_time(), playback_.deadline_us(), playback_.Idle());
+            }
+#endif
+            queued = playback_.Enqueue(std::move(frame));
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+            if (replay_active_ && !queued) ++replay_.playback_drops;
+#endif
+        }
+        if (queued && playback_task_ != nullptr) xTaskNotifyGive(playback_task_);
+    }
+    if (!queued) ESP_LOGW(TAG, "Playback queue full; dropped a TTS frame");
+    return true;
 }
 
 void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
@@ -1809,31 +2181,9 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
             }
             StopRecorderForPlayback();
             MarkSpeaking("Speaking");
-            const int frame_duration_ms = event.audio.frame_duration_ms;
-            std::vector<int16_t> pcm;
-            if (audio_codec_ == nullptr || !audio_codec_->Decode(std::move(event.audio), pcm)) {
+            if (!DecodeAndQueue(std::move(event))) {
                 MarkError("Failed to decode assistant audio");
-                break;
             }
-            ++playback_.stats.audio_events;
-            ++playback_.stats.decoded_frames;
-            playback_.stats.decoded_pcm_bytes += pcm.size() * sizeof(int16_t);
-            playback_.stats.level.Add(pcm.data(), pcm.size());
-            VoicePlaybackQueue::Frame frame;
-            frame.sample_rate = static_cast<uint32_t>(VoiceAssistantAudioCodec::kPlaybackSampleRate);
-            frame.frame_duration_ms = frame_duration_ms;
-            frame.playback_epoch = event.playback_epoch;
-            frame.audio_seq = event.audio_sequence;
-            frame.pcm = std::move(pcm);
-            bool queued = false;
-            xSemaphoreTake(mutex_, portMAX_DELAY);
-            if (!stopping_ && playback_.running() && !speaking_interrupted_ &&
-                event.transport_generation == transport_generation_) {
-                queued = playback_.Enqueue(std::move(frame));
-            }
-            if (queued && playback_task_ != nullptr) xTaskNotifyGive(playback_task_);
-            xSemaphoreGive(mutex_);
-            if (!queued) ESP_LOGW(TAG, "Playback queue full; dropped a TTS frame");
             break;
         }
         case VoiceInboundEventType::kSpeakingStopped: {
@@ -2112,7 +2462,7 @@ void VoiceAssistantService::ProcessReconnect(uint32_t interaction_generation) {
             }
             xSemaphoreGive(mutex_);
             return accepted;
-        });
+        }, StartupObserver(interaction_generation));
 
     if (result.outcome == VoiceAssistantReconnectOutcome::kReconnected) {
         DiscardPendingRecorderFrames();

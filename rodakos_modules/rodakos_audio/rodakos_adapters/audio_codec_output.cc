@@ -139,6 +139,11 @@ void AudioCodecOutput::Deinit() {
         dac_handle_ = nullptr;
         ESP_LOGI(TAG, "Audio codec output deinitialized");
     }
+    ReleaseIdleFrameBuffer();
+}
+
+void AudioCodecOutput::ReleaseIdleFrameBuffer() {
+    if (codec_open_) return;
     heap_caps_free(frame_buffer_);
     frame_buffer_ = nullptr;
 }

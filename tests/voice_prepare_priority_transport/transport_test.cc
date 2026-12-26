@@ -230,6 +230,35 @@ struct SocketFixture : Fixture {
     }
     bool Open() { return transport->PrepareInteraction() && transport->OpenAudioChannel(); }
 };
+RODAK_TEST("real transport reports credential path before WSS and session ready") {
+    using Observer = rodakos::VoiceStartupObserver;
+    using Path = rodakos::VoiceCredentialPath;
+    for (auto path : {Path::kCached, Path::kRefreshed}) {
+        SocketFixture f;
+        if (path == Path::kRefreshed) f.cloud.InvalidateAccessTokenFreshness("new-token");
+        struct Trace {
+            std::vector<Observer::Stage> stages;
+            Path path = Path::kUnknown;
+            uint32_t connection = 0;
+        } trace;
+        Observer observer{&trace, 17, [](void* context, uint32_t interaction, Observer::Stage stage,
+                                         uint32_t connection, Path source) {
+            auto& t = *static_cast<Trace*>(context);
+            RODAK_CHECK_EQ(interaction, 17U);
+            t.stages.push_back(stage);
+            if (stage == Observer::Stage::kCredentialReady) t.path = source;
+            if (stage == Observer::Stage::kTransportConnected) t.connection = connection;
+            if (stage == Observer::Stage::kSessionReady) RODAK_CHECK_EQ(connection, t.connection);
+        }};
+        RODAK_CHECK(f.transport->PrepareInteraction({}, observer));
+        RODAK_CHECK(f.transport->OpenAudioChannel({}, observer));
+        RODAK_CHECK_EQ(trace.path, path);
+        RODAK_CHECK_EQ(trace.connection, f.transport->connection_generation());
+        const std::vector<Observer::Stage> expected = {Observer::Stage::kCredentialReady,
+            Observer::Stage::kTransportConnected, Observer::Stage::kSessionReady};
+        RODAK_CHECK_EQ(trace.stages, expected);
+    }
+}
 std::vector<uint8_t> Text(const std::string& text) { return {text.begin(),text.end()}; }
 std::string Session() { return "session-"+std::to_string(prepare_host::SessionGeneration()); }
 // Valid control JSON padded with trailing whitespace to exactly |size| bytes.

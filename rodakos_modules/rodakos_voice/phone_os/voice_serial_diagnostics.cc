@@ -10,11 +10,67 @@
 #include "phone_os/voice_wake_service.h"
 #endif
 
+#include <cstdio>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <inttypes.h>
 
 namespace rodakos {
 namespace {
 constexpr const char* TAG = "VoiceSerialDiag";
+
+const char* ReplayStatus(VoiceReplayStatus status) {
+    switch (status) {
+        case VoiceReplayStatus::kComplete: return "complete";
+        case VoiceReplayStatus::kCancelled: return "cancelled";
+        case VoiceReplayStatus::kBusy: return "busy";
+        case VoiceReplayStatus::kFocusBusy: return "focus_busy";
+        case VoiceReplayStatus::kNoMemory: return "no_memory";
+        case VoiceReplayStatus::kEncodeError: return "encode_error";
+        case VoiceReplayStatus::kDecodeError: return "decode_error";
+        case VoiceReplayStatus::kOutputError: return "output_error";
+        case VoiceReplayStatus::kTaskError: return "task_error";
+        case VoiceReplayStatus::kRunning: return "running";
+        default: return "idle";
+    }
+}
+
+void PrintVoiceReplayResult(const VoiceReplayStats& s) {
+    std::fprintf(stdout,
+        "RODAK_VOICE_DIAG_RESULT {\"mode\":\"%s\",\"status\":\"%s\",\"submitted\":%" PRIu32
+        ",\"written\":%" PRIu32 ",\"rx_drops\":%" PRIu32 ",\"playback_drops\":%" PRIu32
+        ",\"underruns\":%" PRIu32 ",\"reprimes\":%" PRIu32
+        ",\"rx_queue_age_max_us\":%" PRIu32 ",\"decode_max_us\":%" PRIu32
+        ",\"speaker_write_max_us\":%" PRIu32 "}\n",
+        s.mode == VoiceReplayMode::kBurst ? "burst" : "jitter", ReplayStatus(s.status),
+        s.submitted, s.written, s.rx_drops, s.playback_drops, s.underruns, s.reprimes,
+        s.rx_queue_age_max_us, s.decode_max_us, s.speaker_write_max_us);
+    std::fflush(stdout);
+}
+
+void PrintVoiceStartup(const VoiceStartupMilestones& s) {
+    using M = VoiceStartupMilestones;
+    const char* path = "unknown";
+    switch (s.credential_path) {
+        case VoiceCredentialPath::kCached: path = "cached"; break;
+        case VoiceCredentialPath::kWaitedForRefresh: path = "waited"; break;
+        case VoiceCredentialPath::kRefreshed: path = "refreshed"; break;
+        default: break;
+    }
+    std::fprintf(stdout,
+        "RODAK_VOICE_STARTUP {\"generation\":%" PRIu32 ",\"transport_generation\":%" PRIu32
+        ",\"credential_path\":\"%s\",\"accepted_ms\":%" PRIu32 ",\"capture_ready_ms\":%" PRIu32
+        ",\"credential_ready_ms\":%" PRIu32 ",\"transport_connected_ms\":%" PRIu32
+        ",\"session_ready_ms\":%" PRIu32 ",\"first_audio_rx_ms\":%" PRIu32
+        ",\"first_codec_write_ms\":%" PRIu32
+        ",\"internal_free_bytes\":%zu,\"psram_free_bytes\":%zu}\n",
+        s.generation, s.transport_generation, path, s.ms[M::kAccepted], s.ms[M::kCaptureReady],
+        s.ms[M::kCredentialReady], s.ms[M::kTransportConnected], s.ms[M::kSessionReady],
+        s.ms[M::kFirstAudioRx], s.ms[M::kFirstCodecWrite],
+        static_cast<size_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+        static_cast<size_t>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+    std::fflush(stdout);
+}
 }  // namespace
 
 bool HandleVoiceSerialDiagnosticCommand(const VoiceSerialDiagnosticTargets& targets,
@@ -24,6 +80,16 @@ bool HandleVoiceSerialDiagnosticCommand(const VoiceSerialDiagnosticTargets& targ
     VoiceAssistantService* voice_assistant = &targets.voice_assistant;
     VoiceWakeService* voice_wake = targets.voice_wake;
 
+    if (command == "voice_diag startup") {
+        PrintVoiceStartup(voice_assistant->GetStartupMilestones());
+        return true;
+    }
+    if (command == "voice_diag jitter" || command == "voice_diag burst") {
+        const auto mode = command == "voice_diag burst" ? VoiceReplayMode::kBurst : VoiceReplayMode::kJitter;
+        const auto status = voice_assistant->StartPlaybackDiagnostic(mode, PrintVoiceReplayResult);
+        if (status != VoiceReplayStatus::kRunning) PrintVoiceReplayResult({mode, status});
+        return status == VoiceReplayStatus::kRunning;
+    }
     if (command.rfind("aec_", 0) == 0) {
         return HandleVoiceAecDiagnosticCommand(*audio_frontend, command);
     }
@@ -78,6 +144,7 @@ bool HandleVoiceSerialDiagnosticCommand(const VoiceSerialDiagnosticTargets& targ
 #endif
     }
     if (command == "stop") {
+        if (voice_assistant->RequestPlaybackDiagnosticStop()) return true;
         return audio_frontend->QueueDiagnosticCommand([audio_frontend, voice_assistant]() {
             voice_assistant->StopInteraction();
             audio_frontend->ClearDiagnosticAudio();

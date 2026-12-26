@@ -134,15 +134,27 @@ struct VoiceInboundEvent {
 using VoiceInboundHandler = std::function<void(VoiceInboundEvent&&)>;
 using VoiceOpenGuard = std::function<bool()>;
 
+// Synchronous on the opening task only. Never retained by a WebSocket callback.
+struct VoiceStartupObserver {
+    enum class Stage { kCredentialReady, kTransportConnected, kSessionReady };
+    void* context = nullptr;
+    uint32_t interaction = 0;
+    void (*record)(void*, uint32_t, Stage, uint32_t, VoiceCredentialPath) = nullptr;
+
+    void Mark(Stage stage, uint32_t connection, VoiceCredentialPath path = VoiceCredentialPath::kUnknown) const {
+        if (record) record(context, interaction, stage, connection, path);
+    }
+};
+
 class VoiceAssistantTransport {
 public:
     virtual ~VoiceAssistantTransport() = default;
 
     virtual bool Start() = 0;
-    virtual bool PrepareInteraction(VoiceOpenGuard can_continue = {}) {
+    virtual bool PrepareInteraction(VoiceOpenGuard can_continue = {}, VoiceStartupObserver = {}) {
         return !can_continue || can_continue();
     }
-    virtual bool OpenAudioChannel(VoiceOpenGuard can_continue = {}) = 0;
+    virtual bool OpenAudioChannel(VoiceOpenGuard can_continue = {}, VoiceStartupObserver = {}) = 0;
     // 下一次 OpenAudioChannel 打开服务端发起播报的只放音会话；0 表示普通会话。
     virtual void SetSessionAnnounce(uint32_t announce_seq) { (void)announce_seq; }
     virtual void CloseAudioChannel() = 0;
@@ -183,7 +195,7 @@ public:
 class NoopVoiceAssistantTransport final : public VoiceAssistantTransport {
 public:
     bool Start() override;
-    bool OpenAudioChannel(VoiceOpenGuard can_continue = {}) override;
+    bool OpenAudioChannel(VoiceOpenGuard can_continue = {}, VoiceStartupObserver = {}) override;
     void CloseAudioChannel() override;
     void WaitForAudioChannelClosed() override;
     bool IsAudioChannelOpen() const override;

@@ -78,11 +78,10 @@ def main():
     variants = [
         # A late idle Stop takes the non-stopping path; the stopping branch's Joins stay intact.
         ('missing-exact-join',
-         ('    transport_.WaitForAudioChannelClosed();\n    retirement.Join();\n'
+         ('    retirement.Join();\n'
           '    // The speaker must be quiet before its output closes and focus returns to music.\n'
           '    playback_retirement.Join();\n    reconnect_coordinator_.Cancel(cancelled_interaction_generation);\n'),
-         ('    transport_.WaitForAudioChannelClosed();\n'
-          '    // The speaker must be quiet before its output closes and focus returns to music.\n'
+         ('    // The speaker must be quiet before its output closes and focus returns to music.\n'
           '    playback_retirement.Join();\n    reconnect_coordinator_.Cancel(cancelled_interaction_generation);\n'),
          'retirement assistant late idle Stop', '!(returned_early)'),
         ('lost-previous-ticket', '        io_retirement_ = previous_retirement;',
