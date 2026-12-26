@@ -1,357 +1,315 @@
 #include "rodakos_adapters/wifi_config.h"
-#include "settings.h"
-#include <esp_log.h>
 
-#include <algorithm>
+#include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <nvs_flash.h>
+
+#include <atomic>
+#include <cstring>
 #include <limits>
+#include <type_traits>
 
 namespace {
 
 constexpr const char* TAG = "WiFiConfig";
+constexpr const char* kJournal = "undo_v1";
+constexpr size_t kSSIDBytes = 32;
+constexpr size_t kMaxPasswordBytes = 63;
 
-struct WiFiNvsSnapshot {
-    std::string ssid;
-    std::string password;
-    bool confirmed = false;
-    bool trial = false;
-    std::string prev_ssid;
-    std::string prev_password;
-    int32_t trial_fails = 0;
+// The extra byte accepts a raw 64-hex PSK persisted by older QR provisioning
+// so that the adapter can still roll that invalid trial back.
+struct Snapshot {
+    int32_t attempts = 0;
+    uint8_t confirmed = 0;
+    uint8_t trial = 0;
+    uint8_t reserved[2]{};
+    char ssid[kSSIDBytes + 1]{};
+    char password[kMaxPasswordBytes + 2]{};
+    char prev_ssid[kSSIDBytes + 1]{};
+    char prev_password[kMaxPasswordBytes + 2]{};
+};
+static_assert(sizeof(Snapshot) == 204 && std::is_trivially_copyable_v<Snapshot>);
+
+void Wipe(char* ptr, size_t size) {
+    volatile char* bytes = ptr;
+    while (size--) *bytes++ = 0;
+}
+
+struct ScopedSnapshot : Snapshot {
+    ~ScopedSnapshot() {
+        Wipe(password, sizeof(password));
+        Wipe(prev_password, sizeof(prev_password));
+    }
 };
 
-void WipeSecret(std::string& value) {
-    if (!value.empty()) {
-        std::fill(value.begin(), value.end(), '\0');
-        value.clear();
-    }
+void ClearPassword(std::string& password) {
+    Wipe(password.data(), password.size());
+    password.clear();
 }
 
-void WipeSnapshotSecrets(WiFiNvsSnapshot& snapshot) {
-    WipeSecret(snapshot.password);
-    WipeSecret(snapshot.prev_password);
+// WiFiConfig instances in the UI, MQTT and event loop share a single namespace.
+// Yield on contention since flash operations cannot run in a critical section.
+std::atomic_flag busy = ATOMIC_FLAG_INIT;
+uint32_t revision = 1;
+
+void AdvanceRevision() {
+    if (++revision == 0) ++revision;
 }
 
-WiFiNvsSnapshot LoadSnapshot(const char* ns,
-                             const char* ssid_key,
-                             const char* pass_key,
-                             const char* confirmed_key,
-                             const char* trial_key,
-                             const char* prev_ssid_key,
-                             const char* prev_pass_key,
-                             const char* fails_key) {
-    WiFiNvsSnapshot snap;
-    Settings wifi_settings(ns, false);
-    snap.ssid = wifi_settings.GetString(ssid_key, "");
-    snap.password = wifi_settings.GetString(pass_key, "");
-    snap.prev_ssid = wifi_settings.GetString(prev_ssid_key, "");
-    snap.prev_password = wifi_settings.GetString(prev_pass_key, "");
-    snap.trial = wifi_settings.GetBool(trial_key, false);
-    snap.trial_fails = wifi_settings.GetInt(fails_key, 0);
-    if (snap.trial_fails < 0) {
-        snap.trial_fails = 0;
-    }
-
-    bool confirmed_flag = false;
-    const SettingsBoolReadStatus confirmed_status =
-        wifi_settings.ReadBool(confirmed_key, confirmed_flag);
-    if (confirmed_status == SettingsBoolReadStatus::kOk) {
-        snap.confirmed = confirmed_flag;
-    } else if (confirmed_status == SettingsBoolReadStatus::kNotFound &&
-               !snap.ssid.empty() && !snap.trial) {
-        // Legacy single-slot NVS upgrade: treat previously saved credentials as confirmed
-        // so the first reprovisioning preserves them in the rollback backup slot.
-        snap.confirmed = true;
-    }
-
-    if (snap.ssid.empty()) {
-        snap.confirmed = false;
-    }
-    if (!snap.trial || snap.prev_ssid.empty()) {
-        snap.trial = false;
-        snap.trial_fails = 0;
-    }
-    return snap;
+bool Readable(esp_err_t err) {
+    return err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND;
 }
 
-bool WriteSnapshotRaw(const char* ns,
-                      const char* ssid_key,
-                      const char* pass_key,
-                      const char* confirmed_key,
-                      const char* trial_key,
-                      const char* prev_ssid_key,
-                      const char* prev_pass_key,
-                      const char* fails_key,
-                      const WiFiNvsSnapshot& next) {
-    Settings wifi_settings(ns, true);
-    const bool written = wifi_settings.SetString(ssid_key, next.ssid) &&
-                         wifi_settings.SetString(pass_key, next.password) &&
-                         wifi_settings.SetBool(confirmed_key, next.confirmed) &&
-                         wifi_settings.SetBool(trial_key, next.trial) &&
-                         wifi_settings.SetString(prev_ssid_key, next.prev_ssid) &&
-                         wifi_settings.SetString(prev_pass_key, next.prev_password) &&
-                         wifi_settings.SetInt(fails_key, next.trial_fails);
-    return written && wifi_settings.Commit();
+template <size_t N>
+bool ReadString(nvs_handle_t handle, const char* key, char (&out)[N]) {
+    size_t length = N;
+    const auto result = nvs_get_str(handle, key, out, &length);
+    return result == ESP_ERR_NVS_NOT_FOUND ||
+           (result == ESP_OK && length > 0 && length <= N && out[length - 1] == '\0');
 }
 
-bool WriteSnapshotWithRollback(const char* ns,
-                               const char* ssid_key,
-                               const char* pass_key,
-                               const char* confirmed_key,
-                               const char* trial_key,
-                               const char* prev_ssid_key,
-                               const char* prev_pass_key,
-                               const char* fails_key,
-                               const WiFiNvsSnapshot& next,
-                               const WiFiNvsSnapshot& previous) {
-    if (WriteSnapshotRaw(ns, ssid_key, pass_key, confirmed_key, trial_key,
-                         prev_ssid_key, prev_pass_key, fails_key, next)) {
+class WiFiStore {
+public:
+    WiFiStore() {
+        while (busy.test_and_set(std::memory_order_acquire)) vTaskDelay(1);
+        if (nvs_open("wifi", NVS_READWRITE_PURGE, &handle_) != ESP_OK) handle_ = 0;
+    }
+    WiFiStore(const WiFiStore&) = delete;
+    WiFiStore& operator=(const WiFiStore&) = delete;
+    ~WiFiStore() {
+        if (handle_ != 0) nvs_close(handle_);
+        busy.clear(std::memory_order_release);
+    }
+
+    bool Load(uint32_t expected_revision = 0) {
+        if (handle_ == 0 || (expected_revision != 0 && expected_revision != revision)) return false;
+        size_t length = sizeof(Snapshot);
+        const auto journal = nvs_get_blob(handle_, kJournal, static_cast<Snapshot*>(&current), &length);
+        if (journal != ESP_ERR_NVS_NOT_FOUND) {
+            if (journal != ESP_OK || length != sizeof(Snapshot) ||
+                current.ssid[kSSIDBytes] || current.prev_ssid[kSSIDBytes] ||
+                current.password[kMaxPasswordBytes + 1] ||
+                current.prev_password[kMaxPasswordBytes + 1]) {
+                ESP_LOGE(TAG, "Unreadable WiFi recovery record");
+                return false;
+            }
+            ESP_LOGW(TAG, "Recovering interrupted WiFi credential update");
+            return Finish(current);
+        }
+
+        if (!ReadString(handle_, "ssid", current.ssid) ||
+            !ReadString(handle_, "password", current.password) ||
+            !ReadString(handle_, "prev_ssid", current.prev_ssid) ||
+            !ReadString(handle_, "prev_pass", current.prev_password) ||
+            !Readable(nvs_get_u8(handle_, "trial", &current.trial)) ||
+            !Readable(nvs_get_i32(handle_, "trial_fails", &current.attempts))) {
+            return false;
+        }
+        const auto confirmed = nvs_get_u8(handle_, "confirmed", &current.confirmed);
+        if (!Readable(confirmed)) return false;
+        if (confirmed == ESP_ERR_NVS_NOT_FOUND && current.ssid[0] && !current.trial) {
+            current.confirmed = 1;
+        }
+        if (!current.ssid[0]) current.confirmed = 0;
+        if (!current.ssid[0] || !current.prev_ssid[0]) current.trial = 0;
+        if (!current.trial || current.attempts < 0) current.attempts = 0;
         return true;
     }
-    // ESP-IDF 6's NVS simple handle applies set operations immediately;
-    // restore the full previous snapshot when a later field or commit fails.
-    const bool restored = WriteSnapshotRaw(ns, ssid_key, pass_key, confirmed_key, trial_key,
-                                           prev_ssid_key, prev_pass_key, fails_key, previous);
-    if (!restored) {
-        ESP_LOGE(TAG, "Failed to restore WiFi credentials after write failure");
+
+    bool Replace(const Snapshot& next) {
+        // IDF persists individual keys immediately. Until the journal is erased,
+        // any reader after a reset restores the complete previous snapshot.
+        if (!Prepare(current)) return false;
+        if (!Finish(next)) {
+            // A flash error erasing a blob may occur after its index has
+            // disappeared. Never start an unjournaled compensating write.
+            size_t length = 0;
+            if (nvs_get_blob(handle_, kJournal, nullptr, &length) == ESP_ERR_NVS_NOT_FOUND) {
+                AdvanceRevision();
+                return true;
+            }
+            if (length != sizeof(Snapshot) || !Finish(current)) {
+                ESP_LOGE(TAG, "WiFi recovery pending after write failure");
+            }
+            return false;
+        }
+        AdvanceRevision();
+        return true;
     }
-    return false;
-}
+
+    bool Clear() {
+        // Forgetting must resume deletion after a reset, never restore secrets.
+        const Snapshot empty{};
+        if (!Prepare(empty)) return false;
+        AdvanceRevision();
+        return Finish(empty);
+    }
+
+    bool CountAttempt() {
+        if (current.attempts == std::numeric_limits<int32_t>::max()) return true;
+        return nvs_set_i32(handle_, "trial_fails", current.attempts + 1) == ESP_OK &&
+               nvs_commit(handle_) == ESP_OK;
+    }
+
+    ScopedSnapshot current;
+
+private:
+    bool Prepare(const Snapshot& recovery) {
+        return handle_ != 0 &&
+               nvs_set_blob(handle_, kJournal, &recovery, sizeof(recovery)) == ESP_OK &&
+               nvs_commit(handle_) == ESP_OK;
+    }
+
+    bool Finish(const Snapshot& value) {
+        if (value.ssid[0] == '\0') {
+            for (const char* key : {"ssid", "password", "confirmed", "trial",
+                                    "prev_ssid", "prev_pass", "trial_fails"}) {
+                if (!Readable(nvs_erase_key(handle_, key))) return false;
+            }
+            // Pre-trial firmware used ordinary non-purging handles.
+            if (nvs_purge_all(handle_) != ESP_OK) return false;
+        } else if (nvs_set_str(handle_, "ssid", value.ssid) != ESP_OK ||
+                   nvs_set_str(handle_, "password", value.password) != ESP_OK ||
+                   nvs_set_u8(handle_, "confirmed", value.confirmed) != ESP_OK ||
+                   nvs_set_u8(handle_, "trial", value.trial) != ESP_OK ||
+                   nvs_set_str(handle_, "prev_ssid", value.prev_ssid) != ESP_OK ||
+                   nvs_set_str(handle_, "prev_pass", value.prev_password) != ESP_OK ||
+                   nvs_set_i32(handle_, "trial_fails", value.attempts) != ESP_OK) {
+            return false;
+        }
+        return nvs_commit(handle_) == ESP_OK && nvs_erase_key(handle_, kJournal) == ESP_OK &&
+               nvs_commit(handle_) == ESP_OK;
+    }
+
+    nvs_handle_t handle_ = 0;
+};
 
 }  // namespace
 
 WiFiConfig::WiFiConfig() = default;
-
 WiFiConfig::~WiFiConfig() = default;
 
 bool WiFiConfig::SaveCredentials(const std::string& ssid, const std::string& password) {
-    WiFiNvsSnapshot previous = LoadSnapshot(
-        kNamespace, kSSIDKey, kPasswordKey, kConfirmedKey,
-        kTrialKey, kPrevSSIDKey, kPrevPasswordKey, kTrialFailsKey);
-    WiFiNvsSnapshot next;
-
-    if (ssid.empty()) {
-        next = {};
-    } else if (!previous.ssid.empty() && previous.ssid == ssid && previous.password == password) {
-        if (previous.trial && !previous.prev_ssid.empty()) {
-            next = previous;
-        } else {
-            next.ssid = ssid;
-            next.password = password;
-            next.confirmed = true;
-            next.trial = false;
-            next.trial_fails = 0;
-        }
-    } else if (previous.trial && !previous.prev_ssid.empty()) {
-        // Never overwrite the confirmed backup slot with an unconfirmed trial network.
-        if (ssid == previous.prev_ssid && password == previous.prev_password) {
-            next.ssid = previous.prev_ssid;
-            next.password = previous.prev_password;
-            next.confirmed = true;
-            next.trial = false;
-            next.trial_fails = 0;
-        } else {
-            next.ssid = ssid;
-            next.password = password;
-            next.confirmed = false;
-            next.trial = true;
-            next.prev_ssid = previous.prev_ssid;
-            next.prev_password = previous.prev_password;
-            next.trial_fails = 0;
-        }
-    } else if (previous.confirmed && !previous.ssid.empty()) {
-        next.ssid = ssid;
-        next.password = password;
-        next.confirmed = false;
-        next.trial = true;
-        next.prev_ssid = previous.ssid;
-        next.prev_password = previous.password;
-        next.trial_fails = 0;
-    } else {
-        // First provisioning without a confirmed prior network saves directly as confirmed.
-        next.ssid = ssid;
-        next.password = password;
-        next.confirmed = true;
-        next.trial = false;
-        next.trial_fails = 0;
+    if (ssid.empty()) return ClearCredentials();
+    if (ssid.size() > kSSIDBytes || password.size() > kMaxPasswordBytes ||
+        ssid.find('\0') != std::string::npos || password.find('\0') != std::string::npos) {
+        return false;
     }
+    WiFiStore store;
+    if (!store.Load()) return false;
+    const auto& previous = store.current;
+    if (ssid == previous.ssid && password == previous.password) return true;
 
-    const bool ok = WriteSnapshotWithRollback(
-        kNamespace, kSSIDKey, kPasswordKey, kConfirmedKey,
-        kTrialKey, kPrevSSIDKey, kPrevPasswordKey, kTrialFailsKey, next, previous);
-    const bool started_trial = next.trial;
-    const std::string backup_ssid = next.prev_ssid;
-    WipeSnapshotSecrets(previous);
-    WipeSnapshotSecrets(next);
-
-    if (!ok) {
+    ScopedSnapshot next;
+    std::memcpy(next.ssid, ssid.data(), ssid.size());
+    std::memcpy(next.password, password.data(), password.size());
+    const char* backup_ssid = previous.trial ? previous.prev_ssid : previous.ssid;
+    const char* backup_pass = previous.trial ? previous.prev_password : previous.password;
+    if ((previous.confirmed || previous.trial) &&
+        (ssid != backup_ssid || password != backup_pass)) {
+        next.trial = 1;
+        std::memcpy(next.prev_ssid, backup_ssid, sizeof(next.prev_ssid));
+        std::memcpy(next.prev_password, backup_pass, sizeof(next.prev_password));
+    } else {
+        next.confirmed = 1;
+    }
+    if (!store.Replace(next)) {
         ESP_LOGE(TAG, "Failed to persist WiFi credentials");
         return false;
     }
-    if (started_trial) {
-        ESP_LOGI(TAG, "WiFi trial started for '%s' (backup='%s')",
-                 ssid.c_str(), backup_ssid.c_str());
-    } else {
-        ESP_LOGI(TAG, "WiFi credentials saved: %s", ssid.c_str());
-    }
+    ESP_LOGI(TAG, "WiFi credentials saved: %s (trial=%u)", next.ssid,
+             static_cast<unsigned>(next.trial));
     return true;
 }
 
 bool WiFiConfig::LoadCredentials(std::string& ssid, std::string& password) {
-    Settings wifi_settings(kNamespace, false);
-
-    ssid = wifi_settings.GetString(kSSIDKey, "");
-    password = wifi_settings.GetString(kPasswordKey, "");
-
-    if (ssid.empty()) {
-        WipeSecret(password);
-        ESP_LOGI(TAG, "No saved WiFi credentials");
-        return false;
-    }
-
-    ESP_LOGI(TAG, "Loaded WiFi credentials: %s", ssid.c_str());
+    WiFiStore store;
+    ClearPassword(password);
+    ssid.clear();
+    if (!store.Load() || !store.current.ssid[0]) return false;
+    ssid = store.current.ssid;
+    password = store.current.password;
     return true;
 }
 
 std::string WiFiConfig::GetSavedSSID() {
-    Settings wifi_settings(kNamespace, false);
-    return wifi_settings.GetString(kSSIDKey, "");
+    WiFiStore store;
+    return store.Load() ? store.current.ssid : "";
 }
 
-bool WiFiConfig::GetTrialState(WiFiTrialState& state) {
-    WiFiNvsSnapshot snap = LoadSnapshot(
-        kNamespace, kSSIDKey, kPasswordKey, kConfirmedKey,
-        kTrialKey, kPrevSSIDKey, kPrevPasswordKey, kTrialFailsKey);
-    state.active = snap.trial && !snap.ssid.empty() && !snap.prev_ssid.empty();
-    state.has_backup = !snap.prev_ssid.empty();
-    state.failed_attempts = state.active ? snap.trial_fails : 0;
-    state.active_ssid = snap.ssid;
-    state.backup_ssid = state.has_backup ? snap.prev_ssid : std::string();
-    WipeSnapshotSecrets(snap);
+bool WiFiConfig::GetTrialState(WiFiTrialState& state, const std::string* password) {
+    WiFiStore store;
+    state = {};
+    if (!store.Load()) return false;
+    const auto& current = store.current;
+    state.active = current.trial && (password == nullptr || *password == current.password);
+    state.has_backup = current.prev_ssid[0] != '\0';
+    state.failed_attempts = state.active ? current.attempts : 0;
+    state.revision = revision;
+    state.active_ssid = current.ssid;
+    state.backup_ssid = current.prev_ssid;
     return true;
 }
 
 bool WiFiConfig::LoadBackupCredentials(std::string& ssid, std::string& password) {
-    WiFiNvsSnapshot snap = LoadSnapshot(
-        kNamespace, kSSIDKey, kPasswordKey, kConfirmedKey,
-        kTrialKey, kPrevSSIDKey, kPrevPasswordKey, kTrialFailsKey);
-    const bool valid = snap.trial && !snap.prev_ssid.empty();
-    if (valid) {
-        ssid = snap.prev_ssid;
-        password = snap.prev_password;
-    } else {
-        ssid.clear();
-        WipeSecret(password);
-    }
-    WipeSnapshotSecrets(snap);
-    return valid;
-}
-
-bool WiFiConfig::RecordTrialAttempt(int32_t& out_attempts) {
-    WiFiNvsSnapshot previous = LoadSnapshot(
-        kNamespace, kSSIDKey, kPasswordKey, kConfirmedKey,
-        kTrialKey, kPrevSSIDKey, kPrevPasswordKey, kTrialFailsKey);
-    if (!previous.trial || previous.prev_ssid.empty()) {
-        out_attempts = 0;
-        WipeSnapshotSecrets(previous);
-        return false;
-    }
-    WiFiNvsSnapshot next = previous;
-    if (next.trial_fails < std::numeric_limits<int32_t>::max()) {
-        ++next.trial_fails;
-    }
-    const bool ok = WriteSnapshotWithRollback(
-        kNamespace, kSSIDKey, kPasswordKey, kConfirmedKey,
-        kTrialKey, kPrevSSIDKey, kPrevPasswordKey, kTrialFailsKey, next, previous);
-    out_attempts = ok ? next.trial_fails : previous.trial_fails;
-    WipeSnapshotSecrets(previous);
-    WipeSnapshotSecrets(next);
-    if (!ok) {
-        ESP_LOGE(TAG, "Failed to persist WiFi trial attempt count");
-        return false;
-    }
+    WiFiStore store;
+    ClearPassword(password);
+    ssid.clear();
+    if (!store.Load() || !store.current.trial) return false;
+    ssid = store.current.prev_ssid;
+    password = store.current.prev_password;
     return true;
 }
 
-bool WiFiConfig::ConfirmTrial(const std::string& expected_ssid) {
-    WiFiNvsSnapshot previous = LoadSnapshot(
-        kNamespace, kSSIDKey, kPasswordKey, kConfirmedKey,
-        kTrialKey, kPrevSSIDKey, kPrevPasswordKey, kTrialFailsKey);
-    if (!expected_ssid.empty() && previous.ssid != expected_ssid) {
-        WipeSnapshotSecrets(previous);
-        return false;
-    }
-    if (!previous.trial && previous.prev_ssid.empty() && previous.trial_fails == 0) {
-        WipeSnapshotSecrets(previous);
-        return true;
-    }
-    WiFiNvsSnapshot next;
-    next.ssid = previous.ssid;
-    next.password = previous.password;
-    next.confirmed = !previous.ssid.empty();
-    next.trial = false;
-    next.trial_fails = 0;
+bool WiFiConfig::RecordTrialAttempt(int32_t& out_attempts, uint32_t expected_revision) {
+    WiFiStore store;
+    out_attempts = 0;
+    if (!store.Load(expected_revision) || !store.current.trial) return false;
+    out_attempts = store.current.attempts;
+    if (!store.CountAttempt()) return false;
+    if (out_attempts < std::numeric_limits<int32_t>::max()) ++out_attempts;
+    return true;
+}
 
-    const std::string confirmed_ssid = next.ssid;
-    const bool ok = WriteSnapshotWithRollback(
-        kNamespace, kSSIDKey, kPasswordKey, kConfirmedKey,
-        kTrialKey, kPrevSSIDKey, kPrevPasswordKey, kTrialFailsKey, next, previous);
-    WipeSnapshotSecrets(previous);
-    WipeSnapshotSecrets(next);
-    if (!ok) {
-        ESP_LOGE(TAG, "Failed to confirm WiFi trial credentials");
-        return false;
-    }
-    ESP_LOGI(TAG, "WiFi trial confirmed: %s", confirmed_ssid.c_str());
+bool WiFiConfig::ConfirmTrial(const std::string& expected_ssid, uint32_t expected_revision) {
+    WiFiStore store;
+    if (!store.Load(expected_revision) ||
+        (!expected_ssid.empty() && expected_ssid != store.current.ssid)) return false;
+    if (!store.current.trial) return !store.current.prev_ssid[0];
+    ScopedSnapshot next;
+    std::memcpy(next.ssid, store.current.ssid, sizeof(next.ssid));
+    std::memcpy(next.password, store.current.password, sizeof(next.password));
+    next.confirmed = 1;
+    if (!store.Replace(next)) return false;
+    ESP_LOGI(TAG, "WiFi trial confirmed: %s", next.ssid);
     return true;
 }
 
 bool WiFiConfig::RollbackTrial(std::string& restored_ssid,
                                std::string& restored_password,
-                               const std::string& expected_ssid) {
+                               const std::string& expected_ssid,
+                               uint32_t expected_revision) {
+    WiFiStore store;
     restored_ssid.clear();
-    WipeSecret(restored_password);
+    ClearPassword(restored_password);
+    if (!store.Load(expected_revision) || !store.current.trial ||
+        (!expected_ssid.empty() && expected_ssid != store.current.ssid)) return false;
 
-    WiFiNvsSnapshot previous = LoadSnapshot(
-        kNamespace, kSSIDKey, kPasswordKey, kConfirmedKey,
-        kTrialKey, kPrevSSIDKey, kPrevPasswordKey, kTrialFailsKey);
-    if (!previous.trial || previous.prev_ssid.empty() ||
-        (!expected_ssid.empty() && previous.ssid != expected_ssid)) {
-        WipeSnapshotSecrets(previous);
-        return false;
-    }
-
-    WiFiNvsSnapshot next;
-    next.ssid = previous.prev_ssid;
-    next.password = previous.prev_password;
-    next.confirmed = true;
-    next.trial = false;
-    next.trial_fails = 0;
-
-    const std::string failed_ssid = previous.ssid;
-    const bool ok = WriteSnapshotWithRollback(
-        kNamespace, kSSIDKey, kPasswordKey, kConfirmedKey,
-        kTrialKey, kPrevSSIDKey, kPrevPasswordKey, kTrialFailsKey, next, previous);
-    if (ok) {
-        restored_ssid = next.ssid;
-        restored_password = next.password;
-    }
-    WipeSnapshotSecrets(previous);
-    WipeSnapshotSecrets(next);
-    if (!ok) {
-        ESP_LOGE(TAG, "Failed to roll back WiFi trial credentials");
-        return false;
-    }
-    ESP_LOGW(TAG, "WiFi trial rolled back from '%s' to '%s'",
-             failed_ssid.c_str(), restored_ssid.c_str());
+    ScopedSnapshot next;
+    std::memcpy(next.ssid, store.current.prev_ssid, sizeof(next.ssid));
+    std::memcpy(next.password, store.current.prev_password, sizeof(next.password));
+    next.confirmed = 1;
+    if (!store.Replace(next)) return false;
+    restored_ssid = next.ssid;
+    restored_password = next.password;
+    ESP_LOGW(TAG, "WiFi trial rolled back from '%s' to '%s'", store.current.ssid, next.ssid);
     return true;
 }
 
 bool WiFiConfig::ClearCredentials() {
-    WiFiNvsSnapshot empty;
-    const bool ok = WriteSnapshotRaw(
-        kNamespace, kSSIDKey, kPasswordKey, kConfirmedKey,
-        kTrialKey, kPrevSSIDKey, kPrevPasswordKey, kTrialFailsKey, empty);
-    if (!ok) {
+    WiFiStore store;
+    if (!store.Clear()) {
         ESP_LOGE(TAG, "Failed to clear WiFi credentials");
         return false;
     }

@@ -29,6 +29,7 @@ struct WiFiConnectPayload {
     std::shared_ptr<SettingsWiFiAsyncGuard> guard;
     uint32_t generation = 0;
     WiFiStatus status = WiFiStatus::kDisconnected;
+    uint32_t link_generation = 0;
     std::string ssid;
     std::string password;
 };
@@ -63,7 +64,8 @@ void WiFiConnectCompleteCallback(void* user_data) {
     auto guard = payload->guard;
     auto* app = guard ? guard->app.load() : nullptr;
     if (app != nullptr && payload->generation == guard->generation.load()) {
-        app->OnWiFiConnectAsyncComplete(payload->status, payload->ssid, payload->password);
+        app->OnWiFiConnectAsyncComplete(payload->status, payload->ssid, payload->password,
+                                        payload->link_generation);
     }
     delete payload;
 }
@@ -512,11 +514,12 @@ void SettingsApp::ConnectToNetwork(const std::string& ssid, const std::string& p
 
     auto guard = wifi_async_guard_;
     const uint32_t generation = guard != nullptr ? guard->generation.load() : 0;
-    const bool started = wifi->Connect(ssid, password, [guard, generation, ssid, password](WiFiStatus status) {
+    const bool started = wifi->Connect(ssid, password, [wifi, guard, generation, ssid, password](WiFiStatus status) {
         auto* payload = new WiFiConnectPayload{
             .guard = guard,
             .generation = generation,
             .status = status,
+            .link_generation = wifi->CloudLinkGeneration(),
             .ssid = ssid,
             .password = password,
         };
@@ -530,12 +533,15 @@ void SettingsApp::ConnectToNetwork(const std::string& ssid, const std::string& p
 
 void SettingsApp::OnWiFiConnectAsyncComplete(WiFiStatus status,
                                              const std::string& ssid,
-                                             const std::string& password) {
+                                             const std::string& password,
+                                             uint32_t link_generation) {
     if (status == WiFiStatus::kConnected) {
+        auto* wifi = context_->services().wifi();
+        if (!wifi || link_generation == 0 || link_generation != wifi->CloudLinkGeneration()) return;
         if (!wifi_config_.SaveCredentials(ssid, password)) {
             ui_->ShowToastUnlocked("已连接，但密码没有保存");
-        } else if (auto* wifi = context_->services().wifi(); wifi != nullptr) {
-            wifi->SyncTrialFromStorage();
+        } else if (link_generation == wifi->CloudLinkGeneration()) {
+            wifi->SyncTrialFromStorage(password);
         }
     }
     OnConnectResult(status, ssid);

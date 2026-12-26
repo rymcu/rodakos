@@ -56,7 +56,7 @@ Duplicate fields invalidate the payload. Unknown single-letter fields are ignore
 
 | `T` Value (Case-Insensitive) | Handling | `P` Rule |
 | --- | --- | --- |
-| `WPA`, `WPA2`, `WPA3`, `SAE` | Personal encrypted network | 8–63 bytes, or exactly 64 hexadecimal characters |
+| `WPA`, `WPA2`, `WPA3`, `SAE` | Personal encrypted network | Passphrase of 8–63 bytes. Firmware rejects raw keys of 64 hexadecimal characters. |
 | `nopass` | Open network | Omitted or empty |
 | `WEP`, values containing `EAP`, or any other value | Returns `qr_auth_unsupported` | — |
 
@@ -93,7 +93,8 @@ Scanning a `WIFI:` code saves only Wi-Fi credentials and leaves the server URL u
 3. The confirmation screen displays the SSID and server hostname without revealing the password. Firmware writes nothing until the user confirms.
 4. If the device already pins a server certificate, firmware returns `qr_server_pinned` and leaves all settings untouched. The operator must unbind and clear server trust first, or use USB.
 5. Persistence follows the serial provisioning transaction rules and shares the `serial_prov/pending` crash-recovery marker: set marker → save Wi-Fi → save bootstrap URL with `kPreserveCredentials` → clear marker. If saving the URL fails, firmware restores the previous Wi-Fi configuration (or clears Wi-Fi if none existed). If the normalized URL matches the current URL, existing binding and credentials remain intact. If the URL changes, firmware clears AIoT, MQTT, and voice caches under the serial migration rules. If rollback fails or cloud state becomes uncertain, the pending marker remains set so `SerialProvisioningService::RecoverPendingTransaction` clears Wi-Fi and resets the bootstrap URL on the next boot. `WIFI:` codes update Wi-Fi only and are allowed even on certificate-pinned devices.
-6. After Wi-Fi connects, firmware runs the standard flow: `bootstrap` → `binding/request` → show pairing code on screen → confirm on server → poll `status` for the access token and `unifiedMqtt`.
+6. Firmware saves the first Wi-Fi credentials directly. When the user changes confirmed credentials, firmware keeps the old credentials during a trial of the new network. An unbound device accepts the network after it receives an IP address. A bound device must also connect to MQTT on that network. If the trial fails, firmware restores the old credentials and attempts to reconnect.
+7. For initial binding, the device requests `bootstrap` and `binding/request` over Wi-Fi, then displays a pairing code. After the user confirms the code on the server, the device polls `status` for the access token and `unifiedMqtt`.
 
 Firmware never writes `P` or the raw QR payload to logs, serial replies, or telemetry. Leaving the scan page releases all camera frame and decoder buffers.
 
@@ -160,7 +161,7 @@ IntelliConnect with nginx TLS termination serves as the reference deployment.
 3. Sample a fresh frame every 150 ms into `SetupQrDecoder` and yield 20 ms between decode attempts. Return `qr_camera_unavailable` if no frame arrives within 5 seconds or preview fails, and return `qr_scan_timeout` after 90 seconds without a match.
 4. On decode success, stop the camera, release audio focus, and free decoder buffers before parsing the payload. Camera buffers and Wi-Fi/TLS stacks never overlap in RAM.
 5. Enter confirmation state. The UI snapshot exposes only the SSID, open-network boolean, and server `host[:port]`, omitting the password.
-6. After user confirmation, dispatch the NVS save transaction to the internal-RAM main-loop task (PSRAM-stack tasks cannot write NVS), matching LAN first-time onboarding. Reconnect Wi-Fi on success, and call `UnifiedMqttService::RequestCredentialRefresh()` to reboot when the bootstrap URL changed, matching USB provisioning.
+6. After user confirmation, `app_main` saves the configuration on its internal RAM stack. If the save succeeds, the scan worker waits for Wi-Fi to disconnect. Then `app_main` calls `Connect()` on its internal RAM stack because the Wi-Fi trial reads and writes NVS. If the bootstrap URL changed, firmware calls `UnifiedMqttService::RequestCredentialRefresh()` to reboot.
 7. Cancel, navigating away, or pressing Back stops the camera within one poll cycle and wipes any parsed payload.
 
 The Settings page (`rodakos_modules/rodakos_apps/apps/settings/settings_setup_qr_page.cc`, compiled by `rodakos_apps` only when the `camera` Stage A feature is enabled) adds **Scan QR for Wi-Fi & Server** at the bottom of the **Connect Rodak** page. It hides that entry whenever a server certificate is pinned or the trust record is unreadable. The full-screen view renders `Opening camera → Scanning (inspected frame count) → Confirm → Saving → Result` from the service snapshot, maps every error code to a localized prompt, and omits **Rescan** for `qr_server_pinned` and `qr_state_uncertain`.

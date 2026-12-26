@@ -249,7 +249,7 @@ RODAK_TEST("Setup QR validates password length against the auth mode") {
     };
     RODAK_CHECK_EQ(with_password(std::string(8, 'p')), std::string("ok"));
     RODAK_CHECK_EQ(with_password(std::string(63, 'p')), std::string("ok"));
-    RODAK_CHECK_EQ(with_password(std::string(64, 'a')), std::string("ok"));
+    RODAK_CHECK_EQ(with_password(std::string(64, 'a')), std::string("qr_password_invalid"));
     RODAK_CHECK_EQ(with_password(std::string(64, 'p')), std::string("qr_password_invalid"));
     RODAK_CHECK_EQ(with_password(std::string(65, 'a')), std::string("qr_password_invalid"));
     RODAK_CHECK_EQ(ParseCode("RODAK:V:1;S:HomeNet;T:WPA;U:https://ic.example.com;;"),

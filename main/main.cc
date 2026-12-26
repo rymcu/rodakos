@@ -812,15 +812,11 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     }
 #endif
     wifi->SetTrialRequiresCloudCheck([&device_cloud_config_service]() {
-        return device_cloud_config_service.HasBoundCloudIdentity();
+        return device_cloud_config_service.WiFiTrialRequiresCloudConfirmation();
     });
-    if (!unified_mqtt_service.RegisterConnectedHook({
-            .handle = [](void* context) {
-                static_cast<WiFiAdapter*>(context)->NotifyCloudReachable();
-            },
-            .context = wifi,
-        })) {
-        ESP_LOGE(TAG, "WiFi trial MQTT connect hook was not registered");
+    if (!unified_mqtt_service.SetWiFiTrialObserver(wifi)) {
+        ESP_LOGE(TAG, "WiFi trial MQTT observer was not registered");
+        return false;
     }
     ESP_LOGI(TAG, "WebRTC display service ready - starts on MQTT display.stream.start");
 

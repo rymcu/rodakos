@@ -121,12 +121,15 @@ public:
     /**
      * 通知 WiFi 适配器当前连接已确认可达受信任云端（如 MQTT 建连成功）
      */
-    virtual void NotifyCloudReachable() {}
+    virtual uint32_t CloudLinkGeneration() const { return 0; }
+    virtual void NotifyCloudReachable(uint32_t generation) { (void)generation; }
+
+    virtual void SetRollbackIPCallback(std::function<void()> callback) { (void)callback; }
 
     /**
      * 当凭据在连接建立之后写入存储时（如设置页配网），同步激活试用期状态机
      */
-    virtual void SyncTrialFromStorage() {}
+    virtual void SyncTrialFromStorage(const std::string& password) { (void)password; }
 
     /**
      * 注册试用期自动回滚通知回调，参数为 (失败网络 SSID, 恢复后的备份网络 SSID)

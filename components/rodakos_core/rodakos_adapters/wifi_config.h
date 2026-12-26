@@ -7,6 +7,8 @@ struct WiFiTrialState {
     bool active = false;
     bool has_backup = false;
     int32_t failed_attempts = 0;
+    // 同一进程内的凭据版本，重试计数不改变版本。异步操作应传回该版本。
+    uint32_t revision = 0;
     std::string active_ssid;
     std::string backup_ssid;
 };
@@ -37,9 +39,9 @@ public:
     std::string GetSavedSSID();
 
     /**
-     * 读取试用态与备份槽元信息（不返回密码）
+     * 读取试用态与备份槽元信息。若提供密码且不匹配，active 为 false。
      */
-    bool GetTrialState(WiFiTrialState& state);
+    bool GetTrialState(WiFiTrialState& state, const std::string* password = nullptr);
 
     /**
      * 读取试用期备份槽凭据；仅当处于试用态且备份槽非空时返回 true
@@ -49,13 +51,13 @@ public:
     /**
      * 递增并持久化试用期跨重启尝试计数
      */
-    bool RecordTrialAttempt(int32_t& out_attempts);
+    bool RecordTrialAttempt(int32_t& out_attempts, uint32_t expected_revision = 0);
 
     /**
      * 晋升当前试用网络为已确认凭据，并清空备份槽与试用计数；
      * 若提供 expected_ssid，则仅当当前试用槽 SSID 匹配时才执行晋升。
      */
-    bool ConfirmTrial(const std::string& expected_ssid = {});
+    bool ConfirmTrial(const std::string& expected_ssid = {}, uint32_t expected_revision = 0);
 
     /**
      * 回滚至备份槽中的已确认网络，清空试用标记与备份槽，并返回恢复后的凭据；
@@ -63,20 +65,11 @@ public:
      */
     bool RollbackTrial(std::string& restored_ssid,
                        std::string& restored_password,
-                       const std::string& expected_ssid = {});
+                       const std::string& expected_ssid = {},
+                       uint32_t expected_revision = 0);
 
     /**
      * 彻底清除当前槽、备份槽及全部试用元数据
      */
     bool ClearCredentials();
-
-private:
-    static constexpr const char* kNamespace = "wifi";
-    static constexpr const char* kSSIDKey = "ssid";
-    static constexpr const char* kPasswordKey = "password";
-    static constexpr const char* kConfirmedKey = "confirmed";
-    static constexpr const char* kTrialKey = "trial";
-    static constexpr const char* kPrevSSIDKey = "prev_ssid";
-    static constexpr const char* kPrevPasswordKey = "prev_pass";
-    static constexpr const char* kTrialFailsKey = "trial_fails";
 };

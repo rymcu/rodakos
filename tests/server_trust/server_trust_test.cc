@@ -153,6 +153,27 @@ RODAK_TEST("Authority record roundtrips active and candidate without admitting a
     RODAK_CHECK_FALSE(rodakos::DecodeServerAuthority("{}", decoded, error));
 }
 
+RODAK_TEST("WiFi trials require cloud confirmation for bound or unreadable identity") {
+    trust_test::Reset();
+    DeviceCloudConfigService service;
+    RODAK_CHECK_FALSE(service.WiFiTrialRequiresCloudConfirmation());
+    trust_test::read_error_key = "device_cloud/registered";
+    RODAK_CHECK(service.WiFiTrialRequiresCloudConfirmation());
+    trust_test::read_error_key.clear();
+    trust_test::SeedBoundLegacy();
+    RODAK_CHECK(service.WiFiTrialRequiresCloudConfirmation());
+    for (const auto* key : {"device_cloud/registered", "device_cloud/activated",
+                            "device_cloud/device_secret", "device_cloud/unbind_pending"}) {
+        trust_test::read_error_key = key;
+        RODAK_CHECK(service.WiFiTrialRequiresCloudConfirmation());
+    }
+    trust_test::read_error_key.clear();
+    trust_test::booleans["device_cloud/activated"] = false;
+    RODAK_CHECK(service.WiFiTrialRequiresCloudConfirmation());
+    trust_test::booleans["device_cloud/registered"] = false;
+    RODAK_CHECK_FALSE(service.WiFiTrialRequiresCloudConfirmation());
+}
+
 RODAK_TEST("Existing binding USB upgrade stays pending and leaves old identity untouched") {
     trust_test::Reset(); trust_test::SeedBoundLegacy();
     DeviceCloudConfigService service;

@@ -534,7 +534,7 @@ bool SerialProvisioningService::HandleLine(const std::string& line) {
                 if (!config.SaveCredentials(ssid, password)) {
                     ESP_LOGW(TAG, "Release test WiFi switch connected but credentials were not saved");
                 } else if (wifi != nullptr) {
-                    wifi->SyncTrialFromStorage();
+                    wifi->SyncTrialFromStorage(password);
                 }
             });
         std::fprintf(stdout, "RODAK_RELEASE_TEST_RESULT {\"wifi_switch\":%s}\n",
