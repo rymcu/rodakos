@@ -2,7 +2,6 @@ set(_rodak_audio_requires
     rodakos_core
     rodakos_cloud
     espressif__esp_codec_dev
-    chmorgan__esp-libhelix-mp3
     esp_board_manager
 )
 set(_rodak_psram_targets esp32 esp32s2 esp32s3 esp32p4)
@@ -18,6 +17,7 @@ set(_rodak_audio_srcs
     "phone_os/audio_service.cc"
     "phone_os/music_player_service.cc"
     "phone_os/recording_service.cc"
+    "third_party/minimp3/minimp3.c"
 )
 
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
@@ -31,7 +31,8 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     if(NOT CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER)
         list(REMOVE_ITEM _rodak_audio_srcs
             "phone_os/audio_service.cc"
-            "phone_os/music_player_service.cc")
+            "phone_os/music_player_service.cc"
+            "third_party/minimp3/minimp3.c")
     endif()
     if(NOT CONFIG_RODAKOS_AUDIO_RECORDER)
         list(REMOVE_ITEM _rodak_audio_srcs "phone_os/recording_service.cc")

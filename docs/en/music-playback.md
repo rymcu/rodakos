@@ -26,8 +26,8 @@ Volume control opens as a bottom sheet over the dimmed player, created on app op
 
 - Admission rejection, storage faults, empty libraries, competing audio focus, decode errors, and codec output failures surface distinct messages, with async runtime errors taking precedence over progress text.
 - WAV parsing validates RIFF/chunk bounds, PCM encoding, and full sample frames so truncated files or read errors never report 100% completion. Only PCM bytes written to the codec advance playback position.
-- MP3 streaming separates I/O errors from clean EOF, strips ID3 and APE tags ahead of audio frames, and runs the real managed Helix decoder in host tests.
-- The MP3 loop drops isolated corrupt frames (such as `ERR_MP3_INVALID_SCALEFACT` from bad bit-reservoir pointers, ~26 ms) and continues playing, aborting with `"MP3 decode failed"` only after more than eight consecutive bad frames. MP3 PCM staging buffers prefer PSRAM because resident wake listening fragments internal RAM.
+- MP3 streaming separates I/O errors from clean EOF, strips ID3 and APE tags ahead of audio frames, and runs the vendored CC0 `minimp3` decoder in host tests.
+- The MP3 loop drops isolated corrupt frames (such as invalid side-info frames, ~26 ms) and continues playing, aborting with `"MP3 decode failed"` only after more than eight consecutive bad frames. MP3 decoder state, scratch workspace, and PCM staging buffers prefer PSRAM because resident wake listening fragments internal RAM.
 - Failed hardware resume cancels the paused worker and retains its error for clean retry. State queries never trigger implicit track advances, and service destruction drains in-flight storage and codec I/O before freeing state.
 
 ## Shared I2S Bus and Wake Listening
@@ -41,7 +41,7 @@ On BigSmart, ES8311 playback and ES7210 capture share one I2S clock. Always-on w
 ## Software Verification and Remaining Gates
 
 - [Directory tests](../../tests/file_directory/README.md): exercise the shared POSIX directory reader under injected filesystem faults.
-- [Audio playback tests](../../tests/audio_playback_service/README.md): compile production `AudioService` with real audio files and the managed Helix MP3 decoder over codec/RTOS fakes.
+- [Audio playback tests](../../tests/audio_playback_service/README.md): compile production `AudioService` with real audio files and the vendored CC0 `minimp3` decoder over codec/RTOS fakes.
 - [Music UI tests](../../tests/music_ui/README.md): compile production `MusicApp`, audio services, and real LVGL 9.3 across row pooling, error states, and retry flows.
 
 Dated build digests live in [OTA Release Readiness](../ota-release-readiness.md), while live SD hot-unplug, slow-card, low-memory, and multi-app preemption gates remain tracked in the [Roadmap](roadmap.md). On 2026-11-21, BigSmart hardware verified `44.1 kHz` stereo MP3 playback, local wake detection while paused, and exact-offset resume.

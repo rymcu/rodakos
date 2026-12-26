@@ -12,7 +12,7 @@
 
 - `host` 任务运行在 `ubuntu-24.04` runner 上的 `debian:13-slim` 容器内（`timeout-minutes: 65`），安装 Debian 的 GCC/G++、CMake、Ninja、`libmbedtls-dev`（Mbed TLS 3.x，对齐 WSL Debian 13 基线）、Python 3、`python3-venv`、`python3-cryptography` 与 `zstd`。容器标签与 Debian 软件包会接收常规更新，因此该任务不声称位级可复现，实际工具与库版本写入 `identities.log`。
 - 隔离虚拟环境 `/opt/rodakos-host-python` 锁定安装 `idf-component-manager==3.0.3` 与 `ruff==0.15.12`。辅助脚本调用该固定版本的 `SolvedComponent`、`ComponentFetcher` 与目录哈希校验接口；升级管理器版本时必须同步复验 [prepare_host_dependencies.py](../.github/workflows/scripts/prepare_host_dependencies.py)。
-- 步骤先运行 `python3 tools/check_dependency_pins.py`（核验 22 个单归属托管依赖版本、板级 GT911 固定版本、27 个 Registry 包来源类型与 `dependencies.lock` 一致性），再运行 `prepare_host_dependencies.py` 按 `dependencies.lock` 下载并校验主机测试所需的 **10 个** Registry 组件：`chmorgan/esp-libhelix-mp3`、`espressif/cjson`、`espressif/esp-sr`、`espressif/esp_codec_dev`、`espressif/esp_cam_sensor`、`espressif/esp_sccb_intf`、`espressif/esp_video`、`espressif/esp_websocket_client`、`espressif/mqtt`、`lvgl/lvgl`。脚本只接受锁定来源，下载后重算整个目录哈希并与 `component_hash` 比对，绝不改写锁文件或任何 `*idf_component.yml`。
+- 步骤先运行 `python3 tools/check_dependency_pins.py`（核验 21 个单归属托管依赖版本、板级 GT911 固定版本、26 个 Registry 包来源类型与 `dependencies.lock` 一致性），再运行 `prepare_host_dependencies.py` 按 `dependencies.lock` 下载并校验主机测试所需的 **9 个** Registry 组件：`espressif/cjson`、`espressif/esp-sr`、`espressif/esp_codec_dev`、`espressif/esp_cam_sensor`、`espressif/esp_sccb_intf`、`espressif/esp_video`、`espressif/esp_websocket_client`、`espressif/mqtt`、`lvgl/lvgl`。脚本只接受锁定来源，下载后重算整个目录哈希并与 `component_hash` 比对，绝不改写锁文件或任何 `*idf_component.yml`。
 - 主仓库以 `fetch-depth: 0` 检出完整历史，供负对照用 `git show <commit>:<path>` 编译冻结历史基线。组件缓存键绑定锁文件与辅助脚本哈希，命中缓存后仍执行完整目录哈希校验；测试构建目录、生成补丁与签名夹具每次全新生成。
 - ESP-IDF 稀疏检出 `v6.0.2` 提交 `7101770dc6db2667b3c477cc31365dd1acd6db4e` 至 `.host-idf`，并初始化 `.host-idf/components/heap/tlsf` 子模块（供 `mqtt_event_patch` 编译原版 TLSF 堆）。稀疏检出覆盖 `esp_event`、`tcp_transport`、`esp_common`、`esp_driver_cam`、`esp_driver_dma`、`esp_driver_gpio`、`esp_hal_cam`、`esp_hw_support`、`xtensa`、`freertos`、`mbedtls`、`soc/esp32s3`、`.host-idf/tools/cmake`、`nvs_flash`、`esp_rom`、`protocomm`（`srp6a`）与 `heap`。主机任务不安装交叉编译器，也不构建设备固件。
 - `cjson-tsan` 任务直接在原生 `ubuntu-24.04` 宿主机运行（`timeout-minutes: 20`），因为默认容器 seccomp 会拦截严格 TSan 所需的 `setarch -R`（`ADDR_NO_RANDOMIZE`）。`host-gate` 任务（`if: always()`，`needs: [host, cjson-tsan]`）要求 `host` 与 `cjson-tsan` 同时成功。
@@ -100,6 +100,6 @@ Component Manager 3.0.3 在隔离冷缓存中下载并校验了当时所需的 6
 
 ## 当前本地验证与发布边界
 
-主应用、Recovery、4 MiB 无屏板型、声明式产品与 CI 链接探针的独立 ESP-IDF 容器构建门禁及开发签名包边界见[固件 CI](firmware-ci.md)。本页主机依赖准备覆盖前述 10 个 Registry 组件，并由 `tools/check_dependency_pins.py` 守护全仓 22 个单归属托管依赖版本与 27 个 Registry 包来源完整性。
+主应用、Recovery、4 MiB 无屏板型、声明式产品与 CI 链接探针的独立 ESP-IDF 容器构建门禁及开发签名包边界见[固件 CI](firmware-ci.md)。本页主机依赖准备覆盖前述 9 个 Registry 组件，并由 `tools/check_dependency_pins.py` 守护全仓 21 个单归属托管依赖版本与 26 个 Registry 包来源完整性。
 
 后续候选继续如实记录本地主机测试、PowerShell 语法与固件构建校验的源码身份及结果，不将 PR Actions 展示或分支保护规则列为前置门禁。主机测试通过不会关闭[发布验收](ota-release-readiness.md)中的真实断电、板端资源耗尽、声学实测、跨网漫游与长时浸泡门禁。
