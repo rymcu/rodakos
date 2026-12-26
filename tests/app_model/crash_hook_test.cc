@@ -101,8 +101,10 @@ RODAK_TEST("Power-on boot clears stale brownout marker without misclassifying co
     RODAK_CHECK_FALSE(rodak::GetLastBootCrashRecord().previous_was_crash);
 }
 
-RODAK_TEST("Corrupt RTC crash record is silently reset even when brownout marker is set") {
-    std::memset(&rodak::g_rtc_crash_record, 0xA5, sizeof(rodak::g_rtc_crash_record));
+RODAK_TEST("A CRC mismatch resets the RTC crash record even when the brownout marker is set") {
+    rodak::ResetCrashRecordSession(rodak::g_rtc_crash_record, rodak::CrashResetReason::kPowerOn);
+    RODAK_CHECK(rodak::ValidateCrashRecord(rodak::g_rtc_crash_record));
+    rodak::g_rtc_crash_record.crc32 ^= 1u;
     rodak::g_brownout_marker = rodak::kBrownoutMarker;
     fake_reset_reason = RESET_REASON_CORE_SW;
     rodak::g_runtime_flags.store(0);
