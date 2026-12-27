@@ -770,8 +770,17 @@ void TestRfc7983DemuxEarlyClientHelloCapAndReplayRejection() {
     /* 3. DTLS 1.2 anti-replay & tampered ciphertext rejection test. */
     peer_dtls_t *cli = static_cast<peer_dtls_t *>(peer_pal_calloc(1, sizeof(peer_dtls_t)));
     peer_dtls_t *srv = static_cast<peer_dtls_t *>(peer_pal_calloc(1, sizeof(peer_dtls_t)));
+    TEST_REQUIRE(peer_dtls_pre_generate_cert() == 0);
     TEST_REQUIRE(peer_dtls_init(cli) == 0);
     TEST_REQUIRE(peer_dtls_init(srv) == 0);
+#if MBEDTLS_VERSION_MAJOR >= 4
+    /* The client consumes the cached key. The server generates a fresh one. */
+    for (const auto *endpoint : {cli, srv}) {
+        TEST_REQUIRE(mbedtls_pk_can_do_psa(&endpoint->own_key,
+                                            MBEDTLS_PK_ALG_ECDSA(PSA_ALG_SHA_256),
+                                            PSA_KEY_USAGE_SIGN_HASH));
+    }
+#endif
     TEST_REQUIRE(peer_dtls_set_expected_fingerprint(cli, srv->local_fingerprint) == 0);
     TEST_REQUIRE(peer_dtls_set_expected_fingerprint(srv, cli->local_fingerprint) == 0);
 

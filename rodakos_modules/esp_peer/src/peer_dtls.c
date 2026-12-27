@@ -133,7 +133,9 @@ static int generate_ephemeral_ecdsa_cert(
                             PSA_KEY_USAGE_SIGN_HASH | PSA_KEY_USAGE_SIGN_MESSAGE |
                             PSA_KEY_USAGE_VERIFY_HASH | PSA_KEY_USAGE_VERIFY_MESSAGE |
                             PSA_KEY_USAGE_EXPORT);
-    psa_set_key_algorithm(&attr, PSA_ALG_ECDSA(PSA_ALG_ANY_HASH));
+    /* TLS checks the PSA key policy against the PK layer's configured
+     * ECDSA variant, which is deterministic on ESP-IDF 6.0.2. */
+    psa_set_key_algorithm(&attr, MBEDTLS_PK_ALG_ECDSA(PSA_ALG_ANY_HASH));
 
     mbedtls_svc_key_id_t key_id = MBEDTLS_SVC_KEY_ID_INIT;
     if (psa_generate_key(&attr, &key_id) != PSA_SUCCESS) {
@@ -441,7 +443,7 @@ int peer_dtls_init(peer_dtls_t *dtls)
                                     PSA_KEY_USAGE_SIGN_MESSAGE |
                                     PSA_KEY_USAGE_VERIFY_HASH |
                                     PSA_KEY_USAGE_VERIFY_MESSAGE);
-            psa_set_key_algorithm(&attr, PSA_ALG_ECDSA(PSA_ALG_ANY_HASH));
+            psa_set_key_algorithm(&attr, MBEDTLS_PK_ALG_ECDSA(PSA_ALG_ANY_HASH));
             mbedtls_svc_key_id_t kid = MBEDTLS_SVC_KEY_ID_INIT;
             if (psa_import_key(&attr, g_cached_cert.key_der,
                                g_cached_cert.key_der_len, &kid) == PSA_SUCCESS) {
