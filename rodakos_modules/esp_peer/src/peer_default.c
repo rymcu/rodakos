@@ -217,10 +217,17 @@ static void on_sctp_data(void *ctx, esp_peer_data_channel_type_t type,
 static void on_dtls_app_rx(void *ctx, const uint8_t *data, size_t len)
 {
     peer_default_session_t *s = (peer_default_session_t *)ctx;
-    if (s == NULL || !s->sctp_started || s->disconnected || s->failed) {
+    if (s == NULL || !s->sctp_started || s->disconnected || s->closing || s->failed) {
         return;
     }
+    /* A passive endpoint also starts in CLOSED while waiting for INIT. */
+    bool established = s->sctp.state == PEER_SCTP_STATE_ESTABLISHED;
     peer_sctp_feed_packet(&s->sctp, data, len);
+    if (established && s->sctp.state == PEER_SCTP_STATE_CLOSED &&
+        !s->disconnected && !s->closing) {
+        s->disconnected = 1u;
+        emit_state(s, ESP_PEER_STATE_DATA_CHANNEL_DISCONNECTED);
+    }
 }
 
 static int ensure_dtls_started(peer_default_session_t *s)
@@ -647,8 +654,11 @@ static int peer_default_main_loop(esp_peer_handle_t handle)
     }
 
     if (s->dtls_started) {
-        if (peer_dtls_step(&s->dtls, on_dtls_app_rx, s) != 0 ||
-            s->dtls.state == PEER_DTLS_STATE_FAILED) {
+        int rc = peer_dtls_step(&s->dtls, on_dtls_app_rx, s);
+        if (s->disconnected || s->closing) {
+            return ESP_PEER_ERR_NONE;
+        }
+        if (rc != 0 || s->dtls.state == PEER_DTLS_STATE_FAILED) {
             s->failed = 1u;
             emit_state(s, ESP_PEER_STATE_CONNECT_FAILED);
             return ESP_PEER_ERR_FAIL;
@@ -666,7 +676,8 @@ static int peer_default_main_loop(esp_peer_handle_t handle)
                 if (peer_sctp_start(&s->sctp, s->is_dtls_client,
                                     PEER_SCTP_DEFAULT_PORT,
                                     s->remote_sctp_port,
-                                    s->remote_max_msg) != 0) {
+                                    s->remote_max_msg,
+                                    peer_dtls_max_out_payload(&s->dtls)) != 0) {
                     s->failed = 1u;
                     emit_state(s, ESP_PEER_STATE_CONNECT_FAILED);
                     return ESP_PEER_ERR_FAIL;

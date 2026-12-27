@@ -113,6 +113,7 @@ int  peer_dtls_start(peer_dtls_t *dtls, bool is_client, bool enable_srtp,
 int  peer_dtls_feed_packet(peer_dtls_t *dtls, const uint8_t *data, size_t len);
 int  peer_dtls_step(peer_dtls_t *dtls, peer_dtls_rx_app_cb_t on_app,
                     void *app_ctx);
+size_t peer_dtls_max_out_payload(const peer_dtls_t *dtls);
 int  peer_dtls_send(peer_dtls_t *dtls, const uint8_t *data, size_t len);
 
 int  peer_dtls_compute_sha256_fp(const uint8_t *der, size_t der_len,

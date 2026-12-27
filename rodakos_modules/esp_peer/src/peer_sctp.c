@@ -44,6 +44,9 @@ static const char *TAG = "peer_sctp";
 #define DCEP_MSG_ACK  0x02u
 #define DCEP_MSG_OPEN 0x03u
 
+#define SCTP_HEADER_BYTES      12u
+#define SCTP_DATA_HEADER_BYTES 16u
+
 static inline bool tsn_lt(uint32_t a, uint32_t b)
 {
     return (int32_t)(a - b) < 0;
@@ -174,12 +177,20 @@ static int hmac_sha256(const uint8_t key[32], const uint8_t *data, size_t len,
 static int sctp_send_packet(peer_sctp_t *sctp, uint32_t vtag,
                             uint8_t *pkt, size_t len)
 {
-    if (sctp == NULL || sctp->cbs.tx_pkt == NULL || len < 16u ||
-        len > PEER_MAX_MTU) {
+    if (sctp == NULL || sctp->state == PEER_SCTP_STATE_FAILED) {
+        return -1;
+    }
+    if (sctp->cbs.tx_pkt == NULL || len < 16u || len > sctp->max_packet_bytes) {
+        sctp->state = PEER_SCTP_STATE_FAILED;
         return -1;
     }
     sctp_write_header_and_crc(pkt, len, sctp->local_port, sctp->remote_port, vtag);
-    return sctp->cbs.tx_pkt(sctp->cbs.cb_ctx, pkt, len);
+    int rc = sctp->cbs.tx_pkt(sctp->cbs.cb_ctx, pkt, len);
+    /* Zero is transient DTLS backpressure. A hard failure must stop retries. */
+    if (rc < 0) {
+        sctp->state = PEER_SCTP_STATE_FAILED;
+    }
+    return rc;
 }
 
 static void clear_channel_reasm(peer_sctp_channel_t *ch)
@@ -268,6 +279,7 @@ void peer_sctp_reset(peer_sctp_t *sctp)
     }
     free_ring_and_slots(sctp);
     sctp->state = PEER_SCTP_STATE_CLOSED;
+    sctp->max_packet_bytes = sizeof(sctp->tx_scratch);
     sctp->local_port = PEER_SCTP_DEFAULT_PORT;
     sctp->remote_port = PEER_SCTP_DEFAULT_PORT;
     sctp->remote_vtag = 0;
@@ -434,8 +446,11 @@ static int enqueue_raw_chunks(peer_sctp_t *sctp, uint16_t stream_id,
     if (data == NULL || len == 0) {
         return ESP_PEER_ERR_INVALID_ARG;
     }
-    size_t needed = (len + PEER_SCTP_MAX_DATA_PAYLOAD - 1u) /
-                    PEER_SCTP_MAX_DATA_PAYLOAD;
+    size_t payload = sctp->max_packet_bytes - SCTP_HEADER_BYTES - SCTP_DATA_HEADER_BYTES;
+    if (payload > PEER_SCTP_MAX_DATA_PAYLOAD) {
+        payload = PEER_SCTP_MAX_DATA_PAYLOAD;
+    }
+    size_t needed = (len + payload - 1u) / payload;
     if (sctp->out_count + needed > PEER_SCTP_OUT_RING_CAP) {
         return ESP_PEER_ERR_WOULD_BLOCK;
     }
@@ -444,59 +459,53 @@ static int enqueue_raw_chunks(peer_sctp_t *sctp, uint16_t stream_id,
         return ESP_PEER_ERR_WOULD_BLOCK;
     }
 
-    /* Pre-allocate all fragment payloads so partial enqueue failure is impossible. */
-    uint8_t *bufs[64];
-    if (needed > 64u) {
-        return ESP_PEER_ERR_OVER_LIMITED;
-    }
+    /* Small DTLS records can require more than 64 fragments. Keep them
+     * outside out_count until all allocations succeed. */
+    size_t tail = sctp->out_head + sctp->out_count;
+    uint16_t ssn = (ordered && io_ssn != NULL) ? *io_ssn : 0u;
+    uint64_t now_ms = peer_pal_time_ms();
     size_t offset = 0;
     for (size_t i = 0; i < needed; ++i) {
         size_t clen = len - offset;
-        if (clen > PEER_SCTP_MAX_DATA_PAYLOAD) {
-            clen = PEER_SCTP_MAX_DATA_PAYLOAD;
+        if (clen > payload) {
+            clen = payload;
         }
-        bufs[i] = (uint8_t *)peer_pal_malloc(clen);
-        if (bufs[i] == NULL) {
+        size_t idx = (tail + i) % PEER_SCTP_OUT_RING_CAP;
+        peer_sctp_out_chunk_t *slot = &sctp->out_ring[idx];
+        memset(slot, 0, sizeof(*slot));
+        slot->data = (uint8_t *)peer_pal_malloc(clen);
+        if (slot->data == NULL) {
             for (size_t k = 0; k < i; ++k) {
-                peer_pal_free(bufs[k]);
+                size_t prev_idx = (tail + k) % PEER_SCTP_OUT_RING_CAP;
+                peer_sctp_out_chunk_t *prev = &sctp->out_ring[prev_idx];
+                peer_pal_free(prev->data);
+                memset(prev, 0, sizeof(*prev));
             }
             return ESP_PEER_ERR_NO_MEM;
         }
-        memcpy(bufs[i], data + offset, clen);
-        offset += clen;
-    }
-
-    uint16_t ssn = (ordered && io_ssn != NULL) ? (*io_ssn)++ : 0u;
-    uint32_t msg_id = sctp->next_msg_id++;
-    uint64_t now_ms = peer_pal_time_ms();
-    offset = 0;
-    for (size_t i = 0; i < needed; ++i) {
-        size_t clen = len - offset;
-        if (clen > PEER_SCTP_MAX_DATA_PAYLOAD) {
-            clen = PEER_SCTP_MAX_DATA_PAYLOAD;
-        }
-        size_t idx = (sctp->out_head + sctp->out_count) % PEER_SCTP_OUT_RING_CAP;
-        peer_sctp_out_chunk_t *slot = &sctp->out_ring[idx];
-        memset(slot, 0, sizeof(*slot));
+        memcpy(slot->data, data + offset, clen);
         slot->in_use = 1u;
         slot->flags = (uint8_t)((i == 0 ? SCTP_DATA_FLAG_B : 0u) |
                                 (i + 1u == needed ? SCTP_DATA_FLAG_E : 0u) |
                                 (!ordered ? SCTP_DATA_FLAG_U : 0u));
         slot->stream_id = stream_id;
         slot->ssn = ssn;
-        slot->tsn = sctp->next_tsn++;
+        slot->tsn = sctp->next_tsn + (uint32_t)i;
         slot->ppid = ppid;
-        slot->msg_id = msg_id;
+        slot->msg_id = sctp->next_msg_id;
         slot->enqueue_ms = now_ms;
         slot->reliable_type = rtype;
         slot->reliability_param = rparam;
         slot->len = (uint16_t)clen;
-        slot->data = bufs[i];
-
-        sctp->out_count++;
-        sctp->queued_bytes += (uint32_t)clen;
         offset += clen;
     }
+    if (ordered && io_ssn != NULL) {
+        (*io_ssn)++;
+    }
+    sctp->next_msg_id++;
+    sctp->next_tsn += (uint32_t)needed;
+    sctp->out_count += needed;
+    sctp->queued_bytes += (uint32_t)len;
     return ESP_PEER_ERR_NONE;
 }
 
@@ -579,10 +588,8 @@ static void flush_outbound_data(peer_sctp_t *sctp, uint64_t now_ms)
     }
 
     uint8_t *pkt = sctp->tx_scratch;
-    const size_t max_pkt = (sizeof(sctp->tx_scratch) < 1184u)
-                               ? sizeof(sctp->tx_scratch)
-                               : 1184u;
-    size_t pos = 12u;
+    const size_t max_pkt = sctp->max_packet_bytes;
+    size_t pos = SCTP_HEADER_BYTES;
     size_t packed_idx[16];
     size_t npacked = 0;
     size_t packets_sent = 0;
@@ -605,14 +612,14 @@ static void flush_outbound_data(peer_sctp_t *sctp, uint64_t now_ms)
             }
         }
 
-        size_t chunk_len = 16u + (size_t)c->len;
+        size_t chunk_len = SCTP_DATA_HEADER_BYTES + (size_t)c->len;
         size_t padded = (chunk_len + 3u) & ~(size_t)3u;
-        if (pos > 12u && (pos + padded > max_pkt || npacked >= 16u)) {
+        if (npacked > 0 && (pos + padded > max_pkt || npacked >= 16u)) {
             if (sctp_send_packet(sctp, sctp->remote_vtag, pkt, pos) <= 0) {
                 return;
             }
             commit_flushed_chunks(sctp, packed_idx, npacked, now_ms);
-            pos = 12u;
+            pos = SCTP_HEADER_BYTES;
             npacked = 0;
             packets_sent++;
             if (packets_sent >= kMaxPacketsPerFlush) {
@@ -623,7 +630,8 @@ static void flush_outbound_data(peer_sctp_t *sctp, uint64_t now_ms)
             }
         }
         if (pos + padded > max_pkt) {
-            break;
+            sctp->state = PEER_SCTP_STATE_FAILED;
+            return;
         }
 
         memset(pkt + pos, 0, padded);
@@ -634,7 +642,7 @@ static void flush_outbound_data(peer_sctp_t *sctp, uint64_t now_ms)
         peer_put16_be(pkt + pos + 8u, c->stream_id);
         peer_put16_be(pkt + pos + 10u, c->ssn);
         peer_put32_be(pkt + pos + 12u, c->ppid);
-        memcpy(pkt + pos + 16u, c->data, c->len);
+        memcpy(pkt + pos + SCTP_DATA_HEADER_BYTES, c->data, c->len);
         pos += padded;
         packed_idx[npacked++] = idx;
         if (!c->in_flight) {
@@ -642,7 +650,7 @@ static void flush_outbound_data(peer_sctp_t *sctp, uint64_t now_ms)
         }
     }
 
-    if (pos > 12u && npacked > 0) {
+    if (npacked > 0) {
         if (sctp_send_packet(sctp, sctp->remote_vtag, pkt, pos) > 0) {
             commit_flushed_chunks(sctp, packed_idx, npacked, now_ms);
         }
@@ -716,11 +724,16 @@ static void send_sack_now(peer_sctp_t *sctp)
 
 int peer_sctp_start(peer_sctp_t *sctp, bool is_dtls_client,
                     uint16_t local_port, uint16_t remote_port,
-                    uint32_t remote_max_message_size)
+                    uint32_t remote_max_message_size, size_t max_packet_bytes)
 {
-    if (sctp == NULL) {
+    /* The smallest DTLS maximum fragment length is 512 bytes. */
+    if (sctp == NULL || max_packet_bytes < 512u) {
         return -1;
     }
+    if (max_packet_bytes > sizeof(sctp->tx_scratch)) {
+        max_packet_bytes = sizeof(sctp->tx_scratch);
+    }
+    sctp->max_packet_bytes = max_packet_bytes & ~(size_t)3u;
     sctp->is_dtls_client = is_dtls_client;
     sctp->local_port = (local_port != 0) ? local_port : PEER_SCTP_DEFAULT_PORT;
     sctp->remote_port = (remote_port != 0) ? remote_port : PEER_SCTP_DEFAULT_PORT;
@@ -790,6 +803,9 @@ int peer_sctp_create_channel(peer_sctp_t *sctp,
             return rc;
         }
         flush_outbound_data(sctp, peer_pal_time_ms());
+        if (sctp->state == PEER_SCTP_STATE_FAILED) {
+            return ESP_PEER_ERR_FAIL;
+        }
     }
     return ESP_PEER_ERR_NONE;
 }
@@ -911,6 +927,9 @@ int peer_sctp_send_data(peer_sctp_t *sctp, uint16_t stream_id,
                                 &ch->next_ssn, payload, payload_len, true);
     if (rc == ESP_PEER_ERR_NONE) {
         flush_outbound_data(sctp, peer_pal_time_ms());
+        if (sctp->state == PEER_SCTP_STATE_FAILED) {
+            return ESP_PEER_ERR_FAIL;
+        }
     }
     return rc;
 }
@@ -1551,7 +1570,8 @@ static void on_association_established(peer_sctp_t *sctp, uint64_t now_ms)
 
 void peer_sctp_feed_packet(peer_sctp_t *sctp, const uint8_t *pkt, size_t len)
 {
-    if (sctp == NULL || pkt == NULL || len < 16u || len > PEER_MAX_MTU) {
+    if (sctp == NULL || pkt == NULL || len < 16u || len > PEER_MAX_MTU ||
+        sctp->state == PEER_SCTP_STATE_FAILED) {
         return;
     }
     if (!sctp_verify_crc(pkt, len)) {
@@ -1907,7 +1927,7 @@ void peer_sctp_feed_packet(peer_sctp_t *sctp, const uint8_t *pkt, size_t len)
                 peer_put16_be(sa + 14u, 4u);
                 (void)sctp_send_packet(sctp, sctp->remote_vtag, sa, sizeof(sa));
                 sctp->state = PEER_SCTP_STATE_CLOSED;
-                break;
+                return;
             }
 
             case SCTP_CHUNK_SHUTDOWN_ACK: {
@@ -1917,7 +1937,7 @@ void peer_sctp_feed_packet(peer_sctp_t *sctp, const uint8_t *pkt, size_t len)
                 peer_put16_be(sc + 14u, 4u);
                 (void)sctp_send_packet(sctp, sctp->remote_vtag, sc, sizeof(sc));
                 sctp->state = PEER_SCTP_STATE_CLOSED;
-                break;
+                return;
             }
 
             case SCTP_CHUNK_ABORT:
@@ -2024,6 +2044,9 @@ int peer_sctp_step(peer_sctp_t *sctp, uint64_t now_ms)
 
         flush_outbound_data(sctp, now_ms);
 
+        if (sctp->state == PEER_SCTP_STATE_FAILED) {
+            return -1;
+        }
         if (sctp->next_heartbeat_ms != 0 && now_ms >= sctp->next_heartbeat_ms) {
             uint8_t hb[12u + 16u];
             memset(hb, 0, sizeof(hb));

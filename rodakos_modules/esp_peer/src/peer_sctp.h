@@ -140,6 +140,7 @@ typedef struct {
     uint32_t               send_cache_cap;
     uint32_t               recv_cache_cap;
     uint32_t               max_message_bytes;
+    size_t                 max_packet_bytes;
     uint32_t               queued_bytes;
     uint32_t               flight_bytes;
     uint32_t               cwnd;
@@ -189,7 +190,7 @@ void peer_sctp_reset(peer_sctp_t *sctp);
 
 int  peer_sctp_start(peer_sctp_t *sctp, bool is_dtls_client,
                      uint16_t local_port, uint16_t remote_port,
-                     uint32_t remote_max_message_size);
+                     uint32_t remote_max_message_size, size_t max_packet_bytes);
 
 int  peer_sctp_create_channel(peer_sctp_t *sctp,
                               const esp_peer_data_channel_cfg_t *cfg,

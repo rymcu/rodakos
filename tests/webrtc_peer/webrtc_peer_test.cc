@@ -263,6 +263,55 @@ void SendChunkedJpeg(TestPeerNode &sender, uint16_t stream_id,
     }
 }
 
+void CheckJpegTailAndNextFrame(TestPeerNode &sender, uint16_t stream_id,
+                               TestPeerNode &receiver, size_t tail, size_t next) {
+    const auto before = receiver.received.size();
+    std::vector<uint8_t> last_chunk(tail, 0xA5u);
+    std::vector<uint8_t> next_chunk(next, 0x5Au);
+    for (auto *chunk : {&last_chunk, &next_chunk}) {
+        esp_peer_data_frame_t frame{};
+        frame.type = ESP_PEER_DATA_CHANNEL_DATA;
+        frame.stream_id = stream_id;
+        frame.data = chunk->data();
+        frame.size = static_cast<int>(chunk->size());
+        TEST_REQUIRE(esp_peer_send_data(sender.handle, &frame) == ESP_PEER_ERR_NONE);
+    }
+    const auto deadline = peer_pal_time_ms() + 2000u;
+    while (receiver.received.size() < before + 2u) {
+        TEST_REQUIRE(peer_pal_time_ms() < deadline);
+        TEST_REQUIRE(esp_peer_main_loop(sender.handle) == ESP_PEER_ERR_NONE);
+        TEST_REQUIRE(esp_peer_main_loop(receiver.handle) == ESP_PEER_ERR_NONE);
+    }
+    TEST_REQUIRE(receiver.received[before].bytes == last_chunk);
+    TEST_REQUIRE(receiver.received[before + 1u].bytes == next_chunk);
+}
+
+void CheckRemoteShutdown(TestPeerNode &local, TestPeerNode &remote, bool close) {
+    local.states.clear();
+    if (close) {
+        remote.Close();
+    } else {
+        TEST_REQUIRE(esp_peer_disconnect(remote.handle) == ESP_PEER_ERR_NONE);
+    }
+    const auto deadline = peer_pal_time_ms() + 2000u;
+    while (local.states.empty()) {
+        TEST_REQUIRE(peer_pal_time_ms() < deadline);
+        TEST_REQUIRE(esp_peer_main_loop(local.handle) == ESP_PEER_ERR_NONE);
+    }
+    TEST_REQUIRE(local.states.front() == ESP_PEER_STATE_DATA_CHANNEL_DISCONNECTED);
+    for (int i = 0; i < 10; ++i) {
+        TEST_REQUIRE(esp_peer_main_loop(local.handle) == ESP_PEER_ERR_NONE);
+    }
+    uint8_t byte = 0;
+    esp_peer_data_frame_t frame{};
+    frame.type = ESP_PEER_DATA_CHANNEL_DATA;
+    frame.data = &byte;
+    frame.size = 1;
+    TEST_REQUIRE(esp_peer_send_data(local.handle, &frame) == ESP_PEER_ERR_WRONG_STATE);
+    TEST_REQUIRE(esp_peer_disconnect(local.handle) == ESP_PEER_ERR_NONE);
+    TEST_REQUIRE(local.states.size() == 1u);
+}
+
 void TestPosixLoopbackDisplay20KbAndControl() {
     esp_peer_set_local_ipv4_override("127.0.0.1");
     TEST_REQUIRE(esp_peer_pre_generate_cert() == ESP_PEER_ERR_NONE);
@@ -369,8 +418,8 @@ void TestPosixLoopbackDisplay20KbAndControl() {
         TEST_REQUIRE(esp_peer_main_loop(answerer.handle) == ESP_PEER_ERR_NONE);
     }
     TEST_REQUIRE(answerer.closed_channels[0] == "screen-control");
-
-    TEST_REQUIRE(esp_peer_disconnect(offerer.handle) == ESP_PEER_ERR_NONE);
+    CheckJpegTailAndNextFrame(offerer, video_sid, answerer, 1125u, 20005u);
+    CheckRemoteShutdown(answerer, offerer, false);
 }
 
 void RunCameraStreamZeroCase(bool force_passive_answer) {
@@ -429,6 +478,12 @@ void RunCameraStreamZeroCase(bool force_passive_answer) {
     std::vector<uint8_t> rx =
         ReassembleJpegChunks(answerer.received, actual_sid);
     TEST_REQUIRE(rx == cam_jpeg);
+
+    /* 1120 bytes plus the JPEG header used to bundle two chunks beyond the DTLS limit. */
+    for (size_t size : {1120u, 1121u, 1125u, 1140u, 1141u, 2241u, 8965u, 65536u}) {
+        CheckJpegTailAndNextFrame(offerer, 0u, answerer, size, 10005u);
+    }
+    CheckRemoteShutdown(offerer, answerer, true);
 }
 
 void TestCameraSingleChannelStreamZeroRouting() {
@@ -796,6 +851,7 @@ void TestOversizedDcepDropUntilEorRecoveryAndFragmentedControlRejection() {
 
         static int TxA(void *ctx, const uint8_t *pkt, size_t len) {
             auto *p = static_cast<SctpPair *>(ctx);
+            TEST_REQUIRE(len <= 512u && len % 4u == 0);
             p->a_to_b.emplace_back(pkt, pkt + len);
             return static_cast<int>(len);
         }
@@ -846,8 +902,9 @@ void TestOversizedDcepDropUntilEorRecoveryAndFragmentedControlRejection() {
 
     TEST_REQUIRE(peer_sctp_init(&pair->a, 256 * 1024, 65536, &cbs_a) == 0);
     TEST_REQUIRE(peer_sctp_init(&pair->b, 256 * 1024, 65536, &cbs_b) == 0);
-    TEST_REQUIRE(peer_sctp_start(&pair->a, true, 5000, 5000, 65536) == 0);
-    TEST_REQUIRE(peer_sctp_start(&pair->b, false, 5000, 5000, 65536) == 0);
+    TEST_REQUIRE(peer_sctp_start(&pair->a, true, 5000, 5000, 65536, 0) != 0);
+    TEST_REQUIRE(peer_sctp_start(&pair->a, true, 5000, 5000, 65536, 512) == 0);
+    TEST_REQUIRE(peer_sctp_start(&pair->b, false, 5000, 5000, 65536, 1163) == 0);
     pair->Pump();
     TEST_REQUIRE(pair->a.state == PEER_SCTP_STATE_ESTABLISHED);
     TEST_REQUIRE(pair->b.state == PEER_SCTP_STATE_ESTABLISHED);
@@ -937,6 +994,13 @@ void TestOversizedDcepDropUntilEorRecoveryAndFragmentedControlRejection() {
     pair->Pump();
     TEST_REQUIRE(pair->b_messages.size() == 2u);
     TEST_REQUIRE(pair->b_messages[1] == msg2);
+
+    /* A 512-byte record limit needs 136 DATA chunks for a maximum-size message. */
+    std::vector<uint8_t> largest(65536u, 0xB5u);
+    TEST_REQUIRE(peer_sctp_send_data(&pair->a, sid, ESP_PEER_DATA_CHANNEL_DATA,
+                                     largest.data(), largest.size()) == ESP_PEER_ERR_NONE);
+    pair->Pump();
+    TEST_REQUIRE(pair->b_messages.size() == 3u && pair->b_messages.back() == largest);
 
     peer_sctp_deinit(&pair->a);
     peer_sctp_deinit(&pair->b);
@@ -1319,8 +1383,8 @@ void TestPrSctpMixedReliableAndLostForwardTsnRetransmit() {
     TEST_REQUIRE(pair->a.reconfig_req_sn == pair->a.local_init_tsn);
     TEST_REQUIRE(pair->b.reconfig_req_sn == pair->b.local_init_tsn);
 
-    TEST_REQUIRE(peer_sctp_start(&pair->a, true, 5000, 5000, 65536) == 0);
-    TEST_REQUIRE(peer_sctp_start(&pair->b, false, 5000, 5000, 65536) == 0);
+    TEST_REQUIRE(peer_sctp_start(&pair->a, true, 5000, 5000, 65536, 1163) == 0);
+    TEST_REQUIRE(peer_sctp_start(&pair->b, false, 5000, 5000, 65536, 1163) == 0);
 
     /* RFC 4960 §3.2.1: INIT chunk length excludes 2-byte trailing TLV padding (30 in 44 B pkt). */
     TEST_REQUIRE(pair->a_to_b.size() == 1u);
@@ -1507,6 +1571,13 @@ void TestPrSctpMixedReliableAndLostForwardTsnRetransmit() {
         TEST_REQUIRE(peer_sctp_step(&pair->a, now) == 0);
     }
     TEST_REQUIRE(pair->b_received.size() == 5u && pair->b_received[4].bytes == burst_msg);
+
+    /* A permanent send failure must not leave the association retrying forever. */
+    pair->a.cbs.tx_pkt = [](void *, const uint8_t *, size_t) { return -1; };
+    TEST_REQUIRE(peer_sctp_send_data(&pair->a, ctrl_sid, ESP_PEER_DATA_CHANNEL_DATA,
+                                     bp_msg.data(), bp_msg.size()) == ESP_PEER_ERR_FAIL);
+    TEST_REQUIRE(pair->a.state == PEER_SCTP_STATE_FAILED);
+    TEST_REQUIRE(peer_sctp_step(&pair->a, peer_pal_time_ms()) != 0);
 
     peer_sctp_deinit(&pair->a);
     peer_sctp_deinit(&pair->b);

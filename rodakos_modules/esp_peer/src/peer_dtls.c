@@ -795,6 +795,9 @@ int peer_dtls_step(peer_dtls_t *dtls, peer_dtls_rx_app_cb_t on_app,
                 dtls->app_packets_delivered++;
                 if (on_app != NULL) {
                     on_app(app_ctx, dtls->app_buf, (size_t)n);
+                    if (dtls->state == PEER_DTLS_STATE_FAILED) {
+                        return -1;
+                    }
                 }
                 continue;
             }
@@ -824,6 +827,16 @@ int peer_dtls_step(peer_dtls_t *dtls, peer_dtls_rx_app_cb_t on_app,
     return 0;
 }
 
+size_t peer_dtls_max_out_payload(const peer_dtls_t *dtls)
+{
+    if (dtls == NULL || !dtls->ssl_ready || dtls->state != PEER_DTLS_STATE_CONNECTED) {
+        return 0;
+    }
+    /* Record expansion depends on the negotiated cipher suite. */
+    int limit = mbedtls_ssl_get_max_out_record_payload(&dtls->ssl);
+    return limit > 0 ? (size_t)limit : 0u;
+}
+
 int peer_dtls_send(peer_dtls_t *dtls, const uint8_t *data, size_t len)
 {
     if (dtls == NULL || !dtls->ssl_ready ||
@@ -839,5 +852,6 @@ int peer_dtls_send(peer_dtls_t *dtls, const uint8_t *data, size_t len)
     if (rc == MBEDTLS_ERR_SSL_WANT_WRITE || rc == MBEDTLS_ERR_SSL_WANT_READ) {
         return 0;
     }
+    dtls->state = PEER_DTLS_STATE_FAILED;
     return -1;
 }
