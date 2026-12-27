@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, dataclass
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -39,19 +40,26 @@ METRICS_PREFIX = "RODAKOS_QEMU_SMOKE_METRICS"
 
 FAULT_MARKER_FLASH_OFFSET = 0x3F0000
 FAULT_MARKER_PREFIX = b"RODAK_QEMU_FAULT:"
-SUPPORTED_INJECT_FAULTS = ("low_stack", "assert_fail", "infinite_loop")
+SUPPORTED_INJECT_FAULTS = (
+    "low_stack",
+    "assert_fail",
+    "infinite_loop",
+    "sensor_not_started",
+    "sensor_unprobed",
+)
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+ESP_LOG_PREFIX_RE = re.compile(r"^[EWIDV] \(\d+\) [\w.-]+:\s+")
 MAIN_HEALTH_STACK_RE = re.compile(
     r"Main health:.*?\bstack_min_free=(\d+)(?:.*?\bactor_lowest_stack=(\d+))?"
 )
 ACTOR_LOW_STACK_WARN_RE = re.compile(
     r"AppActorLoop warning:\s*stack_watermark_low_bytes=(\d+)"
 )
-KEY_VALUE_TOKEN_RE = re.compile(r"\b([a-z_]+)=(-?\d+)\b")
+KEY_VALUE_TOKEN_RE = re.compile(r"([a-z_]+)=([0-9]{1,10})")
 
 FATAL_LINE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("smoke_fail", re.compile(r"\bRODAKOS_QEMU_SMOKE_FAIL\b")),
+    ("smoke_fail", re.compile(rf"\b{FAIL_MARKER}\b")),
     ("guru_meditation", re.compile(r"Guru Meditation Error")),
     (
         "cpu_exception",
@@ -152,6 +160,9 @@ class SmokeRunResult:
     coalesced_batches: int | None
     heap_integrity: int | None
     return_code: int | None
+    runtime_coalesced: int | None = None
+    sensor_sequence: int | None = None
+    sensor_offline: int | None = None
 
 
 class QemuSmokeError(RuntimeError):
@@ -600,6 +611,10 @@ def build_qemu_command(
         "-nic",
         "none",
     ]
+    # Host-clock jitter can stall the single-core C3 after boot. Advance guest
+    # timers by instruction count while keeping the host deadline independent.
+    if chip == "esp32c3" and "-icount" not in (extra_args or []):
+        cmd.extend(["-icount", "shift=3,align=off,sleep=off"])
     if extra_args:
         cmd.extend(extra_args)
     return cmd
@@ -626,15 +641,19 @@ def _detect_fatal_marker(clean_line: str) -> tuple[str, str] | None:
     return None
 
 
-def _parse_metrics_line(clean_line: str) -> dict[str, int] | None:
-    if METRICS_PREFIX not in clean_line:
-        return None
-    suffix = clean_line.split(METRICS_PREFIX, 1)[1]
-    parsed = {
-        match.group(1): int(match.group(2))
-        for match in KEY_VALUE_TOKEN_RE.finditer(suffix)
-    }
-    return parsed if parsed else None
+def _parse_metrics_line(message: str) -> dict[str, int]:
+    parsed: dict[str, int] = {}
+    for token in message.split()[1:]:
+        match = KEY_VALUE_TOKEN_RE.fullmatch(token)
+        if match is None:
+            raise ValueError(f"Invalid metric {token!r}")
+        name, value = match.groups()
+        if name in parsed:
+            raise ValueError(f"Duplicate metric {name!r}")
+        parsed[name] = int(value)
+    if not parsed:
+        raise ValueError(f"Empty {METRICS_PREFIX} line")
+    return parsed
 
 
 def run_qemu_session(
@@ -651,10 +670,14 @@ def run_qemu_session(
     log_file: Path | None = None,
     base_env: dict[str, str] | None = None,
 ) -> SmokeRunResult:
-    if timeout_sec <= 0:
-        raise QemuSmokeError("--timeout-sec must be positive")
-    if min_stack_free_bytes <= 0:
-        raise QemuSmokeError("--min-stack-free-bytes must be positive")
+    if not math.isfinite(timeout_sec) or timeout_sec <= 0:
+        raise QemuSmokeError("--timeout-sec must be finite and positive")
+    if min_stack_free_bytes < DEFAULT_MIN_STACK_FREE_BYTES:
+        raise QemuSmokeError(
+            f"--min-stack-free-bytes must be at least {DEFAULT_MIN_STACK_FREE_BYTES}"
+        )
+    if expected_rounds < DEFAULT_EXPECTED_ROUNDS:
+        raise QemuSmokeError(f"--expected-rounds must be at least {DEFAULT_EXPECTED_ROUNDS}")
 
     cmd = build_qemu_command(qemu_bin, chip, flash_image, extra_qemu_args)
     env = prepare_qemu_env(qemu_bin, base_env)
@@ -697,30 +720,43 @@ def run_qemu_session(
     eof_seen = False
     pass_seen = False
     fatal_hit: tuple[str, str] | None = None
-    fatal_drain_deadline: float | None = None
+    drain_deadline: float | None = None
     timed_out = False
 
     observed_stack_values: list[int] = []
     metrics: dict[str, int] = {}
+    metrics_error = ""
 
     def _inspect_line(raw_line: str) -> None:
-        nonlocal pass_seen, fatal_hit, fatal_drain_deadline
+        nonlocal pass_seen, fatal_hit, drain_deadline, metrics, metrics_error
         clean = strip_ansi(raw_line).rstrip("\r\n")
         if not clean:
             return
-        if fatal_hit is None:
-            detected = _detect_fatal_marker(clean)
-            if detected is not None:
+        detected = _detect_fatal_marker(clean)
+        if detected is not None:
+            if fatal_hit is None:
                 fatal_hit = detected
-                fatal_drain_deadline = min(deadline, time.monotonic() + 0.25)
+                drain_deadline = min(deadline, time.monotonic() + 0.25)
+            elif detected[0] == fatal_hit[0] and detected[1].startswith(fatal_hit[1]):
+                # The reader can split the fault marker from its reason across two reads.
+                fatal_hit = detected
 
-        parsed_metrics = _parse_metrics_line(clean)
-        if parsed_metrics is not None:
-            metrics.update(parsed_metrics)
-            if "stack_min_free" in parsed_metrics:
-                observed_stack_values.append(parsed_metrics["stack_min_free"])
-            if "actor_lowest_stack" in parsed_metrics:
-                observed_stack_values.append(parsed_metrics["actor_lowest_stack"])
+        message = ESP_LOG_PREFIX_RE.sub("", clean.strip())
+        if message == METRICS_PREFIX or message.startswith(f"{METRICS_PREFIX} "):
+            if metrics or pass_seen:
+                metrics_error = f"Expected exactly one {METRICS_PREFIX} line before PASS"
+                return
+            try:
+                metrics = _parse_metrics_line(message)
+            except ValueError as exc:
+                metrics_error = str(exc)
+                return
+        elif message == PASS_MARKER:
+            if pass_seen:
+                metrics_error = f"Duplicate {PASS_MARKER} line"
+            pass_seen = True
+            if drain_deadline is None:
+                drain_deadline = min(deadline, time.monotonic() + 0.1)
 
         health_match = MAIN_HEALTH_STACK_RE.search(clean)
         if health_match is not None:
@@ -732,21 +768,17 @@ def run_qemu_session(
         if warn_match is not None:
             observed_stack_values.append(int(warn_match.group(1)))
 
-        if clean.strip() == PASS_MARKER or f" {PASS_MARKER}" in clean:
-            if FAIL_MARKER not in clean:
-                pass_seen = True
-
     try:
         while not eof_seen:
             now = time.monotonic()
             active_deadline = (
-                min(deadline, fatal_drain_deadline)
-                if fatal_drain_deadline is not None
+                min(deadline, drain_deadline)
+                if drain_deadline is not None
                 else deadline
             )
             remaining = active_deadline - now
             if remaining <= 0:
-                if fatal_hit is None:
+                if fatal_hit is None and not pass_seen:
                     timed_out = True
                 break
 
@@ -783,9 +815,9 @@ def run_qemu_session(
                         detected_partial = _detect_fatal_marker(strip_ansi(line))
                         if detected_partial is not None:
                             fatal_hit = detected_partial
-                            fatal_drain_deadline = min(deadline, time.monotonic() + 0.2)
+                            drain_deadline = min(deadline, time.monotonic() + 0.2)
 
-            if pass_seen and fatal_hit is None:
+            if metrics_error and fatal_hit is None:
                 break
     finally:
         return_code = _terminate_process(proc)
@@ -802,18 +834,16 @@ def run_qemu_session(
         log_file.write_text(full_log, encoding="utf-8")
 
     stack_min = metrics.get("stack_min_free")
-    if stack_min is None and observed_stack_values:
-        stack_min = min(observed_stack_values)
     actor_lowest = metrics.get("actor_lowest_stack")
-    min_observed_stack = (
-        min(observed_stack_values) if observed_stack_values else stack_min
-    )
 
     failure_kind = ""
     failure_detail = ""
     if fatal_hit is not None:
         failure_kind = "fatal_marker"
         failure_detail = f"Detected {fatal_hit[0]}: {fatal_hit[1]}"
+    elif metrics_error:
+        failure_kind = "invalid_metrics"
+        failure_detail = metrics_error
     elif timed_out:
         failure_kind = "timeout"
         failure_detail = (
@@ -840,25 +870,37 @@ def run_qemu_session(
         failure_detail = (
             f"Expected rounds>={expected_rounds}, got {metrics.get('rounds')!r}"
         )
-    elif (
-        metrics.get("busy_rejections", 0) < 1
-        or metrics.get("inflight_replays", 0) < 1
-        or metrics.get("coalesced_batches", 0) < 1
+    elif any(
+        metrics.get(counter) != metrics["rounds"]
+        for counter in (
+            "busy_rejections",
+            "inflight_replays",
+            "coalesced_batches",
+            "runtime_coalesced",
+        )
     ):
         failure_kind = "workload_coverage"
         failure_detail = (
-            "Incomplete workload counters: "
+            f"Inconsistent workload counters for {metrics['rounds']} rounds: "
             f"busy_rejections={metrics.get('busy_rejections')}, "
             f"inflight_replays={metrics.get('inflight_replays')}, "
-            f"coalesced_batches={metrics.get('coalesced_batches')}"
+            f"coalesced_batches={metrics.get('coalesced_batches')}, "
+            f"runtime_coalesced={metrics.get('runtime_coalesced')}"
         )
-    elif min_observed_stack is None:
+    elif metrics.get("sensor_sequence", 0) < 1 or metrics.get("sensor_offline") != 1:
+        failure_kind = "sensor_probe"
+        failure_detail = (
+            "Expected a completed offline sensor probe, got "
+            f"sensor_sequence={metrics.get('sensor_sequence')}, "
+            f"sensor_offline={metrics.get('sensor_offline')}"
+        )
+    elif stack_min is None or actor_lowest is None:
         failure_kind = "missing_stack_watermark"
-        failure_detail = "No stack_min_free watermark was reported"
-    elif min_observed_stack < min_stack_free_bytes:
+        failure_detail = f"{METRICS_PREFIX} requires stack_min_free and actor_lowest_stack"
+    elif (minimum := min(stack_min, actor_lowest, *observed_stack_values)) < min_stack_free_bytes:
         failure_kind = "stack_watermark"
         failure_detail = (
-            f"Observed stack watermark {min_observed_stack} B is below hard gate "
+            f"Observed stack watermark {minimum} B is below hard gate "
             f"{min_stack_free_bytes} B"
         )
 
@@ -880,6 +922,9 @@ def run_qemu_session(
         busy_rejections=metrics.get("busy_rejections"),
         inflight_replays=metrics.get("inflight_replays"),
         coalesced_batches=metrics.get("coalesced_batches"),
+        runtime_coalesced=metrics.get("runtime_coalesced"),
+        sensor_sequence=metrics.get("sensor_sequence"),
+        sensor_offline=metrics.get("sensor_offline"),
         heap_integrity=metrics.get("heap_integrity"),
         return_code=return_code,
     )
@@ -919,9 +964,9 @@ def execute_target_smoke(
     )
     log_path = build_resolved / "qemu_smoke_serial.log"
 
-    if assemble_only:
+    def skipped_result(reason: str) -> SmokeRunResult:
         result = SmokeRunResult(
-            passed=True,
+            passed=False,
             skipped=True,
             chip=resolved_chip,
             build_dir=str(build_resolved),
@@ -930,7 +975,7 @@ def execute_target_smoke(
             qemu_binary="",
             elapsed_sec=0.0,
             failure_kind="",
-            failure_detail="Assembled flash image only (--assemble-only)",
+            failure_detail=reason,
             stack_min_free_bytes=None,
             actor_lowest_stack_bytes=None,
             min_stack_threshold_bytes=min_stack_free_bytes,
@@ -946,37 +991,16 @@ def execute_target_smoke(
         )
         return result
 
+    if assemble_only:
+        return skipped_result("Assembled flash image only (--assemble-only)")
+
     try:
         resolved_qemu = find_qemu_binary(
             resolved_chip, explicit_qemu_bin=qemu_bin, env=base_env
         )
     except QemuNotInstalledError as exc:
         if skip_if_qemu_missing:
-            result = SmokeRunResult(
-                passed=True,
-                skipped=True,
-                chip=resolved_chip,
-                build_dir=str(build_resolved),
-                flash_image=str(flash_image),
-                flash_size_bytes=flash_image.stat().st_size,
-                qemu_binary="",
-                elapsed_sec=0.0,
-                failure_kind="",
-                failure_detail=str(exc),
-                stack_min_free_bytes=None,
-                actor_lowest_stack_bytes=None,
-                min_stack_threshold_bytes=min_stack_free_bytes,
-                rounds=None,
-                busy_rejections=None,
-                inflight_replays=None,
-                coalesced_batches=None,
-                heap_integrity=None,
-                return_code=None,
-            )
-            report_path.write_text(
-                json.dumps(asdict(result), indent=2) + "\n", encoding="utf-8"
-            )
-            return result
+            return skipped_result(str(exc))
         raise
 
     result = run_qemu_session(
@@ -1009,7 +1033,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--build-dir",
         type=Path,
         required=True,
-        help="ESP-IDF target build directory (e.g. build/rymcu_esp32s3_devkitc_1)",
+        help="ESP-IDF target build directory (e.g. build/qemu/rymcu_esp32s3_devkitc_1)",
     )
     parser.add_argument(
         "--optional-build-dir",
@@ -1017,7 +1041,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help=(
-            "Optional secondary build directory (e.g. build/rymcu_esp32c3_devkitm_1) "
+            "Optional secondary build directory (e.g. build/qemu/rymcu_esp32c3_devkitm_1) "
             "that skips cleanly only if its target QEMU emulator is not installed"
         ),
     )
@@ -1056,13 +1080,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--min-stack-free-bytes",
         type=int,
         default=DEFAULT_MIN_STACK_FREE_BYTES,
-        help="Minimum required app_main stack high-water mark in bytes (default: 1536)",
+        help="Stack watermark for app_main and Actor in bytes (minimum and default: 1536)",
     )
     parser.add_argument(
         "--expected-rounds",
         type=int,
         default=DEFAULT_EXPECTED_ROUNDS,
-        help="Minimum required AppActorLoop smoke rounds (default: 100)",
+        help="Required AppActorLoop smoke rounds (minimum and default: 100)",
     )
     parser.add_argument(
         "--skip-if-qemu-missing",

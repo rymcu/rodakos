@@ -1,4 +1,7 @@
 #include "standard_product_runtime.h"
+#if defined(RODAKOS_QEMU_SMOKE_ACTIVE) && RODAKOS_QEMU_SMOKE_ACTIVE
+#include "qemu_smoke_workload.h"
+#endif
 
 #include "factory_reset.h"
 #include "phone_os/app_actor_loop.h"
@@ -1097,41 +1100,11 @@ int RunStandardProduct(const UserAppDescriptor& descriptor,
         .start = StartStandardStage,
         .post_transport = nullptr,
     };
-    return Run(hooks) == BootOutcome::kCompleted ? 0 : 1;
-}
-
 #if defined(RODAKOS_QEMU_SMOKE_ACTIVE) && RODAKOS_QEMU_SMOKE_ACTIVE
-int RunStandardProductWithSystemOps(const UserAppDescriptor& descriptor,
-                                    void* user_state,
-                                    ComposeStandardFn compose_fn,
-                                    const StandardProductSpec& spec,
-                                    const StandardDisplayHooks* display_hooks,
-                                    const ProductSystemOps* system_ops) {
-    RODAK_EXT_BSS static StandardRuntimeState state{};
-    state.published_app_runtime.store(nullptr, std::memory_order_release);
-    state.pending_early_signals.store(0, std::memory_order_release);
-    state.button_event_sequence.store(0, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lock(state.early_events_mutex);
-        state.pending_early_event_count = 0;
-    }
-    state.descriptor = &descriptor;
-    state.user_app_state = user_state;
-    state.compose_fn = compose_fn;
-    state.spec = &spec;
-    state.display_hooks = display_hooks;
-
-    const ProductHooks hooks{
-        .user_state = &state,
-        .early_gate = nullptr,
-        .shape_heap = ShapeStandardHeap,
-        .display = display_hooks != nullptr ? DisplayStandard : nullptr,
-        .compose = ComposeStandardStage,
-        .start = StartStandardStage,
-        .post_transport = nullptr,
-    };
-    return Run(hooks, system_ops) == BootOutcome::kCompleted ? 0 : 1;
-}
+    return Run(hooks, &rodakos::QemuSmokeSystemOps()) == BootOutcome::kCompleted ? 0 : 1;
+#else
+    return Run(hooks) == BootOutcome::kCompleted ? 0 : 1;
 #endif
+}
 
 }  // namespace rodak

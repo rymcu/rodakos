@@ -15,7 +15,7 @@ option(RODAKOS_CAMERA_SENSOR_DIAGNOSTICS "Enable read-only GC0308 register diagn
 option(RODAKOS_CAMERA_SIGNAL_DIAGNOSTICS "Enable read-only DVP signal edge diagnostics" OFF)
 option(RODAKOS_QEMU_SMOKE "Enable peripheral-less QEMU boot and AppActorLoop stack smoke self-test" OFF)
 set(RODAKOS_QEMU_SMOKE_FAULT "" CACHE STRING
-    "Optional QEMU smoke negative-control fault mode (low_stack, assert_fail, infinite_loop)")
+    "Optional QEMU smoke negative-control fault mode (low_stack, assert_fail, infinite_loop, sensor_not_started, sensor_unprobed)")
 
 
 if(EXISTS "${CMAKE_BINARY_DIR}/rodakos_selected_board.cmake")
@@ -140,6 +140,16 @@ endif()
 
 if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL "")
     set(DEPENDENCIES_LOCK "${RODAKOS_DEPENDENCIES_LOCK}")
+endif()
+
+if(RODAKOS_QEMU_SMOKE)
+    if(rodak_selected_product_json OR NOT RODAKOS_BOARD MATCHES "^rymcu_(esp32s3_devkitc_1|esp32c3_devkitm_1)$")
+        message(FATAL_ERROR "QEMU smoke requires an ESP32-S3 or ESP32-C3 headless DevKit board")
+    endif()
+    if(CMAKE_BINARY_DIR STREQUAL "${CMAKE_SOURCE_DIR}/build" OR
+       CMAKE_BINARY_DIR STREQUAL "${CMAKE_SOURCE_DIR}/build/${RODAKOS_BOARD}")
+        message(FATAL_ERROR "Keep QEMU smoke firmware separate from flashable images. Use build/qemu/${RODAKOS_BOARD}.")
+    endif()
 endif()
 
 set(rodak_features_from_board_recipe OFF)

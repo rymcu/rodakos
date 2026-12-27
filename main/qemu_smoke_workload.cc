@@ -8,17 +8,11 @@
 #include "phone_os/user_app.h"
 #include "standard_product_runtime.h"
 
-#if __has_include("iot_kit/sensor_hub_service.h")
-#define RODAKOS_QEMU_HAS_SENSOR_HUB 1
 #include "iot_kit/sensor_hub_service.h"
-#else
-#define RODAKOS_QEMU_HAS_SENSOR_HUB 0
-#endif
 
-#include <esp_board_device.h>
-#include <esp_board_manager.h>
 #include <esp_board_periph.h>
 #include <esp_err.h>
+#include <esp_event.h>
 #include <esp_flash.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
@@ -37,10 +31,6 @@
 #include <string>
 #include <string_view>
 
-extern "C" {
-extern const esp_board_device_desc_t g_esp_board_devices[];
-}
-
 namespace rodakos {
 namespace {
 
@@ -48,7 +38,7 @@ constexpr const char* TAG = "QemuSmoke";
 constexpr uint32_t kTargetRounds = 100;
 constexpr uint32_t kCoalescedSignalsPerRound = 16;
 constexpr uint32_t kHardStackWatermarkFloorBytes = 1536;
-constexpr uint32_t kSmokeRoundEventSubkind = 77;
+constexpr int64_t kSensorGraceUs = 400'000;
 constexpr uint32_t kQemuFaultMarkerFlashOffset = 0x3F0000;
 constexpr std::string_view kQemuFaultMarkerPrefix = "RODAK_QEMU_FAULT:";
 constexpr const char* kBusyAckJson = "{\"status\":\"error\",\"errorCode\":\"busy\"}";
@@ -75,39 +65,11 @@ bool InitNvsAndFactoryResetForQemu(void*) {
 }
 
 bool InitBoardManagerForQemu(void*) {
-    // Espressif QEMU emulates GPIO and I2C peripheral registers cleanly, while WS2812 RMT TX
-    // waits indefinitely for an unemulated RMT EOF interrupt inside led_strip_clear(). Initialize
-    // all board peripherals and every non-RMT device so button and I2C sensor offline probing run.
-    const esp_err_t periph_err = esp_board_periph_init_all();
-    if (periph_err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize board peripherals in QEMU: %s",
-                 esp_err_to_name(periph_err));
-        return false;
-    }
-    for (const esp_board_device_desc_t* cur = &g_esp_board_devices[0];
-         cur != nullptr && cur->name != nullptr; cur = cur->next) {
-        if (cur->sub_type != nullptr && std::strcmp(cur->sub_type, "rmt") == 0) {
-            ESP_LOGI(TAG, "Skipping unemulated RMT device '%s' in QEMU mode", cur->name);
-            continue;
-        }
-        const esp_err_t dev_err = esp_board_manager_init_device_by_name(cur->name);
-        if (dev_err != ESP_OK) {
-            ESP_LOGW(TAG, "Board device '%s' returned %s in QEMU mode", cur->name,
-                     esp_err_to_name(dev_err));
-        }
-    }
+    // Both DevKits need I2C but have no emulated RMT completion or reliable BOOT input.
+    // A floating active-low BOOT can enter the factory-reset path under QEMU.
+    ESP_ERROR_CHECK(esp_board_periph_init_all());
     ESP_LOGI("RodakOS", "Board manager initialized");
     return true;
-}
-
-void OnQemuBootReady(void*) {
-    ESP_LOGI("RodakOS", "RodakOS started successfully");
-}
-
-void OnQemuSystemWarning(void*, const char* message) {
-    if (message != nullptr) {
-        ESP_LOGW("RodakOS", "%s", message);
-    }
 }
 
 __attribute__((noinline)) uint32_t ConsumeStackBelowWatermarkGate(uint32_t depth) {
@@ -156,8 +118,9 @@ struct CommandPipelineRoundHarness {
         if (item.slot_index < self->slots.size() && self->slots[item.slot_index].occupied) {
             const MqttCommandLedger::Ticket ticket = self->slots[item.slot_index].ticket;
             self->slots[item.slot_index].occupied = false;
-            (void)self->ledger.Complete(ticket, kOkAckJson);
-            ++self->executed_commands;
+            if (self->ledger.Complete(ticket, kOkAckJson)) {
+                ++self->executed_commands;
+            }
         }
     }
 
@@ -173,7 +136,10 @@ struct QemuSmokeAppState : rodak::UserApp {
     CommandPipelineRoundHarness pipeline{};
     rodak::AppActorLoop cmd_actor;
 
+    std::string fault_mode;
+    int64_t sensor_deadline_us = 0;
     bool system_ready_seen = false;
+    bool boot_ready = false;
     bool finished = false;
     bool failed = false;
     const char* failure_reason = "";
@@ -349,20 +315,12 @@ void ReportSmokeTelemetry(rodak::AppCtx& ctx, rodak::TelemetryWriter& out) {
     out.AddInt("smoke_rounds", static_cast<int64_t>(app.completed_rounds));
 }
 
-void ScheduleNextRuntimeTurn(rodak::AppCtx& ctx, uint32_t next_round) {
-    // Burst 16 user signal bits onto the live app_main UserAppRuntime so its own AppActorLoop
-    // exercises real FreeRTOS xTaskNotifyGive/ulTaskNotifyTake coalescing on every round too.
+void ScheduleNextRuntimeTurn(rodak::AppCtx& ctx) {
+    // A queued custom event can run again in the same PollOnce. Drive each round from
+    // the coalesced notification instead so each burst crosses a real actor turn.
     for (uint32_t i = 0; i < kCoalescedSignalsPerRound; ++i) {
-        ctx.SignalUserBits(0x1u | ((i & 0x3u) << 1));
+        ctx.SignalUserBits(1u << (i % 3u));
     }
-    (void)ctx.PostToApp(rodak::Event{
-        .kind = rodak::EventKind::kCustom,
-        .subkind = kSmokeRoundEventSubkind,
-        .source_id = 0,
-        .value_a = static_cast<int32_t>(next_round),
-        .value_b = 0,
-        .sequence = next_round,
-    });
 }
 
 std::string ReadEffectiveFaultMode() {
@@ -371,10 +329,8 @@ std::string ReadEffectiveFaultMode() {
         return std::string(compile_fault);
     }
     char flash_buf[64] = {};
-    if (esp_flash_read(nullptr, flash_buf, kQemuFaultMarkerFlashOffset, sizeof(flash_buf) - 1) !=
-        ESP_OK) {
-        return {};
-    }
+    ESP_ERROR_CHECK(esp_flash_read(nullptr, flash_buf, kQemuFaultMarkerFlashOffset,
+                                   sizeof(flash_buf) - 1));
     flash_buf[sizeof(flash_buf) - 1] = '\0';
     if (std::memcmp(flash_buf, kQemuFaultMarkerPrefix.data(), kQemuFaultMarkerPrefix.size()) != 0) {
         return {};
@@ -389,9 +345,32 @@ std::string ReadEffectiveFaultMode() {
 }
 
 void FinishSmokeWorkload(rodak::AppCtx& ctx, QemuSmokeAppState& app) {
+    const std::string_view fault_mode = app.fault_mode;
+    auto* hub = ctx.Service<SensorHubService>("sensor_hub");
+    TempHumiditySnapshot sample{};
+    if (hub == nullptr) {
+        app.RecordFailure("missing_sensor_hub_service");
+    } else if (!hub->IsRunning() || fault_mode == "sensor_not_started") {
+        app.RecordFailure("sensor_not_started");
+    } else {
+        if (fault_mode != "sensor_unprobed") {
+            sample = hub->GetTempHumiditySnapshot();
+        }
+        if (sample.sequence == 0 || sample.status == SensorReadStatus::kUnprobed) {
+            const int64_t now = esp_timer_get_time();
+            if (app.sensor_deadline_us == 0) {
+                app.sensor_deadline_us = now + kSensorGraceUs;
+            }
+            if (!app.failed && now < app.sensor_deadline_us) {
+                return;
+            }
+            app.RecordFailure("sensor_unprobed");
+        } else if (sample.status != SensorReadStatus::kOffline) {
+            app.RecordFailure("expected_offline_sensor_degradation");
+        }
+    }
     app.finished = true;
 
-    const std::string fault_mode = ReadEffectiveFaultMode();
     if (fault_mode == "infinite_loop") {
         ESP_LOGW(TAG, "Injecting infinite_loop fault mode (withholding PASS marker)");
         std::fflush(stdout);
@@ -408,27 +387,10 @@ void FinishSmokeWorkload(rodak::AppCtx& ctx, QemuSmokeAppState& app) {
     if (fault_mode == "low_stack") {
         const uint32_t touched = ConsumeStackBelowWatermarkGate(0);
         ESP_LOGW(TAG, "Injected low_stack fault mode (marker=%u)", static_cast<unsigned>(touched));
-    } else if (!fault_mode.empty()) {
+    } else if (!fault_mode.empty() && fault_mode != "sensor_not_started" &&
+               fault_mode != "sensor_unprobed") {
         app.RecordFailure("unknown_fault_mode");
     }
-
-#if RODAKOS_QEMU_HAS_SENSOR_HUB
-    if (auto* sensor_hub = ctx.Service<SensorHubService>("sensor_hub"); sensor_hub != nullptr) {
-        for (int wait_step = 0;
-             wait_step < 40 && sensor_hub->GetTempHumiditySnapshot().sequence == 0; ++wait_step) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-        const TempHumiditySnapshot snap = sensor_hub->GetTempHumiditySnapshot();
-        if (snap.status != SensorReadStatus::kOffline &&
-            snap.status != SensorReadStatus::kUnprobed) {
-            app.RecordFailure("expected_offline_sensor_degradation");
-        }
-    } else {
-        app.RecordFailure("missing_sensor_hub_service");
-    }
-#else
-    (void)ctx;
-#endif
 
     const bool heap_ok = heap_caps_check_integrity_all(true);
     if (!heap_ok) {
@@ -450,7 +412,8 @@ void FinishSmokeWorkload(rodak::AppCtx& ctx, QemuSmokeAppState& app) {
     const uint32_t coalesced_total = app.pipeline.coalesced_dispatches;
     if (app.completed_rounds != kTargetRounds || app.busy_rejections != kTargetRounds ||
         app.inflight_replays != kTargetRounds || coalesced_total != kTargetRounds ||
-        app.runtime_user_coalesced_batches == 0) {
+        app.runtime_user_coalesced_batches != kTargetRounds ||
+        app.pipeline.internal_work_pumps != kTargetRounds) {
         app.RecordFailure("incomplete_workload_counters");
     }
     if (stack_min_free < kHardStackWatermarkFloorBytes ||
@@ -460,13 +423,16 @@ void FinishSmokeWorkload(rodak::AppCtx& ctx, QemuSmokeAppState& app) {
 
     std::printf(
         "RODAKOS_QEMU_SMOKE_METRICS rounds=%u busy_rejections=%u inflight_replays=%u "
-        "coalesced_batches=%u runtime_coalesced=%u heap_integrity=%d "
+        "coalesced_batches=%u runtime_coalesced=%u sensor_sequence=%u sensor_offline=%d "
+        "heap_integrity=%d "
         "stack_min_free=%u actor_lowest_stack=%u\n",
         static_cast<unsigned>(app.completed_rounds),
         static_cast<unsigned>(app.busy_rejections),
         static_cast<unsigned>(app.inflight_replays),
         static_cast<unsigned>(coalesced_total),
         static_cast<unsigned>(app.runtime_user_coalesced_batches),
+        static_cast<unsigned>(sample.sequence),
+        sample.status == SensorReadStatus::kOffline ? 1 : 0,
         heap_ok ? 1 : 0,
         static_cast<unsigned>(stack_min_free),
         static_cast<unsigned>(actor_lowest));
@@ -487,7 +453,7 @@ void OnSmokeSystemReady(rodak::AppCtx& ctx) {
     app.system_ready_seen = true;
     const uint32_t boot_stack = ReadCurrentTaskStackMinFreeBytes();
     app.lowest_observed_stack_bytes = boot_stack;
-    ScheduleNextRuntimeTurn(ctx, 0);
+    ScheduleNextRuntimeTurn(ctx);
 }
 
 void OnSmokeEvent(rodak::AppCtx& ctx, const rodak::Event& event) {
@@ -501,22 +467,21 @@ void OnSmokeEvent(rodak::AppCtx& ctx, const rodak::Event& event) {
         app.lowest_observed_stack_bytes = cur_stack;
     }
 
-    // Coalesced user bits posted via AppCtx::SignalUserBits arrive as EventKind::kCustom subkind=1.
-    if (event.kind == rodak::EventKind::kCustom && event.subkind == 1) {
-        ++app.runtime_user_coalesced_batches;
+    if (app.sensor_deadline_us != 0) {
+        if (event.kind == rodak::EventKind::kUserTimer) {
+            FinishSmokeWorkload(ctx, app);
+        }
         return;
     }
-
-    if (event.kind != rodak::EventKind::kCustom || event.subkind != kSmokeRoundEventSubkind) {
+    if (event.kind != rodak::EventKind::kCustom || event.subkind != 1) {
         return;
     }
-
-    if (!app.system_ready_seen) {
-        app.RecordFailure("missing_on_system_ready");
+    if (!app.system_ready_seen || !app.boot_ready || event.value_a != 0x7) {
+        app.RecordFailure("unexpected_actor_signal");
         FinishSmokeWorkload(ctx, app);
         return;
     }
-
+    ++app.runtime_user_coalesced_batches;
     const uint32_t round_idx = app.completed_rounds;
     if (!app.RunOneDeterministicRound(round_idx)) {
         FinishSmokeWorkload(ctx, app);
@@ -526,7 +491,7 @@ void OnSmokeEvent(rodak::AppCtx& ctx, const rodak::Event& event) {
     app.shadow_counter = static_cast<int64_t>(app.completed_rounds);
 
     if (app.completed_rounds < kTargetRounds) {
-        ScheduleNextRuntimeTurn(ctx, app.completed_rounds);
+        ScheduleNextRuntimeTurn(ctx);
         return;
     }
     FinishSmokeWorkload(ctx, app);
@@ -551,26 +516,27 @@ constexpr rodak::UserAppDescriptor kQemuSmokeAppDescriptor{
     .on_system_ready = OnSmokeSystemReady,
     .on_telemetry = ReportSmokeTelemetry,
     .on_event = OnSmokeEvent,
+    .timer_period_ms = 20,
 };
 
-const rodak::StandardProductSpec* g_active_headless_spec = nullptr;
+QemuSmokeAppState& SmokeState() {
+    static QemuSmokeAppState state{};
+    return state;
+}
 
 bool ComposeQemuSmokeHeadless(rodak::StandardCtx& ctx) {
-    if (ctx.ops == nullptr || g_active_headless_spec == nullptr) {
+    if (ctx.ops == nullptr || ctx.spec == nullptr) {
         return false;
     }
-    ctx.spec = g_active_headless_spec;
-    // Espressif QEMU omits RF PHY radio calibration registers, so Wi-Fi PHY bring-up is skipped
-    // while exercising full NVS, Board Manager I2C/GPIO, offline SensorHub degradation, Direct A/B
-    // OTA confirmation, UnifiedMqtt/CommandLedger composition, and app_main AppActorLoop execution.
+    // Read the flash marker before the worker tasks start. The MQTT listener needs the
+    // default event loop even though no RF PHY or access point exists in QEMU.
+    SmokeState().fault_mode = ReadEffectiveFaultMode();
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
     return ctx.ops->init_cloud_config != nullptr && ctx.ops->init_cloud_config(ctx) &&
-           ctx.ops->init_light != nullptr && ctx.ops->init_light(ctx) &&
-           ctx.ops->init_status_led != nullptr && ctx.ops->init_status_led(ctx) &&
            ctx.ops->init_temp_humidity_sensor != nullptr &&
            ctx.ops->init_temp_humidity_sensor(ctx) &&
            ctx.ops->init_ota_direct_ab != nullptr && ctx.ops->init_ota_direct_ab(ctx) &&
            ctx.ops->init_unified_mqtt != nullptr && ctx.ops->init_unified_mqtt(ctx) &&
-           ctx.ops->init_board_buttons != nullptr && ctx.ops->init_board_buttons(ctx) &&
            ctx.ops->init_lan_onboarding != nullptr && ctx.ops->init_lan_onboarding(ctx) &&
            ctx.ops->init_serial_provisioning != nullptr &&
            ctx.ops->init_serial_provisioning(ctx) &&
@@ -579,21 +545,28 @@ bool ComposeQemuSmokeHeadless(rodak::StandardCtx& ctx) {
 
 }  // namespace
 
-int RunQemuSmokeHeadlessRodakOs(const rodak::StandardProductSpec& spec) {
-    static QemuSmokeAppState smoke_state{};
-    g_active_headless_spec = &spec;
-    const rodak::ProductSystemOps qemu_system_ops{
-        .context = nullptr,
-        .on_stage_enter = nullptr,
+const rodak::ProductSystemOps& QemuSmokeSystemOps() {
+    static const rodak::ProductSystemOps ops{
         .init_nvs_and_factory_reset = InitNvsAndFactoryResetForQemu,
         .init_board_manager = InitBoardManagerForQemu,
-        .default_auto_connect_wifi = nullptr,
-        .on_boot_ready = OnQemuBootReady,
-        .on_system_warning = OnQemuSystemWarning,
+        .on_boot_ready = [](void*) {
+            SmokeState().boot_ready = true;
+            ESP_LOGI("RodakOS", "RodakOS started successfully");
+        },
+        .on_system_warning = [](void*, const char* message) {
+            ESP_LOGW(TAG, "%s", message);
+            SmokeState().RecordFailure("system_start_failed");
+        },
     };
-    return rodak::RunStandardProductWithSystemOps(kQemuSmokeAppDescriptor, &smoke_state,
-                                                  ComposeQemuSmokeHeadless, spec, nullptr,
-                                                  &qemu_system_ops);
+    return ops;
+}
+
+int RunQemuSmokeHeadlessRodakOs(const rodak::StandardProductSpec& spec) {
+    auto smoke_spec = spec;
+    smoke_spec.capabilities.status_led = false;
+    smoke_spec.capabilities.board_buttons = false;
+    return rodak::RunStandardProduct(kQemuSmokeAppDescriptor, &SmokeState(),
+                                     ComposeQemuSmokeHeadless, smoke_spec);
 }
 
 }  // namespace rodakos

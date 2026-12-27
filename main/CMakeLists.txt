@@ -167,7 +167,7 @@ if(_rodak_is_headless)
     )
     if(_rodak_qemu_smoke AND NOT _rodak_qemu_smoke STREQUAL "NOTFOUND")
         list(APPEND _rodak_headless_srcs "qemu_smoke_workload.cc")
-        list(APPEND _rodak_main_requires esp_board_manager cjson esp_timer)
+        list(APPEND _rodak_main_requires esp_board_manager cjson esp_timer esp_event)
         list(REMOVE_DUPLICATES _rodak_main_requires)
     endif()
     idf_component_register(

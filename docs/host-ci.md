@@ -100,23 +100,66 @@ Component Manager 3.0.3 在隔离冷缓存中下载并校验了当时所需的 6
 
 ## Espressif QEMU 固件启动与栈水位冒烟
 
-64 位主机 ASan/UBSan 测试运行在 `x86_64` LP64 环境，不覆盖 32 位 Xtensa 与 RISC-V 目标代码生成、链接器 `--gc-sections` 裁剪以及 FreeRTOS 真实任务栈消耗。仓库提供免外设 Espressif QEMU 冒烟运行器 [`tools/run_qemu_smoke.py`](../tools/run_qemu_smoke.py) 与配套单测 [`tools/test_run_qemu_smoke.py`](../tools/test_run_qemu_smoke.py)，补齐主机测试与实机上板之间的 32 位启动及栈水位回归检查。
+主机 CI 包含 [QEMU 运行器的单元测试](../tools/test_run_qemu_smoke.py)。要检查 32 位固件启动和 FreeRTOS 栈余量，请另行运行 [QEMU 冒烟测试](../tools/run_qemu_smoke.py)。
 
-激活 ESP-IDF 6.0.2 后，按需安装官方 `qemu-xtensa`（`esp32s3`）与可选 `qemu-riscv32`（`esp32c3`）工具并运行冒烟检查：
+### 构建并运行 ESP32-S3
 
-```bash
-python "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa qemu-riscv32
-idf.py -B build/rymcu_esp32s3_devkitc_1 \
-  -DSDKCONFIG=build/rymcu_esp32s3_devkitc_1/sdkconfig \
-  -DRODAKOS_DEPENDENCIES_LOCK=build/rymcu_esp32s3_devkitc_1/dependencies.lock \
-  -DRODAKOS_QEMU_SMOKE=ON reconfigure build
-python tools/run_qemu_smoke.py --build-dir build/rymcu_esp32s3_devkitc_1 \
-  --optional-build-dir build/rymcu_esp32c3_devkitm_1
+建议用独立的 Git 工作树测试当前提交。Board Manager 可能修改根目录的 `sdkconfig`，还会重写共享的 `components/gen_bmgr_codes/`。同一工作树内请逐板构建。QEMU 固件跳过 Wi-Fi 射频、RMT 灯带和 BOOT 按键初始化。**不得将 QEMU 镜像刷入实机。**
+
+在仓库根目录打开新的 PowerShell 会话。安装好 ESP-IDF 6.0.2 后，运行下列命令。每次切换板型时，函数都会重新生成板级配置。仅指定 `-B` 无法选板。
+
+```powershell
+git worktree add --detach ../rodakos-qemu HEAD
+if ($LASTEXITCODE -ne 0) { throw "Cannot create the QEMU worktree" }
+Set-Location -LiteralPath ../rodakos-qemu -ErrorAction Stop
+. .\activate_idf.ps1 -Version v6.0.2
+python "$env:IDF_PATH/tools/idf_tools.py" install qemu-xtensa
+
+function Invoke-RodakQemuBuild([string]$board) {
+    .\generate_board_config.ps1 -Board $board -BuildDir "build/qemu/$board"
+    $dir = (Resolve-Path -LiteralPath "build/qemu/$board").Path.Replace('\', '/')
+    idf.py -B $dir `
+        -D "SDKCONFIG=$dir/sdkconfig" `
+        -D "RODAKOS_DEPENDENCIES_LOCK=$dir/dependencies.lock" `
+        -D RODAKOS_QEMU_SMOKE=ON -D RODAKOS_QEMU_SMOKE_FAULT= reconfigure build
+    if ($LASTEXITCODE -ne 0) { throw "QEMU build failed for $board" }
+}
+
+Invoke-RodakQemuBuild rymcu_esp32s3_devkitc_1
+python tools/run_qemu_smoke.py --build-dir build/qemu/rymcu_esp32s3_devkitc_1
 ```
 
-- **默认构建零侵入**：根 `CMakeLists.txt` 中 `RODAKOS_QEMU_SMOKE` 默认为 `OFF`，默认生产与探针目标保持零字节变化。开启开关后，4 MiB 无外设镜像走完 `rodak::RunStandardProduct` 启动序列（NVS 初始化、无物理传感器离线降级与 `AppActorLoop` 就绪），在 `app_main` 连续执行 100 轮满队列 `busy` 回执、`MqttCommandLedger` `in-flight` 重放幂等与高频原子事件合并，调用 `heap_caps_check_integrity_all(true)` 并校验 `app_main` `stack_min_free >= 1,536 B`，通过后输出 `RODAKOS_QEMU_SMOKE_PASS`。
-- **运行器门禁与负例拦截**：`tools/run_qemu_smoke.py` 按 `partitions_4m_ab.csv` 与 `build/<target>/flasher_args.json` 在构建目录内拼装对齐的 4 MiB Flash 镜像，不污染受跟踪源码树。运行器内置严格墙钟超时、Panic / Guru Meditation / Watchdog / `assert` 即时失败拦截与 `1,536 B` 栈水位阈值校验，同时支持 `RODAKOS_QEMU_SMOKE_FAULT` 与 `--inject-fault`（`low_stack`、`assert_fail`、`infinite_loop`）负例验证。
-- **证据分级边界**：遵循[路线图](roadmap.md)三级证据准则，QEMU 冒烟仅提供 32 位 CPU ABI、`--gc-sections` 链接产物、FreeRTOS 调度栈水位与 `AppActorLoop` 逻辑的主机仿真证据，**绝不替代物理设备的 Wi-Fi/TLS、I2S 音频、GT911 触控、LCD DMA 与真实物理断电硬件门禁**。
+### 可选的 ESP32-C3 测试
+
+C3 默认使用 `-icount shift=3,align=off,sleep=off`，按指令数推进仿真时钟，减少宿主机调度抖动对启动的影响。超时仍按宿主机实际耗时计算。
+
+在同一会话中运行下列命令。函数会为 C3 单独生成 `sdkconfig` 和 `dependencies.lock`。两款板的镜像都保存在各自的 `build/qemu/<board>/` 下。
+
+```powershell
+python "$env:IDF_PATH/tools/idf_tools.py" install qemu-riscv32
+Invoke-RodakQemuBuild rymcu_esp32c3_devkitm_1
+python tools/run_qemu_smoke.py --build-dir build/qemu/rymcu_esp32c3_devkitm_1
+```
+
+### 验收与负例
+
+运行器按 `flasher_args.json` 和 `partition-table.bin` 拼装 4 MiB Flash 镜像。检查构建目录中的 `qemu_smoke_serial.log` 和 `qemu_smoke_report.json`。正例必须返回 `0`，并满足以下条件。
+
+- 固件初始化 NVS。SensorHub 至少完成一次探测，报告 `sensor_sequence > 0` 和 `sensor_offline=1`。
+- 测试在 `app_main` 上运行独立的 `AppActorLoop` 和 `MqttCommandLedger`，共 100 轮。每轮检查队满时的 `busy` 回执、`in-flight` 重放和原子信号合并。`busy_rejections`、`inflight_replays` 和 `coalesced_batches` 各为 `100`。每轮通过 `SignalUserBits` 触发一次实际调度，`runtime_coalesced` 也必须为 `100`。
+- `heap_caps_check_integrity_all(true)` 返回成功。`app_main` 的 `stack_min_free` 和 `actor_lowest_stack` 必须分别报告，且均不低于 `1,536 B`。两项都测量同一个任务栈。早期健康日志不能补齐缺失的指标。
+- 固件输出一行 `RODAKOS_QEMU_SMOKE_METRICS`。随后单独一行输出 `RODAKOS_QEMU_SMOKE_PASS`。
+
+用 `--inject-fault` 逐项验证负例。以下命令模拟传感器未完成探测。
+
+```powershell
+python tools/run_qemu_smoke.py --build-dir build/qemu/rymcu_esp32s3_devkitc_1 `
+    --inject-fault sensor_unprobed
+```
+
+将 `sensor_unprobed` 依次换成 `sensor_not_started`、`low_stack`、`assert_fail` 和 `infinite_loop`。五个负例都必须返回非零退出码。逐次检查报告中的失败原因。下一次运行会覆盖默认报告和串口日志。也可以在构建时设置 `RODAKOS_QEMU_SMOKE_FAULT`。
+
+测试覆盖 32 位 ABI、`--gc-sections` 链接结果、启动和事件调度，不覆盖 MQTT 端到端命令处理。按[路线图](roadmap.md)要求，Wi-Fi/TLS、I2S 音频、GT911 触控、LCD DMA 和断电测试仍需实机验证。
 
 ## 当前本地验证与发布边界
 

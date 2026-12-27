@@ -280,6 +280,9 @@ foreach ($req in @($appBin, $bootloaderBin, $partitionBin, $otaDataBin, $flashAr
     }
 }
 
+if (Test-BinaryContainsAscii -FilePath $appBin -Text "RODAKOS_QEMU_SMOKE_METRICS") {
+    throw "QEMU 冒烟固件不能刷入实机。请使用 RODAKOS_QEMU_SMOKE=OFF 重新构建。"
+}
 $isHomeTestPop = Test-BinaryContainsAscii -FilePath $appBin -Text "RODAKOS_HOME_HARDWARE_TEST_POPULATION_ACTIVE"
 $isFaultInj = Test-BinaryContainsAscii -FilePath $appBin -Text "RODAKOS_RELEASE_FAULT_INJECTION_ACTIVE"
 if ($isHomeTestPop -and -not $AllowHomeHardwareTestPopulation) {

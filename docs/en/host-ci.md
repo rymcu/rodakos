@@ -100,23 +100,66 @@ Downloaded artifact `rodakos-host-9a093c57b8f3026c2f9e1c5523e4d600181593b1` (ID 
 
 ## Espressif QEMU Firmware Boot and Stack Smoke
 
-64-bit host ASan and UBSan suites run on `x86_64` LP64 and cannot measure 32-bit Xtensa or RISC-V code generation, `--gc-sections` linking, or FreeRTOS task stacks. [`tools/run_qemu_smoke.py`](../../tools/run_qemu_smoke.py) and [`tools/test_run_qemu_smoke.py`](../../tools/test_run_qemu_smoke.py) run peripheral-less 32-bit boot and stack-watermark checks between host tests and hardware tests.
+Host CI runs the [runner unit tests](../../tools/test_run_qemu_smoke.py). Run the [QEMU smoke test](../../tools/run_qemu_smoke.py) separately to check 32-bit firmware startup and the FreeRTOS stack margin.
 
-Activate ESP-IDF 6.0.2, install `qemu-xtensa` (`esp32s3`) and optional `qemu-riscv32` (`esp32c3`), and run the smoke runner:
+### Build and run the ESP32-S3 target
 
-```bash
-python "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa qemu-riscv32
-idf.py -B build/rymcu_esp32s3_devkitc_1 \
-  -DSDKCONFIG=build/rymcu_esp32s3_devkitc_1/sdkconfig \
-  -DRODAKOS_DEPENDENCIES_LOCK=build/rymcu_esp32s3_devkitc_1/dependencies.lock \
-  -DRODAKOS_QEMU_SMOKE=ON reconfigure build
-python tools/run_qemu_smoke.py --build-dir build/rymcu_esp32s3_devkitc_1 \
-  --optional-build-dir build/rymcu_esp32c3_devkitm_1
+Use a separate Git worktree for the current commit. Board Manager can change the root `sdkconfig` and rewrites shared files in `components/gen_bmgr_codes/`. Build one board at a time in each worktree. QEMU firmware skips Wi-Fi radio, RMT light strip, and BOOT button initialization. **Never flash a QEMU image to a device.**
+
+Install ESP-IDF 6.0.2. Open a new PowerShell session at the repository root. The function below generates the board configuration for each target. The `-B` option alone cannot select a board.
+
+```powershell
+git worktree add --detach ../rodakos-qemu HEAD
+if ($LASTEXITCODE -ne 0) { throw "Cannot create the QEMU worktree" }
+Set-Location -LiteralPath ../rodakos-qemu -ErrorAction Stop
+. .\activate_idf.ps1 -Version v6.0.2
+python "$env:IDF_PATH/tools/idf_tools.py" install qemu-xtensa
+
+function Invoke-RodakQemuBuild([string]$board) {
+    .\generate_board_config.ps1 -Board $board -BuildDir "build/qemu/$board"
+    $dir = (Resolve-Path -LiteralPath "build/qemu/$board").Path.Replace('\', '/')
+    idf.py -B $dir `
+        -D "SDKCONFIG=$dir/sdkconfig" `
+        -D "RODAKOS_DEPENDENCIES_LOCK=$dir/dependencies.lock" `
+        -D RODAKOS_QEMU_SMOKE=ON -D RODAKOS_QEMU_SMOKE_FAULT= reconfigure build
+    if ($LASTEXITCODE -ne 0) { throw "QEMU build failed for $board" }
+}
+
+Invoke-RodakQemuBuild rymcu_esp32s3_devkitc_1
+python tools/run_qemu_smoke.py --build-dir build/qemu/rymcu_esp32s3_devkitc_1
 ```
 
-- **Zero default binary impact.** `RODAKOS_QEMU_SMOKE` defaults to `OFF` in root `CMakeLists.txt` and leaves all default production and probe binaries unchanged. When enabled, the 4 MiB target boots through `rodak::RunStandardProduct` (NVS init, offline sensor degradation, and `AppActorLoop` startup). It then runs 100 rounds of full-queue `busy` receipts, `MqttCommandLedger` `in-flight` replay idempotency, and atomic signal coalescing on `app_main`. Finally, it checks `heap_caps_check_integrity_all(true)`, asserts `stack_min_free >= 1,536 B`, and prints `RODAKOS_QEMU_SMOKE_PASS`.
-- **Runner gates and negative controls.** `tools/run_qemu_smoke.py` assembles an aligned 4 MiB flash image inside `build/<target>/` from `partitions_4m_ab.csv` and `build/<target>/flasher_args.json` without dirtying tracked files. It enforces a wall-clock timeout and aborts immediately on Panic, Guru Meditation, Watchdog, or `assert` markers. It also checks the `1,536 B` stack floor and supports `RODAKOS_QEMU_SMOKE_FAULT` or `--inject-fault` (`low_stack`, `assert_fail`, `infinite_loop`) negative controls.
-- **Evidence boundary.** Per the [roadmap](roadmap.md) evidence tiers, QEMU smoke validates only 32-bit CPU ABIs, `--gc-sections` link outputs, FreeRTOS stack watermarks, and `AppActorLoop` logic. It **never replaces physical device gates for Wi-Fi/TLS, I2S audio, GT911 touch, LCD DMA, or physical power-cut tests**.
+### Optional ESP32-C3 test
+
+The C3 runner defaults to `-icount shift=3,align=off,sleep=off`. The guest clock advances by instruction count to reduce the effects of host scheduling jitter during boot. The timeout still uses host elapsed time.
+
+Run these commands in the same session. The function generates separate `sdkconfig` and `dependencies.lock` files for the C3. Each board retains its image under `build/qemu/<board>/`.
+
+```powershell
+python "$env:IDF_PATH/tools/idf_tools.py" install qemu-riscv32
+Invoke-RodakQemuBuild rymcu_esp32c3_devkitm_1
+python tools/run_qemu_smoke.py --build-dir build/qemu/rymcu_esp32c3_devkitm_1
+```
+
+### Acceptance criteria and negative controls
+
+The runner assembles a 4 MiB flash image from `flasher_args.json` and `partition-table.bin`. Inspect `qemu_smoke_serial.log` and `qemu_smoke_report.json` in the build directory. A successful run requires exit code `0` and all of the following results.
+
+- The firmware initializes NVS. SensorHub completes at least one probe and reports `sensor_sequence > 0` and `sensor_offline=1`.
+- The test runs 100 rounds on `app_main` with separate `AppActorLoop` and `MqttCommandLedger` instances. Each round checks the `busy` receipt for a full queue, `in-flight` replay, and atomic signal coalescing. The `busy_rejections`, `inflight_replays`, and `coalesced_batches` counters must each equal `100`. Each round must trigger one runtime dispatch through `SignalUserBits`, so `runtime_coalesced` must also equal `100`.
+- `heap_caps_check_integrity_all(true)` succeeds. The firmware must report `stack_min_free` for `app_main` and `actor_lowest_stack` separately. Both values measure the same task stack and must each reach at least `1,536 B`. Earlier health logs cannot supply missing metrics.
+- The firmware prints one `RODAKOS_QEMU_SMOKE_METRICS` line. It then prints `RODAKOS_QEMU_SMOKE_PASS` on a separate line.
+
+Use `--inject-fault` to test one fault per run. This example simulates an incomplete sensor probe.
+
+```powershell
+python tools/run_qemu_smoke.py --build-dir build/qemu/rymcu_esp32s3_devkitc_1 `
+    --inject-fault sensor_unprobed
+```
+
+Repeat with `sensor_not_started`, `low_stack`, `assert_fail`, and `infinite_loop`. All five controls must return a nonzero exit code. Check the failure reason after each run. The next run overwrites the default report and serial log. You can also set `RODAKOS_QEMU_SMOKE_FAULT` at build time.
+
+This test covers 32-bit ABIs, `--gc-sections` link results, startup, and event dispatch. It excludes end-to-end MQTT command processing. The [roadmap](roadmap.md) still requires hardware tests for Wi-Fi/TLS, I2S audio, GT911 touch, LCD DMA, and power loss.
 
 ## Current Local Verification and Release Scope
 

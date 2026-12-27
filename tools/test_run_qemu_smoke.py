@@ -18,6 +18,13 @@ except ModuleNotFoundError:
     from tools import run_qemu_smoke as smoke
 
 
+VALID_METRICS = (
+    "RODAKOS_QEMU_SMOKE_METRICS rounds=100 busy_rejections=100 inflight_replays=100 "
+    "coalesced_batches=100 runtime_coalesced=100 heap_integrity=1 "
+    "sensor_sequence=1 sensor_offline=1 stack_min_free=4288 actor_lowest_stack=4160"
+)
+
+
 def _pack_partition_entry(
     ptype: int,
     subtype: int,
@@ -222,13 +229,15 @@ class FlashAssemblyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             build_dir = Path(tmp) / "build_fault"
             _populate_synthetic_build_dir(build_dir, chip="esp32s3")
-            img_path, _, _ = smoke.assemble_flash_image(
-                build_dir, inject_fault="low_stack"
-            )
-            raw = img_path.read_bytes()
-            expected = b"RODAK_QEMU_FAULT:low_stack\x00"
-            off = smoke.FAULT_MARKER_FLASH_OFFSET
-            self.assertEqual(raw[off : off + len(expected)], expected)
+            for mode in ("low_stack", "sensor_not_started", "sensor_unprobed"):
+                with self.subTest(mode=mode):
+                    img_path, _, _ = smoke.assemble_flash_image(
+                        build_dir, inject_fault=mode
+                    )
+                    raw = img_path.read_bytes()
+                    expected = b"RODAK_QEMU_FAULT:" + mode.encode("ascii") + b"\x00"
+                    off = smoke.FAULT_MARKER_FLASH_OFFSET
+                    self.assertEqual(raw[off : off + len(expected)], expected)
 
 
 class QemuDiscoveryTests(unittest.TestCase):
@@ -315,8 +324,51 @@ class QemuDiscoveryTests(unittest.TestCase):
                 c3_cmd,
             )
 
+    def test_instruction_clock_is_specific_to_c3_and_can_be_overridden(self) -> None:
+        binary, image = Path("qemu"), Path("flash.bin")
+        c3 = smoke.build_qemu_command(binary, "esp32c3", image)
+        self.assertEqual(c3[c3.index("-icount") + 1], "shift=3,align=off,sleep=off")
+        s3 = smoke.build_qemu_command(binary, "esp32s3", image)
+        self.assertNotIn("-icount", s3)
+        override = smoke.build_qemu_command(binary, "esp32c3", image, ["-icount", "auto"])
+        self.assertEqual(override.count("-icount"), 1)
+        self.assertEqual(override[-1], "auto")
+
 
 class QemuRunnerExecutionAndNegativeControlTests(unittest.TestCase):
+    def _run_transcript(self, transcript: str, **options) -> smoke.SmokeRunResult:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image = root / "flash.bin"
+            image.touch()
+            fake_qemu = _write_fake_qemu_script(
+                root / "fake_qemu.py", f"print({transcript!r})"
+            )
+            return smoke.run_qemu_session(
+                chip="esp32s3",
+                build_dir=root,
+                flash_image=image,
+                qemu_bin=fake_qemu,
+                quiet=True,
+                **options,
+            )
+
+    def test_skipped_targets_never_report_a_passing_boot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            _populate_synthetic_build_dir(build)
+            for args in (
+                ["--assemble-only"],
+                ["--skip-if-qemu-missing", "--qemu-bin", str(build / "absent")],
+            ):
+                with self.subTest(args=args):
+                    self.assertEqual(smoke.main(["--build-dir", tmp, *args]), 0)
+                    report = json.loads(
+                        (build / "qemu_smoke_report.json").read_text(encoding="utf-8")
+                    )
+                    self.assertTrue(report["skipped"])
+                    self.assertFalse(report["passed"])
+
     def test_happy_path_parses_metrics_verifies_watermark_and_exits_promptly(
         self,
     ) -> None:
@@ -326,16 +378,11 @@ class QemuRunnerExecutionAndNegativeControlTests(unittest.TestCase):
             _populate_synthetic_build_dir(build_dir, chip="esp32s3")
             fake_qemu = _write_fake_qemu_script(
                 root / "fake_qemu_ok.py",
-                """
+                f"""
                 print("I (25) RodakOS: Starting RodakOS Standard Product")
                 print("I (42) RodakOS: Board manager initialized")
                 print("I (360) RodakOS: RodakOS started successfully")
-                print(
-                    "I (410) RodakOS: RODAKOS_QEMU_SMOKE_METRICS "
-                    "rounds=100 busy_rejections=100 inflight_replays=100 "
-                    "coalesced_batches=100 heap_integrity=1 "
-                    "stack_min_free=4288 actor_lowest_stack=4160"
-                )
+                print("I (410) RodakOS: {VALID_METRICS}")
                 print("I (412) RodakOS: RODAKOS_QEMU_SMOKE_PASS")
                 sys.stdout.flush()
                 # Emulate guest idle loop; runner must stop QEMU right after PASS
@@ -364,8 +411,100 @@ class QemuRunnerExecutionAndNegativeControlTests(unittest.TestCase):
             )
             self.assertTrue(report["passed"])
             self.assertEqual(report["rounds"], 100)
+            self.assertEqual(report["runtime_coalesced"], 100)
+            self.assertEqual(report["sensor_sequence"], 1)
+            self.assertEqual(report["sensor_offline"], 1)
             self.assertEqual(report["stack_min_free_bytes"], 4288)
             self.assertEqual(report["actor_lowest_stack_bytes"], 4160)
+
+    def test_only_exact_pass_marker_ends_a_valid_run(self) -> None:
+        for message in (
+            "I (412) RodakOS: RODAKOS_QEMU_SMOKE_PASS_PENDING",
+            "expected RODAKOS_QEMU_SMOKE_PASS",
+            "I (412) RodakOS: RODAKOS_QEMU_SMOKE_PASS extra",
+        ):
+            with self.subTest(message=message):
+                result = self._run_transcript(f"{VALID_METRICS}\n{message}")
+                self.assertEqual(result.failure_kind, "missing_pass_marker")
+
+    def test_rejects_multiple_pass_markers(self) -> None:
+        result = self._run_transcript(
+            f"{VALID_METRICS}\n{smoke.PASS_MARKER}\n{smoke.PASS_MARKER}"
+        )
+        self.assertEqual(result.failure_kind, "invalid_metrics")
+
+    def test_requires_one_complete_metrics_line_without_duplicate_keys(self) -> None:
+        for lines in (
+            VALID_METRICS.replace(" busy_rejections", f"\n{smoke.METRICS_PREFIX} busy_rejections"),
+            f"{VALID_METRICS}\n{VALID_METRICS}",
+            VALID_METRICS.replace("stack_min_free=", "stack_min_free=884 stack_min_free="),
+            VALID_METRICS.replace("heap_integrity=1", "heap_integrity=1.0"),
+        ):
+            with self.subTest(lines=lines):
+                result = self._run_transcript(f"{lines}\n{smoke.PASS_MARKER}")
+                self.assertEqual(result.failure_kind, "invalid_metrics")
+
+    def test_checks_all_round_counters_and_runtime_dispatches(self) -> None:
+        for field, replacement in (
+            ("busy_rejections=100", "busy_rejections=1"),
+            ("inflight_replays=100", "inflight_replays=99"),
+            ("coalesced_batches=100", "coalesced_batches=101"),
+            ("runtime_coalesced=100", "runtime_coalesced=25"),
+            ("runtime_coalesced=100", ""),
+        ):
+            with self.subTest(field=field, replacement=replacement):
+                metrics = VALID_METRICS.replace(field, replacement)
+                result = self._run_transcript(f"{metrics}\n{smoke.PASS_MARKER}")
+                self.assertEqual(result.failure_kind, "workload_coverage")
+
+    def test_requires_a_completed_offline_sensor_probe(self) -> None:
+        for field in ("sensor_sequence", "sensor_offline"):
+            for replacement in ("", f"{field}=0"):
+                with self.subTest(field=field, replacement=replacement):
+                    metrics = VALID_METRICS.replace(f"{field}=1", replacement)
+                    result = self._run_transcript(f"{metrics}\n{smoke.PASS_MARKER}")
+                    self.assertEqual(result.failure_kind, "sensor_probe")
+
+    def test_requires_both_final_stack_readings_even_after_healthy_boot(self) -> None:
+        health = "Main health: stack_min_free=7500 actor_lowest_stack=7300"
+        for field in ("stack_min_free=4288", "actor_lowest_stack=4160"):
+            with self.subTest(field=field):
+                metrics = VALID_METRICS.replace(field, "")
+                result = self._run_transcript(f"{health}\n{metrics}\n{smoke.PASS_MARKER}")
+                self.assertEqual(result.failure_kind, "missing_stack_watermark")
+                if field.startswith("stack_min_free"):
+                    self.assertIsNone(result.stack_min_free_bytes)
+                else:
+                    self.assertIsNone(result.actor_lowest_stack_bytes)
+
+    def test_lowest_stack_reading_wins_and_exact_floor_passes(self) -> None:
+        transcript = f"{VALID_METRICS}\n{smoke.PASS_MARKER}"
+        for sample in (
+            transcript.replace("4288", "1535"),
+            transcript.replace("4160", "1535"),
+            f"Main health: stack_min_free=1535\n{transcript}",
+            f"AppActorLoop warning: stack_watermark_low_bytes=1535\n{transcript}",
+        ):
+            with self.subTest(sample=sample):
+                result = self._run_transcript(sample)
+                self.assertEqual(result.failure_kind, "stack_watermark")
+        at_floor = transcript.replace("4288", "1536").replace("4160", "1536")
+        self.assertTrue(self._run_transcript(at_floor).passed)
+
+    def test_gate_overrides_can_only_tighten_limits(self) -> None:
+        transcript = f"{VALID_METRICS}\n{smoke.PASS_MARKER}"
+        for option in (
+            {"expected_rounds": 99},
+            {"min_stack_free_bytes": 1535},
+            {"timeout_sec": float("inf")},
+            {"timeout_sec": float("nan")},
+        ):
+            with self.subTest(option=option), self.assertRaises(smoke.QemuSmokeError):
+                self._run_transcript(transcript, **option)
+        more_rounds = self._run_transcript(transcript, expected_rounds=101)
+        self.assertEqual(more_rounds.failure_kind, "workload_rounds")
+        more_stack = self._run_transcript(transcript, min_stack_free_bytes=4200)
+        self.assertEqual(more_stack.failure_kind, "stack_watermark")
 
     def test_negative_low_stack_watermark_below_1536_bytes_fails_closed(
         self,
@@ -380,7 +519,8 @@ class QemuRunnerExecutionAndNegativeControlTests(unittest.TestCase):
                 print(
                     "I (410) RodakOS: RODAKOS_QEMU_SMOKE_METRICS "
                     "rounds=100 busy_rejections=100 inflight_replays=100 "
-                    "coalesced_batches=100 heap_integrity=1 "
+                    "coalesced_batches=100 runtime_coalesced=100 heap_integrity=1 "
+                    "sensor_sequence=1 sensor_offline=1 "
                     "stack_min_free=1280 actor_lowest_stack=1280"
                 )
                 print("I (412) RodakOS: RODAKOS_QEMU_SMOKE_PASS")
@@ -500,7 +640,8 @@ class QemuRunnerExecutionAndNegativeControlTests(unittest.TestCase):
                 print(
                     "I (300) RodakOS: RODAKOS_QEMU_SMOKE_METRICS "
                     "rounds=42 busy_rejections=42 inflight_replays=42 "
-                    "coalesced_batches=42 heap_integrity=1 "
+                    "coalesced_batches=42 runtime_coalesced=42 heap_integrity=1 "
+                    "sensor_sequence=1 sensor_offline=1 "
                     "stack_min_free=4096 actor_lowest_stack=4096"
                 )
                 print("I (301) RodakOS: RODAKOS_QEMU_SMOKE_PASS")

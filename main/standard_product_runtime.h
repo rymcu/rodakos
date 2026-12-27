@@ -163,15 +163,6 @@ private:
 // link instead of silently pulling in LVGL; host tests supply their own fake definition.
 const CompactDisplayPortOps& EspLvglCompactDisplayPortOps();
 
-#if defined(RODAKOS_QEMU_SMOKE_ACTIVE) && RODAKOS_QEMU_SMOKE_ACTIVE
-int RunStandardProductWithSystemOps(const UserAppDescriptor& descriptor,
-                                    void* user_state,
-                                    ComposeStandardFn compose_fn,
-                                    const StandardProductSpec& spec,
-                                    const StandardDisplayHooks* display_hooks,
-                                    const ProductSystemOps* system_ops);
-#endif
-
 }  // namespace rodak
 
 namespace rodakos {

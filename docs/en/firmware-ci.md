@@ -96,15 +96,21 @@ The `build` subcommand runs only inside an ephemeral GitHub Actions checkout so 
 
 ## Espressif QEMU Boot and Stack Smoke Scope
 
-Default CI builds keep `RODAKOS_QEMU_SMOKE=OFF` across all 10 targets above, producing zero binary delta in production and probe artifacts. To test 32-bit code generation, `--gc-sections` link behavior, and live `app_main` FreeRTOS stack usage without hardware, install `qemu-xtensa` and `qemu-riscv32` under ESP-IDF 6.0.2. Then build the 4 MiB headless targets (`rymcu_esp32s3_devkitc_1` and `rymcu_esp32c3_devkitm_1`) with `RODAKOS_QEMU_SMOKE=ON` and run [`tools/run_qemu_smoke.py`](../../tools/run_qemu_smoke.py):
+Default builds keep `RODAKOS_QEMU_SMOKE=OFF` and exclude the smoke workload. Firmware CI and `flash_rodakos.ps1` reject normal images that contain `RODAKOS_QEMU_SMOKE_METRICS`. Follow the [host CI instructions for QEMU](host-ci.md#espressif-qemu-firmware-boot-and-stack-smoke) to install the tools. Use a separate worktree to build the ESP32-S3 target first and the optional ESP32-C3 target next. Generate the board configuration each time you switch boards. QEMU firmware skips Wi-Fi radio, RMT light strip, and BOOT button initialization. **Never flash a QEMU image to a device.**
 
-```bash
-python "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa qemu-riscv32
-python tools/run_qemu_smoke.py --build-dir build/rymcu_esp32s3_devkitc_1 \
-  --optional-build-dir build/rymcu_esp32c3_devkitm_1
+After you build both headless targets with `RODAKOS_QEMU_SMOKE=ON`, rerun both tests in the same PowerShell session. For the S3 alone, omit `--optional-build-dir` and its argument. This option permits a skip only when the corresponding emulator is missing. You must still build the C3 image before you use this option.
+
+```powershell
+python tools/run_qemu_smoke.py `
+    --build-dir build/qemu/rymcu_esp32s3_devkitc_1 `
+    --optional-build-dir build/qemu/rymcu_esp32c3_devkitm_1
 ```
 
-`tools/run_qemu_smoke.py` assembles an aligned 4 MiB flash image inside `<build_dir>/` from `partitions_4m_ab.csv` and `build/<target>/flasher_args.json`. It verifies `rodak::RunStandardProduct` startup, 100 `AppActorLoop` and `MqttCommandLedger` rounds, `heap_caps_check_integrity_all(true)`, `app_main` `stack_min_free >= 1,536 B`, and `RODAKOS_QEMU_SMOKE_PASS`. It exits non-zero immediately on wall-clock timeout, low stack margin, or Panic, Guru Meditation, Watchdog, and `assert` markers. Under the [roadmap](roadmap.md) evidence tiers, QEMU smoke tests only 32-bit CPU ABIs, FreeRTOS stack watermarks, and boot or Actor logic. It **never replaces physical device gates for Wi-Fi/TLS, I2S audio, GT911 touch, LCD DMA, or physical power-cut tests**.
+The [runner](../../tools/run_qemu_smoke.py) assembles a 4 MiB flash image in each build directory. Each target must initialize NVS and complete a sensor probe that reports `offline`. The test runs 100 rounds on `app_main` with separate `AppActorLoop` and `MqttCommandLedger` instances. It excludes end-to-end MQTT command processing.
+
+Each run must report `heap_integrity=1`. Both `stack_min_free` and `actor_lowest_stack` must reach at least `1,536 B`. The firmware must print `RODAKOS_QEMU_SMOKE_PASS` on a separate line after the metrics. The runner returns a nonzero exit code on a timeout, panic, Guru Meditation error, watchdog event, or assertion failure. A `SKIP` result does not count as a pass.
+
+Under the [roadmap](roadmap.md), QEMU checks 32-bit ABIs, `--gc-sections` link results, startup, event dispatch, and the FreeRTOS stack margin. Wi-Fi/TLS, I2S audio, GT911 touch, LCD DMA, and power loss still require hardware tests.
 
 ## 2026-10-07 Local Verification Scope
 

@@ -4,6 +4,7 @@
 
 namespace rodakos {
 
+const rodak::ProductSystemOps& QemuSmokeSystemOps();
 int RunQemuSmokeHeadlessRodakOs(const rodak::StandardProductSpec& spec);
 
 }  // namespace rodakos
