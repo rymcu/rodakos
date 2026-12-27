@@ -103,7 +103,8 @@ bool VoiceLifecycleDiagnostic::BlocksSerialMutation(std::string_view line) const
     constexpr std::string_view voice = "RODAK_VOICE_TEST_V1 ";
     if (StartsWith(line, voice)) {
         const auto command = line.substr(voice.size());
-        return command != "aec_status" && !StartsWith(command, "aec_read ");
+        return command != "aec_status" && command != "voice_diag startup" &&
+               !StartsWith(command, "aec_read ");
     }
     return StartsWith(line, "RODAK_RELEASE_TEST_V1 ") ||
            StartsWith(line, "RODAK_APP_LAUNCH_V1 ") ||

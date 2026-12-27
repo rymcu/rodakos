@@ -70,6 +70,7 @@ public:
     uint32_t clear_generation() const { return clear_generation_; }
     size_t queued_frames() const { return queue_.size(); }
     bool queue_empty() const { return queue_.empty(); }
+    void SwapQueue(VoicePlaybackQueue& other) noexcept { queue_.Swap(other); }
 
     void ClearDeadline() { deadline_us_ = 0; }
     void ClearFailure() { failed_ = false; }

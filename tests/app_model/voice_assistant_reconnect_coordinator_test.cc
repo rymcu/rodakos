@@ -46,7 +46,8 @@ public:
     return start_succeeds;
   }
 
-  bool OpenAudioChannel(rodakos::VoiceOpenGuard can_continue = {}) override {
+  bool OpenAudioChannel(rodakos::VoiceOpenGuard can_continue = {},
+                        rodakos::VoiceStartupObserver = {}) override {
     trace.push_back("open");
     if (next_attempt_ >= attempts.size()) {
       last_failure_ = Failure(rodakos::VoiceTransportFailureKind::kResource,

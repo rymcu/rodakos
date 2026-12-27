@@ -108,7 +108,7 @@ bool NoopVoiceAssistantTransport::Start() {
     return Reject("start");
 }
 
-bool NoopVoiceAssistantTransport::OpenAudioChannel(VoiceOpenGuard) {
+bool NoopVoiceAssistantTransport::OpenAudioChannel(VoiceOpenGuard, VoiceStartupObserver) {
     return Reject("open audio channel");
 }
 

@@ -157,7 +157,8 @@ bool RodakRealtimeVoiceTransport::Start() {
     return true;
 }
 
-bool RodakRealtimeVoiceTransport::PrepareInteraction(VoiceOpenGuard can_continue) {
+bool RodakRealtimeVoiceTransport::PrepareInteraction(VoiceOpenGuard can_continue,
+                                                     VoiceStartupObserver startup) {
 #ifdef RODAKOS_RELEASE_TESTS
     // Destruction must follow open_lock's release, including every early return.
     VoicePreparePriorityScope priority_scope;
@@ -202,6 +203,7 @@ bool RodakRealtimeVoiceTransport::PrepareInteraction(VoiceOpenGuard can_continue
                    0, VoiceTransportFailureOrigin::kNone, nullptr, diagnostic);
         return false;
     }
+    startup.Mark(VoiceStartupObserver::Stage::kCredentialReady, 0, config_.voice_credential_path);
     if (!config_.has_realtime_voice_config) {
         SetFailure(VoiceTransportFailureKind::kServer, "voice_unavailable",
                    "Rodak voice service is not configured", false);
@@ -217,7 +219,8 @@ bool RodakRealtimeVoiceTransport::PrepareInteraction(VoiceOpenGuard can_continue
     return true;
 }
 
-bool RodakRealtimeVoiceTransport::OpenAudioChannel(VoiceOpenGuard can_continue) {
+bool RodakRealtimeVoiceTransport::OpenAudioChannel(VoiceOpenGuard can_continue,
+                                                   VoiceStartupObserver startup) {
     if (mutex_ == nullptr || client_mutex_ == nullptr || open_mutex_ == nullptr ||
         events_ == nullptr) {
         SetFailure(VoiceTransportFailureKind::kResource,
@@ -445,6 +448,7 @@ bool RodakRealtimeVoiceTransport::OpenAudioChannel(VoiceOpenGuard can_continue) 
         CloseAudioChannel();
         return false;
     }
+    startup.Mark(VoiceStartupObserver::Stage::kTransportConnected, generation);
     if (!SendSessionOpen(generation)) {
         CloseAudioChannel();
         return false;
@@ -477,6 +481,7 @@ bool RodakRealtimeVoiceTransport::OpenAudioChannel(VoiceOpenGuard can_continue) 
         return false;
     }
 
+    startup.Mark(VoiceStartupObserver::Stage::kSessionReady, generation);
     const bool allowed = !can_continue || can_continue();
     bool current = false;
     {
