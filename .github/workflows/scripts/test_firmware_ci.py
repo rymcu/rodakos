@@ -1516,7 +1516,8 @@ CI_STAGE_A_CASE_NAMES = (
     "voice_without_audio", "camera_without_jpeg", "camera_with_audio_without_jpeg", "usb_msc_without_storage",
     "usb_msc_without_otg_c3", "usb_msc_without_otg_esp32", "audio_without_psram_c3", "appearance_without_psram_c3",
     "jpeg_alloc_not_esp32s3", "environment_target_mismatch", "priority_prerequisite_before_chip",
-    "priority_chip_before_environment_target")
+    "priority_chip_before_environment_target",
+    "miniapp_without_ui_and_apps", "miniapp_without_apps", "miniapp_without_psram_c3")
 IDF_PY_BUILD = "C:\\w\\rodakos\\build\\stage-a-negative\\case\\build"
 
 
@@ -1624,6 +1625,7 @@ class StageANegativeTableTests(unittest.TestCase):
             (firmware_ci.PROBE_BOARD, ["storage", "usb_msc"], "esp32s3"),
             (firmware_ci.PROBE_BOARD, ["audio"], "esp32s3"),
             (firmware_ci.PROBE_BOARD, ["jpeg_alloc"], "esp32s3"),
+            (firmware_ci.PROBE_BOARD, ["ui", "apps", "miniapp"], "esp32s3"),
             ("rymcu_esp32_devkitc", ["iot_kit"], "esp32"),
             ("rymcu_esp32c3_devkitm_1", ["iot_kit", "storage"], "esp32c3"),
         )

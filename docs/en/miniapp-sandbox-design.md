@@ -103,24 +103,24 @@ The sandbox exposes zero `PhoneServices` pointers, zero raw `lv_obj_t*` pointers
   "module": "rodak_miniapp",
   "functions": [
     { "name": "ui_clear", "signature": "()i", "capability": "ui" },
-    { "name": "ui_create_label", "signature": "($~)i", "capability": "ui" },
-    { "name": "ui_create_button", "signature": "($~)i", "capability": "ui" },
-    { "name": "ui_set_text", "signature": "(i$~)i", "capability": "ui" },
+    { "name": "ui_create_label", "signature": "(*~)i", "capability": "ui" },
+    { "name": "ui_create_button", "signature": "(*~)i", "capability": "ui" },
+    { "name": "ui_set_text", "signature": "(i*~)i", "capability": "ui" },
     { "name": "ui_set_pos", "signature": "(iii)i", "capability": "ui" },
     { "name": "ui_set_size", "signature": "(iii)i", "capability": "ui" },
     { "name": "sensor_get_temp_centi_c", "signature": "()i", "capability": "sensor_readonly" },
     { "name": "sensor_get_humidity_centi_pct", "signature": "()i", "capability": "sensor_readonly" },
     { "name": "system_get_uptime_ms", "signature": "()i", "capability": "sensor_readonly" },
-    { "name": "storage_write", "signature": "($~*~)i", "capability": "storage_sandbox" },
-    { "name": "storage_read", "signature": "($~*~)i", "capability": "storage_sandbox" },
-    { "name": "storage_delete", "signature": "($~)i", "capability": "storage_sandbox" }
+    { "name": "storage_write", "signature": "(*~*~)i", "capability": "storage_sandbox" },
+    { "name": "storage_read", "signature": "(*~*~)i", "capability": "storage_sandbox" },
+    { "name": "storage_delete", "signature": "(*~)i", "capability": "storage_sandbox" }
   ]
 }
 ```
 
 Each capability group enforces strict isolation:
 
-- **Scoped UI container (`ui`)**: returns opaque integer handles (`1 .. 128`) whose widgets live strictly inside the sandbox content container. Guest code cannot walk parent pointers, cover the status bar, or touch `lv_layer_top()`. WAMR validates `$~` and `*~` buffer bounds before entering C, and the broker copies strings into quota-charged host buffers.
+- **Scoped UI container (`ui`)**: returns opaque integer handles (`1 .. 128`) whose widgets live strictly inside the sandbox content container. Guest code cannot walk parent pointers, cover the status bar, or touch `lv_layer_top()`. WAMR validates `*~` buffer bounds before entering C, and the broker copies strings into quota-charged host buffers.
 - **Read-only sensor snapshot (`sensor_readonly`)**: reads immutable host value snapshots (centi-degrees Celsius, centi-percent relative humidity, and millisecond uptime) without synchronous I2C transfers.
 - **Path-leased storage (`storage_sandbox`)**: accepts only relative keys (`<= 64` bytes) confined under `/miniapps/data/<app_id>/`. The resolver calls `NormalizeStoragePath` and `StoragePathLeaseSet` in `rodakos_modules/rodakos_storage/rodakos_adapters/file_path_lease.h` to reject NUL bytes, `..` traversal, absolute paths, and `/rodakos` targets. It caps single files at `16 KiB` and per-app storage at `64 KiB`.
 

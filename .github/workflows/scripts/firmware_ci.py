@@ -201,6 +201,7 @@ STAGE_A_COMPONENT_RULES = (
     (("usb_msc",), ("espressif__esp_tinyusb", "espressif__tinyusb", "rodakos_usb_msc")),
     (("camera", "usb_msc"), ("espressif__usb",)),
     (("apps",), ("rodakos_apps",)),
+    (("miniapp",), ("rodakos_miniapp",)),
     (("audio",), ("78__esp-opus", "78__esp-opus-encoder")),
     (("audio", "voice"), ("rodakos_audio", "espressif__esp_codec_dev")),
     (("storage", "usb_msc"), ("rodakos_storage",)),
@@ -213,6 +214,7 @@ TRIM_REQUIRED_COMPONENTS = {
     "jpeg_alloc": ("rodakos_jpeg_alloc", "espressif__esp_new_jpeg"),
     "rtc": ("rodakos_rtc", "esp_peer"),
     "apps": ("rodakos_apps",),
+    "miniapp": ("rodakos_miniapp",),
 }
 # Stage A module directories, matched as path components of compiled sources and header deps.
 STAGE_A_MODULE_DIRS = {
@@ -220,7 +222,7 @@ STAGE_A_MODULE_DIRS = {
     "jpeg_alloc": ("rodakos_jpeg_alloc",), "ui": ("rodakos_fonts", "rodakos_ui"),
     "appearance": ("rodak_appearance",), "motion": (), "audio": ("rodakos_audio",),
     "voice": ("rodakos_voice",), "camera": ("quirc", "rodakos_camera"), "rtc": ("esp_peer", "rodakos_rtc"),
-    "apps": ("rodakos_apps",),
+    "apps": ("rodakos_apps",), "miniapp": ("rodakos_miniapp",),
 }
 # Sources a recipe adds inside an enabled module, from the rodakos_ui and rodakos_rtc
 # CMakeLists.txt gates: (features that must all be on, translation units, header basenames).
@@ -273,6 +275,8 @@ FORBIDDEN_FEATURE_SYMBOLS = {
     "voice": (r"\brodakos::VoiceAssistantService::", r"\brodakos::VoiceWakeService::"),
     "storage": (r"\brodakos::FileService::", r"\brodakos::WebFileSystemService::"),
     "usb_msc": (r"^EnterUsbMscMode\b", r"^CheckMscButtonAtStartup\b"),
+    "miniapp": (r"\brodakos::MiniAppSandbox::", r"\brodakos::VerifyMiniAppPackage\b",
+                r"^wasm_runtime_full_init$"),
 }
 FORBIDDEN_FEATURE_SYMBOLS["apps"] += (r"^SoftKeyboard::",)
 STAGE_A_FEATURES = tuple(STAGE_A_MODULE_DIRS)
@@ -606,6 +610,13 @@ STAGE_A_CI_NEGATIVE_CASES = (
      "idf_target": "esp32s3",
      "root_gate": "RodakOS Stage A feature 'jpeg_alloc' is restricted to esp32s3, the only target its managed "
                   "components and ABI resolve for; board 'rymcu_esp32_devkitc' chip 'esp32' is not supported"},
+    {"name": "miniapp_without_ui_and_apps", "board": PROBE_BOARD, "features": ["miniapp"],
+     "root_gate": "RodakOS Stage A feature 'miniapp' requires 'ui' and 'apps'"},
+    {"name": "miniapp_without_apps", "board": PROBE_BOARD, "features": ["ui", "miniapp"],
+     "root_gate": "RodakOS Stage A feature 'miniapp' requires 'apps'"},
+    {"name": "miniapp_without_psram_c3", "board": "rymcu_esp32c3_devkitm_1",
+     "features": ["ui", "apps", "miniapp"],
+     "root_gate": "RodakOS Stage A feature 'miniapp' requires a chip that supports PSRAM; 'esp32c3' has none"},
 )
 # Paths a CI build may leave changed: the tracked configs are moved to evidence and regenerated,
 # and the root lock may only change its manifest_hash (checked separately).
