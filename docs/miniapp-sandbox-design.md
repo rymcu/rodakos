@@ -122,7 +122,7 @@ WAMR 在 `wasm_runtime_instantiate` 阶段会自动查找并调用模块的初�
 
 - **受限 UI 容器（`ui`）**：仅返回 `1 .. 128` 的不透明整数句柄，所有控件强制挂载在沙箱专属正文容器内部；小程序无法遍历父节点、无法覆盖顶栏或触达 `lv_layer_top()`。WAMR 原生签名中的 `*~` 在进入 C 函数前自动完成线性内存长度与边界校验，宿主再将文本拷贝至计入配额的独立缓冲区。
 - **只读传感器快照（`sensor_readonly`）**：仅读取宿主注入的只读数值快照回调（摄氏度百分之一、相对湿度百分之一与毫秒运行时间），不发起任何同步 I2C 传输。
-- **路径租约存储隔离（`storage_sandbox`）**：每个小程序仅可传入相对键名（`<= 64` 字节），由宿主拼接并锁定在 `/miniapps/data/<app_id>/` 根目录下。路径解析器调用 `rodakos_modules/rodakos_storage/rodakos_adapters/file_path_lease.h` 中的 `NormalizeStoragePath` 与 `StoragePathLeaseSet`，硬性拒绝空字符（`\0`）、`..` 父目录穿越、绝对路径以及指向 `/rodakos` 的任何越权路径，并限制单文件 `<= 16 KiB`、单应用总存储 `<= 64 KiB`。
+- **路径租约存储隔离（`storage_sandbox`）**：每个小程序仅可传入相对键名（`<= 64` 字节），由宿主拼接并锁定在 `/miniapps/data/<app_id>/` 根目录下。`rodakos_modules/rodakos_miniapp/miniapp/miniapp_capability_broker.h` 独立实现 `ResolveMiniAppStoragePath` 与 `MiniAppStorageLeaseSet`，复刻 `rodakos_modules/rodakos_storage/rodakos_adapters/file_path_lease.h` 的路径归一化与前缀互斥语义且不依赖 `rodakos_storage` 模块，硬性拒绝空字符（`\0`）、`..` 父目录穿越、绝对路径以及指向 `/rodakos` 的越权路径，并限制单文件 `<= 16 KiB`、单应用总存储 `<= 64 KiB`。
 
 ## 7. PhoneAppHost 外壳边界与不可劫持的 IO10 退出
 

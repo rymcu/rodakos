@@ -9,18 +9,12 @@ Copyright (C) 2019 Intel Corporation and others. All rights reserved.
 
 RodakOS vendors only the pure WebAssembly bytecode interpreter (`core/iwasm/interpreter`,
 `core/iwasm/common`, `core/shared/utils`, `core/shared/mem-alloc`, and platform `vmcore`
-adapters). All AOT, JIT, Fast-JIT, WASI, multi-module, and native machine-code loading
-subsystems are excluded.
+adapters). All AOT, JIT, Fast-JIT, WASI, multi-module, freestanding `common/math` (`fdlibm`,
+replaced by toolchain `libm`), and native machine-code loading subsystems are excluded.
 
 Third-Party Attributions Included in This Subset
 ------------------------------------------------
-1. FreeBSD libm (`core/shared/platform/common/math/`):
-   Copyright (c) 1992-2019 The FreeBSD Project.
-   Copyright 1979-1994 The Regents of the University of California.
-   Distributed under the BSD 2-Clause / 4.4BSD terms preserved verbatim in
-   `core/shared/platform/common/math/COPYRIGHT`.
-
-2. wasm-c-api header definitions (`core/iwasm/include/wasm_c_api.h`):
+1. wasm-c-api header definitions (`core/iwasm/include/wasm_c_api.h`):
    Derived from https://github.com/WebAssembly/wasm-c-api under Apache License 2.0.
 
 RodakOS Modifications
