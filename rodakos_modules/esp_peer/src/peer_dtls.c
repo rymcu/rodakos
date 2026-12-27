@@ -513,6 +513,15 @@ void peer_dtls_reset_session(peer_dtls_t *dtls)
     dtls->state = PEER_DTLS_STATE_IDLE;
 }
 
+void peer_dtls_close_notify(peer_dtls_t *dtls)
+{
+    if (dtls == NULL || !dtls->ssl_ready || dtls->state != PEER_DTLS_STATE_CONNECTED) {
+        return;
+    }
+    (void)mbedtls_ssl_close_notify(&dtls->ssl);
+    dtls->state = PEER_DTLS_STATE_CLOSED;
+}
+
 void peer_dtls_deinit(peer_dtls_t *dtls)
 {
     if (dtls == NULL) {

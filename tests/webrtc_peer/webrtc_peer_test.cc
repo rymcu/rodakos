@@ -787,10 +787,12 @@ void TestRfc7983DemuxEarlyClientHelloCapAndReplayRejection() {
     struct WireTap {
         peer_dtls_t                 *dst;
         std::vector<std::vector<uint8_t>> app_records;
+        bool drop_app = false;
         static int Tx(void *ctx, const uint8_t *data, size_t len) {
             auto *tap = static_cast<WireTap *>(ctx);
             if (len > 0 && data[0] == 23u) {
                 tap->app_records.emplace_back(data, data + len);
+                if (tap->drop_app) return static_cast<int>(len);
             }
             (void)peer_dtls_feed_packet(tap->dst, data, len);
             return static_cast<int>(len);
@@ -841,6 +843,19 @@ void TestRfc7983DemuxEarlyClientHelloCapAndReplayRejection() {
     TEST_REQUIRE(peer_dtls_step(srv, on_app, &rx_msgs) == 0);
 
     /* Zero replayed or forged records may be delivered to SCTP! */
+    TEST_REQUIRE(rx_msgs.size() == 1u);
+
+    /* The close alert must survive a gap left by a lost final application record. */
+    cli_to_srv.drop_app = true;
+    const uint8_t last_record[20]{};
+    TEST_REQUIRE(peer_dtls_send(cli, last_record, sizeof(last_record)) > 0);
+    TEST_REQUIRE(cli_to_srv.app_records.size() == 2u && srv->rx_count == 0u);
+    peer_dtls_close_notify(cli);
+    peer_dtls_close_notify(cli);
+    TEST_REQUIRE(cli->state == PEER_DTLS_STATE_CLOSED);
+    TEST_REQUIRE(srv->rx_count == 1u);
+    TEST_REQUIRE(peer_dtls_step(srv, on_app, &rx_msgs) == 0);
+    TEST_REQUIRE(srv->state == PEER_DTLS_STATE_CLOSED);
     TEST_REQUIRE(rx_msgs.size() == 1u);
 
     peer_dtls_deinit(cli);
@@ -895,6 +910,11 @@ void RunSctpFragmentCases(size_t record_limit) {
                     peer_sctp_feed_packet(&a, pkt.data(), pkt.size());
                     moved = true;
                 }
+                auto is_data = [](const auto &packet) { return packet.at(12) == 0u; };
+                TEST_REQUIRE(std::none_of(a_to_b.begin(), a_to_b.end(), is_data));
+                TEST_REQUIRE(peer_sctp_step(&a, peer_pal_time_ms()) == 0);
+                TEST_REQUIRE(std::count_if(a_to_b.begin(), a_to_b.end(), is_data) <= 6);
+                moved = moved || !a_to_b.empty();
             }
         }
     };
@@ -1012,6 +1032,28 @@ void RunSctpFragmentCases(size_t record_limit) {
                                      largest.data(), largest.size()) == ESP_PEER_ERR_NONE);
     pair->Pump();
     TEST_REQUIRE(pair->b_messages.size() == 3u && pair->b_messages.back() == largest);
+
+    /* A browser can send ABORT before the next DTLS close alert is readable. */
+    auto abort_with_cause = [](peer_sctp_t &receiver, uint16_t cause) {
+        uint8_t pkt[24]{};
+        peer_put16_be(pkt, receiver.remote_port);
+        peer_put16_be(pkt + 2, receiver.local_port);
+        peer_put32_be(pkt + 4, receiver.local_vtag);
+        pkt[12] = 6u;
+        peer_put16_be(pkt + 14, 12u);
+        peer_put16_be(pkt + 16, cause);
+        peer_put16_be(pkt + 18, 7u);
+        std::memcpy(pkt + 20, "bye", 3);
+        uint32_t crc = peer_sctp_crc32c(pkt, sizeof(pkt));
+        for (unsigned i = 0; i < 4; ++i) {
+            pkt[8 + i] = static_cast<uint8_t>(crc >> (8u * i));
+        }
+        peer_sctp_feed_packet(&receiver, pkt, sizeof(pkt));
+    };
+    abort_with_cause(pair->a, 12u); /* User-initiated abort */
+    abort_with_cause(pair->b, 13u); /* Protocol violation */
+    TEST_REQUIRE(pair->a.state == PEER_SCTP_STATE_CLOSED);
+    TEST_REQUIRE(pair->b.state == PEER_SCTP_STATE_FAILED);
 
     peer_sctp_deinit(&pair->a);
     peer_sctp_deinit(&pair->b);
@@ -1381,6 +1423,8 @@ void TestPrSctpMixedReliableAndLostForwardTsnRetransmit() {
                     peer_sctp_feed_packet(&a, pkt.data(), pkt.size());
                     moved = true;
                 }
+                TEST_REQUIRE(peer_sctp_step(&a, peer_pal_time_ms()) == 0);
+                moved = moved || !a_to_b.empty();
             }
         }
     };
@@ -1576,7 +1620,8 @@ void TestPrSctpMixedReliableAndLostForwardTsnRetransmit() {
     std::vector<uint8_t> burst_msg(20480u, 0x3Du);
     TEST_REQUIRE(peer_sctp_send_data(&pair->a, ctrl_sid, ESP_PEER_DATA_CHANNEL_DATA,
                                      burst_msg.data(), burst_msg.size()) == ESP_PEER_ERR_NONE);
-    TEST_REQUIRE(pair->a_to_b.size() <= 8u);
+    TEST_REQUIRE(peer_sctp_step(&pair->a, peer_pal_time_ms()) == 0);
+    TEST_REQUIRE(pair->a_to_b.size() <= 6u);
     /* Lose initial flight and verify T3 retransmit is strictly cwnd-bounded (<= 2 packets). */
     pair->a_to_b.clear();
     uint64_t t_burst_t3 = pair->a.t3_deadline_ms + 1u;

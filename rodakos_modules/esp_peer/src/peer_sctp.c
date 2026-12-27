@@ -31,6 +31,8 @@ static const char *TAG = "peer_sctp";
 #define SCTP_CHUNK_RECONFIG          130u
 #define SCTP_CHUNK_FORWARD_TSN       192u
 
+#define SCTP_CAUSE_USER_INITIATED_ABORT 12u
+
 #define SCTP_DATA_FLAG_E 0x01u
 #define SCTP_DATA_FLAG_B 0x02u
 #define SCTP_DATA_FLAG_U 0x04u
@@ -46,6 +48,8 @@ static const char *TAG = "peer_sctp";
 
 #define SCTP_HEADER_BYTES      12u
 #define SCTP_DATA_HEADER_BYTES 16u
+/* One poll must fit the default ESP-IDF UDP receive mailbox. */
+#define SCTP_MAX_BURST         6u
 
 static inline bool tsn_lt(uint32_t a, uint32_t b)
 {
@@ -289,6 +293,7 @@ void peer_sctp_reset(peer_sctp_t *sctp)
     sctp->fwd_tsn_last_tx_ms = 0;
     sctp->has_remote_tsn = 0;
     sctp->sack_needed = 0;
+    sctp->burst_packets = 0;
     sctp->rx_packets_since_sack = 0;
     sctp->sack_deadline_ms = 0;
     sctp->peer_rwnd = 65536u;
@@ -574,11 +579,13 @@ static void commit_flushed_chunks(peer_sctp_t *sctp, const size_t *packed_idx,
     if (sctp->t3_deadline_ms == 0) {
         sctp->t3_deadline_ms = now_ms + sctp->rto_ms;
     }
+    sctp->burst_packets++;
 }
 
 static void flush_outbound_data(peer_sctp_t *sctp, uint64_t now_ms)
 {
-    if (sctp->state != PEER_SCTP_STATE_ESTABLISHED || sctp->out_count == 0) {
+    if (sctp->state != PEER_SCTP_STATE_ESTABLISHED || sctp->out_count == 0 ||
+        sctp->burst_packets >= SCTP_MAX_BURST) {
         return;
     }
 
@@ -592,8 +599,6 @@ static void flush_outbound_data(peer_sctp_t *sctp, uint64_t now_ms)
     size_t pos = SCTP_HEADER_BYTES;
     size_t packed_idx[16];
     size_t npacked = 0;
-    size_t packets_sent = 0;
-    const size_t kMaxPacketsPerFlush = 8u;
     uint32_t pending_flight = sctp->flight_bytes;
 
     for (size_t i = 0; i < sctp->out_count; ++i) {
@@ -607,7 +612,7 @@ static void flush_outbound_data(peer_sctp_t *sctp, uint64_t now_ms)
             continue;
         }
         if (pending_flight >= eff_wnd && pending_flight > 0) {
-            if (!c->retransmit_due || packets_sent > 0 || npacked > 0) {
+            if (!c->retransmit_due || sctp->burst_packets > 0 || npacked > 0) {
                 break;
             }
         }
@@ -621,8 +626,7 @@ static void flush_outbound_data(peer_sctp_t *sctp, uint64_t now_ms)
             commit_flushed_chunks(sctp, packed_idx, npacked, now_ms);
             pos = SCTP_HEADER_BYTES;
             npacked = 0;
-            packets_sent++;
-            if (packets_sent >= kMaxPacketsPerFlush) {
+            if (sctp->burst_packets >= SCTP_MAX_BURST) {
                 return;
             }
             if (pending_flight >= eff_wnd && pending_flight > 0) {
@@ -1546,8 +1550,6 @@ static void handle_sack_chunk(peer_sctp_t *sctp, const uint8_t *chunk,
     } else if (cum_advanced || sctp->t3_deadline_ms == 0) {
         sctp->t3_deadline_ms = now_ms + sctp->rto_ms;
     }
-
-    flush_outbound_data(sctp, now_ms);
 }
 
 static void on_association_established(peer_sctp_t *sctp, uint64_t now_ms)
@@ -1946,6 +1948,17 @@ void peer_sctp_feed_packet(peer_sctp_t *sctp, const uint8_t *pkt, size_t len)
             }
 
             case SCTP_CHUNK_ABORT:
+                /* Chromium closes a live DataChannel association with RFC 9260
+                 * cause 12. Its separate DTLS alert can arrive in a later poll. */
+                if (sctp->state == PEER_SCTP_STATE_ESTABLISHED && clen >= 8u &&
+                    peer_u16_be(chunk + 4u) == SCTP_CAUSE_USER_INITIATED_ABORT) {
+                    size_t cause_len = peer_u16_be(chunk + 6u);
+                    if (cause_len >= 4u && (clen == 4u + cause_len ||
+                                            clen == 4u + ((cause_len + 3u) & ~(size_t)3u))) {
+                        sctp->state = PEER_SCTP_STATE_CLOSED;
+                        return;
+                    }
+                }
                 sctp->state = PEER_SCTP_STATE_FAILED;
                 return;
 
@@ -2012,6 +2025,7 @@ int peer_sctp_step(peer_sctp_t *sctp, uint64_t now_ms)
                 return -1;
             }
             sctp->t3_retries++;
+            sctp->burst_packets = 0;
             sctp->rto_ms = (sctp->rto_ms < 1500u) ? (sctp->rto_ms * 2u) : 3000u;
             uint32_t half = sctp->cwnd / 2u;
             sctp->ssthresh = (half > 4u * PEER_SCTP_MAX_DATA_PAYLOAD)
@@ -2047,7 +2061,10 @@ int peer_sctp_step(peer_sctp_t *sctp, uint64_t now_ms)
             sctp->t3_deadline_ms = still_pending ? (now_ms + sctp->rto_ms) : 0u;
         }
 
+        /* Drain once per poll. Flushing on each SACK in the same receive
+         * burst could fill the UDP queue before SHUTDOWN can be delivered. */
         flush_outbound_data(sctp, now_ms);
+        sctp->burst_packets = 0;
 
         if (sctp->state == PEER_SCTP_STATE_FAILED) {
             return -1;

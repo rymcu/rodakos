@@ -100,6 +100,7 @@ int  peer_dtls_pre_generate_cert(void);
 void peer_dtls_set_cipher_pref(esp_peer_dtls_cipher_pref_t pref);
 
 int  peer_dtls_init(peer_dtls_t *dtls);
+void peer_dtls_close_notify(peer_dtls_t *dtls);
 void peer_dtls_deinit(peer_dtls_t *dtls);
 void peer_dtls_reset_session(peer_dtls_t *dtls);
 

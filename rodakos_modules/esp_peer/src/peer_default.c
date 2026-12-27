@@ -704,6 +704,16 @@ static int peer_default_main_loop(esp_peer_handle_t handle)
     return ESP_PEER_ERR_NONE;
 }
 
+static void notify_remote_close(peer_default_session_t *s)
+{
+    if (s->sctp_started && s->dtls.state == PEER_DTLS_STATE_CONNECTED) {
+        peer_sctp_send_shutdown_or_abort(&s->sctp);
+    }
+    /* Synchronous teardown cannot wait for a SHUTDOWN_ACK. An independent
+     * DTLS close alert lets the peer stop even if SHUTDOWN was lost. */
+    peer_dtls_close_notify(&s->dtls);
+}
+
 static int peer_default_disconnect(esp_peer_handle_t handle)
 {
     peer_default_session_t *s = as_session(handle);
@@ -711,10 +721,7 @@ static int peer_default_disconnect(esp_peer_handle_t handle)
         return ESP_PEER_ERR_INVALID_ARG;
     }
     if (!s->disconnected) {
-        if (s->sctp_started &&
-            s->dtls.state == PEER_DTLS_STATE_CONNECTED) {
-            peer_sctp_send_shutdown_or_abort(&s->sctp);
-        }
+        notify_remote_close(s);
         s->disconnected = 1u;
         peer_pal_wakeup_signal(&s->wakeup);
         emit_state(s, ESP_PEER_STATE_DISCONNECTED);
@@ -745,9 +752,8 @@ static int peer_default_close(esp_peer_handle_t handle)
         return ESP_PEER_ERR_INVALID_ARG;
     }
     s->closing = 1u;
-    if (!s->disconnected && s->sctp_started &&
-        s->dtls.state == PEER_DTLS_STATE_CONNECTED) {
-        peer_sctp_send_shutdown_or_abort(&s->sctp);
+    if (!s->disconnected) {
+        notify_remote_close(s);
     }
     s->disconnected = 1u;
     peer_pal_wakeup_signal(&s->wakeup);

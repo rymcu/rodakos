@@ -135,6 +135,7 @@ typedef struct {
     uint8_t                has_remote_tsn;
     uint8_t                sack_needed;
     uint8_t                rx_packets_since_sack;
+    uint8_t                burst_packets;
     uint64_t               sack_deadline_ms;
 
     uint32_t               send_cache_cap;
