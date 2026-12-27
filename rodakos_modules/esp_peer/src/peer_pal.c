@@ -633,10 +633,16 @@ size_t peer_pal_get_local_ipv4s(uint32_t *out_ips_be, size_t max_ips)
     }
     size_t count = 0;
 #ifdef ESP_PLATFORM
-    esp_netif_t *netif = NULL;
-    while ((netif = esp_netif_next_unsafe(netif)) != NULL && count < max_ips) {
+    esp_netif_t *candidates[4] = {
+        esp_netif_get_default_netif(),
+        esp_netif_get_handle_from_ifkey("WIFI_STA_DEF"),
+        esp_netif_get_handle_from_ifkey("ETH_DEF"),
+        esp_netif_get_handle_from_ifkey("WIFI_AP_DEF"),
+    };
+    for (size_t idx = 0; idx < 4u && count < max_ips; ++idx) {
+        esp_netif_t *netif = candidates[idx];
         esp_netif_ip_info_t ip_info;
-        if (esp_netif_is_netif_up(netif) &&
+        if (netif != NULL && esp_netif_is_netif_up(netif) &&
             esp_netif_get_ip_info(netif, &ip_info) == ESP_OK &&
             ip_info.ip.addr != 0) {
             bool dup = false;

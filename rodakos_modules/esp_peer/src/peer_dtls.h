@@ -87,6 +87,7 @@ typedef struct {
     peer_dtls_pkt_t      *rx_queue;
     size_t                rx_head;
     size_t                rx_count;
+    uint8_t               app_buf[PEER_MAX_MTU];
 
     peer_dtls_tx_cb_t     tx_cb;
     void                 *tx_ctx;

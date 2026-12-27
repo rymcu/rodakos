@@ -5,6 +5,11 @@
 
 #include "peer_dtls.h"
 
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#include "sdkconfig.h"
+#endif
+
 #include <ctype.h>
 #include <mbedtls/ssl_ciphersuites.h>
 #include <mbedtls/x509.h>
@@ -21,7 +26,8 @@ static esp_peer_dtls_cipher_pref_t g_cipher_pref = ESP_PEER_DTLS_CIPHER_AUTO;
 
 /*
  * Optional static pre-generated certificate cache for `esp_peer_pre_generate_cert()`.
- * Uses fixed static storage so zero global heap allocations remain at process exit.
+ * Placed in external PSRAM .bss on SPIRAM-enabled ESP targets so idle firmware
+ * does not pin ~1.4 KiB of internal DIRAM when pre-generation is unused.
  */
 typedef struct {
     uint8_t cert_der[1024];
@@ -32,7 +38,12 @@ typedef struct {
     uint8_t ready;
 } peer_cached_cert_t;
 
+#if defined(ESP_PLATFORM) && defined(CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY) && \
+    CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY && defined(EXT_RAM_BSS_ATTR)
+static EXT_RAM_BSS_ATTR peer_cached_cert_t g_cached_cert;
+#else
 static peer_cached_cert_t g_cached_cert;
+#endif
 
 void peer_dtls_set_cipher_pref(esp_peer_dtls_cipher_pref_t pref)
 {
@@ -193,30 +204,35 @@ static int generate_ephemeral_ecdsa_cert(
         return -1;
     }
 
-    uint8_t der_buf[1024];
+    const size_t der_cap = 1024u;
+    uint8_t *der_buf = (uint8_t *)peer_pal_malloc(der_cap);
+    if (der_buf == NULL) {
+        mbedtls_x509write_crt_free(&writer);
+        return -1;
+    }
 #if MBEDTLS_VERSION_MAJOR >= 4
-    int der_len = mbedtls_x509write_crt_der(&writer, der_buf, sizeof(der_buf));
+    int der_len = mbedtls_x509write_crt_der(&writer, der_buf, der_cap);
 #else
-    int der_len = mbedtls_x509write_crt_der(&writer, der_buf, sizeof(der_buf),
+    int der_len = mbedtls_x509write_crt_der(&writer, der_buf, der_cap,
                                             mbedtls_ctr_drbg_random, ctr_drbg);
 #endif
     mbedtls_x509write_crt_free(&writer);
-    if (der_len <= 0 || (size_t)der_len > sizeof(der_buf)) {
+    if (der_len <= 0 || (size_t)der_len > der_cap) {
+        peer_pal_free(der_buf);
         return -1;
     }
 
-    const uint8_t *der_start = der_buf + (sizeof(der_buf) - (size_t)der_len);
-    if (mbedtls_x509_crt_parse_der(out_crt, der_start, (size_t)der_len) != 0) {
-        return -1;
-    }
-    if (peer_dtls_compute_sha256_fp(der_start, (size_t)der_len, out_fp) != 0) {
-        return -1;
-    }
-    if (opt_cert_der_out != NULL && opt_cert_der_len != NULL) {
+    const uint8_t *der_start = der_buf + (der_cap - (size_t)der_len);
+    int rc = 0;
+    if (mbedtls_x509_crt_parse_der(out_crt, der_start, (size_t)der_len) != 0 ||
+        peer_dtls_compute_sha256_fp(der_start, (size_t)der_len, out_fp) != 0) {
+        rc = -1;
+    } else if (opt_cert_der_out != NULL && opt_cert_der_len != NULL) {
         memcpy(opt_cert_der_out, der_start, (size_t)der_len);
         *opt_cert_der_len = (size_t)der_len;
     }
-    return 0;
+    peer_pal_free(der_buf);
+    return rc;
 }
 
 int peer_dtls_pre_generate_cert(void)
@@ -726,7 +742,7 @@ int peer_dtls_step(peer_dtls_t *dtls, peer_dtls_rx_app_cb_t on_app,
         return 0;
     }
 
-    while (dtls->state == PEER_DTLS_STATE_HANDSHAKING) {
+    for (size_t iter = 0; iter < 64u && dtls->state == PEER_DTLS_STATE_HANDSHAKING; ++iter) {
         int rc = mbedtls_ssl_handshake(&dtls->ssl);
         if (rc == 0) {
             if (!dtls->peer_cert_verified || dtls->fingerprint_failed) {
@@ -739,10 +755,13 @@ int peer_dtls_step(peer_dtls_t *dtls, peer_dtls_rx_app_cb_t on_app,
             PEER_LOGI(TAG, "DTLS 1.2 connected (%s, cipher=%s)",
                       dtls->is_client ? "client" : "server",
                       mbedtls_ssl_get_ciphersuite(&dtls->ssl));
-            break;
+            /* Return before draining application records so caller starts SCTP first. */
+            return 0;
         }
-        if (rc == MBEDTLS_ERR_SSL_WANT_READ ||
-            rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+        if (rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            return 0;
+        }
+        if (rc == MBEDTLS_ERR_SSL_WANT_READ) {
             if (dtls->rx_count == 0) {
                 return 0;
             }
@@ -768,18 +787,21 @@ int peer_dtls_step(peer_dtls_t *dtls, peer_dtls_rx_app_cb_t on_app,
     }
 
     if (dtls->state == PEER_DTLS_STATE_CONNECTED) {
-        uint8_t app_buf[PEER_MAX_MTU];
-        while (dtls->rx_count > 0 || mbedtls_ssl_check_pending(&dtls->ssl)) {
-            int n = mbedtls_ssl_read(&dtls->ssl, app_buf, sizeof(app_buf));
+        for (size_t iter = 0;
+             iter < 64u && (dtls->rx_count > 0 || mbedtls_ssl_check_pending(&dtls->ssl));
+             ++iter) {
+            int n = mbedtls_ssl_read(&dtls->ssl, dtls->app_buf, sizeof(dtls->app_buf));
             if (n > 0) {
                 dtls->app_packets_delivered++;
                 if (on_app != NULL) {
-                    on_app(app_ctx, app_buf, (size_t)n);
+                    on_app(app_ctx, dtls->app_buf, (size_t)n);
                 }
                 continue;
             }
-            if (n == MBEDTLS_ERR_SSL_WANT_READ ||
-                n == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (n == MBEDTLS_ERR_SSL_WANT_WRITE) {
+                break;
+            }
+            if (n == MBEDTLS_ERR_SSL_WANT_READ) {
                 if (dtls->rx_count == 0) {
                     break;
                 }

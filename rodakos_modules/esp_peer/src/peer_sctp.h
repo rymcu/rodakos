@@ -64,6 +64,7 @@ typedef struct {
 typedef struct {
     uint8_t  in_use;
     uint8_t  sent_once;
+    uint8_t  in_flight;
     uint8_t  acked;
     uint8_t  abandoned;
     uint8_t  retransmit_due;
@@ -123,6 +124,13 @@ typedef struct {
     uint8_t                has_peer_cum_ack;
     uint32_t               peer_rwnd;
 
+    /* RFC 3758 §3.5 Advanced.Peer.Ack.Point + persistent stream skip list for FORWARD-TSN retransmit. */
+    uint32_t               adv_peer_ack_point;
+    uint8_t                has_adv_peer_ack_point;
+    uint16_t               fwd_tsn_streams[PEER_SCTP_MAX_CHANNELS][2];
+    size_t                 fwd_tsn_stream_count;
+    uint64_t               fwd_tsn_last_tx_ms;
+
     uint32_t               cum_tsn_ack;
     uint8_t                has_remote_tsn;
     uint8_t                sack_needed;
@@ -157,6 +165,8 @@ typedef struct {
     size_t                 out_count;
 
     peer_sctp_in_slot_t   *in_slots;
+
+    uint8_t                tx_scratch[PEER_MAX_MTU];
 
     peer_sctp_callbacks_t  cbs;
 

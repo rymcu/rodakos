@@ -25,6 +25,7 @@ extern "C" {
 #define PEER_ICE_MAX_PAIRS         64u
 #define PEER_ICE_MAX_EARLY_HELLOS  2u
 #define PEER_ICE_CONSENT_EXPIRY_MS 30000u
+#define PEER_ICE_PAIR_TX_HISTORY   4u
 
 typedef struct {
     peer_addr4_t remote_addr;
@@ -32,8 +33,10 @@ typedef struct {
     uint32_t     remote_priority;
     uint64_t     pair_priority;
     uint8_t      last_tx_id[PEER_STUN_TX_ID_BYTES];
+    uint8_t      prev_tx_ids[PEER_ICE_PAIR_TX_HISTORY - 1u][PEER_STUN_TX_ID_BYTES];
     uint64_t     last_tx_ms;
     uint64_t     last_rx_ms;
+    uint8_t      prev_tx_count;
     uint8_t      has_pending_tx;
     uint8_t      tx_sent_use_cand;
     uint8_t      tx_succeeded;
@@ -87,6 +90,7 @@ typedef struct {
 
     size_t                early_hello_count;
     peer_early_hello_t    early_hellos[PEER_ICE_MAX_EARLY_HELLOS];
+    uint8_t               rx_buf[PEER_MAX_MTU];
 
     /* Diagnostic counters for verification and host tests. */
     uint32_t              stun_auth_failures;

@@ -295,14 +295,14 @@ int peer_ice_gather_candidates(peer_ice_t *ice,
                 if (peer_pal_udp_wait_readable(&ice->sock, wait_ms) <= 0) {
                     continue;
                 }
-                uint8_t rx[PEER_MAX_MTU];
                 peer_addr4_t src;
-                int n = peer_pal_udp_recvfrom(&ice->sock, rx, sizeof(rx), &src);
+                int n = peer_pal_udp_recvfrom(&ice->sock, ice->rx_buf,
+                                              sizeof(ice->rx_buf), &src);
                 if (n <= 0) {
                     continue;
                 }
                 peer_stun_msg_t msg;
-                if (peer_stun_parse(rx, (size_t)n, &msg) == 0 &&
+                if (peer_stun_parse(ice->rx_buf, (size_t)n, &msg) == 0 &&
                     msg.msg_type == PEER_STUN_BINDING_RESPONSE &&
                     memcmp(msg.tx_id, tx_id, PEER_STUN_TX_ID_BYTES) == 0 &&
                     msg.mapped_addr.valid) {
@@ -396,6 +396,39 @@ bool peer_ice_is_EarlyClientHello(const uint8_t *buf, size_t len)
     return buf[13] == 1u;
 }
 
+static bool pair_matches_tx_id(const peer_ice_pair_t *pair,
+                               const uint8_t tx_id[PEER_STUN_TX_ID_BYTES])
+{
+    if (pair == NULL || !pair->has_pending_tx) {
+        return false;
+    }
+    if (memcmp(tx_id, pair->last_tx_id, PEER_STUN_TX_ID_BYTES) == 0) {
+        return true;
+    }
+    size_t max_prev = PEER_ICE_PAIR_TX_HISTORY - 1u;
+    size_t nprev = (pair->prev_tx_count < max_prev) ? pair->prev_tx_count : max_prev;
+    for (size_t i = 0; i < nprev; ++i) {
+        if (memcmp(tx_id, pair->prev_tx_ids[i], PEER_STUN_TX_ID_BYTES) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint32_t pair_retry_interval_ms(uint8_t attempts)
+{
+    if (attempts <= 2u) {
+        return 50u;
+    }
+    if (attempts <= 4u) {
+        return 100u;
+    }
+    if (attempts <= 8u) {
+        return 200u;
+    }
+    return 400u;
+}
+
 static int send_pair_binding_check(peer_ice_t *ice, peer_ice_pair_t *pair,
                                    uint64_t now_ms)
 {
@@ -412,8 +445,9 @@ static int send_pair_binding_check(peer_ice_t *ice, peer_ice_pair_t *pair,
     bool use_cand = controlling;
     uint8_t pkt[256];
     size_t pkt_len = 0;
+    uint8_t new_tx_id[PEER_STUN_TX_ID_BYTES];
     if (peer_stun_build_binding_request(pkt, sizeof(pkt), &pkt_len,
-                                        pair->last_tx_id,
+                                        new_tx_id,
                                         username,
                                         ice->remote_pwd,
                                         pair->local_priority,
@@ -425,6 +459,19 @@ static int send_pair_binding_check(peer_ice_t *ice, peer_ice_pair_t *pair,
     if (peer_pal_udp_sendto(&ice->sock, &pair->remote_addr, pkt, pkt_len) <= 0) {
         return -1;
     }
+    if (pair->has_pending_tx) {
+        /* Retain prior in-flight transaction IDs so responses on RTT >= 50 ms links still match. */
+        size_t max_prev = PEER_ICE_PAIR_TX_HISTORY - 1u;
+        for (size_t k = max_prev - 1u; k > 0; --k) {
+            memcpy(pair->prev_tx_ids[k], pair->prev_tx_ids[k - 1u],
+                   PEER_STUN_TX_ID_BYTES);
+        }
+        memcpy(pair->prev_tx_ids[0], pair->last_tx_id, PEER_STUN_TX_ID_BYTES);
+        if (pair->prev_tx_count < max_prev) {
+            pair->prev_tx_count++;
+        }
+    }
+    memcpy(pair->last_tx_id, new_tx_id, PEER_STUN_TX_ID_BYTES);
     pair->has_pending_tx = 1u;
     pair->tx_sent_use_cand = use_cand ? 1u : 0u;
     pair->last_tx_ms = now_ms;
@@ -578,15 +625,15 @@ static void handle_stun_packet(peer_ice_t *ice, const uint8_t *buf, size_t len,
             return;
         }
         /* Match transaction ID against nominated pair or active candidate pairs. */
-        if (ice->nominated && ice->selected_pair.has_pending_tx &&
+        if (ice->nominated &&
             peer_addr4_equal(src, &ice->selected_pair.remote_addr) &&
-            memcmp(msg.tx_id, ice->selected_pair.last_tx_id,
-                   PEER_STUN_TX_ID_BYTES) == 0) {
+            pair_matches_tx_id(&ice->selected_pair, msg.tx_id)) {
             if (peer_stun_verify(buf, len, &msg, ice->remote_pwd) != 0) {
                 ice->stun_auth_failures++;
                 return;
             }
             ice->selected_pair.has_pending_tx = 0;
+            ice->selected_pair.prev_tx_count = 0;
             ice->selected_pair.last_rx_ms = now_ms;
             ice->last_consent_ok_ms = now_ms;
             ice->unanswered_consent_probes = 0;
@@ -594,8 +641,7 @@ static void handle_stun_packet(peer_ice_t *ice, const uint8_t *buf, size_t len,
         }
 
         peer_ice_pair_t *pair = find_pair_by_addr(ice, src);
-        if (pair == NULL || !pair->has_pending_tx ||
-            memcmp(msg.tx_id, pair->last_tx_id, PEER_STUN_TX_ID_BYTES) != 0) {
+        if (pair == NULL || !pair_matches_tx_id(pair, msg.tx_id)) {
             ice->stun_auth_failures++;
             return;
         }
@@ -604,6 +650,7 @@ static void handle_stun_packet(peer_ice_t *ice, const uint8_t *buf, size_t len,
             return;
         }
         pair->has_pending_tx = 0;
+        pair->prev_tx_count = 0;
         pair->tx_succeeded = 1u;
         pair->last_rx_ms = now_ms;
         try_complete_nomination(ice, pair, now_ms, on_dtls, cb_ctx);
@@ -685,12 +732,13 @@ int peer_ice_step(peer_ice_t *ice, uint32_t wait_timeout_ms,
         now >= ice->next_check_ms) {
         for (size_t i = 0; i < ice->pair_count; ++i) {
             peer_ice_pair_t *p = &ice->pairs[i];
+            uint32_t interval_ms = pair_retry_interval_ms(p->tx_attempts);
             if (p->tx_attempts < 24u &&
-                (p->last_tx_ms == 0 || now - p->last_tx_ms >= 50u)) {
+                (p->last_tx_ms == 0 || now - p->last_tx_ms >= interval_ms)) {
                 (void)send_pair_binding_check(ice, p, now);
             }
         }
-        ice->next_check_ms = now + 50u;
+        ice->next_check_ms = now + 25u;
     }
 
     if (ice->nominated && !ice->consent_failed) {
@@ -716,15 +764,15 @@ int peer_ice_step(peer_ice_t *ice, uint32_t wait_timeout_ms,
         (void)peer_pal_udp_wait_readable(&ice->sock, wait_timeout_ms);
     }
 
-    uint8_t buf[PEER_MAX_MTU];
     for (size_t burst = 0; burst < 32u; ++burst) {
         peer_addr4_t src;
-        int n = peer_pal_udp_recvfrom(&ice->sock, buf, sizeof(buf), &src);
+        int n = peer_pal_udp_recvfrom(&ice->sock, ice->rx_buf,
+                                      sizeof(ice->rx_buf), &src);
         if (n <= 0) {
             break;
         }
         now = peer_pal_time_ms();
-        peer_ice_process_datagram(ice, buf, (size_t)n, &src, now,
+        peer_ice_process_datagram(ice, ice->rx_buf, (size_t)n, &src, now,
                                   on_dtls, on_rtp, cb_ctx);
     }
     return ice->consent_failed ? -1 : 0;

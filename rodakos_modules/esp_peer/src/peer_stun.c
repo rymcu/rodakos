@@ -91,11 +91,13 @@ int peer_stun_parse(const uint8_t *buf, size_t len, peer_stun_msg_t *out)
         if (padded_len > len - pos - 4u) {
             return -1;
         }
-        /* RFC 8489 §14.5 & §14.7: FINGERPRINT must be final; only FINGERPRINT may follow MESSAGE-INTEGRITY. */
+        /* RFC 8489 §14.5 & §14.7: FINGERPRINT must be final; only MI-SHA256 or FINGERPRINT may follow MESSAGE-INTEGRITY. */
         if (out->has_fingerprint) {
             return -1;
         }
-        if (out->has_integrity && attr_type != PEER_STUN_ATTR_FINGERPRINT) {
+        if (out->has_integrity &&
+            attr_type != PEER_STUN_ATTR_FINGERPRINT &&
+            attr_type != PEER_STUN_ATTR_MESSAGE_INTEGRITY_SHA256) {
             return -1;
         }
 
@@ -120,6 +122,12 @@ int peer_stun_parse(const uint8_t *buf, size_t len, peer_stun_msg_t *out)
                 memcpy(out->message_integrity, val, 20u);
                 out->integrity_offset = pos;
                 out->has_integrity = 1;
+                break;
+
+            case PEER_STUN_ATTR_MESSAGE_INTEGRITY_SHA256:
+                if (attr_len < 16u || attr_len > 32u || (attr_len & 3u) != 0) {
+                    return -1;
+                }
                 break;
 
             case PEER_STUN_ATTR_FINGERPRINT: {
@@ -219,8 +227,9 @@ int peer_stun_parse(const uint8_t *buf, size_t len, peer_stun_msg_t *out)
                 break;
 
             default:
-                /* Reject unknown comprehension-required attributes (< 0x8000). */
-                if ((attr_type & 0x8000u) == 0) {
+                /* RFC 8489 §14.1: reject unknown comprehension-required (< 0x8000)
+                 * attributes on requests only; ignore them on responses/indications. */
+                if ((msg_type & 0x0110u) == 0x0000u && (attr_type & 0x8000u) == 0) {
                     return -1;
                 }
                 break;
@@ -228,6 +237,64 @@ int peer_stun_parse(const uint8_t *buf, size_t len, peer_stun_msg_t *out)
         pos += 4u + padded_len;
     }
     return 0;
+}
+
+static int stun_hmac_sha1_two_parts(const uint8_t *p1, size_t n1,
+                                    const uint8_t *p2, size_t n2,
+                                    const char *key, size_t key_len,
+                                    uint8_t out_hmac[20])
+{
+#if MBEDTLS_VERSION_MAJOR >= 4
+    if (psa_crypto_init() != PSA_SUCCESS) {
+        return -1;
+    }
+    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attr, PSA_KEY_TYPE_HMAC);
+    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_MESSAGE);
+    psa_set_key_algorithm(&attr, PSA_ALG_HMAC(PSA_ALG_SHA_1));
+    mbedtls_svc_key_id_t key_id = MBEDTLS_SVC_KEY_ID_INIT;
+    if (psa_import_key(&attr, (const uint8_t *)key, key_len, &key_id) != PSA_SUCCESS) {
+        return -1;
+    }
+    psa_mac_operation_t op = PSA_MAC_OPERATION_INIT;
+    size_t mac_len = 0;
+    psa_status_t st = psa_mac_sign_setup(&op, key_id, PSA_ALG_HMAC(PSA_ALG_SHA_1));
+    if (st == PSA_SUCCESS && n1 > 0) {
+        st = psa_mac_update(&op, p1, n1);
+    }
+    if (st == PSA_SUCCESS && n2 > 0) {
+        st = psa_mac_update(&op, p2, n2);
+    }
+    if (st == PSA_SUCCESS) {
+        st = psa_mac_sign_finish(&op, out_hmac, 20u, &mac_len);
+    } else {
+        (void)psa_mac_abort(&op);
+    }
+    psa_destroy_key(key_id);
+    return (st == PSA_SUCCESS && mac_len == 20u) ? 0 : -1;
+#else
+    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
+    if (md == NULL) {
+        return -1;
+    }
+    mbedtls_md_context_t ctx;
+    mbedtls_md_init(&ctx);
+    int rc = mbedtls_md_setup(&ctx, md, 1);
+    if (rc == 0) {
+        rc = mbedtls_md_hmac_starts(&ctx, (const unsigned char *)key, key_len);
+    }
+    if (rc == 0 && n1 > 0) {
+        rc = mbedtls_md_hmac_update(&ctx, p1, n1);
+    }
+    if (rc == 0 && n2 > 0) {
+        rc = mbedtls_md_hmac_update(&ctx, p2, n2);
+    }
+    if (rc == 0) {
+        rc = mbedtls_md_hmac_finish(&ctx, out_hmac);
+    }
+    mbedtls_md_free(&ctx);
+    return rc == 0 ? 0 : -1;
+#endif
 }
 
 int peer_stun_verify(const uint8_t *buf, size_t len,
@@ -239,18 +306,17 @@ int peer_stun_verify(const uint8_t *buf, size_t len,
         parsed->integrity_offset + 24u > len) {
         return -1;
     }
-    uint8_t scratch[PEER_MAX_MTU];
-    if (parsed->integrity_offset > sizeof(scratch)) {
-        return -1;
-    }
-    memcpy(scratch, buf, parsed->integrity_offset);
-    peer_put16_be(scratch + 2,
+
+    uint8_t hdr4[4];
+    hdr4[0] = buf[0];
+    hdr4[1] = buf[1];
+    peer_put16_be(hdr4 + 2u,
                   (uint16_t)(parsed->integrity_offset + 24u - PEER_STUN_HEADER_BYTES));
 
     uint8_t expected[20];
-    int rc = peer_stun_hmac_sha1(scratch, parsed->integrity_offset,
-                                 password, strlen(password), expected);
-    peer_pal_zeroize(scratch, parsed->integrity_offset);
+    int rc = stun_hmac_sha1_two_parts(hdr4, sizeof(hdr4),
+                                      buf + 4u, parsed->integrity_offset - 4u,
+                                      password, strlen(password), expected);
     if (rc != 0) {
         return -1;
     }

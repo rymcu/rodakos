@@ -1252,31 +1252,541 @@ void TestDeterministicMalformedCorpusFuzz() {
     peer_pal_free(sctp);
 }
 
+void TestPrSctpMixedReliableAndLostForwardTsnRetransmit() {
+    struct PrSctpPair {
+        peer_sctp_t a{};
+        peer_sctp_t b{};
+        std::vector<std::vector<uint8_t>> a_to_b;
+        std::vector<std::vector<uint8_t>> b_to_a;
+        std::vector<ReceivedFrame>        b_received;
+        bool                              fail_a_tx = false;
+
+        static int TxA(void *ctx, const uint8_t *pkt, size_t len) {
+            auto *p = static_cast<PrSctpPair *>(ctx);
+            if (p->fail_a_tx) {
+                return 0; /* Simulate DTLS/UDP WANT_WRITE backpressure. */
+            }
+            p->a_to_b.emplace_back(pkt, pkt + len);
+            return static_cast<int>(len);
+        }
+        static int TxB(void *ctx, const uint8_t *pkt, size_t len) {
+            auto *p = static_cast<PrSctpPair *>(ctx);
+            p->b_to_a.emplace_back(pkt, pkt + len);
+            return static_cast<int>(len);
+        }
+        static void OnDataB(void *ctx, esp_peer_data_channel_type_t type,
+                            uint16_t sid, const uint8_t *data, size_t len) {
+            auto *p = static_cast<PrSctpPair *>(ctx);
+            ReceivedFrame rf{};
+            rf.type = type;
+            rf.stream_id = sid;
+            rf.bytes.assign(data, data + len);
+            p->b_received.push_back(std::move(rf));
+        }
+        void Pump() {
+            bool moved = true;
+            while (moved) {
+                moved = false;
+                while (!a_to_b.empty()) {
+                    auto pkt = std::move(a_to_b.front());
+                    a_to_b.erase(a_to_b.begin());
+                    peer_sctp_feed_packet(&b, pkt.data(), pkt.size());
+                    moved = true;
+                }
+                while (!b_to_a.empty()) {
+                    auto pkt = std::move(b_to_a.front());
+                    b_to_a.erase(b_to_a.begin());
+                    peer_sctp_feed_packet(&a, pkt.data(), pkt.size());
+                    moved = true;
+                }
+            }
+        }
+    };
+
+    auto *pair = new PrSctpPair();
+    peer_sctp_callbacks_t cbs_a{};
+    cbs_a.tx_pkt = &PrSctpPair::TxA;
+    cbs_a.cb_ctx = pair;
+    peer_sctp_callbacks_t cbs_b{};
+    cbs_b.tx_pkt = &PrSctpPair::TxB;
+    cbs_b.on_data = &PrSctpPair::OnDataB;
+    cbs_b.cb_ctx = pair;
+
+    TEST_REQUIRE(peer_sctp_init(&pair->a, 256 * 1024, 65536, &cbs_a) == 0);
+    TEST_REQUIRE(peer_sctp_init(&pair->b, 256 * 1024, 65536, &cbs_b) == 0);
+
+    /* RFC 6525 §4.1: initial RE-CONFIG request SN must equal initial TSN. */
+    TEST_REQUIRE(pair->a.reconfig_req_sn == pair->a.local_init_tsn);
+    TEST_REQUIRE(pair->b.reconfig_req_sn == pair->b.local_init_tsn);
+
+    TEST_REQUIRE(peer_sctp_start(&pair->a, true, 5000, 5000, 65536) == 0);
+    TEST_REQUIRE(peer_sctp_start(&pair->b, false, 5000, 5000, 65536) == 0);
+
+    /* RFC 4960 §3.2.1: INIT chunk length excludes 2-byte trailing TLV padding (30 in 44 B pkt). */
+    TEST_REQUIRE(pair->a_to_b.size() == 1u);
+    TEST_REQUIRE(pair->a_to_b[0].size() == 44u);
+    TEST_REQUIRE(pair->a_to_b[0][12] == 1u);
+    TEST_REQUIRE(peer_u16_be(pair->a_to_b[0].data() + 14u) == 30u);
+
+    auto init_pkt = std::move(pair->a_to_b.front());
+    pair->a_to_b.erase(pair->a_to_b.begin());
+    peer_sctp_feed_packet(&pair->b, init_pkt.data(), init_pkt.size());
+
+    /* RFC 4960 §3.2.1: INIT-ACK chunk length excludes 2-byte trailing TLV padding (86 in 100 B pkt). */
+    TEST_REQUIRE(pair->b_to_a.size() == 1u);
+    TEST_REQUIRE(pair->b_to_a[0].size() == 100u);
+    TEST_REQUIRE(pair->b_to_a[0][12] == 2u);
+    TEST_REQUIRE(peer_u16_be(pair->b_to_a[0].data() + 14u) == 86u);
+
+    pair->Pump();
+    TEST_REQUIRE(pair->a.state == PEER_SCTP_STATE_ESTABLISHED);
+    TEST_REQUIRE(pair->b.state == PEER_SCTP_STATE_ESTABLISHED);
+
+    char ctrl_lbl[] = "screen-control";
+    char jpeg_lbl[] = "screen-jpeg";
+    char retx_lbl[] = "screen-retx0";
+    esp_peer_data_channel_cfg_t ctrl_cfg{};
+    ctrl_cfg.type = ESP_PEER_DATA_CHANNEL_RELIABLE;
+    ctrl_cfg.ordered = true;
+    ctrl_cfg.label = ctrl_lbl;
+
+    esp_peer_data_channel_cfg_t jpeg_cfg{};
+    jpeg_cfg.type = ESP_PEER_DATA_CHANNEL_PARTIAL_RELIABLE_TIMEOUT;
+    jpeg_cfg.ordered = true;
+    jpeg_cfg.max_packet_lifetime = 150u;
+    jpeg_cfg.label = jpeg_lbl;
+
+    esp_peer_data_channel_cfg_t retx_cfg{};
+    retx_cfg.type = ESP_PEER_DATA_CHANNEL_PARTIAL_RELIABLE_RETX;
+    retx_cfg.ordered = true;
+    retx_cfg.max_retransmit_count = 0u;
+    retx_cfg.label = retx_lbl;
+
+    uint16_t ctrl_sid = 0, jpeg_sid = 0, retx_sid = 0;
+    TEST_REQUIRE(peer_sctp_create_channel(&pair->a, &ctrl_cfg, &ctrl_sid) == ESP_PEER_ERR_NONE);
+    TEST_REQUIRE(peer_sctp_create_channel(&pair->a, &jpeg_cfg, &jpeg_sid) == ESP_PEER_ERR_NONE);
+    TEST_REQUIRE(peer_sctp_create_channel(&pair->a, &retx_cfg, &retx_sid) == ESP_PEER_ERR_NONE);
+    pair->Pump();
+    uint64_t t_open_ack = peer_pal_time_ms() + 50u;
+    TEST_REQUIRE(peer_sctp_step(&pair->a, t_open_ack) == 0);
+    TEST_REQUIRE(peer_sctp_step(&pair->b, t_open_ack) == 0);
+    pair->Pump();
+    TEST_REQUIRE(pair->a.flight_bytes == 0u && pair->a.out_count == 0u);
+    TEST_REQUIRE(pair->b.flight_bytes == 0u && pair->b.out_count == 0u);
+
+    /* 1. Mixed reliable + partial-reliable: expire jpeg_old while reliable ctrl_1 is still unacked. */
+    const std::string ctrl_1 = R"({"seq":1,"cmd":"ping"})";
+    TEST_REQUIRE(peer_sctp_send_data(&pair->a, ctrl_sid, ESP_PEER_DATA_CHANNEL_STRING,
+                                     reinterpret_cast<const uint8_t *>(ctrl_1.data()),
+                                     ctrl_1.size()) == ESP_PEER_ERR_NONE);
+    TEST_REQUIRE(pair->a_to_b.size() == 1u);
+    auto ctrl_pkt = std::move(pair->a_to_b.front());
+    pair->a_to_b.clear();
+
+    std::vector<uint8_t> jpeg_old(3000u, 0x5Au);
+    TEST_REQUIRE(peer_sctp_send_data(&pair->a, jpeg_sid, ESP_PEER_DATA_CHANNEL_DATA,
+                                     jpeg_old.data(), jpeg_old.size()) == ESP_PEER_ERR_NONE);
+    /* Drop all jpeg_old packets to simulate network loss. */
+    pair->a_to_b.clear();
+
+    uint64_t t_expired = peer_pal_time_ms() + 160u;
+    TEST_REQUIRE(peer_sctp_step(&pair->a, t_expired) == 0);
+    /* ctrl_1 is still unacked at head, so FORWARD-TSN cannot advance past ctrl_1 yet. */
+    TEST_REQUIRE(pair->a.forward_tsn_sent == 0u);
+    TEST_REQUIRE(pair->a.flight_bytes == ctrl_1.size());
+
+    /* Now deliver ctrl_1 to B and return B's SACK for ctrl_1 only. */
+    peer_sctp_feed_packet(&pair->b, ctrl_pkt.data(), ctrl_pkt.size());
+    TEST_REQUIRE(peer_sctp_step(&pair->b, t_expired + 30u) == 0);
+    TEST_REQUIRE(pair->b_to_a.size() == 1u);
+    auto sack_ctrl = std::move(pair->b_to_a.front());
+    pair->b_to_a.clear();
+    peer_sctp_feed_packet(&pair->a, sack_ctrl.data(), sack_ctrl.size());
+
+    /* A MUST emit FORWARD-TSN after SACK clears ctrl_1, with exact flight_bytes == 0! */
+    TEST_REQUIRE(pair->a.forward_tsn_sent == 1u);
+    TEST_REQUIRE(pair->a.has_adv_peer_ack_point == 1u);
+    TEST_REQUIRE(pair->a.flight_bytes == 0u);
+    TEST_REQUIRE(pair->a.out_count == 0u);
+    TEST_REQUIRE(pair->a_to_b.size() == 1u && pair->a_to_b[0][12] == 192u);
+
+    /* 2. Drop the first FORWARD-TSN, send jpeg_next so B replies with lagging Gap-SACK -> C4 retransmit! */
+    pair->a_to_b.clear();
+    std::vector<uint8_t> jpeg_next(1000u, 0x7Bu);
+    TEST_REQUIRE(peer_sctp_send_data(&pair->a, jpeg_sid, ESP_PEER_DATA_CHANNEL_DATA,
+                                     jpeg_next.data(), jpeg_next.size()) == ESP_PEER_ERR_NONE);
+    TEST_REQUIRE(pair->a_to_b.size() == 1u);
+    auto next_pkt = std::move(pair->a_to_b.front());
+    pair->a_to_b.clear();
+    peer_sctp_feed_packet(&pair->b, next_pkt.data(), next_pkt.size());
+    TEST_REQUIRE(!pair->b_to_a.empty()); /* Out-of-order triggers immediate Gap-SACK. */
+    auto gap_sack = std::move(pair->b_to_a.front());
+    pair->b_to_a.clear();
+    peer_sctp_feed_packet(&pair->a, gap_sack.data(), gap_sack.size());
+
+    /* Lagging Gap-SACK MUST trigger RFC 3758 §3.5 C4 FORWARD-TSN retransmission. */
+    TEST_REQUIRE(pair->a.forward_tsn_sent == 2u);
+    TEST_REQUIRE(!pair->a_to_b.empty() && pair->a_to_b.front()[12] == 192u);
+
+    /* Drop the 2nd FORWARD-TSN too and verify T3-rtx retransmits it + doubles RTO to 400 ms! */
+    pair->a_to_b.clear();
+    uint64_t t3_fire = pair->a.t3_deadline_ms + 1u;
+    TEST_REQUIRE(peer_sctp_step(&pair->a, t3_fire) == 0);
+    TEST_REQUIRE(pair->a.forward_tsn_sent == 3u);
+    TEST_REQUIRE(pair->a.rto_ms == 400u);
+    TEST_REQUIRE(!pair->a_to_b.empty() && pair->a_to_b.front()[12] == 192u);
+
+    /* Now deliver the 3rd FORWARD-TSN -> B drains jpeg_next and SACKs -> A clears adv_peer_ack_point & RTO! */
+    pair->Pump();
+    TEST_REQUIRE(peer_sctp_step(&pair->b, t3_fire + 30u) == 0);
+    pair->Pump();
+    TEST_REQUIRE(pair->a.has_adv_peer_ack_point == 0u);
+    TEST_REQUIRE(pair->a.rto_ms == 200u);
+    TEST_REQUIRE(pair->a.flight_bytes == 0u);
+    TEST_REQUIRE(pair->b_received.size() == 2u);
+    TEST_REQUIRE(pair->b_received[0].stream_id == ctrl_sid);
+    TEST_REQUIRE(pair->b_received[1].stream_id == jpeg_sid);
+    TEST_REQUIRE(pair->b_received[1].bytes == jpeg_next);
+
+    /* 3. PARTIAL_RELIABLE_RETX (maxRetransmits=0): must NOT abandon while still in-flight before loss. */
+    const uint8_t r0_ok[32] = {0x11, 0x22, 0x33};
+    TEST_REQUIRE(peer_sctp_send_data(&pair->a, retx_sid, ESP_PEER_DATA_CHANNEL_DATA,
+                                     r0_ok, sizeof(r0_ok)) == ESP_PEER_ERR_NONE);
+    TEST_REQUIRE(pair->a_to_b.size() == 1u);
+    uint32_t fwd_before = pair->a.forward_tsn_sent;
+    TEST_REQUIRE(peer_sctp_step(&pair->a, peer_pal_time_ms() + 10u) == 0);
+    TEST_REQUIRE(pair->a.forward_tsn_sent == fwd_before);
+    pair->Pump();
+    TEST_REQUIRE(peer_sctp_step(&pair->b, peer_pal_time_ms() + 50u) == 0);
+    pair->Pump();
+    TEST_REQUIRE(pair->b_received.size() == 3u && pair->b_received[2].stream_id == retx_sid);
+
+    /* Now lose a maxRetransmits=0 chunk -> T3 timeout MUST abandon it via FORWARD-TSN without re-sending DATA. */
+    const uint8_t r0_lost[32] = {0x44, 0x55, 0x66};
+    TEST_REQUIRE(peer_sctp_send_data(&pair->a, retx_sid, ESP_PEER_DATA_CHANNEL_DATA,
+                                     r0_lost, sizeof(r0_lost)) == ESP_PEER_ERR_NONE);
+    pair->a_to_b.clear();
+    uint64_t t_r0_timeout = pair->a.t3_deadline_ms + 1u;
+    TEST_REQUIRE(peer_sctp_step(&pair->a, t_r0_timeout) == 0);
+    TEST_REQUIRE(pair->a.forward_tsn_sent == fwd_before + 1u);
+    TEST_REQUIRE(pair->a_to_b.size() == 1u && pair->a_to_b[0][12] == 192u);
+    pair->Pump();
+    TEST_REQUIRE(peer_sctp_step(&pair->b, t_r0_timeout + 30u) == 0);
+    pair->Pump();
+    TEST_REQUIRE(pair->a.flight_bytes == 0u && pair->a.has_adv_peer_ack_point == 0u);
+
+    /* 4. WANT_WRITE backpressure + T3 retransmit cwnd bounding. */
+    pair->fail_a_tx = true;
+    std::vector<uint8_t> bp_msg(4096u, 0xCCu);
+    TEST_REQUIRE(peer_sctp_send_data(&pair->a, ctrl_sid, ESP_PEER_DATA_CHANNEL_DATA,
+                                     bp_msg.data(), bp_msg.size()) == ESP_PEER_ERR_NONE);
+    TEST_REQUIRE(pair->a.flight_bytes == 0u);
+    TEST_REQUIRE(pair->a.out_count == 4u);
+    TEST_REQUIRE(pair->a_to_b.empty());
+    pair->fail_a_tx = false;
+    TEST_REQUIRE(peer_sctp_step(&pair->a, peer_pal_time_ms() + 5u) == 0);
+    pair->Pump();
+    TEST_REQUIRE(peer_sctp_step(&pair->b, peer_pal_time_ms() + 40u) == 0);
+    pair->Pump();
+    TEST_REQUIRE(pair->b_received.size() == 4u && pair->b_received[3].bytes == bp_msg);
+    TEST_REQUIRE(pair->a.flight_bytes == 0u);
+
+    std::vector<uint8_t> burst_msg(20480u, 0x3Du);
+    TEST_REQUIRE(peer_sctp_send_data(&pair->a, ctrl_sid, ESP_PEER_DATA_CHANNEL_DATA,
+                                     burst_msg.data(), burst_msg.size()) == ESP_PEER_ERR_NONE);
+    TEST_REQUIRE(pair->a_to_b.size() <= 8u);
+    /* Lose initial flight and verify T3 retransmit is strictly cwnd-bounded (<= 2 packets). */
+    pair->a_to_b.clear();
+    uint64_t t_burst_t3 = pair->a.t3_deadline_ms + 1u;
+    TEST_REQUIRE(peer_sctp_step(&pair->a, t_burst_t3) == 0);
+    TEST_REQUIRE(pair->a_to_b.size() >= 1u && pair->a_to_b.size() <= 2u);
+    for (int step = 0; step < 32 && pair->b_received.size() < 5u; ++step) {
+        pair->Pump();
+        uint64_t now = t_burst_t3 + static_cast<uint64_t>((step + 1) * 30);
+        TEST_REQUIRE(peer_sctp_step(&pair->b, now) == 0);
+        TEST_REQUIRE(peer_sctp_step(&pair->a, now) == 0);
+    }
+    TEST_REQUIRE(pair->b_received.size() == 5u && pair->b_received[4].bytes == burst_msg);
+
+    peer_sctp_deinit(&pair->a);
+    peer_sctp_deinit(&pair->b);
+    delete pair;
+}
+
+void TestIceDelayedResponseTxIdHistoryAndStunRfc8489AndSdpSrflx() {
+    esp_peer_set_local_ipv4_override("127.0.0.1");
+
+    /* 1. ICE multi-tx_id history: delayed Binding Response (> 50 ms RTT) matching older tx_id still nominates! */
+    peer_ice_t *ice_a = static_cast<peer_ice_t *>(peer_pal_calloc(1, sizeof(peer_ice_t)));
+    peer_ice_t *ice_b = static_cast<peer_ice_t *>(peer_pal_calloc(1, sizeof(peer_ice_t)));
+    TEST_REQUIRE(ice_a != nullptr && ice_b != nullptr);
+    TEST_REQUIRE(peer_ice_init(ice_a, ESP_PEER_ROLE_CONTROLLING, true, false, 32, 6) == 0);
+    TEST_REQUIRE(peer_ice_init(ice_b, ESP_PEER_ROLE_CONTROLLED, true, false, 32, 6) == 0);
+    TEST_REQUIRE(peer_ice_gather_candidates(ice_a, nullptr, 0, 5) == 0);
+    TEST_REQUIRE(peer_ice_gather_candidates(ice_b, nullptr, 0, 5) == 0);
+    TEST_REQUIRE(peer_ice_set_remote_credentials(ice_a, ice_b->local_ufrag,
+                                                 ice_b->local_upwd, false) == 0);
+
+    peer_ice_candidate_t cand_b = ice_b->local_cands[0];
+    TEST_REQUIRE(peer_ice_add_remote_candidate(ice_a, &cand_b) == 0);
+    TEST_REQUIRE(ice_a->pair_count == 1u);
+
+    /* Force 3 consecutive outbound checks so first tx_id shifts into prev_tx_ids[]. */
+    uint8_t tx_ids[3][12];
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        ice_a->next_check_ms = 0;
+        ice_a->pairs[0].last_tx_ms = 0;
+        TEST_REQUIRE(peer_ice_step(ice_a, 0, nullptr, nullptr, nullptr) == 0);
+        std::memcpy(tx_ids[attempt], ice_a->pairs[0].last_tx_id, 12u);
+    }
+    TEST_REQUIRE(ice_a->pairs[0].prev_tx_count == 2u);
+    TEST_REQUIRE(std::memcmp(tx_ids[0], ice_a->pairs[0].last_tx_id, 12u) != 0);
+
+    /* Feed valid inbound Binding Request + delayed Binding Response for tx_ids[0] (2 attempts old). */
+    char uname[128];
+    std::snprintf(uname, sizeof(uname), "%s:%s", ice_a->local_ufrag, ice_b->local_ufrag);
+    uint8_t req_pkt[256];
+    size_t req_len = 0;
+    uint8_t b_tx[12];
+    TEST_REQUIRE(peer_stun_build_binding_request(
+                     req_pkt, sizeof(req_pkt), &req_len, b_tx, uname,
+                     ice_a->local_upwd, cand_b.priority, false,
+                     ice_b->tie_breaker, false) == 0);
+    peer_ice_process_datagram(ice_a, req_pkt, req_len, &cand_b.addr, 2000u,
+                              nullptr, nullptr, nullptr);
+
+    uint8_t resp_pkt[128];
+    size_t resp_len = 0;
+    TEST_REQUIRE(peer_stun_build_binding_response(
+                     resp_pkt, sizeof(resp_pkt), &resp_len, tx_ids[0],
+                     &cand_b.addr, ice_b->local_upwd) == 0);
+    peer_ice_process_datagram(ice_a, resp_pkt, resp_len, &cand_b.addr, 2060u,
+                              nullptr, nullptr, nullptr);
+    TEST_REQUIRE(ice_a->nominated == 1u);
+    TEST_REQUIRE(ice_a->stun_auth_failures == 0u);
+
+    peer_ice_deinit(ice_a);
+    peer_ice_deinit(ice_b);
+    peer_pal_free(ice_a);
+    peer_pal_free(ice_b);
+
+    /* 2. STUN RFC 8489 §14.1 & §14.5: response unknown <0x8000 attr + MESSAGE-INTEGRITY-SHA256 allowed;
+     *    request unknown <0x8000 attr still rejected. */
+    const char *pwd = "StunRfc8489Password1234567890";
+    uint8_t tx[12] = {0xA1, 0xB2, 0xC3, 0xD4, 1, 2, 3, 4, 5, 6, 7, 8};
+    uint8_t msg[256] = {};
+    size_t pos = 20u;
+    peer_put16_be(msg + 0u, PEER_STUN_BINDING_RESPONSE);
+    peer_put32_be(msg + 4u, PEER_STUN_MAGIC_COOKIE);
+    std::memcpy(msg + 8u, tx, 12u);
+
+    /* Unknown comprehension-required attribute 0x0004 (SOURCE-ADDRESS, 8 bytes). */
+    peer_put16_be(msg + pos, 0x0004u);
+    peer_put16_be(msg + pos + 2u, 8u);
+    msg[pos + 5u] = 0x01u;
+    peer_put16_be(msg + pos + 6u, 3478u);
+    pos += 12u;
+
+    /* Compute MESSAGE-INTEGRITY over header+attrs up to MI. */
+    peer_put16_be(msg + 2u, static_cast<uint16_t>((pos + 24u) - 20u));
+    uint8_t hmac[20];
+    TEST_REQUIRE(peer_stun_hmac_sha1(msg, pos, pwd, std::strlen(pwd), hmac) == 0);
+    peer_put16_be(msg + pos, PEER_STUN_ATTR_MESSAGE_INTEGRITY);
+    peer_put16_be(msg + pos + 2u, 20u);
+    std::memcpy(msg + pos + 4u, hmac, 20u);
+    pos += 24u;
+
+    /* Append MESSAGE-INTEGRITY-SHA256 (0x001C, 32 bytes) after MESSAGE-INTEGRITY. */
+    peer_put16_be(msg + pos, PEER_STUN_ATTR_MESSAGE_INTEGRITY_SHA256);
+    peer_put16_be(msg + pos + 2u, 32u);
+    std::memset(msg + pos + 4u, 0x55, 32u);
+    pos += 36u;
+
+    /* Append valid FINGERPRINT (0x8028). */
+    peer_put16_be(msg + 2u, static_cast<uint16_t>((pos + 8u) - 20u));
+    uint32_t fp = peer_stun_crc32(msg, pos) ^ 0x5354554Eu;
+    peer_put16_be(msg + pos, PEER_STUN_ATTR_FINGERPRINT);
+    peer_put16_be(msg + pos + 2u, 4u);
+    peer_put32_be(msg + pos + 4u, fp);
+    pos += 8u;
+
+    peer_stun_msg_t parsed{};
+    TEST_REQUIRE(peer_stun_parse(msg, pos, &parsed) == 0);
+    TEST_REQUIRE(peer_stun_verify(msg, pos, &parsed, pwd) == 0);
+
+    /* Same unknown <0x8000 attr on a BINDING_REQUEST must still be rejected per RFC 8489 §14.1. */
+    peer_put16_be(msg + 0u, PEER_STUN_BINDING_REQUEST);
+    uint32_t req_fp = peer_stun_crc32(msg, pos - 8u) ^ 0x5354554Eu;
+    peer_put32_be(msg + pos - 4u, req_fp);
+    TEST_REQUIRE(peer_stun_parse(msg, pos, &parsed) != 0);
+
+    /* 3. SDP RFC 8839 §5.1: srflx candidate MUST emit raddr/rport and round-trip cleanly. */
+    peer_ice_candidate_t cands[2] = {};
+    cands[0].type = PEER_ICE_CAND_HOST;
+    cands[0].priority = 2122260223u;
+    TEST_REQUIRE(peer_pal_parse_ipv4("192.168.1.50", &cands[0].addr.ip_be));
+    cands[0].addr.port = 50010u;
+    cands[0].addr.valid = 1u;
+
+    cands[1].type = PEER_ICE_CAND_SRFLX;
+    cands[1].priority = 1686052607u;
+    TEST_REQUIRE(peer_pal_parse_ipv4("198.51.100.7", &cands[1].addr.ip_be));
+    cands[1].addr.port = 61022u;
+    cands[1].addr.valid = 1u;
+
+    char *sdp = static_cast<char *>(peer_pal_malloc(PEER_SDP_MAX_BYTES));
+    TEST_REQUIRE(sdp != nullptr);
+    size_t sdp_len = 0;
+    const char *fp_str =
+        "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:"
+        "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+    TEST_REQUIRE(peer_sdp_build(sdp, PEER_SDP_MAX_BYTES, &sdp_len,
+                                "ufrag1234", "password1234567890123456",
+                                fp_str, PEER_SDP_SETUP_ACTPASS, "0", 5000u,
+                                cands, 2u) == 0);
+    std::string sdp_text(sdp, sdp_len);
+    TEST_REQUIRE(sdp_text.find("198.51.100.7 61022 typ srflx raddr 192.168.1.50 rport 50010") !=
+                 std::string::npos);
+
+    auto *desc = static_cast<peer_sdp_desc_t *>(peer_pal_malloc(sizeof(peer_sdp_desc_t)));
+    TEST_REQUIRE(desc != nullptr);
+    TEST_REQUIRE(peer_sdp_parse(sdp, sdp_len, desc) == 0);
+    TEST_REQUIRE(desc->candidate_count == 2u);
+    TEST_REQUIRE(desc->candidates[1].type == PEER_ICE_CAND_SRFLX);
+    TEST_REQUIRE(desc->candidates[1].addr.port == 61022u);
+    peer_pal_free(desc);
+    peer_pal_free(sdp);
+}
+
+void TestDtlsWantWriteNoSpinAndBundledSctpInitPreserved() {
+    peer_addr4_t peer_addr{};
+    TEST_REQUIRE(peer_pal_parse_ipv4("127.0.0.1", &peer_addr.ip_be));
+    peer_addr.port = 55099u;
+    peer_addr.valid = 1u;
+
+    peer_dtls_t *cli = static_cast<peer_dtls_t *>(peer_pal_calloc(1, sizeof(peer_dtls_t)));
+    peer_dtls_t *srv = static_cast<peer_dtls_t *>(peer_pal_calloc(1, sizeof(peer_dtls_t)));
+    TEST_REQUIRE(peer_dtls_init(cli) == 0);
+    TEST_REQUIRE(peer_dtls_init(srv) == 0);
+    TEST_REQUIRE(peer_dtls_set_expected_fingerprint(cli, srv->local_fingerprint) == 0);
+    TEST_REQUIRE(peer_dtls_set_expected_fingerprint(srv, cli->local_fingerprint) == 0);
+
+    struct DtlsWire {
+        std::vector<std::vector<uint8_t>> q;
+        bool                              want_write = false;
+        static int Tx(void *ctx, const uint8_t *data, size_t len) {
+            auto *w = static_cast<DtlsWire *>(ctx);
+            if (w->want_write) {
+                return 0; /* Simulate WANT_WRITE / ENOBUFS. */
+            }
+            w->q.emplace_back(data, data + len);
+            return static_cast<int>(len);
+        }
+    };
+    DtlsWire c2s{}, s2c{};
+    TEST_REQUIRE(peer_dtls_start(cli, true, false, &peer_addr, &DtlsWire::Tx, &c2s) == 0);
+    TEST_REQUIRE(peer_dtls_start(srv, false, false, &peer_addr, &DtlsWire::Tx, &s2c) == 0);
+
+    /* 1. WANT_WRITE with pending rx_queue must return immediately without spinning! */
+    TEST_REQUIRE(peer_dtls_step(cli, nullptr, nullptr) == 0);
+    TEST_REQUIRE(!c2s.q.empty());
+    s2c.want_write = true;
+    TEST_REQUIRE(peer_dtls_feed_packet(srv, c2s.q[0].data(), c2s.q[0].size()) == 0);
+    TEST_REQUIRE(peer_dtls_feed_packet(srv, c2s.q[0].data(), c2s.q[0].size()) == 0);
+    TEST_REQUIRE(peer_dtls_step(srv, nullptr, nullptr) == 0);
+    s2c.want_write = false;
+    c2s.q.clear();
+
+    /* Reset cleanly and complete handshake up to Server CONNECTED while holding Server's final flight. */
+    TEST_REQUIRE(peer_dtls_start(cli, true, false, &peer_addr, &DtlsWire::Tx, &c2s) == 0);
+    TEST_REQUIRE(peer_dtls_start(srv, false, false, &peer_addr, &DtlsWire::Tx, &s2c) == 0);
+
+    for (int step = 0; step < 32 && srv->state != PEER_DTLS_STATE_CONNECTED; ++step) {
+        TEST_REQUIRE(peer_dtls_step(cli, nullptr, nullptr) == 0);
+        while (!c2s.q.empty()) {
+            auto p = std::move(c2s.q.front());
+            c2s.q.erase(c2s.q.begin());
+            TEST_REQUIRE(peer_dtls_feed_packet(srv, p.data(), p.size()) == 0);
+        }
+        TEST_REQUIRE(peer_dtls_step(srv, nullptr, nullptr) == 0);
+        if (srv->state == PEER_DTLS_STATE_CONNECTED) {
+            break; /* Hold Server's ChangeCipherSpec + Finished in s2c.q! */
+        }
+        while (!s2c.q.empty()) {
+            auto p = std::move(s2c.q.front());
+            s2c.q.erase(s2c.q.begin());
+            TEST_REQUIRE(peer_dtls_feed_packet(cli, p.data(), p.size()) == 0);
+        }
+    }
+    TEST_REQUIRE(srv->state == PEER_DTLS_STATE_CONNECTED);
+    TEST_REQUIRE(cli->state == PEER_DTLS_STATE_HANDSHAKING);
+    TEST_REQUIRE(!s2c.q.empty());
+
+    /* 2. Bundle an encrypted SCTP INIT right behind Server Finished before Client finishes handshake. */
+    const char *bundled_init = "SCTP-INIT-BUNDLED-BEHIND-FINISHED";
+    TEST_REQUIRE(peer_dtls_send(srv, reinterpret_cast<const uint8_t *>(bundled_init),
+                                std::strlen(bundled_init)) > 0);
+    while (!s2c.q.empty()) {
+        auto p = std::move(s2c.q.front());
+        s2c.q.erase(s2c.q.begin());
+        TEST_REQUIRE(peer_dtls_feed_packet(cli, p.data(), p.size()) == 0);
+    }
+
+    std::vector<std::string> cli_app;
+    auto on_app = [](void *ctx, const uint8_t *data, size_t len) {
+        auto *out = static_cast<std::vector<std::string> *>(ctx);
+        out->emplace_back(reinterpret_cast<const char *>(data), len);
+    };
+
+    /* First step MUST transition cli -> CONNECTED and return BEFORE draining bundled app data! */
+    TEST_REQUIRE(peer_dtls_step(cli, on_app, &cli_app) == 0);
+    TEST_REQUIRE(cli->state == PEER_DTLS_STATE_CONNECTED);
+    TEST_REQUIRE(cli_app.empty());
+
+    /* Second step (after peer_default starts SCTP) MUST deliver the bundled SCTP INIT intact! */
+    TEST_REQUIRE(peer_dtls_step(cli, on_app, &cli_app) == 0);
+    TEST_REQUIRE(cli_app.size() == 1u && cli_app[0] == bundled_init);
+
+    peer_dtls_deinit(cli);
+    peer_dtls_deinit(srv);
+    peer_pal_free(cli);
+    peer_pal_free(srv);
+}
+
 }  // namespace
 
 int main() {
-    std::printf("[1/7] TestPosixLoopbackDisplay20KbAndControl...\n");
+    std::printf("[1/10] TestPosixLoopbackDisplay20KbAndControl...\n");
     TestPosixLoopbackDisplay20KbAndControl();
 
-    std::printf("[2/7] TestCameraSingleChannelStreamZeroRouting...\n");
+    std::printf("[2/10] TestCameraSingleChannelStreamZeroRouting...\n");
     TestCameraSingleChannelStreamZeroRouting();
 
-    std::printf("[3/7] TestTrickleIceIncrementalAndBoundedQueue...\n");
+    std::printf("[3/10] TestTrickleIceIncrementalAndBoundedQueue...\n");
     TestTrickleIceIncrementalAndBoundedQueue();
 
-    std::printf("[4/7] TestDtlsFingerprintMismatchZeroBytesDelivered...\n");
+    std::printf("[4/10] TestDtlsFingerprintMismatchZeroBytesDelivered...\n");
     TestDtlsFingerprintMismatchZeroBytesDelivered();
 
-    std::printf("[5/7] TestRfc7983DemuxEarlyClientHelloCapAndReplayRejection...\n");
+    std::printf("[5/10] TestRfc7983DemuxEarlyClientHelloCapAndReplayRejection...\n");
     TestRfc7983DemuxEarlyClientHelloCapAndReplayRejection();
 
-    std::printf("[6/7] TestOversizedDcepDropUntilEorRecoveryAndFragmentedControlRejection...\n");
+    std::printf("[6/10] TestOversizedDcepDropUntilEorRecoveryAndFragmentedControlRejection...\n");
     TestOversizedDcepDropUntilEorRecoveryAndFragmentedControlRejection();
 
-    std::printf("[7/7] TestWakeupAndHundredRoundStressAndMalformedFuzz...\n");
+    std::printf("[7/10] TestWakeupAndHundredRoundStressAndMalformedFuzz...\n");
     TestWakeupPrimitiveNoTaskNotifySlotZeroAndSourceAudit();
     TestHundredRoundLifecycleZeroMemoryAndZeroFdLeak();
     TestDeterministicMalformedCorpusFuzz();
+
+    std::printf("[8/10] TestPrSctpMixedReliableAndLostForwardTsnRetransmit...\n");
+    TestPrSctpMixedReliableAndLostForwardTsnRetransmit();
+
+    std::printf("[9/10] TestIceDelayedResponseTxIdHistoryAndStunRfc8489AndSdpSrflx...\n");
+    TestIceDelayedResponseTxIdHistoryAndStunRfc8489AndSdpSrflx();
+
+    std::printf("[10/10] TestDtlsWantWriteNoSpinAndBundledSctpInitPreserved...\n");
+    TestDtlsWantWriteNoSpinAndBundledSctpInitPreserved();
 
     std::printf("All WebRTC peer Host ASan/UBSan/LSan tests passed!\n");
     return 0;

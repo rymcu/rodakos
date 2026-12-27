@@ -59,9 +59,40 @@ static inline bool tsn_gt(uint32_t a, uint32_t b)
     return (int32_t)(a - b) > 0;
 }
 
-uint32_t peer_sctp_crc32c(const uint8_t *data, size_t len)
+static inline bool tsn_ge(uint32_t a, uint32_t b)
 {
-    uint32_t crc = 0xFFFFFFFFu;
+    return (int32_t)(a - b) >= 0;
+}
+
+static inline bool ssn_gt(uint16_t a, uint16_t b)
+{
+    return (int16_t)(a - b) > 0;
+}
+
+static inline void sctp_mark_in_flight(peer_sctp_t *sctp,
+                                       peer_sctp_out_chunk_t *c)
+{
+    if (!c->in_flight) {
+        c->in_flight = 1u;
+        sctp->flight_bytes += c->len;
+    }
+}
+
+static inline void sctp_clear_in_flight(peer_sctp_t *sctp,
+                                        peer_sctp_out_chunk_t *c)
+{
+    if (c->in_flight) {
+        c->in_flight = 0u;
+        if (sctp->flight_bytes >= c->len) {
+            sctp->flight_bytes -= c->len;
+        } else {
+            sctp->flight_bytes = 0u;
+        }
+    }
+}
+
+static uint32_t crc32c_update(uint32_t crc, const uint8_t *data, size_t len)
+{
     for (size_t i = 0; i < len; ++i) {
         crc ^= (uint32_t)data[i];
         for (int b = 0; b < 8; ++b) {
@@ -69,7 +100,12 @@ uint32_t peer_sctp_crc32c(const uint8_t *data, size_t len)
             crc = (crc >> 1) ^ (0x82F63B78u & mask);
         }
     }
-    return ~crc;
+    return crc;
+}
+
+uint32_t peer_sctp_crc32c(const uint8_t *data, size_t len)
+{
+    return ~crc32c_update(0xFFFFFFFFu, data, len);
 }
 
 static void sctp_write_header_and_crc(uint8_t *pkt, size_t len,
@@ -97,11 +133,12 @@ static bool sctp_verify_crc(const uint8_t *pkt, size_t len)
                         ((uint32_t)pkt[9] << 8) |
                         ((uint32_t)pkt[10] << 16) |
                         ((uint32_t)pkt[11] << 24);
-    uint8_t copy[PEER_MAX_MTU];
-    memcpy(copy, pkt, len);
-    memset(copy + 8u, 0, 4u);
-    uint32_t actual = peer_sctp_crc32c(copy, len);
-    return actual == expected;
+    static const uint8_t kZeros[4] = {0u, 0u, 0u, 0u};
+    uint32_t crc = 0xFFFFFFFFu;
+    crc = crc32c_update(crc, pkt, 8u);
+    crc = crc32c_update(crc, kZeros, sizeof(kZeros));
+    crc = crc32c_update(crc, pkt + 12u, len - 12u);
+    return (~crc) == expected;
 }
 
 static int hmac_sha256(const uint8_t key[32], const uint8_t *data, size_t len,
@@ -133,6 +170,7 @@ static int hmac_sha256(const uint8_t key[32], const uint8_t *data, size_t len,
 #endif
 }
 
+/* Returns >0 bytes sent, 0 on WANT_WRITE/backpressure, <0 on fatal error. */
 static int sctp_send_packet(peer_sctp_t *sctp, uint32_t vtag,
                             uint8_t *pkt, size_t len)
 {
@@ -141,7 +179,7 @@ static int sctp_send_packet(peer_sctp_t *sctp, uint32_t vtag,
         return -1;
     }
     sctp_write_header_and_crc(pkt, len, sctp->local_port, sctp->remote_port, vtag);
-    return sctp->cbs.tx_pkt(sctp->cbs.cb_ctx, pkt, len) < 0 ? -1 : 0;
+    return sctp->cbs.tx_pkt(sctp->cbs.cb_ctx, pkt, len);
 }
 
 static void clear_channel_reasm(peer_sctp_channel_t *ch)
@@ -234,6 +272,9 @@ void peer_sctp_reset(peer_sctp_t *sctp)
     sctp->remote_port = PEER_SCTP_DEFAULT_PORT;
     sctp->remote_vtag = 0;
     sctp->has_peer_cum_ack = 0;
+    sctp->has_adv_peer_ack_point = 0;
+    sctp->fwd_tsn_stream_count = 0;
+    sctp->fwd_tsn_last_tx_ms = 0;
     sctp->has_remote_tsn = 0;
     sctp->sack_needed = 0;
     sctp->rx_packets_since_sack = 0;
@@ -250,7 +291,7 @@ void peer_sctp_reset(peer_sctp_t *sctp)
     sctp->t3_retries = 0;
     sctp->next_msg_id = 1u;
 
-    uint8_t rnd[12] = {0};
+    uint8_t rnd[8] = {0};
     (void)peer_pal_random_bytes(rnd, sizeof(rnd));
     (void)peer_pal_random_bytes(sctp->cookie_secret, sizeof(sctp->cookie_secret));
     sctp->local_vtag = peer_u32_be(rnd);
@@ -259,7 +300,9 @@ void peer_sctp_reset(peer_sctp_t *sctp)
     }
     sctp->local_init_tsn = peer_u32_be(rnd + 4u);
     sctp->next_tsn = sctp->local_init_tsn;
-    sctp->reconfig_req_sn = peer_u32_be(rnd + 8u);
+    sctp->adv_peer_ack_point = sctp->local_init_tsn - 1u;
+    /* RFC 6525 §4.1: initial Re-configuration Request SN MUST equal initial TSN. */
+    sctp->reconfig_req_sn = sctp->local_init_tsn;
 }
 
 void peer_sctp_deinit(peer_sctp_t *sctp)
@@ -330,10 +373,14 @@ static int send_init_chunk(peer_sctp_t *sctp, uint64_t now_ms)
     uint8_t pkt[64];
     memset(pkt, 0, sizeof(pkt));
     size_t pos = 12u;
-    /* INIT chunk header (20 bytes) + Forward-TSN-Supported (4 bytes) + Supported-Extensions (8 bytes) = 32 bytes */
+    /*
+     * RFC 4960 §3.2.1: Chunk Length excludes the 2-byte trailing zero padding of
+     * the final Supported-Extensions TLV (20 + 4 + 6 = 30), while the packet on
+     * the wire is padded to a 4-byte boundary (12 + 32 = 44 bytes).
+     */
     pkt[pos + 0u] = SCTP_CHUNK_INIT;
     pkt[pos + 1u] = 0u;
-    peer_put16_be(pkt + pos + 2u, 32u);
+    peer_put16_be(pkt + pos + 2u, 30u);
     peer_put32_be(pkt + pos + 4u, sctp->local_vtag);
     peer_put32_be(pkt + pos + 8u, sctp->recv_cache_cap);
     peer_put16_be(pkt + pos + 12u, 64u);
@@ -342,7 +389,7 @@ static int send_init_chunk(peer_sctp_t *sctp, uint64_t now_ms)
     /* Forward-TSN-Supported TLV (0xC000, len 4) */
     peer_put16_be(pkt + pos + 20u, SCTP_PARAM_FWD_TSN_SUPPORTED);
     peer_put16_be(pkt + pos + 22u, 4u);
-    /* Supported-Extensions TLV (0x8008, len 6, padded to 8) */
+    /* Supported-Extensions TLV (0x8008, len 6, padded to 8 on wire) */
     peer_put16_be(pkt + pos + 24u, SCTP_PARAM_SUPPORTED_EXT);
     peer_put16_be(pkt + pos + 26u, 6u);
     pkt[pos + 28u] = SCTP_CHUNK_FORWARD_TSN;
@@ -351,7 +398,7 @@ static int send_init_chunk(peer_sctp_t *sctp, uint64_t now_ms)
 
     sctp->state = PEER_SCTP_STATE_COOKIE_WAIT;
     sctp->t1_deadline_ms = now_ms + sctp->rto_ms;
-    return sctp_send_packet(sctp, 0u, pkt, pos);
+    return sctp_send_packet(sctp, 0u, pkt, pos) < 0 ? -1 : 0;
 }
 
 static int send_cookie_echo_chunk(peer_sctp_t *sctp, uint64_t now_ms)
@@ -360,10 +407,13 @@ static int send_cookie_echo_chunk(peer_sctp_t *sctp, uint64_t now_ms)
         sctp->saved_cookie_len > 1024u) {
         return -1;
     }
-    uint8_t pkt[1100];
-    memset(pkt, 0, sizeof(pkt));
     size_t chunk_len = 4u + sctp->saved_cookie_len;
     size_t padded = (chunk_len + 3u) & ~(size_t)3u;
+    if (12u + padded > sizeof(sctp->tx_scratch)) {
+        return -1;
+    }
+    uint8_t *pkt = sctp->tx_scratch;
+    memset(pkt, 0, 12u + padded);
     pkt[12] = SCTP_CHUNK_COOKIE_ECHO;
     pkt[13] = 0u;
     peer_put16_be(pkt + 14u, (uint16_t)chunk_len);
@@ -371,7 +421,7 @@ static int send_cookie_echo_chunk(peer_sctp_t *sctp, uint64_t now_ms)
 
     sctp->state = PEER_SCTP_STATE_COOKIE_ECHOED;
     sctp->t1_deadline_ms = now_ms + sctp->rto_ms;
-    return sctp_send_packet(sctp, sctp->remote_vtag, pkt, 12u + padded);
+    return sctp_send_packet(sctp, sctp->remote_vtag, pkt, 12u + padded) < 0 ? -1 : 0;
 }
 
 static int enqueue_raw_chunks(peer_sctp_t *sctp, uint16_t stream_id,
@@ -498,6 +548,25 @@ static int send_dcep_ack(peer_sctp_t *sctp, peer_sctp_channel_t *ch)
                               &ch->next_ssn, &ack, 1u, false);
 }
 
+static void commit_flushed_chunks(peer_sctp_t *sctp, const size_t *packed_idx,
+                                  size_t npacked, uint64_t now_ms)
+{
+    for (size_t k = 0; k < npacked; ++k) {
+        peer_sctp_out_chunk_t *pc = &sctp->out_ring[packed_idx[k]];
+        pc->sent_once = 1u;
+        sctp_mark_in_flight(sctp, pc);
+        pc->retransmit_due = 0u;
+        pc->missing_reports = 0u;
+        if (pc->tx_count < 255u) {
+            pc->tx_count++;
+        }
+        pc->last_tx_ms = now_ms;
+    }
+    if (sctp->t3_deadline_ms == 0) {
+        sctp->t3_deadline_ms = now_ms + sctp->rto_ms;
+    }
+}
+
 static void flush_outbound_data(peer_sctp_t *sctp, uint64_t now_ms)
 {
     if (sctp->state != PEER_SCTP_STATE_ESTABLISHED || sctp->out_count == 0) {
@@ -509,8 +578,16 @@ static void flush_outbound_data(peer_sctp_t *sctp, uint64_t now_ms)
         eff_wnd = PEER_SCTP_MAX_DATA_PAYLOAD;
     }
 
-    uint8_t pkt[1184];
+    uint8_t *pkt = sctp->tx_scratch;
+    const size_t max_pkt = (sizeof(sctp->tx_scratch) < 1184u)
+                               ? sizeof(sctp->tx_scratch)
+                               : 1184u;
     size_t pos = 12u;
+    size_t packed_idx[16];
+    size_t npacked = 0;
+    size_t packets_sent = 0;
+    const size_t kMaxPacketsPerFlush = 8u;
+    uint32_t pending_flight = sctp->flight_bytes;
 
     for (size_t i = 0; i < sctp->out_count; ++i) {
         size_t idx = (sctp->out_head + i) % PEER_SCTP_OUT_RING_CAP;
@@ -522,18 +599,30 @@ static void flush_outbound_data(peer_sctp_t *sctp, uint64_t now_ms)
         if (!needs_tx) {
             continue;
         }
-        if (!c->sent_once && sctp->flight_bytes >= eff_wnd &&
-            sctp->flight_bytes > 0) {
-            break;
+        if (pending_flight >= eff_wnd && pending_flight > 0) {
+            if (!c->retransmit_due || packets_sent > 0 || npacked > 0) {
+                break;
+            }
         }
 
         size_t chunk_len = 16u + (size_t)c->len;
         size_t padded = (chunk_len + 3u) & ~(size_t)3u;
-        if (pos > 12u && pos + padded > sizeof(pkt)) {
-            (void)sctp_send_packet(sctp, sctp->remote_vtag, pkt, pos);
+        if (pos > 12u && (pos + padded > max_pkt || npacked >= 16u)) {
+            if (sctp_send_packet(sctp, sctp->remote_vtag, pkt, pos) <= 0) {
+                return;
+            }
+            commit_flushed_chunks(sctp, packed_idx, npacked, now_ms);
             pos = 12u;
+            npacked = 0;
+            packets_sent++;
+            if (packets_sent >= kMaxPacketsPerFlush) {
+                return;
+            }
+            if (pending_flight >= eff_wnd && pending_flight > 0) {
+                return;
+            }
         }
-        if (pos + padded > sizeof(pkt)) {
+        if (pos + padded > max_pkt) {
             break;
         }
 
@@ -547,24 +636,16 @@ static void flush_outbound_data(peer_sctp_t *sctp, uint64_t now_ms)
         peer_put32_be(pkt + pos + 12u, c->ppid);
         memcpy(pkt + pos + 16u, c->data, c->len);
         pos += padded;
-
-        if (!c->sent_once) {
-            c->sent_once = 1u;
-            sctp->flight_bytes += c->len;
-        }
-        c->retransmit_due = 0;
-        c->missing_reports = 0;
-        if (c->tx_count < 255u) {
-            c->tx_count++;
-        }
-        c->last_tx_ms = now_ms;
-        if (sctp->t3_deadline_ms == 0) {
-            sctp->t3_deadline_ms = now_ms + sctp->rto_ms;
+        packed_idx[npacked++] = idx;
+        if (!c->in_flight) {
+            pending_flight += c->len;
         }
     }
 
-    if (pos > 12u) {
-        (void)sctp_send_packet(sctp, sctp->remote_vtag, pkt, pos);
+    if (pos > 12u && npacked > 0) {
+        if (sctp_send_packet(sctp, sctp->remote_vtag, pkt, pos) > 0) {
+            commit_flushed_chunks(sctp, packed_idx, npacked, now_ms);
+        }
     }
 }
 
@@ -1178,87 +1259,100 @@ static void handle_inbound_data_chunk(peer_sctp_t *sctp, const uint8_t *chunk,
     }
 }
 
-static void pop_acked_head_chunks(peer_sctp_t *sctp)
+static void record_fwd_tsn_stream(peer_sctp_t *sctp, uint16_t stream_id,
+                                  uint16_t ssn)
 {
-    while (sctp->out_count > 0) {
-        peer_sctp_out_chunk_t *head = &sctp->out_ring[sctp->out_head];
-        if (!head->in_use || (!head->acked && !head->abandoned)) {
-            break;
+    for (size_t k = 0; k < sctp->fwd_tsn_stream_count; ++k) {
+        if (sctp->fwd_tsn_streams[k][0] == stream_id) {
+            if (ssn_gt(ssn, sctp->fwd_tsn_streams[k][1])) {
+                sctp->fwd_tsn_streams[k][1] = ssn;
+            }
+            return;
         }
-        if (head->sent_once && !head->acked && sctp->flight_bytes >= head->len) {
-            sctp->flight_bytes -= head->len;
-        }
-        if (sctp->queued_bytes >= head->len) {
-            sctp->queued_bytes -= head->len;
-        }
-        if (head->data != NULL) {
-            peer_pal_free(head->data);
-            head->data = NULL;
-        }
-        head->in_use = 0;
-        sctp->out_head = (sctp->out_head + 1u) % PEER_SCTP_OUT_RING_CAP;
-        sctp->out_count--;
+    }
+    if (sctp->fwd_tsn_stream_count < PEER_SCTP_MAX_CHANNELS) {
+        sctp->fwd_tsn_streams[sctp->fwd_tsn_stream_count][0] = stream_id;
+        sctp->fwd_tsn_streams[sctp->fwd_tsn_stream_count][1] = ssn;
+        sctp->fwd_tsn_stream_count++;
     }
 }
 
-static void send_forward_tsn_if_needed(peer_sctp_t *sctp)
+static void send_forward_tsn_now(peer_sctp_t *sctp, uint64_t now_ms)
 {
-    if (sctp->state != PEER_SCTP_STATE_ESTABLISHED || sctp->out_count == 0) {
+    if (sctp->state != PEER_SCTP_STATE_ESTABLISHED ||
+        !sctp->has_adv_peer_ack_point) {
         return;
     }
-    uint32_t new_cum = sctp->has_peer_cum_ack ? sctp->peer_cum_tsn_ack
-                                              : (sctp->local_init_tsn - 1u);
-    bool any_abandoned = false;
-    uint16_t streams[PEER_SCTP_MAX_CHANNELS][2];
-    size_t nstreams = 0;
-
-    for (size_t i = 0; i < sctp->out_count; ++i) {
-        size_t idx = (sctp->out_head + i) % PEER_SCTP_OUT_RING_CAP;
-        peer_sctp_out_chunk_t *c = &sctp->out_ring[idx];
-        if (!c->in_use || (!c->acked && !c->abandoned)) {
-            break;
-        }
-        if (tsn_gt(c->tsn, new_cum)) {
-            new_cum = c->tsn;
-        }
-        if (c->abandoned && (c->flags & SCTP_DATA_FLAG_U) == 0) {
-            any_abandoned = true;
-            bool found = false;
-            for (size_t k = 0; k < nstreams; ++k) {
-                if (streams[k][0] == c->stream_id) {
-                    streams[k][1] = c->ssn;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found && nstreams < PEER_SCTP_MAX_CHANNELS) {
-                streams[nstreams][0] = c->stream_id;
-                streams[nstreams][1] = c->ssn;
-                nstreams++;
-            }
-        } else if (c->abandoned) {
-            any_abandoned = true;
-        }
+    size_t nstreams = sctp->fwd_tsn_stream_count;
+    if (nstreams > PEER_SCTP_MAX_CHANNELS) {
+        nstreams = PEER_SCTP_MAX_CHANNELS;
     }
-
-    pop_acked_head_chunks(sctp);
-    if (!any_abandoned) {
-        return;
-    }
-
     uint8_t pkt[12u + 8u + PEER_SCTP_MAX_CHANNELS * 4u];
     memset(pkt, 0, sizeof(pkt));
     uint16_t chunk_len = (uint16_t)(8u + nstreams * 4u);
     pkt[12] = SCTP_CHUNK_FORWARD_TSN;
     pkt[13] = 0u;
     peer_put16_be(pkt + 14u, chunk_len);
-    peer_put32_be(pkt + 16u, new_cum);
+    peer_put32_be(pkt + 16u, sctp->adv_peer_ack_point);
     for (size_t i = 0; i < nstreams; ++i) {
-        peer_put16_be(pkt + 20u + i * 4u, streams[i][0]);
-        peer_put16_be(pkt + 22u + i * 4u, streams[i][1]);
+        peer_put16_be(pkt + 20u + i * 4u, sctp->fwd_tsn_streams[i][0]);
+        peer_put16_be(pkt + 22u + i * 4u, sctp->fwd_tsn_streams[i][1]);
     }
-    sctp->forward_tsn_sent++;
-    (void)sctp_send_packet(sctp, sctp->remote_vtag, pkt, 12u + chunk_len);
+    if (sctp_send_packet(sctp, sctp->remote_vtag, pkt, 12u + chunk_len) > 0) {
+        sctp->forward_tsn_sent++;
+        sctp->fwd_tsn_last_tx_ms = now_ms;
+    }
+    if (sctp->t3_deadline_ms == 0) {
+        sctp->t3_deadline_ms = now_ms + sctp->rto_ms;
+    }
+}
+
+static void advance_peer_ack_point_and_pop(peer_sctp_t *sctp, uint64_t now_ms)
+{
+    bool newly_abandoned = false;
+
+    while (sctp->out_count > 0) {
+        peer_sctp_out_chunk_t *head = &sctp->out_ring[sctp->out_head];
+        if (!head->in_use) {
+            break;
+        }
+        bool cum_acked = (head->acked && sctp->has_peer_cum_ack &&
+                          tsn_le(head->tsn, sctp->peer_cum_tsn_ack));
+        if (!cum_acked && !head->abandoned) {
+            break;
+        }
+        if (tsn_gt(head->tsn, sctp->adv_peer_ack_point)) {
+            sctp->adv_peer_ack_point = head->tsn;
+        }
+        if (head->abandoned) {
+            sctp->has_adv_peer_ack_point = 1u;
+            newly_abandoned = true;
+            if ((head->flags & SCTP_DATA_FLAG_U) == 0u) {
+                record_fwd_tsn_stream(sctp, head->stream_id, head->ssn);
+            }
+        }
+        sctp_clear_in_flight(sctp, head);
+        if (sctp->queued_bytes >= head->len) {
+            sctp->queued_bytes -= head->len;
+        } else {
+            sctp->queued_bytes = 0u;
+        }
+        if (head->data != NULL) {
+            peer_pal_free(head->data);
+            head->data = NULL;
+        }
+        head->in_use = 0u;
+        sctp->out_head = (sctp->out_head + 1u) % PEER_SCTP_OUT_RING_CAP;
+        sctp->out_count--;
+    }
+
+    if (sctp->has_adv_peer_ack_point && sctp->has_peer_cum_ack &&
+        tsn_ge(sctp->peer_cum_tsn_ack, sctp->adv_peer_ack_point)) {
+        sctp->has_adv_peer_ack_point = 0u;
+        sctp->fwd_tsn_stream_count = 0u;
+    } else if (newly_abandoned && sctp->state == PEER_SCTP_STATE_ESTABLISHED) {
+        send_forward_tsn_now(sctp, now_ms);
+    }
 }
 
 static void check_prsctp_expiry(peer_sctp_t *sctp, uint64_t now_ms)
@@ -1266,16 +1360,19 @@ static void check_prsctp_expiry(peer_sctp_t *sctp, uint64_t now_ms)
     for (size_t i = 0; i < sctp->out_count; ++i) {
         size_t idx = (sctp->out_head + i) % PEER_SCTP_OUT_RING_CAP;
         peer_sctp_out_chunk_t *c = &sctp->out_ring[idx];
-        if (!c->in_use || c->acked || c->abandoned || !c->sent_once) {
+        if (!c->in_use || c->acked || c->abandoned) {
             continue;
         }
         bool expired = false;
-        if (c->reliable_type == ESP_PEER_DATA_CHANNEL_PARTIAL_RELIABLE_TIMEOUT &&
-            now_ms - c->enqueue_ms >= (uint64_t)c->reliability_param) {
-            expired = true;
-        } else if (c->reliable_type == ESP_PEER_DATA_CHANNEL_PARTIAL_RELIABLE_RETX &&
-                   c->tx_count > c->reliability_param) {
-            expired = true;
+        if (c->reliable_type == ESP_PEER_DATA_CHANNEL_PARTIAL_RELIABLE_TIMEOUT) {
+            if (now_ms >= c->enqueue_ms &&
+                now_ms - c->enqueue_ms >= (uint64_t)c->reliability_param) {
+                expired = true;
+            }
+        } else if (c->reliable_type == ESP_PEER_DATA_CHANNEL_PARTIAL_RELIABLE_RETX) {
+            if (c->retransmit_due && c->tx_count > c->reliability_param) {
+                expired = true;
+            }
         }
         if (expired) {
             uint32_t target_msg = c->msg_id;
@@ -1286,14 +1383,12 @@ static void check_prsctp_expiry(peer_sctp_t *sctp, uint64_t now_ms)
                     !mc->abandoned) {
                     mc->abandoned = 1u;
                     mc->retransmit_due = 0u;
-                    if (mc->sent_once && sctp->flight_bytes >= mc->len) {
-                        sctp->flight_bytes -= mc->len;
-                    }
+                    sctp_clear_in_flight(sctp, mc);
                 }
             }
         }
     }
-    send_forward_tsn_if_needed(sctp);
+    advance_peer_ack_point_and_pop(sctp, now_ms);
 }
 
 static void handle_sack_chunk(peer_sctp_t *sctp, const uint8_t *chunk,
@@ -1352,14 +1447,12 @@ static void handle_sack_chunk(peer_sctp_t *sctp, const uint8_t *chunk,
                 }
             }
         }
-        if (now_acked && !c->acked) {
+        if (now_acked && !c->acked && !c->abandoned) {
             c->acked = 1u;
             c->retransmit_due = 0u;
-            if (c->sent_once) {
+            if (c->in_flight) {
                 acked_bytes += c->len;
-                if (sctp->flight_bytes >= c->len) {
-                    sctp->flight_bytes -= c->len;
-                }
+                sctp_clear_in_flight(sctp, c);
             }
         }
     }
@@ -1373,7 +1466,18 @@ static void handle_sack_chunk(peer_sctp_t *sctp, const uint8_t *chunk,
         if (sctp->cwnd > 262144u) {
             sctp->cwnd = 262144u;
         }
+    }
+    if (acked_bytes > 0 || cum_advanced) {
         sctp->t3_retries = 0;
+        sctp->rto_ms = 200u;
+    }
+
+    if (sctp->has_adv_peer_ack_point &&
+        tsn_ge(cum_ack, sctp->adv_peer_ack_point)) {
+        sctp->has_adv_peer_ack_point = 0u;
+        sctp->fwd_tsn_stream_count = 0u;
+        sctp->t3_retries = 0;
+        sctp->rto_ms = 200u;
     }
 
     /* Gap-Ack fast retransmit after 3 missing reports. */
@@ -1381,32 +1485,41 @@ static void handle_sack_chunk(peer_sctp_t *sctp, const uint8_t *chunk,
         for (size_t i = 0; i < sctp->out_count; ++i) {
             size_t idx = (sctp->out_head + i) % PEER_SCTP_OUT_RING_CAP;
             peer_sctp_out_chunk_t *c = &sctp->out_ring[idx];
-            if (c->in_use && c->sent_once && !c->acked && !c->abandoned &&
+            if (c->in_use && c->in_flight && !c->acked && !c->abandoned &&
                 tsn_lt(c->tsn, highest_acked)) {
                 c->missing_reports++;
                 if (c->missing_reports >= 3u) {
                     c->retransmit_due = 1u;
                     c->missing_reports = 0u;
+                    sctp_clear_in_flight(sctp, c);
                 }
             }
         }
     }
 
-    pop_acked_head_chunks(sctp);
+    uint32_t prev_fwd = sctp->forward_tsn_sent;
     check_prsctp_expiry(sctp, now_ms);
+
+    /* RFC 3758 §3.5 C4: retransmit FORWARD-TSN while peer cumulative TSN still lags. */
+    if (sctp->has_adv_peer_ack_point &&
+        tsn_lt(cum_ack, sctp->adv_peer_ack_point) &&
+        sctp->forward_tsn_sent == prev_fwd &&
+        (ngaps > 0 || now_ms >= sctp->fwd_tsn_last_tx_ms + 20u)) {
+        send_forward_tsn_now(sctp, now_ms);
+    }
 
     bool any_in_flight = false;
     for (size_t i = 0; i < sctp->out_count; ++i) {
         size_t idx = (sctp->out_head + i) % PEER_SCTP_OUT_RING_CAP;
-        if (sctp->out_ring[idx].in_use && sctp->out_ring[idx].sent_once &&
+        if (sctp->out_ring[idx].in_use && sctp->out_ring[idx].in_flight &&
             !sctp->out_ring[idx].acked && !sctp->out_ring[idx].abandoned) {
             any_in_flight = true;
             break;
         }
     }
-    if (!any_in_flight) {
+    if (!any_in_flight && !sctp->has_adv_peer_ack_point) {
         sctp->t3_deadline_ms = 0;
-    } else if (cum_advanced) {
+    } else if (cum_advanced || sctp->t3_deadline_ms == 0) {
         sctp->t3_deadline_ms = now_ms + sctp->rto_ms;
     }
 
@@ -1419,6 +1532,7 @@ static void on_association_established(peer_sctp_t *sctp, uint64_t now_ms)
     sctp->state = PEER_SCTP_STATE_ESTABLISHED;
     sctp->t1_deadline_ms = 0;
     sctp->t1_retries = 0;
+    sctp->rto_ms = 200u;
     sctp->server_init_fallback_ms = 0;
     sctp->next_heartbeat_ms = now_ms + 15000u;
 
@@ -1506,7 +1620,13 @@ void peer_sctp_feed_packet(peer_sctp_t *sctp, const uint8_t *pkt, size_t len)
             uint8_t resp[12u + 20u + 56u + 12u];
             memset(resp, 0, sizeof(resp));
             size_t rpos = 12u;
-            uint16_t ack_clen = 20u + 56u + 12u;
+            /*
+             * RFC 4960 §3.2.1: exclude trailing 2-byte parameter padding of
+             * Supported-Extensions from Chunk Length (20 + 56 + 4 + 6 = 86),
+             * while sending the 4-byte padded packet (12 + 88 = 100 bytes).
+             */
+            uint16_t ack_clen = 20u + 56u + 4u + 6u;
+            size_t ack_padded = ((size_t)ack_clen + 3u) & ~(size_t)3u;
             resp[rpos + 0u] = SCTP_CHUNK_INIT_ACK;
             resp[rpos + 1u] = 0u;
             peer_put16_be(resp + rpos + 2u, ack_clen);
@@ -1528,7 +1648,7 @@ void peer_sctp_feed_packet(peer_sctp_t *sctp, const uint8_t *pkt, size_t len)
             resp[rpos + 85u] = SCTP_CHUNK_RECONFIG;
 
             sctp->remote_port = src_port;
-            (void)sctp_send_packet(sctp, peer_tag, resp, 12u + ack_clen);
+            (void)sctp_send_packet(sctp, peer_tag, resp, 12u + ack_padded);
             return;
         }
 
@@ -1644,13 +1764,15 @@ void peer_sctp_feed_packet(peer_sctp_t *sctp, const uint8_t *pkt, size_t len)
 
             case SCTP_CHUNK_HEARTBEAT: {
                 if (clen <= 1024u && sctp->remote_vtag != 0) {
-                    uint8_t hb_ack[12u + 1024u];
                     size_t hpad = ((size_t)clen + 3u) & ~(size_t)3u;
-                    memset(hb_ack, 0, 12u + hpad);
-                    memcpy(hb_ack + 12u, chunk, clen);
-                    hb_ack[12] = SCTP_CHUNK_HEARTBEAT_ACK;
-                    (void)sctp_send_packet(sctp, sctp->remote_vtag, hb_ack,
-                                           12u + hpad);
+                    if (12u + hpad <= sizeof(sctp->tx_scratch)) {
+                        uint8_t *hb_ack = sctp->tx_scratch;
+                        memset(hb_ack, 0, 12u + hpad);
+                        memcpy(hb_ack + 12u, chunk, clen);
+                        hb_ack[12] = SCTP_CHUNK_HEARTBEAT_ACK;
+                        (void)sctp_send_packet(sctp, sctp->remote_vtag, hb_ack,
+                                               12u + hpad);
+                    }
                 }
                 break;
             }
@@ -1674,16 +1796,60 @@ void peer_sctp_feed_packet(peer_sctp_t *sctp, const uint8_t *pkt, size_t len)
                             rch->reasm_dropping = 1u;
                         }
                     }
-                    sctp->cum_tsn_ack = new_cum;
-                    for (size_t i = 0; i < PEER_SCTP_REORDER_SLOTS; ++i) {
-                        if (sctp->in_slots[i].in_use &&
-                            tsn_le(sctp->in_slots[i].tsn, new_cum)) {
-                            peer_pal_free(sctp->in_slots[i].data);
-                            sctp->in_slots[i].data = NULL;
-                            sctp->in_slots[i].in_use = 0;
+                    /*
+                     * RFC 3758 §3.6: deliver any already-received slots <= new_cum
+                     * on streams not skipped by this FORWARD-TSN, then drop skipped
+                     * fragments before advancing cum_tsn_ack.
+                     */
+                    while (true) {
+                        size_t best_idx = PEER_SCTP_REORDER_SLOTS;
+                        uint32_t best_tsn = 0;
+                        for (size_t i = 0; i < PEER_SCTP_REORDER_SLOTS; ++i) {
+                            if (sctp->in_slots[i].in_use &&
+                                tsn_le(sctp->in_slots[i].tsn, new_cum)) {
+                                if (best_idx == PEER_SCTP_REORDER_SLOTS ||
+                                    tsn_lt(sctp->in_slots[i].tsn, best_tsn)) {
+                                    best_idx = i;
+                                    best_tsn = sctp->in_slots[i].tsn;
+                                }
+                            }
                         }
+                        if (best_idx == PEER_SCTP_REORDER_SLOTS) {
+                            break;
+                        }
+                        peer_sctp_in_slot_t *slot = &sctp->in_slots[best_idx];
+                        uint8_t *buf = slot->data;
+                        uint16_t slen = slot->len;
+                        uint16_t sid = slot->stream_id;
+                        uint16_t ssn = slot->ssn;
+                        uint32_t ppid = slot->ppid;
+                        uint8_t flags = slot->flags;
+                        slot->data = NULL;
+                        slot->in_use = 0;
+
+                        bool skipped = false;
+                        if ((flags & SCTP_DATA_FLAG_U) == 0u) {
+                            for (size_t s = 8u; s + 4u <= clen; s += 4u) {
+                                uint16_t rsid = peer_u16_be(chunk + s);
+                                uint16_t rssn = peer_u16_be(chunk + s + 2u);
+                                if (rsid == sid && !ssn_gt(ssn, rssn)) {
+                                    skipped = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!skipped) {
+                            process_ordered_in_data(sctp, best_tsn, sid, ppid,
+                                                    flags, buf, slen);
+                        }
+                        peer_pal_free(buf);
                     }
+                    sctp->cum_tsn_ack = new_cum;
                     drain_contiguous_in_slots(sctp);
+                    sctp->sack_needed = 1u;
+                    sctp->rx_packets_since_sack = 2u;
+                } else if (tsn_le(new_cum, sctp->cum_tsn_ack)) {
+                    /* Acknowledge duplicate FORWARD-TSN so sender clears Adv.Peer.Ack.Point. */
                     sctp->sack_needed = 1u;
                     sctp->rx_packets_since_sack = 2u;
                 }
@@ -1821,22 +1987,39 @@ int peer_sctp_step(peer_sctp_t *sctp, uint64_t now_ms)
                 return -1;
             }
             sctp->t3_retries++;
+            sctp->rto_ms = (sctp->rto_ms < 1500u) ? (sctp->rto_ms * 2u) : 3000u;
             uint32_t half = sctp->cwnd / 2u;
             sctp->ssthresh = (half > 4u * PEER_SCTP_MAX_DATA_PAYLOAD)
                                  ? half
                                  : (4u * PEER_SCTP_MAX_DATA_PAYLOAD);
             sctp->cwnd = 2u * PEER_SCTP_MAX_DATA_PAYLOAD;
 
-            bool marked = false;
             for (size_t i = 0; i < sctp->out_count; ++i) {
                 size_t idx = (sctp->out_head + i) % PEER_SCTP_OUT_RING_CAP;
                 peer_sctp_out_chunk_t *c = &sctp->out_ring[idx];
-                if (c->in_use && c->sent_once && !c->acked && !c->abandoned) {
+                if (c->in_use && c->in_flight && !c->acked && !c->abandoned) {
                     c->retransmit_due = 1u;
-                    marked = true;
+                    sctp_clear_in_flight(sctp, c);
                 }
             }
-            sctp->t3_deadline_ms = marked ? (now_ms + sctp->rto_ms) : 0u;
+
+            uint32_t prev_fwd = sctp->forward_tsn_sent;
+            check_prsctp_expiry(sctp, now_ms);
+            if (sctp->has_adv_peer_ack_point &&
+                sctp->forward_tsn_sent == prev_fwd) {
+                send_forward_tsn_now(sctp, now_ms);
+            }
+
+            bool still_pending = (sctp->has_adv_peer_ack_point != 0u);
+            for (size_t i = 0; !still_pending && i < sctp->out_count; ++i) {
+                size_t idx = (sctp->out_head + i) % PEER_SCTP_OUT_RING_CAP;
+                peer_sctp_out_chunk_t *c = &sctp->out_ring[idx];
+                if (c->in_use && !c->acked && !c->abandoned &&
+                    (c->retransmit_due || c->in_flight)) {
+                    still_pending = true;
+                }
+            }
+            sctp->t3_deadline_ms = still_pending ? (now_ms + sctp->rto_ms) : 0u;
         }
 
         flush_outbound_data(sctp, now_ms);

@@ -173,13 +173,24 @@ int peer_sdp_parse_candidate(const char *line, size_t len, peer_ice_candidate_t 
         return -1;
     }
 
-    char copy[PEER_SDP_MAX_LINE + 1u];
+    char small_copy[256];
+    char *heap_copy = NULL;
+    char *copy = small_copy;
+    if (len >= sizeof(small_copy)) {
+        heap_copy = (char *)peer_pal_malloc(len + 1u);
+        if (heap_copy == NULL) {
+            return -1;
+        }
+        copy = heap_copy;
+    }
     memcpy(copy, line, len);
     copy[len] = '\0';
 
+    int rc = -1;
     if (strcmp(copy, "a=end-of-candidates") == 0 ||
         strcmp(copy, "end-of-candidates") == 0) {
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
 
     char *body = copy;
@@ -188,17 +199,17 @@ int peer_sdp_parse_candidate(const char *line, size_t len, peer_ice_candidate_t 
     } else if (strncmp(body, "candidate:", 10) == 0) {
         body += 10;
     } else {
-        return -1;
+        goto cleanup;
     }
 
     char *tok[32];
     size_t ntok = split_spaces(body, tok, 32);
     /* RFC 8839 §5.1: <foundation> <component-id> <transport> <priority> <addr> <port> typ <cand-type> ... */
     if (ntok < 8 || ntok > 32) {
-        return -1;
+        goto cleanup;
     }
     if (!is_ice_char_string(tok[0], 1, 32)) {
-        return -1;
+        goto cleanup;
     }
     uint32_t component = 0;
     uint32_t priority = 0;
@@ -208,7 +219,7 @@ int peer_sdp_parse_candidate(const char *line, size_t len, peer_ice_candidate_t 
         !parse_u32_strict(tok[3], UINT32_MAX, &priority) || priority == 0 ||
         !parse_u32_strict(tok[5], 65535u, &port) || port == 0 ||
         strcmp(tok[6], "typ") != 0) {
-        return -1;
+        goto cleanup;
     }
 
     peer_ice_cand_type_t ctype = PEER_ICE_CAND_HOST;
@@ -221,33 +232,36 @@ int peer_sdp_parse_candidate(const char *line, size_t len, peer_ice_candidate_t 
     } else if (strcmp(tok[7], "relay") == 0) {
         ctype = PEER_ICE_CAND_RELAY;
     } else {
-        return -1;
+        goto cleanup;
     }
 
     /* Extension attributes come in key/value pairs. */
     if (((ntok - 8u) & 1u) != 0) {
-        return -1;
+        goto cleanup;
     }
 
     if (component != 1u) {
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
     if (ascii_strcasecmp(tok[2], "udp") != 0) {
-        return 1; /* Skip TCP/unsupported transports cleanly. */
+        rc = 1; /* Skip TCP/unsupported transports cleanly. */
+        goto cleanup;
     }
 
     uint32_t ip_be = 0;
     if (!peer_pal_parse_ipv4(tok[4], &ip_be)) {
         if (is_valid_ipv6_syntax(tok[4]) || is_valid_hostname_syntax(tok[4])) {
-            return 1; /* Skip IPv6 or mDNS .local without DNS lookup. */
+            rc = 1; /* Skip IPv6 or mDNS .local without DNS lookup. */
         }
-        return -1;
+        goto cleanup;
     }
 
     uint32_t ip_host = peer_u32_be((const uint8_t *)&ip_be);
     /* Reject 0.0.0.0/8, broadcast, and multicast (>= 224.0.0.0). */
     if ((ip_host >> 24) == 0u || (ip_host >> 28) >= 0xEu) {
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
 
     memset(out, 0, sizeof(*out));
@@ -256,7 +270,13 @@ int peer_sdp_parse_candidate(const char *line, size_t len, peer_ice_candidate_t 
     out->addr.valid = 1;
     out->priority = priority;
     out->type = ctype;
-    return 0;
+    rc = 0;
+
+cleanup:
+    if (heap_copy != NULL) {
+        peer_pal_free(heap_copy);
+    }
+    return rc;
 }
 
 static int parse_fingerprint_attr(sdp_scope_t *scope, char *val)
@@ -298,6 +318,14 @@ static int parse_fingerprint_attr(sdp_scope_t *scope, char *val)
     return 0;
 }
 
+typedef struct {
+    sdp_scope_t session_scope;
+    sdp_scope_t app_scope;
+    char        bundle_line[128];
+    char        line[PEER_SDP_MAX_LINE + 1u];
+    char        fp_copy[PEER_SDP_MAX_LINE + 1u];
+} sdp_parse_scratch_t;
+
 int peer_sdp_parse(const char *sdp, size_t len, peer_sdp_desc_t *out)
 {
     if (sdp == NULL || out == NULL || len < 5u || len >= PEER_SDP_MAX_BYTES ||
@@ -307,16 +335,17 @@ int peer_sdp_parse(const char *sdp, size_t len, peer_sdp_desc_t *out)
     memset(out, 0, sizeof(*out));
     out->max_message_size = PEER_DCEP_MAX_MESSAGE_BYTES;
 
-    sdp_scope_t session_scope;
-    sdp_scope_t app_scope;
-    memset(&session_scope, 0, sizeof(session_scope));
-    memset(&app_scope, 0, sizeof(app_scope));
+    sdp_parse_scratch_t *sc =
+        (sdp_parse_scratch_t *)peer_pal_calloc(1u, sizeof(sdp_parse_scratch_t));
+    if (sc == NULL) {
+        return -1;
+    }
 
+    int rc = -1;
     int header_stage = 0;
     int current_section = 0; /* 0 = session, 1 = application, 2 = other media */
     bool sctp_port_seen = false;
     bool max_msg_seen = false;
-    char bundle_line[128] = {0};
     bool bundle_seen = false;
 
     size_t pos = 0;
@@ -333,75 +362,74 @@ int peer_sdp_parse(const char *sdp, size_t len, peer_sdp_desc_t *out)
             continue;
         }
         if (line_len < 2u || line_len > PEER_SDP_MAX_LINE) {
-            return -1;
+            goto cleanup;
         }
 
-        char line[PEER_SDP_MAX_LINE + 1u];
         const char *raw_line = sdp + line_start;
         if (!peer_utf8_valid((const uint8_t *)raw_line, line_len)) {
-            return -1;
+            goto cleanup;
         }
         for (size_t i = 0; i < line_len; ++i) {
             unsigned char ch = (unsigned char)raw_line[i];
             if (ch < 32u || ch == 127u) {
-                return -1;
+                goto cleanup;
             }
         }
-        memcpy(line, raw_line, line_len);
-        line[line_len] = '\0';
+        memcpy(sc->line, raw_line, line_len);
+        sc->line[line_len] = '\0';
 
-        if (line[1] != '=' || strchr("vosiuepcbtrzkam", line[0]) == NULL) {
-            return -1;
+        if (sc->line[1] != '=' || strchr("vosiuepcbtrzkam", sc->line[0]) == NULL) {
+            goto cleanup;
         }
 
-        if (line[0] == 'v') {
-            if (header_stage != 0 || strcmp(line, "v=0") != 0) {
-                return -1;
+        if (sc->line[0] == 'v') {
+            if (header_stage != 0 || strcmp(sc->line, "v=0") != 0) {
+                goto cleanup;
             }
             header_stage = 1;
             continue;
         }
-        if (line[0] == 'o') {
+        if (sc->line[0] == 'o') {
             if (header_stage != 1 || current_section != 0) {
-                return -1;
+                goto cleanup;
             }
             header_stage = 2;
             continue;
         }
-        if (line[0] == 's') {
+        if (sc->line[0] == 's') {
             if (header_stage != 2 || current_section != 0) {
-                return -1;
+                goto cleanup;
             }
             header_stage = 3;
             continue;
         }
         if (header_stage < 3) {
-            return -1;
+            goto cleanup;
         }
-        if (line[0] == 't') {
+        if (sc->line[0] == 't') {
             if (current_section != 0) {
-                return -1;
+                goto cleanup;
             }
             header_stage = 4;
             continue;
         }
 
-        if (line[0] == 'm') {
+        if (sc->line[0] == 'm') {
             if (header_stage < 4) {
-                return -1;
+                goto cleanup;
             }
             char *tok[8];
-            size_t ntok = split_spaces(line + 2, tok, 8);
+            size_t ntok = split_spaces(sc->line + 2, tok, 8);
             if (ntok < 4) {
-                return -1;
+                goto cleanup;
             }
             uint32_t mport = 0;
             if (!parse_u32_strict(tok[1], 65535u, &mport)) {
-                return -1;
+                goto cleanup;
             }
             if (strcmp(tok[0], "application") == 0) {
                 if (out->has_application || mport == 0) {
-                    return -1;
+                    goto cleanup;
                 }
                 if (strcmp(tok[2], "UDP/DTLS/SCTP") == 0 &&
                     strcmp(tok[3], "webrtc-datachannel") == 0) {
@@ -410,14 +438,14 @@ int peer_sdp_parse(const char *sdp, size_t len, peer_sdp_desc_t *out)
                 } else if (strcmp(tok[2], "DTLS/SCTP") == 0) {
                     uint32_t legacy_port = 0;
                     if (!parse_u32_strict(tok[3], 65535u, &legacy_port) || legacy_port == 0) {
-                        return -1;
+                        goto cleanup;
                     }
                     out->has_application = 1;
                     out->sctp_port = (uint16_t)legacy_port;
                     sctp_port_seen = true;
                     current_section = 1;
                 } else {
-                    return -1;
+                    goto cleanup;
                 }
             } else {
                 current_section = 2;
@@ -425,16 +453,16 @@ int peer_sdp_parse(const char *sdp, size_t len, peer_sdp_desc_t *out)
             continue;
         }
 
-        if (line[0] != 'a') {
+        if (sc->line[0] != 'a') {
             continue;
         }
 
-        sdp_scope_t *scope = (current_section == 0) ? &session_scope
-                           : (current_section == 1) ? &app_scope
+        sdp_scope_t *scope = (current_section == 0) ? &sc->session_scope
+                           : (current_section == 1) ? &sc->app_scope
                                                     : NULL;
-        const char *attr = line + 2;
+        const char *attr = sc->line + 2;
         if (strcmp(attr, "ice-mismatch") == 0) {
-            return -1;
+            goto cleanup;
         }
         if (strcmp(attr, "ice-lite") == 0) {
             out->ice_lite = 1;
@@ -443,15 +471,15 @@ int peer_sdp_parse(const char *sdp, size_t len, peer_sdp_desc_t *out)
         if (strncmp(attr, "group:BUNDLE", 12) == 0 &&
             (attr[12] == '\0' || attr[12] == ' ')) {
             if (current_section != 0 || bundle_seen) {
-                return -1;
+                goto cleanup;
             }
             bundle_seen = true;
             if (attr[12] == ' ') {
                 size_t blen = strlen(attr + 13);
-                if (blen >= sizeof(bundle_line)) {
-                    return -1;
+                if (blen >= sizeof(sc->bundle_line)) {
+                    goto cleanup;
                 }
-                memcpy(bundle_line, attr + 13, blen + 1u);
+                memcpy(sc->bundle_line, attr + 13, blen + 1u);
             }
             continue;
         }
@@ -464,21 +492,20 @@ int peer_sdp_parse(const char *sdp, size_t len, peer_sdp_desc_t *out)
             const char *v = attr + 10;
             if (!is_ice_char_string(v, 4, 256) ||
                 (scope->ufrag[0] != '\0' && strcmp(scope->ufrag, v) != 0)) {
-                return -1;
+                goto cleanup;
             }
             strcpy(scope->ufrag, v);
         } else if (strncmp(attr, "ice-pwd:", 8) == 0) {
             const char *v = attr + 8;
             if (!is_ice_char_string(v, 22, 256) ||
                 (scope->pwd[0] != '\0' && strcmp(scope->pwd, v) != 0)) {
-                return -1;
+                goto cleanup;
             }
             strcpy(scope->pwd, v);
         } else if (strncmp(attr, "fingerprint:", 12) == 0) {
-            char fp_copy[PEER_SDP_MAX_LINE + 1u];
-            strcpy(fp_copy, attr + 12);
-            if (parse_fingerprint_attr(scope, fp_copy) != 0) {
-                return -1;
+            strcpy(sc->fp_copy, attr + 12);
+            if (parse_fingerprint_attr(scope, sc->fp_copy) != 0) {
+                goto cleanup;
             }
         } else if (strncmp(attr, "setup:", 6) == 0) {
             const char *v = attr + 6;
@@ -490,29 +517,29 @@ int peer_sdp_parse(const char *sdp, size_t len, peer_sdp_desc_t *out)
             } else if (strcmp(v, "actpass") == 0) {
                 st = PEER_SDP_SETUP_ACTPASS;
             } else {
-                return -1;
+                goto cleanup;
             }
             if (scope->setup != PEER_SDP_SETUP_NONE && scope->setup != st) {
-                return -1;
+                goto cleanup;
             }
             scope->setup = st;
         } else if (current_section == 1 && strncmp(attr, "mid:", 4) == 0) {
             const char *v = attr + 4;
             if (out->mid[0] != '\0' || !is_sdp_token(v) || strlen(v) >= sizeof(out->mid)) {
-                return -1;
+                goto cleanup;
             }
             strcpy(out->mid, v);
         } else if (current_section == 1 && strncmp(attr, "sctp-port:", 10) == 0) {
             uint32_t sp = 0;
             if (sctp_port_seen || !parse_u32_strict(attr + 10, 65535u, &sp) || sp == 0) {
-                return -1;
+                goto cleanup;
             }
             out->sctp_port = (uint16_t)sp;
             sctp_port_seen = true;
         } else if (current_section == 1 && strncmp(attr, "max-message-size:", 17) == 0) {
             uint32_t mm = 0;
             if (max_msg_seen || !parse_u32_strict(attr + 17, UINT32_MAX, &mm)) {
-                return -1;
+                goto cleanup;
             }
             max_msg_seen = true;
             if (mm > 0 && mm < PEER_DCEP_MAX_MESSAGE_BYTES) {
@@ -520,11 +547,11 @@ int peer_sdp_parse(const char *sdp, size_t len, peer_sdp_desc_t *out)
             }
         } else if (current_section == 1 && strncmp(attr, "candidate:", 10) == 0) {
             peer_ice_candidate_t cand;
-            int rc = peer_sdp_parse_candidate(line, strlen(line), &cand);
-            if (rc < 0) {
-                return -1;
+            int crc = peer_sdp_parse_candidate(sc->line, strlen(sc->line), &cand);
+            if (crc < 0) {
+                goto cleanup;
             }
-            if (rc == 0) {
+            if (crc == 0) {
                 bool dup = false;
                 for (size_t i = 0; i < out->candidate_count; ++i) {
                     if (peer_addr4_equal(&out->candidates[i].addr, &cand.addr)) {
@@ -540,31 +567,31 @@ int peer_sdp_parse(const char *sdp, size_t len, peer_sdp_desc_t *out)
     }
 
     if (header_stage < 4 || !out->has_application) {
-        return -1;
+        goto cleanup;
     }
     if (!sctp_port_seen) {
         out->sctp_port = 5000u;
     }
 
-    const char *ufrag = app_scope.ufrag[0] ? app_scope.ufrag : session_scope.ufrag;
-    const char *pwd = app_scope.pwd[0] ? app_scope.pwd : session_scope.pwd;
+    const char *ufrag = sc->app_scope.ufrag[0] ? sc->app_scope.ufrag : sc->session_scope.ufrag;
+    const char *pwd = sc->app_scope.pwd[0] ? sc->app_scope.pwd : sc->session_scope.pwd;
     /* RFC 8122: media-level fingerprint attributes override the entire session fingerprint set. */
-    const char *fp = app_scope.fingerprint_seen ? app_scope.fingerprint
-                                                : session_scope.fingerprint;
-    peer_sdp_setup_t setup = (app_scope.setup != PEER_SDP_SETUP_NONE)
-                                 ? app_scope.setup
-                                 : session_scope.setup;
+    const char *fp = sc->app_scope.fingerprint_seen ? sc->app_scope.fingerprint
+                                                    : sc->session_scope.fingerprint;
+    peer_sdp_setup_t setup = (sc->app_scope.setup != PEER_SDP_SETUP_NONE)
+                                 ? sc->app_scope.setup
+                                 : sc->session_scope.setup;
 
     if (ufrag[0] == '\0' || pwd[0] == '\0' || fp[0] == '\0' ||
         setup == PEER_SDP_SETUP_NONE) {
-        return -1;
+        goto cleanup;
     }
     if (out->mid[0] == '\0') {
         strcpy(out->mid, "0");
     }
-    if (bundle_seen && bundle_line[0] != '\0') {
+    if (bundle_seen && sc->bundle_line[0] != '\0') {
         char *mids[16];
-        size_t nmids = split_spaces(bundle_line, mids, 16);
+        size_t nmids = split_spaces(sc->bundle_line, mids, 16);
         bool mid_in_bundle = false;
         for (size_t i = 0; i < nmids && i < 16u; ++i) {
             if (strcmp(mids[i], out->mid) == 0) {
@@ -573,7 +600,7 @@ int peer_sdp_parse(const char *sdp, size_t len, peer_sdp_desc_t *out)
             }
         }
         if (!mid_in_bundle) {
-            return -1;
+            goto cleanup;
         }
     }
 
@@ -581,7 +608,12 @@ int peer_sdp_parse(const char *sdp, size_t len, peer_sdp_desc_t *out)
     strcpy(out->pwd, pwd);
     strcpy(out->fingerprint, fp);
     out->setup = setup;
-    return 0;
+    rc = 0;
+
+cleanup:
+    peer_pal_zeroize(sc, sizeof(*sc));
+    peer_pal_free(sc);
+    return rc;
 }
 
 static int sdp_appendf(char *out, size_t cap, size_t *used, const char *fmt, ...)
@@ -657,24 +689,48 @@ int peer_sdp_build(char *out, size_t cap, size_t *out_len,
         return -1;
     }
 
+    char rel_ip_str[16] = "0.0.0.0";
+    uint16_t rel_port = 0u;
+    for (size_t i = 0; i < local_cand_count; ++i) {
+        if (local_cands[i].addr.valid &&
+            local_cands[i].type == PEER_ICE_CAND_HOST) {
+            peer_pal_format_ipv4(local_cands[i].addr.ip_be, rel_ip_str);
+            rel_port = local_cands[i].addr.port;
+            break;
+        }
+    }
+
     for (size_t i = 0; i < local_cand_count; ++i) {
         if (!local_cands[i].addr.valid) {
             continue;
         }
         char ip_str[16];
         peer_pal_format_ipv4(local_cands[i].addr.ip_be, ip_str);
-        const char *typ = (local_cands[i].type == PEER_ICE_CAND_SRFLX) ? "srflx"
-                        : (local_cands[i].type == PEER_ICE_CAND_PRFLX) ? "prflx"
-                        : (local_cands[i].type == PEER_ICE_CAND_RELAY) ? "relay"
-                                                                       : "host";
-        if (sdp_appendf(out, cap, &used,
-                        "a=candidate:%u 1 udp %u %s %u typ %s\r\n",
-                        (unsigned)(i + 1u),
-                        (unsigned)local_cands[i].priority,
-                        ip_str,
-                        (unsigned)local_cands[i].addr.port,
-                        typ) != 0) {
-            return -1;
+        if (local_cands[i].type == PEER_ICE_CAND_HOST) {
+            if (sdp_appendf(out, cap, &used,
+                            "a=candidate:%u 1 udp %u %s %u typ host\r\n",
+                            (unsigned)(i + 1u),
+                            (unsigned)local_cands[i].priority,
+                            ip_str,
+                            (unsigned)local_cands[i].addr.port) != 0) {
+                return -1;
+            }
+        } else {
+            const char *typ = (local_cands[i].type == PEER_ICE_CAND_SRFLX) ? "srflx"
+                            : (local_cands[i].type == PEER_ICE_CAND_PRFLX) ? "prflx"
+                                                                           : "relay";
+            /* RFC 8839 §5.1: non-host candidates MUST carry raddr and rport. */
+            if (sdp_appendf(out, cap, &used,
+                            "a=candidate:%u 1 udp %u %s %u typ %s raddr %s rport %u\r\n",
+                            (unsigned)(i + 1u),
+                            (unsigned)local_cands[i].priority,
+                            ip_str,
+                            (unsigned)local_cands[i].addr.port,
+                            typ,
+                            rel_ip_str,
+                            (unsigned)rel_port) != 0) {
+                return -1;
+            }
         }
     }
     if (sdp_appendf(out, cap, &used, "a=end-of-candidates\r\n") != 0) {
