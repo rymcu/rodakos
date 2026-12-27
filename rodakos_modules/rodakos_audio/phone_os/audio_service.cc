@@ -1,6 +1,7 @@
 #include "phone_os/audio_service.h"
 
 #include "phone_os/audio_output_service.h"
+#include "third_party/minimp3/minimp3.h"
 
 #include <algorithm>
 #include <cctype>
@@ -11,7 +12,6 @@
 
 #include <esp_heap_caps.h>
 #include <esp_log.h>
-#include <mp3dec.h>
 
 namespace rodakos {
 namespace {
@@ -19,7 +19,7 @@ constexpr const char* TAG = "AudioService";
 constexpr const char* kOutputOwner = "audio-playback";
 constexpr size_t kPlaybackBufferSize = 4096;
 constexpr int kMp3ReadBufferSize = 16 * 1024;
-constexpr int kMp3RefillThreshold = 2 * MAINBUF_SIZE;
+constexpr int kMp3RefillThreshold = 3880;
 constexpr int kMp3MaxConsecutiveBadFrames = 8;
 constexpr uint32_t kTaskStackWords = 6144;
 
@@ -248,27 +248,90 @@ bool FindMp3AudioEnd(FILE* fp, size_t file_size, size_t& audio_end) {
     return fseek(fp, 0, SEEK_SET) == 0;
 }
 
-uint32_t ReadBe32(const unsigned char* data) {
+struct Mp3HeaderInfo {
+    int sample_rate = 0;
+    int channels = 0;
+    int bitrate_kbps = 0;
+    int samples_per_frame = 0;
+    int header_bytes = 0;
+    int side_info_bytes = 0;
+    int frame_bytes = 0;
+};
+
+int FindMp3SyncWord(const uint8_t* data, int size) {
+    for (int i = 0; i + 1 < size; ++i) {
+        if (data[i] == 0xff && (data[i + 1] & 0xe0) == 0xe0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool ParseMp3Header(const uint8_t* h, Mp3HeaderInfo& info) {
+    if (h[0] != 0xff || (h[1] & 0xe0) != 0xe0) {
+        return false;
+    }
+    const unsigned version = (h[1] >> 3) & 3U;
+    const unsigned layer = (h[1] >> 1) & 3U;
+    const unsigned bitrate_idx = (h[2] >> 4) & 0x0fU;
+    const unsigned sr_idx = (h[2] >> 2) & 3U;
+    if (version == 1U || layer != 1U || bitrate_idx == 0U || bitrate_idx == 15U || sr_idx == 3U) {
+        return false;
+    }
+    static constexpr int kMpeg1Bitrates[15] = {
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320
+    };
+    static constexpr int kMpeg2Bitrates[15] = {
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160
+    };
+    static constexpr int kBaseSampleRates[3] = { 44100, 48000, 32000 };
+
+    const bool mpeg1 = version == 3U;
+    const int shift = mpeg1 ? 0 : (version == 2U ? 1 : 2);
+    const int sample_rate = kBaseSampleRates[sr_idx] >> shift;
+    const int bitrate_kbps = mpeg1 ? kMpeg1Bitrates[bitrate_idx] : kMpeg2Bitrates[bitrate_idx];
+    const int samples_per_frame = mpeg1 ? 1152 : 576;
+    const int padding = (h[2] >> 1) & 1;
+    const bool mono = ((h[3] >> 6) & 3U) == 3U;
+    const int header_bytes = (h[1] & 1U) != 0U ? 4 : 6;
+    const int side_info_bytes = mpeg1 ? (mono ? 17 : 32) : (mono ? 9 : 17);
+    const int frame_bytes = (samples_per_frame * bitrate_kbps * 125) / sample_rate + padding;
+    if (frame_bytes < header_bytes + side_info_bytes || frame_bytes > kMp3ReadBufferSize) {
+        return false;
+    }
+
+    info.sample_rate = sample_rate;
+    info.channels = mono ? 1 : 2;
+    info.bitrate_kbps = bitrate_kbps;
+    info.samples_per_frame = samples_per_frame;
+    info.header_bytes = header_bytes;
+    info.side_info_bytes = side_info_bytes;
+    info.frame_bytes = frame_bytes;
+    return true;
+}
+
+uint32_t ReadBe32(const uint8_t* data) {
     return (static_cast<uint32_t>(data[0]) << 24) | (static_cast<uint32_t>(data[1]) << 16) |
            (static_cast<uint32_t>(data[2]) << 8) | data[3];
 }
 
 // Encoders put a Xing (VBR) or Info (CBR) tag in the first frame's audio area; its frame count
 // gives the exact length. Without one, the first frame's bitrate gives a CBR estimate.
-uint32_t Mp3DurationMs(const unsigned char* tag, int tag_bytes, const MP3FrameInfo& info,
-                       size_t audio_bytes) {
-    const int channels = info.nChans > 0 ? info.nChans : 1;
-    const uint64_t samples_per_frame = static_cast<uint64_t>(info.outputSamps / channels);
-    if (tag_bytes >= 12 && info.samprate > 0 &&
+uint32_t Mp3DurationMs(const uint8_t* tag, int tag_bytes, const mp3dec_frame_info_t& info,
+                       int samples_per_frame, size_t audio_bytes) {
+    if (tag_bytes >= 12 && info.hz > 0 && samples_per_frame > 0 &&
         (std::memcmp(tag, "Xing", 4) == 0 || std::memcmp(tag, "Info", 4) == 0) &&
         (ReadBe32(tag + 4) & 1U) != 0) {
         const uint64_t frames = ReadBe32(tag + 8);
         return static_cast<uint32_t>(std::min<uint64_t>(
-            frames * samples_per_frame * 1000 / static_cast<uint64_t>(info.samprate), UINT32_MAX));
+            frames * static_cast<uint64_t>(samples_per_frame) * 1000ULL /
+                static_cast<uint64_t>(info.hz),
+            UINT32_MAX));
     }
-    if (info.bitrate <= 0) return 0;
+    if (info.bitrate_kbps <= 0) return 0;
+    const uint64_t bitrate_bps = static_cast<uint64_t>(info.bitrate_kbps) * 1000ULL;
     return static_cast<uint32_t>(std::min<uint64_t>(
-        static_cast<uint64_t>(audio_bytes) * 8000 / static_cast<uint64_t>(info.bitrate), UINT32_MAX));
+        static_cast<uint64_t>(audio_bytes) * 8000ULL / bitrate_bps, UINT32_MAX));
 }
 
 uint8_t* AllocateAudioBuffer(size_t size) {
@@ -748,28 +811,35 @@ bool AudioService::PlayMp3File(FILE* fp, const std::string& path, bool& stopped)
         return false;
     }
 
-    HMP3Decoder decoder = MP3InitDecoder();
-    if (decoder == nullptr) {
-        SetState(AudioPlaybackStatus::kError, "MP3 decoder unavailable");
-        return false;
-    }
-
+    // Keep both decoder state (~6.7 KiB) and scratch workspace (~16.2 KiB) off the
+    // 6 KiB playback task stack and in PSRAM when available.
+    auto* decoder = reinterpret_cast<mp3dec_t*>(AllocateAudioBuffer(sizeof(mp3dec_t)));
+    auto* scratch = reinterpret_cast<mp3dec_scratch_t*>(
+        AllocateAudioBuffer(mp3dec_scratch_size()));
     auto* read_buffer = AllocateAudioBuffer(kMp3ReadBufferSize);
     // The output adapter copies PCM into its own frame buffer before any DMA, so this staging
     // buffer may live in PSRAM. Internal RAM is fragmented once wake listening is resident.
-    auto* pcm_buffer = reinterpret_cast<short*>(
-        AllocateAudioBuffer(MAX_NCHAN * MAX_NGRAN * MAX_NSAMP * sizeof(short)));
-    if (read_buffer == nullptr || pcm_buffer == nullptr) {
-        if (read_buffer != nullptr) {
-            heap_caps_free(read_buffer);
-        }
+    auto* pcm_buffer = reinterpret_cast<mp3d_sample_t*>(
+        AllocateAudioBuffer(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(mp3d_sample_t)));
+    if (decoder == nullptr || scratch == nullptr ||
+        read_buffer == nullptr || pcm_buffer == nullptr) {
         if (pcm_buffer != nullptr) {
             heap_caps_free(pcm_buffer);
         }
-        MP3FreeDecoder(decoder);
+        if (read_buffer != nullptr) {
+            heap_caps_free(read_buffer);
+        }
+        if (scratch != nullptr) {
+            heap_caps_free(scratch);
+        }
+        if (decoder != nullptr) {
+            heap_caps_free(decoder);
+        }
         SetState(AudioPlaybackStatus::kError, "No MP3 buffer");
         return false;
     }
+    std::memset(decoder, 0, sizeof(mp3dec_t));
+    mp3dec_init(decoder);
 
     int bytes_left = 0;
     bool eof_reached = false;
@@ -780,9 +850,9 @@ bool AudioService::PlayMp3File(FILE* fp, const std::string& path, bool& stopped)
     uint32_t duration_ms = 0;
     bool force_refill = false;
     size_t read_offset = 0;
-    MP3FrameInfo output_format = {};
-    unsigned char* read_ptr = read_buffer;
-    MP3FrameInfo frame_info = {};
+    mp3dec_frame_info_t output_format = {};
+    uint8_t* read_ptr = read_buffer;
+    mp3dec_frame_info_t frame_info = {};
 
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
@@ -846,10 +916,10 @@ bool AudioService::PlayMp3File(FILE* fp, const std::string& path, bool& stopped)
             continue;
         }
 
-        const int offset = MP3FindSyncWord(read_ptr, bytes_left);
+        const int offset = FindMp3SyncWord(read_ptr, bytes_left);
         if (offset < 0) {
             if (eof_reached) {
-                if (!std::all_of(read_ptr, read_ptr + bytes_left, [](unsigned char value) { return value == 0; })) {
+                if (!std::all_of(read_ptr, read_ptr + bytes_left, [](uint8_t value) { return value == 0; })) {
                     SetState(AudioPlaybackStatus::kError, "Invalid MP3 tail");
                     failed = true;
                 }
@@ -888,18 +958,15 @@ bool AudioService::PlayMp3File(FILE* fp, const std::string& path, bool& stopped)
             force_refill = true;
             continue;
         }
-        const unsigned version = (read_ptr[1] >> 3) & 3;
-        if (version == 1 || ((read_ptr[1] >> 1) & 3) != 1) {
+        Mp3HeaderInfo header = {};
+        if (!ParseMp3Header(read_ptr, header)) {
             SetState(AudioPlaybackStatus::kError, "Unsupported MP3 frame header");
             failed = true;
             break;
         }
-        const bool mono = (read_ptr[3] >> 6) == 3;
-        const int side_info_bytes = version == 3 ? (mono ? 17 : 32) : (mono ? 9 : 17);
-        const int header_bytes = (read_ptr[1] & 1) != 0 ? 4 : 6;
-        // Helix reads CRC and side-info before testing bytesLeft for underflow.
-        // Only call it after those bytes actually exist in this buffer.
-        if (bytes_left < header_bytes + side_info_bytes) {
+        // Only pass complete, header-validated Layer III frames into minimp3 so a truncated
+        // final frame is always reported as an error rather than ignored as EOF.
+        if (bytes_left < header.frame_bytes) {
             if (eof_reached) {
                 SetState(AudioPlaybackStatus::kError, "Truncated MP3 frame");
                 failed = true;
@@ -908,80 +975,80 @@ bool AudioService::PlayMp3File(FILE* fp, const std::string& path, bool& stopped)
             force_refill = true;
             continue;
         }
-        const int decode_ret = MP3Decode(decoder, &read_ptr, &bytes_left, pcm_buffer, 0);
-        if (decode_ret != ERR_MP3_NONE) {
-            if (decode_ret == ERR_MP3_INDATA_UNDERFLOW) {
-                if (eof_reached || frame_bytes == kMp3ReadBufferSize) {
-                    SetState(AudioPlaybackStatus::kError, "Truncated MP3 frame");
-                    failed = true;
-                    break;
-                }
-                // Helix has already consumed the header and side-info on this
-                // error. Refill the original complete frame, not its payload.
-                read_ptr = frame_start;
-                bytes_left = frame_bytes;
-                force_refill = true;
+
+        frame_info = {};
+        const int decode_samples = mp3dec_decode_frame_with_scratch(
+            decoder, frame_start, header.frame_bytes, pcm_buffer, &frame_info, scratch);
+        read_ptr += header.frame_bytes;
+        bytes_left -= header.frame_bytes;
+        if (decode_samples <= 0) {
+            // A valid Layer III frame whose main_data_begin exceeds the current bit reservoir
+            // keeps decoder->header[0] == 0xff and populates reserv_buf for following frames.
+            if (frame_info.frame_bytes == header.frame_bytes && decoder->header[0] == 0xff) {
                 continue;
             }
-            if (decode_ret == ERR_MP3_MAINDATA_UNDERFLOW && bytes_left >= 0 && bytes_left < frame_bytes) {
-                continue;
-            }
-            // Some encoders write a frame whose bit reservoir Helix rejects while every other
+            // Some encoders write a frame whose side-info fails validation while every other
             // frame is valid. Drop such a frame (about 26 ms) instead of ending the song; a run
             // of them still means the stream is not decodable.
-            if (decode_ret != ERR_MP3_INDATA_UNDERFLOW && bytes_left >= 0 && bytes_left < frame_bytes &&
-                ++consecutive_bad_frames <= kMp3MaxConsecutiveBadFrames) {
-                ESP_LOGW(TAG, "Skipped undecodable MP3 frame: %d", decode_ret);
+            if (++consecutive_bad_frames <= kMp3MaxConsecutiveBadFrames) {
+                ESP_LOGW(TAG, "Skipped undecodable MP3 frame");
                 continue;
             }
-            ESP_LOGW(TAG, "MP3 decode failed: %d", decode_ret);
+            ESP_LOGW(TAG, "MP3 decode failed");
             SetState(AudioPlaybackStatus::kError, "MP3 decode failed");
             failed = true;
             break;
         }
 
         consecutive_bad_frames = 0;
-        MP3GetLastFrameInfo(decoder, &frame_info);
-        if (bytes_left < 0 || bytes_left >= frame_bytes || frame_info.outputSamps <= 0 ||
-            frame_info.outputSamps > MAX_NCHAN * MAX_NGRAN * MAX_NSAMP || frame_info.samprate <= 0 ||
-            (frame_info.nChans != 1 && frame_info.nChans != 2) || frame_info.bitsPerSample != 16 ||
-            frame_info.outputSamps % frame_info.nChans != 0 ||
-            (codec_ready && (frame_info.samprate != output_format.samprate || frame_info.nChans != output_format.nChans))) {
+        const int total_samples = decode_samples * frame_info.channels;
+        if (frame_info.frame_bytes != header.frame_bytes ||
+            frame_info.frame_offset != 0 ||
+            total_samples <= 0 ||
+            total_samples > MINIMP3_MAX_SAMPLES_PER_FRAME ||
+            frame_info.hz <= 0 ||
+            (frame_info.channels != 1 && frame_info.channels != 2) ||
+            (codec_ready && (frame_info.hz != output_format.hz ||
+                             frame_info.channels != output_format.channels))) {
             SetState(AudioPlaybackStatus::kError, "Invalid MP3 output format");
             failed = true;
             break;
         }
 
+        constexpr uint16_t kMp3BitsPerSample = 16;
         if (!codec_ready) {
-            if (!OpenOutput(static_cast<uint32_t>(frame_info.samprate),
-                            static_cast<uint16_t>(frame_info.nChans),
-                            static_cast<uint16_t>(frame_info.bitsPerSample))) {
+            if (!OpenOutput(static_cast<uint32_t>(frame_info.hz),
+                            static_cast<uint16_t>(frame_info.channels),
+                            kMp3BitsPerSample)) {
                 SetState(AudioPlaybackStatus::kError, "Codec open failed");
                 failed = true;
                 break;
             }
             codec_ready = true;
             output_format = frame_info;
-            duration_ms = Mp3DurationMs(frame_start + header_bytes + side_info_bytes,
-                                        frame_bytes - header_bytes - side_info_bytes, frame_info,
-                                        audio_end - (read_offset - static_cast<size_t>(frame_bytes)));
+            duration_ms = Mp3DurationMs(
+                frame_start + header.header_bytes + header.side_info_bytes,
+                header.frame_bytes - header.header_bytes - header.side_info_bytes,
+                frame_info,
+                decode_samples,
+                audio_end - (read_offset - static_cast<size_t>(frame_bytes)));
 
             if (mutex_ != nullptr) {
                 xSemaphoreTake(mutex_, portMAX_DELAY);
-                state_.sample_rate = static_cast<uint32_t>(frame_info.samprate);
-                state_.channels = static_cast<uint16_t>(frame_info.nChans);
-                state_.bits_per_sample = static_cast<uint16_t>(frame_info.bitsPerSample);
+                state_.sample_rate = static_cast<uint32_t>(frame_info.hz);
+                state_.channels = static_cast<uint16_t>(frame_info.channels);
+                state_.bits_per_sample = kMp3BitsPerSample;
                 state_.data_bytes = file_size;
                 state_.duration_ms = duration_ms;
                 state_.status = pause_requested_ ? AudioPlaybackStatus::kPaused : AudioPlaybackStatus::kPlaying;
                 state_.message = pause_requested_ ? "Paused" : "Playing";
                 xSemaphoreGive(mutex_);
             }
-            ESP_LOGI(TAG, "MP3 stream: %d Hz, %d ch, %d bits",
-                     frame_info.samprate, frame_info.nChans, frame_info.bitsPerSample);
+            ESP_LOGI(TAG, "MP3 stream: %d Hz, %d ch, %u bits",
+                     frame_info.hz, frame_info.channels, static_cast<unsigned>(kMp3BitsPerSample));
         }
 
-        const int output_bytes = frame_info.outputSamps * (frame_info.bitsPerSample / 8);
+        const int output_bytes = total_samples * static_cast<int>(sizeof(mp3d_sample_t));
         if (!output_.WriteForOwner(kOutputOwner, pcm_buffer, output_bytes)) {
             SetState(AudioPlaybackStatus::kError, "Audio output failed");
             failed = true;
@@ -995,8 +1062,8 @@ bool AudioService::PlayMp3File(FILE* fp, const std::string& path, bool& stopped)
             const size_t consumed = file_offset > buffered ? file_offset - buffered : 0;
             UpdateProgress(std::min(consumed, file_size), file_size);
         }
-        samples_played += static_cast<uint64_t>(frame_info.outputSamps / frame_info.nChans);
-        UpdatePosition(static_cast<uint32_t>(samples_played * 1000 / frame_info.samprate), duration_ms);
+        samples_played += static_cast<uint64_t>(decode_samples);
+        UpdatePosition(static_cast<uint32_t>(samples_played * 1000ULL / frame_info.hz), duration_ms);
     }
 
     if (codec_ready && (failed || stopped)) {
@@ -1004,7 +1071,8 @@ bool AudioService::PlayMp3File(FILE* fp, const std::string& path, bool& stopped)
     }
     heap_caps_free(pcm_buffer);
     heap_caps_free(read_buffer);
-    MP3FreeDecoder(decoder);
+    heap_caps_free(scratch);
+    heap_caps_free(decoder);
 
     if (!failed && !stopped && !codec_ready) {
         SetState(AudioPlaybackStatus::kError, "No MP3 frames");

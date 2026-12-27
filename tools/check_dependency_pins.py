@@ -55,7 +55,7 @@ REVIEWED_OVERLAY_PINS = {
 # path, override_path, or git source swaps the reviewed package for unreviewed code, so the inventory holds
 # with or without a lock file; a lock that resolves any other package from the Registry needs review here.
 MANAGED_REGISTRY_IDENTITIES = frozenset({
-    "78/esp-opus", "78/esp-opus-encoder", "chmorgan/esp-libhelix-mp3", "espressif/button", "espressif/cjson",
+    "78/esp-opus", "78/esp-opus-encoder", "espressif/button", "espressif/cjson",
     "espressif/dl_fft", "espressif/esp-dsp", "espressif/esp-sr", "espressif/esp_cam_sensor",
     "espressif/esp_codec_dev", "espressif/esp_io_expander", "espressif/esp_lcd_touch",
     "espressif/esp_lcd_touch_gt911", "espressif/esp_libsrtp", "espressif/esp_lvgl_port", "espressif/esp_new_jpeg",

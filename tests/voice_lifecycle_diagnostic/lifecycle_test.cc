@@ -1,4 +1,6 @@
 #include "phone_os/voice_lifecycle_diagnostic.h"
+#include "phone_os/voice_playback_diagnostic.h"
+#include "phone_os/voice_startup_milestones.h"
 #include "test_framework.h"
 
 #include <atomic>
@@ -231,9 +233,71 @@ RODAK_TEST("parallel serial requests produce one admitted id and the matching co
     RODAK_CHECK_EQ(f.deinit_calls.load(), 1u);
 }
 
-RODAK_TEST("voice mutations and other serial writes are denied throughout operation but AEC reads remain") {
+RODAK_TEST("six seconds of jitter and burst keep 300 frames and release six exact batches") {
+    using S = VoiceReplaySchedule;
+    for (auto mode : {VoiceReplayMode::kJitter, VoiceReplayMode::kBurst}) {
+        const unsigned hold_ms = mode == VoiceReplayMode::kJitter ? 80 : 480;
+        unsigned batches = 0, delayed = 0;
+        for (unsigned first = 0; first < S::kFrames;) {
+            const auto at = S::ArrivalMs(mode, first);
+            unsigned next = first + 1;
+            while (next < S::kFrames && S::ArrivalMs(mode, next) == at) ++next;
+            if (next != S::kFrames) RODAK_CHECK(S::ArrivalMs(mode, next) > at);
+            if (next - first > 1) {
+                RODAK_CHECK_EQ(at - first * 20, hold_ms);
+                RODAK_CHECK_EQ(next - first, hold_ms / 20 + 1);
+                RODAK_CHECK_EQ(at / 1000, batches);
+                ++batches;
+                delayed += next - first - 1;
+            }
+            RODAK_CHECK_EQ(at, (next - 1) * 20);
+            first = next;
+        }
+        RODAK_CHECK_EQ(S::kFrames, 300U);
+        RODAK_CHECK_EQ(batches, 6U);
+        RODAK_CHECK_EQ(delayed, 6 * hold_ms / 20);
+    }
+}
+
+RODAK_TEST("replay metrics count one starvation per gap and only successful reprimes") {
+    VoiceReplayStats s;
+    s.OnRefill(50000, 0, true);
+    s.OnWritten();
+    s.OnRefill(70000, 70000, true);
+    s.OnRefill(80000, 70000, false);
+    RODAK_CHECK_EQ(s.underruns, 0U);
+    s.OnRefill(550000, 70000, true);
+    s.OnRefill(551000, 70000, true);
+    RODAK_CHECK_EQ(s.underruns, 1U);
+    RODAK_CHECK_EQ(s.reprimes, 0U);
+    s.OnWritten();
+    s.OnWritten();
+    RODAK_CHECK_EQ(s.reprimes, 1U);
+    RODAK_CHECK_EQ(s.written, 3U);
+    VoiceReplayStats::Peak(s.rx_queue_age_max_us, 480123);
+    VoiceReplayStats::Peak(s.rx_queue_age_max_us, 80123);
+    RODAK_CHECK_EQ(s.rx_queue_age_max_us, 480123U);
+}
+
+RODAK_TEST("startup offsets use relative microseconds and reserve the missing sentinel") {
+    using M = VoiceStartupMilestones;
+    M m;
+    const int64_t start = (int64_t{1} << 45) + 999;
+    m.Begin(17, start);
+    m.Mark(M::kCaptureReady, start + 1999);
+    m.Mark(M::kCaptureReady, start + 2001);
+    RODAK_CHECK_EQ(m.ms[M::kCaptureReady], 1U);
+    m.Mark(M::kCredentialReady, start + int64_t{UINT32_MAX} * 1000);
+    RODAK_CHECK_EQ(m.ms[M::kCredentialReady], UINT32_MAX - 1);
+    m.Begin(18, start);
+    RODAK_CHECK_EQ(m.ms[M::kCredentialReady], UINT32_MAX);
+    RODAK_CHECK_EQ(m.ms[M::kAccepted], 0U);
+}
+
+RODAK_TEST("voice mutations and other serial writes are denied throughout operation but reads remain") {
     Fixture f;
     const std::vector<std::string> writes = {"RODAK_VOICE_TEST_V1 wake", "RODAK_VOICE_TEST_V1 stop",
+        "RODAK_VOICE_TEST_V1 voice_diag jitter", "RODAK_VOICE_TEST_V1 voice_diag burst",
         "RODAK_VOICE_TEST_V1 audio_clear", "RODAK_VOICE_TEST_V1 audio_live", "RODAK_VOICE_TEST_V1 audio_begin 1",
         "RODAK_VOICE_TEST_V1 audio_chunk 0 ff", "RODAK_VOICE_TEST_V1 aec_arm 10", "RODAK_VOICE_TEST_V1 aec_stop",
         "RODAK_VOICE_TEST_V1 aec_clear", "RODAK_VOICE_TEST_V1 wake_policy adaptive",
@@ -242,6 +306,7 @@ RODAK_TEST("voice mutations and other serial writes are denied throughout operat
     const auto check = [&] {
         for (const auto& line : writes) RODAK_CHECK(f.diagnostic.BlocksSerialMutation(line));
         RODAK_CHECK_FALSE(f.diagnostic.BlocksSerialMutation("RODAK_VOICE_TEST_V1 aec_status"));
+        RODAK_CHECK_FALSE(f.diagnostic.BlocksSerialMutation("RODAK_VOICE_TEST_V1 voice_diag startup"));
         RODAK_CHECK_FALSE(f.diagnostic.BlocksSerialMutation("RODAK_VOICE_TEST_V1 aec_read 0 0 1"));
     };
     f.Queue(); check();

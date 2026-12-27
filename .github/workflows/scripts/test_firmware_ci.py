@@ -1296,6 +1296,15 @@ class StageBAuditTests(unittest.TestCase):
         sources = stage_b_sources(("audio", "voice"), components, config)
         symbols = {"rodakos::VoiceWakeService::Start()": "T"}
         self.assertEqual(firmware_ci.stage_b_problems(("audio", "voice"), components, config, sources, symbols), [])
+        off = {**config, "CONFIG_RODAKOS_VOICE_DIAGNOSTICS": "n"}
+        trimmed = stage_b_sources(("audio", "voice"), components, off)
+        self.assertEqual(firmware_ci.stage_b_problems(("audio", "voice"), components, off, trimmed, symbols), [])
+        for method in ("StartPlaybackDiagnostic", "RunPlaybackDiagnostic", "GetPlaybackDiagnostic",
+                       "ReplayDiagnosticFrames", "RequestPlaybackDiagnosticStop", "ReplayCurrentLocked"):
+            leaked = {**symbols, f"rodakos::VoiceAssistantService::{method}()": "T"}
+            self.assertTrue(any("VOICE_DIAGNOSTICS" in p for p in
+                                firmware_ci.stage_b_problems(("audio", "voice"), components, off,
+                                                             trimmed, leaked)))
         missing = dict(config)
         del missing["CONFIG_RODAKOS_WAKE_AGC"]
         self.assertTrue(any("rodakos_voice is built but ['CONFIG_RODAKOS_WAKE_AGC']" in p for p in

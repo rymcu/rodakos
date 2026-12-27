@@ -153,6 +153,27 @@ RODAK_TEST("Authority record roundtrips active and candidate without admitting a
     RODAK_CHECK_FALSE(rodakos::DecodeServerAuthority("{}", decoded, error));
 }
 
+RODAK_TEST("WiFi trials require cloud confirmation for bound or unreadable identity") {
+    trust_test::Reset();
+    DeviceCloudConfigService service;
+    RODAK_CHECK_FALSE(service.WiFiTrialRequiresCloudConfirmation());
+    trust_test::read_error_key = "device_cloud/registered";
+    RODAK_CHECK(service.WiFiTrialRequiresCloudConfirmation());
+    trust_test::read_error_key.clear();
+    trust_test::SeedBoundLegacy();
+    RODAK_CHECK(service.WiFiTrialRequiresCloudConfirmation());
+    for (const auto* key : {"device_cloud/registered", "device_cloud/activated",
+                            "device_cloud/device_secret", "device_cloud/unbind_pending"}) {
+        trust_test::read_error_key = key;
+        RODAK_CHECK(service.WiFiTrialRequiresCloudConfirmation());
+    }
+    trust_test::read_error_key.clear();
+    trust_test::booleans["device_cloud/activated"] = false;
+    RODAK_CHECK(service.WiFiTrialRequiresCloudConfirmation());
+    trust_test::booleans["device_cloud/registered"] = false;
+    RODAK_CHECK_FALSE(service.WiFiTrialRequiresCloudConfirmation());
+}
+
 RODAK_TEST("Existing binding USB upgrade stays pending and leaves old identity untouched") {
     trust_test::Reset(); trust_test::SeedBoundLegacy();
     DeviceCloudConfigService service;
@@ -787,6 +808,7 @@ RODAK_TEST("Background renewal refreshes the token before expiry so voice prepar
     DeviceCloudConfig config;
     RODAK_CHECK(service.PrepareVoiceConfig(config));
     RODAK_CHECK(trust_test::requests.empty());
+    RODAK_CHECK_EQ(config.voice_credential_path, rodakos::VoiceCredentialPath::kCached);
     RODAK_CHECK_EQ(config.aiot_access_token, "renewed-in-background");
     RODAK_CHECK_FALSE(service.RenewAccessTokenIfDue());
 }
@@ -799,6 +821,7 @@ RODAK_TEST("A failed background renewal keeps the valid token, hides the error a
     service.InvalidateAccessTokenFreshness("new-token");
     DeviceCloudConfig config;
     RODAK_CHECK(service.PrepareVoiceConfig(config));
+    RODAK_CHECK_EQ(config.voice_credential_path, rodakos::VoiceCredentialPath::kRefreshed);
     RODAK_CHECK_EQ(service.diagnostic(), CloudDiagnosticCode::kReady);
     const auto before = trust_test::strings;
     trust_test::AdvanceTimeMs(3300000);
@@ -907,6 +930,7 @@ RODAK_TEST("A preparation that waited out a renewal never publishes a false refr
         RODAK_CHECK_EQ(prepared, renewal_ok);
         if (renewal_ok) {
             RODAK_CHECK_EQ(waiter.aiot_access_token, "renewed-while-appearance-waits");
+            RODAK_CHECK_EQ(waiter.voice_credential_path, rodakos::VoiceCredentialPath::kWaitedForRefresh);
         } else {
             RODAK_CHECK_EQ(waiter_failure, CloudDiagnosticCode::kRefreshFailed);
         }

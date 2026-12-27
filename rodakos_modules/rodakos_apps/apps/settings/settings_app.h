@@ -88,7 +88,8 @@ public:
     void OnWiFiScanAsyncComplete(const std::vector<WiFiScanResult>& results);
     void OnWiFiConnectAsyncComplete(WiFiStatus status,
                                     const std::string& ssid,
-                                    const std::string& password);
+                                    const std::string& password,
+                                    uint32_t link_generation);
 
 private:
     // 页面切换

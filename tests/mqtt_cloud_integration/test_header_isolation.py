@@ -152,6 +152,7 @@ class HeaderIsolationTests(unittest.TestCase):
             "dev_audio_codec.h",
             "esp_codec_dev.h",
             "mp3dec.h",
+            "minimp3.h",
             "voice_wake_service.h",
             "voice_identity.h",
             "realtime_voice_service.h",
@@ -399,6 +400,44 @@ class HeaderIsolationTests(unittest.TestCase):
             if Path(h).resolve().as_posix().startswith(repo_root_posix + "/")
         ]
         self.assertEqual(repo_headers, [runner_header.resolve().relative_to(ROOT).as_posix()])
+
+    def test_crash_record_compiles_without_sdk_or_ui_headers(self):
+        environment = {**os.environ, "LC_ALL": "C"}
+        crash_source = resolve_source("phone_os/crash_record.cc", ROOT)
+        crash_header = resolve_source("phone_os/crash_record.h", ROOT)
+        source = str(crash_source)
+        base_cmd = [
+            COMPILER,
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Wpedantic",
+            "-Werror",
+            *[f"-I{inc}" for inc in resolve_include_roots(ROOT)],
+        ]
+        preprocess = subprocess.run(
+            [*base_cmd, "-E", "-H", source],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=environment,
+        )
+        self.assertEqual(preprocess.returncode, 0, preprocess.stderr)
+        syntax = subprocess.run(
+            [*base_cmd, "-fsyntax-only", source],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=environment,
+        )
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        repo_root_posix = ROOT.as_posix()
+        repo_headers = [
+            Path(h).resolve().relative_to(ROOT).as_posix()
+            for h in self._extract_included_headers(preprocess.stderr)
+            if Path(h).resolve().as_posix().startswith(repo_root_posix + "/")
+        ]
+        self.assertEqual(repo_headers, [crash_header.resolve().relative_to(ROOT).as_posix()])
 
     def test_app_actor_loop_compiles_without_sdk_or_ui_headers(self):
         environment = {**os.environ, "LC_ALL": "C"}

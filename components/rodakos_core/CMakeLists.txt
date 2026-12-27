@@ -7,6 +7,7 @@ set(_rodak_core_srcs
     "rodakos_adapters/wifi_connection_policy.cc"
     "phone_os/app_actor_loop.cc"
     "phone_os/battery_monitor.cc"
+    "phone_os/crash_record.cc"
     "phone_os/internal_work_slot.cc"
     "phone_os/light_service.cc"
     "phone_os/product_stage_runner.cc"
@@ -84,4 +85,14 @@ endif()
 idf_build_get_property(_rodak_release_tests RODAKOS_RELEASE_TESTS)
 if(_rodak_release_tests OR RODAKOS_RELEASE_TESTS)
     target_compile_definitions(${COMPONENT_LIB} PUBLIC RODAKOS_RELEASE_TESTS=1)
+endif()
+
+idf_build_get_property(_rodak_esp_tee_build ESP_TEE_BUILD)
+if(NOT BOOTLOADER_BUILD AND NOT _rodak_esp_tee_build)
+    # Wrap ESP-IDF's default panic handler to latch a <= 128 B CRC32-protected summary into
+    # RTC_NOINIT RAM before delegating directly to __real_esp_panic_handler.
+    target_link_libraries(${COMPONENT_LIB} INTERFACE
+        "-Wl,--wrap=esp_panic_handler"
+        "-u __wrap_esp_panic_handler"
+    )
 endif()

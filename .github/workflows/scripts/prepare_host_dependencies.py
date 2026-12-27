@@ -12,7 +12,6 @@ from ruamel.yaml import YAML
 
 
 HOST_COMPONENTS = (
-    "chmorgan/esp-libhelix-mp3",
     "espressif/cjson",
     "espressif/esp-sr",
     "espressif/esp_codec_dev",

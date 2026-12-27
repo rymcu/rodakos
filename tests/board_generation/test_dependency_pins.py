@@ -24,7 +24,7 @@ GT911 = "espressif/esp_lcd_touch_gt911"
 class DependencyPinChecksTests(unittest.TestCase):
     def test_repository_manifests_have_unique_complete_pins(self):
         resolved = check_dependency_pins.check_dependency_pins(REPO_ROOT, check_lock=True)
-        self.assertGreaterEqual(len(resolved), 22)
+        self.assertGreaterEqual(len(resolved), 21)
         for dep_name, expected_ver in check_dependency_pins.REVIEWED_OVERLAY_PINS.items():
             self.assertIn(dep_name, resolved)
             manifest, actual_ver = resolved[dep_name]
@@ -788,7 +788,7 @@ class RegistrySourceInventoryTests(unittest.TestCase):
         self.assertEqual(types["idf"], "idf")
         self.assertEqual({types["cmake_utilities"], types["esp_io_expander_pca9557"]}, {"local"})
         resolved = check_dependency_pins.check_dependency_pins(REPO_ROOT, check_lock=True)
-        self.assertEqual(len(resolved), 22)
+        self.assertEqual(len(resolved), 21)
         # Transitive Registry packages stay locked-only; they are never demanded as direct pins.
         for transitive in ("espressif/esp-dsp", "espressif/dl_fft", "espressif/esp_cam_sensor"):
             self.assertNotIn(transitive, resolved)
@@ -835,9 +835,9 @@ class RegistrySourceInventoryTests(unittest.TestCase):
                  '  espressif/tinyusb:\n    version: "0.21.0~1"\n', "espressif/tinyusb", "espressif/tinyusb"),
                 ("rodakos_modules/rodakos_camera/idf_component.yml",
                  '  espressif/usb:\n    version: "1.5.0"\n', "usb", "espressif/usb"),
-                ("rodakos_modules/rodakos_audio/idf_component.yml",
-                 '  chmorgan/esp-libhelix-mp3:\n    version: "1.0.3"\n', "chmorgan/esp-libhelix-mp3",
-                 "chmorgan/esp-libhelix-mp3"),
+                ("rodakos_modules/rodakos_voice/idf_component.yml",
+                 '  78/esp-opus:\n    version: "1.0.5"\n', "78/esp-opus",
+                 "78/esp-opus"),
                 ("rodakos_modules/esp_peer/idf_component.yml",
                  '  espressif/esp_libsrtp:\n    version: "^1.0.0"\n', "espressif/esp_libsrtp",
                  "espressif/esp_libsrtp")):
@@ -887,7 +887,7 @@ class RegistrySourceInventoryTests(unittest.TestCase):
 
     def test_no_lock_check_needs_no_lock_file(self):
         (self.root / "dependencies.lock").unlink()
-        self.assertEqual(len(check_dependency_pins.check_dependency_pins(self.root, check_lock=False)), 22)
+        self.assertEqual(len(check_dependency_pins.check_dependency_pins(self.root, check_lock=False)), 21)
         self.assert_rejected(r"Missing dependencies.lock")
 
     def test_flow_root_cannot_hide_a_local_lvgl(self):
@@ -1092,14 +1092,14 @@ class LineLexingTests(unittest.TestCase):
         self.append_dependency(HAL_MANIFEST, block)
         resolved = check_dependency_pins.check_dependency_pins(self.root, check_lock=False)
         self.assertEqual(resolved["rodak_board_probe"], (self.root / HAL_MANIFEST, "override:local/probe"))
-        self.assertEqual(len(resolved), 23)
+        self.assertEqual(len(resolved), 22)
         self.assert_rejected(r"^Unlocked dependencies added to RodakOS manifests without lock update: "
                              r"rodak_board_probe$")
         lock = self.text("dependencies.lock").replace(
             "  idf:\n", "  rodak_board_probe:\n    dependencies: []\n    source:\n      path: x\n      type: local\n"
                         "    version: 0.1.0\n  idf:\n").replace("- idf\n", "- idf\n- rodak_board_probe\n")
         self.write("dependencies.lock", lock)
-        self.assertEqual(len(check_dependency_pins.check_dependency_pins(self.root, check_lock=True)), 23)
+        self.assertEqual(len(check_dependency_pins.check_dependency_pins(self.root, check_lock=True)), 22)
         # The same plain bool on a Registry or git entry stays a non-string scalar that must be quoted.
         for body in ('  rodak_registry_probe:\n    version: "1.0.0"\n    require: false\n',
                      "  rodak_git_probe:\n    git: https://example.invalid/p.git\n    require: false\n"):
@@ -1113,8 +1113,8 @@ class LineLexingTests(unittest.TestCase):
         for check_lock in (True, False):
             with self.subTest(check_lock=check_lock):
                 self.assertEqual(len(check_dependency_pins.check_dependency_pins(REPO_ROOT, check_lock=check_lock)),
-                                 22)
-        self.assertEqual(len(check_dependency_pins.MANAGED_REGISTRY_IDENTITIES), 27)
+                                 21)
+        self.assertEqual(len(check_dependency_pins.MANAGED_REGISTRY_IDENTITIES), 26)
         for manifest in rodak_paths.iter_rodakos_manifests(REPO_ROOT):
             with self.subTest(manifest=manifest.relative_to(REPO_ROOT).as_posix()):
                 self.assertIsInstance(rodak_paths.load_manifest(manifest), dict)

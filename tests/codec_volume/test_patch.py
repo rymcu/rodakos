@@ -11,7 +11,7 @@ import sys as _rodak_sys
 _RODAK_TOOLS = str(Path(__file__).resolve().parents[2] / 'tools')
 if _RODAK_TOOLS not in _rodak_sys.path:
     _rodak_sys.path.insert(0, _RODAK_TOOLS)
-from rodak_paths import resolve_manifest_for_dependency  # noqa: E402
+from rodak_paths import load_manifest, resolve_board_dir, resolve_manifest_for_dependency  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -19,6 +19,25 @@ SPEC = importlib.util.spec_from_file_location(
 )
 PATCH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PATCH)
+
+
+class BigSmartAudioTests(unittest.TestCase):
+    def test_initial_tx_matches_playback_and_capture_frame_width(self):
+        board = load_manifest(resolve_board_dir("rymcu_bigsmart") / "board_peripherals.yaml")
+        ports = {p["name"]: p for p in board["peripherals"] if p["type"] == "i2s"}
+        self.assertEqual(ports["i2s_audio_out"]["format"], "std-out")
+        self.assertEqual(ports["i2s_audio_in"]["format"], "tdm-in")
+        tx = ports["i2s_audio_out"]["config"]
+        rx = ports["i2s_audio_in"]["config"]
+        self.assertEqual(tx["port"], rx["port"])
+        self.assertEqual(tx["slot_mode"], "I2S_SLOT_MODE_STEREO")
+        self.assertEqual(tx["slot_mask"], "I2S_STD_SLOT_BOTH")
+        self.assertEqual(tx["slot_bit_width"], "I2S_SLOT_BIT_WIDTH_AUTO")
+        self.assertEqual(int(tx["ws_width"]), 32)
+        frame_bits = 2 * int(tx["data_bit_width"])
+        self.assertEqual(frame_bits, 64)
+        self.assertEqual(frame_bits, int(rx["total_slot"]) * int(rx["data_bit_width"]))
+
 
 class CodecPatchTests(unittest.TestCase):
     def setUp(self):

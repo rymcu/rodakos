@@ -31,7 +31,7 @@ Application-level `stopped` logs precede `Finished` in the state diagram above. 
 
 ## Task Ownership and Stop Rules
 
-- First admission allocates a fixed 16-slot PSRAM record pool with zero internal-heap fallback. Pool allocation failure, slot exhaustion, closed owners, or generation wrap-around reject new spawns cleanly. The resident pool consumes PSRAM and must not count as zero-cost RAM savings.
+- The retirement table has 16 slots. Targets with PSRAM and external BSS reserve it in static storage. It occupies 448 B on BigSmart. Other targets allocate the table on first admission. Allocation failure, full slots, closed owners, or exhausted generations prevent admission.
 - Slots store numeric owner IDs and generation numbers rather than raw owner pointers. Service mutexes guard ticket copies and replacements, while the retiree lock guards slot entries alone.
 - Callers reserve a slot before calling `xTaskCreateWithCaps`, and the entry wrapper waits until the handle publishes before entering the worker body. Failed task creation cancels the new slot and restores the previous ticket so later `Stop` calls still join any prior retiring task.
 - Logical service cleanup may admit the next stream generation while retaining the retiree ticket. External `Stop` copies the exact ticket under the service mutex, requests stop, releases the mutex, and joins that ticket without chasing newer generations.

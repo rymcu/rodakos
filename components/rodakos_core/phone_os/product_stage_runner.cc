@@ -2,6 +2,7 @@
 
 #if defined(ESP_PLATFORM) && defined(IDF_VER)
 #include "factory_reset.h"
+#include "phone_os/crash_record.h"
 #include "phone_os/time_service.h"
 #include "rodakos_adapters/wifi_adapter.h"
 #include "rodakos_adapters/wifi_config.h"
@@ -21,6 +22,7 @@ namespace {
 constexpr const char* TAG = "RodakOS";
 
 bool DeviceInitNvsAndFactoryReset(void*) {
+    InitBootCrashRecord();
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -209,6 +211,11 @@ BootOutcome Run(const ProductHooks& hooks, const ProductSystemOps* custom_ops) {
 
     // 11. [System] Wi-Fi auto-connect
     EnterStage(ops, BootStage::kWifiAutoConnect);
+#if defined(ESP_PLATFORM) && defined(IDF_VER)
+    if (auto* wifi = static_cast<WiFiAdapter*>(ctx.wifi_adapter)) {
+        wifi->SetRollbackIPCallback([]() { ::TimeServiceStartSavedSync(); });
+    }
+#endif
     if (ctx.auto_connect_wifi != nullptr) {
         ctx.auto_connect_wifi(ctx.wifi_connect_ctx);
     } else if (ops.default_auto_connect_wifi != nullptr) {

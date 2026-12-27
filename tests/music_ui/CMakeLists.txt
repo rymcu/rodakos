@@ -5,6 +5,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/../../tests/cmake/rodak_sources.cmake")
 rodak_resolve_source(_rodak_src_1_music_app "main/apps/music/music_app.cc")
 rodak_resolve_source(_rodak_src_2_music_player_service "main/phone_os/music_player_service.cc")
 rodak_resolve_source(_rodak_src_3_audio_service "main/phone_os/audio_service.cc")
+rodak_resolve_source(_rodak_src_11_minimp3 "rodakos_modules/rodakos_audio/third_party/minimp3/minimp3.c")
 rodak_resolve_source(_rodak_src_4_audio_output_service "main/phone_os/audio_output_service.cc")
 rodak_resolve_source(_rodak_src_5_audio_codec_output "main/rodakos_adapters/audio_codec_output.cc")
 rodak_resolve_source(_rodak_src_6_phone_app_registry "main/phone_os/phone_app_registry.cc")
@@ -48,8 +49,9 @@ target_include_directories(rodakos_music_ui_tests BEFORE PRIVATE
     "${RODAKOS_ROOT}/tests/app_model/fakes"
     ${_rodak_inc_FONTS}
 )
+add_library(music_ui_minimp3 STATIC "${_rodak_src_11_minimp3}")
 find_package(Threads REQUIRED)
-target_link_libraries(rodakos_music_ui_tests PRIVATE lvgl Threads::Threads m)
+target_link_libraries(rodakos_music_ui_tests PRIVATE lvgl music_ui_minimp3 Threads::Threads m)
 target_compile_options(rodakos_music_ui_tests PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME rodakos_music_ui COMMAND rodakos_music_ui_tests)
 

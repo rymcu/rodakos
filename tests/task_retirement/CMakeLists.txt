@@ -71,6 +71,17 @@ if(RODAK_TASK_RETIREMENT_BUILD_TESTS)
         --output "${CMAKE_CURRENT_BINARY_DIR}/legacy-self-delete.json")
     set_tests_properties(task_retirement_real_idf_self_delete_red PROPERTIES TIMEOUT 15)
     if(NOT RODAK_RETIREMENT_NEGATIVE_CHILD)
+        add_executable(rodakos_static_retirement_tests
+            retirement_test.cc host_runtime.cc "${RODAK_RETIREMENT_SOURCE}" "${generated}/idf_withcaps.c")
+        target_compile_definitions(rodakos_static_retirement_tests PRIVATE
+            CONFIG_SPIRAM=1 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=1)
+        target_include_directories(rodakos_static_retirement_tests PRIVATE
+            private_fakes fakes "${_default_retirement_phone_os}" ${_rodak_inc_MAIN})
+        target_compile_features(rodakos_static_retirement_tests PRIVATE cxx_std_20 c_std_11)
+        target_compile_options(rodakos_static_retirement_tests PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+        target_link_libraries(rodakos_static_retirement_tests PRIVATE Threads::Threads)
+        add_test(NAME task_retirement_static_pool COMMAND rodakos_static_retirement_tests static_pool)
+        set_tests_properties(task_retirement_static_pool PROPERTIES TIMEOUT 15)
         add_test(NAME task_retirement_negative_controls
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/run_negative.py"
             --idf-path "${RODAKOS_IDF_PATH}" --output "${CMAKE_CURRENT_BINARY_DIR}/negative-controls")

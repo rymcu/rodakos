@@ -83,6 +83,21 @@ DEFAULT = object()
 
 FAKE_PROJECT = r'''
 set(PROJECT_DIR "${CMAKE_CURRENT_LIST_DIR}")
+if(DEFINED FAKE_IDF_VERSION_MAJOR)
+    set(IDF_VERSION_MAJOR "${FAKE_IDF_VERSION_MAJOR}")
+else()
+    set(IDF_VERSION_MAJOR 6)
+endif()
+if(DEFINED FAKE_IDF_VERSION_MINOR)
+    set(IDF_VERSION_MINOR "${FAKE_IDF_VERSION_MINOR}")
+else()
+    set(IDF_VERSION_MINOR 0)
+endif()
+if(DEFINED FAKE_IDF_VERSION_PATCH)
+    set(IDF_VERSION_PATCH "${FAKE_IDF_VERSION_PATCH}")
+else()
+    set(IDF_VERSION_PATCH 2)
+endif()
 function(idf_build_set_property prop val)
 endfunction()
 macro(project name)
@@ -109,12 +124,25 @@ function(target_compile_definitions target)
 endfunction()
 function(target_compile_options)
 endfunction()
+function(set_property)
+endfunction()
+function(add_custom_command)
+    if("POST_BUILD" IN_LIST ARGV AND "${PROJECT_DIR}/tools/check_dma_reserve.py" IN_LIST ARGV)
+        message(STATUS "RODAK_FAKE_DMA_GUARD")
+    endif()
+endfunction()
 '''
 OVERLAY_STUBS = {
     "lodepng_patch.cmake": "function(rodak_apply_lodepng_patch)\nendfunction()\n",
     "cjson_patch.cmake": "function(rodak_apply_cjson_patch)\nendfunction()\n",
+    "rom_tjpgd_guard.cmake": (
+        'function(rodak_register_rom_tjpgd_guard)\n'
+        '    message(STATUS "RODAK_FAKE_ROM_TJPGD_GUARD")\n'
+        'endfunction()\n'
+    ),
 }
 PASS_MARKER = "RODAK_POST_PROJECT_GATE_PASSED"
+ROM_TJPGD_GUARD_MARKER = "RODAK_FAKE_ROM_TJPGD_GUARD"
 DEFINE_MARKER = "RODAK_FAKE_DEFINE "
 # The private compile condition the Standard runtime injects its BatteryMonitor under.
 STANDARD_PROVIDER = "main_COMPONENT_LIB|PRIVATE|RODAK_STANDARD_BATTERY_PROVIDER=1"
@@ -1528,6 +1556,92 @@ class MutationControls(unittest.TestCase):
             code, output = harness.run(board="rymcu_bigsmart", features=("jpeg_alloc", "ui"), components=components,
                                        config=resolved_config(components, adc=True))
             self.assertEqual(code, 0, output)
+
+    def test_idf_602_rejects_cross_signed_certificate_bundle_verify(self):
+        components = components_for(BIGSMART_FULL)
+        cross_on = resolved_config(
+            components,
+            adc=True,
+            CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY="y",
+        )
+        cross_off = resolved_config(
+            components,
+            adc=True,
+            CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY="",
+        )
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-tls-cross-") as work:
+            harness = Harness(Path(work) / "h", ROOT / "CMakeLists.txt")
+            code, output = harness.run(board="rymcu_bigsmart", components=components, config=cross_on)
+            self.assertNotEqual(code, 0, output)
+            self.assertNotIn(PASS_MARKER, output)
+            self.assertIn(
+                "CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_CROSS_SIGNED_VERIFY=y requires ESP-IDF v6.0.3 or later",
+                flat(output),
+            )
+
+            # Disabled on 6.0.2 passes.
+            code_off, out_off = harness.run(board="rymcu_bigsmart", components=components, config=cross_off)
+            self.assertEqual(code_off, 0, out_off)
+            self.assertIn(PASS_MARKER, out_off)
+
+            # Enabled on 6.0.3 passes.
+            code_603, out_603 = harness.run(
+                board="rymcu_bigsmart",
+                components=components,
+                config=cross_on,
+                extra={"FAKE_IDF_VERSION_PATCH": "3"},
+            )
+            self.assertEqual(code_603, 0, out_603)
+            self.assertIn(PASS_MARKER, out_603)
+
+        # Negative mutation control: removing the version gate accepts 6.0.2 + y.
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-tls-cross-mut-") as work:
+            harness = self.mutated_harness(
+                work,
+                'AND _rodak_idf_version VERSION_LESS "6.0.3"',
+                "AND FALSE",
+            )
+            code, output = harness.run(board="rymcu_bigsmart", components=components, config=cross_on)
+            self.assertEqual(code, 0, output)
+
+    def test_dma_reserve_guard_requires_a_positive_idf_reservation(self):
+        components = components_for(BIGSMART_FULL)
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-dma-") as work:
+            harness = Harness(Path(work) / "h", ROOT / "CMakeLists.txt")
+            for reserve in ("", "0", "65536"):
+                config = resolved_config(components, adc=True, CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=reserve)
+                code, output = harness.run(board="rymcu_bigsmart", components=components, config=config)
+                self.assertEqual(code, 0, output)
+                self.assertEqual("RODAK_FAKE_DMA_GUARD" in output, reserve == "65536", output)
+
+    def test_rom_tjpgd_guard_registers_only_when_ui_and_lv_tjpgd_are_enabled(self):
+        components = components_for(BIGSMART_FULL)
+        kit = components_for(("iot_kit",))
+        with tempfile.TemporaryDirectory(prefix="rodak-pp-tjpgd-guard-") as work:
+            harness = Harness(Path(work) / "h", ROOT / "CMakeLists.txt")
+            code_on, out_on = harness.run(
+                board="rymcu_bigsmart",
+                components=components,
+                config=resolved_config(components, adc=True, CONFIG_LV_USE_TJPGD="y"),
+            )
+            self.assertEqual(code_on, 0, out_on)
+            self.assertIn(ROM_TJPGD_GUARD_MARKER, out_on)
+
+            code_off, out_off = harness.run(
+                board="rymcu_bigsmart",
+                components=components,
+                config=resolved_config(components, adc=True, CONFIG_LV_USE_TJPGD=""),
+            )
+            self.assertEqual(code_off, 0, out_off)
+            self.assertNotIn(ROM_TJPGD_GUARD_MARKER, out_off)
+
+            code_hl, out_hl = harness.run(
+                board="rymcu_esp32s3_devkitc_1",
+                components=kit,
+                config=resolved_config(kit, adc=False),
+            )
+            self.assertEqual(code_hl, 0, out_hl)
+            self.assertNotIn(ROM_TJPGD_GUARD_MARKER, out_hl)
 
 
 if __name__ == "__main__":

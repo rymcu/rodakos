@@ -117,6 +117,7 @@ BoardIdentity DeviceCloudConfigService::EffectiveBoardIdentity() const {
 bool DeviceCloudConfigService::Load(DeviceCloudConfig& config) {
     std::lock_guard<std::recursive_mutex> lock(config_mutex_);
     LoadCloudPersistedConfig(config);
+    config.voice_credential_path = VoiceCredentialPath::kUnknown;
     config.aiot_token_expires_at_ms = config.aiot_access_token == fresh_access_token_
         ? credential_freshness_.expires_at_ms() : 0;
     config.cloud_generation = config_generation_;
@@ -856,6 +857,7 @@ bool DeviceCloudConfigService::PrepareVoiceConfig(
             !config.aiot_pending && !config.has_pairing_request && !config.unbind_pending &&
             (!can_continue || can_continue())) {
             ObserveDiagnosticConfig(config);
+            config.voice_credential_path = VoiceCredentialPath::kWaitedForRefresh;
             return true;
         }
         if (!allowed()) {
@@ -875,6 +877,7 @@ bool DeviceCloudConfigService::PrepareVoiceConfig(
         if (config.has_aiot_config && config.aiot_access_token == fresh_access_token_ &&
             !credential_freshness_.NeedsRefresh(esp_timer_get_time() / 1000)) {
             ObserveDiagnosticConfig(config);
+            config.voice_credential_path = VoiceCredentialPath::kCached;
             return true;
         }
         PublishDiagnostic(CloudDiagnosticCode::kRefreshing);
@@ -913,6 +916,7 @@ bool DeviceCloudConfigService::PrepareVoiceConfig(
         reject("Rodak token response has no usable expiry", CloudDiagnosticCode::kCredentialsExpired);
         return false;
     }
+    if (config.has_aiot_config) config.voice_credential_path = VoiceCredentialPath::kRefreshed;
     return config.has_aiot_config;
 }
 
@@ -993,6 +997,17 @@ bool DeviceCloudConfigService::IsVoiceConfigCurrent(const DeviceCloudConfig& con
 uint32_t DeviceCloudConfigService::BindingEpoch() const {
     std::lock_guard<std::recursive_mutex> lock(config_mutex_);
     return binding_transition_ || binding_rejected_ ? 0 : binding_epoch_;
+}
+
+bool DeviceCloudConfigService::WiFiTrialRequiresCloudConfirmation() const {
+    std::lock_guard<std::recursive_mutex> lock(config_mutex_);
+    if (binding_transition_) return true;
+    bool registered = false;
+    bool activated = false;
+    // An unreadable or partial identity must retain the fallback. The durable markers
+    // suffice here, even if the secret cannot be read or the last refresh was rejected.
+    if (!ReadCloudIdentityMarkers(registered, activated)) return true;
+    return (registered || activated) && !ReadCloudUnbindPending();
 }
 
 bool DeviceCloudConfigService::RunIfBindingCurrent(uint32_t binding_epoch, void (*commit)(void*),

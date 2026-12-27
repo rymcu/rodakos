@@ -56,7 +56,7 @@ RODAK:V:1;S:<SSID>;T:<认证方式>;P:<密码>;U:<服务器地址>;;
 
 | `T` 值（不区分大小写） | 处理 | `P` 规则 |
 | --- | --- | --- |
-| `WPA`、`WPA2`、`WPA3`、`SAE` | 个人级加密网络 | 8–63 字节，或正好 64 个十六进制字符 |
+| `WPA`、`WPA2`、`WPA3`、`SAE` | 个人级加密网络 | 8–63 字节的密码。固件拒绝 64 个十六进制字符的原始密钥。 |
 | `nopass` | 开放网络 | 缺省或为空 |
 | `WEP`、含 `EAP` 的值、其他值 | 返回 `qr_auth_unsupported` | — |
 
@@ -93,7 +93,8 @@ WIFI:T:WPA;S:HomeNet;P:s3cret-pass;;
 3. 确认页显示 SSID 和服务器域名，不显示密码。用户确认后才写入任何配置。
 4. 设备已固定服务器证书时，返回 `qr_server_pinned`，不改动任何配置。用户需先解除绑定并清除服务器信任，或使用 USB。
 5. 保存规则与串口配网相同，并共用其中断恢复标记 `serial_prov/pending`：置标记 → 保存 Wi-Fi → 用 `kPreserveCredentials` 保存引导地址 → 清标记。地址保存失败时恢复原来的 Wi-Fi（原来没有则清空）。规范化地址与当前地址相同时，保留已有绑定和凭据；地址不同时，按串口配网的迁移规则清空 AIoT、MQTT 和语音缓存。回滚失败或云端状态不确定时保留标记，下次开机由 `SerialProvisioningService::RecoverPendingTransaction` 清空 Wi-Fi 并重置引导地址。`WIFI:` 码只保存 Wi-Fi，已固定证书的设备也允许。
-6. 连上 Wi-Fi 后走现有流程：`bootstrap` → `binding/request` → 设备屏幕显示配对码 → 用户在服务端确认 → 轮询 `status` 取得 token 和 `unifiedMqtt`。
+6. 首次配网时，设备直接保存 Wi-Fi 凭据。更改已确认的凭据时，设备保留旧凭据，试用新网络。未绑定的设备在获取 IP 地址后确认新网络。已绑定的设备还需通过新网络连上 MQTT。若试用失败，设备恢复旧凭据并尝试重连。
+7. 首次绑定时，设备在连上 Wi-Fi 后依次请求 `bootstrap` 和 `binding/request`。设备显示配对码。用户在服务端确认后，设备轮询 `status` 获取令牌和 `unifiedMqtt`。
 
 设备不在日志、串口回复或遥测中输出 `P` 或整段载荷。相机帧和解码缓冲在离开扫码页后释放。
 
@@ -160,7 +161,7 @@ WIFI:T:WPA;S:HomeNet;P:s3cret-pass;;
 3. 每 150 ms 取一次新帧交给 `SetupQrDecoder`，两次解码之间让出 20 ms。5 秒内没有第一帧，或预览报错，返回 `qr_camera_unavailable`；90 秒内没有识别到返回 `qr_scan_timeout`。
 4. 识别到后先停相机、释放音频焦点和解码缓冲，再解析载荷。相机与 Wi-Fi/TLS 不会同时占用内存。
 5. 进入确认状态。快照只给界面 SSID、是否开放网络和服务器 `host[:port]`，不含密码。
-6. 用户确认后，保存事务交给 main 循环所在的内部 RAM 栈任务执行（PSRAM 栈上不能写 NVS），与局域网首次接入相同。成功后断开并重连 Wi-Fi；引导地址变化时调用 `UnifiedMqttService::RequestCredentialRefresh()` 重启设备，与 USB 配网相同。
+6. 用户确认后，`app_main` 在内部 RAM 栈上保存配置。保存成功后，扫码任务等待 Wi-Fi 断开。`app_main` 在内部 RAM 栈上调用 `Connect()`，因为试用流程会读写 NVS。若引导地址变化，固件调用 `UnifiedMqttService::RequestCredentialRefresh()` 重启设备。
 7. 取消、离开设置或返回键都会让后台任务在一个轮询周期内停相机，并清除已解析的载荷。
 
 设置页（`rodakos_modules/rodakos_apps/apps/settings/settings_setup_qr_page.cc`，仅在启用 `camera` Stage A 特性时由 `rodakos_apps` 编译）在“连接 Rodak”页底部提供“扫码配置 Wi-Fi 与服务器”入口；服务器证书已固定或信任记录不可读时隐藏入口。全屏页按快照显示“打开相机 → 扫码（显示已检查帧数）→ 确认 → 保存 → 结果”，每个错误码对应一条中文提示；`qr_server_pinned` 和 `qr_state_uncertain` 不提供“重新扫码”。

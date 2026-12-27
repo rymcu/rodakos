@@ -72,6 +72,8 @@ struct DeviceCloudConfig {
     std::string realtime_voice_preferred_vad_strategy = "server-authoritative";
     // The descriptor lists output_caption (realtime voice contract section 6.2).
     bool realtime_voice_caption = false;
+    // Per-call observation from PrepareVoiceConfig, never persisted.
+    VoiceCredentialPath voice_credential_path = VoiceCredentialPath::kUnknown;
     int mqtt_protocol_version = 1;
     std::string mqtt_broker_address;
     int mqtt_broker_port = 1883;
@@ -140,6 +142,8 @@ public:
     // Current binding stamp, 0 while an unbind is in progress. Takes the configuration lock;
     // safe to call from a voice open guard, which may already hold it.
     uint32_t BindingEpoch() const;
+    // Only an unbound device can discard its Wi-Fi backup on DHCP success alone.
+    bool WiFiTrialRequiresCloudConfirmation() const;
     // Announce commit fence: runs commit(context) synchronously under the configuration lock
     // only while binding_epoch is the live, eligible stamp, and returns whether it ran. Every
     // binding invalidation takes the same lock, so it lands wholly before or after the commit.

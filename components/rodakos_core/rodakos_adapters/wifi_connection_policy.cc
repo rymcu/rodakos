@@ -49,3 +49,22 @@ WiFiFailureKind ClassifyWiFiDisconnectReason(uint8_t reason) {
 uint32_t WiFiRecoveryBackoffMs(uint32_t retry_count) {
     return retry_count >= 5 ? 30000 : (1000u << retry_count);
 }
+
+WiFiTrialDecision EvaluateWiFiTrial(const WiFiTrialEvaluationInput& input) {
+    if (!input.trial_active) {
+        return WiFiTrialDecision::kNone;
+    }
+    if (input.has_ip && (!input.requires_cloud_confirmation || input.cloud_confirmed)) {
+        return WiFiTrialDecision::kPromote;
+    }
+    if (!input.has_backup) {
+        return WiFiTrialDecision::kNone;
+    }
+    if (input.auth_rejected ||
+        input.connect_exhausted ||
+        input.failed_attempts >= kWiFiTrialMaxAttempts ||
+        input.elapsed_ms >= static_cast<int64_t>(kWiFiTrialTimeoutMs)) {
+        return WiFiTrialDecision::kRollback;
+    }
+    return WiFiTrialDecision::kNone;
+}
