@@ -5,6 +5,13 @@
 
 namespace rodakos {
 
+enum class VoiceCredentialPath : uint8_t {
+    kUnknown,
+    kCached,
+    kWaitedForRefresh,
+    kRefreshed,
+};
+
 enum class CloudDiagnosticCode {
     kReady,
     kUnconfigured,

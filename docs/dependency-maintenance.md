@@ -10,10 +10,11 @@
 
 ## 按需启用模块、锁隔离与跟踪副本 cJSON
 
-- **按需启用特性模块（`rodakos_modules/*`）**：`esp_peer`、`quirc`、`rodakos_fonts`、`rodak_appearance`、`rodakos_iot_kit`、`rodakos_storage`、`rodakos_usb_msc`、`rodakos_jpeg_alloc`、`rodakos_ui`、`rodakos_audio`、`rodakos_voice`、`rodakos_camera`、`rodakos_rtc`、`rodakos_apps` 与 `rodakos_release_diag` 集中存放在 `rodakos_modules/` 下。根 `CMakeLists.txt` 仅在 Stage A `features` 启用对应特性时，于 `project()` 之前将其加入 `EXTRA_COMPONENT_DIRS`。
+- **按需启用特性模块（`rodakos_modules/*`）**：`esp_peer`、`quirc`、`rodakos_fonts`、`rodak_appearance`、`rodakos_iot_kit`、`rodakos_storage`、`rodakos_usb_msc`、`rodakos_jpeg_alloc`、`rodakos_ui`、`rodakos_audio`、`rodakos_voice`、`rodakos_camera`、`rodakos_rtc`、`rodakos_apps`、`rodakos_miniapp` 与 `rodakos_release_diag` 集中存放在 `rodakos_modules/` 下。根 `CMakeLists.txt` 仅在 Stage A `features` 启用对应特性时，于 `project()` 之前将其加入 `EXTRA_COMPONENT_DIRS`。
 - **`DEPENDENCIES_LOCK` 锁隔离**：4 MiB 无屏板型与声明式产品隔离构建传入 `-DRODAKOS_DEPENDENCIES_LOCK=build/<target>/dependencies.lock`。根 `CMakeLists.txt` 将该值映射至 `DEPENDENCIES_LOCK`，并经 `LOCK_FILE` 转发给 `rodak_apply_cjson_patch`，使裁剪构建在各自目录内独立解析依赖，绝不改动受跟踪的根目录 `dependencies.lock`。
 - **受跟踪的 cJSON 副本（`third_party/cjson/`）**：`third_party/cjson/cJSON.c`、`third_party/cjson/cJSON.h` 与 `third_party/cjson/LICENSE` 镜像打补丁后的 `espressif/cjson` `1.7.19~2`，供主机 `app_model` 测试与 `rodakos_modules/rodak_appearance/rodak_appearance_json.c` 直接编译。固件配置阶段与 `tests/cjson_patch` 均传入 `--vendored` 逐字节校验 `third_party/cjson/cJSON.c` 与生成补丁完全一致。
 - **内置 CC0 MP3 解码器（`rodakos_modules/rodakos_audio/third_party/minimp3/`）**：以单头文件公有领域（CC0-1.0）`minimp3` 替代外部 `chmorgan/esp-libhelix-mp3`，消除 RPSL/RCSL 许可证风险。仅在启用 Stage A `audio` 且 `CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER=y` 时编译，并附 8 kHz 混合块越界修复、外部 PSRAM 暂存区接口与单精度浮点裁剪字面量。
+- **内置 WAMR 纯解释器子集（`rodakos_modules/rodakos_miniapp/third_party/wamr/`）**：内置精简版 WAMR `2.4.6`（Apache-2.0 WITH LLVM-exception），保留上游 `LICENSE` 与 `NOTICE`，仅在勾选 Stage A `miniapp` 时编译，不改动 `dependencies.lock`。本仓修改包括批量内存指令（`memory.init`/`memory.copy`/`memory.fill`）分片计量与原子终止接口 `wasm_runtime_terminate_exec_env()`。
 
 ## ESP-IDF 6.0.2 构建门禁与 4 MiB CA 包
 

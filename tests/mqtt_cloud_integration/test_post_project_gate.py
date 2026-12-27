@@ -49,6 +49,7 @@ FEATURE_COMPONENTS = {
     "camera": ("rodakos_camera", "quirc", "espressif__esp_video"),
     "rtc": ("rodakos_rtc", "esp_peer", "espressif__esp_libsrtp"),
     "apps": ("rodakos_apps",),
+    "miniapp": ("rodakos_miniapp",),
 }
 # The components the gate requires for each feature; a subset of what the feature resolves.
 REQUIRED = {
@@ -65,6 +66,7 @@ REQUIRED = {
     "camera": ("rodakos_camera", "quirc"),
     "rtc": ("rodakos_rtc", "esp_peer"),
     "apps": ("rodakos_apps",),
+    "miniapp": ("rodakos_miniapp",),
 }
 BIGSMART_FULL = ("storage", "usb_msc", "jpeg_alloc", "ui", "appearance", "motion", "audio", "voice",
                  "camera", "rtc", "apps")
@@ -487,7 +489,12 @@ class PostProjectGateTests(unittest.TestCase):
 
     def test_each_required_component_is_checked(self):
         for feature, required in REQUIRED.items():
-            features = BIGSMART_FULL if feature in ("",) + BIGSMART_FULL else ("iot_kit",)
+            if feature == "miniapp":
+                features = ("ui", "apps", "miniapp")
+            elif feature in ("",) + BIGSMART_FULL:
+                features = BIGSMART_FULL
+            else:
+                features = ("iot_kit",)
             board = "rymcu_bigsmart" if features == BIGSMART_FULL else "rymcu_esp32s3_devkitc_1"
             for component in required:
                 # The table is checked in order, so a component two enabled features require

@@ -71,6 +71,14 @@ def patch_i2s(source: bytes) -> bytes:
                              b"    if (enable && _i2s_format_faulted(i2s_data)) {\n"
                              b"        return ESP_CODEC_DEV_DRV_ERR;\n    }\n"
                              b"    if (enable) {\n        ret = i2s_channel_enable(channel);")
+    # esp_codec_dev disables a channel before its first format change. IDF 6 logs
+    # an error on a second disable. Do not suppress the global I2S log tag.
+    source = replace_checked(source, b"        ret = i2s_channel_disable(channel);",
+                             b"        i2s_chan_info_t info = {0};\n"
+                             b"        ret = i2s_channel_get_info(channel, &info);\n"
+                             b"        if (ret == ESP_OK && info.is_enabled) {\n"
+                             b"            ret = i2s_channel_disable(channel);\n"
+                             b"        }")
     source = replace_function(source, b"static int set_fs(i2s_data_t *i2s_data, bool playback, bool skip)\n",
                               b"static int check_fs_compatible(", "set_fs.c")
     source = replace_checked(source, b'            ESP_LOGE(TAG, "set_drv_fs failed");',

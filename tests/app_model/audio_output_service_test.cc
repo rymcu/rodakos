@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <esp_codec_dev.h>
+#include <esp_heap_caps.h>
 
 namespace {
 using fake_codec::fail_volume_write;
@@ -60,6 +61,93 @@ RODAK_TEST("Audio output retains closed-codec volume as a setting for the next o
     RODAK_CHECK_EQ(fake_codec::opens, 0);
     RODAK_CHECK(output.OpenForOwner("test", 16000, 1, 16));
     RODAK_CHECK_EQ(codec_volume, Codec(27));
+}
+
+RODAK_TEST("Exclusive focus rejects other opens without warming a temporary DAC reservation") {
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    RODAK_CHECK(output.ReserveOwner("assistant"));
+    RODAK_CHECK_FALSE(output.OpenForOwner("tone", 16000, 1, 16));
+    RODAK_CHECK_EQ(fake_codec::initializations, 0);
+    RODAK_CHECK(output.ReserveOwner("assistant", true));
+    RODAK_CHECK(output.OpenForOwner("assistant", 16000, 1, 16));
+    RODAK_CHECK(output.ReserveOwner("assistant", true));
+    RODAK_CHECK_FALSE(output.ReserveOwner("music"));
+    output.CloseForOwner("tone");
+    RODAK_CHECK(output.IsOpenForOwner("assistant"));
+    output.CloseForOwner("assistant");
+    output.CloseForOwner("assistant");
+    RODAK_CHECK_FALSE(output.IsReady());
+    RODAK_CHECK_EQ(fake_codec::deinitializations, 1);
+    RODAK_CHECK(output.OpenForOwner("music", 16000, 1, 16));
+    output.CloseForOwner("music");
+    RODAK_CHECK(output.IsReady());
+}
+
+RODAK_TEST("A temporary open failure restores the DAC and keeps retries under exclusive focus") {
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    RODAK_CHECK(output.ReserveOwner("assistant", true));
+    fail_volume_write = true;
+    RODAK_CHECK_FALSE(output.OpenForOwner("assistant", 16000, 1, 16));
+    RODAK_CHECK_FALSE(output.IsReady());
+    RODAK_CHECK_FALSE(output.OpenForOwner("other", 16000, 1, 16));
+    RODAK_CHECK_EQ(fake_codec::initializations, 1);
+    fail_volume_write = false;
+    RODAK_CHECK(output.OpenForOwner("assistant", 16000, 1, 16));
+    output.CloseForOwner("assistant");
+    RODAK_CHECK_FALSE(output.IsReady());
+    RODAK_CHECK_EQ(fake_codec::deinitializations, 2);
+    RODAK_CHECK(output.ReserveOwner("other"));
+}
+
+RODAK_TEST("Playback cannot cache the DAC initialized by a temporary cold reservation") {
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    rodakos::AudioService audio(output);
+    RODAK_CHECK(output.ReserveOwner("assistant", true));
+    RODAK_CHECK_FALSE(audio.Init());
+    RODAK_CHECK_EQ(fake_codec::initializations, 0);
+    RODAK_CHECK(output.OpenForOwner("assistant", 16000, 1, 16));
+    RODAK_CHECK_FALSE(audio.Init());
+    output.CloseForOwner("assistant");
+    RODAK_CHECK_FALSE(output.IsReady());
+    RODAK_CHECK(audio.Init());
+    RODAK_CHECK(output.IsReady());
+}
+
+RODAK_TEST("Temporary playback on a ready DAC releases only its own frame buffer") {
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    RODAK_CHECK(output.Init());
+    RODAK_CHECK(output.ReserveOwner("assistant", true));
+    RODAK_CHECK(output.OpenForOwner("assistant", 16000, 1, 16));
+    RODAK_CHECK(output.ReserveOwner("assistant", true));
+    output.CloseForOwner("assistant");
+    RODAK_CHECK(output.IsReady());
+    RODAK_CHECK_EQ(fake_codec::deinitializations, 0);
+    fake_heap_allocations_until_failure = 0;
+    const bool reused_buffer = output.OpenForOwner("music", 16000, 1, 16);
+    fake_heap_allocations_until_failure = -1;
+    RODAK_CHECK_FALSE(reused_buffer);
+}
+
+RODAK_TEST("A regular reservation supersedes temporary cleanup and leaves the buffer reusable") {
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    RODAK_CHECK(output.ReserveOwner("assistant", true));
+    RODAK_CHECK(output.OpenForOwner("assistant", 16000, 1, 16));
+    RODAK_CHECK(output.ReserveOwner("assistant"));
+    output.CloseForOwner("assistant");
+    RODAK_CHECK(output.IsReady());
+    RODAK_CHECK(output.ReserveOwner("diag", true));
+    RODAK_CHECK(output.OpenForOwner("diag", 16000, 1, 16));
+    output.CloseForOwner("diag");
+    fake_heap_allocations_until_failure = 0;
+    const bool reused_buffer = output.OpenForOwner("music", 16000, 1, 16);
+    fake_heap_allocations_until_failure = -1;
+    RODAK_CHECK(reused_buffer);
+    RODAK_CHECK_EQ(fake_codec::initializations, 1);
 }
 
 RODAK_TEST("Audio output only commits a clamped volume after the open codec accepts it") {

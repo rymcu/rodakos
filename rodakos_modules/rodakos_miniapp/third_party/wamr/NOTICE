@@ -1,0 +1,32 @@
+WebAssembly Micro Runtime (WAMR) 2.4.6 — Pure Interpreter Subset
+================================================================
+
+Source: https://github.com/bytecodealliance/wasm-micro-runtime
+Pinned Release Tag: WAMR-2.4.6 (commit 0fa421193212b3fb45c7f59ec53662cc2851fcc7)
+License: Apache-2.0 WITH LLVM-exception (see ./LICENSE)
+
+Copyright (C) 2019 Intel Corporation and others. All rights reserved.
+
+RodakOS vendors only the pure WebAssembly bytecode interpreter (`core/iwasm/interpreter`,
+`core/iwasm/common`, `core/shared/utils`, `core/shared/mem-alloc`, and platform `vmcore`
+adapters). All AOT, JIT, Fast-JIT, WASI, multi-module, freestanding `common/math` (`fdlibm`,
+replaced by toolchain `libm`), and native machine-code loading subsystems are excluded.
+
+Third-Party Attributions Included in This Subset
+------------------------------------------------
+1. wasm-c-api header definitions (`core/iwasm/include/wasm_c_api.h`):
+   Derived from https://github.com/WebAssembly/wasm-c-api under Apache License 2.0.
+
+RodakOS Modifications
+---------------------
+- Added `core/shared/platform/rodakos-espidf/` providing a FreeRTOS-native ESP-IDF 6.0.2
+  `vmcore` platform layer that works on non-pthread FreeRTOS tasks (`xTaskGetCurrentTaskHandle`)
+  and denies executable `MMAP_PROT_EXEC` mappings.
+- Updated `wasm_runtime_terminate()` / added `wasm_runtime_terminate_exec_env()`
+  (`core/iwasm/common/wasm_runtime_common.c`, `core/iwasm/include/wasm_export.h`,
+  `core/iwasm/interpreter/wasm_runtime.c`) and `CHECK_INSTRUCTION_LIMIT()` /
+  bulk-memory ops (`core/iwasm/interpreter/wasm_interp_classic.c`) so cross-thread
+  termination signals via atomic `WASM_SUSPEND_FLAG_TERMINATE` interrupt tight loops
+  and chunked bulk-memory operations without data races or `WASM_ENABLE_THREAD_MGR`,
+  and `memory.fill` / `memory.copy` / `memory.init` charge proportional instruction
+  fuel (`1` instruction per `4` bytes) in `4 KiB` slices.

@@ -67,6 +67,11 @@ public:
     // A display share captures its first frame next (LVGL task, lock held). An app that shows
     // private text hides it now instead of on its next poll.
     virtual void OnScreenShareStarting() {}
+#if defined(RODAKOS_MINIAPP_ENABLED)
+    // Hardware escape path invoked from button worker threads before acquiring the LVGL lock so
+    // an active sandboxed MiniApp can interrupt in-flight bytecode execution immediately.
+    virtual void OnAsyncEscapeRequested() {}
+#endif
 };
 
 struct PhoneAppDescriptor {

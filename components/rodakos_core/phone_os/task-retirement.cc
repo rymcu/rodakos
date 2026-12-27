@@ -24,13 +24,17 @@ struct Record {
 };
 static_assert(sizeof(Record) <= 48, "The fixed retirement pool must stay small");
 
-// Only the lock, pointer and admission counters reside in internal memory.
-// The fixed record table is explicitly allocated in PSRAM and never freed.
 portMUX_TYPE registry_lock = portMUX_INITIALIZER_UNLOCKED;
-Record* records = nullptr;
 uint32_t next_owner = 1;
 uint32_t next_generation = 1;
+#if RODAK_HAS_SPIRAM && defined(CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY)
+// The shared table lives for the whole boot. Keep it out of the first user's heap budget.
+RODAK_EXT_BSS Record record_pool[kTaskRetirementSlots];
+Record* records = record_pool;
+#else
+Record* records = nullptr;
 bool initializing = false;
+#endif
 
 class RegistryLock {
 public:
@@ -46,6 +50,9 @@ void Require(bool condition) {
 }
 
 bool EnsureRecords() {
+#if RODAK_HAS_SPIRAM && defined(CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY)
+    return true;
+#else
     for (;;) {
         bool initialize = false;
         {
@@ -74,6 +81,7 @@ bool EnsureRecords() {
         }
         return allocated != nullptr;
     }
+#endif
 }
 
 Record& GetRecord(uint32_t slot, uint32_t generation) {

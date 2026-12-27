@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <utility>
 #include <vector>
 
 namespace rodakos {
@@ -29,6 +30,11 @@ public:
     bool Push(Frame&& frame);
     bool Pop(Frame& frame);
     void Clear();
+    void Swap(VoicePlaybackQueue& other) noexcept {
+        frames_.swap(other.frames_);
+        std::swap(max_frames_, other.max_frames_);
+        std::swap(queued_ms_, other.queued_ms_);
+    }
     size_t size() const { return frames_.size(); }
     bool empty() const { return frames_.empty(); }
     // Milliseconds of audio still queued.

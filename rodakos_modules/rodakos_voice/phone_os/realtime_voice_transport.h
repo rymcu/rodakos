@@ -23,8 +23,8 @@ public:
     ~RodakRealtimeVoiceTransport() override;
 
     bool Start() override;
-    bool PrepareInteraction(VoiceOpenGuard can_continue = {}) override;
-    bool OpenAudioChannel(VoiceOpenGuard can_continue = {}) override;
+    bool PrepareInteraction(VoiceOpenGuard can_continue = {}, VoiceStartupObserver startup = {}) override;
+    bool OpenAudioChannel(VoiceOpenGuard can_continue = {}, VoiceStartupObserver startup = {}) override;
     void SetSessionAnnounce(uint32_t announce_seq) override;
     void CloseAudioChannel() override;
     void WaitForAudioChannelClosed() override;

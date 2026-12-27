@@ -44,6 +44,7 @@ STAGE_A_MODULE_DIRS = {
     "camera": ("quirc", "rodakos_camera"),
     "rtc": ("esp_peer", "rodakos_rtc"),
     "apps": ("rodakos_apps",),
+    "miniapp": ("rodakos_miniapp",),
 }
 # The C++ shape of each Stage A module that must be absent from a probe that leaves it out: the
 # symbol is checked on the compiled object, not on archives or the dependency graph.
@@ -55,6 +56,7 @@ FORBIDDEN_PROBE_SYMBOLS = {
     "camera": ("rodakos::CameraService", "rodakos::WebRtcCameraService", "quirc_"),
     "storage": ("rodakos::FileService", "rodakos::WebFileSystemService"),
     "usb_msc": ("EnterUsbMscMode", "CheckMscButtonAtStartup"),
+    "miniapp": ("rodakos::MiniAppSandbox", "rodakos::VerifyMiniAppPackage"),
 }
 
 
@@ -764,10 +766,13 @@ class StageARecipeValidationTests(unittest.TestCase):
             "usb_msc": ("rodakos_usb_msc", "rodakos_storage"),
             "voice": ("rodakos_voice", "rodakos_audio"),
             "camera": ("rodakos_camera", "rodakos_jpeg_alloc"),
+            "miniapp": ("rodakos_miniapp", "rodakos_ui"),
         }
         for feature, (module, needed) in requires.items():
             with self.subTest(feature=feature):
                 self.assertIn(needed, _unconditional_requires(module))
+        self.assertIn("rodakos_apps", _unconditional_requires("rodakos_miniapp"))
+        self.assertNotIn("rodakos_storage", _unconditional_requires("rodakos_miniapp"))
         self.assertNotIn("rodakos_audio", _unconditional_requires("rodakos_camera"))
         self.assertNotIn("esp_http_server", _unconditional_requires("rodakos_camera"))
         root = (REPO_ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
@@ -790,6 +795,7 @@ class StageARecipeValidationTests(unittest.TestCase):
                 "voice": ("audio",),
                 "camera": ("jpeg_alloc",),
                 "apps": ("ui",),
+                "miniapp": ("ui", "apps"),
             },
         )
 
@@ -863,6 +869,7 @@ class StageARecipeValidationTests(unittest.TestCase):
         legal = (
             ["iot_kit"],
             ["ui", "apps"],
+            ["ui", "apps", "miniapp"],
             ["jpeg_alloc", "camera"],
             ["jpeg_alloc", "camera", "rtc"],
             ["jpeg_alloc", "ui", "rtc"],
@@ -909,7 +916,7 @@ class StageARecipeValidationTests(unittest.TestCase):
         self.assertNotIn("IDF_TARGET}", chip_rules)
         self.assertNotIn("IDF_TARGET IN_LIST", chip_rules)
         for module in ("rodakos_ui", "rodakos_audio", "rodakos_voice", "rodakos_camera", "rodakos_rtc",
-                       "rodakos_jpeg_alloc"):
+                       "rodakos_jpeg_alloc", "rodakos_miniapp"):
             with self.subTest(module=module):
                 text = (REPO_ROOT / "rodakos_modules" / module / "CMakeLists.txt").read_text(encoding="utf-8")
                 self.assertEqual(_cmake_list(text, "_rodak_psram_targets"), generate_product_compose.PSRAM_TARGETS)
@@ -948,6 +955,7 @@ class StageARecipeValidationTests(unittest.TestCase):
             ("rymcu_esp32c3_devkitm_1", ["audio", "voice"], "'audio' requires a chip with PSRAM"),
             ("rymcu_esp32c3_devkitm_1", ["jpeg_alloc", "audio", "camera"], "'jpeg_alloc' requires a chip with PSRAM"),
             ("rymcu_esp32c3_devkitm_1", ["ui", "appearance"], "'appearance' requires a chip with PSRAM"),
+            ("rymcu_esp32c3_devkitm_1", ["ui", "apps", "miniapp"], "'miniapp' requires a chip with PSRAM"),
             ("rymcu_esp32c3_devkitm_1", ["iot_kit", "audio", "camera", "rtc"],
              "'camera' requires ['jpeg_alloc']"),
             ("rymcu_esp32c3_devkitm_1", ["iot_kit", "storage", "audio"], "'audio' requires a chip with PSRAM"),
@@ -969,6 +977,8 @@ class StageARecipeValidationTests(unittest.TestCase):
             ("rymcu_esp32_devkitc", ["iot_kit", "storage"]),
             ("rymcu_esp32_devkitc", ["iot_kit", "ui"]),
             ("rymcu_esp32_devkitc", ["ui", "appearance"]),
+            ("rymcu_esp32_devkitc", ["ui", "apps", "miniapp"]),
+            ("rymcu_esp32s3_devkitc_1", ["ui", "apps", "miniapp"]),
             ("rymcu_esp32c3_devkitm_1", ["iot_kit", "storage"]),
             ("rymcu_esp32c3_devkitm_1", ["iot_kit", "ui"]),
             ("rymcu_esp32s3_devkitc_1", ["jpeg_alloc", "camera"]),
@@ -1156,7 +1166,7 @@ class ShippedAndFixtureOutputTests(unittest.TestCase):
         )
         self.assertEqual(spec["features"], ["iot_kit", "ui"])
         for feature in ("apps", "appearance", "motion", "audio", "voice", "camera", "storage",
-                        "usb_msc", "rtc", "jpeg_alloc"):
+                        "usb_msc", "rtc", "jpeg_alloc", "miniapp"):
             self.assertNotIn(feature, spec["features"])
 
     def test_output_is_byte_deterministic_and_rewrites_nothing(self):
@@ -1223,7 +1233,7 @@ class CiLinkProbeFixtureTests(unittest.TestCase):
             ),
         },
     }
-    ABSENT = ("appearance", "motion", "voice", "camera", "storage", "usb_msc", "audio")
+    ABSENT = ("appearance", "motion", "voice", "camera", "storage", "usb_msc", "audio", "miniapp")
 
     def test_probes_are_ci_fixtures_not_shipped_products(self):
         products_dir = (REPO_ROOT / "products").resolve()

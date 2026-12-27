@@ -651,6 +651,13 @@ void ButtonBindingService::ProcessQueuedEvent(const QueuedButtonEvent& event) {
 }
 
 void ButtonBindingService::ExecuteAction(const ButtonAction& action, const std::string& toast) {
+#if defined(RODAKOS_MINIAPP_ENABLED)
+    // Preempt any active sandboxed MiniApp before waiting on the LVGL lock so hardware buttons
+    // (IO10 / BOOT) cannot be starved by a long-running callback.
+    if (navigation_ != nullptr && action.type != ButtonActionType::kNone) {
+        navigation_->RequestAsyncEscape();
+    }
+#endif
     auto* pending = new PendingAction{
         .service = this,
         .action = action,
