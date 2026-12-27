@@ -659,17 +659,21 @@ struct PowerFrame {
     uint32_t input;
 };
 
-bool ConfirmHeadroomWindow(const std::array<PowerFrame, kConfirmFrames>& frames) {
+bool ConfirmWindow(const std::array<PowerFrame, kConfirmFrames>& frames, bool adc_headroom) {
     VoiceBargeInPolicy policy;
     uint32_t time = 0, onset = 0;
     policy.StartPlayback(time);
     Arm(policy, time, onset);
     for (const auto& frame : frames) {
-        if (policy.Observe(time += 60, 60, true, true, frame.pcm, frame.input, onset, true)) {
+        if (policy.Observe(time += 60, 60, true, true, frame.pcm, frame.input, onset, adc_headroom)) {
             return true;
         }
     }
     return false;
+}
+
+bool ConfirmHeadroomWindow(const std::array<PowerFrame, kConfirmFrames>& frames) {
+    return ConfirmWindow(frames, true);
 }
 }
 
@@ -711,6 +715,30 @@ RODAK_TEST("barge in keeps deep headroom peaks out of shorter mixed windows") {
     RODAK_CHECK(ConfirmHeadroomWindow({{deep, deep, deep, deep, deep, deep}}));
 }
 
+RODAK_TEST("barge in unknown input cannot lower the 24 dB residual threshold") {
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame residual{532886, 532886 * 32};
+    constexpr PowerFrame unknown{532886, 0};
+    constexpr PowerFrame clear{532886, 532886 * 2};
+    constexpr std::array<PowerFrame, kConfirmFrames> mixed{{
+        residual, residual, unknown, gap, gap, gap,
+    }};
+    RODAK_CHECK(ConfirmWindow(mixed, false));
+    RODAK_CHECK(ConfirmHeadroomWindow({{residual, residual, clear, gap, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow(mixed));
+}
+
+RODAK_TEST("barge in sustained 24 dB speech with unknown input confirms at 360 ms") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int i = 1; i <= kConfirmFrames; ++i) {
+        RODAK_CHECK_EQ(policy.Observe(time += 60, 60, true, true, 532886, 0, onset, true),
+                       i == kConfirmFrames);
+    }
+}
+
 RODAK_TEST("barge in headroom loud input and low ERLE boundaries are inclusive") {
     constexpr PowerFrame gap{};
     constexpr PowerFrame echo{600000, 3000000};
@@ -720,6 +748,70 @@ RODAK_TEST("barge in headroom loud input and low ERLE boundaries are inclusive")
     RODAK_CHECK(ConfirmHeadroomWindow({{echo, gap, echo, echo, echo, echo}}));
     RODAK_CHECK(ConfirmHeadroomWindow({{below, gap, below, gap, gap, below}}));
     RODAK_CHECK(ConfirmHeadroomWindow({{strong, gap, strong, gap, gap, strong}}));
+}
+
+RODAK_TEST("barge in recovers sparse low attenuation speech in sustained 24 dB room traces") {
+    // 90-room-01 and 100-room-03 have only two clear frames in the last 360 ms.
+    RODAK_CHECK(ConfirmHeadroomWindow({{
+        {1775, 1623122}, {1029, 1623122}, {1223, 1623122},
+        {854, 811561}, {86985, 547548}, {110704, 1140882},
+    }}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{
+        {773, 54129}, {23871, 54129}, {6431, 54129},
+        {3329, 36116}, {10806, 36116}, {19399, 36116},
+    }}));
+    // 100-room-05 has one low-attenuation frame. The count-90-08-A tail has none.
+    RODAK_CHECK(ConfirmHeadroomWindow({{
+        {5722, 2728338}, {202, 1364169}, {11203, 752877},
+        {106741, 608606}, {30793, 1573785}, {76354, 1573785},
+    }}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{
+        {4754, 3655810}, {7854, 1827905}, {827, 1650528},
+        {297, 1650528}, {109974, 1650528}, {84743, 1650528},
+    }}));
+}
+
+RODAK_TEST("barge in sparse evidence needs two measured frames including the current frame") {
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame clear{100000, 799999};
+    constexpr PowerFrame moderate{80000, 80000 * 32 - 1};
+    constexpr PowerFrame marginal{80000, 80000 * 32};
+    constexpr PowerFrame boundary{100000, 800000};
+    constexpr PowerFrame loud{800000, 3000000};
+    constexpr PowerFrame unknown{100000, 0};
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, clear, clear}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, clear, moderate}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, gap, boundary, moderate}}));
+    RODAK_CHECK_FALSE(ConfirmWindow({{gap, gap, gap, gap, clear, clear}}, false));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, clear, clear, gap}}));
+    for (const auto other : {marginal, loud, unknown}) {
+        RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, gap, other, clear}}));
+        RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, gap, clear, other}}));
+    }
+}
+
+RODAK_TEST("barge in sparse evidence cannot use a prefix, one long frame or a gain transition") {
+    enum class Source { kPrefix, kLongFrame, kTransition };
+    for (const auto source : {Source::kPrefix, Source::kLongFrame, Source::kTransition}) {
+        VoiceBargeInPolicy policy;
+        uint32_t time = 0, onset = 0;
+        policy.StartPlayback(time);
+        Arm(policy, time, onset);
+        if (source == Source::kPrefix) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 100000, 200000, onset, true));
+        }
+        for (int i = 0; i < 4; ++i) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 0, onset, true));
+        }
+        if (source != Source::kLongFrame) {
+            const bool transition = source == Source::kTransition;
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, transition ? 100000 : 0,
+                                             200000, onset, true, transition));
+        }
+        const uint32_t duration = source == Source::kLongFrame ? 120 : 60;
+        RODAK_CHECK_FALSE(policy.Observe(time += duration, duration, true, true,
+                                         100000, 200000, onset, true));
+    }
 }
 
 RODAK_TEST("barge in anchors a short headroom interruption after the deep echo prefix") {
@@ -840,6 +932,34 @@ RODAK_TEST("barge in counts only VAD-positive residuals toward residual confirma
     }
     RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 532886, 9041238, onset, true));
     RODAK_CHECK_EQ(onset, speech_start);
+}
+
+RODAK_TEST("barge in delayed pre-onset credit preserves the full 20 ms frame history") {
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame residual{532886, 9041238};
+    constexpr PowerFrame clear{108856, 292818};
+    // At 380 ms, frame 2 is still needed for 180 ms of evidence. Both prefixes have expired.
+    constexpr std::array<PowerFrame, 19> speech{{
+        gap, residual, clear, residual, residual, residual, residual,
+        gap, gap, gap, gap, gap, gap, gap, gap, gap, residual, residual, residual,
+    }};
+    for (int prefix_frames : {0, 1, 2}) {
+        VoiceBargeInPolicy policy;
+        uint32_t time = 0, onset = 0;
+        policy.StartPlayback(time);
+        Arm(policy, time, onset);
+        for (int i = 0; i < prefix_frames; ++i) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 20, 20, true, false, clear.pcm, clear.input,
+                                             onset, true));
+        }
+        const uint32_t speech_start = time;
+        for (size_t i = 0; i < speech.size(); ++i) {
+            const auto& frame = speech[i];
+            RODAK_CHECK_EQ(policy.Observe(time += 20, 20, true, true, frame.pcm, frame.input,
+                                          onset, true), i + 1 == speech.size());
+        }
+        RODAK_CHECK_EQ(onset, speech_start + 20);
+    }
 }
 
 RODAK_TEST("barge in caps pre-onset at 120 ms even with longer frames") {

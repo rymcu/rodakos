@@ -102,7 +102,7 @@ const char* TriggerName(VoiceAssistantTrigger trigger) {
 void LogVoiceMemorySnapshot(const char* event, uint32_t generation) {
     ESP_LOGI(TAG,
              "%s: generation=%" PRIu32 " internal_free=%u internal_min=%u "
-             "internal_largest=%u psram_free=%u psram_min=%u psram_largest=%u",
+             "internal_largest=%u psram_free=%u psram_min=%u psram_largest=%u dma_min=%u",
              event, generation,
              static_cast<unsigned>(
                  heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
@@ -115,7 +115,9 @@ void LogVoiceMemorySnapshot(const char* event, uint32_t generation) {
              static_cast<unsigned>(
                  heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
              static_cast<unsigned>(
-                 heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+                 heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(heap_caps_get_minimum_free_size(
+                 MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
 }
 
 }  // namespace

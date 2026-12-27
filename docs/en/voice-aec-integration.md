@@ -39,12 +39,14 @@ The output RMS excludes DC.
 
 Weak output has a 32× limit and counts as residual at 16× or more.
 Unknown input power skips the ratio check but cannot establish measured clear speech.
+At 24 dB, such a frame can add evidence time but cannot lower the threshold by itself.
+At 30 dB, the policy still treats a frame with unknown input as non-residual if it passes the energy check.
 A gain transition contributes no evidence and cannot trigger a local interruption. PCM transmission continues.
 
 The normal decision requires a speech run of at least 360 ms.
 The table shows how long frames must pass both energy checks in the last 360 ms.
 
-| Gain | At least one clear frame | Residual frames only | All frames deep |
+| Gain | At least one clear frame | No clear frame | All frames deep |
 | --- | --- | --- | --- |
 | 30 dB | 180 ms | 240 ms | 360 ms |
 | 24 dB | 180 ms excluding deep frames | 300 ms excluding deep frames | 360 ms |
@@ -54,11 +56,20 @@ Shorter decisions also ignore leading deep frames when they select the onset.
 A 240 ms run can trigger an early interruption with 180 ms of measured clear speech.
 Each frame must pass both checks. Its input power must be known, and the frame must show no residual echo.
 
+Sometimes only a few speech frames pass the energy checks after echo cancellation.
+For this case, gain must stay at 24 dB while VAD reports continuous speech for at least 360 ms.
+At least two measured clear speech frames in the last 360 ms must meet these conditions.
+
+- Input power must be below 3,000,000 and the power ratio must be below 32×.
+- These frames must total at least 120 ms. Frames with a ratio below 8× must contribute at least 60 ms.
+- The current frame must meet the first condition. Prefix frames and gain transitions cannot contribute to these durations.
+
 The prefix buffer starts only after initial arming at a stable 24 dB.
 It holds at most two consecutive, measured clear frames immediately before the VAD speech edge, up to 120 ms in total.
 The frame that completes initial silence cannot also enter this buffer.
 A separate VAD-positive frame in the same run must qualify as measured clear speech.
 Only then can the prefix change the onset, duration and evidence within the 360 ms window.
+Two extra slots let the firmware insert the prefix later without overwriting 20 ms speech frames in the window.
 A quiet first speech frame can wait for a later clear frame.
 New silence, invalid VAD, missing frames or a gain transition discard a pending prefix.
 
@@ -674,6 +685,35 @@ Counting reached both allowed limits. The USB cases passed.
 Only 8/16 speaker trials triggered within the clip, and 7/16 completed a same-session reply. The target was 16/16.
 Story content and room acoustics varied across batches, so these results cannot isolate the effect of one revision.
 This run did not cover controlled human double-talk at 0.5 m and 1.5 m.
+
+### Prefix and sparse speech checks (2026-12-27)
+
+The prefix test uses the same 19 speech frames of 20 ms each.
+Previously, a delayed insert of one or two prefix frames overwrote the second speech frame too early.
+The revised policy confirms on frame 19 with zero, one or two prefix frames.
+A second test uses two residual frames, one unknown input and three low-energy frames.
+At 24 dB, this sequence no longer interrupts playback. Replacing the unknown input with measured clear speech permits an interruption.
+
+All 57 C++ policy tests passed under ASan and UBSan in WSL.
+The table compares `bcc408c` and the revised policy on 155 recorded traces with the original VAD flags.
+Speaker trials count only interruptions within 3,115 ms of the clip start.
+
+| Input | Before | After |
+| --- | ---: | ---: |
+| False interruptions during playback only | 0/78 | 0/78 |
+| Speaker trials from the missed interruption study | 8/13 | 8/13 |
+| Speaker group A without attenuation | 15/24 | 15/24 |
+| Speaker group B with experimental attenuation | 20/24 | 21/24 |
+| Separate speaker trials with frame logs | 10/16 | 14/16 |
+
+Each of six counting scans with forced VAD speech had 0/960 false interruptions.
+The three speaker recordings yielded 960/960, 955/960 and 960/960 detections.
+Some traces informed threshold selection. Replay cannot verify same-session replies or estimate the live success rate.
+The 16 traces came from a different batch than the December 26 joint regression.
+
+At session start and end, the firmware logs `internal_min` and `dma_min`.
+These fields report minimum free internal memory and minimum free DMA-capable internal memory since boot.
+Individual heaps can reach their minima at different times. These values cannot give an exact peak for a single session.
 
 ## Acceptance Boundary
 

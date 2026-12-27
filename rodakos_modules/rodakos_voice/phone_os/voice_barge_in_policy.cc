@@ -15,6 +15,8 @@ constexpr uint32_t kResidualEvidenceMs = 240;
 constexpr uint32_t kHeadroomResidualEvidenceMs = 300;
 // Verified low-attenuation near-end speech at 24 dB can confirm earlier to cut TTS masking.
 constexpr uint32_t kHeadroomFastClearConfirmMs = 240;
+constexpr uint32_t kNearCandidateMs = 120;
+constexpr uint32_t kLowAttenuationMs = 60;
 constexpr uint32_t kMaxPreOnsetMs = 120;
 constexpr uint32_t kDeepResidualEvidenceMs = 360;
 constexpr uint32_t kLoudInputPower = 4096U * 4096U;
@@ -161,6 +163,7 @@ void VoiceBargeInPolicy::ClearEvidence() {
 }
 
 void VoiceBargeInPolicy::ClearSpeechEvidence() {
+    stable_headroom_ms_ = 0;
     evidence_.fill({});
     evidence_index_ = 0;
 }
@@ -175,7 +178,13 @@ VoiceBargeInPolicy::SpeechWindow VoiceBargeInPolicy::RecentSpeechEvidence(
             window.duration_ms += entry.evidence_ms;
             if (!entry.loud_residual) window.has_clear_frame = true;
             if (!entry.deep_residual) window.non_deep_ms += entry.evidence_ms;
-            if (entry.measured_clear) window.clear_measured_ms += entry.evidence_ms;
+            if (entry.clarity != Clarity::kNone) window.clear_measured_ms += entry.evidence_ms;
+            if (entry.clarity >= Clarity::kNearCandidate) {
+                window.near_candidate_ms += entry.evidence_ms;
+            }
+            if (entry.clarity == Clarity::kLowAttenuation) {
+                window.low_attenuation_ms += entry.evidence_ms;
+            }
         }
     }
     return window;
@@ -249,7 +258,7 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
                 pre_onset_count_ = last.duration_ms + duration_ms <= kMaxPreOnsetMs ? 1 : 0;
                 if (pre_onset_count_) pre_onset_[0] = last;
             }
-            pre_onset_[pre_onset_count_++] = {frame_end_ms, static_cast<uint16_t>(duration_ms)};
+            pre_onset_[pre_onset_count_++] = {frame_end_ms, static_cast<uint8_t>(duration_ms)};
         } else {
             pre_onset_count_ = 0;
         }
@@ -260,6 +269,7 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     const bool is_armed = armed_ || (adc_headroom && armed_headroom_);
     if (gain_transition) {
         stats_.transition_exempted_ms += duration_ms;
+        stable_headroom_ms_ = 0;
         silence_ms_ = 0;
         pre_onset_count_ = 0;
         if (!is_armed) {
@@ -269,7 +279,7 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
             onset_ms_ = frame_end_ms - duration_ms;
         }
         speech_ms_ += duration_ms;
-        evidence_[evidence_index_] = {frame_end_ms, 0, false, false, false};
+        evidence_[evidence_index_] = {frame_end_ms};
         evidence_index_ = (evidence_index_ + 1) % evidence_.size();
         return false;
     }
@@ -298,28 +308,45 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
             if (!have_prefix) onset_ms_ = frame.frame_end_ms - frame.duration_ms;
             have_prefix = true;
             speech_ms_ += frame.duration_ms;
-            evidence_[evidence_index_] = {frame.frame_end_ms, frame.duration_ms, false, false, true};
+            evidence_[evidence_index_] = {frame.frame_end_ms, frame.duration_ms, false, false,
+                                          Clarity::kMeasured};
             evidence_index_ = (evidence_index_ + 1) % evidence_.size();
         }
         pre_onset_count_ = 0;
     }
     speech_ms_ += duration_ms;
+    stable_headroom_ms_ = adc_headroom ? std::min(kSpeechConfirmMs, stable_headroom_ms_ + duration_ms) : 0;
+    Clarity clarity = Clarity::kNone;
+    if (energy.measured_clear(input_power)) {
+        clarity = Clarity::kMeasured;
+        if (adc_headroom && input_power < kHeadroomLoudInputPower &&
+            input_power < static_cast<uint64_t>(pcm_power) * kEchoResidualRatio) {
+            clarity = input_power < static_cast<uint64_t>(pcm_power) * kResidualPowerRatio
+                          ? Clarity::kLowAttenuation : Clarity::kNearCandidate;
+        }
+    }
     // Speech energy dips between syllables, and AEC/NS cut it further during playback,
     // so the energy gates need only part of the recent VAD run, not every frame.
-    evidence_[evidence_index_] = {frame_end_ms, static_cast<uint16_t>(passed ? duration_ms : 0),
+    evidence_[evidence_index_] = {frame_end_ms, static_cast<uint8_t>(passed ? duration_ms : 0),
                                   energy.loud_residual, energy.deep_residual,
-                                  energy.measured_clear(input_power)};
+                                  clarity};
     evidence_index_ = (evidence_index_ + 1) % evidence_.size();
     const auto window = RecentSpeechEvidence(frame_end_ms);
     // A single less attenuated syllable must not promote deep 24 dB echo
     // into the shorter window. Independent speech can still interrupt over it.
     const bool fast_clear = adc_headroom && speech_ms_ >= kHeadroomFastClearConfirmMs &&
                             window.clear_measured_ms >= kSpeechEvidenceMs;
+    // Two separated syllables can survive AEC in a sustained VAD run. Require a
+    // fresh second measurement, never a VAD-negative prefix or a quiet tail.
+    const bool sparse_clear =
+        stable_headroom_ms_ >= kSpeechConfirmMs && clarity >= Clarity::kNearCandidate &&
+        window.near_candidate_ms >= kNearCandidateMs && window.near_candidate_ms > duration_ms &&
+        window.low_attenuation_ms >= kLowAttenuationMs;
     const uint32_t headroom_required_ms =
-        window.has_clear_frame ? kSpeechEvidenceMs : kHeadroomResidualEvidenceMs;
+        window.clear_measured_ms != 0 ? kSpeechEvidenceMs : kHeadroomResidualEvidenceMs;
     const bool exclude_deep =
-        fast_clear || (adc_headroom && speech_ms_ >= kSpeechConfirmMs &&
-                       window.non_deep_ms >= headroom_required_ms);
+        fast_clear || sparse_clear ||
+        (adc_headroom && speech_ms_ >= kSpeechConfirmMs && window.non_deep_ms >= headroom_required_ms);
     const uint32_t normal_required_ms =
         window.has_clear_frame ? kSpeechEvidenceMs : kResidualEvidenceMs;
     const bool normal_pass = !adc_headroom && speech_ms_ >= kSpeechConfirmMs &&

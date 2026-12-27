@@ -77,22 +77,25 @@ public:
     const Stats& stats() const { return stats_; }
 
 private:
+    enum class Clarity : uint8_t { kNone, kMeasured, kNearCandidate, kLowAttenuation };
     struct SpeechEvidence {
         uint32_t frame_end_ms = 0;
-        uint16_t evidence_ms = 0;
+        uint8_t evidence_ms = 0;
         bool loud_residual = false;
         bool deep_residual = false;
-        bool measured_clear = false;
+        Clarity clarity = Clarity::kNone;
     };
     struct PreOnsetFrame {
         uint32_t frame_end_ms = 0;
-        uint16_t duration_ms = 0;
+        uint8_t duration_ms = 0;
     };
     struct SpeechWindow {
         uint32_t duration_ms = 0;
         bool has_clear_frame = false;
         uint32_t non_deep_ms = 0;
         uint32_t clear_measured_ms = 0;
+        uint32_t near_candidate_ms = 0;
+        uint32_t low_attenuation_ms = 0;
     };
 
     void ClearEvidence();
@@ -107,14 +110,16 @@ private:
     uint32_t last_frame_ms_ = 0;
     uint32_t silence_ms_ = 0;
     uint32_t speech_ms_ = 0;
+    uint32_t stable_headroom_ms_ = 0;
     uint32_t onset_ms_ = 0;
-    // Covers the confirmation window for frames of 20 ms or longer; shorter frames can only
-    // undercount evidence.
-    std::array<SpeechEvidence, 18> evidence_{};
+    // Prefix frames are inserted late and can outlive newer entries in the ring.
+    // Leave room for all 360 ms of 20 ms speech frames even after the prefix expires.
+    static constexpr size_t kMaxPreOnsetFrames = 2;
+    std::array<SpeechEvidence, 18 + kMaxPreOnsetFrames> evidence_{};
     size_t evidence_index_ = 0;
     // Retains up to 120 ms of contiguous clear 24 dB frames while ESP-SR vad_min_speech_ms holds
     // vad_speech=false at utterance onset.
-    std::array<PreOnsetFrame, 2> pre_onset_{};
+    std::array<PreOnsetFrame, kMaxPreOnsetFrames> pre_onset_{};
     size_t pre_onset_count_ = 0;
     Stats stats_;
 };
