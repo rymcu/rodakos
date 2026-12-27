@@ -176,6 +176,7 @@ target_include_directories(rodakos_miniapp_sandbox_tests BEFORE PRIVATE
 )
 
 target_compile_definitions(rodakos_miniapp_sandbox_tests PRIVATE
+    RODAKOS_MINIAPP_ENABLED=1
     RODAKOS_MINIAPP_API_JSON_PATH="${MINIAPP_MOD_DIR}/api.json"
 )
 target_compile_options(rodakos_miniapp_sandbox_tests PRIVATE

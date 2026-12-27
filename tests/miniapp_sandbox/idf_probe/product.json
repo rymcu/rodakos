@@ -10,7 +10,7 @@
     "apps",
     "miniapp"
   ],
-  "sdkconfig_defaults_user": "products/env_display_node/sdkconfig.defaults.user",
+  "sdkconfig_defaults_user": "tests/miniapp_sandbox/idf_probe/sdkconfig.defaults.user",
   "capabilities": {
     "status_led": false,
     "temp_humidity_sensor": false,

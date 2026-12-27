@@ -46,6 +46,14 @@ bool MiniAppPhoneApp::IsShellBlockingExecution() const {
     return shell_ != nullptr && shell_->locked();
 }
 
+void MiniAppPhoneApp::SyncExecutionPauseState() {
+    const bool should_pause = app_paused_ || IsShellBlockingExecution();
+    sandbox_.SetPaused(should_pause);
+    if (tick_timer_ != nullptr && sandbox_.state() != MiniAppSandboxState::kRunning) {
+        lv_timer_pause(tick_timer_);
+    }
+}
+
 void MiniAppPhoneApp::BackButtonClicked(lv_event_t* event) {
     auto* self = static_cast<MiniAppPhoneApp*>(lv_event_get_user_data(event));
     if (self != nullptr && self->context_ != nullptr) {
@@ -71,12 +79,12 @@ void MiniAppPhoneApp::TickTimerCallback(lv_timer_t* timer) {
 }
 
 void MiniAppPhoneApp::StepTickForTesting(uint32_t now_ms) {
-    if (IsShellBlockingExecution()) {
-        sandbox_.SetPaused(true);
-        return;
-    }
+    SyncExecutionPauseState();
     if (sandbox_.state() == MiniAppSandboxState::kRunning && !sandbox_.paused()) {
-        sandbox_.DispatchTick(now_ms);
+        if (!sandbox_.DispatchTick(now_ms) && tick_timer_ != nullptr &&
+            sandbox_.state() != MiniAppSandboxState::kRunning) {
+            lv_timer_pause(tick_timer_);
+        }
     }
 }
 
@@ -145,7 +153,8 @@ bool MiniAppPhoneApp::OnCreate(PhoneAppContext& context) {
         lv_label_set_text(title_label, sandbox_.manifest().title.c_str());
     }
 
-    sandbox_.SetPaused(true);
+    app_paused_ = true;
+    SyncExecutionPauseState();
     if (sandbox_.inspection().has_on_tick &&
         sandbox_.state() == MiniAppSandboxState::kRunning) {
         tick_timer_ = lv_timer_create(TickTimerCallback, tick_period_ms_, this);
@@ -161,10 +170,10 @@ void MiniAppPhoneApp::OnResume() {
         return;
     }
     PhoneUiLock lock(context_->ui());
-    const bool blocked = IsShellBlockingExecution();
-    sandbox_.SetPaused(blocked);
+    app_paused_ = false;
+    SyncExecutionPauseState();
     if (tick_timer_ != nullptr) {
-        if (!blocked && sandbox_.state() == MiniAppSandboxState::kRunning) {
+        if (sandbox_.state() == MiniAppSandboxState::kRunning) {
             lv_timer_resume(tick_timer_);
         } else {
             lv_timer_pause(tick_timer_);
@@ -174,11 +183,13 @@ void MiniAppPhoneApp::OnResume() {
 
 void MiniAppPhoneApp::OnPause() {
     if (context_ == nullptr) {
-        sandbox_.SetPaused(true);
+        app_paused_ = true;
+        SyncExecutionPauseState();
         return;
     }
     PhoneUiLock lock(context_->ui());
-    sandbox_.SetPaused(true);
+    app_paused_ = true;
+    SyncExecutionPauseState();
     if (tick_timer_ != nullptr) {
         lv_timer_pause(tick_timer_);
     }

@@ -14,7 +14,7 @@ namespace {
 
 constexpr uint64_t kLiveBlockMagic = 0x524D494E49424C4BULL;  // "RMINIBLK"
 constexpr uint64_t kFreedBlockMagic = 0x4652454544424C4BULL;
-constexpr size_t kGlobalRuntimeQuotaBytes = 32768;
+constexpr size_t kGlobalRuntimeQuotaBytes = 49152;
 
 thread_local MiniAppQuotaLedger* g_active_thread_ledger = nullptr;
 
@@ -100,15 +100,16 @@ void* MiniAppQuotaLedger::Allocate(size_t size, bool zero_init) {
         ++allocation_failures_;
         return nullptr;
     }
+    const size_t charged = sizeof(BlockHeader) + effective;
 
     std::lock_guard<std::mutex> lock(mutex_);
     const size_t current_used = allocated_block_bytes_ + synthetic_bytes_;
-    if (effective > quota_bytes_ || current_used > quota_bytes_ - effective) {
+    if (charged > quota_bytes_ || current_used > quota_bytes_ - charged) {
         ++allocation_failures_;
         return nullptr;
     }
 
-    auto* header = static_cast<BlockHeader*>(RawBackingAlloc(sizeof(BlockHeader) + effective));
+    auto* header = static_cast<BlockHeader*>(RawBackingAlloc(charged));
     if (header == nullptr) {
         ++allocation_failures_;
         return nullptr;
@@ -125,7 +126,7 @@ void* MiniAppQuotaLedger::Allocate(size_t size, bool zero_init) {
     }
     head_ = header;
 
-    allocated_block_bytes_ += effective;
+    allocated_block_bytes_ += charged;
     ++active_block_count_;
     peak_bytes_ = std::max(peak_bytes_, allocated_block_bytes_ + synthetic_bytes_);
 
@@ -144,28 +145,31 @@ void* MiniAppQuotaLedger::Reallocate(void* ptr, size_t new_size, bool zero_init_
         Free(ptr);
         return nullptr;
     }
-
-    auto* old_header = static_cast<BlockHeader*>(ptr) - 1;
-    if (old_header->magic != kLiveBlockMagic || old_header->owner != this) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++allocation_failures_;
-        return nullptr;
-    }
     if (new_size > std::numeric_limits<size_t>::max() - sizeof(BlockHeader)) {
         std::lock_guard<std::mutex> lock(mutex_);
         ++allocation_failures_;
         return nullptr;
     }
+    const size_t new_charged = sizeof(BlockHeader) + new_size;
 
     std::lock_guard<std::mutex> lock(mutex_);
-    const size_t old_size = old_header->requested_bytes;
-    const size_t base_used = (allocated_block_bytes_ - old_size) + synthetic_bytes_;
-    if (new_size > quota_bytes_ || base_used > quota_bytes_ - new_size) {
+    auto* old_header = static_cast<BlockHeader*>(ptr) - 1;
+    if (old_header->magic != kLiveBlockMagic || old_header->owner != this) {
         ++allocation_failures_;
         return nullptr;
     }
 
-    auto* new_header = static_cast<BlockHeader*>(RawBackingAlloc(sizeof(BlockHeader) + new_size));
+    const size_t old_size = old_header->requested_bytes;
+    const size_t old_charged = sizeof(BlockHeader) + old_size;
+    const size_t base_used =
+        (allocated_block_bytes_ >= old_charged ? allocated_block_bytes_ - old_charged : 0) +
+        synthetic_bytes_;
+    if (new_charged > quota_bytes_ || base_used > quota_bytes_ - new_charged) {
+        ++allocation_failures_;
+        return nullptr;
+    }
+
+    auto* new_header = static_cast<BlockHeader*>(RawBackingAlloc(new_charged));
     if (new_header == nullptr) {
         ++allocation_failures_;
         return nullptr;
@@ -187,6 +191,7 @@ void* MiniAppQuotaLedger::Reallocate(void* ptr, size_t new_size, bool zero_init_
         old_header->next->prev = old_header->prev;
     }
     old_header->magic = kFreedBlockMagic;
+    old_header->owner = nullptr;
     RawBackingFree(old_header);
 
     new_header->magic = kLiveBlockMagic;
@@ -200,7 +205,9 @@ void* MiniAppQuotaLedger::Reallocate(void* ptr, size_t new_size, bool zero_init_
     }
     head_ = new_header;
 
-    allocated_block_bytes_ = (allocated_block_bytes_ - old_size) + new_size;
+    allocated_block_bytes_ =
+        (allocated_block_bytes_ >= old_charged ? allocated_block_bytes_ - old_charged : 0) +
+        new_charged;
     peak_bytes_ = std::max(peak_bytes_, allocated_block_bytes_ + synthetic_bytes_);
     return new_payload;
 }
@@ -209,12 +216,12 @@ void MiniAppQuotaLedger::Free(void* ptr) {
     if (ptr == nullptr) {
         return;
     }
+
+    std::lock_guard<std::mutex> lock(mutex_);
     auto* header = static_cast<BlockHeader*>(ptr) - 1;
     if (header->magic != kLiveBlockMagic || header->owner != this) {
         return;
     }
-
-    std::lock_guard<std::mutex> lock(mutex_);
     if (header->prev != nullptr) {
         header->prev->next = header->next;
     } else {
@@ -223,8 +230,9 @@ void MiniAppQuotaLedger::Free(void* ptr) {
     if (header->next != nullptr) {
         header->next->prev = header->prev;
     }
-    if (allocated_block_bytes_ >= header->requested_bytes) {
-        allocated_block_bytes_ -= header->requested_bytes;
+    const size_t charged = sizeof(BlockHeader) + header->requested_bytes;
+    if (allocated_block_bytes_ >= charged) {
+        allocated_block_bytes_ -= charged;
     } else {
         allocated_block_bytes_ = 0;
     }

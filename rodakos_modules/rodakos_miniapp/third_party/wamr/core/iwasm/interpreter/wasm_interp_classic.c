@@ -1546,6 +1546,9 @@ get_global_addr(uint8 *global_data, WASMGlobalInstance *global)
 #endif
 }
 
+#define METER_BULK_MEMORY_CHUNK_BYTES 4096u
+#define METER_BULK_MEMORY_BYTES_PER_INSTR 4u
+
 #if WASM_ENABLE_INSTRUCTION_METERING != 0
 #define CHECK_INSTRUCTION_LIMIT()                                 \
     if (exec_env                                                  \
@@ -1563,8 +1566,33 @@ get_global_addr(uint8 *global_data, WASMGlobalInstance *global)
     }                                                             \
     else if (instructions_left > 0)                               \
         instructions_left--;
+
+#define CHARGE_BULK_MEMORY_CHUNK(chunk_bytes)                                  \
+    do {                                                                       \
+        if (exec_env                                                           \
+            && (WASM_SUSPEND_FLAGS_GET(exec_env->suspend_flags)                \
+                & WASM_SUSPEND_FLAG_TERMINATE)) {                              \
+            WASM_SUSPEND_FLAGS_FETCH_AND(                                      \
+                exec_env->suspend_flags,                                       \
+                (uint32)~WASM_SUSPEND_FLAG_TERMINATE);                         \
+            wasm_set_exception(module, "terminated by user");                  \
+            goto got_exception;                                                \
+        }                                                                      \
+        if (instructions_left >= 0) {                                          \
+            uint64 _bulk_cost =                                                \
+                ((uint64)(chunk_bytes) + (METER_BULK_MEMORY_BYTES_PER_INSTR - 1u)) \
+                / METER_BULK_MEMORY_BYTES_PER_INSTR;                           \
+            if (_bulk_cost > (uint64)instructions_left) {                      \
+                instructions_left = 0;                                         \
+                wasm_set_exception(module, "instruction limit exceeded");      \
+                goto got_exception;                                            \
+            }                                                                  \
+            instructions_left -= (int)_bulk_cost;                              \
+        }                                                                      \
+    } while (0)
 #else
 #define CHECK_INSTRUCTION_LIMIT() (void)0
+#define CHARGE_BULK_MEMORY_CHUNK(chunk_bytes) (void)(chunk_bytes)
 #endif
 
 static void
@@ -1614,6 +1642,14 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
 #if WASM_ENABLE_INSTRUCTION_METERING != 0
     int instructions_left = -1;
     if (exec_env) {
+        if (WASM_SUSPEND_FLAGS_GET(exec_env->suspend_flags)
+            & WASM_SUSPEND_FLAG_TERMINATE) {
+            WASM_SUSPEND_FLAGS_FETCH_AND(
+                exec_env->suspend_flags,
+                (uint32)~WASM_SUSPEND_FLAG_TERMINATE);
+            wasm_set_exception(module, "terminated by user");
+            return;
+        }
         instructions_left = exec_env->instructions_to_execute;
     }
 #endif
@@ -5764,8 +5800,22 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
                         if (offset + bytes > seg_len)
                             goto out_of_bounds;
 
-                        bh_memcpy_s(maddr, (uint32)(linear_mem_size - addr),
-                                    data + offset, (uint32)bytes);
+                        {
+                            size_t _off = 0;
+                            size_t _total = (size_t)bytes;
+                            while (_off < _total) {
+                                size_t _chunk = _total - _off;
+                                if (_chunk > METER_BULK_MEMORY_CHUNK_BYTES) {
+                                    _chunk = METER_BULK_MEMORY_CHUNK_BYTES;
+                                }
+                                CHARGE_BULK_MEMORY_CHUNK(_chunk);
+                                bh_memcpy_s(maddr + _off,
+                                            (uint32)(linear_mem_size - addr - _off),
+                                            data + offset + _off,
+                                            (uint32)_chunk);
+                                _off += _chunk;
+                            }
+                        }
                         break;
                     }
                     case WASM_OP_DATA_DROP:
@@ -5853,8 +5903,32 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
                          *
                          */
                         if (len && mdst != msrc) {
-                            /* allowing the destination and source to overlap */
-                            memmove(mdst, msrc, len);
+                            /* Direction-aware chunking preserves overlapping memmove semantics
+                               while bounding work per metering/termination check. */
+                            size_t _total = (size_t)len;
+                            if (mdst < msrc) {
+                                size_t _off = 0;
+                                while (_off < _total) {
+                                    size_t _chunk = _total - _off;
+                                    if (_chunk > METER_BULK_MEMORY_CHUNK_BYTES) {
+                                        _chunk = METER_BULK_MEMORY_CHUNK_BYTES;
+                                    }
+                                    CHARGE_BULK_MEMORY_CHUNK(_chunk);
+                                    memmove(mdst + _off, msrc + _off, _chunk);
+                                    _off += _chunk;
+                                }
+                            }
+                            else {
+                                size_t _rem = _total;
+                                while (_rem > 0) {
+                                    size_t _chunk = _rem > METER_BULK_MEMORY_CHUNK_BYTES
+                                                        ? METER_BULK_MEMORY_CHUNK_BYTES
+                                                        : _rem;
+                                    _rem -= _chunk;
+                                    CHARGE_BULK_MEMORY_CHUNK(_chunk);
+                                    memmove(mdst + _rem, msrc + _rem, _chunk);
+                                }
+                            }
                         }
                         break;
                     }
@@ -5894,7 +5968,19 @@ wasm_interp_call_func_bytecode(WASMModuleInstance *module,
                         }
 #endif
 
-                        memset(mdst, fill_val, len);
+                        {
+                            size_t _off = 0;
+                            size_t _total = (size_t)len;
+                            while (_off < _total) {
+                                size_t _chunk = _total - _off;
+                                if (_chunk > METER_BULK_MEMORY_CHUNK_BYTES) {
+                                    _chunk = METER_BULK_MEMORY_CHUNK_BYTES;
+                                }
+                                CHARGE_BULK_MEMORY_CHUNK(_chunk);
+                                memset(mdst + _off, fill_val, _chunk);
+                                _off += _chunk;
+                            }
+                        }
                         break;
                     }
 #endif /* WASM_ENABLE_BULK_MEMORY */

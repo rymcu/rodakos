@@ -29,6 +29,9 @@ public:
 
     bool OnHomeRequested() override { return false; }
     bool OnBackRequested() override { return false; }
+#if defined(RODAKOS_MINIAPP_ENABLED)
+    void OnAsyncEscapeRequested() override { sandbox_.RequestEscapeTerminate(); }
+#endif
 
     MiniAppSandbox& sandbox() { return sandbox_; }
     const MiniAppSandbox& sandbox() const { return sandbox_; }
@@ -42,11 +45,13 @@ private:
     static void TickTimerCallback(lv_timer_t* timer);
 
     bool IsShellBlockingExecution() const;
+    void SyncExecutionPauseState();
 
     std::vector<uint8_t> signed_bundle_;
     MiniAppSandboxConfig sandbox_config_;
     const PhoneShell* shell_ = nullptr;
     uint32_t tick_period_ms_ = 100;
+    bool app_paused_ = true;
 
     PhoneAppContext* context_ = nullptr;
     lv_obj_t* root_ = nullptr;

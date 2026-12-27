@@ -1319,6 +1319,15 @@ WASM_RUNTIME_API_EXTERN void
 wasm_runtime_terminate(wasm_module_inst_t module_inst);
 
 /**
+ * Terminate execution of a specific execution environment asynchronously by
+ * setting its atomic suspend flag without touching non-atomic instance fields.
+ *
+ * @param exec_env the execution environment to terminate
+ */
+WASM_RUNTIME_API_EXTERN void
+wasm_runtime_terminate_exec_env(wasm_exec_env_t exec_env);
+
+/**
  * Set custom data to WASM module instance.
  * Note:
  *  If WAMR_BUILD_LIB_PTHREAD is enabled, this API

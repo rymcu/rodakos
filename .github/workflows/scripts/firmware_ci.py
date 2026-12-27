@@ -567,8 +567,33 @@ TRIM_TARGETS = {
         ),
         "apps": (), "jpeg_context": ("display-encoder", ["DisplayService::EncodeJpeg"]),
     },
+    "ci_miniapp_sandbox_probe": {
+        "manifest": "tests/miniapp_sandbox/idf_probe/product.json", "features": ("ui", "apps", "miniapp"),
+        "amend": None, "user_defaults": "tests/miniapp_sandbox/idf_probe/sdkconfig.defaults.user",
+        "source": "tests/miniapp_sandbox/idf_probe/main/app_main.cc",
+        "config_on": {**COMPACT_4M_CONFIG, **DEFAULT_CLOUD_CHANNELS,
+                      "CONFIG_SPIRAM": "y", "CONFIG_SPIRAM_MODE_OCT": "y",
+                      **{leaf: "y" for leaf in ALL_APP_LEAF_APPS}},
+        "config_off": ("CONFIG_RODAKOS_UI_CJK_FONT", *ENV_OFF_FONTS, *RTC_MBEDTLS_OPTIONS),
+        "symbols": (
+            r"^RegisterRodakBuiltInApps\(PhoneAppRegistry&\)$",
+            r"^PhoneAppRegistry::Finalize\(\)$",
+            r"^rodakos::MiniAppSandbox::LaunchFromSignedBundle\(",
+            r"^rodakos::MiniAppSandbox::RequestEscapeTerminate\(\)$",
+            r"^rodakos::MiniAppPhoneApp::OnCreate\(",
+            r"^rodakos::VerifyMiniAppPackage\(",
+            r"^wasm_runtime_full_init$",
+            r"^wasm_runtime_terminate_exec_env$",
+        ),
+        "forbidden_symbols": (r"^aot_load_from_sections$", r"^jit_compile_module$"),
+        "apps": RETAINED_MID_APPS, "jpeg_context": None,
+    },
 }
-CI_PROBES = (("ci_mid_ui_apps_probe", "mid_ui_apps_probe"), ("ci_rtc_display_probe", "rtc_display_probe"))
+CI_PROBES = (
+    ("ci_mid_ui_apps_probe", f"{PROBE_FIXTURES}/mid_ui_apps_probe"),
+    ("ci_rtc_display_probe", f"{PROBE_FIXTURES}/rtc_display_probe"),
+    ("ci_miniapp_sandbox_probe", "tests/miniapp_sandbox/idf_probe"),
+)
 # Root-gate recipes the real root CMakeLists.txt refuses before project(); each must still be in
 # the D2 fixture with its stable root_gate text.
 PRE_PROJECT_NEGATIVE_CASES = ("apps_without_ui", "appearance_without_ui", "motion_without_ui",
@@ -1176,7 +1201,9 @@ def verify_trim_facts(target, spec, facts):
         if not any(re.search(pattern, name) for name in symbols):
             problems.append(f"ELF lacks a definition matching {pattern}")
     patterns = [pattern for feature in disabled for pattern in FORBIDDEN_FEATURE_SYMBOLS.get(feature, ())]
-    patterns.append(r"^esp_psram_get_size$")
+    if "CONFIG_SPIRAM" in spec["config_off"]:
+        patterns.append(r"^esp_psram_get_size$")
+    patterns.extend(spec.get("forbidden_symbols", ()))
     for pattern in patterns:
         hits = sorted(name for name in symbols if re.search(pattern, name))
         if hits:
@@ -1268,7 +1295,7 @@ def collect_trim_facts(build_dir, target, spec, *, iso_lock, root_lock):
         "RODAKOS_CAMERA_SIGNAL_DIAGNOSTICS": "OFF", "RODAK_OTA_FAULT_INJECTION_PHASE": "",
     }
     cache = parse_cmake_cache((build_dir / "CMakeCache.txt").read_text(encoding="utf-8"))
-    if "RODAKOS_PRODUCT_JSON" in cache or spec["manifest"].startswith(PROBE_FIXTURES + "/"):
+    if "RODAKOS_PRODUCT_JSON" in cache or spec["manifest"].startswith((PROBE_FIXTURES + "/", "tests/")):
         expected_cache["RODAKOS_PRODUCT_JSON"] = manifest_path.as_posix()
         if "RODAKOS_PRODUCT_JSON" in cache:
             cache["RODAKOS_PRODUCT_JSON"] = Path(cache["RODAKOS_PRODUCT_JSON"]).resolve().as_posix()
@@ -2308,8 +2335,8 @@ def build_stages(stage_at, state, output, serialization, rsa, YAML):
                 meta = json.loads(probe_manifest.read_text(encoding="utf-8"))
                 require(meta.get("product") == product_name and meta.get("board") == PROBE_BOARD
                         and "amend_dir" not in meta
-                        and spec["manifest"].startswith(PROBE_FIXTURES + "/" + fixture + "/"),
-                        f"D2 fixture manifest {spec['manifest']} drifted from {product_name} on {PROBE_BOARD}")
+                        and spec["manifest"].startswith(fixture + "/"),
+                        f"CI probe manifest {spec['manifest']} drifted from {product_name} on {PROBE_BOARD}")
                 require(not probe_build.exists(), f"Fresh probe build required; refusing existing {probe_build}")
                 amend = generate_board(PROBE_BOARD, "esp32s3")
             with stage_at(f"probe {product_name}: build", probe_build):

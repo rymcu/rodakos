@@ -33,6 +33,9 @@ public:
     bool Back();
     bool Lock();
     bool ToggleControlCenter();
+#if defined(RODAKOS_MINIAPP_ENABLED)
+    void RequestAsyncEscape();
+#endif
     PhoneShellPreferences GetShellPreferences() const;
     bool SetLockOnBoot(bool enabled);
     bool SetControlCenterGestureEnabled(bool enabled);

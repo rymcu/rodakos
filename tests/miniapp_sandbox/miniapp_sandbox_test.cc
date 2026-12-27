@@ -61,6 +61,14 @@ void PhoneShell::DestroyOverlay() {
     }
 }
 
+void PhoneShell::CloseCallback(lv_event_t* event) {
+    auto* self = static_cast<PhoneShell*>(lv_event_get_user_data(event));
+    if (self != nullptr) {
+        self->DestroyOverlay();
+        self->mode_ = PhoneShellMode::kNone;
+    }
+}
+
 bool PhoneShell::Lock() {
     if (!initialized_) {
         return false;
@@ -70,6 +78,7 @@ bool PhoneShell::Lock() {
     mode_ = PhoneShellMode::kLocked;
     overlay_ = lv_obj_create(lv_layer_top());
     lv_obj_set_size(overlay_, 320, 240);
+    lv_obj_add_event_cb(overlay_, CloseCallback, LV_EVENT_CLICKED, this);
     lv_obj_move_foreground(overlay_);
     return true;
 }
@@ -1234,7 +1243,7 @@ RODAK_TEST("PhoneShell overlays IO10 ReturnHome escape and async RequestEscapeTe
     mini_desc.title = "Weather";
     mini_desc.create = [&]() {
         auto app = std::make_unique<rodakos::MiniAppPhoneApp>(
-            interactive_bundle, DefaultSandboxConfig(temp_dir.path()));
+            interactive_bundle, DefaultSandboxConfig(temp_dir.path()), &system.shell());
         live_mini = app.get();
         return app;
     };
@@ -1245,20 +1254,64 @@ RODAK_TEST("PhoneShell overlays IO10 ReturnHome escape and async RequestEscapeTe
     trap_desc.title = "Trapped";
     trap_desc.create = [&]() {
         auto app = std::make_unique<rodakos::MiniAppPhoneApp>(
-            trapped_bundle, DefaultSandboxConfig(temp_dir.path()));
+            trapped_bundle, DefaultSandboxConfig(temp_dir.path()), &system.shell());
         live_mini = app.get();
         return app;
     };
     system.registry().Register(std::move(trap_desc));
 
+    // Also register a MiniApp whose on_event runs a 4,000,000-instruction loop so we can test
+    // PhoneNavigation::RequestAsyncEscape() through PhoneAppHost -> MiniAppPhoneApp.
+    WasmModuleBuilder async_loop_builder;
+    std::vector<uint8_t> async_start_ok;
+    OpI32Const(async_start_ok, 0);
+    async_loop_builder.AddFunc(0, 1, 0, std::move(async_start_ok), "on_start");
+    std::vector<uint8_t> async_event_loop = {0x03, 0x40, 0x0c, 0x00, 0x0b};
+    OpI32Const(async_event_loop, 0);
+    async_loop_builder.AddFunc(2, 1, 0, std::move(async_event_loop), "on_event");
+    BundleSpec async_loop_spec;
+    async_loop_spec.app_id = "async_escape_app";
+    async_loop_spec.instruction_budget = 4000000;
+    const auto async_loop_bundle =
+        BuildSignedRminiBundle(async_loop_builder.Build(), async_loop_spec);
+
+    PhoneAppDescriptor async_desc;
+    async_desc.id = "mini.async_hang";
+    async_desc.title = "Async Hang";
+    async_desc.create = [&]() {
+        auto app = std::make_unique<rodakos::MiniAppPhoneApp>(
+            async_loop_bundle, DefaultSandboxConfig(temp_dir.path()), &system.shell());
+        live_mini = app.get();
+        return app;
+    };
+    system.registry().Register(std::move(async_desc));
+
     RODAK_CHECK(system.Start());
     RODAK_CHECK_EQ(system.GetAppHostState().current_app_id, std::string("home"));
 
-    // Launch running MiniApp, test Control Center + Lock Screen on lv_layer_top(), then IO10 escape
+    // Launch running MiniApp, verify Lock pauses execution and Unlock resumes execution cleanly.
     RODAK_CHECK(system.LaunchApp("mini.weather"));
     RODAK_CHECK_EQ(system.GetAppHostState().current_app_id, std::string("mini.weather"));
     RODAK_CHECK_NE(live_mini, static_cast<rodakos::MiniAppPhoneApp*>(nullptr));
     RODAK_CHECK_EQ(live_mini->sandbox().state(), rodakos::MiniAppSandboxState::kRunning);
+
+    lv_obj_t* weather_lbl = live_mini->sandbox().FindGuestWidgetForTesting(1);
+    RODAK_CHECK_NE(weather_lbl, static_cast<lv_obj_t*>(nullptr));
+    RODAK_CHECK_EQ(std::string(lv_label_get_text(weather_lbl)), std::string("26.4C / 58.2%"));
+
+    RODAK_CHECK(system.Lock());
+    RODAK_CHECK(system.shell().locked());
+    live_mini->StepTickForTesting(100);
+    RODAK_CHECK(live_mini->sandbox().paused());
+    RODAK_CHECK_EQ(std::string(lv_label_get_text(weather_lbl)), std::string("26.4C / 58.2%"));
+
+    // Unlock the lock-screen overlay -> next tick must unpause sandbox and run on_tick!
+    RODAK_CHECK(lv_obj_get_child_cnt(lv_layer_top()) >= 1u);
+    lv_obj_send_event(lv_obj_get_child(lv_layer_top(), 0), LV_EVENT_CLICKED, nullptr);
+    RODAK_CHECK_FALSE(system.shell().locked());
+    live_mini->StepTickForTesting(200);
+    RODAK_CHECK_FALSE(live_mini->sandbox().paused());
+    RODAK_CHECK_EQ(std::string(lv_label_get_text(weather_lbl)), std::string("TickActive"));
 
     RODAK_CHECK(system.ToggleControlCenter());
     RODAK_CHECK(lv_obj_get_child_cnt(lv_layer_top()) >= 1u);
@@ -1266,7 +1319,7 @@ RODAK_TEST("PhoneShell overlays IO10 ReturnHome escape and async RequestEscapeTe
     RODAK_CHECK(system.ReturnHome());
     RODAK_CHECK_EQ(system.GetAppHostState().current_app_id, std::string("home"));
 
-    // Launch trapped MiniApp (showing Sandbox Error Card), then verify Back() / ReturnHome() escapes
+    // Launch trapped MiniApp (showing Sandbox Error Card), then verify Back() escapes
     RODAK_CHECK(system.LaunchApp("mini.trapped"));
     RODAK_CHECK_EQ(system.GetAppHostState().current_app_id, std::string("mini.trapped"));
     RODAK_CHECK_EQ(live_mini->sandbox().state(), rodakos::MiniAppSandboxState::kTrapped);
@@ -1274,44 +1327,387 @@ RODAK_TEST("PhoneShell overlays IO10 ReturnHome escape and async RequestEscapeTe
     RODAK_CHECK(system.Back());
     RODAK_CHECK_EQ(system.GetAppHostState().current_app_id, std::string("home"));
 
-    // Cross-thread asynchronous RequestEscapeTerminate() interrupting an in-flight long loop!
+    // Cross-thread asynchronous PhoneNavigation::RequestAsyncEscape() (IO10 pre-lock hook)
+    // interrupting an in-flight long loop inside PhoneAppHost!
+    RODAK_CHECK(system.LaunchApp("mini.async_hang"));
+    RODAK_CHECK_EQ(system.GetAppHostState().current_app_id, std::string("mini.async_hang"));
+    RODAK_CHECK_EQ(live_mini->sandbox().state(), rodakos::MiniAppSandboxState::kRunning);
     {
-        ScopedHostContainer host;
-        WasmModuleBuilder long_loop;
-        std::vector<uint8_t> start_ok;
-        OpI32Const(start_ok, 0);
-        long_loop.AddFunc(0, 1, 0, std::move(start_ok), "on_start");
-
-        // on_event enters a 4,000,000-instruction loop; worker thread aborts it mid-flight!
-        std::vector<uint8_t> event_loop = {0x03, 0x40, 0x0c, 0x00, 0x0b};
-        OpI32Const(event_loop, 0);
-        long_loop.AddFunc(2, 1, 0, std::move(event_loop), "on_event");
-
-        BundleSpec async_spec;
-        async_spec.app_id = "async_escape_app";
-        async_spec.instruction_budget = 4000000;
-        const auto async_bundle = BuildSignedRminiBundle(long_loop.Build(), async_spec);
-
-        rodakos::MiniAppSandbox async_sandbox;
-        std::string error;
-        RODAK_CHECK(async_sandbox.LaunchFromSignedBundle(
-            async_bundle, DefaultSandboxConfig(temp_dir.path()), host.get(), error));
-        RODAK_CHECK_EQ(async_sandbox.state(), rodakos::MiniAppSandboxState::kRunning);
-
         std::thread io10_worker([&]() {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            async_sandbox.RequestEscapeTerminate();
+            system.navigation().RequestAsyncEscape();
         });
-        RODAK_CHECK_FALSE(async_sandbox.DispatchEvent(1, 1));
+        RODAK_CHECK_FALSE(live_mini->sandbox().DispatchEvent(1, 1));
         io10_worker.join();
-        RODAK_CHECK_EQ(async_sandbox.state(), rodakos::MiniAppSandboxState::kTrapped);
-        // Must trap with either "terminated by user" (if worker fired mid-loop) or metering cutoff,
-        // and clean up 100% of quota memory!
-        RODAK_CHECK(!async_sandbox.last_trap_reason().empty());
-        RODAK_CHECK_EQ(async_sandbox.ledger().used_bytes(), size_t(0));
     }
+    RODAK_CHECK_EQ(live_mini->sandbox().state(), rodakos::MiniAppSandboxState::kTrapped);
+    RODAK_CHECK(!live_mini->sandbox().last_trap_reason().empty());
+    RODAK_CHECK_EQ(live_mini->sandbox().ledger().used_bytes(), size_t(0));
+    RODAK_CHECK(system.ReturnHome());
+    RODAK_CHECK_EQ(system.GetAppHostState().current_app_id, std::string("home"));
 
     lv_obj_clean(lv_layer_top());
+}
+
+RODAK_TEST("bulk-memory fill and overlapping copy are metered and preserve memmove semantics") {
+    ScopedTempDir temp_dir;
+    ScopedHostContainer host;
+
+    // 1. Repeated 64 KiB memory.fill loop must hit instruction budget instead of bypassing metering
+    {
+        WasmModuleBuilder b;
+        b.initial_pages = 1;
+        b.max_pages = 1;
+        std::vector<uint8_t> body;
+        body.push_back(0x03);  // loop
+        body.push_back(0x40);  // void
+        OpI32Const(body, 0);      // dst = 0
+        OpI32Const(body, 0xaa);   // val = 0xaa
+        OpI32Const(body, 65536);  // len = 64 KiB (charges 16384 instructions -> traps on 2nd fill)
+        body.push_back(0xfc);
+        body.push_back(0x0b);  // memory.fill
+        body.push_back(0x00);
+        body.push_back(0x0c);  // br 0
+        body.push_back(0x00);
+        body.push_back(0x0b);  // end loop
+        OpI32Const(body, 0);
+        b.AddFunc(0, 1, 0, std::move(body), "on_start");
+
+        BundleSpec spec;
+        spec.app_id = "bulk_fill_dos";
+        spec.max_memory_pages = 1;
+        spec.instruction_budget = 25000;
+        const auto bundle = BuildSignedRminiBundle(b.Build(), spec);
+
+        rodakos::MiniAppSandbox sandbox;
+        std::string error;
+        const auto t0 = std::chrono::steady_clock::now();
+        RODAK_CHECK(sandbox.LaunchFromSignedBundle(
+            bundle, DefaultSandboxConfig(temp_dir.path()), host.get(), error));
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count();
+        RODAK_CHECK(elapsed_ms < 500);
+        RODAK_CHECK_EQ(sandbox.state(), rodakos::MiniAppSandboxState::kTrapped);
+        RODAK_CHECK(sandbox.last_trap_reason().find("instruction limit exceeded") !=
+                    std::string::npos);
+        RODAK_CHECK_EQ(sandbox.ledger().used_bytes(), size_t(0));
+    }
+
+    // 2. Normal small memory.fill + overlapping backward & forward memory.copy across >4 KiB chunks
+    {
+        WasmModuleBuilder b;
+        b.initial_pages = 1;
+        b.max_pages = 1;
+        const uint32_t fn_create_label = b.AddImport("rodak_miniapp", "ui_create_label", 2, 1);
+        b.AddDataString(16, "ABCD");
+
+        std::vector<uint8_t> body;
+        // Fill [1000 .. 1000+6000) with 'X' (spans two 4 KiB slices)
+        OpI32Const(body, 1000);
+        OpI32Const(body, 'X');
+        OpI32Const(body, 6000);
+        body.push_back(0xfc);
+        body.push_back(0x0b);
+        body.push_back(0x00);
+
+        // Place distinct header "ABCD" at 1000 and trailer "ABCD" at 6996
+        OpI32Const(body, 1000);
+        OpI32Const(body, 16);
+        OpI32Const(body, 4);
+        body.push_back(0xfc);
+        body.push_back(0x0a);  // memory.copy
+        body.push_back(0x00);
+        body.push_back(0x00);
+
+        // Overlapping upward copy (dst > src): copy [1000..7000) to [1500..7500)
+        OpI32Const(body, 1500);
+        OpI32Const(body, 1000);
+        OpI32Const(body, 6000);
+        body.push_back(0xfc);
+        body.push_back(0x0a);
+        body.push_back(0x00);
+        body.push_back(0x00);
+
+        // Overlapping downward copy (dst < src): copy [1500..7500) to [1200..7200)
+        OpI32Const(body, 1200);
+        OpI32Const(body, 1500);
+        OpI32Const(body, 6000);
+        body.push_back(0xfc);
+        body.push_back(0x0a);
+        body.push_back(0x00);
+        body.push_back(0x00);
+
+        // Label reads 6 bytes from 1200 -> must be "ABCDXX"
+        OpI32Const(body, 1200);
+        OpI32Const(body, 6);
+        OpCall(body, fn_create_label);
+        b.AddFunc(0, 1, 0, std::move(body), "on_start");
+
+        BundleSpec spec;
+        spec.app_id = "bulk_copy_ok";
+        spec.max_memory_pages = 1;
+        spec.instruction_budget = 25000;
+        const auto bundle = BuildSignedRminiBundle(b.Build(), spec);
+
+        rodakos::MiniAppSandbox sandbox;
+        std::string error;
+        RODAK_CHECK(sandbox.LaunchFromSignedBundle(
+            bundle, DefaultSandboxConfig(temp_dir.path()), host.get(), error));
+        RODAK_CHECK_EQ(sandbox.state(), rodakos::MiniAppSandboxState::kRunning);
+        lv_obj_t* lbl = sandbox.FindGuestWidgetForTesting(1);
+        RODAK_CHECK_NE(lbl, static_cast<lv_obj_t*>(nullptr));
+        RODAK_CHECK_EQ(std::string(lv_label_get_text(lbl)), std::string("ABCDXX"));
+        sandbox.Shutdown();
+        RODAK_CHECK_EQ(sandbox.ledger().used_bytes(), size_t(0));
+    }
+}
+
+RODAK_TEST("button click on_event trap and error card return home callback have zero UAF") {
+    ScopedTempDir temp_dir;
+    ScopedHostContainer host;
+
+    for (bool infinite_loop_trap : {false, true}) {
+        WasmModuleBuilder b;
+        const uint32_t fn_create_button = b.AddImport("rodak_miniapp", "ui_create_button", 2, 1);
+        b.AddDataString(16, "Crash");
+
+        std::vector<uint8_t> start_body;
+        OpI32Const(start_body, 16);
+        OpI32Const(start_body, 5);
+        OpCall(start_body, fn_create_button);
+        b.AddFunc(0, 1, 0, std::move(start_body), "on_start");
+
+        std::vector<uint8_t> event_body;
+        if (infinite_loop_trap) {
+            event_body = {0x03, 0x40, 0x0c, 0x00, 0x0b};
+            OpI32Const(event_body, 0);
+        } else {
+            event_body = {0x00};  // unreachable
+        }
+        b.AddFunc(2, 1, 0, std::move(event_body), "on_event");
+
+        BundleSpec spec;
+        spec.app_id = infinite_loop_trap ? "btn_loop_trap" : "btn_unreach_trap";
+        spec.instruction_budget = 10000;
+        const auto bundle = BuildSignedRminiBundle(b.Build(), spec);
+
+        auto sandbox = std::make_unique<rodakos::MiniAppSandbox>();
+        auto cfg = DefaultSandboxConfig(temp_dir.path());
+        bool home_called = false;
+        cfg.on_error_card_return_home = [&]() {
+            home_called = true;
+            // Self-destroying inside the Return Home callback exercises stack-copied callback safety
+            sandbox.reset();
+        };
+
+        std::string error;
+        RODAK_CHECK(sandbox->LaunchFromSignedBundle(bundle, cfg, host.get(), error));
+        RODAK_CHECK_EQ(sandbox->state(), rodakos::MiniAppSandboxState::kRunning);
+
+        lv_obj_t* btn = sandbox->FindGuestWidgetForTesting(1);
+        RODAK_CHECK_NE(btn, static_cast<lv_obj_t*>(nullptr));
+        // Clicking destroys broker_ and sandbox_root_ synchronously inside ButtonClickedCallback!
+        lv_obj_send_event(btn, LV_EVENT_CLICKED, nullptr);
+
+        RODAK_CHECK_EQ(sandbox->state(), rodakos::MiniAppSandboxState::kTrapped);
+        RODAK_CHECK_NE(sandbox->error_card(), static_cast<lv_obj_t*>(nullptr));
+        RODAK_CHECK_EQ(sandbox->ledger().used_bytes(), size_t(0));
+        RODAK_CHECK_EQ(sandbox->ledger().live_widget_count(), size_t(0));
+
+        // Click "Return Home" button on error card (3rd child: title, reason, home_btn)
+        lv_obj_t* home_btn = lv_obj_get_child(sandbox->error_card(), 2);
+        RODAK_CHECK_NE(home_btn, static_cast<lv_obj_t*>(nullptr));
+        lv_obj_send_event(home_btn, LV_EVENT_CLICKED, nullptr);
+        RODAK_CHECK(home_called);
+        RODAK_CHECK_EQ(sandbox.get(), static_cast<rodakos::MiniAppSandbox*>(nullptr));
+    }
+}
+
+RODAK_TEST("memory.grow succeeds within PSRAM quota zero-initializes pages and returns -1 on overflow") {
+    ScopedTempDir temp_dir;
+    ScopedHostContainer host;
+
+    WasmModuleBuilder b;
+    b.initial_pages = 1;
+    b.max_pages = 3;
+    const uint32_t fn_create_label = b.AddImport("rodak_miniapp", "ui_create_label", 2, 1);
+    b.AddDataString(16, "GROW_OK");
+    b.AddDataString(64, std::string(512, 'M'));
+
+    std::vector<uint8_t> body;
+    // First memory.grow(1) must return previous page count 1 (pages 1 -> 2, 128 KiB)
+    OpI32Const(body, 1);
+    body.push_back(0x40);  // memory.grow
+    body.push_back(0x00);
+    OpI32Const(body, 1);
+    body.push_back(0x47);  // i32.ne
+    body.push_back(0x04);  // if
+    body.push_back(0x40);
+    body.push_back(0x00);  // unreachable
+    body.push_back(0x0b);
+
+    // Newly grown byte at offset 70000 must be zero-initialized
+    OpI32Const(body, 70000);
+    body.push_back(0x2d);  // i32.load8_u
+    body.push_back(0x00);
+    body.push_back(0x00);
+    OpI32Const(body, 0);
+    body.push_back(0x47);  // i32.ne
+    body.push_back(0x04);
+    body.push_back(0x40);
+    body.push_back(0x00);
+    body.push_back(0x0b);
+
+    // Store 'Z' at offset 70000 and verify readback
+    OpI32Const(body, 70000);
+    OpI32Const(body, 'Z');
+    body.push_back(0x3a);  // i32.store8
+    body.push_back(0x00);
+    body.push_back(0x00);
+
+    // Consume ~68 KiB of quota via 64 labels (each 512 B widget + 512 B string),
+    // leaving ~30-45 KiB free (< 1 WASM page) inside the 256 KiB quota.
+    OpI32Const(body, 0);
+    OpLocalSet(body, 0);
+    body.push_back(0x03);  // loop
+    body.push_back(0x40);
+    OpI32Const(body, 64);
+    OpI32Const(body, 512);
+    OpCall(body, fn_create_label);
+    body.push_back(0x1a);  // drop
+    OpLocalGet(body, 0);
+    OpI32Const(body, 1);
+    body.push_back(0x6a);  // i32.add
+    body.push_back(0x22);  // local.tee 0
+    body.push_back(0x00);
+    OpI32Const(body, 64);
+    body.push_back(0x48);  // i32.lt_s
+    body.push_back(0x0d);  // br_if 0
+    body.push_back(0x00);
+    body.push_back(0x0b);  // end loop
+
+    // Second memory.grow(1) is within max_pages=3, but needs +64 KiB exceeding remaining PSRAM
+    // quota -> WAMR must return -1 cleanly without crashing or corrupting existing linear memory.
+    OpI32Const(body, 1);
+    body.push_back(0x40);
+    body.push_back(0x00);
+    OpI32Const(body, -1);
+    body.push_back(0x47);
+    body.push_back(0x04);
+    body.push_back(0x40);
+    body.push_back(0x00);
+    body.push_back(0x0b);
+
+    // Existing linear memory content at 70000 must still be intact ('Z')
+    OpI32Const(body, 70000);
+    body.push_back(0x2d);
+    body.push_back(0x00);
+    body.push_back(0x00);
+    OpI32Const(body, 'Z');
+    body.push_back(0x47);
+    body.push_back(0x04);
+    body.push_back(0x40);
+    body.push_back(0x00);
+    body.push_back(0x0b);
+
+    // Final marker label (widget id 65) confirms on_start finished cleanly
+    OpI32Const(body, 16);
+    OpI32Const(body, 7);
+    OpCall(body, fn_create_label);
+    b.AddFunc(0, 1, 1, std::move(body), "on_start");
+
+    BundleSpec spec;
+    spec.app_id = "grow_quota_app";
+    spec.max_memory_pages = 3;
+    spec.psram_quota_bytes = 262144;
+    const auto bundle = BuildSignedRminiBundle(b.Build(), spec);
+
+    rodakos::MiniAppSandbox sandbox;
+    std::string error;
+    RODAK_CHECK(sandbox.LaunchFromSignedBundle(
+        bundle, DefaultSandboxConfig(temp_dir.path()), host.get(), error));
+    RODAK_CHECK_EQ(sandbox.state(), rodakos::MiniAppSandboxState::kRunning);
+    RODAK_CHECK(sandbox.ledger().allocation_failures() >= size_t(1));
+    lv_obj_t* marker = sandbox.FindGuestWidgetForTesting(65);
+    RODAK_CHECK_NE(marker, static_cast<lv_obj_t*>(nullptr));
+    RODAK_CHECK_EQ(std::string(lv_label_get_text(marker)), std::string("GROW_OK"));
+
+    sandbox.Shutdown();
+    RODAK_CHECK_EQ(sandbox.ledger().used_bytes(), size_t(0));
+    RODAK_CHECK_EQ(sandbox.ledger().live_widget_count(), size_t(0));
+}
+
+RODAK_TEST("MiniAppQuotaLedger enforces 96 KiB minimum quota and charges BlockHeader overhead") {
+    rodakos::MiniAppHeapSnapshot healthy{
+        .internal_largest_free_bytes = 32768,
+        .psram_free_bytes = 6u * 1024u * 1024u,
+    };
+    std::string error;
+    RODAK_CHECK_FALSE(rodakos::CheckMiniAppHeapAdmission(65536, healthy, error));
+    RODAK_CHECK_EQ(error, std::string("quota_range_invalid"));
+
+    RODAK_CHECK(rodakos::CheckMiniAppHeapAdmission(98304, healthy, error));
+    RODAK_CHECK(error.empty());
+
+    rodakos::MiniAppQuotaLedger ledger(98304);
+    void* p = ledger.Allocate(1, false);
+    RODAK_CHECK_NE(p, static_cast<void*>(nullptr));
+    // Must charge sizeof(BlockHeader) (>= 32 B) + 1 B so tiny blocks cannot bypass the ledger
+    RODAK_CHECK(ledger.used_bytes() >= 33);
+    const size_t initial_charged = ledger.used_bytes();
+
+    p = ledger.Reallocate(p, 128, true);
+    RODAK_CHECK_NE(p, static_cast<void*>(nullptr));
+    RODAK_CHECK_EQ(ledger.used_bytes(), initial_charged + 127);
+
+    ledger.Free(p);
+    RODAK_CHECK_EQ(ledger.used_bytes(), size_t(0));
+    RODAK_CHECK_EQ(ledger.active_block_count(), size_t(0));
+}
+
+RODAK_TEST("storage_sandbox enforces 64 file cap path depth 4 and trailing slash storage root") {
+    ScopedTempDir temp_dir;
+    std::string virt;
+    std::string host_path;
+    std::string err;
+
+    // Depth cap: 4 segments OK, 5 segments rejected
+    RODAK_CHECK(rodakos::ResolveMiniAppStoragePath(
+        temp_dir.path().string() + "/", "cap_app", "a/b/c/d", virt, host_path, err));
+    RODAK_CHECK_EQ(virt, std::string("/miniapps/data/cap_app/a/b/c/d"));
+    RODAK_CHECK_FALSE(rodakos::ResolveMiniAppStoragePath(
+        temp_dir.path().string() + "/", "cap_app", "a/b/c/d/e", virt, host_path, err));
+    RODAK_CHECK_EQ(err, std::string("storage_depth_exceeded"));
+
+    // Broker file-count cap: 64 empty files succeed, 65th fails with -6, overwrite existing succeeds
+    rodakos::MiniAppQuotaLedger ledger(131072);
+    rodakos::MiniAppStorageLeaseSet leases;
+    rodakos::MiniAppCapabilityBroker broker(
+        "cap_app",
+        rodakos::kMiniAppCapStorageSandbox,
+        ledger,
+        temp_dir.path().string() + "///",
+        leases,
+        {},
+        {});
+
+    const uint8_t empty_byte = 0;
+    for (int i = 0; i < 64; ++i) {
+        const std::string name = "f" + std::to_string(i) + ".bin";
+        RODAK_CHECK_EQ(
+            broker.HostStorageWrite(
+                nullptr, name.data(), static_cast<uint32_t>(name.size()), &empty_byte, 0),
+            int32_t(0));
+    }
+    // 65th new file must be rejected with -6 (storage quota / file cap exceeded)
+    RODAK_CHECK_EQ(
+        broker.HostStorageWrite(nullptr, "f64.bin", 7, &empty_byte, 0), int32_t(-6));
+    // Overwriting an existing file among the 64 must still succeed
+    const uint8_t payload[2] = {'O', 'K'};
+    RODAK_CHECK_EQ(
+        broker.HostStorageWrite(nullptr, "f0.bin", 6, payload, 2), int32_t(2));
 }
 
 RODAK_TEST("50 consecutive MiniApp launch interaction and stop cycles leak 0 bytes") {

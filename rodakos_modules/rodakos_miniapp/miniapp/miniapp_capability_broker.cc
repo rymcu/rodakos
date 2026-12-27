@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <filesystem>
-#include <system_error>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #if defined(ESP_PLATFORM)
 #include "esp_timer.h"
@@ -284,6 +286,10 @@ bool ResolveMiniAppStoragePath(std::string_view storage_root,
             }
         }
         segments.emplace_back(seg);
+        if (segments.size() > kMiniAppMaxStoragePathDepth) {
+            error = "storage_depth_exceeded";
+            return false;
+        }
         if (sep == raw_key.size()) {
             break;
         }
@@ -330,7 +336,12 @@ MiniAppCapabilityBroker::MiniAppCapabilityBroker(std::string app_id,
       storage_root_(std::move(storage_root)),
       lease_set_(lease_set),
       sensor_provider_(std::move(sensor_provider)),
-      event_callback_(std::move(event_callback)) {}
+      event_callback_(std::move(event_callback)) {
+    while (storage_root_.size() > 1 &&
+           (storage_root_.back() == '/' || storage_root_.back() == '\\')) {
+        storage_root_.pop_back();
+    }
+}
 
 MiniAppCapabilityBroker::~MiniAppCapabilityBroker() {
     ClearWidgets();
@@ -398,10 +409,12 @@ void MiniAppCapabilityBroker::ButtonClickedCallback(lv_event_t* event) {
     if (slot == nullptr || slot->broker == nullptr || slot->id <= 0) {
         return;
     }
-    MiniAppCapabilityBroker* broker = slot->broker;
+    // Copy the callback onto the stack: if on_event traps, TransitionToErrorCard destroys
+    // *broker synchronously before this handler unwinds.
+    MiniAppWidgetEventCallback callback = slot->broker->event_callback_;
     const int32_t widget_id = slot->id;
-    if (broker->event_callback_) {
-        broker->event_callback_(widget_id, kMiniAppEventClick);
+    if (callback) {
+        callback(widget_id, kMiniAppEventClick);
     }
 }
 
@@ -587,29 +600,94 @@ int32_t MiniAppCapabilityBroker::HostSystemGetUptimeMs(wasm_exec_env_t exec_env)
     return static_cast<int32_t>(uptime & 0x7fffffffU);
 }
 
-size_t MiniAppCapabilityBroker::ComputeCurrentAppStorageBytes(
-    const std::string& app_dir_host_path, const std::string& exclude_host_path) const {
-    std::error_code ec;
-    if (!std::filesystem::exists(app_dir_host_path, ec)) {
-        return 0;
+namespace {
+
+void WalkStorageDirUsage(const std::string& dir_path,
+                         const std::string& exclude_host_path,
+                         size_t depth,
+                         size_t& out_bytes,
+                         size_t& out_file_count) {
+    if (depth > kMiniAppMaxStoragePathDepth + 2) {
+        return;
     }
-    size_t total = 0;
-    const auto excluded = std::filesystem::weakly_canonical(exclude_host_path, ec);
-    for (const auto& entry :
-         std::filesystem::recursive_directory_iterator(app_dir_host_path, ec)) {
-        if (ec || !entry.is_regular_file(ec)) {
+    DIR* dir = opendir(dir_path.c_str());
+    if (dir == nullptr) {
+        return;
+    }
+    while (struct dirent* ent = readdir(dir)) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) {
             continue;
         }
-        const auto cur = std::filesystem::weakly_canonical(entry.path(), ec);
-        if (!exclude_host_path.empty() && !ec && cur == excluded) {
+        std::string child = dir_path;
+        if (!child.empty() && child.back() != '/') {
+            child.push_back('/');
+        }
+        child += ent->d_name;
+
+        struct stat st = {};
+        if (stat(child.c_str(), &st) != 0) {
             continue;
         }
-        const uintmax_t sz = entry.file_size(ec);
-        if (!ec) {
-            total += static_cast<size_t>(sz);
+        if (S_ISDIR(st.st_mode)) {
+            WalkStorageDirUsage(child, exclude_host_path, depth + 1, out_bytes, out_file_count);
+        } else if (S_ISREG(st.st_mode)) {
+            if (!exclude_host_path.empty() && child == exclude_host_path) {
+                continue;
+            }
+            ++out_file_count;
+            if (st.st_size > 0) {
+                out_bytes += static_cast<size_t>(st.st_size);
+            }
         }
     }
-    return total;
+    closedir(dir);
+}
+
+bool EnsureParentDirectories(const std::string& file_path, const std::string& storage_root) {
+    const size_t last_slash = file_path.rfind('/');
+    if (last_slash == std::string::npos || last_slash == 0) {
+        return false;
+    }
+    const std::string parent = file_path.substr(0, last_slash);
+    size_t pos = 1;
+    if (storage_root.size() > 1 && parent.size() > storage_root.size() &&
+        parent.starts_with(storage_root) && parent[storage_root.size()] == '/') {
+        pos = storage_root.size() + 1;
+    }
+    while (pos <= parent.size()) {
+        size_t next = parent.find('/', pos);
+        if (next == std::string::npos) {
+            next = parent.size();
+        }
+        if (next > 0) {
+            const std::string prefix = parent.substr(0, next);
+            struct stat st = {};
+            if (stat(prefix.c_str(), &st) != 0) {
+                if (mkdir(prefix.c_str(), 0755) != 0 && errno != EEXIST) {
+                    return false;
+                }
+            } else if (!S_ISDIR(st.st_mode)) {
+                return false;
+            }
+        }
+        if (next == parent.size()) {
+            break;
+        }
+        pos = next + 1;
+    }
+    struct stat st = {};
+    return stat(parent.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+}  // namespace
+
+void MiniAppCapabilityBroker::ComputeCurrentAppStorageUsage(const std::string& app_dir_host_path,
+                                                            const std::string& exclude_host_path,
+                                                            size_t& out_bytes,
+                                                            size_t& out_file_count) const {
+    out_bytes = 0;
+    out_file_count = 0;
+    WalkStorageDirUsage(app_dir_host_path, exclude_host_path, 0, out_bytes, out_file_count);
 }
 
 int32_t MiniAppCapabilityBroker::HostStorageWrite(wasm_exec_env_t exec_env,
@@ -654,16 +732,16 @@ int32_t MiniAppCapabilityBroker::HostStorageWrite(wasm_exec_env_t exec_env,
     }
 
     const std::string app_root = storage_root_ + "/miniapps/data/" + app_id_;
-    const size_t existing_other = ComputeCurrentAppStorageBytes(app_root, host_path);
-    if (existing_other + data_len > kMiniAppMaxTotalStorageBytes) {
+    size_t existing_other_bytes = 0;
+    size_t existing_other_files = 0;
+    ComputeCurrentAppStorageUsage(app_root, host_path, existing_other_bytes, existing_other_files);
+    if (existing_other_files + 1 > kMiniAppMaxStorageFiles ||
+        existing_other_bytes + data_len > kMiniAppMaxTotalStorageBytes) {
         ledger_.Free(staging);
         return -6;
     }
 
-    std::error_code ec;
-    const std::filesystem::path target_path(host_path);
-    std::filesystem::create_directories(target_path.parent_path(), ec);
-    if (ec) {
+    if (!EnsureParentDirectories(host_path, storage_root_)) {
         ledger_.Free(staging);
         return -7;
     }
@@ -772,11 +850,11 @@ int32_t MiniAppCapabilityBroker::HostStorageDelete(wasm_exec_env_t exec_env,
         ~LeaseGuard() { set.Release(path); }
     } guard{lease_set_, virtual_path};
 
-    std::error_code ec;
-    if (!std::filesystem::exists(host_path, ec)) {
-        return 0;
+    struct stat st = {};
+    if (stat(host_path.c_str(), &st) != 0) {
+        return errno == ENOENT ? 0 : -7;
     }
-    return std::filesystem::remove(host_path, ec) && !ec ? 1 : -7;
+    return unlink(host_path.c_str()) == 0 ? 1 : -7;
 }
 
 std::span<NativeSymbol> MiniAppCapabilityBroker::GetNativeSymbols() {

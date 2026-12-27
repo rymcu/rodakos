@@ -3309,6 +3309,15 @@ wasm_runtime_clear_exception(WASMModuleInstanceCommon *module_inst_comm)
 }
 
 void
+wasm_runtime_terminate_exec_env(WASMExecEnv *exec_env)
+{
+    if (exec_env) {
+        WASM_SUSPEND_FLAGS_FETCH_OR(exec_env->suspend_flags,
+                                    WASM_SUSPEND_FLAG_TERMINATE);
+    }
+}
+
+void
 wasm_runtime_terminate(WASMModuleInstanceCommon *module_inst_comm)
 {
     WASMModuleInstance *module_inst = (WASMModuleInstance *)module_inst_comm;
@@ -3316,14 +3325,16 @@ wasm_runtime_terminate(WASMModuleInstanceCommon *module_inst_comm)
 
     bh_assert(module_inst_comm->module_type == Wasm_Module_Bytecode
               || module_inst_comm->module_type == Wasm_Module_AoT);
-    exec_env = module_inst->cur_exec_env ? module_inst->cur_exec_env
-                                         : module_inst->exec_env_singleton;
-    if (exec_env) {
-        WASM_SUSPEND_FLAGS_FETCH_OR(exec_env->suspend_flags,
-                                    WASM_SUSPEND_FLAG_TERMINATE);
+#if defined(CLANG_GCC_HAS_ATOMIC_BUILTIN)
+    exec_env = __atomic_load_n(&module_inst->cur_exec_env, __ATOMIC_ACQUIRE);
+#else
+    exec_env = module_inst->cur_exec_env;
+#endif
+    if (!exec_env) {
+        exec_env = module_inst->exec_env_singleton;
     }
-    else {
-        wasm_set_exception(module_inst, "terminated by user");
+    if (exec_env) {
+        wasm_runtime_terminate_exec_env(exec_env);
     }
 }
 

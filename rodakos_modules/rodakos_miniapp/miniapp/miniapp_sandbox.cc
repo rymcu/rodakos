@@ -24,7 +24,14 @@ bool MiniAppSandbox::LaunchFromSignedBundle(std::span<const uint8_t> bundle,
                                             const MiniAppSandboxConfig& config,
                                             lv_obj_t* host_container,
                                             std::string& error) {
-    Shutdown();
+    if (state_ != MiniAppSandboxState::kIdle) {
+        Shutdown();
+        escape_requested_.store(false, std::memory_order_release);
+    }
+    if (escape_requested_.load(std::memory_order_acquire)) {
+        error = "terminated by user";
+        return false;
+    }
     if (host_container == nullptr) {
         error = "host_container_null";
         return false;
@@ -83,7 +90,6 @@ bool MiniAppSandbox::LaunchFromSignedBundle(std::span<const uint8_t> bundle,
     inspection_ = inspection;
     host_container_ = host_container;
     on_error_card_return_home_ = config.on_error_card_return_home;
-    escape_requested_.store(false);
     paused_ = false;
     last_trap_reason_.clear();
     ledger_.ForceReleaseAll();
@@ -119,16 +125,22 @@ bool MiniAppSandbox::LaunchFromSignedBundle(std::span<const uint8_t> bundle,
                                         : "wamr_instantiate_failed";
             return false;
         }
-        {
-            std::lock_guard<std::mutex> lock(instance_mutex_);
-            module_inst_ = created_inst;
-        }
 
-        exec_env_ = wasm_runtime_create_exec_env(module_inst_, kMiniAppOperandStackBytes);
-        if (exec_env_ == nullptr) {
+        wasm_exec_env_t created_exec_env =
+            wasm_runtime_create_exec_env(created_inst, kMiniAppOperandStackBytes);
+        if (created_exec_env == nullptr) {
+            wasm_runtime_deinstantiate(created_inst);
             Shutdown();
             error = "wamr_exec_env_failed";
             return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(instance_mutex_);
+            module_inst_ = created_inst;
+            exec_env_ = created_exec_env;
+            if (escape_requested_.load(std::memory_order_acquire)) {
+                wasm_runtime_terminate_exec_env(exec_env_);
+            }
         }
     }
 
@@ -178,7 +190,7 @@ bool MiniAppSandbox::CallMeteredExport(const char* export_name,
         trap_reason = "sandbox_not_running";
         return false;
     }
-    if (escape_requested_.load()) {
+    if (escape_requested_.load(std::memory_order_acquire)) {
         trap_reason = "terminated by user";
         return false;
     }
@@ -205,7 +217,7 @@ bool MiniAppSandbox::CallMeteredExport(const char* export_name,
         trap_reason = "psram quota exhausted";
         return false;
     }
-    if (escape_requested_.load()) {
+    if (escape_requested_.load(std::memory_order_acquire)) {
         trap_reason = "terminated by user";
         return false;
     }
@@ -243,17 +255,18 @@ void MiniAppSandbox::SetPaused(bool paused) {
 }
 
 void MiniAppSandbox::RequestEscapeTerminate() {
-    escape_requested_.store(true);
+    escape_requested_.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(instance_mutex_);
-    if (module_inst_ != nullptr) {
-        wasm_runtime_terminate(module_inst_);
+    if (exec_env_ != nullptr) {
+        wasm_runtime_terminate_exec_env(exec_env_);
     }
 }
 
 void MiniAppSandbox::ErrorCardHomeClicked(lv_event_t* event) {
     auto* self = static_cast<MiniAppSandbox*>(lv_event_get_user_data(event));
     if (self != nullptr && self->on_error_card_return_home_) {
-        self->on_error_card_return_home_();
+        auto callback = self->on_error_card_return_home_;
+        callback();
     }
 }
 
@@ -268,17 +281,19 @@ void MiniAppSandbox::ReleaseWamrInstanceOnly() {
     }
 
     wasm_module_inst_t inst_to_free = nullptr;
+    wasm_exec_env_t env_to_free = nullptr;
     {
         std::lock_guard<std::mutex> lock(instance_mutex_);
         inst_to_free = module_inst_;
+        env_to_free = exec_env_;
         module_inst_ = nullptr;
+        exec_env_ = nullptr;
     }
 
     {
         ScopedActiveMiniAppLedger active_ledger(&ledger_);
-        if (exec_env_ != nullptr) {
-            wasm_runtime_destroy_exec_env(exec_env_);
-            exec_env_ = nullptr;
+        if (env_to_free != nullptr) {
+            wasm_runtime_destroy_exec_env(env_to_free);
         }
         if (inst_to_free != nullptr) {
             wasm_runtime_deinstantiate(inst_to_free);
@@ -340,7 +355,7 @@ void MiniAppSandbox::TransitionToErrorCard(std::string_view trap_reason) {
 }
 
 void MiniAppSandbox::Shutdown() {
-    escape_requested_.store(true);
+    escape_requested_.store(true, std::memory_order_release);
     ReleaseWamrInstanceOnly();
     if (error_card_ != nullptr) {
         lv_obj_delete(error_card_);

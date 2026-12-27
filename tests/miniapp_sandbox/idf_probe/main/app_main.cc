@@ -26,10 +26,19 @@ extern "C" void app_main(void) {
     const bool empty_rejected = !rodakos::VerifyMiniAppPackage({}, "", "", pkg, verify_err);
 
     rodakos::MiniAppSandbox sandbox;
+    std::string launch_err;
+    const bool null_host_rejected =
+        !sandbox.LaunchFromSignedBundle({}, {}, nullptr, launch_err);
+    sandbox.RequestEscapeTerminate();
+
+    rodakos::MiniAppPhoneApp phone_app({}, {});
+    phone_app.OnAsyncEscapeRequested();
+
     ESP_LOGI(TAG,
-             "MiniApp probe linked: apps=%u broker=%d gate=%d state=%d",
+             "MiniApp probe linked: apps=%u broker=%d gate=%d launch_gate=%d state=%d",
              static_cast<unsigned>(registry.apps().size()),
              static_cast<int>(registry_ok && broker_ok),
              static_cast<int>(empty_rejected),
-             static_cast<int>(sandbox.state()));
+             static_cast<int>(null_host_rejected),
+             static_cast<int>(phone_app.sandbox().state()));
 }

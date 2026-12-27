@@ -597,6 +597,23 @@ SAMPLE_SYMBOLS = {
         "rodakos::WebRtcDisplayService::HandleRemoteMessage(esp_peer_msg_type_t, unsigned char const*, unsigned int)",
         *(f"{prefix}jpeg_calloc{suffix}" for prefix in ("", "__wrap_")
           for suffix in ("", "_inner", "_align", "_align_inner"))),
+    "ci_miniapp_sandbox_probe": (
+        "RegisterRodakBuiltInApps(PhoneAppRegistry&)", "PhoneAppRegistry::Finalize()",
+        "PhoneShell::RequestMode(PhoneShellMode)", "PhoneSystem::Start()",
+        "rodakos::MiniAppSandbox::LaunchFromSignedBundle(std::span<unsigned char const, 4294967295u>, "
+        "rodakos::MiniAppSandboxConfig const&, _lv_obj_t*, std::__cxx11::basic_string<char, "
+        "std::char_traits<char>, std::allocator<char> >&)",
+        "rodakos::MiniAppSandbox::RequestEscapeTerminate()",
+        "rodakos::MiniAppPhoneApp::OnCreate(PhoneAppContext&)",
+        "rodakos::VerifyMiniAppPackage(std::span<unsigned char const, 4294967295u>, "
+        "std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, "
+        "std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, "
+        "rodakos::VerifiedMiniAppPackage&, std::__cxx11::basic_string<char, "
+        "std::char_traits<char>, std::allocator<char> >&)",
+        "wasm_runtime_full_init",
+        "wasm_runtime_terminate_exec_env",
+        "esp_psram_get_size",
+        *(f"Register{name}App(PhoneAppRegistry&)" for name in firmware_ci.RETAINED_MID_APPS)),
 }
 SDK_SAMPLE = ("freertos", "fatfs", "esp_driver_jpeg", "esp_hal_jpeg", "mbedtls", "esp_psram")
 PARTITION_TYPES = {"app": 0, "data": 1}
@@ -977,7 +994,11 @@ class TrimAuditTests(unittest.TestCase):
     def test_cross_recipe_negative_controls_need_content_failures(self):
         facts = {target: trim_facts(target) for target in firmware_ci.TRIM_TARGETS}
         results = firmware_ci.cross_negative_controls(facts)
-        self.assertEqual(len(results), 6)
+        self.assertEqual(len(results), 12)
+        for forbidden_sym in ("aot_load_from_sections", "jit_compile_module"):
+            mutated = trim_facts("ci_miniapp_sandbox_probe")
+            mutated["symbols"][forbidden_sym] = "T"
+            self.assert_trim_error("ci_miniapp_sandbox_probe", mutated, "ELF defines forbidden")
         same = {target: trim_facts("ci_mid_ui_apps_probe") for target in ("ci_mid_ui_apps_probe", "copy")}
         with patch.dict(firmware_ci.TRIM_TARGETS, {"copy": firmware_ci.TRIM_TARGETS["ci_mid_ui_apps_probe"]}):
             with self.assertRaisesRegex(RuntimeError, "passed the"):
@@ -2323,6 +2344,7 @@ class BuildEntryTests(unittest.TestCase):
               "products/esp32_oled_button_node/product.json",
               "tests/product_compose/fixtures/mid_ui_apps_probe/product.json",
               "tests/product_compose/fixtures/rtc_display_probe/product.json",
+              "tests/miniapp_sandbox/idf_probe/product.json",
               *(f"components/rodakos_hal_boards/boards/rymcu/{board}/board.json"
                 for board, _ in firmware_ci.HEADLESS_CI_BOARDS))
 
@@ -2460,13 +2482,13 @@ class BuildEntryTests(unittest.TestCase):
         self.assertEqual(self.idf_builds(), ["reconfigure", "build", "recovery", *(b for b, _ in
                          firmware_ci.HEADLESS_CI_BOARDS), "esp32s3_devkitc_psram_node",
                          "esp32_oled_button_node", "env_display_node",
-                         "ci_mid_ui_apps_probe", "ci_rtc_display_probe"])
+                         "ci_mid_ui_apps_probe", "ci_rtc_display_probe", "ci_miniapp_sandbox_probe"])
         result = json.loads((self.output / "result.json").read_text(encoding="utf-8"))
         self.assertEqual(sorted(result["trimmedTargets"]), sorted(firmware_ci.TRIM_TARGETS))
         self.assertEqual(result["headless"]["esp32_oled_button_node"]["verifiedBindings"],
                          ["gen_board_device_custom.h", "gen_board_device_config.c"])
         self.assertTrue((self.output / "esp32_oled_button_node-gen_board_device_custom.txt").is_file())
-        self.assertEqual(len(result["negativeControls"]["crossRecipe"]), 6)
+        self.assertEqual(len(result["negativeControls"]["crossRecipe"]), 12)
         hygiene = json.loads((self.output / "worktree-hygiene.json").read_text(encoding="utf-8"))
         self.assertEqual(hygiene["unexpected"], [])
         self.assertFalse((self.output / "failure-evidence.json").exists())

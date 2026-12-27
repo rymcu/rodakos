@@ -929,6 +929,9 @@ wasm_runtime_clear_exception(WASMModuleInstanceCommon *module_inst);
 WASM_RUNTIME_API_EXTERN void
 wasm_runtime_terminate(WASMModuleInstanceCommon *module);
 
+WASM_RUNTIME_API_EXTERN void
+wasm_runtime_terminate_exec_env(WASMExecEnv *exec_env);
+
 /* Internal API */
 void
 wasm_runtime_set_custom_data_internal(WASMModuleInstanceCommon *module_inst,

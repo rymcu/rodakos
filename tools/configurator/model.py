@@ -288,7 +288,7 @@ STAGE_A_CATALOG: tuple[dict[str, Any], ...] = (
         "category": "apps",
         "modules": ("rodakos_miniapp",),
         "requires_features": ("ui", "apps"),
-        "core_edges": ("rodakos_cloud", "rodakos_core", "rodak_ota_state"),
+        "core_edges": ("rodakos_core", "rodak_ota_state"),
         "managed_packages": (),
         "cloud_leaves": (),
         "chip_only": None,
@@ -1601,7 +1601,7 @@ def _build_dag(
         }
     )
 
-    # Layer 1: 12 Stage A feature modules
+    # Layer 1: 13 Stage A feature modules
     for feat_meta in STAGE_A_CATALOG:
         fid = feat_meta["id"]
         active = fid in features

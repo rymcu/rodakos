@@ -3684,7 +3684,11 @@ wasm_call_function(WASMExecEnv *exec_env, WASMFunctionInstance *function,
 #endif
 
     /* Set exec env, so it can be later retrieved from instance */
+#if defined(CLANG_GCC_HAS_ATOMIC_BUILTIN)
+    __atomic_store_n(&module_inst->cur_exec_env, exec_env, __ATOMIC_RELEASE);
+#else
     module_inst->cur_exec_env = exec_env;
+#endif
 
     interp_call_wasm(module_inst, exec_env, function, argc, argv);
     return !wasm_copy_exception(module_inst, NULL);

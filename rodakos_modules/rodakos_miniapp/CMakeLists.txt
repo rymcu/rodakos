@@ -9,7 +9,6 @@ endif()
 
 set(_rodak_miniapp_requires
     rodakos_core
-    rodakos_cloud
     rodak_ota_state
     rodakos_ui
     rodakos_apps

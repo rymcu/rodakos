@@ -13,7 +13,7 @@ namespace rodakos {
 
 inline constexpr size_t kMiniAppMinInternalLargestFreeBytes = 8192;
 inline constexpr size_t kMiniAppSystemPsramReserveBytes = 1048576;
-inline constexpr size_t kMiniAppMinQuotaBytes = 65536;
+inline constexpr size_t kMiniAppMinQuotaBytes = 98304;
 inline constexpr size_t kMiniAppDefaultQuotaBytes = 1048576;
 inline constexpr size_t kMiniAppMaxQuotaBytes = 1572864;
 inline constexpr size_t kMiniAppMaxWidgets = 128;

@@ -23,6 +23,8 @@ inline constexpr size_t kMiniAppMaxTextBytes = 512;
 inline constexpr size_t kMiniAppMaxStorageKeyBytes = 64;
 inline constexpr size_t kMiniAppMaxSingleFileBytes = 16384;
 inline constexpr size_t kMiniAppMaxTotalStorageBytes = 65536;
+inline constexpr size_t kMiniAppMaxStorageFiles = 64;
+inline constexpr size_t kMiniAppMaxStoragePathDepth = 4;
 
 struct MiniAppSensorSnapshot {
     int32_t temp_centi_c = 2500;
@@ -126,8 +128,10 @@ private:
     WidgetSlot* LookupSlot(int32_t widget_id);
     const WidgetSlot* LookupSlot(int32_t widget_id) const;
     void TrapQuotaExhausted(wasm_exec_env_t exec_env);
-    size_t ComputeCurrentAppStorageBytes(const std::string& app_dir_host_path,
-                                         const std::string& exclude_host_path) const;
+    void ComputeCurrentAppStorageUsage(const std::string& app_dir_host_path,
+                                       const std::string& exclude_host_path,
+                                       size_t& out_bytes,
+                                       size_t& out_file_count) const;
 
     std::string app_id_;
     uint32_t granted_capabilities_ = kMiniAppCapNone;
