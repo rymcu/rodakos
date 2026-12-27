@@ -726,14 +726,19 @@ int peer_sctp_start(peer_sctp_t *sctp, bool is_dtls_client,
                     uint16_t local_port, uint16_t remote_port,
                     uint32_t remote_max_message_size, size_t max_packet_bytes)
 {
-    /* The smallest DTLS maximum fragment length is 512 bytes. */
-    if (sctp == NULL || max_packet_bytes < 512u) {
+    /* DTLS can back off to a 508-byte MTU during handshake retransmits.
+     * Even then a maximum-size message must fit in the outbound ring. */
+    const size_t min_payload = (PEER_DCEP_MAX_MESSAGE_BYTES + PEER_SCTP_OUT_RING_CAP - 1u) /
+                               PEER_SCTP_OUT_RING_CAP;
+    max_packet_bytes &= ~(size_t)3u;
+    if (sctp == NULL ||
+        max_packet_bytes < SCTP_HEADER_BYTES + SCTP_DATA_HEADER_BYTES + min_payload) {
         return -1;
     }
     if (max_packet_bytes > sizeof(sctp->tx_scratch)) {
         max_packet_bytes = sizeof(sctp->tx_scratch);
     }
-    sctp->max_packet_bytes = max_packet_bytes & ~(size_t)3u;
+    sctp->max_packet_bytes = max_packet_bytes;
     sctp->is_dtls_client = is_dtls_client;
     sctp->local_port = (local_port != 0) ? local_port : PEER_SCTP_DEFAULT_PORT;
     sctp->remote_port = (remote_port != 0) ? remote_port : PEER_SCTP_DEFAULT_PORT;

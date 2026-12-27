@@ -849,8 +849,9 @@ void TestRfc7983DemuxEarlyClientHelloCapAndReplayRejection() {
     peer_pal_free(srv);
 }
 
-void TestOversizedDcepDropUntilEorRecoveryAndFragmentedControlRejection() {
+void RunSctpFragmentCases(size_t record_limit) {
     struct SctpPair {
+        size_t record_limit{};
         peer_sctp_t a{};
         peer_sctp_t b{};
         std::vector<std::vector<uint8_t>> a_to_b;
@@ -860,7 +861,7 @@ void TestOversizedDcepDropUntilEorRecoveryAndFragmentedControlRejection() {
 
         static int TxA(void *ctx, const uint8_t *pkt, size_t len) {
             auto *p = static_cast<SctpPair *>(ctx);
-            TEST_REQUIRE(len <= 512u && len % 4u == 0);
+            TEST_REQUIRE(len <= p->record_limit && len % 4u == 0);
             p->a_to_b.emplace_back(pkt, pkt + len);
             return static_cast<int>(len);
         }
@@ -899,6 +900,7 @@ void TestOversizedDcepDropUntilEorRecoveryAndFragmentedControlRejection() {
     };
 
     auto *pair = new SctpPair();
+    pair->record_limit = record_limit;
     peer_sctp_callbacks_t cbs_a{};
     cbs_a.tx_pkt = &SctpPair::TxA;
     cbs_a.cb_ctx = pair;
@@ -912,7 +914,7 @@ void TestOversizedDcepDropUntilEorRecoveryAndFragmentedControlRejection() {
     TEST_REQUIRE(peer_sctp_init(&pair->a, 256 * 1024, 65536, &cbs_a) == 0);
     TEST_REQUIRE(peer_sctp_init(&pair->b, 256 * 1024, 65536, &cbs_b) == 0);
     TEST_REQUIRE(peer_sctp_start(&pair->a, true, 5000, 5000, 65536, 0) != 0);
-    TEST_REQUIRE(peer_sctp_start(&pair->a, true, 5000, 5000, 65536, 512) == 0);
+    TEST_REQUIRE(peer_sctp_start(&pair->a, true, 5000, 5000, 65536, record_limit) == 0);
     TEST_REQUIRE(peer_sctp_start(&pair->b, false, 5000, 5000, 65536, 1163) == 0);
     pair->Pump();
     TEST_REQUIRE(pair->a.state == PEER_SCTP_STATE_ESTABLISHED);
@@ -1004,7 +1006,7 @@ void TestOversizedDcepDropUntilEorRecoveryAndFragmentedControlRejection() {
     TEST_REQUIRE(pair->b_messages.size() == 2u);
     TEST_REQUIRE(pair->b_messages[1] == msg2);
 
-    /* A 512-byte record limit needs 136 DATA chunks for a maximum-size message. */
+    /* Small records require more than 64 fragments for a maximum-size message. */
     std::vector<uint8_t> largest(65536u, 0xB5u);
     TEST_REQUIRE(peer_sctp_send_data(&pair->a, sid, ESP_PEER_DATA_CHANNEL_DATA,
                                      largest.data(), largest.size()) == ESP_PEER_ERR_NONE);
@@ -1014,6 +1016,13 @@ void TestOversizedDcepDropUntilEorRecoveryAndFragmentedControlRejection() {
     peer_sctp_deinit(&pair->a);
     peer_sctp_deinit(&pair->b);
     delete pair;
+}
+
+void TestOversizedDcepDropUntilEorRecoveryAndFragmentedControlRejection() {
+    /* ESP-IDF's DTLS server reports 471 bytes after a retransmit MTU backoff. */
+    for (size_t limit : {471u, 512u, 1163u}) {
+        RunSctpFragmentCases(limit);
+    }
 }
 
 struct WakeThreadCtx {
