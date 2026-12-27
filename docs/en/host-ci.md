@@ -34,7 +34,7 @@ The `host` job runs `tools/run_release_host_checks.sh` with `RODAKOS_HOST_CHECK_
   - **Standalone `tests/apps_trimming` suite.** Covers `rodakos_apps` CMake trimming, the `built_in_apps.cc` registration matrix, `app_features.h` compile-fail macro guards, trimmed `Settings`/`SystemInfo` LVGL screens, and `-Os --gc-sections` symbol collection. Run it standalone with CMake and CTest.
 - **Checked overlays and subsystem suites.** Covers `app_model`, `ota_security`, `codec_volume`, `cjson_patch`, `mqtt_event_patch` (TLSF stack layout), `mqtt_volume_service`, `mqtt_dispatch`, `websocket_redirect_patch`, `serial_provisioning`, `setup_qr_decoder`, `camera_calibration`, `server_trust`, `server_trust_nvs_storage` (real `nvs_flash`), `lan_trust_setup`, and `wifi_adapter`. It also covers 9 voice wake/AEC/priority suites, file and recording suites, `camera_*`, `board_periph_lifecycle`, `dvp_deinit`, `dvp_rcc`, `aes_dma_cleanup`, `display_control_ack_service`, `light_service`, `appearance`, `screen_jpeg_allocator`, `lodepng_decode`, and `lunar_calendar`.
 - **Voice negative controls.** Runs `tests/voice_volume_service/run_retirement_controls.py` (6 full-TU retirement mutations) and `tests/voice_volume_service/run_capture_controls.py` (5 capture mutations).
-- **Static repository checks and 10 Python `unittest` groups.** Runs `tools/check_dependency_pins.py`, `tools/check_ui_glyphs.py`, and **10** `unittest` suites: `tests/ota_security`, `tests/codec_volume`, `tests/cjson_patch`, `tests/mqtt_event_patch`, `tests/websocket_redirect_patch`, `tests/camera_deinit_lifecycle`, `tests/voice_serial_tool`, `tests/camera_serial_tool`, `tests/product_compose`, and `tests/configurator`.
+- **Static repository checks and 12 Python `unittest` groups.** Runs `tools/check_dependency_pins.py`, `tools/check_ui_glyphs.py`, and **12** `unittest` suites: `tests/ota_security`, `tests/codec_volume`, `tests/cjson_patch`, `tests/mqtt_event_patch`, `tests/websocket_redirect_patch`, `tests/camera_deinit_lifecycle`, `tests/voice_serial_tool`, `tests/camera_serial_tool`, `tests/product_compose`, `tests/cmake`, `tests/configurator`, and `tools/test_run_qemu_smoke.py`.
 
 Checked source overlays invoke the production generators directly. Any upstream source, lock, manifest, or ESP-IDF file mismatch fails at configure time without editing `managed_components/`. See [dependency maintenance](dependency-maintenance.md).
 
@@ -55,7 +55,7 @@ Regardless of pass or fail, `host` uploads `rodakos-host-<SHA>` (identities, dep
 
 ## Local Reproduction
 
-On native Linux or WSL Debian 13 with matching `managed_components/`, `ruff==0.15.12`, and ESP-IDF 6.0.2, run the full `all` scope. It covers 55 ASan/UBSan targets, strict TSan cJSON, 11 voice negative controls, and 10 Python `unittest` groups:
+On native Linux or WSL Debian 13 with matching `managed_components/`, `ruff==0.15.12`, and ESP-IDF 6.0.2, run the full `all` scope. It covers 55 ASan/UBSan targets, strict TSan cJSON, 11 voice negative controls, and 12 Python `unittest` groups:
 
 ```bash
 export RODAKOS_IDF_PATH=/path/to/esp-idf-v6.0.2
@@ -97,6 +97,69 @@ Candidate `ed63790ec628724711e93db260521292992b2e31` ([Actions 37507174582](http
 Candidate `9a093c57b8f3026c2f9e1c5523e4d600181593b1` ([Actions 37514192380](https://github.com/rymcu/rodakos/actions/runs/37514192380)) passed all jobs with matching source and ESP-IDF identities. All 29 CMake projects, 41 CTest targets, 767 harness cases, and 52 Python tests at that baseline passed under ASan/UBSan with leak detection. Those runs included 29 authority v3 `server_trust` cases and 6 real-SDK `server_trust_nvs_storage` cases.
 
 Downloaded artifact `rodakos-host-9a093c57b8f3026c2f9e1c5523e4d600181593b1` (ID `11436647432`, 86,906 bytes, GitHub archive SHA-256 `f9c6d0806371d42bd8b4eaebf20e72ac1160a0dbebde3cc073f7f7fa92d8e091`) matched its recorded identity. For the paired firmware build and bundle audit on the same commit, see [firmware CI](firmware-ci.md#2026-10-07-full-build-and-artifact-review-passed).
+
+## Espressif QEMU Firmware Boot and Stack Smoke
+
+Host CI runs the [runner unit tests](../../tools/test_run_qemu_smoke.py). Run the [QEMU smoke test](../../tools/run_qemu_smoke.py) separately to check 32-bit firmware startup and the FreeRTOS stack margin.
+
+### Build and run the ESP32-S3 target
+
+Use a separate Git worktree for the current commit. Board Manager can change the root `sdkconfig` and rewrites shared files in `components/gen_bmgr_codes/`. Build one board at a time in each worktree. QEMU firmware skips Wi-Fi radio, RMT light strip, and BOOT button initialization. **Never flash a QEMU image to a device.**
+
+Install ESP-IDF 6.0.2. Open a new PowerShell session at the repository root. The function below generates the board configuration for each target. The `-B` option alone cannot select a board.
+
+```powershell
+git worktree add --detach ../rodakos-qemu HEAD
+if ($LASTEXITCODE -ne 0) { throw "Cannot create the QEMU worktree" }
+Set-Location -LiteralPath ../rodakos-qemu -ErrorAction Stop
+. .\activate_idf.ps1 -Version v6.0.2
+python "$env:IDF_PATH/tools/idf_tools.py" install qemu-xtensa
+
+function Invoke-RodakQemuBuild([string]$board) {
+    .\generate_board_config.ps1 -Board $board -BuildDir "build/qemu/$board"
+    $dir = (Resolve-Path -LiteralPath "build/qemu/$board").Path.Replace('\', '/')
+    idf.py -B $dir `
+        -D "SDKCONFIG=$dir/sdkconfig" `
+        -D "RODAKOS_DEPENDENCIES_LOCK=$dir/dependencies.lock" `
+        -D RODAKOS_QEMU_SMOKE=ON -D RODAKOS_QEMU_SMOKE_FAULT= reconfigure build
+    if ($LASTEXITCODE -ne 0) { throw "QEMU build failed for $board" }
+}
+
+Invoke-RodakQemuBuild rymcu_esp32s3_devkitc_1
+python tools/run_qemu_smoke.py --build-dir build/qemu/rymcu_esp32s3_devkitc_1
+```
+
+### Optional ESP32-C3 test
+
+The C3 runner defaults to `-icount shift=3,align=off,sleep=off`. The guest clock advances by instruction count to reduce the effects of host scheduling jitter during boot. The timeout still uses host elapsed time.
+
+Run these commands in the same session. The function generates separate `sdkconfig` and `dependencies.lock` files for the C3. Each board retains its image under `build/qemu/<board>/`.
+
+```powershell
+python "$env:IDF_PATH/tools/idf_tools.py" install qemu-riscv32
+Invoke-RodakQemuBuild rymcu_esp32c3_devkitm_1
+python tools/run_qemu_smoke.py --build-dir build/qemu/rymcu_esp32c3_devkitm_1
+```
+
+### Acceptance criteria and negative controls
+
+The runner assembles a 4 MiB flash image from `flasher_args.json` and `partition-table.bin`. Inspect `qemu_smoke_serial.log` and `qemu_smoke_report.json` in the build directory. A successful run requires exit code `0` and all of the following results.
+
+- The firmware initializes NVS. SensorHub completes at least one probe and reports `sensor_sequence > 0` and `sensor_offline=1`.
+- The test runs 100 rounds on `app_main` with separate `AppActorLoop` and `MqttCommandLedger` instances. Each round checks the `busy` receipt for a full queue, `in-flight` replay, and atomic signal coalescing. The `busy_rejections`, `inflight_replays`, and `coalesced_batches` counters must each equal `100`. Each round must trigger one runtime dispatch through `SignalUserBits`, so `runtime_coalesced` must also equal `100`.
+- `heap_caps_check_integrity_all(true)` succeeds. The firmware must report `stack_min_free` for `app_main` and `actor_lowest_stack` separately. Both values measure the same task stack and must each reach at least `1,536 B`. Earlier health logs cannot supply missing metrics.
+- The firmware prints one `RODAKOS_QEMU_SMOKE_METRICS` line. It then prints `RODAKOS_QEMU_SMOKE_PASS` on a separate line.
+
+Use `--inject-fault` to test one fault per run. This example simulates an incomplete sensor probe.
+
+```powershell
+python tools/run_qemu_smoke.py --build-dir build/qemu/rymcu_esp32s3_devkitc_1 `
+    --inject-fault sensor_unprobed
+```
+
+Repeat with `sensor_not_started`, `low_stack`, `assert_fail`, and `infinite_loop`. All five controls must return a nonzero exit code. Check the failure reason after each run. The next run overwrites the default report and serial log. You can also set `RODAKOS_QEMU_SMOKE_FAULT` at build time.
+
+This test covers 32-bit ABIs, `--gc-sections` link results, startup, and event dispatch. It excludes end-to-end MQTT command processing. The [roadmap](roadmap.md) still requires hardware tests for Wi-Fi/TLS, I2S audio, GT911 touch, LCD DMA, and power loss.
 
 ## Current Local Verification and Release Scope
 

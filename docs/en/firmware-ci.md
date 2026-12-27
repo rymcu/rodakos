@@ -94,6 +94,24 @@ python .github/workflows/scripts/firmware_ci.py verify-package /path/to/developm
 
 The `build` subcommand runs only inside an ephemeral GitHub Actions checkout so it cannot overwrite local builds. Use `build_rodakos.ps1` and `build_ota_bundle.ps1` locally. Production keys, wired migrations, power-cut tests, resource exhaustion, and soak gates remain tracked in [OTA release readiness](../ota-release-readiness.md).
 
+## Espressif QEMU Boot and Stack Smoke Scope
+
+Default builds keep `RODAKOS_QEMU_SMOKE=OFF` and exclude the smoke workload. Firmware CI and `flash_rodakos.ps1` reject normal images that contain `RODAKOS_QEMU_SMOKE_METRICS`. Follow the [host CI instructions for QEMU](host-ci.md#espressif-qemu-firmware-boot-and-stack-smoke) to install the tools. Use a separate worktree to build the ESP32-S3 target first and the optional ESP32-C3 target next. Generate the board configuration each time you switch boards. QEMU firmware skips Wi-Fi radio, RMT light strip, and BOOT button initialization. **Never flash a QEMU image to a device.**
+
+After you build both headless targets with `RODAKOS_QEMU_SMOKE=ON`, rerun both tests in the same PowerShell session. For the S3 alone, omit `--optional-build-dir` and its argument. This option permits a skip only when the corresponding emulator is missing. You must still build the C3 image before you use this option.
+
+```powershell
+python tools/run_qemu_smoke.py `
+    --build-dir build/qemu/rymcu_esp32s3_devkitc_1 `
+    --optional-build-dir build/qemu/rymcu_esp32c3_devkitm_1
+```
+
+The [runner](../../tools/run_qemu_smoke.py) assembles a 4 MiB flash image in each build directory. Each target must initialize NVS and complete a sensor probe that reports `offline`. The test runs 100 rounds on `app_main` with separate `AppActorLoop` and `MqttCommandLedger` instances. It excludes end-to-end MQTT command processing.
+
+Each run must report `heap_integrity=1`. Both `stack_min_free` and `actor_lowest_stack` must reach at least `1,536 B`. The firmware must print `RODAKOS_QEMU_SMOKE_PASS` on a separate line after the metrics. The runner returns a nonzero exit code on a timeout, panic, Guru Meditation error, watchdog event, or assertion failure. A `SKIP` result does not count as a pass.
+
+Under the [roadmap](roadmap.md), QEMU checks 32-bit ABIs, `--gc-sections` link results, startup, event dispatch, and the FreeRTOS stack margin. Wi-Fi/TLS, I2S audio, GT911 touch, LCD DMA, and power loss still require hardware tests.
+
 ## 2026-10-07 Local Verification Scope
 
 The workflow passed `actionlint` 1.7.7, YAML/Bash syntax checks, and Python AST parsing. Isolated fixtures verified board path normalization and absolute-path rejection. Read-only checks on existing local main and Recovery outputs verified partition capacities, normal flavor, board and voice ELF symbols, model span, and the four initial compiled overlays. Those checks neither rebuilt nor modified existing local artifacts.

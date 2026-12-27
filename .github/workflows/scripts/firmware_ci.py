@@ -25,6 +25,7 @@ REVIEWED_REGISTRY_URLS = ("https://components.espressif.com", "https://component
 LAYOUT = {"app": (0x2A0000, 0xD50000), "recovery": (0x20000, 0x280000), "otadata": (0xF000, 0x2000)}
 HOME_MARKER = b"RODAKOS_HOME_HARDWARE_TEST_POPULATION_ACTIVE"
 FAULT_MARKER = b"RODAKOS_RELEASE_FAULT_INJECTION_ACTIVE"
+QEMU_SMOKE_MARKER = b"RODAKOS_QEMU_SMOKE_METRICS"
 
 
 def require(condition, message):
@@ -1575,8 +1576,7 @@ def inspect_headless_build(build_dir, board_name, expected_chip, idf, output):
     image_size = image.stat().st_size
     require(image_size <= PARTITION_4M_OTA0_MAX_BYTES,
             f"Headless image {board_name} exceeds 4 MiB ota_0 slot: {image_size} > {PARTITION_4M_OTA0_MAX_BYTES}")
-    require(HOME_MARKER not in image.read_bytes() and FAULT_MARKER not in image.read_bytes(),
-            f"Test marker entered headless normal flavor for {board_name}")
+    verify_normal_image(image)
     iso_lock = build_dir / "dependencies.lock"
     require(iso_lock.is_file(), f"Headless isolated dependencies.lock missing for {board_name}")
     locked = locked_component_names(iso_lock)
@@ -1665,8 +1665,7 @@ def inspect_hybrid_product_build(build_dir, product_name, board_name, expected_c
     image_size = image.stat().st_size
     require(image_size <= PARTITION_4M_OTA0_MAX_BYTES,
             f"Hybrid product {product_name} exceeds 4 MiB ota_0 slot: {image_size} > {PARTITION_4M_OTA0_MAX_BYTES}")
-    require(HOME_MARKER not in image.read_bytes() and FAULT_MARKER not in image.read_bytes(),
-            f"Test marker entered hybrid normal flavor for {product_name}")
+    verify_normal_image(image)
     output.mkdir(parents=True, exist_ok=True)
     shutil.copy2(desc_path, output / f"{product_name}-project_description.json")
     shutil.copy2(sdkconfig_path, output / f"{product_name}-sdkconfig.txt")
@@ -1712,9 +1711,15 @@ def normalize_board_paths(root, expected_board="rymcu_bigsmart"):
             f"Generated Board Manager target is not {expected_board}")
 
 
+def verify_normal_image(image):
+    data = image.read_bytes()
+    for marker in (HOME_MARKER, FAULT_MARKER, QEMU_SMOKE_MARKER):
+        require(marker not in data, f"Test marker {marker.decode()} in normal image {image}")
+
+
 def normal_flavor(build, *, main):
     cache = (build / "CMakeCache.txt").read_text()
-    options = ("RODAKOS_HOME_HARDWARE_TEST_POPULATION", "RODAKOS_RELEASE_TESTS") if main else ()
+    options = ("RODAKOS_HOME_HARDWARE_TEST_POPULATION", "RODAKOS_RELEASE_TESTS", "RODAKOS_QEMU_SMOKE") if main else ()
     for option in options:
         require(re.search(rf"^{option}:BOOL=OFF$", cache, re.M), f"Unexpected build flavor: {option}")
     require(re.search(r"^RODAK_OTA_FAULT_INJECTION_PHASE:STRING=$", cache, re.M),
@@ -1857,8 +1862,7 @@ def inspect_builds(idf, output):
     for subtype, image in (("ota_0", main / "rodakos.bin"), ("factory", recovery / "rodakos_recovery.bin")):
         run(sys.executable, idf / "components/partition_table/check_sizes.py", "partition",
             "--type", "app", "--subtype", subtype, partition, image)
-        require(HOME_MARKER not in image.read_bytes() and FAULT_MARKER not in image.read_bytes(),
-                "A hardware/fault-test binary entered the normal flavor")
+        verify_normal_image(image)
     symbols = run("xtensa-esp32s3-elf-nm", "--defined-only", main / "rodakos.elf", capture=True)
     (output / "main-symbols.txt").write_text(symbols + "\n")
     addresses = {parts[-1]: int(parts[0], 16) for line in symbols.splitlines()
@@ -1951,8 +1955,7 @@ def verify_package(directory):
         if path.is_file() and path.suffix in (".pem", ".key"):
             require(b"PRIVATE KEY" not in path.read_bytes(), "Private key entered a package")
     for name in ("rodakos.bin", "rodakos_recovery.bin"):
-        data = (directory / name).read_bytes()
-        require(HOME_MARKER not in data and FAULT_MARKER not in data, "Test marker in a normal-flavor package")
+        verify_normal_image(directory / name)
     return manifest
 
 
@@ -2371,6 +2374,7 @@ def build_stages(stage_at, state, output, serialization, rsa, YAML):
                         f"Probe build {product_name} mutated tracked root dependencies.lock")
             with stage_at(f"probe {product_name}: audit", probe_build):
                 normal_flavor(probe_build, main=True)
+                verify_normal_image(probe_build / "rodakos.bin")
                 trim_evidence[product_name], trim_facts[product_name] = audit_trimmed_target(
                     probe_build, product_name, iso_lock=iso_lock, root_lock=original_lock, output=output)
                 shutil.copy2(probe_build / "project_description.json",

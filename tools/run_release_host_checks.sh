@@ -164,3 +164,4 @@ python3 -m unittest discover -s "$rodak_root/tests/camera_serial_tool" -p 'test_
 python3 -m unittest discover -s "$rodak_root/tests/product_compose" -p 'test_*.py'
 python3 -m unittest discover -s "$rodak_root/tests/cmake" -p 'test_*.py'
 python3 -m unittest discover -s "$rodak_root/tests/configurator" -p 'test_*.py'
+python3 -m unittest discover -s "$rodak_root/tools" -p 'test_run_qemu_smoke.py'

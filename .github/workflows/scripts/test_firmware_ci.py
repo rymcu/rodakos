@@ -525,6 +525,7 @@ class HeadlessIsolatedLockTests(unittest.TestCase):
             "target": chip, "build_components": list(HeadlessComponentExclusionTests.VALID_COMPONENTS)})
         (build_dir / "CMakeCache.txt").write_text(
             "RODAKOS_HOME_HARDWARE_TEST_POPULATION:BOOL=OFF\nRODAKOS_RELEASE_TESTS:BOOL=OFF\n"
+            "RODAKOS_QEMU_SMOKE:BOOL=OFF\n"
             "RODAK_OTA_FAULT_INJECTION_PHASE:STRING=\n", encoding="utf-8")
         (build_dir / "partition_table").mkdir()
         (build_dir / "partition_table/partition-table.bin").write_bytes(partition_table(PARTITIONS_4M))
@@ -545,6 +546,39 @@ class HeadlessIsolatedLockTests(unittest.TestCase):
             with self.subTest(target=name):
                 evidence = self.inspect(self.headless_build(name, chip, self.CLEAN_KEYS), name, chip)
                 self.assertEqual(evidence["board"], name)
+
+    def test_qemu_smoke_build_or_mislabeled_image_fails_normal_audit(self):
+        name, chip = "rymcu_esp32s3_devkitc_1", "esp32s3"
+        build = self.headless_build(name, chip, self.CLEAN_KEYS)
+        cache = build / "CMakeCache.txt"
+        normal = cache.read_text(encoding="utf-8")
+        cache.write_text(normal.replace("RODAKOS_QEMU_SMOKE:BOOL=OFF", "RODAKOS_QEMU_SMOKE:BOOL=ON"),
+                         encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "Unexpected build flavor: RODAKOS_QEMU_SMOKE"):
+            self.inspect(build, name, chip)
+        cache.write_text(normal, encoding="utf-8")
+        (build / "rodakos.bin").write_bytes(b"\xe9\x00RODAKOS_QEMU_SMOKE_METRICS rounds=%u\x00")
+        with self.assertRaisesRegex(RuntimeError, "Test marker RODAKOS_QEMU_SMOKE_METRICS"):
+            self.inspect(build, name, chip)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell is not on PATH")
+    def test_flash_dry_run_rejects_qemu_image_even_with_other_test_overrides(self):
+        build = self.headless_build("rymcu_esp32s3_devkitc_1", "esp32s3", self.CLEAN_KEYS)
+        (build / "rodakos.bin").write_bytes(b"\xe9\x00RODAKOS_QEMU_SMOKE_METRICS rounds=%u\x00")
+        idf = self.tmp / "idf"
+        for path in (build / "bootloader/bootloader.bin", build / "ota_data_initial.bin", build / "flasher_args.json",
+                     idf / "tools/tools.json", idf / "components/partition_table/parttool.py"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        (idf / "tools/cmake").mkdir()
+        (idf / "tools/cmake/version.cmake").write_text(
+            "set(IDF_VERSION_MAJOR 6)\nset(IDF_VERSION_MINOR 0)\nset(IDF_VERSION_PATCH 2)\n", encoding="utf-8")
+        result = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", firmware_ci.ROOT / "flash_rodakos.ps1",
+             "-BuildDir", build, "-DryRun", "-AllowHomeHardwareTestPopulation", "-AllowReleaseFaultInjection"],
+            env={**os.environ, "IDF_PATH": str(idf)}, capture_output=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"RODAKOS_QEMU_SMOKE=OFF", result.stderr)
 
     def test_each_board_device_in_the_isolated_lock_fails_every_headless_target(self):
         for name, chip in self.targets():
@@ -2450,6 +2484,7 @@ class BuildEntryTests(unittest.TestCase):
         config_file.write_text("".join(f"{key}={value}\n" for key, value in config.items()), encoding="utf-8")
         (build_dir / "CMakeCache.txt").write_text(
             "RODAKOS_HOME_HARDWARE_TEST_POPULATION:BOOL=OFF\nRODAKOS_RELEASE_TESTS:BOOL=OFF\n"
+            "RODAKOS_QEMU_SMOKE:BOOL=OFF\n"
             "RODAK_OTA_FAULT_INJECTION_PHASE:STRING=\nRODAKOS_BOARD:STRING=fixture\n", encoding="utf-8")
         (build_dir / "partition_table").mkdir(exist_ok=True)
         (build_dir / "partition_table/partition-table.bin").write_bytes(partition_table(PARTITIONS_4M))
@@ -2861,6 +2896,7 @@ class D2FixtureCompatibilityTests(unittest.TestCase):
             })
             (build_dir / "CMakeCache.txt").write_text(
                 "RODAKOS_HOME_HARDWARE_TEST_POPULATION:BOOL=OFF\nRODAKOS_RELEASE_TESTS:BOOL=OFF\n"
+                "RODAKOS_QEMU_SMOKE:BOOL=OFF\n"
                 "RODAK_OTA_FAULT_INJECTION_PHASE:STRING=\n",
                 encoding="utf-8",
             )

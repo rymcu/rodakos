@@ -94,6 +94,24 @@ python .github/workflows/scripts/firmware_ci.py verify-package /path/to/developm
 
 `build` 子命令仅允许在临时 GitHub Actions 检出环境中运行，防止覆盖本机开发构建目录；本地构建与打包请继续使用 `build_rodakos.ps1` 与 `build_ota_bundle.ps1`。生产密钥、有线迁移、真实断电、资源耗尽与长时浸泡门禁仍以 [OTA 发布就绪记录](ota-release-readiness.md)为准。
 
+## Espressif QEMU 无外设启动与栈水位冒烟边界
+
+默认构建保持 `RODAKOS_QEMU_SMOKE=OFF`，不编译冒烟负载。固件 CI 和 `flash_rodakos.ps1` 会拒绝包含 `RODAKOS_QEMU_SMOKE_METRICS` 的常规镜像。要运行仿真，请按[主机 CI 的 QEMU 步骤](host-ci.md#espressif-qemu-固件启动与栈水位冒烟)安装工具。建议在独立工作树中先构建 ESP32-S3，再按需构建 ESP32-C3。切换板型时须重新生成板级配置。QEMU 固件跳过 Wi-Fi 射频、RMT 灯带和 BOOT 按键初始化。**不得将 QEMU 镜像刷入实机。**
+
+两款无屏板都用 `RODAKOS_QEMU_SMOKE=ON` 构建后，可以在同一 PowerShell 会话中复跑两项测试。仅测试 S3 时，省略 `--optional-build-dir` 及其参数。该选项只允许在缺少对应模拟器时跳过测试，仍需先构建 C3 镜像。
+
+```powershell
+python tools/run_qemu_smoke.py `
+    --build-dir build/qemu/rymcu_esp32s3_devkitc_1 `
+    --optional-build-dir build/qemu/rymcu_esp32c3_devkitm_1
+```
+
+[运行器](../tools/run_qemu_smoke.py)在各自的构建目录中拼装 4 MiB Flash 镜像。每款板都须完成 NVS 初始化和传感器探测。传感器应报告 `offline`。测试在 `app_main` 上用独立的 `AppActorLoop` 和 `MqttCommandLedger` 执行 100 轮，不覆盖 MQTT 端到端命令处理。
+
+验收要求 `heap_integrity=1`，且 `stack_min_free` 与 `actor_lowest_stack` 各不少于 `1,536 B`。固件须在指标行后单独输出 `RODAKOS_QEMU_SMOKE_PASS`。运行器遇到超时、Panic、Guru Meditation、Watchdog 或断言失败时，返回非零退出码。`SKIP` 不计为通过。
+
+按[路线图](roadmap.md)要求，QEMU 仅验证 32 位 ABI、`--gc-sections` 链接结果、启动、事件调度和 FreeRTOS 栈余量。Wi-Fi/TLS、I2S 音频、GT911 触控、LCD DMA 和断电测试仍需实机验证。
+
 ## 2026-10-07 本地验证边界
 
 工作流通过 `actionlint` 1.7.7 与 YAML/Bash 语法检查，Python 脚本通过 AST 解析；隔离夹具验证了板级路径归一化及未处理绝对路径拦截。只读核验本机已有真实主应用与 Recovery 构建产物时，分区容量、普通风味、板级与语音模型 ELF 符号、模型长度及四项早期补丁实际编译来源检查均通过，期间未重编译或改动既有产物。

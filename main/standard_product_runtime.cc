@@ -1,4 +1,7 @@
 #include "standard_product_runtime.h"
+#if defined(RODAKOS_QEMU_SMOKE_ACTIVE) && RODAKOS_QEMU_SMOKE_ACTIVE
+#include "qemu_smoke_workload.h"
+#endif
 
 #include "factory_reset.h"
 #include "phone_os/app_actor_loop.h"
@@ -1097,7 +1100,11 @@ int RunStandardProduct(const UserAppDescriptor& descriptor,
         .start = StartStandardStage,
         .post_transport = nullptr,
     };
+#if defined(RODAKOS_QEMU_SMOKE_ACTIVE) && RODAKOS_QEMU_SMOKE_ACTIVE
+    return Run(hooks, &rodakos::QemuSmokeSystemOps()) == BootOutcome::kCompleted ? 0 : 1;
+#else
     return Run(hooks) == BootOutcome::kCompleted ? 0 : 1;
+#endif
 }
 
 }  // namespace rodak
