@@ -34,7 +34,7 @@ The `host` job runs `tools/run_release_host_checks.sh` with `RODAKOS_HOST_CHECK_
   - **Standalone `tests/apps_trimming` suite.** Covers `rodakos_apps` CMake trimming, the `built_in_apps.cc` registration matrix, `app_features.h` compile-fail macro guards, trimmed `Settings`/`SystemInfo` LVGL screens, and `-Os --gc-sections` symbol collection. Run it standalone with CMake and CTest.
 - **Checked overlays and subsystem suites.** Covers `app_model`, `ota_security`, `codec_volume`, `cjson_patch`, `mqtt_event_patch` (TLSF stack layout), `mqtt_volume_service`, `mqtt_dispatch`, `websocket_redirect_patch`, `serial_provisioning`, `setup_qr_decoder`, `camera_calibration`, `server_trust`, `server_trust_nvs_storage` (real `nvs_flash`), `lan_trust_setup`, and `wifi_adapter`. It also covers 9 voice wake/AEC/priority suites, file and recording suites, `camera_*`, `board_periph_lifecycle`, `dvp_deinit`, `dvp_rcc`, `aes_dma_cleanup`, `display_control_ack_service`, `light_service`, `appearance`, `screen_jpeg_allocator`, `lodepng_decode`, and `lunar_calendar`.
 - **Voice negative controls.** Runs `tests/voice_volume_service/run_retirement_controls.py` (6 full-TU retirement mutations) and `tests/voice_volume_service/run_capture_controls.py` (5 capture mutations).
-- **Static repository checks and 10 Python `unittest` groups.** Runs `tools/check_dependency_pins.py`, `tools/check_ui_glyphs.py`, and **10** `unittest` suites: `tests/ota_security`, `tests/codec_volume`, `tests/cjson_patch`, `tests/mqtt_event_patch`, `tests/websocket_redirect_patch`, `tests/camera_deinit_lifecycle`, `tests/voice_serial_tool`, `tests/camera_serial_tool`, `tests/product_compose`, and `tests/configurator`.
+- **Static repository checks and 12 Python `unittest` groups.** Runs `tools/check_dependency_pins.py`, `tools/check_ui_glyphs.py`, and **12** `unittest` suites: `tests/ota_security`, `tests/codec_volume`, `tests/cjson_patch`, `tests/mqtt_event_patch`, `tests/websocket_redirect_patch`, `tests/camera_deinit_lifecycle`, `tests/voice_serial_tool`, `tests/camera_serial_tool`, `tests/product_compose`, `tests/cmake`, `tests/configurator`, and `tools/test_run_qemu_smoke.py`.
 
 Checked source overlays invoke the production generators directly. Any upstream source, lock, manifest, or ESP-IDF file mismatch fails at configure time without editing `managed_components/`. See [dependency maintenance](dependency-maintenance.md).
 
@@ -55,7 +55,7 @@ Regardless of pass or fail, `host` uploads `rodakos-host-<SHA>` (identities, dep
 
 ## Local Reproduction
 
-On native Linux or WSL Debian 13 with matching `managed_components/`, `ruff==0.15.12`, and ESP-IDF 6.0.2, run the full `all` scope. It covers 55 ASan/UBSan targets, strict TSan cJSON, 11 voice negative controls, and 10 Python `unittest` groups:
+On native Linux or WSL Debian 13 with matching `managed_components/`, `ruff==0.15.12`, and ESP-IDF 6.0.2, run the full `all` scope. It covers 55 ASan/UBSan targets, strict TSan cJSON, 11 voice negative controls, and 12 Python `unittest` groups:
 
 ```bash
 export RODAKOS_IDF_PATH=/path/to/esp-idf-v6.0.2
@@ -97,6 +97,26 @@ Candidate `ed63790ec628724711e93db260521292992b2e31` ([Actions 37507174582](http
 Candidate `9a093c57b8f3026c2f9e1c5523e4d600181593b1` ([Actions 37514192380](https://github.com/rymcu/rodakos/actions/runs/37514192380)) passed all jobs with matching source and ESP-IDF identities. All 29 CMake projects, 41 CTest targets, 767 harness cases, and 52 Python tests at that baseline passed under ASan/UBSan with leak detection. Those runs included 29 authority v3 `server_trust` cases and 6 real-SDK `server_trust_nvs_storage` cases.
 
 Downloaded artifact `rodakos-host-9a093c57b8f3026c2f9e1c5523e4d600181593b1` (ID `11436647432`, 86,906 bytes, GitHub archive SHA-256 `f9c6d0806371d42bd8b4eaebf20e72ac1160a0dbebde3cc073f7f7fa92d8e091`) matched its recorded identity. For the paired firmware build and bundle audit on the same commit, see [firmware CI](firmware-ci.md#2026-10-07-full-build-and-artifact-review-passed).
+
+## Espressif QEMU Firmware Boot and Stack Smoke
+
+64-bit host ASan and UBSan suites run on `x86_64` LP64 and cannot measure 32-bit Xtensa or RISC-V code generation, `--gc-sections` linking, or FreeRTOS task stacks. [`tools/run_qemu_smoke.py`](../../tools/run_qemu_smoke.py) and [`tools/test_run_qemu_smoke.py`](../../tools/test_run_qemu_smoke.py) run peripheral-less 32-bit boot and stack-watermark checks between host tests and hardware tests.
+
+Activate ESP-IDF 6.0.2, install `qemu-xtensa` (`esp32s3`) and optional `qemu-riscv32` (`esp32c3`), and run the smoke runner:
+
+```bash
+python "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa qemu-riscv32
+idf.py -B build/rymcu_esp32s3_devkitc_1 \
+  -DSDKCONFIG=build/rymcu_esp32s3_devkitc_1/sdkconfig \
+  -DRODAKOS_DEPENDENCIES_LOCK=build/rymcu_esp32s3_devkitc_1/dependencies.lock \
+  -DRODAKOS_QEMU_SMOKE=ON reconfigure build
+python tools/run_qemu_smoke.py --build-dir build/rymcu_esp32s3_devkitc_1 \
+  --optional-build-dir build/rymcu_esp32c3_devkitm_1
+```
+
+- **Zero default binary impact.** `RODAKOS_QEMU_SMOKE` defaults to `OFF` in root `CMakeLists.txt` and leaves all default production and probe binaries unchanged. When enabled, the 4 MiB target boots through `rodak::RunStandardProduct` (NVS init, offline sensor degradation, and `AppActorLoop` startup). It then runs 100 rounds of full-queue `busy` receipts, `MqttCommandLedger` `in-flight` replay idempotency, and atomic signal coalescing on `app_main`. Finally, it checks `heap_caps_check_integrity_all(true)`, asserts `stack_min_free >= 1,536 B`, and prints `RODAKOS_QEMU_SMOKE_PASS`.
+- **Runner gates and negative controls.** `tools/run_qemu_smoke.py` assembles an aligned 4 MiB flash image inside `build/<target>/` from `partitions_4m_ab.csv` and `build/<target>/flasher_args.json` without dirtying tracked files. It enforces a wall-clock timeout and aborts immediately on Panic, Guru Meditation, Watchdog, or `assert` markers. It also checks the `1,536 B` stack floor and supports `RODAKOS_QEMU_SMOKE_FAULT` or `--inject-fault` (`low_stack`, `assert_fail`, `infinite_loop`) negative controls.
+- **Evidence boundary.** Per the [roadmap](roadmap.md) evidence tiers, QEMU smoke validates only 32-bit CPU ABIs, `--gc-sections` link outputs, FreeRTOS stack watermarks, and `AppActorLoop` logic. It **never replaces physical device gates for Wi-Fi/TLS, I2S audio, GT911 touch, LCD DMA, or physical power-cut tests**.
 
 ## Current Local Verification and Release Scope
 

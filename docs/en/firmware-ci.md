@@ -94,6 +94,18 @@ python .github/workflows/scripts/firmware_ci.py verify-package /path/to/developm
 
 The `build` subcommand runs only inside an ephemeral GitHub Actions checkout so it cannot overwrite local builds. Use `build_rodakos.ps1` and `build_ota_bundle.ps1` locally. Production keys, wired migrations, power-cut tests, resource exhaustion, and soak gates remain tracked in [OTA release readiness](../ota-release-readiness.md).
 
+## Espressif QEMU Boot and Stack Smoke Scope
+
+Default CI builds keep `RODAKOS_QEMU_SMOKE=OFF` across all 10 targets above, producing zero binary delta in production and probe artifacts. To test 32-bit code generation, `--gc-sections` link behavior, and live `app_main` FreeRTOS stack usage without hardware, install `qemu-xtensa` and `qemu-riscv32` under ESP-IDF 6.0.2. Then build the 4 MiB headless targets (`rymcu_esp32s3_devkitc_1` and `rymcu_esp32c3_devkitm_1`) with `RODAKOS_QEMU_SMOKE=ON` and run [`tools/run_qemu_smoke.py`](../../tools/run_qemu_smoke.py):
+
+```bash
+python "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa qemu-riscv32
+python tools/run_qemu_smoke.py --build-dir build/rymcu_esp32s3_devkitc_1 \
+  --optional-build-dir build/rymcu_esp32c3_devkitm_1
+```
+
+`tools/run_qemu_smoke.py` assembles an aligned 4 MiB flash image inside `<build_dir>/` from `partitions_4m_ab.csv` and `build/<target>/flasher_args.json`. It verifies `rodak::RunStandardProduct` startup, 100 `AppActorLoop` and `MqttCommandLedger` rounds, `heap_caps_check_integrity_all(true)`, `app_main` `stack_min_free >= 1,536 B`, and `RODAKOS_QEMU_SMOKE_PASS`. It exits non-zero immediately on wall-clock timeout, low stack margin, or Panic, Guru Meditation, Watchdog, and `assert` markers. Under the [roadmap](roadmap.md) evidence tiers, QEMU smoke tests only 32-bit CPU ABIs, FreeRTOS stack watermarks, and boot or Actor logic. It **never replaces physical device gates for Wi-Fi/TLS, I2S audio, GT911 touch, LCD DMA, or physical power-cut tests**.
+
 ## 2026-10-07 Local Verification Scope
 
 The workflow passed `actionlint` 1.7.7, YAML/Bash syntax checks, and Python AST parsing. Isolated fixtures verified board path normalization and absolute-path rejection. Read-only checks on existing local main and Recovery outputs verified partition capacities, normal flavor, board and voice ELF symbols, model span, and the four initial compiled overlays. Those checks neither rebuilt nor modified existing local artifacts.

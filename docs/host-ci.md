@@ -34,7 +34,7 @@
   - **独立套件 `tests/apps_trimming`**：覆盖 `rodakos_apps` CMake 特性裁剪、`built_in_apps.cc` 注册矩阵、`app_features.h` 编译失败守卫、裁剪版 `Settings`/`SystemInfo` LVGL 界面以及 `-Os --gc-sections` 符号回收验证，可独立通过 CMake/CTest 运行。
 - **受控补丁与底层子系统套件**：覆盖 `app_model`、`ota_security`、`codec_volume`、`cjson_patch`、`mqtt_event_patch`（含原版 ESP-IDF 6.0.2 TLSF 堆任务栈布局回归）、`mqtt_volume_service`、`mqtt_dispatch`、`websocket_redirect_patch`、`serial_provisioning`、`setup_qr_decoder`、`camera_calibration`、`server_trust`、`server_trust_nvs_storage`（编译真实 ESP-IDF `nvs_flash` 源码）、`lan_trust_setup`、`wifi_adapter`、9 个语音唤醒/回声消除/优先级诊断套件、文件与录音套件、`camera_*` 与 `board_periph_lifecycle`、`dvp_deinit`、`dvp_rcc`、`aes_dma_cleanup`、`display_control_ack_service`、`light_service`、`appearance`、`screen_jpeg_allocator`、`lodepng_decode`、`lunar_calendar`。
 - **语音负对照**：运行 `tests/voice_volume_service/run_retirement_controls.py`（必须检出全部 6 个退场全翻译单元变异）与 `tests/voice_volume_service/run_capture_controls.py`（必须检出全部 5 个采集变异）。
-- **静态门禁脚本与 10 组 Python `unittest`**：脚本随后执行 `tools/check_dependency_pins.py`、`tools/check_ui_glyphs.py` 以及 **10 组** Python 回归（`tests/ota_security`、`tests/codec_volume`、`tests/cjson_patch`、`tests/mqtt_event_patch`、`tests/websocket_redirect_patch`、`tests/camera_deinit_lifecycle`、`tests/voice_serial_tool`、`tests/camera_serial_tool`、`tests/product_compose`、`tests/configurator`）。
+- **静态门禁脚本与 12 组 Python `unittest`**：脚本随后执行 `tools/check_dependency_pins.py`、`tools/check_ui_glyphs.py` 以及 **12 组** Python 回归（`tests/ota_security`、`tests/codec_volume`、`tests/cjson_patch`、`tests/mqtt_event_patch`、`tests/websocket_redirect_patch`、`tests/camera_deinit_lifecycle`、`tests/voice_serial_tool`、`tests/camera_serial_tool`、`tests/product_compose`、`tests/cmake`、`tests/configurator` 与 `tools/test_run_qemu_smoke.py`）。
 
 所有受控源码补丁继续调用生产生成器：上游源码、锁文件、组件清单或 ESP-IDF 文件一旦失配即在配置阶段直接失败，不跳过门禁，也不改动 `managed_components/`。详见[依赖维护](dependency-maintenance.md)。
 
@@ -55,7 +55,7 @@
 
 ## 本地复跑
 
-已备好匹配 `managed_components/`、`ruff==0.15.12` 与 ESP-IDF 6.0.2 源码树的原生 Linux 或 WSL Debian 13 环境，可直接运行完整范围（`all`，覆盖 55 个 ASan/UBSan 目标 + 严格 TSan cJSON + 11 项语音负对照 + 10 组 Python 回归）：
+已备好匹配 `managed_components/`、`ruff==0.15.12` 与 ESP-IDF 6.0.2 源码树的原生 Linux 或 WSL Debian 13 环境，可直接运行完整范围（`all`，覆盖 55 个 ASan/UBSan 目标 + 严格 TSan cJSON + 11 项语音负对照 + 12 组 Python 回归）：
 
 ```bash
 export RODAKOS_IDF_PATH=/path/to/esp-idf-v6.0.2
@@ -97,6 +97,26 @@ Component Manager 3.0.3 在隔离冷缓存中下载并校验了当时所需的 6
 候选 `9a093c57b8f3026c2f9e1c5523e4d600181593b1` 的 [Actions 37514192380](https://github.com/rymcu/rodakos/actions/runs/37514192380) 通过全部任务，下载日志中的源码与 ESP-IDF 身份一致：当时 29 个 CMake 项目、41 个 CTest 目标、767 个测试夹具用例与 52 个 Python 测试在 ASan/UBSan 与泄漏检查下零失败通过（含当时 authority v3 `server_trust` 29 项与真实 SDK `server_trust_nvs_storage` 6 项）。
 
 复核下载工件 `rodakos-host-9a093c57b8f3026c2f9e1c5523e4d600181593b1`（ID `11436647432`，86,906 字节，GitHub 归档 SHA-256 `f9c6d0806371d42bd8b4eaebf20e72ac1160a0dbebde3cc073f7f7fa92d8e091`）无误；同一候选的固件构建与开发包复核见[固件 CI](firmware-ci.md#2026-10-07-完整构建与工件复核通过)。
+
+## Espressif QEMU 固件启动与栈水位冒烟
+
+64 位主机 ASan/UBSan 测试运行在 `x86_64` LP64 环境，不覆盖 32 位 Xtensa 与 RISC-V 目标代码生成、链接器 `--gc-sections` 裁剪以及 FreeRTOS 真实任务栈消耗。仓库提供免外设 Espressif QEMU 冒烟运行器 [`tools/run_qemu_smoke.py`](../tools/run_qemu_smoke.py) 与配套单测 [`tools/test_run_qemu_smoke.py`](../tools/test_run_qemu_smoke.py)，补齐主机测试与实机上板之间的 32 位启动及栈水位回归检查。
+
+激活 ESP-IDF 6.0.2 后，按需安装官方 `qemu-xtensa`（`esp32s3`）与可选 `qemu-riscv32`（`esp32c3`）工具并运行冒烟检查：
+
+```bash
+python "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa qemu-riscv32
+idf.py -B build/rymcu_esp32s3_devkitc_1 \
+  -DSDKCONFIG=build/rymcu_esp32s3_devkitc_1/sdkconfig \
+  -DRODAKOS_DEPENDENCIES_LOCK=build/rymcu_esp32s3_devkitc_1/dependencies.lock \
+  -DRODAKOS_QEMU_SMOKE=ON reconfigure build
+python tools/run_qemu_smoke.py --build-dir build/rymcu_esp32s3_devkitc_1 \
+  --optional-build-dir build/rymcu_esp32c3_devkitm_1
+```
+
+- **默认构建零侵入**：根 `CMakeLists.txt` 中 `RODAKOS_QEMU_SMOKE` 默认为 `OFF`，默认生产与探针目标保持零字节变化。开启开关后，4 MiB 无外设镜像走完 `rodak::RunStandardProduct` 启动序列（NVS 初始化、无物理传感器离线降级与 `AppActorLoop` 就绪），在 `app_main` 连续执行 100 轮满队列 `busy` 回执、`MqttCommandLedger` `in-flight` 重放幂等与高频原子事件合并，调用 `heap_caps_check_integrity_all(true)` 并校验 `app_main` `stack_min_free >= 1,536 B`，通过后输出 `RODAKOS_QEMU_SMOKE_PASS`。
+- **运行器门禁与负例拦截**：`tools/run_qemu_smoke.py` 按 `partitions_4m_ab.csv` 与 `build/<target>/flasher_args.json` 在构建目录内拼装对齐的 4 MiB Flash 镜像，不污染受跟踪源码树。运行器内置严格墙钟超时、Panic / Guru Meditation / Watchdog / `assert` 即时失败拦截与 `1,536 B` 栈水位阈值校验，同时支持 `RODAKOS_QEMU_SMOKE_FAULT` 与 `--inject-fault`（`low_stack`、`assert_fail`、`infinite_loop`）负例验证。
+- **证据分级边界**：遵循[路线图](roadmap.md)三级证据准则，QEMU 冒烟仅提供 32 位 CPU ABI、`--gc-sections` 链接产物、FreeRTOS 调度栈水位与 `AppActorLoop` 逻辑的主机仿真证据，**绝不替代物理设备的 Wi-Fi/TLS、I2S 音频、GT911 触控、LCD DMA 与真实物理断电硬件门禁**。
 
 ## 当前本地验证与发布边界
 

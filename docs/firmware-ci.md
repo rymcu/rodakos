@@ -94,6 +94,18 @@ python .github/workflows/scripts/firmware_ci.py verify-package /path/to/developm
 
 `build` 子命令仅允许在临时 GitHub Actions 检出环境中运行，防止覆盖本机开发构建目录；本地构建与打包请继续使用 `build_rodakos.ps1` 与 `build_ota_bundle.ps1`。生产密钥、有线迁移、真实断电、资源耗尽与长时浸泡门禁仍以 [OTA 发布就绪记录](ota-release-readiness.md)为准。
 
+## Espressif QEMU 无外设启动与栈水位冒烟边界
+
+默认 CI 构建与上述 10 个目标均保持 `RODAKOS_QEMU_SMOKE=OFF`，向生产及探针产物引入零字节变化。本地或扩展流水线在验证 32 位目标代码生成、`--gc-sections` 链接裁剪与 `app_main` FreeRTOS 真实栈消耗时，可以在 ESP-IDF 6.0.2 环境中安装 `qemu-xtensa` 与 `qemu-riscv32`，再针对 4 MiB 无外设板型（`rymcu_esp32s3_devkitc_1` 与 `rymcu_esp32c3_devkitm_1`）开启 `RODAKOS_QEMU_SMOKE=ON` 并运行 [`tools/run_qemu_smoke.py`](../tools/run_qemu_smoke.py)：
+
+```bash
+python "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa qemu-riscv32
+python tools/run_qemu_smoke.py --build-dir build/rymcu_esp32s3_devkitc_1 \
+  --optional-build-dir build/rymcu_esp32c3_devkitm_1
+```
+
+`tools/run_qemu_smoke.py` 在 `<build_dir>/` 内部按 `partitions_4m_ab.csv` 与 `build/<target>/flasher_args.json` 拼装对齐的 4 MiB Flash 镜像，校验完整 `rodak::RunStandardProduct` 启动、100 轮 `AppActorLoop` + `MqttCommandLedger` 压测、`heap_caps_check_integrity_all(true)`、`app_main` `stack_min_free >= 1,536 B` 以及 `RODAKOS_QEMU_SMOKE_PASS` 结束标记，并在墙钟超时、栈水位不足或出现 Panic / Guru Meditation / Watchdog / `assert` 标记时立即以非零退出码失败。按照[路线图](roadmap.md)证据分级，QEMU 冒烟仅覆盖 32 位 CPU ABI、FreeRTOS 任务栈水位与启动/Actor 逻辑，**绝不替代物理设备的 Wi-Fi/TLS、I2S 音频、GT911 触控、LCD DMA 与真实物理断电硬件门禁**。
+
 ## 2026-10-07 本地验证边界
 
 工作流通过 `actionlint` 1.7.7 与 YAML/Bash 语法检查，Python 脚本通过 AST 解析；隔离夹具验证了板级路径归一化及未处理绝对路径拦截。只读核验本机已有真实主应用与 Recovery 构建产物时，分区容量、普通风味、板级与语音模型 ELF 符号、模型长度及四项早期补丁实际编译来源检查均通过，期间未重编译或改动既有产物。
