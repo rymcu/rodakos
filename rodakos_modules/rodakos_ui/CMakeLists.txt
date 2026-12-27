@@ -16,6 +16,10 @@ _rodak_ui_feature_enabled(_rodak_ui_appearance appearance)
 _rodak_ui_feature_enabled(_rodak_ui_motion motion)
 _rodak_ui_feature_enabled(_rodak_ui_jpeg jpeg_alloc)
 _rodak_ui_feature_enabled(_rodak_ui_shell apps)
+set(_rodak_ui_miniapp OFF)
+if(_rodak_ui_features AND "miniapp" IN_LIST _rodak_ui_features)
+    set(_rodak_ui_miniapp ON)
+endif()
 
 # Light layer: LVGL heap, fonts, base theme/layout widgets and the backlight adapter.
 set(_rodak_ui_srcs
@@ -112,6 +116,9 @@ idf_component_register(
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     if(NOT CONFIG_LV_USE_CUSTOM_MALLOC)
         message(FATAL_ERROR "rodakos_ui requires CONFIG_LV_USE_CUSTOM_MALLOC=y for lvgl_psram_alloc.c")
+    endif()
+    if(_rodak_ui_miniapp)
+        target_compile_definitions(${COMPONENT_LIB} PUBLIC RODAKOS_MINIAPP_ENABLED=1)
     endif()
 endif()
 

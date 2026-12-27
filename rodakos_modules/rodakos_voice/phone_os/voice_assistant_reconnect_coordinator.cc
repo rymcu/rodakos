@@ -74,7 +74,7 @@ VoiceAssistantReconnectResult VoiceAssistantReconnectCoordinator::Attempt(
     uint32_t interaction_generation, int64_t now_ms,
     VoiceAssistantTransport &transport, const std::string &wake_word,
     VoiceOpenGuard can_continue, VoiceReconnectClock clock,
-    VoiceReconnectOpened on_opened) {
+    VoiceReconnectOpened on_opened, VoiceStartupObserver startup) {
   if (!RetryDue(interaction_generation, now_ms)) {
     return IgnoredResult();
   }
@@ -110,7 +110,7 @@ VoiceAssistantReconnectResult VoiceAssistantReconnectCoordinator::Attempt(
     return CancelCurrent();
   }
 
-  if (!transport.OpenAudioChannel(can_continue)) {
+  if (!transport.OpenAudioChannel(can_continue, startup)) {
     const VoiceTransportFailure failure =
         NormalizeFailure(transport.last_failure(), "transport_open_failed",
                          "Voice transport failed to open", policy_generation);

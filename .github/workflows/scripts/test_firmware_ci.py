@@ -525,6 +525,7 @@ class HeadlessIsolatedLockTests(unittest.TestCase):
             "target": chip, "build_components": list(HeadlessComponentExclusionTests.VALID_COMPONENTS)})
         (build_dir / "CMakeCache.txt").write_text(
             "RODAKOS_HOME_HARDWARE_TEST_POPULATION:BOOL=OFF\nRODAKOS_RELEASE_TESTS:BOOL=OFF\n"
+            "RODAKOS_QEMU_SMOKE:BOOL=OFF\n"
             "RODAK_OTA_FAULT_INJECTION_PHASE:STRING=\n", encoding="utf-8")
         (build_dir / "partition_table").mkdir()
         (build_dir / "partition_table/partition-table.bin").write_bytes(partition_table(PARTITIONS_4M))
@@ -545,6 +546,39 @@ class HeadlessIsolatedLockTests(unittest.TestCase):
             with self.subTest(target=name):
                 evidence = self.inspect(self.headless_build(name, chip, self.CLEAN_KEYS), name, chip)
                 self.assertEqual(evidence["board"], name)
+
+    def test_qemu_smoke_build_or_mislabeled_image_fails_normal_audit(self):
+        name, chip = "rymcu_esp32s3_devkitc_1", "esp32s3"
+        build = self.headless_build(name, chip, self.CLEAN_KEYS)
+        cache = build / "CMakeCache.txt"
+        normal = cache.read_text(encoding="utf-8")
+        cache.write_text(normal.replace("RODAKOS_QEMU_SMOKE:BOOL=OFF", "RODAKOS_QEMU_SMOKE:BOOL=ON"),
+                         encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "Unexpected build flavor: RODAKOS_QEMU_SMOKE"):
+            self.inspect(build, name, chip)
+        cache.write_text(normal, encoding="utf-8")
+        (build / "rodakos.bin").write_bytes(b"\xe9\x00RODAKOS_QEMU_SMOKE_METRICS rounds=%u\x00")
+        with self.assertRaisesRegex(RuntimeError, "Test marker RODAKOS_QEMU_SMOKE_METRICS"):
+            self.inspect(build, name, chip)
+
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell is not on PATH")
+    def test_flash_dry_run_rejects_qemu_image_even_with_other_test_overrides(self):
+        build = self.headless_build("rymcu_esp32s3_devkitc_1", "esp32s3", self.CLEAN_KEYS)
+        (build / "rodakos.bin").write_bytes(b"\xe9\x00RODAKOS_QEMU_SMOKE_METRICS rounds=%u\x00")
+        idf = self.tmp / "idf"
+        for path in (build / "bootloader/bootloader.bin", build / "ota_data_initial.bin", build / "flasher_args.json",
+                     idf / "tools/tools.json", idf / "components/partition_table/parttool.py"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        (idf / "tools/cmake").mkdir()
+        (idf / "tools/cmake/version.cmake").write_text(
+            "set(IDF_VERSION_MAJOR 6)\nset(IDF_VERSION_MINOR 0)\nset(IDF_VERSION_PATCH 2)\n", encoding="utf-8")
+        result = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", firmware_ci.ROOT / "flash_rodakos.ps1",
+             "-BuildDir", build, "-DryRun", "-AllowHomeHardwareTestPopulation", "-AllowReleaseFaultInjection"],
+            env={**os.environ, "IDF_PATH": str(idf)}, capture_output=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"RODAKOS_QEMU_SMOKE=OFF", result.stderr)
 
     def test_each_board_device_in_the_isolated_lock_fails_every_headless_target(self):
         for name, chip in self.targets():
@@ -597,6 +631,23 @@ SAMPLE_SYMBOLS = {
         "rodakos::WebRtcDisplayService::HandleRemoteMessage(esp_peer_msg_type_t, unsigned char const*, unsigned int)",
         *(f"{prefix}jpeg_calloc{suffix}" for prefix in ("", "__wrap_")
           for suffix in ("", "_inner", "_align", "_align_inner"))),
+    "ci_miniapp_sandbox_probe": (
+        "RegisterRodakBuiltInApps(PhoneAppRegistry&)", "PhoneAppRegistry::Finalize()",
+        "PhoneShell::RequestMode(PhoneShellMode)", "PhoneSystem::Start()",
+        "rodakos::MiniAppSandbox::LaunchFromSignedBundle(std::span<unsigned char const, 4294967295u>, "
+        "rodakos::MiniAppSandboxConfig const&, _lv_obj_t*, std::__cxx11::basic_string<char, "
+        "std::char_traits<char>, std::allocator<char> >&)",
+        "rodakos::MiniAppSandbox::RequestEscapeTerminate()",
+        "rodakos::MiniAppPhoneApp::OnCreate(PhoneAppContext&)",
+        "rodakos::VerifyMiniAppPackage(std::span<unsigned char const, 4294967295u>, "
+        "std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, "
+        "std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, "
+        "rodakos::VerifiedMiniAppPackage&, std::__cxx11::basic_string<char, "
+        "std::char_traits<char>, std::allocator<char> >&)",
+        "wasm_runtime_full_init",
+        "wasm_runtime_terminate_exec_env",
+        "esp_psram_get_size",
+        *(f"Register{name}App(PhoneAppRegistry&)" for name in firmware_ci.RETAINED_MID_APPS)),
 }
 SDK_SAMPLE = ("freertos", "fatfs", "esp_driver_jpeg", "esp_hal_jpeg", "mbedtls", "esp_psram")
 PARTITION_TYPES = {"app": 0, "data": 1}
@@ -977,7 +1028,11 @@ class TrimAuditTests(unittest.TestCase):
     def test_cross_recipe_negative_controls_need_content_failures(self):
         facts = {target: trim_facts(target) for target in firmware_ci.TRIM_TARGETS}
         results = firmware_ci.cross_negative_controls(facts)
-        self.assertEqual(len(results), 6)
+        self.assertEqual(len(results), 12)
+        for forbidden_sym in ("aot_load_from_sections", "jit_compile_module"):
+            mutated = trim_facts("ci_miniapp_sandbox_probe")
+            mutated["symbols"][forbidden_sym] = "T"
+            self.assert_trim_error("ci_miniapp_sandbox_probe", mutated, "ELF defines forbidden")
         same = {target: trim_facts("ci_mid_ui_apps_probe") for target in ("ci_mid_ui_apps_probe", "copy")}
         with patch.dict(firmware_ci.TRIM_TARGETS, {"copy": firmware_ci.TRIM_TARGETS["ci_mid_ui_apps_probe"]}):
             with self.assertRaisesRegex(RuntimeError, "passed the"):
@@ -1296,6 +1351,15 @@ class StageBAuditTests(unittest.TestCase):
         sources = stage_b_sources(("audio", "voice"), components, config)
         symbols = {"rodakos::VoiceWakeService::Start()": "T"}
         self.assertEqual(firmware_ci.stage_b_problems(("audio", "voice"), components, config, sources, symbols), [])
+        off = {**config, "CONFIG_RODAKOS_VOICE_DIAGNOSTICS": "n"}
+        trimmed = stage_b_sources(("audio", "voice"), components, off)
+        self.assertEqual(firmware_ci.stage_b_problems(("audio", "voice"), components, off, trimmed, symbols), [])
+        for method in ("StartPlaybackDiagnostic", "RunPlaybackDiagnostic", "GetPlaybackDiagnostic",
+                       "ReplayDiagnosticFrames", "RequestPlaybackDiagnosticStop", "ReplayCurrentLocked"):
+            leaked = {**symbols, f"rodakos::VoiceAssistantService::{method}()": "T"}
+            self.assertTrue(any("VOICE_DIAGNOSTICS" in p for p in
+                                firmware_ci.stage_b_problems(("audio", "voice"), components, off,
+                                                             trimmed, leaked)))
         missing = dict(config)
         del missing["CONFIG_RODAKOS_WAKE_AGC"]
         self.assertTrue(any("rodakos_voice is built but ['CONFIG_RODAKOS_WAKE_AGC']" in p for p in
@@ -1516,7 +1580,8 @@ CI_STAGE_A_CASE_NAMES = (
     "voice_without_audio", "camera_without_jpeg", "camera_with_audio_without_jpeg", "usb_msc_without_storage",
     "usb_msc_without_otg_c3", "usb_msc_without_otg_esp32", "audio_without_psram_c3", "appearance_without_psram_c3",
     "jpeg_alloc_not_esp32s3", "environment_target_mismatch", "priority_prerequisite_before_chip",
-    "priority_chip_before_environment_target")
+    "priority_chip_before_environment_target",
+    "miniapp_without_ui_and_apps", "miniapp_without_apps", "miniapp_without_psram_c3")
 IDF_PY_BUILD = "C:\\w\\rodakos\\build\\stage-a-negative\\case\\build"
 
 
@@ -1624,6 +1689,7 @@ class StageANegativeTableTests(unittest.TestCase):
             (firmware_ci.PROBE_BOARD, ["storage", "usb_msc"], "esp32s3"),
             (firmware_ci.PROBE_BOARD, ["audio"], "esp32s3"),
             (firmware_ci.PROBE_BOARD, ["jpeg_alloc"], "esp32s3"),
+            (firmware_ci.PROBE_BOARD, ["ui", "apps", "miniapp"], "esp32s3"),
             ("rymcu_esp32_devkitc", ["iot_kit"], "esp32"),
             ("rymcu_esp32c3_devkitm_1", ["iot_kit", "storage"], "esp32c3"),
         )
@@ -2321,6 +2387,7 @@ class BuildEntryTests(unittest.TestCase):
               "products/esp32_oled_button_node/product.json",
               "tests/product_compose/fixtures/mid_ui_apps_probe/product.json",
               "tests/product_compose/fixtures/rtc_display_probe/product.json",
+              "tests/miniapp_sandbox/idf_probe/product.json",
               *(f"components/rodakos_hal_boards/boards/rymcu/{board}/board.json"
                 for board, _ in firmware_ci.HEADLESS_CI_BOARDS))
 
@@ -2417,6 +2484,7 @@ class BuildEntryTests(unittest.TestCase):
         config_file.write_text("".join(f"{key}={value}\n" for key, value in config.items()), encoding="utf-8")
         (build_dir / "CMakeCache.txt").write_text(
             "RODAKOS_HOME_HARDWARE_TEST_POPULATION:BOOL=OFF\nRODAKOS_RELEASE_TESTS:BOOL=OFF\n"
+            "RODAKOS_QEMU_SMOKE:BOOL=OFF\n"
             "RODAK_OTA_FAULT_INJECTION_PHASE:STRING=\nRODAKOS_BOARD:STRING=fixture\n", encoding="utf-8")
         (build_dir / "partition_table").mkdir(exist_ok=True)
         (build_dir / "partition_table/partition-table.bin").write_bytes(partition_table(PARTITIONS_4M))
@@ -2458,13 +2526,13 @@ class BuildEntryTests(unittest.TestCase):
         self.assertEqual(self.idf_builds(), ["reconfigure", "build", "recovery", *(b for b, _ in
                          firmware_ci.HEADLESS_CI_BOARDS), "esp32s3_devkitc_psram_node",
                          "esp32_oled_button_node", "env_display_node",
-                         "ci_mid_ui_apps_probe", "ci_rtc_display_probe"])
+                         "ci_mid_ui_apps_probe", "ci_rtc_display_probe", "ci_miniapp_sandbox_probe"])
         result = json.loads((self.output / "result.json").read_text(encoding="utf-8"))
         self.assertEqual(sorted(result["trimmedTargets"]), sorted(firmware_ci.TRIM_TARGETS))
         self.assertEqual(result["headless"]["esp32_oled_button_node"]["verifiedBindings"],
                          ["gen_board_device_custom.h", "gen_board_device_config.c"])
         self.assertTrue((self.output / "esp32_oled_button_node-gen_board_device_custom.txt").is_file())
-        self.assertEqual(len(result["negativeControls"]["crossRecipe"]), 6)
+        self.assertEqual(len(result["negativeControls"]["crossRecipe"]), 12)
         hygiene = json.loads((self.output / "worktree-hygiene.json").read_text(encoding="utf-8"))
         self.assertEqual(hygiene["unexpected"], [])
         self.assertFalse((self.output / "failure-evidence.json").exists())
@@ -2828,6 +2896,7 @@ class D2FixtureCompatibilityTests(unittest.TestCase):
             })
             (build_dir / "CMakeCache.txt").write_text(
                 "RODAKOS_HOME_HARDWARE_TEST_POPULATION:BOOL=OFF\nRODAKOS_RELEASE_TESTS:BOOL=OFF\n"
+                "RODAKOS_QEMU_SMOKE:BOOL=OFF\n"
                 "RODAK_OTA_FAULT_INJECTION_PHASE:STRING=\n",
                 encoding="utf-8",
             )

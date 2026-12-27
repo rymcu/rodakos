@@ -86,6 +86,8 @@ class ConfiguratorModelTests(unittest.TestCase):
             (["rtc"], "'rtc' has no transport"),
             (["camera", "audio"], "'camera' requires 'jpeg_alloc'"),
             (["usb_msc"], "'usb_msc' requires 'storage'"),
+            (["miniapp"], "'miniapp' requires 'ui' and 'apps'"),
+            (["ui", "miniapp"], "'miniapp' requires 'apps'"),
         ):
             res = model.evaluate_recipe(
                 {

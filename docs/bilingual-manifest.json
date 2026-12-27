@@ -43,6 +43,10 @@
     { "zh": "docs/lan-onboarding-design.md", "en": "docs/en/lan-onboarding-design.md" },
     { "zh": "docs/media-browsing.md", "en": "docs/en/media-browsing.md" },
     { "zh": "docs/media-save.md", "en": "docs/en/media-save.md" },
+    {
+      "zh": "docs/miniapp-sandbox-design.md",
+      "en": "docs/en/miniapp-sandbox-design.md"
+    },
     { "zh": "docs/modular-aiot-design.md", "en": "docs/en/modular-aiot-design.md" },
     { "zh": "docs/mqtt-command-semantics.md", "en": "docs/en/mqtt-command-semantics.md" },
     { "zh": "docs/mqtt-credential-refresh.md", "en": "docs/en/mqtt-credential-refresh.md" },

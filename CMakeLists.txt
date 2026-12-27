@@ -13,6 +13,9 @@ option(RODAKOS_RELEASE_TESTS "Enable serial release diagnostics and one-shot res
 option(RODAKOS_CAMERA_TEST_PATTERN "Enable the GC0308 diagnostic test pattern" OFF)
 option(RODAKOS_CAMERA_SENSOR_DIAGNOSTICS "Enable read-only GC0308 register diagnostics" OFF)
 option(RODAKOS_CAMERA_SIGNAL_DIAGNOSTICS "Enable read-only DVP signal edge diagnostics" OFF)
+option(RODAKOS_QEMU_SMOKE "Enable peripheral-less QEMU boot and AppActorLoop stack smoke self-test" OFF)
+set(RODAKOS_QEMU_SMOKE_FAULT "" CACHE STRING
+    "Optional QEMU smoke negative-control fault mode (low_stack, assert_fail, infinite_loop, sensor_not_started, sensor_unprobed)")
 
 
 if(EXISTS "${CMAKE_BINARY_DIR}/rodakos_selected_board.cmake")
@@ -139,6 +142,16 @@ if(DEFINED RODAKOS_DEPENDENCIES_LOCK AND NOT RODAKOS_DEPENDENCIES_LOCK STREQUAL 
     set(DEPENDENCIES_LOCK "${RODAKOS_DEPENDENCIES_LOCK}")
 endif()
 
+if(RODAKOS_QEMU_SMOKE)
+    if(rodak_selected_product_json OR NOT RODAKOS_BOARD MATCHES "^rymcu_(esp32s3_devkitc_1|esp32c3_devkitm_1)$")
+        message(FATAL_ERROR "QEMU smoke requires an ESP32-S3 or ESP32-C3 headless DevKit board")
+    endif()
+    if(CMAKE_BINARY_DIR STREQUAL "${CMAKE_SOURCE_DIR}/build" OR
+       CMAKE_BINARY_DIR STREQUAL "${CMAKE_SOURCE_DIR}/build/${RODAKOS_BOARD}")
+        message(FATAL_ERROR "Keep QEMU smoke firmware separate from flashable images. Use build/qemu/${RODAKOS_BOARD}.")
+    endif()
+endif()
+
 set(rodak_features_from_board_recipe OFF)
 if(NOT DEFINED RODAKOS_FEATURES OR RODAKOS_FEATURES STREQUAL "")
     if(NOT rodak_selected_product_json STREQUAL "")
@@ -204,6 +217,8 @@ foreach(_rodak_feat IN LISTS RODAKOS_FEATURES)
         list(APPEND rodak_feature_module_dirs "esp_peer" "rodakos_rtc")
     elseif(_rodak_feat STREQUAL "apps")
         list(APPEND rodak_feature_module_dirs "rodakos_apps")
+    elseif(_rodak_feat STREQUAL "miniapp")
+        list(APPEND rodak_feature_module_dirs "rodakos_miniapp")
     else()
         message(FATAL_ERROR "Unknown RodakOS Stage A feature '${_rodak_feat}'")
     endif()
@@ -226,7 +241,7 @@ if("rtc" IN_LIST RODAKOS_FEATURES)
 endif()
 # Each module REQUIRES these modules unconditionally (tools/generate_product_compose.py
 # FEATURE_PREREQUISITES). They come after the rtc rules so an rtc recipe keeps its own diagnostic.
-foreach(_rodak_prereq_rule IN ITEMS "usb_msc:storage" "voice:audio" "camera:jpeg_alloc")
+foreach(_rodak_prereq_rule IN ITEMS "usb_msc:storage" "voice:audio" "camera:jpeg_alloc" "miniapp:ui,apps")
     string(REGEX MATCH "^([a-z_]+):(.+)$" _rodak_prereq_match "${_rodak_prereq_rule}")
     set(_rodak_prereq_owner "${CMAKE_MATCH_1}")
     string(REPLACE "," ";" _rodak_prereq_needed "${CMAKE_MATCH_2}")
@@ -280,6 +295,11 @@ endforeach()
 if("appearance" IN_LIST RODAKOS_FEATURES AND NOT rodak_selected_target IN_LIST _rodak_psram_targets)
     message(FATAL_ERROR
         "RodakOS Stage A feature 'appearance' requires a chip that supports PSRAM; "
+        "'${rodak_selected_target}' has none")
+endif()
+if("miniapp" IN_LIST RODAKOS_FEATURES AND NOT rodak_selected_target IN_LIST _rodak_psram_targets)
+    message(FATAL_ERROR
+        "RodakOS Stage A feature 'miniapp' requires a chip that supports PSRAM; "
         "'${rodak_selected_target}' has none")
 endif()
 # A build directory or shell left on another board keeps its IDF_TARGET, and project() would build
@@ -391,6 +411,8 @@ idf_build_set_property(RODAKOS_BOARD "${RODAKOS_BOARD}")
 idf_build_set_property(RODAKOS_HEADLESS "${rodak_is_headless}")
 idf_build_set_property(RODAKOS_BOARD_JSON "${rodak_selected_board_json}")
 idf_build_set_property(RODAKOS_RELEASE_TESTS "${RODAKOS_RELEASE_TESTS}")
+idf_build_set_property(RODAKOS_QEMU_SMOKE "${RODAKOS_QEMU_SMOKE}")
+idf_build_set_property(RODAKOS_QEMU_SMOKE_FAULT "${RODAKOS_QEMU_SMOKE_FAULT}")
 if(NOT rodak_selected_product_json STREQUAL "")
     idf_build_set_property(RODAKOS_PRODUCT "${RODAKOS_PRODUCT}")
     idf_build_set_property(RODAKOS_PRODUCT_JSON "${rodak_selected_product_json}")
@@ -417,6 +439,7 @@ set(_rodak_forbidden_when_disabled
     "rtc:esp_peer|espressif__esp_libsrtp|rodakos_rtc"
     "usb_msc:espressif__esp_tinyusb|espressif__tinyusb|rodakos_usb_msc"
     "apps:rodakos_apps"
+    "miniapp:rodakos_miniapp"
     "audio|voice:rodakos_audio"
     "storage|usb_msc:rodakos_storage"
 )
@@ -659,6 +682,7 @@ set(_rodak_required_when_enabled
     "camera:rodakos_camera|quirc"
     "rtc:rodakos_rtc|esp_peer"
     "apps:rodakos_apps"
+    "miniapp:rodakos_miniapp"
 )
 set(_rodak_required_features "")
 foreach(_rule IN LISTS _rodak_required_when_enabled)

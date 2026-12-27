@@ -38,6 +38,10 @@ public:
     PhoneNavigation& navigation() { return navigation_; }
     PhoneUi& ui() { return ui_; }
     Settings& settings() { return settings_; }
+#if defined(RODAKOS_MINIAPP_ENABLED)
+    const PhoneShell& shell() const { return shell_; }
+    void RequestAsyncEscape();
+#endif
     PhoneAppHostState GetAppHostState() const { return host_.GetState(); }
     // The running app, for Shell overlay arbitration only. Null between apps.
     const PhoneApp* current_app() const { return host_.current_app(); }

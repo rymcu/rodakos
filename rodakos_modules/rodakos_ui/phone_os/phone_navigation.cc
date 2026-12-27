@@ -88,6 +88,12 @@ bool PhoneNavigation::ToggleControlCenter() {
     return system_.ToggleControlCenter();
 }
 
+#if defined(RODAKOS_MINIAPP_ENABLED)
+void PhoneNavigation::RequestAsyncEscape() {
+    system_.RequestAsyncEscape();
+}
+#endif
+
 PhoneShellPreferences PhoneNavigation::GetShellPreferences() const {
     return system_.GetShellPreferences();
 }

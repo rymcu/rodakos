@@ -14,6 +14,7 @@ struct FakeI2sChannel {
     bool enabled = false;
     bool fail_next_slot = false;
     int enable_calls = 0;
+    int redundant_disables = 0;
     int unsafe_enables = 0;
     int slot_calls = 0;
     int io_calls = 0;
@@ -105,7 +106,7 @@ void esp_codec_dev_mutex_destroy(esp_codec_dev_mutex_handle_t mutex) {
 void esp_codec_dev_sleep(int) {}
 esp_err_t i2s_channel_get_info(i2s_chan_handle_t channel, i2s_chan_info_t* info) {
     if (!channel) return ESP_ERR_INVALID_ARG;
-    *info = {channel->mode, channel->direction, nullptr}; return ESP_OK;
+    *info = {channel->mode, channel->direction, nullptr, channel->enabled}; return ESP_OK;
 }
 esp_err_t i2s_channel_enable(i2s_chan_handle_t channel) {
     ++channel->enable_calls;
@@ -113,6 +114,7 @@ esp_err_t i2s_channel_enable(i2s_chan_handle_t channel) {
     channel->enabled = true; return ESP_OK;
 }
 esp_err_t i2s_channel_disable(i2s_chan_handle_t channel) {
+    if (!channel->enabled) ++channel->redundant_disables;
     channel->enabled = false; return ESP_OK;
 }
 esp_err_t i2s_channel_reconfig_std_slot(i2s_chan_handle_t channel, const i2s_std_slot_config_t* config) {
@@ -134,6 +136,22 @@ esp_err_t i2s_channel_write(i2s_chan_handle_t channel, const void*, size_t bytes
 }
 
 // Registered before the fault tests below, which latch both I2S ports for the process lifetime.
+RODAK_TEST("BigSmart first playback keeps the boot TX DMA ring before capture starts") {
+    SplitPair fixture;
+    fixture.tx.dma_buf_size = 240U * 2 * sizeof(uint32_t);
+    auto dac = Codec(fixture.output, ESP_CODEC_DEV_TYPE_OUT);
+    auto playback = Format();
+    playback.channel_mask = 0x3;
+    RODAK_CHECK_EQ(esp_codec_dev_open(dac, &playback), ESP_CODEC_DEV_OK);
+    RODAK_CHECK_EQ(fixture.tx.std_slot_mask, I2S_STD_SLOT_BOTH);
+    RODAK_CHECK_EQ(fixture.tx.dma_reallocations, 0);
+    RODAK_CHECK(fixture.tx.enabled);
+    RODAK_CHECK_EQ(esp_codec_dev_close(dac), ESP_CODEC_DEV_OK);
+    RODAK_CHECK_FALSE(fixture.tx.enabled);
+    RODAK_CHECK_EQ(fixture.tx.redundant_disables, 0);
+    esp_codec_dev_delete(dac);
+}
+
 RODAK_TEST("Capture-shaped playback keeps the shared I2S TX DMA ring size across capture and playback") {
     FakeI2sChannel tx;
     FakeI2sChannel rx{I2S_COMM_MODE_TDM, I2S_DIR_RX};

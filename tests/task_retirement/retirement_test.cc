@@ -252,6 +252,11 @@ void SelfJoin() {
     ticket.Join();
     CheckReclaimed();
 }
+void StaticPool() {
+    retirement_host::FailNextAllocation();
+    Capacity();
+    Check(retirement_host::Snapshot().allocation_calls == 0, "static slots never allocate, even on first admission");
+}
 void PoolFailure() {
     TaskRetirementOwner owner;
     Body body;
@@ -332,6 +337,7 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(scenario, "reference")) Reference();
     else if (!std::strcmp(scenario, "core")) Core();
     else if (!std::strcmp(scenario, "self_join")) SelfJoin();
+    else if (!std::strcmp(scenario, "static_pool")) StaticPool();
     else if (!std::strcmp(scenario, "pool_failure")) PoolFailure();
     else if (!std::strcmp(scenario, "ordinary_tasks")) OrdinaryTasks();
     else if (!std::strcmp(scenario, "legacy_self_delete")) Legacy();

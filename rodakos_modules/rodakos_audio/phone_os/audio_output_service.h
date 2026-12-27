@@ -20,7 +20,9 @@ public:
     bool Init();
     void Deinit();
 
-    bool ReserveOwner(const char* owner);
+    // Temporary reservations survive a failed open until CloseForOwner restores
+    // the DAC and staging buffer to their state at the first reservation.
+    bool ReserveOwner(const char* owner, bool temporary = false);
     bool OpenForOwner(const char* owner,
                       uint32_t sample_rate,
                       uint16_t channels,
@@ -37,15 +39,17 @@ public:
     AudioVolumeResult ApplyVolume(AudioVolumeOperation operation, int value);
     int volume() const;
 
-    bool IsReady() const { return initialized_; }
+    bool IsReady() const;
     bool IsOpen();
     bool IsOpenForOwner(const char* owner);
 
 private:
-    void CloseLocked();
+    enum class RestoreState : uint8_t { kNone, kCold, kReady, kBuffered };
+
+    void CloseLocked(bool release_owner = true);
 
     SemaphoreHandle_t mutex_ = nullptr;
-    bool initialized_ = false;
+    RestoreState restore_ = RestoreState::kNone;
     std::atomic<int> volume_{60};
     int owner_ceiling_ = 100;
     int applied_effective_volume_ = -1;

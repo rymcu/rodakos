@@ -6,13 +6,11 @@
 #include <esp_codec_dev.h>
 #include <esp_err.h>
 #include <esp_log.h>
-#include <esp_log_level.h>
 
 namespace rodakos {
 namespace {
 constexpr const char* TAG = "AudioCodecInput";
 constexpr const char* kAudioAdcDeviceName = "audio_adc";
-constexpr const char* kI2sCommonTag = "i2s_common";
 constexpr const char* kLegacyOwner = "legacy-audio-input";
 
 esp_codec_dev_handle_t CodecFromHandle(void* adc_handle) {
@@ -27,14 +25,6 @@ bool UsesFourSlotTdmAdc() {
         return adc_cfg->adc_max_channel == 4;
     }
     return false;
-}
-int OpenCodecSuppressingBenignI2sDisable(esp_codec_dev_handle_t codec,
-                                         esp_codec_dev_sample_info_t* sample_info) {
-    const esp_log_level_t previous_level = esp_log_level_get(kI2sCommonTag);
-    esp_log_level_set(kI2sCommonTag, ESP_LOG_NONE);
-    const int ret = esp_codec_dev_open(codec, sample_info);
-    esp_log_level_set(kI2sCommonTag, previous_level);
-    return ret;
 }
 }  // namespace
 
@@ -179,7 +169,7 @@ bool AudioCodecInput::OpenForOwner(const char* owner,
     sample_info.channel_mask = channel_mask;
     sample_info.mclk_multiple = (sample_rate % 11025U) == 0 ? 384 : 256;
 
-    const int ret = OpenCodecSuppressingBenignI2sDisable(codec, &sample_info);
+    const int ret = esp_codec_dev_open(codec, &sample_info);
     if (ret != ESP_CODEC_DEV_OK) {
         ESP_LOGE(TAG, "Failed to open ADC codec: %d", ret);
         const int close_ret = esp_codec_dev_close(codec);

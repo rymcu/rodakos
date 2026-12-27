@@ -25,6 +25,7 @@ REVIEWED_REGISTRY_URLS = ("https://components.espressif.com", "https://component
 LAYOUT = {"app": (0x2A0000, 0xD50000), "recovery": (0x20000, 0x280000), "otadata": (0xF000, 0x2000)}
 HOME_MARKER = b"RODAKOS_HOME_HARDWARE_TEST_POPULATION_ACTIVE"
 FAULT_MARKER = b"RODAKOS_RELEASE_FAULT_INJECTION_ACTIVE"
+QEMU_SMOKE_MARKER = b"RODAKOS_QEMU_SMOKE_METRICS"
 MIRROR_MARKERS = (b"RODAK_SCREEN_MIRROR", b"<<RSM1:")
 FORBIDDEN_RELEASE_DIAG_COMPONENT = "rodakos_release_diag"
 FORBIDDEN_RELEASE_DIAG_UNITS = (
@@ -52,7 +53,12 @@ FORBIDDEN_RELEASE_DIAG_SYMBOLS = (
 
 
 def has_non_production_marker(data):
-    return HOME_MARKER in data or FAULT_MARKER in data or any(marker in data for marker in MIRROR_MARKERS)
+    return (
+        HOME_MARKER in data
+        or FAULT_MARKER in data
+        or QEMU_SMOKE_MARKER in data
+        or any(marker in data for marker in MIRROR_MARKERS)
+    )
 
 
 def require(condition, message):
@@ -229,6 +235,7 @@ STAGE_A_COMPONENT_RULES = (
     (("usb_msc",), ("espressif__esp_tinyusb", "espressif__tinyusb", "rodakos_usb_msc")),
     (("camera", "usb_msc"), ("espressif__usb",)),
     (("apps",), ("rodakos_apps",)),
+    (("miniapp",), ("rodakos_miniapp",)),
     (("audio",), ("78__esp-opus", "78__esp-opus-encoder")),
     (("audio", "voice"), ("rodakos_audio", "espressif__esp_codec_dev")),
     (("storage", "usb_msc"), ("rodakos_storage",)),
@@ -241,6 +248,7 @@ TRIM_REQUIRED_COMPONENTS = {
     "jpeg_alloc": ("rodakos_jpeg_alloc", "espressif__esp_new_jpeg"),
     "rtc": ("rodakos_rtc", "esp_peer"),
     "apps": ("rodakos_apps",),
+    "miniapp": ("rodakos_miniapp",),
 }
 # Stage A module directories, matched as path components of compiled sources and header deps.
 STAGE_A_MODULE_DIRS = {
@@ -248,7 +256,7 @@ STAGE_A_MODULE_DIRS = {
     "jpeg_alloc": ("rodakos_jpeg_alloc",), "ui": ("rodakos_fonts", "rodakos_ui"),
     "appearance": ("rodak_appearance",), "motion": (), "audio": ("rodakos_audio",),
     "voice": ("rodakos_voice",), "camera": ("quirc", "rodakos_camera"), "rtc": ("esp_peer", "rodakos_rtc"),
-    "apps": ("rodakos_apps",),
+    "apps": ("rodakos_apps",), "miniapp": ("rodakos_miniapp",),
 }
 # Sources a recipe adds inside an enabled module, from the rodakos_ui and rodakos_rtc
 # CMakeLists.txt gates: (features that must all be on, translation units, header basenames).
@@ -301,6 +309,8 @@ FORBIDDEN_FEATURE_SYMBOLS = {
     "voice": (r"\brodakos::VoiceAssistantService::", r"\brodakos::VoiceWakeService::"),
     "storage": (r"\brodakos::FileService::", r"\brodakos::WebFileSystemService::"),
     "usb_msc": (r"^EnterUsbMscMode\b", r"^CheckMscButtonAtStartup\b"),
+    "miniapp": (r"\brodakos::MiniAppSandbox::", r"\brodakos::VerifyMiniAppPackage\b",
+                r"^wasm_runtime_full_init$"),
 }
 FORBIDDEN_FEATURE_SYMBOLS["apps"] += (r"^SoftKeyboard::",)
 STAGE_A_FEATURES = tuple(STAGE_A_MODULE_DIRS)
@@ -440,6 +450,10 @@ STAGE_B_LEAF_UNITS = {
                                          (r"\brodakos::VoiceWakeEvaluator::",
                                           r"\brodakos::VoiceAecDiagnosticConsole::",
                                           r"\brodakos::HandleVoiceSerialDiagnosticCommand\b",
+                                          r"\brodakos::VoiceAssistantService::(?:StartPlaybackDiagnostic|"
+                                          r"RunPlaybackDiagnostic|GetPlaybackDiagnostic|ReplayDiagnosticFrames|"
+                                          r"RequestPlaybackDiagnosticStop|ReplayCurrentLocked)\b",
+                                          r"\brodakos::VoiceReplay(?:Schedule|Stats)::",
                                           r"\brodakos::(?:Start|Stop|Is)WakeEchoDiagnostic\b")),
     # A trimmed app leaf leaves no member, vtable, typeinfo, thunk or registration of its class.
     "CONFIG_RODAKOS_APP_ASSISTANT": ((_APPS + "assistant/assistant_app.cc",),
@@ -591,8 +605,33 @@ TRIM_TARGETS = {
         ),
         "apps": (), "jpeg_context": ("display-encoder", ["DisplayService::EncodeJpeg"]),
     },
+    "ci_miniapp_sandbox_probe": {
+        "manifest": "tests/miniapp_sandbox/idf_probe/product.json", "features": ("ui", "apps", "miniapp"),
+        "amend": None, "user_defaults": "tests/miniapp_sandbox/idf_probe/sdkconfig.defaults.user",
+        "source": "tests/miniapp_sandbox/idf_probe/main/app_main.cc",
+        "config_on": {**COMPACT_4M_CONFIG, **DEFAULT_CLOUD_CHANNELS,
+                      "CONFIG_SPIRAM": "y", "CONFIG_SPIRAM_MODE_OCT": "y",
+                      **{leaf: "y" for leaf in ALL_APP_LEAF_APPS}},
+        "config_off": ("CONFIG_RODAKOS_UI_CJK_FONT", *ENV_OFF_FONTS, *RTC_MBEDTLS_OPTIONS),
+        "symbols": (
+            r"^RegisterRodakBuiltInApps\(PhoneAppRegistry&\)$",
+            r"^PhoneAppRegistry::Finalize\(\)$",
+            r"^rodakos::MiniAppSandbox::LaunchFromSignedBundle\(",
+            r"^rodakos::MiniAppSandbox::RequestEscapeTerminate\(\)$",
+            r"^rodakos::MiniAppPhoneApp::OnCreate\(",
+            r"^rodakos::VerifyMiniAppPackage\(",
+            r"^wasm_runtime_full_init$",
+            r"^wasm_runtime_terminate_exec_env$",
+        ),
+        "forbidden_symbols": (r"^aot_load_from_sections$", r"^jit_compile_module$"),
+        "apps": RETAINED_MID_APPS, "jpeg_context": None,
+    },
 }
-CI_PROBES = (("ci_mid_ui_apps_probe", "mid_ui_apps_probe"), ("ci_rtc_display_probe", "rtc_display_probe"))
+CI_PROBES = (
+    ("ci_mid_ui_apps_probe", f"{PROBE_FIXTURES}/mid_ui_apps_probe"),
+    ("ci_rtc_display_probe", f"{PROBE_FIXTURES}/rtc_display_probe"),
+    ("ci_miniapp_sandbox_probe", "tests/miniapp_sandbox/idf_probe"),
+)
 # Root-gate recipes the real root CMakeLists.txt refuses before project(); each must still be in
 # the D2 fixture with its stable root_gate text.
 PRE_PROJECT_NEGATIVE_CASES = ("apps_without_ui", "appearance_without_ui", "motion_without_ui",
@@ -634,6 +673,13 @@ STAGE_A_CI_NEGATIVE_CASES = (
      "idf_target": "esp32s3",
      "root_gate": "RodakOS Stage A feature 'jpeg_alloc' is restricted to esp32s3, the only target its managed "
                   "components and ABI resolve for; board 'rymcu_esp32_devkitc' chip 'esp32' is not supported"},
+    {"name": "miniapp_without_ui_and_apps", "board": PROBE_BOARD, "features": ["miniapp"],
+     "root_gate": "RodakOS Stage A feature 'miniapp' requires 'ui' and 'apps'"},
+    {"name": "miniapp_without_apps", "board": PROBE_BOARD, "features": ["ui", "miniapp"],
+     "root_gate": "RodakOS Stage A feature 'miniapp' requires 'apps'"},
+    {"name": "miniapp_without_psram_c3", "board": "rymcu_esp32c3_devkitm_1",
+     "features": ["ui", "apps", "miniapp"],
+     "root_gate": "RodakOS Stage A feature 'miniapp' requires a chip that supports PSRAM; 'esp32c3' has none"},
 )
 # Paths a CI build may leave changed: the tracked configs are moved to evidence and regenerated,
 # and the root lock may only change its manifest_hash (checked separately).
@@ -1221,7 +1267,9 @@ def verify_trim_facts(target, spec, facts):
         if not any(re.search(pattern, name) for name in symbols):
             problems.append(f"ELF lacks a definition matching {pattern}")
     patterns = [pattern for feature in disabled for pattern in FORBIDDEN_FEATURE_SYMBOLS.get(feature, ())]
-    patterns.append(r"^esp_psram_get_size$")
+    if "CONFIG_SPIRAM" in spec["config_off"]:
+        patterns.append(r"^esp_psram_get_size$")
+    patterns.extend(spec.get("forbidden_symbols", ()))
     for pattern in patterns:
         hits = sorted(name for name in symbols if re.search(pattern, name))
         if hits:
@@ -1315,7 +1363,7 @@ def collect_trim_facts(build_dir, target, spec, *, iso_lock, root_lock):
         "RODAKOS_CAMERA_SIGNAL_DIAGNOSTICS": "OFF", "RODAK_OTA_FAULT_INJECTION_PHASE": "",
     }
     cache = parse_cmake_cache((build_dir / "CMakeCache.txt").read_text(encoding="utf-8"))
-    if "RODAKOS_PRODUCT_JSON" in cache or spec["manifest"].startswith(PROBE_FIXTURES + "/"):
+    if "RODAKOS_PRODUCT_JSON" in cache or spec["manifest"].startswith((PROBE_FIXTURES + "/", "tests/")):
         expected_cache["RODAKOS_PRODUCT_JSON"] = manifest_path.as_posix()
         if "RODAKOS_PRODUCT_JSON" in cache:
             cache["RODAKOS_PRODUCT_JSON"] = Path(cache["RODAKOS_PRODUCT_JSON"]).resolve().as_posix()
@@ -1594,8 +1642,7 @@ def inspect_headless_build(build_dir, board_name, expected_chip, idf, output):
     image_size = image.stat().st_size
     require(image_size <= PARTITION_4M_OTA0_MAX_BYTES,
             f"Headless image {board_name} exceeds 4 MiB ota_0 slot: {image_size} > {PARTITION_4M_OTA0_MAX_BYTES}")
-    require(not has_non_production_marker(image.read_bytes()),
-            f"Test marker entered headless normal flavor for {board_name}")
+    verify_normal_image(image)
     iso_lock = build_dir / "dependencies.lock"
     require(iso_lock.is_file(), f"Headless isolated dependencies.lock missing for {board_name}")
     locked = locked_component_names(iso_lock)
@@ -1684,8 +1731,7 @@ def inspect_hybrid_product_build(build_dir, product_name, board_name, expected_c
     image_size = image.stat().st_size
     require(image_size <= PARTITION_4M_OTA0_MAX_BYTES,
             f"Hybrid product {product_name} exceeds 4 MiB ota_0 slot: {image_size} > {PARTITION_4M_OTA0_MAX_BYTES}")
-    require(not has_non_production_marker(image.read_bytes()),
-            f"Test marker entered hybrid normal flavor for {product_name}")
+    verify_normal_image(image)
     output.mkdir(parents=True, exist_ok=True)
     shutil.copy2(desc_path, output / f"{product_name}-project_description.json")
     shutil.copy2(sdkconfig_path, output / f"{product_name}-sdkconfig.txt")
@@ -1731,9 +1777,15 @@ def normalize_board_paths(root, expected_board="rymcu_bigsmart"):
             f"Generated Board Manager target is not {expected_board}")
 
 
+def verify_normal_image(image):
+    data = image.read_bytes()
+    for marker in (HOME_MARKER, FAULT_MARKER, QEMU_SMOKE_MARKER, *MIRROR_MARKERS):
+        require(marker not in data, f"Test marker {marker.decode()} in normal image {image}")
+
+
 def normal_flavor(build, *, main):
     cache = (build / "CMakeCache.txt").read_text()
-    options = ("RODAKOS_HOME_HARDWARE_TEST_POPULATION", "RODAKOS_RELEASE_TESTS") if main else ()
+    options = ("RODAKOS_HOME_HARDWARE_TEST_POPULATION", "RODAKOS_RELEASE_TESTS", "RODAKOS_QEMU_SMOKE") if main else ()
     for option in options:
         require(re.search(rf"^{option}:BOOL=OFF$", cache, re.M), f"Unexpected build flavor: {option}")
     require(re.search(r"^RODAK_OTA_FAULT_INJECTION_PHASE:STRING=$", cache, re.M),
@@ -1876,8 +1928,7 @@ def inspect_builds(idf, output):
     for subtype, image in (("ota_0", main / "rodakos.bin"), ("factory", recovery / "rodakos_recovery.bin")):
         run(sys.executable, idf / "components/partition_table/check_sizes.py", "partition",
             "--type", "app", "--subtype", subtype, partition, image)
-        require(not has_non_production_marker(image.read_bytes()),
-                "A hardware/fault-test binary entered the normal flavor")
+        verify_normal_image(image)
     symbols = run("xtensa-esp32s3-elf-nm", "--defined-only", main / "rodakos.elf", capture=True)
     (output / "main-symbols.txt").write_text(symbols + "\n")
     addresses = {parts[-1]: int(parts[0], 16) for line in symbols.splitlines()
@@ -1970,8 +2021,7 @@ def verify_package(directory):
         if path.is_file() and path.suffix in (".pem", ".key"):
             require(b"PRIVATE KEY" not in path.read_bytes(), "Private key entered a package")
     for name in ("rodakos.bin", "rodakos_recovery.bin"):
-        data = (directory / name).read_bytes()
-        require(not has_non_production_marker(data), "Test marker in a normal-flavor package")
+        verify_normal_image(directory / name)
     return manifest
 
 
@@ -2358,8 +2408,8 @@ def build_stages(stage_at, state, output, serialization, rsa, YAML):
                 meta = json.loads(probe_manifest.read_text(encoding="utf-8"))
                 require(meta.get("product") == product_name and meta.get("board") == PROBE_BOARD
                         and "amend_dir" not in meta
-                        and spec["manifest"].startswith(PROBE_FIXTURES + "/" + fixture + "/"),
-                        f"D2 fixture manifest {spec['manifest']} drifted from {product_name} on {PROBE_BOARD}")
+                        and spec["manifest"].startswith(fixture + "/"),
+                        f"CI probe manifest {spec['manifest']} drifted from {product_name} on {PROBE_BOARD}")
                 require(not probe_build.exists(), f"Fresh probe build required; refusing existing {probe_build}")
                 amend = generate_board(PROBE_BOARD, "esp32s3")
             with stage_at(f"probe {product_name}: build", probe_build):
@@ -2390,6 +2440,7 @@ def build_stages(stage_at, state, output, serialization, rsa, YAML):
                         f"Probe build {product_name} mutated tracked root dependencies.lock")
             with stage_at(f"probe {product_name}: audit", probe_build):
                 normal_flavor(probe_build, main=True)
+                verify_normal_image(probe_build / "rodakos.bin")
                 trim_evidence[product_name], trim_facts[product_name] = audit_trimmed_target(
                     probe_build, product_name, iso_lock=iso_lock, root_lock=original_lock, output=output)
                 shutil.copy2(probe_build / "project_description.json",

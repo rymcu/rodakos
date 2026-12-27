@@ -1,6 +1,8 @@
 idf_build_get_property(_rodak_is_headless RODAKOS_HEADLESS)
 idf_build_get_property(_rodak_features RODAKOS_FEATURES_CSV)
 idf_build_get_property(_rodak_release_tests RODAKOS_RELEASE_TESTS)
+idf_build_get_property(_rodak_qemu_smoke RODAKOS_QEMU_SMOKE)
+idf_build_get_property(_rodak_qemu_smoke_fault RODAKOS_QEMU_SMOKE_FAULT)
 idf_build_get_property(_rodak_product_json RODAKOS_PRODUCT_JSON)
 idf_build_get_property(_rodak_product_dir RODAKOS_PRODUCT_DIR)
 
@@ -37,6 +39,8 @@ foreach(_rodak_feat IN LISTS _rodak_features)
         list(APPEND _rodak_main_requires rodakos_rtc)
     elseif(_rodak_feat STREQUAL "apps")
         list(APPEND _rodak_main_requires rodakos_apps)
+    elseif(_rodak_feat STREQUAL "miniapp")
+        list(APPEND _rodak_main_requires rodakos_miniapp)
     endif()
 endforeach()
 
@@ -158,15 +162,32 @@ if(_rodak_product_json AND NOT _rodak_product_json STREQUAL "NOTFOUND")
 endif()
 
 if(_rodak_is_headless)
+    set(_rodak_headless_srcs
+        "main.cc"
+        "headless_runtime.cc"
+        "standard_product_runtime.cc"
+    )
+    if(_rodak_qemu_smoke AND NOT _rodak_qemu_smoke STREQUAL "NOTFOUND")
+        list(APPEND _rodak_headless_srcs "qemu_smoke_workload.cc")
+        list(APPEND _rodak_main_requires esp_board_manager cjson esp_timer esp_event)
+        list(REMOVE_DUPLICATES _rodak_main_requires)
+    endif()
     idf_component_register(
-        SRCS
-            "main.cc"
-            "headless_runtime.cc"
-            "standard_product_runtime.cc"
+        SRCS ${_rodak_headless_srcs}
         INCLUDE_DIRS "."
         REQUIRES ${_rodak_main_requires}
     )
     rodak_apply_standard_feature_defs(${COMPONENT_LIB} "${_rodak_features}")
+    if(_rodak_qemu_smoke AND NOT _rodak_qemu_smoke STREQUAL "NOTFOUND")
+        set(_rodak_fault_val "")
+        if(_rodak_qemu_smoke_fault AND NOT _rodak_qemu_smoke_fault STREQUAL "NOTFOUND")
+            set(_rodak_fault_val "${_rodak_qemu_smoke_fault}")
+        endif()
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE
+            RODAKOS_QEMU_SMOKE_ACTIVE=1
+            "RODAKOS_QEMU_SMOKE_FAULT_MODE=\"${_rodak_fault_val}\""
+        )
+    endif()
     return()
 endif()
 

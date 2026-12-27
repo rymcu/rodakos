@@ -145,16 +145,31 @@ bool PhoneAppHost::CreateAndReplace(const PhoneAppDescriptor& descriptor,
     };
 
     bool created = false;
+#if defined(RODAKOS_MINIAPP_ENABLED)
+    SetAsyncEscapeTarget(next.get());
+#endif
     try {
         created = next->OnCreate(context);
     } catch (...) {
+#if defined(RODAKOS_MINIAPP_ENABLED)
+        ClearAsyncEscapeTargetIfMatches(next.get());
+#endif
         DestroyApp(*next);
+#if defined(RODAKOS_MINIAPP_ENABLED)
+        SetAsyncEscapeTarget(current_.get());
+#endif
         resume_current();
         ESP_LOGE(TAG, "App creation threw: %s", descriptor.id.c_str());
         return false;
     }
     if (!created) {
+#if defined(RODAKOS_MINIAPP_ENABLED)
+        ClearAsyncEscapeTargetIfMatches(next.get());
+#endif
         DestroyApp(*next);
+#if defined(RODAKOS_MINIAPP_ENABLED)
+        SetAsyncEscapeTarget(current_.get());
+#endif
         resume_current();
         ESP_LOGE(TAG, "App %s OnCreate failed; keeping current app", descriptor.id.c_str());
         return false;
@@ -189,6 +204,27 @@ void PhoneAppHost::CloseCurrent() {
     DestroyCurrent();
 }
 
+#if defined(RODAKOS_MINIAPP_ENABLED)
+void PhoneAppHost::SetAsyncEscapeTarget(PhoneApp* app) {
+    std::lock_guard<std::mutex> lock(async_escape_mutex_);
+    async_escape_target_ = app;
+}
+
+void PhoneAppHost::ClearAsyncEscapeTargetIfMatches(const PhoneApp* app) {
+    std::lock_guard<std::mutex> lock(async_escape_mutex_);
+    if (async_escape_target_ == app) {
+        async_escape_target_ = nullptr;
+    }
+}
+
+void PhoneAppHost::RequestAsyncEscape() {
+    std::lock_guard<std::mutex> lock(async_escape_mutex_);
+    if (async_escape_target_ != nullptr) {
+        async_escape_target_->OnAsyncEscapeRequested();
+    }
+}
+#endif
+
 void PhoneAppHost::DestroyCurrent(bool pause_current) {
     if (!current_) {
         current_app_id_.clear();
@@ -197,6 +233,9 @@ void PhoneAppHost::DestroyCurrent(bool pause_current) {
         return;
     }
     ESP_LOGI(TAG, "Closing app: %s", current_app_id_.c_str());
+#if defined(RODAKOS_MINIAPP_ENABLED)
+    ClearAsyncEscapeTargetIfMatches(current_.get());
+#endif
     if (pause_current) {
         try {
             current_->OnPause();
