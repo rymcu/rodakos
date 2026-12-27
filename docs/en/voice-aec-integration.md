@@ -40,7 +40,7 @@ The output RMS excludes DC.
 Weak output has a 32× limit and counts as residual at 16× or more.
 Unknown input power skips the ratio check but cannot establish measured clear speech.
 At 24 dB, such a frame can add evidence time but cannot lower the threshold by itself.
-At 30 dB, the policy still treats a frame with unknown input as non-residual if it passes the energy check.
+At 30 dB, the policy still counts a frame with unknown input as non-residual if its energy reaches the minimum.
 A gain transition contributes no evidence and cannot trigger a local interruption. PCM transmission continues.
 
 The normal decision requires a speech run of at least 360 ms.
@@ -686,11 +686,11 @@ Only 8/16 speaker trials triggered within the clip, and 7/16 completed a same-se
 Story content and room acoustics varied across batches, so these results cannot isolate the effect of one revision.
 This run did not cover controlled human double-talk at 0.5 m and 1.5 m.
 
-### Prefix and sparse speech checks (2026-12-27)
+### Prefix and sparse speech tests (2026-12-27)
 
 The prefix test uses the same 19 speech frames of 20 ms each.
 Previously, a delayed insert of one or two prefix frames overwrote the second speech frame too early.
-The revised policy confirms on frame 19 with zero, one or two prefix frames.
+The revised policy triggers on frame 19 with zero, one or two prefix frames.
 A second test uses two residual frames, one unknown input and three low-energy frames.
 At 24 dB, this sequence no longer interrupts playback. Replacing the unknown input with measured clear speech permits an interruption.
 
@@ -714,6 +714,51 @@ The 16 traces came from a different batch than the December 26 joint regression.
 At session start and end, the firmware logs `internal_min` and `dma_min`.
 These fields report minimum free internal memory and minimum free DMA-capable internal memory since boot.
 Individual heaps can reach their minima at different times. These values cannot give an exact peak for a single session.
+
+### COM6 joint regression (2026-12-27)
+
+The BigSmart ran development package `20261227-110852` with the firmware changes in `241853c`.
+The main image used 7,663,888 of 13,959,168 B. Its SHA-256 was `42e5ab968c0e77c614934c31c65b59321d832cd74e6bd0a39a109c330d02652a`.
+Read-only Recovery used 338,864 of 2,621,440 B. The Stage B build used 5,251,056 B.
+The previous main image, bootloader, partition table and Recovery matched their reference images before the incremental flash.
+The device retained NVS and the OTA journal. The Recovery handoff and all nine main system startup tests passed.
+
+The test process used local SenseVoice, Silero and Kokoro.
+Three preliminary volume requests had no effect because the test process had not registered the device control tools.
+After registration, reported and requested volumes matched.
+At volume 90, the first attempt at trial 9 failed during reply generation before playback.
+The operator retained that record and repeated the trial. The table includes 88 trials that reached playback.
+
+| Test | Volume 90 | Volume 100 |
+| --- | ---: | ---: |
+| Device false interruptions during playback only | 0/30 | 2/30 |
+| Server false interruptions during playback only | 0/30 | 0/30 |
+| USB interruptions with completed replies on the same connection | 6/6 | 6/6 |
+| Speaker interruptions within 3,115 ms | 7/8 | 6/8 |
+| Completed speaker replies on the same connection | 7/8 | 6/8 |
+
+Volume 100 trials 4 and 17 triggered at 4,430 and 4,080 ms after playback started.
+The final output/input power pairs were 20,342/618,715 and 511/2,103,126.
+The first frame had marginal residual echo. The second was below the energy floor. Neither qualified for the sparse speech decision.
+No false interruption occurred from 11.9 to 12.6 seconds. The standard package did not log power and VAD flags for every frame.
+
+The single USB sentence and the two clauses with 500 ms and 700 ms gaps each passed 4/4.
+The speaker trials missed volume 90 trial 2 and volume 100 trials 6 and 8.
+All three switched to live microphones without AFE resynchronization.
+Neither side interrupted playback. The server received no speech start event or `playback.abort`.
+Recognition probes during playback returned empty transcripts for 2,880, 4,080 and 2,460 ms of audio, respectively.
+None of these trials started second-turn recognition.
+The other 13 trials interrupted within the clip and completed a reply. No first playback interruption counted twice.
+The PC returned to its original volume of 60% after each clip. The device returned to volume 80 after the tests.
+
+Across 88 trials, minimum free internal memory was 12,403 B, the same as in the previous batch.
+Minimum free DMA-capable internal memory was 12,399 B. The previous batch did not record this value.
+The largest free block in each memory class measured at least 12,800 B at the sampling points.
+All three Camera preview and close cycles passed. The median internal heap drop was 0 B.
+
+**Speaker interruptions and completed replies on the same connection each reached 13/16. Issue #110 requires 16/16.**
+Different stories and room acoustics prevent attribution to the policy alone.
+This batch did not include controlled human double-talk at 0.5 m or 1.5 m.
 
 ## Acceptance Boundary
 
