@@ -218,6 +218,18 @@ class FlashAssemblyTests(unittest.TestCase):
             with self.assertRaisesRegex(smoke.QemuSmokeError, "does not match"):
                 smoke.detect_build_chip(build_dir, "esp32s3")
 
+    def test_inject_fault_writes_unpartitioned_tail_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            build_dir = Path(tmp) / "build_fault"
+            _populate_synthetic_build_dir(build_dir, chip="esp32s3")
+            img_path, _, _ = smoke.assemble_flash_image(
+                build_dir, inject_fault="low_stack"
+            )
+            raw = img_path.read_bytes()
+            expected = b"RODAK_QEMU_FAULT:low_stack\x00"
+            off = smoke.FAULT_MARKER_FLASH_OFFSET
+            self.assertEqual(raw[off : off + len(expected)], expected)
+
 
 class QemuDiscoveryTests(unittest.TestCase):
     def test_discovers_idf_tools_and_eim_layouts(self) -> None:
@@ -294,6 +306,13 @@ class QemuDiscoveryTests(unittest.TestCase):
             self.assertEqual(
                 smoke.find_qemu_binary("esp32c3", env=isolated_env),
                 riscv_bin.resolve(),
+            )
+            c3_cmd = smoke.build_qemu_command(
+                riscv_bin.resolve(), "esp32c3", root / "qemu_flash_4m.bin"
+            )
+            self.assertIn(
+                "driver=timer.esp32c3.timg,property=wdt_disable,value=true",
+                c3_cmd,
             )
 
 

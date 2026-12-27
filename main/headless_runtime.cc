@@ -2,6 +2,9 @@
 
 #include "phone_os/board_identity.h"
 #include "standard_product_runtime.h"
+#if defined(RODAKOS_QEMU_SMOKE_ACTIVE) && RODAKOS_QEMU_SMOKE_ACTIVE
+#include "qemu_smoke_workload.h"
+#endif
 
 #include <span>
 
@@ -31,6 +34,7 @@ const rodak::StandardProductSpec kDefaultHeadlessSpec{
     },
 };
 
+#if !(defined(RODAKOS_QEMU_SMOKE_ACTIVE) && RODAKOS_QEMU_SMOKE_ACTIVE)
 constexpr rodak::UserAppDescriptor kHeadlessDefaultApp{
     .app_name = "headless_default",
 };
@@ -54,12 +58,17 @@ bool ComposeDefaultHeadless(rodak::StandardCtx& ctx) {
            ctx.ops->init_serial_provisioning(ctx) &&
            ctx.ops->bind_user_app_runtime != nullptr && ctx.ops->bind_user_app_runtime(ctx);
 }
+#endif
 
 }  // namespace
 
 int RunHeadlessRodakOs() {
+#if defined(RODAKOS_QEMU_SMOKE_ACTIVE) && RODAKOS_QEMU_SMOKE_ACTIVE
+    return RunQemuSmokeHeadlessRodakOs(kDefaultHeadlessSpec);
+#else
     return rodak::RunStandardProduct(kHeadlessDefaultApp, nullptr, ComposeDefaultHeadless,
                                      kDefaultHeadlessSpec, nullptr);
+#endif
 }
 
 }  // namespace rodakos

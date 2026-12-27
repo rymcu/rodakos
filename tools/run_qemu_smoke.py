@@ -37,7 +37,9 @@ PASS_MARKER = "RODAKOS_QEMU_SMOKE_PASS"
 FAIL_MARKER = "RODAKOS_QEMU_SMOKE_FAIL"
 METRICS_PREFIX = "RODAKOS_QEMU_SMOKE_METRICS"
 
-WINDOWS_STATUS_DLL_NOT_FOUND = {3221225781, -1073741515}
+FAULT_MARKER_FLASH_OFFSET = 0x3F0000
+FAULT_MARKER_PREFIX = b"RODAK_QEMU_FAULT:"
+SUPPORTED_INJECT_FAULTS = ("low_stack", "assert_fail", "infinite_loop")
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 MAIN_HEALTH_STACK_RE = re.compile(
@@ -365,11 +367,17 @@ def assemble_flash_image(
     *,
     flash_size_mb: int = DEFAULT_FLASH_SIZE_MB,
     allow_external_output: bool = False,
+    inject_fault: str | None = None,
 ) -> tuple[Path, list[FlashSegment], list[PartitionRecord]]:
     if flash_size_mb not in SUPPORTED_FLASH_SIZES_MB:
         raise QemuSmokeError(
             f"Unsupported QEMU flash size {flash_size_mb} MiB; "
             f"expected one of {SUPPORTED_FLASH_SIZES_MB}"
+        )
+    if inject_fault is not None and inject_fault not in SUPPORTED_INJECT_FAULTS:
+        raise QemuSmokeError(
+            f"Unsupported --inject-fault '{inject_fault}'; "
+            f"expected one of {SUPPORTED_INJECT_FAULTS}"
         )
     build_resolved = build_dir.resolve()
     if not build_resolved.is_dir():
@@ -393,6 +401,34 @@ def assemble_flash_image(
     for seg in segments:
         payload = seg.path.read_bytes()
         image[seg.offset : seg.offset + len(payload)] = payload
+
+    if inject_fault is not None:
+        marker = FAULT_MARKER_PREFIX + inject_fault.encode("ascii") + b"\x00"
+        if FAULT_MARKER_FLASH_OFFSET + len(marker) > flash_size_bytes:
+            raise QemuSmokeError("Flash size too small for fault marker offset")
+        for seg in segments:
+            seg_end = seg.offset + seg.size
+            if not (
+                FAULT_MARKER_FLASH_OFFSET + len(marker) <= seg.offset
+                or FAULT_MARKER_FLASH_OFFSET >= seg_end
+            ):
+                raise QemuSmokeError(
+                    f"Fault marker at {FAULT_MARKER_FLASH_OFFSET:#x} overlaps "
+                    f"flash segment {seg.path.name}"
+                )
+        for rec in partitions:
+            part_end = rec.offset + rec.size
+            if not (
+                FAULT_MARKER_FLASH_OFFSET + len(marker) <= rec.offset
+                or FAULT_MARKER_FLASH_OFFSET >= part_end
+            ):
+                raise QemuSmokeError(
+                    f"Fault marker at {FAULT_MARKER_FLASH_OFFSET:#x} overlaps "
+                    f"partition '{rec.label}'"
+                )
+        image[
+            FAULT_MARKER_FLASH_OFFSET : FAULT_MARKER_FLASH_OFFSET + len(marker)
+        ] = marker
 
     target_image.parent.mkdir(parents=True, exist_ok=True)
     target_image.write_bytes(image)
@@ -453,40 +489,18 @@ def prepare_qemu_env(
     env = dict(os.environ if base_env is None else base_env)
     if os.name != "nt" or qemu_bin.suffix.lower() == ".py":
         return env
-    try:
-        probe = subprocess.run(
-            [*_qemu_argv_prefix(qemu_bin), "--version"],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=10,
-            check=False,
-        )
-        if probe.returncode == 0:
-            return env
-        if probe.returncode not in WINDOWS_STATUS_DLL_NOT_FOUND:
-            return env
-    except OSError:
+    if (qemu_bin.parent / "libiconv-2.dll").is_file():
         return env
-
+    current_path = env.get("PATH", "")
+    for entry in current_path.split(os.pathsep):
+        if entry and (Path(entry) / "libiconv-2.dll").is_file():
+            return env
     for dll_dir in _windows_mingw_dll_dirs(env):
         patched = dict(env)
-        current_path = patched.get("PATH", "")
         patched["PATH"] = (
             f"{current_path}{os.pathsep}{dll_dir}" if current_path else str(dll_dir)
         )
-        probe_retry = subprocess.run(
-            [*_qemu_argv_prefix(qemu_bin), "--version"],
-            env=patched,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=10,
-            check=False,
-        )
-        if probe_retry.returncode == 0:
-            return patched
+        return patched
     return env
 
 
@@ -581,6 +595,8 @@ def build_qemu_command(
         spec.machine,
         "-drive",
         drive_spec,
+        "-global",
+        f"driver=timer.{spec.machine}.timg,property=wdt_disable,value=true",
         "-nic",
         "none",
     ]
@@ -773,6 +789,7 @@ def run_qemu_session(
                 break
     finally:
         return_code = _terminate_process(proc)
+        reader.join(timeout=1.0)
         try:
             stdout_pipe.close()
         except OSError:
@@ -880,6 +897,7 @@ def execute_target_smoke(
     expected_rounds: int = DEFAULT_EXPECTED_ROUNDS,
     skip_if_qemu_missing: bool = False,
     assemble_only: bool = False,
+    inject_fault: str | None = None,
     extra_qemu_args: list[str] | None = None,
     quiet: bool = False,
     json_report: Path | None = None,
@@ -891,6 +909,7 @@ def execute_target_smoke(
         build_resolved,
         output_image,
         flash_size_mb=flash_size_mb,
+        inject_fault=inject_fault,
     )
 
     report_path = (
@@ -1056,6 +1075,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Assemble and validate the 4 MiB flash image without launching QEMU",
     )
     parser.add_argument(
+        "--inject-fault",
+        choices=SUPPORTED_INJECT_FAULTS,
+        default=None,
+        help="Optional negative-control fault marker injected into assembled flash",
+    )
+    parser.add_argument(
         "--qemu-arg",
         action="append",
         default=[],
@@ -1105,6 +1130,7 @@ def main(argv: list[str] | None = None) -> int:
                 expected_rounds=args.expected_rounds,
                 skip_if_qemu_missing=allow_skip,
                 assemble_only=args.assemble_only,
+                inject_fault=args.inject_fault if bdir == args.build_dir else None,
                 extra_qemu_args=args.qemu_arg,
                 quiet=args.quiet,
                 json_report=report_path,

@@ -13,6 +13,9 @@ option(RODAKOS_RELEASE_TESTS "Enable serial release diagnostics and one-shot res
 option(RODAKOS_CAMERA_TEST_PATTERN "Enable the GC0308 diagnostic test pattern" OFF)
 option(RODAKOS_CAMERA_SENSOR_DIAGNOSTICS "Enable read-only GC0308 register diagnostics" OFF)
 option(RODAKOS_CAMERA_SIGNAL_DIAGNOSTICS "Enable read-only DVP signal edge diagnostics" OFF)
+option(RODAKOS_QEMU_SMOKE "Enable peripheral-less QEMU boot and AppActorLoop stack smoke self-test" OFF)
+set(RODAKOS_QEMU_SMOKE_FAULT "" CACHE STRING
+    "Optional QEMU smoke negative-control fault mode (low_stack, assert_fail, infinite_loop)")
 
 
 if(EXISTS "${CMAKE_BINARY_DIR}/rodakos_selected_board.cmake")
@@ -391,6 +394,8 @@ idf_build_set_property(RODAKOS_BOARD "${RODAKOS_BOARD}")
 idf_build_set_property(RODAKOS_HEADLESS "${rodak_is_headless}")
 idf_build_set_property(RODAKOS_BOARD_JSON "${rodak_selected_board_json}")
 idf_build_set_property(RODAKOS_RELEASE_TESTS "${RODAKOS_RELEASE_TESTS}")
+idf_build_set_property(RODAKOS_QEMU_SMOKE "${RODAKOS_QEMU_SMOKE}")
+idf_build_set_property(RODAKOS_QEMU_SMOKE_FAULT "${RODAKOS_QEMU_SMOKE_FAULT}")
 if(NOT rodak_selected_product_json STREQUAL "")
     idf_build_set_property(RODAKOS_PRODUCT "${RODAKOS_PRODUCT}")
     idf_build_set_property(RODAKOS_PRODUCT_JSON "${rodak_selected_product_json}")
