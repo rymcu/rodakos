@@ -266,10 +266,10 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
         return false;
     }
     stats_.vad_speech_ms += duration_ms;
+    if (!adc_headroom || gain_transition) stable_headroom_ms_ = 0;
     const bool is_armed = armed_ || (adc_headroom && armed_headroom_);
     if (gain_transition) {
         stats_.transition_exempted_ms += duration_ms;
-        stable_headroom_ms_ = 0;
         silence_ms_ = 0;
         pre_onset_count_ = 0;
         if (!is_armed) {
@@ -315,7 +315,9 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
         pre_onset_count_ = 0;
     }
     speech_ms_ += duration_ms;
-    stable_headroom_ms_ = adc_headroom ? std::min(kSpeechConfirmMs, stable_headroom_ms_ + duration_ms) : 0;
+    if (adc_headroom) {
+        stable_headroom_ms_ = std::min(kSpeechConfirmMs, stable_headroom_ms_ + duration_ms);
+    }
     Clarity clarity = Clarity::kNone;
     if (energy.measured_clear(input_power)) {
         clarity = Clarity::kMeasured;

@@ -694,7 +694,7 @@ The revised policy confirms on frame 19 with zero, one or two prefix frames.
 A second test uses two residual frames, one unknown input and three low-energy frames.
 At 24 dB, this sequence no longer interrupts playback. Replacing the unknown input with measured clear speech permits an interruption.
 
-All 57 C++ policy tests passed under ASan and UBSan in WSL.
+All 58 C++ policy tests passed under ASan and UBSan in WSL.
 The table compares `bcc408c` and the revised policy on 155 recorded traces with the original VAD flags.
 Speaker trials count only interruptions within 3,115 ms of the clip start.
 
@@ -708,7 +708,7 @@ Speaker trials count only interruptions within 3,115 ms of the clip start.
 
 Each of six counting scans with forced VAD speech had 0/960 false interruptions.
 The three speaker recordings yielded 960/960, 955/960 and 960/960 detections.
-Some traces informed threshold selection. Replay cannot verify same-session replies or estimate the live success rate.
+Some traces informed threshold selection. Replay cannot establish same-session reply completion or estimate the live success rate.
 The 16 traces came from a different batch than the December 26 joint regression.
 
 At session start and end, the firmware logs `internal_min` and `dma_min`.

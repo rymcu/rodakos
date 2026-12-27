@@ -791,27 +791,51 @@ RODAK_TEST("barge in sparse evidence needs two measured frames including the cur
 }
 
 RODAK_TEST("barge in sparse evidence cannot use a prefix, one long frame or a gain transition") {
-    enum class Source { kPrefix, kLongFrame, kTransition };
-    for (const auto source : {Source::kPrefix, Source::kLongFrame, Source::kTransition}) {
-        VoiceBargeInPolicy policy;
-        uint32_t time = 0, onset = 0;
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    auto restart = [&]() {
         policy.StartPlayback(time);
         Arm(policy, time, onset);
-        if (source == Source::kPrefix) {
-            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 100000, 200000, onset, true));
-        }
-        for (int i = 0; i < 4; ++i) {
+    };
+    auto quiet = [&](int count) {
+        for (int i = 0; i < count; ++i) {
             RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 0, onset, true));
         }
-        if (source != Source::kLongFrame) {
-            const bool transition = source == Source::kTransition;
-            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, transition ? 100000 : 0,
-                                             200000, onset, true, transition));
-        }
-        const uint32_t duration = source == Source::kLongFrame ? 120 : 60;
-        RODAK_CHECK_FALSE(policy.Observe(time += duration, duration, true, true,
-                                         100000, 200000, onset, true));
+    };
+    auto clear = [&](uint32_t duration, bool vad, bool transition) {
+        return policy.Observe(time += duration, duration, true, vad, 100000, 200000,
+                              onset, true, transition);
+    };
+
+    restart();
+    RODAK_CHECK_FALSE(clear(60, false, false));
+    quiet(4);
+    RODAK_CHECK_FALSE(clear(60, true, false));
+
+    restart();
+    quiet(4);
+    RODAK_CHECK_FALSE(clear(120, true, false));
+
+    restart();
+    quiet(3);
+    RODAK_CHECK_FALSE(clear(60, true, false));
+    RODAK_CHECK_FALSE(clear(60, true, true));
+    RODAK_CHECK_FALSE(clear(60, true, false));
+}
+
+RODAK_TEST("barge in sparse speech restarts its stable window on an unarmed normal gain frame") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 0, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 0, 0, onset, true));
+    for (int i = 0; i < 4; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 0, onset, true));
     }
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 100000, 200000, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 0, onset, false));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 100000, 200000, onset, true));
 }
 
 RODAK_TEST("barge in anchors a short headroom interruption after the deep echo prefix") {
