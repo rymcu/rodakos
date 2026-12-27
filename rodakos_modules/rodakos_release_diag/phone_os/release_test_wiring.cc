@@ -74,6 +74,13 @@
 #define RODAKOS_RELEASE_DIAG_HAS_SERIAL_PROVISIONING 0
 #endif
 
+#if defined(RODAKOS_RELEASE_DIAG_HAS_UI) && RODAKOS_RELEASE_DIAG_HAS_UI && \
+    RODAKOS_RELEASE_DIAG_HAS_SERIAL_PROVISIONING
+#define RODAKOS_RELEASE_DIAG_HAS_SCREEN_MIRROR 1
+#else
+#define RODAKOS_RELEASE_DIAG_HAS_SCREEN_MIRROR 0
+#endif
+
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -201,7 +208,7 @@ bool RestartWake(void*) {
 }
 #endif
 
-#if defined(RODAKOS_RELEASE_DIAG_HAS_UI) && RODAKOS_RELEASE_DIAG_HAS_UI
+#if RODAKOS_RELEASE_DIAG_HAS_SCREEN_MIRROR
 // Bounded RLE payload budget on no-PSRAM compact LVGL targets (e.g. env_display_node 240x240),
 // small enough to preserve internal_largest >= 8,192 B while comfortable for dashboard screens.
 constexpr size_t kCompactNoPsramRleBudgetBytes = 20 * 1024;
@@ -553,7 +560,7 @@ ScreenMirrorCaptureStatus MirrorCaptureFrame(void* raw,
     return ScreenMirrorCaptureStatus::kCapturedEncodedPayload;
 }
 
-void AttachScreenMirrorDiagnostic(SerialProvisioningService* serial_provisioning) {
+void AttachScreenMirrorDiagnostic(SerialProvisioningService& serial_provisioning) {
     static ScreenMirrorDiagnostic screen_mirror_diagnostic({
         .context = &g_mirror_ctx,
         .now_us = MirrorNowUs,
@@ -569,20 +576,14 @@ void AttachScreenMirrorDiagnostic(SerialProvisioningService* serial_provisioning
     });
     g_screen_mirror_diagnostic = &screen_mirror_diagnostic;
 
-#if RODAKOS_RELEASE_DIAG_HAS_SERIAL_PROVISIONING
-    if (serial_provisioning != nullptr) {
-        serial_provisioning->RegisterReleaseDiagnostic({
-            .context = &screen_mirror_diagnostic,
-            .handle_line = [](void* ctx, std::string_view line) {
-                return static_cast<ScreenMirrorDiagnostic*>(ctx)->HandleSerialLine(line);
-            },
-        });
-    }
-#else
-    (void)serial_provisioning;
-#endif
+    serial_provisioning.RegisterReleaseDiagnostic({
+        .context = &screen_mirror_diagnostic,
+        .handle_line = [](void* ctx, std::string_view line) {
+            return static_cast<ScreenMirrorDiagnostic*>(ctx)->HandleSerialLine(line);
+        },
+    });
 }
-#endif  // RODAKOS_RELEASE_DIAG_HAS_UI
+#endif  // RODAKOS_RELEASE_DIAG_HAS_SCREEN_MIRROR
 
 #if RODAKOS_RELEASE_DIAG_HAS_LAN_ONBOARDING && RODAKOS_RELEASE_DIAG_HAS_SERIAL_PROVISIONING
 // Installed only with a LAN service, which outlives the serial task that calls this.
@@ -648,7 +649,7 @@ void InstallReleaseTestDiagnostics(const ReleaseTestServices& services) {
     }
 #endif
 
-#if defined(RODAKOS_RELEASE_DIAG_HAS_UI) && RODAKOS_RELEASE_DIAG_HAS_UI
+#if RODAKOS_RELEASE_DIAG_HAS_SCREEN_MIRROR
     g_mirror_ctx.display_service = services.display_service;
     g_mirror_ctx.webrtc_display = &services.webrtc_display;
     g_mirror_ctx.ui = services.ui;
@@ -705,8 +706,8 @@ void InstallReleaseTestDiagnostics(const ReleaseTestServices& services) {
             return false;
         },
     });
-#if defined(RODAKOS_RELEASE_DIAG_HAS_UI) && RODAKOS_RELEASE_DIAG_HAS_UI
-    AttachScreenMirrorDiagnostic(&serial_provisioning);
+#if RODAKOS_RELEASE_DIAG_HAS_SCREEN_MIRROR
+    AttachScreenMirrorDiagnostic(serial_provisioning);
 #endif
     serial_provisioning.SetMqttDropCallback(
         []() { return g_state.mqtt->DropTransportForTest(); });
@@ -723,7 +724,11 @@ void InstallReleaseTestDiagnostics(const ReleaseTestServices& services) {
 }
 
 void InstallCompactReleaseScreenMirror(const CompactReleaseScreenMirrorConfig& config) {
-#if defined(RODAKOS_RELEASE_DIAG_HAS_UI) && RODAKOS_RELEASE_DIAG_HAS_UI
+#if RODAKOS_RELEASE_DIAG_HAS_SCREEN_MIRROR
+    if (config.serial_provisioning == nullptr) {
+        ESP_LOGW(TAG, "RODAKOS_RELEASE_TESTS active without serial provisioning: no compact mirror");
+        return;
+    }
     g_mirror_ctx.display_service = nullptr;
     g_mirror_ctx.webrtc_display = nullptr;
     g_mirror_ctx.ui = config.ui;
@@ -732,7 +737,7 @@ void InstallCompactReleaseScreenMirror(const CompactReleaseScreenMirrorConfig& c
     g_mirror_ctx.hide_private_content_context = config.hide_private_content_context;
     g_mirror_ctx.wake_main_loop = config.wake_main_loop;
     g_mirror_ctx.wake_main_loop_context = config.wake_main_loop_context;
-    AttachScreenMirrorDiagnostic(config.serial_provisioning);
+    AttachScreenMirrorDiagnostic(*config.serial_provisioning);
     ESP_LOGW(TAG, "RODAKOS_RELEASE_TESTS active: compact LVGL USB screen mirror enabled");
 #else
     (void)config;
@@ -746,7 +751,7 @@ void PumpReleaseTestDiagnostics() {
         g_voice_lifecycle_diagnostic->Pump();
     }
 #endif
-#if defined(RODAKOS_RELEASE_DIAG_HAS_UI) && RODAKOS_RELEASE_DIAG_HAS_UI
+#if RODAKOS_RELEASE_DIAG_HAS_SCREEN_MIRROR
     if (g_screen_mirror_diagnostic != nullptr) {
         g_screen_mirror_diagnostic->Pump();
     }
@@ -755,7 +760,7 @@ void PumpReleaseTestDiagnostics() {
 
 uint32_t ReleaseTestDiagnosticWaitMs() {
     uint32_t wait_ms = 1000;
-#if defined(RODAKOS_RELEASE_DIAG_HAS_UI) && RODAKOS_RELEASE_DIAG_HAS_UI
+#if RODAKOS_RELEASE_DIAG_HAS_SCREEN_MIRROR
     if (g_screen_mirror_diagnostic != nullptr) {
         wait_ms = std::min(wait_ms, g_screen_mirror_diagnostic->RecommendedWaitMs());
     }

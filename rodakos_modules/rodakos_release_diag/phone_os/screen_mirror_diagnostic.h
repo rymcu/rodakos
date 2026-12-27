@@ -116,9 +116,11 @@ public:
     bool IsLeaseActive() const;
 
 private:
+    enum class EmitOutcome : uint8_t { kSent, kWaiting, kFailed };
+
     bool EnsureSessionOpen(int64_t now_us, const char*& out_reason);
     void ReleaseSessionResources();
-    bool TryEmitFrame(int64_t now_us, bool is_single_snap, bool force_frame);
+    EmitOutcome TryEmitFrame(int64_t now_us, bool is_single_snap, bool force_frame);
     void WriteControlJson(const char* json_line) const;
     void EmitStatusLine(const char* event_name, const char* reason = nullptr) const;
     int64_t NowUs() const;

@@ -832,8 +832,6 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     ESP_LOGI(TAG, "WebRTC display service ready - starts on MQTT display.stream.start");
 
 #ifdef RODAKOS_RELEASE_TESTS
-    static TaskHandle_t release_diag_main_task = nullptr;
-    release_diag_main_task = xTaskGetCurrentTaskHandle();
     rodakos::InstallReleaseTestDiagnostics({
         .ota = ota_update_service,
         .camera = camera_service,
@@ -871,7 +869,7 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
                 xTaskNotifyGive(static_cast<TaskHandle_t>(task));
             }
         },
-        .wake_main_loop_context = release_diag_main_task,
+        .wake_main_loop_context = xTaskGetCurrentTaskHandle(),
     });
 #endif
 

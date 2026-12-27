@@ -302,6 +302,7 @@ struct FakeMirrorHarness {
     bool capture_running = false;
     bool first_frame_ready = true;
     bool privacy_hook_ran = false;
+    const char* fail_capture_reason = nullptr;
     uint32_t start_calls = 0;
     uint32_t stop_calls = 0;
     uint32_t source_seq = 1;
@@ -393,6 +394,10 @@ struct FakeMirrorHarness {
                                 size_t payload_cap,
                                 rodakos::ScreenMirrorCaptureResult& out) {
                 auto* h = static_cast<FakeMirrorHarness*>(ctx);
+                if (h->fail_capture_reason != nullptr) {
+                    out.failure_reason = h->fail_capture_reason;
+                    return rodakos::ScreenMirrorCaptureStatus::kFailed;
+                }
                 if (!h->first_frame_ready) {
                     return rodakos::ScreenMirrorCaptureStatus::kNotReady;
                 }
@@ -578,6 +583,23 @@ void TestViewerLeaseTimeoutZeroIdleAndResourceGates() {
     CHECK(!harness.capture_running);
     CHECK(harness.live_bytes == 0);
     harness.fail_on_alloc_call = 0;
+
+    // Hard capture failure during single snap emits snap_failed once and releases buffers at once:
+    harness.serial_out.clear();
+    harness.fail_capture_reason = "rle_budget_exceeded";
+    CHECK(diag.HandleSerialLine("RODAK_RELEASE_TEST_V1 screen_mirror snap"));
+    diag.Pump();
+    CHECK(!diag.GetStatusSnapshot().snap_pending);
+    CHECK(!harness.capture_running);
+    CHECK(diag.allocated_bytes() == 0);
+    CHECK(harness.live_bytes == 0);
+    CHECK(diag.RecommendedWaitMs() == 1000);
+    const size_t failed_len = harness.serial_out.size();
+    CHECK(harness.serial_out.find("\"event\":\"snap_failed\"") != std::string::npos);
+    CHECK(harness.serial_out.find("\"reason\":\"rle_budget_exceeded\"") != std::string::npos);
+    diag.Pump();
+    CHECK(harness.serial_out.size() == failed_len);
+    harness.fail_capture_reason = nullptr;
 
     // 6. Concurrent serial-thread + pump-thread stress test.
     std::atomic<bool> stop_threads{false};

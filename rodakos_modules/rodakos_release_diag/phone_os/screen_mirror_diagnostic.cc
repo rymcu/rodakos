@@ -303,10 +303,14 @@ void ScreenMirrorDiagnostic::ReleaseSessionResources() {
     }
 }
 
-bool ScreenMirrorDiagnostic::TryEmitFrame(int64_t now_us, bool is_single_snap, bool force_frame) {
+ScreenMirrorDiagnostic::EmitOutcome ScreenMirrorDiagnostic::TryEmitFrame(
+    int64_t now_us, bool is_single_snap, bool force_frame) {
     if (!capture_started_ || packet_buffer_ == nullptr || wire_buffer_ == nullptr ||
         packet_capacity_ <= kScreenMirrorFramingBytes) {
-        return false;
+        if (is_single_snap) {
+            EmitStatusLine("snap_failed", "unavailable");
+        }
+        return EmitOutcome::kFailed;
     }
 
     uint8_t* payload_dst = packet_buffer_ + kScreenMirrorHeaderBytes;
@@ -319,10 +323,10 @@ bool ScreenMirrorDiagnostic::TryEmitFrame(int64_t now_us, bool is_single_snap, b
         if (wait_first_frame_since_us_ == 0) {
             wait_first_frame_since_us_ = now_us;
         }
-        return false;
+        return EmitOutcome::kWaiting;
     }
     if (status == ScreenMirrorCaptureStatus::kUnchanged) {
-        return false;
+        return EmitOutcome::kWaiting;
     }
     if (status == ScreenMirrorCaptureStatus::kFailed) {
         if (is_single_snap) {
@@ -330,7 +334,7 @@ bool ScreenMirrorDiagnostic::TryEmitFrame(int64_t now_us, bool is_single_snap, b
                            cap_res.failure_reason != nullptr ? cap_res.failure_reason
                                                              : "capture_failed");
         }
-        return false;
+        return EmitOutcome::kFailed;
     }
 
     const uint16_t width = cap_res.width != 0 ? cap_res.width : geometry_.width;
@@ -348,7 +352,10 @@ bool ScreenMirrorDiagnostic::TryEmitFrame(int64_t now_us, bool is_single_snap, b
     if (status == ScreenMirrorCaptureStatus::kCapturedRawRgb565) {
         const size_t raw_bytes = static_cast<size_t>(width) * height * 2u;
         if (cap_res.payload_len != raw_bytes) {
-            return false;
+            if (is_single_snap) {
+                EmitStatusLine("snap_failed", "invalid_payload_len");
+            }
+            return EmitOutcome::kFailed;
         }
         if (cap_res.raw_rgb565 != nullptr && cap_res.raw_rgb565 != payload_dst) {
             packet_len = EncodeScreenMirrorBinaryPacket(
@@ -368,13 +375,19 @@ bool ScreenMirrorDiagnostic::TryEmitFrame(int64_t now_us, bool is_single_snap, b
     }
 
     if (packet_len == 0) {
-        return false;
+        if (is_single_snap) {
+            EmitStatusLine("snap_failed", "encode_failed");
+        }
+        return EmitOutcome::kFailed;
     }
 
     const size_t wire_len = FormatScreenMirrorBase64Chunks(
         seq, packet_buffer_, packet_len, wire_buffer_, wire_capacity_);
     if (wire_len == 0) {
-        return false;
+        if (is_single_snap) {
+            EmitStatusLine("snap_failed", "wire_format_failed");
+        }
+        return EmitOutcome::kFailed;
     }
 
     if (deps_.write_serial != nullptr) {
@@ -411,7 +424,7 @@ bool ScreenMirrorDiagnostic::TryEmitFrame(int64_t now_us, bool is_single_snap, b
             ++snaps_sent_;
         }
     }
-    return true;
+    return EmitOutcome::kSent;
 }
 
 void ScreenMirrorDiagnostic::Pump() {
@@ -525,24 +538,28 @@ void ScreenMirrorDiagnostic::Pump() {
                 ReleaseSessionResources();
             }
             EmitStatusLine("rejected", fail_reason != nullptr ? fail_reason : "snap_open_failed");
-        } else if (TryEmitFrame(now_us, /*is_single_snap=*/true, /*force_frame=*/true)) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                snap_active_ = false;
+        } else {
+            const EmitOutcome outcome =
+                TryEmitFrame(now_us, /*is_single_snap=*/true, /*force_frame=*/true);
+            if (outcome == EmitOutcome::kSent || outcome == EmitOutcome::kFailed) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    snap_active_ = false;
+                }
+                if (!lease_live) {
+                    ReleaseSessionResources();
+                }
+            } else if (wait_first_frame_since_us_ > 0 &&
+                       (now_us - wait_first_frame_since_us_) > kScreenMirrorFirstFrameTimeoutUs) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    snap_active_ = false;
+                }
+                if (!lease_live) {
+                    ReleaseSessionResources();
+                }
+                EmitStatusLine("snap_failed", "first_frame_timeout");
             }
-            if (!lease_live) {
-                ReleaseSessionResources();
-            }
-        } else if (wait_first_frame_since_us_ > 0 &&
-                   (now_us - wait_first_frame_since_us_) > kScreenMirrorFirstFrameTimeoutUs) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                snap_active_ = false;
-            }
-            if (!lease_live) {
-                ReleaseSessionResources();
-            }
-            EmitStatusLine("snap_failed", "first_frame_timeout");
         }
     }
 
@@ -553,7 +570,8 @@ void ScreenMirrorDiagnostic::Pump() {
         const bool due = force_next_lease_frame_ || last_frame_sent_at_us_ < 0 ||
                          (now_us - last_frame_sent_at_us_) >= interval_us;
         if (due) {
-            if (TryEmitFrame(now_us, /*is_single_snap=*/false, force_next_lease_frame_)) {
+            if (TryEmitFrame(now_us, /*is_single_snap=*/false, force_next_lease_frame_) ==
+                EmitOutcome::kSent) {
                 force_next_lease_frame_ = false;
             } else if (wait_first_frame_since_us_ > 0 &&
                        (now_us - wait_first_frame_since_us_) > kScreenMirrorFirstFrameTimeoutUs) {

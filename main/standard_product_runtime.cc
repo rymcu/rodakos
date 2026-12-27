@@ -127,7 +127,8 @@ constexpr uint32_t kFirstSampleWaitMaxMs = 300;
 constexpr uint32_t kFirstSamplePollStepMs = 10;
 #endif
 
-#if defined(RODAKOS_RELEASE_TESTS) && RODAK_STANDARD_HAS_COMPACT_DISPLAY
+#if defined(RODAKOS_RELEASE_TESTS) && RODAK_STANDARD_HAS_COMPACT_DISPLAY && \
+    RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING
 lv_display_t* g_release_compact_display = nullptr;
 #endif
 
@@ -931,14 +932,11 @@ bool ComposeStandardStage(ProductContext& boot_ctx) {
         return false;
     }
 
-#if defined(RODAKOS_RELEASE_TESTS) && RODAK_STANDARD_HAS_COMPACT_DISPLAY
+#if defined(RODAKOS_RELEASE_TESTS) && RODAK_STANDARD_HAS_COMPACT_DISPLAY && \
+    RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING
     if (g_release_compact_display != nullptr) {
         rodakos::InstallCompactReleaseScreenMirror({
-#if RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING
             .serial_provisioning = state.serial_provisioning,
-#else
-            .serial_provisioning = nullptr,
-#endif
             .ui = nullptr,
             .lvgl_display = g_release_compact_display,
             .wake_main_loop = DeviceRingDoorbell,
@@ -1074,7 +1072,7 @@ void* OpenEspLvglCompactDisplay(void*, const CompactDisplayConfig& config) {
              static_cast<unsigned>(lcd_cfg->lcd_width),
              static_cast<unsigned>(lcd_cfg->lcd_height),
              static_cast<unsigned>(disp_cfg.buffer_size * sizeof(uint16_t) * 2));
-#if defined(RODAKOS_RELEASE_TESTS)
+#if defined(RODAKOS_RELEASE_TESTS) && RODAKOS_STANDARD_HAS_SERIAL_PROVISIONING
     g_release_compact_display = disp;
 #endif
     return disp;
