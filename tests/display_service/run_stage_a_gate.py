@@ -38,6 +38,7 @@ EXPECTED_FORBIDDEN = {
     "rtc": ("esp_peer", "espressif__esp_libsrtp", "rodakos_rtc"),
     "usb_msc": ("espressif__esp_tinyusb", "espressif__tinyusb", "rodakos_usb_msc"),
     "apps": ("rodakos_apps",),
+    "miniapp": ("rodakos_miniapp",),
     # Allowed while any of the listed features consumes the module.
     "audio|voice": ("rodakos_audio",),
     "storage|usb_msc": ("rodakos_storage",),
@@ -55,6 +56,7 @@ WITHOUT = {
     "rtc": tuple(f for f in FULL if f != "rtc"),
     "usb_msc": tuple(f for f in FULL if f != "usb_msc"),
     "apps": tuple(f for f in FULL if f != "apps"),
+    "miniapp": FULL,
     "audio|voice": tuple(f for f in FULL if f not in ("audio", "voice")),
     "storage|usb_msc": tuple(f for f in FULL if f not in ("storage", "usb_msc")),
 }
@@ -72,6 +74,7 @@ FEATURE_COMPONENTS = {
     "storage": ("rodakos_storage",),
     "audio": ("rodakos_audio",),
     "apps": ("rodakos_apps",),
+    "miniapp": ("rodakos_miniapp",),
 }
 CORE_COMPONENTS = ("rodakos_core", "rodakos_cloud", "rodak_ota_state", "rodakos_hal_boards",
                    "esp_board_manager", "gen_bmgr_codes", "espressif__mqtt", "espressif__cjson", "main")
@@ -111,7 +114,7 @@ FEATURE_MODULE_DIRS = {
     "jpeg_alloc": ("rodakos_jpeg_alloc",), "ui": ("rodakos_fonts", "rodakos_ui"),
     "appearance": ("rodak_appearance",), "motion": (), "audio": ("rodakos_audio",),
     "voice": ("rodakos_voice",), "camera": ("quirc", "rodakos_camera"), "rtc": ("esp_peer", "rodakos_rtc"),
-    "apps": ("rodakos_apps",),
+    "apps": ("rodakos_apps",), "miniapp": ("rodakos_miniapp",),
 }
 APPEARANCE_SOURCES = {"phone_ui/boot_animation.cc", "phone_ui/theme_presets.cc", "phone_os/appearance_service.cc"}
 MOTION_SOURCES = {"rodakos_adapters/qmi8658_motion_sensor.cc", "phone_os/motion_service.cc"}
@@ -574,6 +577,8 @@ def run_root_gate(harness, results):
         ("voice",): "'voice' requires 'audio'",
         ("usb_msc",): "'usb_msc' requires 'storage'",
         ("usb_msc", "voice"): "'usb_msc' requires 'storage'",
+        ("miniapp",): "'miniapp' requires 'ui' and 'apps'",
+        ("ui", "miniapp"): "'miniapp' requires 'apps'",
     }
     for features, message in invalid.items():
         code, output, _ = harness.root("rymcu_bigsmart", features, list(CORE_COMPONENTS))
@@ -599,6 +604,8 @@ CHIP_NEGATIVES = (
      "'jpeg_alloc' requires a chip that supports PSRAM; 'esp32c3'"),
     ("rymcu_esp32c3_devkitm_1", ("ui", "appearance"),
      "'appearance' requires a chip that supports PSRAM; 'esp32c3'"),
+    ("rymcu_esp32c3_devkitm_1", ("ui", "apps", "miniapp"),
+     "'miniapp' requires a chip that supports PSRAM; 'esp32c3'"),
     # PSRAM-capable esp32: its managed components and the JPEG allocator ABI are esp32s3-only.
     ("rymcu_esp32_devkitc", ("jpeg_alloc",), "'jpeg_alloc' is restricted to esp32s3"),
     ("rymcu_esp32_devkitc", ("iot_kit", "audio"), "'audio' is restricted to esp32s3"),
@@ -621,6 +628,8 @@ CHIP_POSITIVES = (
     ("rymcu_esp32_devkitc", ("iot_kit", "storage")),
     ("rymcu_esp32_devkitc", ("iot_kit", "ui")),
     ("rymcu_esp32_devkitc", ("iot_kit", "ui", "appearance")),
+    ("rymcu_esp32_devkitc", ("iot_kit", "ui", "apps", "miniapp")),
+    ("rymcu_esp32s3_devkitc_1", ("iot_kit", "ui", "apps", "miniapp")),
     ("rymcu_esp32c3_devkitm_1", ("iot_kit", "storage")),
     ("rymcu_esp32c3_devkitm_1", ("iot_kit", "ui")),
     ("rymcu_esp32s3_devkitc_1", ("iot_kit", "jpeg_alloc", "camera")),
@@ -1143,7 +1152,7 @@ UI_CHILD_GATE_START = "foreach(_rodak_ui_child IN ITEMS appearance motion apps)\
 S3_ONLY_RULE = '    if(NOT rodak_selected_target STREQUAL "esp32s3")\n'
 PSRAM_CONDITION = 'if(NOT DEFINED IDF_TARGET OR IDF_TARGET STREQUAL "" OR IDF_TARGET IN_LIST _rodak_psram_targets)'
 RTC_GATE_START = 'if("rtc" IN_LIST RODAKOS_FEATURES)\n    if("ui" IN_LIST RODAKOS_FEATURES AND NOT "jpeg_alloc"'
-PREREQ_TABLE_LINE = 'foreach(_rodak_prereq_rule IN ITEMS "usb_msc:storage" "voice:audio" "camera:jpeg_alloc")'
+PREREQ_TABLE_LINE = 'foreach(_rodak_prereq_rule IN ITEMS "usb_msc:storage" "voice:audio" "camera:jpeg_alloc" "miniapp:ui,apps")'
 
 
 def _prereq_rule_block():

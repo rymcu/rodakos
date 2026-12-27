@@ -134,3 +134,9 @@ bool PhoneSystem::Lock() {
 bool PhoneSystem::ToggleControlCenter() {
     return shell_.ToggleControlCenter();
 }
+
+#if defined(RODAKOS_MINIAPP_ENABLED)
+void PhoneSystem::RequestAsyncEscape() {
+    host_.RequestAsyncEscape();
+}
+#endif

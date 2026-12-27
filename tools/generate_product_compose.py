@@ -34,6 +34,7 @@ CANONICAL_STAGE_A_FEATURES = (
     "camera",
     "rtc",
     "apps",
+    "miniapp",
 )
 # A selected module REQUIRES these modules, which only exist in EXTRA_COMPONENT_DIRS when their
 # own feature is selected, so the recipe would otherwise fail later inside ESP-IDF. The 'ui'
@@ -45,6 +46,7 @@ FEATURE_PREREQUISITES = {
     "voice": ("audio",),
     "camera": ("jpeg_alloc",),
     "apps": ("ui",),
+    "miniapp": ("ui", "apps"),
 }
 # The root CMakeLists.txt Stage A chip rules, checked against the board's chip. First the hardware,
 # from ESP-IDF 6.0.2 soc_caps.h SOC_USB_OTG_SUPPORTED / SOC_SPIRAM_SUPPORTED: these modules have no
@@ -54,7 +56,7 @@ FEATURE_PREREQUISITES = {
 USB_OTG_TARGETS = ("esp32s2", "esp32s3", "esp32p4", "esp32h4")
 PSRAM_TARGETS = ("esp32", "esp32s2", "esp32s3", "esp32p4")
 MANAGED_COMPONENT_TARGETS = ("esp32s3",)
-PSRAM_HARDWARE_ONLY_FEATURES = ("appearance",)
+PSRAM_HARDWARE_ONLY_FEATURES = ("appearance", "miniapp")
 FEATURE_CHIP_TARGETS = {
     "usb_msc": ("USB OTG", USB_OTG_TARGETS),
     "jpeg_alloc": ("PSRAM", PSRAM_TARGETS),
@@ -97,6 +99,7 @@ STAGE_A_GUARDED_REQUIRES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = 
     (("usb_msc",), ("rodakos_usb_msc", "esp_tinyusb", "espressif__esp_tinyusb", "tinyusb",
                     "espressif__tinyusb")),
     (("apps",), ("rodakos_apps",)),
+    (("miniapp",), ("rodakos_miniapp",)),
     (("audio", "voice"), ("rodakos_audio", "esp_codec_dev", "espressif__esp_codec_dev")),
     (("storage", "usb_msc"), ("rodakos_storage",)),
 )

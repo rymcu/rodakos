@@ -37,6 +37,8 @@ foreach(_rodak_feat IN LISTS _rodak_features)
         list(APPEND _rodak_main_requires rodakos_rtc)
     elseif(_rodak_feat STREQUAL "apps")
         list(APPEND _rodak_main_requires rodakos_apps)
+    elseif(_rodak_feat STREQUAL "miniapp")
+        list(APPEND _rodak_main_requires rodakos_miniapp)
     endif()
 endforeach()
 

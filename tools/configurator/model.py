@@ -281,6 +281,22 @@ STAGE_A_CATALOG: tuple[dict[str, Any], ...] = (
         "est_sram_bytes": 5_600,
         "summary": "PhoneShell (Lock Screen, Control Center), InputRouter, SoftKeyboard, and 16 independently trimmable PhoneApps.",
     },
+    {
+        "id": "miniapp",
+        "title": "Signed WAMR MiniApp Sandbox",
+        "zh_title": "签名 WAMR 小程序沙箱 (miniapp)",
+        "category": "apps",
+        "modules": ("rodakos_miniapp",),
+        "requires_features": ("ui", "apps"),
+        "core_edges": ("rodakos_core", "rodak_ota_state"),
+        "managed_packages": (),
+        "cloud_leaves": (),
+        "chip_only": None,
+        "chips_allowed": ("esp32", "esp32s3"),
+        "est_flash_bytes": 150_000,
+        "est_sram_bytes": 2_048,
+        "summary": "Opt-in pure-interpreter WAMR >= 2.4.5 sandbox with RSA-2048 .rmini verification, PSRAM quota ledger, and instruction metering.",
+    },
 )
 
 STAGE_A_BY_ID: dict[str, dict[str, Any]] = {item["id"]: item for item in STAGE_A_CATALOG}
@@ -1585,7 +1601,7 @@ def _build_dag(
         }
     )
 
-    # Layer 1: 12 Stage A feature modules
+    # Layer 1: 13 Stage A feature modules
     for feat_meta in STAGE_A_CATALOG:
         fid = feat_meta["id"]
         active = fid in features
@@ -2297,6 +2313,7 @@ def evaluate_recipe(draft: dict[str, Any], repo_root: Path = REPO_ROOT) -> dict[
         ("usb_msc", ("storage",)),
         ("voice", ("audio",)),
         ("camera", ("jpeg_alloc",)),
+        ("miniapp", ("ui", "apps")),
     ):
         if owner_feat in ordered_features:
             missing = [req for req in needed if req not in ordered_features]
@@ -2337,16 +2354,17 @@ def evaluate_recipe(draft: dict[str, Any], repo_root: Path = REPO_ROOT) -> dict[
                     ),
                 }
             )
-    if "appearance" in ordered_features and chip not in generate_product_compose.PSRAM_TARGETS:
-        errors.append(
-            {
-                "stage": "Chip Hardware Gate",
-                "message": (
-                    f"Stage A feature 'appearance' requires a chip that supports PSRAM; "
-                    f"'{chip}' has none"
-                ),
-            }
-        )
+    for psram_hw_feat in ("appearance", "miniapp"):
+        if psram_hw_feat in ordered_features and chip not in generate_product_compose.PSRAM_TARGETS:
+            errors.append(
+                {
+                    "stage": "Chip Hardware Gate",
+                    "message": (
+                        f"Stage A feature '{psram_hw_feat}' requires a chip that supports PSRAM; "
+                        f"'{chip}' has none"
+                    ),
+                }
+            )
 
     # Check if amend peripherals declare any ADC channels (including adc_battery_voltage)
     amend_adc_names: set[str] = set()
