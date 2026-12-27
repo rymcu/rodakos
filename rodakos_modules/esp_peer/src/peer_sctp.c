@@ -5,7 +5,12 @@
 
 #include "peer_sctp.h"
 
+#include <mbedtls/version.h>
+#if MBEDTLS_VERSION_MAJOR >= 4
+#include <psa/crypto.h>
+#else
 #include <mbedtls/md.h>
+#endif
 #include <string.h>
 
 static const char *TAG = "peer_sctp";
@@ -102,11 +107,30 @@ static bool sctp_verify_crc(const uint8_t *pkt, size_t len)
 static int hmac_sha256(const uint8_t key[32], const uint8_t *data, size_t len,
                        uint8_t out[32])
 {
+#if MBEDTLS_VERSION_MAJOR >= 4
+    if (psa_crypto_init() != PSA_SUCCESS) {
+        return -1;
+    }
+    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attr, PSA_KEY_TYPE_HMAC);
+    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_MESSAGE);
+    psa_set_key_algorithm(&attr, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+    mbedtls_svc_key_id_t key_id = MBEDTLS_SVC_KEY_ID_INIT;
+    if (psa_import_key(&attr, key, 32u, &key_id) != PSA_SUCCESS) {
+        return -1;
+    }
+    size_t mac_len = 0;
+    psa_status_t st = psa_mac_compute(key_id, PSA_ALG_HMAC(PSA_ALG_SHA_256),
+                                      data, len, out, 32u, &mac_len);
+    psa_destroy_key(key_id);
+    return (st == PSA_SUCCESS && mac_len == 32u) ? 0 : -1;
+#else
     const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
     if (md == NULL) {
         return -1;
     }
     return mbedtls_md_hmac(md, key, 32u, data, len, out) == 0 ? 0 : -1;
+#endif
 }
 
 static int sctp_send_packet(peer_sctp_t *sctp, uint32_t vtag,

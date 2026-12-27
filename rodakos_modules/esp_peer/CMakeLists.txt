@@ -17,10 +17,6 @@ set(_peer_priv_requires
     lwip
     heap
 )
-set(_peer_psram_targets esp32 esp32s2 esp32s3 esp32p4)
-if(NOT DEFINED IDF_TARGET OR IDF_TARGET STREQUAL "" OR IDF_TARGET IN_LIST _peer_psram_targets)
-    list(APPEND _peer_priv_requires esp_psram)
-endif()
 
 idf_component_register(
     INCLUDE_DIRS "./include"

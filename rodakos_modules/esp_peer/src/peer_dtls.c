@@ -6,7 +6,6 @@
 #include "peer_dtls.h"
 
 #include <ctype.h>
-#include <mbedtls/md.h>
 #include <mbedtls/ssl_ciphersuites.h>
 #include <mbedtls/x509.h>
 #if MBEDTLS_VERSION_MAJOR < 4
@@ -62,7 +61,7 @@ int peer_dtls_compute_sha256_fp(const uint8_t *der, size_t der_len,
         return -1;
     }
 #endif
-    static const char kHex[16] = "0123456789ABCDEF";
+    static const char kHex[] = "0123456789ABCDEF";
     size_t pos = 0;
     for (size_t i = 0; i < 32u; ++i) {
         out_fp[pos++] = kHex[(digest[i] >> 4) & 0x0Fu];

@@ -183,7 +183,7 @@ int peer_pal_random_bytes(uint8_t *out, size_t len)
 
 int peer_pal_random_alnum(char *out, size_t len)
 {
-    static const char kAlphabet[62] =
+    static const char kAlphabet[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     if (out == NULL) {
         return -1;

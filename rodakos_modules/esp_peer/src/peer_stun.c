@@ -5,7 +5,12 @@
 
 #include "peer_stun.h"
 
+#include <mbedtls/version.h>
+#if MBEDTLS_VERSION_MAJOR >= 4
+#include <psa/crypto.h>
+#else
 #include <mbedtls/md.h>
+#endif
 #include <string.h>
 
 uint32_t peer_stun_crc32(const uint8_t *data, size_t len)
@@ -28,12 +33,31 @@ int peer_stun_hmac_sha1(const uint8_t *data, size_t data_len,
     if (data == NULL || key == NULL || key_len == 0 || out_hmac == NULL) {
         return -1;
     }
+#if MBEDTLS_VERSION_MAJOR >= 4
+    if (psa_crypto_init() != PSA_SUCCESS) {
+        return -1;
+    }
+    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attr, PSA_KEY_TYPE_HMAC);
+    psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_MESSAGE);
+    psa_set_key_algorithm(&attr, PSA_ALG_HMAC(PSA_ALG_SHA_1));
+    mbedtls_svc_key_id_t key_id = MBEDTLS_SVC_KEY_ID_INIT;
+    if (psa_import_key(&attr, (const uint8_t *)key, key_len, &key_id) != PSA_SUCCESS) {
+        return -1;
+    }
+    size_t mac_len = 0;
+    psa_status_t st = psa_mac_compute(key_id, PSA_ALG_HMAC(PSA_ALG_SHA_1),
+                                      data, data_len, out_hmac, 20u, &mac_len);
+    psa_destroy_key(key_id);
+    return (st == PSA_SUCCESS && mac_len == 20u) ? 0 : -1;
+#else
     const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
     if (md == NULL) {
         return -1;
     }
     return mbedtls_md_hmac(md, (const unsigned char *)key, key_len,
                            data, data_len, out_hmac) == 0 ? 0 : -1;
+#endif
 }
 
 int peer_stun_parse(const uint8_t *buf, size_t len, peer_stun_msg_t *out)

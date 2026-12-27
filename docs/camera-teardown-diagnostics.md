@@ -529,7 +529,7 @@ Camera 由既有终止路径在 0.5 秒内完整关闭。内存失败可复现�
    `dtls_srtp_try_gen_cert` 先 seed 一次 `ctr_drbg`，首次连接无缓存证书时 `dtls_srtp_selfsign_cert`
    又对同一上下文 seed；`mbedtls_ctr_drbg_seed` 无条件初始化互斥量，第一个 84 B 队列被覆盖而泄漏
    （每次开机一次，后续连接复用缓存证书）。Mbed TLS 文档明确禁止未 free+init 就再次 seed。修复：
-   `rodakos_modules/esp_peer/src/dtls_srtp_v6.c` 在自签名路径前 `mbedtls_ctr_drbg_free` +
+   `rodakos_modules/esp_peer/src/dtls_srtp_v6.c`（已移除）在自签名路径前 `mbedtls_ctr_drbg_free` +
    `mbedtls_ctr_drbg_init`。上游仓库 `espressif/esp-webrtc-solution` 中的对应源文件 `src/dtls_srtp_v6.c`
    也存在同一问题，应在该仓库报告（尚未报告）。
 2. **392 B：GPIO ISR 服务表（091）**。开机时无驱动安装 GPIO ISR 服务（按键轮询、触摸中断脚未接），
