@@ -28,7 +28,9 @@ public:
                       uint16_t channels,
                       uint16_t bits_per_sample);
     void CloseForOwner(const char* owner);
-    bool WriteForOwner(const char* owner, const void* data, int bytes);
+    // A true attenuation result requires a changed PCM frame accepted by the DAC.
+    bool WriteForOwner(const char* owner, const void* data, int bytes,
+                       PlaybackDuck duck = PlaybackDuck::kOff, bool* attenuated = nullptr);
 
     // Bounds the active owner's effective output volume without altering the
     // user's configured volume or revision. Cleared automatically on close or

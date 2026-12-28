@@ -128,7 +128,9 @@ void AudioOutputService::CloseForOwner(const char* owner) {
     }
 }
 
-bool AudioOutputService::WriteForOwner(const char* owner, const void* data, int bytes) {
+bool AudioOutputService::WriteForOwner(const char* owner, const void* data, int bytes,
+                                       PlaybackDuck duck, bool* attenuated) {
+    if (attenuated) *attenuated = false;
     if (owner == nullptr || owner[0] == '\0' || data == nullptr || bytes <= 0) {
         return false;
     }
@@ -136,7 +138,8 @@ bool AudioOutputService::WriteForOwner(const char* owner, const void* data, int 
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
     }
-    const bool ok = owner_ == owner && output_.Write(data, bytes);
+    if (duck != PlaybackDuck::kOff && owner_ != "voice-assistant") duck = PlaybackDuck::kOff;
+    const bool ok = owner_ == owner && output_.Write(data, bytes, duck, attenuated);
     if (mutex_ != nullptr) {
         xSemaphoreGive(mutex_);
     }

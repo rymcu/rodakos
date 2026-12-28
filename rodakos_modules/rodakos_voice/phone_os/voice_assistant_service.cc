@@ -24,6 +24,13 @@ namespace rodakos {
 namespace {
 constexpr const char* TAG = "VoiceAssistantService";
 constexpr const char* kFocusOwner = "voice-assistant";
+#if RODAKOS_VOICE_DUCK_DB == 6
+constexpr auto kConversationDuck = PlaybackDuck::kMinus6Db;
+#elif RODAKOS_VOICE_DUCK_DB == 9
+constexpr auto kConversationDuck = PlaybackDuck::kMinus9Db;
+#else
+constexpr auto kConversationDuck = PlaybackDuck::kOff;
+#endif
 constexpr uint32_t kIoTaskStackBytes = 48 * 1024;
 constexpr UBaseType_t kIoTaskPriority = 4;
 constexpr uint32_t kPlaybackTaskStackBytes = 6 * 1024;
@@ -104,7 +111,7 @@ const char* TriggerName(VoiceAssistantTrigger trigger) {
 void LogVoiceMemorySnapshot(const char* event, uint32_t generation) {
     ESP_LOGI(TAG,
              "%s: generation=%" PRIu32 " internal_free=%u internal_min=%u "
-             "internal_largest=%u psram_free=%u psram_min=%u psram_largest=%u dma_min=%u",
+             "internal_largest=%u psram_free=%u psram_min=%u psram_largest=%u dma_min=%u dma_largest=%u",
              event, generation,
              static_cast<unsigned>(
                  heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
@@ -119,6 +126,8 @@ void LogVoiceMemorySnapshot(const char* event, uint32_t generation) {
              static_cast<unsigned>(
                  heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
              static_cast<unsigned>(heap_caps_get_minimum_free_size(
+                 MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(
                  MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
 }
 
@@ -1584,13 +1593,23 @@ bool VoiceAssistantService::StartPlaybackTask() {
 }
 
 void VoiceAssistantService::PlaybackTask() {
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    uint32_t attenuated_frames = 0;
+    uint32_t conversation_frames = 0;
+#endif
     while (true) {
         VoicePlaybackQueue::Frame frame;
         xSemaphoreTake(mutex_, portMAX_DELAY);
         const VoicePlaybackBuffer::Claim claim = playback_.ClaimNext(frame);
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
         const bool replay = replay_active_;
+#else
+        constexpr bool replay = false;
 #endif
+        const bool conversation = claim.has_frame && !replay && !announce_ &&
+            recorder_active_ && !stopping_ && !speaking_interrupted_ &&
+            phase_ == VoiceAssistantPhase::kSpeaking;
+        const bool continuing = conversation && playback_vad_started_;
         xSemaphoreGive(mutex_);
         if (!claim.running) {
             break;
@@ -1652,10 +1671,23 @@ void VoiceAssistantService::PlaybackTask() {
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
             const int64_t write_start = replay ? esp_timer_get_time() : 0;
 #endif
+            // The first write after a clear must start at unity, even when the
+            // same owner keeps the DAC open across two playback epochs.
+            auto duck = PlaybackDuck::kOff;
+            if (continuing && kConversationDuck != PlaybackDuck::kOff) {
+                duck = recorder_.PlaybackDuckRequested() ? kConversationDuck : PlaybackDuck::kRelease;
+            }
+            bool* changed = nullptr;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+            bool attenuated = false;
+            if (conversation) changed = &attenuated;
+#endif
             written = audio_output_.WriteForOwner(
                 kFocusOwner, frame.pcm.data(),
-                static_cast<int>(frame.pcm.size() * sizeof(int16_t)));
+                static_cast<int>(frame.pcm.size() * sizeof(int16_t)), duck, changed);
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
+            if (attenuated) ++attenuated_frames;
+            if (conversation && written) ++conversation_frames;
             if (replay) write_us = esp_timer_get_time() - write_start;
 #endif
         }
@@ -1688,6 +1720,12 @@ void VoiceAssistantService::PlaybackTask() {
         xSemaphoreGive(mutex_);
     }
 
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    if (conversation_frames || attenuated_frames) {
+        ESP_LOGI(TAG, "Conversation output: frames=%" PRIu32 " attenuated_frames=%" PRIu32,
+                 conversation_frames, attenuated_frames);
+    }
+#endif
     xSemaphoreTake(mutex_, portMAX_DELAY);
     playback_.ReleaseWriter();
     playback_task_ = nullptr;

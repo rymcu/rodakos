@@ -78,9 +78,9 @@ struct Analysis {
     float norm, sum, squares, ref_mean;
     int16_t first[3];
     size_t pos, filled;
-    uint32_t age, learned;
-    unsigned phase, run, hold, remaining, cooldown;
-    bool odd, transition;
+    uint32_t age, learned, run;
+    unsigned phase, hold, remaining, cooldown;
+    bool odd, transition, unity;
 
     void CancelQuad(const float* window) {
         pos = (pos + kTaps - 4) % kTaps;
@@ -268,7 +268,13 @@ bool VoiceDualMicSidechannel::Process(const int16_t* tdm, size_t frames, int vol
 #if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS
     const int64_t start = esp_timer_get_time();
 #endif
-    if (gain_transition) a.run = a.hold = a.remaining = 0;
+    // An observation at the unity-gain boundary must never turn into a live
+    // request when the user raises the volume into the conditioned range.
+    if (gain_transition || a.unity != (volume == 85)) {
+        a.run = a.hold = a.remaining = 0;
+        a.unity = volume == 85;
+        a.transition = true;
+    }
     for (size_t i = 0; i < frames; ++i, tdm += 4) {
         a.transition |= gain_transition;
         a.odd = !a.odd;

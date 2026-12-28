@@ -79,6 +79,14 @@ idf_component_register(
     REQUIRES ${_rodak_voice_requires}
 )
 
+set(RODAKOS_VOICE_DUCK_DB "0" CACHE STRING "Conversation duck depth in dB (0 observes only)")
+set_property(CACHE RODAKOS_VOICE_DUCK_DB PROPERTY STRINGS 0 6 9)
+if(NOT RODAKOS_VOICE_DUCK_DB MATCHES "^(0|6|9)$")
+    message(FATAL_ERROR "RODAKOS_VOICE_DUCK_DB must be 0, 6 or 9")
+endif()
+set_source_files_properties("phone_os/voice_assistant_service.cc" PROPERTIES
+    COMPILE_DEFINITIONS "RODAKOS_VOICE_DUCK_DB=${RODAKOS_VOICE_DUCK_DB}")
+
 idf_build_get_property(_rodak_release_tests RODAKOS_RELEASE_TESTS)
 if(_rodak_release_tests OR RODAKOS_RELEASE_TESTS)
     target_include_directories(${COMPONENT_LIB} PRIVATE

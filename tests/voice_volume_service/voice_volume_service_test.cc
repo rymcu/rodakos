@@ -99,6 +99,8 @@ public:
     std::mutex frames_mutex;
     std::vector<rodakos::VoicePcmFrame> frames;
     std::atomic<unsigned> popped{0};
+    std::atomic<bool> duck{false};
+    bool PlaybackDuckRequested() const override { return duck.load(); }
     const char* name() const override { if (on_name) on_name(); return "esp-sr-multinet"; }
     const char* last_error() const override { return "host recorder error"; }
     // GetState calls name() with the service mutex held.
@@ -1639,6 +1641,25 @@ RODAK_TEST("speaker writes run off the I/O task so the uplink keeps flowing whil
     RODAK_CHECK_EQ(f.service.GetPhaseSnapshot(), rodakos::VoiceAssistantPhase::kSpeaking);
     (void)sent_before;
 }
+
+#ifndef RODAK_ASSISTANT_LEGACY_BASELINE
+RODAK_TEST("An independent duck request attenuates conversation PCM without authorizing an abort") {
+    Fixture f;
+    RODAK_CHECK(f.output.SetVolume(100));
+    f.StartInitialized();
+    f.recorder.duck = true;
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted);
+    for (int i = 0; i < 5; ++i) f.transport.SpeakingAudio(100);
+    const bool attenuated = WaitUntil([] {
+        std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+        return fake_codec::written.size() >= 5 * 960 * 4 &&
+               fake_codec::written.back() >= 49 && fake_codec::written.back() <= 51;
+    });
+    RODAK_CHECK(attenuated);
+    RODAK_CHECK_EQ(f.transport.aborts.load(), 0U);
+    RODAK_CHECK_EQ(f.output.volume(), 100);
+}
+#endif
 
 RODAK_TEST("TTS frames reach the codec in order on the playback task") {
     Fixture f;

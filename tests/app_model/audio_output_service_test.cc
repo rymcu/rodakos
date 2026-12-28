@@ -769,3 +769,116 @@ RODAK_TEST("High-volume playback damps speaker resonance bands and soft-limits c
         RODAK_CHECK_EQ(fake_codec::written[i * 4], raw_probe[i]);
     }
 }
+
+RODAK_TEST("Limiter participation follows smoothstep above 85 and is unchanged at 90 and above") {
+    for (int volume : {85, 86, 87, 88, 89, 90, 95, 100}) {
+        ResetCodec();
+        rodakos::AudioOutputService output;
+        RODAK_CHECK(output.SetVolume(volume));
+        RODAK_CHECK(output.OpenForOwner("music", 16000, 1, 16));
+        // At DC all three EQ stages have unity gain. Only the limiter affects the plateau.
+        constexpr double level = 24000;
+        const std::vector<int16_t> pcm(1600, static_cast<int16_t>(level));
+        RODAK_CHECK(output.WriteForOwner("music", pcm.data(),
+                                         static_cast<int>(pcm.size() * sizeof(int16_t))));
+        const double t = std::clamp((volume - 85) / 5.0, 0.0, 1.0);
+        const double mix = t * t * (3.0 - 2.0 * t);
+        const double threshold = 11200.0 - 5000.0 * (volume - 85) / 15.0;
+        const double expected = level - mix * .80 * (level - threshold);
+        RODAK_CHECK(std::abs(fake_codec::written.back() - expected) < 4);
+    }
+}
+
+RODAK_TEST("Voice duck follows the limiter with one envelope per stereo frame and no volume writes") {
+    using Duck = rodakos::PlaybackDuck;
+    for (const int rate : {16000, 24000, 48000}) {
+        constexpr const char* owner = "voice-assistant";
+        const int attack = 15 * rate / 1000;
+        const int release = 160 * rate / 1000;
+        std::vector<int16_t> pcm(2 * release);
+        for (int i = 0; i < release; ++i) {
+            pcm[2 * i] = 26000;
+            pcm[2 * i + 1] = -13000;
+        }
+        const int bytes = static_cast<int>(pcm.size() * sizeof(int16_t));
+        for (const auto depth : {Duck::kMinus6Db, Duck::kMinus9Db}) {
+            ResetCodec();
+            rodakos::AudioOutputService output;
+            RODAK_CHECK(output.SetVolume(100));
+            RODAK_CHECK(output.OpenForOwner(owner, rate, 2, 16));
+            const int writes = volume_writes;
+            bool changed = true;
+            RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, Duck::kRelease, &changed));
+            RODAK_CHECK_FALSE(changed);
+            const double left = fake_codec::written[fake_codec::written.size() - 4];
+            const double right = fake_codec::written.back();
+            RODAK_CHECK(left < 11000 && left > 9000);
+            fake_codec::written.clear();
+            RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, depth, &changed));
+            RODAK_CHECK(changed);
+            const double target = std::pow(10., (depth == Duck::kMinus6Db ? -6. : -9.) / 20.);
+            auto check_gain = [&](int at, double gain) {
+                const auto offset = static_cast<size_t>(at - 1) * 4;
+                RODAK_CHECK(std::abs(fake_codec::written[offset] / left - gain) < .001);
+                RODAK_CHECK(std::abs(fake_codec::written[offset + 3] / right - gain) < .001);
+                RODAK_CHECK_EQ(fake_codec::written[offset], fake_codec::written[offset + 1]);
+                RODAK_CHECK_EQ(fake_codec::written[offset + 2], fake_codec::written[offset + 3]);
+            };
+            check_gain(attack, target + (1. - target) * std::exp(-1.));
+            check_gain(release, target);
+            fake_codec::written.clear();
+            RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, Duck::kRelease, &changed));
+            RODAK_CHECK(changed);
+            check_gain(release, 1. - (1. - target) * std::exp(-1.));
+            fake_codec::written.clear();
+            RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, Duck::kOff, &changed));
+            RODAK_CHECK_FALSE(changed);
+            check_gain(1, 1.);
+            RODAK_CHECK_EQ(volume_writes, writes);
+            RODAK_CHECK_EQ(output.volume(), 100);
+            RODAK_CHECK_EQ(codec_volume, Codec(100));
+        }
+    }
+}
+
+RODAK_TEST("Voice duck never touches the integer path and resets on close or a low volume") {
+    using Duck = rodakos::PlaybackDuck;
+    constexpr const char* owner = "voice-assistant";
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    RODAK_CHECK(output.SetVolume(100));
+    RODAK_CHECK(output.OpenForOwner(owner, 16000, 1, 16));
+    std::vector<int16_t> probe;
+    for (int n = -32768; n <= 32767; ++n) probe.push_back(static_cast<int16_t>(n));
+    const int bytes = static_cast<int>(probe.size() * sizeof(int16_t));
+    const std::vector<int16_t> silence(320);
+    bool changed = true;
+    RODAK_CHECK(output.WriteForOwner(owner, silence.data(), 640, Duck::kMinus9Db, &changed));
+    RODAK_CHECK_FALSE(changed);
+    RODAK_CHECK(output.WriteForOwner(owner, probe.data(), 640, Duck::kMinus9Db, &changed));
+    RODAK_CHECK(changed);
+    for (const int volume : {85, 0, 84}) {
+        RODAK_CHECK(output.SetVolume(volume));
+        fake_codec::written.clear();
+        RODAK_CHECK(output.WriteForOwner(owner, probe.data(), bytes, Duck::kMinus9Db, &changed));
+        RODAK_CHECK_FALSE(changed);
+        RODAK_CHECK_EQ(fake_codec::written.size(), probe.size() * 4);
+        for (size_t i = 0; i < fake_codec::written.size(); ++i)
+            RODAK_CHECK_EQ(fake_codec::written[i], probe[i / 4]);
+    }
+    RODAK_CHECK(output.SetVolume(100));
+    RODAK_CHECK(output.WriteForOwner(owner, probe.data(), 640, Duck::kRelease, &changed));
+    RODAK_CHECK_FALSE(changed);
+    RODAK_CHECK(output.WriteForOwner(owner, probe.data(), 640, Duck::kMinus6Db, &changed));
+    RODAK_CHECK(changed);
+    output.CloseForOwner(owner);
+    RODAK_CHECK(output.OpenForOwner(owner, 16000, 1, 16));
+    RODAK_CHECK(output.WriteForOwner(owner, probe.data(), 640, Duck::kRelease, &changed));
+    RODAK_CHECK_FALSE(changed);
+    output.CloseForOwner(owner);
+    RODAK_CHECK(output.OpenForOwner("music", 16000, 1, 16));
+    RODAK_CHECK_FALSE(output.WriteForOwner(owner, probe.data(), 640, Duck::kMinus6Db, &changed));
+    RODAK_CHECK_FALSE(changed);
+    RODAK_CHECK(output.WriteForOwner("music", probe.data(), 640, Duck::kMinus9Db, &changed));
+    RODAK_CHECK_FALSE(changed);
+}

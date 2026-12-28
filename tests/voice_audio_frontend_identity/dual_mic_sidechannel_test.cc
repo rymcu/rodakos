@@ -89,6 +89,9 @@ RODAK_TEST("Dual mic clears stale evidence on playback, gain and volume changes"
     room.Train();
     for (int i = 0; i < 20; ++i) room.Step(1300, 85);
     RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
+    RODAK_CHECK_FALSE(room.Step(1300, 86));
+    for (int i = 0; i < 4; ++i) RODAK_CHECK_FALSE(room.Step(1300, 86));
+    RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
     RODAK_CHECK_FALSE(room.Step(1300, 84));
 }
 
