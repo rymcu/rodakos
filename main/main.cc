@@ -539,7 +539,18 @@ void RunBigSmartMainLoop(void* raw_state) {
             const TickType_t remaining =
                 rodakos::RemainingWaitTicks(tick_start, xTaskGetTickCount(), tick_period);
             if (remaining == 0) break;
-            if (ulTaskNotifyTake(pdTRUE, remaining) != 0) PumpInternalWork();
+            TickType_t wait_ticks = remaining;
+#ifdef RODAKOS_RELEASE_TESTS
+            const uint32_t diag_wait_ms = rodakos::ReleaseTestDiagnosticWaitMs();
+            if (diag_wait_ms < 1000) {
+                wait_ticks =
+                    std::min(wait_ticks, std::max<TickType_t>(1, pdMS_TO_TICKS(diag_wait_ms)));
+            }
+#endif
+            if (ulTaskNotifyTake(pdTRUE, wait_ticks) != 0) PumpInternalWork();
+#ifdef RODAKOS_RELEASE_TESTS
+            rodakos::PumpReleaseTestDiagnostics();
+#endif
         }
     }
 }
@@ -822,26 +833,43 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
 
 #ifdef RODAKOS_RELEASE_TESTS
     rodakos::InstallReleaseTestDiagnostics({
-        ota_update_service,
-        camera_service,
-        web_rtc_camera_service,
-        web_rtc_display_service,
-        recording_service,
-        audio_service,
-        audio_focus_service,
-        voice_assistant_service,
-        voice_wake_service,
-        unified_mqtt_service,
-#if RODAKOS_BIGSMART_HAS_LAN_ONBOARDING
-        &lan_onboarding_service,
+        .ota = ota_update_service,
+        .camera = camera_service,
+        .webrtc_camera = web_rtc_camera_service,
+        .webrtc_display = web_rtc_display_service,
+#if RODAKOS_BIGSMART_HAS_AUDIO_RECORDER
+        .recording = &recording_service,
 #else
-        nullptr,
+        .recording = nullptr,
+#endif
+        .audio = audio_service,
+        .audio_focus = audio_focus_service,
+        .voice_assistant = voice_assistant_service,
+#if RODAKOS_BIGSMART_HAS_VOICE_LOCAL_WAKE
+        .voice_wake = &voice_wake_service,
+#else
+        .voice_wake = nullptr,
+#endif
+        .mqtt = unified_mqtt_service,
+#if RODAKOS_BIGSMART_HAS_LAN_ONBOARDING
+        .lan_onboarding = &lan_onboarding_service,
+#else
+        .lan_onboarding = nullptr,
 #endif
 #if RODAKOS_BIGSMART_HAS_SERIAL_PROVISIONING
-        &serial_provisioning_service,
+        .serial_provisioning = &serial_provisioning_service,
 #else
-        nullptr,
+        .serial_provisioning = nullptr,
 #endif
+        .display_service = &display_service,
+        .ui = state.ui,
+        .lvgl_display = state.disp,
+        .wake_main_loop = [](void* task) {
+            if (task != nullptr) {
+                xTaskNotifyGive(static_cast<TaskHandle_t>(task));
+            }
+        },
+        .wake_main_loop_context = xTaskGetCurrentTaskHandle(),
     });
 #endif
 

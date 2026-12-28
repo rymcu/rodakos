@@ -26,6 +26,39 @@ LAYOUT = {"app": (0x2A0000, 0xD50000), "recovery": (0x20000, 0x280000), "otadata
 HOME_MARKER = b"RODAKOS_HOME_HARDWARE_TEST_POPULATION_ACTIVE"
 FAULT_MARKER = b"RODAKOS_RELEASE_FAULT_INJECTION_ACTIVE"
 QEMU_SMOKE_MARKER = b"RODAKOS_QEMU_SMOKE_METRICS"
+MIRROR_MARKERS = (b"RODAK_SCREEN_MIRROR", b"<<RSM1:")
+FORBIDDEN_RELEASE_DIAG_COMPONENT = "rodakos_release_diag"
+FORBIDDEN_RELEASE_DIAG_UNITS = (
+    "screen_mirror_codec.cc",
+    "screen_mirror_diagnostic.cc",
+    "release_test_wiring.cc",
+    "lvgl_alloc_failure.cc",
+    "voice_lifecycle_diagnostic.cc",
+)
+FORBIDDEN_RELEASE_DIAG_HEADERS = (
+    "screen_mirror_codec.h",
+    "screen_mirror_diagnostic.h",
+    "release_test_wiring.h",
+    "lvgl_alloc_failure.h",
+    "voice_lifecycle_diagnostic.h",
+)
+FORBIDDEN_RELEASE_DIAG_SYMBOLS = (
+    r"\brodakos::ScreenMirrorDiagnostic::",
+    r"\brodakos::ScreenMirrorStreamParser::",
+    r"\brodakos::Rle565StreamEncoder::",
+    r"\brodakos::(?:Encode|Decode|Finalize|Format)ScreenMirror",
+    r"\brodakos::(?:InstallReleaseTestDiagnostics|InstallCompactReleaseScreenMirror|"
+    r"PumpReleaseTestDiagnostics|ReleaseTestDiagnosticWaitMs)\b",
+)
+
+
+def has_non_production_marker(data):
+    return (
+        HOME_MARKER in data
+        or FAULT_MARKER in data
+        or QEMU_SMOKE_MARKER in data
+        or any(marker in data for marker in MIRROR_MARKERS)
+    )
 
 
 def require(condition, message):
@@ -1127,6 +1160,34 @@ def stage_b_problems(features, components, config, sources, symbols):
     return problems
 
 
+def release_diag_problems(components, sources, symbols, header_deps=()):
+    """Production OFF (`RODAKOS_RELEASE_TESTS=OFF`) builds must keep zero release-diagnostic or
+    serial screen mirror components, translation units, header dependencies, or ELF definitions."""
+    problems = []
+    comp_hits = sorted(component_spellings(FORBIDDEN_RELEASE_DIAG_COMPONENT) & set(components))
+    if comp_hits:
+        problems.append(f"forbidden diagnostic component {FORBIDDEN_RELEASE_DIAG_COMPONENT} resolved as {comp_hits}")
+    leaked_units = sorted({
+        source for source in sources
+        if FORBIDDEN_RELEASE_DIAG_COMPONENT in path_parts(source)
+        or basename(source) in FORBIDDEN_RELEASE_DIAG_UNITS
+    })
+    if leaked_units:
+        problems.append(f"release diagnostic sources compiled in production flavor: {leaked_units[:6]}")
+    leaked_headers = sorted({
+        dep for dep in header_deps
+        if FORBIDDEN_RELEASE_DIAG_COMPONENT in path_parts(dep)
+        or basename(dep) in FORBIDDEN_RELEASE_DIAG_HEADERS
+    })
+    if leaked_headers:
+        problems.append(f"release diagnostic headers in production dependencies: {leaked_headers[:6]}")
+    for pattern in FORBIDDEN_RELEASE_DIAG_SYMBOLS:
+        hits = sorted(name for name in symbols if re.search(pattern, name))
+        if hits:
+            problems.append(f"ELF defines forbidden diagnostic symbol {pattern}: {hits[:4]}")
+    return problems
+
+
 def verify_trim_facts(target, spec, facts):
     """Check one trimmed build's collected facts against its recipe; report every violation."""
     features = set(spec["features"])
@@ -1223,6 +1284,7 @@ def verify_trim_facts(target, spec, facts):
     if apps != sorted(spec["apps"]):
         problems.append(f"registered apps {apps} are not {sorted(spec['apps'])}")
     problems.extend(stage_b_problems(features, components, config, sources, symbols))
+    problems.extend(release_diag_problems(present | lock_names, sources, symbols, facts["header_deps"]))
 
     problems.extend(app_partition_problems(facts["app_partitions"], facts["image_bytes"]))
 
@@ -1251,6 +1313,7 @@ def verify_bigsmart_stage_b(components, config, sources, symbols):
     resolved-configuration, unit and ELF rules as the trimmed targets, and compiles every gated unit
     of its features (the shell and soft keyboard included) exactly once."""
     problems = stage_b_problems(BIGSMART_FEATURES, components, config, sources, symbols)
+    problems.extend(release_diag_problems(components, sources, symbols))
     for gate, units, _ in GATED_TRANSLATION_UNITS:
         for unit in units:
             problems.extend(unit_count_problems("+".join(gate), unit,
@@ -1554,6 +1617,9 @@ def verify_headless_build_components(build_components, board_name):
             f"Headless board {board_name} pulled forbidden heavy UI/media components: {offending}")
     leaked = [name for name in BOARD_DEVICE_COMPONENTS if board_device_spellings(name) & set(build_components)]
     require(not leaked, f"Headless board {board_name} pulled board device components: {leaked}")
+    diag_leaked = sorted(component_spellings(FORBIDDEN_RELEASE_DIAG_COMPONENT) & set(build_components))
+    require(not diag_leaked,
+            f"Headless board {board_name} pulled release diagnostic component: {diag_leaked}")
     for required in ("rodakos_core", "rodakos_cloud", "rodakos_iot_kit", "main"):
         require(required in build_components,
                 f"Headless board {board_name} is missing mandatory component {required}")
@@ -1713,7 +1779,7 @@ def normalize_board_paths(root, expected_board="rymcu_bigsmart"):
 
 def verify_normal_image(image):
     data = image.read_bytes()
-    for marker in (HOME_MARKER, FAULT_MARKER, QEMU_SMOKE_MARKER):
+    for marker in (HOME_MARKER, FAULT_MARKER, QEMU_SMOKE_MARKER, *MIRROR_MARKERS):
         require(marker not in data, f"Test marker {marker.decode()} in normal image {image}")
 
 

@@ -359,7 +359,11 @@ void DisplayService::DetachWithLvglLock() {
     event_attached_ = false;
 }
 
+#ifdef RODAKOS_RELEASE_TESTS
+bool DisplayService::StartCapture(int width, int height, CaptureOwner owner) {
+#else
 bool DisplayService::StartCapture(int width, int height) {
+#endif
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     if (display_ == nullptr || width <= 0 || height <= 0) {
         SetError("Unsupported display capture dimensions");
@@ -386,7 +390,12 @@ bool DisplayService::StartCapture(int width, int height) {
             last_error_ = "Display service is closing";
             return false;
         }
+#ifdef RODAKOS_RELEASE_TESTS
+        if (capture_running_) return capture_owner_ == owner;
+        capture_owner_ = owner;
+#else
         if (capture_running_) return true;
+#endif
         const size_t frame_size = static_cast<size_t>(width) * height * 2;
         // 两份缓冲都可用后再发布，分配失败不能留下半初始化的镜像或卡住共享遮蔽态。
         std::vector<uint8_t> mirror(frame_size, 0);
@@ -448,11 +457,18 @@ bool DisplayService::StartCapture(int width, int height) {
     return true;
 }
 
+#ifdef RODAKOS_RELEASE_TESTS
+void DisplayService::StopCapture(CaptureOwner owner) {
+#else
 void DisplayService::StopCapture() {
+#endif
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     if (mutex_ == nullptr) return;
     {
         SemaphoreLock lock(mutex_);
+#ifdef RODAKOS_RELEASE_TESTS
+        if (!closing_ && capture_running_ && capture_owner_ != owner) return;
+#endif
         if (++capture_generation_ == 0) ++capture_generation_;
         capture_running_ = false;
         first_frame_ready_ = false;

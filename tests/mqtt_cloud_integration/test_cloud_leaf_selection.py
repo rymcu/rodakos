@@ -372,7 +372,8 @@ def bigsmart_problems(raw: str, lan: bool, serial: bool, release: bool) -> list[
         u.absent(r"\b(serial_provisioning_service|CompleteSerialLaunch|start_serial_provisioning|"
                  r"serial_provisioning_ctx|SetAppLaunchCallback)\b", "disabled serial referenced")
     if not release:
-        u.absent(r"\b(InstallReleaseTestDiagnostics|PumpReleaseTestDiagnostics)\b",
+        u.absent(r"\b(InstallReleaseTestDiagnostics|PumpReleaseTestDiagnostics|"
+                 r"ReleaseTestDiagnosticWaitMs)\b",
                  "production build wires release diagnostics")
     state = u.block("struct BigSmartBootState {")
     u.iff(lan, u.count("rodakos::LanOnboardingService* lan_onboarding_service = nullptr;", state) == 1,
@@ -416,9 +417,12 @@ def bigsmart_problems(raw: str, lan: bool, serial: bool, release: bool) -> list[
         u.need(u.count(snippet, compose) == 1, f"always wired: {snippet}")
     if release:
         args = top_level_args(u.block("rodakos::InstallReleaseTestDiagnostics(", compose))
-        u.need(len(args) == 12 and args[-2:] == [
-            "&lan_onboarding_service" if lan else "nullptr",
-            "&serial_provisioning_service" if serial else "nullptr"], f"release services: {args}")
+        expected_lan = ".lan_onboarding=" + ("&lan_onboarding_service" if lan else "nullptr")
+        expected_serial = ".serial_provisioning=" + (
+            "&serial_provisioning_service" if serial else "nullptr"
+        )
+        u.need(len(args) == 17 and expected_lan in args and expected_serial in args,
+               f"release services: {args}")
     start_stage = u.block("bool StartBigSmart(rodak::ProductContext& ctx)")
     u.iff(serial, u.count("state.serial_provisioning_service->SetAppLaunchCallback([system = state.system]"
                           "(const std::string& requested_id) { return system->navigation().RequestLaunch("
@@ -513,6 +517,7 @@ def release_wiring_problems(raw: str, lan: bool, serial: bool) -> list[str]:
         u.need(guard_body.endswith("return;") and uses and min(uses) > guard_at,
                "serial registration must follow the null guard")
         u.need(u.count("serial_provisioning.RegisterReleaseDiagnostic(", install) == 2 and
+               u.count("AttachScreenMirrorDiagnostic(serial_provisioning);", install) == 1 and
                u.count("serial_provisioning.SetMqttDropCallback(", install) == 1,
                "serial diagnostics registered")
     u.iff(lan and serial, u.count("if (g_state.lan_onboarding != nullptr) { serial_provisioning."
@@ -520,8 +525,10 @@ def release_wiring_problems(raw: str, lan: bool, serial: bool) -> list[str]:
                                   install) == 1, "null-safe LAN command registration")
     u.need(u.count("SetLanOnboardingTestCallback") == (1 if lan and serial else 0),
            "LAN command registered only with both channels")
-    u.need(u.block("void PumpReleaseTestDiagnostics()") ==
-           norm("if (g_voice_lifecycle_diagnostic != nullptr) { g_voice_lifecycle_diagnostic->Pump(); }"),
+    expected_pump = "if (g_voice_lifecycle_diagnostic != nullptr) { g_voice_lifecycle_diagnostic->Pump(); }"
+    if serial:
+        expected_pump += " if (g_screen_mirror_diagnostic != nullptr) { g_screen_mirror_diagnostic->Pump(); }"
+    u.need(u.block("void PumpReleaseTestDiagnostics()") == norm(expected_pump),
            "voice lifecycle pump")
     return u.problems
 
@@ -817,8 +824,9 @@ SOURCE_MUTATIONS = (
      "    });\n    services.", True, True, False),
     (BIGSMART_MAIN, "    ctx.start_serial_provisioning = [](void* svc) {\n        return static_cast<"
      "rodakos::SerialProvisioningService*>(svc)->Start();\n    };\n", "", False, True, False),
-    (BIGSMART_MAIN, "        rodakos::PumpReleaseTestDiagnostics();\n", "", True, True, True),
-    (BIGSMART_MAIN, "        &serial_provisioning_service,\n", "        nullptr,\n", True, True, True),
+    (BIGSMART_MAIN, "\n        rodakos::PumpReleaseTestDiagnostics();\n", "\n", True, True, True),
+    (BIGSMART_MAIN, "        .serial_provisioning = &serial_provisioning_service,\n",
+     "        .serial_provisioning = nullptr,\n", True, True, True),
     (BIGSMART_MAIN, "#ifdef RODAKOS_RELEASE_TESTS\n    rodakos::InstallReleaseTestDiagnostics(",
      "#if 1\n    rodakos::InstallReleaseTestDiagnostics(", True, True, False),
     (BIGSMART_MAIN, "    if (!rodakos::SerialProvisioningService::RecoverPendingTransaction(\n"
@@ -846,8 +854,10 @@ SOURCE_MUTATIONS = (
      "SetLanOnboardingTestCallback(HandleLanOnboardingTestCommand);\n    }\n",
      "    serial_provisioning.SetLanOnboardingTestCallback(HandleLanOnboardingTestCommand);\n",
      True, True, None),
-    (RELEASE_WIRING, "    g_voice_lifecycle_diagnostic = &voice_lifecycle_diagnostic;\n", "", False, False, None),
+    (RELEASE_WIRING, "        g_voice_lifecycle_diagnostic = &voice_lifecycle_diagnostic;\n", "", False, False, None),
     (RELEASE_WIRING, "        g_voice_lifecycle_diagnostic->Pump();\n", "", False, True, None),
+    (RELEASE_WIRING, "#if RODAKOS_RELEASE_DIAG_HAS_SCREEN_MIRROR\n    if (config.serial_provisioning == nullptr) {",
+     "#if 1\n    if (config.serial_provisioning == nullptr) {", False, False, None),
     (STANDARD_RUNTIME, "    if (state.lan_onboarding != nullptr && state.lan_onboarding->PumpInternalStackWork()) {"
      "\n        ran = true;\n    }\n", "", True, False, None),
     (RELEASE_WIRING, "#if RODAKOS_RELEASE_DIAG_HAS_LAN_ONBOARDING && RODAKOS_RELEASE_DIAG_HAS_SERIAL_"
@@ -1206,7 +1216,20 @@ class CloudLeafSelectionTests(unittest.TestCase):
 
     def unit_problems(self, relative: str, lan: bool | None, serial: bool | None,
                       release: bool | None, text: str | None = None) -> list[str]:
-        defines = ("RODAKOS_RELEASE_TESTS=1",) if release else ()
+        if relative == RELEASE_WIRING:
+            defines = (
+                "RODAKOS_RELEASE_TESTS=1",
+                "RODAKOS_RELEASE_DIAG_HAS_UI=1",
+                "RODAKOS_RELEASE_DIAG_HAS_DISPLAY_SERVICE=1",
+                "RODAKOS_RELEASE_DIAG_HAS_AUDIO=1",
+                "RODAKOS_RELEASE_DIAG_HAS_VOICE=1",
+                "RODAKOS_RELEASE_DIAG_HAS_CAMERA=1",
+                "RODAKOS_RELEASE_DIAG_HAS_RTC=1",
+                "CONFIG_RODAKOS_VOICE_LOCAL_WAKE=1",
+                "CONFIG_RODAKOS_AUDIO_RECORDER=1",
+            )
+        else:
+            defines = ("RODAKOS_RELEASE_TESTS=1",) if release else ()
         raw = self.preprocessed(relative, lan=lan, serial=serial, defines=defines, text=text)
         if relative == BIGSMART_MAIN:
             return bigsmart_problems(raw, lan, serial, bool(release))
