@@ -2850,9 +2850,9 @@ void VoiceAssistantService::RecordPlaybackFrameLocked(int frame_duration_ms, int
     if (!playback_vad_started_) {
         barge_in_policy_.StartPlayback(static_cast<uint32_t>(now_us / 1000));
         playback_vad_started_ = true;
-        recorder_.SetPlaybackActive(true);
         ESP_LOGI(TAG, "Playback started: playback_epoch=%" PRIu32,
                  playback_epoch_policy_.current_epoch());
+        recorder_.SetPlaybackActive(true);
     }
     playback_.ExtendDeadline(frame_duration_ms, now_us);
 }

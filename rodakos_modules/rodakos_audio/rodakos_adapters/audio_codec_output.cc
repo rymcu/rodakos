@@ -49,6 +49,27 @@ constexpr struct {
 // Linear span of the codec's default curve for volumes 1..100.
 constexpr float kCodecDefaultMinDb = -50.0f;
 constexpr float kCodecDefaultMaxDb = 0.0f;
+constexpr int kHighVolumeConditioningStart = 85;
+constexpr uint32_t kMinConditioningSampleRate = 8000;
+constexpr float kPi = 3.14159265358979323846f;
+
+// Above volume 85 (-3.6 dB..0 dB on ES8311), the 3.3 V NS4150B BTL speaker stage and small
+// enclosure excite +19..+23 dB acoustic resonance around 880 Hz and 1.65 kHz plus crest
+// compression downstream of the ES8311 OUTP/OUTN -> ES7210 MIC3 loopback tap. Conditioning PCM
+// upstream of ES8311 keeps MIC3 linearly coherent with the speaker drive while preventing
+// unmodeled downstream nonlinear echo at high playback volume.
+float RunBiquadSample(float x,
+                      float b0, float b1, float b2, float a1, float a2,
+                      float& z1, float& z2) {
+    const float y = b0 * x + z1;
+    z1 = b1 * x - a1 * y + z2;
+    z2 = b2 * x - a2 * y;
+    return y;
+}
+
+int16_t QuantizePcm16(float sample) {
+    return static_cast<int16_t>(std::lrintf(std::clamp(sample, -32767.0f, 32767.0f)));
+}
 
 float VolumeCurveDb(int volume) {
     if (volume >= kVolumeCurve[std::size(kVolumeCurve) - 1].volume) {
@@ -191,6 +212,8 @@ bool AudioCodecOutput::Open(uint32_t sample_rate, uint16_t channels, uint16_t bi
         Close();
         return false;
     }
+    ResetConditioningState();
+    UpdateConditioningForVolume(volume);
     return true;
 }
 
@@ -218,15 +241,73 @@ bool AudioCodecOutput::Write(const void* data, int bytes) {
     while (frames > 0) {
         const size_t chunk = std::min(frames, kWriteChunkFrames);
         int16_t* slot = frame_buffer_;
-        for (size_t i = 0; i < chunk; ++i) {
-            const int16_t left = samples[0];
-            const int16_t right = channels_ == 2 ? samples[1] : left;
-            slot[0] = left;
-            slot[1] = left;
-            slot[2] = right;
-            slot[3] = right;
-            samples += channels_;
-            slot += kCodecFrameSlots;
+        if (!conditioning_active_) {
+            for (size_t i = 0; i < chunk; ++i) {
+                const int16_t left = samples[0];
+                const int16_t right = channels_ == 2 ? samples[1] : left;
+                slot[0] = left;
+                slot[1] = left;
+                slot[2] = right;
+                slot[3] = right;
+                samples += channels_;
+                slot += kCodecFrameSlots;
+            }
+        } else {
+            for (size_t i = 0; i < chunk; ++i) {
+                float y_left = RunBiquadSample(
+                    static_cast<float>(samples[0]),
+                    stage1_coeffs_.b0, stage1_coeffs_.b1, stage1_coeffs_.b2,
+                    stage1_coeffs_.a1, stage1_coeffs_.a2,
+                    stage1_state_[0].z1, stage1_state_[0].z2);
+                y_left = RunBiquadSample(
+                    y_left,
+                    stage2_coeffs_.b0, stage2_coeffs_.b1, stage2_coeffs_.b2,
+                    stage2_coeffs_.a1, stage2_coeffs_.a2,
+                    stage2_state_[0].z1, stage2_state_[0].z2);
+                y_left = RunBiquadSample(
+                    y_left,
+                    stage3_coeffs_.b0, stage3_coeffs_.b1, stage3_coeffs_.b2,
+                    stage3_coeffs_.a1, stage3_coeffs_.a2,
+                    stage3_state_[0].z1, stage3_state_[0].z2);
+                float y_right = y_left;
+                float peak = std::fabs(y_left);
+                if (channels_ == 2) {
+                    y_right = RunBiquadSample(
+                        static_cast<float>(samples[1]),
+                        stage1_coeffs_.b0, stage1_coeffs_.b1, stage1_coeffs_.b2,
+                        stage1_coeffs_.a1, stage1_coeffs_.a2,
+                        stage1_state_[1].z1, stage1_state_[1].z2);
+                    y_right = RunBiquadSample(
+                        y_right,
+                        stage2_coeffs_.b0, stage2_coeffs_.b1, stage2_coeffs_.b2,
+                        stage2_coeffs_.a1, stage2_coeffs_.a2,
+                        stage2_state_[1].z1, stage2_state_[1].z2);
+                    y_right = RunBiquadSample(
+                        y_right,
+                        stage3_coeffs_.b0, stage3_coeffs_.b1, stage3_coeffs_.b2,
+                        stage3_coeffs_.a1, stage3_coeffs_.a2,
+                        stage3_state_[1].z1, stage3_state_[1].z2);
+                    peak = std::max(peak, std::fabs(y_right));
+                }
+                float target_gain = 1.0f;
+                if (peak > limiter_threshold_) {
+                    target_gain = (limiter_threshold_ + 0.20f * (peak - limiter_threshold_)) / peak;
+                }
+                const float coeff = target_gain < limiter_gain_
+                                        ? limiter_attack_coeff_
+                                        : limiter_release_coeff_;
+                limiter_gain_ = coeff * limiter_gain_ + (1.0f - coeff) * target_gain;
+                const int16_t left = QuantizePcm16(y_left * limiter_gain_);
+                const int16_t right = channels_ == 2
+                                          ? QuantizePcm16(y_right * limiter_gain_)
+                                          : left;
+                slot[0] = left;
+                slot[1] = left;
+                slot[2] = right;
+                slot[3] = right;
+                samples += channels_;
+                slot += kCodecFrameSlots;
+            }
         }
         const int ret = esp_codec_dev_write(
             codec, frame_buffer_, static_cast<int>(chunk * kCodecFrameSlots * sizeof(int16_t)));
@@ -250,6 +331,7 @@ bool AudioCodecOutput::SetVolume(int volume) {
         ESP_LOGW(TAG, "Failed to set volume to %d", volume);
         return false;
     }
+    UpdateConditioningForVolume(volume);
     return true;
 }
 
@@ -262,11 +344,82 @@ bool AudioCodecOutput::MatchesOpenFormat(uint32_t sample_rate,
            bits_per_sample_ == bits_per_sample;
 }
 
+void AudioCodecOutput::UpdateConditioningForVolume(int volume) {
+    if (!codec_open_ || volume <= kHighVolumeConditioningStart ||
+        sample_rate_ < kMinConditioningSampleRate) {
+        if (conditioning_active_) {
+            conditioning_active_ = false;
+            ResetConditioningState();
+        }
+        return;
+    }
+    const float sr = static_cast<float>(sample_rate_);
+    auto make_peaking = [sr](float center_hz, float q, float gain_db) -> BiquadCoeffs {
+        if (std::fabs(gain_db) < 1e-4f || center_hz <= 0.0f || center_hz >= 0.45f * sr) {
+            return {};
+        }
+        const float amp = std::pow(10.0f, gain_db / 40.0f);
+        const float w0 = 2.0f * kPi * center_hz / sr;
+        const float cos_w0 = std::cos(w0);
+        const float alpha_q = std::sin(w0) / (2.0f * q);
+        const float inv_a0 = 1.0f / (1.0f + alpha_q / amp);
+        BiquadCoeffs c;
+        c.b0 = (1.0f + alpha_q * amp) * inv_a0;
+        c.b1 = (-2.0f * cos_w0) * inv_a0;
+        c.b2 = (1.0f - alpha_q * amp) * inv_a0;
+        c.a1 = c.b1;
+        c.a2 = (1.0f - alpha_q / amp) * inv_a0;
+        return c;
+    };
+    auto make_high_shelf = [sr](float shelf_hz, float gain_db) -> BiquadCoeffs {
+        if (std::fabs(gain_db) < 1e-4f || shelf_hz <= 0.0f || shelf_hz >= 0.45f * sr) {
+            return {};
+        }
+        const float amp = std::pow(10.0f, gain_db / 40.0f);
+        const float w0 = 2.0f * kPi * shelf_hz / sr;
+        const float cos_w0 = std::cos(w0);
+        const float two_sqrt_a_alpha =
+            2.0f * std::sqrt(amp) * (std::sin(w0) * 0.5f * std::sqrt(2.0f));
+        const float inv_a0 =
+            1.0f / ((amp + 1.0f) - (amp - 1.0f) * cos_w0 + two_sqrt_a_alpha);
+        BiquadCoeffs c;
+        c.b0 = amp * ((amp + 1.0f) + (amp - 1.0f) * cos_w0 + two_sqrt_a_alpha) * inv_a0;
+        c.b1 = -2.0f * amp * ((amp - 1.0f) + (amp + 1.0f) * cos_w0) * inv_a0;
+        c.b2 = amp * ((amp + 1.0f) + (amp - 1.0f) * cos_w0 - two_sqrt_a_alpha) * inv_a0;
+        c.a1 = 2.0f * ((amp - 1.0f) - (amp + 1.0f) * cos_w0) * inv_a0;
+        c.a2 = ((amp + 1.0f) - (amp - 1.0f) * cos_w0 - two_sqrt_a_alpha) * inv_a0;
+        return c;
+    };
+
+    const float lin = std::clamp(
+        static_cast<float>(volume - kHighVolumeConditioningStart) / 15.0f, 0.0f, 1.0f);
+    const float alpha = std::pow(lin, 0.80f);
+    stage1_coeffs_ = make_peaking(880.0f, 2.0f, -4.8f * alpha);
+    stage2_coeffs_ = make_peaking(1680.0f, 1.3f, -8.5f * alpha);
+    stage3_coeffs_ = make_high_shelf(1400.0f, -4.5f * alpha);
+    limiter_threshold_ = 11200.0f - 5000.0f * lin;
+    limiter_attack_coeff_ = std::exp(-1.0f / (0.001f * sr));
+    limiter_release_coeff_ = std::exp(-1.0f / (0.015f * sr));
+    conditioning_active_ = true;
+}
+
+void AudioCodecOutput::ResetConditioningState() {
+    stage1_state_[0] = {};
+    stage1_state_[1] = {};
+    stage2_state_[0] = {};
+    stage2_state_[1] = {};
+    stage3_state_[0] = {};
+    stage3_state_[1] = {};
+    limiter_gain_ = 1.0f;
+}
+
 void AudioCodecOutput::ClearOpenFormat() {
     codec_open_ = false;
+    conditioning_active_ = false;
     sample_rate_ = 0;
     channels_ = 0;
     bits_per_sample_ = 0;
+    ResetConditioningState();
 }
 
 }  // namespace rodakos

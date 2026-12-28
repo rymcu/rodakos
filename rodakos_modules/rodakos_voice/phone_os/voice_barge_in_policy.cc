@@ -40,6 +40,9 @@ constexpr uint64_t kStrongSpeechEchoRatio = 96;
 constexpr uint32_t kHeadroomLoudInputPower = 3000000;
 constexpr uint64_t kHeadroomResidualRatio = 5;
 constexpr uint64_t kHeadroomStrongEchoRatio = 64;
+// Latched 24 dB gain persists across TTS pauses while far-field speech stays 6 dB lower.
+constexpr uint32_t kHeadroomQuietInputPower = 200000;
+constexpr uint32_t kHeadroomQuietSpeechPower = 3072;
 
 struct FrameEnergy {
     bool quiet = false;
@@ -53,13 +56,19 @@ struct FrameEnergy {
     }
 };
 
-FrameEnergy ClassifyFrame(uint32_t pcm_power, uint32_t input_power, bool adc_headroom) {
+FrameEnergy ClassifyFrame(uint32_t pcm_power, uint32_t input_power, bool adc_headroom,
+                          bool allow_quiet_headroom = false) {
     FrameEnergy energy;
     // WebRTC VAD also labels low-level residual playback as speech after AEC.
     // Require AC energy; DC offset must not turn a quiet frame into speech.
-    energy.quiet =
-        pcm_power < VoiceBargeInPolicy::EffectiveSpeechPower(
-                        VoiceBargeInPolicy::kMinimumSpeechPower, adc_headroom);
+    uint32_t minimum_speech_power = VoiceBargeInPolicy::EffectiveSpeechPower(
+        VoiceBargeInPolicy::kMinimumSpeechPower, adc_headroom);
+    if (allow_quiet_headroom && adc_headroom && input_power != 0 &&
+        input_power <= kHeadroomQuietInputPower &&
+        static_cast<uint64_t>(pcm_power) * kMarginalResidualPowerRatio > input_power) {
+        minimum_speech_power = kHeadroomQuietSpeechPower;
+    }
+    energy.quiet = pcm_power < minimum_speech_power;
     const bool below_strong_speech =
         pcm_power < VoiceBargeInPolicy::EffectiveSpeechPower(
                         VoiceBargeInPolicy::kStrongSpeechPower, adc_headroom);
@@ -284,7 +293,7 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
         return false;
     }
 
-    const FrameEnergy energy = ClassifyFrame(pcm_power, input_power, adc_headroom);
+    const FrameEnergy energy = ClassifyFrame(pcm_power, input_power, adc_headroom, true);
     if (energy.quiet) stats_.quiet_rejected_ms += duration_ms;
     if (energy.echo) stats_.echo_rejected_ms += duration_ms;
 
@@ -344,11 +353,17 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
         stable_headroom_ms_ >= kSpeechConfirmMs && clarity >= Clarity::kNearCandidate &&
         window.near_candidate_ms >= kNearCandidateMs && window.near_candidate_ms > duration_ms &&
         window.low_attenuation_ms >= kLowAttenuationMs;
+    const bool strong_headroom_clear =
+        window.low_attenuation_ms != 0 || window.clear_measured_ms >= kNearCandidateMs;
     const uint32_t headroom_required_ms =
-        window.clear_measured_ms != 0 ? kSpeechEvidenceMs : kHeadroomResidualEvidenceMs;
-    const bool exclude_deep =
-        fast_clear || sparse_clear ||
-        (adc_headroom && speech_ms_ >= kSpeechConfirmMs && window.non_deep_ms >= headroom_required_ms);
+        (strong_headroom_clear || clarity != Clarity::kNone)
+            ? kSpeechEvidenceMs
+            : kHeadroomResidualEvidenceMs;
+    const bool headroom_non_deep =
+        adc_headroom && speech_ms_ >= kSpeechConfirmMs &&
+        window.non_deep_ms >= headroom_required_ms &&
+        (strong_headroom_clear || passed);
+    const bool exclude_deep = fast_clear || sparse_clear || headroom_non_deep;
     const uint32_t normal_required_ms =
         window.has_clear_frame ? kSpeechEvidenceMs : kResidualEvidenceMs;
     const bool normal_pass = !adc_headroom && speech_ms_ >= kSpeechConfirmMs &&

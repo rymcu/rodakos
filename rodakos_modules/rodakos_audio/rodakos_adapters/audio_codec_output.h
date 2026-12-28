@@ -28,14 +28,40 @@ public:
     void ReleaseIdleFrameBuffer();
 
 private:
+    struct BiquadCoeffs {
+        float b0 = 1.0f;
+        float b1 = 0.0f;
+        float b2 = 0.0f;
+        float a1 = 0.0f;
+        float a2 = 0.0f;
+    };
+
+    struct BiquadState {
+        float z1 = 0.0f;
+        float z2 = 0.0f;
+    };
+
     bool MatchesOpenFormat(uint32_t sample_rate, uint16_t channels, uint16_t bits_per_sample) const;
+    void UpdateConditioningForVolume(int volume);
+    void ResetConditioningState();
     void ClearOpenFormat();
 
     bool initialized_ = false;
     bool codec_open_ = false;
+    bool conditioning_active_ = false;
     uint32_t sample_rate_ = 0;
     uint16_t channels_ = 0;
     uint16_t bits_per_sample_ = 0;
+    BiquadCoeffs stage1_coeffs_{};
+    BiquadCoeffs stage2_coeffs_{};
+    BiquadCoeffs stage3_coeffs_{};
+    BiquadState stage1_state_[2]{};
+    BiquadState stage2_state_[2]{};
+    BiquadState stage3_state_[2]{};
+    float limiter_threshold_ = 32767.0f;
+    float limiter_attack_coeff_ = 0.0f;
+    float limiter_release_coeff_ = 0.0f;
+    float limiter_gain_ = 1.0f;
     void* dac_handle_ = nullptr;
     // PSRAM staging for the codec's four-slot frame; kept until Deinit.
     int16_t* frame_buffer_ = nullptr;

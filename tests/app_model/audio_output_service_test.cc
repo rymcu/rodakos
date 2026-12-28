@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <limits>
 #include <thread>
 #include <vector>
@@ -667,4 +668,104 @@ RODAK_TEST("WakeEchoDuckController decouples attack, mid-release, and final-rele
     fail_volume_write = false;
     RODAK_CHECK(output.OpenForOwner("next-owner", 16000, 1, 16));
     RODAK_CHECK_EQ(codec_volume, Codec(100));
+}
+
+RODAK_TEST("High-volume playback damps speaker resonance bands and soft-limits crest peaks while preserving <= 85 identity") {
+    constexpr uint32_t kRate = 24000;
+    constexpr size_t kFrames = 2400;
+    constexpr double kTwoPi = 6.28318530717958647692;
+
+    auto make_sine = [&](double freq_hz, double amplitude) {
+        std::vector<int16_t> pcm(kFrames);
+        for (size_t i = 0; i < kFrames; ++i) {
+            const double v = amplitude * std::sin(kTwoPi * freq_hz * static_cast<double>(i) /
+                                                  static_cast<double>(kRate));
+            pcm[i] = static_cast<int16_t>(std::lround(v));
+        }
+        return pcm;
+    };
+
+    auto tail_rms = [](const std::vector<int16_t>& written_slots, size_t start_frame) {
+        double sum_sq = 0.0;
+        const size_t total_frames = written_slots.size() / 4;
+        for (size_t i = start_frame; i < total_frames; ++i) {
+            const double s = static_cast<double>(written_slots[i * 4]);
+            sum_sq += s * s;
+        }
+        return std::sqrt(sum_sq / static_cast<double>(total_frames - start_frame));
+    };
+
+    // 1. Volume <= 85 is bit-exact identity passthrough.
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    RODAK_CHECK(output.SetVolume(85));
+    RODAK_CHECK(output.OpenForOwner("tts", kRate, 1, 16));
+    const int16_t raw_probe[] = {100, -200, 18000, -24000, 32767};
+    RODAK_CHECK(output.WriteForOwner("tts", raw_probe, sizeof(raw_probe)));
+    for (size_t i = 0; i < 5; ++i) {
+        for (size_t slot = 0; slot < 4; ++slot) {
+            RODAK_CHECK_EQ(fake_codec::written[i * 4 + slot], raw_probe[i]);
+        }
+    }
+
+    // 2. Measure frequency-selective resonance damping below the limiter threshold (amp = 4000).
+    auto measure_gain = [&](int volume, double freq_hz) {
+        const auto tone = make_sine(freq_hz, 4000.0);
+        double in_sq = 0.0;
+        for (size_t i = kFrames / 2; i < kFrames; ++i) {
+            const double s = static_cast<double>(tone[i]);
+            in_sq += s * s;
+        }
+        const double in_rms = std::sqrt(in_sq / static_cast<double>(kFrames - kFrames / 2));
+
+        fake_codec::written.clear();
+        output.CloseForOwner("tts");
+        RODAK_CHECK(output.SetVolume(volume));
+        RODAK_CHECK(output.OpenForOwner("tts", kRate, 1, 16));
+        RODAK_CHECK(output.WriteForOwner(
+            "tts", tone.data(), static_cast<int>(tone.size() * sizeof(int16_t))));
+        RODAK_CHECK_EQ(fake_codec::written.size(), tone.size() * 4);
+        for (size_t i = 0; i < tone.size(); ++i) {
+            RODAK_CHECK_EQ(fake_codec::written[i * 4], fake_codec::written[i * 4 + 1]);
+            RODAK_CHECK_EQ(fake_codec::written[i * 4 + 2], fake_codec::written[i * 4 + 3]);
+            RODAK_CHECK_EQ(fake_codec::written[i * 4], fake_codec::written[i * 4 + 2]);
+        }
+        return tail_rms(fake_codec::written, kFrames / 2) / in_rms;
+    };
+
+    const double g400_v100 = measure_gain(100, 400.0);
+    const double g880_v100 = measure_gain(100, 880.0);
+    const double g1650_v90 = measure_gain(90, 1650.0);
+    const double g1650_v100 = measure_gain(100, 1650.0);
+
+    // Speech low-frequency body (400 Hz -> ~0.92x at Vol 100) stays near unity, while the
+    // cascaded 880 Hz (~0.42x at Vol 100) and 1650 Hz (~0.25x at Vol 100, ~0.56x at Vol 90)
+    // resonance + high-shelf stages selectively damp the enclosure cavity peak.
+    RODAK_CHECK(g400_v100 > 0.89 && g400_v100 <= 1.01);
+    RODAK_CHECK(g880_v100 > 0.37 && g880_v100 < 0.49);
+    RODAK_CHECK(g1650_v90 > 0.50 && g1650_v90 < 0.63);
+    RODAK_CHECK(g1650_v100 > 0.20 && g1650_v100 < 0.31);
+    RODAK_CHECK(g1650_v100 < g1650_v90);
+
+    // 3. Smooth peak limiter compresses high-crest peaks at Vol 100 without clipping or frame loss.
+    const auto crest = make_sine(400.0, 24000.0);
+    fake_codec::written.clear();
+    output.CloseForOwner("tts");
+    RODAK_CHECK(output.SetVolume(100));
+    RODAK_CHECK(output.OpenForOwner("tts", kRate, 1, 16));
+    RODAK_CHECK(output.WriteForOwner(
+        "tts", crest.data(), static_cast<int>(crest.size() * sizeof(int16_t))));
+    int max_tail_abs = 0;
+    for (size_t i = kFrames / 4; i < kFrames; ++i) {
+        max_tail_abs = std::max(max_tail_abs, std::abs(static_cast<int>(fake_codec::written[i * 4])));
+    }
+    RODAK_CHECK(max_tail_abs > 6200 && max_tail_abs <= 12500);
+
+    // 4. Lowering volume back to <= 85 mid-stream immediately restores bit-exact passthrough.
+    fake_codec::written.clear();
+    RODAK_CHECK(output.SetVolume(80));
+    RODAK_CHECK(output.WriteForOwner("tts", raw_probe, sizeof(raw_probe)));
+    for (size_t i = 0; i < 5; ++i) {
+        RODAK_CHECK_EQ(fake_codec::written[i * 4], raw_probe[i]);
+    }
 }

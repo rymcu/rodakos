@@ -50,6 +50,7 @@ constexpr uint16_t kBitsPerSample = 16;
 constexpr uint16_t kInputChannelMask = 0;
 constexpr int kInputGain = 30;
 constexpr int kHighPlaybackInputGain = 24;
+constexpr int kHighPlaybackHeadroomVolume = 85;
 
 struct ReferenceSetting {
     AudioCodecInput::InputGainProfile profile;
@@ -1596,10 +1597,14 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
 #endif
     bool use_adc_headroom = use_reference && mic_selector_.needs_adc_headroom();
     if (mode == Mode::kConversation) {
-        if (!use_adc_headroom && adc_headroom_active_ &&
-            conversation_playback_active_.load(std::memory_order_relaxed)) {
-            // Keep 24 dB latched across 1-2 s inter-clause TTS pauses so the linear AEC
-            // echo path does not toggle 24 -> 30 -> 24 dB mid-reply.
+        const bool high_volume_playback =
+            use_reference && read_volume_ != nullptr &&
+            read_volume_() >= kHighPlaybackHeadroomVolume;
+        if (!use_adc_headroom &&
+            conversation_playback_active_.load(std::memory_order_relaxed) &&
+            (adc_headroom_active_ || high_volume_playback)) {
+            // Pre-engage 24 dB at playback start when volume >= 85 and keep it latched
+            // across inter-clause TTS pauses so the linear AEC path never steps mid-reply.
             use_adc_headroom = true;
         }
         if (use_adc_headroom) {

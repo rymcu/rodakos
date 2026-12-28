@@ -12,7 +12,7 @@ The BigSmart ES7210 codec outputs four 16 kHz TDM slots wired to board channels 
 - Hardware `MIC2` maps to `ADC_MIC1P/N`.
 - `MIC3` carries the ES8311 speaker loopback as the AEC reference.
 
-The conversation frontend (`rodakos_modules/rodakos_voice/phone_os/voice_audio_frontend.cc`) reads the four-channel stream from `AudioCodecInput` (`rodakos_modules/rodakos_audio/rodakos_adapters/audio_codec_input.cc`). It picks the active microphone, pairs it with the loopback reference as `M/R`, and feeds ESP-SR AFE (`AEC_MODE_VOIP_HIGH_PERF`) with WebRTC VAD (`VAD_MODE_0`). Recorder uses separate input ownership and uniform default gains. Conversation and wake capture step `MIC3` reference gain by system output volume (`0–68`: 9 dB / `±24,576` trip, `69–81`: 6 dB / `±17,398`, `82–93`: 3 dB / `±12,317`, `94–100`: 0 dB / `±8,720`). `AudioCodecInput` applies per-slot TDM gains only when `is_tdm_4slot_ == true`, leaving ESP32-P4 2-slot ES8311 capture untouched. Four `MIC3` samples past the active band threshold—or two main-mic peaks at `±30,000` during sustained reference energy (`≥ 1024²`)—engage first-stage `24 dB` microphone headroom (`0 dB` reference). Conversation playback latches `24 dB` across 1–2 s inter-clause TTS pauses so the linear AEC path never toggles `24 -> 30 -> 24 dB` mid-reply. Idle wake monitoring adds a second `18 dB` stage under persistent main-mic overload.
+The conversation frontend (`rodakos_modules/rodakos_voice/phone_os/voice_audio_frontend.cc`) reads the four-channel stream from `AudioCodecInput` (`rodakos_modules/rodakos_audio/rodakos_adapters/audio_codec_input.cc`). It picks the active microphone, pairs it with the loopback reference as `M/R`, and feeds ESP-SR AFE (`AEC_MODE_VOIP_HIGH_PERF`) with WebRTC VAD (`VAD_MODE_0`). Recorder uses separate input ownership and uniform default gains. Conversation and wake capture step `MIC3` reference gain by system output volume (`0–68`: 9 dB / `±24,576` trip, `69–81`: 6 dB / `±17,398`, `82–93`: 3 dB / `±12,317`, `94–100`: 0 dB / `±8,720`). `AudioCodecInput` applies per-slot TDM gains only when `is_tdm_4slot_ == true`, leaving ESP32-P4 2-slot ES8311 capture untouched. At volume 85 or above, conversation playback pre-engages `24 dB` microphone headroom (`0 dB` reference) when TTS starts. Below volume 85, four `MIC3` samples past the band threshold engage `24 dB` headroom. Two main-microphone peaks at `±30,000` during active reference energy (`≥ 1024²`) also engage `24 dB` headroom. Conversation playback latches `24 dB` across 1–2 s inter-clause TTS pauses so the linear AEC path never steps mid-reply. Idle wake monitoring adds a second `18 dB` stage under persistent main-microphone overload. Above volume 85 at sample rates from 8 kHz upward, `AudioCodecOutput` (`rodakos_modules/rodakos_audio/rodakos_adapters/audio_codec_output.cc`) conditions downlink PCM before `ES8311`. It cascades `880 Hz` (Q=2.0) and `1,680 Hz` (Q=1.3) peaking cuts, a `1,400 Hz` high-shelf cut, and a `5:1` smooth peak limiter. Volumes at or below 85 keep bit-exact integer passthrough. Conditioning upstream of `ES8311` attenuates enclosure resonance and amplifier crest compression while keeping the `MIC3` loopback linearly coherent.
 
 `VoiceInputPowerHistory` normalizes settled `24 dB` reads onto the `30 dB` power scale at ingest and scales once to the target frame gain. `VoicePcmAssembler` flags `gain_transition` across the 64 ms RX DMA settling window plus 200 ms AFE delay and mixed-gain sub-chunks. Transitional frames stream normal Opus and VAD uplink without triggering local barge-in. Idle wake monitoring runs its synchronous canceller ahead of MultiNet, detailed in [Wake Word Evaluation](voice-wake-evaluation.md#wake-frontend-aec-and-agc).
 
@@ -38,6 +38,8 @@ The output RMS excludes DC.
 | 24 dB | 128 | ≥256 | 64× | Input ≥3,000,000 and ratio ≥5× | Ratio ≥48× at any PCM power |
 
 Weak output has a 32× limit and counts as residual at 16× or more.
+At 24 dB, VAD-positive frames during quiet reference (`input_power <= 200,000` and ratio `< 16×`) lower the minimum PCM power to `3,072`.
+That quiet-reference floor applies only during VAD speech and never enters the pre-onset silence buffer.
 Unknown input power skips the ratio check but cannot establish measured clear speech.
 At 24 dB, such a frame can add evidence time but cannot lower the threshold by itself.
 At 30 dB, the policy still counts a frame with unknown input as non-residual if its energy reaches the minimum.
@@ -53,6 +55,8 @@ The table shows how long frames must pass both energy checks in the last 360 ms.
 
 At 24 dB, deep frames count only toward the full 360 ms.
 Shorter decisions also ignore leading deep frames when they select the onset.
+At 24 dB, the 180 ms non-deep threshold requires `< 8×` speech, 120 ms of clear speech, or a clear confirming frame.
+Otherwise, mixed windows require 300 ms of non-deep evidence and a passing confirming frame.
 A 240 ms run can trigger an early interruption with 180 ms of measured clear speech.
 Each frame must pass both checks. Its input power must be known, and the frame must show no residual echo.
 
@@ -74,7 +78,7 @@ A quiet first speech frame can wait for a later clear frame.
 New silence, invalid VAD, missing frames or a gain transition discard a pending prefix.
 
 One VAD silence frame ends the run and clears accumulated evidence.
-After a silence shorter than 180 ms, the 24 dB policy stays armed. The 30 dB policy requires another 180 ms of silence.
+After initial 180 ms arming, a shorter silence or 24 dB gain transition leaves 24 dB armed. The 30 dB policy requires another 180 ms of silence.
 A low-energy speech frame between syllables does not end the run.
 Brief noise, invalid VAD, missing frames and stale PCM cannot trigger an interruption.
 
@@ -272,7 +276,7 @@ Hann windows with a 320-sample hop, including both band edges.
 | 100 | −0.38 dB | −0.76 dB | −1.66 dB | −1.63 dB |
 
 The calculation only estimates the change at the electrical reference.
-The playback path stays unchanged. Measuring acoustic distortion and perceived
+That earlier build left the playback path unchanged. Measuring acoustic distortion and perceived
 loudness requires a speaker test with and without the filters. These measurements
 do not separate the effects of the enclosure and amplifier.
 
@@ -759,6 +763,56 @@ All three Camera preview and close cycles passed. The median internal heap drop 
 **Speaker interruptions and completed replies on the same connection each reached 13/16. Issue #110 requires 16/16.**
 Different stories and room acoustics prevent attribution to the policy alone.
 This batch did not include controlled human double-talk at 0.5 m or 1.5 m.
+
+### COM6 joint regression (2026-12-28)
+
+This run tested upstream high-volume speaker conditioning, playback-start `24 dB` pre-engagement, and the `24 dB` clear-confirmation rules on `COM6`.
+WSL Debian ASan and UBSan checks passed all 515 app-model tests, 112 frontend identity tests, 39 wake tests, and `voice_volume_service`.
+Header isolation passed 10/10 checks, and `check_dependency_pins.py` verified all 21 dependency pins.
+Recorded trace replays kept 0/78 pure-playback false triggers and 0/960 across all six forced-VAD echo scans.
+The three saved speaker sweeps detected 955/960, 960/960, and 960/960 alignments.
+
+ESP-IDF 6.0.2 built development-signed production package `20261228-104148` (`ota-20261227-voice110-ag111v4`, version `0.1.7`).
+The main `rodakos.bin` image used 7,680,016 of 13,959,168 B (SHA-256 `efca0b84c40a67c6ccff94a57d7d8af41620ac11e24122cd33f11a3c44ce2912`).
+Read-only Recovery used 338,864 of 2,621,440 B (SHA-256 `5c82add6004da4f629f029dc2699fbaae9050952726f262d3ba008145e657919`).
+The Stage B voice-trimmed image used 5,258,640 B (SHA-256 `77e647a12a630f21c03fb7f55810ce240246fbbea4c0ebc1bf34009d4fa336aa`).
+Camera teardown, screen JPEG allocator, and Stage B symbol link audits passed on both builds.
+Read-only bootloader, partition table, and Recovery verification passed on `COM6` before the incremental NVS-preserving flash.
+The first boot confirmed Recovery handoff and all nine main-system startup markers.
+
+The 88-trial regression ran against local SenseVoice, Silero, and Kokoro over `rodak-realtime-voice/v1`.
+
+| Test | Volume 90 | Volume 100 |
+| --- | ---: | ---: |
+| Device false interruptions during playback only | 0/30 | 0/30 |
+| Server false interruptions during playback only | 0/30 | 0/30 |
+| USB interruptions with completed replies on the same connection | 6/6 | 6/6 |
+| Speaker interruptions within 3,115 ms | 7/8 | 6/8 |
+| Completed speaker replies on the same connection | 7/8 | 6/8 |
+
+All 60 live-microphone counting trials pre-engaged `24 dB` headroom at playback start and completed with zero codec write errors.
+Neither the device nor the server triggered any false interruption, including in the historical 11.9–12.6 s window.
+All 12 USB trials interrupted active playback locally and completed a reply on the same WebSocket connection.
+In four 700 ms two-clause trials, the second clause interrupted provisional epoch 2 before the final reply completed.
+No trial double-counted the first playback interruption.
+
+Desktop-speaker confirmations occurred at 1,041, 2,331, 2,543, 1,099, 1,799, 1,833, and 1,065 ms after stimulus start at volume 90.
+At volume 100, confirmations occurred at 1,275, 1,099, 1,705, 1,019, 1,970, and 986 ms, with 7/13 confirming in the first phrase.
+Every detected speaker interruption completed a same-session reply with zero server-first races, zero duplicate stops, and zero empty ASR transcripts.
+Three speaker trials missed: volume 90 trial 6 (1,450 ms delay) and volume 100 trials 3 (1,750 ms) and 5 (1,200 ms).
+In both missed volume-100 trials, the continuous post-AEC Opus uplink produced only the initial wake segment on the server.
+Even server-side Silero VAD observed no speech during the 3.115 s external clip.
+When continuous loud TTS overlaps far-field speech, ESP-SR `AEC_MODE_VOIP_HIGH_PERF` nonlinear suppression attenuates the utterance before `VoiceAudioFrontend` receives AFE output.
+
+Across all 88 voice trials, `internal_min` stayed at 15,935 B and `dma_min` stayed at 15,931 B.
+Largest free internal and DMA blocks both stayed at or above 16,384 B.
+The post-voice 3-cycle Camera smoke test passed 3/3 preview and close cycles with zero errors and 0 B median heap drop.
+Free internal memory stayed at or above 45,879 B, DMA memory at or above 38,919 B, and supervisor stack at 5,988 B.
+The harness restored PC output settings and verified device shadow volume at 80/80.
+
+**Speaker active interruptions reached 13/16 against the 16/16 target in #110.**
+Counting false interruptions dropped to 0/60, USB active interruptions passed 12/12, and detected speaker trials achieved 13/13 reply completion.
+Controlled human double-talk at 0.5 m and 1.5 m was not tested in this batch.
 
 ## Acceptance Boundary
 

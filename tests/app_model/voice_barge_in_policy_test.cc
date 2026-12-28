@@ -1062,3 +1062,85 @@ RODAK_TEST("barge in cannot verify a pending prefix across a gain transition") {
     RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true));
     RODAK_CHECK_EQ(onset, settled_start);
 }
+
+RODAK_TEST("barge in preserves measured clear status on 32x to 47x strong 24 dB speech below 3M") {
+    constexpr PowerFrame strong37x{69688, 2557600};  // >= 65,536, < 3,000,000, ratio 36.7x < 48x.
+    constexpr PowerFrame gap{};
+    RODAK_CHECK(ConfirmHeadroomWindow({{strong37x, strong37x, strong37x, gap, gap, gap}}));
+}
+
+RODAK_TEST("barge in rejects Vol 100 single-moderate-clear residual and quiet tails at 24 dB") {
+    constexpr PowerFrame moderate{80000, 1600000};       // 20x: Clarity::kNearCandidate.
+    constexpr PowerFrame loud_res{532886, 9041238};      // 17x at >3M: loud_residual.
+    constexpr PowerFrame weak_res{20342, 618715};        // 30.4x (<65,536): 100-count-04 tail.
+    constexpr PowerFrame quiet_tail{511, 2103126};       // 100-count-17 quiet tail.
+    constexpr PowerFrame gap{};
+
+    // One 8x..32x frame cannot promote two loud_residual frames on a residual or quiet tail.
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow(
+        {{gap, moderate, loud_res, gap, gap, weak_res}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow(
+        {{moderate, loud_res, loud_res, quiet_tail, quiet_tail, quiet_tail}}));
+    // Pure 300 ms loud_residual evidence must also confirm on a passing frame, not a quiet tail.
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow(
+        {{loud_res, loud_res, loud_res, loud_res, loud_res, quiet_tail}}));
+
+    // Culminating on a fresh measured-clear frame (room-90-03-A) or having >=120 ms clear passes.
+    RODAK_CHECK(ConfirmHeadroomWindow(
+        {{gap, gap, gap, {235617, 3637305}, {73799, 2797924}, {76214, 2412895}}}));
+    RODAK_CHECK(ConfirmHeadroomWindow(
+        {{moderate, moderate, loud_res, quiet_tail, quiet_tail, quiet_tail}}));
+}
+
+RODAK_TEST("barge in lowers 24 dB speech floor only on quiet-reference VAD-positive speech") {
+    // 100-room-06: latched 24 dB during TTS pause (input=40,477 <= 200,000), second syllable 3,448.
+    RODAK_CHECK(ConfirmHeadroomWindow({{
+        {16841, 538000}, {2656, 51095}, {1751, 40477},
+        {2486, 40477}, {17247, 40477}, {3448, 40477},
+    }}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{
+        {16841, 400000}, {2000, 200000}, {1500, 200000},
+        {1200, 200000}, {17247, 200000}, {12501, 200000},
+    }}));
+    // >=16x attenuation, <3,072 PCM, or >200,000 input below 16,384 PCM remains rejected.
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{
+        {16841, 538000}, {2656, 51095}, {1751, 40477},
+        {2486, 40477}, {17247, 40477}, {3448, 3448 * 16},
+    }}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{
+        {16841, 538000}, {2656, 51095}, {1751, 40477},
+        {2486, 40477}, {17247, 40477}, {3071, 40477},
+    }}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{
+        {16841, 400000}, {2000, 200000}, {1500, 200000},
+        {1200, 200000}, {17247, 200000}, {15000, 200001},
+    }}));
+
+    // VAD-negative sibilants below 16,384 during quiet reference must not seed pre_onset_.
+    VoiceBargeInPolicy policy;
+    uint32_t time = 2000, onset = 0;
+    policy.StartPlayback(2000);
+    Arm(policy, time, onset);
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 11023, 60591, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 14521, 47118, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 20000, 50000, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 50000, onset, true));
+}
+
+RODAK_TEST("barge in does not arm 24 dB headroom across a gain transition without post-grace silence") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    // Grace period consumes early silence, then continuous echo VAD spans 30->24 dB transition.
+    for (int i = 0; i < 6; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 0, 75000, onset, false));
+    }
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 14000, 85000, onset, false, true));
+    RODAK_CHECK_FALSE(
+        policy.Observe(time += 60, 60, true, true, 94000, 17790000, onset, true, true));
+    // Without 180 ms of post-grace silence, settled 24 dB frames remain unarmed (no self-interrupt).
+    for (int i = 0; i < kConfirmFrames; ++i) {
+        RODAK_CHECK_FALSE(
+            policy.Observe(time += 60, 60, true, true, 157079, 456817, onset, true, false));
+    }
+}
