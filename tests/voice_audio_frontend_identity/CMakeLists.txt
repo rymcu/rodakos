@@ -88,6 +88,15 @@ add_executable(rodakos_voice_audio_frontend_identity_tests
     "${_wake_echo_onset}"
     wake_frontend_runtime.cc)
 if(NOT RODAK_FRONTEND_NEGATIVE_CHILD)
+    add_executable(rodakos_dual_mic_replay dual_mic_replay.cc "${_dual_mic}")
+    target_compile_features(rodakos_dual_mic_replay PRIVATE cxx_std_20)
+    target_include_directories(rodakos_dual_mic_replay PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/fakes" ${_rodak_inc_MAIN})
+    target_compile_options(rodakos_dual_mic_replay PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME voice_dual_mic_replay
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/dual_mic_replay_test.py"
+            "${RODAKOS_ROOT}/tools/replay_dual_mic.py" $<TARGET_FILE:rodakos_dual_mic_replay>)
+
     target_sources(rodakos_voice_audio_frontend_identity_tests PRIVATE
         wake_frontend_test.cc dual_mic_sidechannel_test.cc dual_mic_kernels_test.cc)
     # Frozen negative-control frontends predate the wake evaluation and announce work APIs.

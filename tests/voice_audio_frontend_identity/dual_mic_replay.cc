@@ -1,0 +1,35 @@
+#include "phone_os/voice_dual_mic_sidechannel.h"
+
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <cstdio>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
+// The host reader sends the volume and settling time in samples, followed
+// by the four raw slots. Do not use the independently timed AFE recording.
+int main() {
+    static_assert(std::endian::native == std::endian::little);
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
+    std::array<uint32_t, 2> config{};
+    if (std::fread(config.data(), sizeof(uint32_t), 2, stdin) != 2 || config[0] > 100) return 1;
+    rodakos::VoiceDualMicSidechannel detector;
+    if (!detector.Start(true)) return 1;
+    std::array<int16_t, 320 * 4> slots;
+    size_t frames = 0;
+    while (const auto bytes = std::fread(slots.data(), 1, sizeof(slots), stdin)) {
+        if (bytes % 8) return 1;
+        const auto count = bytes / 8;
+        const auto before = detector.stats().candidates;
+        detector.Process(slots.data(), count, static_cast<int>(config[0]), true, frames < config[1]);
+        frames += count;
+        if (detector.stats().candidates > before) std::printf("%zu\n", frames);
+    }
+    return frames && !std::ferror(stdin) ? 0 : 1;
+}
