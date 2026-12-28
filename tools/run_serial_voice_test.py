@@ -305,8 +305,6 @@ def _check_no_duck(window, live_lines, volume, errors):
     if (slow > blocks or bool(slow) != (peak >= 350)
             or least >= (mean + 1) * blocks or mean * blocks > most):
         errors.append("inconsistent wall-time counters")
-    if any("Codec write failed:" in line for line in window):
-        errors.append("codec write failed during playback")
     if data.get("candidates") != 0 or data.get("attenuated_frames") != 0:
         errors.append("expected zero candidates and zero attenuated frames")
     for key in ("internal_largest", "dma_largest", "internal_min", "dma_min"):
@@ -395,14 +393,24 @@ def validate_cycle_sessions(text, cycles, *, expected_interruptions=None, verify
                  and result.get("command") == "wake" and result.get("ok") is True]
         if len(wakes) != 1:
             cycle_errors.append("missing unique successful wake command in this upload window")
+        cycle_text = "\n".join(window)
+        # Codec control can fail while reopening the DAC for a follow-up,
+        # before the first PCM write contributes to playback statistics.
+        if any(marker in cycle_text for marker in (
+            "I2C_If: Fail to write to dev", "I2C_If: Fail to read from dev",
+            "AudioCodecOutput: Failed to open codec:", "AudioCodecOutput: Failed to set volume to",
+        )):
+            cycle_errors.append("codec control failed during this cycle")
+        if "Codec write failed:" in cycle_text:
+            cycle_errors.append("codec write failed during playback")
         interruption_counts = {
-            name: "\n".join(window).count(marker) for name, marker in (
+            name: cycle_text.count(marker) for name, marker in (
                 ("vad_interruptions", "TTS interrupted:"),
                 ("afe_vad_confirmations", "AFE VAD confirmed:"),
                 ("vad_ends", "VAD end sent:"),
             )
         }
-        output_stops = output_stop_counts("\n".join(window))
+        output_stops = output_stop_counts(cycle_text)
         if output_stops["server_interruptions"]:
             cycle_errors.append("server interrupted playback")
         if expected_interruptions is not None:

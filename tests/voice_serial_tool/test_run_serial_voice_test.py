@@ -236,6 +236,23 @@ class CycleSessionTests(unittest.TestCase):
                 self.assertFalse(trace["sessions"][1]["passed"], trace)
                 self.assertFalse(trace["passed"])
 
+    def test_codec_control_errors_fail_only_the_affected_cycle_despite_clean_pcm_stats(self):
+        for message in ("I2C_If: Fail to write to dev 30", "I2C_If: Fail to read from dev 30",
+                        "AudioCodecOutput: Failed to set volume to 100",
+                        "AudioCodecOutput: Failed to open codec: 1", "AudioCodecOutput: Codec write failed: 1"):
+            with self.subTest(message=message):
+                second = cycle_log(2, 2, True).replace("I (110)", f"E (109) {message}\nI (110)", 1)
+                trace = validate_cycle_sessions(cycle_log(2) + second, 2)
+                self.assertTrue(trace["sessions"][0]["passed"], trace)
+                self.assertFalse(trace["sessions"][1]["passed"], trace)
+                self.assertFalse(trace["passed"])
+
+    def test_live_playback_checks_codec_errors_without_matching_other_i2c_clients(self):
+        text = self.live_cycle().replace("I (110)", "I (109) Touch: I2C poll complete\nI (110)")
+        self.assertTrue(validate_cycle_sessions(text, 1, verify_no_duck=90)["passed"])
+        text = text.replace("I (109) Touch: I2C poll complete", "E (109) I2C_If: Fail to write to dev 30")
+        self.assertFalse(validate_cycle_sessions(text, 1, verify_no_duck=90)["passed"])
+
     def test_live_playback_rejects_borrowed_or_reordered_counters(self):
         text = self.live_cycle()
         for marker in ("Dual-mic stats:", "Conversation output:", result("audio_live")):
