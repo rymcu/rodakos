@@ -154,6 +154,30 @@ RODAK_TEST("Dual mic rejects a sustained single note and DC on the reference") {
     }
 }
 
+RODAK_TEST("One narrow difference tone cannot trigger during a change in speaker distortion") {
+    for (int amplitude : {1400, 1800}) {
+        Room room;
+        room.Train();
+        for (int hop = 0; hop < 30; ++hop) {
+            const size_t start = room.clock;
+            auto block = room.Samples(0);
+            // The 875 Hz and 375 Hz drive tones produce a 500 Hz difference
+            // component. Its phase can agree at both mics even when the other
+            // nonlinear products have opposite polarities.
+            if (hop < 18) {
+                for (size_t j = 0; j < kHop; ++j) {
+                    const double t = 6.283185307179586 * (start + j) / 16000;
+                    const double tone = amplitude * std::cos(500 * t);
+                    block[4 * j] += static_cast<int16_t>(.85 * tone);
+                    block[4 * j + 2] += static_cast<int16_t>(tone);
+                }
+            }
+            RODAK_CHECK_FALSE(room.detector.Process(block.data(), kHop, 100, true, false));
+        }
+        RODAK_CHECK_EQ(room.detector.stats().candidates, 0U);
+    }
+}
+
 RODAK_TEST("An unrenewed request lasts 400 ms and a playback reset needs a fresh baseline") {
     Room room;
     room.Train();

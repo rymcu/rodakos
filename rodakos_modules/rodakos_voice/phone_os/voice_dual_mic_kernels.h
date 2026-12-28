@@ -20,7 +20,7 @@
 
 namespace rodakos::dual_mic {
 constexpr size_t kTaps = echo_analysis::kTaps;
-static_assert(kTaps == 64);  // Eight 128-bit rows per coefficient vector.
+static_assert(kTaps == 64);  // Sixteen rows of four pairs of coefficients.
 
 inline int16_t Clamp(int32_t value) {
     return static_cast<int16_t>(std::clamp<int32_t>(value, -32768, 32767));
@@ -30,58 +30,152 @@ struct alignas(16) Decimated {
     int16_t y[4], reference[4], x[4];
 };
 
-#if !RODAKOS_DUAL_MIC_PIE
-inline int16_t Predict(const int16_t* weights, const int16_t* signal) {
-    int64_t a = 0, b = 0, c = 0, d = 0;
-    for (size_t j = 0; j < kTaps; j += 4) {
-        a += weights[j] * signal[j];
-        b += weights[j + 1] * signal[j + 1];
-        c += weights[j + 2] * signal[j + 2];
-        d += weights[j + 3] * signal[j + 3];
-    }
-    return Clamp(static_cast<int32_t>((a + b + c + d + 8192) >> 14));
-}
-#endif
+// In each 4 x 4 tile, row j holds four successive samples for one
+// prediction. Time runs forward both within a row and between rows, so
+// column j contains the same values as row j. Duplicate each sample for
+// the two microphone paths. One traversal predicts four pairs of echoes.
+struct alignas(16) Paths {
+    int16_t taps[2 * kTaps];
+    // Both loops prefetch two whole vectors on the final iteration.
+    int16_t history[8 * kTaps + 16];
+    int16_t previous[4];
+    size_t offset;
 
-// Keep five of the eight Q14 rows resident. Round each 40-bit sum
-// to the nearest PCM sample and interleave the two paths.
-__attribute__((always_inline)) inline void PredictQuad(const int16_t* path, const int16_t* group,
-                                                       int16_t* dst) {
+    void ClearHistory() {
+        // Keep offset and the learned taps in the same rotation across a pause.
+        std::memset(history, 0, sizeof(history));
+        std::memset(previous, 0, sizeof(previous));
+    }
+
+    void Append(const int16_t* block) {
+        auto* dst = history + 8 * offset;
+        offset = (offset + 4) % kTaps;
 #if RODAKOS_DUAL_MIC_PIE
-    alignas(16) static constexpr uint64_t half = 8192;
-    int32_t word;
-    asm volatile(
-        "ee.vld.128.ip q0, %[w], 16\n\t"
-        "ee.vld.128.ip q1, %[w], 16\n\t"
-        "ee.vld.128.ip q2, %[w], 16\n\t"
-        "ee.vld.128.ip q3, %[w], 16\n\t"
-        "ee.vld.128.ip q4, %[w], 16\n\t"
-        "movi %[word], 4\n\t"
-        "loop %[word], 1f\n\t"
-        "ee.ld.accx.ip %[bias], 0\n\t"
-        "ee.vld.128.ip q5, %[src], 16\n\t"
-        "ee.vld.128.ip q6, %[src], 16\n\t"
-        "ee.vmulas.s16.accx.ld.ip q5, %[src], 16, q0, q5\n\t"
-        "ee.vmulas.s16.accx.ld.ip q6, %[src], 16, q1, q6\n\t"
-        "ee.vmulas.s16.accx.ld.ip q5, %[src], 16, q2, q5\n\t"
-        "ee.vmulas.s16.accx.ld.ip q7, %[w], 16, q3, q6\n\t"
-        "ee.vmulas.s16.accx.ld.ip q6, %[src], 16, q4, q5\n\t"
-        "ee.vld.128.ip q5, %[src], 16\n\t"
-        "ee.vmulas.s16.accx.ld.ip q7, %[w], 16, q7, q6\n\t"
-        "ee.vld.128.ip q6, %[src], 16\n\t"
-        "ee.vmulas.s16.accx.ld.ip q7, %[w], -32, q7, q5\n\t"
-        "ee.vmulas.s16.accx q7, q6\n\t"
-        "ee.srs.accx %[word], %[shift], 0\n\t"
-        "clamps %[word], %[word], 15\n\t"
-        "s16i %[word], %[dst], 0\n\t"
-        "addi %[dst], %[dst], 4\n\t"
-        "1:"
-        : [w] "+&a"(path), [src] "+&a"(group), [dst] "+&a"(dst), [word] "=&a"(word)
-        : [shift] "a"(14), [bias] "a"(&half) : "memory");
+        asm volatile(
+            "ee.vld.l.64.ip q0, %[prev], 0\n\t"
+            "ee.vld.l.64.ip q1, %[prev], 0\n\t"
+            "ee.vld.l.64.ip q2, %[next], 0\n\t"
+            "ee.vld.l.64.ip q3, %[next], 0\n\t"
+            "ee.vzip.16 q0, q1\n\t"
+            "ee.vst.l.64.ip q2, %[prev], 0\n\t"
+            "ee.vzip.16 q2, q3\n\t"
+            "loop %[count], 1f\n\t"
+            "ee.srci.2q q2, q0, 3\n\t"
+            "ee.vst.128.ip q0, %[out], 16\n\t"
+            "1:"
+            : [out] "+&a"(dst)
+            : [prev] "a"(previous), [next] "a"(block), [count] "a"(4)
+            : "memory");
 #else
-    for (size_t j = 0; j < 4; ++j) dst[2 * j] = Predict(path, group + j * kTaps);
+        for (size_t j = 0; j < 4; ++j) {
+            std::move(previous + 1, previous + 4, previous);
+            previous[3] = block[j];
+            for (size_t k = 0; k < 4; ++k) {
+                *dst++ = previous[k];
+                *dst++ = previous[k];
+            }
+        }
 #endif
-}
+    }
+
+    void Predict(int16_t* prediction) const {
+#if RODAKOS_DUAL_MIC_PIE
+        alignas(16) static constexpr uint16_t bias[8]{
+            8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192};
+        auto* w = taps;
+        auto* src = history;
+        asm volatile(
+            "ee.ldqa.u16.128.ip %[bias], 0\n\t"
+            "ee.vld.128.ip q0, %[src], 16\n\t"
+            "ee.vld.128.ip q1, %[src], 16\n\t"
+            "loop %[count], 1f\n\t"
+            "ee.vldbc.32.ip q2, %[w], 4\n\t"
+            "ee.vldbc.32.ip q3, %[w], 4\n\t"
+            "ee.vmulas.s16.qacc.ld.ip q0, %[src], 16, q0, q2\n\t"
+            "ee.vmulas.s16.qacc.ld.ip q1, %[src], 16, q1, q3\n\t"
+            "1:\n\t"
+            "ee.srcmb.s16.qacc q0, %[shift], 0\n\t"
+            "ee.vst.128.ip q0, %[out], 0"
+            : [w] "+&a"(w), [src] "+&a"(src)
+            : [bias] "a"(bias), [shift] "a"(14), [out] "a"(prediction), [count] "a"(32)
+            : "memory");
+#else
+        for (size_t j = 0; j < 8; ++j) {
+            int64_t value = 8192;
+            for (size_t i = 0; i < kTaps; ++i) {
+                value += taps[2 * i + (j & 1U)] * history[8 * i + j];
+            }
+            prediction[j] = Clamp(static_cast<int32_t>(value >> 14));
+        }
+#endif
+    }
+
+    // Each new tile displaces the oldest one. Move the weights forward
+    // by one tile as the update is stored, wrapping the last one to zero.
+    // Q7 holds the previous update while the next one is computed.
+    void Adapt(const int16_t* gain) {
+#if RODAKOS_DUAL_MIC_PIE
+        alignas(16) static constexpr uint16_t bias[8]{
+            16384, 16384, 16384, 16384, 16384, 16384, 16384, 16384};
+        auto* w = taps;
+        auto* src = history;
+        asm volatile(
+            "ee.zero.q q7\n\t"
+            "ee.vldbc.32.ip q0, %[d], 4\n\t"
+            "ee.vldbc.32.ip q1, %[d], 4\n\t"
+            "ee.vldbc.32.ip q2, %[d], 4\n\t"
+            "ee.vldbc.32.ip q3, %[d], 4\n\t"
+            "ee.vld.128.ip q4, %[src], 16\n\t"
+            "ee.vld.128.ip q5, %[src], 16\n\t"
+            "loop %[count], 1f\n\t"
+            "ee.ldqa.u16.128.ip %[bias], 0\n\t"
+            "ee.vmulas.s16.qacc.ld.ip q4, %[src], 16, q4, q0\n\t"
+            "ee.vmulas.s16.qacc.ld.ip q5, %[src], 16, q5, q1\n\t"
+            "ee.vmulas.s16.qacc.ld.ip q6, %[w], 0, q4, q2\n\t"
+            "ee.vmulas.s16.qacc.ld.ip q4, %[src], 16, q5, q3\n\t"
+            "ee.srcmb.s16.qacc q5, %[shift], 0\n\t"
+            "ee.vadds.s16.st.incp q7, %[w], q7, q6, q5\n\t"
+            "ee.vld.128.ip q5, %[src], 16\n\t"
+            "1:\n\t"
+            "ee.vst.128.ip q7, %[first], 0"
+            : [w] "+&a"(w), [src] "+&a"(src), [d] "+&a"(gain)
+            : [bias] "a"(bias), [first] "a"(taps), [count] "a"(16), [shift] "a"(15)
+            : "memory");
+#else
+        for (size_t i = 0; i < kTaps; ++i) {
+            for (size_t ch = 0; ch < 2; ++ch) {
+                int64_t delta = 16384;
+                for (size_t j = ch; j < 8; j += 2) delta += history[8 * i + j] * gain[j];
+                auto& w = taps[2 * i + ch];
+                w = Clamp(w + Clamp(static_cast<int32_t>(delta >> 15)));
+            }
+        }
+        Rotate();
+#endif
+    }
+
+    void Rotate() {
+#if RODAKOS_DUAL_MIC_PIE
+        auto* p = taps;
+        auto* w = taps + 8;
+        asm volatile(
+            "ee.vld.128.ip q0, %[p], 16\n\t"
+            "loop %[count], 1f\n\t"
+            "ee.vld.128.ip q1, %[p], 16\n\t"
+            "ee.vst.128.ip q0, %[w], 16\n\t"
+            "ee.vld.128.ip q0, %[p], 16\n\t"
+            "ee.vst.128.ip q1, %[w], 16\n\t"
+            "1:\n\t"
+            "ee.vld.128.ip q1, %[p], 0\n\t"
+            "ee.vst.128.ip q0, %[w], 0\n\t"
+            "ee.vst.128.ip q1, %[first], 0"
+            : [w] "+&a"(w), [p] "+&a"(p)
+            : [count] "a"(7), [first] "a"(taps) : "memory");
+#else
+        std::rotate(taps, taps + 2 * kTaps - 8, taps + 2 * kTaps);
+#endif
+    }
+};
 
 // The regularization term bounds the step below 4.7. Q12 precision
 // retains both sign and headroom across the eight errors in this update.
@@ -115,96 +209,6 @@ inline void Errors(const Decimated& samples, const int16_t* prediction,
         dst[i] = Clamp(mic - prediction[i]);
         gains[i] = Clamp((dst[i] * step + 2048) >> 12);
     }
-#endif
-}
-
-// Four consecutive shifted views share one coefficient update. Round once
-// per block so a stream of small negative deltas cannot bias a quiet tap.
-__attribute__((always_inline)) inline void Adapt(int16_t* path, const int16_t* x,
-                                                 const int16_t* gain) {
-#if RODAKOS_DUAL_MIC_PIE
-    alignas(16) static constexpr uint16_t rounding[8]{
-        16384, 16384, 16384, 16384, 16384, 16384, 16384, 16384};
-    // The last prefetch from a and b is the first row of b and c.
-    // The four views share one contiguous allocation.
-    const auto* b = x + kTaps;
-    const auto* c = x + 2 * kTaps;
-    const auto* d = x + 3 * kTaps;
-    asm volatile(
-        "ee.vldbc.16.ip q0, %[gain], 4\n\t"
-        "ee.vldbc.16.ip q1, %[gain], 4\n\t"
-        "ee.vldbc.16.ip q2, %[gain], 4\n\t"
-        "ee.vldbc.16.ip q3, %[gain], 4\n\t"
-        "movi %[gain], 8\n\t"
-        "ee.vld.128.ip q4, %[a], 16\n\t"
-        "ee.vld.128.ip q5, %[b], 16\n\t"
-        "loop %[gain], 1f\n\t"
-        "ee.ldqa.u16.128.ip %[r], 0\n\t"
-        "ee.vmulas.s16.qacc.ld.ip q4, %[c], 16, q4, q0\n\t"
-        "ee.vmulas.s16.qacc.ld.ip q5, %[d], 16, q5, q1\n\t"
-        "ee.vmulas.s16.qacc.ld.ip q6, %[w], 0, q4, q2\n\t"
-        "ee.vmulas.s16.qacc.ld.ip q4, %[a], 16, q5, q3\n\t"
-        "ee.vld.128.ip q5, %[b], 16\n\t"
-        "ee.srcmb.s16.qacc q7, %[shift], 0\n\t"
-        "ee.vadds.s16 q6, q6, q7\n\t"
-        "ee.vst.128.ip q6, %[w], 16\n\t"
-        "1:"
-        : [w] "+&a"(path), [a] "+&a"(x), [b] "+&a"(b), [c] "+&a"(c),
-          [d] "+&a"(d), [gain] "+&a"(gain)
-        : [shift] "a"(15), [r] "a"(rounding) : "memory");
-#else
-    for (size_t i = 0; i < kTaps; ++i) {
-        int64_t v = 16384;
-        for (size_t n = 0; n < 4; ++n) v += x[i + n * kTaps] * gain[2 * n];
-        path[i] = Clamp(path[i] + Clamp(static_cast<int32_t>(v >> 15)));
-    }
-#endif
-}
-
-// Keep each eight-sample row in chronological order. This lets the four
-// prediction windows share a single shift register and aligned history.
-__attribute__((always_inline)) inline void StorePhases(int16_t* ref, const int16_t* samples,
-                                                       int16_t* dest) {
-#if RODAKOS_DUAL_MIC_PIE
-    asm volatile(
-        "ee.vld.128.ip q0, %[r], 0\n\t"
-        "ee.vld.l.64.ip q1, %[src], 0\n\t"
-        "loop %[len], 1f\n\t"
-        "ee.srci.2q q1, q0, 1\n\t"
-        "ee.vst.128.ip q0, %[dest], 128\n\t"
-        "1:\n\t"
-        "ee.vst.128.ip q0, %[r], 0"
-        : [dest] "+&a"(dest)
-        : [len] "a"(4), [r] "a"(ref), [src] "a"(samples) : "memory");
-#else
-    for (size_t s = 0; s < 4; ++s) {
-        std::move(ref + 1, ref + 8, ref);
-        ref[7] = samples[s];
-        std::copy_n(ref, 8, dest + s * kTaps);
-    }
-#endif
-}
-
-// Moving the paths back by one vector every eight samples keeps all
-// eight delay lines aligned without mirroring the full reference history.
-inline void Rotate(int16_t* path) {
-#if RODAKOS_DUAL_MIC_PIE
-    auto* to = path;
-    asm volatile(
-        "ee.vld.128.ip q0, %[p], 16\n\t"
-        "ee.vld.128.ip q1, %[p], 16\n\t"
-        "loop %[n], 1f\n\t"
-        "ee.vld.128.ip q2, %[p], 16\n\t"
-        "ee.vst.128.ip q1, %[to], 16\n\t"
-        "ee.vld.128.ip q1, %[p], 16\n\t"
-        "ee.vst.128.ip q2, %[to], 16\n\t"
-        "1:\n\t"
-        "ee.vst.128.ip q1, %[to], 16\n\t"
-        "ee.vst.128.ip q0, %[to], 0\n\t"
-        : [p] "+&a"(path), [to] "+&a"(to)
-        : [n] "a"(3) : "memory");
-#else
-    std::rotate(path, path + 8, path + kTaps);
 #endif
 }
 

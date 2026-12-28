@@ -66,20 +66,21 @@ RODAK_TEST("Packed residual FFT agrees with independent real DFTs including DC a
 
 RODAK_TEST("Dual mic arithmetic saturates large updates and keeps the prediction scale") {
     using namespace rodakos::dual_mic;
-    alignas(16) int16_t weights[64]{};
-    alignas(16) int16_t history[4 * 64]{};
-    for (auto& sample : history) sample = -32768;
-    weights[63] = 16384;
-    RODAK_CHECK_EQ(Predict(weights, history), -32768);
-    for (auto& coefficient : weights) coefficient = -32768;
-    RODAK_CHECK_EQ(Predict(weights, history), 32767);
-    const int16_t positive[8]{32767, -1, 32767, -1, 32767, -1, 32767, -1};
-    Adapt(weights, history, positive);
-    for (auto coefficient : weights) RODAK_CHECK_EQ(coefficient, -32768);
-    const int16_t negative[8]{-32768, 1, -32768, 1, -32768, 1, -32768, 1};
-    for (auto& coefficient : weights) coefficient = 30000;
-    Adapt(weights, history, negative);
-    for (auto coefficient : weights) RODAK_CHECK_EQ(coefficient, 32767);
+    Paths paths{};
+    for (auto& sample : paths.history) sample = -32768;
+    alignas(16) int16_t predicted[8]{};
+    paths.taps[0] = 16384;
+    paths.Predict(predicted);
+    for (size_t i = 0; i < 8; ++i) RODAK_CHECK_EQ(predicted[i], (i % 2 == 0 ? -32768 : 0));
+    for (auto& coefficient : paths.taps) coefficient = -32768;
+    paths.Predict(predicted);
+    for (auto sample : predicted) RODAK_CHECK_EQ(sample, 32767);
+    alignas(16) const int16_t gains[8]{32767, -32768, 32767, -32768, 32767, -32768, 32767, -32768};
+    for (size_t j = 1; j < 2 * kTaps; j += 2) paths.taps[j] = 30000;
+    paths.Adapt(gains);
+    for (size_t j = 0; j < 2 * kTaps; ++j) {
+        RODAK_CHECK_EQ(paths.taps[j], (j % 2 == 0 ? -32768 : 32767));
+    }
 }
 
 RODAK_TEST("The Q15 decimator follows the wake half-band filter on MIC1, MIC2 and MIC3") {
@@ -117,38 +118,50 @@ RODAK_TEST("The Q15 decimator follows the wake half-band filter on MIC1, MIC2 an
     }
 }
 
-RODAK_TEST("Eight aligned phases give the same predictions as a sliding 64-sample window") {
+RODAK_TEST("Paired predictions and updates match two independent sliding 64-tap filters") {
     using namespace rodakos::dual_mic;
-    alignas(16) int16_t weights[kTaps]{};
-    alignas(16) int16_t phases[8 * kTaps]{};
-    alignas(16) int16_t newest[8]{};
-    alignas(16) int16_t incoming[4];
-    int16_t taps[kTaps]{};
+    Paths paths{};
+    int16_t taps[2][kTaps]{};
     int16_t samples[kTaps]{};
     uint32_t seed = 317;
-    for (size_t j = 0; j < kTaps; ++j) {
-        taps[j] = static_cast<int16_t>(127 * static_cast<int>(j) - 4000);
-        weights[j ^ 7] = taps[j];
-    }
-    size_t pos = 0;
-    for (size_t n = 0; n < 1024; n += 4) {
-        const size_t first = n % 8;
-        if (first == 0) {
-            Rotate(weights);
-            pos = (pos + kTaps - 8) % kTaps;
+    auto random = [&] {
+        seed = seed * 1664525U + 1013904223U;
+        return static_cast<int16_t>(static_cast<int>(seed >> 16) - 32768);
+    };
+    for (size_t n = 0; n < 1024; ++n) {
+        if (n % 79 == 63) {
+            paths.ClearHistory();
+            std::fill_n(samples, kTaps, 0);
         }
-        for (auto& now : incoming) {
-            seed = seed * 1664525U + 1013904223U;
-            now = static_cast<int16_t>(static_cast<int>(seed >> 16) - 32768);
-        }
-        auto* group = phases + first * kTaps;
-        StorePhases(newest, incoming, group + pos);
+        const bool hold = n % 11 == 0 || n % 13 == 3;
+        alignas(16) int16_t input[4], gains[8], predicted[8];
+        for (auto& value : input) value = random();
+        for (auto& gain : gains) gain = hold ? 0 : random() / 128;
+        paths.Append(input);
+        paths.Predict(predicted);
+        int64_t updates[2][kTaps]{};
         for (size_t i = 0; i < 4; ++i) {
             std::move_backward(samples, samples + kTaps - 1, samples + kTaps);
-            samples[0] = incoming[i];
-            int64_t expected = 0;
-            for (size_t j = 0; j < kTaps; ++j) expected += taps[j] * samples[j];
-            RODAK_CHECK_EQ(Predict(weights, group + i * kTaps), Clamp(static_cast<int32_t>((expected + 8192) >> 14)));
+            samples[0] = input[i];
+            for (size_t ch = 0; ch < 2; ++ch) {
+                int64_t expected = 8192;
+                for (size_t j = 0; j < kTaps; ++j) {
+                    expected += taps[ch][j] * samples[j];
+                    updates[ch][j] += gains[2 * i + ch] * samples[j];
+                }
+                RODAK_CHECK_EQ(predicted[2 * i + ch], Clamp(static_cast<int32_t>(expected >> 14)));
+            }
+        }
+        if (hold) {
+            paths.Rotate();
+        } else {
+            paths.Adapt(gains);
+        }
+        for (size_t ch = 0; ch < 2; ++ch) {
+            for (size_t j = 0; j < kTaps; ++j) {
+                int16_t delta = Clamp(static_cast<int32_t>((updates[ch][j] + 16384) >> 15));
+                taps[ch][j] = Clamp(taps[ch][j] + delta);
+            }
         }
     }
 }
@@ -176,9 +189,13 @@ RODAK_TEST("Q12 and Q14 rounding retains products on both sides of a half step")
             RODAK_CHECK_EQ(gains[i], Clamp((step * residual[i] + 2048) >> 12));
         }
     }
-    alignas(16) int16_t weights[kTaps]{}, history[4 * kTaps]{};
+    Paths paths{};
     alignas(16) const int16_t unit[8]{1};
-    for (size_t i = 0; i < kTaps; ++i) history[i] = static_cast<int16_t>(16352 + i);
-    Adapt(weights, history, unit);
-    for (size_t i = 0; i < kTaps; ++i) RODAK_CHECK_EQ(weights[i], i < 32 ? 0 : 1);
+    for (size_t i = 0; i < kTaps; ++i) paths.history[8 * i] = static_cast<int16_t>(16352 + i);
+    paths.Adapt(unit);
+    for (size_t i = 0; i < kTaps; ++i) {
+        const size_t k = 2 * ((i + 4) % kTaps);
+        RODAK_CHECK_EQ(paths.taps[k], i < 32 ? 0 : 1);
+        RODAK_CHECK_EQ(paths.taps[k + 1], 0);
+    }
 }

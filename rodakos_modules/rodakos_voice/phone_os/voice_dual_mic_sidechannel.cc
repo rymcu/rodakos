@@ -43,13 +43,20 @@ constexpr unsigned kCooldown = (650 + 7) / 8;
 // Two counts of FFT noise per bin, in the scaled power domain.
 constexpr float kFloor = 4.f / (64.f * 64.f);
 
+struct Direction {
+    unsigned low = 0;
+    unsigned lateral = 0;
+    unsigned aligned = 0;
+    float in_phase = 0.f;
+};
+
 struct Band {
     float px, py;
     Complex cross;
 
     // Returns the joint power, negated for bins below the innovation gate.
     float Observe(Complex x, Complex y, float rate, float weight, float burst,
-                  size_t k, unsigned& low, unsigned& lateral, float& in_phase) {
+                  size_t k, Direction& direction) {
         const float p = x.power();
         const float q = y.power();
         const float energy = p + q;
@@ -83,30 +90,31 @@ struct Band {
         const float common = c * allowance - dot2;
         if (b * ((p - floor - sx * allowance) * b + common) + c * q < 0.f ||
             a * ((q - floor - sy * allowance) * a + common) + c * p < 0.f) return -energy;
-        if (phase < .125f * channels && c >= .55f * sx * sy) ++lateral;
-        if (k <= 16 && energy > 2.f && energy >= 2.f * expected) ++low;
+        if (phase < .125f * channels && c >= .55f * sx * sy) ++direction.lateral;
+        if (k <= 16 && energy > 2.f && energy >= 2.f * expected) ++direction.low;
         // At or below 1.75 kHz, measure how much speech-band energy has
         // both a new direction and less than a quarter-cycle phase lag.
-        if (k <= 28 && measured.re > 0.f) in_phase += energy;
+        if (k <= 28 && measured.re > 0.f) {
+            direction.in_phase += energy;
+            ++direction.aligned;
+        }
         return energy;
     }
 };
 
 struct Analysis {
-    alignas(16) int16_t history[8 * kTaps];
-    alignas(16) int16_t path_x[kTaps], path_y[kTaps];
-    alignas(16) int16_t ref[8];
+    dual_mic::Paths paths;
     alignas(16) float recent[kTaps];
     alignas(16) int16_t block[2 * kFft];
     alignas(16) int16_t previous[kHop * 2];
     Band bands[kBins];
     dual_mic::Decimator input;
     float norm, sum, ref_mean;
-    size_t pos, filled;
+    size_t filled;
     uint32_t age, learned, run;
     unsigned phase, hold, remaining, cooldown;
     unsigned off_axis[kEvidence], low_band[kEvidence];
-    float shares[kEvidence];
+    float scores[kEvidence];
     bool transition, unity, idle;
 
     __attribute__((noinline)) void CancelQuad(const int16_t* raw) {
@@ -115,7 +123,6 @@ struct Analysis {
         const auto* x = samples.x;
         const auto* y = samples.y;
         const auto* loopback = samples.reference;
-        const size_t first = filled % 8;
         float energy = norm;
         float dc = sum;
         for (size_t j = 0; j < 4; ++j) {
@@ -127,15 +134,10 @@ struct Analysis {
         }
         sum = dc;
         norm = std::max(0.f, energy);
-        if (!first) {
-            pos = (pos + kTaps - 8) % kTaps;
-            dual_mic::Rotate(path_x);
-            dual_mic::Rotate(path_y);
-        }
-        int16_t* group = history + first * kTaps;
-        dual_mic::StorePhases(ref, loopback, group + pos);
+        paths.Append(loopback);
         int16_t* dst = block + 2 * (filled + kHop);
         if (norm < kTaps * kMinReferencePower) {
+            paths.Rotate();
             for (size_t s = 0; s < 4; ++s) {
                 dst[2 * s] = x[s];
                 dst[2 * s + 1] = y[s];
@@ -144,34 +146,39 @@ struct Analysis {
             // Q14 tap precision plus the 15-bit shift in the four-error update.
             const float step = (.14f * (1U << 29)) * FastRecip(norm + kTaps * 500.f * 500.f);
             alignas(16) int16_t estimate[8], gains[8];
-            dual_mic::PredictQuad(path_x, group, estimate);
-            dual_mic::PredictQuad(path_y, group, estimate + 1);
+            paths.Predict(estimate);
             dual_mic::Errors(samples, estimate, dst, gains, step);
-            dual_mic::Adapt(path_x, group, gains);
-            dual_mic::Adapt(path_y, group, gains + 1);
+            paths.Adapt(gains);
         }
         filled += 4;
         phase = 0;
     }
 
-    bool SpatialEvidence(unsigned lateral, unsigned low, float ratio) {
+    bool SpatialEvidence(const Direction& direction, float power, float speech_power) {
         // Limit one transient's contribution. A new run overwrites all
         // six slots before it can request a gain change.
-        shares[run % kEvidence] = ratio;
-        off_axis[run % kEvidence] = std::min(3U, lateral);
-        low_band[run % kEvidence] = std::min(2U, low);
+        const auto slot = run % kEvidence;
+        off_axis[slot] = std::min(3U, direction.lateral);
+        low_band[slot] = std::min(2U, direction.low);
+        // A difference tone can dominate the power ratio in just a few bins.
+        // Weight by spectral coverage and give at most twice the credit
+        // when the active loopback drops below 512 counts RMS.
+        const float coverage = static_cast<float>(std::min(12U, direction.aligned));
+        const float share = direction.in_phase * FastRecip(speech_power + 1.f);
+        const float confidence = std::max(1.f, 2.f - power * (1.f / (512.f * 512.f)));
+        scores[slot] = coverage * share * confidence;
         if (run + 1 < kEvidence) return false;
         float total = 0.f;
         unsigned spatial = 0, low_count = 0;
         for (size_t i = 0; i < kEvidence; ++i) {
-            total += shares[i];
+            total += scores[i];
             spatial += off_axis[i];
             low_count += low_band[i];
         }
-        // Require a 15% mean share with sustained direction changes.
-        // With fewer changes the innovating bins must carry a majority.
-        return (spatial >= 6 && low_count >= 8 && total > .9f) ||
-               (spatial >= 1 && low_count >= 2 && total > 3.0f);
+        // Lower the score threshold only with direction changes in at
+        // least four hops and low-band support in at least five.
+        return (spatial >= 12 && low_count >= 10 && total > 18.f) ||
+               (spatial >= 1 && low_count >= 2 && total > 30.f);
     }
 
     void Advance(bool evidence, bool spatial, VoiceDualMicSidechannel::Stats& stats) {
@@ -224,13 +231,13 @@ struct VoiceDualMicSidechannel::State {
         const float rate = std::clamp((power + 2500.f) * FastRecip(a.ref_mean + 2500.f), .25f, 6.f);
         // An abrupt independent source must not retrain the loudspeaker baseline.
         const float burst = a.learned > 10 ? .0025f * weight : weight;
-        unsigned lateral = 0, votes = 0, low = 0;
-        float strongest = 0.f, speech_power = 0.f, in_phase = 0.f;
+        Direction direction;
+        unsigned votes = 0;
+        float strongest = 0.f, speech_power = 0.f;
         for (size_t k = 0; k < kBins; ++k) {
             const auto [x, y] = Unpack(k);
             const bool speech = k >= kFirstVoiceBin && k <= kLastVoiceBin;
-            const float score = a.bands[k].Observe(x, y, rate, weight, burst,
-                                                   k, low, lateral, in_phase);
+            const float score = a.bands[k].Observe(x, y, rate, weight, burst, k, direction);
             if (speech) {
                 const float energy = std::abs(score);
                 strongest = std::max(strongest, energy);
@@ -242,7 +249,7 @@ struct VoiceDualMicSidechannel::State {
             }
         }
         if (votes < 3 || a.learned < 24 || strongest >= .78f * speech_power) return false;
-        spatial = a.SpatialEvidence(lateral, low, in_phase * FastRecip(speech_power + 1.f));
+        spatial = a.SpatialEvidence(direction, power, speech_power);
         size_t last_peak = 0;
         float top = 0.f, second = 0.f, third = 0.f, total = 0.f;
         // Missing bins are zero. Keep adjacent-bin comparisons and peak
@@ -271,9 +278,8 @@ struct VoiceDualMicSidechannel::State {
         if (!a.idle) {
             // Long intervals without drive need no echo prediction. Keep the
             // learned coefficients and the decision clock across pauses.
-            std::memset(a.history, 0, sizeof(a.history));
+            a.paths.ClearHistory();
             std::memset(a.recent, 0, sizeof(a.recent));
-            std::memset(a.ref, 0, sizeof(a.ref));
             std::memset(a.block, 0, sizeof(a.block));
             std::memset(a.previous, 0, sizeof(a.previous));
             std::memset(&a.input, 0, sizeof(a.input));
