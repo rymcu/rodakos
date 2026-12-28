@@ -803,7 +803,18 @@ const std::string kNotifiedWake =
     "            const TickType_t remaining =\n"
     "                rodakos::RemainingWaitTicks(tick_start, xTaskGetTickCount(), tick_period);\n"
     "            if (remaining == 0) break;\n"
-    "            if (ulTaskNotifyTake(pdTRUE, remaining) != 0) PumpInternalWork();\n"
+    "            TickType_t wait_ticks = remaining;\n"
+    "#ifdef RODAKOS_RELEASE_TESTS\n"
+    "            const uint32_t diag_wait_ms = rodakos::ReleaseTestDiagnosticWaitMs();\n"
+    "            if (diag_wait_ms < 1000) {\n"
+    "                wait_ticks =\n"
+    "                    std::min(wait_ticks, std::max<TickType_t>(1, pdMS_TO_TICKS(diag_wait_ms)));\n"
+    "            }\n"
+    "#endif\n"
+    "            if (ulTaskNotifyTake(pdTRUE, wait_ticks) != 0) PumpInternalWork();\n"
+    "#ifdef RODAKOS_RELEASE_TESTS\n"
+    "            rodakos::PumpReleaseTestDiagnostics();\n"
+    "#endif\n"
     "        }\n"
     "    }\n";
 
@@ -951,8 +962,11 @@ const char* PumpSourceDefect(const std::string& source) {
     }
 
     const std::vector<std::string> loop_directives{
-        kLanIf.substr(0, kLanIf.size() - 1), "#endif", kLanIf.substr(0, kLanIf.size() - 1),
-        "#endif", "#ifdef RODAKOS_RELEASE_TESTS", "#endif"};
+        kLanIf.substr(0, kLanIf.size() - 1), "#endif",
+        kLanIf.substr(0, kLanIf.size() - 1), "#endif",
+        "#ifdef RODAKOS_RELEASE_TESTS", "#endif",
+        "#ifdef RODAKOS_RELEASE_TESTS", "#endif",
+        "#ifdef RODAKOS_RELEASE_TESTS", "#endif"};
     if (Directives(loop_fn) != loop_directives || loop_fn.find("/*") != std::string::npos) {
         return kDirectiveDefect;
     }
@@ -963,8 +977,11 @@ const char* PumpSourceDefect(const std::string& source) {
     if (CountOf(loop_fn, kNotifiedWake) != 1 || wait == std::string::npos || wait < loop) {
         return kNotifiedWakeDefect;
     }
+    const size_t notified_wake = loop_fn.find(
+        "if (ulTaskNotifyTake(pdTRUE, wait_ticks) != 0) PumpInternalWork();", wait);
     if (CountOf(loop_fn, kLoopHead) != 1 || !OpenConditions(loop_fn.substr(0, loop)).empty() ||
-        !OpenConditions(loop_fn.substr(0, wait)).empty()) {
+        !OpenConditions(loop_fn.substr(0, wait)).empty() || notified_wake == std::string::npos ||
+        !OpenConditions(loop_fn.substr(0, notified_wake)).empty()) {
         return kReleaseHookDefect;
     }
     return nullptr;
@@ -999,7 +1016,7 @@ std::vector<PumpMutation> PumpMutations() {
     const std::string lan_bind =
         "    auto& lan_onboarding_service = *state.lan_onboarding_service;\n";
     const std::string notified =
-        "            if (ulTaskNotifyTake(pdTRUE, remaining) != 0) PumpInternalWork();\n";
+        "            if (ulTaskNotifyTake(pdTRUE, wait_ticks) != 0) PumpInternalWork();\n";
     const std::string polarity = "#define " + kLanMacro + " 1\n"
                                  "#include \"phone_os/lan_onboarding_service.h\"\n"
                                  "#else\n"
@@ -1061,7 +1078,7 @@ std::vector<PumpMutation> PumpMutations() {
          "        PumpInternalWork();\n" + qr + "        if (state.animation_started",
          kDirectPumpDefect},
         {"notified wake pumps QR only", notified,
-         "            if (ulTaskNotifyTake(pdTRUE, remaining) != 0) "
+         "            if (ulTaskNotifyTake(pdTRUE, wait_ticks) != 0) "
          "setup_qr_scan_service.PumpInternalStackWork();\n",
          kDirectPumpDefect},
         {"missing loop wake", kLoopWake, "        rodakos::PumpTaskRetirements();\n",
@@ -1077,10 +1094,15 @@ std::vector<PumpMutation> PumpMutations() {
          "        rodakos::PumpTaskRetirements();\n        // PumpInternalWork();\n",
          kLoopWakeDefect},
         {"changed budget", "pdMS_TO_TICKS(1000);", "pdMS_TO_TICKS(500);", kNotifiedWakeDefect},
-        {"wait ignores the remaining budget", "ulTaskNotifyTake(pdTRUE, remaining)",
+        {"wait ignores the remaining budget", "ulTaskNotifyTake(pdTRUE, wait_ticks)",
          "ulTaskNotifyTake(pdTRUE, tick_period)", kNotifiedWakeDefect},
-        {"notification not cleared", "ulTaskNotifyTake(pdTRUE, remaining)",
-         "ulTaskNotifyTake(pdFALSE, remaining)", kNotifiedWakeDefect},
+        {"notification not cleared", "ulTaskNotifyTake(pdTRUE, wait_ticks)",
+         "ulTaskNotifyTake(pdFALSE, wait_ticks)", kNotifiedWakeDefect},
+        {"release wait exceeds remaining budget",
+         "std::min(wait_ticks, std::max<TickType_t>(1, pdMS_TO_TICKS(diag_wait_ms)))",
+         "std::max<TickType_t>(1, pdMS_TO_TICKS(diag_wait_ms))", kNotifiedWakeDefect},
+        {"release wait guard swallows notified wake", "#endif\n" + notified,
+         notified + "#endif\n", kNotifiedWakeDefect},
         {"no RemainingWaitTicks",
          "rodakos::RemainingWaitTicks(tick_start, xTaskGetTickCount(), tick_period);",
          "tick_period;", kNotifiedWakeDefect},
