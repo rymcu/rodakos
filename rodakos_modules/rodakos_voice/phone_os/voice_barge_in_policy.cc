@@ -234,7 +234,7 @@ uint32_t VoiceBargeInPolicy::HeadroomEvidencePower(const int16_t* samples, size_
     // A 50 Hz vibration reached both mics during playback pauses. The AFE
     // preserved it and VAD stayed positive across the confirmation window.
     constexpr size_t kStride = 16;  // 1 ms at 16 kHz
-    constexpr int64_t kWindow = 2 * kStride;
+    constexpr int kWindow = 2 * kStride;
     if (!samples || count < 320 || count > 16000 || count % kStride != 0 ||
         pcm_power < kHeadroomQuietSpeechPower) return pcm_power;
 
@@ -243,7 +243,7 @@ uint32_t VoiceBargeInPolicy::HeadroomEvidencePower(const int16_t* samples, size_
     // Keep full credit for voiced harmonics and any independently audible
     // detail. Each window contributes N * sum(x^2) - sum(x)^2.
     const int64_t scale = kWindow * kWindow * (static_cast<int64_t>(count / kStride) - 1);
-    const int64_t limit = std::min(scale * kHeadroomQuietSpeechPower, scale * pcm_power * 3 / 40);
+    const int64_t frame_energy = scale * pcm_power;
     int64_t previous_sum = 0, previous_squares = 0, energy = 0;
     for (size_t i = 0; i < count; i += kStride) {
         int32_t sum = 0;
@@ -256,12 +256,30 @@ uint32_t VoiceBargeInPolicy::HeadroomEvidencePower(const int16_t* samples, size_
         if (i) {
             const int64_t both = previous_sum + sum;
             energy += kWindow * (previous_squares + squares) - both * both;
-            if (energy >= limit) return pcm_power;
+            if (energy * 40 >= frame_energy * 3) return pcm_power;
         }
         previous_sum = sum;
         previous_squares = squares;
     }
-    return static_cast<uint32_t>(energy / scale);
+    if (energy < scale * kHeadroomQuietSpeechPower) return static_cast<uint32_t>(energy / scale);
+    if (energy * 20 >= frame_energy) return pcm_power;
+
+    // A strong 50 Hz oscillation can clear the short-window floor just
+    // from its slope. Only below 5% AC, remove a local straight line.
+    // The centered weights 2*j-(N-1) have squared norm N*(N*N-1)/3.
+    constexpr int64_t kSlopeScale = (kWindow * kWindow - 1) / 3;
+    // Even at full scale the moment is at most 2^24. The sum of 999
+    // squared moments and the scaled window energy each fit in int64_t.
+    int64_t detail = energy * kSlopeScale;
+    for (size_t end = kWindow; end <= count; end += kStride) {
+        int32_t moment = 0;
+        for (int j = 0; j < kWindow; ++j) {
+            moment += (2 * j - (kWindow - 1)) * samples[end - kWindow + j];
+        }
+        detail -= static_cast<int64_t>(moment) * moment;
+    }
+    const auto power = static_cast<uint32_t>(detail / (scale * kSlopeScale));
+    return power < kHeadroomQuietSpeechPower / 16 ? power : pcm_power;
 }
 
 bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,

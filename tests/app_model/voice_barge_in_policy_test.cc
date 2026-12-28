@@ -193,11 +193,13 @@ RODAK_TEST("barge in PCM energy excludes DC and handles full scale without overf
 }
 
 namespace {
+constexpr int16_t kFrameBias = 1234;
+
 std::vector<int16_t> VoicedFrame(double hz, double fundamental, double harmonics, double phase = 0) {
     std::vector<int16_t> samples(960);
     for (size_t i = 0; i < samples.size(); ++i) {
         const double t = 6.283185307179586 * hz * i / 16000 + phase;
-        samples[i] = static_cast<int16_t>(1234 + fundamental * std::sin(t) +
+        samples[i] = static_cast<int16_t>(kFrameBias + fundamental * std::sin(t) +
             harmonics * (std::sin(2 * t) + .6 * std::sin(3 * t) + .4 * std::sin(5 * t)));
     }
     return samples;
@@ -224,6 +226,44 @@ RODAK_TEST("headroom rejects low rumble even when VAD stays positive throughout 
         RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, power, 23000, onset, true));
     }
     RODAK_CHECK_EQ(policy.stats().quiet_rejected_ms, 480U);
+}
+
+RODAK_TEST("strong rumble can exceed the short AC floor without supplying speech detail") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int i = 0; i < 8; ++i) {
+        const auto samples = VoicedFrame(i % 2 ? 50 : 60, i % 2 ? 1120 : 800, 0, i * .45);
+        const auto copy = samples;
+        const auto raw = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+        RODAK_CHECK(raw > 300000U);
+        const auto power = Evidence(samples);
+        RODAK_CHECK(samples == copy);
+        RODAK_CHECK(power < 3072U);
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, power, raw, onset, true));
+    }
+    RODAK_CHECK_EQ(policy.stats().quiet_rejected_ms, 480U);
+}
+
+RODAK_TEST("strong low fundamentals and independent harmonics retain full headroom evidence") {
+    auto unchanged = [](const auto& samples) {
+        const auto raw = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+        RODAK_CHECK_EQ(Evidence(samples), raw);
+    };
+    for (int i = 0; i < 16; ++i) {
+        unchanged(VoicedFrame(65, 700, 0, i * .4));
+        auto samples = VoicedFrame(50, 1100, 0, i * .4);
+        const auto voice = VoicedFrame(95, 100, 65, i * .35);
+        for (size_t j = 0; j < samples.size(); ++j) samples[j] += voice[j] - kFrameBias;
+        unchanged(samples);
+    }
+    std::vector<int16_t> full(16000);
+    const auto period = VoicedFrame(50, 30000, 0);
+    for (size_t i = 0; i < full.size(); ++i) full[i] = period[i % period.size()];
+    unchanged(full);
+    for (size_t i = 0; i < full.size(); ++i) full[i] = i % 2 ? 32767 : -32768;
+    unchanged(full);
 }
 
 RODAK_TEST("low fundamentals with speech harmonics retain full evidence and confirmation time") {
