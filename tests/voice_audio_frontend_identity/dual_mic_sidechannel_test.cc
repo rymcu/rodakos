@@ -131,6 +131,32 @@ RODAK_TEST("Reference windows require six usable hops after warmup and gain chan
     RODAK_CHECK_EQ(room.detector.stats().reference_windows, 2U);
 }
 
+RODAK_TEST("A quiet playback start cannot train the spatial predictor") {
+    Room room;
+    for (int i = 0; i < 64; ++i) RODAK_CHECK_FALSE(room.Step(0, 90, true, false, false));
+    // The first 23 active hops only train. The sixth usable hop ends at hop 29.
+    for (int i = 0; i < 28; ++i) RODAK_CHECK_FALSE(room.Step());
+    RODAK_CHECK_EQ(room.detector.stats().reference_windows, 0U);
+    RODAK_CHECK_FALSE(room.Step());
+    RODAK_CHECK_EQ(room.detector.stats().reference_windows, 1U);
+}
+
+RODAK_TEST("A missing read clears partial decimation groups and unfinished hops") {
+    for (size_t prefix : {7U, 8U, 127U}) {
+        Room room;
+        const auto input = room.Samples(0);
+        RODAK_CHECK_FALSE(room.detector.Process(input.data(), prefix, 90, true, false));
+        RODAK_CHECK_FALSE(room.detector.Process(nullptr, 0, 90, true, false));
+        RODAK_CHECK_FALSE(room.detector.Process(input.data(), kHop - 1, 90, true, false));
+        RODAK_CHECK_EQ(room.detector.stats().hops, 0U);
+        RODAK_CHECK_FALSE(room.detector.Process(input.data() + 4 * (kHop - 1), 1, 90, true, false));
+        RODAK_CHECK_EQ(room.detector.stats().hops, 1U);
+        room.detector.Stop();
+        room.detector.ResetPlayback();
+        RODAK_CHECK_EQ(room.detector.stats().hops, 0U);
+    }
+}
+
 RODAK_TEST("Dual mic waits for sustained off-axis speech and bounds renewal and cooldown") {
     Room room;
     room.Train();

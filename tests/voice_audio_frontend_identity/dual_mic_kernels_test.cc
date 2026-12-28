@@ -131,6 +131,21 @@ RODAK_TEST("Mic prefilter uses the last four input pairs without changing the lo
     }
 }
 
+RODAK_TEST("Quiet reference checks both polarities only in the current loopback group") {
+    using rodakos::dual_mic::Decimator;
+    Decimator input{};
+    std::fill_n(input.buffer, 24 * 4, 1200);
+    for (size_t i = 16; i < 24; ++i) input.buffer[4 * i + 1] = 0;
+    RODAK_CHECK(Decimator::QuietReference(input.buffer));
+    for (int value : {-1200, 1200}) {
+        for (size_t i = 16; i < 24; ++i) {
+            input.buffer[4 * i + 1] = static_cast<int16_t>(value);
+            RODAK_CHECK_FALSE(Decimator::QuietReference(input.buffer));
+            input.buffer[4 * i + 1] = 0;
+        }
+    }
+}
+
 RODAK_TEST("The Q15 decimator follows the wake half-band filter on MIC1, MIC2 and MIC3") {
     using rodakos::dual_mic::Decimator;
     Decimator whole{};
