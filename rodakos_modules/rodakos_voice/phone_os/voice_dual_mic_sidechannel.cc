@@ -117,7 +117,7 @@ struct Analysis {
     unsigned off_axis[kEvidence], low_band[kEvidence];
     float scores[kEvidence];
     bool transition, unity, idle;
-#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS || (defined(RODAKOS_HOST_DUAL_MIC_REPLAY) && !defined(ESP_PLATFORM))
     uint8_t reference_run;
 #endif
 
@@ -199,7 +199,7 @@ struct Analysis {
             reference = false;
         }
         const bool ready = reference && age >= kWarmup && learned >= kLearnedHops && !cooldown;
-#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS || (defined(RODAKOS_HOST_DUAL_MIC_REPLAY) && !defined(ESP_PLATFORM))
         // A silent or disconnected loopback must not count as a negative trial.
         if (!ready) reference_run = 0;
         else if (reference_run < kEvidence - 1) ++reference_run;

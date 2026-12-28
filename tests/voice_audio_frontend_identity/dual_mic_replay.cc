@@ -49,5 +49,7 @@ int main(int argc, char** argv) {
         frames += count;
         if (detector.stats().candidates > before) std::printf("%zu\n", frames);
     }
-    return frames && !std::ferror(stdin) ? 0 : 1;
+    if (!frames || std::ferror(stdin)) return 1;
+    std::printf("reference_windows=%u\n", static_cast<unsigned>(detector.stats().reference_windows));
+    return 0;
 }

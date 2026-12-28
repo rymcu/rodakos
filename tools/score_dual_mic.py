@@ -17,7 +17,8 @@ def evaluate(manifest, runner, thresholds):
         raise ValueError("Supply a nonempty list of captures")
     if not all(math.isfinite(t) and t > 0 for t in thresholds):
         raise ValueError("Thresholds must be finite and positive")
-    results = [dict(threshold=t, false_triggers=0, first_phrase_hits=0, early=0) for t in thresholds]
+    results = [dict(threshold=t, false_triggers=0, first_phrase_hits=0, early=0,
+                    inactive_negatives=0) for t in thresholds]
     seen = set()
     positives = 0
     for trial in trials:
@@ -39,18 +40,23 @@ def evaluate(manifest, runner, thresholds):
                 raise ValueError("The first phrase must lie inside the replay interval")
             positives += 1
         for row in results:
-            times = replay(runner, pcm, trial["volume"], trial.get("gain_settling_ms", 0),
-                           start, row["threshold"])
-            if not times:
-                continue
+            times, windows = replay(runner, pcm, trial["volume"], trial.get("gain_settling_ms", 0),
+                                    start, row["threshold"])
+            # A silent or unsettled reference cannot prove rejection. Count missed
+            # speech regardless of reference activity to avoid inflating recall.
             if speech is None:
-                row["false_triggers"] += 1
+                if not windows:
+                    row["inactive_negatives"] += 1
+                elif times:
+                    row["false_triggers"] += 1
+            elif not times:
+                continue
             elif times[0] < speech[0]:
                 row["early"] += 1
             elif times[0] <= speech[1]:
                 row["first_phrase_hits"] += 1
-    negatives = len(trials) - positives
     for row in results:
+        negatives = len(trials) - positives - row["inactive_negatives"]
         row["positives"] = positives
         row["negatives"] = negatives
         row["recall"] = row["first_phrase_hits"] / positives if positives else None

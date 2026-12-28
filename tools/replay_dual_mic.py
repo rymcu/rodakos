@@ -39,9 +39,12 @@ def replay(runner, pcm, volume, settling_ms, start, threshold=None):
     if threshold is not None:
         command.append(str(threshold))
     header = struct.pack("<II", volume, settling_ms * 16)
-    events = subprocess.check_output(command, input=header + pcm)
+    events = subprocess.check_output(command, input=header + pcm).splitlines()
+    if not events or not events[-1].startswith(b"reference_windows="):
+        raise ValueError("Missing active reference count. Rebuild the replay runner.")
+    windows = int(events.pop().split(b"=")[1])
     # The capture task can publish a request only after the corresponding read.
-    return [(start + int(end)) / 16 for end in events.splitlines()]
+    return [(start + int(end)) / 16 for end in events], windows
 
 
 def main():
@@ -54,11 +57,12 @@ def main():
     args = parser.parse_args()
     try:
         pcm = interleave(args.directory, args.start_sample)
-        times = replay(args.runner, pcm, args.volume, args.gain_settling_ms, args.start_sample)
+        times, windows = replay(args.runner, pcm, args.volume, args.gain_settling_ms, args.start_sample)
     except (KeyError, OSError, ValueError, EOFError, wave.Error, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     print(json.dumps({"candidates": len(times), "first_candidate_ms": times[0] if times else None,
-                      "candidate_times_ms": times, "time_origin": "raw capture start"}))
+                      "candidate_times_ms": times, "reference_windows": windows,
+                      "time_origin": "raw capture start"}))
 
 
 if __name__ == "__main__":
