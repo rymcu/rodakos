@@ -55,8 +55,8 @@ The table shows how long frames must pass both energy checks in the last 360 ms.
 
 At 24 dB, deep frames count only toward the full 360 ms.
 Shorter decisions also ignore leading deep frames when they select the onset.
-At 24 dB, the 180 ms non-deep threshold requires `< 8×` speech, 120 ms of clear speech, or a clear confirming frame.
-Otherwise, mixed windows require 300 ms of non-deep evidence and a passing confirming frame.
+At 24 dB, the 180 ms non-deep threshold requires `< 8×` speech, 120 ms of clear speech, or clear speech in the decision frame.
+Otherwise, mixed windows require 300 ms of non-deep evidence and a decision frame that passes both checks.
 A 240 ms run can trigger an early interruption with 180 ms of measured clear speech.
 Each frame must pass both checks. Its input power must be known, and the frame must show no residual echo.
 
@@ -778,7 +778,7 @@ Read-only Recovery used 338,864 of 2,621,440 B (SHA-256 `5c82add6004da4f629f029d
 The Stage B voice-trimmed image used 5,258,640 B (SHA-256 `77e647a12a630f21c03fb7f55810ce240246fbbea4c0ebc1bf34009d4fa336aa`).
 Camera teardown, screen JPEG allocator, and Stage B symbol link audits passed on both builds.
 Read-only bootloader, partition table, and Recovery verification passed on `COM6` before the incremental NVS-preserving flash.
-The first boot confirmed Recovery handoff and all nine main-system startup markers.
+The first boot log showed the Recovery handoff and all nine main-system startup markers.
 
 The 88-trial regression ran against local SenseVoice, Silero, and Kokoro over `rodak-realtime-voice/v1`.
 
@@ -797,7 +797,8 @@ In four 700 ms two-clause trials, the second clause interrupted provisional epoc
 No trial double-counted the first playback interruption.
 
 Desktop-speaker confirmations occurred at 1,041, 2,331, 2,543, 1,099, 1,799, 1,833, and 1,065 ms after stimulus start at volume 90.
-At volume 100, confirmations occurred at 1,275, 1,099, 1,705, 1,019, 1,970, and 986 ms, with 7/13 confirming in the first phrase.
+At volume 100, confirmations occurred at 1,275, 1,099, 1,705, 1,019, 1,970, and 986 ms.
+Across both volumes, 7 of the 13 confirmations occurred during the first phrase.
 Every detected speaker interruption completed a same-session reply with zero server-first races, zero duplicate stops, and zero empty ASR transcripts.
 Three speaker trials missed: volume 90 trial 6 (1,450 ms delay) and volume 100 trials 3 (1,750 ms) and 5 (1,200 ms).
 In both missed volume-100 trials, the continuous post-AEC Opus uplink produced only the initial wake segment on the server.
@@ -813,6 +814,292 @@ The harness restored PC output settings and verified device shadow volume at 80/
 **Speaker active interruptions reached 13/16 against the 16/16 target in #110.**
 Counting false interruptions dropped to 0/60, USB active interruptions passed 12/12, and detected speaker trials achieved 13/13 reply completion.
 Controlled human double-talk at 0.5 m and 1.5 m was not tested in this batch.
+
+## Dual-microphone analysis and playback ducking
+
+The four BigSmart slots carry `MIC2`, the `MIC3` loopback, `MIC1`, and an unused channel, in that order.
+The selector checks each microphone when the AC power of the loopback signal falls below `1,024`.
+This can also occur during pauses in playback.
+The check requires microphone power of at least `4,000` and a sample count divisible by `16`.
+The selector discounts slow drift and interference near `4 kHz` only in the power estimate for microphone selection.
+It still uses the original samples to detect overload and playback.
+The AFE still receives the main microphone and the reference in the same order. The device sends a continuous Opus stream.
+Only `VoiceBargeInPolicy` decides when to interrupt playback locally. The detector cannot send `playback.abort`.
+
+With ADC headroom active and gain stable during playback, the policy checks whether low-frequency vibration dominates a frame.
+For `16 kHz` mono frames with a new VAD result, it averages the AC power of `2 ms` windows spaced `1 ms` apart.
+The check applies only if the power of the entire frame reaches `3,072`.
+The policy uses the average as evidence only if it falls below both `3,072` and `7.5%` of the frame power.
+Strong low-frequency vibration can raise the average to `3,072` or more.
+If this average is still below `5%` of the frame power, the policy fits a straight line to each window.
+It calculates the mean squared deviation from each line and averages the results across all windows.
+The policy uses this value in place of frame power only if it is below `192`.
+The check preserves the samples, VAD results, uplink audio, and required confirmation durations.
+
+`VoiceDualMicSidechannel` reads the four channels from the existing capture task.
+The frontend allocates the analysis memory in PSRAM once per conversation. It releases this memory when the conversation ends.
+Two-slot boards and sessions without enough PSRAM skip the analysis. The detector works with local wake detection and serial diagnostics disabled.
+
+A half-band filter precedes downsampling to `8 kHz` on both microphones and the reference.
+To suppress low-frequency vibration, the detector averages the microphone samples from `3` and `4` sample periods earlier.
+It subtracts this average from the current sample on each microphone copy.
+This step leaves the loopback and AFE inputs unchanged.
+Two `64`-tap normalized least mean squares filters subtract linear echo. Each filter updates its coefficients every `4` samples.
+On the ESP32-S3, PIE instructions process the `Q15` half-band filter, `Q14` echo path coefficients, and fixed-point FFT.
+`dsps_dotprod_f32` calculates reference energy. The detector uses floating-point arithmetic for spatial statistics.
+Every `8 ms`, one `128`-point complex FFT gives both residual spectra at `65` frequencies spaced `62.5 Hz` apart.
+The detector tracks both residual powers and their complex cross-covariance. It slows adaptation during energy bursts to avoid learning external speech as echo.
+It predicts each microphone spectrum from the other and evaluates both prediction errors at each frequency.
+
+Evidence accumulation requires a volume of at least `85` and `440 ms` of playback.
+For each hop, the AC component of the loopback must measure at least `64` counts RMS.
+The detector first needs `24` active hops to learn the speaker response.
+A gain change or a weak reference clears the consecutive count.
+A hop does not count if its residual energy from DC to `187.5 Hz` exceeds the residual energy in the speech band.
+The detector requires separate spectral peaks in the `250–3,200 Hz` band for `6` consecutive hops.
+Both prediction errors and the phase changes between microphones must meet their thresholds.
+In at least `3` hops, the third strongest peak must exceed `6.25%` of the strongest candidate peak power.
+It must also exceed `1.25%` of the total speech-band power in those hops.
+The detector measures the fraction of speech-band energy in bins with a phase difference of less than a quarter cycle.
+Only bins at or below `1,750 Hz` that pass both prediction error checks contribute to the numerator.
+The detector multiplies this fraction by the number of qualifying bins, up to `12`.
+This limit reduces the effect of a single strong peak.
+When the AC component of the loopback falls below `512` counts RMS, the score increases as the reference power decreases.
+The score can at most double.
+Each hop contributes at most `3` bins with a direction change and `2` bins with a large power increase between `250` and `1,000 Hz`.
+Across six hops, the two counts must reach at least `1` and `2`, respectively. The combined score must exceed `40`.
+If the two counts reach `12` and `10`, respectively, a score above `20` suffices.
+This requires direction changes in at least `4` hops and low-frequency evidence in at least `5` hops.
+A broadband transient that lasts one hop cannot meet the `48 ms` duration requirement.
+To exclude fading impacts, the final hop must retain at least `20%` of the peak in-phase energy across the six hops.
+This limit increases to `62.5%` if more than `32` bins pass the error checks in each of at least two hops.
+A request lasts `400 ms`. New evidence can extend it to `800 ms`. A cooldown of at least `650 ms` follows.
+
+The build setting `RODAKOS_VOICE_DUCK_DB` accepts `0`, `6`, or `9`.
+New build directories use `9` by default.
+Use `0` to count candidates only. The other values request `6 dB` or `9 dB` of attenuation.
+After you configure BigSmart, run `idf.py -DRODAKOS_VOICE_DUCK_DB=0 build` to observe candidates without reducing the gain.
+CMake keeps this value in the build directory. To compare the two levels, replace `0` with `6` and then with `9`.
+This setting controls only the playback gain. Enable `CONFIG_RODAKOS_VOICE_DIAGNOSTICS` to read the serial counters.
+The output applies requests only during assistant conversations at playback volumes above `85`.
+The gain follows the three equalizer stages and the `5:1` peak limiter. It precedes PCM16 quantization.
+The attack and release time constants are `15 ms` and `160 ms`. Hardware volume stays unchanged.
+Closing the output, changing owners, stopping the conversation, or lowering the volume to `85` or below resets the gain to `1` immediately.
+
+At volumes up to `85`, PCM16 samples pass through unchanged.
+From `85` to `90`, the limiter weight follows `t²(3 − 2t)`, where `t = (volume − 85) / 5`.
+At `90` and above, the limiter uses its original gain. Ducking does not affect the limiter envelope.
+
+To test loud playback without interruptions, set the device volume to `90`. Use the following command to run `30` cycles.
+Set `PORT`, `COUNT_WAV`, and `LOG` to the serial port, recorded prompt, and local log file.
+Then set the device volume and the command argument to `100`. Use a different log file.
+
+```sh
+python3 -B tools/run_serial_voice_test.py --port "$PORT" --wav "$COUNT_WAV" --log "$LOG" \
+    --live-mic-playback --verify-no-duck 90 --cycles 30 --seconds 45
+```
+
+The tool reads the volume without changing it. It switches to the physical microphones when playback starts.
+It checks the detector counters, output counters, and playback completion for each cycle.
+Any candidate, attenuated frame, interruption, or missing report causes a failure.
+Each cycle must also have at least one valid reference window (`reference_windows`).
+After convergence, each window requires stable gain and an active `MIC3` signal for six consecutive hops.
+`wall_ge_350us` counts reads that take at least `350 µs` of elapsed time.
+This includes interrupts and scheduling delays. The count alone cannot establish CPU time.
+Each summary includes the minimum free internal and DMA memory. The largest contiguous free block in each must stay at or above `8,192 B`.
+
+To check candidates on the host, keep the four raw WAV files and `metadata.json` from one capture on the local computer.
+Install the project dependencies first. Set `IDF_PATH` to the ESP-IDF 6.0.2 directory and `CAPTURE_DIR` to the capture directory. The example assumes volume `100`, stable gain, and playback from the first raw sample.
+Set `--start-sample` to the playback start position. Set `--gain-settling-ms` to the time the gain takes to stabilize after playback starts.
+
+```sh
+cmake -S tests/voice_audio_frontend_identity -B build/voice-host
+cmake --build build/voice-host --target rodakos_dual_mic_replay
+python3 -B tools/replay_dual_mic.py "$CAPTURE_DIR" --runner build/voice-host/rodakos_dual_mic_replay --volume 100
+```
+
+The tool processes `20 ms` blocks. It gives the end time of each block with a new candidate, relative to the raw capture start.
+It rejects gaps and unequal channel lengths. It ignores the AFE recording because that recording has a separate time origin.
+It does not decide whether to interrupt playback.
+
+To compare thresholds, label each recording in a local JSON file. Include `speech_ms` in every entry.
+For playback alone, use `null`. For speech, give the start and end of the first phrase in milliseconds from the start of the raw capture.
+Use directory names relative to the JSON file. The times below are examples.
+
+```json
+[
+  {"directory": "playback", "volume": 90, "speech_ms": null},
+  {"directory": "speech", "volume": 100, "speech_ms": [1450, 2600]}
+]
+```
+
+```sh
+python3 -B tools/score_dual_mic.py trials.json --runner build/voice-host/rodakos_dual_mic_replay
+```
+
+The tool measures the false trigger rate and first-phrase recall across recordings. Only a first request within the first phrase counts as a hit.
+The tool reports early requests separately. The `inactive_negatives` field counts playback recordings with no active reference window.
+The tool excludes these recordings from the false trigger rate. It includes all labelled speech recordings when it calculates recall.
+Each rate is `null` if its denominator is zero.
+
+Vary the playback start in one recording to check the effect of block boundaries. Count each independent recording only once in the measured false trigger rate.
+You can add simulated speech to both microphone channels to compare thresholds. Use an external sound source to test far-field double-talk.
+
+### Comparison of dual-microphone thresholds
+
+We recorded five channels on a different BigSmart board.
+We checked 18 playback recordings at each threshold, eight at volume 90 and ten at volume 100.
+All recordings had an active reference. None caused a false request at any of the five thresholds.
+
+We also tested 72,000 starting positions in one recording that caused a false request. We moved the start by one sample each time.
+We used five recordings, four speech onset times, five delays between the microphones, eight signal-to-interference ratios and three read offsets.
+We used `−24`, `−18`, `−15`, `−12`, `−9`, `−6`, `0` and `6 dB`. We calculated the ratios from the speech-band power at `MIC1` during the first phrase.
+All 2,400 conditions used the same added speech. We counted a detection only if the first request occurred within the specified time.
+
+| Innovation threshold | False requests at shifted starts in one recording | Detections within 1,150 ms | Detections within 3,115 ms |
+| ---: | ---: | ---: | ---: |
+| 1.8 | 4 | 1,495 | 2,200 |
+| 2.4 | 0 | 1,469 | 2,186 |
+| 3.0 | 0 | 1,444 | 2,166 |
+| 3.6 | 0 | 1,420 | 2,140 |
+| 4.2 | 0 | 1,406 | 2,121 |
+
+We kept the threshold at `3.0`. When we varied frequency and decay time, 52 of 22,820 valid interference tests caused a request.
+Sustained tones caused 12 requests. Decaying signals with multiple frequencies caused 40. Another 700 tests had no active reference.
+The detector missed the first phrase in 956 simulated conditions. In 178, multiple peaks did not persist. The other 778 failed the remaining six-step checks.
+Use these results to compare thresholds. A measured far-field recall rate still requires independent recordings with an external speaker.
+
+With the threshold fixed at `3.0`, we repeated the 2,400 single-utterance simulations on five different playback recordings.
+The detector identified 1,607 cases within the first phrase and 2,211 within the full utterance.
+For playback alone, we tested 128 starting positions per recording.
+All 640 positions had an active loopback signal and none caused a request.
+The test tool also inserted pauses of 500 ms and 700 ms between the same two speech segments.
+Neither version clipped in 2,385 cases.
+Both versions detected 1,781 of these cases during the first segment.
+The complete samples yielded 2,216 and 2,262 detections, respectively.
+The first segments were identical, so do not add their detection counts.
+
+### Playback tests with live microphones on another BigSmart
+
+The tests used COM8 and new speech samples.
+After the initial flash, subsequent updates kept the Recovery image and network settings on that device.
+The first test used firmware that only counted candidates.
+The tool switched to the live microphones after playback started.
+Each trial included checks of the event order on the board and the session record on the server.
+
+| Volume | Trials | Active loopback windows | Candidates | False interrupts on the board | False interrupts on the server | Attenuated frames / written frames |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 90 | 30 | 34,027 | 0 | 0 | 0 | 0 / 9,679 |
+| 100 | 30 | 39,297 | 0 | 0 | 0 | 0 / 10,477 |
+
+The 60 trials had no write errors.
+The minimum free space was 16,483 B for internal memory and 16,479 B for DMA memory.
+The largest free block in each pool stayed at or above 17,408 B.
+In six trials on the same board, the baseline firmware had minimum free space of 16,047 B and 16,043 B, respectively.
+The largest free block in each pool was 16,384 B.
+All six baseline trials had an early interruption and a shorter playback time.
+All 47 AFE input delays ended at least 7.18 seconds before playback started.
+During playback, there were no input delays or AFE resynchronizations.
+
+The 61,104 input blocks took about 262 µs each on average, including interrupts and scheduling.
+Of those blocks, 16,361 took at least 350 µs.
+A separate timing build used the same dual-microphone code in six earlier trials.
+The hardware counter recorded no interrupts during 4,957 blocks.
+For those blocks, CPU time averaged 230.2 µs and reached 598 µs.
+Of these, 1,090 took at least 350 µs.
+The code did not meet the time limit for each block.
+
+### Paired tests of the playback gain
+
+We tested both attenuation settings at volumes 90 and 100.
+Measurements of the `MIC3` loopback signal showed a steady attenuation within 0.01 dB of each target.
+The attack time constant ranged from 14.95 to 15.05 ms.
+The release time constant ranged from 159.8 to 160.6 ms.
+
+A diagnostic build added 3,115 ms of speech to both live microphone signals and kept the loopback signal intact.
+Speech started 1,200, 1,450, 1,750, or 1,950 ms after playback began.
+Each microphone led the other by three samples in one of two test directions.
+We rotated the three gain settings for each combination of volume, start time and direction.
+We used the original speech amplitude and half that amplitude.
+The board played the reply and requested a follow-up over the network.
+The reply audio and ambient noise could vary between trials.
+
+The board had to interrupt playback exactly once within 3,115 ms of speech onset.
+The server could not interrupt first.
+Both turns needed a transcript and the follow-up had to finish on the same connection.
+The latency calculation only used trials with complete timing and follow-up records.
+The transcript comparison included every trial and ignored punctuation and spaces.
+
+| Simulated speech amplitude | Target gain | Passed | Trials with attenuation | Median interrupt latency | Exact transcript matches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 0 dB | 16/16 | 0 | 636.0 ms | 16/16 |
+| Original | −6 dB | 15/16 | 13 | 647.7 ms | 11/16 |
+| Original | −9 dB | 16/16 | 13 | 662.1 ms | 15/16 |
+| Half | 0 dB | 15/16 | 0 | 1,198.6 ms | 5/16 |
+| Half | −6 dB | 15/16 | 12 | 1,146.5 ms | 9/16 |
+| Half | −9 dB | 16/16 | 13 | 1,179.2 ms | 3/16 |
+
+In one trial at the original amplitude and −6 dB, the board interrupted playback.
+An I²C operation timed out while the board set the volume after it reopened the output.
+The follow-up did not play.
+This event alone cannot link the timeout to the attenuation setting.
+The serial tool checks for codec control errors and PCM write errors in each trial.
+
+At half amplitude, the server stopped playback first in one trial at 0 dB and one at −6 dB.
+Both trials lacked the second turn record.
+We could not determine whether the transcript was empty.
+We counted both trials as failures.
+
+We gave priority to timely interruption and follow-up on the same connection.
+We selected −9 dB for further tests because it passed 32 of 32 trials.
+The detector issued a request during the first phrase in 26 trials.
+The board reduced the gain in 26 trials.
+For each matched pair, we subtracted the latency at 0 dB from the latency at −9 dB.
+The median difference was +10.0 ms at the original amplitude and −64.6 ms at half amplitude.
+We tested each condition only once.
+These results cannot establish a consistent decrease in latency.
+
+At half amplitude, the first five characters matched the prompt in 10 of 16 trials at −6 dB and 3 of 16 trials at −9 dB.
+All follow-ups finished at −9 dB, but some transcripts had omissions or errors.
+The simulations do not replace tests with an external loudspeaker or a person speaking during playback.
+
+### Tests of the signed candidate on COM8
+
+We used the production configuration with a development signature and a target gain of −9 dB.
+We kept the NVS contents and the Recovery for this board. The board passed all nine startup checks.
+We regenerated the speech samples for these tests. For playback-only trials, the tool switched to the physical microphones when playback started.
+For USB trials, the tool supplied a single sentence or two phrases with a 500 ms or 700 ms pause.
+
+| Input | Volume | Passed | Local interruptions | Server interruptions | Follow-ups on the same connection | Attenuated frames / frames written |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Playback only | 90 | 30/30 | 0 | 0 | — | 0 / 10,125 |
+| Playback only | 100 | 30/30 | 0 | 0 | — | 0 / 10,425 |
+| USB single sentence | 90 | 2/2 | 2 | 0 | 2 | 0 / 409 |
+| USB 500 ms | 90 | 2/2 | 2 | 0 | 2 | 0 / 403 |
+| USB 700 ms | 90 | 2/2 | 2 | 0 | 2 | 0 / 421 |
+| USB single sentence | 100 | 2/2 | 2 | 0 | 2 | 0 / 413 |
+| USB 500 ms | 100 | 2/2 | 2 | 0 | 2 | 0 / 402 |
+| USB 700 ms | 100 | 2/2 | 2 | 0 | 2 | 0 / 456 |
+
+Across 72 trials, the largest free blocks in internal and DMA memory were both at least 17,408 B.
+The detector processed 61,937 playback-only blocks. Elapsed time reached or exceeded 350 µs for 21,127 blocks.
+The longest block took 17,495 µs, including interrupts and scheduling.
+The detector issued no requests during playback-only trials.
+The board wrote 20,550 frames across both volumes and reduced the gain on zero frames.
+All 37 AFE input waits ended at least 7.36 seconds before playback.
+All 72 trials had transcripts. The playback queue never filled up. We saw no codec control errors or PCM write failures.
+In 11 of 12 USB interruptions, the transcript matched the prompt exactly.
+At volume 100, one transcript omitted the first five characters of the prompt with a 700 ms pause.
+The board still completed the follow-up on the same connection.
+
+The same firmware then passed all three camera software smoke tests.
+The median drop in internal heap was 0 B.
+The serial log contained 10 warnings about default settings, the shared bus and card timing. It contained no errors.
+We verified that the computer output and the board volume were both at 80.
+
+This computer had no working loudspeaker.
+We could not run the 16 external loudspeaker trials or live speech tests at 0.5 m and 1.5 m.
+We still need to measure first-phrase recall with a real external source and complete the 88 trials.
 
 ## Acceptance Boundary
 
