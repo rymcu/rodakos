@@ -1854,6 +1854,18 @@ void VoiceAudioFrontend::CaptureTask() {
                     feed_epoch = stream_epoch;
                     analysis_epoch = 0;
                 }
+                // Analyze the raw read before the AFE can evict it from cache.
+                // StopAfe waits for this lease and the epoch check follows the feed.
+                bool request = false;
+                if (dual_mic_.enabled() && (playback & 1U)) {
+                    if (analysis_epoch != playback) {
+                        dual_mic_.ResetPlayback();
+                        analysis_epoch = playback;
+                    }
+                    const int volume = read_volume_ ? read_volume_() : 0;
+                    request = dual_mic_.Process(samples.data(), samples.size() / kInputChannels,
+                                                volume, true, transitioning) && volume > 85;
+                }
                 for (size_t i = 0; i < samples.size() / kInputChannels; ++i) {
                     afe_feed_buffer.push_back(selected_samples[i]);
                     afe_feed_buffer.push_back(samples[i * 4 + 1]);
@@ -1937,18 +1949,6 @@ void VoiceAudioFrontend::CaptureTask() {
                                  static_cast<unsigned>(AfeElapsedUs(api_return_us, published_us)), written);
                     }
                     afe_feed_buffer.erase(afe_feed_buffer.begin(), afe_feed_buffer.begin() + feed_size);
-                }
-                // StopAfe waits for this feed lease. Keep the DSP off the business
-                // mutex and publish AFE credits before spending time on the side path.
-                bool request = false;
-                if (dual_mic_.enabled() && (playback & 1U)) {
-                    if (analysis_epoch != playback) {
-                        dual_mic_.ResetPlayback();
-                        analysis_epoch = playback;
-                    }
-                    const int volume = read_volume_ ? read_volume_() : 0;
-                    request = dual_mic_.Process(samples.data(), samples.size() / kInputChannels,
-                                                volume, true, transitioning) && volume > 85;
                 }
                 xSemaphoreTake(mutex_, portMAX_DELAY);
                 const bool current = generation == conversation_generation_ &&

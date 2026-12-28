@@ -89,7 +89,7 @@ add_executable(rodakos_voice_audio_frontend_identity_tests
     wake_frontend_runtime.cc)
 if(NOT RODAK_FRONTEND_NEGATIVE_CHILD)
     target_sources(rodakos_voice_audio_frontend_identity_tests PRIVATE
-        wake_frontend_test.cc dual_mic_sidechannel_test.cc)
+        wake_frontend_test.cc dual_mic_sidechannel_test.cc dual_mic_kernels_test.cc)
     # Frozen negative-control frontends predate the wake evaluation and announce work APIs.
     target_sources(rodakos_voice_audio_frontend_identity_tests PRIVATE
         wake_evaluation_test.cc

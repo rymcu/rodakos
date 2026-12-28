@@ -85,6 +85,9 @@ __attribute__((always_inline)) inline float FastRecip(float x) {
     return r * (2.f - x * r);
 }
 
+constexpr float kHalfBandCoefficients[] = {
+    -.003651454f, .016179253f, -.068411777f, .304947517f, .50187292f};
+
 // Unrolled 15-tap half-band FIR. Avoiding per-sample memmove keeps inner
 // decimation and synthesis loops register-resident.
 struct HalfBand {
@@ -107,8 +110,9 @@ struct HalfBand {
         even[2] = e1;
         even[1] = e0;
         even[0] = sample;
-        return -.003651454f * (sample + e6) + .016179253f * (e0 + e5)
-               - .068411777f * (e1 + e4) + .304947517f * (e2 + e3);
+        const auto& h = kHalfBandCoefficients;
+        return h[0] * (sample + e6) + h[1] * (e0 + e5)
+               + h[2] * (e1 + e4) + h[3] * (e2 + e3);
     }
 
     __attribute__((always_inline)) inline float Decimate(float a, float b) {
@@ -117,12 +121,12 @@ struct HalfBand {
         odd[2] = odd[1];
         odd[1] = odd[0];
         odd[0] = a;
-        return Advance(b) + .50187292f * o2;
+        return Advance(b) + kHalfBandCoefficients[4] * o2;
     }
 
     __attribute__((always_inline)) inline Pair Interpolate(float sample) {
         const float a = 2.f * Advance(sample);
-        return {a, 1.00374584f * even[3]};
+        return {a, 2.f * kHalfBandCoefficients[4] * even[3]};
     }
 };
 

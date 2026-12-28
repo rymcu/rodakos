@@ -168,3 +168,82 @@ RODAK_TEST("An unrenewed request lasts 400 ms and a playback reset needs a fresh
     for (int i = 0; i < 54; ++i) RODAK_CHECK_FALSE(room.Step(i < 40 ? 0 : 1200));
     RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
 }
+
+RODAK_TEST("A delayed off-axis source can arrive at either microphone first") {
+    for (int lag : {-3, 3}) {
+        Room room;
+        room.Train();
+        constexpr double omega = 6.283185307179586 * 500 / 16000;
+        const auto voice = [](double phase) {
+            return 1150. * (std::sin(phase) + std::sin(2 * phase) +
+                            std::cos(3 * phase) + std::sin(4 * phase));
+        };
+        int first_request = -1;
+        for (int hop = 0; hop < 30; ++hop) {
+            auto samples = room.Samples(0);
+            for (size_t j = 0; j < kHop; ++j) {
+                const double n = static_cast<double>(hop * kHop + j);
+                samples[4 * j] += static_cast<int16_t>(.87 * voice(omega * (n - lag)));
+                samples[4 * j + 2] += static_cast<int16_t>(voice(omega * n));
+            }
+            if (room.detector.Process(samples.data(), kHop, 90, true, false) &&
+                first_request < 0) first_request = hop;
+        }
+        RODAK_CHECK(first_request >= 5 && first_request < 20);
+        RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
+    }
+}
+
+RODAK_TEST("Reference pauses advance the hold and cooldown identically across split reads") {
+    Room whole;
+    Room split;
+    whole.Train();
+    split.Train();
+    bool seen = false;
+    for (int i = 0; i < 120; ++i) {
+        auto samples = whole.Samples<320>(i < 10 || i >= 70 ? 1200 : 0);
+        if (i >= 10 && i < 70) samples.fill(0);
+        const bool actual = whole.detector.Process(samples.data(), 320, 90, true, false);
+        split.detector.Process(samples.data(), 3, 90, true, false);
+        split.detector.Process(samples.data() + 12, 90, 90, true, false);
+        const bool fragmented = split.detector.Process(samples.data() + 4 * 93, 227, 90, true, false);
+        RODAK_CHECK_EQ(actual, fragmented);
+        RODAK_CHECK_EQ(whole.detector.stats().hops, split.detector.stats().hops);
+        RODAK_CHECK_EQ(whole.detector.stats().candidates, split.detector.stats().candidates);
+        if (i < 10) seen |= actual;
+        if (i >= 32 && i < 70) RODAK_CHECK_FALSE(actual);
+    }
+    RODAK_CHECK(seen);
+    RODAK_CHECK_EQ(whole.detector.stats().candidates, 2U);
+}
+
+RODAK_TEST("Gain changes immediately revoke an active request") {
+    Room room;
+    room.Train();
+    for (int hop = 0; hop < 10; ++hop) room.Step(1300);
+    RODAK_CHECK(room.Step(1300));
+    RODAK_CHECK_FALSE(room.Step(1300, 90, true, true));
+    for (int hop = 0; hop < 5; ++hop) RODAK_CHECK_FALSE(room.Step(1300));
+}
+
+RODAK_TEST("A read can start on any halfword and split a decimation group after seven frames") {
+    for (size_t offset = 0; offset < 8; ++offset) {
+        Room room;
+        VoiceDualMicSidechannel split;
+        RODAK_CHECK(split.Start(true));
+        for (size_t i = 0; i < 128; ++i) {
+            const auto samples = room.Samples<320>(i >= 80 ? 1400 : 0);
+            alignas(16) std::array<int16_t, 320 * 4 + 7> storage{};
+            int16_t* start = storage.data() + offset;
+            std::copy(samples.begin(), samples.end(), start);
+            const bool whole = room.detector.Process(samples.data(), 320, 100, true, false);
+            split.Process(start, 7, 100, true, false);
+            const bool fragmented = split.Process(start + 28, 313, 100, true, false);
+            RODAK_CHECK_EQ(whole, fragmented);
+            RODAK_CHECK(std::equal(samples.begin(), samples.end(), start));
+        }
+        RODAK_CHECK_EQ(split.stats().candidates, 1U);
+        RODAK_CHECK_EQ(room.detector.stats().candidates, split.stats().candidates);
+        RODAK_CHECK_EQ(room.detector.stats().evidence_hops, split.stats().evidence_hops);
+    }
+}
