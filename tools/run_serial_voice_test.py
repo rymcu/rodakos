@@ -277,7 +277,8 @@ def _check_no_duck(window, live_lines, volume, errors):
     start = report("Playback started:", ())
     stats = report("Playback audio stats:", ("volume",))
     output = report("Conversation output:", ("frames", "attenuated_frames"))
-    detector = report("Dual-mic stats:", ("hops", "blocks", "candidates"))
+    detector = report("Dual-mic stats:", ("hops", "blocks", "candidates",
+                                          "reference_windows", "wall_ge_350us"))
     stop = report("Interaction stopped:", ())
     if (len(live_lines) != 1 or not start < live_lines[0] < stats < min(output, detector)
             or max(output, detector) >= stop):
@@ -287,6 +288,11 @@ def _check_no_duck(window, live_lines, volume, errors):
     # A session that never reached the six-hop gate cannot prove a negative.
     if data.get("hops", 0) < 60 or not data.get("blocks") or not data.get("frames"):
         errors.append("insufficient detector activity or missing written playback frames")
+    # The first eligible window ends no earlier than hop 55 + 6 - 1.
+    if not 0 < data.get("reference_windows", 0) <= data.get("hops", 0) - 59:
+        errors.append("missing or inconsistent active loopback windows")
+    if data.get("wall_ge_350us", 0) > data.get("blocks", 0):
+        errors.append("slow block count exceeds observed blocks")
     if data.get("candidates") != 0 or data.get("attenuated_frames") != 0:
         errors.append("expected zero candidates and zero attenuated frames")
     for key in ("internal_largest", "dma_largest", "internal_min", "dma_min"):

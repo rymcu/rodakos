@@ -63,6 +63,25 @@ RODAK_TEST("Dual mic rejects coherent nonlinear harmonics, isolated knocks and s
     RODAK_CHECK_EQ(room.detector.stats().candidates, 0U);
 }
 
+RODAK_TEST("Reference windows require six usable hops after warmup and gain changes") {
+    Room room;
+    for (int i = 0; i < 100; ++i) RODAK_CHECK_FALSE(room.Step(0, 90, true, false, false));
+    RODAK_CHECK_EQ(room.detector.stats().reference_windows, 0U);
+    for (int i = 0; i < 80; ++i) RODAK_CHECK_FALSE(room.Step(0, 90, true, true));
+    for (int i = 0; i < 5; ++i) RODAK_CHECK_FALSE(room.Step());
+    RODAK_CHECK_EQ(room.detector.stats().reference_windows, 0U);
+    RODAK_CHECK_FALSE(room.Step());
+    RODAK_CHECK_EQ(room.detector.stats().reference_windows, 1U);
+    RODAK_CHECK_FALSE(room.Step(0, 90, true, true));
+    for (int i = 0; i < 5; ++i) RODAK_CHECK_FALSE(room.Step());
+    RODAK_CHECK_EQ(room.detector.stats().reference_windows, 1U);
+    room.detector.ResetPlayback();
+    for (int i = 0; i < 59; ++i) RODAK_CHECK_FALSE(room.Step());
+    RODAK_CHECK_EQ(room.detector.stats().reference_windows, 1U);
+    RODAK_CHECK_FALSE(room.Step());
+    RODAK_CHECK_EQ(room.detector.stats().reference_windows, 2U);
+}
+
 RODAK_TEST("Dual mic waits for sustained off-axis speech and bounds renewal and cooldown") {
     Room room;
     room.Train();

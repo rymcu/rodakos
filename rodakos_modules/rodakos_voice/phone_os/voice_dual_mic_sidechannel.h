@@ -13,7 +13,9 @@ public:
         uint32_t candidates = 0;
         uint32_t evidence_hops = 0;
         uint32_t longest_run = 0;
+        uint32_t reference_windows = 0;
         uint32_t blocks = 0;
+        uint32_t wall_ge_350us = 0;
         uint32_t max_wall_us = 0;
         uint64_t total_wall_us = 0;
     };

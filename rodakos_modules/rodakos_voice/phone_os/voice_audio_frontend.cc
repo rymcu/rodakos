@@ -732,12 +732,14 @@ void VoiceAudioFrontend::Stop() {
     if (dual_mic_.enabled()) {
         const auto stats = dual_mic_.stats();
         ESP_LOGI(TAG, "Dual-mic stats: hops=%u evidence=%u longest=%u candidates=%u "
-                      "blocks=%u mean_wall_us=%u max_wall_us=%u",
+                      "blocks=%u mean_wall_us=%u max_wall_us=%u reference_windows=%u wall_ge_350us=%u",
                  static_cast<unsigned>(stats.hops), static_cast<unsigned>(stats.evidence_hops),
                  static_cast<unsigned>(stats.longest_run), static_cast<unsigned>(stats.candidates),
                  static_cast<unsigned>(stats.blocks),
                  static_cast<unsigned>(stats.blocks ? stats.total_wall_us / stats.blocks : 0),
-                 static_cast<unsigned>(stats.max_wall_us));
+                 static_cast<unsigned>(stats.max_wall_us),
+                 static_cast<unsigned>(stats.reference_windows),
+                 static_cast<unsigned>(stats.wall_ge_350us));
     }
 #endif
     dual_mic_.Stop();

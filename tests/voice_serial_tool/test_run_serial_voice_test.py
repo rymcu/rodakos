@@ -181,7 +181,7 @@ class CycleSessionTests(unittest.TestCase):
             result("stop"),
             "I (130) VoiceAssistantService: Conversation output: frames=3 attenuated_frames=0",
             "I (132) VoiceAudioFrontend: Dual-mic stats: hops=120 evidence=6 longest=4 candidates=0 "
-            "blocks=48 mean_wall_us=241 max_wall_us=520",
+            "blocks=48 mean_wall_us=241 max_wall_us=520 reference_windows=24 wall_ge_350us=3",
             "I (133) VoiceAssistantService: Resources: internal_min=16080 dma_min=16076 "
             "internal_largest=16384 dma_largest=8192",
         ]))
@@ -193,6 +193,7 @@ class CycleSessionTests(unittest.TestCase):
         report = trace["sessions"][0]["dual_mic"]
         self.assertEqual((report["frames"], report["attenuated_frames"], report["candidates"]), (3, 0, 0))
         self.assertEqual((report["hops"], report["blocks"], report["dma_largest"]), (120, 48, 8192))
+        self.assertEqual((report["reference_windows"], report["wall_ge_350us"]), (24, 3))
         self.assertEqual((report["internal_min"], report["dma_min"]), (16080, 16076))
         self.assertFalse(validate_cycle_sessions(text, 1, verify_no_duck=100)["passed"])
 
@@ -202,6 +203,9 @@ class CycleSessionTests(unittest.TestCase):
             ("attenuated_frames=0", "attenuated_frames=1"), ("attenuated_frames=0", ""),
             ("frames=3 attenuated", "frames=0 attenuated"), ("hops=120", "hops=0"),
             ("blocks=48", "blocks=0"), (result("audio_live"), ""),
+            ("reference_windows=24", ""), ("reference_windows=24", "reference_windows=0"),
+            ("reference_windows=24", "reference_windows=62"),
+            ("wall_ge_350us=3", ""), ("wall_ge_350us=3", "wall_ge_350us=49"),
             ("hops=120", "hops=54"), ("dma_min=16076", ""), ("internal_min=16080", ""),
             ("dma_largest=8192", "dma_largest=8191"), ("internal_largest=16384", ""),
             ("reason=completed", "reason=unknown"), ("volume=90", "volume=9"),

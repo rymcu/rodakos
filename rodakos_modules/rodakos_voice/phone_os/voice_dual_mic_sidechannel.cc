@@ -35,6 +35,7 @@ constexpr size_t kFirstVoiceBin = 4;  // 250 Hz
 constexpr size_t kLastVoiceBin = 51;  // 3187.5 Hz
 constexpr float kMinReferencePower = 64.f * 64.f;
 constexpr uint32_t kWarmup = 55;  // 440 ms
+constexpr unsigned kLearnedHops = 24;
 constexpr unsigned kEvidence = 6;  // 48 ms at an 8 ms hop
 constexpr unsigned kHold = 400 / 8;
 constexpr unsigned kHoldLimit = 800 / 8;
@@ -116,6 +117,9 @@ struct Analysis {
     unsigned off_axis[kEvidence], low_band[kEvidence];
     float scores[kEvidence];
     bool transition, unity, idle;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    uint8_t reference_run;
+#endif
 
     __attribute__((noinline)) void CancelQuad(const int16_t* raw) {
         dual_mic::Decimated samples;
@@ -181,7 +185,8 @@ struct Analysis {
                (spatial >= 1 && low_count >= 2 && total > 30.f);
     }
 
-    void Advance(bool evidence, bool spatial, VoiceDualMicSidechannel::Stats& stats) {
+    void Advance(bool reference, bool evidence, bool spatial,
+                 VoiceDualMicSidechannel::Stats& stats) {
         if (cooldown) --cooldown;
         if (hold) {
             --hold;
@@ -191,9 +196,16 @@ struct Analysis {
         if (transition) {
             hold = remaining = 0;
             transition = false;
-            evidence = false;
+            reference = false;
         }
-        if (!evidence || age < kWarmup || cooldown) {
+        const bool ready = reference && age >= kWarmup && learned >= kLearnedHops && !cooldown;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+        // A silent or disconnected loopback must not count as a negative trial.
+        if (!ready) reference_run = 0;
+        else if (reference_run < kEvidence - 1) ++reference_run;
+        else ++stats.reference_windows;
+#endif
+        if (!ready || !evidence) {
             run = 0;
             return;
         }
@@ -248,7 +260,7 @@ struct VoiceDualMicSidechannel::State {
                 }
             }
         }
-        if (votes < 3 || a.learned < 24 || strongest >= .78f * speech_power) return false;
+        if (votes < 3 || a.learned < kLearnedHops || strongest >= .78f * speech_power) return false;
         spatial = a.SpatialEvidence(direction, power, speech_power);
         size_t last_peak = 0;
         float top = 0.f, second = 0.f, third = 0.f, total = 0.f;
@@ -292,7 +304,7 @@ struct VoiceDualMicSidechannel::State {
             a.filled = 0;
             if (a.age < kWarmup) ++a.age;
             ++stats.hops;
-            a.Advance(false, false, stats);
+            a.Advance(false, false, false, stats);
         }
         return true;
     }
@@ -308,8 +320,9 @@ struct VoiceDualMicSidechannel::State {
         ++stats.hops;
         if (a.age < kWarmup) ++a.age;
         bool spatial = false;
-        const bool evidence = power >= kMinReferencePower && Analyze(power, spatial);
-        a.Advance(evidence, spatial, stats);
+        const bool reference = power >= kMinReferencePower;
+        const bool evidence = reference && Analyze(power, spatial);
+        a.Advance(reference, evidence, spatial, stats);
     }
 };
 
@@ -393,6 +406,7 @@ bool VoiceDualMicSidechannel::Process(const int16_t* tdm, size_t frames, int vol
     const auto elapsed = static_cast<uint32_t>(esp_timer_get_time() - start);
     Stats& stats = state_->stats;
     ++stats.blocks;
+    if (elapsed >= 350) ++stats.wall_ge_350us;
     stats.total_wall_us += elapsed;
     stats.max_wall_us = std::max(stats.max_wall_us, elapsed);
 #endif
