@@ -7,7 +7,7 @@ namespace rodakos::dual_mic {
 // The capture task reads the FFT tables from its per-session PSRAM copy.
 struct FftTables {
     alignas(16) int16_t twiddle[128];
-    alignas(16) int16_t window[256];
+    alignas(16) int16_t window[128];
     uint8_t indices[65][2];
 };
 
@@ -28,7 +28,9 @@ inline constexpr FftTables kTables = [] {
     uint8_t reverse[128]{};
     for (size_t i = 0; i < 128; ++i) {
         reverse[i] = static_cast<uint8_t>((reverse[i >> 1] >> 1) | ((i & 1) << 6));
-        table.window[2 * i] = table.window[2 * i + 1] = sine[2 * i + 1];
+        // Pair four coefficients for this hop with four for the next.
+        const size_t group = (i % 64) / 4;
+        table.window[8 * group + 4 * (i / 64) + i % 4] = sine[2 * i + 1];
         if (i < 64) {
             table.twiddle[2 * i] = sine[128 + 2 * reverse[i]];
             table.twiddle[2 * i + 1] = sine[2 * reverse[i]];
@@ -146,14 +148,14 @@ inline void Transform(int16_t* data, const int16_t* roots) {
 
 inline void Window(int16_t* block, int16_t* previous, const int16_t* window) {
     auto* current = block + 128;
-    const auto* end = window + 128;
 #if RODAKOS_DUAL_MIC_PIE
     asm volatile(
         "wsr.sar %[shift]\n\t"
         "loop %[count], 1f\n\t"
         "ee.vld.128.ip q0, %[current], 0\n\t"
-        "ee.vld.128.ip q1, %[begin], 16\n\t"
-        "ee.vld.128.ip q2, %[end], 16\n\t"
+        "ee.vld.128.ip q1, %[begin], 0\n\t"
+        "ee.vld.128.ip q2, %[begin], 16\n\t"
+        "ee.vzip.16 q1, q2\n\t"
         "ee.vld.128.ip q3, %[previous], 0\n\t"
         "ee.vmul.s16 q4, q0, q1\n\t"
         "ee.vmul.s16 q5, q0, q2\n\t"
@@ -161,14 +163,15 @@ inline void Window(int16_t* block, int16_t* previous, const int16_t* window) {
         "ee.vst.128.ip q4, %[previous], 16\n\t"
         "ee.vst.128.ip q5, %[current], 16\n\t"
         "1:"
-        : [current] "+&a"(current), [begin] "+&a"(window), [end] "+&a"(end),
+        : [current] "+&a"(current), [begin] "+&a"(window),
           [previous] "+&a"(previous), [block] "+&a"(block)
         : [shift] "a"(15), [count] "a"(16) : "memory");
 #else
     for (size_t i = 0; i < 128; ++i) {
         block[i] = previous[i];
-        previous[i] = static_cast<int16_t>((current[i] * window[i]) >> 15);
-        current[i] = static_cast<int16_t>((current[i] * end[i]) >> 15);
+        const size_t j = (i / 8) * 8 + (i % 8) / 2;
+        previous[i] = static_cast<int16_t>((current[i] * window[j]) >> 15);
+        current[i] = static_cast<int16_t>((current[i] * window[j + 4]) >> 15);
     }
 #endif
 }

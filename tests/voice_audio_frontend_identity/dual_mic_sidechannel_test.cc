@@ -63,6 +63,55 @@ RODAK_TEST("Dual mic rejects coherent nonlinear harmonics, isolated knocks and s
     RODAK_CHECK_EQ(room.detector.stats().candidates, 0U);
 }
 
+RODAK_TEST("A common low-frequency pulse cannot borrow the loudspeaker harmonics") {
+    for (int hz : {50, 60, 120}) {
+        Room room;
+        room.Train();
+        for (int hop = 0; hop < 126; ++hop) {
+            auto block = room.Samples(0);
+            for (size_t i = 0; i < kHop; ++i) {
+                const auto n = hop * kHop + i;
+                if (n >= 9600) break;
+                const double phase = 6.283185307179586 * hz * n / 16000;
+                const double edge = std::min({1., n / 256., (9600 - n) / 256.});
+                // Include a distorted fundamental, a hard edge and a smooth burst.
+                const double wave = hz == 60 ? std::cos(phase) :
+                    edge * (hz == 50 ? std::tanh(3. * std::sin(phase)) : std::sin(phase));
+                block[4 * i] += static_cast<int16_t>(.86 * 8192 * wave);
+                block[4 * i + 2] += static_cast<int16_t>(8192 * wave);
+            }
+            RODAK_CHECK_FALSE(room.detector.Process(block.data(), kHop, 100, true, false));
+        }
+        RODAK_CHECK(room.detector.stats().reference_windows > 0);
+    }
+}
+
+RODAK_TEST("A broadband strike with a decaying tail cannot sustain a duck request") {
+    auto reject_strike = [](int delay_hops, int decay_ms) {
+        Room room;
+        room.Train();
+        for (int i = 0; i < delay_hops; ++i) RODAK_CHECK_FALSE(room.Step());
+        uint32_t seed = 123;
+        for (int hop = 0; hop < 100; ++hop) {
+            auto block = room.Samples(0);
+            for (size_t i = 0; i < kHop; ++i) {
+                const double n = static_cast<double>(hop * kHop + i);
+                const double t = n * 6.283185307179586 / 16000;
+                seed = seed * 1664525U + 1013904223U;
+                const double noise = (static_cast<int>(seed >> 16) - 32768) / 32768.;
+                const double ring = 4096 * std::exp(-n / (16. * decay_ms)) *
+                    (.45 * noise + .33 * std::cos(1350 * t) + .22 * std::cos(500 * t));
+                block[4 * i] += static_cast<int16_t>(.86 * ring);
+                block[4 * i + 2] += static_cast<int16_t>(ring);
+            }
+            RODAK_CHECK_FALSE(room.detector.Process(block.data(), kHop, 100, true, false));
+        }
+        RODAK_CHECK(room.detector.stats().reference_windows > 0);
+    };
+    reject_strike(0, 18);
+    reject_strike(12, 40);
+}
+
 RODAK_TEST("Reference windows require six usable hops after warmup and gain changes") {
     Room room;
     for (int i = 0; i < 100; ++i) RODAK_CHECK_FALSE(room.Step(0, 90, true, false, false));

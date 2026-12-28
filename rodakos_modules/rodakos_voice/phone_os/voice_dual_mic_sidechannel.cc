@@ -104,28 +104,31 @@ struct Band {
 };
 
 struct Analysis {
-    dual_mic::Paths paths;
-    alignas(16) float recent[kTaps];
-    alignas(16) int16_t block[2 * kFft];
-    alignas(16) int16_t previous[kHop * 2];
-    Band bands[kBins];
-    dual_mic::Decimator input;
     float norm, sum, ref_mean;
     size_t filled;
     uint32_t age, learned, run;
     unsigned phase, hold, remaining, cooldown;
-    unsigned off_axis[kEvidence], low_band[kEvidence];
-    float scores[kEvidence];
+    struct Evidence {
+        float score, in_phase;
+        uint8_t lateral, low;
+        bool third, broadband;
+    } evidence[kEvidence];
     bool transition, unity, idle;
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS || (defined(RODAKOS_HOST_DUAL_MIC_REPLAY) && !defined(ESP_PLATFORM))
     uint8_t reference_run;
 #endif
 
+    dual_mic::Paths paths;
+    dual_mic::MicHistory microphones;
+    alignas(16) float recent[kTaps];
+    alignas(16) int16_t block[2 * kFft];
+    alignas(16) int16_t previous[kHop * 2];
+    Band bands[kBins];
+    dual_mic::Decimator input;
+
     __attribute__((noinline)) void CancelQuad(const int16_t* raw) {
         dual_mic::Decimated samples;
         dual_mic::Decimator::Filter(samples, raw);
-        const auto* x = samples.x;
-        const auto* y = samples.y;
         const auto* loopback = samples.reference;
         float energy = norm;
         float dc = sum;
@@ -137,53 +140,55 @@ struct Analysis {
             recent[filled + j] = sample;
         }
         sum = dc;
-        norm = std::max(0.f, energy);
+        const float reference_power = std::max(0.f, energy);
+        norm = reference_power;
         paths.Append(loopback);
         int16_t* dst = block + 2 * (filled + kHop);
-        if (norm < kTaps * kMinReferencePower) {
+        microphones.Filter(samples, dst);
+        if (reference_power < kTaps * kMinReferencePower) {
             paths.Rotate();
-            for (size_t s = 0; s < 4; ++s) {
-                dst[2 * s] = x[s];
-                dst[2 * s + 1] = y[s];
-            }
         } else {
             // Q14 tap precision plus the 15-bit shift in the four-error update.
-            const float step = (.14f * (1U << 29)) * FastRecip(norm + kTaps * 500.f * 500.f);
+            const float step = (.14f * (1U << 29)) * FastRecip(reference_power + kTaps * 500.f * 500.f);
             alignas(16) int16_t estimate[8], gains[8];
             paths.Predict(estimate);
-            dual_mic::Errors(samples, estimate, dst, gains, step);
+            dual_mic::Errors(dst, estimate, gains, step);
             paths.Adapt(gains);
         }
         filled += 4;
         phase = 0;
     }
 
-    bool SpatialEvidence(const Direction& direction, float power, float speech_power) {
-        // Limit one transient's contribution. A new run overwrites all
-        // six slots before it can request a gain change.
-        const auto slot = run % kEvidence;
-        off_axis[slot] = std::min(3U, direction.lateral);
-        low_band[slot] = std::min(2U, direction.low);
+    bool SpatialEvidence(const Direction& direction, float power, float speech_power,
+                         bool third_peak, bool broadband) {
         // A difference tone can dominate the power ratio in just a few bins.
-        // Weight by spectral coverage and give at most twice the credit
-        // when the active loopback drops below 512 counts RMS.
         const float coverage = static_cast<float>(std::min(12U, direction.aligned));
         const float share = direction.in_phase * FastRecip(speech_power + 1.f);
         const float confidence = std::max(1.f, 2.f - power * (1.f / (512.f * 512.f)));
-        scores[slot] = coverage * share * confidence;
+        evidence[run % kEvidence] = {
+            coverage * share * confidence, direction.in_phase,
+            static_cast<uint8_t>(std::min(3U, direction.lateral)),
+            static_cast<uint8_t>(std::min(2U, direction.low)), third_peak, broadband};
+        // A new run overwrites all six slots before it can request a gain change.
         if (run + 1 < kEvidence) return false;
-        float total = 0.f;
-        unsigned spatial = 0, low_count = 0;
-        for (size_t i = 0; i < kEvidence; ++i) {
-            total += scores[i];
-            spatial += off_axis[i];
-            low_count += low_band[i];
+        float total = 0.f, peak = 0.f;
+        unsigned wide = 0;
+        unsigned spatial = 0, low_count = 0, peaks = 0;
+        for (const auto& item : evidence) {
+            total += item.score;
+            peak = std::max(peak, item.in_phase);
+            spatial += item.lateral;
+            low_count += item.low;
+            peaks += item.third;
+            wide += item.broadband;
         }
-        // Lower the score threshold only with direction changes in at
-        // least four hops and low-band support in at least five.
-        return (spatial >= 12 && low_count >= 10 && total > 18.f) ||
-               (spatial >= 1 && low_count >= 2 && total > 30.f);
+        // A fading strike can stay above the noise floor for six hops.
+        // One broadband hop can also be the onset of a sustained vowel.
+        if (peaks < 3 || direction.in_phase < (wide >= 2 ? .625f : .2f) * peak) return false;
+        return (spatial >= 12 && low_count >= 10 && total > 20.f) ||
+               (spatial >= 1 && low_count >= 2 && total > 40.f);
     }
+
 
     void Advance(bool reference, bool evidence, bool spatial,
                  VoiceDualMicSidechannel::Stats& stats) {
@@ -245,11 +250,12 @@ struct VoiceDualMicSidechannel::State {
         const float burst = a.learned > 10 ? .0025f * weight : weight;
         Direction direction;
         unsigned votes = 0;
-        float strongest = 0.f, speech_power = 0.f;
+        float strongest = 0.f, speech_power = 0.f, low_power = 0.f;
         for (size_t k = 0; k < kBins; ++k) {
             const auto [x, y] = Unpack(k);
             const bool speech = k >= kFirstVoiceBin && k <= kLastVoiceBin;
             const float score = a.bands[k].Observe(x, y, rate, weight, burst, k, direction);
+            if (k < kFirstVoiceBin) low_power -= score;
             if (speech) {
                 const float energy = std::abs(score);
                 strongest = std::max(strongest, energy);
@@ -260,8 +266,9 @@ struct VoiceDualMicSidechannel::State {
                 }
             }
         }
-        if (votes < 3 || a.learned < kLearnedHops || strongest >= .78f * speech_power) return false;
-        spatial = a.SpatialEvidence(direction, power, speech_power);
+        // A bass pulse can excite several harmonics above the voice-band floor.
+        if (low_power > speech_power || votes < 3 || a.learned < kLearnedHops ||
+            strongest >= .78f * speech_power) return false;
         size_t last_peak = 0;
         float top = 0.f, second = 0.f, third = 0.f, total = 0.f;
         // Missing bins are zero. Keep adjacent-bin comparisons and peak
@@ -280,7 +287,10 @@ struct VoiceDualMicSidechannel::State {
             }
         }
         // Reject flat broadband impulses and the leakage skirt of a single tone.
-        return second > .02f * top && top + second + third > .30f * total;
+        if (second <= .02f * top || top + second + third <= .30f * total) return false;
+        const bool distinct = third > .0625f * top && third > .0125f * speech_power;
+        spatial = a.SpatialEvidence(direction, power, speech_power, distinct, votes > 32);
+        return true;
     }
 
     // An unexcited reference cannot train the filters or count as evidence.
@@ -291,6 +301,7 @@ struct VoiceDualMicSidechannel::State {
             // Long intervals without drive need no echo prediction. Keep the
             // learned coefficients and the decision clock across pauses.
             a.paths.ClearHistory();
+            a.microphones = {};
             std::memset(a.recent, 0, sizeof(a.recent));
             std::memset(a.block, 0, sizeof(a.block));
             std::memset(a.previous, 0, sizeof(a.previous));

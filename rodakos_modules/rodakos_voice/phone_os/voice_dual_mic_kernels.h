@@ -30,6 +30,49 @@ struct alignas(16) Decimated {
     int16_t y[4], reference[4], x[4];
 };
 
+// Suppress low-frequency motion before adaptation. A fixed four-sample
+// delay alone would also cancel 2 kHz at the 8 kHz analysis rate.
+struct alignas(16) MicHistory {
+    int16_t last[8];
+
+    void Filter(const Decimated& samples, int16_t* dst) {
+        const auto* x = samples.x;
+        const auto* y = samples.y;
+#if RODAKOS_DUAL_MIC_PIE
+        // Keep both sums in the wide accumulator through the division.
+        // Adding full-scale samples in a 16-bit lane would clip first.
+        const int16_t one = 1;
+        asm volatile(
+            "ee.vld.l.64.ip q0, %[x], 0\n\t"
+            "ee.vld.l.64.ip q1, %[y], 0\n\t"
+            "ee.vld.128.ip q3, %[prev], 0\n\t"
+            "ee.vzip.16 q0, q1\n\t"
+            "ee.zero.qacc\n\t"
+            "ee.vst.128.ip q0, %[prev], 0\n\t"
+            "ee.vldbc.16.ip q1, %[one], 0\n\t"
+            "ee.vmulas.s16.qacc q3, q1\n\t"
+            "ee.srci.2q q0, q3, 3\n\t"
+            "ee.vmulas.s16.qacc.ld.ip q0, %[prev], 0, q3, q1\n\t"
+            "ee.srcmb.s16.qacc q2, %[shift], 0\n\t"
+            "ee.vsubs.s16 q4, q0, q2\n\t"
+            "ee.vst.128.ip q4, %[out], 0"
+            :: [out] "a"(dst), [x] "a"(x), [y] "a"(y),
+               [prev] "a"(last), [one] "a"(&one), [shift] "a"(1) : "memory");
+#else
+        for (size_t j = 0; j < 4; ++j) {
+            for (size_t ch = 0; ch < 2; ++ch) {
+                const size_t k = 2 * j + ch;
+                const int16_t sample = ch == 0 ? x[j] : y[j];
+                const int mean = (last[k] + last[(k + 2) % 8]) >> 1;
+                last[k] = sample;
+                dst[k] = Clamp(sample - mean);
+            }
+        }
+#endif
+    }
+};
+
+
 // In each 4 x 4 tile, row j holds four successive samples for one
 // prediction. Time runs forward both within a row and between rows, so
 // column j contains the same values as row j. Duplicate each sample for
@@ -179,35 +222,29 @@ struct alignas(16) Paths {
 
 // The regularization term bounds the step below 4.7. Q12 precision
 // retains both sign and headroom across the eight errors in this update.
-inline void Errors(const Decimated& samples, const int16_t* prediction,
-                   int16_t* dst, int16_t* gains, float learning) {
-    const auto* x = samples.x;
-    const auto* y = samples.y;
+inline void Errors(int16_t* pairs, const int16_t* prediction, int16_t* gains, float learning) {
     const int16_t step = static_cast<int16_t>(learning * 4096.f + .5f);
 #if RODAKOS_DUAL_MIC_PIE
     // Use exact arithmetic shifts throughout. The other SRCMB mode
     // perturbs values near half steps and accumulates error in Q14 taps.
     alignas(16) static constexpr uint16_t bias[8]{2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048};
     asm volatile(
-        "ee.vld.l.64.ip q0, %[x], 0\n\t"
-        "ee.vld.l.64.ip q1, %[y], 0\n\t"
+        "ee.vld.128.ip q0, %[pairs], 0\n\t"
         "ee.vld.128.ip q2, %[est], 0\n\t"
-        "ee.vzip.16 q0, q1\n\t"
         "ee.vldbc.16.ip q3, %[step], 0\n\t"
         "ee.vsubs.s16 q4, q0, q2\n\t"
         "ee.ldqa.u16.128.ip %[bias], 0\n\t"
         "ee.vmulas.s16.qacc q4, q3\n\t"
-        "ee.vst.128.ip q4, %[dst], 0\n\t"
+        "ee.vst.128.ip q4, %[pairs], 0\n\t"
         "ee.srcmb.s16.qacc q5, %[shift], 0\n\t"
         "ee.vst.128.ip q5, %[gains], 0"
-        :: [x] "a"(x), [y] "a"(y), [est] "a"(prediction), [step] "a"(&step),
-           [bias] "a"(bias), [shift] "a"(12), [dst] "a"(dst), [gains] "a"(gains)
+        :: [pairs] "a"(pairs), [est] "a"(prediction), [step] "a"(&step),
+           [bias] "a"(bias), [shift] "a"(12), [gains] "a"(gains)
         : "memory");
 #else
     for (size_t i = 0; i < 8; ++i) {
-        const int mic = (i & 1U) ? y[i / 2] : x[i / 2];
-        dst[i] = Clamp(mic - prediction[i]);
-        gains[i] = Clamp((dst[i] * step + 2048) >> 12);
+        pairs[i] = Clamp(pairs[i] - prediction[i]);
+        gains[i] = Clamp((pairs[i] * step + 2048) >> 12);
     }
 #endif
 }

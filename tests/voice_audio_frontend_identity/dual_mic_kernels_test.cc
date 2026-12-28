@@ -19,8 +19,8 @@ RODAK_TEST("Q15 window, twiddles and packed bin pairs match the analytic tables"
     constexpr auto& table = rodakos::dual_mic::kTables;
     for (size_t k = 0; k < 128; ++k) {
         const auto expected = static_cast<int16_t>(32767 * std::sin(pi * (k + .5) / 128));
-        RODAK_CHECK_EQ(table.window[2 * k], expected);
-        RODAK_CHECK_EQ(table.window[2 * k + 1], expected);
+        const size_t index = 8 * ((k % 64) / 4) + 4 * (k / 64) + k % 4;
+        RODAK_CHECK_EQ(table.window[index], expected);
         if (k < 64) {
             const double angle = pi * ReverseBin(k) / 128;
             RODAK_CHECK_EQ(table.twiddle[2 * k], static_cast<int16_t>(32767 * std::cos(angle)));
@@ -29,6 +29,24 @@ RODAK_TEST("Q15 window, twiddles and packed bin pairs match the analytic tables"
         if (k <= 64) {
             RODAK_CHECK_EQ(table.indices[k][0], 2 * ReverseBin(k));
             RODAK_CHECK_EQ(table.indices[k][1], 2 * ReverseBin((128 - k) % 128));
+        }
+    }
+}
+
+RODAK_TEST("The packed sine window keeps the two half-overlaps in chronological order") {
+    using namespace rodakos::dual_mic;
+    alignas(16) int16_t previous[128]{}, block[256]{};
+    constexpr double pi = 3.141592653589793;
+    for (int hop = 0; hop < 4; ++hop) {
+        auto sample = [](int step, int i) {
+            return step < 0 ? 0 : ((step * 19237 + i * 1579) % 65536) - 32768;
+        };
+        for (int i = 0; i < 128; ++i) block[i + 128] = static_cast<int16_t>(sample(hop, i));
+        Window(block, previous, kTables.window);
+        for (int i = 0; i < 256; ++i) {
+            const int x = sample(hop - 1 + i / 128, i % 128);
+            const int w = static_cast<int>(32767. * std::sin(pi * (i / 2 + .5) / 128));
+            RODAK_CHECK_EQ(block[i], (x * w) >> 15);
         }
     }
 }
@@ -80,6 +98,36 @@ RODAK_TEST("Dual mic arithmetic saturates large updates and keeps the prediction
     paths.Adapt(gains);
     for (size_t j = 0; j < 2 * kTaps; ++j) {
         RODAK_CHECK_EQ(paths.taps[j], (j % 2 == 0 ? -32768 : 32767));
+    }
+}
+
+RODAK_TEST("Mic prefilter uses the last four input pairs without changing the loopback") {
+    using namespace rodakos::dual_mic;
+    MicHistory history{};
+    constexpr int16_t x[]{32767, 32767, 32767, -32768, -32768, 13, -21, 32767,
+                          32767, -1, 0, 1, 3, 3, 3, 3, 3, 3, 3, 3};
+    constexpr int16_t y[]{-32768, -32768, -32768, 32767, 32767, -12, 20, -32768,
+                          -32768, 11, 1, 1, -5, -5, -5, -5, -5, -5, -5, -5};
+    auto expected = [](const int16_t* signal, size_t n) {
+        int sum = n >= 3 ? signal[n - 3] : 0;
+        if (n >= 4) sum += signal[n - 4];
+        const int mean = static_cast<int>(std::floor(.5 * sum));
+        return std::clamp(signal[n] - mean, -32768, 32767);
+    };
+    for (size_t start = 0; start < std::size(x); start += 4) {
+        Decimated samples{};
+        for (size_t j = 0; j < 4; ++j) {
+            samples.x[j] = x[start + j];
+            samples.y[j] = y[start + j];
+            samples.reference[j] = static_cast<int16_t>(1600 + start + j);
+        }
+        alignas(16) int16_t pairs[8];
+        history.Filter(samples, pairs);
+        for (size_t j = 0; j < 4; ++j) {
+            RODAK_CHECK_EQ(pairs[2 * j], expected(x, start + j));
+            RODAK_CHECK_EQ(pairs[2 * j + 1], expected(y, start + j));
+            RODAK_CHECK_EQ(samples.reference[j], static_cast<int>(1600 + start + j));
+        }
     }
 }
 
@@ -168,10 +216,10 @@ RODAK_TEST("Paired predictions and updates match two independent sliding 64-tap 
 
 RODAK_TEST("Dual mic computes independent gains for four residual pairs") {
     using namespace rodakos::dual_mic;
-    Decimated signals{{-3, 17, 32767, -32768}, {}, {4, 2, -32768, 32767}};
+    alignas(16) int16_t residual[8]{4, -3, 2, 17, -32768, 32767, 32767, -32768};
     alignas(16) int16_t predicted[8]{-11, 10, 8, 5, 10000, -5000, -32768, 32767};
-    alignas(16) int16_t residual[8], gains[8];
-    Errors(signals, predicted, residual, gains, 2.5f);
+    alignas(16) int16_t gains[8];
+    Errors(residual, predicted, gains, 2.5f);
     const int16_t expected[8]{15, -13, -6, 12, -32768, 32767, 32767, -32768};
     for (size_t i = 0; i < 8; ++i) {
         RODAK_CHECK_EQ(residual[i], expected[i]);
@@ -181,10 +229,10 @@ RODAK_TEST("Dual mic computes independent gains for four residual pairs") {
 
 RODAK_TEST("Q12 and Q14 rounding retains products on both sides of a half step") {
     using namespace rodakos::dual_mic;
-    Decimated signals{{2047, 2048, 2049, -2049}, {}, {-3145, -2048, -2047, 32767}};
-    alignas(16) int16_t predicted[8]{}, residual[8], gains[8];
+    alignas(16) int16_t predicted[8]{}, gains[8];
     for (int step : {1, 3, 16, 519, 4096, 17803}) {
-        Errors(signals, predicted, residual, gains, static_cast<float>(step) / 4096.f);
+        alignas(16) int16_t residual[8]{-3145, 2047, -2048, 2048, -2047, 2049, 32767, -2049};
+        Errors(residual, predicted, gains, static_cast<float>(step) / 4096.f);
         for (size_t i = 0; i < 8; ++i) {
             RODAK_CHECK_EQ(gains[i], Clamp((step * residual[i] + 2048) >> 12));
         }
