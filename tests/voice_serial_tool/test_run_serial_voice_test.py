@@ -169,6 +169,67 @@ class SerialVoiceToolTests(unittest.TestCase):
 
 
 class CycleSessionTests(unittest.TestCase):
+    @staticmethod
+    def live_cycle(cycle=1, final=True):
+        stats = "I (111) VoiceAssistantService: Playback audio stats:"
+        text = cycle_log(1, cycle, final).replace(stats, "\n".join([
+            result("audio_live"),
+            "I (110) VoiceAssistantService: Realtime voice output.stop: epoch=1 reason=completed",
+            stats + " volume=90",
+        ]))
+        return text.replace(result("stop"), "\n".join([
+            result("stop"),
+            "I (130) VoiceAssistantService: Conversation output: frames=3 attenuated_frames=0",
+            "I (132) VoiceAudioFrontend: Dual-mic stats: hops=120 evidence=6 longest=4 candidates=0 "
+            "blocks=48 mean_wall_us=241 max_wall_us=520",
+            "I (133) VoiceAssistantService: Resources: internal_min=16080 dma_min=16076 "
+            "internal_largest=16384 dma_largest=8192",
+        ]))
+
+    def test_live_playback_verifies_the_detector_and_actual_written_frames(self):
+        text = self.live_cycle()
+        trace = validate_cycle_sessions(text, 1, verify_no_duck=90)
+        self.assertTrue(trace["passed"], trace)
+        report = trace["sessions"][0]["dual_mic"]
+        self.assertEqual((report["frames"], report["attenuated_frames"], report["candidates"]), (3, 0, 0))
+        self.assertEqual((report["hops"], report["blocks"], report["dma_largest"]), (120, 48, 8192))
+        self.assertEqual((report["internal_min"], report["dma_min"]), (16080, 16076))
+        self.assertFalse(validate_cycle_sessions(text, 1, verify_no_duck=100)["passed"])
+
+    def test_live_playback_needs_independent_nonempty_evidence_in_every_cycle(self):
+        for old, new in (
+            ("candidates=0", "candidates=1"), ("candidates=0", ""),
+            ("attenuated_frames=0", "attenuated_frames=1"), ("attenuated_frames=0", ""),
+            ("frames=3 attenuated", "frames=0 attenuated"), ("hops=120", "hops=0"),
+            ("blocks=48", "blocks=0"), (result("audio_live"), ""),
+            ("hops=120", "hops=54"), ("dma_min=16076", ""), ("internal_min=16080", ""),
+            ("dma_largest=8192", "dma_largest=8191"), ("internal_largest=16384", ""),
+            ("reason=completed", "reason=unknown"), ("volume=90", "volume=9"),
+            ("Conversation output:", "Missing:"), ("Dual-mic stats:", "Missing:"),
+        ):
+            with self.subTest(old=old, new=new):
+                text = self.live_cycle(final=False) + self.live_cycle(2).replace(old, new)
+                trace = validate_cycle_sessions(text, 2, verify_no_duck=90)
+                self.assertTrue(trace["sessions"][0]["passed"], trace)
+                self.assertFalse(trace["sessions"][1]["passed"], trace)
+                self.assertFalse(trace["passed"])
+
+    def test_live_playback_rejects_borrowed_or_reordered_counters(self):
+        text = self.live_cycle()
+        for marker in ("Dual-mic stats:", "Conversation output:", result("audio_live")):
+            line = next(line for line in text.splitlines() if marker in line) + "\n"
+            self.assertFalse(validate_cycle_sessions(text.replace(line, line * 2), 1, verify_no_duck=90)["passed"])
+            early = text.replace(line, "").replace(result("wake"), line + result("wake"))
+            self.assertFalse(validate_cycle_sessions(early, 1, verify_no_duck=90)["passed"])
+
+    def test_live_gate_requires_a_physical_microphone_run(self):
+        argv = ["run_serial_voice_test.py", "--wav", "missing.wav", "--log", "missing.log",
+                "--verify-no-duck", "90"]
+        with patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()) as errors:
+            with self.assertRaises(SystemExit):
+                tool.main()
+        self.assertIn("requires --live-mic-playback", errors.getvalue())
+
     def test_server_interruptions_are_distinct_from_local_vad_and_scoped_to_one_cycle(self):
         marker = "I (111) VoiceAssistantService: Realtime voice output.stop: epoch=1 reason="
         stats = "I (111) VoiceAssistantService: Playback audio stats:"

@@ -256,7 +256,50 @@ def validate_same_session_turns(text, turns):
     }
 
 
-def validate_cycle_sessions(text, cycles, *, expected_interruptions=None):
+def _check_no_duck(window, live_lines, volume, errors):
+    """Require evidence from the current high-volume playback, including shutdown counters."""
+    data = {}
+
+    def report(marker, keys):
+        rows = [(i, line.split(marker, 1)[1]) for i, line in enumerate(window) if marker in line]
+        if len(rows) != 1:
+            errors.append(f"expected one {marker} report, got {len(rows)}")
+            return -1
+        index, fields = rows[0]
+        for key in keys:
+            values = re.findall(rf"\b{key}=(\d+)\b", fields)
+            if len(values) != 1:
+                errors.append(f"missing or duplicate {key} in {marker} report")
+            else:
+                data[key] = int(values[0])
+        return index
+
+    start = report("Playback started:", ())
+    stats = report("Playback audio stats:", ("volume",))
+    output = report("Conversation output:", ("frames", "attenuated_frames"))
+    detector = report("Dual-mic stats:", ("hops", "blocks", "candidates"))
+    stop = report("Interaction stopped:", ())
+    if (len(live_lines) != 1 or not start < live_lines[0] < stats < min(output, detector)
+            or max(output, detector) >= stop):
+        errors.append("physical microphone or shutdown evidence is out of order")
+    if data.get("volume") != volume:
+        errors.append(f"expected playback volume {volume}")
+    # A session that never reached the six-hop gate cannot prove a negative.
+    if data.get("hops", 0) < 60 or not data.get("blocks") or not data.get("frames"):
+        errors.append("insufficient detector activity or missing written playback frames")
+    if data.get("candidates") != 0 or data.get("attenuated_frames") != 0:
+        errors.append("expected zero candidates and zero attenuated frames")
+    for key in ("internal_largest", "dma_largest", "internal_min", "dma_min"):
+        sizes = [int(value) for line in window for value in re.findall(rf"\b{key}=(\d+)\b", line)]
+        data[key] = min(sizes, default=None)
+        if not sizes:
+            errors.append(f"missing {key}")
+        elif key.endswith("_largest") and data[key] < 8192:
+            errors.append(f"{key} below 8192 bytes")
+    return data
+
+
+def validate_cycle_sessions(text, cycles, *, expected_interruptions=None, verify_no_duck=None):
     """Keep each software wake's playback and cleanup inside its own serial window."""
     lines = text.splitlines()
     results = _voice_test_results(text)
@@ -346,6 +389,14 @@ def validate_cycle_sessions(text, cycles, *, expected_interruptions=None):
             for name, count in interruption_counts.items():
                 if count != expected_interruptions:
                     cycle_errors.append(f"expected {expected_interruptions} {name}, got {count}")
+        dual_mic = None
+        if verify_no_duck is not None:
+            live_lines = [result["line"] - beginning for result in results if beginning <= result["line"] < end
+                          and result.get("command") == "audio_live" and result.get("ok") is True]
+            dual_mic = _check_no_duck(window, live_lines, verify_no_duck, cycle_errors)
+            if (interruption_counts["vad_interruptions"] or output_stops["unknown_output_stops"]
+                    or output_stops["completed_outputs"] != 1):
+                cycle_errors.append("expected one uninterrupted playback completion")
         # A follow-up timeout can finish the interaction before the explicit stop ACK.
         if len(stops) != 1 or (ready and stops[0]["line"] <= ready[0][0]):
             cycle_errors.append("missing unique successful stop command after session ready")
@@ -353,7 +404,7 @@ def validate_cycle_sessions(text, cycles, *, expected_interruptions=None):
                          "playback_start_events": len(plays), "playback_stats_events": len(stats),
                          "stop_line": stopped[0][0] if len(stopped) == 1 else None,
                          "rearm_lines": [index for index, _ in rearmed],
-                         **interruption_counts, **output_stops,
+                         **interruption_counts, **output_stops, "dual_mic": dual_mic,
                          "passed": not cycle_errors, "errors": cycle_errors})
         errors.extend(f"cycle {cycle + 1}: {error}" for error in cycle_errors)
 
@@ -389,11 +440,15 @@ def main():
                         help="Replay the fixture during real TTS; require AFE VAD interruption")
     parser.add_argument("--live-mic-playback", action="store_true",
                         help="Restore physical microphones at TTS start; require no local interruption")
+    parser.add_argument("--verify-no-duck", type=int, choices=(90, 100), metavar="VOLUME",
+                        help="Require no candidates or attenuated frames at the specified playback volume")
     parser.add_argument("--interruptions", type=int, default=1,
                         help="Repeated playback interruptions in each session (1-3)")
     parser.add_argument("--late-follow-up", action="store_true",
                         help="Replay at 28 seconds of follow-up; require a reply and eventual idle timeout")
     args = parser.parse_args()
+    if args.verify_no_duck is not None and not args.live_mic_playback:
+        parser.error("--verify-no-duck requires --live-mic-playback")
     if args.barge_in and args.live_mic_playback:
         parser.error("barge-in injection and live-mic playback are separate tests")
     if args.late_follow_up and (args.barge_in or args.live_mic_playback):
@@ -512,6 +567,7 @@ def main():
     cycle_trace = validate_cycle_sessions(
         text, cycles or 0,
         expected_interruptions=args.interruptions if args.barge_in else None,
+        verify_no_duck=args.verify_no_duck if args.live_mic_playback else None,
     ) if turns is None else None
     summary["cycle_session_trace"] = cycle_trace
     stats = []
