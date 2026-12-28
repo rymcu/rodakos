@@ -194,8 +194,17 @@ class CycleSessionTests(unittest.TestCase):
         self.assertEqual((report["frames"], report["attenuated_frames"], report["candidates"]), (3, 0, 0))
         self.assertEqual((report["hops"], report["blocks"], report["dma_largest"]), (120, 48, 8192))
         self.assertEqual((report["reference_windows"], report["wall_ge_350us"]), (24, 3))
+        self.assertEqual((report["mean_wall_us"], report["max_wall_us"]), (241, 520))
         self.assertEqual((report["internal_min"], report["dma_min"]), (16080, 16076))
         self.assertFalse(validate_cycle_sessions(text, 1, verify_no_duck=100)["passed"])
+
+    def test_live_playback_keeps_the_wall_clock_separate_from_the_acoustic_result(self):
+        for peak, slow in ((349, 0), (350, 1), (10123, 4)):
+            with self.subTest(peak=peak):
+                text = self.live_cycle().replace("max_wall_us=520", f"max_wall_us={peak}")
+                text = text.replace("wall_ge_350us=3", f"wall_ge_350us={slow}")
+                trace = validate_cycle_sessions(text, 1, verify_no_duck=90)
+                self.assertTrue(trace["passed"], trace)
 
     def test_live_playback_needs_independent_nonempty_evidence_in_every_cycle(self):
         for old, new in (
@@ -206,6 +215,15 @@ class CycleSessionTests(unittest.TestCase):
             ("reference_windows=24", ""), ("reference_windows=24", "reference_windows=0"),
             ("reference_windows=24", "reference_windows=62"),
             ("wall_ge_350us=3", ""), ("wall_ge_350us=3", "wall_ge_350us=49"),
+            ("wall_ge_350us=3", "wall_ge_350us=0"), ("blocks=48", "blocks=1"),
+            ("mean_wall_us=241", ""), ("mean_wall_us=241", "mean_wall_us=521"),
+            ("max_wall_us=520", "max_wall_us=349"), ("max_wall_us=520", ""),
+            ("max_wall_us=520", "max_wall_us=12000"),
+            ("mean_wall_us=241", "mean_wall_us=519"),
+            ("max_wall_us=520", "max_wall_us=520 max_wall_us=520"),
+            ("internal_min=16080", "internal_min=0"), ("dma_min=16076", "dma_min=0"),
+            ("I (110)", "AFE VAD confirmed: power=4096\nI (110)"),
+            ("I (110)", "Codec write failed: 1\nI (110)"),
             ("hops=120", "hops=54"), ("dma_min=16076", ""), ("internal_min=16080", ""),
             ("dma_largest=8192", "dma_largest=8191"), ("internal_largest=16384", ""),
             ("reason=completed", "reason=unknown"), ("volume=90", "volume=9"),

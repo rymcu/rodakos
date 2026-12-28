@@ -277,8 +277,8 @@ def _check_no_duck(window, live_lines, volume, errors):
     start = report("Playback started:", ())
     stats = report("Playback audio stats:", ("volume",))
     output = report("Conversation output:", ("frames", "attenuated_frames"))
-    detector = report("Dual-mic stats:", ("hops", "blocks", "candidates",
-                                          "reference_windows", "wall_ge_350us"))
+    detector = report("Dual-mic stats:", ("hops", "blocks", "candidates", "reference_windows",
+                                          "mean_wall_us", "max_wall_us", "wall_ge_350us"))
     stop = report("Interaction stopped:", ())
     if (len(live_lines) != 1 or not start < live_lines[0] < stats < min(output, detector)
             or max(output, detector) >= stop):
@@ -291,14 +291,28 @@ def _check_no_duck(window, live_lines, volume, errors):
     # The first eligible window ends no earlier than hop 55 + 6 - 1.
     if not 0 < data.get("reference_windows", 0) <= data.get("hops", 0) - 59:
         errors.append("missing or inconsistent active loopback windows")
-    if data.get("wall_ge_350us", 0) > data.get("blocks", 0):
-        errors.append("slow block count exceeds observed blocks")
+    # A single continuous reply has 320 input frames per read and 128 per hop.
+    blocks = data.get("blocks", 0)
+    if data.get("hops") != blocks * 320 // 128:
+        errors.append("inconsistent block and hop counts")
+    # Interrupts count towards wall time. Check the counters for consistency
+    # without treating a slow wall-clock interval as an acoustic failure.
+    slow = data.get("wall_ge_350us", 0)
+    peak = data.get("max_wall_us", 0)
+    mean = data.get("mean_wall_us", 0)
+    least = peak + max(0, slow - 1) * 350
+    most = slow * peak + (blocks - slow) * min(peak, 349)
+    if (slow > blocks or bool(slow) != (peak >= 350)
+            or least >= (mean + 1) * blocks or mean * blocks > most):
+        errors.append("inconsistent wall-time counters")
+    if any("Codec write failed:" in line for line in window):
+        errors.append("codec write failed during playback")
     if data.get("candidates") != 0 or data.get("attenuated_frames") != 0:
         errors.append("expected zero candidates and zero attenuated frames")
     for key in ("internal_largest", "dma_largest", "internal_min", "dma_min"):
         sizes = [int(value) for line in window for value in re.findall(rf"\b{key}=(\d+)\b", line)]
         data[key] = min(sizes, default=None)
-        if not sizes:
+        if not sizes or not data[key]:
             errors.append(f"missing {key}")
         elif key.endswith("_largest") and data[key] < 8192:
             errors.append(f"{key} below 8192 bytes")
@@ -400,7 +414,8 @@ def validate_cycle_sessions(text, cycles, *, expected_interruptions=None, verify
             live_lines = [result["line"] - beginning for result in results if beginning <= result["line"] < end
                           and result.get("command") == "audio_live" and result.get("ok") is True]
             dual_mic = _check_no_duck(window, live_lines, verify_no_duck, cycle_errors)
-            if (interruption_counts["vad_interruptions"] or output_stops["unknown_output_stops"]
+            if (interruption_counts["vad_interruptions"] or interruption_counts["afe_vad_confirmations"]
+                    or output_stops["unknown_output_stops"]
                     or output_stops["completed_outputs"] != 1):
                 cycle_errors.append("expected one uninterrupted playback completion")
         # A follow-up timeout can finish the interaction before the explicit stop ACK.
