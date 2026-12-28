@@ -38,6 +38,7 @@ RODAK_TEST("AudioCodecInput transfers matching format ownership without closing 
                                    rodakos::AudioCodecInput::InputGainProfile::kUniform));
     RODAK_CHECK_EQ(fake_codec::closes, 1);
     RODAK_CHECK_EQ(fake_codec::opens, 2);
+    RODAK_CHECK_FALSE(input.IsFourSlotTdm());
     RODAK_CHECK_EQ(fake_codec::in_gain_writes, 1);
     input.CloseForOwner("recorder");
     // Closing uniform gain resets cached mic_gain to 0 dB so a later reopen does not replay 30 dB onto MIC3.
@@ -181,4 +182,20 @@ RODAK_TEST("AudioCodecInput preserves open stream on transient same-owner gain f
                                          Profile::kAecReference9Db));
     RODAK_CHECK_FALSE(input.IsOpen());
     RODAK_CHECK_EQ(fake_codec::closes, 1);
+}
+
+RODAK_TEST("Only an open four-slot ADC exposes the two microphones and reference") {
+    using Profile = rodakos::AudioCodecInput::InputGainProfile;
+    for (const int channels : {2, 4}) {
+        fake_codec::Reset();
+        fake_codec::adc_max_channel = channels;
+        rodakos::AudioCodecInput input;
+        RODAK_CHECK_FALSE(input.IsFourSlotTdm());
+        // Both boards receive the same requested frame format.
+        RODAK_CHECK(input.OpenForOwner("voice", 30, 16000, 4, 16, 24, 0,
+                                       Profile::kAecReference0Db));
+        RODAK_CHECK_EQ(input.IsFourSlotTdm(), channels == 4);
+        input.CloseForOwner("voice");
+        RODAK_CHECK_FALSE(input.IsFourSlotTdm());
+    }
 }
