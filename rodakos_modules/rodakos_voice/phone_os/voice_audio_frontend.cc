@@ -487,14 +487,12 @@ bool VoiceAudioFrontend::StartListening(
 
     std::string wake_word;
     unsigned selected_slot = 0;
-    int selected_mic = 2;
     xSemaphoreTake(mutex_, portMAX_DELAY);
     wake_word = wake_identity_.wake_word;
     selected_slot = static_cast<unsigned>(mic_selector_.selected_slot());
-    selected_mic = mic_selector_.selected_mic();
     xSemaphoreGive(mutex_);
-    ESP_LOGI(TAG, "Always-on wake monitoring armed for %s on TDM slot %u (MIC%d)",
-             wake_word.c_str(), selected_slot, selected_mic);
+    ESP_LOGI(TAG, "Always-on wake monitoring armed for %s on TDM slot %u",
+             wake_word.c_str(), selected_slot);
     return true;
 #endif
 }

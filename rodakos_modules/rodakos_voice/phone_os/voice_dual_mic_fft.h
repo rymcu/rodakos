@@ -3,36 +3,79 @@
 #include "phone_os/voice_dual_mic_kernels.h"
 
 namespace rodakos::dual_mic {
+// Build the 128-point window and bit-reversed roots once at compile time.
+// The capture task reads the FFT tables from its per-session PSRAM copy.
+struct FftTables {
+    alignas(16) int16_t twiddle[128];
+    alignas(16) int16_t window[256];
+    uint8_t indices[65][2];
+};
+
+inline constexpr FftTables kTables = [] {
+    // sin((n+1)t) = 2 cos(t) sin(nt) - sin((n-1)t), with t = pi / 256.
+    constexpr double kSinStep = 0.012271538285719925;
+    constexpr double kTwiceCosStep = 1.999849403678289;
+    int16_t sine[384]{};
+    double previous = 0., value = kSinStep;
+    for (size_t n = 1; n < 384; ++n) {
+        sine[n] = static_cast<int16_t>(32767. * value);
+        const double next = kTwiceCosStep * value - previous;
+        previous = value;
+        value = next;
+    }
+    sine[128] = 32767;
+    FftTables table{};
+    uint8_t reverse[128]{};
+    for (size_t i = 0; i < 128; ++i) {
+        reverse[i] = static_cast<uint8_t>((reverse[i >> 1] >> 1) | ((i & 1) << 6));
+        table.window[2 * i] = table.window[2 * i + 1] = sine[2 * i + 1];
+        if (i < 64) {
+            table.twiddle[2 * i] = sine[128 + 2 * reverse[i]];
+            table.twiddle[2 * i + 1] = sine[2 * reverse[i]];
+        }
+    }
+    for (size_t k = 0; k <= 64; ++k) {
+        table.indices[k][0] = 2 * reverse[k];
+        table.indices[k][1] = 2 * reverse[(128 - k) % 128];
+    }
+    return table;
+}();
+
 inline void Transform(int16_t* data, const int16_t* roots) {
 #if RODAKOS_DUAL_MIC_PIE
     // Pack four complex butterflies in each vector. The last two stages
     // combine adjacent groups to keep all four lanes occupied.
     int16_t half_gain = 32767;
-    for (size_t half = 64; half >= 4; half /= 2) {
-        int16_t* left = data;
-        const int16_t* w = roots;
-        for (size_t i = 0; i < 128; i += 2 * half) {
-            auto* right = left + 2 * half;
-            asm volatile(
-                "wsr.sar %[sar]\n\t"
-                "ee.vldbc.16.ip q7, %[gain], 0\n\t"
-                "ee.vldbc.32.ip q6, %[w], 4\n\t"
-                "loop %[n], 1f\n\t"
-                "ee.vld.128.ip q0, %[right], 0\n\t"
-                "ee.vld.128.ip q1, %[left], 0\n\t"
-                "ee.cmul.s16 q2, q6, q0, 2\n\t"
-                "ee.vmul.s16 q1, q1, q7\n\t"
-                "ee.cmul.s16 q2, q6, q0, 3\n\t"
-                "ee.vadds.s16 q3, q1, q2\n\t"
-                "ee.vsubs.s16 q4, q1, q2\n\t"
-                "ee.vst.128.ip q3, %[left], 16\n\t"
-                "ee.vst.128.ip q4, %[right], 16\n\t"
-                "1:"
-                : [w] "+&a"(w), [left] "+&a"(left), [right] "+&a"(right)
-                : [n] "a"(half / 4), [sar] "a"(16), [gain] "a"(&half_gain) : "memory");
-            left = right;
-        }
-    }
+    int16_t* left = data;
+    int16_t* right;
+    const int16_t* coeff;
+    int step = 256, count = 16;
+    asm volatile(
+        "wsr.sar %[sar]\n\t"
+        "ee.vldbc.16.ip q7, %[gain], 0\n\t"
+        "1: mov %[left], %[data]\n\t"
+        "mov %[w], %[roots]\n\t"
+        "2: add %[right], %[left], %[step]\n\t"
+        "ee.vldbc.32.ip q6, %[w], 4\n\t"
+        "loop %[count], 3f\n\t"
+        "ee.vld.128.ip q0, %[right], 0\n\t"
+        "ee.vld.128.ip q1, %[left], 0\n\t"
+        "ee.cmul.s16 q2, q6, q0, 2\n\t"
+        "ee.vmul.s16 q1, q1, q7\n\t"
+        "ee.cmul.s16 q2, q6, q0, 3\n\t"
+        "ee.vadds.s16 q3, q1, q2\n\t"
+        "ee.vsubs.s16 q4, q1, q2\n\t"
+        "ee.vst.128.ip q3, %[left], 16\n\t"
+        "ee.vst.128.ip q4, %[right], 16\n\t"
+        "3: mov %[left], %[right]\n\t"
+        "bltu %[left], %[end], 2b\n\t"
+        "srli %[step], %[step], 1\n\t"
+        "srli %[count], %[count], 1\n\t"
+        "bnez %[count], 1b"
+        : [right] "=&a"(right), [left] "=&a"(left), [w] "=&a"(coeff),
+          [count] "+&a"(count), [step] "+&a"(step)
+        : [sar] "a"(16), [gain] "a"(&half_gain), [roots] "a"(roots),
+          [data] "a"(data), [end] "a"(data + 256) : "memory");
     auto* p = data;
     auto* w = roots;
     asm volatile(

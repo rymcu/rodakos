@@ -217,13 +217,14 @@ RODAK_TEST("Reference pauses advance the hold and cooldown identically across sp
     RODAK_CHECK_EQ(whole.detector.stats().candidates, 2U);
 }
 
-RODAK_TEST("Gain changes immediately revoke an active request") {
+RODAK_TEST("Gain changes immediately revoke an active request and start the release cooldown") {
     Room room;
     room.Train();
     for (int hop = 0; hop < 10; ++hop) room.Step(1300);
     RODAK_CHECK(room.Step(1300));
     RODAK_CHECK_FALSE(room.Step(1300, 90, true, true));
-    for (int hop = 0; hop < 5; ++hop) RODAK_CHECK_FALSE(room.Step(1300));
+    for (int hop = 0; hop < 81; ++hop) RODAK_CHECK_FALSE(room.Step(1300));
+    RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
 }
 
 RODAK_TEST("A read can start on any halfword and split a decimation group after seven frames") {
