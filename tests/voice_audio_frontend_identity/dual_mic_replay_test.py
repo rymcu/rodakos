@@ -46,6 +46,30 @@ def main():
         assert replay("--volume", "84")["first_candidate_ms"] is None
         assert not replay("--volume", "90", "--gain-settling-ms", "2000")["candidates"]
         assert not replay("--volume", "90", "--start-sample", "19200")["candidates"]
+        score = Path(sys.argv[1]).with_name("score_dual_mic.py")
+        manifest = directory / "trials.json"
+        evaluate = [sys.executable, "-B", str(score), str(manifest), "--runner", sys.argv[2],
+                    "--thresholds", "3.0", "1000000"]
+        positive = {"directory": ".", "volume": 100, "speech_ms": [1200, 1450]}
+        manifest.write_text(json.dumps([positive]), encoding="utf-8")
+        measured, insensitive = json.loads(subprocess.check_output(evaluate))
+        assert measured["first_phrase_hits"] == 1 and measured["recall"] == 1
+        assert measured["false_trigger_rate"] is None and measured["early"] == 0
+        assert insensitive["first_phrase_hits"] == 0 and insensitive["recall"] == 0
+
+        def check_trial(trial):
+            manifest.write_text(json.dumps([trial]), encoding="utf-8")
+            return json.loads(subprocess.check_output(evaluate))[0]
+
+        early = check_trial(dict(positive, speech_ms=[1600, 1900]))
+        assert early["early"] == 1 and early["recall"] == 0
+        negative = check_trial(dict(positive, speech_ms=None))
+        assert negative["false_trigger_rate"] == 1 and negative["recall"] is None
+        for invalid in ([positive, positive], [dict(positive, speech_ms=[1100, 2100])],
+                        [{"directory": ".", "volume": 90}], []):
+            manifest.write_text(json.dumps(invalid), encoding="utf-8")
+            assert subprocess.run(evaluate, capture_output=True).returncode
+
         meta = directory / "metadata.json"
         for count, gaps in ((32000, 1), (32001, 0)):
             meta.write_text(json.dumps({"raw_samples": count, "raw_discontinuities": gaps}),

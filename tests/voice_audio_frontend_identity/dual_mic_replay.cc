@@ -2,7 +2,9 @@
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 
 #ifdef _WIN32
@@ -10,9 +12,20 @@
 #include <io.h>
 #endif
 
+namespace rodakos {
+extern float kInnovation;
+}
+
 // The host reader sends the volume and settling time in samples, followed
 // by the four raw slots. Do not use the independently timed AFE recording.
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 2) return 1;
+    if (argc == 2) {
+        char* end = nullptr;
+        const float value = std::strtof(argv[1], &end);
+        if (*end || !std::isfinite(value) || value <= 0.f) return 1;
+        rodakos::kInnovation = value;
+    }
     static_assert(std::endian::native == std::endian::little);
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);

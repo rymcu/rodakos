@@ -30,6 +30,20 @@ def interleave(directory, start):
     return slots.tobytes()
 
 
+def replay(runner, pcm, volume, settling_ms, start, threshold=None):
+    if type(volume) is not int or not 0 <= volume <= 100:
+        raise ValueError("Invalid volume")
+    if type(settling_ms) is not int or not 0 <= settling_ms <= 0xffffffff // 16:
+        raise ValueError("Invalid gain transition duration")
+    command = [runner.resolve()]
+    if threshold is not None:
+        command.append(str(threshold))
+    header = struct.pack("<II", volume, settling_ms * 16)
+    events = subprocess.check_output(command, input=header + pcm)
+    # The capture task can publish a request only after the corresponding read.
+    return [(start + int(end)) / 16 for end in events.splitlines()]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -38,16 +52,11 @@ def main():
     parser.add_argument("--start-sample", type=int, default=0, help="First playback sample in the raw files")
     parser.add_argument("--gain-settling-ms", type=int, default=0, help="Initial transition interval from playback start")
     args = parser.parse_args()
-    if not 0 <= args.volume <= 100 or not 0 <= args.gain_settling_ms <= 0xffffffff // 16:
-        parser.error("Invalid volume or gain transition duration")
     try:
         pcm = interleave(args.directory, args.start_sample)
-        header = struct.pack("<II", args.volume, args.gain_settling_ms * 16)
-        events = subprocess.check_output([args.runner.resolve()], input=header + pcm)
+        times = replay(args.runner, pcm, args.volume, args.gain_settling_ms, args.start_sample)
     except (KeyError, OSError, ValueError, EOFError, wave.Error, subprocess.CalledProcessError) as error:
         parser.error(str(error))
-    # The capture task can publish a request only after the corresponding read.
-    times = [(args.start_sample + int(end)) / 16 for end in events.splitlines()]
     print(json.dumps({"candidates": len(times), "first_candidate_ms": times[0] if times else None,
                       "candidate_times_ms": times, "time_origin": "raw capture start"}))
 

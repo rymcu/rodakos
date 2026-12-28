@@ -15,6 +15,13 @@
 #endif
 
 namespace rodakos {
+// Only the single-capture host runner can vary this threshold.
+#if defined(RODAKOS_HOST_DUAL_MIC_REPLAY) && !defined(ESP_PLATFORM)
+float kInnovation = 3.f;
+#else
+constexpr float kInnovation = 3.f;
+#endif
+
 namespace {
 using echo_analysis::Complex;
 using echo_analysis::FastRecip;
@@ -36,7 +43,6 @@ constexpr float kPi = 3.14159265358979323846f;
 
 // Two counts of FFT noise per bin, in the scaled power domain.
 constexpr float kFloor = 4.f / (64.f * 64.f);
-constexpr float kInnovation = 3.f;
 
 struct Band {
     Complex cross;
