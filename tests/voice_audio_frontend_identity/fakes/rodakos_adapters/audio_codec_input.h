@@ -24,7 +24,8 @@ public:
     void CloseForOwner(const char*);
     bool ReadForOwner(const char*, void*, int);
     bool IsReady() const { return true; }
-    bool IsFourSlotTdm() const { return true; }
+    bool IsFourSlotTdm() const { return four_slot; }
+    bool four_slot = true;
     bool IsOpen() const;
 };
 }

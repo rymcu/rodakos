@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <esp_heap_caps.h>
 #include <thread>
 #include <vector>
 
@@ -440,6 +441,38 @@ RODAK_TEST("Wake stop and assistant handoff keep the selected microphone for the
     RODAK_CHECK_FALSE(frontend.mic_selector_.needs_adc_headroom());
     frontend.Deinit();
     RODAK_CHECK_EQ(frontend.mic_selector_.selected_mic(), 2);
+}
+
+RODAK_TEST("Conversation continues without analysis on a two-slot codec or failed PSRAM allocation") {
+    for (bool four_slot : {false, true}) {
+        StreamingFixture fixture;
+        fixture.input.four_slot = four_slot;
+        host::SupplyAudioReads(10);
+        rodakos_test::fail_large_aligned_allocation = four_slot;
+        const bool started = fixture.frontend.Start({});
+        rodakos_test::fail_large_aligned_allocation = false;
+        RODAK_CHECK(started);
+        RODAK_CHECK_FALSE(fixture.frontend.dual_mic_.enabled());
+        fixture.frontend.SetPlaybackActive(true);
+        RODAK_CHECK(control::WaitFlowSamples(2560));
+        RODAK_CHECK_FALSE(fixture.frontend.PlaybackDuckRequested());
+        RODAK_CHECK(WaitUntil([&] {
+            rodakos::VoicePcmFrame frame;
+            return fixture.frontend.PopFrame(frame);
+        }));
+    }
+}
+
+RODAK_TEST("Four-slot analysis starts once and releases its PSRAM when the session ends") {
+    StreamingFixture fixture;
+    host::SupplyAudioReads(10);
+    RODAK_CHECK(fixture.frontend.Start({}));
+    RODAK_CHECK(fixture.frontend.dual_mic_.enabled());
+    RODAK_CHECK(control::WaitFlowSamples(2560));
+    host::ReleaseAllAudioReads();
+    fixture.frontend.Stop();
+    RODAK_CHECK_FALSE(fixture.frontend.dual_mic_.enabled());
+    RODAK_CHECK_FALSE(fixture.frontend.PlaybackDuckRequested());
 }
 
 RODAK_TEST("ADC headroom capture marks frames read at 24 dB after AFE delay") {
