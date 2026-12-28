@@ -1,14 +1,12 @@
-description: Espressif PeerConnection Library
-version: "1.5.6"
-url: "https://github.com/espressif/esp-webrtc-solution/tree/main/components/esp_peer"
-documentation: "https://github.com/espressif/esp-webrtc-solution/tree/main/components/esp_peer/README.md"
-issues: "https://github.com/espressif/esp-webrtc-solution/issues"
+description: RodakOS Portable Open-Source WebRTC Peer Stack
+version: "2.0.0"
+license: "Apache-2.0"
 
 tags:
-   - "WebRTC"
-   - "PeerConnection"
-   - "ICE"
-   - "P2P"
+  - "WebRTC"
+  - "PeerConnection"
+  - "ICE"
+  - "DataChannel"
 
 dependencies:
   espressif/esp_libsrtp:

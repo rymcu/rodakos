@@ -2,36 +2,35 @@
 
 > Language: [简体中文](../esp-peer-integration.md) | **English**
 
-RodakOS uses the Espressif `esp_peer` component as the WebRTC `PeerConnection` engine for BigSmart camera and display streams. This document covers component provenance, local firmware patches, required Kconfig options, and resolved internal-heap fragmentation defects. Per-package hardware evidence lives in [OTA Release Readiness](../ota-release-readiness.md).
+RodakOS uses an in-tree pure-C11 open-source `esp_peer` component as the WebRTC `PeerConnection` engine for BigSmart camera and display streams. This document covers component provenance, protocol security invariants, required Kconfig options, and resolved internal-heap fragmentation defects. Per-package hardware evidence lives in [OTA Release Readiness](../ota-release-readiness.md).
 
 ## Component Source
 
 | Item | Value |
 | --- | --- |
-| Upstream repository | https://github.com/espressif/esp-webrtc-solution |
+| Architectural reference | `sepfy/libpeer` (MIT) and WebRTC DataChannel RFCs 8445, 7983, 8827, 4960, 3758, and 8832 |
 | Local path | `rodakos_modules/esp_peer` (selected via Stage A feature `rtc`) |
-| Version | `1.5.6` |
-| Target SoC | ESP32-S3 |
-| Prebuilt archive | `rodakos_modules/esp_peer/libs/esp32s3/libpeer_default.a` |
-| Archive SHA-256 | `6b2f3856b9a1639b0480c011688c070c132b6399e9863a74d20d20a271dc7da3` |
-| License | Espressif Modified MIT (`rodakos_modules/esp_peer/LICENSE`) |
+| Version | `2.0.0` (pure-C11 source stack, replacing the removed prebuilt `rodakos_modules/esp_peer/libs/esp32s3/libpeer_default.a` archive) |
+| Build backends | ESP-IDF 6.0.2 (ESP32-S3 with Mbed TLS 4 PSA) and POSIX/Linux Host (Mbed TLS 3.6 with ASan, UBSan, and LSan) |
+| Source units | `rodakos_modules/esp_peer/src/peer_pal.c`, `peer_stun.c`, `peer_sdp.c`, `peer_ice.c`, `peer_dtls.c`, `peer_sctp.c`, `peer_default.c`, and `esp_peer.c` |
+| License | Apache-2.0 (`rodakos_modules/esp_peer/LICENSE`), MIT (`rodakos_modules/esp_peer/LICENSE.libpeer`), and `rodakos_modules/esp_peer/NOTICE` |
 
-The license permits deployment on Espressif silicon only. BigSmart runs on ESP32-S3 and satisfies that requirement, while `esp_libsrtp` carries its own component license. The module vendors upstream `include/`, `src/`, `LICENSE`, and per-target `libs/` archives selected by `IDF_TARGET`.
+Every translation unit compiles directly from permissive C11 source without closed-source `.a` archives, silicon-vendor restrictions, or `MBEDTLS_DECLARE_PRIVATE_IDENTIFIERS`. The managed `esp_libsrtp` dependency retains its pinned version and license.
 
-## Local Changes
+## Stack and Security Architecture
 
-`rodakos_modules/esp_peer/src/` carries four local patches for ESP-IDF 6.0.2 and PSRAM budgeting that must stay intact across upstream upgrades:
+`rodakos_modules/esp_peer/src/` splits transport and protocol logic into four clean layers plus a dual-target platform abstraction layer:
 
-1. CMake compiles `rodakos_modules/esp_peer/src/dtls_srtp_v6.c` on ESP-IDF 6.0+ (`rodakos_modules/esp_peer/src/dtls_srtp.c` on older releases) with explicit Mbed TLS 4 private-identifier access.
-2. The PSA ECDSA algorithm identifier matches the certificate curve selected by the TLS stack.
-3. `rodakos_modules/esp_peer/src/media_lib_weak.c` routes media allocations to PSRAM.
-4. `rodakos_modules/esp_peer/src/dtls_srtp_v6.c` frees and re-initializes the `CTR_DRBG` context before re-seeding on the self-signed certificate path (see [DTLS CTR_DRBG Mutex Leak](#dtls-ctr_drbg-mutex-leak)).
+1. **PSRAM-first heap routing and isolated wakeup (`peer_pal.c`)**: When `CONFIG_SPIRAM` is enabled, session state, DTLS queues, SCTP send rings, and reassembly buffers prefer `MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT`. Non-PSRAM builds such as `ci_rtc_display_probe` fall back to default heap automatically. Owner-loop wakeup uses a dedicated FreeRTOS binary semaphore on ESP-IDF and a `CLOCK_MONOTONIC` condition variable on POSIX, never touching FreeRTOS Task Notification Slot 0 reserved by `pthread_join`.
+2. **Strict RFC 7983 demux and mutual HMAC ICE nomination (`peer_stun.c`, `peer_ice.c`)**: Single-port UDP classifies STUN (`0..3`), DTLS (`20..63`), and RTP (`128..191`) by the first byte and drops unknown packets. Hardware CSPRNG generates all ICE credentials, and a bounded 32-slot candidate table accepts both Bundled SDP Answers and Trickle ICE updates. Before mutual HMAC-SHA1 STUN verification completes nomination, ICE caches at most two early DTLS `ClientHello` packets and drains only packets matching the nominated remote address.
+3. **Handshake-time DTLS 1.2 SHA-256 fingerprint enforcement (`peer_dtls.c`)**: The engine enforces DTLS 1.2 (`ECDHE-ECDSA-WITH-AES-128-GCM-SHA256`), anti-replay windows, and stateless server cookies. Because firmware disables `CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE` to save RAM, `mbedtls_ssl_conf_verify` hashes the peer leaf certificate during the handshake and compares it in constant time against SDP `a=fingerprint:sha-256`. Post-handshake checks also reject empty certificate chains so mismatched peers never reach SCTP.
+4. **Bounded 64 KiB SCTP/DCEP reassembly and EOR recovery (`peer_sctp.c`, `peer_default.c`)**: The SCTP engine supports `RELIABLE` and `PARTIAL_RELIABLE_TIMEOUT` channels (`250 ms` lifetime with RFC 3758 `FORWARD-TSN` on `screen-jpeg`). It rejects fragmented `PPID=50` control chunks and caps DCEP message reassembly at `64 KiB` (`65,536 B`). If an inbound fragmented message exceeds `64 KiB`, SCTP discards the partial buffer and drops later fragments until `EOR` (`E=1`). SCTP keeps sending `SACK` frames so the next valid message recovers immediately.
 
-After upgrading `esp_peer`, verify that `src/` and `libpeer_default.a` come from the exact same upstream release tag.
+When a single-channel sender such as `WebRtcCameraService` leaves `esp_peer_data_frame_t::stream_id` at `0`, `peer_sctp` routes the send to the sole open DataChannel across both odd and even RFC 8832 stream IDs. Multi-channel callers such as `WebRtcDisplayService` always route by explicit `stream_id`.
 
 ## Required Configuration
 
-ESP-IDF 6.0.2 compiles `esp_peer` DTLS-SRTP support only when these three options are enabled:
+ESP-IDF 6.0.2 compiles `esp_peer` DTLS support only when these three options are enabled:
 
 ```ini
 CONFIG_MBEDTLS_SSL_PROTO_DTLS=y
@@ -39,7 +38,7 @@ CONFIG_MBEDTLS_SSL_DTLS_SRTP=y
 CONFIG_MBEDTLS_X509_CREATE_C=y
 ```
 
-Firmware also sets `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y` so DTLS record buffers, handshake state, and key material allocate in PSRAM. Without external allocation, concurrent voice wake capture and DVP camera DMA leave too little contiguous internal RAM for the DTLS input buffer, causing `esp_peer_open` to fail with `ESP_PEER_ERR_NO_MEM (-2)`. Media buffers, camera worker stacks, and JPEG worker stacks also allocate in PSRAM.
+Firmware also sets `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y` so DTLS record buffers, handshake state, and key material allocate in PSRAM. Without external allocation, concurrent voice wake capture and DVP camera DMA leave too little contiguous internal RAM for the DTLS input buffer, causing `esp_peer_open` to fail with `ESP_PEER_ERR_NO_MEM (-2)`. Peer session buffers, camera worker stacks, and JPEG worker stacks also allocate in PSRAM.
 
 ## Stage A Peer Decoupling
 
@@ -63,18 +62,18 @@ The CI composition probe `ci_rtc_display_probe` (`tests/product_compose/fixtures
 | ICE agent receive timeout | `50 ms` |
 | DataChannel send cache | `160 KiB` |
 | DataChannel receive cache | `64 KiB` |
-| DataChannel mode | reliable, ordered |
-| IPv6 candidates | disabled |
+| DataChannel mode | ordered (`camera-jpeg` and `screen-control` reliable, `screen-jpeg` `250 ms` timed partial-reliable) |
+| IPv6 candidates | disabled (valid IPv6, TCP, and `.local` Trickle candidates skip cleanly) |
 | TCP candidates | disabled |
 
-Disassembly and DWARF inspection of `libpeer_default.a` show that passing `max_candidates = 0` selects `10` on ESP32-S3 (despite a header comment stating `16`). Inside the 68-byte SDK config struct, `max_candidates` sits at byte offset 55. Raising it from 10 to 32 adds 5,984 B per peer across candidate, pair, and sort tables while keeping the 64-pair cap. The 176 B sort table prefers internal RAM, whereas the larger tables prefer PSRAM with internal-RAM fallback.
+The pure-C11 ICE table defaults to `32` remote candidates (up to `64` candidates and `64` sorted pairs). Excess candidates beyond the configured cap drop cleanly without failing the active session. The SCTP outbound ring enforces a `160 KiB` byte budget and returns `ESP_PEER_ERR_WOULD_BLOCK (-9)` when full so callers yield the API mutex. Inbound PSRAM reassembly buffers grow on demand up to `64 KiB`.
 
 ## Implemented Features
 
 - RodakOS MQTT signaling integration and the `esp_peer` main event loop.
 - Chunked JPEG frame streaming over WebRTC DataChannels.
 - `camera.stream.start` and `camera.stream.stop` remote camera commands.
-- SDP and ICE session negotiation plus receiver-side JPEG frame reassembly.
+- Bundled SDP and Trickle ICE session negotiation plus receiver-side JPEG frame reassembly.
 - Screen sharing: `320 × 240` LVGL partial-flush composition, a dedicated JPEG worker, and a single-slot latest-frame queue.
 - Dual Display DataChannels: `screen-jpeg` (view-only by default) and `screen-control` (explicitly authorized).
 - Remote input: hardware touch priority, retained release coordinates, and UTF-8 text injection into focused visible inputs.
@@ -84,7 +83,7 @@ Disassembly and DWARF inspection of `libpeer_default.a` show that passing `max_c
 
 Mbed TLS Base64 output buffers must hold at least `4 * ceil(n / 3) + 1` bytes so the trailing NUL byte fits. Allocating only the raw encoded length causes every non-empty SDP or ICE payload to fail with `BUFFER_TOO_SMALL`.
 
-Inbound MQTT SDP strings carry no guaranteed trailing NUL byte. Append a NUL terminator before calling `esp_peer_send_msg`, while keeping `message.size` equal to the text length excluding the terminator.
+Inbound MQTT SDP strings carry no guaranteed trailing NUL byte. Append a NUL terminator before calling `esp_peer_send_msg`, while keeping `message.size` equal to the text length excluding the terminator. `peer_sdp.c` also enforces the exact `message.size` bound and rejects embedded NUL bytes, invalid UTF-8, or SDP payloads reaching `8 KiB`.
 
 ## Camera Session Deadline
 
@@ -92,9 +91,9 @@ Inbound MQTT SDP strings carry no guaranteed trailing NUL byte. Append a NUL ter
 
 1. `Start` arms the deadline before calling `esp_peer_new_connection`.
 2. Opening the `camera-jpeg` DataChannel clears the deadline.
-3. If the timer expires first, the peer worker aborts with `CONNECT_FAILED` via the SDK failure path. It closes the peer, stops JPEG encoding and remote preview, and publishes `failed` over MQTT.
+3. If the timer expires first, the peer worker aborts with `CONNECT_FAILED` via the standard failure path. It closes the peer, stops JPEG encoding and remote preview, and publishes `failed` over MQTT.
 
-This deadline guards against silent `esp_peer` handshake stalls. In hardware testing, a DTLS server handshake hit `MBEDTLS_ERR_SSL_ALLOC_FAILED` and looped on `MBEDTLS_ERR_SSL_UNEXPECTED_MESSAGE` with no terminal callback. Choosing 20 s keeps the device deadline above the 15 s desktop UI first-frame timeout.
+This 20 s deadline bounds half-open links or silent remote browser drops while staying above the 15 s desktop UI first-frame timeout.
 
 ## Display Session Deadline
 
@@ -106,27 +105,26 @@ This deadline guards against silent `esp_peer` handshake stalls. In hardware tes
 4. `screen-jpeg` open must also hold the active stream lease. If an MQTT connection-epoch shift revoked the lease before `Stop` arrived, channel open refuses video startup and requests `DATA_CHANNEL_CLOSED` teardown.
 5. On expiry, the peer worker flags stop and exits its loop without self-joining. Standard `FinishStop` closes the peer, halts screen capture and JPEG encoding, frees pending buffers, drops the privacy cover, and hands the task to the retiree pump.
 6. `FinishStop` fires terminal callbacks outside both the service mutex and the peer API mutex while keeping the old worker registered, blocking premature `Start` replacement and letting external `Stop` join cleanly.
-7. On ESP32-S3, `esp_peer_new_connection` invokes `on_state(NEW_CONNECTION)` synchronously before returning and touches the peer afterward. Because a `StateCallback` calling `Stop` at that instant runs before a worker task or retiree ticket exists, `Start` tags an active start generation from admission until worker publication:
+7. `esp_peer_new_connection` invokes `on_state(NEW_CONNECTION)` synchronously before returning and halts candidate gathering immediately if the callback disconnects. Because a `StateCallback` calling `Stop` at that instant runs before a worker task or retiree ticket exists, `Start` tags an active start generation from admission until worker publication:
    - Same-thread `Stop` inside `Start` records cancellation (terminal state, lease revocation, closed ACK queue) without closing the peer or joining a ticket.
    - Once `esp_peer_new_connection` returns, `Start` sees the cancel flag, releases the service mutex, and runs `FinishStop` before returning `false`. `FinishStop` locks the peer API mutex then the service mutex, and fires terminal callbacks unlocked.
    - The start-generation tag stays set until the terminal callback returns. Concurrent `Start` refuses replacement, cross-task `Stop` polls unlocked until the tag clears, and callback `Stop` returns immediately.
 
 ## Known Defects
 
-### DTLS CTR_DRBG Mutex Leak
+### Legacy DTLS CTR_DRBG Mutex Leak and Pure-Source Replacement
 
-- **Status**: Fixed locally in `rodakos_modules/esp_peer/src/dtls_srtp_v6.c` (pending upstream report).
-- **Symptom**: After the first remote Camera session stops, the largest free internal RAM block drops from `8,192 B` to `6,144–6,656 B` and stays there across later sessions.
-- **Cause**: `dtls_srtp_try_gen_cert` seeds `dtls_srtp->ctr_drbg` via `mbedtls_ctr_drbg_seed`. On the first boot connection without a cached certificate, it calls `dtls_srtp_selfsign_cert`, which seeds the same context again. With `MBEDTLS_THREADING_C` enabled, `mbedtls_ctr_drbg_seed` allocates a new 84 B FreeRTOS mutex queue in internal RAM each time. The second call overwrites the first pointer without freeing it. Mbed TLS requires calling `mbedtls_ctr_drbg_free` and `mbedtls_ctr_drbg_init` before re-seeding.
-- **Fix**: Call `mbedtls_ctr_drbg_free` followed by `mbedtls_ctr_drbg_init` prior to `dtls_srtp_selfsign_cert`.
-- **Evidence**: A 12-frame heap trace (`xQueueCreateMutex ← pthread_mutex_init ← mbedtls_mutex_init ← mbedtls_ctr_drbg_seed ← dtls_srtp_try_gen_cert ← peer_open ← esp_peer_open ← WebRtcCameraService::Start`) isolated the leak. The 84 B queue split the 8,296 B span into 6,232 B and 1,972 B. Upstream `espressif/esp-webrtc-solution` (`esp-webrtc-solution/components/esp_peer/src/dtls_srtp_v6.c`) carries the same bug.
+- **Status**: Fixed in the removed legacy `rodakos_modules/esp_peer/src/dtls_srtp_v6.c` wrapper and superseded by the pure PSA Crypto path in `rodakos_modules/esp_peer/src/peer_dtls.c`.
+- **Legacy symptom**: In the former prebuilt stack, stopping the first remote Camera session permanently dropped the largest free internal RAM block from `8,192 B` to `6,144–6,656 B`.
+- **Legacy cause**: The former wrapper seeded `mbedtls_ctr_drbg_seed` twice on the same context without calling `mbedtls_ctr_drbg_free` first. With `MBEDTLS_THREADING_C` enabled, the second seed leaked an 84 B FreeRTOS mutex queue that split the 8,296 B internal span into 6,232 B and 1,972 B.
+- **Current elimination**: Under ESP-IDF 6.0.2 (Mbed TLS 4), `rodakos_modules/esp_peer/src/peer_dtls.c` generates ephemeral ECDSA P-256 certificates directly through public PSA Crypto APIs (`psa_generate_key`, `psa_hash_compute`, and `mbedtls_pk_wrap_psa`) with zero `mbedtls_ctr_drbg_context` state. The POSIX host backend pairs `mbedtls_ctr_drbg_init` and `mbedtls_ctr_drbg_free` symmetrically across 100-round LSan stress tests.
 
-Restoring the full `8,192 B` block after remote Camera stop also requires the two boot-time pre-allocations below in `main/main.cc`.
+Preserving the full `>= 8,192 B` contiguous internal block after remote Camera teardown still relies on the two boot-time pre-allocations below in `main/main.cc`.
 
 ### GPIO ISR Table in the Largest Free Block
 
 - **Status**: Fixed locally in `main/main.cc` (boot initialization ordering, not an `esp_peer` bug).
-- **Symptom**: With the DTLS leak fixed, the first Camera session still left a `6,144 B` largest free internal block. A permanent 400 B allocation sat at the end of the old 8 KiB span.
+- **Symptom**: First Camera teardown left a `6,144 B` largest free internal block with a permanent 400 B allocation at the end of the 8 KiB span.
 - **Cause**: Buttons use polling and the touch IRQ pin is unconnected on BigSmart, so no driver installed the GPIO ISR service at boot. On first `VIDIOC_STREAMON`, `esp_cam_new_dvp_ctlr_ext` called `gpio_install_isr_service`, permanently placing a 392 B (`GPIO_NUM_MAX × 8`) handler table inside the largest free internal block.
 - **Fix**: `app_main` calls `gpio_install_isr_service(ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM)` before `esp_board_manager_init`, matching the DVP driver flags so DVP reuses the low-address boot table after receiving `ESP_ERR_INVALID_STATE`.
 
@@ -153,9 +151,9 @@ Both `heap_map` and trace buffers allocate in PSRAM so they never perturb the in
 
 ## Test Coverage
 
-`tests/display_control_ack_service` compiles production `webrtc_camera_service.cc` and `webrtc_display_service.cc` against SDK fakes, verifying config propagation, failure cleanup, ICE candidate forwarding, 20 s connection deadlines, start-generation cancellation, and external task retirement.
+`tests/webrtc_peer` compiles all production C units in `rodakos_modules/esp_peer/src/` under ASan, UBSan, and LSan inside `tools/run_release_host_checks.sh`. It verifies POSIX loopback `20 KiB` and `10 KiB` chunked DataChannel transfers, odd/even single-channel `stream_id = 0` routing, and candidate-free Trickle ICE with 32-candidate bounds. It also verifies zero-byte rejection on DTLS SHA-256 fingerprint mismatch, RFC 7983 demux, two-packet early `ClientHello` caps, and DTLS replay rejection. Finally, it exercises `> 64 KiB` DCEP drop-until-`EOR` recovery, non-Slot-0 `pthread_join` coexistence, 100-round zero-leak and zero-fd-leak cycles, and deterministic STUN/SDP/SCTP malformed-input corpora.
 
-`tests/remote_input` exercises the remote input controller and gesture-cancellation resets against real host LVGL 9.3.
+`tests/display_control_ack_service` compiles production `webrtc_camera_service.cc` and `webrtc_display_service.cc` against SDK fakes, verifying config propagation, failure cleanup, ICE candidate forwarding, 20 s connection deadlines, start-generation cancellation, and external task retirement. `tests/remote_input` exercises the remote input controller and gesture-cancellation resets against real host LVGL 9.3. Host suites do not replace on-device Wi-Fi throughput, DMA block recovery, or visual quality checks.
 
 ## History
 
@@ -170,6 +168,7 @@ Package hashes, serial logs, and qualification boundaries live in the linked rea
 | 019: cancelled remote gesture reset fix | [Photos and Files Browsing](media-browsing.md#019-cancelled-remote-gesture-fix-and-artifacts) |
 | 084: Camera 20 s connection deadline | [OTA Release Readiness](../ota-release-readiness.md) |
 | Wave 3 3C1: Display `screen-jpeg` 20 s connection deadline | Display Session Deadline section above |
-| 087: DTLS `CTR_DRBG` mutex leak fix | [Camera Teardown Stage Diagnostics](camera-teardown-diagnostics.md) and [OTA Release Readiness](../ota-release-readiness.md) |
+| 087: legacy DTLS `CTR_DRBG` mutex leak isolation | [Camera Teardown Stage Diagnostics](camera-teardown-diagnostics.md) and [OTA Release Readiness](../ota-release-readiness.md) |
 | 091: boot-time GPIO ISR table pre-installation | [Camera Teardown Stage Diagnostics](camera-teardown-diagnostics.md) and [OTA Release Readiness](../ota-release-readiness.md) |
 | 094: boot-time dual-core interrupt descriptor warm-up | [Camera Teardown Stage Diagnostics](camera-teardown-diagnostics.md) and [OTA Release Readiness](../ota-release-readiness.md) |
+| #122: pure-C11 open-source WebRTC DataChannel stack and Host ASan suite | `rodakos_modules/esp_peer` and `tests/webrtc_peer` |

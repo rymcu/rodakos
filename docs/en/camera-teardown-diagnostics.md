@@ -161,7 +161,7 @@ Candidate 085 added TEST-only `RODAK_RELEASE_TEST_V1 heap_map` (`heap_caps_walk`
 
 Heap tracing, allocation hooks, and JTAG `vector_desc_head` inspection isolated all three one-time internal allocations landing inside the 8,296 B span during the first remote Camera session:
 
-1. **84 B DTLS `CTR_DRBG` mutex leak (087, `esp_peer` bug)**: `dtls_srtp_try_gen_cert` seeded `ctr_drbg` and `dtls_srtp_selfsign_cert` re-seeded it without `free + init`, leaking one 84 B FreeRTOS mutex queue per boot. Fixed in `rodakos_modules/esp_peer/src/dtls_srtp_v6.c` (also present upstream in `espressif/esp-webrtc-solution`).
+1. **84 B DTLS `CTR_DRBG` mutex leak (087, `esp_peer` bug)**: `dtls_srtp_try_gen_cert` seeded `ctr_drbg` and `dtls_srtp_selfsign_cert` re-seeded it without `free + init`, leaking one 84 B FreeRTOS mutex queue per boot. Fixed in the removed `rodakos_modules/esp_peer/src/dtls_srtp_v6.c` wrapper (also present upstream in `espressif/esp-webrtc-solution`).
 2. **392 B GPIO ISR handler table (091)**: First `VIDIOC_STREAMON` installed `gpio_install_isr_service` (`GPIO_NUM_MAX × 8 = 392 B`) inside the 8 KiB span. Fixed by pre-installing `gpio_install_isr_service(ESP_INTR_FLAG_LOWMED | ESP_INTR_FLAG_IRAM)` in `app_main` before `esp_board_manager_init`.
 3. **16 B CPU interrupt vector descriptor (094)**: First `VIDIOC_STREAMON` allocated a permanent 16 B `vector_desc_t` for CPU 1 interrupt 11 inside the 8 KiB span. Candidate 093's shared-interrupt anchor failed because ESP32-S3 GDMA RX interrupts are non-shared. Fixed in `app_main` via `esp_ipc_call_blocking` warm-up across all free non-shared lines (10 on CPU 0, 15 on CPU 1), pinning descriptors at `0x3fce9xxx`.
 
