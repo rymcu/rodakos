@@ -85,7 +85,7 @@ if(CONFIG_IDF_TARGET_ESP32S3)
         COMPILE_OPTIONS "-O3;-ffast-math;-fno-peel-loops;-fno-unswitch-loops;-fno-split-loops;-fno-version-loops-for-strides")
 endif()
 
-set(RODAKOS_VOICE_DUCK_DB "0" CACHE STRING "Conversation duck depth in dB (0 observes only)")
+set(RODAKOS_VOICE_DUCK_DB "9" CACHE STRING "Conversation duck depth in dB (0 observes only)")
 set_property(CACHE RODAKOS_VOICE_DUCK_DB PROPERTY STRINGS 0 6 9)
 if(NOT RODAKOS_VOICE_DUCK_DB MATCHES "^(0|6|9)$")
     message(FATAL_ERROR "RODAKOS_VOICE_DUCK_DB must be 0, 6 or 9")
