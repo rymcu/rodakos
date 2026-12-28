@@ -21,6 +21,7 @@ set(_rodak_voice_srcs
     "phone_os/voice_assistant_reconnect_coordinator.cc"
     "phone_os/voice_assistant_service.cc"
     "phone_os/voice_audio_frontend.cc"
+    "phone_os/voice_dual_mic_sidechannel.cc"
     "phone_os/voice_barge_in_policy.cc"
     "phone_os/voice_caption_timeline.cc"
     "phone_os/voice_conversation_policy.cc"
@@ -90,9 +91,8 @@ endif()
 # it in ota_0 instead of changing the partition table.
 idf_component_get_property(ESP_SR_COMPONENT_DIR espressif__esp-sr COMPONENT_DIR)
 idf_component_get_property(ESP_DSP_COMPONENT_LIB espressif__esp-dsp COMPONENT_LIB)
-if(CMAKE_BUILD_EARLY_EXPANSION OR (CONFIG_RODAKOS_VOICE_LOCAL_WAKE AND CONFIG_RODAKOS_WAKE_AEC))
-    target_link_libraries(${COMPONENT_LIB} PRIVATE ${ESP_DSP_COMPONENT_LIB})
-endif()
+# Conversation analysis uses ESP-DSP even when local wake is trimmed.
+target_link_libraries(${COMPONENT_LIB} PRIVATE ${ESP_DSP_COMPONENT_LIB})
 idf_build_get_property(RODAKOS_BUILD_DIR BUILD_DIR)
 set(RODAKOS_SR_MODELS_BIN "${RODAKOS_BUILD_DIR}/srmodels/srmodels.bin")
 file(GLOB_RECURSE RODAKOS_SR_MODEL_INPUTS CONFIGURE_DEPENDS
