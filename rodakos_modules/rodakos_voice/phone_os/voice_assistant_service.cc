@@ -2791,12 +2791,19 @@ bool VoiceAssistantService::SendNextAudioFrame() {
                                 fresh_vad, effective_vad_speech);
     const uint32_t vad_end_sequence = vad_end_sequence_;
     const uint32_t vad_end_epoch = vad_end_epoch_;
+    // Keep listening, endpoint detection and uplink audio at their original levels.
+    uint32_t evidence_power = pcm_power;
+    if (phase_ == VoiceAssistantPhase::kSpeaking && fresh_vad && frame.adc_headroom &&
+        !frame.gain_transition && frame.config.sample_rate == 16000 && frame.config.channels == 1) {
+        evidence_power = VoiceBargeInPolicy::HeadroomEvidencePower(
+            frame.samples.data(), frame.samples.size(), pcm_power);
+    }
     if (!stopping_ && phase_ == VoiceAssistantPhase::kSpeaking &&
         playback_epoch_policy_.current_epoch() != 0 &&
         !vad_end_policy_.pending() &&
         !speaking_interrupted_ && !interrupt_pending_ &&
         barge_in_policy_.Observe(frame.timestamp_ms, frame.config.frame_duration_ms,
-                                 fresh_vad, frame.vad_speech, pcm_power, frame.input_power,
+                                 fresh_vad, frame.vad_speech, evidence_power, frame.input_power,
                                  onset_ms, frame.adc_headroom, frame.gain_transition)) {
         interrupt_pending_ = true;
         interrupt_manual_ = false;

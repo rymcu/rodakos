@@ -229,6 +229,41 @@ uint32_t VoiceBargeInPolicy::CalculatePcmPower(const int16_t* samples, size_t co
     return static_cast<uint32_t>((squares - sum * sum / n) / n);
 }
 
+uint32_t VoiceBargeInPolicy::HeadroomEvidencePower(const int16_t* samples, size_t count,
+                                                   uint32_t pcm_power) {
+    // A 50 Hz vibration reached both mics during playback pauses. The AFE
+    // preserved it and VAD stayed positive across the confirmation window.
+    constexpr size_t kStride = 16;  // 1 ms at 16 kHz
+    constexpr int64_t kWindow = 2 * kStride;
+    if (!samples || count < 320 || count > 16000 || count % kStride != 0 ||
+        pcm_power < kHeadroomQuietSpeechPower) return pcm_power;
+
+    // Compare 2 ms AC power with whole-frame power. Overlap by half a
+    // window so a step at a boundary cannot hide the high-frequency energy.
+    // Keep full credit for voiced harmonics and any independently audible
+    // detail. Each window contributes N * sum(x^2) - sum(x)^2.
+    const int64_t scale = kWindow * kWindow * (static_cast<int64_t>(count / kStride) - 1);
+    const int64_t limit = std::min(scale * kHeadroomQuietSpeechPower, scale * pcm_power * 3 / 40);
+    int64_t previous_sum = 0, previous_squares = 0, energy = 0;
+    for (size_t i = 0; i < count; i += kStride) {
+        int32_t sum = 0;
+        int64_t squares = 0;
+        for (size_t j = i; j < i + kStride; ++j) {
+            const int32_t x = samples[j];
+            sum += x;
+            squares += x * x;
+        }
+        if (i) {
+            const int64_t both = previous_sum + sum;
+            energy += kWindow * (previous_squares + squares) - both * both;
+            if (energy >= limit) return pcm_power;
+        }
+        previous_sum = sum;
+        previous_squares = squares;
+    }
+    return static_cast<uint32_t>(energy / scale);
+}
+
 bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
                                  bool vad_valid, bool vad_speech, uint32_t pcm_power,
                                  uint32_t input_power, uint32_t& onset_ms, bool adc_headroom,

@@ -23,6 +23,7 @@
 #include <esp_timer.h>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -2296,6 +2297,42 @@ RODAK_TEST("ADC headroom frames scale the service barge-in floor by -6 dB") {
     RODAK_CHECK(aborted);
     RODAK_CHECK(listening);
     RODAK_CHECK_EQ(f.transport.vad_starts.load(), 1u);
+}
+
+RODAK_TEST("headroom rumble stays on the uplink without aborting the reply") {
+    ReplayEncoder encoder;
+    Fixture f;
+    f.StartInitialized();
+    retirement_host::Gate write_gate;
+    std::atomic<int> writes{0};
+    uint32_t frame_ts = 0;
+    ParkPlaybackAndArmBargeIn(f, write_gate, writes, 2, frame_ts);
+    const unsigned before = f.transport.audio_sends.load();
+    for (int n = 0; n < 8; ++n) {
+        auto frame = SpeechFrame(frame_ts);
+        frame.adc_headroom = true;
+        frame.input_power = 24000;
+        for (size_t i = 0; i < frame.samples.size(); ++i) {
+            frame.samples[i] = static_cast<int16_t>(210 * std::sin(6.283185307179586 * i / 320));
+        }
+        f.recorder.PushFrame(std::move(frame));
+        frame_ts += 60;
+        const int32_t ahead = static_cast<int32_t>(frame_ts - NowMs());
+        if (ahead > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ahead));
+    }
+    const bool sent = WaitUntil([&] { return f.transport.audio_sends.load() >= before + 8; });
+    const unsigned early_aborts = f.transport.aborts.load();
+    PushRealtime(f, frame_ts, 4, 0, false, true);
+    PushRealtime(f, frame_ts, 8, 220, true, true, [&] { return f.transport.aborts.load() != 0; });
+    const bool aborted = WaitUntil([&] {
+        return f.transport.aborts.load() == 1 && f.transport.vad_starts.load() == 1;
+    });
+    write_gate.Release();
+    fake_codec::SetOnWrite({});
+    RODAK_CHECK(sent);
+    RODAK_CHECK_EQ(early_aborts, 0U);
+    RODAK_CHECK(aborted);
+    RODAK_CHECK_EQ(f.transport.aborts.load(), 1U);
 }
 
 RODAK_TEST("ADC headroom frames scale the listening speech and vad:start floors by -6 dB") {

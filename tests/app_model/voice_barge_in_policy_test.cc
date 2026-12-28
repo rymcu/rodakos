@@ -1,6 +1,7 @@
 #include "test_framework.h"
 #include "phone_os/voice_barge_in_policy.h"
 #include "phone_os/voice_input_power_history.h"
+#include <cmath>
 #include <vector>
 
 namespace {
@@ -189,6 +190,75 @@ RODAK_TEST("barge in PCM energy excludes DC and handles full scale without overf
     for (size_t i = 0; i < samples.size(); ++i) samples[i] = i % 2 ? 32767 : -32768;
     RODAK_CHECK(VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size()) > 1000000000U);
     RODAK_CHECK_EQ(VoiceBargeInPolicy::CalculatePcmPower(nullptr, 960), uint32_t{0});
+}
+
+namespace {
+std::vector<int16_t> VoicedFrame(double hz, double fundamental, double harmonics, double phase = 0) {
+    std::vector<int16_t> samples(960);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        const double t = 6.283185307179586 * hz * i / 16000 + phase;
+        samples[i] = static_cast<int16_t>(1234 + fundamental * std::sin(t) +
+            harmonics * (std::sin(2 * t) + .6 * std::sin(3 * t) + .4 * std::sin(5 * t)));
+    }
+    return samples;
+}
+
+uint32_t Evidence(const std::vector<int16_t>& samples) {
+    const auto power = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+    return VoiceBargeInPolicy::HeadroomEvidencePower(samples.data(), samples.size(), power);
+}
+}
+
+RODAK_TEST("headroom rejects low rumble even when VAD stays positive throughout a playback pause") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int i = 0; i < 8; ++i) {
+        const auto samples = VoicedFrame(i % 2 ? 50 : 60, 210, 0, i * .4);
+        const auto copy = samples;
+        const auto raw = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+        RODAK_CHECK(raw > 16000);
+        const auto power = Evidence(samples);
+        RODAK_CHECK(samples == copy);
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, power, 23000, onset, true));
+    }
+    RODAK_CHECK_EQ(policy.stats().quiet_rejected_ms, 480U);
+}
+
+RODAK_TEST("low fundamentals with speech harmonics retain full evidence and confirmation time") {
+    for (const double hz : {65., 75., 85., 100., 120.}) {
+        VoiceBargeInPolicy policy;
+        uint32_t time = 0, onset = 0;
+        policy.StartPlayback(time);
+        Arm(policy, time, onset);
+        for (int i = 1; i <= 4; ++i) {
+            const auto samples = VoicedFrame(hz, 225, 105, i * .5);
+            const auto raw = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+            const auto power = Evidence(samples);
+            RODAK_CHECK_EQ(power, raw);
+            const bool hit = policy.Observe(time += 60, 60, true, true, power, 48000, onset, true);
+            RODAK_CHECK_EQ(hit, i == 4);
+        }
+        RODAK_CHECK_EQ(onset, 600U);
+    }
+}
+
+RODAK_TEST("overlapping windows retain on-boundary changes and speech mixed with strong rumble") {
+    auto samples = VoicedFrame(50, 1100, 0);
+    for (size_t i = 0; i < samples.size(); ++i) samples[i] += (i / 8) % 2 ? 100 : -100;
+    auto check = [&] {
+        const auto raw = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+        RODAK_CHECK_EQ(Evidence(samples), raw);
+    };
+    check();
+    for (size_t i = 0; i < samples.size(); ++i) samples[i] = (i / 32) % 2 ? 210 : -210;
+    check();
+    for (size_t i = 0; i < samples.size(); ++i) samples[i] = i % 2 ? 32767 : -32768;
+    check();
+    samples.resize(319);
+    check();
+    RODAK_CHECK_EQ(VoiceBargeInPolicy::HeadroomEvidencePower(nullptr, 960, 0), 0U);
 }
 
 RODAK_TEST("playback epoch rejects interrupted start audio stop and accepts fresh response") {

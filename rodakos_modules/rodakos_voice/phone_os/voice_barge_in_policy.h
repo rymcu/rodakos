@@ -64,6 +64,7 @@ public:
     }
 
     static uint32_t CalculatePcmPower(const int16_t* samples, size_t count);
+    static uint32_t HeadroomEvidencePower(const int16_t* samples, size_t count, uint32_t pcm_power);
     void Reset();
     void StartPlayback(uint32_t timestamp_ms);
     void StopPlayback();
