@@ -13,6 +13,9 @@ public:
         uint32_t candidates = 0;
         uint32_t evidence_hops = 0;
         uint32_t longest_run = 0;
+        uint32_t blocks = 0;
+        uint32_t max_wall_us = 0;
+        uint64_t total_wall_us = 0;
     };
 
     VoiceDualMicSidechannel() = default;
@@ -25,6 +28,7 @@ public:
     void ResetPlayback();
     bool Process(const int16_t* tdm, size_t frames, int volume,
                  bool playback_active, bool gain_transition);
+    bool enabled() const { return state_ != nullptr; }
     Stats stats() const;
 
 private:

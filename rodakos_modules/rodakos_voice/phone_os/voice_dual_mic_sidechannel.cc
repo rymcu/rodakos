@@ -1,6 +1,7 @@
 #include "phone_os/voice_dual_mic_sidechannel.h"
 
 #include "phone_os/voice_echo_analysis.h"
+#include "phone_os/voice_features.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +11,9 @@
 #include <esp_heap_caps.h>
 #ifdef ESP_PLATFORM
 #include <dsps_fft2r.h>
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+#include <esp_timer.h>
+#endif
 #endif
 
 namespace rodakos {
@@ -261,6 +265,9 @@ bool VoiceDualMicSidechannel::Process(const int16_t* tdm, size_t frames, int vol
         if (a.age || a.filled || a.phase || a.odd) ResetPlayback();
         return false;
     }
+#if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS
+    const int64_t start = esp_timer_get_time();
+#endif
     if (gain_transition) a.run = a.hold = a.remaining = 0;
     for (size_t i = 0; i < frames; ++i, tdm += 4) {
         a.transition |= gain_transition;
@@ -280,6 +287,13 @@ bool VoiceDualMicSidechannel::Process(const int16_t* tdm, size_t frames, int vol
             if (a.filled == kHop) state_->Hop();
         }
     }
+#if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS
+    const auto elapsed = static_cast<uint32_t>(esp_timer_get_time() - start);
+    Stats& stats = state_->stats;
+    ++stats.blocks;
+    stats.total_wall_us += elapsed;
+    stats.max_wall_us = std::max(stats.max_wall_us, elapsed);
+#endif
     return a.hold != 0;
 }
 

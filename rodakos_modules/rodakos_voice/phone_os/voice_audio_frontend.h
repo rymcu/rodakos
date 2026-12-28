@@ -19,6 +19,7 @@
 #endif
 #include "phone_os/voice_mic_selector.h"
 #include "phone_os/voice_input_power_history.h"
+#include "phone_os/voice_dual_mic_sidechannel.h"
 
 #include <array>
 #include <atomic>
@@ -63,6 +64,7 @@ public:
     bool IsRunning() const override;
     bool PopFrame(VoicePcmFrame& frame) override;
     void SetPlaybackActive(bool active) override;
+    bool PlaybackDuckRequested() const override;
 
     // Production voice.announce tickets share the internal-stack wake_notify worker
     // because starting a session reads NVS and opens sockets with lwIP pre-init.
@@ -154,6 +156,7 @@ private:
     void RecordConversationInputPowerLocked(const std::vector<int16_t>& samples, int64_t read_end_us,
                                             bool settled_24db = false);
     void ResetAdcHeadroomLocked();
+    bool GainTransitionLocked(int64_t observed_us) const;
     size_t ResolveReadSamples(Mode mode) const;
     void SetErrorLocked(const char* error);
 
@@ -241,7 +244,11 @@ private:
     size_t adc_aec_reconverge_samples_ = 0;
     bool adc_gain_transition_valid_ = false;
     int64_t adc_gain_transition_last_read_us_ = 0;
-    std::atomic<bool> conversation_playback_active_{false};
+    // The playback owner publishes odd epochs during output. A late capture
+    // result from an earlier reply must never duck the next one.
+    std::atomic<uint32_t> playback_epoch_{0};
+    std::atomic<uint32_t> duck_epoch_{0};
+    VoiceDualMicSidechannel dual_mic_;
     const esp_afe_sr_iface_t* afe_iface_ = nullptr;
     esp_afe_sr_data_t* afe_data_ = nullptr;
     TaskHandle_t afe_fetch_task_ = nullptr;

@@ -587,3 +587,24 @@ RODAK_TEST("Active conversation TTS playback pre-engages 24 dB immediately when 
     check(30, Profile::kAecReference0Db);
     RODAK_CHECK_FALSE(frontend.adc_headroom_active_);
 }
+
+RODAK_TEST("A late sidechannel result cannot cross a playback edge or a session reset") {
+    DirectFixture fixture;
+    auto& frontend = fixture.frontend;
+    RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+    frontend.SetPlaybackActive(true);
+    const auto epoch = frontend.playback_epoch_.load();
+    frontend.duck_epoch_.store(epoch);
+    RODAK_CHECK(frontend.PlaybackDuckRequested());
+    frontend.SetPlaybackActive(true);
+    RODAK_CHECK(frontend.PlaybackDuckRequested());
+    frontend.SetPlaybackActive(false);
+    RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+    frontend.SetPlaybackActive(true);
+    frontend.duck_epoch_.store(epoch);
+    RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+    frontend.duck_epoch_.store(frontend.playback_epoch_.load());
+    RODAK_CHECK(frontend.PlaybackDuckRequested());
+    frontend.ResetAdcHeadroomLocked();
+    RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+}
