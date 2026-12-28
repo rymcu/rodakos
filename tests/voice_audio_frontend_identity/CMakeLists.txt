@@ -90,7 +90,8 @@ add_executable(rodakos_voice_audio_frontend_identity_tests
 if(NOT RODAK_FRONTEND_NEGATIVE_CHILD)
     add_executable(rodakos_dual_mic_replay dual_mic_replay.cc "${_dual_mic}")
     target_compile_features(rodakos_dual_mic_replay PRIVATE cxx_std_20)
-    target_compile_definitions(rodakos_dual_mic_replay PRIVATE RODAKOS_HOST_DUAL_MIC_REPLAY=1)
+    target_compile_definitions(rodakos_dual_mic_replay PRIVATE
+        RODAKOS_HOST_DUAL_MIC_REPLAY=1 RODAKOS_VOICE_HAS_LOCAL_WAKE=0 RODAKOS_VOICE_HAS_DIAGNOSTICS=0)
     target_include_directories(rodakos_dual_mic_replay PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/fakes" ${_rodak_inc_MAIN})
     target_compile_options(rodakos_dual_mic_replay PRIVATE -Wall -Wextra -Werror)

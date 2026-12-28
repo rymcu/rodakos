@@ -1,4 +1,5 @@
 #include "phone_os/voice_dual_mic_sidechannel.h"
+#include "phone_os/voice_features.h"
 
 #include <array>
 #include <bit>
@@ -11,6 +12,10 @@
 #include <fcntl.h>
 #include <io.h>
 #endif
+
+// Compile the replay runner against the same trimmed voice features as the device.
+static_assert(!RODAKOS_VOICE_HAS_LOCAL_WAKE && !RODAKOS_VOICE_HAS_WAKE_AEC &&
+              !RODAKOS_VOICE_HAS_DIAGNOSTICS);
 
 namespace rodakos {
 extern float kInnovation;

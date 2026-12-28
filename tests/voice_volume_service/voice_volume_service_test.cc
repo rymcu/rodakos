@@ -1644,19 +1644,37 @@ RODAK_TEST("speaker writes run off the I/O task so the uplink keeps flowing whil
 }
 
 #ifndef RODAK_ASSISTANT_LEGACY_BASELINE
-RODAK_TEST("An independent duck request attenuates conversation PCM without authorizing an abort") {
+RODAK_TEST("An independent duck request follows the configured depth without authorizing an abort") {
+    static_assert(RODAKOS_VOICE_DUCK_DB == 0 || RODAKOS_VOICE_DUCK_DB == 6 || RODAKOS_VOICE_DUCK_DB == 9);
     Fixture f;
     RODAK_CHECK(f.output.SetVolume(100));
     f.StartInitialized();
     f.recorder.duck = true;
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted);
     for (int i = 0; i < 5; ++i) f.transport.SpeakingAudio(100);
-    const bool attenuated = WaitUntil([] {
+    constexpr size_t kFrame = 960 * 4;
+    auto written = [](size_t frames) {
+        return WaitUntil([&] {
+            std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+            return fake_codec::written.size() >= frames * kFrame;
+        });
+    };
+    RODAK_CHECK(written(5));
+    f.recorder.duck = false;
+    for (int i = 0; i < 4; ++i) f.transport.SpeakingAudio(100);
+    RODAK_CHECK(written(9));
+
+    // A fresh reply starts at unity even if the previous reply left a request.
+    // Four 60 ms frames then give one plateau and a 240 ms release interval.
+    const double target = 100. * std::pow(10., -RODAKOS_VOICE_DUCK_DB / 20.);
+    const double released = 100. - (100. - target) * std::exp(-240. / 160.);
+    {
         std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
-        return fake_codec::written.size() >= 5 * 960 * 4 &&
-               fake_codec::written.back() >= 49 && fake_codec::written.back() <= 51;
-    });
-    RODAK_CHECK(attenuated);
+        RODAK_CHECK(std::abs(fake_codec::written[kFrame - 1] - 100) <= 1);
+        RODAK_CHECK(std::abs(fake_codec::written[5 * kFrame - 1] - target) <= 1.);
+        RODAK_CHECK(std::abs(fake_codec::written[5 * kFrame] - target) <= 1.);
+        RODAK_CHECK(std::abs(fake_codec::written[9 * kFrame - 1] - released) <= 1.);
+    }
     RODAK_CHECK_EQ(f.transport.aborts.load(), 0U);
     RODAK_CHECK_EQ(f.output.volume(), 100);
 }
