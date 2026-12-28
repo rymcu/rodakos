@@ -211,6 +211,27 @@ class SerialScreenMirrorTests(unittest.TestCase):
         self.assertNotIn("MyPlainPass", clean)
         self.assertIn("RODAK_RELEASE_TEST_V1 wifi_switch HomeNet [REDACTED]", clean)
 
+    def test_snap_ignores_preview_frames_before_and_after_the_reply(self) -> None:
+        def wire(seq: int, flags: int) -> bytes:
+            pixels = bytes([seq, 0]) * 256
+            packet = mirror.encode_binary_packet(seq, 16, 16, pixels, flags=flags)
+            return mirror.format_base64_chunks(seq, packet).encode("ascii")
+
+        class CoalescedPort(FakeSerialPort):
+            @property
+            def in_waiting(self) -> int:
+                return len(self._rx)
+
+        preview = mirror.FLAG_PRIVACY_MASKED
+        reply = preview | mirror.FLAG_SINGLE_SNAP
+        stream = wire(41, preview) + wire(42, reply) + wire(43, preview)
+        for port_type in (FakeSerialPort, CoalescedPort):
+            with self.subTest(port=port_type.__name__), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "snap.png"
+                result = mirror.capture_single_snap(port_type(stream), path, timeout_s=1)
+                self.assertEqual(result["seq"], 42)
+                self.assertEqual(mirror.png_bytes_to_rgb565_le(path.read_bytes())[2], bytes([42, 0]) * 256)
+
     def test_capture_single_snap_recovers_after_corrupt_packet_and_writes_png(self) -> None:
         img = _make_dashboard_rgb565(96, 64, 0xFFE0)
         bad_pkt = bytearray(mirror.encode_binary_packet(1, 96, 64, img, flags=mirror.FLAG_SINGLE_SNAP))

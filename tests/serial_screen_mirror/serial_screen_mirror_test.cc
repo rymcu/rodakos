@@ -433,6 +433,120 @@ struct FakeMirrorHarness {
     }
 };
 
+void PumpUntilFrameSent(rodakos::ScreenMirrorDiagnostic& diag) {
+    const auto before = diag.GetStatusSnapshot().frames_sent;
+    for (int i = 0; i < 1000; ++i) {
+        diag.Pump();
+        if (diag.GetStatusSnapshot().frames_sent != before) return;
+        CHECK(diag.RecommendedWaitMs() == 1);
+    }
+    CHECK(false);
+}
+
+void TestBackpressureAndExpiredCommands() {
+    using namespace rodakos;
+    FakeMirrorHarness h;
+    h.current_frame = MakeNoiseFrame(320, 240, 73);
+    auto deps = h.Bind();
+    deps.write_serial = [](void* ctx, const char* data, size_t len) {
+        auto& fake = *static_cast<FakeMirrorHarness*>(ctx);
+        fake.clock_us.fetch_add(static_cast<int64_t>(len * 1'000'000 / 32768));
+        fake.serial_out.append(data, len);
+    };
+    ScreenMirrorDiagnostic diag(deps);
+    constexpr auto start = "RODAK_RELEASE_TEST_V1 screen_mirror start 5";
+    constexpr auto heartbeat = "RODAK_RELEASE_TEST_V1 screen_mirror heartbeat";
+    constexpr auto stop = "RODAK_RELEASE_TEST_V1 screen_mirror stop";
+    CHECK(diag.HandleSerialLine(start));
+    h.clock_us.fetch_add(kScreenMirrorLeaseTtlUs + 1);
+    diag.Pump();
+    CHECK(!diag.IsLeaseActive() && h.start_calls == 0 && h.live_bytes == 0);
+
+    const int64_t started = h.clock_us.load();
+    CHECK(diag.HandleSerialLine(start));
+    diag.Pump();
+    CHECK(diag.IsLeaseActive() && diag.RecommendedWaitMs() == 1);
+    CHECK(h.clock_us.load() - started < 50'000);
+    for (int i = 0; i < 700 && diag.IsLeaseActive(); ++i) diag.Pump();
+    CHECK(!diag.IsLeaseActive() && h.live_bytes == 0);
+    CHECK(h.clock_us.load() - started < kScreenMirrorLeaseTtlUs + 50'000);
+    CHECK(diag.GetStatusSnapshot().frames_sent == 0);
+
+    CHECK(diag.HandleSerialLine(start));
+    diag.Pump();
+    CHECK(diag.HandleSerialLine(heartbeat));
+    h.clock_us.fetch_add(kScreenMirrorLeaseTtlUs + 1);
+    diag.Pump();
+    CHECK(!diag.IsLeaseActive() && h.live_bytes == 0);
+    CHECK(diag.GetStatusSnapshot().frames_sent == 0);
+
+    CHECK(diag.HandleSerialLine(start));
+    diag.Pump();
+    CHECK(diag.HandleSerialLine(stop));
+    diag.Pump();
+    CHECK(!diag.IsLeaseActive() && h.live_bytes == 0);
+    CHECK(diag.GetStatusSnapshot().frames_sent == 0);
+
+    CHECK(diag.HandleSerialLine("RODAK_RELEASE_TEST_V1 screen_mirror snap"));
+    diag.Pump();
+    CHECK(diag.GetStatusSnapshot().snap_pending);
+    h.clock_us.fetch_add(kScreenMirrorLeaseTtlUs + 1);
+    diag.Pump();
+    CHECK(!diag.GetStatusSnapshot().snap_pending && h.live_bytes == 0);
+    CHECK(h.serial_out.find("write_timeout") != std::string::npos);
+
+    CHECK(diag.HandleSerialLine(start));
+    diag.Pump();
+    CHECK(diag.HandleSerialLine("RODAK_RELEASE_TEST_V1 screen_mirror snap"));
+    diag.Pump();
+    CHECK(diag.GetStatusSnapshot().snap_pending);
+    h.clock_us.fetch_add(kScreenMirrorLeaseTtlUs + 1);
+    diag.Pump();
+    CHECK(!diag.IsLeaseActive() && !diag.GetStatusSnapshot().snap_pending);
+    CHECK(h.live_bytes == 0 && diag.GetStatusSnapshot().frames_sent == 0);
+
+    // A renewed slow transfer spans more than one TTL without restarting the frame.
+    CHECK(diag.HandleSerialLine(start));
+    for (int i = 0; i < 800 && diag.GetStatusSnapshot().frames_sent == 0; ++i) {
+        if (i && i % 100 == 0) CHECK(diag.HandleSerialLine(heartbeat));
+        diag.Pump();
+    }
+    CHECK(diag.GetStatusSnapshot().frames_sent == 1);
+    CHECK(diag.HandleSerialLine(stop));
+    diag.Pump();
+    CHECK(h.live_bytes == 0);
+    std::vector<ScreenMirrorDecodedFrame> frames;
+    ScreenMirrorStreamParser parser(
+        [&](ScreenMirrorDecodedFrame&& f) { frames.push_back(std::move(f)); },
+        [](std::string_view) {});
+    parser.PushText(h.serial_out);
+    CHECK(frames.size() == 1 && frames.front().rgb565 == h.current_frame);
+}
+
+void TestSnapDuringStream() {
+    using namespace rodakos;
+    FakeMirrorHarness h;
+    ScreenMirrorDiagnostic diag(h.Bind());
+    CHECK(diag.HandleSerialLine("RODAK_RELEASE_TEST_V1 screen_mirror start"));
+    diag.Pump();
+    CHECK(diag.RecommendedWaitMs() == 1);
+    CHECK(diag.HandleSerialLine("RODAK_RELEASE_TEST_V1 screen_mirror snap"));
+    PumpUntilFrameSent(diag);
+    CHECK(diag.GetStatusSnapshot().snap_pending);
+    PumpUntilFrameSent(diag);
+    CHECK(diag.GetStatusSnapshot().snaps_sent == 1);
+    CHECK(!diag.GetStatusSnapshot().snap_pending);
+    CHECK(diag.IsLeaseActive());
+    std::vector<ScreenMirrorDecodedFrame> frames;
+    ScreenMirrorStreamParser parser(
+        [&](ScreenMirrorDecodedFrame&& f) { frames.push_back(std::move(f)); },
+        [](std::string_view) {});
+    parser.PushText(h.serial_out);
+    CHECK(frames.size() == 2);
+    CHECK(!(frames[0].header.flags & kScreenMirrorFlagSingleSnap));
+    CHECK(frames[1].header.flags & kScreenMirrorFlagSingleSnap);
+}
+
 void TestViewerLeaseTimeoutZeroIdleAndResourceGates() {
     using namespace rodakos;
 
@@ -461,7 +575,7 @@ void TestViewerLeaseTimeoutZeroIdleAndResourceGates() {
     // Privacy hook completes on LVGL task -> frame ready:
     harness.clock_us.fetch_add(15'000);
     harness.first_frame_ready = true;
-    diag.Pump();
+    PumpUntilFrameSent(diag);
     CHECK(!harness.capture_running);
     CHECK(diag.allocated_bytes() == 0);
     CHECK(harness.live_bytes == 0);
@@ -485,7 +599,7 @@ void TestViewerLeaseTimeoutZeroIdleAndResourceGates() {
     for (int cycle = 0; cycle < 5; ++cycle) {
         ++harness.source_seq;
         CHECK(diag.HandleSerialLine("RODAK_RELEASE_TEST_V1 screen_mirror start 5"));
-        diag.Pump();
+        PumpUntilFrameSent(diag);
         CHECK(diag.IsLeaseActive());
         CHECK(harness.live_bytes > 0);
         CHECK(diag.HandleSerialLine("RODAK_RELEASE_TEST_V1 screen_mirror stop"));
@@ -506,7 +620,7 @@ void TestViewerLeaseTimeoutZeroIdleAndResourceGates() {
 
     ++harness.source_seq;
     CHECK(diag.HandleSerialLine("RODAK_RELEASE_TEST_V1 screen_mirror start 5"));
-    diag.Pump();
+    PumpUntilFrameSent(diag);
     const size_t leased_bytes = harness.live_bytes;
     CHECK(leased_bytes > 0);
 
@@ -515,7 +629,7 @@ void TestViewerLeaseTimeoutZeroIdleAndResourceGates() {
         harness.clock_us.fetch_add(1'500'000);
         ++harness.source_seq;
         CHECK(diag.HandleSerialLine("RODAK_RELEASE_TEST_V1 screen_mirror heartbeat"));
-        diag.Pump();
+        PumpUntilFrameSent(diag);
         CHECK(diag.IsLeaseActive());
         CHECK(harness.live_bytes == leased_bytes);
     }
@@ -636,6 +750,8 @@ int main() {
     TestCodecLosslessRoundtripAndStripStreaming();
     TestStreamParserInterleavedLogsStickySplitAndCorruptCrc();
     TestViewerLeaseTimeoutZeroIdleAndResourceGates();
+    TestBackpressureAndExpiredCommands();
+    TestSnapDuringStream();
     std::printf("serial_screen_mirror_tests: all checks passed\n");
     return 0;
 }

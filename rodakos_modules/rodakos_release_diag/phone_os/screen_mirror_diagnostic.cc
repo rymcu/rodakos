@@ -11,7 +11,8 @@ namespace rodakos {
 namespace {
 
 constexpr std::string_view kCommandPrefix = "RODAK_RELEASE_TEST_V1 screen_mirror";
-constexpr size_t kSerialWriteSliceBytes = 384;
+constexpr int64_t kWriteBudgetUs = 6'000;
+constexpr size_t kMaxChunksPerPump = 8;
 
 bool StartsWith(std::string_view value, std::string_view prefix) noexcept {
     return value.size() >= prefix.size() && value.substr(0, prefix.size()) == prefix;
@@ -154,6 +155,7 @@ bool ScreenMirrorDiagnostic::HandleSerialLine(std::string_view line) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             cmd_snap_ = true;
+            cmd_snap_at_us_ = NowUs();
         }
         wake = true;
     } else if (verb == "stop") {
@@ -184,7 +186,7 @@ bool ScreenMirrorDiagnostic::HandleSerialLine(std::string_view line) {
 
 bool ScreenMirrorDiagnostic::EnsureSessionOpen(int64_t now_us, const char*& out_reason) {
     out_reason = nullptr;
-    if (deps_.alloc_buffer == nullptr || deps_.free_buffer == nullptr ||
+    if (deps_.write_serial == nullptr || deps_.alloc_buffer == nullptr || deps_.free_buffer == nullptr ||
         deps_.start_capture == nullptr || deps_.stop_capture == nullptr ||
         deps_.capture_frame == nullptr) {
         out_reason = "unavailable";
@@ -276,6 +278,8 @@ void ScreenMirrorDiagnostic::ReleaseSessionResources() {
     char* wire_to_free = nullptr;
     const bool should_stop_capture = capture_started_;
     capture_started_ = false;
+    wire_length_ = 0;
+    wire_offset_ = 0;
     wait_first_frame_since_us_ = 0;
     last_source_sequence_ = 0;
     last_frame_sent_at_us_ = -1;
@@ -303,7 +307,7 @@ void ScreenMirrorDiagnostic::ReleaseSessionResources() {
     }
 }
 
-ScreenMirrorDiagnostic::EmitOutcome ScreenMirrorDiagnostic::TryEmitFrame(
+ScreenMirrorDiagnostic::EmitOutcome ScreenMirrorDiagnostic::PrepareFrame(
     int64_t now_us, bool is_single_snap, bool force_frame) {
     if (!capture_started_ || packet_buffer_ == nullptr || wire_buffer_ == nullptr ||
         packet_capacity_ <= kScreenMirrorFramingBytes) {
@@ -390,41 +394,84 @@ ScreenMirrorDiagnostic::EmitOutcome ScreenMirrorDiagnostic::TryEmitFrame(
         return EmitOutcome::kFailed;
     }
 
-    if (deps_.write_serial != nullptr) {
-        size_t offset = 0;
-        while (offset < wire_len) {
-            // Split on newline boundaries <= kSerialWriteSliceBytes so each stdout write is atomic
-            // per chunk line and never holds the console lock across an entire frame.
-            const size_t max_end = std::min(wire_len, offset + kSerialWriteSliceBytes);
-            size_t end = max_end;
-            if (max_end < wire_len) {
-                for (size_t scan = max_end; scan > offset; --scan) {
-                    if (wire_buffer_[scan - 1] == '\n') {
-                        end = scan;
-                        break;
-                    }
-                }
-            }
-            deps_.write_serial(deps_.context, wire_buffer_ + offset, end - offset);
-            offset = end;
-        }
-    }
-
+    wire_length_ = wire_len;
+    wire_offset_ = 0;
+    wire_snap_ = is_single_snap;
     wait_first_frame_since_us_ = 0;
     force_next_lease_frame_ = false;
     if (cap_res.source_sequence != 0) {
         last_source_sequence_ = cap_res.source_sequence;
     }
-    last_frame_sent_at_us_ = now_us;
+    return EmitOutcome::kQueued;
+}
 
+bool ScreenMirrorDiagnostic::ExpireLease(int64_t now_us) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        ++frames_sent_;
-        if (is_single_snap) {
-            ++snaps_sent_;
+        if (!lease_active_ || now_us - lease_renewed_at_us_ <= kScreenMirrorLeaseTtlUs ||
+            (cmd_lease_renew_ && now_us - cmd_renew_at_us_ <= kScreenMirrorLeaseTtlUs)) {
+            return false;
+        }
+        lease_active_ = false;
+        ++lease_expirations_;
+    }
+    force_next_lease_frame_ = false;
+    if (!wire_snap_) wire_length_ = 0;
+    if (!snap_active_) ReleaseSessionResources();
+    EmitStatusLine("expired", "lease_timeout");
+    return true;
+}
+
+void ScreenMirrorDiagnostic::ExpireSnap(int64_t now_us) {
+    // Queueing behind a slow preview consumes the same deadline as the snap itself.
+    if (!snap_active_ || now_us - snap_requested_at_us_ <= kScreenMirrorLeaseTtlUs) return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        snap_active_ = false;
+    }
+    if (wire_snap_) wire_length_ = 0;
+    if (!lease_active_) ReleaseSessionResources();
+    EmitStatusLine("snap_failed", "write_timeout");
+}
+
+void ScreenMirrorDiagnostic::PumpTransmission() {
+    // Keep a complete chunk line atomic with respect to console logs. Never wait for
+    // the entire frame on app_main, which also services OTA and the compact display.
+    const int64_t start = NowUs();
+    for (size_t chunk = 0; chunk < kMaxChunksPerPump; ++chunk) {
+        const int64_t now = NowUs();
+        ExpireLease(now);
+        ExpireSnap(now);
+        if (wire_length_ == 0) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (cmd_stop_ || cmd_lease_renew_) return;
+        }
+        if (now - start >= kWriteBudgetUs) return;
+        const char* begin = wire_buffer_ + wire_offset_;
+        const char* end = wire_buffer_ + wire_length_;
+        const char* newline = std::find(begin, end, '\n');
+        const size_t length = static_cast<size_t>(newline - begin) + (newline != end);
+        deps_.write_serial(deps_.context, begin, length);
+        wire_offset_ += length;
+        if (wire_offset_ == wire_length_) {
+            wire_length_ = 0;
+            last_frame_sent_at_us_ = NowUs();
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++frames_sent_;
+                if (wire_snap_) {
+                    ++snaps_sent_;
+                    snap_active_ = false;
+                }
+            }
+            if (!lease_active_) ReleaseSessionResources();
+            break;
         }
     }
-    return EmitOutcome::kSent;
+    const int64_t now = NowUs();
+    ExpireLease(now);
+    ExpireSnap(now);
 }
 
 void ScreenMirrorDiagnostic::Pump() {
@@ -436,6 +483,7 @@ void ScreenMirrorDiagnostic::Pump() {
     uint32_t requested_fps = kScreenMirrorDefaultFps;
     int64_t renew_at_us = now_us;
     bool do_snap = false;
+    int64_t snap_at_us = 0;
     bool do_status = false;
 
     {
@@ -449,6 +497,7 @@ void ScreenMirrorDiagnostic::Pump() {
         requested_fps = cmd_requested_fps_;
         renew_at_us = cmd_renew_at_us_;
         do_snap = cmd_snap_;
+        snap_at_us = cmd_snap_at_us_;
         cmd_snap_ = false;
         do_status = cmd_status_;
         cmd_status_ = false;
@@ -465,23 +514,12 @@ void ScreenMirrorDiagnostic::Pump() {
         EmitStatusLine("stopped", "user_stop");
     }
 
-    // Hard > 5 s viewer lease timeout check BEFORE any frame work.
-    bool expired_now = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (lease_active_ && !do_lease_renew &&
-            (now_us - lease_renewed_at_us_) > kScreenMirrorLeaseTtlUs) {
-            lease_active_ = false;
-            ++lease_expirations_;
-            expired_now = true;
-        }
-    }
-    if (expired_now) {
-        force_next_lease_frame_ = false;
-        if (!snap_active_ && !do_snap) {
-            ReleaseSessionResources();
-        }
-        EmitStatusLine("expired", "lease_timeout");
+    // The serial task timestamps receipt. A delayed pump must never revive a stale viewer.
+    if (do_lease_renew && now_us - renew_at_us > kScreenMirrorLeaseTtlUs) {
+        do_lease_renew = false;
+        if (!ExpireLease(now_us)) EmitStatusLine("rejected", "stale_lease");
+    } else if (!do_lease_renew) {
+        ExpireLease(now_us);
     }
 
     if (do_lease_renew) {
@@ -502,7 +540,7 @@ void ScreenMirrorDiagnostic::Pump() {
                 was_active = lease_active_;
                 lease_active_ = true;
                 fps_ = requested_fps;
-                lease_renewed_at_us_ = renew_at_us > 0 ? renew_at_us : now_us;
+                lease_renewed_at_us_ = renew_at_us;
             }
             if (!was_active || explicit_start) {
                 force_next_lease_frame_ = true;
@@ -511,80 +549,47 @@ void ScreenMirrorDiagnostic::Pump() {
         }
     }
 
-    if (do_snap) {
+    if (do_snap && !snap_active_) {
         std::lock_guard<std::mutex> lock(mutex_);
         snap_active_ = true;
+        snap_requested_at_us_ = snap_at_us;
     }
+    ExpireSnap(NowUs());
 
-    // Single-frame lossless snap path.
-    bool snap_pending = false;
-    bool lease_live = false;
-    uint32_t active_fps = kScreenMirrorDefaultFps;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        snap_pending = snap_active_;
-        lease_live = lease_active_;
-        active_fps = fps_;
-    }
-
-    if (snap_pending) {
+    // A snap queued behind a streaming frame must not overwrite its unsent suffix.
+    if (wire_length_ == 0 && (snap_active_ || lease_active_)) {
+        const bool snap = snap_active_;
+        const int64_t interval_us = 1'000'000LL / fps_;
+        const bool due = snap || force_next_lease_frame_ || last_frame_sent_at_us_ < 0 ||
+                         now_us - last_frame_sent_at_us_ >= interval_us;
         const char* fail_reason = nullptr;
-        if (!EnsureSessionOpen(now_us, fail_reason)) {
+        if (due && !EnsureSessionOpen(now_us, fail_reason)) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 snap_active_ = false;
+                lease_active_ = false;
             }
-            if (!lease_live) {
-                ReleaseSessionResources();
-            }
-            EmitStatusLine("rejected", fail_reason != nullptr ? fail_reason : "snap_open_failed");
-        } else {
-            const EmitOutcome outcome =
-                TryEmitFrame(now_us, /*is_single_snap=*/true, /*force_frame=*/true);
-            if (outcome == EmitOutcome::kSent || outcome == EmitOutcome::kFailed) {
+            ReleaseSessionResources();
+            EmitStatusLine("rejected", fail_reason != nullptr ? fail_reason : "open_failed");
+        } else if (due) {
+            const auto outcome = PrepareFrame(now_us, snap, snap || force_next_lease_frame_);
+            const bool timed_out = wait_first_frame_since_us_ > 0 &&
+                NowUs() - wait_first_frame_since_us_ > kScreenMirrorFirstFrameTimeoutUs;
+            if (outcome == EmitOutcome::kFailed || timed_out) {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    snap_active_ = false;
+                    if (snap) snap_active_ = false;
+                    else lease_active_ = false;
                 }
-                if (!lease_live) {
-                    ReleaseSessionResources();
+                if (!lease_active_) ReleaseSessionResources();
+                if (outcome != EmitOutcome::kFailed || !snap) {
+                    EmitStatusLine(snap ? "snap_failed" : "expired",
+                                   timed_out ? "first_frame_timeout" : "capture_failed");
                 }
-            } else if (wait_first_frame_since_us_ > 0 &&
-                       (now_us - wait_first_frame_since_us_) > kScreenMirrorFirstFrameTimeoutUs) {
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    snap_active_ = false;
-                }
-                if (!lease_live) {
-                    ReleaseSessionResources();
-                }
-                EmitStatusLine("snap_failed", "first_frame_timeout");
             }
         }
     }
-
-    // Continuous 5s-leased streaming path.
-    if (lease_live) {
-        const int64_t interval_us =
-            1'000'000LL / static_cast<int64_t>(std::max<uint32_t>(1u, active_fps));
-        const bool due = force_next_lease_frame_ || last_frame_sent_at_us_ < 0 ||
-                         (now_us - last_frame_sent_at_us_) >= interval_us;
-        if (due) {
-            if (TryEmitFrame(now_us, /*is_single_snap=*/false, force_next_lease_frame_) ==
-                EmitOutcome::kSent) {
-                force_next_lease_frame_ = false;
-            } else if (wait_first_frame_since_us_ > 0 &&
-                       (now_us - wait_first_frame_since_us_) > kScreenMirrorFirstFrameTimeoutUs) {
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    lease_active_ = false;
-                }
-                force_next_lease_frame_ = false;
-                ReleaseSessionResources();
-                EmitStatusLine("expired", "first_frame_timeout");
-            }
-        }
-    }
+    if (wire_length_ != 0) PumpTransmission();
 
     if (do_status) {
         EmitStatusLine("status", "ok");
@@ -594,7 +599,7 @@ void ScreenMirrorDiagnostic::Pump() {
 uint32_t ScreenMirrorDiagnostic::RecommendedWaitMs() const {
     const int64_t now_us = NowUs();
     std::lock_guard<std::mutex> lock(mutex_);
-    if (cmd_stop_ || cmd_lease_renew_ || cmd_snap_ || cmd_status_) {
+    if (wire_length_ != 0 || cmd_stop_ || cmd_lease_renew_ || cmd_snap_ || cmd_status_) {
         return 1;
     }
     if (!lease_active_ && !snap_active_) {

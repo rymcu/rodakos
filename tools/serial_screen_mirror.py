@@ -764,8 +764,13 @@ def capture_single_snap(
         if evt.get("event") in ("rejected", "snap_failed"):
             rejections.append(evt)
 
+    def on_frame(frame: DecodedFrame) -> None:
+        # A previous preview can still be draining when the snap command is sent.
+        if frame.flags & FLAG_SINGLE_SNAP and not captured_frames:
+            captured_frames.append(frame)
+
     parser = SerialMirrorStreamParser(
-        on_frame=captured_frames.append,
+        on_frame=on_frame,
         on_text_line=log_sink,
         on_control_event=on_ctl,
     )

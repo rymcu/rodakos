@@ -373,7 +373,7 @@ bool MirrorStartCapture(void* raw,
             out_reason = "display_busy";
             return false;
         }
-        if (!ctx->display_service->StartCapture(w, h)) {
+        if (!ctx->display_service->StartCapture(w, h, DisplayService::CaptureOwner::kSerialMirror)) {
             out_reason = "display_capture_start_failed";
             return false;
         }
@@ -403,7 +403,7 @@ void MirrorStopCapture(void* raw) {
 #if defined(RODAKOS_RELEASE_DIAG_HAS_DISPLAY_SERVICE) && RODAKOS_RELEASE_DIAG_HAS_DISPLAY_SERVICE
     if (ctx->owns_display_capture && ctx->display_service != nullptr) {
         ctx->owns_display_capture = false;
-        ctx->display_service->StopCapture();
+        ctx->display_service->StopCapture(DisplayService::CaptureOwner::kSerialMirror);
     }
 #endif
 }

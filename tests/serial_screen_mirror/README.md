@@ -17,6 +17,13 @@ UndefinedBehaviorSanitizer, and LeakSanitizer:
   5-second viewer lease renewal and `> 5 s` timeout auto-expiry freeing 100% of PSRAM buffers,
   `internal_largest >= 8,192 B` admission/post-allocation floor, OOM rollback, and macro-off
   translation-unit symbol absence (`verify_macro_off.py`).
+- Simulated 32 KiB/s backpressure, stale starts and renewals, stop during a partial frame,
+  snapshot write timeout, and a snapshot requested while a preview frame is still draining.
+  The host tests use a virtual clock. The firmware checks elapsed time between complete chunk
+  lines and yields after 8 lines or 6 ms. A single console write can exceed that budget.
+- The diagnostic variant of [the display suite](../display_service) checks both capture orders
+  and verifies that a rejected caller cannot stop the active owner. The Python suite
+  (`tools/test_serial_screen_mirror.py`) checks split and coalesced preview and snapshot replies.
 
 ## Uncovered Boundaries
 

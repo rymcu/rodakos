@@ -116,11 +116,14 @@ public:
     bool IsLeaseActive() const;
 
 private:
-    enum class EmitOutcome : uint8_t { kSent, kWaiting, kFailed };
+    enum class EmitOutcome : uint8_t { kQueued, kWaiting, kFailed };
 
     bool EnsureSessionOpen(int64_t now_us, const char*& out_reason);
     void ReleaseSessionResources();
-    EmitOutcome TryEmitFrame(int64_t now_us, bool is_single_snap, bool force_frame);
+    bool ExpireLease(int64_t now_us);
+    void ExpireSnap(int64_t now_us);
+    void PumpTransmission();
+    EmitOutcome PrepareFrame(int64_t now_us, bool is_single_snap, bool force_frame);
     void WriteControlJson(const char* json_line) const;
     void EmitStatusLine(const char* event_name, const char* reason = nullptr) const;
     int64_t NowUs() const;
@@ -135,6 +138,7 @@ private:
     uint32_t cmd_requested_fps_ = kScreenMirrorDefaultFps;
     int64_t cmd_renew_at_us_ = 0;
     bool cmd_snap_ = false;
+    int64_t cmd_snap_at_us_ = 0;
     bool cmd_status_ = false;
 
     // Pump-owned session state (mutated only in Pump / destructor, mirrored under mutex_ for status).
@@ -154,6 +158,10 @@ private:
     size_t packet_capacity_ = 0;
     char* wire_buffer_ = nullptr;
     size_t wire_capacity_ = 0;
+    size_t wire_length_ = 0;
+    size_t wire_offset_ = 0;
+    bool wire_snap_ = false;
+    int64_t snap_requested_at_us_ = 0;
     size_t allocated_bytes_ = 0;
 
     uint32_t frames_sent_ = 0;

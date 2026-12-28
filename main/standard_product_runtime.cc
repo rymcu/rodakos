@@ -318,6 +318,10 @@ bool DeviceWaitDoorbell(void* ctx, uint32_t timeout_ms) {
     if (state != nullptr && state->factory_reset_requested.load(std::memory_order_acquire)) {
         return true;
     }
+#if defined(RODAKOS_RELEASE_TESTS) && RODAK_STANDARD_HAS_COMPACT_DISPLAY
+    const uint32_t diagnostic_ms = rodakos::ReleaseTestDiagnosticWaitMs();
+    if (diagnostic_ms < 1000 && diagnostic_ms < timeout_ms) timeout_ms = diagnostic_ms;
+#endif
     const TickType_t ticks =
         static_cast<TickType_t>(MsToWaitTicksCeil(timeout_ms, configTICK_RATE_HZ));
     return ulTaskNotifyTake(pdTRUE, ticks) != 0;

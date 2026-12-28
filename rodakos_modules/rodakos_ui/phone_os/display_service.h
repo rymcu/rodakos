@@ -42,8 +42,14 @@ public:
     DisplayService& operator=(const DisplayService&) = delete;
 
     bool Attach();
+#ifdef RODAKOS_RELEASE_TESTS
+    enum class CaptureOwner { kStream, kSerialMirror };
+    bool StartCapture(int width = 320, int height = 240, CaptureOwner owner = CaptureOwner::kStream);
+    void StopCapture(CaptureOwner owner = CaptureOwner::kStream);
+#else
     bool StartCapture(int width = 320, int height = 240);
     void StopCapture();
+#endif
     bool GetLatestFrame(DisplayFrame& frame);
     bool CaptureJpeg(std::vector<uint8_t>& jpeg);
     bool StartJpegStream(uint8_t fps, JpegFrameCallback callback);
@@ -100,6 +106,9 @@ private:
     bool jpeg_stream_task_ready_ = false;
     bool closing_ = false;
     bool capture_running_ = false;
+#ifdef RODAKOS_RELEASE_TESTS
+    CaptureOwner capture_owner_ = CaptureOwner::kStream;
+#endif
     // Becomes true only on the LVGL task after the current generation's before-first-frame
     // privacy hook completes; ordinary flushes before that barrier cannot copy or publish pixels.
     bool first_frame_ready_ = false;

@@ -23,33 +23,42 @@ file(SHA256 "${service_header}" header_sha)
 file(SHA256 "${allocator_source}" allocator_sha)
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/production-sources.json"
     "{\n  \"mode\": \"complete-production-translation-unit\",\n  \"display_service.cc\": \"${service_sha}\",\n  \"display_service.h\": \"${header_sha}\",\n  \"screen_jpeg_allocation.cc\": \"${allocator_sha}\"\n}\n")
-add_executable(rodakos_display_service_tests
-    display_service_test.cc host_runtime.cc "${service_source}"
-    "${allocator_source}"
-    "${RODAKOS_ROOT}/tests/screen_jpeg_allocator/original_allocators.cc"
-    test_main.cc)
-target_compile_features(rodakos_display_service_tests PRIVATE cxx_std_20)
-target_include_directories(rodakos_display_service_tests PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/fakes" "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${RODAKOS_ROOT}/tests/screen_jpeg_allocator"
-    "${RODAKOS_ROOT}/tests/screen_jpeg_allocator/fakes"
-    "${RODAKOS_ROOT}/tests/app_model" ${_rodak_inc_MAIN})
-target_include_directories(rodakos_display_service_tests BEFORE PRIVATE
-    "${RODAKOS_ROOT}/tests/task_retirement/fakes")
-if(RODAK_SERVICE_BASELINE_INCLUDE)
-    target_include_directories(rodakos_display_service_tests BEFORE PRIVATE "${RODAK_SERVICE_BASELINE_INCLUDE}")
-else()
-    target_compile_definitions(rodakos_display_service_tests PRIVATE RODAKOS_DISPLAY_TEST_JPEG_GATE)
+function(add_display_test target)
+    add_executable(${target}
+        display_service_test.cc host_runtime.cc "${service_source}"
+        "${allocator_source}"
+        "${RODAKOS_ROOT}/tests/screen_jpeg_allocator/original_allocators.cc"
+        test_main.cc)
+    target_compile_features(${target} PRIVATE cxx_std_20)
+    target_include_directories(${target} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/fakes" "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${RODAKOS_ROOT}/tests/screen_jpeg_allocator"
+        "${RODAKOS_ROOT}/tests/screen_jpeg_allocator/fakes"
+        "${RODAKOS_ROOT}/tests/app_model" ${_rodak_inc_MAIN})
+    target_include_directories(${target} BEFORE PRIVATE
+        "${RODAKOS_ROOT}/tests/task_retirement/fakes")
+    if(RODAK_SERVICE_BASELINE_INCLUDE)
+        target_include_directories(${target} BEFORE PRIVATE "${RODAK_SERVICE_BASELINE_INCLUDE}")
+    else()
+        target_compile_definitions(${target} PRIVATE RODAKOS_DISPLAY_TEST_JPEG_GATE)
+    endif()
+    target_link_libraries(${target} PRIVATE Threads::Threads rodakos_task_retirement_host)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        message(FATAL_ERROR "This allocation-injection harness requires Linux with GNU-compatible linker wrapping")
+    endif()
+    target_link_options(${target} PRIVATE "-Wl,--wrap=_Znwm" "-Wl,--wrap=_Znam")
+    foreach(symbol jpeg_calloc jpeg_calloc_inner jpeg_calloc_align jpeg_calloc_align_inner)
+        target_link_options(${target} PRIVATE "-Wl,--wrap=${symbol}")
+    endforeach()
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+endfunction()
+add_display_test(rodakos_display_service_tests)
+if(NOT RODAK_SERVICE_BASELINE_INCLUDE AND DISPLAY_SERVICE_SOURCE STREQUAL "${_default_display_service_source}")
+    add_display_test(rodakos_display_owner_tests)
+    target_compile_definitions(rodakos_display_owner_tests PRIVATE RODAKOS_RELEASE_TESTS=1)
+    add_test(NAME rodakos_display_owner COMMAND rodakos_display_owner_tests --filter "serial and stream")
+    set_tests_properties(rodakos_display_owner PROPERTIES TIMEOUT 30)
 endif()
-target_link_libraries(rodakos_display_service_tests PRIVATE Threads::Threads rodakos_task_retirement_host)
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    message(FATAL_ERROR "This allocation-injection harness requires Linux with GNU-compatible linker wrapping")
-endif()
-target_link_options(rodakos_display_service_tests PRIVATE "-Wl,--wrap=_Znwm" "-Wl,--wrap=_Znam")
-foreach(symbol jpeg_calloc jpeg_calloc_inner jpeg_calloc_align jpeg_calloc_align_inner)
-    target_link_options(rodakos_display_service_tests PRIVATE "-Wl,--wrap=${symbol}")
-endforeach()
-target_compile_options(rodakos_display_service_tests PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME rodakos_display_service COMMAND rodakos_display_service_tests)
 set_tests_properties(rodakos_display_service PROPERTIES TIMEOUT 30)
 if(NOT RODAK_SERVICE_BASELINE_INCLUDE AND DISPLAY_SERVICE_SOURCE STREQUAL "${_default_display_service_source}")

@@ -128,6 +128,32 @@ RODAK_TEST("initial refresh rejection rolls capture back and later starts cleanl
     rodakos::DisplayFrame frame;
     RODAK_CHECK(fixture.service.GetLatestFrame(frame));
 }
+#ifdef RODAKOS_RELEASE_TESTS
+RODAK_TEST("serial and stream capture cannot acquire or release each other's frames") {
+    Fixture fixture;
+    constexpr auto mirror = Service::CaptureOwner::kSerialMirror;
+    auto& service = fixture.service;
+    rodakos::DisplayFrame frame;
+
+    fixture.Start();
+    RODAK_CHECK_FALSE(service.StartCapture(320, 240, mirror));
+    service.StopCapture(mirror);
+    fixture.Publish();
+    RODAK_CHECK(service.GetLatestFrame(frame));
+    service.StopCapture();
+
+    RODAK_CHECK(service.StartCapture(320, 240, mirror));
+    host::RunPendingAsync();
+    RODAK_CHECK_FALSE(service.StartCapture());
+    service.StopCapture();
+    fixture.Publish();
+    RODAK_CHECK(service.GetLatestFrame(frame));
+    service.StopCapture(mirror);
+    RODAK_CHECK_FALSE(service.IsCapturePublishing());
+    fixture.Start();
+}
+#endif
+
 RODAK_TEST("concurrent capture start attaches and detaches once under the LVGL lock") {
     host::Reset();
     lv_display_t display;
