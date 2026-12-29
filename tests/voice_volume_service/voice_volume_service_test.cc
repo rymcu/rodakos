@@ -1678,6 +1678,71 @@ RODAK_TEST("An independent duck request follows the configured depth without aut
     RODAK_CHECK_EQ(f.transport.aborts.load(), 0U);
     RODAK_CHECK_EQ(f.output.volume(), 100);
 }
+
+RODAK_TEST("AFE VAD keeps an active duck alive without initiating ducking on its own") {
+    static_assert(RODAKOS_VOICE_DUCK_DB == 0 || RODAKOS_VOICE_DUCK_DB == 6 || RODAKOS_VOICE_DUCK_DB == 9);
+    Fixture f;
+    RODAK_CHECK(f.output.SetVolume(100));
+    f.StartInitialized();
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted);
+    constexpr size_t kFrame = 960 * 4;
+    auto written = [](size_t frames) {
+        return WaitUntil([&] {
+            std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+            return fake_codec::written.size() >= frames * kFrame;
+        });
+    };
+    // Quiet VAD-positive frames without a sidechannel request must stay at exact unity.
+    auto vad_frame = [](uint32_t ts, bool speech) {
+        rodakos::VoicePcmFrame pcm = SpeechFrame(ts);
+        pcm.vad_speech = speech;
+        std::fill(pcm.samples.begin(), pcm.samples.end(), 10);
+        return pcm;
+    };
+    auto push_and_process = [&](bool speech) {
+        const unsigned next_popped = f.recorder.popped.load() + 1;
+        f.recorder.PushFrame(vad_frame(NowMs(), speech));
+        RODAK_CHECK(WaitUntil([&] { return f.recorder.popped.load() >= next_popped; }));
+        // The next empty poll proves SendNextAudioFrame finished updating playback_vad_speech_active_.
+        const unsigned empty_after_pop = f.recorder.empty_polls.load();
+        RODAK_CHECK(WaitUntil([&] { return f.recorder.empty_polls.load() > empty_after_pop; }));
+    };
+    f.transport.SpeakingAudio(100);
+    RODAK_CHECK(written(1));
+    push_and_process(true);
+    for (int i = 0; i < 3; ++i) f.transport.SpeakingAudio(100);
+    RODAK_CHECK(written(4));
+    {
+        std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+        RODAK_CHECK(std::abs(fake_codec::written[4 * kFrame - 1] - 100) <= 1);
+    }
+
+    // Once the sidechannel engages ducking, active VAD speech holds the target depth
+    // after the sidechannel request drops, and VAD silence releases it cleanly.
+    f.recorder.duck = true;
+    for (int i = 0; i < 4; ++i) f.transport.SpeakingAudio(100);
+    RODAK_CHECK(written(8));
+    f.recorder.duck = false;
+    push_and_process(true);
+    for (int i = 0; i < 3; ++i) f.transport.SpeakingAudio(100);
+    RODAK_CHECK(written(11));
+
+    const double target = 100. * std::pow(10., -RODAKOS_VOICE_DUCK_DB / 20.);
+    {
+        std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+        RODAK_CHECK(std::abs(fake_codec::written[11 * kFrame - 1] - target) <= 1.);
+    }
+
+    push_and_process(false);
+    for (int i = 0; i < 4; ++i) f.transport.SpeakingAudio(100);
+    RODAK_CHECK(written(15));
+    const double released = 100. - (100. - target) * std::exp(-240. / 160.);
+    {
+        std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+        RODAK_CHECK(std::abs(fake_codec::written[15 * kFrame - 1] - released) <= 1.);
+    }
+    RODAK_CHECK_EQ(f.transport.aborts.load(), 0U);
+}
 #endif
 
 RODAK_TEST("TTS frames reach the codec in order on the playback task") {

@@ -24,9 +24,9 @@ namespace rodakos {
 namespace {
 constexpr const char* TAG = "VoiceAssistantService";
 constexpr const char* kFocusOwner = "voice-assistant";
-#if RODAKOS_VOICE_DUCK_DB == 6
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK && RODAKOS_VOICE_DUCK_DB == 6
 constexpr auto kConversationDuck = PlaybackDuck::kMinus6Db;
-#elif RODAKOS_VOICE_DUCK_DB == 9
+#elif RODAKOS_VOICE_HAS_DUAL_MIC_DUCK && RODAKOS_VOICE_DUCK_DB == 9
 constexpr auto kConversationDuck = PlaybackDuck::kMinus9Db;
 #else
 constexpr auto kConversationDuck = PlaybackDuck::kOff;
@@ -1606,10 +1606,34 @@ void VoiceAssistantService::PlaybackTask() {
 #else
         constexpr bool replay = false;
 #endif
-        const bool conversation = claim.has_frame && !replay && !announce_ &&
-            recorder_active_ && !stopping_ && !speaking_interrupted_ &&
-            phase_ == VoiceAssistantPhase::kSpeaking;
+        const bool playback_live = !replay && !announce_ && recorder_active_ &&
+            !stopping_ && !speaking_interrupted_ && phase_ == VoiceAssistantPhase::kSpeaking;
+        const bool conversation = claim.has_frame && playback_live;
         const bool continuing = conversation && playback_vad_started_;
+        constexpr int64_t kMaxVadDuckKeepAliveUs = 1400 * 1000;
+        bool request_duck = false;
+        if (!playback_live || !playback_vad_started_ || kConversationDuck == PlaybackDuck::kOff) {
+            playback_duck_engaged_ = false;
+            playback_duck_engaged_us_ = 0;
+        } else if (claim.has_frame) {
+            const int64_t now_us = esp_timer_get_time();
+            if (recorder_.PlaybackDuckRequested()) {
+                if (!playback_duck_engaged_) {
+                    playback_duck_engaged_ = true;
+                    playback_duck_engaged_us_ = now_us;
+                }
+                request_duck = true;
+            } else if (playback_duck_engaged_ && playback_vad_speech_active_ &&
+                       now_us >= playback_duck_engaged_us_ &&
+                       (now_us - playback_duck_engaged_us_) < kMaxVadDuckKeepAliveUs) {
+                // Keep an already-initiated duck active while AFE VAD is accumulating
+                // confirmation evidence, avoiding a mid-phrase speaker level rebound.
+                request_duck = true;
+            } else {
+                playback_duck_engaged_ = false;
+                playback_duck_engaged_us_ = 0;
+            }
+        }
         xSemaphoreGive(mutex_);
         if (!claim.running) {
             break;
@@ -1631,6 +1655,9 @@ void VoiceAssistantService::PlaybackTask() {
             if (playback_.CompleteDrain(interrupt_waiting)) {
                 barge_in_policy_.StopPlayback();
                 playback_vad_started_ = false;
+                playback_duck_engaged_ = false;
+                playback_vad_speech_active_ = false;
+                playback_duck_engaged_us_ = 0;
                 recorder_.SetPlaybackActive(false);
                 close = true;
                 display_.EndReply();
@@ -1675,7 +1702,7 @@ void VoiceAssistantService::PlaybackTask() {
             // same owner keeps the DAC open across two playback epochs.
             auto duck = PlaybackDuck::kOff;
             if (continuing && kConversationDuck != PlaybackDuck::kOff) {
-                duck = recorder_.PlaybackDuckRequested() ? kConversationDuck : PlaybackDuck::kRelease;
+                duck = request_duck ? kConversationDuck : PlaybackDuck::kRelease;
             }
             bool* changed = nullptr;
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
@@ -1690,6 +1717,10 @@ void VoiceAssistantService::PlaybackTask() {
             if (conversation && written) ++conversation_frames;
             if (replay) write_us = esp_timer_get_time() - write_start;
 #endif
+        } else {
+            // Back off briefly on transient DAC open/I2C errors so the playback loop
+            // does not drain the entire queued reply in a 0 ms spin.
+            ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(20)));
         }
         xSemaphoreTake(mutex_, portMAX_DELAY);
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
@@ -1740,6 +1771,9 @@ void VoiceAssistantService::PlaybackTask() {
 void VoiceAssistantService::ClearPlaybackLocked() {
     playback_.Clear();
     display_.ClearCaption();
+    playback_duck_engaged_ = false;
+    playback_vad_speech_active_ = false;
+    playback_duck_engaged_us_ = 0;
 }
 
 void VoiceAssistantService::WaitForPlaybackIdle() {
@@ -2197,6 +2231,9 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
         if (accepted && previous_epoch != playback_epoch_policy_.current_epoch()) {
             barge_in_policy_.StopPlayback();
             playback_vad_started_ = false;
+            playback_duck_engaged_ = false;
+            playback_vad_speech_active_ = false;
+            playback_duck_engaged_us_ = 0;
             recorder_.SetPlaybackActive(false);
         }
         xSemaphoreGive(mutex_);
@@ -2274,6 +2311,9 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
             if (!can_play || !tail_active) {
                 barge_in_policy_.StopPlayback();
                 playback_vad_started_ = false;
+                playback_duck_engaged_ = false;
+                playback_vad_speech_active_ = false;
+                playback_duck_engaged_us_ = 0;
                 recorder_.SetPlaybackActive(false);
             }
             if (can_play) {
@@ -2798,10 +2838,12 @@ bool VoiceAssistantService::SendNextAudioFrame() {
         evidence_power = VoiceBargeInPolicy::HeadroomEvidencePower(
             frame.samples.data(), frame.samples.size(), pcm_power);
     }
-    if (!stopping_ && phase_ == VoiceAssistantPhase::kSpeaking &&
+    const bool speaking_active = !stopping_ && phase_ == VoiceAssistantPhase::kSpeaking &&
         playback_epoch_policy_.current_epoch() != 0 &&
         !vad_end_policy_.pending() &&
-        !speaking_interrupted_ && !interrupt_pending_ &&
+        !speaking_interrupted_ && !interrupt_pending_;
+    playback_vad_speech_active_ = speaking_active && fresh_vad && frame.vad_speech;
+    if (speaking_active &&
         barge_in_policy_.Observe(frame.timestamp_ms, frame.config.frame_duration_ms,
                                  fresh_vad, frame.vad_speech, evidence_power, frame.input_power,
                                  onset_ms, frame.adc_headroom, frame.gain_transition)) {
