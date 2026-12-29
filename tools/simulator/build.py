@@ -22,11 +22,55 @@ CACHE = Path.home() / ".cache/rodakos-simulator"
 LOCK = ROOT / "dependencies.lock"
 
 
+def cmake_linked_sources(cmake_file: Path) -> list[Path]:
+    variables = {
+        "root": ".",
+        "CMAKE_CURRENT_SOURCE_DIR": "tools/simulator",
+    }
+
+    def expand(value: str) -> str:
+        return re.sub(
+            r"\$\{([A-Za-z0-9_]+)\}",
+            lambda m: variables.get(m.group(1), m.group(0)),
+            value,
+        )
+
+    linked: list[Path] = []
+    for raw_line in cmake_file.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        assigned = re.match(r'^set\(([A-Za-z0-9_]+)\s+"([^"]+)"\)$', line)
+        if assigned:
+            variables[assigned.group(1)] = expand(assigned.group(2))
+            continue
+        for token in re.findall(r'[^\s"()]+', line):
+            if not token.endswith((".cc", ".c")) or "*" in token:
+                continue
+            resolved = expand(token)
+            if "${" in resolved:
+                continue
+            candidate = (
+                (ROOT / resolved).resolve()
+                if resolved.startswith((".", "rodakos_modules/", "components/", "third_party/", "tools/"))
+                else (HERE / resolved).resolve()
+            )
+            if candidate.is_relative_to(ROOT) and candidate.is_file():
+                linked.append(candidate)
+    return linked
+
+
 def sources():
-    # Track the host target and repository-owned UI inputs even on machines without ESP-IDF.
+    # Track the host target, LodePNG security overlay, and repository-owned UI inputs
+    # even on machines without ESP-IDF.
+    cmake_file = HERE / "CMakeLists.txt"
     paths = [HERE / name for name in ("CMakeLists.txt", "simulator.cc", "lv_conf.h")]
     paths += [
         ROOT / "tools/icon_preview/lv_conf.h",
+        ROOT / "tools/prepare_lodepng_patch.py",
+        ROOT / "cmake/lodepng_patch.cmake",
+        ROOT / "patches/lvgl/9.3.0/provenance.json",
+        ROOT / "rodakos_modules/rodakos_ui/idf_component.yml",
         ROOT / "tests/cmake/rodak_sources.cmake",
         LOCK,
     ]
@@ -47,23 +91,13 @@ def sources():
             and p.name not in {"font_edix_36_4.c", "home_hardware_test_population.cc"}
         )
     for folder in [
-        *modules.glob("rodakos_*"),
+        *(m for m in modules.glob("rodakos_*") if m.name != "rodakos_miniapp"),
         ROOT / "components/rodakos_core",
         ROOT / "components/rodakos_cloud",
         modules / "rodak_appearance/include",
     ]:
         paths.extend(folder.rglob("*.h"))
-    # Include the portable service implementations that the simulator actually links.
-    for line in (HERE / "CMakeLists.txt").read_text(encoding="utf-8").splitlines():
-        path = (
-            line.strip()
-            .replace("${modules}", "rodakos_modules")
-            .replace("${root}", ".")
-        )
-        if path.endswith(".cc") and path.startswith(
-            ("rodakos_modules/", "./components/")
-        ):
-            paths.append(ROOT / path)
+    paths.extend(cmake_linked_sources(cmake_file))
     return sorted(set(paths))
 
 
@@ -126,7 +160,12 @@ def build(args):
     for target in ["native", "wasm"] if args.native else ["wasm"]:
         folder = args.out / target
         prefix = [shutil.which("emcmake") or "emcmake"] if target == "wasm" else []
-        if not (folder / "build.ninja").exists():
+        needs_configure = (
+            args.reconfigure
+            or not (folder / "build.ninja").exists()
+            or not (folder / "rodak_patches/lvgl/lodepng.c").exists()
+        )
+        if needs_configure:
             run(
                 *prefix,
                 "cmake",
@@ -199,6 +238,9 @@ def main():
     )
     parser.add_argument(
         "--watch", action="store_true", help="Rebuild on local firmware source changes"
+    )
+    parser.add_argument(
+        "--reconfigure", action="store_true", help="Force CMake reconfiguration"
     )
     location = parser.add_mutually_exclusive_group()
     location.add_argument("--out", type=Path, default=ROOT / "build/simulator")
