@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>RodakOS · BigSmart V6</title>
+<style>
+/* styles */
+:root {
+  --ui-primary: #38bdf8;
+  --ui-bg: #0e182b;
+  --ui-bg-muted: #18263a;
+  --ui-border-accented: #374860;
+  background: #090f1c;
+  color: #e4edf8;
+  font-family: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+body {
+  min-height: 100dvh;
+  margin: 0;
+  background: radial-gradient(ellipse at 45% 0, #15253c, transparent 68%);
+}
+main { width: min(100% - 2rem, 1010px); margin: auto; padding-block: clamp(1rem, 3.5vh, 3.5rem); }
+header, footer { display: flex; align-items: center; gap: .75rem; }
+header { margin: 0 .15rem 1.1rem; }
+header strong { font: 750 1.05rem/1.2 system-ui; letter-spacing: .1em; }
+header i { height: 1rem; width: 1px; background: #354158; }
+header span { color: #b8c9df; font: 500 .85rem/1.4 system-ui; }
+header button {
+  margin-left: auto;
+  padding: .25rem .6rem;
+  font: 600 .7rem/1rem system-ui;
+  border-radius: .45rem;
+  border: 1px solid #40516a;
+  cursor: pointer;
+}
+footer { justify-content: space-between; margin: 1rem 0; color: #98abc6; font-size: 12px; line-height: 1.7; }
+footer code { font-size: 11px; color: #6c84a2; white-space: nowrap; }
+[lang="en"] [data-zh], [lang="zh-CN"] [data-en] { display: none; }
+.device { border-color: #2b3c55; box-shadow: 0 18px 60px -20px #0006; }
+.bg-default { background-color: var(--ui-bg); }
+[class*="bg-default/"] { background-color: #0e182bea; }
+.bg-elevated, [class*="bg-elevated/"] { background-color: #152238; }
+.border-default { border-color: #263750; }
+.text-highlighted { color: white; }
+.text-toned { color: #c0cee0; }
+.text-muted { color: #9aacc4; }
+.text-dimmed { color: #677b99; }
+.text-error { color: #fb7185; }
+.text-primary, .action.link, .action.soft, .action.primary { color: var(--ui-primary); }
+.border-primary { border-color: var(--ui-primary); }
+.bg-muted { background-color: #667990; }
+.ring-primary { --tw-ring-color: var(--ui-primary); }
+.ring-offset-default { --tw-ring-offset-color: var(--ui-bg); }
+.action {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  border-radius: .48rem;
+  padding: .32rem .58rem;
+  font-size: .75rem;
+  line-height: 1rem;
+  cursor: pointer;
+}
+.action.sm { padding: .42rem .48rem; }
+.action.outline { border: 1px solid #34475f; outline: none; }
+.action.soft { background-color: #1b405b; }
+.action.error { background-color: #fb71851a; color: #fb7185; }
+button:disabled { opacity: .44; cursor: default; }
+button:enabled:hover, .action:enabled:hover { color: white; background-color: #263f5e; }
+button:focus-visible, a:focus-visible, select:focus-visible { outline: 2px solid var(--ui-primary); }
+.iconify { flex-shrink: 0; }
+.action > .iconify { height: .94rem; width: .94rem; }
+@media (max-width: 520px) {
+  main { width: calc(100% - 1rem); }
+  header { gap: .6rem; margin-bottom: .8rem; }
+  header strong { font-size: .9rem; }
+  footer { margin-inline: .4rem; }
+  footer code { display: none; }
+  .action { padding-inline: .34rem; }
+}
+</style>
+</head>
+<body>
+<main>
+  <header><strong>RODAKOS</strong><i></i><span>BigSmart V6</span><button id="language" type="button">EN</button></header>
+  <div id="app"></div>
+  <footer>
+    <span data-zh>在屏幕上左滑翻页，拖动机身旋转。选择「开盖」查看内部，或在「录制与重放」中试用拍照示例。</span>
+    <span data-en>Swipe left on the LCD for more apps. Drag the case to orbit. Try Inside or play the camera demo under Record.</span>
+    <code>OFFLINE · __BUILD__</code>
+  </footer>
+</main>
+<script type="application/json" id="icons">__ICONS__</script>
+<script type="application/json" id="files">__FILES__</script>
+<script type="text/plain" id="notices">__NOTICES__</script>
+<script>/* bundle */</script>
+</body>
+</html>

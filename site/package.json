@@ -11,13 +11,17 @@
     "preview": "node scripts/preview-static.mjs",
     "postinstall": "nuxt prepare",
     "typecheck": "nuxt typecheck",
-    "test:protocols": "node tests/protocol-logic.test.mjs"
+    "test:protocols": "node tests/protocol-logic.test.mjs",
+    "test:simulator": "node ../tools/simulator/test.mjs && node tests/assembly.test.mjs",
+    "pack:assembly": "node scripts/pack-assembly.mjs",
+    "pack:simulator": "node scripts/export-simulator.mjs"
   },
   "dependencies": {
     "@iconify-json/lucide": "^1.2.111",
     "@iconify-json/simple-icons": "^1.2.104",
     "@nuxt/content": "^3.17.0",
     "@nuxt/ui": "^4.13.1",
+    "fflate": "0.8.3",
     "nuxt": "^4.7.0",
     "tailwindcss": "^4.2.2",
     "three": "^0.187.0",
@@ -27,6 +31,8 @@
   "devDependencies": {
     "@iconify-json/ion": "^1.2.8",
     "@types/three": "^0.187.0",
+    "esbuild": "0.28.2",
+    "meshoptimizer": "1.1.1",
     "typescript": "^5.8.3",
     "vue-tsc": "^3.3.14"
   }

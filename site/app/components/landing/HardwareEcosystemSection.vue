@@ -83,8 +83,7 @@ const enclosureImgSrc = computed(() => withBase('hardware/enclosure-exploded.web
         title: 'text-2xl sm:text-3xl'
       }"
     >
-      <div class="space-y-4">
-        <!-- 3D 参数化外壳交互式真实 CAD 模型查看器（来自 3d/enclosure/out/step/*.step） -->
+      <div id="bigsmart" class="scroll-mt-20 space-y-4">
         <ClientOnly>
           <LandingEnclosure3DViewer />
           <template #fallback>
