@@ -25,7 +25,9 @@ const tw = await compile([
   read('node_modules/tailwindcss/preflight.css'),
   `@theme {
     --color-primary: #38bdf8;
-    --color-default: #0e182b;
+    --background-color-default: #0e182b;
+    --text-color-default: #e4edf8;
+    --border-color-default: #263750;
     --color-elevated: #152238;
     --color-muted: #667990;
     --color-highlighted: #ffffff;

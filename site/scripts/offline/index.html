@@ -9,11 +9,11 @@
 /* styles */
 :root {
   --ui-primary: #38bdf8;
-  --ui-bg: #0e182b;
+  --ui-bg: var(--background-color-default);
   --ui-bg-muted: #18263a;
   --ui-border-accented: #374860;
   background: #090f1c;
-  color: #e4edf8;
+  color: var(--text-color-default);
   font-family: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
@@ -40,10 +40,7 @@ footer { justify-content: space-between; margin: 1rem 0; color: #98abc6; font-si
 footer code { font-size: 11px; color: #6c84a2; white-space: nowrap; }
 [lang="en"] [data-zh], [lang="zh-CN"] [data-en] { display: none; }
 .device { border-color: #2b3c55; box-shadow: 0 18px 60px -20px #0006; }
-.bg-default { background-color: var(--ui-bg); }
-[class*="bg-default/"] { background-color: #0e182bea; }
 .bg-elevated, [class*="bg-elevated/"] { background-color: #152238; }
-.border-default { border-color: #263750; }
 .text-highlighted { color: white; }
 .text-toned { color: #c0cee0; }
 .text-muted { color: #9aacc4; }
