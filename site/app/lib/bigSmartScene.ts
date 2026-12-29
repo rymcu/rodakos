@@ -342,5 +342,5 @@ export async function createBigSmart(host: HTMLElement, display: HTMLCanvasEleme
     renderer.dispose()
   }
 
-  return { view, finish, draw, resize, dispose }
+  return { view, finish, draw, resize, resetInput: () => input.reset(), dispose }
 }

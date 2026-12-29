@@ -21,7 +21,18 @@ const styles = descriptor.styles.map(({ content, scoped }) => {
   return style.code
 })
 const tw = await compile([
-  read('node_modules/tailwindcss/theme.css'), read('node_modules/tailwindcss/preflight.css'),
+  read('node_modules/tailwindcss/theme.css'),
+  read('node_modules/tailwindcss/preflight.css'),
+  `@theme {
+    --color-primary: #38bdf8;
+    --color-default: #0e182b;
+    --color-elevated: #152238;
+    --color-muted: #667990;
+    --color-highlighted: #ffffff;
+    --color-toned: #c0cee0;
+    --color-dimmed: #677b99;
+    --color-error: #fb7185;
+  }`,
   '@tailwind utilities;'
 ].join('\n'))
 const utilities = tw.build([...new Set(source.split(/[\s"'<>]+/))])

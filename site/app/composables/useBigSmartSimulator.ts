@@ -146,7 +146,11 @@ export function useBigSmartSimulator() {
 
   function send(op: number, x = 0, y = 0) {
     if (op === OP.orientation) orientation = [x, y, op]
-    if (!player || !interactive.value) return
+    if (!player) return
+    if (!interactive.value) {
+      if (op === OP.up && !movie?.replay) player.input([x, y, op])
+      return
+    }
     const event: Input = [x, y, op]
     if (movie) {
       const queue = movie.pending
@@ -160,10 +164,10 @@ export function useBigSmartSimulator() {
   }
 
   watch(firmwareTheme, value => {
-    if (!syncing && !busy.value) send(OP.theme, THEMES.indexOf(value))
+    if (!syncing && interactive.value) send(OP.theme, THEMES.indexOf(value))
   }, { flush: 'sync' })
   watch(() => lights.value[0], () => {
-    if (!syncing && !busy.value) {
+    if (!syncing && interactive.value) {
       const [color, brightness] = lampEvent()
       send(OP.led, color, brightness)
     }
@@ -187,9 +191,11 @@ export function useBigSmartSimulator() {
     const json = sim.exportTrack(m.track)
     m.files['gestures.json'] = m.zip.strToU8(json)
     const bytes = m.zip.zipSync(m.files, { level: 0 })
+    const archiveBytes = new Uint8Array(bytes.byteLength)
+    archiveBytes.set(bytes)
     releaseResult()
     result.value = {
-      archive: URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer], { type: 'application/zip' })),
+      archive: URL.createObjectURL(new Blob([archiveBytes], { type: 'application/zip' })),
       json: URL.createObjectURL(new Blob([json], { type: 'application/json' })),
       frames: m.track.frames.length
     }

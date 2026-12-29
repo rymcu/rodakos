@@ -78,6 +78,14 @@ let animation = 0
 let previous = 0
 let previousOverflow = ''
 let fallbackAbort: AbortController | undefined
+let resetFallbackInput: (() => void) | undefined
+
+watch(mode, (next, prev) => {
+  if (next === 'starting' || next === 'packing' || (prev !== 'idle' && next === 'idle')) {
+    viewer?.resetInput()
+    resetFallbackInput?.()
+  }
+}, { flush: 'sync' })
 
 function setView(next: View) {
   view.value = next
@@ -164,24 +172,45 @@ function useFlatDisplay() {
   host.replaceChildren(display)
   fallbackAbort = new AbortController()
   const options = { signal: fallbackAbort.signal }
+  let capturedPointer: number | undefined
+  let lastX = 0
+  let lastY = 0
+  resetFallbackInput = () => {
+    if (capturedPointer === undefined) return
+    const id = capturedPointer
+    capturedPointer = undefined
+    if (display.hasPointerCapture(id)) display.releasePointerCapture(id)
+    sim.send(OP.up, lastX, lastY)
+  }
   function pointer(event: PointerEvent) {
     if (!event.isPrimary) return
-    if (event.type === 'pointerdown') display.setPointerCapture(event.pointerId)
-    if (!display.hasPointerCapture(event.pointerId)) return
+    if (event.type === 'pointerdown') {
+      if (event.button !== 0 || !interactive.value) return
+      display.setPointerCapture(event.pointerId)
+      capturedPointer = event.pointerId
+    }
+    if (capturedPointer !== event.pointerId) return
     const b = display.getBoundingClientRect()
-    const x = Math.min(WIDTH - 1, Math.max(0, Math.floor((event.clientX - b.left) * WIDTH / b.width)))
-    const y = Math.min(HEIGHT - 1, Math.max(0, Math.floor((event.clientY - b.top) * HEIGHT / b.height)))
-    sim.send(event.type === 'pointerup' || event.type === 'pointercancel' ? OP.up : OP.down, x, y)
+    if (b.width > 0 && b.height > 0) {
+      lastX = Math.min(WIDTH - 1, Math.max(0, Math.floor((event.clientX - b.left) * WIDTH / b.width)))
+      lastY = Math.min(HEIGHT - 1, Math.max(0, Math.floor((event.clientY - b.top) * HEIGHT / b.height)))
+    }
+    const up = event.type === 'pointerup' || event.type === 'pointercancel' || event.type === 'lostpointercapture'
+    if (up) capturedPointer = undefined
+    sim.send(up ? OP.up : OP.down, lastX, lastY)
   }
-  for (const event of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'] as const) {
+  for (const event of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'lostpointercapture'] as const) {
     display.addEventListener(event, pointer, options)
   }
+  window.addEventListener('blur', resetFallbackInput, options)
 }
 
 async function loadModel() {
   const host = canvasHost.value
   if (!host) return
   modelState.value = 'loading'
+  resetFallbackInput?.()
+  resetFallbackInput = undefined
   fallbackAbort?.abort()
   host.style.removeProperty('container-type')
   sim.display().remove()
@@ -417,6 +446,9 @@ onBeforeUnmount(() => {
               <UButton icon="i-lucide-house" color="neutral" variant="outline" size="sm"
                 :aria-label="t('桌面', 'Home')" :title="t('桌面', 'Home')" :disabled="!interactive || sleeping"
                 data-testid="sim-home" @click="sim.send(OP.home)" />
+              <UButton v-if="modelState === 'fallback'" color="neutral" variant="outline" size="sm"
+                :aria-label="t('BOOT 键', 'BOOT key')" :title="t('BOOT 键', 'BOOT key')" :disabled="!interactive || sleeping"
+                data-testid="sim-boot" @click="sim.send(OP.boot)">BOOT</UButton>
               <UButton icon="i-lucide-sliders-horizontal" color="neutral" variant="outline" size="sm"
                 :aria-label="t('控制中心', 'Controls')" :title="t('控制中心', 'Controls')" :disabled="!interactive || sleeping"
                 data-testid="sim-io10" @click="sim.send(OP.io10)" />

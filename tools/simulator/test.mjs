@@ -58,10 +58,48 @@ event(OP.home)
 event(OP.power)
 assert.ok(sim.sleeping)
 assert.ok(sim.rgba.every((b, i) => b === ((i & 3) === 3 ? 255 : 0)))
+// Theme updates while sleeping must apply cleanly and stay dark until wake.
+event(OP.theme, 2)
+assert.equal(sim.firmware._sim_theme(), 2)
+assert.ok(sim.rgba.every((b, i) => b === ((i & 3) === 3 ? 255 : 0)))
 event(OP.power)
+assert.equal(sim.theme, 'blue')
+assert.ok(sim.rgba.some((byte, index) => (index & 3) !== 3 && byte > 100))
 for (let theme = 0; theme < 4; ++theme) {
   event(OP.theme, theme)
   assert.equal(sim.firmware._sim_theme(), theme)
+}
+
+// Armed hold confirmation in Settings -> Factory Reset must capture IO10 clicks/double-clicks
+// and trigger a simulated restart on IO10 long press instead of locking the screen.
+{
+  const resetSim = new Player(await create())
+  const stepReset = (op, x = 0, y = 0, ms = 250) => {
+    assert.ok(resetSim.input([x, y, op]), `resetSim input ${op},${x},${y}`)
+    resetSim.step(ms)
+  }
+  stepReset(OP.launch, 1, 0, 400)
+  assert.equal(resetSim.active, 'settings')
+  // Drag near the right margin so brightness/voice-light sliders do not capture vertical scroll.
+  for (let swipe = 0; swipe < 6; ++swipe) {
+    stepReset(OP.down, 300, 220, 30)
+    stepReset(OP.down, 300, 140, 30)
+    stepReset(OP.down, 300, 60, 30)
+    stepReset(OP.up, 300, 60, 250)
+  }
+  // Tap the bottom "恢复出厂设置" row, then tap "继续" on the confirmation dialog.
+  stepReset(OP.down, 160, 214, 60)
+  stepReset(OP.up, 160, 214, 250)
+  stepReset(OP.down, 230, 198, 60)
+  stepReset(OP.up, 230, 198, 250)
+  assert.equal(resetSim.needsRestart, false)
+  // While hold confirmation is armed on IO10, double-click must be swallowed (never launch Smart).
+  stepReset(OP.io10, 1, 0, 250)
+  assert.equal(resetSim.active, 'settings')
+  assert.equal(resetSim.needsRestart, false)
+  // Long press IO10 confirms factory reset and requests a fresh session restart.
+  stepReset(OP.io10, 2, 0, 350)
+  assert.equal(resetSim.needsRestart, true)
 }
 const track = sim.record(5)
 track.frames[5].push([46, 55, OP.down])
