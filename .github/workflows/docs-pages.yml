@@ -90,7 +90,9 @@ jobs:
           node --test site/tests/bilingual-docs-guard.test.mjs
 
       - name: Verify the bundled BigSmart simulator matches the UI sources
-        run: python -I tools/simulator/build.py --check
+        run: |
+          python -I -m unittest discover -s tools/simulator -p test_build.py
+          python -I tools/simulator/build.py --check
 
       - name: Install site dependencies and generate static Nuxt site
         working-directory: site

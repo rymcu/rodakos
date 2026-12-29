@@ -22,6 +22,29 @@ CACHE = Path.home() / ".cache/rodakos-simulator"
 LOCK = ROOT / "dependencies.lock"
 
 
+def cache_directory(root: Path) -> Path:
+    # Ninja's build graph contains absolute paths. Share the SDK, never the graph.
+    identity = os.fsencode(os.path.normcase(root.resolve()))
+    return CACHE / "builds" / hashlib.sha256(identity).hexdigest()[:20]
+
+
+def check_build_directory(folder: Path):
+    cache = folder / "CMakeCache.txt"
+    if not cache.exists() and not (folder / "build.ninja").exists():
+        return
+    if cache.is_file():
+        entries = cache.read_text(encoding="utf-8").splitlines()
+        for line in entries:
+            if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL="):
+                if Path(line.split("=", 1)[1]).resolve() == HERE:
+                    return
+                break
+    raise RuntimeError(
+        f"Cannot verify that {folder} belongs to {HERE}. "
+        "Use --cache or a different --out directory."
+    )
+
+
 def cmake_linked_sources(cmake_file: Path) -> list[Path]:
     variables = {
         "root": ".",
@@ -87,7 +110,7 @@ def sources():
         paths.extend(
             p
             for p in folder.rglob("*")
-            if p.suffix in {".cc", ".c", ".h", ".jpg"}
+            if p.suffix in {".cc", ".c", ".h", ".inc", ".jpg"}
             and p.name not in {"font_edix_36_4.c", "home_hardware_test_population.cc"}
         )
     for folder in [
@@ -159,6 +182,7 @@ def build(args):
     before = digest(sources())
     for target in ["native", "wasm"] if args.native else ["wasm"]:
         folder = args.out / target
+        check_build_directory(folder)
         prefix = [shutil.which("emcmake") or "emcmake"] if target == "wasm" else []
         needs_configure = (
             args.reconfigure
@@ -245,11 +269,11 @@ def main():
     location = parser.add_mutually_exclusive_group()
     location.add_argument("--out", type=Path, default=ROOT / "build/simulator")
     location.add_argument(
-        "--cache", action="store_true", help="Use ~/.cache/rodakos-simulator (WSL)"
+        "--cache", action="store_true", help="Cache builds separately for each checkout"
     )
     parser.add_argument("-j", "--jobs", type=int, default=6)
     args = parser.parse_args()
-    args.out = (CACHE if args.cache else args.out).resolve()
+    args.out = cache_directory(ROOT) if args.cache else args.out.resolve()
     if args.check:
         check()
         return
