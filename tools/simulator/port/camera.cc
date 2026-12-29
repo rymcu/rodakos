@@ -163,7 +163,6 @@ CameraCalibrationService::Snapshot CameraCalibrationService::snapshot() const {
 }
 }  // namespace rodakos
 
-void simulator::MountCamera(PhoneServices& services) {
-    static rodakos::CameraService camera(services.file_service());
-    services.SetCamera(&camera);
+void simulator::MountCamera(Devices& devices) {
+    devices.services.SetCamera(&devices.Make<rodakos::CameraService>(devices.services.file_service()));
 }

@@ -29,7 +29,7 @@ lv_point_t point{};
 bool pressed = false;
 bool sleeping = false;
 std::unique_ptr<PhoneUi> ui;
-PhoneServices services;
+simulator::Devices devices;
 std::unique_ptr<PhoneSystem> phone;
 
 void Flush(lv_display_t* display, const lv_area_t* area, uint8_t* data) {
@@ -66,27 +66,30 @@ const PhoneAppDescriptor* App(int index) {
     const auto& apps = phone->registry().apps();
     return static_cast<size_t>(index) < apps.size() ? &apps[index] : nullptr;
 }
-}  // namespace
 
-SIM_EXPORT uint32_t sim_step(int elapsed_ms) {
-    if (!phone) return 0;
-    int remaining = std::clamp(elapsed_ms, 0, 500);
-    while (remaining > 0) {
-        const int dt = std::min(remaining, 5 - static_cast<int>(lv_tick_get() % 5));
-        remaining -= dt;
-        lv_tick_inc(dt);
-        if (lv_tick_get() % 5 == 0) {
-            simulator::RunPendingJobs();
-            if (lv_tick_get() % 30 == 0) simulator::TickVoice();
-            lv_timer_handler();
-        }
+int ThemeIndex() {
+    if (!ui) return 0;
+    for (size_t i = 0; i < kThemes.size(); ++i) {
+        if (ui->theme_name() == kThemes[i]) return static_cast<int>(i);
     }
-    return revision;
+    return 0;
 }
 
-SIM_EXPORT int sim_init(int theme) {
-    if (phone || theme < 0 || theme >= static_cast<int>(kThemes.size())) return 0;
+void Shutdown() {
+    phone.reset();
+    lv_deinit();
+    touch = nullptr;
+    ui.reset();
+    devices.Reset();
+    simulator::ResetJobs();
+    simulator::ResetClock();
+}
+
+bool Boot(int theme, uint32_t elapsed, bool factory_reset) {
     lv_init();
+    lv_tick_inc(elapsed);
+    point = {};
+    pressed = sleeping = false;
     auto* display = lv_display_create(kWidth, kHeight);
     lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
     lv_display_set_buffers(display, buffer.data(), nullptr, sizeof(buffer), LV_DISPLAY_RENDER_MODE_PARTIAL);
@@ -101,15 +104,48 @@ SIM_EXPORT int sim_init(int theme) {
     ui->SyncThemeName(kThemes[theme]);
     ui->SetPrimaryInput(touch);
     ui->SetPhysicalInputCallback([](void*) { return true; }, nullptr);
-    phone = std::make_unique<PhoneSystem>(*ui, services, RegisterRodakBuiltInApps);
-    simulator::MountBoard(*phone, services);
-    simulator::MountStorage(services);
-    simulator::MountNetwork(services);
-    simulator::MountMedia(services);
-    simulator::MountCamera(services);
-    simulator::MountVoice(services);
-    simulator::MountInbox(services);
-    if (!phone->Start()) return 0;
+    phone = std::make_unique<PhoneSystem>(*ui, devices.services, RegisterRodakBuiltInApps);
+    simulator::MountBoard(*phone, devices);
+    simulator::MountStorage(devices.services);
+    simulator::MountNetwork(devices, factory_reset);
+    simulator::MountMedia(devices);
+    simulator::MountCamera(devices);
+    simulator::MountVoice(devices);
+    simulator::MountInbox(devices);
+    return phone->Start();
+}
+}  // namespace
+
+SIM_EXPORT uint32_t sim_step(int elapsed_ms) {
+    if (!phone) return 0;
+    int remaining = std::clamp(elapsed_ms, 0, 500);
+    while (remaining > 0) {
+        const int dt = std::min(remaining, 5 - static_cast<int>(lv_tick_get() % 5));
+        remaining -= dt;
+        lv_tick_inc(dt);
+        if (lv_tick_get() % 5 == 0) {
+            simulator::RunPendingJobs();
+            if (lv_tick_get() % 30 == 0) simulator::TickVoice();
+            lv_timer_handler();
+            // Restart only after RTOS jobs and LVGL callbacks have unwound.
+            // Keep the virtual clock, the recording cursor and the mounted SD card.
+            if (simulator::RebootDue()) {
+                const uint32_t elapsed = lv_tick_get();
+                const bool factory_reset = simulator::FactoryResetRequested();
+                const int theme = factory_reset ? 0 : ThemeIndex();
+                Shutdown();
+                if (factory_reset) simulator::EraseSettings();
+                if (!Boot(theme, elapsed, factory_reset)) std::abort();
+                lv_refr_now(nullptr);
+            }
+        }
+    }
+    return revision;
+}
+
+SIM_EXPORT int sim_init(int theme) {
+    if (phone || theme < 0 || theme >= static_cast<int>(kThemes.size())) return 0;
+    if (!Boot(theme, 0, false)) return 0;
     sim_step(100);
     return static_cast<int>(phone->registry().apps().size());
 }
@@ -122,13 +158,7 @@ SIM_EXPORT int sim_sleeping() { return sleeping; }
 SIM_EXPORT int sim_reboot() { return simulator::RebootRequested(); }
 SIM_EXPORT const char* sim_app_id(int index) { return App(index) ? App(index)->id.c_str() : ""; }
 SIM_EXPORT const char* sim_app_title(int index) { return App(index) ? App(index)->title.c_str() : ""; }
-SIM_EXPORT int sim_theme() {
-    if (!ui) return 0;
-    for (size_t i = 0; i < kThemes.size(); ++i) {
-        if (ui->theme_name() == kThemes[i]) return static_cast<int>(i);
-    }
-    return 0;
-}
+SIM_EXPORT int sim_theme() { return ThemeIndex(); }
 SIM_EXPORT int sim_current() {
     if (!phone) return -1;
     const auto id = phone->GetAppHostState().current_app_id;
@@ -140,7 +170,7 @@ SIM_EXPORT int sim_current() {
 
 // op 0–3 retain the original BigSmart-LCD/1 event numbers.
 SIM_EXPORT int sim_dispatch(int op, int x, int y) {
-    if (!phone) return 0;
+    if (!phone || simulator::RebootRequested()) return 0;
     PhoneUiLock lock(*ui);
     if (!lock.locked()) return 0;
     if (op == 9) {
@@ -152,7 +182,7 @@ SIM_EXPORT int sim_dispatch(int op, int x, int y) {
         Release();
         if (x < 0 || x >= static_cast<int>(kThemes.size())) return 0;
         const auto& preset = kThemePresetOptions[ThemePresetIndex(kThemes[x])];
-        return SelectLocalThemePreset(services.appearance(), ui.get(), preset) && phone->RefreshTheme();
+        return SelectLocalThemePreset(devices.services.appearance(), ui.get(), preset) && phone->RefreshTheme();
     }
     if (op == 6) {
         Release();
@@ -206,9 +236,7 @@ int main(int argc, char** argv) {
             if (sim_current() != 0) return 5;
         }
     }
-    phone.reset();
-    ui.reset();
-    lv_deinit();
+    Shutdown();
     return 0;
 }
 #endif

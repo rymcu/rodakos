@@ -1,4 +1,5 @@
 #include "nvs_flash.h"
+#include "sim_board.h"
 
 #include <cstring>
 #include <map>
@@ -19,6 +20,8 @@ int Read(nvs_handle_t handle, const char* key, T* out) {
     return ESP_OK;
 }
 }  // namespace
+
+void simulator::EraseSettings() { storage.clear(); }
 
 int nvs_open(const char* name, nvs_open_mode_t, nvs_handle_t* out) {
     *out = &storage.try_emplace(name).first->first;

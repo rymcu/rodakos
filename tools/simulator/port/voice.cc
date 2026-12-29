@@ -92,10 +92,12 @@ VoiceStatusLightSnapshot VoiceAssistantService::Light() {
 }  // namespace rodakos
 
 namespace simulator {
-void MountVoice(PhoneServices& services) {
-    static Wake runtime;
-    static VoiceWakeService wake(assistant, runtime);
-    static VoiceStatusLightService light(*services.lights(), [] { return assistant.Light(); });
+void MountVoice(Devices& devices) {
+    auto& services = devices.services;
+    assistant = {};
+    auto& runtime = devices.Make<Wake>();
+    auto& wake = devices.Make<VoiceWakeService>(assistant, runtime);
+    auto& light = devices.Make<VoiceStatusLightService>(*services.lights(), [] { return assistant.Light(); });
     wake.SetEnabled(true);
     status_light = &light;
     services.SetVoiceAssistant(&assistant);

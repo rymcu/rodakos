@@ -45,9 +45,10 @@ event(OP.boot)
 tap(123, 54)
 assert.equal(sim.active, 'photos')
 sim.step(500)
-const gallery = sim.rgba.slice()
+const gallery = Buffer.from(sim.rgba)
 tap(36, 74)
-assert.notDeepEqual(sim.rgba, gallery)
+const photo = Buffer.from(sim.rgba)
+assert.ok(Buffer.compare(photo, gallery) !== 0)
 event(OP.home)
 event(OP.io10, 1)
 assert.equal(sim.active, 'smart')
@@ -70,36 +71,81 @@ for (let theme = 0; theme < 4; ++theme) {
   assert.equal(sim.firmware._sim_theme(), theme)
 }
 
-// Armed hold confirmation in Settings -> Factory Reset must capture IO10 clicks/double-clicks
-// and trigger a simulated restart on IO10 long press instead of locking the screen.
+// Durations in frames, shared by the replay and native/WASM comparisons.
+const resetSequence = [
+  [3, OP.theme, 2, 0], [12, OP.launch, 1, 0],
+  // Drag along the right margin to avoid the brightness and voice-light sliders.
+  ...Array.from({ length: 6 }, () => [
+    [1, OP.down, 300, 220], [1, OP.down, 300, 140], [1, OP.down, 300, 60], [8, OP.up, 300, 60]
+  ]).flat(),
+  [2, OP.down, 160, 214], [8, OP.up, 160, 214], // Factory reset
+  [2, OP.down, 230, 198], [8, OP.up, 230, 198], // Continue
+  [8, OP.io10, 1, 0], // The armed confirmation must consume a double-click.
+  [10, OP.io10, 2, 0]
+]
+
+function resetTrack(player) {
+  const track = player.record(5)
+  let frame = 0
+  for (const [wait, op, x, y] of resetSequence) {
+    track.frames[frame].push([x, y, op])
+    frame += wait
+  }
+  return track
+}
 {
-  const resetSim = new Player(await create())
-  const stepReset = (op, x = 0, y = 0, ms = 250) => {
-    assert.ok(resetSim.input([x, y, op]), `resetSim input ${op},${x},${y}`)
-    resetSim.step(ms)
+  // On the phone that took the photo, compare the gallery, photo and recording list across boots.
+  event(OP.theme, 0)
+  event(OP.launch, 10)
+  tap(292, 19)
+  const empty = Buffer.from(sim.rgba)
+  event(OP.home)
+  event(OP.launch, 10)
+  tap(160, 198)
+  sim.step(500)
+  tap(160, 198)
+  tap(292, 19)
+  const recordings = Buffer.from(sim.rgba)
+  assert.ok(Buffer.compare(recordings, empty) !== 0)
+  event(OP.home)
+  for (let pass = 0; pass < 2; ++pass) {
+    event(OP.led, 0x42dc78, 90)
+    assert.ok(sim.led)
+    const reset = resetTrack(sim)
+    const hold = reset.frames.findIndex(row => row.some(([x, , op]) => op === OP.io10 && x === 2))
+    for (const i of reset.frames.keys()) {
+      sim.frame(reset, i)
+      if (i === hold - 1) {
+        assert.equal(sim.active, 'settings')
+        assert.equal(sim.needsRestart, false)
+      }
+      if (i === hold + 1) assert.equal(sim.needsRestart, true)
+    }
+    assert.equal(sim.needsRestart, false)
+    assert.equal(sim.active, 'home')
+    assert.equal(sim.theme, 'dark')
+    assert.equal(sim.led, 0)
+    tap(123, 54)
+    assert.equal(sim.active, 'photos')
+    sim.step(500)
+    assert.equal(Buffer.compare(Buffer.from(sim.rgba.buffer), gallery), 0, 'SD card gallery after reboot')
+    tap(36, 74)
+    assert.equal(Buffer.compare(Buffer.from(sim.rgba.buffer), photo), 0, 'captured photo after reboot')
+    event(OP.boot)
+    event(OP.launch, 10)
+    tap(292, 19)
+    assert.equal(Buffer.compare(Buffer.from(sim.rgba.buffer), recordings), 0, 'recording list after reboot')
+    event(OP.home)
   }
-  stepReset(OP.launch, 1, 0, 400)
-  assert.equal(resetSim.active, 'settings')
-  // Drag near the right margin so brightness/voice-light sliders do not capture vertical scroll.
-  for (let swipe = 0; swipe < 6; ++swipe) {
-    stepReset(OP.down, 300, 220, 30)
-    stepReset(OP.down, 300, 140, 30)
-    stepReset(OP.down, 300, 60, 30)
-    stepReset(OP.up, 300, 60, 250)
-  }
-  // Tap the bottom "恢复出厂设置" row, then tap "继续" on the confirmation dialog.
-  stepReset(OP.down, 160, 214, 60)
-  stepReset(OP.up, 160, 214, 250)
-  stepReset(OP.down, 230, 198, 60)
-  stepReset(OP.up, 230, 198, 250)
-  assert.equal(resetSim.needsRestart, false)
-  // While hold confirmation is armed on IO10, double-click must be swallowed (never launch Smart).
-  stepReset(OP.io10, 1, 0, 250)
-  assert.equal(resetSim.active, 'settings')
-  assert.equal(resetSim.needsRestart, false)
-  // Long press IO10 confirms factory reset and requests a fresh session restart.
-  stepReset(OP.io10, 2, 0, 350)
-  assert.equal(resetSim.needsRestart, true)
+  const replay = new Player(await create())
+  const reset = resetTrack(replay)
+  reset.frames[125].push([3, 0, OP.launch])
+  for (const i of reset.frames.keys()) replay.frame(reset, i)
+  assert.deepEqual(JSON.parse(replay.exportTrack(reset)).cues.map(cue => cue[1]),
+    ['home', 'settings', 'home', 'camera'])
+  assert.equal(replay.theme, 'dark')
+  assert.equal(replay.active, 'camera')
+  console.log('Factory reset cleared settings, kept photos and recordings, and resumed the same timeline.')
 }
 const track = sim.record(5)
 track.frames[5].push([46, 55, OP.down])
@@ -157,6 +203,8 @@ if (process.argv[3]) {
     [80, OP.down, 292, 121], [350, OP.up, 292, 121], [250, OP.boot, 0, 0],
     [60, OP.down, 121, 54], [480, OP.up, 121, 54], [250, OP.home, 0, 0],
     [300, OP.theme, 2, 0], [260, OP.io10, 1, 0], [360, OP.home, 0, 0])
+  steps.push(...resetSequence.map(([wait, op, x, y]) => [Math.floor(wait * 1000 / 30), op, x, y]),
+    [400, OP.launch, 2, 0], [80, OP.down, 36, 74], [350, OP.up, 36, 74], [300, OP.boot, 0, 0])
   const size = WIDTH * HEIGHT * 4
   const bytes = execFileSync(resolve(process.argv[3]), ['--pipe'], {
     input: steps.map(row => row.join(' ')).join('\n') + '\n',

@@ -16,7 +16,9 @@ namespace {
 uint32_t play_start = 0;
 uint32_t record_start = 0;
 unsigned take = 0;
+// Like the card's files, their simulated recording metadata survives a reboot.
 std::map<std::string, uint32_t> durations;
+std::vector<rodakos::RecordingEntry> library;
 rodakos::MusicPlayerService* player = nullptr;
 }  // namespace
 
@@ -120,33 +122,34 @@ void RecordingService::Stop() {
         return;
     }
     durations[state_.full_path] = state_.duration_ms;
-    recordings_.insert(recordings_.begin(), {state_.title, state_.path, state_.full_path,
+    library.insert(library.begin(), {state_.title, state_.path, state_.full_path,
         state_.file_size, state_.duration_ms, static_cast<uint64_t>(std::time(nullptr))});
 }
 bool RecordingService::RefreshRecordings() {
-    std::erase_if(recordings_, [&](const auto& item) { return !file_service_->Exists(item.path); });
+    std::erase_if(library, [&](const auto& item) { return !file_service_->Exists(item.path); });
     return true;
 }
-std::vector<RecordingEntry> RecordingService::GetRecordings() { return recordings_; }
+std::vector<RecordingEntry> RecordingService::GetRecordings() { return library; }
 bool RecordingService::DeleteRecording(const std::string& path) {
-    const auto found = std::find_if(recordings_.begin(), recordings_.end(),
+    const auto found = std::find_if(library.begin(), library.end(),
         [&](const auto& item) { return item.path == path || item.full_path == path; });
-    if (found == recordings_.end() || !file_service_->DeleteFile(found->path)) return false;
+    if (found == library.end() || !file_service_->DeleteFile(found->path)) return false;
     durations.erase(found->full_path);
-    recordings_.erase(found);
+    library.erase(found);
     return true;
 }
 }  // namespace rodakos
 
 namespace simulator {
-void MountMedia(PhoneServices& services) {
+void MountMedia(Devices& devices) {
     using namespace rodakos;
-    static AudioOutputService output;
-    static AudioService audio(output);
-    static MusicPlayerService music(audio, services.file_service());
-    static AudioFocusService focus(music, output);
-    static AudioCodecInput input;
-    static RecordingService recording(input, services.file_service(), &focus);
+    auto& services = devices.services;
+    auto& output = devices.Make<AudioOutputService>();
+    auto& audio = devices.Make<AudioService>(output);
+    auto& music = devices.Make<MusicPlayerService>(audio, services.file_service());
+    auto& focus = devices.Make<AudioFocusService>(music, output);
+    auto& input = devices.Make<AudioCodecInput>();
+    auto& recording = devices.Make<RecordingService>(input, services.file_service(), &focus);
     player = &music;
     services.SetAudio(&audio);
     services.SetAudioOutput(&output);

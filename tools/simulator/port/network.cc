@@ -138,11 +138,16 @@ WakeOnLanResult WakeOnLanService::Send(std::string_view mac, std::string_view ad
 }
 }  // namespace rodakos
 
-void simulator::MountNetwork(PhoneServices& services) {
-    static rodakos::DeviceCloudConfigService cloud;
-    static rodakos::AppearanceService appearance(cloud, services.file_service());
-    static rodakos::WakeOnLanService wol(&wifi);
-    static rodakos::WebFileSystemService web_files(services.file_service());
+void simulator::MountNetwork(Devices& devices, bool factory_reset) {
+    if (factory_reset) {
+        saved_ssid.clear();
+        wifi.Disconnect();
+    }
+    auto& services = devices.services;
+    auto& cloud = devices.Make<rodakos::DeviceCloudConfigService>();
+    auto& appearance = devices.Make<rodakos::AppearanceService>(cloud, services.file_service());
+    auto& wol = devices.Make<rodakos::WakeOnLanService>(&wifi);
+    auto& web_files = devices.Make<rodakos::WebFileSystemService>(services.file_service());
     services.SetWiFi(&wifi);
     services.SetWakeOnLan(&wol);
     services.SetAppearance(&appearance);

@@ -51,8 +51,9 @@ bool InboxService::Snooze(const std::string& id, uint32_t minutes) { return Appl
 bool InboxService::Retry(const std::string&) { return false; }
 }  // namespace rodakos
 
-void simulator::MountInbox(PhoneServices& services) {
-    static rodakos::InboxService inbox(*services.device_cloud());
+void simulator::MountInbox(Devices& devices) {
+    auto& services = devices.services;
+    auto& inbox = devices.Make<rodakos::InboxService>(*services.device_cloud());
     services.SetInbox(&inbox);
     services.SetInboxSummary(&inbox);
 }

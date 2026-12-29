@@ -298,11 +298,8 @@ export function useBigSmartSimulator() {
       remainder = dt % 1
       const changed = movie ? advance(movie, sim, elapsed) : sim.step(Math.floor(dt))
       if (changed) paint(sim)
-      if (sim.needsRestart && !busy.value) {
-        player = undefined
-        running.value = false
-        void start()
-      } else sync(sim)
+      // A simulated reboot runs inside sim_step, on the same clock and SD card.
+      sync(sim)
       const dirty = changed || redraw
       redraw = false
       return dirty

@@ -10,6 +10,7 @@
 #include "rodakos_adapters/board_device_adapter.h"
 #include "esp_timer.h"
 
+#include <lvgl.h>
 #include <algorithm>
 #include <cmath>
 
@@ -50,15 +51,17 @@ private:
 };
 
 Battery battery;
-BacklightAdapter backlight;
-ButtonBindingService keys;
-LightService lights;
+BacklightAdapter* backlight = nullptr;
+ButtonBindingService* keys = nullptr;
+LightService* lights = nullptr;
 Imu imu;
-MotionService motion(&imu);
 BoardButtonEventCallback button_callback = nullptr;
 void* button_context = nullptr;
 int led = 0;
+bool factory_reset = false;
 bool reboot = false;
+constexpr uint32_t kRebootDelayMs = 100;
+uint32_t reboot_started = 0;
 }  // namespace
 
 BacklightAdapter::BacklightAdapter() = default;
@@ -66,13 +69,18 @@ BacklightAdapter::~BacklightAdapter() = default;
 bool BacklightAdapter::Initialize() { brightness_ = 100; return true; }
 void BacklightAdapter::SetBrightness(uint8_t value, bool) { brightness_ = std::min<uint8_t>(value, 100); }
 void BacklightAdapter::RestoreBrightness() {}
-bool RequestFactoryResetOnNextBoot() { return true; }
+bool RequestFactoryResetOnNextBoot() { factory_reset = true; return true; }
 bool RequestUsbMscModeOnNextBoot() { return false; }
-void esp_restart() { reboot = true; }
+void esp_restart() {
+    // The host has no blocking vTaskDelay. Keep the progress overlay visible
+    // for a few LCD frames without stopping the recording clock.
+    reboot = true;
+    reboot_started = lv_tick_get();
+}
 
 namespace rodakos {
 std::vector<BoardButtonDevice> DiscoverBoardButtons() {
-    return {{"boot_button", "BOOT", 0, &keys}, {"io10_key_button", "IO10", 1, &keys}};
+    return {{"boot_button", "BOOT", 0, keys}, {"io10_key_button", "IO10", 1, keys}};
 }
 bool RegisterBoardButtonCallbacks(const std::vector<BoardButtonDevice>& buttons,
                                   BoardButtonEventCallback callback, void* user_data) {
@@ -93,35 +101,44 @@ esp_err_t ApplyBoardLight(const BoardLightDevice&, bool enabled, uint8_t brightn
 }  // namespace rodakos
 
 namespace simulator {
-void MountBoard(PhoneSystem& system, PhoneServices& services) {
-    backlight.Initialize();
-    lights.Init();
-    keys.Init(system.navigation(), system.ui());
-    services.SetBattery(&battery);
-    services.SetBacklight(&backlight);
-    services.SetButtons(&keys);
-    services.SetLights(&lights);
-    services.SetMotion(&motion);
+void MountBoard(PhoneSystem& system, Devices& devices) {
+    reboot = factory_reset = false;
+    led = 0;
+    button_callback = nullptr;
+    button_context = nullptr;
+    backlight = &devices.Make<BacklightAdapter>();
+    lights = &devices.Make<LightService>();
+    keys = &devices.Make<ButtonBindingService>();
+    backlight->Initialize();
+    lights->Init();
+    keys->Init(system.navigation(), system.ui());
+    devices.services.SetBattery(&battery);
+    devices.services.SetBacklight(backlight);
+    devices.services.SetButtons(keys);
+    devices.services.SetLights(lights);
+    devices.services.SetMotion(&devices.Make<MotionService>(&imu));
 }
 void SetAttitude(int roll, int pitch) {
     imu.roll = std::clamp(roll, -180, 180);
     imu.pitch = std::clamp(pitch, -90, 90);
 }
-int Brightness() { return backlight.GetBrightness(); }
+int Brightness() { return backlight ? backlight->GetBrightness() : 0; }
 int LedColor() { return led; }
 uint32_t LightState() {
     rodakos::LightState state;
-    if (!lights.GetLight(0, state)) return 0;
+    if (!lights || !lights->GetLight(0, state)) return 0;
     const uint32_t level = state.brightness_percent | (state.enabled ? 128 : 0);
     return (level << 24) | (state.color.red << 16) | (state.color.green << 8) | state.color.blue;
 }
 bool SetLight(int color, int brightness) {
     const int level = brightness >= 0 ? brightness : -1 - brightness;
     if (level > 100 || color < 0 || color > 0xffffff) return false;
-    return lights.SetState(0, brightness >= 0, static_cast<uint8_t>(level),
+    return lights && lights->SetState(0, brightness >= 0, static_cast<uint8_t>(level),
         {static_cast<uint8_t>(color >> 16), static_cast<uint8_t>(color >> 8), static_cast<uint8_t>(color)});
 }
 bool RebootRequested() { return reboot; }
+bool RebootDue() { return reboot && lv_tick_elaps(reboot_started) >= kRebootDelayMs; }
+bool FactoryResetRequested() { return factory_reset; }
 
 bool PressKey(PhoneSystem&, bool boot, int gesture) {
     // Route debounced browser gestures through ButtonBindingService so armed hold confirmations
@@ -136,6 +153,6 @@ bool PressKey(PhoneSystem&, bool boot, int gesture) {
     }
     const char* id = boot ? "boot_button" : "io10_key_button";
     button_callback(id, kBoardEvents[gesture], button_context);
-    return keys.DrainQueuedEvents();
+    return keys->DrainQueuedEvents();
 }
 }  // namespace simulator

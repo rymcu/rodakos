@@ -154,6 +154,11 @@ std::span<const uint8_t> SamplePhoto(unsigned index) {
     return photos[index % std::size(photos)];
 }
 void MountStorage(PhoneServices& services) {
+    services.SetFileService(&card);
+    // Seed only the first boot. Remounting must not restore deleted files.
+    static bool seeded = false;
+    if (seeded) return;
+    seeded = true;
     for (int i = 0; i < 3; ++i) {
         const auto image = SamplePhoto(i);
         card.WriteFile("/Photos/V6-0" + std::to_string(i + 1) + ".jpg", {image.begin(), image.end()});
@@ -161,6 +166,5 @@ void MountStorage(PhoneServices& services) {
     for (auto name : {"Demo 01.wav", "Demo 02.wav", "Demo 03.wav"}) {
         card.WriteFile(std::string("/Music/") + name, {});
     }
-    services.SetFileService(&card);
 }
 }  // namespace simulator

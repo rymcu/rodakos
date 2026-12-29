@@ -1,4 +1,5 @@
 #include "sim_board.h"
+#include "freertos/queue.h"
 #include "phone_os/task-retirement.h"
 
 #include <array>
@@ -33,6 +34,13 @@ int xTaskCreate(TaskFunction_t fn, const char* name, uint32_t, void* ctx, unsign
         id != "factory_reset") return pdFAIL;
     jobs.push_back({fn, ctx});
     return pdPASS;
+}
+
+void simulator::ResetJobs() {
+    jobs.clear();
+    slots = {};
+    music_monitor = {};
+    SimQueues().clear();
 }
 
 void simulator::RunPendingJobs() {

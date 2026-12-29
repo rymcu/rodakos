@@ -1,4 +1,5 @@
 #include "esp_sntp.h"
+#include "sim_board.h"
 #include "esp_timer.h"
 #include <lvgl.h>
 
@@ -20,6 +21,12 @@ timeval Now() {
     return t;
 }
 }  // namespace
+
+void simulator::ResetClock() {
+    status = SNTP_SYNC_STATUS_RESET;
+    on_sync = nullptr;
+    ready_at = 0;
+}
 
 int64_t esp_timer_get_time() { return static_cast<int64_t>(lv_tick_get()) * 1000; }
 extern "C" int sim_gettimeofday(timeval* t, void*) noexcept {
