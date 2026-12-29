@@ -105,6 +105,9 @@ void MountVoice(Devices& devices) {
     services.SetVoiceWake(&wake);
     services.SetVoiceStatusLight(&light);
 }
+void ResetVoice() { status_light = nullptr; }
 void StartVoiceDemo() { assistant.StartDemo(); }
-void TickVoice() { status_light->Tick(lv_tick_get()); }
+void TickVoice() {
+    if (status_light) status_light->Tick(lv_tick_get());
+}
 }  // namespace simulator

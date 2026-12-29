@@ -139,10 +139,9 @@ WakeOnLanResult WakeOnLanService::Send(std::string_view mac, std::string_view ad
 }  // namespace rodakos
 
 void simulator::MountNetwork(Devices& devices, bool factory_reset) {
-    if (factory_reset) {
-        saved_ssid.clear();
-        wifi.Disconnect();
-    }
+    if (factory_reset) saved_ssid.clear();
+    if (saved_ssid.empty()) wifi.Disconnect();
+    else if (wifi.GetConnectedSSID() != saved_ssid) wifi.Connect(saved_ssid, {}, {});
     auto& services = devices.services;
     auto& cloud = devices.Make<rodakos::DeviceCloudConfigService>();
     auto& appearance = devices.Make<rodakos::AppearanceService>(cloud, services.file_service());

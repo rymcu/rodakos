@@ -158,6 +158,8 @@ void MountMedia(Devices& devices) {
     services.SetRecording(&recording);
 }
 
+void ResetMedia() { player = nullptr; }
+
 void PollMedia() {
     if (player && lv_tick_get() % 200 == 0) player->Refresh();
 }

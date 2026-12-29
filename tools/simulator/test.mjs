@@ -135,6 +135,12 @@ function resetTrack(player) {
     event(OP.launch, 10)
     tap(292, 19)
     assert.equal(Buffer.compare(Buffer.from(sim.rgba.buffer), recordings), 0, 'recording list after reboot')
+    // Static SD probe slots must still reap and deliver capacity updates across in-place reboots.
+    assert.ok(sim.input([6, 0, OP.launch]))
+    sim.step(10)
+    const filesPending = Buffer.from(sim.rgba)
+    sim.step(40)
+    assert.ok(Buffer.compare(Buffer.from(sim.rgba.buffer), filesPending) !== 0, 'SD capacity probe after reboot')
     event(OP.home)
   }
   const replay = new Player(await create())
@@ -242,7 +248,8 @@ if (process.argv[3]) {
     [60, OP.down, 121, 54], [480, OP.up, 121, 54], [250, OP.home, 0, 0],
     [300, OP.theme, 2, 0], [260, OP.io10, 1, 0], [360, OP.home, 0, 0])
   steps.push(...resetSequence.map(([wait, op, x, y]) => [Math.floor(wait * 1000 / 30), op, x, y]),
-    [400, OP.launch, 2, 0], [80, OP.down, 36, 74], [350, OP.up, 36, 74], [300, OP.boot, 0, 0])
+    [400, OP.launch, 2, 0], [80, OP.down, 36, 74], [350, OP.up, 36, 74], [300, OP.boot, 0, 0],
+    [10, OP.launch, 6, 0])
   const size = WIDTH * HEIGHT * 4
   const bytes = execFileSync(resolve(process.argv[3]), ['--pipe'], {
     input: steps.map(row => row.join(' ')).join('\n') + '\n',

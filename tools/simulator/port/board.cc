@@ -101,11 +101,18 @@ esp_err_t ApplyBoardLight(const BoardLightDevice&, bool enabled, uint8_t brightn
 }  // namespace rodakos
 
 namespace simulator {
-void MountBoard(PhoneSystem& system, Devices& devices) {
+void ResetBoard() {
     reboot = factory_reset = false;
+    reboot_started = 0;
     led = 0;
     button_callback = nullptr;
     button_context = nullptr;
+    backlight = nullptr;
+    lights = nullptr;
+    keys = nullptr;
+}
+void MountBoard(PhoneSystem& system, Devices& devices) {
+    ResetBoard();
     backlight = &devices.Make<BacklightAdapter>();
     lights = &devices.Make<LightService>();
     keys = &devices.Make<ButtonBindingService>();

@@ -76,10 +76,22 @@ int ThemeIndex() {
 }
 
 void Shutdown() {
-    phone.reset();
-    lv_deinit();
+    if (phone) {
+        lv_timer_handler();
+        phone.reset();
+        // Finish finite workers and let 20 ms static SD probe reapers clear their timers before lv_deinit.
+        simulator::RunPendingJobs();
+        lv_tick_inc(25);
+        lv_timer_handler();
+    }
+    if (ui) {
+        ui.reset();
+        lv_deinit();
+    }
     touch = nullptr;
-    ui.reset();
+    simulator::ResetBoard();
+    simulator::ResetMedia();
+    simulator::ResetVoice();
     devices.Reset();
     simulator::ResetJobs();
     simulator::ResetClock();

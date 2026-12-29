@@ -93,15 +93,20 @@ let previousOverflow = ''
 let fallbackAbort: AbortController | undefined
 let resetFallbackInput: (() => void) | undefined
 
+function resetAllInput() {
+  resetKeys()
+  viewer?.resetInput()
+  resetFallbackInput?.()
+}
+
 watch(mode, (next, prev) => {
   if (next === 'starting' || next === 'packing' || (prev !== 'idle' && next === 'idle')) {
-    resetKeys()
-    viewer?.resetInput()
-    resetFallbackInput?.()
+    resetAllInput()
   }
 }, { flush: 'sync' })
 
-watch(sleeping, resetKeys, { flush: 'sync' })
+watch(sleeping, resetAllInput, { flush: 'sync' })
+watch(interactive, ok => { if (!ok) resetAllInput() }, { flush: 'sync' })
 
 function setView(next: View) {
   resetKeys()

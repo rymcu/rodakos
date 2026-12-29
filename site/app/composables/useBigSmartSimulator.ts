@@ -154,7 +154,8 @@ export function useBigSmartSimulator() {
       if ((op === OP.down || op === OP.orientation) && previous?.[2] === op
         && queue.length > 1 && queue.at(-2)?.[2] === op) queue[queue.length - 1] = event
       // Leave room for a final up even if a burst of events fills the queue.
-      else if (queue.length + movie.track.frames[movie.index]!.length < MAX_FRAME_INPUTS - 1) queue.push(event)
+      else if (queue.length + movie.track.frames[movie.index]!.length
+        < (op === OP.up ? MAX_FRAME_INPUTS : MAX_FRAME_INPUTS - 1)) queue.push(event)
       return
     }
     player.input(event)
