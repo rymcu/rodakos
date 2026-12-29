@@ -13,6 +13,7 @@ if (!existsSync(publicDir)) {
 
 const port = Number(process.env.PORT || 4174)
 const host = process.env.HOST || '127.0.0.1'
+const prefix = (process.env.NUXT_APP_BASE_URL || '/').replace(/\/+$/, '')
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -59,14 +60,25 @@ function resolveFile(urlPath) {
 }
 
 const server = createServer((req, res) => {
-  const rawUrl = req.url || '/'
+  const incoming = req.url || '/'
+  if (prefix && (incoming === '/' || incoming === prefix)) {
+    res.writeHead(302, { Location: prefix + '/' })
+    res.end()
+    return
+  }
+  if (prefix && !incoming.startsWith(prefix + '/')) {
+    res.writeHead(404)
+    res.end('Not Found')
+    return
+  }
+  const rawUrl = incoming.slice(prefix.length)
   if (rawUrl === '/docs' || rawUrl === '/docs/') {
-    res.writeHead(302, { Location: '/docs/getting-started' })
+    res.writeHead(302, { Location: prefix + '/docs/getting-started' })
     res.end()
     return
   }
   if (rawUrl === '/en/docs' || rawUrl === '/en/docs/') {
-    res.writeHead(302, { Location: '/en/docs/getting-started' })
+    res.writeHead(302, { Location: prefix + '/en/docs/getting-started' })
     res.end()
     return
   }
@@ -89,5 +101,5 @@ const server = createServer((req, res) => {
 })
 
 server.listen(port, host, () => {
-  console.log(`RodakOS static preview ready at http://${host}:${port}`)
+  console.log(`RodakOS static preview ready at http://${host}:${port}${prefix}/`)
 })

@@ -4,6 +4,17 @@ on:
     branches: [main]
     paths:
       - 'site/**'
+      - 'tools/simulator/**'
+      - 'tools/icon_preview/lv_conf.h'
+      - 'tools/prepare_lodepng_patch.py'
+      - 'cmake/lodepng_patch.cmake'
+      - 'patches/lvgl/**'
+      - 'tests/cmake/rodak_sources.cmake'
+      - 'rodakos_modules/**'
+      - 'components/rodakos_core/**'
+      - 'components/rodakos_cloud/**'
+      - 'third_party/cjson/**'
+      - 'dependencies.lock'
       - 'contracts/**'
       - 'docs/**'
       - 'README.md'
@@ -17,6 +28,17 @@ on:
     branches: [main]
     paths:
       - 'site/**'
+      - 'tools/simulator/**'
+      - 'tools/icon_preview/lv_conf.h'
+      - 'tools/prepare_lodepng_patch.py'
+      - 'cmake/lodepng_patch.cmake'
+      - 'patches/lvgl/**'
+      - 'tests/cmake/rodak_sources.cmake'
+      - 'rodakos_modules/**'
+      - 'components/rodakos_core/**'
+      - 'components/rodakos_cloud/**'
+      - 'third_party/cjson/**'
+      - 'dependencies.lock'
       - 'contracts/**'
       - 'docs/**'
       - 'README.md'
@@ -67,12 +89,18 @@ jobs:
           node --test site/tests/flowchart.test.mjs
           node --test site/tests/bilingual-docs-guard.test.mjs
 
+      - name: Verify the bundled BigSmart simulator matches the UI sources
+        run: |
+          python -I -m unittest discover -s tools/simulator -p test_build.py
+          python -I tools/simulator/build.py --check
+
       - name: Install site dependencies and generate static Nuxt site
         working-directory: site
         env:
           NUXT_APP_BASE_URL: /rodakos/
         run: |
           pnpm install --frozen-lockfile
+          pnpm test:simulator
           pnpm typecheck
           pnpm generate
 
@@ -80,6 +108,11 @@ jobs:
         run: |
           test -f site/.output/public/.nojekyll
           test -f site/.output/public/index.html
+          test -f site/.output/public/simulator/index.html
+          test -s site/.output/public/simulator/rodakos_simulator.mjs
+          test -s site/.output/public/simulator/rodakos_simulator.wasm
+          test -s site/.output/public/simulator/version.json
+          test -s site/.output/public/hardware/bigsmart-v6.glb
           test -f site/.output/public/docs/getting-started/index.html
           test -f site/.output/public/docs/architecture/feature-selection/index.html
           test -f site/.output/public/docs/hardware/custom-peripherals/index.html

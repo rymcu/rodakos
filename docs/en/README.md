@@ -97,6 +97,10 @@ idf.py build
 - `dependencies.lock` is the authoritative component lockfile for the default BigSmart build. Isolated targets maintain `build/<target>/dependencies.lock`. Each component pins managed versions in its `idf_component.yml`, verified by `tools/check_dependency_pins.py`.
 - CMake generates reviewed overlays for managed components (codec, MQTT, cJSON, WebSocket, LVGL/LodePNG, camera/DVP, AES DMA, and screen JPEG allocator) from `cmake/` and `patches/`. Builds stop immediately if upstream sources drift. See [dependency maintenance](dependency-maintenance.md).
 
+## BigSmart Simulator
+
+Install the site dependencies with Node.js 24 and pnpm 12, then run `pnpm --dir site dev`. Open `/simulator/` to operate the LVGL screens on the V6 model, inspect the assembly, and export a 30 fps LCD track for Blender. The web preview includes a verified WebAssembly build. See [BigSmart Simulator](tools/simulator.md) to rebuild the module after UI changes, replay a gesture track, or update the 3D model.
+
 ## Host Tests
 
 Host tests run under WSL or Linux outside the firmware build. Run a single suite with CMake and CTest:

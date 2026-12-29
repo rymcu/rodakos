@@ -2,6 +2,9 @@ export default defineNuxtConfig({
   compatibilityDate: '2025-07-15',
   devtools: { enabled: false },
 
+  // The viewer swaps in completed local firmware builds without reloading the entire page.
+  vite: { server: { watch: { ignored: ['**/public/simulator/**'] } } },
+
   // @nuxt/content 必须位于 @nuxt/ui 之后，以确保 Prose 组件正常注册
   modules: ['@nuxt/ui', '@nuxt/content'],
 
@@ -85,7 +88,7 @@ export default defineNuxtConfig({
     prerender: {
       crawlLinks: true,
       concurrency: 1,
-      routes: ['/', '/docs', '/en/docs']
+      routes: ['/', '/docs', '/en/docs', '/simulator']
     }
   },
 

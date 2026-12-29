@@ -15,6 +15,7 @@
     },
     { "zh": "tools/configurator/README.md", "en": "docs/en/tools/configurator.md" },
     { "zh": "tools/icon_preview/README.md", "en": "docs/en/tools/icon_preview.md" },
+    { "zh": "tools/simulator/README.md", "en": "docs/en/tools/simulator.md" },
     {
       "zh": "docs/aiot-implementation-notes.md",
       "en": "docs/en/aiot-implementation-notes.md"

@@ -454,11 +454,21 @@ export const LANDING_COPY_EN: LandingCopy = {
         ctaLabel: 'Open Rodak Releases'
       }
     ],
-    enclosureHeadline: 'BigSmart · 3D enclosure',
-    enclosureTitle: 'Print your own case',
-    enclosureDescription: 'Six parts and 19 screws complete the enclosure.',
+    enclosureHeadline: 'BigSmart · 3D simulator',
+    enclosureTitle: 'Try RodakOS on the model',
+    enclosureDescription: 'Swipe the display, launch an app, or press a hardware key. Inspect the main board, camera, battery, and speaker at close range.',
     enclosureCta: 'Read Hardware & Enclosure Guide',
     enclosureFeatures: [
+      {
+        icon: 'i-lucide-monitor-smartphone',
+        title: '16 built-in apps',
+        description: 'The browser runs the LVGL interface from the firmware. Take a picture with the virtual camera and view it in Photos.'
+      },
+      {
+        icon: 'i-lucide-clapperboard',
+        title: 'Record the display',
+        description: 'Export a 30 fps image sequence for Blender or replay your gestures on an updated build.'
+      },
       {
         icon: 'i-lucide-box',
         title: 'Removable desktop stand',
@@ -467,7 +477,7 @@ export const LANDING_COPY_EN: LandingCopy = {
       {
         icon: 'i-lucide-wrench',
         title: 'Two screw sizes',
-        description: 'Use 11 M2×5 and 8 M3×6 self-tapping screws.'
+        description: 'Assemble the six printed parts with 11 M2×5 and 8 M3×6 self-tapping screws.'
       }
     ],
     partitionTitle: 'Recover from a failed update',

@@ -90,6 +90,10 @@ public:
     bool ArmHoldConfirmation(std::string_view button_id, std::function<void()> on_confirmed);
     void DisarmHoldConfirmation();
 
+    // Drains queued button events inline on single-threaded host or simulator targets where the
+    // permanent RTOS worker loop does not run.
+    bool DrainQueuedEvents();
+
 private:
     struct RegisteredButton {
         std::string button_id;

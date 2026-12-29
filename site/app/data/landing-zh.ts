@@ -447,11 +447,21 @@ export const LANDING_COPY_ZH: LandingCopy = {
         ctaLabel: '前往 Rodak Releases'
       }
     ],
-    enclosureHeadline: 'BigSmart · 3D 外壳',
-    enclosureTitle: '打印一个外壳',
-    enclosureDescription: '6 个零件，19 颗螺丝即可装好。',
+    enclosureHeadline: 'BigSmart · 3D 模拟器',
+    enclosureTitle: '在模型上试用 RodakOS',
+    enclosureDescription: '直接滑动屏幕、打开应用，或按下机身按键。查看内部零件时，可以单独旋转主板、摄像头、电池和喇叭。',
     enclosureCta: '查看硬件与 3D 外壳指南',
     enclosureFeatures: [
+      {
+        icon: 'i-lucide-monitor-smartphone',
+        title: '16 个内置应用',
+        description: '浏览器运行固件中的 LVGL 界面。用虚拟相机拍照，再去相册找找这张照片。'
+      },
+      {
+        icon: 'i-lucide-clapperboard',
+        title: '录制屏幕操作',
+        description: '导出 30 帧每秒的屏幕序列用于 Blender，也可以用手势文件在新版界面重放。'
+      },
       {
         icon: 'i-lucide-box',
         title: '可拆卸的桌面底座',
@@ -460,7 +470,7 @@ export const LANDING_COPY_ZH: LandingCopy = {
       {
         icon: 'i-lucide-wrench',
         title: '两种常用螺丝',
-        description: '准备 11 颗 M2×5 和 8 颗 M3×6 自攻螺丝。'
+        description: '6 个打印件用 11 颗 M2×5 和 8 颗 M3×6 自攻螺丝装配。'
       }
     ],
     partitionTitle: '升级失败也能恢复',

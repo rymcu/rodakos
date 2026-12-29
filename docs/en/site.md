@@ -6,7 +6,7 @@ The static site uses Nuxt 4, Nuxt UI 4, Nuxt Content v3, and Tailwind CSS 4. The
 
 ## Directory Isolation
 
-`site/` keeps its own `pnpm-workspace.yaml` and `pnpm-lock.yaml`, separate from the root ESP-IDF firmware tree. `@nuxt/content` runs the `docsZh` and `docsEn` collections on Node.js native `node:sqlite`. External font CDNs stay disabled so offline builds succeed.
+`site/` keeps its own `pnpm-workspace.yaml` and `pnpm-lock.yaml`, while `@nuxt/content` runs the `docsZh` and `docsEn` collections on Node.js native `node:sqlite`. The site imports the simulator player and examples from `tools/simulator/web/`, so keep the full repository layout intact. Local previews and static builds use the bundled WASM, GLB, and local fonts without ESP-IDF or Blender.
 
 ## Common Commands
 
@@ -18,6 +18,8 @@ pnpm install           # Install site dependencies
 pnpm dev               # Start the local development server
 pnpm typecheck         # Run TypeScript type checks
 pnpm test:protocols    # Run Protocol Lab logic unit tests
+pnpm test:simulator    # Run 16-app LVGL, replay, and 3D assembly checks
+pnpm pack:simulator    # Export a single-file offline HTML bundle
 node --test tests/flowchart.test.mjs tests/bilingual-docs-guard.test.mjs
 pnpm generate          # Generate the static site into site/.output/public
 pnpm preview           # Preview the static output at http://127.0.0.1:4174
@@ -29,6 +31,12 @@ To generate the site for a GitHub Pages repository subpath such as `/rodakos/`, 
 $env:NUXT_APP_BASE_URL="/rodakos/"
 pnpm generate
 ```
+
+## Updating the BigSmart Simulator
+
+The landing section `/#bigsmart` and the standalone page `/simulator/` share `site/app/components/landing/Enclosure3DViewer.vue`. Touch the display to operate LVGL, or select Inside to inspect the internal hardware. Under Record, run the camera demo to replay a full session and export a Blender ZIP archive.
+
+After modifying apps or LVGL, run `.\tools\simulator\build.ps1 -Watch` from the repository root to rebuild on changes, or run `python tools/simulator/build.py --check` to verify the checked-in snapshot. Release checks verify the sources, WASM binary, and 3D assembly. See [BigSmart Simulator](tools/simulator.md) for toolchain setup, model export, and Blender replay steps.
 
 ## Content and Structure
 

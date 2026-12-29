@@ -6,7 +6,7 @@
 
 ## 目录隔离说明
 
-`site/` 拥有独立的 `pnpm-workspace.yaml` 与 `pnpm-lock.yaml`，与根目录 ESP-IDF 固件工程隔离。站点使用 Node.js 原生 `node:sqlite` 驱动 `@nuxt/content` 双语集合（`docsZh` 与 `docsEn`），并关闭外部字体 CDN 以支持离线构建。
+`site/` 拥有独立的 `pnpm-workspace.yaml` 与 `pnpm-lock.yaml`，通过 Node.js 原生 `node:sqlite` 驱动 `@nuxt/content` 双语集合（`docsZh` 与 `docsEn`）。站点直接引用仓库内 `tools/simulator/web/` 的播放器和示例，需保留完整仓库目录结构。预览与静态构建直接使用随仓库提供的 WASM、GLB 和本地字体，无需安装 ESP-IDF 或 Blender。
 
 ## 常用命令
 
@@ -18,6 +18,8 @@ pnpm install           # 安装站点依赖
 pnpm dev               # 启动本地开发服务器
 pnpm typecheck         # TypeScript 类型检查
 pnpm test:protocols    # 运行协议实验室逻辑单元测试
+pnpm test:simulator    # 运行 16 个应用、录制回放和 3D 装配检查
+pnpm pack:simulator    # 导出单文件 HTML，可直接双击离线运行
 node --test tests/flowchart.test.mjs tests/bilingual-docs-guard.test.mjs
 pnpm generate          # 生成纯静态站点（输出至 site/.output/public）
 pnpm preview           # 本地预览静态构建产物（http://127.0.0.1:4174）
@@ -29,6 +31,12 @@ pnpm preview           # 本地预览静态构建产物（http://127.0.0.1:4174�
 $env:NUXT_APP_BASE_URL="/rodakos/"
 pnpm generate
 ```
+
+## 更新 BigSmart 模拟器
+
+首页 `/#bigsmart` 和独立页 `/simulator/` 共用 `site/app/components/landing/Enclosure3DViewer.vue`。直接触控屏幕即可操作 LVGL，点击「开盖」可查看内部硬件。进入「录制与重放」后，选择「拍照示例」可重放完整操作并导出 Blender ZIP。
+
+改动应用或 LVGL 后，在仓库根目录运行 `.\tools\simulator\build.ps1 -Watch` 监听重建，或运行 `python tools/simulator/build.py --check` 校验当前快照。发布检查会核对源码、WASM 和装配文件。构建工具链、模型导出和宣传片重放步骤见[模拟器文档](../tools/simulator/README.md)。
 
 ## 内容与结构
 

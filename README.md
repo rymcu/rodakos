@@ -96,6 +96,10 @@ idf.py build
 - `dependencies.lock` 是默认 BigSmart 构建的唯一权威依赖锁文件，隔离构建目标在 `build/<target>/dependencies.lock` 下维护各自锁文件。各组件在 `idf_component.yml` 中显式锁定托管包版本，并由 `tools/check_dependency_pins.py` 校验。
 - CMake 构建期间会从 `cmake/` 与 `patches/` 向托管组件（编解码器、MQTT、cJSON、WebSocket、LVGL/LodePNG、摄像头/DVP、AES DMA 与屏幕 JPEG 分配器）注入经审阅的补丁覆盖层；一旦上游源码与预期哈希不符即刻中止构建。详见 [依赖与补丁维护](docs/dependency-maintenance.md)。
 
+## BigSmart 模拟器
+
+使用 Node.js 24 与 pnpm 12 安装站点依赖后运行 `pnpm --dir site dev`，打开 `/simulator/` 即可在 V6 三维装配体上直接交互 16 款真实 LVGL 应用、拆解内部零件并导出 30 fps Blender 屏幕轨道。站点自带已验证的 WebAssembly 构建产物；改动界面后重建模块、重放手势记录或更新三维模型的步骤见 [模拟器文档](tools/simulator/README.md)。
+
 ## 宿主机测试
 
 宿主机测试独立于固件交叉编译，在 WSL 或 Linux 下运行。单跑一个测试套件：

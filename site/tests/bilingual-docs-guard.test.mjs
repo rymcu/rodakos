@@ -273,13 +273,13 @@ test('2. Zero language-suffix markdown files (*.en.md, *.zh.md, *_CN.md, *_EN.md
   )
 })
 
-test('3. 1:1 file existence and structural parity across all 46 tier1Pairs + 22 site docs pairs + 7 .navigation.yml pairs', () => {
+test('3. 1:1 file existence and structural parity across all 47 tier1Pairs + 22 site docs pairs + 7 .navigation.yml pairs', () => {
   const manifest = loadManifest()
   assert.equal(manifest.zhNominalizedVerbBaseline, 0)
   assert.equal(
     manifest.tier1Pairs.length,
-    46,
-    `Expected exactly 46 static tier1Pairs in docs/bilingual-manifest.json, got ${manifest.tier1Pairs.length}`
+    47,
+    `Expected exactly 47 static tier1Pairs in docs/bilingual-manifest.json, got ${manifest.tier1Pairs.length}`
   )
 
   // Legacy unsplit site/content/docs directory must not remain populated
@@ -322,12 +322,12 @@ test('3. 1:1 file existence and structural parity across all 46 tier1Pairs + 22 
     )
   }))
 
-  const all68MdPairs = [...manifest.tier1Pairs, ...siteMdPairs]
-  assert.equal(all68MdPairs.length, 68)
+  const all69MdPairs = [...manifest.tier1Pairs, ...siteMdPairs]
+  assert.equal(all69MdPairs.length, 69)
 
   const mismatches = []
 
-  for (const pair of all68MdPairs) {
+  for (const pair of all69MdPairs) {
     const zhAbs = path.join(ROOT, pair.zh)
     const enAbs = path.join(ROOT, pair.en)
     if (!isExistingFile(zhAbs)) {
@@ -391,7 +391,7 @@ test('3. 1:1 file existence and structural parity across all 46 tier1Pairs + 22 
   )
 
   // Ensure no orphan English docs exist in docs/en/** or site/content/en/docs/**
-  const declaredEnMdSet = new Set(all68MdPairs.map((p) => p.en))
+  const declaredEnMdSet = new Set(all69MdPairs.map((p) => p.en))
   const actualEnMd = [
     ...walkFiles(path.join(ROOT, 'docs/en'), (name) => /\.md$/i.test(name)).map(toRepoRel),
     ...walkFiles(enSiteRoot, (name) => /\.md$/i.test(name)).map(toRepoRel)
@@ -542,7 +542,7 @@ test('6. Markdown relative links and /docs/... & /en/docs/... routes exist, neve
   assert.deepEqual(formatFindings(linkViolations), [])
 })
 
-test('7. Live repository source-path existence guard across all 136 paired docs, contracts/**/*.md, and docs/ota-release-readiness.md', () => {
+test('7. Live repository source-path existence guard across all 138 paired docs, contracts/**/*.md, and docs/ota-release-readiness.md', () => {
   const manifest = loadManifest()
   const zhSiteRoot = path.join(ROOT, manifest.siteDocsPairRoot.zhDir)
   const enSiteRoot = path.join(ROOT, manifest.siteDocsPairRoot.enDir)
@@ -554,8 +554,8 @@ test('7. Live repository source-path existence guard across all 136 paired docs,
   ]
   assert.equal(
     pairedDocs.length,
-    136,
-    `Expected 136 paired Markdown files (68 pairs), got ${pairedDocs.length}`
+    138,
+    `Expected 138 paired Markdown files (69 pairs), got ${pairedDocs.length}`
   )
 
   const targets = Array.from(
