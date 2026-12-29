@@ -1,4 +1,4 @@
-import { FPS, HEIGHT, OP, Player, THEMES, WIDTH, cameraExample, parseTrack, encodePng } from '~/lib/simulator'
+import { FPS, HEIGHT, MAX_FRAME_INPUTS, OP, Player, THEMES, WIDTH, cameraExample, parseTrack, encodePng } from '~/lib/simulator'
 import type { Factory, Input, Track } from '~/lib/simulator'
 import { SMART_COLOR_SWATCHES } from './useRodakDemoOs'
 
@@ -146,18 +146,15 @@ export function useBigSmartSimulator() {
 
   function send(op: number, x = 0, y = 0) {
     if (op === OP.orientation) orientation = [x, y, op]
-    if (!player) return
-    if (!interactive.value) {
-      if (op === OP.up && !movie?.replay) player.input([x, y, op])
-      return
-    }
+    if (!player || !interactive.value) return
     const event: Input = [x, y, op]
     if (movie) {
       const queue = movie.pending
       const previous = queue.at(-1)
       if ((op === OP.down || op === OP.orientation) && previous?.[2] === op
         && queue.length > 1 && queue.at(-2)?.[2] === op) queue[queue.length - 1] = event
-      else if (queue.length < 128) queue.push(event)
+      // Leave room for a final up even if a burst of events fills the queue.
+      else if (queue.length + movie.track.frames[movie.index]!.length < MAX_FRAME_INPUTS - 1) queue.push(event)
       return
     }
     player.input(event)
@@ -181,6 +178,7 @@ export function useBigSmartSimulator() {
   }
 
   function fail(kind: 'recording' | 'input', cause: unknown) {
+    player?.releaseTouch()
     movie = undefined
     mode.value = 'idle'
     error.value = kind
@@ -207,6 +205,7 @@ export function useBigSmartSimulator() {
   async function begin(replay?: Track) {
     if (!create || !player || busy.value) return
     const id = ++generation
+    player.releaseTouch()
     mode.value = 'starting'
     progress.value = 0
     try {
@@ -249,10 +248,10 @@ export function useBigSmartSimulator() {
 
   function cancel() {
     ++generation
+    player?.releaseTouch()
     movie = undefined
     mode.value = 'idle'
     progress.value = 0
-    send(OP.up)
   }
 
   function advance(m: Movie, sim: Player, elapsed: number) {

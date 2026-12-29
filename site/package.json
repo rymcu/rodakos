@@ -12,7 +12,7 @@
     "postinstall": "nuxt prepare",
     "typecheck": "nuxt typecheck",
     "test:protocols": "node tests/protocol-logic.test.mjs",
-    "test:simulator": "node ../tools/simulator/test.mjs && node tests/assembly.test.mjs",
+    "test:simulator": "node ../tools/simulator/test.mjs && node --test tests/simulator-keys.test.mjs && node tests/assembly.test.mjs",
     "pack:assembly": "node scripts/pack-assembly.mjs",
     "pack:simulator": "node scripts/export-simulator.mjs"
   },

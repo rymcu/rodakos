@@ -2,6 +2,7 @@
 import { HEIGHT, OP, THEMES, WIDTH } from '~/lib/simulator'
 import type { Finish, Part, View, createBigSmart } from '~/lib/bigSmartScene'
 import type { Target } from '~/lib/bigSmartInput'
+import { createBoardKey } from '~/lib/bigSmartKeys'
 
 const props = defineProps<{ standalone?: boolean }>()
 const { locale } = useLandingCopy()
@@ -9,6 +10,16 @@ const { withBase } = useSiteAssetUrl()
 const en = computed(() => locale.value === 'en')
 const t = (zh: string, english: string) => en.value ? english : zh
 const sim = useBigSmartSimulator()
+const boardKeys = {
+  boot: createBoardKey(gesture => sim.send(OP.boot, gesture)),
+  io10: createBoardKey(gesture => sim.send(OP.io10, gesture))
+}
+
+function resetKeys() {
+  boardKeys.boot.reset()
+  boardKeys.io10.reset()
+}
+
 const { active, apps, interactive, running, busy, sleeping, mode, progress, result, duration, error } = sim
 const canvasHost = useTemplateRef<HTMLDivElement>('canvasHost')
 const fileInput = useTemplateRef<HTMLInputElement>('fileInput')
@@ -54,10 +65,12 @@ const tabs = computed(() => [
   ['capture', t('录制与重放', 'Record'), 'i-lucide-clapperboard']
 ] as const)
 const themes = computed(() => [t('深色', 'Dark'), t('浅色', 'Light'), t('蓝色', 'Blue'), t('绿色', 'Green')])
+const io10Hint = computed(() => t('IO10 · 单击控制中心，双击智能家居，按住 2 秒锁屏',
+  'IO10 · Tap for controls, double-tap for Smart, hold 2 s to lock'))
 const hint = computed(() => {
   switch (hover.value) {
     case 'boot': return t('BOOT · 返回桌面', 'BOOT · Home')
-    case 'io10': return t('IO10 · 单击控制中心，双击智能家居，长按锁屏', 'IO10 · Controls / Double tap Smart / Hold to lock')
+    case 'io10': return io10Hint.value
     case 'power': return t('电源 · 模拟息屏或唤醒', 'Power · Sleep or wake')
     case 'display': return t('点击、滑动或长按屏幕', 'Tap, swipe or hold the display')
   }
@@ -82,12 +95,16 @@ let resetFallbackInput: (() => void) | undefined
 
 watch(mode, (next, prev) => {
   if (next === 'starting' || next === 'packing' || (prev !== 'idle' && next === 'idle')) {
+    resetKeys()
     viewer?.resetInput()
     resetFallbackInput?.()
   }
 }, { flush: 'sync' })
 
+watch(sleeping, resetKeys, { flush: 'sync' })
+
 function setView(next: View) {
+  resetKeys()
   view.value = next
   detail.value = undefined
   exploded.value = next === 'exploded' ? 100 : 0
@@ -209,6 +226,7 @@ async function loadModel() {
   const host = canvasHost.value
   if (!host) return
   modelState.value = 'loading'
+  resetKeys()
   resetFallbackInput?.()
   resetFallbackInput = undefined
   fallbackAbort?.abort()
@@ -219,6 +237,7 @@ async function loadModel() {
     if (disposed) return
     const model = await createBigSmart(host, sim.display(), withBase('hardware/bigsmart-v6.glb'), {
       send: sim.send,
+      boardKeys,
       inspect,
       enabled: () => interactive.value,
       hover: hit => { hover.value = hit },
@@ -241,6 +260,7 @@ async function loadModel() {
 
 onMounted(() => {
   window.addEventListener('keydown', escape)
+  window.addEventListener('blur', resetKeys)
   observer = new IntersectionObserver(([entry]) => {
     visible = entry?.isIntersecting ?? false
     cancelAnimationFrame(animation)
@@ -259,6 +279,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   disposed = true
   window.removeEventListener('keydown', escape)
+  window.removeEventListener('blur', resetKeys)
+  resetKeys()
   if (full.value) document.body.style.overflow = previousOverflow
   observer?.disconnect()
   fallbackAbort?.abort()
@@ -448,10 +470,13 @@ onBeforeUnmount(() => {
                 data-testid="sim-home" @click="sim.send(OP.home)" />
               <UButton v-if="modelState === 'fallback'" color="neutral" variant="outline" size="sm"
                 :aria-label="t('BOOT 键', 'BOOT key')" :title="t('BOOT 键', 'BOOT key')" :disabled="!interactive || sleeping"
-                data-testid="sim-boot" @click="sim.send(OP.boot)">BOOT</UButton>
+                data-testid="sim-boot" class="touch-none select-none" v-bind="boardKeys.boot.button"
+                @contextmenu.prevent>BOOT</UButton>
               <UButton icon="i-lucide-sliders-horizontal" color="neutral" variant="outline" size="sm"
-                :aria-label="t('控制中心', 'Controls')" :title="t('控制中心', 'Controls')" :disabled="!interactive || sleeping"
-                data-testid="sim-io10" @click="sim.send(OP.io10)" />
+                :label="modelState === 'fallback' ? 'IO10' : undefined"
+                :aria-label="io10Hint" :title="io10Hint" :disabled="!interactive || sleeping"
+                data-testid="sim-io10" class="touch-none select-none" v-bind="boardKeys.io10.button"
+                @contextmenu.prevent />
               <UButton icon="i-lucide-power" :color="sleeping ? 'primary' : 'neutral'" size="sm" variant="outline"
                 :aria-label="t('模拟电源键', 'Power')" :title="t('模拟电源键', 'Power')" :disabled="!interactive"
                 data-testid="sim-power" @click="sim.send(OP.power)" />

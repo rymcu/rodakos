@@ -1,6 +1,7 @@
 export const WIDTH = 320
 export const HEIGHT = 240
 export const FPS = 30
+export const MAX_FRAME_INPUTS = 128
 export const THEMES = ['dark', 'light', 'blue', 'green'] as const
 export type Theme = typeof THEMES[number]
 export type Input = [x: number, y: number, op: number]
@@ -67,7 +68,7 @@ export function parseTrack(text: string): Track {
     throw Error('Invalid RodakOS recording')
   }
   for (const row of data.frames) {
-    if (!Array.isArray(row) || row.length > 128 || !row.every(input => validEvent(input, apps.length, legacy))) {
+    if (!Array.isArray(row) || row.length > MAX_FRAME_INPUTS || !row.every(input => validEvent(input, apps.length, legacy))) {
       throw Error('Invalid LCD event')
     }
   }
@@ -83,6 +84,7 @@ export class Player {
   private revision = -1
   private brightness = -1
   private pointer: number
+  private pendingUp?: Input
 
   constructor(firmware: Firmware, theme = 0) {
     this.firmware = firmware
@@ -104,7 +106,20 @@ export class Player {
   get needsRestart() { return Boolean(this.firmware._sim_reboot()) }
 
   input([x, y, op]: Input) {
-    return Boolean(this.firmware._sim_dispatch(op, x, y))
+    const accepted = Boolean(this.firmware._sim_dispatch(op, x, y))
+    if (op === OP.down) {
+      if (accepted) this.pendingUp = [x, y, OP.up]
+    } else if (op !== OP.orientation && op !== OP.led) {
+      // sim_dispatch releases the screen before navigation and key commands.
+      this.pendingUp = undefined
+    }
+    return accepted
+  }
+
+  releaseTouch() {
+    const up = this.pendingUp
+    if (up) this.input(up)
+    return up
   }
 
   step(ms: number) {
@@ -145,6 +160,13 @@ export class Player {
         if (index < 0) throw Error(`Missing recorded app: ${id}`)
         this.input([index, 0, OP.launch])
       } else this.input(event)
+    }
+    if (i === track.frames.length - 1) {
+      // Close a held contact before rendering the last frame, also on old tracks
+      // without an explicit release. A full imported row still replays identically.
+      const up = this.releaseTouch()
+      const row = track.frames[i]!
+      if (up && row.length < MAX_FRAME_INPUTS) row.push(up)
     }
     const changed = this.step(frameMs(i))
     const previous = this.cues.at(-1)

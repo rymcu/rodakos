@@ -1,10 +1,12 @@
 import { Mesh, Plane, Raycaster, Vector2, Vector3 } from 'three'
 import type { PerspectiveCamera } from 'three'
 import { HEIGHT, OP, WIDTH } from './simulator'
+import type { BoardKeys } from './bigSmartKeys'
 
 export type Key = 'boot' | 'power' | 'io10'
 export type Target = Key | 'display'
 export interface Controls {
+  boardKeys: BoardKeys
   send: (op: number, x?: number, y?: number) => void
   hover: (hit?: Target) => void
   enabled: () => boolean
@@ -12,7 +14,7 @@ export interface Controls {
 }
 
 type Hit = { id: Target, mesh: Mesh }
-type Capture = Hit & { start: number, pointer: number, x: number, y: number }
+type Capture = Hit & { pointer: number, x: number, y: number }
 const forward = new Vector3(0, 0, 1)
 
 export function attachInput(canvas: HTMLCanvasElement, camera: PerspectiveCamera, lcd: Mesh,
@@ -25,7 +27,6 @@ export function attachInput(canvas: HTMLCanvasElement, camera: PerspectiveCamera
   const targets = new Map<Mesh, Target>([[lcd, 'display'], [keys.boot, 'boot'], [keys.power, 'power'], [keys.io10, 'io10']])
   const meshes = Array.from(targets.keys())
   let capture: Capture | undefined
-  let pending: { id: Key, timer: ReturnType<typeof setTimeout> } | undefined
   const abort = new AbortController()
   const options = { capture: true, signal: abort.signal }
   const bounds = lcd.geometry.boundingBox!
@@ -83,30 +84,18 @@ export function attachInput(canvas: HTMLCanvasElement, camera: PerspectiveCamera
     controls.send(down ? OP.down : OP.up, capture.x, capture.y)
   }
 
-  function key(id: Key, elapsed: number) {
-    if (id === 'power') { controls.send(OP.power); return }
-    const op = id === 'boot' ? OP.boot : OP.io10
-    if (pending) {
-      clearTimeout(pending.timer)
-      const other = pending.id
-      pending = undefined
-      if (other === id) { controls.send(op, 1); return }
-      controls.send(other === 'boot' ? OP.boot : OP.io10)
-    }
-    if (elapsed >= 650) { controls.send(op, 2); return }
-    pending = { id, timer: setTimeout(() => { pending = undefined; controls.send(op) }, 280) }
-  }
-
   function reset() {
     if (capture) {
-      if (capture.id === 'display') controls.send(OP.up, capture.x, capture.y)
-      else capture.mesh.position.z = 0
+      const previous = capture
       capture = undefined
+      if (previous.id === 'display') controls.send(OP.up, previous.x, previous.y)
+      else previous.mesh.position.z = 0
+      if (canvas.hasPointerCapture(previous.pointer)) canvas.releasePointerCapture(previous.pointer)
       controls.redraw()
     }
     controls.hover()
-    if (pending) clearTimeout(pending.timer)
-    pending = undefined
+    controls.boardKeys.boot.reset()
+    controls.boardKeys.io10.reset()
   }
 
   canvas.addEventListener('pointerdown', event => {
@@ -116,8 +105,9 @@ export function attachInput(canvas: HTMLCanvasElement, camera: PerspectiveCamera
     if (!hit) return
     event.stopImmediatePropagation()
     event.preventDefault()
-    canvas.setPointerCapture(event.pointerId)
-    capture = { ...hit, start: event.timeStamp, pointer: event.pointerId, x: 0, y: 0 }
+    if (hit.id === 'boot' || hit.id === 'io10') controls.boardKeys[hit.id].down(event)
+    else canvas.setPointerCapture(event.pointerId)
+    capture = { ...hit, pointer: event.pointerId, x: 0, y: 0 }
     if (hit.id === 'display') touch(event, true)
     else { hit.mesh.position.z = -0.008; controls.redraw() }
     controls.hover(hit.id)
@@ -137,10 +127,11 @@ export function attachInput(canvas: HTMLCanvasElement, camera: PerspectiveCamera
     else {
       capture.mesh.position.z = 0
       controls.redraw()
-      key(capture.id, event.timeStamp - capture.start)
+      if (capture.id === 'power') controls.send(OP.power)
+      else controls.boardKeys[capture.id].up(event)
     }
     capture = undefined
-    canvas.releasePointerCapture(event.pointerId)
+    if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId)
     controls.hover()
   }, options)
 
