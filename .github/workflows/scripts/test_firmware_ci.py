@@ -1291,14 +1291,19 @@ class StageBAuditTests(unittest.TestCase):
                                             "CONFIG_RODAKOS_WAKE_CHIME",
                                             "CONFIG_RODAKOS_VOICE_LOCAL_WAKE",
                                             "CONFIG_RODAKOS_VOICE_DIAGNOSTICS",
+                                            "CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK",
                                             "CONFIG_RODAKOS_AUDIO_MUSIC_PLAYER",
                                             "CONFIG_RODAKOS_AUDIO_RECORDER")}}
         sources = stage_b_sources(("audio", "voice"), components, config)
         symbols = {"rodakos::VoiceWakeService::Start()": "T"}
         self.assertEqual(firmware_ci.stage_b_problems(("audio", "voice"), components, config, sources, symbols), [])
-        off = {**config, "CONFIG_RODAKOS_VOICE_DIAGNOSTICS": "n"}
+        off = {**config, "CONFIG_RODAKOS_VOICE_DIAGNOSTICS": "n", "CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK": "n"}
         trimmed = stage_b_sources(("audio", "voice"), components, off)
         self.assertEqual(firmware_ci.stage_b_problems(("audio", "voice"), components, off, trimmed, symbols), [])
+        leaked_dual = {**symbols, "rodakos::VoiceDualMicSidechannel::Start(bool)": "T"}
+        self.assertTrue(any("VOICE_DUAL_MIC_DUCK" in p for p in
+                            firmware_ci.stage_b_problems(("audio", "voice"), components, off,
+                                                         trimmed, leaked_dual)))
         for method in ("StartPlaybackDiagnostic", "RunPlaybackDiagnostic", "GetPlaybackDiagnostic",
                        "ReplayDiagnosticFrames", "RequestPlaybackDiagnosticStop", "ReplayCurrentLocked"):
             leaked = {**symbols, f"rodakos::VoiceAssistantService::{method}()": "T"}

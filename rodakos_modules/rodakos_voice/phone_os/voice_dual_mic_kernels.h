@@ -220,10 +220,27 @@ struct alignas(16) Paths {
     }
 };
 
-// The regularization term bounds the step below 4.7. Q12 precision
+inline void Subtract(int16_t* pairs, const int16_t* prediction) {
+#if RODAKOS_DUAL_MIC_PIE
+    asm volatile(
+        "ee.vld.128.ip q0, %[pairs], 0\n\t"
+        "ee.vld.128.ip q2, %[est], 0\n\t"
+        "ee.vsubs.s16 q4, q0, q2\n\t"
+        "ee.vst.128.ip q4, %[pairs], 0"
+        :: [pairs] "a"(pairs), [est] "a"(prediction)
+        : "memory");
+#else
+    for (size_t i = 0; i < 8; ++i) {
+        pairs[i] = Clamp(pairs[i] - prediction[i]);
+    }
+#endif
+}
+
+// The regularization term bounds the step below 7.5. Q12 precision
 // retains both sign and headroom across the eight errors in this update.
 inline void Errors(int16_t* pairs, const int16_t* prediction, int16_t* gains, float learning) {
-    const int16_t step = static_cast<int16_t>(learning * 4096.f + .5f);
+    const float clamped = std::clamp(learning, 0.f, 7.5f);
+    const int16_t step = static_cast<int16_t>(clamped * 4096.f + .5f);
 #if RODAKOS_DUAL_MIC_PIE
     // Use exact arithmetic shifts throughout. The other SRCMB mode
     // perturbs values near half steps and accumulates error in Q14 taps.

@@ -12,6 +12,19 @@
 #include <esp_heap_caps.h>
 #if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS
 #include <esp_timer.h>
+#if defined(__XTENSA__) && defined(CONFIG_IDF_TARGET_ESP32S3)
+extern "C" {
+#include <eri.h>
+}
+#include <esp_cpu.h>
+#include <xtensa-debug-module.h>
+#include <xtensa/xt_perf_consts.h>
+#define RODAKOS_DUAL_MIC_CPU_PMU 1
+#else
+#define RODAKOS_DUAL_MIC_CPU_PMU 0
+#endif
+#else
+#define RODAKOS_DUAL_MIC_CPU_PMU 0
 #endif
 
 namespace rodakos {
@@ -27,22 +40,53 @@ using echo_analysis::Complex;
 using echo_analysis::FastRecip;
 using echo_analysis::kTaps;
 
-constexpr size_t kHop = 64;
-constexpr size_t kFft = 2 * kHop;
-constexpr size_t kBins = kHop + 1;
-static_assert(kFft == 128 && kTaps == kHop);
+// 10 ms hop at 8 kHz (160 input frames at 16 kHz) gives strictly 2 hops per
+// 320-frame (20 ms) capture block, eliminating 3-hop CPU spikes while keeping
+// the 128-point FFT (62.5 Hz bin spacing) with 48-sample (37.5%) overlap.
+constexpr size_t kFft = 128;
+constexpr size_t kHop = 80;
+constexpr size_t kOverlap = kFft - kHop;
 constexpr size_t kFirstVoiceBin = 4;  // 250 Hz
 constexpr size_t kLastVoiceBin = 51;  // 3187.5 Hz
+constexpr size_t kSpeechBins = kLastVoiceBin - kFirstVoiceBin + 1;
+static_assert(kFft == 128 && kTaps == 64 && kHop == 80 && kOverlap == 48);
 constexpr float kMinReferencePower = 64.f * 64.f;
-constexpr uint32_t kWarmup = 55;  // 440 ms
-constexpr unsigned kLearnedHops = 24;
-constexpr unsigned kEvidence = 6;  // 48 ms at an 8 ms hop
-constexpr unsigned kHold = 400 / 8;
-constexpr unsigned kHoldLimit = 800 / 8;
-constexpr unsigned kCooldown = (650 + 7) / 8;
+constexpr int64_t kMinReferenceWindowEnergy = static_cast<int64_t>(kTaps) * 64 * 64;
+constexpr uint32_t kWarmup = 44;  // 440 ms at 10 ms hop
+constexpr unsigned kLearnedHops = 20;  // 200 ms
+constexpr unsigned kEvidence = 5;  // 50 ms at 10 ms hop
+// Cover TX DMA (~100 ms), AFE group delay (~140 ms), input-power history (200 ms)
+// and VoiceBargeInPolicy's 360 ms confirmation window without mid-phrase release.
+constexpr unsigned kHold = 640 / 10;
+constexpr unsigned kHoldLimit = 1200 / 10;
+constexpr unsigned kCooldown = 650 / 10;
 
 // Two counts of FFT noise per bin, in the scaled power domain.
 constexpr float kFloor = 4.f / (64.f * 64.f);
+
+// Compact read-only FFT table kept inside PSRAM State (zero static internal DRAM,
+// avoiding slow DIO Flash DROM misses on ESP32-S3).
+struct RuntimeTables {
+    alignas(16) int16_t twiddle[128];
+    alignas(16) int16_t flat_window[128];
+    uint8_t indices[kLastVoiceBin + 1][2];
+};
+
+#if RODAKOS_DUAL_MIC_CPU_PMU
+constexpr uint32_t kIrqCycleCtrl =
+    (static_cast<uint32_t>(XTPERF_MASK_CYCLES) << PMCTRL_MASK_SHIFT) |
+    (static_cast<uint32_t>(XTPERF_CNT_CYCLES) << PMCTRL_SELECT_SHIFT) |
+    (0U << PMCTRL_TRACELEVEL_SHIFT) | PMCTRL_KRNLCNT;
+
+inline void EnsureIrqCycleCounter() {
+    if (eri_read(ERI_PERFMON_PMCTRL0) != kIrqCycleCtrl) {
+        eri_write(ERI_PERFMON_PMCTRL0, kIrqCycleCtrl);
+    }
+    if ((eri_read(ERI_PERFMON_PGM) & PGM_PMEN) == 0U) {
+        eri_write(ERI_PERFMON_PGM, PGM_PMEN);
+    }
+}
+#endif
 
 struct Direction {
     unsigned low = 0;
@@ -57,6 +101,7 @@ struct Band {
 
     // Returns the joint power, negated for bins below the innovation gate.
     float Observe(Complex x, Complex y, float rate, float weight, float burst,
+                  float floor, float allowance, bool trained,
                   size_t k, Direction& direction) {
         const float p = x.power();
         const float q = y.power();
@@ -71,7 +116,7 @@ struct Band {
         const auto measured = x * y.conjugate();
         const auto prior = cross;
         cross = prior + (measured - prior) * weight;
-        if (k < kFirstVoiceBin || k > kLastVoiceBin) return -energy;
+        if (!trained) return -energy;
         if (energy <= .75f * expected) return -energy;
         const auto small = std::min(p, q);
         if (small < .08f * energy || small < 8.f * kFloor) return -energy;
@@ -86,8 +131,6 @@ struct Band {
         // Multiply |X - C Y / b|^2 and its expected error by b^2. The
         // reverse prediction uses conjugate(C) and a^2. Both inequalities
         // share the same real cross term and require no per-bin division.
-        const float floor = kInnovation * kFloor;
-        const float allowance = kInnovation * rate;
         const float common = c * allowance - dot2;
         if (b * ((p - floor - sx * allowance) * b + common) + c * q < 0.f ||
             a * ((q - floor - sy * allowance) * a + common) + c * p < 0.f) return -energy;
@@ -104,8 +147,12 @@ struct Band {
 };
 
 struct Analysis {
-    float norm, sum, ref_mean;
+    int64_t norm;
+    int64_t hop_energy;
+    int32_t hop_dc;
+    float ref_mean;
     size_t filled;
+    size_t recent_pos;
     uint32_t age, learned, run;
     unsigned phase, hold, remaining, cooldown;
     struct Evidence {
@@ -120,40 +167,54 @@ struct Analysis {
 
     dual_mic::Paths paths;
     dual_mic::MicHistory microphones;
-    alignas(16) float recent[kTaps];
-    alignas(16) int16_t block[2 * kFft];
-    alignas(16) int16_t previous[kHop * 2];
-    Band bands[kBins];
+    alignas(16) int16_t recent[kTaps];
+    alignas(16) int16_t current[kHop * 2];
+    alignas(16) int16_t previous[kOverlap * 2];
+    Band bands[kSpeechBins];
     dual_mic::Decimator input;
 
-    __attribute__((noinline)) void CancelQuad(const int16_t* raw) {
+    void CancelQuad(const int16_t* raw) {
         dual_mic::Decimated samples;
         dual_mic::Decimator::Filter(samples, raw);
         const auto* loopback = samples.reference;
-        float energy = norm;
-        float dc = sum;
+        int64_t energy = norm;
+        int64_t h_energy = hop_energy;
+        int32_t dc = hop_dc;
+        const size_t pos = recent_pos;
         for (size_t j = 0; j < 4; ++j) {
-            const float sample = static_cast<float>(loopback[j]);
-            const float old = recent[filled + j];
+            const int32_t sample = loopback[j];
+            const int32_t sq = sample * sample;
+            const int32_t old = recent[pos + j];
             dc += sample;
-            energy += sample * sample - old * old;
-            recent[filled + j] = sample;
+            h_energy += sq;
+            energy += sq - (old * old);
+            recent[pos + j] = static_cast<int16_t>(sample);
         }
-        sum = dc;
-        const float reference_power = std::max(0.f, energy);
-        norm = reference_power;
+        recent_pos = (pos + 4) & (kTaps - 1);
+        hop_dc = dc;
+        hop_energy = h_energy;
+        norm = energy;
         paths.Append(loopback);
-        int16_t* dst = block + 2 * (filled + kHop);
+        int16_t* dst = current + 2 * filled;
         microphones.Filter(samples, dst);
-        if (reference_power < kTaps * kMinReferencePower) {
+        if (energy < kMinReferenceWindowEnergy) {
             paths.Rotate();
         } else {
-            // Q14 tap precision plus the 15-bit shift in the four-error update.
-            const float step = (.14f * (1U << 29)) * FastRecip(reference_power + kTaps * 500.f * 500.f);
-            alignas(16) int16_t estimate[8], gains[8];
+            alignas(16) int16_t estimate[8];
             paths.Predict(estimate);
-            dual_mic::Errors(dst, estimate, gains, step);
-            paths.Adapt(gains);
+            // Adapt once per four quads (2 ms cadence) with matched step rate to cut
+            // PSRAM history-matrix traffic by 75% without losing echo cancellation.
+            if ((filled & 12U) != 12U) {
+                dual_mic::Subtract(dst, estimate);
+                paths.Rotate();
+            } else {
+                // Q14 tap precision plus the 15-bit shift in the four-error update.
+                const float step = (.28f * (1U << 29)) *
+                                   FastRecip(static_cast<float>(energy) + kTaps * 500.f * 500.f);
+                alignas(16) int16_t gains[8];
+                dual_mic::Errors(dst, estimate, gains, step);
+                paths.Adapt(gains);
+            }
         }
         filled += 4;
         phase = 0;
@@ -169,7 +230,7 @@ struct Analysis {
             coverage * share * confidence, direction.in_phase,
             static_cast<uint8_t>(std::min(3U, direction.lateral)),
             static_cast<uint8_t>(std::min(2U, direction.low)), third_peak, broadband};
-        // A new run overwrites all six slots before it can request a gain change.
+        // A new run overwrites all five slots before it can request a gain change.
         if (run + 1 < kEvidence) return false;
         float total = 0.f, peak = 0.f;
         unsigned wide = 0;
@@ -182,11 +243,11 @@ struct Analysis {
             peaks += item.third;
             wide += item.broadband;
         }
-        // A fading strike can stay above the noise floor for six hops.
+        // A fading strike can stay above the noise floor for five hops.
         // One broadband hop can also be the onset of a sustained vowel.
         if (peaks < 3 || direction.in_phase < (wide >= 2 ? .625f : .2f) * peak) return false;
-        return (spatial >= 12 && low_count >= 10 && total > 20.f) ||
-               (spatial >= 1 && low_count >= 2 && total > 40.f);
+        return (spatial >= 10 && low_count >= 8 && total > 17.f) ||
+               (spatial >= 1 && low_count >= 2 && total > 34.f);
     }
 
 
@@ -228,46 +289,52 @@ struct Analysis {
 
 struct VoiceDualMicSidechannel::State {
     Analysis a;
-    dual_mic::FftTables tables = dual_mic::kTables;
-    static constexpr size_t kSpeechBins = kLastVoiceBin - kFirstVoiceBin + 1;
-    float peaks[kSpeechBins];
-    uint8_t bins[kSpeechBins];
+    RuntimeTables tables;
     Stats stats;
 
-    echo_analysis::StereoBin Unpack(size_t k) const {
-        const auto* p = a.block + tables.indices[k][0];
-        const auto* q = a.block + tables.indices[k][1];
+    echo_analysis::StereoBin Unpack(const int16_t* fft_buf, size_t k) const {
+        const auto* p = fft_buf + tables.indices[k][0];
+        const auto* q = fft_buf + tables.indices[k][1];
         return dual_mic::Unpack(p, q);
     }
 
-    bool Analyze(float power, bool& spatial) {
-        dual_mic::Transform(a.block, tables.twiddle);
+    bool Analyze(int16_t* fft_buf, float power, bool& spatial) {
+        dual_mic::Transform(fft_buf, tables.twiddle);
         if (a.learned < 64) ++a.learned;
         const float weight = FastRecip(static_cast<float>(a.learned));
         a.ref_mean += weight * (power - a.ref_mean);
         const float rate = std::clamp((power + 2500.f) * FastRecip(a.ref_mean + 2500.f), .25f, 6.f);
         // An abrupt independent source must not retrain the loudspeaker baseline.
         const float burst = a.learned > 10 ? .0025f * weight : weight;
+        const bool trained = a.learned >= kLearnedHops;
+        const float floor = kInnovation * kFloor;
+        const float allowance = kInnovation * rate;
         Direction direction;
+        float peaks[kSpeechBins];
+        uint8_t bins[kSpeechBins];
         unsigned votes = 0;
         float strongest = 0.f, speech_power = 0.f, low_power = 0.f;
-        for (size_t k = 0; k < kBins; ++k) {
-            const auto [x, y] = Unpack(k);
-            const bool speech = k >= kFirstVoiceBin && k <= kLastVoiceBin;
-            const float score = a.bands[k].Observe(x, y, rate, weight, burst, k, direction);
-            if (k < kFirstVoiceBin) low_power -= score;
-            if (speech) {
-                const float energy = std::abs(score);
-                strongest = std::max(strongest, energy);
-                speech_power += energy;
-                if (score > 0.f) {
-                    peaks[votes] = score;
-                    bins[votes++] = static_cast<uint8_t>(k);
-                }
+        if (trained) {
+            for (size_t k = 0; k < kFirstVoiceBin; ++k) {
+                const auto [x, y] = Unpack(fft_buf, k);
+                low_power += x.power() + y.power();
+            }
+        }
+        for (size_t k = kFirstVoiceBin; k <= kLastVoiceBin; ++k) {
+            const auto [x, y] = Unpack(fft_buf, k);
+            const float score = a.bands[k - kFirstVoiceBin].Observe(
+                x, y, rate, weight, burst, floor, allowance, trained, k, direction);
+            if (!trained) continue;
+            const float energy = std::abs(score);
+            strongest = std::max(strongest, energy);
+            speech_power += energy;
+            if (score > 0.f) {
+                peaks[votes] = score;
+                bins[votes++] = static_cast<uint8_t>(k);
             }
         }
         // A bass pulse can excite several harmonics above the voice-band floor.
-        if (low_power > speech_power || votes < 3 || a.learned < kLearnedHops ||
+        if (!trained || low_power > speech_power || votes < 3 ||
             strongest >= .78f * speech_power) return false;
         size_t last_peak = 0;
         float top = 0.f, second = 0.f, third = 0.f, total = 0.f;
@@ -303,10 +370,13 @@ struct VoiceDualMicSidechannel::State {
             a.paths.ClearHistory();
             a.microphones = {};
             std::memset(a.recent, 0, sizeof(a.recent));
-            std::memset(a.block, 0, sizeof(a.block));
+            std::memset(a.current, 0, sizeof(a.current));
             std::memset(a.previous, 0, sizeof(a.previous));
             std::memset(&a.input, 0, sizeof(a.input));
-            a.sum = a.norm = 0;
+            a.hop_dc = 0;
+            a.hop_energy = 0;
+            a.recent_pos = 0;
+            a.norm = 0;
             a.idle = true;
         }
         a.filled += 4;
@@ -321,18 +391,23 @@ struct VoiceDualMicSidechannel::State {
     }
 
     void Hop() {
-        // Re-anchor the sliding norm so long quiet gaps do not retain cancellation drift.
-        const float* current = a.recent;
-        a.norm = echo_analysis::DotProduct(current, current, kTaps);
-        const float power = (a.norm - a.sum * a.sum / kHop) / kHop;
-        dual_mic::Window(a.block, a.previous, tables.window);
-        a.sum = 0.f;
+        const float dc = static_cast<float>(a.hop_dc);
+        const float power = std::max(
+            0.f, (static_cast<float>(a.hop_energy) - dc * dc * (1.f / kHop)) * (1.f / kHop));
+        alignas(16) int16_t fft_buf[2 * kFft];
+        dual_mic::WindowStride(fft_buf, a.previous, tables.flat_window, kOverlap / 4);
+        dual_mic::WindowStride(fft_buf + kOverlap * 2, a.current,
+                               tables.flat_window + kOverlap, kHop / 4);
+        std::memcpy(a.previous, a.current + (kHop - kOverlap) * 2,
+                    kOverlap * 2 * sizeof(int16_t));
+        a.hop_dc = 0;
+        a.hop_energy = 0;
         a.filled = 0;
         ++stats.hops;
         if (a.age < kWarmup) ++a.age;
         bool spatial = false;
         const bool reference = power >= kMinReferencePower;
-        const bool evidence = reference && Analyze(power, spatial);
+        const bool evidence = reference && Analyze(fft_buf, power, spatial);
         a.Advance(reference, evidence, spatial, stats);
     }
 };
@@ -340,12 +415,16 @@ struct VoiceDualMicSidechannel::State {
 VoiceDualMicSidechannel::~VoiceDualMicSidechannel() { Stop(); }
 
 bool VoiceDualMicSidechannel::Start(bool four_slot) {
-    static_assert(sizeof(State) <= 7 * 1024);
+    static_assert(sizeof(State) <= 5 * 1024);
     Stop();
     if (!four_slot) return false;
     void* memory = heap_caps_aligned_calloc(16, 1, sizeof(State), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!memory) return false;
     state_ = new (memory) State{};
+    std::memcpy(state_->tables.twiddle, dual_mic::kTables.twiddle, sizeof(state_->tables.twiddle));
+    std::memcpy(state_->tables.flat_window, dual_mic::kTables.flat_window,
+                sizeof(state_->tables.flat_window));
+    std::memcpy(state_->tables.indices, dual_mic::kTables.indices, sizeof(state_->tables.indices));
     return true;
 }
 
@@ -375,6 +454,11 @@ bool VoiceDualMicSidechannel::Process(const int16_t* tdm, size_t frames, int vol
     }
 #if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS
     const int64_t start = esp_timer_get_time();
+#if RODAKOS_DUAL_MIC_CPU_PMU
+    EnsureIrqCycleCounter();
+    const uint32_t irq_before = eri_read(ERI_PERFMON_PM0);
+    const uint32_t cycles_before = esp_cpu_get_cycle_count();
+#endif
 #endif
     // An observation at the unity-gain boundary must never turn into a live
     // request when the user raises the volume into the conditioned range.
@@ -404,7 +488,7 @@ bool VoiceDualMicSidechannel::Process(const int16_t* tdm, size_t frames, int vol
             if (a.phase != 8) continue;
             raw = a.input.buffer;
         }
-        if (a.norm < kTaps * kMinReferencePower && state_->QuietQuad(raw)) {
+        if (a.norm < kMinReferenceWindowEnergy && state_->QuietQuad(raw)) {
             begin = tdm;
             continue;
         }
@@ -414,14 +498,102 @@ bool VoiceDualMicSidechannel::Process(const int16_t* tdm, size_t frames, int vol
         if (a.filled == kHop) state_->Hop();
     }
 #if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS
+#if RODAKOS_DUAL_MIC_CPU_PMU
+    const uint32_t cycles_after = esp_cpu_get_cycle_count();
+    const uint32_t irq_after = eri_read(ERI_PERFMON_PM0);
+#endif
     const auto elapsed = static_cast<uint32_t>(esp_timer_get_time() - start);
     Stats& stats = state_->stats;
     ++stats.blocks;
     if (elapsed >= 350) ++stats.wall_ge_350us;
     stats.total_wall_us += elapsed;
     stats.max_wall_us = std::max(stats.max_wall_us, elapsed);
+#if RODAKOS_DUAL_MIC_CPU_PMU
+    if (irq_after == irq_before) {
+        const uint32_t cpu_us = (cycles_after - cycles_before) / CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
+        ++stats.cpu_blocks;
+        if (cpu_us >= 350) ++stats.cpu_ge_350us;
+        stats.total_cpu_us += cpu_us;
+        stats.max_cpu_us = std::max(stats.max_cpu_us, cpu_us);
+    }
+#endif
 #endif
     return a.hold != 0;
 }
+
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+bool VoiceDualMicSidechannel::RunSilentBenchmark(BenchmarkResult& out) {
+    out = {};
+    out.state_bytes = static_cast<uint32_t>(sizeof(State));
+    constexpr size_t kFrames = 320;
+    constexpr size_t kThrashBytes = 64 * 1024;
+    auto* tdm = static_cast<int16_t*>(
+        heap_caps_aligned_calloc(16, kFrames * 4, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    auto* thrash = static_cast<uint32_t*>(
+        heap_caps_aligned_calloc(16, kThrashBytes / sizeof(uint32_t), sizeof(uint32_t),
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!tdm || !thrash) {
+        heap_caps_free(tdm);
+        heap_caps_free(thrash);
+        return false;
+    }
+    // Synthesize worst-case active modulated loopback + nonlinear harmonics + external speech
+    // so every block exercises NLMS, FFT, 48-bin innovation, peak selection and SpatialEvidence.
+    for (size_t n = 0; n < kFrames; ++n) {
+        const double t = static_cast<double>(n) * 6.283185307179586 / 16000.0;
+        const double loopback = 6000.0 * (std::sin(375.0 * t) + 0.4 * std::sin(875.0 * t));
+        const double distortion = 900.0 * (std::cos(750.0 * t) + std::sin(1250.0 * t) + 0.6 * std::cos(1750.0 * t));
+        const double voice = 1200.0 * (std::sin(500.0 * t) + std::sin(1000.0 * t) +
+                                       std::cos(1500.0 * t) + std::sin(2000.0 * t));
+        tdm[n * 4] = static_cast<int16_t>(-0.24 * loopback - 0.8 * distortion + 0.85 * voice);
+        tdm[n * 4 + 1] = static_cast<int16_t>(loopback);
+        tdm[n * 4 + 2] = static_cast<int16_t>(0.3 * loopback + distortion + voice);
+        tdm[n * 4 + 3] = 0;
+    }
+
+    auto run_pass = [&](bool cold, uint32_t& blocks, uint32_t& cpu_blocks,
+                        uint32_t& mean_cpu_us, uint32_t& max_cpu_us, uint32_t& cpu_ge_350us) -> bool {
+        VoiceDualMicSidechannel detector;
+        if (!detector.Start(true)) return false;
+        // Reach steady trained state (age >= 55 hops, learned >= 24 hops => 25 x 20 ms blocks).
+        for (int i = 0; i < 25; ++i) {
+            detector.Process(tdm, kFrames, 100, true, false);
+        }
+        detector.state_->stats = {};
+        volatile uint32_t sink = 0;
+        for (int i = 0; i < 64; ++i) {
+            if (cold) {
+                for (size_t j = 0; j < kThrashBytes / sizeof(uint32_t); j += 8) {
+                    thrash[j] += 1U;
+                    sink ^= thrash[j];
+                }
+                // Match CaptureTask: input_.Read + SelectMainMicrophone touch `tdm`
+                // right before dual_mic_.Process() while `State` stays cold-evicted.
+                for (size_t j = 0; j < kFrames * 4; j += 32) {
+                    sink ^= static_cast<uint32_t>(tdm[j]);
+                }
+            }
+            detector.Process(tdm, kFrames, 100, true, false);
+        }
+        (void)sink;
+        const Stats after = detector.stats();
+        blocks = after.blocks;
+        cpu_blocks = after.cpu_blocks;
+        mean_cpu_us = cpu_blocks ? static_cast<uint32_t>(after.total_cpu_us / cpu_blocks) : 0U;
+        max_cpu_us = after.max_cpu_us;
+        cpu_ge_350us = after.cpu_ge_350us;
+        return true;
+    };
+
+    const bool ok =
+        run_pass(false, out.warm_blocks, out.warm_cpu_blocks, out.warm_mean_cpu_us,
+                 out.warm_max_cpu_us, out.warm_cpu_ge_350us) &&
+        run_pass(true, out.cold_blocks, out.cold_cpu_blocks, out.cold_mean_cpu_us,
+                 out.cold_max_cpu_us, out.cold_cpu_ge_350us);
+    heap_caps_free(tdm);
+    heap_caps_free(thrash);
+    return ok;
+}
+#endif
 
 }  // namespace rodakos

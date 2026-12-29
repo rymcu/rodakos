@@ -8,6 +8,7 @@ namespace rodakos::dual_mic {
 struct FftTables {
     alignas(16) int16_t twiddle[128];
     alignas(16) int16_t window[128];
+    alignas(16) int16_t flat_window[128];
     uint8_t indices[65][2];
 };
 
@@ -31,6 +32,7 @@ inline constexpr FftTables kTables = [] {
         // Pair four coefficients for this hop with four for the next.
         const size_t group = (i % 64) / 4;
         table.window[8 * group + 4 * (i / 64) + i % 4] = sine[2 * i + 1];
+        table.flat_window[i] = sine[2 * i + 1];
         if (i < 64) {
             table.twiddle[2 * i] = sine[128 + 2 * reverse[i]];
             table.twiddle[2 * i + 1] = sine[2 * reverse[i]];
@@ -146,13 +148,14 @@ inline void Transform(int16_t* data, const int16_t* roots) {
 #endif
 }
 
-inline void Window(int16_t* block, int16_t* previous, const int16_t* window) {
-    auto* current = block + 128;
+inline void Window(int16_t* block, const int16_t* current, int16_t* previous,
+                   const int16_t* window) {
+    auto* dst_hi = block + 128;
 #if RODAKOS_DUAL_MIC_PIE
     asm volatile(
         "wsr.sar %[shift]\n\t"
         "loop %[count], 1f\n\t"
-        "ee.vld.128.ip q0, %[current], 0\n\t"
+        "ee.vld.128.ip q0, %[src], 16\n\t"
         "ee.vld.128.ip q1, %[begin], 0\n\t"
         "ee.vld.128.ip q2, %[begin], 16\n\t"
         "ee.vzip.16 q1, q2\n\t"
@@ -161,9 +164,9 @@ inline void Window(int16_t* block, int16_t* previous, const int16_t* window) {
         "ee.vmul.s16 q5, q0, q2\n\t"
         "ee.vst.128.ip q3, %[block], 16\n\t"
         "ee.vst.128.ip q4, %[previous], 16\n\t"
-        "ee.vst.128.ip q5, %[current], 16\n\t"
+        "ee.vst.128.ip q5, %[hi], 16\n\t"
         "1:"
-        : [current] "+&a"(current), [begin] "+&a"(window),
+        : [src] "+&a"(current), [hi] "+&a"(dst_hi), [begin] "+&a"(window),
           [previous] "+&a"(previous), [block] "+&a"(block)
         : [shift] "a"(15), [count] "a"(16) : "memory");
 #else
@@ -171,7 +174,35 @@ inline void Window(int16_t* block, int16_t* previous, const int16_t* window) {
         block[i] = previous[i];
         const size_t j = (i / 8) * 8 + (i % 8) / 2;
         previous[i] = static_cast<int16_t>((current[i] * window[j]) >> 15);
-        current[i] = static_cast<int16_t>((current[i] * window[j + 4]) >> 15);
+        dst_hi[i] = static_cast<int16_t>((current[i] * window[j + 4]) >> 15);
+    }
+#endif
+}
+
+inline void Window(int16_t* block, int16_t* previous, const int16_t* window) {
+    Window(block, block + 128, previous, window);
+}
+
+// Multiply `quads * 4` stereo pairs from `src` by `flat_window` into `dst`.
+inline void WindowStride(int16_t* dst, const int16_t* src, const int16_t* flat_window,
+                         size_t quads) {
+#if RODAKOS_DUAL_MIC_PIE
+    asm volatile(
+        "wsr.sar %[shift]\n\t"
+        "loop %[count], 1f\n\t"
+        "ee.vld.128.ip q0, %[src], 16\n\t"
+        "ee.vld.l.64.ip q1, %[w], 0\n\t"
+        "ee.vld.l.64.ip q2, %[w], 8\n\t"
+        "ee.vzip.16 q1, q2\n\t"
+        "ee.vmul.s16 q3, q0, q1\n\t"
+        "ee.vst.128.ip q3, %[dst], 16\n\t"
+        "1:"
+        : [src] "+&a"(src), [w] "+&a"(flat_window), [dst] "+&a"(dst)
+        : [shift] "a"(15), [count] "a"(quads) : "memory");
+#else
+    for (size_t i = 0; i < quads * 4; ++i) {
+        dst[2 * i] = static_cast<int16_t>((src[2 * i] * flat_window[i]) >> 15);
+        dst[2 * i + 1] = static_cast<int16_t>((src[2 * i + 1] * flat_window[i]) >> 15);
     }
 #endif
 }

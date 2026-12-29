@@ -9,7 +9,7 @@
 
 namespace {
 using rodakos::VoiceDualMicSidechannel;
-constexpr size_t kHop = 128;
+constexpr size_t kHop = 160;
 
 struct Room {
     VoiceDualMicSidechannel detector;
@@ -112,20 +112,20 @@ RODAK_TEST("A broadband strike with a decaying tail cannot sustain a duck reques
     reject_strike(12, 40);
 }
 
-RODAK_TEST("Reference windows require six usable hops after warmup and gain changes") {
+RODAK_TEST("Reference windows require five usable hops after warmup and gain changes") {
     Room room;
     for (int i = 0; i < 100; ++i) RODAK_CHECK_FALSE(room.Step(0, 90, true, false, false));
     RODAK_CHECK_EQ(room.detector.stats().reference_windows, 0U);
     for (int i = 0; i < 80; ++i) RODAK_CHECK_FALSE(room.Step(0, 90, true, true));
-    for (int i = 0; i < 5; ++i) RODAK_CHECK_FALSE(room.Step());
+    for (int i = 0; i < 4; ++i) RODAK_CHECK_FALSE(room.Step());
     RODAK_CHECK_EQ(room.detector.stats().reference_windows, 0U);
     RODAK_CHECK_FALSE(room.Step());
     RODAK_CHECK_EQ(room.detector.stats().reference_windows, 1U);
     RODAK_CHECK_FALSE(room.Step(0, 90, true, true));
-    for (int i = 0; i < 5; ++i) RODAK_CHECK_FALSE(room.Step());
+    for (int i = 0; i < 4; ++i) RODAK_CHECK_FALSE(room.Step());
     RODAK_CHECK_EQ(room.detector.stats().reference_windows, 1U);
     room.detector.ResetPlayback();
-    for (int i = 0; i < 59; ++i) RODAK_CHECK_FALSE(room.Step());
+    for (int i = 0; i < 47; ++i) RODAK_CHECK_FALSE(room.Step());
     RODAK_CHECK_EQ(room.detector.stats().reference_windows, 1U);
     RODAK_CHECK_FALSE(room.Step());
     RODAK_CHECK_EQ(room.detector.stats().reference_windows, 2U);
@@ -133,9 +133,9 @@ RODAK_TEST("Reference windows require six usable hops after warmup and gain chan
 
 RODAK_TEST("A quiet playback start cannot train the spatial predictor") {
     Room room;
-    for (int i = 0; i < 64; ++i) RODAK_CHECK_FALSE(room.Step(0, 90, true, false, false));
-    // The first 23 active hops only train. The sixth usable hop ends at hop 29.
-    for (int i = 0; i < 28; ++i) RODAK_CHECK_FALSE(room.Step());
+    for (int i = 0; i < 50; ++i) RODAK_CHECK_FALSE(room.Step(0, 90, true, false, false));
+    // The first 19 active hops only train. The fifth usable hop ends at hop 24.
+    for (int i = 0; i < 23; ++i) RODAK_CHECK_FALSE(room.Step());
     RODAK_CHECK_EQ(room.detector.stats().reference_windows, 0U);
     RODAK_CHECK_FALSE(room.Step());
     RODAK_CHECK_EQ(room.detector.stats().reference_windows, 1U);
@@ -160,31 +160,31 @@ RODAK_TEST("A missing read clears partial decimation groups and unfinished hops"
 RODAK_TEST("Dual mic waits for sustained off-axis speech and bounds renewal and cooldown") {
     Room room;
     room.Train();
-    for (int i = 0; i < 5; ++i) RODAK_CHECK_FALSE(room.Step(1100));
-    int onset = 5;
+    for (int i = 0; i < 4; ++i) RODAK_CHECK_FALSE(room.Step(1100));
+    int onset = 4;
     while (onset < 20 && !room.Step(1100)) ++onset;
     RODAK_CHECK(onset < 20);
     int held = 1;
     while (held < 200 && room.Step(1100)) ++held;
-    RODAK_CHECK(held > 56 && held <= 125);
-    for (int i = 0; i < 80; ++i) RODAK_CHECK_FALSE(room.Step(1100));
+    RODAK_CHECK(held > 64 && held <= 121);
+    for (int i = 0; i < 64; ++i) RODAK_CHECK_FALSE(room.Step(1100));
     RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
 }
 
 RODAK_TEST("Dual mic clears stale evidence on playback, gain and volume changes") {
     Room room;
-    for (int i = 0; i < 50; ++i) RODAK_CHECK_FALSE(room.Step(i < 40 ? 0 : 1300));
+    for (int i = 0; i < 40; ++i) RODAK_CHECK_FALSE(room.Step(i < 32 ? 0 : 1300));
     room.Train();
-    for (int i = 0; i < 4; ++i) RODAK_CHECK_FALSE(room.Step(1300));
+    for (int i = 0; i < 3; ++i) RODAK_CHECK_FALSE(room.Step(1300));
     for (int i = 0; i < 16; ++i) RODAK_CHECK_FALSE(room.Step(1300, 100, true, true));
-    for (int i = 0; i < 5; ++i) RODAK_CHECK_FALSE(room.Step(1300));
+    for (int i = 0; i < 4; ++i) RODAK_CHECK_FALSE(room.Step(1300));
     RODAK_CHECK_FALSE(room.Step(1300, 100, false));
-    for (int i = 0; i < 70; ++i) RODAK_CHECK_FALSE(room.Step(1300, 84));
+    for (int i = 0; i < 60; ++i) RODAK_CHECK_FALSE(room.Step(1300, 84));
     room.Train();
     for (int i = 0; i < 20; ++i) room.Step(1300, 85);
     RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
     RODAK_CHECK_FALSE(room.Step(1300, 86));
-    for (int i = 0; i < 4; ++i) RODAK_CHECK_FALSE(room.Step(1300, 86));
+    for (int i = 0; i < 3; ++i) RODAK_CHECK_FALSE(room.Step(1300, 86));
     RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
     RODAK_CHECK_FALSE(room.Step(1300, 84));
 }
@@ -224,9 +224,9 @@ RODAK_TEST("Dual mic preserves hop boundaries across 320-frame reads and irregul
         RODAK_CHECK_EQ(room.detector.stats().evidence_hops, other.stats().evidence_hops);
     }
     RODAK_CHECK_EQ(rodakos_test::aligned_allocations, allocations);
-    RODAK_CHECK_EQ(other.stats().hops, 250U);
+    RODAK_CHECK_EQ(other.stats().hops, 200U);
     RODAK_CHECK_EQ(other.stats().candidates, 1U);
-    RODAK_CHECK(other.stats().longest_run >= 6U);
+    RODAK_CHECK(other.stats().longest_run >= 5U);
 }
 
 RODAK_TEST("Dual mic rejects a sustained single note and DC on the reference") {
@@ -272,23 +272,23 @@ RODAK_TEST("One narrow difference tone cannot trigger during a change in speaker
     }
 }
 
-RODAK_TEST("An unrenewed request lasts 400 ms and a playback reset needs a fresh baseline") {
+RODAK_TEST("An unrenewed request lasts 640 ms and a playback reset needs a fresh baseline") {
     Room room;
     room.Train();
     int onset = 0;
     while (onset < 20 && !room.Step(1200)) ++onset;
-    RODAK_CHECK(onset >= 5 && onset < 20);
+    RODAK_CHECK(onset >= 4 && onset < 20);
     int held = 1;
     while (held < 100 && room.Step(0, 90, true, false, false)) ++held;
     // The decimator can keep the reference active into the first silent hop.
-    RODAK_CHECK(held == 50 || held == 51);
+    RODAK_CHECK(held == 64 || held == 65);
     room.detector.ResetPlayback();
-    for (int i = 0; i < 54; ++i) RODAK_CHECK_FALSE(room.Step(i < 40 ? 0 : 1200));
+    for (int i = 0; i < 43; ++i) RODAK_CHECK_FALSE(room.Step(i < 30 ? 0 : 1200));
     RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
 }
 
-RODAK_TEST("A delayed off-axis source can arrive at either microphone first") {
-    for (int lag : {-3, 3}) {
+RODAK_TEST("Frontal and lateral external sources are detected across small and large lags") {
+    for (int lag : {-3, -1, 0, 1, 3}) {
         Room room;
         room.Train();
         constexpr double omega = 6.283185307179586 * 500 / 16000;
@@ -307,7 +307,7 @@ RODAK_TEST("A delayed off-axis source can arrive at either microphone first") {
             if (room.detector.Process(samples.data(), kHop, 90, true, false) &&
                 first_request < 0) first_request = hop;
         }
-        RODAK_CHECK(first_request >= 5 && first_request < 20);
+        RODAK_CHECK(first_request >= 4 && first_request < 20);
         RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
     }
 }
@@ -318,9 +318,9 @@ RODAK_TEST("Reference pauses advance the hold and cooldown identically across sp
     whole.Train();
     split.Train();
     bool seen = false;
-    for (int i = 0; i < 120; ++i) {
-        auto samples = whole.Samples<320>(i < 10 || i >= 70 ? 1200 : 0);
-        if (i >= 10 && i < 70) samples.fill(0);
+    for (int i = 0; i < 140; ++i) {
+        auto samples = whole.Samples<320>(i < 10 || i >= 90 ? 1200 : 0);
+        if (i >= 10 && i < 90) samples.fill(0);
         const bool actual = whole.detector.Process(samples.data(), 320, 90, true, false);
         split.detector.Process(samples.data(), 3, 90, true, false);
         split.detector.Process(samples.data() + 12, 90, 90, true, false);
@@ -329,7 +329,7 @@ RODAK_TEST("Reference pauses advance the hold and cooldown identically across sp
         RODAK_CHECK_EQ(whole.detector.stats().hops, split.detector.stats().hops);
         RODAK_CHECK_EQ(whole.detector.stats().candidates, split.detector.stats().candidates);
         if (i < 10) seen |= actual;
-        if (i >= 32 && i < 70) RODAK_CHECK_FALSE(actual);
+        if (i >= 46 && i < 90) RODAK_CHECK_FALSE(actual);
     }
     RODAK_CHECK(seen);
     RODAK_CHECK_EQ(whole.detector.stats().candidates, 2U);
@@ -341,7 +341,7 @@ RODAK_TEST("Gain changes immediately revoke an active request and start the rele
     for (int hop = 0; hop < 10; ++hop) room.Step(1300);
     RODAK_CHECK(room.Step(1300));
     RODAK_CHECK_FALSE(room.Step(1300, 90, true, true));
-    for (int hop = 0; hop < 81; ++hop) RODAK_CHECK_FALSE(room.Step(1300));
+    for (int hop = 0; hop < 65; ++hop) RODAK_CHECK_FALSE(room.Step(1300));
     RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
 }
 
@@ -365,4 +365,10 @@ RODAK_TEST("A read can start on any halfword and split a decimation group after 
         RODAK_CHECK_EQ(room.detector.stats().candidates, split.stats().candidates);
         RODAK_CHECK_EQ(room.detector.stats().evidence_hops, split.stats().evidence_hops);
     }
+}
+
+RODAK_TEST("Silent benchmark runs without leaking temporary PSRAM buffers") {
+    VoiceDualMicSidechannel::BenchmarkResult result{};
+    RODAK_CHECK(VoiceDualMicSidechannel::RunSilentBenchmark(result));
+    RODAK_CHECK(result.state_bytes > 0U && result.state_bytes <= 5U * 1024U);
 }

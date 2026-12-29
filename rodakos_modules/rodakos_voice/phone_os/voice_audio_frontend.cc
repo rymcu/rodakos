@@ -682,9 +682,13 @@ bool VoiceAudioFrontend::Start(const VoiceRecorderConfig& config) {
         return false;
     }
 
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+#if !defined(RODAKOS_VOICE_DUCK_DB) || RODAKOS_VOICE_DUCK_DB != 0 || RODAKOS_VOICE_HAS_DIAGNOSTICS
     if (input_.IsFourSlotTdm() && !dual_mic_.Start(true)) {
         ESP_LOGW(TAG, "No PSRAM for dual-mic analysis, continuing at unity gain");
     }
+#endif
+#endif
     xSemaphoreTake(mutex_, portMAX_DELAY);
     conversation_starting_ = false;
     input_open_ = true;
@@ -728,21 +732,28 @@ void VoiceAudioFrontend::Stop() {
     ResetAdcHeadroomLocked();
     xSemaphoreGive(mutex_);
     StopAfe();
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     if (dual_mic_.enabled()) {
         const auto stats = dual_mic_.stats();
         ESP_LOGI(TAG, "Dual-mic stats: hops=%u evidence=%u longest=%u candidates=%u "
-                      "blocks=%u mean_wall_us=%u max_wall_us=%u reference_windows=%u wall_ge_350us=%u",
+                      "blocks=%u mean_wall_us=%u max_wall_us=%u reference_windows=%u wall_ge_350us=%u "
+                      "cpu_blocks=%u mean_cpu_us=%u max_cpu_us=%u cpu_ge_350us=%u",
                  static_cast<unsigned>(stats.hops), static_cast<unsigned>(stats.evidence_hops),
                  static_cast<unsigned>(stats.longest_run), static_cast<unsigned>(stats.candidates),
                  static_cast<unsigned>(stats.blocks),
                  static_cast<unsigned>(stats.blocks ? stats.total_wall_us / stats.blocks : 0),
                  static_cast<unsigned>(stats.max_wall_us),
                  static_cast<unsigned>(stats.reference_windows),
-                 static_cast<unsigned>(stats.wall_ge_350us));
+                 static_cast<unsigned>(stats.wall_ge_350us),
+                 static_cast<unsigned>(stats.cpu_blocks),
+                 static_cast<unsigned>(stats.cpu_blocks ? stats.total_cpu_us / stats.cpu_blocks : 0),
+                 static_cast<unsigned>(stats.max_cpu_us),
+                 static_cast<unsigned>(stats.cpu_ge_350us));
     }
 #endif
     dual_mic_.Stop();
+#endif
     input_.CloseForOwner(kConversationAudioInputOwner);
 }
 
@@ -1857,6 +1868,7 @@ void VoiceAudioFrontend::CaptureTask() {
                 // Analyze the raw read before the AFE can evict it from cache.
                 // StopAfe waits for this lease and the epoch check follows the feed.
                 bool request = false;
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
                 if (dual_mic_.enabled() && (playback & 1U)) {
                     if (analysis_epoch != playback) {
                         dual_mic_.ResetPlayback();
@@ -1866,6 +1878,10 @@ void VoiceAudioFrontend::CaptureTask() {
                     request = dual_mic_.Process(samples.data(), samples.size() / kInputChannels,
                                                 volume, true, transitioning) && volume > 85;
                 }
+#else
+                (void)transitioning;
+                (void)analysis_epoch;
+#endif
                 for (size_t i = 0; i < samples.size() / kInputChannels; ++i) {
                     afe_feed_buffer.push_back(selected_samples[i]);
                     afe_feed_buffer.push_back(samples[i * 4 + 1]);

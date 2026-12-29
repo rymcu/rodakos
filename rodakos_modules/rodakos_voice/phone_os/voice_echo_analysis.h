@@ -1,9 +1,11 @@
 #pragma once
 
+#include "phone_os/voice_features.h"
+
 #include <cstddef>
 #include <cstdint>
 
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_WAKE_AEC
 #include <dsps_dotprod.h>
 #endif
 #ifdef __XTENSA__
@@ -32,7 +34,7 @@ struct Complex {
 };
 
 inline float DotProduct(const float* a, const float* b, size_t len) {
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_WAKE_AEC
     float out = 0.f;
     dsps_dotprod_f32(a, b, &out, static_cast<int>(len));
     return out;

@@ -43,7 +43,7 @@ set(_rodak_voice_srcs
 )
 
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
-    foreach(_rodak_voice_leaf LOCAL_WAKE DIAGNOSTICS)
+    foreach(_rodak_voice_leaf LOCAL_WAKE DIAGNOSTICS DUAL_MIC_DUCK)
         if(NOT DEFINED CONFIG_RODAKOS_VOICE_${_rodak_voice_leaf})
             message(FATAL_ERROR
                 "rodakos_voice: CONFIG_RODAKOS_VOICE_${_rodak_voice_leaf} is missing from "
@@ -71,6 +71,10 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
             "phone_os/voice_wake_echo_diagnostic.cc"
             "phone_os/voice_wake_evaluator.cc")
     endif()
+    if(NOT CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK)
+        list(REMOVE_ITEM _rodak_voice_srcs
+            "phone_os/voice_dual_mic_sidechannel.cc")
+    endif()
 endif()
 
 idf_component_register(
@@ -90,7 +94,10 @@ set_property(CACHE RODAKOS_VOICE_DUCK_DB PROPERTY STRINGS 0 6 9)
 if(NOT RODAKOS_VOICE_DUCK_DB MATCHES "^(0|6|9)$")
     message(FATAL_ERROR "RODAKOS_VOICE_DUCK_DB must be 0, 6 or 9")
 endif()
-set_source_files_properties("phone_os/voice_assistant_service.cc" PROPERTIES
+set_source_files_properties(
+    "phone_os/voice_assistant_service.cc"
+    "phone_os/voice_audio_frontend.cc"
+    PROPERTIES
     COMPILE_DEFINITIONS "RODAKOS_VOICE_DUCK_DB=${RODAKOS_VOICE_DUCK_DB}")
 
 idf_build_get_property(_rodak_release_tests RODAKOS_RELEASE_TESTS)
@@ -105,8 +112,9 @@ endif()
 # it in ota_0 instead of changing the partition table.
 idf_component_get_property(ESP_SR_COMPONENT_DIR espressif__esp-sr COMPONENT_DIR)
 idf_component_get_property(ESP_DSP_COMPONENT_LIB espressif__esp-dsp COMPONENT_LIB)
-# Conversation analysis uses ESP-DSP even when local wake is trimmed.
-target_link_libraries(${COMPONENT_LIB} PRIVATE ${ESP_DSP_COMPONENT_LIB})
+if(CMAKE_BUILD_EARLY_EXPANSION OR (CONFIG_RODAKOS_VOICE_LOCAL_WAKE AND CONFIG_RODAKOS_WAKE_AEC))
+    target_link_libraries(${COMPONENT_LIB} PRIVATE ${ESP_DSP_COMPONENT_LIB})
+endif()
 idf_build_get_property(RODAKOS_BUILD_DIR BUILD_DIR)
 set(RODAKOS_SR_MODELS_BIN "${RODAKOS_BUILD_DIR}/srmodels/srmodels.bin")
 file(GLOB_RECURSE RODAKOS_SR_MODEL_INPUTS CONFIGURE_DEPENDS

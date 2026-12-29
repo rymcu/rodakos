@@ -21,6 +21,7 @@ RODAK_TEST("Q15 window, twiddles and packed bin pairs match the analytic tables"
         const auto expected = static_cast<int16_t>(32767 * std::sin(pi * (k + .5) / 128));
         const size_t index = 8 * ((k % 64) / 4) + 4 * (k / 64) + k % 4;
         RODAK_CHECK_EQ(table.window[index], expected);
+        RODAK_CHECK_EQ(table.flat_window[k], expected);
         if (k < 64) {
             const double angle = pi * ReverseBin(k) / 128;
             RODAK_CHECK_EQ(table.twiddle[2 * k], static_cast<int16_t>(32767 * std::cos(angle)));
@@ -48,6 +49,14 @@ RODAK_TEST("The packed sine window keeps the two half-overlaps in chronological 
             const int w = static_cast<int>(32767. * std::sin(pi * (i / 2 + .5) / 128));
             RODAK_CHECK_EQ(block[i], (x * w) >> 15);
         }
+    }
+    alignas(16) int16_t raw[256]{}, strided[256]{};
+    for (int i = 0; i < 256; ++i) raw[i] = static_cast<int16_t>(((i * 19237 + 1579) % 65536) - 32768);
+    WindowStride(strided, raw, kTables.flat_window, 12);
+    WindowStride(strided + 96, raw + 96, kTables.flat_window + 48, 20);
+    for (int i = 0; i < 256; ++i) {
+        const int w = static_cast<int>(32767. * std::sin(pi * (i / 2 + .5) / 128));
+        RODAK_CHECK_EQ(strided[i], (raw[i] * w) >> 15);
     }
 }
 
@@ -232,12 +241,15 @@ RODAK_TEST("Paired predictions and updates match two independent sliding 64-tap 
 RODAK_TEST("Dual mic computes independent gains for four residual pairs") {
     using namespace rodakos::dual_mic;
     alignas(16) int16_t residual[8]{4, -3, 2, 17, -32768, 32767, 32767, -32768};
+    alignas(16) int16_t sub_only[8]{4, -3, 2, 17, -32768, 32767, 32767, -32768};
     alignas(16) int16_t predicted[8]{-11, 10, 8, 5, 10000, -5000, -32768, 32767};
     alignas(16) int16_t gains[8];
     Errors(residual, predicted, gains, 2.5f);
+    Subtract(sub_only, predicted);
     const int16_t expected[8]{15, -13, -6, 12, -32768, 32767, 32767, -32768};
     for (size_t i = 0; i < 8; ++i) {
         RODAK_CHECK_EQ(residual[i], expected[i]);
+        RODAK_CHECK_EQ(sub_only[i], expected[i]);
         RODAK_CHECK_EQ(gains[i], Clamp(static_cast<int32_t>(std::floor(2.5 * expected[i] + .5))));
     }
 }

@@ -51,4 +51,13 @@ config RODAKOS_VOICE_DIAGNOSTICS
         wake-echo playback, and synthetic clip wake evaluation into
         rodakos_voice.
 
+config RODAKOS_VOICE_DUAL_MIC_DUCK
+    bool "Duck high-volume playback using dual-microphone spatial innovation"
+    default y
+    help
+        Compiles VoiceDualMicSidechannel into rodakos_voice to detect far-field
+        double-talk on four-slot TDM boards during high-volume assistant playback
+        and request smooth post-limiter playback ducking. Disable on single-mic
+        or two-slot voice products to omit the dual-mic analyzer.
+
 endmenu

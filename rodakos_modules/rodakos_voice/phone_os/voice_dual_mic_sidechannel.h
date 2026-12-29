@@ -1,5 +1,7 @@
 #pragma once
 
+#include "phone_os/voice_features.h"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -18,7 +20,29 @@ public:
         uint32_t wall_ge_350us = 0;
         uint32_t max_wall_us = 0;
         uint64_t total_wall_us = 0;
+        uint32_t cpu_blocks = 0;
+        uint32_t cpu_ge_350us = 0;
+        uint32_t max_cpu_us = 0;
+        uint64_t total_cpu_us = 0;
     };
+
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    struct BenchmarkResult {
+        uint32_t state_bytes = 0;
+        uint32_t warm_blocks = 0;
+        uint32_t warm_cpu_blocks = 0;
+        uint32_t warm_mean_cpu_us = 0;
+        uint32_t warm_max_cpu_us = 0;
+        uint32_t warm_cpu_ge_350us = 0;
+        uint32_t cold_blocks = 0;
+        uint32_t cold_cpu_blocks = 0;
+        uint32_t cold_mean_cpu_us = 0;
+        uint32_t cold_max_cpu_us = 0;
+        uint32_t cold_cpu_ge_350us = 0;
+    };
+
+    static bool RunSilentBenchmark(BenchmarkResult& out);
+#endif
 
     VoiceDualMicSidechannel() = default;
     ~VoiceDualMicSidechannel();

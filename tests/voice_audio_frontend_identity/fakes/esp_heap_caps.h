@@ -17,7 +17,7 @@ inline size_t heap_caps_get_largest_free_block(uint32_t) { return 1024 * 1024; }
 inline void* heap_caps_malloc(size_t size, uint32_t) { return std::malloc(size); }
 inline void* heap_caps_aligned_calloc(size_t alignment, size_t n, size_t size, uint32_t caps) {
     const size_t bytes = (n * size + alignment - 1) / alignment * alignment;
-    if (rodakos_test::fail_large_aligned_allocation && bytes > 4096) return nullptr;
+    if (rodakos_test::fail_large_aligned_allocation && bytes > 2048) return nullptr;
     void* value = std::aligned_alloc(alignment, bytes);
     if (value != nullptr) {
         ++rodakos_test::aligned_allocations;

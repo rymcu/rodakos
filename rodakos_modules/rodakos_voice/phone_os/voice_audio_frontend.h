@@ -19,7 +19,9 @@
 #endif
 #include "phone_os/voice_mic_selector.h"
 #include "phone_os/voice_input_power_history.h"
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
 #include "phone_os/voice_dual_mic_sidechannel.h"
+#endif
 
 #include <array>
 #include <atomic>
@@ -248,7 +250,9 @@ private:
     // result from an earlier reply must never duck the next one.
     std::atomic<uint32_t> playback_epoch_{0};
     std::atomic<uint32_t> duck_epoch_{0};
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
     VoiceDualMicSidechannel dual_mic_;
+#endif
     const esp_afe_sr_iface_t* afe_iface_ = nullptr;
     esp_afe_sr_data_t* afe_data_ = nullptr;
     TaskHandle_t afe_fetch_task_ = nullptr;

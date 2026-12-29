@@ -279,6 +279,14 @@ def _check_no_duck(window, live_lines, volume, errors):
     output = report("Conversation output:", ("frames", "attenuated_frames"))
     detector = report("Dual-mic stats:", ("hops", "blocks", "candidates", "reference_windows",
                                           "mean_wall_us", "max_wall_us", "wall_ge_350us"))
+    if detector >= 0:
+        fields = window[detector].split("Dual-mic stats:", 1)[1]
+        for key in ("cpu_blocks", "mean_cpu_us", "max_cpu_us", "cpu_ge_350us"):
+            values = re.findall(rf"\b{key}=(\d+)\b", fields)
+            if len(values) == 1:
+                data[key] = int(values[0])
+            elif len(values) > 1:
+                errors.append(f"duplicate {key} in Dual-mic stats: report")
     stop = report("Interaction stopped:", ())
     if (len(live_lines) != 1 or not start < live_lines[0] < stats < min(output, detector)
             or max(output, detector) >= stop):
