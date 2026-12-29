@@ -37,12 +37,60 @@ extern "C" time_t time(time_t* out)
 }
 
 #ifdef __EMSCRIPTEN__
+#include <cctype>
+
+namespace {
+// Parse POSIX TZ standard offset `[std][+|-]hh[:mm[:ss]]` (positive = west of UTC).
+// Supports 3+ letter abbreviations, `<+08>` quoted names, and sub-hour offsets.
+int ParsePosixTzWestSeconds(const char* zone) {
+    constexpr int kDefaultShanghaiWest = -8 * 3600;
+    if (!zone || !*zone) return kDefaultShanghaiWest;
+    const char* p = zone;
+    if (*p == '<') {
+        ++p;
+        while (*p && *p != '>') ++p;
+        if (*p != '>') return kDefaultShanghaiWest;
+        ++p;
+    } else {
+        while (std::isalpha(static_cast<unsigned char>(*p))) ++p;
+    }
+    if (p == zone || !*p) return kDefaultShanghaiWest;
+    int sign = 1;
+    if (*p == '+' || *p == '-') {
+        sign = (*p == '-') ? -1 : 1;
+        ++p;
+    }
+    if (!std::isdigit(static_cast<unsigned char>(*p))) return kDefaultShanghaiWest;
+    auto read_part = [&](int max_val, int& out_val) {
+        if (!std::isdigit(static_cast<unsigned char>(*p))) return false;
+        int v = 0;
+        while (std::isdigit(static_cast<unsigned char>(*p))) {
+            v = v * 10 + (*p - '0');
+            ++p;
+            if (v > max_val) return false;
+        }
+        out_val = v;
+        return true;
+    };
+    int hours = 0, minutes = 0, seconds = 0;
+    if (!read_part(24, hours)) return kDefaultShanghaiWest;
+    if (*p == ':') {
+        ++p;
+        if (!read_part(59, minutes)) return kDefaultShanghaiWest;
+        if (*p == ':') {
+            ++p;
+            if (!read_part(59, seconds)) return kDefaultShanghaiWest;
+        }
+    }
+    return sign * (hours * 3600 + minutes * 60 + seconds);
+}
+}  // namespace
+
 // Browser libc uses the visitor's locale even after tzset(). The sample date is in winter
 // for every DST zone offered by TimeService, so the standard POSIX offset is sufficient.
 extern "C" tm* localtime_r(const time_t* input, tm* out) {
-    const char* zone = std::getenv("TZ");
-    const int west = zone && *zone ? std::atoi(zone + 3) : -8;
-    const time_t local = *input - west * 3600;
+    const int west = ParsePosixTzWestSeconds(std::getenv("TZ"));
+    const time_t local = *input - west;
     return gmtime_r(&local, out);
 }
 #endif

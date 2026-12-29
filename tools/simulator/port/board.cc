@@ -55,6 +55,8 @@ ButtonBindingService keys;
 LightService lights;
 Imu imu;
 MotionService motion(&imu);
+BoardButtonEventCallback button_callback = nullptr;
+void* button_context = nullptr;
 int led = 0;
 bool reboot = false;
 }  // namespace
@@ -64,7 +66,7 @@ BacklightAdapter::~BacklightAdapter() = default;
 bool BacklightAdapter::Initialize() { brightness_ = 100; return true; }
 void BacklightAdapter::SetBrightness(uint8_t value, bool) { brightness_ = std::min<uint8_t>(value, 100); }
 void BacklightAdapter::RestoreBrightness() {}
-bool RequestFactoryResetOnNextBoot() { return false; }
+bool RequestFactoryResetOnNextBoot() { return true; }
 bool RequestUsbMscModeOnNextBoot() { return false; }
 void esp_restart() { reboot = true; }
 
@@ -72,8 +74,13 @@ namespace rodakos {
 std::vector<BoardButtonDevice> DiscoverBoardButtons() {
     return {{"boot_button", "BOOT", 0, &keys}, {"io10_key_button", "IO10", 1, &keys}};
 }
-bool RegisterBoardButtonCallbacks(const std::vector<BoardButtonDevice>&,
-                                  BoardButtonEventCallback, void*) { return true; }
+bool RegisterBoardButtonCallbacks(const std::vector<BoardButtonDevice>& buttons,
+                                  BoardButtonEventCallback callback, void* user_data) {
+    if (buttons.empty() || callback == nullptr) return false;
+    button_callback = callback;
+    button_context = user_data;
+    return true;
+}
 std::vector<BoardLightDevice> DiscoverBoardLights() {
     return {{"board_rgb", "Board RGB", "WS2812", 0, 0, 1, true}};
 }
@@ -116,19 +123,19 @@ bool SetLight(int color, int brightness) {
 }
 bool RebootRequested() { return reboot; }
 
-bool PressKey(PhoneSystem& system, bool boot, int gesture) {
-    // Browser input is already debounced. Resolve the live binding without a FreeRTOS worker.
-    if (gesture < 0 || gesture >= static_cast<int>(kButtonEvents.size())) return false;
-    const char* id = boot ? "boot_button" : "io10_key_button";
-    const auto action = keys.GetBinding(id, kButtonEvents[gesture]).action;
-    auto& nav = system.navigation();
-    switch (action.type) {
-        case ButtonActionType::kHome: return nav.ReturnHome();
-        case ButtonActionType::kLock: return nav.Lock();
-        case ButtonActionType::kToggleControlCenter: return nav.ToggleControlCenter();
-        case ButtonActionType::kLaunchApp: return nav.Launch(action.app_id);
-        case ButtonActionType::kNone: return true;
+bool PressKey(PhoneSystem&, bool boot, int gesture) {
+    // Route debounced browser gestures through ButtonBindingService so armed hold confirmations
+    // (such as Settings factory reset on IO10) and custom bindings share the device code path.
+    static constexpr std::array<BoardButtonEvent, 3> kBoardEvents = {
+        BoardButtonEvent::kSingleClick,
+        BoardButtonEvent::kDoubleClick,
+        BoardButtonEvent::kLongPressStart,
+    };
+    if (gesture < 0 || gesture >= static_cast<int>(kBoardEvents.size()) || !button_callback) {
+        return false;
     }
-    return false;
+    const char* id = boot ? "boot_button" : "io10_key_button";
+    button_callback(id, kBoardEvents[gesture], button_context);
+    return keys.DrainQueuedEvents();
 }
 }  // namespace simulator

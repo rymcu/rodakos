@@ -556,6 +556,20 @@ void ButtonBindingService::DisarmHoldConfirmation() {
     capture_callback_ = nullptr;
 }
 
+bool ButtonBindingService::DrainQueuedEvents() {
+    if (event_queue_ == nullptr) {
+        return false;
+    }
+
+    QueuedButtonEvent event;
+    bool drained = false;
+    while (xQueueReceive(event_queue_, &event, 0) == pdPASS) {
+        ProcessQueuedEvent(event);
+        drained = true;
+    }
+    return drained;
+}
+
 bool ButtonBindingService::ConsumeCapturedEvent(const RegisteredButton& button,
                                                 ButtonEvent event) {
     std::function<void()> confirmed;

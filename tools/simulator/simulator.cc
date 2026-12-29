@@ -123,12 +123,14 @@ SIM_EXPORT int sim_reboot() { return simulator::RebootRequested(); }
 SIM_EXPORT const char* sim_app_id(int index) { return App(index) ? App(index)->id.c_str() : ""; }
 SIM_EXPORT const char* sim_app_title(int index) { return App(index) ? App(index)->title.c_str() : ""; }
 SIM_EXPORT int sim_theme() {
+    if (!ui) return 0;
     for (size_t i = 0; i < kThemes.size(); ++i) {
         if (ui->theme_name() == kThemes[i]) return static_cast<int>(i);
     }
     return 0;
 }
 SIM_EXPORT int sim_current() {
+    if (!phone) return -1;
     const auto id = phone->GetAppHostState().current_app_id;
     for (int i = 0; App(i); ++i) {
         if (App(i)->id == id) return i;
@@ -146,6 +148,12 @@ SIM_EXPORT int sim_dispatch(int op, int x, int y) {
         return 1;
     }
     if (op == 12) return simulator::SetLight(x, y);
+    if (op == 3) {
+        Release();
+        if (x < 0 || x >= static_cast<int>(kThemes.size())) return 0;
+        const auto& preset = kThemePresetOptions[ThemePresetIndex(kThemes[x])];
+        return SelectLocalThemePreset(services.appearance(), ui.get(), preset) && phone->RefreshTheme();
+    }
     if (op == 6) {
         Release();
         sleeping = !sleeping;
@@ -161,11 +169,6 @@ SIM_EXPORT int sim_dispatch(int op, int x, int y) {
     Release();
     switch (op) {
         case 2: return phone->ReturnHome();
-        case 3: {
-            if (x < 0 || x >= static_cast<int>(kThemes.size())) return 0;
-            const auto& preset = kThemePresetOptions[ThemePresetIndex(kThemes[x])];
-            return SelectLocalThemePreset(services.appearance(), ui.get(), preset) && phone->RefreshTheme();
-        }
         case 4: return phone->Back();
         case 5: return simulator::PressKey(*phone, false, x);
         case 7: return App(x) && phone->LaunchApp(App(x)->id);

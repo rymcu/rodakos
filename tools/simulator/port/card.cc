@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "card.h"
 #include "sim_board.h"
 #include "phone_os/phone_services.h"
@@ -58,7 +61,9 @@ public:
     }
     bool WriteFile(const std::string& path, const Bytes& data, bool append = false) override {
         const auto key = Path(path);
+        if (key == "/" || dirs_.contains(key)) { errno = EISDIR; return false; }
         if (files_.size() >= 128 && !files_.contains(key)) { errno = ENOSPC; return false; }
+        EnsureParents(key);
         auto& bytes = files_[key];
         if (append) bytes.insert(bytes.end(), data.begin(), data.end());
         else bytes = data;
@@ -82,7 +87,13 @@ public:
         std::erase_if(dirs_, [&](const auto& dir) { return dir.starts_with(child); });
         return true;
     }
-    bool CreateDirectory(const std::string& path) override { dirs_.insert(Path(path)); return true; }
+    bool CreateDirectory(const std::string& path) override {
+        const auto key = Path(path);
+        if (files_.contains(key)) { errno = EEXIST; return false; }
+        EnsureParents(key);
+        dirs_.insert(key);
+        return true;
+    }
     bool Rename(const std::string& src, const std::string& dest) override {
         const auto* file = Find(src);
         return file && WriteNewFile(dest, *file) && DeleteFile(src);
@@ -101,6 +112,11 @@ public:
         return &it->second;
     }
 private:
+    void EnsureParents(const std::string& key) {
+        for (size_t pos = key.find('/', 1); pos != std::string::npos; pos = key.find('/', pos + 1)) {
+            dirs_.insert(key.substr(0, pos));
+        }
+    }
     std::set<std::string> dirs_{"/", "/Photos", "/Music", "/Recordings"};
     std::map<std::string, Bytes> files_;
     std::map<std::string, uint64_t> modified_;
@@ -110,8 +126,25 @@ MemoryCard card;
 
 // Only ImageLibrary's stdio reader is redirected. No file path from the browser reaches the host.
 extern "C" FILE* sim_fopen(const char* path, const char* mode) {
+    if (!path || !mode || mode[0] != 'r') return nullptr;
     auto* bytes = card.Find(path);
-    if (!bytes || mode[0] != 'r') return nullptr;
+    if (!bytes) return nullptr;
+    if (bytes->empty()) {
+        // musl's fmemopen rejects size == 0 with EINVAL; provide a zero-length read-only stream.
+        static constexpr cookie_io_functions_t kEmptyIo = {
+            .read = [](void*, char*, size_t) -> ssize_t { return 0; },
+            .write = nullptr,
+            .seek = [](void*, off64_t* offset, int whence) -> int {
+                if (!offset || (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)) {
+                    return -1;
+                }
+                if (*offset < 0) return -1;
+                return 0;
+            },
+            .close = [](void*) -> int { return 0; },
+        };
+        return fopencookie(nullptr, "rb", kEmptyIo);
+    }
     return fmemopen(bytes->data(), bytes->size(), "rb");
 }
 
