@@ -23,6 +23,8 @@ struct esp_codec_dev_sample_info_t {
 
 namespace fake_codec {
 inline bool fail_volume_write = false;
+inline int fail_open_count = 0;
+inline int fail_volume_write_count = 0;
 inline bool fail_in_gain_write = false;
 inline bool fail_in_channel_gain_write = false;
 inline uint16_t fail_in_channel_gain_mask = 0;
@@ -87,6 +89,8 @@ inline void InvokeOnWrite() {
 inline void Reset() {
     SetOnWrite({});
     fail_volume_write = false;
+    fail_open_count = 0;
+    fail_volume_write_count = 0;
     fail_in_gain_write = false;
     fail_in_channel_gain_write = false;
     fail_in_channel_gain_mask = 0;
@@ -113,6 +117,10 @@ inline void Reset() {
 
 inline int esp_codec_dev_open(esp_codec_dev_handle_t, esp_codec_dev_sample_info_t* format) {
     ++fake_codec::opens;
+    if (fake_codec::fail_open_count > 0) {
+        --fake_codec::fail_open_count;
+        return -1;
+    }
     if (fake_codec::required_sample_rate != 0 &&
         format->sample_rate != fake_codec::required_sample_rate) {
         return -1;
@@ -129,6 +137,10 @@ inline int esp_codec_dev_close(esp_codec_dev_handle_t) {
 }
 inline int esp_codec_dev_set_out_vol(esp_codec_dev_handle_t, int volume) {
     ++fake_codec::volume_writes;
+    if (fake_codec::fail_volume_write_count > 0) {
+        --fake_codec::fail_volume_write_count;
+        return -1;
+    }
     if (!fake_codec::open || fake_codec::fail_volume_write) return -1;
     fake_codec::volume = volume;
     return ESP_CODEC_DEV_OK;

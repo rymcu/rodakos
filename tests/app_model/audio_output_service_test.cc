@@ -882,3 +882,35 @@ RODAK_TEST("Voice duck never touches the integer path and resets on close or a l
     RODAK_CHECK(output.WriteForOwner("music", probe.data(), 640, Duck::kMinus9Db, &changed));
     RODAK_CHECK_FALSE(changed);
 }
+
+RODAK_TEST("Audio output recovers from a single transient open or open-volume I2C failure") {
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    RODAK_CHECK(output.SetVolume(100));
+    fake_codec::fail_open_count = 1;
+    RODAK_CHECK(output.OpenForOwner("voice-assistant", 16000, 1, 16));
+    RODAK_CHECK_EQ(fake_codec::opens, 2);
+    RODAK_CHECK_EQ(fake_codec::closes, 0);
+    RODAK_CHECK_EQ(codec_volume, Codec(100));
+    output.CloseForOwner("voice-assistant");
+
+    ResetCodec();
+    rodakos::AudioOutputService output2;
+    RODAK_CHECK(output2.SetVolume(90));
+    fake_codec::fail_volume_write_count = 1;
+    RODAK_CHECK(output2.OpenForOwner("voice-assistant", 16000, 1, 16));
+    RODAK_CHECK_EQ(fake_codec::opens, 1);
+    RODAK_CHECK_EQ(fake_codec::closes, 0);
+    RODAK_CHECK_EQ(volume_writes, 2);
+    RODAK_CHECK_EQ(codec_volume, Codec(90));
+    output2.CloseForOwner("voice-assistant");
+
+    ResetCodec();
+    rodakos::AudioOutputService output3;
+    RODAK_CHECK(output3.SetVolume(90));
+    fake_codec::fail_volume_write_count = 2;
+    RODAK_CHECK_FALSE(output3.OpenForOwner("voice-assistant", 16000, 1, 16));
+    RODAK_CHECK_EQ(fake_codec::opens, 1);
+    RODAK_CHECK_EQ(fake_codec::closes, 1);
+    RODAK_CHECK_EQ(volume_writes, 2);
+}

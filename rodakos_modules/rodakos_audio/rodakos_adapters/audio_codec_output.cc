@@ -1,4 +1,5 @@
 #include "rodakos_adapters/audio_codec_output.h"
+#include "rodakos_adapters/i2c_bus_guard.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +11,10 @@
 #include <esp_err.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#ifdef ESP_PLATFORM
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#endif
 
 namespace rodakos {
 namespace {
@@ -102,6 +107,12 @@ esp_codec_dev_handle_t CodecFromHandle(void* dac_handle) {
     auto* handle = static_cast<dev_audio_codec_handles_t*>(dac_handle);
     return handle != nullptr ? handle->codec_dev : nullptr;
 }
+
+void TransientI2cRetryDelay() {
+#ifdef ESP_PLATFORM
+    vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(5)));
+#endif
+}
 }  // namespace
 
 int AudioCodecVolumeForUserVolume(int volume) {
@@ -128,7 +139,11 @@ bool AudioCodecOutput::Init() {
         return true;
     }
 
-    esp_err_t ret = esp_board_manager_init_device_by_name(kAudioDacDeviceName);
+    esp_err_t ret = ESP_OK;
+    {
+        I2cBusAccessLock i2c_lock;
+        ret = esp_board_manager_init_device_by_name(kAudioDacDeviceName);
+    }
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to initialize audio DAC (%s)", esp_err_to_name(ret));
         return false;
@@ -137,7 +152,10 @@ bool AudioCodecOutput::Init() {
     ret = esp_board_manager_get_device_handle(kAudioDacDeviceName, &dac_handle_);
     if (ret != ESP_OK || dac_handle_ == nullptr) {
         ESP_LOGE(TAG, "Failed to get audio DAC handle (%s)", esp_err_to_name(ret));
-        esp_board_manager_deinit_device_by_name(kAudioDacDeviceName);
+        {
+            I2cBusAccessLock i2c_lock;
+            esp_board_manager_deinit_device_by_name(kAudioDacDeviceName);
+        }
         dac_handle_ = nullptr;
         return false;
     }
@@ -150,7 +168,11 @@ bool AudioCodecOutput::Init() {
 void AudioCodecOutput::Deinit() {
     Close();
     if (initialized_) {
-        const esp_err_t ret = esp_board_manager_deinit_device_by_name(kAudioDacDeviceName);
+        esp_err_t ret = ESP_OK;
+        {
+            I2cBusAccessLock i2c_lock;
+            ret = esp_board_manager_deinit_device_by_name(kAudioDacDeviceName);
+        }
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Audio DAC release failed: %s", esp_err_to_name(ret));
         }
@@ -205,7 +227,18 @@ bool AudioCodecOutput::Open(uint32_t sample_rate, uint16_t channels, uint16_t bi
     sample_info.sample_rate = sample_rate;
     sample_info.mclk_multiple = (sample_rate % 11025U) == 0 ? 384 : 256;
 
-    const int ret = esp_codec_dev_open(codec, &sample_info);
+    int ret = ESP_CODEC_DEV_OK;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        {
+            I2cBusAccessLock i2c_lock;
+            ret = esp_codec_dev_open(codec, &sample_info);
+        }
+        if (ret == ESP_CODEC_DEV_OK) break;
+        if (attempt == 0) {
+            ESP_LOGW(TAG, "Transient codec open error (%d); retrying once", ret);
+            TransientI2cRetryDelay();
+        }
+    }
     if (ret != ESP_CODEC_DEV_OK) {
         ESP_LOGE(TAG, "Failed to open codec: %d", ret);
         ClearOpenFormat();
@@ -216,7 +249,19 @@ bool AudioCodecOutput::Open(uint32_t sample_rate, uint16_t channels, uint16_t bi
     sample_rate_ = sample_rate;
     channels_ = channels;
     bits_per_sample_ = bits_per_sample;
-    const int vol_ret = esp_codec_dev_set_out_vol(codec, ToCodecVolume(volume));
+    int vol_ret = ESP_CODEC_DEV_OK;
+    const int codec_vol = ToCodecVolume(volume);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        {
+            I2cBusAccessLock i2c_lock;
+            vol_ret = esp_codec_dev_set_out_vol(codec, codec_vol);
+        }
+        if (vol_ret == ESP_CODEC_DEV_OK) break;
+        if (attempt == 0) {
+            ESP_LOGW(TAG, "Transient open volume write error (%d); retrying once", vol_ret);
+            TransientI2cRetryDelay();
+        }
+    }
     if (vol_ret != ESP_CODEC_DEV_OK) {
         ESP_LOGW(TAG, "Failed to set volume to %d", volume);
         Close();
@@ -230,6 +275,7 @@ bool AudioCodecOutput::Open(uint32_t sample_rate, uint16_t channels, uint16_t bi
 void AudioCodecOutput::Close() {
     esp_codec_dev_handle_t codec = CodecFromHandle(dac_handle_);
     if (codec_open_ && codec != nullptr) {
+        I2cBusAccessLock i2c_lock;
         esp_codec_dev_close(codec);
     }
     ClearOpenFormat();
@@ -358,7 +404,11 @@ bool AudioCodecOutput::SetVolume(int volume) {
         return true;
     }
 
-    const int ret = esp_codec_dev_set_out_vol(codec, ToCodecVolume(volume));
+    int ret = ESP_CODEC_DEV_OK;
+    {
+        I2cBusAccessLock i2c_lock;
+        ret = esp_codec_dev_set_out_vol(codec, ToCodecVolume(volume));
+    }
     if (ret != ESP_CODEC_DEV_OK) {
         ESP_LOGW(TAG, "Failed to set volume to %d", volume);
         return false;
