@@ -738,7 +738,8 @@ void VoiceAudioFrontend::Stop() {
         const auto stats = dual_mic_.stats();
         ESP_LOGI(TAG, "Dual-mic stats: hops=%u evidence=%u longest=%u candidates=%u "
                       "blocks=%u mean_wall_us=%u max_wall_us=%u reference_windows=%u wall_ge_350us=%u "
-                      "cpu_blocks=%u mean_cpu_us=%u max_cpu_us=%u cpu_ge_350us=%u",
+                      "cpu_blocks=%u mean_cpu_us=%u max_cpu_us=%u cpu_ge_350us=%u "
+                      "max_i_stall_us=%u max_d_stall_us=%u",
                  static_cast<unsigned>(stats.hops), static_cast<unsigned>(stats.evidence_hops),
                  static_cast<unsigned>(stats.longest_run), static_cast<unsigned>(stats.candidates),
                  static_cast<unsigned>(stats.blocks),
@@ -749,7 +750,9 @@ void VoiceAudioFrontend::Stop() {
                  static_cast<unsigned>(stats.cpu_blocks),
                  static_cast<unsigned>(stats.cpu_blocks ? stats.total_cpu_us / stats.cpu_blocks : 0),
                  static_cast<unsigned>(stats.max_cpu_us),
-                 static_cast<unsigned>(stats.cpu_ge_350us));
+                 static_cast<unsigned>(stats.cpu_ge_350us),
+                 static_cast<unsigned>(stats.max_i_stall_us),
+                 static_cast<unsigned>(stats.max_d_stall_us));
     }
 #endif
     dual_mic_.Stop();

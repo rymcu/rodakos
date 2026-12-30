@@ -293,15 +293,15 @@ def _check_no_duck(window, live_lines, volume, errors):
         errors.append("physical microphone or shutdown evidence is out of order")
     if data.get("volume") != volume:
         errors.append(f"expected playback volume {volume}")
-    # A session that never reached the six-hop gate cannot prove a negative.
-    if data.get("hops", 0) < 60 or not data.get("blocks") or not data.get("frames"):
+    # A session that never reached the five-hop gate (44 warmup + 5 evidence = 49 hops) cannot prove a negative.
+    if data.get("hops", 0) < 50 or not data.get("blocks") or not data.get("frames"):
         errors.append("insufficient detector activity or missing written playback frames")
-    # The first eligible window ends no earlier than hop 55 + 6 - 1.
-    if not 0 < data.get("reference_windows", 0) <= data.get("hops", 0) - 59:
+    # The first eligible window ends no earlier than hop 44 + 5 - 1 (48 zero-based).
+    if not 0 < data.get("reference_windows", 0) <= data.get("hops", 0) - 48:
         errors.append("missing or inconsistent active loopback windows")
-    # A single continuous reply has 320 input frames per read and 128 per hop.
+    # A single continuous reply has 320 input frames per read and 160 per 10 ms hop (2 hops/block).
     blocks = data.get("blocks", 0)
-    if data.get("hops") != blocks * 320 // 128:
+    if data.get("hops") != blocks * 320 // 160:
         errors.append("inconsistent block and hop counts")
     # Interrupts count towards wall time. Check the counters for consistency
     # without treating a slow wall-clock interval as an acoustic failure.

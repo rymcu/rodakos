@@ -45,7 +45,7 @@ inline constexpr FftTables kTables = [] {
     return table;
 }();
 
-inline void Transform(int16_t* data, const int16_t* roots) {
+RODAKOS_DUAL_MIC_HOT inline void Transform(int16_t* data, const int16_t* roots) {
 #if RODAKOS_DUAL_MIC_PIE
     // Pack four complex butterflies in each vector. The last two stages
     // combine adjacent groups to keep all four lanes occupied.
@@ -181,6 +181,22 @@ inline void Window(int16_t* block, const int16_t* current, int16_t* previous,
 
 inline void Window(int16_t* block, int16_t* previous, const int16_t* window) {
     Window(block, block + 128, previous, window);
+}
+
+// Copy `vectors * 16` bytes between 16-byte-aligned buffers without leaving IRAM.
+__attribute__((always_inline)) inline void CopyAligned16(
+    int16_t* dst, const int16_t* src, size_t vectors) {
+#if RODAKOS_DUAL_MIC_PIE
+    asm volatile(
+        "loop %[n], 1f\n\t"
+        "ee.vld.128.ip q0, %[src], 16\n\t"
+        "ee.vst.128.ip q0, %[dst], 16\n\t"
+        "1:"
+        : [src] "+&a"(src), [dst] "+&a"(dst)
+        : [n] "a"(vectors) : "memory");
+#else
+    std::memcpy(dst, src, vectors * 16);
+#endif
 }
 
 // Multiply `quads * 4` stereo pairs from `src` by `flat_window` into `dst`.

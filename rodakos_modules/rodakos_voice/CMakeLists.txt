@@ -84,9 +84,10 @@ idf_component_register(
 )
 
 if(CONFIG_IDF_TARGET_ESP32S3)
-    # Keep the four-sample loops compact and the FP contraction local to the detector.
+    # Keep hot code compact for the 16 KiB shared ICache while preserving FP contraction
+    # and hand-written PIE kernels inside the dual-mic detector.
     set_source_files_properties("phone_os/voice_dual_mic_sidechannel.cc" PROPERTIES
-        COMPILE_OPTIONS "-O3;-ffast-math;-fno-peel-loops;-fno-unswitch-loops;-fno-split-loops;-fno-version-loops-for-strides")
+        COMPILE_OPTIONS "-Os;-ffast-math")
 endif()
 
 set(RODAKOS_VOICE_DUCK_DB "9" CACHE STRING "Conversation duck depth in dB (0 observes only)")

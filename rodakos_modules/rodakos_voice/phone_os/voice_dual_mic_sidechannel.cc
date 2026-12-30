@@ -13,9 +13,6 @@
 #if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS
 #include <esp_timer.h>
 #if defined(__XTENSA__) && defined(CONFIG_IDF_TARGET_ESP32S3)
-extern "C" {
-#include <eri.h>
-}
 #include <esp_cpu.h>
 #include <xtensa-debug-module.h>
 #include <xtensa/xt_perf_consts.h>
@@ -64,11 +61,21 @@ constexpr unsigned kCooldown = 650 / 10;
 // Two counts of FFT noise per bin, in the scaled power domain.
 constexpr float kFloor = 4.f / (64.f * 64.f);
 
-// Compact read-only FFT table kept inside PSRAM State (zero static internal DRAM,
-// avoiding slow DIO Flash DROM misses on ESP32-S3).
+__attribute__((always_inline)) inline float NonNegativeInt64ToFloat(int64_t value) {
+    const uint64_t u = static_cast<uint64_t>(value);
+    return static_cast<float>(static_cast<uint32_t>(u >> 32)) * 4294967296.f +
+           static_cast<float>(static_cast<uint32_t>(u));
+}
+
+// Compact read-only DSP constants kept inside State so Process() executes with
+// zero Flash DROM reads even when CONFIG_SPIRAM_RODATA is disabled.
 struct RuntimeTables {
     alignas(16) int16_t twiddle[128];
     alignas(16) int16_t flat_window[128];
+    alignas(16) int16_t fir[16];
+    alignas(16) uint16_t predict_bias[8];
+    alignas(16) uint16_t adapt_bias[8];
+    alignas(16) uint16_t error_bias[8];
     uint8_t indices[kLastVoiceBin + 1][2];
 };
 
@@ -77,13 +84,37 @@ constexpr uint32_t kIrqCycleCtrl =
     (static_cast<uint32_t>(XTPERF_MASK_CYCLES) << PMCTRL_MASK_SHIFT) |
     (static_cast<uint32_t>(XTPERF_CNT_CYCLES) << PMCTRL_SELECT_SHIFT) |
     (0U << PMCTRL_TRACELEVEL_SHIFT) | PMCTRL_KRNLCNT;
+constexpr uint32_t kIStallCtrl =
+    (static_cast<uint32_t>(XTPERF_MASK_I_STALL_ALL) << PMCTRL_MASK_SHIFT) |
+    (static_cast<uint32_t>(XTPERF_CNT_I_STALL) << PMCTRL_SELECT_SHIFT) |
+    (0U << PMCTRL_TRACELEVEL_SHIFT);
+constexpr uint32_t kDStallCtrl =
+    (static_cast<uint32_t>(XTPERF_MASK_D_STALL_ALL) << PMCTRL_MASK_SHIFT) |
+    (static_cast<uint32_t>(XTPERF_CNT_D_STALL) << PMCTRL_SELECT_SHIFT) |
+    (0U << PMCTRL_TRACELEVEL_SHIFT);
 
-inline void EnsureIrqCycleCounter() {
-    if (eri_read(ERI_PERFMON_PMCTRL0) != kIrqCycleCtrl) {
-        eri_write(ERI_PERFMON_PMCTRL0, kIrqCycleCtrl);
+constexpr uint32_t kPmCtrl1 = ERI_PERFMON_PMCTRL0 + 4U;
+
+__attribute__((always_inline)) inline uint32_t ReadEri(uint32_t addr) {
+    uint32_t value;
+    asm volatile("rer %0, %1" : "=r"(value) : "r"(addr));
+    return value;
+}
+
+__attribute__((always_inline)) inline void WriteEri(uint32_t addr, uint32_t value) {
+    asm volatile("wer %0, %1" :: "r"(value), "r"(addr));
+}
+
+__attribute__((always_inline)) inline void EnsurePmuCounters(bool measure_d_stall) {
+    if (ReadEri(ERI_PERFMON_PMCTRL0) != kIrqCycleCtrl) {
+        WriteEri(ERI_PERFMON_PMCTRL0, kIrqCycleCtrl);
     }
-    if ((eri_read(ERI_PERFMON_PGM) & PGM_PMEN) == 0U) {
-        eri_write(ERI_PERFMON_PGM, PGM_PMEN);
+    const uint32_t stall_ctrl = measure_d_stall ? kDStallCtrl : kIStallCtrl;
+    if (ReadEri(kPmCtrl1) != stall_ctrl) {
+        WriteEri(kPmCtrl1, stall_ctrl);
+    }
+    if ((ReadEri(ERI_PERFMON_PGM) & PGM_PMEN) == 0U) {
+        WriteEri(ERI_PERFMON_PGM, PGM_PMEN);
     }
 }
 #endif
@@ -173,9 +204,9 @@ struct Analysis {
     Band bands[kSpeechBins];
     dual_mic::Decimator input;
 
-    void CancelQuad(const int16_t* raw) {
+    void CancelQuad(const int16_t* raw, const RuntimeTables& tables) {
         dual_mic::Decimated samples;
-        dual_mic::Decimator::Filter(samples, raw);
+        dual_mic::Decimator::Filter(samples, raw, tables.fir);
         const auto* loopback = samples.reference;
         int64_t energy = norm;
         int64_t h_energy = hop_energy;
@@ -201,20 +232,14 @@ struct Analysis {
             paths.Rotate();
         } else {
             alignas(16) int16_t estimate[8];
-            paths.Predict(estimate);
-            // Adapt once per four quads (2 ms cadence) with matched step rate to cut
-            // PSRAM history-matrix traffic by 75% without losing echo cancellation.
-            if ((filled & 12U) != 12U) {
-                dual_mic::Subtract(dst, estimate);
-                paths.Rotate();
-            } else {
-                // Q14 tap precision plus the 15-bit shift in the four-error update.
-                const float step = (.28f * (1U << 29)) *
-                                   FastRecip(static_cast<float>(energy) + kTaps * 500.f * 500.f);
-                alignas(16) int16_t gains[8];
-                dual_mic::Errors(dst, estimate, gains, step);
-                paths.Adapt(gains);
-            }
+            paths.Predict(estimate, tables.predict_bias);
+            // Q14 tap precision plus the 15-bit shift in the four-error update.
+            const float step = (.14f * (1U << 29)) *
+                               FastRecip(NonNegativeInt64ToFloat(energy) +
+                                         kTaps * 500.f * 500.f);
+            alignas(16) int16_t gains[8];
+            dual_mic::Errors(dst, estimate, gains, step, tables.error_bias);
+            paths.Adapt(gains, tables.adapt_bias);
         }
         filled += 4;
         phase = 0;
@@ -246,13 +271,13 @@ struct Analysis {
         // A fading strike can stay above the noise floor for five hops.
         // One broadband hop can also be the onset of a sustained vowel.
         if (peaks < 3 || direction.in_phase < (wide >= 2 ? .625f : .2f) * peak) return false;
-        return (spatial >= 10 && low_count >= 8 && total > 17.f) ||
-               (spatial >= 1 && low_count >= 2 && total > 34.f);
+        return (spatial >= 13 && low_count >= 9 && total > 18.f) ||
+               (spatial >= 1 && low_count >= 2 && total > 48.f);
     }
 
 
-    void Advance(bool reference, bool evidence, bool spatial,
-                 VoiceDualMicSidechannel::Stats& stats) {
+    RODAKOS_DUAL_MIC_HOT void Advance(bool reference, bool evidence, bool spatial,
+                                      VoiceDualMicSidechannel::Stats& stats) {
         if (cooldown) --cooldown;
         if (hold) {
             --hold;
@@ -290,15 +315,23 @@ struct Analysis {
 struct VoiceDualMicSidechannel::State {
     Analysis a;
     RuntimeTables tables;
+    alignas(16) int16_t fft_buf[2 * kFft];
+    float peaks[kSpeechBins];
+    uint8_t bins[kSpeechBins];
     Stats stats;
 
-    echo_analysis::StereoBin Unpack(const int16_t* fft_buf, size_t k) const {
+    __attribute__((always_inline)) inline echo_analysis::StereoBin Unpack(size_t k) const {
         const auto* p = fft_buf + tables.indices[k][0];
         const auto* q = fft_buf + tables.indices[k][1];
         return dual_mic::Unpack(p, q);
     }
 
-    bool Analyze(int16_t* fft_buf, float power, bool& spatial) {
+    bool Analyze(float power, bool& spatial);
+    __attribute__((noinline)) bool QuietQuad(const int16_t* raw);
+    void Hop();
+};
+
+RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::State::Analyze(float power, bool& spatial) {
         dual_mic::Transform(fft_buf, tables.twiddle);
         if (a.learned < 64) ++a.learned;
         const float weight = FastRecip(static_cast<float>(a.learned));
@@ -310,18 +343,16 @@ struct VoiceDualMicSidechannel::State {
         const float floor = kInnovation * kFloor;
         const float allowance = kInnovation * rate;
         Direction direction;
-        float peaks[kSpeechBins];
-        uint8_t bins[kSpeechBins];
         unsigned votes = 0;
         float strongest = 0.f, speech_power = 0.f, low_power = 0.f;
         if (trained) {
             for (size_t k = 0; k < kFirstVoiceBin; ++k) {
-                const auto [x, y] = Unpack(fft_buf, k);
+                const auto [x, y] = Unpack(k);
                 low_power += x.power() + y.power();
             }
         }
         for (size_t k = kFirstVoiceBin; k <= kLastVoiceBin; ++k) {
-            const auto [x, y] = Unpack(fft_buf, k);
+            const auto [x, y] = Unpack(k);
             const float score = a.bands[k - kFirstVoiceBin].Observe(
                 x, y, rate, weight, burst, floor, allowance, trained, k, direction);
             if (!trained) continue;
@@ -362,7 +393,7 @@ struct VoiceDualMicSidechannel::State {
 
     // An unexcited reference cannot train the filters or count as evidence.
     // Keep the same quad boundaries even for a fragmented TDM read.
-    __attribute__((noinline)) bool QuietQuad(const int16_t* raw) {
+bool VoiceDualMicSidechannel::State::QuietQuad(const int16_t* raw) {
         if (!dual_mic::Decimator::QuietReference(raw)) return false;
         if (!a.idle) {
             // Long intervals without drive need no echo prediction. Keep the
@@ -390,16 +421,15 @@ struct VoiceDualMicSidechannel::State {
         return true;
     }
 
-    void Hop() {
+RODAKOS_DUAL_MIC_HOT void VoiceDualMicSidechannel::State::Hop() {
         const float dc = static_cast<float>(a.hop_dc);
         const float power = std::max(
-            0.f, (static_cast<float>(a.hop_energy) - dc * dc * (1.f / kHop)) * (1.f / kHop));
-        alignas(16) int16_t fft_buf[2 * kFft];
+            0.f, (NonNegativeInt64ToFloat(a.hop_energy) - dc * dc * (1.f / kHop)) * (1.f / kHop));
         dual_mic::WindowStride(fft_buf, a.previous, tables.flat_window, kOverlap / 4);
         dual_mic::WindowStride(fft_buf + kOverlap * 2, a.current,
                                tables.flat_window + kOverlap, kHop / 4);
-        std::memcpy(a.previous, a.current + (kHop - kOverlap) * 2,
-                    kOverlap * 2 * sizeof(int16_t));
+        dual_mic::CopyAligned16(a.previous, a.current + (kHop - kOverlap) * 2,
+                                (kOverlap * 2 * sizeof(int16_t)) / 16);
         a.hop_dc = 0;
         a.hop_energy = 0;
         a.filled = 0;
@@ -407,10 +437,9 @@ struct VoiceDualMicSidechannel::State {
         if (a.age < kWarmup) ++a.age;
         bool spatial = false;
         const bool reference = power >= kMinReferencePower;
-        const bool evidence = reference && Analyze(fft_buf, power, spatial);
+        const bool evidence = reference && Analyze(power, spatial);
         a.Advance(reference, evidence, spatial, stats);
     }
-};
 
 VoiceDualMicSidechannel::~VoiceDualMicSidechannel() { Stop(); }
 
@@ -418,12 +447,34 @@ bool VoiceDualMicSidechannel::Start(bool four_slot) {
     static_assert(sizeof(State) <= 5 * 1024);
     Stop();
     if (!four_slot) return false;
-    void* memory = heap_caps_aligned_calloc(16, 1, sizeof(State), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    void* memory = nullptr;
+#if defined(ESP_PLATFORM)
+    // Prefer internal SRAM while conversation is active so Process() avoids
+    // PSRAM DCache refills/writebacks under Core 1 contention; keep >= 8 KiB
+    // contiguous internal DMA headroom reserved after allocating State, and
+    // fall back cleanly to PSRAM when internal heap is fragmented.
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 16 * 1024 &&
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 13 * 1024) {
+        memory = heap_caps_aligned_calloc(16, 1, sizeof(State),
+                                          MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+#endif
+    if (!memory) {
+        memory = heap_caps_aligned_calloc(16, 1, sizeof(State), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
     if (!memory) return false;
     state_ = new (memory) State{};
     std::memcpy(state_->tables.twiddle, dual_mic::kTables.twiddle, sizeof(state_->tables.twiddle));
     std::memcpy(state_->tables.flat_window, dual_mic::kTables.flat_window,
                 sizeof(state_->tables.flat_window));
+    std::memcpy(state_->tables.fir, dual_mic::Decimator::kFir.data(),
+                dual_mic::Decimator::kFir.size() * sizeof(int16_t));
+    std::memcpy(state_->tables.predict_bias, dual_mic::Paths::kPredictBias,
+                sizeof(state_->tables.predict_bias));
+    std::memcpy(state_->tables.adapt_bias, dual_mic::Paths::kAdaptBias,
+                sizeof(state_->tables.adapt_bias));
+    std::memcpy(state_->tables.error_bias, dual_mic::kErrorBias,
+                sizeof(state_->tables.error_bias));
     std::memcpy(state_->tables.indices, dual_mic::kTables.indices, sizeof(state_->tables.indices));
     return true;
 }
@@ -444,8 +495,8 @@ VoiceDualMicSidechannel::Stats VoiceDualMicSidechannel::stats() const {
     return state_ ? state_->stats : Stats{};
 }
 
-bool VoiceDualMicSidechannel::Process(const int16_t* tdm, size_t frames, int volume,
-                                      bool playback_active, bool gain_transition) {
+RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::Process(
+    const int16_t* tdm, size_t frames, int volume, bool playback_active, bool gain_transition) {
     if (!state_) return false;
     Analysis& a = state_->a;
     if (!tdm || !playback_active || volume < 85) {
@@ -455,8 +506,10 @@ bool VoiceDualMicSidechannel::Process(const int16_t* tdm, size_t frames, int vol
 #if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS
     const int64_t start = esp_timer_get_time();
 #if RODAKOS_DUAL_MIC_CPU_PMU
-    EnsureIrqCycleCounter();
-    const uint32_t irq_before = eri_read(ERI_PERFMON_PM0);
+    const bool measure_d_stall = (state_->stats.blocks & 1U) != 0U;
+    EnsurePmuCounters(measure_d_stall);
+    const uint32_t irq_before = ReadEri(ERI_PERFMON_PM0);
+    const uint32_t stall_before = ReadEri(ERI_PERFMON_PM1);
     const uint32_t cycles_before = esp_cpu_get_cycle_count();
 #endif
 #endif
@@ -493,14 +546,15 @@ bool VoiceDualMicSidechannel::Process(const int16_t* tdm, size_t frames, int vol
             continue;
         }
         a.idle = false;
-        a.CancelQuad(raw);
+        a.CancelQuad(raw, state_->tables);
         if (raw == a.input.buffer || frames < 8) a.input.Remember(raw);
         if (a.filled == kHop) state_->Hop();
     }
 #if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS
 #if RODAKOS_DUAL_MIC_CPU_PMU
     const uint32_t cycles_after = esp_cpu_get_cycle_count();
-    const uint32_t irq_after = eri_read(ERI_PERFMON_PM0);
+    const uint32_t stall_after = ReadEri(ERI_PERFMON_PM1);
+    const uint32_t irq_after = ReadEri(ERI_PERFMON_PM0);
 #endif
     const auto elapsed = static_cast<uint32_t>(esp_timer_get_time() - start);
     Stats& stats = state_->stats;
@@ -511,10 +565,16 @@ bool VoiceDualMicSidechannel::Process(const int16_t* tdm, size_t frames, int vol
 #if RODAKOS_DUAL_MIC_CPU_PMU
     if (irq_after == irq_before) {
         const uint32_t cpu_us = (cycles_after - cycles_before) / CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
+        const uint32_t stall_us = (stall_after - stall_before) / CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
         ++stats.cpu_blocks;
         if (cpu_us >= 350) ++stats.cpu_ge_350us;
         stats.total_cpu_us += cpu_us;
         stats.max_cpu_us = std::max(stats.max_cpu_us, cpu_us);
+        if (measure_d_stall) {
+            stats.max_d_stall_us = std::max(stats.max_d_stall_us, stall_us);
+        } else {
+            stats.max_i_stall_us = std::max(stats.max_i_stall_us, stall_us);
+        }
     }
 #endif
 #endif

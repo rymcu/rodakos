@@ -24,6 +24,8 @@ public:
         uint32_t cpu_ge_350us = 0;
         uint32_t max_cpu_us = 0;
         uint64_t total_cpu_us = 0;
+        uint32_t max_i_stall_us = 0;
+        uint32_t max_d_stall_us = 0;
     };
 
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS

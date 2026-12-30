@@ -3,7 +3,11 @@
 #include "phone_os/voice_echo_analysis.h"
 
 #ifdef ESP_PLATFORM
+#include <esp_attr.h>
 #include <sdkconfig.h>
+#define RODAKOS_DUAL_MIC_HOT IRAM_ATTR
+#else
+#define RODAKOS_DUAL_MIC_HOT
 #endif
 
 #include <algorithm>
@@ -121,10 +125,13 @@ struct alignas(16) Paths {
 #endif
     }
 
-    void Predict(int16_t* prediction) const {
+    alignas(16) static constexpr uint16_t kPredictBias[8]{
+        8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192};
+    alignas(16) static constexpr uint16_t kAdaptBias[8]{
+        16384, 16384, 16384, 16384, 16384, 16384, 16384, 16384};
+
+    void Predict(int16_t* prediction, const uint16_t* bias = kPredictBias) const {
 #if RODAKOS_DUAL_MIC_PIE
-        alignas(16) static constexpr uint16_t bias[8]{
-            8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192};
         auto* w = taps;
         auto* src = history;
         asm volatile(
@@ -143,6 +150,7 @@ struct alignas(16) Paths {
             : [bias] "a"(bias), [shift] "a"(14), [out] "a"(prediction), [count] "a"(32)
             : "memory");
 #else
+        (void)bias;
         for (size_t j = 0; j < 8; ++j) {
             int64_t value = 8192;
             for (size_t i = 0; i < kTaps; ++i) {
@@ -156,10 +164,8 @@ struct alignas(16) Paths {
     // Each new tile displaces the oldest one. Move the weights forward
     // by one tile as the update is stored, wrapping the last one to zero.
     // Q7 holds the previous update while the next one is computed.
-    void Adapt(const int16_t* gain) {
+    void Adapt(const int16_t* gain, const uint16_t* bias = kAdaptBias) {
 #if RODAKOS_DUAL_MIC_PIE
-        alignas(16) static constexpr uint16_t bias[8]{
-            16384, 16384, 16384, 16384, 16384, 16384, 16384, 16384};
         auto* w = taps;
         auto* src = history;
         asm volatile(
@@ -185,6 +191,7 @@ struct alignas(16) Paths {
             : [bias] "a"(bias), [first] "a"(taps), [count] "a"(16), [shift] "a"(15)
             : "memory");
 #else
+        (void)bias;
         for (size_t i = 0; i < kTaps; ++i) {
             for (size_t ch = 0; ch < 2; ++ch) {
                 int64_t delta = 16384;
@@ -197,7 +204,7 @@ struct alignas(16) Paths {
 #endif
     }
 
-    void Rotate() {
+    __attribute__((always_inline)) inline void Rotate() {
 #if RODAKOS_DUAL_MIC_PIE
         auto* p = taps;
         auto* w = taps + 8;
@@ -236,15 +243,18 @@ inline void Subtract(int16_t* pairs, const int16_t* prediction) {
 #endif
 }
 
+alignas(16) inline constexpr uint16_t kErrorBias[8]{
+    2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048};
+
 // The regularization term bounds the step below 7.5. Q12 precision
 // retains both sign and headroom across the eight errors in this update.
-inline void Errors(int16_t* pairs, const int16_t* prediction, int16_t* gains, float learning) {
+inline void Errors(int16_t* pairs, const int16_t* prediction, int16_t* gains, float learning,
+                   const uint16_t* bias = kErrorBias) {
     const float clamped = std::clamp(learning, 0.f, 7.5f);
     const int16_t step = static_cast<int16_t>(clamped * 4096.f + .5f);
 #if RODAKOS_DUAL_MIC_PIE
     // Use exact arithmetic shifts throughout. The other SRCMB mode
     // perturbs values near half steps and accumulates error in Q14 taps.
-    alignas(16) static constexpr uint16_t bias[8]{2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048};
     asm volatile(
         "ee.vld.128.ip q0, %[pairs], 0\n\t"
         "ee.vld.128.ip q2, %[est], 0\n\t"
@@ -259,6 +269,7 @@ inline void Errors(int16_t* pairs, const int16_t* prediction, int16_t* gains, fl
            [bias] "a"(bias), [shift] "a"(12), [gains] "a"(gains)
         : "memory");
 #else
+    (void)bias;
     for (size_t i = 0; i < 8; ++i) {
         pairs[i] = Clamp(pairs[i] - prediction[i]);
         gains[i] = Clamp((pairs[i] * step + 2048) >> 12);
@@ -270,8 +281,16 @@ struct Decimator {
     // Two frames per vector. Only read boundaries need a private FIR window.
     alignas(16) int16_t buffer[24 * 4];
 
-    void Push(const int16_t* tdm, size_t offset, size_t count) {
-        std::memcpy(buffer + (16 + offset) * 4, tdm, count * 4 * sizeof(int16_t));
+    __attribute__((always_inline)) inline void Push(
+        const int16_t* tdm, size_t offset, size_t count) {
+        auto* dst = buffer + (16 + offset) * 4;
+        const size_t samples = count * 4;
+        for (size_t i = 0; i < samples; ++i) {
+            dst[i] = tdm[i];
+#if RODAKOS_DUAL_MIC_PIE
+            asm volatile("" ::: "memory");
+#endif
+        }
     }
 
     // The two boundary windows overlap by four vectors in buffer.
@@ -301,23 +320,25 @@ struct Decimator {
         return true;
     }
 
-    __attribute__((always_inline)) static inline void Filter(Decimated& out, const int16_t* buffer) {
-        // The eight odd taps precede the center tap in the coefficient table.
-        alignas(16) static constexpr auto fir = [] {
-            std::array<int16_t, 9> taps{};
-            const auto& h = echo_analysis::kHalfBandCoefficients;
-            for (size_t i = 0; i < taps.size(); ++i) {
-                const float x = h[i == 8 ? 4 : std::min(i, 7 - i)];
-                taps[i] = static_cast<int16_t>(x * 32768.f + (x < 0 ? -.5f : .5f));
-            }
-            return taps;
-        }();
+    // The eight odd taps precede the center tap in the coefficient table.
+    alignas(16) static constexpr auto kFir = [] {
+        std::array<int16_t, 9> taps{};
+        const auto& h = echo_analysis::kHalfBandCoefficients;
+        for (size_t i = 0; i < taps.size(); ++i) {
+            const float x = h[i == 8 ? 4 : std::min(i, 7 - i)];
+            taps[i] = static_cast<int16_t>(x * 32768.f + (x < 0 ? -.5f : .5f));
+        }
+        return taps;
+    }();
+
+    __attribute__((always_inline)) static inline void Filter(
+        Decimated& out, const int16_t* buffer, const int16_t* fir = kFir.data()) {
 #if RODAKOS_DUAL_MIC_PIE
         // Load frames 3/5 through 17/19, then 7/9 through 21/23.
         // Each accumulator lane covers one slot at one output time.
         static_assert(offsetof(Decimated, reference) == 8 && offsetof(Decimated, x) == 16);
         auto* output = &out;
-        const auto* coeff = fir.data();
+        const auto* coeff = fir;
         const int16_t* odd = buffer + 3 * 4;
         const int16_t* even = buffer + 10 * 4;
         asm volatile(
