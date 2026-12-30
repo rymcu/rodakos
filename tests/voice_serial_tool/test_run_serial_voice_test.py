@@ -198,6 +198,35 @@ class CycleSessionTests(unittest.TestCase):
         self.assertEqual((report["internal_min"], report["dma_min"]), (16080, 16076))
         self.assertFalse(validate_cycle_sessions(text, 1, verify_no_duck=100)["passed"])
 
+    def test_live_playback_accepts_exact_five_hop_reference_window_bounds_and_validates_pmu(self):
+        # First eligible hop is hop 44 (1-based), so hop 48 yields 1 window and hop 96 yields 49.
+        short = (self.live_cycle()
+                 .replace("hops=96", "hops=48")
+                 .replace("blocks=48", "blocks=24")
+                 .replace("reference_windows=24", "reference_windows=1")
+                 .replace("mean_wall_us=241", "mean_wall_us=220")
+                 .replace("wall_ge_350us=3", "wall_ge_350us=1"))
+        self.assertTrue(validate_cycle_sessions(short, 1, verify_no_duck=90)["passed"])
+        full = self.live_cycle().replace("reference_windows=24", "reference_windows=49")
+        self.assertTrue(validate_cycle_sessions(full, 1, verify_no_duck=90)["passed"])
+        over = self.live_cycle().replace("reference_windows=24", "reference_windows=50")
+        self.assertFalse(validate_cycle_sessions(over, 1, verify_no_duck=90)["passed"])
+
+        with_pmu = self.live_cycle().replace(
+            "wall_ge_350us=3",
+            "wall_ge_350us=3 cpu_blocks=40 mean_cpu_us=150 max_cpu_us=260 cpu_ge_350us=0",
+        )
+        self.assertTrue(validate_cycle_sessions(with_pmu, 1, verify_no_duck=90)["passed"])
+        for bad_pmu in (
+            "wall_ge_350us=3 cpu_blocks=99 mean_cpu_us=150 max_cpu_us=260 cpu_ge_350us=0",
+            "wall_ge_350us=3 cpu_blocks=40 mean_cpu_us=150 max_cpu_us=360 cpu_ge_350us=0",
+            "wall_ge_350us=3 cpu_blocks=40 mean_cpu_us=150 max_cpu_us=260 cpu_ge_350us=1",
+            "wall_ge_350us=3 cpu_blocks=40 mean_cpu_us=150 max_cpu_us=260",
+        ):
+            with self.subTest(bad_pmu=bad_pmu):
+                mutated = self.live_cycle().replace("wall_ge_350us=3", bad_pmu)
+                self.assertFalse(validate_cycle_sessions(mutated, 1, verify_no_duck=90)["passed"])
+
     def test_live_playback_keeps_the_wall_clock_separate_from_the_acoustic_result(self):
         for peak, slow in ((349, 0), (350, 1), (10123, 4)):
             with self.subTest(peak=peak):
@@ -213,7 +242,9 @@ class CycleSessionTests(unittest.TestCase):
             ("frames=3 attenuated", "frames=0 attenuated"), ("hops=96", "hops=0"),
             ("blocks=48", "blocks=0"), (result("audio_live"), ""),
             ("reference_windows=24", ""), ("reference_windows=24", "reference_windows=0"),
-            ("reference_windows=24", "reference_windows=49"),
+            ("reference_windows=24", "reference_windows=50"),
+            ("frames=3 attenuated", "frames=1 attenuated"),
+            ("epoch=1 reason=completed", "epoch=2 reason=completed"),
             ("wall_ge_350us=3", ""), ("wall_ge_350us=3", "wall_ge_350us=49"),
             ("wall_ge_350us=3", "wall_ge_350us=0"), ("blocks=48", "blocks=1"),
             ("mean_wall_us=241", ""), ("mean_wall_us=241", "mean_wall_us=521"),
@@ -239,7 +270,9 @@ class CycleSessionTests(unittest.TestCase):
     def test_codec_control_errors_fail_only_the_affected_cycle_despite_clean_pcm_stats(self):
         for message in ("I2C_If: Fail to write to dev 30", "I2C_If: Fail to read from dev 30",
                         "AudioCodecOutput: Failed to set volume to 100",
-                        "AudioCodecOutput: Failed to open codec: 1", "AudioCodecOutput: Codec write failed: 1"):
+                        "AudioCodecOutput: Failed to open codec: 1", "AudioCodecOutput: Codec write failed: 1",
+                        "AudioCodecOutput: Transient codec open error (-1); retrying once",
+                        "AudioCodecOutput: Transient open volume write error (-1); retrying once"):
             with self.subTest(message=message):
                 second = cycle_log(2, 2, True).replace("I (110)", f"E (109) {message}\nI (110)", 1)
                 trace = validate_cycle_sessions(cycle_log(2) + second, 2)

@@ -122,6 +122,10 @@ public:
         return written && claimed_generation == clear_generation_;
     }
 
+    // Abandons an unwritten claimed frame after a cancel or clear without
+    // flagging a playback write failure.
+    void AbandonWrite() { writing_ = false; }
+
     // The playback task is leaving; no frame of it is in flight any more.
     void ReleaseWriter() { writing_ = false; }
 

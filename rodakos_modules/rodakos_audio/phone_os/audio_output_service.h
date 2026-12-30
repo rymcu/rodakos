@@ -40,6 +40,8 @@ public:
     bool SetVolume(int volume);
     AudioVolumeResult ApplyVolume(AudioVolumeOperation operation, int value);
     int volume() const;
+    int effective_volume() const;
+    uint32_t duck_ineligible_epoch() const;
 
     bool IsReady() const;
     bool IsOpen();
@@ -49,10 +51,13 @@ private:
     enum class RestoreState : uint8_t { kNone, kCold, kReady, kBuffered };
 
     void CloseLocked(bool release_owner = true);
+    void UpdateEffectiveVolumeLocked(int effective);
 
     SemaphoreHandle_t mutex_ = nullptr;
     RestoreState restore_ = RestoreState::kNone;
     std::atomic<int> volume_{60};
+    std::atomic<int> effective_volume_{60};
+    std::atomic<uint32_t> duck_ineligible_epoch_{0};
     int owner_ceiling_ = 100;
     int applied_effective_volume_ = -1;
     uint32_t configuration_revision_ = 0;

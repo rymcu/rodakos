@@ -40,6 +40,7 @@ public:
     virtual bool PopFrame(VoicePcmFrame& frame) = 0;
     virtual void SetPlaybackActive(bool active) { (void)active; }
     virtual bool PlaybackDuckRequested() const { return false; }
+    virtual uint32_t PlaybackDuckRevocationEpoch() const { return 0; }
     virtual const char* name() const = 0;
     virtual const char* last_error() const = 0;
 };

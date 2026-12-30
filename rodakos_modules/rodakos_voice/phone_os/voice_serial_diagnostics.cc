@@ -89,21 +89,32 @@ bool HandleVoiceSerialDiagnosticCommand(const VoiceSerialDiagnosticTargets& targ
     }
 #if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS && RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
     if (command == "voice_diag dual_mic_bench") {
+        if (audio_frontend->IsRunning() ||
+            voice_assistant->GetPhaseSnapshot() != VoiceAssistantPhase::kIdle) {
+            return false;
+        }
         VoiceDualMicSidechannel::BenchmarkResult result{};
         if (!VoiceDualMicSidechannel::RunSilentBenchmark(result)) return false;
         std::fprintf(stdout,
             "RODAK_DUAL_MIC_BENCH {\"state_bytes\":%" PRIu32
+            ",\"in_dram\":%s,\"hot_in_dram\":%s"
             ",\"warm_blocks\":%" PRIu32 ",\"warm_cpu_blocks\":%" PRIu32
             ",\"warm_mean_cpu_us\":%" PRIu32 ",\"warm_max_cpu_us\":%" PRIu32
             ",\"warm_cpu_ge_350us\":%" PRIu32
+            ",\"warm_evidence_hops\":%" PRIu32 ",\"warm_candidates\":%" PRIu32
             ",\"cold_blocks\":%" PRIu32 ",\"cold_cpu_blocks\":%" PRIu32
             ",\"cold_mean_cpu_us\":%" PRIu32 ",\"cold_max_cpu_us\":%" PRIu32
-            ",\"cold_cpu_ge_350us\":%" PRIu32 "}\n",
+            ",\"cold_cpu_ge_350us\":%" PRIu32
+            ",\"cold_evidence_hops\":%" PRIu32 ",\"cold_candidates\":%" PRIu32 "}\n",
             result.state_bytes,
+            result.in_dram ? "true" : "false",
+            result.hot_in_dram ? "true" : "false",
             result.warm_blocks, result.warm_cpu_blocks, result.warm_mean_cpu_us,
             result.warm_max_cpu_us, result.warm_cpu_ge_350us,
+            result.warm_evidence_hops, result.warm_candidates,
             result.cold_blocks, result.cold_cpu_blocks, result.cold_mean_cpu_us,
-            result.cold_max_cpu_us, result.cold_cpu_ge_350us);
+            result.cold_max_cpu_us, result.cold_cpu_ge_350us,
+            result.cold_evidence_hops, result.cold_candidates);
         std::fflush(stdout);
         return true;
     }

@@ -621,23 +621,73 @@ RODAK_TEST("Active conversation TTS playback pre-engages 24 dB immediately when 
     RODAK_CHECK_FALSE(frontend.adc_headroom_active_);
 }
 
-RODAK_TEST("A late sidechannel result cannot cross a playback edge or a session reset") {
+RODAK_TEST("Successful AFE resync preserves active playback epoch and resumes dual-mic analysis") {
+    host::Reset();
+    control::BeginStreaming();
+    rodakos::AudioCodecInput input;
+    Frontend frontend(input, [] { return 100; });
+    auto cleanup = [&] {
+        observe::ReleaseAll();
+        control::ForceReleaseAll();
+        host::ReleaseAllAudioReads();
+        frontend.Deinit();
+    };
+    RODAK_CHECK(frontend.Start({}));
+    frontend.SetPlaybackActive(true);
+    const uint32_t active_epoch = frontend.playback_epoch_.load();
+    RODAK_CHECK((active_epoch & 1U) != 0U);
+    host::SetAudioReferenceAmplitude(kLoudReference);
+    host::SupplyAudioReads(4);
+    RODAK_CHECK(WaitUntil([&] { return frontend.dual_mic_.stats().hops >= 8U; }));
+    const uint32_t revocation_before = frontend.PlaybackDuckRevocationEpoch();
+
+    for (int index = 0; index < 4; ++index) control::QueueStreamingFailure(0);
+    host::SupplyAudioReads(8);
+    RODAK_CHECK(control::WaitFlowResets(1));
+    RODAK_CHECK(WaitUntil([&] {
+        return frontend.PlaybackDuckRevocationEpoch() > revocation_before;
+    }));
+    RODAK_CHECK_EQ(frontend.playback_epoch_.load(), active_epoch);
+    RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+
+    const uint32_t hops_after_resync = frontend.dual_mic_.stats().hops;
+    host::SupplyAudioReads(4);
+    RODAK_CHECK(WaitUntil([&] {
+        return frontend.dual_mic_.stats().hops >= hops_after_resync + 4U;
+    }));
+    RODAK_CHECK_EQ(frontend.playback_epoch_.load(), active_epoch);
+    cleanup();
+}
+
+RODAK_TEST("A late sidechannel result cannot cross a playback edge, expiry or session reset") {
     DirectFixture fixture;
     auto& frontend = fixture.frontend;
+    const auto stamp_now = [&] {
+        frontend.duck_published_ms_.store(
+            static_cast<uint32_t>(observe::NowUs() / 1000), std::memory_order_release);
+    };
     RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
     frontend.SetPlaybackActive(true);
     const auto epoch = frontend.playback_epoch_.load();
+    stamp_now();
     frontend.duck_epoch_.store(epoch);
+    RODAK_CHECK(frontend.PlaybackDuckRequested());
+    observe::AdvanceUs(260 * kMs);
+    RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+    stamp_now();
     RODAK_CHECK(frontend.PlaybackDuckRequested());
     frontend.SetPlaybackActive(true);
     RODAK_CHECK(frontend.PlaybackDuckRequested());
     frontend.SetPlaybackActive(false);
     RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
     frontend.SetPlaybackActive(true);
+    stamp_now();
     frontend.duck_epoch_.store(epoch);
     RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
     frontend.duck_epoch_.store(frontend.playback_epoch_.load());
     RODAK_CHECK(frontend.PlaybackDuckRequested());
+    const uint32_t revocation_before = frontend.PlaybackDuckRevocationEpoch();
     frontend.ResetAdcHeadroomLocked();
     RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+    RODAK_CHECK(frontend.PlaybackDuckRevocationEpoch() > revocation_before);
 }

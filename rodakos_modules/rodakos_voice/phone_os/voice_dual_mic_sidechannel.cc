@@ -5,6 +5,7 @@
 #include "phone_os/voice_features.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -17,11 +18,18 @@
 #include <xtensa-debug-module.h>
 #include <xtensa/xt_perf_consts.h>
 #define RODAKOS_DUAL_MIC_CPU_PMU 1
+#if defined(CONFIG_APPTRACE_DEST_JTAG) && CONFIG_APPTRACE_DEST_JTAG
+#define RODAKOS_DUAL_MIC_PMU_STALLS 0
 #else
-#define RODAKOS_DUAL_MIC_CPU_PMU 0
+#define RODAKOS_DUAL_MIC_PMU_STALLS 1
 #endif
 #else
 #define RODAKOS_DUAL_MIC_CPU_PMU 0
+#define RODAKOS_DUAL_MIC_PMU_STALLS 0
+#endif
+#else
+#define RODAKOS_DUAL_MIC_CPU_PMU 0
+#define RODAKOS_DUAL_MIC_PMU_STALLS 0
 #endif
 
 namespace rodakos {
@@ -67,8 +75,26 @@ __attribute__((always_inline)) inline float NonNegativeInt64ToFloat(int64_t valu
            static_cast<float>(static_cast<uint32_t>(u));
 }
 
-// Compact read-only DSP constants kept inside State so Process() executes with
-// zero Flash DROM reads even when CONFIG_SPIRAM_RODATA is disabled.
+// Inline zeroing helper so IRAM-resident QuietQuad() and ResetPlayback() never
+// branch into Flash/PSRAM libc memset.
+__attribute__((always_inline)) inline void ZeroMemoryInline(void* ptr, size_t bytes) {
+    auto* words = static_cast<uint32_t*>(ptr);
+    size_t i = 0;
+    for (; i + sizeof(uint32_t) <= bytes; i += sizeof(uint32_t)) {
+        words[i / sizeof(uint32_t)] = 0U;
+#ifdef __XTENSA__
+        asm volatile("" ::: "memory");
+#endif
+    }
+    auto* tail = static_cast<uint8_t*>(ptr);
+    for (; i < bytes; ++i) {
+        tail[i] = 0U;
+    }
+}
+
+// Compact read-only DSP constants placed in static DRAM (704 B) on ESP32-S3 so
+// Process() executes with zero Flash DROM or PSRAM table stalls even when State
+// falls back to PSRAM after Camera heap fragmentation.
 struct RuntimeTables {
     alignas(16) int16_t twiddle[128];
     alignas(16) int16_t flat_window[128];
@@ -79,11 +105,39 @@ struct RuntimeTables {
     uint8_t indices[kLastVoiceBin + 1][2];
 };
 
+constexpr RuntimeTables BuildRuntimeTables() {
+    RuntimeTables t{};
+    for (size_t i = 0; i < std::size(t.twiddle); ++i) {
+        t.twiddle[i] = dual_mic::kTables.twiddle[i];
+        t.flat_window[i] = dual_mic::kTables.flat_window[i];
+    }
+    for (size_t i = 0; i < dual_mic::Decimator::kFir.size(); ++i) {
+        t.fir[i] = dual_mic::Decimator::kFir[i];
+    }
+    for (size_t i = 0; i < std::size(t.predict_bias); ++i) {
+        t.predict_bias[i] = dual_mic::Paths::kPredictBias[i];
+        t.adapt_bias[i] = dual_mic::Paths::kAdaptBias[i];
+        t.error_bias[i] = dual_mic::kErrorBias[i];
+    }
+    for (size_t i = 0; i <= kLastVoiceBin; ++i) {
+        t.indices[i][0] = dual_mic::kTables.indices[i][0];
+        t.indices[i][1] = dual_mic::kTables.indices[i][1];
+    }
+    return t;
+}
+
+#if defined(ESP_PLATFORM)
+DRAM_ATTR const RuntimeTables kRuntimeTables = BuildRuntimeTables();
+#else
+constexpr RuntimeTables kRuntimeTables = BuildRuntimeTables();
+#endif
+
 #if RODAKOS_DUAL_MIC_CPU_PMU
 constexpr uint32_t kIrqCycleCtrl =
     (static_cast<uint32_t>(XTPERF_MASK_CYCLES) << PMCTRL_MASK_SHIFT) |
     (static_cast<uint32_t>(XTPERF_CNT_CYCLES) << PMCTRL_SELECT_SHIFT) |
     (0U << PMCTRL_TRACELEVEL_SHIFT) | PMCTRL_KRNLCNT;
+#if RODAKOS_DUAL_MIC_PMU_STALLS
 constexpr uint32_t kIStallCtrl =
     (static_cast<uint32_t>(XTPERF_MASK_I_STALL_ALL) << PMCTRL_MASK_SHIFT) |
     (static_cast<uint32_t>(XTPERF_CNT_I_STALL) << PMCTRL_SELECT_SHIFT) |
@@ -92,8 +146,11 @@ constexpr uint32_t kDStallCtrl =
     (static_cast<uint32_t>(XTPERF_MASK_D_STALL_ALL) << PMCTRL_MASK_SHIFT) |
     (static_cast<uint32_t>(XTPERF_CNT_D_STALL) << PMCTRL_SELECT_SHIFT) |
     (0U << PMCTRL_TRACELEVEL_SHIFT);
+#endif
 
 constexpr uint32_t kPmCtrl1 = ERI_PERFMON_PMCTRL0 + 4U;
+
+std::atomic<bool> g_pmu_owned{false};
 
 __attribute__((always_inline)) inline uint32_t ReadEri(uint32_t addr) {
     uint32_t value;
@@ -109,10 +166,14 @@ __attribute__((always_inline)) inline void EnsurePmuCounters(bool measure_d_stal
     if (ReadEri(ERI_PERFMON_PMCTRL0) != kIrqCycleCtrl) {
         WriteEri(ERI_PERFMON_PMCTRL0, kIrqCycleCtrl);
     }
+#if RODAKOS_DUAL_MIC_PMU_STALLS
     const uint32_t stall_ctrl = measure_d_stall ? kDStallCtrl : kIStallCtrl;
     if (ReadEri(kPmCtrl1) != stall_ctrl) {
         WriteEri(kPmCtrl1, stall_ctrl);
     }
+#else
+    (void)measure_d_stall;
+#endif
     if ((ReadEri(ERI_PERFMON_PGM) & PGM_PMEN) == 0U) {
         WriteEri(ERI_PERFMON_PGM, PGM_PMEN);
     }
@@ -196,7 +257,6 @@ struct Analysis {
     uint8_t reference_run;
 #endif
 
-    dual_mic::Paths paths;
     dual_mic::MicHistory microphones;
     alignas(16) int16_t recent[kTaps];
     alignas(16) int16_t current[kHop * 2];
@@ -204,7 +264,7 @@ struct Analysis {
     Band bands[kSpeechBins];
     dual_mic::Decimator input;
 
-    void CancelQuad(const int16_t* raw, const RuntimeTables& tables) {
+    void CancelQuad(const int16_t* raw, dual_mic::Paths& paths, const RuntimeTables& tables) {
         dual_mic::Decimated samples;
         dual_mic::Decimator::Filter(samples, raw, tables.fir);
         const auto* loopback = samples.reference;
@@ -310,19 +370,35 @@ struct Analysis {
         hold = std::min(kHold, remaining);
     }
 };
+// Hottest working set (NLMS echo paths + 128-point FFT buffer, ~1.85 KiB).
+// When full State falls back to PSRAM after Camera fragmentation, keeping this
+// smaller block in an internal SRAM hole eliminates most DCache stalls without
+// reducing the 12 KiB contiguous internal block needed for WebSocket startup.
+struct alignas(16) HotWorkspace {
+    dual_mic::Paths paths;
+    alignas(16) int16_t fft_buf[2 * kFft];
+};
 }  // namespace
 
 struct VoiceDualMicSidechannel::State {
     Analysis a;
-    RuntimeTables tables;
-    alignas(16) int16_t fft_buf[2 * kFft];
+    HotWorkspace inline_hot;
+    HotWorkspace* hot = nullptr;
     float peaks[kSpeechBins];
     uint8_t bins[kSpeechBins];
     Stats stats;
+    bool in_dram = false;
+    bool owns_dram_hot = false;
+#if RODAKOS_DUAL_MIC_CPU_PMU
+    bool owns_pmu = false;
+    uint32_t saved_pmctrl0 = 0;
+    uint32_t saved_pmctrl1 = 0;
+    uint32_t saved_pgm = 0;
+#endif
 
     __attribute__((always_inline)) inline echo_analysis::StereoBin Unpack(size_t k) const {
-        const auto* p = fft_buf + tables.indices[k][0];
-        const auto* q = fft_buf + tables.indices[k][1];
+        const auto* p = hot->fft_buf + kRuntimeTables.indices[k][0];
+        const auto* q = hot->fft_buf + kRuntimeTables.indices[k][1];
         return dual_mic::Unpack(p, q);
     }
 
@@ -332,7 +408,7 @@ struct VoiceDualMicSidechannel::State {
 };
 
 RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::State::Analyze(float power, bool& spatial) {
-        dual_mic::Transform(fft_buf, tables.twiddle);
+        dual_mic::Transform(hot->fft_buf, kRuntimeTables.twiddle);
         if (a.learned < 64) ++a.learned;
         const float weight = FastRecip(static_cast<float>(a.learned));
         a.ref_mean += weight * (power - a.ref_mean);
@@ -393,17 +469,17 @@ RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::State::Analyze(float power, b
 
     // An unexcited reference cannot train the filters or count as evidence.
     // Keep the same quad boundaries even for a fragmented TDM read.
-bool VoiceDualMicSidechannel::State::QuietQuad(const int16_t* raw) {
+RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::State::QuietQuad(const int16_t* raw) {
         if (!dual_mic::Decimator::QuietReference(raw)) return false;
         if (!a.idle) {
             // Long intervals without drive need no echo prediction. Keep the
             // learned coefficients and the decision clock across pauses.
-            a.paths.ClearHistory();
-            a.microphones = {};
-            std::memset(a.recent, 0, sizeof(a.recent));
-            std::memset(a.current, 0, sizeof(a.current));
-            std::memset(a.previous, 0, sizeof(a.previous));
-            std::memset(&a.input, 0, sizeof(a.input));
+            hot->paths.ClearHistory();
+            ZeroMemoryInline(&a.microphones, sizeof(a.microphones));
+            ZeroMemoryInline(a.recent, sizeof(a.recent));
+            ZeroMemoryInline(a.current, sizeof(a.current));
+            ZeroMemoryInline(a.previous, sizeof(a.previous));
+            ZeroMemoryInline(&a.input, sizeof(a.input));
             a.hop_dc = 0;
             a.hop_energy = 0;
             a.recent_pos = 0;
@@ -425,9 +501,9 @@ RODAKOS_DUAL_MIC_HOT void VoiceDualMicSidechannel::State::Hop() {
         const float dc = static_cast<float>(a.hop_dc);
         const float power = std::max(
             0.f, (NonNegativeInt64ToFloat(a.hop_energy) - dc * dc * (1.f / kHop)) * (1.f / kHop));
-        dual_mic::WindowStride(fft_buf, a.previous, tables.flat_window, kOverlap / 4);
-        dual_mic::WindowStride(fft_buf + kOverlap * 2, a.current,
-                               tables.flat_window + kOverlap, kHop / 4);
+        dual_mic::WindowStride(hot->fft_buf, a.previous, kRuntimeTables.flat_window, kOverlap / 4);
+        dual_mic::WindowStride(hot->fft_buf + kOverlap * 2, a.current,
+                               kRuntimeTables.flat_window + kOverlap, kHop / 4);
         dual_mic::CopyAligned16(a.previous, a.current + (kHop - kOverlap) * 2,
                                 (kOverlap * 2 * sizeof(int16_t)) / 16);
         a.hop_dc = 0;
@@ -448,15 +524,17 @@ bool VoiceDualMicSidechannel::Start(bool four_slot) {
     Stop();
     if (!four_slot) return false;
     void* memory = nullptr;
+    bool in_dram = false;
 #if defined(ESP_PLATFORM)
     // Prefer internal SRAM while conversation is active so Process() avoids
-    // PSRAM DCache refills/writebacks under Core 1 contention; keep >= 8 KiB
-    // contiguous internal DMA headroom reserved after allocating State, and
-    // fall back cleanly to PSRAM when internal heap is fragmented.
+    // PSRAM DCache refills/writebacks under Core 1 contention; keep >= 13 KiB
+    // contiguous internal DMA headroom reserved before allocating State so
+    // WebSocket startup still retains >= 8 KiB contiguous internal SRAM.
     if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 16 * 1024 &&
         heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 13 * 1024) {
         memory = heap_caps_aligned_calloc(16, 1, sizeof(State),
                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        in_dram = memory != nullptr;
     }
 #endif
     if (!memory) {
@@ -464,31 +542,66 @@ bool VoiceDualMicSidechannel::Start(bool four_slot) {
     }
     if (!memory) return false;
     state_ = new (memory) State{};
-    std::memcpy(state_->tables.twiddle, dual_mic::kTables.twiddle, sizeof(state_->tables.twiddle));
-    std::memcpy(state_->tables.flat_window, dual_mic::kTables.flat_window,
-                sizeof(state_->tables.flat_window));
-    std::memcpy(state_->tables.fir, dual_mic::Decimator::kFir.data(),
-                dual_mic::Decimator::kFir.size() * sizeof(int16_t));
-    std::memcpy(state_->tables.predict_bias, dual_mic::Paths::kPredictBias,
-                sizeof(state_->tables.predict_bias));
-    std::memcpy(state_->tables.adapt_bias, dual_mic::Paths::kAdaptBias,
-                sizeof(state_->tables.adapt_bias));
-    std::memcpy(state_->tables.error_bias, dual_mic::kErrorBias,
-                sizeof(state_->tables.error_bias));
-    std::memcpy(state_->tables.indices, dual_mic::kTables.indices, sizeof(state_->tables.indices));
+    state_->in_dram = in_dram;
+    state_->hot = &state_->inline_hot;
+#if defined(ESP_PLATFORM)
+    if (!in_dram && heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 16 * 1024) {
+        // After Camera fragments internal SRAM to 12 KiB largest, try placing
+        // only the ~1.85 KiB hot NLMS+FFT workspace into a smaller internal hole,
+        // keeping it only if >= 12 KiB contiguous internal headroom remains untouched.
+        auto* dram_hot = static_cast<HotWorkspace*>(
+            heap_caps_aligned_calloc(16, 1, sizeof(HotWorkspace),
+                                     MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        if (dram_hot) {
+            if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 12 * 1024) {
+                state_->hot = new (dram_hot) HotWorkspace{};
+                state_->owns_dram_hot = true;
+            } else {
+                heap_caps_free(dram_hot);
+            }
+        }
+    }
+#endif
+#if RODAKOS_DUAL_MIC_CPU_PMU
+    if (!g_pmu_owned.exchange(true, std::memory_order_acq_rel)) {
+        state_->owns_pmu = true;
+        state_->saved_pmctrl0 = ReadEri(ERI_PERFMON_PMCTRL0);
+        state_->saved_pmctrl1 = ReadEri(kPmCtrl1);
+        state_->saved_pgm = ReadEri(ERI_PERFMON_PGM);
+    }
+#endif
     return true;
 }
 
 void VoiceDualMicSidechannel::Stop() {
     if (state_) {
+#if RODAKOS_DUAL_MIC_CPU_PMU
+        if (state_->owns_pmu) {
+            WriteEri(ERI_PERFMON_PGM, 0U);
+            WriteEri(ERI_PERFMON_PMCTRL0, state_->saved_pmctrl0);
+#if RODAKOS_DUAL_MIC_PMU_STALLS
+            WriteEri(kPmCtrl1, state_->saved_pmctrl1);
+#endif
+            WriteEri(ERI_PERFMON_PGM, state_->saved_pgm);
+            g_pmu_owned.store(false, std::memory_order_release);
+        }
+#endif
+        if (state_->owns_dram_hot && state_->hot) {
+            state_->hot->~HotWorkspace();
+            heap_caps_free(state_->hot);
+            state_->hot = nullptr;
+        }
         state_->~State();
         heap_caps_free(state_);
         state_ = nullptr;
     }
 }
 
-void VoiceDualMicSidechannel::ResetPlayback() {
-    if (state_) std::memset(&state_->a, 0, sizeof(Analysis));
+RODAKOS_DUAL_MIC_HOT void VoiceDualMicSidechannel::ResetPlayback() {
+    if (state_) {
+        ZeroMemoryInline(&state_->a, sizeof(Analysis));
+        ZeroMemoryInline(&state_->hot->paths, sizeof(dual_mic::Paths));
+    }
 }
 
 VoiceDualMicSidechannel::Stats VoiceDualMicSidechannel::stats() const {
@@ -506,11 +619,19 @@ RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::Process(
 #if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS
     const int64_t start = esp_timer_get_time();
 #if RODAKOS_DUAL_MIC_CPU_PMU
+    const bool pmu_active = state_->owns_pmu;
     const bool measure_d_stall = (state_->stats.blocks & 1U) != 0U;
-    EnsurePmuCounters(measure_d_stall);
-    const uint32_t irq_before = ReadEri(ERI_PERFMON_PM0);
-    const uint32_t stall_before = ReadEri(ERI_PERFMON_PM1);
-    const uint32_t cycles_before = esp_cpu_get_cycle_count();
+    uint32_t irq_before = 0;
+    uint32_t stall_before = 0;
+    uint32_t cycles_before = 0;
+    if (pmu_active) {
+        EnsurePmuCounters(measure_d_stall);
+        irq_before = ReadEri(ERI_PERFMON_PM0);
+#if RODAKOS_DUAL_MIC_PMU_STALLS
+        stall_before = ReadEri(ERI_PERFMON_PM1);
+#endif
+        cycles_before = esp_cpu_get_cycle_count();
+    }
 #endif
 #endif
     // An observation at the unity-gain boundary must never turn into a live
@@ -541,20 +662,30 @@ RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::Process(
             if (a.phase != 8) continue;
             raw = a.input.buffer;
         }
-        if (a.norm < kMinReferenceWindowEnergy && state_->QuietQuad(raw)) {
+        // Only take the quiet-hop shortcut when no partial hop energy or FIR tail
+        // is pending in this 80-sample hop (kHop=80 exceeds the 64-sample norm).
+        if ((a.idle || a.filled == 0) && a.norm < kMinReferenceWindowEnergy &&
+            state_->QuietQuad(raw)) {
             begin = tdm;
             continue;
         }
         a.idle = false;
-        a.CancelQuad(raw, state_->tables);
+        a.CancelQuad(raw, state_->hot->paths, kRuntimeTables);
         if (raw == a.input.buffer || frames < 8) a.input.Remember(raw);
         if (a.filled == kHop) state_->Hop();
     }
 #if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS
 #if RODAKOS_DUAL_MIC_CPU_PMU
-    const uint32_t cycles_after = esp_cpu_get_cycle_count();
-    const uint32_t stall_after = ReadEri(ERI_PERFMON_PM1);
-    const uint32_t irq_after = ReadEri(ERI_PERFMON_PM0);
+    uint32_t cycles_after = 0;
+    uint32_t stall_after = 0;
+    uint32_t irq_after = 0;
+    if (pmu_active) {
+        cycles_after = esp_cpu_get_cycle_count();
+#if RODAKOS_DUAL_MIC_PMU_STALLS
+        stall_after = ReadEri(ERI_PERFMON_PM1);
+#endif
+        irq_after = ReadEri(ERI_PERFMON_PM0);
+    }
 #endif
     const auto elapsed = static_cast<uint32_t>(esp_timer_get_time() - start);
     Stats& stats = state_->stats;
@@ -563,18 +694,20 @@ RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::Process(
     stats.total_wall_us += elapsed;
     stats.max_wall_us = std::max(stats.max_wall_us, elapsed);
 #if RODAKOS_DUAL_MIC_CPU_PMU
-    if (irq_after == irq_before) {
+    if (pmu_active && irq_after == irq_before) {
         const uint32_t cpu_us = (cycles_after - cycles_before) / CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
-        const uint32_t stall_us = (stall_after - stall_before) / CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
         ++stats.cpu_blocks;
         if (cpu_us >= 350) ++stats.cpu_ge_350us;
         stats.total_cpu_us += cpu_us;
         stats.max_cpu_us = std::max(stats.max_cpu_us, cpu_us);
+#if RODAKOS_DUAL_MIC_PMU_STALLS
+        const uint32_t stall_us = (stall_after - stall_before) / CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
         if (measure_d_stall) {
             stats.max_d_stall_us = std::max(stats.max_d_stall_us, stall_us);
         } else {
             stats.max_i_stall_us = std::max(stats.max_i_stall_us, stall_us);
         }
+#endif
     }
 #endif
 #endif
@@ -584,40 +717,58 @@ RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::Process(
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
 bool VoiceDualMicSidechannel::RunSilentBenchmark(BenchmarkResult& out) {
     out = {};
+#if RODAKOS_DUAL_MIC_CPU_PMU
+    if (g_pmu_owned.load(std::memory_order_acquire)) {
+        return false;
+    }
+#endif
     out.state_bytes = static_cast<uint32_t>(sizeof(State));
     constexpr size_t kFrames = 320;
     constexpr size_t kThrashBytes = 64 * 1024;
-    auto* tdm = static_cast<int16_t*>(
+    auto* train_tdm = static_cast<int16_t*>(
+        heap_caps_aligned_calloc(16, kFrames * 4, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    auto* speech_tdm = static_cast<int16_t*>(
         heap_caps_aligned_calloc(16, kFrames * 4, sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     auto* thrash = static_cast<uint32_t*>(
         heap_caps_aligned_calloc(16, kThrashBytes / sizeof(uint32_t), sizeof(uint32_t),
                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (!tdm || !thrash) {
-        heap_caps_free(tdm);
+    if (!train_tdm || !speech_tdm || !thrash) {
+        heap_caps_free(train_tdm);
+        heap_caps_free(speech_tdm);
         heap_caps_free(thrash);
         return false;
     }
-    // Synthesize worst-case active modulated loopback + nonlinear harmonics + external speech
-    // so every block exercises NLMS, FFT, 48-bin innovation, peak selection and SpatialEvidence.
+    // Train on loopback + coherent nonlinear distortion only so Band learns the
+    // loudspeaker spatial baseline, then introduce independent speech during the
+    // measured blocks so every hop exercises Observe(), peak selection, and
+    // SpatialEvidence().
     for (size_t n = 0; n < kFrames; ++n) {
         const double t = static_cast<double>(n) * 6.283185307179586 / 16000.0;
         const double loopback = 6000.0 * (std::sin(375.0 * t) + 0.4 * std::sin(875.0 * t));
         const double distortion = 900.0 * (std::cos(750.0 * t) + std::sin(1250.0 * t) + 0.6 * std::cos(1750.0 * t));
         const double voice = 1200.0 * (std::sin(500.0 * t) + std::sin(1000.0 * t) +
                                        std::cos(1500.0 * t) + std::sin(2000.0 * t));
-        tdm[n * 4] = static_cast<int16_t>(-0.24 * loopback - 0.8 * distortion + 0.85 * voice);
-        tdm[n * 4 + 1] = static_cast<int16_t>(loopback);
-        tdm[n * 4 + 2] = static_cast<int16_t>(0.3 * loopback + distortion + voice);
-        tdm[n * 4 + 3] = 0;
+        train_tdm[n * 4] = static_cast<int16_t>(-0.24 * loopback - 0.8 * distortion);
+        train_tdm[n * 4 + 1] = static_cast<int16_t>(loopback);
+        train_tdm[n * 4 + 2] = static_cast<int16_t>(0.3 * loopback + distortion);
+        train_tdm[n * 4 + 3] = 0;
+
+        speech_tdm[n * 4] = static_cast<int16_t>(-0.24 * loopback - 0.8 * distortion + 0.85 * voice);
+        speech_tdm[n * 4 + 1] = static_cast<int16_t>(loopback);
+        speech_tdm[n * 4 + 2] = static_cast<int16_t>(0.3 * loopback + distortion + voice);
+        speech_tdm[n * 4 + 3] = 0;
     }
 
     auto run_pass = [&](bool cold, uint32_t& blocks, uint32_t& cpu_blocks,
-                        uint32_t& mean_cpu_us, uint32_t& max_cpu_us, uint32_t& cpu_ge_350us) -> bool {
+                        uint32_t& mean_cpu_us, uint32_t& max_cpu_us, uint32_t& cpu_ge_350us,
+                        uint32_t& evidence_hops, uint32_t& candidates) -> bool {
         VoiceDualMicSidechannel detector;
         if (!detector.Start(true)) return false;
-        // Reach steady trained state (age >= 55 hops, learned >= 24 hops => 25 x 20 ms blocks).
+        out.in_dram = detector.state_->in_dram;
+        out.hot_in_dram = detector.state_->in_dram || detector.state_->owns_dram_hot;
+        // Reach steady trained state (age >= 44 warmup hops, learned >= 20 hops => 25 x 20 ms blocks).
         for (int i = 0; i < 25; ++i) {
-            detector.Process(tdm, kFrames, 100, true, false);
+            detector.Process(train_tdm, kFrames, 100, true, false);
         }
         detector.state_->stats = {};
         volatile uint32_t sink = 0;
@@ -627,13 +778,13 @@ bool VoiceDualMicSidechannel::RunSilentBenchmark(BenchmarkResult& out) {
                     thrash[j] += 1U;
                     sink ^= thrash[j];
                 }
-                // Match CaptureTask: input_.Read + SelectMainMicrophone touch `tdm`
+                // Match CaptureTask: input_.Read + SelectMainMicrophone touch `speech_tdm`
                 // right before dual_mic_.Process() while `State` stays cold-evicted.
                 for (size_t j = 0; j < kFrames * 4; j += 32) {
-                    sink ^= static_cast<uint32_t>(tdm[j]);
+                    sink ^= static_cast<uint32_t>(speech_tdm[j]);
                 }
             }
-            detector.Process(tdm, kFrames, 100, true, false);
+            detector.Process(speech_tdm, kFrames, 100, true, false);
         }
         (void)sink;
         const Stats after = detector.stats();
@@ -642,15 +793,20 @@ bool VoiceDualMicSidechannel::RunSilentBenchmark(BenchmarkResult& out) {
         mean_cpu_us = cpu_blocks ? static_cast<uint32_t>(after.total_cpu_us / cpu_blocks) : 0U;
         max_cpu_us = after.max_cpu_us;
         cpu_ge_350us = after.cpu_ge_350us;
-        return true;
+        evidence_hops = after.evidence_hops;
+        candidates = after.candidates;
+        return evidence_hops > 0U;
     };
 
     const bool ok =
         run_pass(false, out.warm_blocks, out.warm_cpu_blocks, out.warm_mean_cpu_us,
-                 out.warm_max_cpu_us, out.warm_cpu_ge_350us) &&
+                 out.warm_max_cpu_us, out.warm_cpu_ge_350us, out.warm_evidence_hops,
+                 out.warm_candidates) &&
         run_pass(true, out.cold_blocks, out.cold_cpu_blocks, out.cold_mean_cpu_us,
-                 out.cold_max_cpu_us, out.cold_cpu_ge_350us);
-    heap_caps_free(tdm);
+                 out.cold_max_cpu_us, out.cold_cpu_ge_350us, out.cold_evidence_hops,
+                 out.cold_candidates);
+    heap_caps_free(train_tdm);
+    heap_caps_free(speech_tdm);
     heap_caps_free(thrash);
     return ok;
 }

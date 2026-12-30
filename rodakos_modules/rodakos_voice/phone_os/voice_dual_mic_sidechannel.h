@@ -31,16 +31,22 @@ public:
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     struct BenchmarkResult {
         uint32_t state_bytes = 0;
+        bool in_dram = false;
+        bool hot_in_dram = false;
         uint32_t warm_blocks = 0;
         uint32_t warm_cpu_blocks = 0;
         uint32_t warm_mean_cpu_us = 0;
         uint32_t warm_max_cpu_us = 0;
         uint32_t warm_cpu_ge_350us = 0;
+        uint32_t warm_evidence_hops = 0;
+        uint32_t warm_candidates = 0;
         uint32_t cold_blocks = 0;
         uint32_t cold_cpu_blocks = 0;
         uint32_t cold_mean_cpu_us = 0;
         uint32_t cold_max_cpu_us = 0;
         uint32_t cold_cpu_ge_350us = 0;
+        uint32_t cold_evidence_hops = 0;
+        uint32_t cold_candidates = 0;
     };
 
     static bool RunSilentBenchmark(BenchmarkResult& out);

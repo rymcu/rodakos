@@ -367,8 +367,22 @@ RODAK_TEST("A read can start on any halfword and split a decimation group after 
     }
 }
 
+RODAK_TEST("QuietQuad preserves hop energy from an impulse at the start of an 80-sample hop") {
+    VoiceDualMicSidechannel detector;
+    RODAK_CHECK(detector.Start(true));
+    std::array<int16_t, kHop * 4> block{};
+    block[1] = 10000;
+    for (int hop = 0; hop < 60; ++hop) {
+        RODAK_CHECK_FALSE(detector.Process(block.data(), kHop, 100, true, false));
+    }
+    RODAK_CHECK_EQ(detector.stats().hops, 60U);
+    RODAK_CHECK(detector.stats().reference_windows >= 13U);
+}
+
 RODAK_TEST("Silent benchmark runs without leaking temporary PSRAM buffers") {
     VoiceDualMicSidechannel::BenchmarkResult result{};
     RODAK_CHECK(VoiceDualMicSidechannel::RunSilentBenchmark(result));
     RODAK_CHECK(result.state_bytes > 0U && result.state_bytes <= 5U * 1024U);
+    RODAK_CHECK(result.warm_evidence_hops > 0U);
+    RODAK_CHECK(result.cold_evidence_hops > 0U);
 }

@@ -88,10 +88,18 @@ struct alignas(16) Paths {
     int16_t previous[4];
     size_t offset;
 
-    void ClearHistory() {
-        // Keep offset and the learned taps in the same rotation across a pause.
-        std::memset(history, 0, sizeof(history));
-        std::memset(previous, 0, sizeof(previous));
+    __attribute__((always_inline)) inline void ClearHistory() {
+        // Keep offset and the learned taps in the same rotation across a pause,
+        // without emitting a Flash libc memset call when called from IRAM.
+        for (size_t i = 0; i < sizeof(history) / sizeof(history[0]); ++i) {
+            history[i] = 0;
+#ifdef __XTENSA__
+            asm volatile("" ::: "memory");
+#endif
+        }
+        for (size_t i = 0; i < sizeof(previous) / sizeof(previous[0]); ++i) {
+            previous[i] = 0;
+        }
     }
 
     void Append(const int16_t* block) {

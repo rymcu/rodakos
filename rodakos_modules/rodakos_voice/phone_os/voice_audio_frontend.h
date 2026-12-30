@@ -67,6 +67,7 @@ public:
     bool PopFrame(VoicePcmFrame& frame) override;
     void SetPlaybackActive(bool active) override;
     bool PlaybackDuckRequested() const override;
+    uint32_t PlaybackDuckRevocationEpoch() const override;
 
     // Production voice.announce tickets share the internal-stack wake_notify worker
     // because starting a session reads NVS and opens sockets with lwIP pre-init.
@@ -157,7 +158,8 @@ private:
     void SelectMainMicrophone(const std::vector<int16_t>& input, std::vector<int16_t>& output);
     void RecordConversationInputPowerLocked(const std::vector<int16_t>& samples, int64_t read_end_us,
                                             bool settled_24db = false);
-    void ResetAdcHeadroomLocked();
+    void ResetAdcHeadroomLocked(bool clear_playback = true);
+    void RevokeDuckLocked();
     bool GainTransitionLocked(int64_t observed_us) const;
     size_t ResolveReadSamples(Mode mode) const;
     void SetErrorLocked(const char* error);
@@ -250,6 +252,8 @@ private:
     // result from an earlier reply must never duck the next one.
     std::atomic<uint32_t> playback_epoch_{0};
     std::atomic<uint32_t> duck_epoch_{0};
+    std::atomic<uint32_t> duck_published_ms_{0};
+    std::atomic<uint32_t> duck_revocation_epoch_{0};
 #if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
     VoiceDualMicSidechannel dual_mic_;
 #endif

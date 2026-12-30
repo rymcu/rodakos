@@ -795,11 +795,31 @@ void VoiceAudioFrontend::SetPlaybackActive(bool active) {
 bool VoiceAudioFrontend::PlaybackDuckRequested() const {
     // The S3 PSRAM workaround allows plain aligned loads and stores only.
     static_assert(sizeof(duck_epoch_) == 4 && alignof(decltype(duck_epoch_)) == 4);
+    static_assert(sizeof(duck_published_ms_) == 4 && alignof(decltype(duck_published_ms_)) == 4);
+    static_assert(sizeof(duck_revocation_epoch_) == 4 &&
+                  alignof(decltype(duck_revocation_epoch_)) == 4);
 #ifndef ESP_PLATFORM
     static_assert(std::atomic<uint32_t>::is_always_lock_free);
 #endif
+    constexpr uint32_t kDuckFreshnessMs = 250U;
     const uint32_t request = duck_epoch_.load(std::memory_order_acquire);
-    return (request & 1U) && request == playback_epoch_.load(std::memory_order_acquire);
+    if (!(request & 1U) || request != playback_epoch_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    const uint32_t published_ms = duck_published_ms_.load(std::memory_order_acquire);
+    return static_cast<uint32_t>(now_ms - published_ms) <= kDuckFreshnessMs;
+}
+
+uint32_t VoiceAudioFrontend::PlaybackDuckRevocationEpoch() const {
+    return duck_revocation_epoch_.load(std::memory_order_acquire);
+}
+
+void VoiceAudioFrontend::RevokeDuckLocked() {
+    duck_epoch_.store(0, std::memory_order_release);
+    duck_revocation_epoch_.store(
+        duck_revocation_epoch_.load(std::memory_order_relaxed) + 1U,
+        std::memory_order_release);
 }
 
 bool VoiceAudioFrontend::ArmAecDiagnosticCapture(uint32_t duration_ms) {
@@ -1793,7 +1813,7 @@ void VoiceAudioFrontend::CaptureTask() {
                 aec_diagnostic_capture_.MarkDiscontinuity(true, generation);
 #endif
                 analysis_epoch = 0;
-                duck_epoch_.store(0, std::memory_order_release);
+                RevokeDuckLocked();
                 adc_headroom_active_ = false;
             }
             input_open_ = false;
@@ -1856,7 +1876,7 @@ void VoiceAudioFrontend::CaptureTask() {
                 aec_diagnostic_capture_.MarkDiscontinuity(true, generation);
 #endif
                 analysis_epoch = 0;
-                duck_epoch_.store(0, std::memory_order_release);
+                RevokeDuckLocked();
             }
             xSemaphoreGive(mutex_);
             if (can_feed) {
@@ -1871,13 +1891,18 @@ void VoiceAudioFrontend::CaptureTask() {
                 // Analyze the raw read before the AFE can evict it from cache.
                 // StopAfe waits for this lease and the epoch check follows the feed.
                 bool request = false;
+                bool duck_revoked = false;
 #if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
                 if (dual_mic_.enabled() && (playback & 1U)) {
                     if (analysis_epoch != playback) {
                         dual_mic_.ResetPlayback();
                         analysis_epoch = playback;
+                        duck_revoked = true;
                     }
                     const int volume = read_volume_ ? read_volume_() : 0;
+                    if (volume <= 85 || transitioning) {
+                        duck_revoked = true;
+                    }
                     request = dual_mic_.Process(samples.data(), samples.size() / kInputChannels,
                                                 volume, true, transitioning) && volume > 85;
                 }
@@ -1972,7 +1997,15 @@ void VoiceAudioFrontend::CaptureTask() {
                 xSemaphoreTake(mutex_, portMAX_DELAY);
                 const bool current = generation == conversation_generation_ &&
                     stream_epoch == afe_stream_epoch_ && !afe_resync_pending_;
-                duck_epoch_.store(request && current ? playback : 0, std::memory_order_release);
+                if (request && current) {
+                    duck_published_ms_.store(static_cast<uint32_t>(esp_timer_get_time() / 1000),
+                                             std::memory_order_release);
+                    duck_epoch_.store(playback, std::memory_order_release);
+                } else if (!current || duck_revoked) {
+                    RevokeDuckLocked();
+                } else {
+                    duck_epoch_.store(0, std::memory_order_release);
+                }
                 afe_feed_active_ = false;
                 if (!afe_fetch_stopping_ && afe_fetch_task_ != nullptr && afe_resync_pending_) {
                     xTaskNotifyGive(afe_fetch_task_);
@@ -2088,7 +2121,9 @@ void VoiceAudioFrontend::AfeFetchTask() {
                 afe_resync_pending_ = false;
                 ++afe_stream_epoch_;
                 conversation_input_power_ = {};
-                ResetAdcHeadroomLocked();
+                // Preserve the active playback epoch across AFE resync so dual-mic
+                // analysis rebuilds its baseline and resumes for the same reply.
+                ResetAdcHeadroomLocked(false);
                 ++resyncs;
                 resync_errors = 0;
                 InvalidateAfeContinuityLocked();
@@ -2737,7 +2772,7 @@ bool VoiceAudioFrontend::GainTransitionLocked(int64_t observed_us) const {
            (observed_us - adc_gain_transition_last_read_us_) < kAdcHeadroomWindowUs;
 }
 
-void VoiceAudioFrontend::ResetAdcHeadroomLocked() {
+void VoiceAudioFrontend::ResetAdcHeadroomLocked(bool clear_playback) {
     adc_headroom_active_ = false;
     adc_headroom_speech_hold_active_ = false;
     adc_headroom_speech_hold_until_us_ = 0;
@@ -2750,8 +2785,10 @@ void VoiceAudioFrontend::ResetAdcHeadroomLocked() {
     adc_aec_reconverge_samples_ = 0;
     adc_gain_transition_valid_ = false;
     adc_gain_transition_last_read_us_ = 0;
-    SetPlaybackActive(false);
-    duck_epoch_.store(0, std::memory_order_release);
+    if (clear_playback) {
+        SetPlaybackActive(false);
+    }
+    RevokeDuckLocked();
 }
 
 size_t VoiceAudioFrontend::ResolveReadSamples(Mode mode) const {
@@ -2773,6 +2810,7 @@ void VoiceAudioFrontend::SetErrorLocked(const char* error) {
 
 void VoiceAudioFrontend::InvalidateAfeContinuityLocked() {
     conversation_assembler_.InvalidateContinuity();
+    RevokeDuckLocked();
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     aec_diagnostic_capture_.MarkDiscontinuity(false, afe_generation_);
 #endif

@@ -274,8 +274,8 @@ def _check_no_duck(window, live_lines, volume, errors):
                 data[key] = int(values[0])
         return index
 
-    start = report("Playback started:", ())
-    stats = report("Playback audio stats:", ("volume",))
+    start = report("Playback started:", ("playback_epoch",))
+    stats = report("Playback audio stats:", ("decoded_frames", "volume"))
     output = report("Conversation output:", ("frames", "attenuated_frames"))
     detector = report("Dual-mic stats:", ("hops", "blocks", "candidates", "reference_windows",
                                           "mean_wall_us", "max_wall_us", "wall_ge_350us"))
@@ -293,11 +293,18 @@ def _check_no_duck(window, live_lines, volume, errors):
         errors.append("physical microphone or shutdown evidence is out of order")
     if data.get("volume") != volume:
         errors.append(f"expected playback volume {volume}")
-    # A session that never reached the five-hop gate (44 warmup + 5 evidence = 49 hops) cannot prove a negative.
-    if data.get("hops", 0) < 50 or not data.get("blocks") or not data.get("frames"):
+    start_epoch = data.get("playback_epoch", 0)
+    completed_epochs = [int(m) for line in window
+                        for m in re.findall(r"Realtime voice output\.stop: epoch=(\d+) reason=completed\b", line)]
+    if start_epoch <= 0 or completed_epochs != [start_epoch]:
+        errors.append("playback start epoch does not match completed output epoch")
+    # First eligible hop is hop 44 (1-based), so the first 5-hop window completes at hop 48.
+    if data.get("hops", 0) < 48 or not data.get("blocks") or not data.get("frames"):
         errors.append("insufficient detector activity or missing written playback frames")
-    # The first eligible window ends no earlier than hop 44 + 5 - 1 (48 zero-based).
-    if not 0 < data.get("reference_windows", 0) <= data.get("hops", 0) - 48:
+    if data.get("decoded_frames") is not None and data.get("frames") != data.get("decoded_frames"):
+        errors.append("written playback frames do not match decoded frames")
+    # The first eligible window ends no earlier than hop 44 + 5 - 1 = 48 (1-based).
+    if not 0 < data.get("reference_windows", 0) <= data.get("hops", 0) - 47:
         errors.append("missing or inconsistent active loopback windows")
     # A single continuous reply has 320 input frames per read and 160 per 10 ms hop (2 hops/block).
     blocks = data.get("blocks", 0)
@@ -313,6 +320,27 @@ def _check_no_duck(window, live_lines, volume, errors):
     if (slow > blocks or bool(slow) != (peak >= 350)
             or least >= (mean + 1) * blocks or mean * blocks > most):
         errors.append("inconsistent wall-time counters")
+    cpu_keys = ("cpu_blocks", "mean_cpu_us", "max_cpu_us", "cpu_ge_350us")
+    present_cpu = [key for key in cpu_keys if key in data]
+    if present_cpu:
+        if len(present_cpu) != len(cpu_keys):
+            errors.append("incomplete CPU PMU counters")
+        else:
+            cblocks = data["cpu_blocks"]
+            cslow = data["cpu_ge_350us"]
+            cpeak = data["max_cpu_us"]
+            cmean = data["mean_cpu_us"]
+            if cblocks > blocks or cslow > cblocks:
+                errors.append("inconsistent CPU PMU counters")
+            elif cblocks == 0:
+                if cpeak != 0 or cmean != 0 or cslow != 0:
+                    errors.append("inconsistent CPU PMU counters")
+            else:
+                cleast = cpeak + max(0, cslow - 1) * 350
+                cmost = cslow * cpeak + (cblocks - cslow) * min(cpeak, 349)
+                if (bool(cslow) != (cpeak >= 350)
+                        or cleast >= (cmean + 1) * cblocks or cmean * cblocks > cmost):
+                    errors.append("inconsistent CPU PMU counters")
     if data.get("candidates") != 0 or data.get("attenuated_frames") != 0:
         errors.append("expected zero candidates and zero attenuated frames")
     for key in ("internal_largest", "dma_largest", "internal_min", "dma_min"):
@@ -407,6 +435,8 @@ def validate_cycle_sessions(text, cycles, *, expected_interruptions=None, verify
         if any(marker in cycle_text for marker in (
             "I2C_If: Fail to write to dev", "I2C_If: Fail to read from dev",
             "AudioCodecOutput: Failed to open codec:", "AudioCodecOutput: Failed to set volume to",
+            "AudioCodecOutput: Transient codec open error",
+            "AudioCodecOutput: Transient open volume write error",
         )):
             cycle_errors.append("codec control failed during this cycle")
         if "Codec write failed:" in cycle_text:
