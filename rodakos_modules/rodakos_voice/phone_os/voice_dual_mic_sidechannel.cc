@@ -450,13 +450,18 @@ bool VoiceDualMicSidechannel::Start(bool four_slot) {
     void* memory = nullptr;
 #if defined(ESP_PLATFORM)
     // Prefer internal SRAM while conversation is active so Process() avoids
-    // PSRAM DCache refills/writebacks under Core 1 contention; keep >= 8 KiB
-    // contiguous internal DMA headroom reserved after allocating State, and
-    // fall back cleanly to PSRAM when internal heap is fragmented.
-    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 16 * 1024 &&
-        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 13 * 1024) {
+    // PSRAM DCache refills/writebacks under Core 1 contention. Allocate first
+    // so TLSF can place State (4.6 KiB) in a smaller fragmented hole (such as
+    // after Camera teardown) without splitting a 12 KiB contiguous block, then
+    // keep DRAM only if >= 10 KiB contiguous internal headroom remains.
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >= 16 * 1024) {
         memory = heap_caps_aligned_calloc(16, 1, sizeof(State),
                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (memory &&
+            heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 10 * 1024) {
+            heap_caps_free(memory);
+            memory = nullptr;
+        }
     }
 #endif
     if (!memory) {
