@@ -838,9 +838,13 @@ The check preserves the samples, VAD results, uplink audio, and required confirm
 
 `VoiceDualMicSidechannel` reads the four channels from the existing capture task under Stage B option `CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK`.
 Disabling this option removes `rodakos_modules/rodakos_voice/phone_os/voice_dual_mic_sidechannel.cc` and its symbols at compile time.
-When a conversation starts, the frontend allocates the `4,608 B` state in internal DRAM if free internal SRAM is at least `16 KiB` and the largest contiguous block is at least `13 KiB`.
-If internal heap lacks enough free or contiguous space, the state falls back to PSRAM. The frontend releases this memory when the conversation ends so Camera memory stays intact.
-Two-slot boards and sessions without enough memory skip the analysis. The detector works with local wake detection and serial diagnostics disabled.
+When `RODAKOS_VOICE_DUCK_DB=0` and `CONFIG_RODAKOS_VOICE_DIAGNOSTICS` is disabled, the frontend skips detector allocation.
+Read-only lookup tables stay in static DRAM (`704 B`).
+When a conversation starts, the frontend allocates the `3,920 B` state in internal DRAM if free internal SRAM is at least `16 KiB` and the largest contiguous block is at least `13 KiB`.
+If internal heap lacks enough free or contiguous space, the full state falls back to PSRAM.
+In that fallback, the frontend keeps `HotWorkspace` (adaptive echo history and FFT buffer) in internal DRAM only if the largest remaining internal block stays at least `12 KiB`.
+The frontend releases this memory when the conversation ends so Camera memory stays intact.
+Two-slot boards and sessions without enough memory skip analysis. Disabling local wake detection does not disable the detector.
 
 A half-band filter precedes downsampling to `8 kHz` on both microphones and the reference.
 To suppress low-frequency vibration, the detector averages the microphone samples from `3` and `4` sample periods earlier.
@@ -848,7 +852,8 @@ It subtracts this average from the current sample on each microphone copy.
 This step leaves the loopback and AFE inputs unchanged.
 Two `64`-tap normalized least mean squares filters subtract linear echo. Each filter updates its coefficients every `4` samples.
 On the ESP32-S3, PIE instructions process the `Q15` half-band filter, `Q14` echo path coefficients, and fixed-point FFT.
-Hot functions reside in IRAM and lookup tables reside inside the state structure. Sliding integer sums compute reference energy without calling external `dsps_dotprod_f32`.
+Hot functions (`Process`, `Hop`, `Analyze`, `QuietQuad`, `Advance`, and `ResetPlayback`) reside in IRAM, and constant lookup tables reside in static DRAM.
+The hot path makes no external Flash calls and does not call `dsps_dotprod_f32`. Sliding integer sums compute reference energy directly.
 The detector uses floating-point arithmetic for spatial statistics.
 Every `10 ms` (`80` samples at `8 kHz`), one `128`-point complex FFT gives both residual spectra at `65` frequencies spaced `62.5 Hz` apart.
 Each `20 ms` read executes strictly `2` hops, which removes three-hop CPU spikes.
@@ -877,8 +882,13 @@ A broadband transient that lasts one hop cannot meet the `50 ms` duration requir
 To exclude fading impacts, the final hop must retain at least `20%` of the peak in-phase energy across the five hops.
 This limit increases to `62.5%` if more than `32` bins pass the error checks in each of at least two hops.
 A request lasts `640 ms`. New evidence can extend it to `1,200 ms`. A cooldown of at least `650 ms` follows.
-While ducking is active and AFE VAD continues reporting speech, `VoiceAssistantService` renews ducking in its playback task to keep echo low until confirmation completes.
-`AudioCodecOutput` serializes ES8311 I²C0 control with transient retry, and `VoiceAssistantService` backs off and retries transient playback open failures.
+While ducking is active and AFE VAD has reported speech within `300 ms`, `VoiceAssistantService` renews ducking in its playback task.
+A unified `1,400 ms` wall-clock cap bounds both direct requests and VAD renewal.
+Published detector requests expire after `250 ms` and carry an explicit revocation epoch.
+Capture read errors, AFE resynchronization, gain transitions, effective volumes at or below `85`, and new playback epochs clear renewal immediately.
+Successful AFE resynchronization preserves the active playback epoch so analysis resumes for the same reply after baseline rebuild.
+`AudioCodecOutput` serializes ES8311 I²C0 control with transient retry.
+If opening fails, `VoiceAssistantService` backs off for at least `20 ms` and retries the claimed frame once. If playback stops or clears during backoff, it abandons the frame without recording a write failure.
 
 The build setting `RODAKOS_VOICE_DUCK_DB` accepts `0`, `6`, or `9`.
 New build directories use `9` by default.
@@ -910,8 +920,10 @@ Any candidate, attenuated frame, interruption, or missing report causes a failur
 Each cycle must also have at least one valid reference window (`reference_windows`).
 After convergence, each window requires stable gain and an active `MIC3` signal for five consecutive hops.
 `wall_ge_350us` counts reads that take at least `350 µs` of elapsed wall time, including interrupts and scheduling delays.
-With diagnostics enabled, ESP32-S3 hardware PMU counters report interrupt-free CPU time (`cpu_blocks`, `mean_cpu_us`, `max_cpu_us`, `cpu_ge_350us`, `max_i_stall_us`, and `max_d_stall_us`).
-The serial command `voice_diag dual_mic_bench` runs a silent `64`-block warm-cache and cold-cache microbenchmark.
+With diagnostics enabled, ESP32-S3 takes exclusive ownership of Xtensa PMU counters across conversation start and stop, saving and restoring prior settings.
+The counters report interrupt-free CPU time (`cpu_blocks`, `mean_cpu_us`, `max_cpu_us`, `cpu_ge_350us`, `max_i_stall_us`, and `max_d_stall_us`).
+Enabling `CONFIG_APPTRACE_DEST_JTAG` disables `PM1` stall writes automatically.
+The serial command `voice_diag dual_mic_bench` runs only while idle. It trains on loopback and distortion alone before measuring `64` warm-cache and cold-cache blocks with independent speech, reporting `in_dram`, `hot_in_dram`, and `evidence_hops`.
 Each summary includes the minimum free internal and DMA memory. The largest contiguous free block in each must stay at or above `8,192 B`.
 
 To check candidates on the host, keep the four raw WAV files and `metadata.json` from one capture on the local computer.
@@ -972,7 +984,7 @@ All 2,400 conditions used the same added speech. We counted a detection only if 
 
 We kept the threshold at `3.0`. When we varied frequency and decay time, 52 of 22,820 valid interference tests caused a request.
 Sustained tones caused 12 requests. Decaying signals with multiple frequencies caused 40. Another 700 tests had no active reference.
-The detector missed the first phrase in 956 simulated conditions. In 178, multiple peaks did not persist. The other 778 failed the remaining six-step checks.
+The detector missed the first phrase in 956 simulated conditions. In 178, multiple peaks did not persist. The other 778 failed the historical pre-`84c1779` `8 ms` six-step checks.
 Use these results to compare thresholds. A measured far-field recall rate still requires independent recordings with an external speaker.
 
 With the threshold fixed at `3.0`, we repeated the 2,400 single-utterance simulations on five different playback recordings.
@@ -1147,10 +1159,10 @@ All `88` trials had zero codec control or write errors, and `internal_largest` a
 A subsequent 3-cycle `tools/run_serial_camera_smoke.py` run passed `3/3` with `0 B` median internal heap drop, `0` errors, idle `internal_free >= 42,163 B`, and `internal_largest = 12,288 B`.
 Volume returned to `80` after testing.
 
-This batch records four explicit boundaries:
+This batch and the silent post-review check (`20261231-005235`, `ota-20261230-pr134-rc4-codex-duck9`, `rodakos.bin` `7,694,608 B`, SHA-256 `dcd907bd958ff7a4f19ef8b26be5358123cbb565fdad1f0de666e8dcc8020960`, reusing the same immutable Recovery) record four explicit boundaries:
 
-- **Volume-90 pure-playback `AFE VAD` edge**: Dual-mic sidechannel produced `0` candidates and `0` attenuated frames across all pure-playback runs (`60` initial plus `30` quiet-room retest). Volume 100 passed `30/30` with zero interruptions. With `#110` `VoiceBargeInPolicy` unchanged, volume 90 logged `2/30` local `AFE VAD` triggers initially (including one room-noise event). The quiet-room retest logged `1/30` local trigger (`input_power=2,874,215` near the `3,000,000` gate) plus one follow-up `turn_id=2` after a completed first reply.
-- **Post-Camera heap fragmentation fallback**: Opening Camera once fragments idle internal heap from `24,576 B` to `12,288 B`. Relaxing the DRAM guard to `10 KiB` caused WebSocket startup to reduce `internal_largest` to `5,888 B` (below the `8,192 B` gate). Keeping the `13 KiB` guard falls back to PSRAM after Camera, preserving `internal_largest = 12,288 B` while post-Camera block peaks rise to `354–408 µs`.
+- **Volume-90 pure-playback `AFE VAD` edge (open)**: Dual-mic sidechannel produced `0` candidates and `0` attenuated frames across all pure-playback runs (`60` initial plus `30` quiet-room retest). Volume 100 passed `30/30` with zero interruptions. The existing `#110` `3,000,000` input threshold and confirmation durations stay unchanged, while this PR adds `HeadroomEvidencePower()` to filter low-frequency evidence power during stable headroom playback. Volume 90 logged `2/30` local `AFE VAD` triggers initially (including one room-noise event) and `1/30` in the quiet-room retest (`input_power=2,874,215` near `3,000,000`, plus one follow-up `turn_id=2` after a completed reply). This playback gate remains open pending root-cause fix or maintainer waiver.
+- **Post-Camera `HotWorkspace` DRAM split check**: Package `rc4` passed all nine startup checks, and ELF disassembly verified IRAM residency for every hot function with zero external Flash calls. Before Camera, three `voice_diag dual_mic_bench` runs measured `state_bytes=3,920`, `in_dram=true`, `hot_in_dram=true`, `evidence_hops=124`, `candidates=1`, warm max `262–268 µs`, cold max `250–255 µs`, and `cpu_ge_350us = 0`. After one `tools/run_serial_camera_smoke.py` cycle (`0` errors, `internal_largest = 12,288 B`), three `dual_mic_bench` runs measured `in_dram=false`, `hot_in_dram=true`, `evidence_hops=124`, `candidates=1`, warm max `259–265 µs`, cold max `268–270 µs`, and `cpu_ge_350us = 0`. That lowers the post-Camera cold peak from `354–408 µs` to `< 270 µs` while keeping the largest internal block at `>= 12 KiB`. Audible playback retests and live post-Camera WebSocket checks on `rc4` remain for daytime testing.
 - **Stage B trimming verification**: Separate builds confirmed that `CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK=n` excludes `voice_dual_mic_sidechannel.cc` and all `VoiceDualMicSidechannel::` symbols. Enabling it links zero external `dsps_dotprod` references with zero `dependencies.lock` drift.
 - **Waived live human double-talk**: By explicit maintainer agreement, we waived `0.5 m` and `1.5 m` live human double-talk trials for this pass. They remain an open acoustic qualification item.
 

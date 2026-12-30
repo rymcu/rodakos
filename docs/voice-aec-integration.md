@@ -794,9 +794,12 @@ BigSmart 的四个时隙依次采集 `MIC2`、`MIC3` 回采参考、`MIC1` 和�
 
 `VoiceDualMicSidechannel` 复用采集任务刚读到的四路样本，受 Stage B 开关 `CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK` 控制。
 关闭该开关后，编译期移除 `rodakos_modules/rodakos_voice/phone_os/voice_dual_mic_sidechannel.cc` 及其符号。
-每次对话开始时，若内部 SRAM 空闲不少于 `16 KiB` 且最大连续空闲块不少于 `13 KiB`，前端优先在内部 DRAM 分配 `4,608 B` 状态区。
-若内部堆碎片化或余量不足，状态区退回 PSRAM。对话结束时立即释放，避免占用相机内存。
-双时隙板卡和分配失败的会话跳过分析。关闭本地唤醒和串口诊断不影响这个功能。
+当 `RODAKOS_VOICE_DUCK_DB=0` 且关闭 `CONFIG_RODAKOS_VOICE_DIAGNOSTICS` 时，前端直接跳过旁路分配。
+常量查找表固定驻留静态 DRAM（`704 B`）。
+每次对话开始时，若内部 SRAM 空闲不少于 `16 KiB` 且最大连续空闲块不少于 `13 KiB`，前端优先在内部 DRAM 分配 `3,920 B` 状态区。
+若内部堆碎片化或余量不足，完整状态区退回 PSRAM。此时仅在分配后最大连续内部块仍不少于 `12 KiB` 时，前端把 `HotWorkspace`（自适应路径历史与 FFT 缓冲）保留在内部 DRAM。
+对话结束时立即释放，避免占用相机内存。
+双时隙板卡和分配失败的会话跳过分析。关闭本地唤醒不影响这个功能。
 
 两路麦克风和参考信号先经半带滤波，再降采样到 `8 kHz`。
 旁路取同一支麦克风在 `3` 个和 `4` 个采样周期前的两个样本，求出平均值。
@@ -804,7 +807,8 @@ BigSmart 的四个时隙依次采集 `MIC2`、`MIC3` 回采参考、`MIC1` 和�
 这一步只处理两支麦克风的副本，不改变回采参考和送入 AFE 的信号。
 两组 `64` 抽头的归一化最小均方滤波器每 `4` 个样本更新一次系数，分别减去线性回声。
 ESP32-S3 用 PIE 指令处理 `Q15` 半带滤波、`Q14` 回声路径系数和定点 FFT。
-热路径函数与查找表驻留 IRAM 与状态区内部表，滑窗参考能量直接用整型累加更新，不再调用外部 `dsps_dotprod_f32`。
+热路径函数（`Process`、`Hop`、`Analyze`、`QuietQuad`、`Advance` 与 `ResetPlayback`）驻留 IRAM，常量查找表驻留静态 DRAM。
+热路径不调用外部 Flash 函数或 `dsps_dotprod_f32`，滑窗参考能量直接用整型累加更新。
 空间统计量保留浮点精度。
 每隔 `10 ms`（`80` 个 `8 kHz` 样本），一次 `128` 点复数 FFT 给出两路残差的 `65` 个频点，间隔为 `62.5 Hz`。
 每块 `20 ms` 读取固定执行 `2` 步，消除三步尖峰。
@@ -828,8 +832,13 @@ ESP32-S3 用 PIE 指令处理 `Q15` 半带滤波、`Q14` 回声路径系数和�
 为排除逐渐衰减的敲击声，最后一步的同相能量至少要达到五步内峰值的 `20%`。
 如果至少两步各有超过 `32` 个频点通过误差检查，这个比例提高到 `62.5%`。
 首次请求保持 `640 ms`，新证据最多延长到 `1,200 ms`。释放后至少等待 `650 ms`。
-压低激活期间，若 AFE VAD 持续检出人声，`VoiceAssistantService` 在播放线程内续持压低，避免打断确认前提前抬升回声。
-`AudioCodecOutput` 串行保护 ES8311 的 I²C0 控制并重试瞬态总线错误，`VoiceAssistantService` 也在重开输出失败时退避重试。
+压低激活期间，若最近 `300 ms` 内 AFE VAD 持续检出人声，`VoiceAssistantService` 在播放线程内续持压低。
+单次直接请求与 VAD 续持合并受 `1,400 ms` 总时长上限约束，避免打断确认前提前抬升或长期粘滞。
+旁路发布的压低请求附带 `250 ms` 新鲜度时限与显式撤销纪元。
+采集报错、AFE 重同步、增益切换、有效音量降到 `85` 及以下或切换新播报纪元时，系统立即撤销压低并清零续持。
+成功 AFE 重同步会保留当前播报纪元，以便同轮回复在重建基线后恢复分析。
+`AudioCodecOutput` 串行保护 ES8311 的 I²C0 控制并重试瞬态总线错误。
+重开输出失败时，`VoiceAssistantService` 至少退避 `20 ms` 并对当前已领取帧重试一次；若退避期间已停播或清空队列，则放弃该帧且不记为写入失败。
 
 构建参数 `RODAKOS_VOICE_DUCK_DB` 可取 `0`、`6` 或 `9`。
 新建构建目录时，默认值为 `9`。
@@ -860,8 +869,9 @@ python3 -B tools/run_serial_voice_test.py --port "$PORT" --wav "$COUNT_WAV" --lo
 每轮还必须有至少一个有效的参考信号窗口（`reference_windows`）。
 初始收敛后，增益必须稳定，且 `MIC3` 连续五步都有活跃的放音信号，才计入一个窗口。
 `wall_ge_350us` 统计实际墙钟用时达到或超过 `350 µs` 的读取块，包含中断和任务调度。
-启用诊断后，ESP32-S3 用 Xtensa 硬件 PMU 计数器统计无中断块的真实 CPU 耗时（`cpu_blocks`、`mean_cpu_us`、`max_cpu_us`、`cpu_ge_350us`、`max_i_stall_us` 与 `max_d_stall_us`）。
-串口命令 `voice_diag dual_mic_bench` 可在静默状态下输出 `64` 块热缓存与冷缓存微基准。
+启用诊断后，ESP32-S3 在对话启停期间独占并保存恢复 Xtensa 硬件 PMU 计数器，统计无中断块的真实 CPU 耗时（`cpu_blocks`、`mean_cpu_us`、`max_cpu_us`、`cpu_ge_350us`、`max_i_stall_us` 与 `max_d_stall_us`）。
+启用 `CONFIG_APPTRACE_DEST_JTAG` 时，固件自动跳过 `PM1` 停顿计数。
+串口命令 `voice_diag dual_mic_bench` 仅在空闲态运行，先用纯回采加失真波形训练，再输入独立语音，静默输出 `64` 块热缓存与冷缓存微基准（含 `in_dram`、`hot_in_dram` 与 `evidence_hops`）。
 每轮汇总包含内部内存和 DMA 内存的最低余量。两者的最大连续空闲块都须至少有 `8,192 B`。
 
 用宿主机复核候选时，请在本地保留同一次采集的四个原始 WAV 文件和 `metadata.json`。
@@ -920,7 +930,7 @@ python3 -B tools/score_dual_mic.py trials.json --runner build/voice-host/rodakos
 
 保留门限 `3.0`。人为改变频率和衰减时间时，该门限在 22,820 组有效干扰中触发 52 次。
 其中 12 次来自持续单音，40 次来自逐渐减弱的多频信号。另有 700 组干扰没有有效回采。
-模拟插话的首分句内有 956 组未检出。其中 178 组没有形成连续多峰，778 组未通过后续的六步检查。
+模拟插话的首分句内有 956 组未检出。其中 178 组没有形成连续多峰，778 组未通过提交 `84c1779` 之前的 `8 ms` / 六步历史检查。
 这些结果只能用于比较门限。实测远场召回率仍需独立的外放录音。
 
 固定门限为 `3.0`，再换用五段不同的纯播报录音，重复 2,400 组单句模拟。
@@ -1058,10 +1068,10 @@ AFE 的 37 次输入等待都在开播前至少 7.36 秒恢复。
 全量 `88` 轮无编解码器控制或写入错误，`internal_largest` 与 `dma_largest` 均不低于 `12,288 B`（`internal_min = 12,039 B`，`dma_min = 12,035 B`）。
 随后的三轮 `tools/run_serial_camera_smoke.py` 全部通过，内部堆中位数下降 `0 B`，错误数为 `0`，空闲期 `internal_free >= 42,163 B`、`internal_largest = 12,288 B`，设备最终恢复音量 `80`。
 
-本轮实测同时明确以下边界：
+本轮实测与 Codex 复审修复后静默验证（候选包 `20261231-005235`，任务号 `ota-20261230-pr134-rc4-codex-duck9`，`rodakos.bin` `7,694,608 B`，SHA-256 `dcd907bd958ff7a4f19ef8b26be5358123cbb565fdad1f0de666e8dcc8020960`，复用同一不可变 Recovery）同时明确以下边界：
 
-- **音量 90 纯播报 `AFE VAD` 边界**：双麦旁路在全部纯播报试次（首测 60 轮与安静复测 30 轮）均保持 `0` 候选、`0` 衰减帧；音量 100 纯播报达 `30/30` 零误打断。音量 90 在未改动 `#110` 的 `VoiceBargeInPolicy` 下出现 `2/30`（首测，含 1 轮环境声）与 `1/30`（安静复测，`input_power=2,874,215` 紧贴 `3,000,000` 门限，另 1 轮首播完结后追问期触发 `turn_id=2`）。
-- **相机运行后的内部堆碎片退让**：打开相机一次后，空闲内部堆最大连续块从 `24,576 B` 降为 `12,288 B`。为守住语音 WebSocket 期间 `internal_largest >= 8,192 B`（实验证实若将分配门限放宽至 `10 KiB`，WebSocket 启动后最大连续块会跌至 `5,888 B`），`VoiceDualMicSidechannel::Start()` 在 `largest < 13 KiB` 时安全退回 PSRAM，此时 `internal_largest` 保持 `12,288 B`，但单块峰值 CPU 会升至 `354–408 µs`。
+- **音量 90 纯播报 `AFE VAD` 边界（未闭环）**：双麦旁路在全部纯播报试次（首测 60 轮与安静复测 30 轮）均保持 `0` 候选、`0` 衰减帧；音量 100 纯播报达 `30/30` 零误打断。音量 90 保留 `#110` 原有 `3,000,000` 输入门限与确认时长，但本 PR 引入了 `HeadroomEvidencePower()` 过滤低频证据功率；该档位出现 `2/30`（首测，含 1 轮环境声）与 `1/30`（安静复测，`input_power=2,874,215` 紧贴 `3,000,000` 门限，另 1 轮首播完结后追问期触发 `turn_id=2`），仍作为未通过的声学门禁项保留待查或豁免。
+- **相机运行后的热工作区 DRAM 拆分验证**：`rc4` 候选包通过九项启动检查且 ELF 反汇编确认全热路径驻留 IRAM、零 Flash 调用。相机打开前三轮 `voice_diag dual_mic_bench` 测得 `state_bytes=3,920`、`in_dram=true`、`hot_in_dram=true`、`evidence_hops=124`、`candidates=1`，热缓存最大 `262–268 µs`，冷缓存最大 `250–255 µs`，`cpu_ge_350us = 0`。完成 `1` 轮 `tools/run_serial_camera_smoke.py`（`0` 错误，`internal_largest = 12,288 B`）后，三轮 `dual_mic_bench` 测得 `in_dram=false`、`hot_in_dram=true`、`evidence_hops=124`、`candidates=1`，热缓存最大 `259–265 µs`，冷缓存最大 `268–270 µs`，`cpu_ge_350us = 0`（从原 PSRAM 全退让的 `354–408 µs` 降至 `< 270 µs`，且分配后最大连续内部块仍保持 `>= 12 KiB`）。因夜间禁外放，`rc4` 的实机外放回归与相机后实网 WebSocket 会话复核留待日间执行。
 - **Stage B 裁剪核验**：独立配置构建确认 `CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK=n` 时彻底移除 `voice_dual_mic_sidechannel.cc` 与 `VoiceDualMicSidechannel::` 符号；开启时不含外部 `dsps_dotprod` 引用，且 `dependencies.lock` 无漂移。
 - **真人双讲豁免边界**：经确认，本轮不执行 `0.5 m` 与 `1.5 m` 真人双讲外放实测，作为独立声学验收项保留在后续边界中。
 
