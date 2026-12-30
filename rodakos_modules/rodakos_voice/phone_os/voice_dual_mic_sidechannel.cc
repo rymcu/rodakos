@@ -271,7 +271,7 @@ struct Analysis {
         // A fading strike can stay above the noise floor for five hops.
         // One broadband hop can also be the onset of a sustained vowel.
         if (peaks < 3 || direction.in_phase < (wide >= 2 ? .625f : .2f) * peak) return false;
-        return (spatial >= 13 && low_count >= 9 && total > 18.f) ||
+        return (spatial >= 15 && low_count >= 10 && total > 18.f) ||
                (spatial >= 1 && low_count >= 2 && total > 48.f);
     }
 
