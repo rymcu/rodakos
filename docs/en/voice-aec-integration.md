@@ -38,6 +38,10 @@ The output RMS excludes DC.
 | 24 dB | 128 | ≥256 | 64× | Input ≥3,000,000 and ratio ≥5× | Ratio ≥48× at any PCM power |
 
 Weak output has a 32× limit and counts as residual at 16× or more.
+At 24 dB, strong signals also count as residual if input power reaches 2,600,000 and the ratio reaches 32×.
+If the ratio exceeds the applicable limit at 24 dB, neither that frame nor its quiet tail can trigger an interruption.
+At the same gain, frames below the PCM floor also suspend confirmation if input power reaches 2,600,000.
+Earlier evidence stays in the window until it expires. A new frame must pass the energy checks before the policy can act.
 At 24 dB, the minimum PCM power drops to `3,072` for VAD speech with `0 < input_power <= 200,000` and a ratio below 16×.
 Low attenuation requires a ratio below 8× and PCM power of at least `16,384`.
 That quiet-reference floor applies only during VAD speech and never enters the pre-onset silence buffer.
@@ -840,6 +844,7 @@ If this average is still below `5%` of the frame power, the policy fits a straig
 It calculates the mean squared deviation from each line and averages the results across all windows.
 The policy uses this value in place of frame power only if it is below `192`.
 The check preserves the samples, VAD results, uplink audio, and required confirmation durations.
+The interruption log shows the original `pcm_power` and the `evidence_power` used for the decision.
 
 `VoiceDualMicSidechannel` reads the four channels from the existing capture task under Stage B option `CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK`.
 Disabling this option removes `rodakos_modules/rodakos_voice/phone_os/voice_dual_mic_sidechannel.cc` and its symbols at compile time.

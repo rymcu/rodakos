@@ -1173,10 +1173,25 @@ RODAK_TEST("barge in cannot verify a pending prefix across a gain transition") {
     RODAK_CHECK_EQ(onset, settled_start);
 }
 
-RODAK_TEST("barge in preserves measured clear status on 32x to 47x strong 24 dB speech below 3M") {
-    constexpr PowerFrame strong37x{69688, 2557600};  // >= 65,536, < 3,000,000, ratio 36.7x < 48x.
+RODAK_TEST("barge in preserves measured clear status on 32x to 47x strong 24 dB speech below 2.6M") {
+    constexpr PowerFrame strong37x{69688, 2557600};
     constexpr PowerFrame gap{};
     RODAK_CHECK(ConfirmHeadroomWindow({{strong37x, strong37x, strong37x, gap, gap, gap}}));
+}
+
+RODAK_TEST("Strongly attenuated frames near the Vol 90 input peak require residual evidence") {
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame tail{83486, 2874215};
+    constexpr PowerFrame below{80000, 2599999};
+    constexpr PowerFrame at_limit{80000, 2600000};
+    constexpr PowerFrame boundary{83486, 83486 * 32};
+    constexpr PowerFrame speech{83486, 83486 * 32 - 1};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, tail, tail, tail}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, boundary, boundary, boundary}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, at_limit, at_limit, at_limit}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, below, below, below}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, speech, speech, speech}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, tail, tail, tail, tail, tail}}));
 }
 
 RODAK_TEST("barge in rejects Vol 100 single-moderate-clear residual and quiet tails at 24 dB") {
@@ -1214,6 +1229,24 @@ RODAK_TEST("A quiet pair on the Vol 90 playback tail cannot trigger the sparse s
     RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, gap, soft, soft}}));
     RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, regular, soft}}));
     RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, soft, regular}}));
+}
+
+RODAK_TEST("An echo rejection cannot finish a short 24 dB interruption on the playback tail") {
+    // Pair the COM6 decision frames with a controlled prefix to exercise
+    // both short confirmation paths.
+    constexpr PowerFrame echo{31083, 2241776};
+    constexpr PowerFrame repeated_echo{36687, 2077795};
+    constexpr PowerFrame masked{158, 2757436};
+    constexpr PowerFrame quiet{700, 1000000};
+    constexpr PowerFrame clear{100000, 2241776};
+    constexpr PowerFrame residual{182000, 4000000};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{clear, clear, clear, echo, quiet, quiet}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{clear, clear, clear, repeated_echo, quiet, quiet}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{quiet, clear, clear, residual, echo, quiet}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{clear, clear, clear, masked, quiet, quiet}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{echo, clear, residual, clear, residual, masked}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{clear, clear, clear, quiet, quiet, quiet}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{clear, clear, clear, echo, quiet, clear}}));
 }
 
 RODAK_TEST("Two clear syllable frames can confirm before the next Vol 90 playback burst") {

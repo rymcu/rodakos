@@ -2887,9 +2887,10 @@ bool VoiceAssistantService::SendNextAudioFrame() {
         ESP_LOGI(TAG, "AFE VAD confirmed: onset_ms=%" PRIu32 " frame_age_ms=%" PRId32
                      " pcm_power=%" PRIu32 " input_power=%" PRIu32 " vad_speech_ms=%" PRIu32
                      " quiet_rejected_ms=%" PRIu32 " echo_rejected_ms=%" PRIu32
-                     " transition_exempted_ms=%" PRIu32,
+                     " transition_exempted_ms=%" PRIu32 " evidence_power=%" PRIu32,
                  onset_ms, frame_age_ms, pcm_power, frame.input_power, stats.vad_speech_ms,
-                 stats.quiet_rejected_ms, stats.echo_rejected_ms, stats.transition_exempted_ms);
+                 stats.quiet_rejected_ms, stats.echo_rejected_ms, stats.transition_exempted_ms,
+                 evidence_power);
     }
     xSemaphoreGive(mutex_);
 

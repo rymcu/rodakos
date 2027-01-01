@@ -107,6 +107,7 @@ private:
     bool armed_ = false;
     bool armed_headroom_ = false;
     bool have_frame_ = false;
+    bool awaiting_post_echo_evidence_ = false;
     uint32_t playback_start_ms_ = 0;
     uint32_t last_frame_ms_ = 0;
     uint32_t silence_ms_ = 0;

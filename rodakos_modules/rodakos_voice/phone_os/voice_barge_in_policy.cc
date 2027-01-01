@@ -36,8 +36,9 @@ constexpr uint32_t kTimestampToleranceMs = 30;
 // the speech frames on hardware.
 constexpr uint64_t kEchoResidualRatio = 32;
 constexpr uint64_t kStrongSpeechEchoRatio = 96;
-// At 24 dB the Vol 90 echo tail reaches 3.1M, while measured far-field
-// double-talk stays below 2.6M. Harmonics can pass with as little as 5.5x attenuation.
+// At 24 dB the Vol 90 echo tail reached 2.87M at over 32x attenuation,
+// while the measured far-field speech peaks stayed below 2.6M.
+constexpr uint32_t kHeadroomEchoTailPower = 2600000;
 constexpr uint32_t kHeadroomLoudInputPower = 3000000;
 constexpr uint64_t kHeadroomResidualRatio = 5;
 constexpr uint64_t kHeadroomStrongNearRatio = 4;
@@ -88,6 +89,8 @@ FrameEnergy ClassifyFrame(uint32_t pcm_power, uint32_t input_power, bool adc_hea
         static_cast<uint64_t>(pcm_power) * kDeepResidualPowerRatio <= input_power;
     energy.loud_residual =
         energy.deep_residual ||
+        (adc_headroom && input_power >= kHeadroomEchoTailPower &&
+         static_cast<uint64_t>(pcm_power) * kEchoResidualRatio <= input_power) ||
         (input_power >= loud_input &&
          static_cast<uint64_t>(pcm_power) * residual_ratio <= input_power) ||
         (below_strong_speech && input_power != 0 &&
@@ -175,6 +178,7 @@ void VoiceBargeInPolicy::ClearEvidence() {
 
 void VoiceBargeInPolicy::ClearSpeechEvidence() {
     stable_headroom_ms_ = 0;
+    awaiting_post_echo_evidence_ = false;
     evidence_.fill({});
     evidence_index_ = 0;
 }
@@ -413,6 +417,14 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
                                   energy.loud_residual, energy.deep_residual,
                                   clarity};
     evidence_index_ = (evidence_index_ + 1) % evidence_.size();
+    // AEC can suppress the end of a loud burst below even the quiet floor.
+    // Its tail must not turn older evidence into a new interruption.
+    if (!adc_headroom || passed) {
+        awaiting_post_echo_evidence_ = false;
+    } else if (energy.echo || input_power >= kHeadroomEchoTailPower) {
+        awaiting_post_echo_evidence_ = true;
+    }
+    if (awaiting_post_echo_evidence_) return false;
     const auto window = RecentSpeechEvidence(frame_end_ms);
     // A single less attenuated syllable must not promote deep 24 dB echo
     // into the shorter window. Independent speech can still interrupt over it.
