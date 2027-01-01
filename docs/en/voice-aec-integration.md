@@ -74,6 +74,10 @@ If input power is nonzero and the AFE evidence power falls below 192, the policy
 This prevents an interruption during silence based on earlier evidence.
 A 240 ms run can trigger an early interruption with 180 ms of measured clear speech.
 Each frame must pass both checks. Its input power must be known, and the frame must show no residual echo.
+During a playback pause, a frame may pass only because the floor drops to 3,072.
+If its power ratio reaches 4×, early confirmation also requires a strong, clear frame in the window.
+VAD must report speech for that frame, and its evidence power must reach 65,536. Pre-onset frames do not qualify.
+Otherwise the device waits for fresh evidence. The rules above still apply after 300 ms of non-deep evidence or a 360 ms speech run.
 
 Sometimes only a few speech frames pass the energy checks after echo cancellation.
 This decision normally requires stable gain at 24 dB and at least 360 ms of continuous VAD speech.

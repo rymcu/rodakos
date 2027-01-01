@@ -219,8 +219,9 @@ VoiceBargeInPolicy::SpeechWindow VoiceBargeInPolicy::RecentSpeechEvidence(
             static_cast<int32_t>(frame_end_ms - entry.frame_end_ms) <
                 static_cast<int32_t>(kSpeechConfirmMs)) {
             window.duration_ms += entry.evidence_ms;
-            if (!entry.loud_residual) window.has_clear_frame = true;
-            if (!entry.deep_residual) window.non_deep_ms += entry.evidence_ms;
+            if (entry.residual == Residual::kNone) window.has_clear_frame = true;
+            if (entry.strong_measured) window.has_strong_measurement = true;
+            if (entry.residual != Residual::kDeep) window.non_deep_ms += entry.evidence_ms;
             if (entry.clarity != Clarity::kNone) window.clear_measured_ms += entry.evidence_ms;
             if (entry.clarity >= Clarity::kNearCandidate) {
                 window.near_candidate_ms += entry.evidence_ms;
@@ -443,7 +444,7 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
             if (!have_prefix) onset_ms_ = frame.frame_end_ms - frame.duration_ms;
             have_prefix = true;
             speech_ms_ += frame.duration_ms;
-            evidence_[evidence_index_] = {frame.frame_end_ms, frame.duration_ms, false, false,
+            evidence_[evidence_index_] = {frame.frame_end_ms, frame.duration_ms, Residual::kNone,
                                           Clarity::kMeasured};
             evidence_index_ = (evidence_index_ + 1) % evidence_.size();
         }
@@ -482,9 +483,12 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
         previous.evidence_ms + duration_ms >= kNearCandidateMs;
     // Speech energy dips between syllables, and AEC/NS cut it further during playback,
     // so the energy gates need only part of the recent VAD run, not every frame.
+    const auto residual = energy.deep_residual ? Residual::kDeep :
+                          energy.loud_residual ? Residual::kLoud : Residual::kNone;
+    const bool strong_measured = adc_headroom && clarity != Clarity::kNone &&
+        pcm_power >= EffectiveSpeechPower(kStrongSpeechPower, true);
     evidence_[evidence_index_] = {frame_end_ms, static_cast<uint8_t>(passed ? duration_ms : 0),
-                                  energy.loud_residual, energy.deep_residual,
-                                  clarity};
+                                  residual, clarity, strong_measured};
     evidence_index_ = (evidence_index_ + 1) % evidence_.size();
     const auto window = RecentSpeechEvidence(frame_end_ms);
     // The microphone peak and residual can collapse together at the end
@@ -500,7 +504,13 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     if (!adc_headroom) {
         awaiting_post_echo_evidence_ = false;
     } else if (passed) {
-        awaiting_post_echo_evidence_ = unsupported_tail &&
+        // Four fading frames can pass the reduced floor during a pause.
+        // Keep a weak syllable with less than 6 dB attenuation eligible
+        // even when the preceding speech did not reach the strong floor.
+        const bool weak_finish = pcm_power < EffectiveSpeechPower(kMinimumSpeechPower, true) &&
+            static_cast<uint64_t>(pcm_power) * kHeadroomStrongNearRatio <= input_power &&
+            speech_ms_ < kSpeechConfirmMs && !window.has_strong_measurement;
+        awaiting_post_echo_evidence_ = (unsupported_tail || weak_finish) &&
             window.non_deep_ms < kHeadroomResidualEvidenceMs &&
             window.duration_ms < kDeepResidualEvidenceMs;
     } else if (energy.echo || input_power >= kHeadroomEchoTailPower || unsupported_tail ||
@@ -540,7 +550,7 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     }
     uint32_t earliest_window_pass_ms = frame_end_ms;
     for (const auto& entry : evidence_) {
-        if (entry.evidence_ms == 0 || (exclude_deep && entry.deep_residual) ||
+        if (entry.evidence_ms == 0 || (exclude_deep && entry.residual == Residual::kDeep) ||
             static_cast<int32_t>(frame_end_ms - entry.frame_end_ms) >=
                 static_cast<int32_t>(kSpeechConfirmMs)) {
             continue;

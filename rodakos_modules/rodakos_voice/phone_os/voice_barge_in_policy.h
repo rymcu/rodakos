@@ -84,13 +84,15 @@ public:
 
 private:
     enum class Clarity : uint8_t { kNone, kMeasured, kNearCandidate, kLowAttenuation, kStrongNear };
+    enum class Residual : uint8_t { kNone, kLoud, kDeep };
     struct SpeechEvidence {
         uint32_t frame_end_ms = 0;
         uint8_t evidence_ms = 0;
-        bool loud_residual = false;
-        bool deep_residual = false;
+        Residual residual = Residual::kNone;
         Clarity clarity = Clarity::kNone;
+        bool strong_measured = false;
     };
+    static_assert(sizeof(SpeechEvidence) == 8);
     struct PreOnsetFrame {
         uint32_t frame_end_ms = 0;
         uint8_t duration_ms = 0;
@@ -98,6 +100,7 @@ private:
     struct SpeechWindow {
         uint32_t duration_ms = 0;
         bool has_clear_frame = false;
+        bool has_strong_measurement = false;
         uint32_t non_deep_ms = 0;
         uint32_t clear_measured_ms = 0;
         uint32_t near_candidate_ms = 0;

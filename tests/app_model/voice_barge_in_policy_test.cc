@@ -1474,6 +1474,52 @@ RODAK_TEST("A weak playback tail needs independent evidence before short confirm
     }
 }
 
+RODAK_TEST("A soft fourth frame needs stronger evidence before early confirmation") {
+    // Two Vol 90 tails ended on 7,148 and 13,996. Use a controlled
+    // four-frame window with and without an earlier low-loss syllable.
+    constexpr PowerFrame first{20575, 110000};
+    constexpr PowerFrame peak{36594, 110000};
+    constexpr PowerFrame third{21341, 110000};
+    constexpr PowerFrame tail{13996, 71835};
+    constexpr PowerFrame gap{};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{first, peak, third, tail, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{first, third, first, {7148, 73925}, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{first, {65535, 110000}, third, tail, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{first, {65536, 110000}, third, tail, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{first, peak, third, {16384, 71835}, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{first, peak, third, {13996, 55984}, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{first, peak, third, {13996, 55983}, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{first, peak, third, tail, tail, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{first, peak, third, tail, gap, first}}));
+}
+
+RODAK_TEST("The soft near-end syllable after a delayed VAD edge retains its original onset") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    const uint32_t first = time;
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 21264, 57793, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 31084, 57793, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 6133, 56730, onset, true));
+    RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 11230, 38083, onset, true));
+    RODAK_CHECK_EQ(onset, first);
+}
+
+RODAK_TEST("Strong pre-onset power cannot promote a weak tail to early confirmation") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = UINT32_MAX - 800, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int i = 0; i < 2; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 99000, 110000, onset, true));
+    }
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 20575, 110000, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 13996, 71835, onset, true));
+    RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 13996, 71835, onset, true));
+    RODAK_CHECK_EQ(policy.stats().window_clear_ms, 300U);
+}
+
 RODAK_TEST("An active microphone with a silent AFE output cannot confirm a stale mixed window") {
     constexpr PowerFrame residual{300000, 4500000};
     constexpr PowerFrame clear{94000, 1100000};
