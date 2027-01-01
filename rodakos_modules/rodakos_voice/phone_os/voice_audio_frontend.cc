@@ -737,6 +737,16 @@ void VoiceAudioFrontend::Stop() {
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     if (dual_mic_.enabled()) {
         const auto stats = dual_mic_.stats();
+        if (stats.candidates) {
+            const auto& first = stats.first_candidate;
+            ESP_LOGI(TAG, "First dual-mic candidate: hop=%u score=%.2f lateral=%u low=%u "
+                          "peaks=%u broadband=%u first_pct=%u previous_pct=%u last_pct=%u",
+                     static_cast<unsigned>(first.hop), static_cast<double>(first.score),
+                     static_cast<unsigned>(first.lateral), static_cast<unsigned>(first.low),
+                     static_cast<unsigned>(first.peaks), static_cast<unsigned>(first.broadband),
+                     static_cast<unsigned>(first.first_pct), static_cast<unsigned>(first.previous_pct),
+                     static_cast<unsigned>(first.last_pct));
+        }
         ESP_LOGI(TAG, "Dual-mic stats: hops=%u evidence=%u longest=%u candidates=%u "
                       "blocks=%u mean_wall_us=%u max_wall_us=%u reference_windows=%u wall_ge_350us=%u "
                       "cpu_blocks=%u mean_cpu_us=%u max_cpu_us=%u cpu_ge_350us=%u "

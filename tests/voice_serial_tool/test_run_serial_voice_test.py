@@ -198,6 +198,15 @@ class CycleSessionTests(unittest.TestCase):
         self.assertEqual((report["internal_min"], report["dma_min"]), (16080, 16076))
         self.assertFalse(validate_cycle_sessions(text, 1, verify_no_duck=100)["passed"])
 
+    def test_live_playback_distinguishes_rejected_windows_from_candidate_evidence(self):
+        text = self.live_cycle().replace("candidates=0", "candidates=0 fading_windows=2")
+        self.assertTrue(validate_cycle_sessions(text, 1, verify_no_duck=90)["passed"])
+        inconsistent = text.replace(
+            "I (132) VoiceAudioFrontend: Dual-mic stats:",
+            "I (131) VoiceAudioFrontend: First dual-mic candidate: hop=80 score=63.2\n"
+            "I (132) VoiceAudioFrontend: Dual-mic stats:")
+        self.assertFalse(validate_cycle_sessions(inconsistent, 1, verify_no_duck=90)["passed"])
+
     def test_live_playback_accepts_exact_five_hop_reference_window_bounds_and_validates_pmu(self):
         # First eligible hop is hop 44 (1-based), so hop 48 yields 1 window and hop 96 yields 49.
         short = (self.live_cycle()

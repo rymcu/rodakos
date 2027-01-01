@@ -1,5 +1,6 @@
 #include "test_framework.h"
 #include "phone_os/voice_dual_mic_sidechannel.h"
+#include "phone_os/voice_dual_mic_window.h"
 
 #include <algorithm>
 #include <array>
@@ -112,6 +113,45 @@ RODAK_TEST("A broadband strike with a decaying tail cannot sustain a duck reques
     reject_strike(12, 40);
 }
 
+RODAK_TEST("Sparse direction evidence needs a rising or sustained source") {
+    using rodakos::dual_mic::SpatialWindow;
+    using Result = SpatialWindow::Result;
+    // Five-hop summaries from a tone over playback, two replay gain
+    // variants and a real loudspeaker onset. Powers share a common scale.
+    const SpatialWindow tone{1, 10, 3, 0, 58.408f, 99.547f, 93.05f, 67.49f, 70.191f};
+    const SpatialWindow tail{2, 9, 3, 0, 62.147f, 24.091f, 24.091f, 12.21f, 5.035f};
+    const SpatialWindow strike{3, 9, 5, 3, 56.108f, 607.25f, 13.89f, 607.25f, 437.461f};
+    const SpatialWindow onset{1, 8, 3, 0, 56.798f, 244.116f, 4.43f, 244.116f, 100.476f};
+    RODAK_CHECK(tone.Evaluate() == Result::kFading);
+    RODAK_CHECK(tail.Evaluate() == Result::kFading);
+    RODAK_CHECK(strike.Evaluate() == Result::kFading);
+    RODAK_CHECK(onset.Evaluate() == Result::kCandidate);
+
+    auto window = tone;
+    window.last = .75f * window.peak;
+    RODAK_CHECK(window.Evaluate() == Result::kCandidate);
+    window.last -= .01f;
+    RODAK_CHECK(window.Evaluate() == Result::kFading);
+    window.peaks = 5;
+    RODAK_CHECK(window.Evaluate() == Result::kCandidate);
+    window.peaks = 3;
+    window.score = 90.f;
+    RODAK_CHECK(window.Evaluate() == Result::kCandidate);
+    window.score = 89.99f;
+    RODAK_CHECK(window.Evaluate() == Result::kFading);
+    window.lateral = 4;
+    RODAK_CHECK(window.Evaluate() == Result::kCandidate);
+    window.score = 56.f;
+    RODAK_CHECK(window.Evaluate() == Result::kNone);
+
+    window = strike;
+    window.first = window.peak * .25f;
+    RODAK_CHECK(window.Evaluate() == Result::kCandidate);
+    window = strike;
+    window.previous = .9f * window.peak;
+    RODAK_CHECK(window.Evaluate() == Result::kCandidate);
+}
+
 RODAK_TEST("Fading speaker intermodulation cannot trigger ducking with full spatial counts") {
     Room room;
     for (int i = 0; i < 60; ++i) RODAK_CHECK_FALSE(room.Step());
@@ -134,10 +174,19 @@ RODAK_TEST("Fading speaker intermodulation cannot trigger ducking with full spat
     RODAK_CHECK(room.detector.stats().longest_run >= 5);
     RODAK_CHECK(room.detector.stats().fading_windows > 0);
     RODAK_CHECK_EQ(room.detector.stats().candidates, 0U);
+    RODAK_CHECK_EQ(room.detector.stats().first_candidate.hop, 0U);
     bool triggered = false;
     for (int i = 0; i < 25; ++i) triggered |= room.Step(1200);
     RODAK_CHECK(triggered);
     RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
+    const auto first = room.detector.stats().first_candidate;
+    RODAK_CHECK(first.hop >= 155U && first.hop <= 175U);
+    RODAK_CHECK(first.lateral >= 1 && first.low >= 2 && first.peaks >= 3);
+    RODAK_CHECK(first.score > 18.f && first.score <= 120.f);
+    RODAK_CHECK(first.first_pct <= 100 && first.previous_pct <= 100);
+    RODAK_CHECK(first.last_pct >= 20 && first.last_pct <= 100);
+    room.detector.ResetPlayback();
+    RODAK_CHECK_EQ(room.detector.stats().first_candidate.hop, first.hop);
 }
 
 RODAK_TEST("Reference windows require five usable hops after warmup and gain changes") {

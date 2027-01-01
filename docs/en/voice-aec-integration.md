@@ -880,7 +880,8 @@ Disabling this option removes `rodakos_modules/rodakos_voice/phone_os/voice_dual
 The frontend skips detector allocation when you set `RODAKOS_VOICE_DUCK_DB=0` and disable `CONFIG_RODAKOS_VOICE_DIAGNOSTICS`.
 Read-only lookup tables stay in static DRAM (`704 B`).
 At conversation start, the frontend checks for at least `16 KiB` of free internal SRAM and a contiguous block of at least `13 KiB`.
-If both conditions hold, it first requests `3,920 B` of internal DRAM for the detector state.
+If both conditions hold, it first requests internal DRAM for the detector state.
+The state uses `3,920 B` on ESP32-S3. Voice diagnostics add `16 B` for the first candidate, for a total of `3,936 B`.
 If internal heap lacks enough free or contiguous space, the full state falls back to PSRAM.
 In that fallback, the frontend keeps `HotWorkspace` (adaptive echo history and FFT buffer) in internal DRAM only if the largest remaining internal block stays at least `12 KiB`.
 The frontend releases this memory when the conversation ends so Camera memory stays intact.
@@ -924,7 +925,19 @@ To exclude fading impacts, the final hop must retain at least `20%` of the peak 
 This limit rises to `62.5%` if more than `32` bins pass the error checks in each of at least two hops.
 The same limit applies if the five-hop score is below `36` and in-phase energy falls from the fourth hop to the fifth.
 This check rejects fading speaker harmonics that reach both count limits while their in-phase energy falls rapidly.
-`fading_windows` counts only windows that the additional decay check rejects. Adjacent windows can overlap.
+
+One hop can contribute up to `3` bins with a direction change.
+If the five-hop total is at most `3` and the last hop retains less than `75%` of the peak in-phase energy, the detector excludes two more cases.
+
+- A sustained tone accompanies fading playback. At least one hop lacks a qualifying third peak, the score is below `90`, and the final in-phase energy is below the initial value.
+- A broadband impulse occurs late in the window. More than `32` bins pass the error checks in each of at least two hops. In-phase energy peaks on the fourth hop and starts below `25%` of that peak.
+
+`fading_windows` counts windows that fail the low-score decay check or either of these two checks. Adjacent windows can overlap.
+With voice diagnostics on, the frontend logs the first candidate at session end if the detector found one.
+The log includes the hop number, score, counts, and in-phase energy percentages.
+`first_pct`, `previous_pct`, and `last_pct` give the energy in hops one, four, and five as percentages of the five-hop peak.
+The playback-only check fails if the first candidate appears in the log, even when the summary reports zero candidates.
+
 A request lasts `640 ms`. New evidence can extend it to `1,200 ms`. A cooldown of at least `650 ms` follows.
 During ducking, the playback task can extend the attenuation if AFE VAD reports speech within the last `300 ms`.
 A unified `1,400 ms` wall-clock cap bounds both direct requests and VAD renewal.

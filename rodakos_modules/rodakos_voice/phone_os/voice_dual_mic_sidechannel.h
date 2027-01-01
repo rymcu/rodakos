@@ -27,6 +27,14 @@ public:
         uint64_t total_cpu_us = 0;
         uint32_t max_i_stall_us = 0;
         uint32_t max_d_stall_us = 0;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+        struct Candidate {
+            uint32_t hop;
+            float score;
+            uint8_t lateral, low, peaks, broadband;
+            uint8_t first_pct, previous_pct, last_pct;
+        } first_candidate{};
+#endif
     };
 
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS

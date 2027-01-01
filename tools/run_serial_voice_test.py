@@ -348,7 +348,8 @@ def _check_no_duck(window, live_lines, volume, errors, verify_cpu_budget):
             errors.append("missing interrupt-free CPU measurements")
         elif data.get("cpu_ge_350us") != 0:
             errors.append("interrupt-free dual-mic processing reached the 350 us limit")
-    if data.get("candidates") != 0 or data.get("attenuated_frames") != 0:
+    if (data.get("candidates") != 0 or data.get("attenuated_frames") != 0
+            or any("First dual-mic candidate:" in line for line in window)):
         errors.append("expected zero candidates and zero attenuated frames")
     for key in ("internal_largest", "dma_largest", "internal_min", "dma_min"):
         sizes = [int(value) for line in window for value in re.findall(rf"\b{key}=(\d+)\b", line)]

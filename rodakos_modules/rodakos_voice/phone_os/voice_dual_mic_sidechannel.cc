@@ -1,6 +1,7 @@
 #include "phone_os/voice_dual_mic_sidechannel.h"
 
 #include "phone_os/voice_dual_mic_fft.h"
+#include "phone_os/voice_dual_mic_window.h"
 #include "phone_os/voice_echo_analysis.h"
 #include "phone_os/voice_features.h"
 
@@ -60,7 +61,7 @@ constexpr float kMinReferencePower = 64.f * 64.f;
 constexpr int64_t kMinReferenceWindowEnergy = static_cast<int64_t>(kTaps) * 64 * 64;
 constexpr uint32_t kWarmup = 44;  // 440 ms at 10 ms hop
 constexpr unsigned kLearnedHops = 20;  // 200 ms
-constexpr unsigned kEvidence = 5;  // 50 ms at 10 ms hop
+constexpr unsigned kEvidence = dual_mic::SpatialWindow::kHops;  // 50 ms at 10 ms hop
 // Cover TX DMA (~100 ms), AFE group delay (~140 ms), input-power history (200 ms)
 // and VoiceBargeInPolicy's 360 ms confirmation window without mid-phrase release.
 constexpr unsigned kHold = 640 / 10;
@@ -329,7 +330,8 @@ struct Analysis {
     bool SpatialEvidence(const Direction& direction, float power, float speech_power,
                          bool third_peak, bool broadband, VoiceDualMicSidechannel::Stats& stats) {
         // A difference tone can dominate the power ratio in just a few bins.
-        const float coverage = static_cast<float>(std::min(12U, direction.aligned));
+        const float coverage = static_cast<float>(
+            std::min(dual_mic::SpatialWindow::kCoverageLimit, direction.aligned));
         const float share = direction.in_phase * FastRecip(speech_power + 1.f);
         const float confidence = std::max(1.f, 2.f - power * (1.f / (512.f * 512.f)));
         evidence[run % kEvidence] = {
@@ -349,17 +351,25 @@ struct Analysis {
             peaks += item.third;
             wide += item.broadband;
         }
-        if (peaks < 3 || direction.in_phase < (wide >= 2 ? .625f : .2f) * peak) return false;
-        if (spatial >= 1 && low_count >= 2 && total > 56.f) return true;
-        constexpr float kFullSpatialScore = 18.f;
-        if (spatial < 15 || low_count < 10 || total <= kFullSpatialScore) return false;
-        // Both spatial counts can saturate on fading speaker harmonics.
-        // Low but steady in-phase power also occurs for lateral speech.
-        if (total < 2.f * kFullSpatialScore && direction.in_phase < .625f * peak &&
-            direction.in_phase < evidence[(run - 1) % kEvidence].in_phase) {
-            ++stats.fading_windows;
-            return false;
+        const dual_mic::SpatialWindow window{
+            spatial, low_count, peaks, wide, total, peak,
+            evidence[(run + 1) % kEvidence].in_phase, evidence[(run - 1) % kEvidence].in_phase,
+            direction.in_phase};
+        const auto result = window.Evaluate();
+        if (result == dual_mic::SpatialWindow::Result::kFading) ++stats.fading_windows;
+        if (result != dual_mic::SpatialWindow::Result::kCandidate) return false;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+        // Log once at session teardown, never in the capture task.
+        if (!stats.candidates && !transition) {
+            const float percent = 100.f * FastRecip(peak);
+            stats.first_candidate = {
+                stats.hops, total, static_cast<uint8_t>(spatial), static_cast<uint8_t>(low_count),
+                static_cast<uint8_t>(peaks), static_cast<uint8_t>(wide),
+                static_cast<uint8_t>(window.first * percent + .5f),
+                static_cast<uint8_t>(window.previous * percent + .5f),
+                static_cast<uint8_t>(window.last * percent + .5f)};
         }
+#endif
         return true;
     }
 
