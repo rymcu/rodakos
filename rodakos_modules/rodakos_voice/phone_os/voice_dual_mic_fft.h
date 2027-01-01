@@ -4,7 +4,7 @@
 
 namespace rodakos::dual_mic {
 // Build the 128-point window and bit-reversed roots once at compile time.
-// The capture task reads the FFT tables from its per-session PSRAM copy.
+// The capture task uses the compact DRAM copy in the sidechannel.
 struct FftTables {
     alignas(16) int16_t twiddle[128];
     alignas(16) int16_t window[128];

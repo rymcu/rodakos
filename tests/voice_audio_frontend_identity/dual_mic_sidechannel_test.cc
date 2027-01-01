@@ -379,6 +379,19 @@ RODAK_TEST("QuietQuad preserves hop energy from an impulse at the start of an 80
     RODAK_CHECK(detector.stats().reference_windows >= 13U);
 }
 
+RODAK_TEST("An impulse at the end of a hop survives the FIR delay into a quiet group") {
+    for (size_t tail = 1; tail <= 7; ++tail) {
+        VoiceDualMicSidechannel detector;
+        RODAK_CHECK(detector.Start(true));
+        std::array<int16_t, kHop * 4> block{};
+        block[(kHop - tail) * 4 + 1] = -10000;
+        for (int hop = 0; hop < 60; ++hop) {
+            RODAK_CHECK_FALSE(detector.Process(block.data(), kHop, 100, true, false));
+        }
+        RODAK_CHECK_EQ(detector.stats().reference_windows, 13U);
+    }
+}
+
 RODAK_TEST("Silent benchmark runs without leaking temporary PSRAM buffers") {
     VoiceDualMicSidechannel::BenchmarkResult result{};
     RODAK_CHECK(VoiceDualMicSidechannel::RunSilentBenchmark(result));

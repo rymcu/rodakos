@@ -320,8 +320,10 @@ struct Decimator {
 #endif
     }
 
-    static bool QuietReference(const int16_t* buffer) {
-        for (size_t i = 16; i < 24; ++i) {
+    static bool QuietReference(const int16_t* buffer, bool include_history = false) {
+        // Filter() can still see samples 3..15 of the FIR window when the
+        // newest eight frames are silent and the decimated norm is small.
+        for (size_t i = include_history ? 3 : 16; i < 24; ++i) {
             const auto ref = buffer[i * 4 + 1];
             if (ref > 40 || ref < -40) return false;
         }

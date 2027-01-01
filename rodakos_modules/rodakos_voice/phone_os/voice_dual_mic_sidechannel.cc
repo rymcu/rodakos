@@ -18,7 +18,8 @@
 #include <xtensa-debug-module.h>
 #include <xtensa/xt_perf_consts.h>
 #define RODAKOS_DUAL_MIC_CPU_PMU 1
-#if defined(CONFIG_APPTRACE_DEST_JTAG) && CONFIG_APPTRACE_DEST_JTAG
+#if (defined(CONFIG_APPTRACE_DEST_JTAG) && CONFIG_APPTRACE_DEST_JTAG) || \
+    (defined(CONFIG_APPTRACE_DEST_ALL) && CONFIG_APPTRACE_DEST_ALL)
 #define RODAKOS_DUAL_MIC_PMU_STALLS 0
 #else
 #define RODAKOS_DUAL_MIC_PMU_STALLS 1
@@ -78,7 +79,8 @@ __attribute__((always_inline)) inline float NonNegativeInt64ToFloat(int64_t valu
 // Inline zeroing helper so IRAM-resident QuietQuad() and ResetPlayback() never
 // branch into Flash/PSRAM libc memset.
 __attribute__((always_inline)) inline void ZeroMemoryInline(void* ptr, size_t bytes) {
-    auto* words = static_cast<uint32_t*>(ptr);
+    using Word = uint32_t __attribute__((__may_alias__));
+    auto* words = static_cast<Word*>(ptr);
     size_t i = 0;
     for (; i + sizeof(uint32_t) <= bytes; i += sizeof(uint32_t)) {
         words[i / sizeof(uint32_t)] = 0U;
@@ -154,30 +156,49 @@ std::atomic<bool> g_pmu_owned{false};
 
 __attribute__((always_inline)) inline uint32_t ReadEri(uint32_t addr) {
     uint32_t value;
-    asm volatile("rer %0, %1" : "=r"(value) : "r"(addr));
+    asm volatile("rer %0, %1" : "=r"(value) : "r"(addr) : "memory");
     return value;
 }
 
 __attribute__((always_inline)) inline void WriteEri(uint32_t addr, uint32_t value) {
-    asm volatile("wer %0, %1" :: "r"(value), "r"(addr));
+    asm volatile("wer %0, %1" :: "r"(value), "r"(addr) : "memory");
 }
 
-__attribute__((always_inline)) inline void EnsurePmuCounters(bool measure_d_stall) {
-    if (ReadEri(ERI_PERFMON_PMCTRL0) != kIrqCycleCtrl) {
-        WriteEri(ERI_PERFMON_PMCTRL0, kIrqCycleCtrl);
-    }
+// The registers belong to the executing core. Session start and teardown can
+// run on different cores from the pinned capture task.
+struct PmuSnapshot {
+    uint32_t pgm, control0, counter0;
 #if RODAKOS_DUAL_MIC_PMU_STALLS
-    const uint32_t stall_ctrl = measure_d_stall ? kDStallCtrl : kIStallCtrl;
-    if (ReadEri(kPmCtrl1) != stall_ctrl) {
-        WriteEri(kPmCtrl1, stall_ctrl);
-    }
-#else
-    (void)measure_d_stall;
+    uint32_t control1, counter1;
 #endif
-    if ((ReadEri(ERI_PERFMON_PGM) & PGM_PMEN) == 0U) {
-        WriteEri(ERI_PERFMON_PGM, PGM_PMEN);
+
+    __attribute__((always_inline)) inline bool Begin(bool measure_d_stall) {
+        pgm = ReadEri(ERI_PERFMON_PGM);
+        if (pgm & PGM_PMEN) return false;
+        control0 = ReadEri(ERI_PERFMON_PMCTRL0);
+        counter0 = ReadEri(ERI_PERFMON_PM0);
+        WriteEri(ERI_PERFMON_PMCTRL0, kIrqCycleCtrl);
+#if RODAKOS_DUAL_MIC_PMU_STALLS
+        control1 = ReadEri(kPmCtrl1);
+        counter1 = ReadEri(ERI_PERFMON_PM1);
+        WriteEri(kPmCtrl1, measure_d_stall ? kDStallCtrl : kIStallCtrl);
+#else
+        (void)measure_d_stall;
+#endif
+        WriteEri(ERI_PERFMON_PGM, pgm | PGM_PMEN);
+        return true;
     }
-}
+
+    __attribute__((always_inline)) inline void Restore() const {
+        WriteEri(ERI_PERFMON_PGM, pgm);
+        WriteEri(ERI_PERFMON_PMCTRL0, control0);
+        WriteEri(ERI_PERFMON_PM0, counter0);
+#if RODAKOS_DUAL_MIC_PMU_STALLS
+        WriteEri(kPmCtrl1, control1);
+        WriteEri(ERI_PERFMON_PM1, counter1);
+#endif
+    }
+};
 #endif
 
 struct Direction {
@@ -391,9 +412,6 @@ struct VoiceDualMicSidechannel::State {
     bool owns_dram_hot = false;
 #if RODAKOS_DUAL_MIC_CPU_PMU
     bool owns_pmu = false;
-    uint32_t saved_pmctrl0 = 0;
-    uint32_t saved_pmctrl1 = 0;
-    uint32_t saved_pgm = 0;
 #endif
 
     __attribute__((always_inline)) inline echo_analysis::StereoBin Unpack(size_t k) const {
@@ -470,7 +488,7 @@ RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::State::Analyze(float power, b
     // An unexcited reference cannot train the filters or count as evidence.
     // Keep the same quad boundaries even for a fragmented TDM read.
 RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::State::QuietQuad(const int16_t* raw) {
-        if (!dual_mic::Decimator::QuietReference(raw)) return false;
+        if (!dual_mic::Decimator::QuietReference(raw, !a.idle)) return false;
         if (!a.idle) {
             // Long intervals without drive need no echo prediction. Keep the
             // learned coefficients and the decision clock across pauses.
@@ -563,12 +581,7 @@ bool VoiceDualMicSidechannel::Start(bool four_slot) {
     }
 #endif
 #if RODAKOS_DUAL_MIC_CPU_PMU
-    if (!g_pmu_owned.exchange(true, std::memory_order_acq_rel)) {
-        state_->owns_pmu = true;
-        state_->saved_pmctrl0 = ReadEri(ERI_PERFMON_PMCTRL0);
-        state_->saved_pmctrl1 = ReadEri(kPmCtrl1);
-        state_->saved_pgm = ReadEri(ERI_PERFMON_PGM);
-    }
+    state_->owns_pmu = !g_pmu_owned.exchange(true, std::memory_order_acq_rel);
 #endif
     return true;
 }
@@ -577,12 +590,6 @@ void VoiceDualMicSidechannel::Stop() {
     if (state_) {
 #if RODAKOS_DUAL_MIC_CPU_PMU
         if (state_->owns_pmu) {
-            WriteEri(ERI_PERFMON_PGM, 0U);
-            WriteEri(ERI_PERFMON_PMCTRL0, state_->saved_pmctrl0);
-#if RODAKOS_DUAL_MIC_PMU_STALLS
-            WriteEri(kPmCtrl1, state_->saved_pmctrl1);
-#endif
-            WriteEri(ERI_PERFMON_PGM, state_->saved_pgm);
             g_pmu_owned.store(false, std::memory_order_release);
         }
 #endif
@@ -619,13 +626,13 @@ RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::Process(
 #if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS
     const int64_t start = esp_timer_get_time();
 #if RODAKOS_DUAL_MIC_CPU_PMU
-    const bool pmu_active = state_->owns_pmu;
     const bool measure_d_stall = (state_->stats.blocks & 1U) != 0U;
+    PmuSnapshot pmu{};
+    const bool pmu_active = state_->owns_pmu && pmu.Begin(measure_d_stall);
     uint32_t irq_before = 0;
     uint32_t stall_before = 0;
     uint32_t cycles_before = 0;
     if (pmu_active) {
-        EnsurePmuCounters(measure_d_stall);
         irq_before = ReadEri(ERI_PERFMON_PM0);
 #if RODAKOS_DUAL_MIC_PMU_STALLS
         stall_before = ReadEri(ERI_PERFMON_PM1);
@@ -685,6 +692,7 @@ RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::Process(
         stall_after = ReadEri(ERI_PERFMON_PM1);
 #endif
         irq_after = ReadEri(ERI_PERFMON_PM0);
+        pmu.Restore();
     }
 #endif
     const auto elapsed = static_cast<uint32_t>(esp_timer_get_time() - start);
@@ -795,6 +803,9 @@ bool VoiceDualMicSidechannel::RunSilentBenchmark(BenchmarkResult& out) {
         cpu_ge_350us = after.cpu_ge_350us;
         evidence_hops = after.evidence_hops;
         candidates = after.candidates;
+#if RODAKOS_DUAL_MIC_CPU_PMU
+        if (!cpu_blocks) return false;
+#endif
         return evidence_hops > 0U;
     };
 
