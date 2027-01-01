@@ -79,6 +79,12 @@ If its power ratio reaches 4×, early confirmation also requires a strong, clear
 VAD must report speech for that frame, and its evidence power must reach 65,536. Pre-onset frames do not qualify.
 Otherwise the device waits for fresh evidence. The rules above still apply after 300 ms of non-deep evidence or a 360 ms speech run.
 
+At 24 dB, a measured clear frame with input power of at least 16,777,216 and a ratio of at most 2× counts as a loud peak.
+The device checks for windows with no low-attenuation frame, less than 180 ms of measured clear speech and less than 360 ms of total evidence.
+In these windows, an isolated peak cannot use earlier residual echo to confirm speech.
+The usual rules apply when two consecutive peaks span at least 120 ms.
+If the next frame after a peak has nonzero input power and a ratio of at least 8×, the device still waits for fresh evidence in this short window.
+
 Sometimes only a few speech frames pass the energy checks after echo cancellation.
 This decision normally requires stable gain at 24 dB and at least 360 ms of continuous VAD speech.
 At least two measured clear speech frames in the last 360 ms must meet these conditions.

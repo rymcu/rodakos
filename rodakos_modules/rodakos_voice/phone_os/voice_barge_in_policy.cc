@@ -458,8 +458,11 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     Clarity clarity = Clarity::kNone;
     if (energy.measured_clear(input_power)) {
         clarity = Clarity::kMeasured;
-        if (adc_headroom && input_power < kHeadroomLoudInputPower &&
-            input_power < static_cast<uint64_t>(pcm_power) * kEchoResidualRatio) {
+        if (adc_headroom && input_power >= kLoudInputPower &&
+            input_power <= static_cast<uint64_t>(pcm_power) * 2) {
+            clarity = Clarity::kLoudPeak;
+        } else if (adc_headroom && input_power < kHeadroomLoudInputPower &&
+                   input_power < static_cast<uint64_t>(pcm_power) * kEchoResidualRatio) {
             // Near the normal 24 dB floor the ratio can fall below 8x
             // during a playback pause. Require a tighter ratio within
             // 3 dB of that floor, while retaining quiet syllables as support.
@@ -502,8 +505,19 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
          static_cast<uint64_t>(pcm_power) * kEchoResidualRatio <= input_power);
     const bool unsupported_tail = window.low_attenuation_ms == 0 &&
                                   (near_quiet_floor || marginal_residual);
+    // A single peak within 3 dB of a very loud input can promote unrelated
+    // echo into a short confirmation. Its immediate decay is not a second syllable.
+    const bool previous_peak = previous.clarity == Clarity::kLoudPeak;
+    const bool isolated_peak = clarity == Clarity::kLoudPeak &&
+        (!previous_peak || previous.evidence_ms + duration_ms < kNearCandidateMs);
+    const bool peak_decay = previous_peak && input_power != 0 &&
+        static_cast<uint64_t>(pcm_power) * kResidualPowerRatio <= input_power;
     if (!adc_headroom) {
         awaiting_post_echo_evidence_ = false;
+    } else if ((isolated_peak || peak_decay) && window.low_attenuation_ms == 0 &&
+               window.clear_measured_ms < kSpeechEvidenceMs &&
+               window.duration_ms < kDeepResidualEvidenceMs) {
+        awaiting_post_echo_evidence_ = true;
     } else if (passed) {
         // Four fading frames can pass the reduced floor during a pause.
         // Keep a weak syllable with less than 6 dB attenuation eligible

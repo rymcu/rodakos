@@ -1481,6 +1481,68 @@ RODAK_TEST("Two clear syllable frames can confirm before the next Vol 90 playbac
     RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, first, {5000, 8000}, gap}}));
 }
 
+RODAK_TEST("An isolated loud peak cannot complete a short mixed playback window at 24 dB") {
+    // Match the COM6 Vol 90 decision frame and the 240/120/0 ms
+    // passing/clear/low-loss totals. The preceding powers are synthetic.
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame residual{1725459, 25571840};
+    constexpr PowerFrame clear{5650661, 25571840};
+    constexpr PowerFrame peak{16003263, 25571840};
+    constexpr std::array<PowerFrame, kConfirmFrames> mixed{{
+        gap, gap, residual, residual, clear, peak,
+    }};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow(mixed));
+    RODAK_CHECK(ConfirmWindow(mixed, false));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, residual, residual, peak, peak}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, residual, clear, clear, peak}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, residual, residual, {100000, 250000}, peak}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{residual, residual, residual, residual, residual, peak}}));
+}
+
+RODAK_TEST("A fading peak needs fresh speech even when its tail supplies the fifth frame") {
+    constexpr PowerFrame peak{8388608, 16777216};
+    constexpr PowerFrame residual{1000000, 16777216};
+    for (const auto tail : {2097152U, 2097153U}) {
+        VoiceBargeInPolicy policy;
+        uint32_t time = 0, onset = 0;
+        policy.StartPlayback(time);
+        Arm(policy, time, onset);
+        for (int i = 0; i < 2; ++i) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 0, onset, true));
+        }
+        for (const auto frame : {residual, residual, residual, peak}) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, frame.pcm, frame.input,
+                                             onset, true));
+        }
+        RODAK_CHECK_EQ(policy.Observe(time += 60, 60, true, true, tail, peak.input, onset, true),
+                       tail > 2097152U);
+        if (tail == 2097152U) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 0, onset, true));
+            RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 100000, 250000, onset, true));
+        }
+    }
+}
+
+RODAK_TEST("The peak guard preserves the ordinary loud and attenuated speech boundaries") {
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame residual{1000000, 16777216};
+    for (const auto frame : {PowerFrame{8388608, 16777215}, PowerFrame{8388607, 16777216}}) {
+        RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, residual, residual, frame}}));
+    }
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int i = 0; i < 16; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 20, 20, true, true, i < 9 ? 0 : residual.pcm,
+                                         residual.input, onset, true));
+    }
+    for (int i = 0; i < 2; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 20, 20, true, true, 8388608, 16777216, onset, true));
+    }
+    RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 100000, 250000, onset, true));
+}
+
 RODAK_TEST("Confirmation reports only the current evidence window and resets between replies") {
     VoiceBargeInPolicy policy;
     uint32_t time = 0, onset = 0;
