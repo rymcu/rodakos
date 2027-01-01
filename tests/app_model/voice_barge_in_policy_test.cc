@@ -1216,6 +1216,24 @@ RODAK_TEST("A quiet pair on the Vol 90 playback tail cannot trigger the sparse s
     RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, soft, regular}}));
 }
 
+RODAK_TEST("Two clear syllable frames can confirm before the next Vol 90 playback burst") {
+    // COM6: the 360 ms frame was already masked by the next number in the count.
+    constexpr PowerFrame first{159212, 308464};
+    constexpr PowerFrame second{63069, 308464};
+    RODAK_CHECK(ConfirmHeadroomWindow({{
+        {276, 8571}, {392, 308464}, {74, 308464}, first, second, {7178, 435198},
+    }}));
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame marginal{65536, 65536 * 4};
+    constexpr PowerFrame weak{65535, 65535 * 2};
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, second, first, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, first, second, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, marginal, second, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, weak, second, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, first, gap, second, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, first, {5000, 8000}, gap}}));
+}
+
 RODAK_TEST("barge in lowers 24 dB speech floor only on quiet-reference VAD-positive speech") {
     // 100-room-06: latched 24 dB during TTS pause (input=40,477 <= 200,000), second syllable 3,448.
     RODAK_CHECK(ConfirmHeadroomWindow({{

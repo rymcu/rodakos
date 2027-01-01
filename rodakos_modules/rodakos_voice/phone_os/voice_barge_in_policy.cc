@@ -15,6 +15,7 @@ constexpr uint32_t kResidualEvidenceMs = 240;
 constexpr uint32_t kHeadroomResidualEvidenceMs = 300;
 // Verified low-attenuation near-end speech at 24 dB can confirm earlier to cut TTS masking.
 constexpr uint32_t kHeadroomFastClearConfirmMs = 240;
+constexpr uint32_t kHeadroomPairConfirmMs = 300;
 constexpr uint32_t kNearCandidateMs = 120;
 constexpr uint32_t kLowAttenuationMs = 60;
 constexpr uint32_t kMaxPreOnsetMs = 120;
@@ -39,6 +40,7 @@ constexpr uint64_t kStrongSpeechEchoRatio = 96;
 // double-talk stays below 2.6M. Harmonics can pass with as little as 5.5x attenuation.
 constexpr uint32_t kHeadroomLoudInputPower = 3000000;
 constexpr uint64_t kHeadroomResidualRatio = 5;
+constexpr uint64_t kHeadroomStrongNearRatio = 4;
 constexpr uint64_t kHeadroomStrongEchoRatio = 64;
 // Latched 24 dB gain persists across TTS pauses while far-field speech stays 6 dB lower.
 constexpr uint32_t kHeadroomQuietInputPower = 200000;
@@ -191,7 +193,7 @@ VoiceBargeInPolicy::SpeechWindow VoiceBargeInPolicy::RecentSpeechEvidence(
             if (entry.clarity >= Clarity::kNearCandidate) {
                 window.near_candidate_ms += entry.evidence_ms;
             }
-            if (entry.clarity == Clarity::kLowAttenuation) {
+            if (entry.clarity >= Clarity::kLowAttenuation) {
                 window.low_attenuation_ms += entry.evidence_ms;
             }
         }
@@ -392,8 +394,19 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
                 pcm_power >= EffectiveSpeechPower(kMinimumSpeechPower, true) &&
                 input_power < static_cast<uint64_t>(pcm_power) * kResidualPowerRatio;
             clarity = low_attenuation ? Clarity::kLowAttenuation : Clarity::kNearCandidate;
+            if (low_attenuation && pcm_power >= EffectiveSpeechPower(kStrongSpeechPower, true) &&
+                input_power < static_cast<uint64_t>(pcm_power) * kHeadroomStrongNearRatio) {
+                clarity = Clarity::kStrongNear;
+            }
         }
     }
+    // The next loudspeaker burst can mask the sixth 60 ms frame. Shorten
+    // the sparse path only for adjacent low-loss frames, one within 6 dB.
+    const auto& previous = evidence_[(evidence_index_ + evidence_.size() - 1) % evidence_.size()];
+    const bool clear_pair = stable_headroom_ms_ >= kHeadroomPairConfirmMs &&
+        previous.clarity >= Clarity::kLowAttenuation && clarity >= Clarity::kLowAttenuation &&
+        (previous.clarity == Clarity::kStrongNear || clarity == Clarity::kStrongNear) &&
+        previous.evidence_ms + duration_ms >= kNearCandidateMs;
     // Speech energy dips between syllables, and AEC/NS cut it further during playback,
     // so the energy gates need only part of the recent VAD run, not every frame.
     evidence_[evidence_index_] = {frame_end_ms, static_cast<uint8_t>(passed ? duration_ms : 0),
@@ -408,7 +421,7 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     // Two separated syllables can survive AEC in a sustained VAD run. Require a
     // fresh second measurement, never a VAD-negative prefix or a quiet tail.
     const bool sparse_clear =
-        stable_headroom_ms_ >= kSpeechConfirmMs && clarity >= Clarity::kNearCandidate &&
+        (stable_headroom_ms_ >= kSpeechConfirmMs || clear_pair) && clarity >= Clarity::kNearCandidate &&
         window.near_candidate_ms >= kNearCandidateMs && window.near_candidate_ms > duration_ms &&
         window.low_attenuation_ms >= kLowAttenuationMs;
     const bool strong_headroom_clear =

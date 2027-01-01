@@ -78,7 +78,7 @@ public:
     const Stats& stats() const { return stats_; }
 
 private:
-    enum class Clarity : uint8_t { kNone, kMeasured, kNearCandidate, kLowAttenuation };
+    enum class Clarity : uint8_t { kNone, kMeasured, kNearCandidate, kLowAttenuation, kStrongNear };
     struct SpeechEvidence {
         uint32_t frame_end_ms = 0;
         uint8_t evidence_ms = 0;
