@@ -2643,6 +2643,13 @@ RODAK_TEST("hybrid fallback rejects isolated clicks without losing the next spee
     PushRealtime(f, frame_ts, 2, 0, false);
     RODAK_CHECK_EQ(f.transport.vad_starts.load(), 1u);
 
+    // On COM6 a second start cancelled the pending ASR 27 ms later.
+    // Model a burst spanning two capture frames.
+    PushRealtime(f, frame_ts, 2, 1000, true);
+    PushRealtime(f, frame_ts, 10, 0, false);
+    RODAK_CHECK_EQ(f.transport.vad_starts.load(), 1u);
+    RODAK_CHECK_EQ(f.transport.vad_ends.load(), 1u);
+
     PushRealtime(f, frame_ts, 1, 150, true);
     frame_ts += 120;
     std::this_thread::sleep_for(120ms);
@@ -2650,15 +2657,39 @@ RODAK_TEST("hybrid fallback rejects isolated clicks without losing the next spee
     PushRealtime(f, frame_ts, 1, 1000, true);
     RODAK_CHECK_EQ(f.transport.vad_starts.load(), 1u);
     PushRealtime(f, frame_ts, 1, 150, true);
+    RODAK_CHECK_EQ(f.transport.vad_starts.load(), 1u);
+    PushRealtime(f, frame_ts, 1, 150, true);
     RODAK_CHECK(WaitUntil([&] { return f.transport.vad_starts.load() == 2u; }));
     RODAK_CHECK_EQ(f.transport.last_vad_onset.load(), onset);
     RODAK_CHECK_EQ(f.transport.VadStarts().back().second, 0U);
-    RODAK_CHECK(WaitUntil([&] { return f.transport.audio_sends.load() >= initial_sends + 6; }));
+    RODAK_CHECK(WaitUntil([&] { return f.transport.audio_sends.load() >= initial_sends + 19; }));
     PushRealtime(f, frame_ts, 12, 0, false, false,
                  [&] { return f.transport.vad_ends.load() == 2u; });
     RODAK_CHECK(WaitUntil([&] { return f.transport.vad_ends.load() == 2u; }));
     RODAK_CHECK(f.transport.VadStarts() == f.transport.VadEnds());
     RODAK_CHECK_EQ(f.transport.listen_starts.load(), initial_listens);
+}
+
+RODAK_TEST("hybrid fallback bounds a weak prefix and waits for the first strong frame") {
+    Fixture f;
+    f.StartInitialized();
+    HybridBargeIn(f, 2);
+    uint32_t frame_ts = NowMs();
+    PushRealtime(f, frame_ts, 12, 0, false, false,
+                 [&] { return f.transport.vad_ends.load() != 0; });
+    RODAK_CHECK(WaitUntil([&] { return f.transport.vad_ends.load() == 1u; }));
+
+    PushRealtime(f, frame_ts, 8, 150, true);
+    RODAK_CHECK_EQ(f.transport.vad_starts.load(), 1u);
+    const uint32_t onset = frame_ts - 360;
+    PushRealtime(f, frame_ts, 1, 1000, true);
+    RODAK_CHECK(WaitUntil([&] { return f.transport.vad_starts.load() == 2u; }));
+    RODAK_CHECK_EQ(f.transport.last_vad_onset.load(), onset);
+    RODAK_CHECK_EQ(f.transport.VadStarts().back().second, 0u);
+    PushRealtime(f, frame_ts, 12, 0, false, false,
+                 [&] { return f.transport.vad_ends.load() == 2u; });
+    RODAK_CHECK(WaitUntil([&] { return f.transport.vad_ends.load() == 2u; }));
+    RODAK_CHECK(f.transport.VadStarts() == f.transport.VadEnds());
 }
 
 RODAK_TEST("hybrid-fallback barge-in followed by turn.accepted sends no further vad:start") {
@@ -2669,6 +2700,8 @@ RODAK_TEST("hybrid-fallback barge-in followed by turn.accepted sends no further 
     PushRealtime(f, frame_ts, 12, 0, false, false,
                  [&] { return f.transport.vad_ends.load() != 0; });
     RODAK_CHECK(WaitUntil([&] { return f.transport.vad_ends.load() == 1u; }));
+    PushRealtime(f, frame_ts, 2, 1000, true);
+    RODAK_CHECK_EQ(f.transport.vad_starts.load(), 1u);
     f.transport.TurnAccepted();
     RODAK_CHECK(WaitUntil([&] { return f.service.GetState().awaiting_reply; }));
 

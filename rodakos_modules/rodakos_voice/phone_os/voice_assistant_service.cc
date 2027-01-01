@@ -44,6 +44,7 @@ constexpr int64_t kPlaybackRefillGraceUs = 120 * 1000;
 // 100 Hz 下 5 ms 会折算为 0 tick，导致空转并饿死 IDLE1。
 constexpr TickType_t kIoIdleDelay = 1;
 constexpr int64_t kFollowUpControlGraceUs = 100 * 1000;
+constexpr uint8_t kHybridSpeechEvidenceMs = 180;
 constexpr uint32_t kChimeSampleRate = 16000;
 
 // Two rising 60 ms tones (E6 then A6) with 8 ms fades so the speaker does not click.
@@ -2856,25 +2857,33 @@ bool VoiceAssistantService::SendNextAudioFrame() {
                 conversation_policy_.OnUserSpeech(esp_timer_get_time() / 1000);
             }
             status_light_.OnUserSpeech(esp_timer_get_time());
-            // A single click after vad:end can preempt ASR before turn.accepted.
-            // In hybrid fallback, retain the first syllable while waiting for
-            // the second frame. Device-authoritative listening still starts at once.
+            // A short burst spanning two packets can preempt ASR before
+            // turn.accepted. Only captured audio contributes to speech time.
+            // Bound the onset lookback if a long weak sound precedes speech.
             const bool above_start_floor = pcm_power >= min_speech_power;
+            auto& run = last_listening_speech_;
+            if (!consecutive) run = {};
+            run.end_ms = frame.timestamp_ms;
+            run.span_ms = consecutive
+                ? static_cast<uint16_t>(std::min<uint32_t>(
+                    run.span_ms + delta_ms, 2 * kHybridSpeechEvidenceMs))
+                : duration_ms;
+            run.duration_ms = static_cast<uint8_t>(std::min<int>(
+                run.duration_ms + duration_ms, kHybridSpeechEvidenceMs));
+            run.above_start_floor |= above_start_floor;
             const bool fallback_start = barge_in_listening_vad_fallback_ && !suppress_vad_events &&
-                !conversation_policy_.waiting_for_reply() && consecutive &&
-                (above_start_floor || last_listening_speech_.above_start_floor);
+                !conversation_policy_.waiting_for_reply() &&
+                run.duration_ms >= kHybridSpeechEvidenceMs && run.above_start_floor;
             if (!vad_end_policy_.pending() &&
                 (device_authoritative_vad ? above_start_floor : fallback_start)) {
                 send_listen_vad_start = true;
                 listen_vad_sequence = ++vad_sequence_;
-                listen_vad_onset_ms = device_authoritative_vad
-                    ? frame.timestamp_ms - duration_ms
-                    : last_listening_speech_.end_ms - last_listening_speech_.duration_ms;
+                listen_vad_onset_ms = frame.timestamp_ms -
+                    (device_authoritative_vad ? duration_ms : run.span_ms);
                 vad_end_sequence_ = listen_vad_sequence;
                 vad_end_epoch_ = 0;
                 vad_end_policy_.Start(frame.timestamp_ms);
             }
-            last_listening_speech_ = {frame.timestamp_ms, duration_ms, above_start_floor};
         } else {
             last_listening_speech_ = {};
         }

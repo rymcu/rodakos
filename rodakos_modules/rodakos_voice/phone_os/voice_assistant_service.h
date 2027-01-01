@@ -303,8 +303,9 @@ private:
     // that utterance as an empty recognition, only a device vad:start/end pair can open the
     // next turn; turn.accepted, output.start or a real input.start ends this fallback.
     bool barge_in_listening_vad_fallback_ = false;
-    struct ListeningSpeechFrame {
+    struct ListeningSpeechRun {
         uint32_t end_ms = 0;
+        uint16_t span_ms = 0;
         uint8_t duration_ms = 0;
         bool above_start_floor = false;
     } last_listening_speech_;
