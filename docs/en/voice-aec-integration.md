@@ -38,7 +38,8 @@ The output RMS excludes DC.
 | 24 dB | 128 | ≥256 | 64× | Input ≥3,000,000 and ratio ≥5× | Ratio ≥48× at any PCM power |
 
 Weak output has a 32× limit and counts as residual at 16× or more.
-At 24 dB, VAD-positive frames during quiet reference (`input_power <= 200,000` and ratio `< 16×`) lower the minimum PCM power to `3,072`.
+At 24 dB, the minimum PCM power drops to `3,072` for VAD speech with `0 < input_power <= 200,000` and a ratio below 16×.
+Low attenuation requires a ratio below 8× and PCM power of at least `16,384`.
 That quiet-reference floor applies only during VAD speech and never enters the pre-onset silence buffer.
 Unknown input power skips the ratio check but cannot establish measured clear speech.
 At 24 dB, such a frame can add evidence time but cannot lower the threshold by itself.
@@ -55,18 +56,22 @@ The table shows how long frames must pass both energy checks in the last 360 ms.
 
 At 24 dB, deep frames count only toward the full 360 ms.
 Shorter decisions also ignore leading deep frames when they select the onset.
-At 24 dB, the 180 ms non-deep threshold requires `< 8×` speech, 120 ms of clear speech, or clear speech in the decision frame.
+At 24 dB, the 180 ms threshold requires a low-attenuation frame, 120 ms of clear speech, or clear speech in the decision frame.
 Otherwise, mixed windows require 300 ms of non-deep evidence and a decision frame that passes both checks.
 A 240 ms run can trigger an early interruption with 180 ms of measured clear speech.
 Each frame must pass both checks. Its input power must be known, and the frame must show no residual echo.
 
 Sometimes only a few speech frames pass the energy checks after echo cancellation.
-For this case, gain must stay at 24 dB while VAD reports continuous speech for at least 360 ms.
+This decision normally requires stable gain at 24 dB and at least 360 ms of continuous VAD speech.
 At least two measured clear speech frames in the last 360 ms must meet these conditions.
 
 - Input power must be below 3,000,000 and the power ratio must be below 32×.
-- These frames must total at least 120 ms. Frames with a ratio below 8× must contribute at least 60 ms.
+- These frames must total at least 120 ms. Low-attenuation frames must contribute at least 60 ms.
 - The current frame must meet the first condition. Prefix frames and gain transitions cannot contribute to these durations.
+
+The last two frames can qualify after 300 ms of continuous speech if both have low attenuation and together cover at least 120 ms.
+At least one of them must have PCM power of 65,536 or more and a ratio below 4×.
+This lets the device detect a short phrase before the next playback burst masks it.
 
 The prefix buffer starts only after initial arming at a stable 24 dB.
 It holds at most two consecutive, measured clear frames immediately before the VAD speech edge, up to 120 ms in total.
@@ -838,15 +843,17 @@ The check preserves the samples, VAD results, uplink audio, and required confirm
 
 `VoiceDualMicSidechannel` reads the four channels from the existing capture task under Stage B option `CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK`.
 Disabling this option removes `rodakos_modules/rodakos_voice/phone_os/voice_dual_mic_sidechannel.cc` and its symbols at compile time.
-When `RODAKOS_VOICE_DUCK_DB=0` and `CONFIG_RODAKOS_VOICE_DIAGNOSTICS` is disabled, the frontend skips detector allocation.
+The frontend skips detector allocation when you set `RODAKOS_VOICE_DUCK_DB=0` and disable `CONFIG_RODAKOS_VOICE_DIAGNOSTICS`.
 Read-only lookup tables stay in static DRAM (`704 B`).
-When a conversation starts, the frontend allocates the `3,920 B` state in internal DRAM if free internal SRAM is at least `16 KiB` and the largest contiguous block is at least `13 KiB`.
+At conversation start, the frontend checks for at least `16 KiB` of free internal SRAM and a contiguous block of at least `13 KiB`.
+If both conditions hold, it first requests `3,920 B` of internal DRAM for the detector state.
 If internal heap lacks enough free or contiguous space, the full state falls back to PSRAM.
 In that fallback, the frontend keeps `HotWorkspace` (adaptive echo history and FFT buffer) in internal DRAM only if the largest remaining internal block stays at least `12 KiB`.
 The frontend releases this memory when the conversation ends so Camera memory stays intact.
 Two-slot boards and sessions without enough memory skip analysis. Disabling local wake detection does not disable the detector.
 
 A half-band filter precedes downsampling to `8 kHz` on both microphones and the reference.
+The detector skips silent samples only after the loopback signal decays in the filter.
 To suppress low-frequency vibration, the detector averages the microphone samples from `3` and `4` sample periods earlier.
 It subtracts this average from the current sample on each microphone copy.
 This step leaves the loopback and AFE inputs unchanged.
@@ -882,13 +889,16 @@ A broadband transient that lasts one hop cannot meet the `50 ms` duration requir
 To exclude fading impacts, the final hop must retain at least `20%` of the peak in-phase energy across the five hops.
 This limit increases to `62.5%` if more than `32` bins pass the error checks in each of at least two hops.
 A request lasts `640 ms`. New evidence can extend it to `1,200 ms`. A cooldown of at least `650 ms` follows.
-While ducking is active and AFE VAD has reported speech within `300 ms`, `VoiceAssistantService` renews ducking in its playback task.
+During ducking, the playback task can extend the attenuation if AFE VAD reports speech within the last `300 ms`.
 A unified `1,400 ms` wall-clock cap bounds both direct requests and VAD renewal.
-Published detector requests expire after `250 ms` and carry an explicit revocation epoch.
-Capture read errors, AFE resynchronization, gain transitions, effective volumes at or below `85`, and new playback epochs clear renewal immediately.
+Detector requests expire `250 ms` after capture. The `300 ms` VAD limit includes queue time.
+Capture errors, dropped AFE frames, AFE resynchronization, gain changes, and new replies cancel requests and stop renewal.
+Requests also expire if the effective volume falls to `85` or less and rises again between reads.
 Successful AFE resynchronization preserves the active playback epoch so analysis resumes for the same reply after baseline rebuild.
 `AudioCodecOutput` serializes ES8311 I²C0 control with transient retry.
-If opening fails, `VoiceAssistantService` backs off for at least `20 ms` and retries the claimed frame once. If playback stops or clears during backoff, it abandons the frame without recording a write failure.
+If the output fails to open, `VoiceAssistantService` waits at least `20 ms` and retries the same frame once.
+If playback stops or the queue clears during the wait or the open operation, the player discards that frame.
+An old write error cannot fail a new reply.
 
 The build setting `RODAKOS_VOICE_DUCK_DB` accepts `0`, `6`, or `9`.
 New build directories use `9` by default.
@@ -911,7 +921,7 @@ Then set the device volume and the command argument to `100`. Use a different lo
 
 ```sh
 python3 -B tools/run_serial_voice_test.py --port "$PORT" --wav "$COUNT_WAV" --log "$LOG" \
-    --live-mic-playback --verify-no-duck 90 --cycles 30 --seconds 45
+    --live-mic-playback --verify-no-duck 90 --verify-cpu-budget --cycles 30 --seconds 45
 ```
 
 The tool reads the volume without changing it. It switches to the physical microphones when playback starts.
@@ -920,10 +930,15 @@ Any candidate, attenuated frame, interruption, or missing report causes a failur
 Each cycle must also have at least one valid reference window (`reference_windows`).
 After convergence, each window requires stable gain and an active `MIC3` signal for five consecutive hops.
 `wall_ge_350us` counts reads that take at least `350 µs` of elapsed wall time, including interrupts and scheduling delays.
-With diagnostics enabled, ESP32-S3 takes exclusive ownership of Xtensa PMU counters across conversation start and stop, saving and restoring prior settings.
-The counters report interrupt-free CPU time (`cpu_blocks`, `mean_cpu_us`, `max_cpu_us`, `cpu_ge_350us`, `max_i_stall_us`, and `max_d_stall_us`).
-Enabling `CONFIG_APPTRACE_DEST_JTAG` disables `PM1` stall writes automatically.
-The serial command `voice_diag dual_mic_bench` runs only while idle. It trains on loopback and distortion alone before measuring `64` warm-cache and cold-cache blocks with independent speech, reporting `in_dram`, `hot_in_dram`, and `evidence_hops`.
+With diagnostics enabled, ESP32-S3 saves and restores the PMU counters on the core that processes each block.
+If another task uses the PMU, the detector skips that measurement.
+It leaves `PM1` unused with `CONFIG_APPTRACE_DEST_JTAG` or `CONFIG_APPTRACE_DEST_ALL`.
+`--verify-cpu-budget` requires at least one interrupt-free measurement per cycle. Each measured block must take less than `350 µs`.
+The tool checks `cpu_blocks`, `mean_cpu_us`, `max_cpu_us`, and `cpu_ge_350us`.
+Omit `--verify-cpu-budget` to check only the acoustic result.
+The serial command `voice_diag dual_mic_bench` runs only while idle.
+It trains on loopback and distortion, then adds independent speech.
+It measures `64` blocks with each cache state and reports `in_dram`, `hot_in_dram`, and `evidence_hops`.
 Each summary includes the minimum free internal and DMA memory. The largest contiguous free block in each must stay at or above `8,192 B`.
 
 To check candidates on the host, keep the four raw WAV files and `metadata.json` from one capture on the local computer.

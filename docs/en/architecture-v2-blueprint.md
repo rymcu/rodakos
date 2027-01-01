@@ -138,7 +138,7 @@ flowchart TD
 | `rodakos_usb_msc` | Optional Module | `rodakos_modules/` | `usb_msc_mode` early-boot gate | `esp_tinyusb` |
 | `rodakos_ui` | Optional Module | `rodakos_modules/` | Cross-SoC (`esp32`/`esp32c3`/`esp32s3`). Always: `phone_ui/*` base widgets, `backlight_adapter`, `lvgl_psram_alloc`. Stage B fonts (`CJK_FONT`, `LUNAR_FONT`, `BOOT_LOGO_FONT`, `ICON_FONT`, `LARGE_ICON_FONT`). By Stage A/B: shell/navigation/`input_router` (`apps`), `lunar_calendar` (`APP_CALENDAR`), `display_service` (`jpeg_alloc`), `appearance_service` (`appearance`, PSRAM-capable chip), QMI8658 `motion_service` (`motion`) | `lvgl`, `esp_lvgl_port`, `gt911`, `rodakos_fonts`. `rodak_appearance` only with `appearance` |
 | `rodakos_audio` | Optional Module | `rodakos_modules/` | Codec input/output, `audio_*`, `AudioFocusMediaControl`, `music_player` (`AUDIO_MUSIC_PLAYER`), `recording` (`AUDIO_RECORDER`), volume shadow contributor | `esp_codec_dev` (vendored CC0 `minimp3`) |
-| `rodakos_voice` | Optional Module | `rodakos_modules/` | `voice_assistant_service`, `realtime_voice_*`, and voice-identity shadow contributor. Stage B `VOICE_LOCAL_WAKE` (`voice_wake_*`, `srmodels.bin`, `--defsym=_ctype_`), `WAKE_AEC` (`wake_echo_filter.cc` + `esp-dsp`), `WAKE_AGC`, `WAKE_CHIME`, and `VOICE_DIAGNOSTICS` (6 diagnostic TUs plus `wake_echo_onset.cc` with `WAKE_AEC`) | `esp-sr`, `esp-dsp` (with `VOICE_LOCAL_WAKE` + `WAKE_AEC`), `esp-opus`, `esp-opus-encoder`, `esp_websocket_client` |
+| `rodakos_voice` | Optional Module | `rodakos_modules/` | `voice_assistant_service`, `realtime_voice_*`, and voice-identity shadow contributor. Stage B `VOICE_LOCAL_WAKE` (`voice_wake_*`, `srmodels.bin`, `--defsym=_ctype_`), `WAKE_AEC` (`wake_echo_filter.cc` + `esp-dsp`), `WAKE_AGC`, `WAKE_CHIME`, `VOICE_DUAL_MIC_DUCK`, and `VOICE_DIAGNOSTICS` (6 diagnostic TUs plus `wake_echo_onset.cc` with `WAKE_AEC`) | `esp-sr`, `esp-dsp` (with `VOICE_LOCAL_WAKE` + `WAKE_AEC`), `esp-opus`, `esp-opus-encoder`, `esp_websocket_client` |
 | `rodakos_camera` | Optional Module | `rodakos_modules/` | `camera_*` (decoupled from `rodakos_audio` & `esp_http_server` via `SetupQrAudioFocus`), `setup_qr_*` (`CAMERA_SETUP_QR`), `camera_calibration*` (`CAMERA_CALIBRATION`), `quirc` | `esp_video`, `esp_sccb_intf`, `usb_host_uvc`, `quirc` |
 | `rodakos_rtc` | Optional Module | `rodakos_modules/` | `webrtc_*`, `esp_peer` (moved from `components/`). Selects camera peer (`camera`) and screen peer (`ui` + `jpeg_alloc`) from `RODAKOS_FEATURES_CSV` | `esp_peer`, `esp_libsrtp` |
 | `rodakos_apps` | Optional Module | `rodakos_modules/` | Built-in `PhoneApp` set. `Home` and `Settings` stay mandatory while all 14 other apps are gated by Stage A features and Stage B `CONFIG_RODAKOS_APP_*` in `app_features.h` | Depends on `rodakos_ui` and enabled feature modules |
@@ -478,7 +478,7 @@ record: `1,516` for `env_display_node`, `1,546` for `ci_mid_ui_apps_probe`, and 
   | `CONFIG_RODAKOS_BATTERY_*` | `rodakos_core` | None (`BATTERY_ADC` is visible only with Board Manager ADC support) |
   | `CONFIG_RODAKOS_CLOUD_*` | `rodakos_cloud` | `LAN_ONBOARDING`, `SERIAL_PROVISIONING` |
   | `CONFIG_RODAKOS_WAKE_*` | `rodakos_voice` | `AEC`, `AGC`, `CHIME` (each `=y` requires `VOICE_LOCAL_WAKE=y`) |
-  | `CONFIG_RODAKOS_VOICE_*` | `rodakos_voice` | `LOCAL_WAKE`, `DIAGNOSTICS` |
+  | `CONFIG_RODAKOS_VOICE_*` | `rodakos_voice` | `LOCAL_WAKE`, `DIAGNOSTICS`, `DUAL_MIC_DUCK` |
   | `CONFIG_RODAKOS_APP_*` | `rodakos_apps` | `ASSISTANT`, `CALENDAR`, `CAMERA`, `CLOCK`, `FILES`, `GYRO`, `MESSAGES`, `MUSIC`, `PHOTOS`, `RECORDER`, `SMART`, `SYSTEM_INFO`, `THEMES`, `WOL` |
 
   A built owner that does not resolve a listed leaf stops configure. For the eight feature-gated
@@ -507,11 +507,14 @@ record: `1,516` for `env_display_node`, `1,546` for `ci_mid_ui_apps_probe`, and 
   - `CAMERA_SETUP_QR` and `CAMERA_CALIBRATION` remove `setup_qr_{decoder,payload,provisioning,provisioning_store,scan_service}.cc`
     and `camera_calibration.cc` + `camera_calibration_service.cc` (`SetupQrAudioFocus` decouples
     `rodakos_camera` from `rodakos_audio`).
-  - `VOICE_LOCAL_WAKE` removes `voice_wake_{frontend,service,settings}.cc`, the ~2.10 MiB
-    `srmodels.bin` bundle, and `--defsym=_ctype_=__ctype_ptr__` while keeping cloud, button, and
-    announce `VoiceAssistantService`. `WAKE_AEC` gates `wake_echo_filter.cc` and `esp-dsp` linking,
-    and jointly with `VOICE_DIAGNOSTICS` gates `wake_echo_onset.cc`. `VOICE_DIAGNOSTICS` removes
-    the six diagnostic and observer units.
+  - Disabling `VOICE_LOCAL_WAKE` removes `voice_wake_{frontend,service,settings}.cc`, the 2.10 MiB
+    `srmodels.bin` bundle, and `--defsym=_ctype_=__ctype_ptr__`.
+    `VoiceAssistantService` remains available for cloud, button, and announcement sessions.
+  - `WAKE_AEC` controls `wake_echo_filter.cc` and the link to `esp-dsp`.
+    The build includes `wake_echo_onset.cc` only when `VOICE_DIAGNOSTICS` is also enabled.
+    Disabling `VOICE_DIAGNOSTICS` removes the six diagnostic and observer units.
+  - Disabling `VOICE_DUAL_MIC_DUCK` removes `voice_dual_mic_sidechannel.cc`.
+    [Dual-microphone analysis](voice-aec-integration.md) in conversations requires neither local wake detection nor wake AEC.
   - `CLOUD_LAN_ONBOARDING` and `CLOUD_SERIAL_PROVISIONING` remove
     `lan_onboarding_service.cc` + `trust_setup_{protocol,transport}.cc` and
     `serial_console_transport.cc`.
