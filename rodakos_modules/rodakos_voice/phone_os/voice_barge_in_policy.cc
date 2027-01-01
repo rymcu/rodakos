@@ -47,6 +47,34 @@ constexpr uint64_t kHeadroomStrongEchoRatio = 64;
 constexpr uint32_t kHeadroomQuietInputPower = 200000;
 constexpr uint32_t kHeadroomQuietSpeechPower = 3072;
 
+// For one sinusoid the two samples at equal distances around x sum
+// to 2*cos(w*lag)*x. Remove DC and estimate that coefficient from the
+// frame so a change in pitch or microphone level needs no fixed notch.
+uint32_t ToneEvidencePower(const int16_t* samples, size_t count, uint32_t pcm_power,
+                           uint32_t speech_floor) {
+    constexpr size_t kLag = 4;
+    int64_t sx = 0, sy = 0, xx = 0, yy = 0, xy = 0;
+    for (size_t i = kLag; i < count - kLag; ++i) {
+        const int32_t x = samples[i];
+        const int32_t y = samples[i - kLag] + samples[i + kLag];
+        sx += x;
+        sy += y;
+        xx += x * x;
+        yy += static_cast<int64_t>(y) * y;
+        xy += static_cast<int64_t>(x) * y;
+    }
+    // Normalize before squaring the covariance. For PCM16, xpower is
+    // at most 2^30 and the accepted covariance is at most 1.75 times that.
+    const int64_t n = static_cast<int64_t>(count - 2 * kLag);
+    const int64_t xpower = (xx - sx * sx / n) / n;
+    const int64_t covariance = (xy - sx * sy / n) / n;
+    if (!xpower || covariance < xpower || 4 * covariance > 7 * xpower) return pcm_power;
+    const int64_t ypower = (yy - sy * sy / n) / n;
+    const auto residual = std::max<int64_t>(0, ypower - covariance * covariance / xpower);
+    return residual < speech_floor && residual * 128 < xpower
+        ? static_cast<uint32_t>(residual) : pcm_power;
+}
+
 struct FrameEnergy {
     bool quiet = false;
     bool echo = false;
@@ -242,6 +270,13 @@ uint32_t VoiceBargeInPolicy::HeadroomEvidencePower(const int16_t* samples, size_
     constexpr int kWindow = 2 * kStride;
     if (!samples || count < 320 || count > 16000 || count % kStride != 0 ||
         pcm_power < kHeadroomQuietSpeechPower) return pcm_power;
+
+    if (input_power) {
+        const uint32_t floor = input_power <= kHeadroomQuietInputPower
+            ? kHeadroomQuietSpeechPower : EffectiveSpeechPower(kMinimumSpeechPower, true);
+        const auto tone_power = ToneEvidencePower(samples, count, pcm_power, floor);
+        if (tone_power != pcm_power) return tone_power;
+    }
 
     // A narrow 1.85 kHz residual survived the AFE on the Vol 90 count.
     // [2, -3, 2] has a zero at cos(w) = 3/4 and unity DC gain. Reserve

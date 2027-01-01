@@ -838,7 +838,17 @@ It still uses the original samples to detect overload and playback.
 The AFE still receives the main microphone and the reference in the same order. The device sends a continuous Opus stream.
 Only `VoiceBargeInPolicy` decides when to interrupt playback locally. The detector cannot send `playback.abort`.
 
-With ADC headroom active and gain stable during playback, the policy checks `16 kHz` mono frames for narrowband ringing and low-frequency vibration.
+With ADC headroom active and gain stable during playback, the policy checks `16 kHz` mono frames for single tones, narrowband ringing, and low-frequency vibration.
+Frames must contain `320` to `16,000` samples in multiples of `16`. The minimum PCM power is `3,072`.
+When the microphone reports nonzero input power, the policy checks for a single tone first.
+For each center sample `x`, the sum `y` includes the samples four positions before and after it.
+After removing DC, the policy estimates the tone coefficient as `a = cov(x, y) / var(x)`.
+The policy considers the power of the residual `y − a x` only if `a` is between `1` and `1.75`.
+Residual power must fall below both `1/128` of the center sample power and the speech threshold.
+The speech threshold is `3,072` for input power up to `200,000` and `16,384` above that level.
+Estimating the coefficient for each frame helps identify sustained tones at different frequencies while preserving speech with independent harmonics.
+
+If the single-tone check leaves the power unchanged, the policy checks for narrowband ringing.
 The ringing check requires input power of at least `1,500,000`, PCM power of at least `16,384`, and a ratio of at least 8×.
 The policy calculates AC power after a three-tap filter with coefficients `[2, -3, 2]` and a notch near `1.84 kHz`.
 The policy uses the filtered power if it falls below one eighth of the original power.

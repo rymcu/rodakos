@@ -2703,6 +2703,8 @@ RODAK_TEST("headroom rumble and narrow playback ringing stay on the uplink witho
         {2153683, 1850, 600, 0, 0},
         {2326185, 1900, 425, 450, 300},
         {3871144, 67, 1314, 750, 82},
+        {100960, 433, 220, 0, 0},
+        {1303968, 583, 463, 0, 0},
     };
     constexpr int frames_per_tail = 8;
     for (const auto& tail : tails) {

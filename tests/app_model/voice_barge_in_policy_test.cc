@@ -1,6 +1,8 @@
 #include "test_framework.h"
 #include "phone_os/voice_barge_in_policy.h"
 #include "phone_os/voice_input_power_history.h"
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
@@ -270,6 +272,59 @@ RODAK_TEST("Mixed playback ringing cannot complete a short 24 dB speech window")
         const auto strong = mixture(1.5, phase);
         const auto strong_raw = VoiceBargeInPolicy::CalculatePcmPower(strong.data(), strong.size());
         RODAK_CHECK_EQ(Evidence(strong, strong_raw * 16U), strong_raw);
+    }
+}
+
+RODAK_TEST("A single tone at the microphone cannot become a low-loss speech anchor") {
+    // COM6 recorded narrow lines near 433 Hz and 583 Hz with very different
+    // input levels. Both survived VAD through the entire confirmation window.
+    for (const auto [hz, amplitude, input] : {
+             std::array<uint32_t, 3>{433, 220, 100960}, {583, 463, 1303968}}) {
+        VoiceBargeInPolicy policy;
+        uint32_t time = 0, onset = 0;
+        policy.StartPlayback(time);
+        Arm(policy, time, onset);
+        for (int i = 0; i < 8; ++i) {
+            auto frame = VoicedFrame(hz, amplitude, 0., i * .7);
+            const auto noise = VoicedFrame(1050., amplitude / 35., 0., i * .3);
+            for (size_t j = 0; j < frame.size(); ++j) frame[j] += noise[j] - kFrameBias;
+            const auto before = frame;
+            const auto raw = VoiceBargeInPolicy::CalculatePcmPower(frame.data(), frame.size());
+            const auto power = Evidence(frame, input);
+            RODAK_CHECK(raw > 16384U);
+            RODAK_CHECK(power < 3072U);
+            RODAK_CHECK_EQ(frame, before);
+            RODAK_CHECK_EQ(Evidence(frame), raw);
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, power, input, onset, true));
+        }
+        RODAK_CHECK_EQ(policy.stats().quiet_rejected_ms, 480U);
+        // Two low-loss frames with independent harmonics can still use
+        // the sparse confirmation path during the same sustained VAD run.
+        for (int i = 1; i <= 2; ++i) {
+            const auto voice = VoicedFrame(hz, amplitude, 365., i * .3);
+            const auto raw = VoiceBargeInPolicy::CalculatePcmPower(voice.data(), voice.size());
+            const auto power = Evidence(voice, input);
+            RODAK_CHECK_EQ(power, raw);
+            RODAK_CHECK(raw * 8U > input);
+            RODAK_CHECK_EQ(policy.Observe(time += 60, 60, true, true, power, input, onset, true),
+                           i == 2);
+        }
+    }
+}
+
+RODAK_TEST("The single-tone fit tolerates DC, clipping and frame length extremes") {
+    for (size_t count : {320U, 960U, 16000U}) {
+        std::vector<int16_t> samples(count);
+        for (size_t i = 0; i < count; ++i) {
+            samples[i] = static_cast<int16_t>(30000. + 2400. *
+                std::sin(6.283185307179586 * 520. * i / 16000));
+        }
+        RODAK_CHECK(Evidence(samples, 1000000) < 3072U);
+        for (size_t i = 0; i < count; ++i) samples[i] = i % 2 ? 32767 : -32768;
+        RODAK_CHECK_EQ(Evidence(samples, 1000000), Evidence(samples));
+        std::fill(samples.begin(), samples.end(), 32000);
+        samples.front() = -32000;
+        RODAK_CHECK_EQ(Evidence(samples, 1000000), Evidence(samples));
     }
 }
 
