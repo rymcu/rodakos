@@ -1435,6 +1435,41 @@ RODAK_TEST("Confirmation reports only the current evidence window and resets bet
     RODAK_CHECK_EQ(policy.stats().window_low_loss_ms, 0U);
 }
 
+RODAK_TEST("A weak playback tail needs independent evidence before short confirmation") {
+    // Use the Vol 100 decision frame after a controlled window with the
+    // measured 240 ms of passes, 180 ms clear and no low-loss frames.
+    constexpr PowerFrame residual{300000, 4500000};
+    constexpr PowerFrame clear{94000, 1100000};
+    constexpr PowerFrame quiet{9200, 100000};
+    constexpr PowerFrame tail{3470, 21758};
+    constexpr PowerFrame near{100000, 450000};
+    constexpr PowerFrame gap{};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{residual, clear, quiet, tail, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{residual, clear, quiet, {6143, 21758}, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{residual, clear, quiet, {6144, 21758}, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{residual, near, quiet, tail, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{residual, clear, quiet, tail, tail, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{residual, clear, quiet, tail, gap, near}}));
+
+    // The other observed tails were below the speech floor at the measured input level.
+    for (const auto masked : {PowerFrame{1776, 113539}, PowerFrame{14745, 459566},
+                              PowerFrame{11960, 1253002}}) {
+        RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{clear, clear, clear, masked, gap, gap}}));
+        RODAK_CHECK(ConfirmHeadroomWindow({{near, clear, clear, masked, gap, gap}}));
+    }
+}
+
+RODAK_TEST("An active microphone with a silent AFE output cannot confirm a stale mixed window") {
+    constexpr PowerFrame residual{300000, 4500000};
+    constexpr PowerFrame clear{94000, 1100000};
+    constexpr PowerFrame near{100000, 450000};
+    constexpr PowerFrame suppressed{9, 593087};  // COM6 Vol 100, 180 ms passed and 120 ms clear.
+    constexpr PowerFrame gap{};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{residual, near, clear, suppressed, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, residual, near, clear, suppressed}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{residual, near, clear, suppressed, gap, near}}));
+}
+
 RODAK_TEST("Marginal residuals require sustained speech or an independent near-end frame") {
     constexpr PowerFrame quiet{688, 697916};
     constexpr PowerFrame clear{98000, 1798831};

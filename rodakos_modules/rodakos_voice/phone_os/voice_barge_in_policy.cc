@@ -46,6 +46,7 @@ constexpr uint64_t kHeadroomStrongEchoRatio = 64;
 // Latched 24 dB gain persists across TTS pauses while far-field speech stays 6 dB lower.
 constexpr uint32_t kHeadroomQuietInputPower = 200000;
 constexpr uint32_t kHeadroomQuietSpeechPower = 3072;
+constexpr uint32_t kHeadroomSilencePower = kHeadroomQuietSpeechPower / 16;
 
 // For one sinusoid the two samples at equal distances around x sum
 // to 2*cos(w*lag)*x. Remove DC and estimate that coefficient from the
@@ -351,7 +352,7 @@ uint32_t VoiceBargeInPolicy::HeadroomEvidencePower(const int16_t* samples, size_
     const auto power = static_cast<uint32_t>(detail / (scale * kSlopeScale));
     if (strong_input && power < EffectiveSpeechPower(kMinimumSpeechPower, true) &&
         static_cast<uint64_t>(power) * 100 < pcm_power) return power;
-    return power < kHeadroomQuietSpeechPower / 16 ? power : pcm_power;
+    return power < kHeadroomSilencePower ? power : pcm_power;
 }
 
 bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
@@ -484,18 +485,24 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
                                   clarity};
     evidence_index_ = (evidence_index_ + 1) % evidence_.size();
     const auto window = RecentSpeechEvidence(frame_end_ms);
-    // AEC can suppress the end of a loud burst below even the quiet floor.
-    // A marginal residual needs a near-end frame or the longer residual window.
+    // The microphone peak and residual can collapse together at the end
+    // of a burst. Within 3 dB of the quiet floor the ratio alone cannot
+    // distinguish that decay from a weak syllable.
+    const bool near_quiet_floor = input_power != 0 && input_power <= kHeadroomQuietInputPower &&
+                                  pcm_power < 2 * kHeadroomQuietSpeechPower;
+    const bool marginal_residual = energy.loud_residual && pcm_power >= kHeadroomQuietSpeechPower &&
+        (pcm_power < EffectiveSpeechPower(kStrongSpeechPower, true) ||
+         static_cast<uint64_t>(pcm_power) * kEchoResidualRatio <= input_power);
+    const bool unsupported_tail = window.low_attenuation_ms == 0 &&
+                                  (near_quiet_floor || marginal_residual);
     if (!adc_headroom) {
         awaiting_post_echo_evidence_ = false;
     } else if (passed) {
-        const bool marginal = energy.loud_residual &&
-            (pcm_power < EffectiveSpeechPower(kStrongSpeechPower, true) ||
-             static_cast<uint64_t>(pcm_power) * kEchoResidualRatio <= input_power);
-        awaiting_post_echo_evidence_ = marginal && window.low_attenuation_ms == 0 &&
+        awaiting_post_echo_evidence_ = unsupported_tail &&
             window.non_deep_ms < kHeadroomResidualEvidenceMs &&
             window.duration_ms < kDeepResidualEvidenceMs;
-    } else if (energy.echo || input_power >= kHeadroomEchoTailPower) {
+    } else if (energy.echo || input_power >= kHeadroomEchoTailPower || unsupported_tail ||
+               (input_power != 0 && pcm_power < kHeadroomSilencePower)) {
         awaiting_post_echo_evidence_ = true;
     }
     if (awaiting_post_echo_evidence_) return false;

@@ -62,9 +62,14 @@ At 24 dB, deep frames count only toward the full 360 ms.
 Shorter decisions also ignore leading deep frames when they select the onset.
 At 24 dB, the 180 ms threshold requires a low-attenuation frame, 120 ms of clear speech, or clear speech in the decision frame.
 Otherwise, mixed windows require 300 ms of non-deep evidence and a decision frame that passes both checks.
-An additional condition applies at 24 dB if a residual frame has PCM power below 65,536 or a ratio of 32× or more.
-Without a low-attenuation frame in the window, this residual and its quiet tail cannot trigger early confirmation.
+At 24 dB, a window without a low-attenuation frame cannot trigger early confirmation on either of these tails or the silence that follows.
+
+- Residual frames with PCM power of at least 3,072 and either PCM power below 65,536 or a power ratio of at least 32×.
+- Frames with input power from 1 to 200,000 and PCM power below 6,144. When both levels fall together, the ratio can resemble speech.
+
 The device can still confirm an interruption with 300 ms of non-deep evidence or 360 ms of total evidence.
+If input power is nonzero and the AFE evidence power falls below 192, the policy waits for a new passing frame.
+This prevents an interruption during silence based on earlier evidence.
 A 240 ms run can trigger an early interruption with 180 ms of measured clear speech.
 Each frame must pass both checks. Its input power must be known, and the frame must show no residual echo.
 
