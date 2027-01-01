@@ -1378,6 +1378,21 @@ RODAK_TEST("A quiet pair on the Vol 90 playback tail cannot trigger the sparse s
     RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, soft, regular}}));
 }
 
+RODAK_TEST("Two near-floor frames cannot use a weak power ratio as the only speech anchor") {
+    // Use the Vol 100 decision frame and a controlled preceding frame
+    // at the same microphone peak. Both passed the old 8x test.
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame first{19110, 139195};
+    constexpr PowerFrame last{22602, 139195};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, gap, first, last}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, gap, last, first}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, gap, {32767, 131068}, last}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, {32767, 131067}, last}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, {32768, 139195}, last}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, first, last, first}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, {17247, 40477}, {3448, 40477}}}));
+}
+
 RODAK_TEST("An echo rejection cannot finish a short 24 dB interruption on the playback tail") {
     // Pair the COM6 decision frames with a controlled prefix to exercise
     // both short confirmation paths.

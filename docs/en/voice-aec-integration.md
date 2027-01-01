@@ -43,7 +43,9 @@ If the ratio exceeds the applicable limit at 24 dB, neither that frame nor its q
 At the same gain, frames below the PCM floor also suspend confirmation if input power reaches 2,600,000.
 Earlier evidence stays in the window until it expires. A new frame must pass the energy checks before the policy can act.
 At 24 dB, the minimum PCM power drops to `3,072` for VAD speech with `0 < input_power <= 200,000` and a ratio below 16×.
-Low attenuation requires a ratio below 8× and PCM power of at least `16,384`.
+For a frame to count as low attenuation, the ratio must stay below 4× at PCM power from `16,384` to `32,767`.
+At PCM power of `32,768` or higher, the ratio must stay below 8×.
+Two weak frames with only a moderate power ratio can still support other clear speech without triggering an interruption on their own.
 That quiet-reference floor applies only during VAD speech and never enters the pre-onset silence buffer.
 Unknown input power skips the ratio check but cannot establish measured clear speech.
 At 24 dB, such a frame can add evidence time but cannot lower the threshold by itself.
