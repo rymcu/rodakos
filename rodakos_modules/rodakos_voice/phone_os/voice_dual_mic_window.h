@@ -3,7 +3,7 @@
 namespace rodakos::dual_mic {
 
 struct SpatialWindow {
-    enum class Result { kNone, kFading, kCandidate };
+    enum class Result { kNone, kFading, kRising, kCandidate };
     static constexpr unsigned kHops = 5;
     static constexpr unsigned kCoverageLimit = 12;
 
@@ -37,6 +37,9 @@ struct SpatialWindow {
         if (score < 2.f * kFullSpatialScore && last < .625f * peak && last < previous) {
             return Result::kFading;
         }
+        // A playback-only onset reached 18.29 with both counts saturated.
+        // Reserve the lowest threshold for windows with early support.
+        if (score <= 24.f && first < .75f * peak) return Result::kRising;
         return Result::kCandidate;
     }
 };

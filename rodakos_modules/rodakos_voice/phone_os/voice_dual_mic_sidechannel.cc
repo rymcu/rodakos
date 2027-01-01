@@ -357,6 +357,7 @@ struct Analysis {
             direction.in_phase};
         const auto result = window.Evaluate();
         if (result == dual_mic::SpatialWindow::Result::kFading) ++stats.fading_windows;
+        if (result == dual_mic::SpatialWindow::Result::kRising) ++stats.rising_windows;
         if (result != dual_mic::SpatialWindow::Result::kCandidate) return false;
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
         // Log once at session teardown, never in the capture task.

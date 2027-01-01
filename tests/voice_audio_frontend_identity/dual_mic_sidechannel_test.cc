@@ -113,6 +113,46 @@ RODAK_TEST("A broadband strike with a decaying tail cannot sustain a duck reques
     reject_strike(12, 40);
 }
 
+RODAK_TEST("Saturated spatial counts still need margin above the measured loudspeaker echo") {
+    using rodakos::dual_mic::SpatialWindow;
+    using Result = SpatialWindow::Result;
+    // COM6, volume 90, hop 99. Energy rose over five hops, so the
+    // decay guard could not distinguish this window from speech.
+    SpatialWindow window{15, 10, 5, 0, 18.29f, 100.f, 52.f, 96.f, 100.f};
+    RODAK_CHECK(window.Evaluate() == Result::kRising);
+    window.score = 24.f;
+    RODAK_CHECK(window.Evaluate() == Result::kRising);
+    window.score = 24.01f;
+    RODAK_CHECK(window.Evaluate() == Result::kCandidate);
+
+    // After a reference pause the first active window can be steady
+    // throughout even though the score has not recovered to 24.
+    window = {15, 10, 5, 1, 19.955f, 100.f, 98.62f, 99.85f, 99.6f};
+    RODAK_CHECK(window.Evaluate() == Result::kCandidate);
+    window.first = 75.f;
+    RODAK_CHECK(window.Evaluate() == Result::kCandidate);
+    window.first = 74.99f;
+    RODAK_CHECK(window.Evaluate() == Result::kRising);
+    window.score = 18.f;
+    RODAK_CHECK(window.Evaluate() == Result::kNone);
+
+    // A three-sample inter-microphone lag reduces in-phase energy, but
+    // the last two hops stay level.
+    window = {15, 10, 5, 1, 25.824f, 1687.68f, 902.49f, 664.84f, 668.f};
+    RODAK_CHECK(window.Evaluate() == Result::kCandidate);
+    window.previous = 710.f;
+    RODAK_CHECK(window.Evaluate() == Result::kFading);
+    window.score = 36.f;
+    RODAK_CHECK(window.Evaluate() == Result::kCandidate);
+    // The optimized build can see two broadband hops on the onset and
+    // first confirm lateral speech two hops later, below a score of 19.
+    window = {15, 10, 5, 0, 18.412f, 100.f, 100.f, 39.5f, 39.74f};
+    RODAK_CHECK(window.Evaluate() == Result::kCandidate);
+    window.first = 52.f;
+    window.previous = 60.f;
+    RODAK_CHECK(window.Evaluate() == Result::kFading);
+}
+
 RODAK_TEST("Sparse direction evidence needs a rising or sustained source") {
     using rodakos::dual_mic::SpatialWindow;
     using Result = SpatialWindow::Result;

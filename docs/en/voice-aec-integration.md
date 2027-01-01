@@ -924,7 +924,12 @@ When the AC component of the loopback falls below `512` counts RMS, the score in
 The score can at most double.
 Each hop contributes at most `3` bins with a direction change and `2` bins with a large power increase between `250` and `1,000 Hz`.
 Across five hops, the two counts must reach at least `1` and `2`, respectively. The combined score must exceed `56`.
-If all five hops reach their caps (`15` direction bins and `10` low-band bins), a score above `18` suffices.
+If all five hops reach their caps (`15` direction bins and `10` low-band bins), the score must exceed `18`.
+For scores up to `24`, the first hop must also reach `75%` of the peak in-phase energy in the window.
+In a volume-90 playback-only trial on COM6, one window reached both count limits and scored `18.29`.
+In-phase energy started at `52%` of the peak and peaked on the final hop, so the decay check alone allowed a false request.
+In a speech control after a loopback pause, the score reached `19.96` and the first hop reached `98.6%` of the peak.
+The detector still issued a request.
 A broadband transient that lasts one hop cannot meet the `50 ms` duration requirement.
 To exclude fading impacts, the final hop must retain at least `20%` of the peak in-phase energy across the five hops.
 This limit rises to `62.5%` if more than `32` bins pass the error checks in each of at least two hops.
@@ -937,7 +942,8 @@ If the five-hop total is at most `3` and the last hop retains less than `75%` of
 - A sustained tone accompanies fading playback. At least one hop lacks a qualifying third peak, the score is below `90`, and the final in-phase energy is below the initial value.
 - A broadband impulse occurs late in the window. More than `32` bins pass the error checks in each of at least two hops. In-phase energy peaks on the fourth hop and starts below `25%` of that peak.
 
-`fading_windows` counts windows that fail the low-score decay check or either of these two checks. Adjacent windows can overlap.
+`fading_windows` counts windows that fail the low-score decay check or either of these two checks.
+`rising_windows` counts windows that fail the first-hop energy check. Adjacent windows can overlap.
 With voice diagnostics on, the frontend logs the first candidate at session end if the detector found one.
 The log includes the hop number, score, counts, and in-phase energy percentages.
 `first_pct`, `previous_pct`, and `last_pct` give the energy in hops one, four, and five as percentages of the five-hop peak.
