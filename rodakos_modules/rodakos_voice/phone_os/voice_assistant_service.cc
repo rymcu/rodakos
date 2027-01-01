@@ -2867,7 +2867,7 @@ bool VoiceAssistantService::SendNextAudioFrame() {
     if (phase_ == VoiceAssistantPhase::kSpeaking && fresh_vad && frame.adc_headroom &&
         !frame.gain_transition && frame.config.sample_rate == 16000 && frame.config.channels == 1) {
         evidence_power = VoiceBargeInPolicy::HeadroomEvidencePower(
-            frame.samples.data(), frame.samples.size(), pcm_power);
+            frame.samples.data(), frame.samples.size(), pcm_power, frame.input_power);
     }
     const bool speaking_active = !stopping_ && phase_ == VoiceAssistantPhase::kSpeaking &&
         playback_epoch_policy_.current_epoch() != 0 &&
@@ -2887,10 +2887,11 @@ bool VoiceAssistantService::SendNextAudioFrame() {
         ESP_LOGI(TAG, "AFE VAD confirmed: onset_ms=%" PRIu32 " frame_age_ms=%" PRId32
                      " pcm_power=%" PRIu32 " input_power=%" PRIu32 " vad_speech_ms=%" PRIu32
                      " quiet_rejected_ms=%" PRIu32 " echo_rejected_ms=%" PRIu32
-                     " transition_exempted_ms=%" PRIu32 " evidence_power=%" PRIu32,
+                     " transition_exempted_ms=%" PRIu32 " evidence_power=%" PRIu32
+                     " window_pass_ms=%" PRIu32 " window_clear_ms=%" PRIu32 " window_low_loss_ms=%" PRIu32,
                  onset_ms, frame_age_ms, pcm_power, frame.input_power, stats.vad_speech_ms,
                  stats.quiet_rejected_ms, stats.echo_rejected_ms, stats.transition_exempted_ms,
-                 evidence_power);
+                 evidence_power, stats.window_pass_ms, stats.window_clear_ms, stats.window_low_loss_ms);
     }
     xSemaphoreGive(mutex_);
 

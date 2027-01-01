@@ -2627,7 +2627,7 @@ RODAK_TEST("ADC headroom frames scale the service barge-in floor by -6 dB") {
     RODAK_CHECK_EQ(f.transport.vad_starts.load(), 1u);
 }
 
-RODAK_TEST("headroom rumble stays on the uplink without aborting the reply") {
+RODAK_TEST("headroom rumble and narrow playback ringing stay on the uplink without aborting the reply") {
     ReplayEncoder encoder;
     Fixture f;
     f.StartInitialized();
@@ -2636,19 +2636,22 @@ RODAK_TEST("headroom rumble stays on the uplink without aborting the reply") {
     uint32_t frame_ts = 0;
     ParkPlaybackAndArmBargeIn(f, write_gate, writes, 2, frame_ts);
     const unsigned before = f.transport.audio_sends.load();
-    for (int n = 0; n < 8; ++n) {
+    for (int n = 0; n < 16; ++n) {
         auto frame = SpeechFrame(frame_ts);
         frame.adc_headroom = true;
-        frame.input_power = 24000;
+        frame.input_power = n < 8 ? 24000 : 2153683;
+        const int hz = n < 8 ? 50 : 1850;
+        const int amplitude = n < 8 ? 210 : 600;
         for (size_t i = 0; i < frame.samples.size(); ++i) {
-            frame.samples[i] = static_cast<int16_t>(210 * std::sin(6.283185307179586 * i / 320));
+            frame.samples[i] = static_cast<int16_t>(
+                amplitude * std::sin(6.283185307179586 * hz * i / 16000));
         }
         f.recorder.PushFrame(std::move(frame));
         frame_ts += 60;
         const int32_t ahead = static_cast<int32_t>(frame_ts - NowMs());
         if (ahead > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ahead));
     }
-    const bool sent = WaitUntil([&] { return f.transport.audio_sends.load() >= before + 8; });
+    const bool sent = WaitUntil([&] { return f.transport.audio_sends.load() >= before + 16; });
     const unsigned early_aborts = f.transport.aborts.load();
     PushRealtime(f, frame_ts, 4, 0, false, true);
     PushRealtime(f, frame_ts, 8, 220, true, true, [&] { return f.transport.aborts.load() != 0; });

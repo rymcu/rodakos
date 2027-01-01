@@ -46,6 +46,10 @@ public:
         uint32_t quiet_rejected_ms = 0;
         uint32_t echo_rejected_ms = 0;
         uint32_t transition_exempted_ms = 0;
+        // Totals for the confirming window, independent of the per-reply counters.
+        uint32_t window_pass_ms = 0;
+        uint32_t window_clear_ms = 0;
+        uint32_t window_low_loss_ms = 0;
     };
 
     static constexpr uint32_t kMinimumSpeechPower = 256 * 256;
@@ -64,7 +68,8 @@ public:
     }
 
     static uint32_t CalculatePcmPower(const int16_t* samples, size_t count);
-    static uint32_t HeadroomEvidencePower(const int16_t* samples, size_t count, uint32_t pcm_power);
+    static uint32_t HeadroomEvidencePower(const int16_t* samples, size_t count, uint32_t pcm_power,
+                                          uint32_t input_power = 0);
     void Reset();
     void StartPlayback(uint32_t timestamp_ms);
     void StopPlayback();

@@ -38,7 +38,7 @@ The output RMS excludes DC.
 | 24 dB | 128 | ≥256 | 64× | Input ≥3,000,000 and ratio ≥5× | Ratio ≥48× at any PCM power |
 
 Weak output has a 32× limit and counts as residual at 16× or more.
-At 24 dB, strong signals also count as residual if input power reaches 2,600,000 and the ratio reaches 32×.
+At 24 dB, strong signals also count as residual if input power reaches 2,600,000 and the ratio reaches 16×.
 If the ratio exceeds the applicable limit at 24 dB, neither that frame nor its quiet tail can trigger an interruption.
 At the same gain, frames below the PCM floor also suspend confirmation if input power reaches 2,600,000.
 Earlier evidence stays in the window until it expires. A new frame must pass the energy checks before the policy can act.
@@ -62,6 +62,9 @@ At 24 dB, deep frames count only toward the full 360 ms.
 Shorter decisions also ignore leading deep frames when they select the onset.
 At 24 dB, the 180 ms threshold requires a low-attenuation frame, 120 ms of clear speech, or clear speech in the decision frame.
 Otherwise, mixed windows require 300 ms of non-deep evidence and a decision frame that passes both checks.
+An additional condition applies at 24 dB if a residual frame has PCM power below 65,536 or a ratio of 32× or more.
+Without a low-attenuation frame in the window, this residual and its quiet tail cannot trigger early confirmation.
+The device can still confirm an interruption with 300 ms of non-deep evidence or 360 ms of total evidence.
 A 240 ms run can trigger an early interruption with 180 ms of measured clear speech.
 Each frame must pass both checks. Its input power must be known, and the frame must show no residual echo.
 
@@ -835,7 +838,13 @@ It still uses the original samples to detect overload and playback.
 The AFE still receives the main microphone and the reference in the same order. The device sends a continuous Opus stream.
 Only `VoiceBargeInPolicy` decides when to interrupt playback locally. The detector cannot send `playback.abort`.
 
-With ADC headroom active and gain stable during playback, the policy checks whether low-frequency vibration dominates a frame.
+With ADC headroom active and gain stable during playback, the policy checks `16 kHz` mono frames for narrowband ringing and low-frequency vibration.
+The ringing check requires input power of at least `1,500,000`, PCM power of at least `16,384`, and a ratio of at least 8×.
+The policy calculates AC power after a three-tap filter with coefficients `[2, -3, 2]` and a notch near `1.84 kHz`.
+It uses the result only if it falls below one eighth of the original power.
+The encoder receives the original samples.
+
+If the ringing check leaves the power unchanged, the policy checks for low-frequency vibration.
 For `16 kHz` mono frames with a new VAD result, it averages the AC power of `2 ms` windows spaced `1 ms` apart.
 The check applies only if the power of the entire frame reaches `3,072`.
 The policy uses the average as evidence only if it falls below both `3,072` and `7.5%` of the frame power.
@@ -845,6 +854,8 @@ It calculates the mean squared deviation from each line and averages the results
 The policy uses this value in place of frame power only if it is below `192`.
 The check preserves the samples, VAD results, uplink audio, and required confirmation durations.
 The interruption log shows the original `pcm_power` and the `evidence_power` used for the decision.
+The fields `window_pass_ms`, `window_clear_ms`, and `window_low_loss_ms` show the durations of passing, measured clear, and low-attenuation frames in the last `360 ms`.
+The `vad_speech_ms` counter covers the entire reply.
 
 `VoiceDualMicSidechannel` reads the four channels from the existing capture task under Stage B option `CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK`.
 Disabling this option removes `rodakos_modules/rodakos_voice/phone_os/voice_dual_mic_sidechannel.cc` and its symbols at compile time.

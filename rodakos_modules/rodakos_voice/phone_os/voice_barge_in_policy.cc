@@ -36,8 +36,8 @@ constexpr uint32_t kTimestampToleranceMs = 30;
 // the speech frames on hardware.
 constexpr uint64_t kEchoResidualRatio = 32;
 constexpr uint64_t kStrongSpeechEchoRatio = 96;
-// At 24 dB the Vol 90 echo tail reached 2.87M at over 32x attenuation,
-// while the measured far-field speech peaks stayed below 2.6M.
+// Measured Vol 90 tails at 24 dB reached 2.87-2.90M with 19-35x
+// attenuation. The corresponding far-field speech peaks stayed below 2.6M.
 constexpr uint32_t kHeadroomEchoTailPower = 2600000;
 constexpr uint32_t kHeadroomLoudInputPower = 3000000;
 constexpr uint64_t kHeadroomResidualRatio = 5;
@@ -89,11 +89,10 @@ FrameEnergy ClassifyFrame(uint32_t pcm_power, uint32_t input_power, bool adc_hea
         static_cast<uint64_t>(pcm_power) * kDeepResidualPowerRatio <= input_power;
     energy.loud_residual =
         energy.deep_residual ||
-        (adc_headroom && input_power >= kHeadroomEchoTailPower &&
-         static_cast<uint64_t>(pcm_power) * kEchoResidualRatio <= input_power) ||
         (input_power >= loud_input &&
          static_cast<uint64_t>(pcm_power) * residual_ratio <= input_power) ||
-        (below_strong_speech && input_power != 0 &&
+        ((below_strong_speech || (adc_headroom && input_power >= kHeadroomEchoTailPower)) &&
+         input_power != 0 &&
          static_cast<uint64_t>(pcm_power) * kMarginalResidualPowerRatio <= input_power);
     return energy;
 }
@@ -236,13 +235,31 @@ uint32_t VoiceBargeInPolicy::CalculatePcmPower(const int16_t* samples, size_t co
 }
 
 uint32_t VoiceBargeInPolicy::HeadroomEvidencePower(const int16_t* samples, size_t count,
-                                                   uint32_t pcm_power) {
+                                                   uint32_t pcm_power, uint32_t input_power) {
     // A 50 Hz vibration reached both mics during playback pauses. The AFE
     // preserved it and VAD stayed positive across the confirmation window.
     constexpr size_t kStride = 16;  // 1 ms at 16 kHz
     constexpr int kWindow = 2 * kStride;
     if (!samples || count < 320 || count > 16000 || count % kStride != 0 ||
         pcm_power < kHeadroomQuietSpeechPower) return pcm_power;
+
+    // A narrow 1.85 kHz residual survived the AFE on the Vol 90 count.
+    // [2, -3, 2] has a zero at cos(w) = 3/4 and unity DC gain. Reserve
+    // the test for attenuated frames within 3 dB of the loud-input gate.
+    if (input_power >= kHeadroomLoudInputPower / 2 &&
+        static_cast<uint64_t>(pcm_power) * kResidualPowerRatio <= input_power &&
+        pcm_power >= EffectiveSpeechPower(kMinimumSpeechPower, true)) {
+        int64_t sum = 0;
+        int64_t squares = 0;
+        for (size_t i = 2; i < count; ++i) {
+            const int32_t y = 2 * (samples[i] + samples[i - 2]) - 3 * samples[i - 1];
+            sum += y;
+            squares += static_cast<int64_t>(y) * y;
+        }
+        const auto n = static_cast<int64_t>(count - 2);
+        const int64_t residual = (squares - sum * sum / n) / n;
+        if (residual * 8 < pcm_power) return static_cast<uint32_t>(residual);
+    }
 
     // Compare 2 ms AC power with whole-frame power. Overlap by half a
     // window so a step at a boundary cannot hide the high-frequency energy.
@@ -417,15 +434,22 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
                                   energy.loud_residual, energy.deep_residual,
                                   clarity};
     evidence_index_ = (evidence_index_ + 1) % evidence_.size();
+    const auto window = RecentSpeechEvidence(frame_end_ms);
     // AEC can suppress the end of a loud burst below even the quiet floor.
-    // Its tail must not turn older evidence into a new interruption.
-    if (!adc_headroom || passed) {
+    // A marginal residual needs a near-end frame or the longer residual window.
+    if (!adc_headroom) {
         awaiting_post_echo_evidence_ = false;
+    } else if (passed) {
+        const bool marginal = energy.loud_residual &&
+            (pcm_power < EffectiveSpeechPower(kStrongSpeechPower, true) ||
+             static_cast<uint64_t>(pcm_power) * kEchoResidualRatio <= input_power);
+        awaiting_post_echo_evidence_ = marginal && window.low_attenuation_ms == 0 &&
+            window.non_deep_ms < kHeadroomResidualEvidenceMs &&
+            window.duration_ms < kDeepResidualEvidenceMs;
     } else if (energy.echo || input_power >= kHeadroomEchoTailPower) {
         awaiting_post_echo_evidence_ = true;
     }
     if (awaiting_post_echo_evidence_) return false;
-    const auto window = RecentSpeechEvidence(frame_end_ms);
     // A single less attenuated syllable must not promote deep 24 dB echo
     // into the shorter window. Independent speech can still interrupt over it.
     const bool fast_clear = adc_headroom && speech_ms_ >= kHeadroomFastClearConfirmMs &&
@@ -471,6 +495,9 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     if (static_cast<int32_t>(earliest_window_pass_ms - onset_ms_) > 0) {
         onset_ms_ = earliest_window_pass_ms;
     }
+    stats_.window_pass_ms = window.duration_ms;
+    stats_.window_clear_ms = window.clear_measured_ms;
+    stats_.window_low_loss_ms = window.low_attenuation_ms;
     fired_ = true;
     onset_ms = onset_ms_;
     return true;
