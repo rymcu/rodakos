@@ -154,6 +154,12 @@ VAD 裁决权通过 `vadStrategies` 与 `preferredVadStrategy` 协商：服务�
 
 在 `hybrid-fallback` 模式下，回复播报期间检出打断会在该回复的播报代次上发送 `vad:start` 与 `playback.abort`，不发送 `input.start`（避免冲掉服务端预卷缓冲）。静默满 600 ms 后设备发送配对的 `vad:end`，随后在无活跃 `input.start` 的状态下继续聆听。若服务端将该段语音判为空识别而不返回 `turn.accepted` 或 `output.start`（协议契约 §6.1），下一段人声会以代次 `0` 发送新的 `vad:start` 与 `vad:end`。收到 `turn.accepted`、`output.start` 或常规追问轮次发送 `input.start` 后退出该回退态。已受理轮次等待回复期间，设备不再发送新的 `vad:start`，避免环境噪声或尾音冲掉较慢的识别结果。
 
+在此回退态下，单帧噪声可能在 `turn.accepted` 到达前抢占正在进行的识别。
+设备需要连续两帧新鲜的 VAD 语音，且两帧均达到聆听门限，才会再次发送 `vad:start`。
+其中至少一帧须达到起音门限。相邻帧的结束时间须递增，间隔不得超过后一帧时长加 30 ms。
+起音时间取这两帧中第一帧的开始时间。等待期间音频继续上行。
+`device-authoritative` 模式仍在第一帧达到起音门限时发送边界。
+
 大音量播放会将 ES7210 麦克风增益从 30 dB 降至 24 dB，期间采集的每帧携带 `adc_headroom` 标志，语音助手同步将打断底噪门限、聆听人声门限与 `vad:start` 门限下调 6 dB（功率降至四分之一），回声功率比保持不变。宿主测试已覆盖该缩放逻辑（24 dB 余量锁存与高音量硬件实测见 [语音 AEC 与打断集成](voice-aec-integration.md)）。
 
 同一会话内后续非终态回复结束后直接发送新的 `input.start`，不重复发送 `wake.detected`。`output.start` 开启新的播报代次，设备解码二进制 Opus 帧并送入播放队列。`output.stop` 在排空预估尾部音频后开启下一轮追问；收到 `output.stop` 时，设备通过 `VoiceOutputStopLabel()` 将线级 `reason` 归类为 `completed`（缺省或 `"completed"`）、`interrupted`（服务端打断）或 `unknown`，并在 `Playback audio stats` 之前记录 `Realtime voice output.stop: epoch=<n> reason=<label>`。TTS 播报期间麦克风采集保持常开以供 AEC/VAD 前端检测打断，`StopRecorderForPlayback()` 在当前服务中保留为空操作。

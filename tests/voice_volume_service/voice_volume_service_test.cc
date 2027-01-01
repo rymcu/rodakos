@@ -188,11 +188,12 @@ public:
         ++aborts;
         return Current(expected);
     }
-    bool SendVadStart(const char*, uint32_t sequence, uint32_t, uint32_t expected,
+    bool SendVadStart(const char*, uint32_t sequence, uint32_t onset, uint32_t expected,
                       uint32_t epoch) override {
         {
             std::lock_guard<std::mutex> lock(mutex);
             vad_start_log.emplace_back(sequence, epoch);
+            last_vad_onset = onset;
         }
         ++vad_starts;
         return Current(expected);
@@ -337,6 +338,7 @@ public:
     std::atomic<unsigned> aborts{0};
     std::atomic<unsigned> listen_starts{0};
     std::atomic<unsigned> vad_starts{0};
+    std::atomic<uint32_t> last_vad_onset{0};
     std::atomic<unsigned> vad_ends{0};
     std::atomic<bool> suppress_vad{false};
     std::atomic<bool> device_authoritative_vad{false};
@@ -2625,6 +2627,40 @@ RODAK_TEST("hybrid-fallback barge-in dropped as empty ASR reopens with a paired 
     RODAK_CHECK_EQ(f.transport.vad_ends.load(), 2u);
 }
 
+RODAK_TEST("hybrid fallback rejects isolated clicks without losing the next speech onset") {
+    ReplayEncoder encoder;
+    Fixture f;
+    f.StartInitialized();
+    HybridBargeIn(f, 2);
+    uint32_t frame_ts = NowMs();
+    PushRealtime(f, frame_ts, 12, 0, false, false,
+                 [&] { return f.transport.vad_ends.load() != 0; });
+    RODAK_CHECK(WaitUntil([&] { return f.transport.vad_ends.load() == 1u; }));
+    const auto initial_sends = f.transport.audio_sends.load();
+    const auto initial_listens = f.transport.listen_starts.load();
+    // A boundary here would preempt the pending ASR before turn.accepted.
+    PushRealtime(f, frame_ts, 1, 1000, true);
+    PushRealtime(f, frame_ts, 2, 0, false);
+    RODAK_CHECK_EQ(f.transport.vad_starts.load(), 1u);
+
+    PushRealtime(f, frame_ts, 1, 150, true);
+    frame_ts += 120;
+    std::this_thread::sleep_for(120ms);
+    const uint32_t onset = frame_ts - 60;
+    PushRealtime(f, frame_ts, 1, 1000, true);
+    RODAK_CHECK_EQ(f.transport.vad_starts.load(), 1u);
+    PushRealtime(f, frame_ts, 1, 150, true);
+    RODAK_CHECK(WaitUntil([&] { return f.transport.vad_starts.load() == 2u; }));
+    RODAK_CHECK_EQ(f.transport.last_vad_onset.load(), onset);
+    RODAK_CHECK_EQ(f.transport.VadStarts().back().second, 0U);
+    RODAK_CHECK(WaitUntil([&] { return f.transport.audio_sends.load() >= initial_sends + 6; }));
+    PushRealtime(f, frame_ts, 12, 0, false, false,
+                 [&] { return f.transport.vad_ends.load() == 2u; });
+    RODAK_CHECK(WaitUntil([&] { return f.transport.vad_ends.load() == 2u; }));
+    RODAK_CHECK(f.transport.VadStarts() == f.transport.VadEnds());
+    RODAK_CHECK_EQ(f.transport.listen_starts.load(), initial_listens);
+}
+
 RODAK_TEST("hybrid-fallback barge-in followed by turn.accepted sends no further vad:start") {
     Fixture f;
     f.StartInitialized();
@@ -2705,6 +2741,8 @@ RODAK_TEST("headroom rumble and narrow playback ringing stay on the uplink witho
         {3871144, 67, 1314, 750, 82},
         {100960, 433, 220, 0, 0},
         {1303968, 583, 463, 0, 0},
+        {52966, 300, 200, 1200, 12},
+        {318846, 470, 400, 1200, 20},
     };
     constexpr int frames_per_tail = 8;
     for (const auto& tail : tails) {

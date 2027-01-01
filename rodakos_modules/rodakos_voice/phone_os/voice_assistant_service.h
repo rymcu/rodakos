@@ -303,7 +303,11 @@ private:
     // that utterance as an empty recognition, only a device vad:start/end pair can open the
     // next turn; turn.accepted, output.start or a real input.start ends this fallback.
     bool barge_in_listening_vad_fallback_ = false;
-    uint8_t listening_speech_frames_ = 0;
+    struct ListeningSpeechFrame {
+        uint32_t end_ms = 0;
+        uint8_t duration_ms = 0;
+        bool above_start_floor = false;
+    } last_listening_speech_;
     VoiceStatusLightTracker status_light_;
     VoiceDisplayState display_;
     VoiceAssistantPhase phase_ = VoiceAssistantPhase::kIdle;

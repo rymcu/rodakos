@@ -342,7 +342,7 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
     ResetPlaybackDuckStateLocked();
     recorder_.SetPlaybackActive(false);
     barge_in_listening_vad_fallback_ = false;
-    listening_speech_frames_ = 0;
+    last_listening_speech_ = {};
     interrupt_onset_ms_ = 0;
     interrupt_manual_ = false;
     reconnect_pending_ = false;
@@ -656,7 +656,7 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq, int64_t claim_d
         ResetPlaybackDuckStateLocked();
         recorder_.SetPlaybackActive(false);
         barge_in_listening_vad_fallback_ = false;
-        listening_speech_frames_ = 0;
+        last_listening_speech_ = {};
         interrupt_onset_ms_ = 0;
         interrupt_manual_ = false;
         reconnect_pending_ = false;
@@ -886,7 +886,7 @@ void VoiceAssistantService::ProcessInterrupt() {
         playback_vad_started_ = false;
         ResetPlaybackDuckStateLocked();
         recorder_.SetPlaybackActive(false);
-        listening_speech_frames_ = 0;
+        last_listening_speech_ = {};
         playback_epoch_policy_.Interrupt();
         if (rearm_follow_up) {
             vad_end_policy_.Reset();
@@ -1250,7 +1250,7 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     ResetPlaybackDuckStateLocked();
     if (!offline) recorder_.SetPlaybackActive(false);
     barge_in_listening_vad_fallback_ = false;
-    listening_speech_frames_ = 0;
+    last_listening_speech_ = {};
     follow_up_rearm_pending_ = false;
     follow_up_rearm_not_before_us_ = 0;
     conversation_policy_.Reset();
@@ -2526,7 +2526,7 @@ void VoiceAssistantService::HandleTransportFailure(VoiceTransportFailure failure
             ResetPlaybackDuckStateLocked();
             recorder_.SetPlaybackActive(false);
             barge_in_listening_vad_fallback_ = false;
-            listening_speech_frames_ = 0;
+            last_listening_speech_ = {};
             barge_in_policy_.Reset();
             vad_end_policy_.Reset();
             vad_end_sequence_ = 0;
@@ -2778,7 +2778,7 @@ bool VoiceAssistantService::BeginFollowUpTurn() {
         vad_end_sequence_ = 0;
         vad_end_epoch_ = 0;
         barge_in_listening_vad_fallback_ = false;
-        listening_speech_frames_ = 0;
+        last_listening_speech_ = {};
         conversation_policy_.OnFollowUpStarted(
             esp_timer_get_time() / 1000);
         completed_turns = conversation_policy_.completed_turns();
@@ -2845,33 +2845,41 @@ bool VoiceAssistantService::SendNextAudioFrame() {
     const bool effective_vad_speech =
         frame.vad_speech && pcm_power >= min_listening_speech_power;
     if (!stopping_ && phase_ == VoiceAssistantPhase::kListening && fresh_vad) {
-        if (effective_vad_speech) {
-            if (listening_speech_frames_ < 2) ++listening_speech_frames_;
-            if (listening_speech_frames_ >= 2) {
+        if (effective_vad_speech && frame.config.frame_duration_ms > 0 &&
+            frame.config.frame_duration_ms <= 120) {
+            const auto duration_ms = static_cast<uint8_t>(frame.config.frame_duration_ms);
+            const uint32_t delta_ms = frame.timestamp_ms - last_listening_speech_.end_ms;
+            const bool consecutive = last_listening_speech_.duration_ms != 0 &&
+                                     delta_ms > 0 && delta_ms <= duration_ms + 30U;
+            if (consecutive) {
                 // Follow-up timeout measures sustained speech activity, not single-frame noise clicks.
                 conversation_policy_.OnUserSpeech(esp_timer_get_time() / 1000);
             }
             status_light_.OnUserSpeech(esp_timer_get_time());
-            // An accepted turn may still be in slow ASR; a new boundary would flush its buffer.
-            const bool allow_listen_vad_start =
-                device_authoritative_vad ||
-                (barge_in_listening_vad_fallback_ && !suppress_vad_events &&
-                 !conversation_policy_.waiting_for_reply());
-            if (allow_listen_vad_start && !vad_end_policy_.pending() &&
-                pcm_power >= min_speech_power) {
+            // A single click after vad:end can preempt ASR before turn.accepted.
+            // In hybrid fallback, retain the first syllable while waiting for
+            // the second frame. Device-authoritative listening still starts at once.
+            const bool above_start_floor = pcm_power >= min_speech_power;
+            const bool fallback_start = barge_in_listening_vad_fallback_ && !suppress_vad_events &&
+                !conversation_policy_.waiting_for_reply() && consecutive &&
+                (above_start_floor || last_listening_speech_.above_start_floor);
+            if (!vad_end_policy_.pending() &&
+                (device_authoritative_vad ? above_start_floor : fallback_start)) {
                 send_listen_vad_start = true;
                 listen_vad_sequence = ++vad_sequence_;
-                listen_vad_onset_ms =
-                    frame.timestamp_ms - static_cast<uint32_t>(frame.config.frame_duration_ms);
+                listen_vad_onset_ms = device_authoritative_vad
+                    ? frame.timestamp_ms - duration_ms
+                    : last_listening_speech_.end_ms - last_listening_speech_.duration_ms;
                 vad_end_sequence_ = listen_vad_sequence;
                 vad_end_epoch_ = 0;
                 vad_end_policy_.Start(frame.timestamp_ms);
             }
+            last_listening_speech_ = {frame.timestamp_ms, duration_ms, above_start_floor};
         } else {
-            listening_speech_frames_ = 0;
+            last_listening_speech_ = {};
         }
     } else {
-        listening_speech_frames_ = 0;
+        last_listening_speech_ = {};
     }
     const bool send_vad_end = !stopping_ && !send_listen_vad_start &&
         vad_end_policy_.Observe(frame.timestamp_ms, frame.config.frame_duration_ms,

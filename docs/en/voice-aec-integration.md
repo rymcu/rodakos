@@ -854,9 +854,9 @@ Frames must contain `320` to `16,000` samples in multiples of `16`. The minimum 
 When the microphone reports nonzero input power, the policy checks for a single tone first.
 For each center sample `x`, the sum `y` includes the samples four positions before and after it.
 After removing DC, the policy estimates the tone coefficient as `a = cov(x, y) / var(x)`.
-The policy considers the power of the residual `y − a x` only if `a` is between `1` and `1.75`.
-Residual power must fall below both `1/128` of the center sample power and the speech threshold.
-The speech threshold is `3,072` for input power up to `200,000` and `16,384` above that level.
+The policy considers the power of the residual `y − a x` only if `a` is between `1` and `1.875`.
+For input power up to `200,000`, residual power must fall below both `3,072` and `1/32` of the center sample power.
+At higher input power, residual power must fall below both `16,384` and `1/64` of the center sample power.
 Estimating the coefficient for each frame helps identify sustained tones at different frequencies while preserving speech with independent harmonics.
 
 If the single-tone check leaves the power unchanged, the policy checks for narrowband ringing.

@@ -154,6 +154,12 @@ The session negotiates VAD authority via `vadStrategies` and `preferredVadStrate
 
 In `hybrid-fallback` mode, a speaking-time barge-in sends `vad:start` and `playback.abort` on the active playback epoch. It omits `input.start` to preserve server pre-roll audio. After 600 ms of silence, the device sends the matching `vad:end` and keeps listening without an active `input.start`. If the server drops that utterance as empty without sending `turn.accepted` or `output.start` (contract §6.1), the next spoken utterance emits a fresh `vad:start` and `vad:end` pair at epoch `0`. This fallback state clears when `turn.accepted` or `output.start` arrives, or when a normal follow-up turn sends `input.start`. While an accepted turn awaits its reply, the device suppresses new `vad:start` events so noise cannot flush a slow recognition result.
 
+In this fallback state, a single noise frame can cancel recognition before `turn.accepted` arrives.
+The device waits for two consecutive, fresh VAD speech frames that meet the listening threshold before sending another `vad:start`.
+At least one frame must reach the onset threshold. The frame end times must increase, with a gap no greater than the second frame duration plus 30 ms.
+The onset time points to the start of the first frame. Audio transmission continues during the wait.
+In `device-authoritative` mode, the first frame that reaches the onset threshold still starts the event.
+
 High-volume playback steps ES7210 microphone gain down from 30 dB to 24 dB and tags captured frames with `adc_headroom`. The assistant scales its barge-in floor, listening speech floor, and `vad:start` floor down by 6 dB (one quarter in power) while keeping echo ratios unchanged. Host tests and hardware sweeps cover this scaling (see [Voice AEC and Barge-In Integration](voice-aec-integration.md)).
 
 Each non-terminal reply starts the next turn with `input.start` on the same session without repeating `wake.detected`. `output.start` opens a new playback epoch, and the device queues decoded Opus frames for the DAC. When `output.stop` arrives, `VoiceOutputStopLabel()` classifies its wire `reason` into `completed` (empty or `"completed"`), `interrupted`, or `unknown`, logging `Realtime voice output.stop: epoch=<n> reason=<label>` before `Playback audio stats` and draining the queued tail. Microphone capture stays open throughout TTS playback for AEC/VAD barge-in, so `StopRecorderForPlayback()` is an intentional no-op.
