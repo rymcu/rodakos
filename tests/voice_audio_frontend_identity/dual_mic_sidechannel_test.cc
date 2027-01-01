@@ -112,6 +112,34 @@ RODAK_TEST("A broadband strike with a decaying tail cannot sustain a duck reques
     reject_strike(12, 40);
 }
 
+RODAK_TEST("Fading speaker intermodulation cannot trigger ducking with full spatial counts") {
+    Room room;
+    for (int i = 0; i < 60; ++i) RODAK_CHECK_FALSE(room.Step());
+    for (int hop = 0; hop < 20; ++hop) {
+        auto block = room.Samples(0);
+        // Difference, second harmonic and sum products of the 375/875 Hz
+        // playback can ring in phase after a change in enclosure response.
+        for (size_t i = 0; i < kHop; ++i) {
+            const double n = static_cast<double>(hop * kHop + i);
+            const double t = 6.283185307179586 * n / 16000;
+            const double ring = 4800. * std::exp(-n / (16. * 80.)) *
+                (std::cos(500 * t) + .75 * std::sin(750 * t) +
+                 .55 * std::sin(1250 * t) + .5 * std::cos(1750 * t));
+            block[4 * i] += static_cast<int16_t>(.85 * ring);
+            block[4 * i + 2] += static_cast<int16_t>(ring);
+        }
+        RODAK_CHECK_FALSE(room.detector.Process(block.data(), kHop, 100, true, false));
+    }
+    for (int i = 0; i < 70; ++i) RODAK_CHECK_FALSE(room.Step());
+    RODAK_CHECK(room.detector.stats().longest_run >= 5);
+    RODAK_CHECK(room.detector.stats().fading_windows > 0);
+    RODAK_CHECK_EQ(room.detector.stats().candidates, 0U);
+    bool triggered = false;
+    for (int i = 0; i < 25; ++i) triggered |= room.Step(1200);
+    RODAK_CHECK(triggered);
+    RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
+}
+
 RODAK_TEST("Reference windows require five usable hops after warmup and gain changes") {
     Room room;
     for (int i = 0; i < 100; ++i) RODAK_CHECK_FALSE(room.Step(0, 90, true, false, false));

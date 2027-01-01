@@ -327,7 +327,7 @@ struct Analysis {
     }
 
     bool SpatialEvidence(const Direction& direction, float power, float speech_power,
-                         bool third_peak, bool broadband) {
+                         bool third_peak, bool broadband, VoiceDualMicSidechannel::Stats& stats) {
         // A difference tone can dominate the power ratio in just a few bins.
         const float coverage = static_cast<float>(std::min(12U, direction.aligned));
         const float share = direction.in_phase * FastRecip(speech_power + 1.f);
@@ -349,11 +349,18 @@ struct Analysis {
             peaks += item.third;
             wide += item.broadband;
         }
-        // A fading strike can stay above the noise floor for five hops.
-        // One broadband hop can also be the onset of a sustained vowel.
         if (peaks < 3 || direction.in_phase < (wide >= 2 ? .625f : .2f) * peak) return false;
-        return (spatial >= 15 && low_count >= 10 && total > 18.f) ||
-               (spatial >= 1 && low_count >= 2 && total > 56.f);
+        if (spatial >= 1 && low_count >= 2 && total > 56.f) return true;
+        constexpr float kFullSpatialScore = 18.f;
+        if (spatial < 15 || low_count < 10 || total <= kFullSpatialScore) return false;
+        // Both spatial counts can saturate on fading speaker harmonics.
+        // Low but steady in-phase power also occurs for lateral speech.
+        if (total < 2.f * kFullSpatialScore && direction.in_phase < .625f * peak &&
+            direction.in_phase < evidence[(run - 1) % kEvidence].in_phase) {
+            ++stats.fading_windows;
+            return false;
+        }
+        return true;
     }
 
 
@@ -481,7 +488,7 @@ RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::State::Analyze(float power, b
         // Reject flat broadband impulses and the leakage skirt of a single tone.
         if (second <= .02f * top || top + second + third <= .30f * total) return false;
         const bool distinct = third > .0625f * top && third > .0125f * speech_power;
-        spatial = a.SpatialEvidence(direction, power, speech_power, distinct, votes > 32);
+        spatial = a.SpatialEvidence(direction, power, speech_power, distinct, votes > 32, stats);
         return true;
     }
 

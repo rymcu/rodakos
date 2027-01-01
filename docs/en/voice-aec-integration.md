@@ -911,7 +911,10 @@ Across five hops, the two counts must reach at least `1` and `2`, respectively. 
 If all five hops reach their caps (`15` direction bins and `10` low-band bins), a score above `18` suffices.
 A broadband transient that lasts one hop cannot meet the `50 ms` duration requirement.
 To exclude fading impacts, the final hop must retain at least `20%` of the peak in-phase energy across the five hops.
-This limit increases to `62.5%` if more than `32` bins pass the error checks in each of at least two hops.
+This limit rises to `62.5%` if more than `32` bins pass the error checks in each of at least two hops.
+The same limit applies if the five-hop score is below `36` and in-phase energy falls from the fourth hop to the fifth.
+This check rejects fading speaker harmonics that reach both count limits while their in-phase energy falls rapidly.
+`fading_windows` counts only windows that the additional decay check rejects. Adjacent windows can overlap.
 A request lasts `640 ms`. New evidence can extend it to `1,200 ms`. A cooldown of at least `650 ms` follows.
 During ducking, the playback task can extend the attenuation if AFE VAD reports speech within the last `300 ms`.
 A unified `1,400 ms` wall-clock cap bounds both direct requests and VAD renewal.
