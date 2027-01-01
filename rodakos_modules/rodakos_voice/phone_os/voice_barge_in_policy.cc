@@ -500,8 +500,12 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     // distinguish that decay from a weak syllable.
     const bool near_quiet_floor = input_power != 0 && input_power <= kHeadroomQuietInputPower &&
                                   pcm_power < 2 * kHeadroomQuietSpeechPower;
+    // Below the loud-input boundary ClassifyFrame already requires at
+    // least 16x attenuation for a residual. Requiring 32x again here
+    // lets a strong harmonic complete a short window on its own tail.
     const bool marginal_residual = energy.loud_residual && pcm_power >= kHeadroomQuietSpeechPower &&
-        (pcm_power < EffectiveSpeechPower(kStrongSpeechPower, true) ||
+        (input_power < kHeadroomLoudInputPower ||
+         pcm_power < EffectiveSpeechPower(kStrongSpeechPower, true) ||
          static_cast<uint64_t>(pcm_power) * kEchoResidualRatio <= input_power);
     const bool unsupported_tail = window.low_attenuation_ms == 0 &&
                                   (near_quiet_floor || marginal_residual);

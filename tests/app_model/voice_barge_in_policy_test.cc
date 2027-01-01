@@ -1645,6 +1645,30 @@ RODAK_TEST("An active microphone with a silent AFE output cannot confirm a stale
     RODAK_CHECK(ConfirmHeadroomWindow({{residual, near, clear, suppressed, gap, near}}));
 }
 
+RODAK_TEST("A strong Vol 90 residual cannot finish the 240 ms clear-speech shortcut") {
+    // Only the last power pair and the 240/180/0 ms window totals came
+    // from COM6. Use synthetic predecessors with no low-loss anchor.
+    constexpr PowerFrame clear{220000, 2640979};
+    constexpr PowerFrame tail{137106, 2640979};
+    constexpr PowerFrame gap{};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{clear, clear, clear, tail, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{clear, clear, clear, tail, gap, clear}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{clear, clear, {100000, 400000}, tail, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{clear, clear, clear, tail, tail, gap}}));
+}
+
+RODAK_TEST("The 24 dB echo-tail band uses the same 16x ratio for classification and confirmation") {
+    constexpr PowerFrame clear{220000, 2640979};
+    constexpr PowerFrame gap{};
+    for (const auto frame : {PowerFrame{162500, 2600000}, PowerFrame{170000, 2999999}}) {
+        RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, clear, clear, frame}}));
+    }
+    for (const auto frame : {PowerFrame{150000, 2599999}, PowerFrame{162501, 2600000},
+                             PowerFrame{170000, 3000000}}) {
+        RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, clear, clear, frame}}));
+    }
+}
+
 RODAK_TEST("Marginal residuals require sustained speech or an independent near-end frame") {
     constexpr PowerFrame quiet{688, 697916};
     constexpr PowerFrame clear{98000, 1798831};

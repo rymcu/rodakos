@@ -66,7 +66,8 @@ At 24 dB, the 180 ms threshold requires a low-attenuation frame, 120 ms of clear
 Otherwise, mixed windows require 300 ms of non-deep evidence and a decision frame that passes both checks.
 At 24 dB, a window without a low-attenuation frame cannot trigger early confirmation on either of these tails or the silence that follows.
 
-- Residual frames with PCM power of at least 3,072 and either PCM power below 65,536 or a power ratio of at least 32×.
+- Residual frames with evidence power of at least 3,072. Below 3,000,000 input power, the restriction applies to all such residual frames.
+  At or above 3,000,000 input power, it applies only if evidence power falls below 65,536 or the ratio reaches 32×.
 - Frames with input power from 1 to 200,000 and PCM power below 6,144. When both levels fall together, the ratio can resemble speech.
 
 The device can still confirm an interruption with 300 ms of non-deep evidence or 360 ms of total evidence.
