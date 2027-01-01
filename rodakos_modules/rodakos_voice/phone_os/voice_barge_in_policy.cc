@@ -385,8 +385,13 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
         clarity = Clarity::kMeasured;
         if (adc_headroom && input_power < kHeadroomLoudInputPower &&
             input_power < static_cast<uint64_t>(pcm_power) * kEchoResidualRatio) {
-            clarity = input_power < static_cast<uint64_t>(pcm_power) * kResidualPowerRatio
-                          ? Clarity::kLowAttenuation : Clarity::kNearCandidate;
+            // In a playback pause both signals can approach the noise floor.
+            // A quiet syllable can support a near-end one, but the ratio alone
+            // cannot establish low attenuation from two such weak frames.
+            const bool low_attenuation =
+                pcm_power >= EffectiveSpeechPower(kMinimumSpeechPower, true) &&
+                input_power < static_cast<uint64_t>(pcm_power) * kResidualPowerRatio;
+            clarity = low_attenuation ? Clarity::kLowAttenuation : Clarity::kNearCandidate;
         }
     }
     // Speech energy dips between syllables, and AEC/NS cut it further during playback,

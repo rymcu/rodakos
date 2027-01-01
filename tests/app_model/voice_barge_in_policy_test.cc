@@ -1202,6 +1202,20 @@ RODAK_TEST("barge in rejects Vol 100 single-moderate-clear residual and quiet ta
         {{moderate, moderate, loud_res, quiet_tail, quiet_tail, quiet_tail}}));
 }
 
+RODAK_TEST("A quiet pair on the Vol 90 playback tail cannot trigger the sparse speech shortcut") {
+    // COM6: VAD stayed positive as the microphone peak decayed below the normal speech floor.
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{
+        {12, 674166}, {2, 427437}, {8, 125715},
+        {2259, 20371}, {3360, 7978}, {4942, 7978},
+    }}));
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame soft{16383, 30000};
+    constexpr PowerFrame regular{16384, 30000};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, gap, soft, soft}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, regular, soft}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, soft, regular}}));
+}
+
 RODAK_TEST("barge in lowers 24 dB speech floor only on quiet-reference VAD-positive speech") {
     // 100-room-06: latched 24 dB during TTS pause (input=40,477 <= 200,000), second syllable 3,448.
     RODAK_CHECK(ConfirmHeadroomWindow({{
