@@ -495,11 +495,12 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
                                   residual, clarity, strong_measured};
     evidence_index_ = (evidence_index_ + 1) % evidence_.size();
     const auto window = RecentSpeechEvidence(frame_end_ms);
-    // The microphone peak and residual can collapse together at the end
-    // of a burst. Within 3 dB of the quiet floor the ratio alone cannot
-    // distinguish that decay from a weak syllable.
+    // A similar drop in both powers is not reliable evidence for the
+    // early shortcut. Preserve soft syllables after a full VAD run.
+    constexpr uint32_t normal_floor = EffectiveSpeechPower(kMinimumSpeechPower, true);
     const bool near_quiet_floor = input_power != 0 && input_power <= kHeadroomQuietInputPower &&
-                                  pcm_power < 2 * kHeadroomQuietSpeechPower;
+        (pcm_power < 2 * kHeadroomQuietSpeechPower ||
+         (input_power < normal_floor && pcm_power < normal_floor && speech_ms_ < kSpeechConfirmMs));
     // Below the loud-input boundary ClassifyFrame already requires at
     // least 16x attenuation for a residual. Requiring 32x again here
     // lets a strong harmonic complete a short window on its own tail.
@@ -526,7 +527,7 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
         // Four fading frames can pass the reduced floor during a pause.
         // Keep a weak syllable with less than 6 dB attenuation eligible
         // even when the preceding speech did not reach the strong floor.
-        const bool weak_finish = pcm_power < EffectiveSpeechPower(kMinimumSpeechPower, true) &&
+        const bool weak_finish = pcm_power < normal_floor &&
             static_cast<uint64_t>(pcm_power) * kHeadroomStrongNearRatio <= input_power &&
             speech_ms_ < kSpeechConfirmMs && !window.has_strong_measurement;
         awaiting_post_echo_evidence_ = (unsupported_tail || weak_finish) &&

@@ -68,7 +68,9 @@ At 24 dB, a window without a low-attenuation frame cannot trigger early confirma
 
 - Residual frames with evidence power of at least 3,072. Below 3,000,000 input power, the restriction applies to all such residual frames.
   At or above 3,000,000 input power, it applies only if evidence power falls below 65,536 or the ratio reaches 32×.
-- Frames with input power from 1 to 200,000 and PCM power below 6,144. When both levels fall together, the ratio can resemble speech.
+- Frames with input power from 1 to 200,000 and evidence power below 6,144.
+  Before 360 ms of continuous speech, the same restriction applies if input power is nonzero and both powers fall below 16,384.
+  When both levels fall together, the ratio can resemble speech.
 
 The device can still confirm an interruption with 300 ms of non-deep evidence or 360 ms of total evidence.
 If input power is nonzero and the AFE evidence power falls below 192, the policy waits for a new passing frame.

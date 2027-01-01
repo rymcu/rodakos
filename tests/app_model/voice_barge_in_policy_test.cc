@@ -1588,6 +1588,23 @@ RODAK_TEST("A weak playback tail needs independent evidence before short confirm
     }
 }
 
+RODAK_TEST("Quiet playback below both normal floors cannot confirm the short speech window") {
+    // Vol 100 ended with this power pair after 240 ms clear and no
+    // low-loss frame. Both powers are below the normal 24 dB floor.
+    constexpr PowerFrame soft{8100, 12000};
+    constexpr PowerFrame tail{6151, 9516};
+    constexpr PowerFrame gap{};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{soft, soft, soft, tail, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{soft, soft, soft, {9000, 16383}, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{soft, soft, soft, {9000, 16384}, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{soft, soft, soft, {16384, 16383}, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{soft, {20000, 33000}, soft, tail, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{soft, soft, soft, tail, tail, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{soft, soft, soft, tail, gap, {26000, 33000}}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, soft, soft, tail}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, soft, soft, tail, gap}}));
+}
+
 RODAK_TEST("A soft fourth frame needs stronger evidence before early confirmation") {
     // Two Vol 90 tails ended on 7,148 and 13,996. Use a controlled
     // four-frame window with and without an earlier low-loss syllable.
