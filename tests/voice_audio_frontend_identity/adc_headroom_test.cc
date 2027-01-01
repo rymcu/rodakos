@@ -152,6 +152,30 @@ template<class T> bool WaitUntil(T predicate) {
 }
 }
 
+RODAK_TEST("Microphone open reports its own result even if the next capture read fails") {
+    for (auto mode : {Frontend::Mode::kWakeOnly, Frontend::Mode::kConversation}) {
+        DirectFixture fixture;
+        auto& frontend = fixture.frontend;
+        frontend.mode_ = mode;
+        observe::ArmSemaphore(frontend.mutex_, "external", observe::SemaphorePoint::kAfterGive);
+        bool opened = false;
+        std::thread opener([&] { opened = frontend.EnsureInputForMode(mode); });
+        const bool paused = observe::WaitSemaphoreBlocked();
+        if (paused) {
+            // Model the capture task publishing a read failure after the
+            // open released the mutex but before the caller received its result.
+            xSemaphoreTake(frontend.mutex_, portMAX_DELAY);
+            frontend.input_open_ = false;
+            xSemaphoreGive(frontend.mutex_);
+        }
+        observe::ReleaseSemaphore();
+        opener.join();
+        RODAK_CHECK(paused);
+        RODAK_CHECK(opened);
+        RODAK_CHECK_FALSE(frontend.input_open_);
+    }
+}
+
 RODAK_TEST("Conversation and wake AEC track volume and protect the same acoustic peaks at every gain") {
     static int volume = 0;
     for (auto mode : {Frontend::Mode::kConversation, Frontend::Mode::kWakeOnly}) {

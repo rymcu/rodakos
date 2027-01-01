@@ -1724,7 +1724,8 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
                                             kBitsPerSample, mic_gain, kInputChannelMask,
                                             reference.profile);
     const bool keep_streaming = !opened && was_open && input_.IsOpen();
-    input_open_ = opened || keep_streaming;
+    const bool ready = opened || keep_streaming;
+    input_open_ = ready;
     if (mode == Mode::kConversation) {
         if (opened) {
             const bool next_headroom = use_adc_headroom;
@@ -1751,7 +1752,8 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
                           : "Microphone unavailable for assistant session";
     }
     xSemaphoreGive(mutex_);
-    return input_open_;
+    // Capture may already have published the next read failure.
+    return ready;
 }
 
 void VoiceAudioFrontend::CaptureTask() {
