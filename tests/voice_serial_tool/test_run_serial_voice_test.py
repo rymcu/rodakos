@@ -235,6 +235,31 @@ class CycleSessionTests(unittest.TestCase):
                 trace = validate_cycle_sessions(text, 1, verify_no_duck=90)
                 self.assertTrue(trace["passed"], trace)
 
+    def test_live_playback_completion_must_belong_to_the_live_mic_interval(self):
+        text = self.live_cycle()
+        stop = next(line for line in text.splitlines() if "Realtime voice output.stop:" in line) + "\n"
+        for marker in (result("wake"), "Conversation output:"):
+            moved = text.replace(stop, "").replace(marker, stop + marker)
+            self.assertFalse(validate_cycle_sessions(moved, 1, verify_no_duck=90)["passed"])
+        extra = text.replace(stop, stop + stop.replace("completed", "malformed"))
+        self.assertFalse(validate_cycle_sessions(extra, 1, verify_no_duck=90)["passed"])
+
+    def test_cpu_budget_requires_nonempty_consistent_interrupt_free_measurements(self):
+        def check(fields):
+            text = self.live_cycle().replace("wall_ge_350us=3", "wall_ge_350us=3 " + fields)
+            return validate_cycle_sessions(text, 1, verify_no_duck=90, verify_cpu_budget=True)["passed"]
+
+        self.assertTrue(check("cpu_blocks=40 mean_cpu_us=150 max_cpu_us=349 cpu_ge_350us=0"))
+        for fields in (
+            "",
+            "cpu_blocks=0 mean_cpu_us=0 max_cpu_us=0 cpu_ge_350us=0",
+            "cpu_blocks=40 mean_cpu_us=0 max_cpu_us=0 cpu_ge_350us=0",
+            "cpu_blocks=40 mean_cpu_us=150 max_cpu_us=350 cpu_ge_350us=1",
+            "cpu_blocks=40 mean_cpu_us=150 max_cpu_us=360 cpu_ge_350us=2",
+        ):
+            with self.subTest(fields=fields):
+                self.assertFalse(check(fields))
+
     def test_live_playback_needs_independent_nonempty_evidence_in_every_cycle(self):
         for old, new in (
             ("candidates=0", "candidates=1"), ("candidates=0", ""),
@@ -383,7 +408,8 @@ class CycleSessionTests(unittest.TestCase):
                 context = dict(turns=None, text=text, error=None, summary=summary, cycles=2, completed=2,
                                stats=[dict(packets=3, decoded_frames=3, pcm_bytes=12, write_failures=0)] * 2,
                                validate_cycle_sessions=validate_cycle_sessions,
-                               args=SimpleNamespace(live_mic_playback=False, barge_in=True, interruptions=1))
+                               args=SimpleNamespace(live_mic_playback=False, barge_in=True, interruptions=1,
+                                                    verify_cpu_budget=False))
                 self.assertTrue(eval(legacy_gate, context))
                 context["cycle_trace"] = eval(expressions["cycle_trace"], context)
                 self.assertFalse(eval(expressions["cycle_gate"], context))

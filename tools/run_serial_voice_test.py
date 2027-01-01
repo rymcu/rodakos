@@ -256,7 +256,7 @@ def validate_same_session_turns(text, turns):
     }
 
 
-def _check_no_duck(window, live_lines, volume, errors):
+def _check_no_duck(window, live_lines, volume, errors, verify_cpu_budget):
     """Require evidence from the current high-volume playback, including shutdown counters."""
     data = {}
 
@@ -294,10 +294,12 @@ def _check_no_duck(window, live_lines, volume, errors):
     if data.get("volume") != volume:
         errors.append(f"expected playback volume {volume}")
     start_epoch = data.get("playback_epoch", 0)
-    completed_epochs = [int(m) for line in window
-                        for m in re.findall(r"Realtime voice output\.stop: epoch=(\d+) reason=completed\b", line)]
-    if start_epoch <= 0 or completed_epochs != [start_epoch]:
-        errors.append("playback start epoch does not match completed output epoch")
+    stops = [(i, line) for i, line in enumerate(window) if "Realtime voice output.stop:" in line]
+    if (start_epoch <= 0 or len(stops) != 1 or len(live_lines) != 1
+            or not live_lines[0] < stops[0][0] < stats
+            or not re.search(rf"Realtime voice output\.stop: epoch={start_epoch} reason=completed\b",
+                             stops[0][1])):
+        errors.append("expected one matching output completion between live microphone and playback stats")
     # First eligible hop is hop 44 (1-based), so the first 5-hop window completes at hop 48.
     if data.get("hops", 0) < 48 or not data.get("blocks") or not data.get("frames"):
         errors.append("insufficient detector activity or missing written playback frames")
@@ -338,9 +340,14 @@ def _check_no_duck(window, live_lines, volume, errors):
             else:
                 cleast = cpeak + max(0, cslow - 1) * 350
                 cmost = cslow * cpeak + (cblocks - cslow) * min(cpeak, 349)
-                if (bool(cslow) != (cpeak >= 350)
+                if (not cpeak or cpeak > peak or cslow > slow or bool(cslow) != (cpeak >= 350)
                         or cleast >= (cmean + 1) * cblocks or cmean * cblocks > cmost):
                     errors.append("inconsistent CPU PMU counters")
+    if verify_cpu_budget:
+        if not data.get("cpu_blocks") or not data.get("mean_cpu_us"):
+            errors.append("missing interrupt-free CPU measurements")
+        elif data.get("cpu_ge_350us") != 0:
+            errors.append("interrupt-free dual-mic processing reached the 350 us limit")
     if data.get("candidates") != 0 or data.get("attenuated_frames") != 0:
         errors.append("expected zero candidates and zero attenuated frames")
     for key in ("internal_largest", "dma_largest", "internal_min", "dma_min"):
@@ -353,8 +360,11 @@ def _check_no_duck(window, live_lines, volume, errors):
     return data
 
 
-def validate_cycle_sessions(text, cycles, *, expected_interruptions=None, verify_no_duck=None):
+def validate_cycle_sessions(text, cycles, *, expected_interruptions=None, verify_no_duck=None,
+                            verify_cpu_budget=False):
     """Keep each software wake's playback and cleanup inside its own serial window."""
+    if verify_cpu_budget and verify_no_duck is None:
+        raise ValueError("CPU budget checks require a live playback volume")
     lines = text.splitlines()
     results = _voice_test_results(text)
     beginnings = [result["line"] for result in results
@@ -459,7 +469,7 @@ def validate_cycle_sessions(text, cycles, *, expected_interruptions=None, verify
         if verify_no_duck is not None:
             live_lines = [result["line"] - beginning for result in results if beginning <= result["line"] < end
                           and result.get("command") == "audio_live" and result.get("ok") is True]
-            dual_mic = _check_no_duck(window, live_lines, verify_no_duck, cycle_errors)
+            dual_mic = _check_no_duck(window, live_lines, verify_no_duck, cycle_errors, verify_cpu_budget)
             if (interruption_counts["vad_interruptions"] or interruption_counts["afe_vad_confirmations"]
                     or output_stops["unknown_output_stops"]
                     or output_stops["completed_outputs"] != 1):
@@ -509,11 +519,15 @@ def main():
                         help="Restore physical microphones at TTS start; require no local interruption")
     parser.add_argument("--verify-no-duck", type=int, choices=(90, 100), metavar="VOLUME",
                         help="Require no candidates or attenuated frames at the specified playback volume")
+    parser.add_argument("--verify-cpu-budget", action="store_true",
+                        help="With --verify-no-duck, require interrupt-free PMU samples below 350 us")
     parser.add_argument("--interruptions", type=int, default=1,
                         help="Repeated playback interruptions in each session (1-3)")
     parser.add_argument("--late-follow-up", action="store_true",
                         help="Replay at 28 seconds of follow-up; require a reply and eventual idle timeout")
     args = parser.parse_args()
+    if args.verify_cpu_budget and args.verify_no_duck is None:
+        parser.error("--verify-cpu-budget requires --verify-no-duck")
     if args.verify_no_duck is not None and not args.live_mic_playback:
         parser.error("--verify-no-duck requires --live-mic-playback")
     if args.barge_in and args.live_mic_playback:
@@ -631,10 +645,12 @@ def main():
     summary["vad_ends"] = text.count("VAD end sent:")
     turn_trace = validate_same_session_turns(text, turns) if turns is not None else None
     summary["same_session_trace"] = turn_trace
+    summary["verify_cpu_budget"] = args.verify_cpu_budget
     cycle_trace = validate_cycle_sessions(
         text, cycles or 0,
         expected_interruptions=args.interruptions if args.barge_in else None,
         verify_no_duck=args.verify_no_duck if args.live_mic_playback else None,
+        verify_cpu_budget=args.verify_cpu_budget,
     ) if turns is None else None
     summary["cycle_session_trace"] = cycle_trace
     stats = []
