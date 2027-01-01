@@ -841,7 +841,9 @@ Only `VoiceBargeInPolicy` decides when to interrupt playback locally. The detect
 With ADC headroom active and gain stable during playback, the policy checks `16 kHz` mono frames for narrowband ringing and low-frequency vibration.
 The ringing check requires input power of at least `1,500,000`, PCM power of at least `16,384`, and a ratio of at least 8×.
 The policy calculates AC power after a three-tap filter with coefficients `[2, -3, 2]` and a notch near `1.84 kHz`.
-It uses the result only if it falls below one eighth of the original power.
+The policy uses the filtered power if it falls below one eighth of the original power.
+A lower frequency can accompany the ringing.
+At a power ratio of at least 16×, the policy also uses the filtered power if it falls below both one third of the original power and `65,536`.
 The encoder receives the original samples.
 
 If the ringing check leaves the power unchanged, the policy checks for low-frequency vibration.
@@ -849,9 +851,15 @@ For `16 kHz` mono frames with a new VAD result, it averages the AC power of `2 m
 The check applies only if the power of the entire frame reaches `3,072`.
 The policy uses the average as evidence only if it falls below both `3,072` and `7.5%` of the frame power.
 Strong low-frequency vibration can raise the average to `3,072` or more.
-If this average is still below `5%` of the frame power, the policy fits a straight line to each window.
-It calculates the mean squared deviation from each line and averages the results across all windows.
-The policy uses this value in place of frame power only if it is below `192`.
+The table shows when the policy fits a straight line to each window.
+The policy calculates the mean squared deviation from each line and averages the results across all windows.
+The last column shows when this result replaces the frame power.
+
+| Frame | When to fit a line | When to use the result |
+| --- | --- | --- |
+| Input power above `200,000` and PCM power at least `65,536` | Average window power below one twelfth of the frame power | Result below both `16,384` and `1%` of the frame power |
+| Other frames | Average window power below `5%` of the frame power | Result below `192` |
+
 The check preserves the samples, VAD results, uplink audio, and required confirmation durations.
 The interruption log shows the original `pcm_power` and the `evidence_power` used for the decision.
 The fields `window_pass_ms`, `window_clear_ms`, and `window_low_loss_ms` show the durations of passing, measured clear, and low-attenuation frames in the last `360 ms`.

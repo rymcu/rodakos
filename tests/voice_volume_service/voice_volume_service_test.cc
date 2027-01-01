@@ -2691,22 +2691,40 @@ RODAK_TEST("headroom rumble and narrow playback ringing stay on the uplink witho
     uint32_t frame_ts = 0;
     ParkPlaybackAndArmBargeIn(f, write_gate, writes, 2, frame_ts);
     const unsigned before = f.transport.audio_sends.load();
-    for (int n = 0; n < 16; ++n) {
-        auto frame = SpeechFrame(frame_ts);
-        frame.adc_headroom = true;
-        frame.input_power = n < 8 ? 24000 : 2153683;
-        const int hz = n < 8 ? 50 : 1850;
-        const int amplitude = n < 8 ? 210 : 600;
-        for (size_t i = 0; i < frame.samples.size(); ++i) {
-            frame.samples[i] = static_cast<int16_t>(
-                amplitude * std::sin(6.283185307179586 * hz * i / 16000));
+    struct PlaybackTail {
+        uint32_t input;
+        int hz;
+        int amplitude;
+        int secondary_hz;
+        int secondary_amplitude;
+    };
+    constexpr PlaybackTail tails[] = {
+        {24000, 50, 210, 0, 0},
+        {2153683, 1850, 600, 0, 0},
+        {2326185, 1900, 425, 450, 300},
+        {3871144, 67, 1314, 750, 82},
+    };
+    constexpr int frames_per_tail = 8;
+    for (const auto& tail : tails) {
+        for (int n = 0; n < frames_per_tail; ++n) {
+            auto frame = SpeechFrame(frame_ts);
+            frame.adc_headroom = true;
+            frame.input_power = tail.input;
+            for (size_t i = 0; i < frame.samples.size(); ++i) {
+                const double t = 6.283185307179586 * i / 16000;
+                frame.samples[i] = static_cast<int16_t>(
+                    tail.amplitude * std::sin(t * tail.hz) +
+                    tail.secondary_amplitude * std::sin(t * tail.secondary_hz));
+            }
+            f.recorder.PushFrame(std::move(frame));
+            frame_ts += 60;
+            const int32_t ahead = static_cast<int32_t>(frame_ts - NowMs());
+            if (ahead > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ahead));
         }
-        f.recorder.PushFrame(std::move(frame));
-        frame_ts += 60;
-        const int32_t ahead = static_cast<int32_t>(frame_ts - NowMs());
-        if (ahead > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ahead));
     }
-    const bool sent = WaitUntil([&] { return f.transport.audio_sends.load() >= before + 16; });
+    const bool sent = WaitUntil([&] {
+        return f.transport.audio_sends.load() >= before + std::size(tails) * frames_per_tail;
+    });
     const unsigned early_aborts = f.transport.aborts.load();
     PushRealtime(f, frame_ts, 4, 0, false, true);
     PushRealtime(f, frame_ts, 8, 220, true, true, [&] { return f.transport.aborts.load() != 0; });

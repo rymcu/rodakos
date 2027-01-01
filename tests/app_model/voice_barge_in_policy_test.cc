@@ -238,6 +238,41 @@ RODAK_TEST("A narrow playback resonance cannot supply the third headroom speech 
     }
 }
 
+RODAK_TEST("Mixed playback ringing cannot complete a short 24 dB speech window") {
+    // COM6 Vol 90 had a second peak near 470 Hz alongside the 1.9 kHz
+    // resonance. The notch left about 30% of a 134,927-power frame.
+    constexpr uint32_t input = 2326185;
+    const auto mixture = [](double gain, double phase) {
+        auto samples = VoicedFrame(1900., gain * 425., 0., phase);
+        const auto low = VoicedFrame(450., gain * 300., 0.);
+        for (size_t i = 0; i < samples.size(); ++i) samples[i] += low[i] - kFrameBias;
+        return samples;
+    };
+    for (double phase : {0., .5, 1.5, 3.}) {
+        const auto samples = mixture(1., phase);
+        const auto raw = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+        const auto power = Evidence(samples, input);
+        RODAK_CHECK(raw > 130000U && raw < 140000U);
+        RODAK_CHECK(power * 8U > raw && power * 3U < raw);
+        RODAK_CHECK_EQ(Evidence(samples, raw * 16U), power);
+        RODAK_CHECK_EQ(Evidence(samples, raw * 16U - 1U), raw);
+        RODAK_CHECK_EQ(Evidence(samples, 1499999), raw);
+
+        VoiceBargeInPolicy policy;
+        uint32_t time = 0, onset = 0;
+        policy.StartPlayback(time);
+        Arm(policy, time, onset);
+        for (uint32_t pcm : {0U, 0U, 0U, 106000U, 118000U, power}) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, pcm, input, onset, true));
+        }
+        RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 350000, input, onset, true));
+
+        const auto strong = mixture(1.5, phase);
+        const auto strong_raw = VoiceBargeInPolicy::CalculatePcmPower(strong.data(), strong.size());
+        RODAK_CHECK_EQ(Evidence(strong, strong_raw * 16U), strong_raw);
+    }
+}
+
 RODAK_TEST("headroom rejects low rumble even when VAD stays positive throughout a playback pause") {
     VoiceBargeInPolicy policy;
     uint32_t time = 0, onset = 0;
@@ -271,6 +306,34 @@ RODAK_TEST("strong rumble can exceed the short AC floor without supplying speech
         RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, power, raw, onset, true));
     }
     RODAK_CHECK_EQ(policy.stats().quiet_rejected_ms, 480U);
+}
+
+RODAK_TEST("Strong low-frequency vibration cannot establish speech over active playback") {
+    constexpr uint32_t input = 3871144;
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int n = 0; n < 10; ++n) {
+        auto frame = VoicedFrame(67., 1314., 0., n * .53);
+        const auto noise = VoicedFrame(750., 82., 0., n * .37);
+        for (size_t i = 0; i < frame.size(); ++i) frame[i] += noise[i] - kFrameBias;
+        const auto raw = VoiceBargeInPolicy::CalculatePcmPower(frame.data(), frame.size());
+        const auto power = Evidence(frame, input);
+        RODAK_CHECK(raw > 800000U);
+        RODAK_CHECK(power < 16384U);
+        RODAK_CHECK_EQ(Evidence(frame, 200000), raw);
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, power, input, onset, true));
+
+        const auto voiced = VoicedFrame(67., 1314., 500., n * .53);
+        RODAK_CHECK_EQ(Evidence(voiced, input),
+                       VoiceBargeInPolicy::CalculatePcmPower(voiced.data(), voiced.size()));
+        const auto speech = VoicedFrame(150., 450., 250.);
+        for (size_t i = 0; i < frame.size(); ++i) frame[i] += speech[i] - kFrameBias;
+        RODAK_CHECK_EQ(Evidence(frame, input),
+                       VoiceBargeInPolicy::CalculatePcmPower(frame.data(), frame.size()));
+    }
+    RODAK_CHECK_EQ(policy.stats().quiet_rejected_ms, 600U);
 }
 
 RODAK_TEST("strong low fundamentals and independent harmonics retain full headroom evidence") {

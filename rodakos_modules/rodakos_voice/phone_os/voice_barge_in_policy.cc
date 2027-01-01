@@ -258,7 +258,13 @@ uint32_t VoiceBargeInPolicy::HeadroomEvidencePower(const int16_t* samples, size_
         }
         const auto n = static_cast<int64_t>(count - 2);
         const int64_t residual = (squares - sum * sum / n) / n;
-        if (residual * 8 < pcm_power) return static_cast<uint32_t>(residual);
+        // A lower harmonic can coexist with the resonance. At 16x attenuation
+        // a further 3x loss puts the remainder in the deep residual range.
+        // Keep strong independent speech at its original power.
+        const bool mixed_ringing =
+            static_cast<uint64_t>(pcm_power) * kMarginalResidualPowerRatio <= input_power &&
+            residual < EffectiveSpeechPower(kStrongSpeechPower, true) && residual * 3 < pcm_power;
+        if (residual * 8 < pcm_power || mixed_ringing) return static_cast<uint32_t>(residual);
     }
 
     // Compare 2 ms AC power with whole-frame power. Overlap by half a
@@ -267,6 +273,10 @@ uint32_t VoiceBargeInPolicy::HeadroomEvidencePower(const int16_t* samples, size_
     // detail. Each window contributes N * sum(x^2) - sum(x)^2.
     const int64_t scale = kWindow * kWindow * (static_cast<int64_t>(count / kStride) - 1);
     const int64_t frame_energy = scale * pcm_power;
+    // At 67 Hz, slope alone accounted for 6-9% of the frame power on COM6.
+    // Extend the fit only for strong frames outside quiet playback pauses.
+    const bool strong_input = input_power > kHeadroomQuietInputPower &&
+        pcm_power >= EffectiveSpeechPower(kStrongSpeechPower, true);
     int64_t previous_sum = 0, previous_squares = 0, energy = 0;
     for (size_t i = 0; i < count; i += kStride) {
         int32_t sum = 0;
@@ -279,16 +289,18 @@ uint32_t VoiceBargeInPolicy::HeadroomEvidencePower(const int16_t* samples, size_
         if (i) {
             const int64_t both = previous_sum + sum;
             energy += kWindow * (previous_squares + squares) - both * both;
-            if (energy * 40 >= frame_energy * 3) return pcm_power;
+            if (strong_input ? energy * 12 >= frame_energy : energy * 40 >= frame_energy * 3) {
+                return pcm_power;
+            }
         }
         previous_sum = sum;
         previous_squares = squares;
     }
     if (energy < scale * kHeadroomQuietSpeechPower) return static_cast<uint32_t>(energy / scale);
-    if (energy * 20 >= frame_energy) return pcm_power;
+    if (!strong_input && energy * 20 >= frame_energy) return pcm_power;
 
-    // A strong 50 Hz oscillation can clear the short-window floor just
-    // from its slope. Only below 5% AC, remove a local straight line.
+    // Remove a local straight line to distinguish low-frequency slope
+    // from speech harmonics.
     // The centered weights 2*j-(N-1) have squared norm N*(N*N-1)/3.
     constexpr int64_t kSlopeScale = (kWindow * kWindow - 1) / 3;
     // Even at full scale the moment is at most 2^24. The sum of 999
@@ -302,6 +314,8 @@ uint32_t VoiceBargeInPolicy::HeadroomEvidencePower(const int16_t* samples, size_
         detail -= static_cast<int64_t>(moment) * moment;
     }
     const auto power = static_cast<uint32_t>(detail / (scale * kSlopeScale));
+    if (strong_input && power < EffectiveSpeechPower(kMinimumSpeechPower, true) &&
+        static_cast<uint64_t>(power) * 100 < pcm_power) return power;
     return power < kHeadroomQuietSpeechPower / 16 ? power : pcm_power;
 }
 
