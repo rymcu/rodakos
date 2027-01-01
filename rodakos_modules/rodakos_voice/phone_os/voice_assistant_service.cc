@@ -40,6 +40,7 @@ constexpr UBaseType_t kPlaybackTaskPriority = 5;
 // 3 s of 60 ms frames: covers the server's prebuffer burst and network jitter without
 // letting a stalled speaker hold a whole reply in PSRAM.
 constexpr size_t kMaxQueuedPlaybackFrames = 50;
+constexpr int64_t kPlaybackRefillGraceUs = 120 * 1000;
 // 100 Hz 下 5 ms 会折算为 0 tick，导致空转并饿死 IDLE1。
 constexpr TickType_t kIoIdleDelay = 1;
 constexpr int64_t kFollowUpControlGraceUs = 100 * 1000;
@@ -2045,6 +2046,7 @@ void VoiceAssistantService::IoTask() {
     if (mode != VoiceReplayMode::kNone) RunPlaybackDiagnostic(generation, mode);
 #endif
     bool first_audio_frame_logged = false;
+    int64_t refill_deadline_us = 0;
     while (true) {
         VoiceInboundEvent event;
         bool has_event = false;
@@ -2061,12 +2063,24 @@ void VoiceAssistantService::IoTask() {
         bool playback_failed = false;
         xSemaphoreTake(mutex_, portMAX_DELAY);
         const bool running = io_running_;
+        // Leave a burst in the bounded compressed FIFO while DMA makes room
+        // for another decoded frame. The uplink and interrupts must keep running.
+        bool defer_audio = false;
+        if (running && transport_active_ && !interrupt_pending_ && !speaking_interrupted_ &&
+            phase_ == VoiceAssistantPhase::kSpeaking &&
+            playback_.queued_frames() >= kMaxQueuedPlaybackFrames && inbound_events_.CanDeferAudio()) {
+            const int64_t now_us = esp_timer_get_time();
+            if (!refill_deadline_us) refill_deadline_us = now_us + kPlaybackRefillGraceUs;
+            defer_audio = now_us < refill_deadline_us;
+        } else {
+            refill_deadline_us = 0;
+        }
         if (running && playback_.TakeFailure()) {
             playback_failed = true;
         } else if (running && transport_active_ && interrupt_pending_) {
             interrupt_pending_ = false;
             should_interrupt = true;
-        } else if (running && transport_active_ && inbound_events_.Pop(event)) {
+        } else if (running && transport_active_ && !defer_audio && inbound_events_.Pop(event)) {
             has_event = true;
         } else if (running && transport_active_) {
             const int64_t now_ms = esp_timer_get_time() / 1000;
@@ -2213,6 +2227,7 @@ bool VoiceAssistantService::DecodeAndQueue(VoiceInboundEvent&& event) {
     frame.audio_seq = event.audio_sequence;
     frame.pcm = std::move(pcm);
     bool queued = false;
+    bool dropped = false;
     {
         SemaphoreLock lock(mutex_);
         if (!stopping_ && playback_.running() && !speaking_interrupted_ &&
@@ -2224,13 +2239,14 @@ bool VoiceAssistantService::DecodeAndQueue(VoiceInboundEvent&& event) {
             }
 #endif
             queued = playback_.Enqueue(std::move(frame));
+            dropped = !queued;
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
             if (replay_active_ && !queued) ++replay_.playback_drops;
 #endif
         }
         if (queued && playback_task_ != nullptr) xTaskNotifyGive(playback_task_);
     }
-    if (!queued) ESP_LOGW(TAG, "Playback queue full; dropped a TTS frame");
+    if (dropped) ESP_LOGW(TAG, "Playback queue full; dropped a TTS frame");
     return true;
 }
 

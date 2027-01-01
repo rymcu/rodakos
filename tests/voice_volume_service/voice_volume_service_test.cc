@@ -1652,6 +1652,61 @@ RODAK_TEST("speaker writes run off the I/O task so the uplink keeps flowing whil
 }
 
 #ifndef RODAK_ASSISTANT_LEGACY_BASELINE
+RODAK_TEST("A short TTS burst beyond 50 queued frames preserves every sample and the uplink") {
+    ReplayEncoder encoder;
+    fake_opus_decoder::samples_per_byte = 960;
+    Fixture f;
+    f.StartInitialized();
+    retirement_host::Gate write_gate;
+    std::atomic<bool> hold{true};
+    fake_codec::SetOnWrite([&] { if (hold.exchange(false)) write_gate.Enter(); });
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted);
+    f.transport.SpeakingAudio(1);
+    const bool writing = write_gate.Wait();
+    const auto polls = f.recorder.empty_polls.load();
+    for (uint8_t marker = 2; marker <= 56; ++marker) f.transport.SpeakingAudio(marker);
+    const bool full = WaitUntil([&] { return f.recorder.empty_polls.load() >= polls + 60; });
+    const auto sent = f.transport.audio_sends.load();
+    f.recorder.PushFrame(SpeechFrame(NowMs()));
+    const bool uplink = WaitUntil([&] { return f.transport.audio_sends.load() > sent; });
+    write_gate.Release();
+    fake_codec::SetOnWrite({});
+    RODAK_CHECK(writing && full && uplink);
+    RODAK_CHECK(WaitUntil([] { return CountMarker(56) == 960 * 4; }));
+    std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+    RODAK_CHECK_EQ(fake_codec::written.size(), size_t{56 * 960 * 4});
+    for (size_t i = 0; i < fake_codec::written.size(); ++i) {
+        RODAK_CHECK_EQ(fake_codec::written[i], static_cast<int16_t>(i / (960 * 4) + 1));
+    }
+}
+
+RODAK_TEST("An interrupt can preempt a burst while the decoded TTS queue is full") {
+    Fixture f;
+    f.StartInitialized();
+    retirement_host::Gate write_gate;
+    std::atomic<bool> hold{true};
+    fake_codec::SetOnWrite([&] { if (hold.exchange(false)) write_gate.Enter(); });
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted);
+    f.transport.SpeakingAudio(1);
+    const bool writing = write_gate.Wait();
+    const auto polls = f.recorder.empty_polls.load();
+    for (uint8_t marker = 2; marker <= 56; ++marker) f.transport.SpeakingAudio(marker);
+    const bool full = WaitUntil([&] { return f.recorder.empty_polls.load() >= polls + 60; });
+    const bool interrupted = f.service.InterruptSpeaking();
+    const bool aborted = WaitUntil([&] { return f.transport.aborts.load() == 1; });
+    write_gate.Release();
+    fake_codec::SetOnWrite({});
+    RODAK_CHECK(writing && full && interrupted && aborted);
+    RODAK_CHECK(WaitUntil([&] {
+        return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
+    }));
+    RODAK_CHECK_EQ(CountMarker(2), size_t{0});
+    RODAK_CHECK_EQ(CountMarker(56), size_t{0});
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 2);
+    f.transport.SpeakingAudio(77, 2);
+    RODAK_CHECK(WaitUntil([] { return CountMarker(77) == 960 * 4; }));
+}
+
 RODAK_TEST("An independent duck request follows the configured depth without authorizing an abort") {
     static_assert(RODAKOS_VOICE_DUCK_DB == 0 || RODAKOS_VOICE_DUCK_DB == 6 || RODAKOS_VOICE_DUCK_DB == 9);
     Fixture f;
@@ -3544,6 +3599,27 @@ static_assert(!std::is_copy_assignable_v<VoiceInboundEventQueue>);
 static_assert(!std::is_move_constructible_v<VoiceInboundEventQueue>);
 static_assert(!std::is_move_assignable_v<VoiceInboundEventQueue>);
 }  // namespace
+
+RODAK_TEST("Only buffered audio with headroom and no terminal event can defer decoding") {
+    VoiceInboundEventQueue queue;
+    RODAK_CHECK_FALSE(queue.CanDeferAudio());
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kSpeakingStarted, 0)));
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kAudio, 32)));
+    RODAK_CHECK_FALSE(queue.CanDeferAudio());
+    VoiceInboundEvent event;
+    RODAK_CHECK(queue.Pop(event));
+    RODAK_CHECK(queue.CanDeferAudio());
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kError, 0)));
+    RODAK_CHECK_FALSE(queue.CanDeferAudio());
+    queue.Clear();
+    RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kAudio, VoiceInboundEventQueue::kMaxBytes)));
+    RODAK_CHECK_FALSE(queue.CanDeferAudio());
+    queue.Clear();
+    for (size_t i = 0; i < VoiceInboundEventQueue::kMaxEvents; ++i) {
+        RODAK_CHECK(queue.Admit(Sized(VoiceInboundEventType::kAudio, 1)));
+    }
+    RODAK_CHECK_FALSE(queue.CanDeferAudio());
+}
 
 RODAK_TEST("inbound queue counts every payload field in its byte ledger") {
     VoiceInboundEvent event;

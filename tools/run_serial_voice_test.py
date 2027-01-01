@@ -451,6 +451,8 @@ def validate_cycle_sessions(text, cycles, *, expected_interruptions=None, verify
             cycle_errors.append("codec control failed during this cycle")
         if "Codec write failed:" in cycle_text:
             cycle_errors.append("codec write failed during playback")
+        if "Playback queue full; dropped a TTS frame" in cycle_text:
+            cycle_errors.append("the playback queue dropped a TTS frame")
         interruption_counts = {
             name: cycle_text.count(marker) for name, marker in (
                 ("vad_interruptions", "TTS interrupted:"),

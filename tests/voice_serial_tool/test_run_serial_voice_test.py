@@ -280,6 +280,7 @@ class CycleSessionTests(unittest.TestCase):
             ("internal_min=16080", "internal_min=0"), ("dma_min=16076", "dma_min=0"),
             ("I (110)", "AFE VAD confirmed: power=4096\nI (110)"),
             ("I (110)", "Codec write failed: 1\nI (110)"),
+            ("I (110)", "Playback queue full; dropped a TTS frame\nI (110)"),
             ("hops=96", "hops=44"), ("dma_min=16076", ""), ("internal_min=16080", ""),
             ("dma_largest=8192", "dma_largest=8191"), ("internal_largest=16384", ""),
             ("reason=completed", "reason=unknown"), ("volume=90", "volume=9"),
