@@ -1764,6 +1764,7 @@ CancelledStartResult RunCancelledStart(Fixture& fixture, const CancelledStartPtr
         started = value ? 1 : 0;
     });
     result.paused = probe->pause.Wait();
+    std::atomic<bool> probe_open{result.paused};
     std::atomic<int> running{-1};
     std::atomic<int> signaled{-1};
     std::atomic<int> replaced{-1};
@@ -1774,6 +1775,9 @@ CancelledStartResult RunCancelledStart(Fixture& fixture, const CancelledStartPtr
         signaled = service.HandleRemoteMessage(ESP_PEER_MSG_TYPE_SDP, sdp, sizeof(sdp)) ? 1 : 0;
         Service::Config other;
         other.stream_lease = std::make_shared<rodakos::StreamLease>(1, 1, 701, "replacement");
+        // If the callback had to be released to unblock the public entries,
+        // a replacement would race cleanup outside the interval under test.
+        if (!probe_open.load()) return;
         const bool admitted = service.Start(other, [](auto, auto&&) {});
         // A wrongly admitted replacement is stopped before the pause can be released, for the
         // same reason as the self restart above.
@@ -1787,6 +1791,7 @@ CancelledStartResult RunCancelledStart(Fixture& fixture, const CancelledStartPtr
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     // An external Stop must wait for this Start generation's cleanup and terminal callback.
     result.stop_returned_early = stop_returned.load();
+    probe_open = false;
     probe->pause.Release();
     entries.join();
     stopping.join();
