@@ -30,6 +30,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1770,26 +1771,65 @@ RODAK_TEST("Playback worker retries a claimed frame once after transient codec o
 RODAK_TEST("Interrupting during playback open backoff abandons the frame without faulting the session") {
     Fixture f;
     f.StartInitialized();
-    fake_codec::fail_open_count = 10;
+    fake_codec::fail_open_count = 2;
+    retirement_host::Gate exhausted;
+    std::atomic<bool> hold{true};
+    rodakos_test::SetAfterSemaphoreGiveHook([&] {
+        if (std::string_view(retirement_host::CurrentTaskName()) == "assistant_play" &&
+            fake_codec::opens == 2 && hold.exchange(false)) {
+            exhausted.Enter();
+        }
+    });
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 1);
     RODAK_CHECK(WaitUntil([&] {
         return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kSpeaking;
     }));
     f.transport.SpeakingAudio(41, 1);
-    // Enter adapter/service open-retry backoff, then interrupt before retry finishes.
-    std::this_thread::sleep_for(18ms);
-    RODAK_CHECK(f.service.InterruptSpeaking());
+    const bool blocked = exhausted.Wait();
+    const bool interrupted = f.service.InterruptSpeaking();
+    exhausted.Release();
+    rodakos_test::SetAfterSemaphoreGiveHook({});
+    RODAK_CHECK(blocked && interrupted);
     RODAK_CHECK(WaitUntil([&] {
         return f.transport.aborts.load() == 1U &&
                f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
     }));
     // Confirm the abandoned write cleared writing_ without latching failed_ on the next reply.
-    fake_codec::fail_open_count = 0;
+    RODAK_CHECK_EQ(fake_codec::opens, 2);
     f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 2);
     f.transport.SpeakingAudio(55, 2);
     RODAK_CHECK(WaitUntil([] { return CountMarker(55) == 960 * 4; }));
     RODAK_CHECK_EQ(CountMarker(41), size_t{0});
     RODAK_CHECK_EQ(f.service.GetPhaseSnapshot(), rodakos::VoiceAssistantPhase::kSpeaking);
+}
+
+RODAK_TEST("An interrupt during codec reopen cancels the claimed frame before its first write") {
+    Fixture f;
+    f.StartInitialized();
+    fake_codec::fail_open_count = 2;
+    retirement_host::Gate opened;
+    std::atomic<bool> hold{true};
+    rodakos_test::SetAfterSemaphoreGiveHook([&] {
+        if (std::string_view(retirement_host::CurrentTaskName()) == "assistant_play" &&
+            fake_codec::open.load() && hold.exchange(false)) {
+            opened.Enter();
+        }
+    });
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 1);
+    f.transport.SpeakingAudio(41, 1);
+    const bool blocked = opened.Wait();
+    const bool interrupted = f.service.InterruptSpeaking();
+    const bool aborted = WaitUntil([&] { return f.transport.aborts.load() == 1U; });
+    opened.Release();
+    rodakos_test::SetAfterSemaphoreGiveHook({});
+    RODAK_CHECK(blocked && interrupted && aborted);
+    RODAK_CHECK(WaitUntil([&] {
+        return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
+    }));
+    RODAK_CHECK_EQ(CountMarker(41), size_t{0});
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 2);
+    f.transport.SpeakingAudio(55, 2);
+    RODAK_CHECK(WaitUntil([] { return CountMarker(55) == 960 * 4; }));
 }
 
 RODAK_TEST("Crossing volume 85 or a detector revocation clears VAD duck keep-alive") {
@@ -1907,8 +1947,8 @@ RODAK_TEST("VAD duck keep-alive expires on stale VAD and bounded 1400 ms total d
             return fake_codec::written.size() >= frames * kFrame;
         });
     };
-    auto push_vad = [&](bool speech) {
-        rodakos::VoicePcmFrame pcm = SpeechFrame(NowMs());
+    auto push_vad = [&](bool speech, uint32_t age_ms) {
+        rodakos::VoicePcmFrame pcm = SpeechFrame(NowMs() - age_ms);
         pcm.vad_speech = speech;
         std::fill(pcm.samples.begin(), pcm.samples.end(), 10);
         const unsigned next_popped = f.recorder.popped.load() + 1;
@@ -1924,9 +1964,9 @@ RODAK_TEST("VAD duck keep-alive expires on stale VAD and bounded 1400 ms total d
     for (int i = 0; i < 4; ++i) f.transport.SpeakingAudio(100, 1);
     RODAK_CHECK(written(5));
     f.recorder.duck = false;
-    push_vad(true);
-    // Advance past the 300 ms VAD freshness ceiling without sending a newer VAD frame.
-    rodakos_test::AdvanceTimerUs(350 * 1000);
+    // The 300 ms budget includes time spent in the recorder queue.
+    push_vad(true, 210);
+    rodakos_test::AdvanceTimerUs(150 * 1000);
     for (int i = 0; i < 4; ++i) f.transport.SpeakingAudio(100, 1);
     RODAK_CHECK(written(9));
     const double target = 100. * std::pow(10., -RODAKOS_VOICE_DUCK_DB / 20.);
@@ -3970,6 +4010,12 @@ RODAK_TEST("playback buffer flags a failed write for the I/O task exactly once")
     RODAK_CHECK_FALSE(buffer.FinishWrite(false, claim.clear_generation));
     buffer.ClearFailure();
     RODAK_CHECK_FALSE(buffer.failed());
+
+    buffer.Clear();
+    buffer.BeginReply();
+    RODAK_CHECK_FALSE(buffer.FinishWrite(false, claim.clear_generation));
+    RODAK_CHECK_FALSE(buffer.failed());
+    RODAK_CHECK_EQ(buffer.stats.write_failures, 0U);
 }
 
 RODAK_TEST("playback buffer drain time keeps the margin and clamps both ends") {

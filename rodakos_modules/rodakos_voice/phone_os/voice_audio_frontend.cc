@@ -297,8 +297,9 @@ private:
 
 }  // namespace
 
-VoiceAudioFrontend::VoiceAudioFrontend(AudioCodecInput& input, VolumeReader read_volume)
-    : input_(input), read_volume_(read_volume) {
+VoiceAudioFrontend::VoiceAudioFrontend(AudioCodecInput& input, VolumeReader read_volume,
+                                       DuckVolumeReader read_duck_volume)
+    : input_(input), read_volume_(read_volume), read_duck_volume_(read_duck_volume) {
     mutex_ = xSemaphoreCreateMutex();
     lifecycle_mutex_ = xSemaphoreCreateRecursiveMutex();
 }
@@ -805,6 +806,12 @@ bool VoiceAudioFrontend::PlaybackDuckRequested() const {
     const uint32_t request = duck_epoch_.load(std::memory_order_acquire);
     if (!(request & 1U) || request != playback_epoch_.load(std::memory_order_acquire)) {
         return false;
+    }
+    if (read_duck_volume_) {
+        const auto volume = read_duck_volume_();
+        if (volume.effective <= 85 || volume.epoch != duck_volume_epoch_.load(std::memory_order_acquire)) {
+            return false;
+        }
     }
     const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
     const uint32_t published_ms = duck_published_ms_.load(std::memory_order_acquire);
@@ -1743,6 +1750,10 @@ void VoiceAudioFrontend::CaptureTask() {
     uint32_t feed_generation = 0;
     uint32_t feed_epoch = 0;
     uint32_t analysis_epoch = 0;
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+    uint32_t analysis_volume_epoch = 0;
+    uint32_t analysis_revocation = 0;
+#endif
     uint32_t read_sequence = 0;
     while (true) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
@@ -1751,6 +1762,7 @@ void VoiceAudioFrontend::CaptureTask() {
         const uint32_t generation = conversation_generation_;
         const uint32_t read_epoch = afe_stream_epoch_;
         const uint32_t playback = playback_epoch_.load(std::memory_order_acquire);
+        const uint32_t revocation = PlaybackDuckRevocationEpoch();
         const uint32_t wake_generation = wake_generation_;
         const size_t read_samples = ResolveReadSamples(mode) * kInputChannels;
         xSemaphoreGive(mutex_);
@@ -1793,6 +1805,10 @@ void VoiceAudioFrontend::CaptureTask() {
                                 ? kConversationAudioInputOwner
                                 : kWakeAudioInputOwner;
         const int64_t read_begin_us = mode == Mode::kConversation ? esp_timer_get_time() : 0;
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+        const auto volume = (playback & 1U) && read_duck_volume_
+            ? read_duck_volume_() : DuckVolume{0, 0};
+#endif
         if (mode == Mode::kConversation)
             afe_producer_diagnostics_.Publish(AfeProducerStage::kRawRead, generation, read_epoch,
                                               ++read_sequence, read_begin_us);
@@ -1894,17 +1910,20 @@ void VoiceAudioFrontend::CaptureTask() {
                 bool duck_revoked = false;
 #if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
                 if (dual_mic_.enabled() && (playback & 1U)) {
-                    if (analysis_epoch != playback) {
+                    if (analysis_epoch != playback || analysis_volume_epoch != volume.epoch ||
+                        analysis_revocation != revocation) {
                         dual_mic_.ResetPlayback();
                         analysis_epoch = playback;
+                        analysis_volume_epoch = volume.epoch;
                         duck_revoked = true;
                     }
-                    const int volume = read_volume_ ? read_volume_() : 0;
-                    if (volume <= 85 || transitioning) {
+                    const int effective = read_duck_volume_ ? volume.effective :
+                        (read_volume_ ? read_volume_() : 0);
+                    if (effective <= 85 || transitioning) {
                         duck_revoked = true;
                     }
                     request = dual_mic_.Process(samples.data(), samples.size() / kInputChannels,
-                                                volume, true, transitioning) && volume > 85;
+                                                effective, true, transitioning) && effective > 85;
                 }
 #else
                 (void)transitioning;
@@ -1995,17 +2014,27 @@ void VoiceAudioFrontend::CaptureTask() {
                     afe_feed_buffer.erase(afe_feed_buffer.begin(), afe_feed_buffer.begin() + feed_size);
                 }
                 xSemaphoreTake(mutex_, portMAX_DELAY);
+                // A dropped feed or fetch can invalidate continuity without a full AFE reset.
                 const bool current = generation == conversation_generation_ &&
-                    stream_epoch == afe_stream_epoch_ && !afe_resync_pending_;
+                    stream_epoch == afe_stream_epoch_ && !afe_resync_pending_ &&
+                    playback == playback_epoch_.load(std::memory_order_acquire) &&
+                    revocation == PlaybackDuckRevocationEpoch();
                 if (request && current) {
-                    duck_published_ms_.store(static_cast<uint32_t>(esp_timer_get_time() / 1000),
+                    duck_published_ms_.store(static_cast<uint32_t>(raw_observed_us / 1000),
                                              std::memory_order_release);
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+                    duck_volume_epoch_.store(volume.epoch, std::memory_order_release);
+#endif
                     duck_epoch_.store(playback, std::memory_order_release);
                 } else if (!current || duck_revoked) {
+                    if (!current) analysis_epoch = 0;
                     RevokeDuckLocked();
                 } else {
                     duck_epoch_.store(0, std::memory_order_release);
                 }
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+                analysis_revocation = PlaybackDuckRevocationEpoch();
+#endif
                 afe_feed_active_ = false;
                 if (!afe_fetch_stopping_ && afe_fetch_task_ != nullptr && afe_resync_pending_) {
                     xTaskNotifyGive(afe_fetch_task_);

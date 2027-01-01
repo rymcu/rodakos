@@ -48,7 +48,13 @@ class AudioCodecInput;
 class VoiceAudioFrontend final : public VoiceWakeRuntime, public VoiceRecorderService {
 public:
     using VolumeReader = int (*)();
-    explicit VoiceAudioFrontend(AudioCodecInput& input, VolumeReader read_volume = nullptr);
+    struct DuckVolume {
+        uint32_t epoch;
+        int effective;
+    };
+    using DuckVolumeReader = DuckVolume (*)();
+    explicit VoiceAudioFrontend(AudioCodecInput& input, VolumeReader read_volume = nullptr,
+                                DuckVolumeReader read_duck_volume = nullptr);
     ~VoiceAudioFrontend() override;
 
     bool Init() override;
@@ -166,6 +172,7 @@ private:
 
     AudioCodecInput& input_;
     const VolumeReader read_volume_;
+    const DuckVolumeReader read_duck_volume_;
     int reference_headroom_level_ = VoiceMicSelector::kReferenceHeadroomLevel;
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     VoiceAecDiagnosticCapture aec_diagnostic_capture_;
@@ -252,6 +259,7 @@ private:
     // result from an earlier reply must never duck the next one.
     std::atomic<uint32_t> playback_epoch_{0};
     std::atomic<uint32_t> duck_epoch_{0};
+    std::atomic<uint32_t> duck_volume_epoch_{0};
     std::atomic<uint32_t> duck_published_ms_{0};
     std::atomic<uint32_t> duck_revocation_epoch_{0};
 #if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK

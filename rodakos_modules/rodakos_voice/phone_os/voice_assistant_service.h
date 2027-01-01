@@ -220,6 +220,7 @@ private:
     void StopRecorderForPlayback();
     void PlayWakeChime();
     void ResetPlaybackDuckStateLocked();
+    bool RequestPlaybackDuckLocked(bool continuing, uint32_t volume_epoch);
     void RecordPlaybackFrameLocked(uint32_t frame_epoch, int frame_duration_ms, int64_t now_us);
     void DrainPlayback();
     void DiscardPendingRecorderFrames();

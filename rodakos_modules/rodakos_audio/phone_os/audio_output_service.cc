@@ -130,7 +130,8 @@ void AudioOutputService::CloseForOwner(const char* owner) {
 }
 
 bool AudioOutputService::WriteForOwner(const char* owner, const void* data, int bytes,
-                                       PlaybackDuck duck, bool* attenuated) {
+                                       PlaybackDuck duck, bool* attenuated,
+                                       std::optional<uint32_t> duck_volume_epoch) {
     if (attenuated) *attenuated = false;
     if (owner == nullptr || owner[0] == '\0' || data == nullptr || bytes <= 0) {
         return false;
@@ -139,7 +140,12 @@ bool AudioOutputService::WriteForOwner(const char* owner, const void* data, int 
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
     }
-    if (duck != PlaybackDuck::kOff && owner_ != "voice-assistant") duck = PlaybackDuck::kOff;
+    // A ceiling can cross the unity boundary twice while the writer waits for this lock.
+    if (duck != PlaybackDuck::kOff &&
+        (owner_ != "voice-assistant" ||
+         (duck_volume_epoch && *duck_volume_epoch != duck_ineligible_epoch()))) {
+        duck = PlaybackDuck::kOff;
+    }
     const bool ok = owner_ == owner && output_.Write(data, bytes, duck, attenuated);
     if (mutex_ != nullptr) {
         xSemaphoreGive(mutex_);

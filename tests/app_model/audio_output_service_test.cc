@@ -883,6 +883,27 @@ RODAK_TEST("Voice duck never touches the integer path and resets on close or a l
     RODAK_CHECK_FALSE(changed);
 }
 
+RODAK_TEST("A claimed duck cannot cross a temporary volume ceiling before the DAC write") {
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    constexpr auto owner = "voice-assistant";
+    RODAK_CHECK(output.SetVolume(100));
+    RODAK_CHECK(output.OpenForOwner(owner, 16000, 1, 16));
+    const auto claimed = output.duck_ineligible_epoch();
+    RODAK_CHECK(output.LimitVolumeForOwner(owner, 85));
+    RODAK_CHECK_EQ(output.effective_volume(), 85);
+    RODAK_CHECK(output.LimitVolumeForOwner(owner, 100));
+    RODAK_CHECK_EQ(output.effective_volume(), 100);
+    const std::vector<int16_t> pcm(320, 1000);
+    bool changed = true;
+    RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), 640, rodakos::PlaybackDuck::kMinus9Db,
+                                     &changed, claimed));
+    RODAK_CHECK_FALSE(changed);
+    RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), 640, rodakos::PlaybackDuck::kMinus9Db,
+                                     &changed, output.duck_ineligible_epoch()));
+    RODAK_CHECK(changed);
+}
+
 RODAK_TEST("Audio output recovers from a single transient open or open-volume I2C failure") {
     ResetCodec();
     rodakos::AudioOutputService output;

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include <freertos/FreeRTOS.h>
@@ -30,7 +31,8 @@ public:
     void CloseForOwner(const char* owner);
     // A true attenuation result requires a changed PCM frame accepted by the DAC.
     bool WriteForOwner(const char* owner, const void* data, int bytes,
-                       PlaybackDuck duck = PlaybackDuck::kOff, bool* attenuated = nullptr);
+                       PlaybackDuck duck = PlaybackDuck::kOff, bool* attenuated = nullptr,
+                       std::optional<uint32_t> duck_volume_epoch = std::nullopt);
 
     // Bounds the active owner's effective output volume without altering the
     // user's configured volume or revision. Cleared automatically on close or
