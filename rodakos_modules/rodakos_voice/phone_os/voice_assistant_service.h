@@ -62,6 +62,26 @@ enum class VoiceAnnounceDeferResult {
     kIdle,
 };
 
+struct VoiceInterruptTimingSnapshot {
+    uint32_t generation = 0;
+    uint32_t playback_epoch = 0;
+    bool manual = false;
+    bool was_draining_tail = false;
+    bool closed_by_playback_task = false;
+    int64_t interrupt_confirm_us = 0;
+    int64_t playback_quiesced_us = 0;
+    int64_t send_audio_return_us = 0;
+    int64_t interrupt_process_enter_us = 0;
+    int64_t last_write_return_us = 0;
+    int64_t output_close_begin_us = 0;
+    int64_t output_close_return_us = 0;
+    int64_t vad_start_begin_us = 0;
+    int64_t vad_start_return_us = 0;
+    int64_t abort_begin_us = 0;
+    int64_t abort_return_us = 0;
+};
+static_assert(std::is_trivially_copyable_v<VoiceInterruptTimingSnapshot>);
+
 class VoiceAssistantService final : public VoiceTurnProgressProvider {
 public:
     VoiceAssistantService(AudioFocusService& audio_focus,
@@ -118,6 +138,7 @@ public:
     VoiceAssistantPhase GetPhaseSnapshot();
     VoiceAssistantState GetState();
     VoiceStartupMilestones GetStartupMilestones();
+    VoiceInterruptTimingSnapshot GetLastInterruptTimingSnapshot();
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     // A supplied handler receives one result, including synchronous refusals.
     VoiceReplayStatus StartPlaybackDiagnostic(VoiceReplayMode mode,
@@ -279,6 +300,7 @@ private:
     uint32_t vad_end_epoch_ = 0;
     uint32_t interaction_generation_ = 0;
     VoiceStartupMilestones startup_;
+    VoiceInterruptTimingSnapshot interrupt_timing_{};
     uint32_t cleanup_generation_ = 0;
     TaskHandle_t start_task_ = nullptr;
     // The interaction cleanup in progress while stopping_; cleanup_generation_ names it and
