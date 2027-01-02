@@ -1605,7 +1605,7 @@ bool VoiceAssistantService::RequestPlaybackDuckLocked(bool continuing, uint32_t 
     constexpr int64_t kMaxDuckWindowUs = 1400 * 1000;
     constexpr int64_t kMaxVadSpeechFreshnessUs = 300 * 1000;
     const uint32_t revocation = recorder_.PlaybackDuckRevocationEpoch();
-    if (!continuing || audio_output_.effective_volume() <= 85 ||
+    if (!continuing || audio_output_.effective_volume() < kMinConversationDuckVolume ||
         revocation != playback_duck_revocation_epoch_ || volume_epoch != playback_duck_volume_epoch_) {
         playback_duck_engaged_ = false;
         playback_duck_engaged_us_ = 0;
@@ -1616,18 +1616,20 @@ bool VoiceAssistantService::RequestPlaybackDuckLocked(bool continuing, uint32_t 
 
     const int64_t now_us = esp_timer_get_time();
     const bool direct = recorder_.PlaybackDuckRequested();
-    if (direct && !playback_duck_engaged_) {
-        playback_duck_engaged_ = true;
-        playback_duck_engaged_us_ = now_us;
-    }
     const bool vad_fresh = playback_vad_speech_active_ && playback_vad_speech_updated_us_ > 0 &&
         now_us >= playback_vad_speech_updated_us_ &&
         now_us - playback_vad_speech_updated_us_ <= kMaxVadSpeechFreshnessUs;
+    const bool early_barge_in = vad_fresh && barge_in_policy_.early_duck_requested();
+    const bool requested = direct || early_barge_in;
+    if (requested && !playback_duck_engaged_) {
+        playback_duck_engaged_ = true;
+        playback_duck_engaged_us_ = now_us;
+    }
     const bool within_window = playback_duck_engaged_ && now_us >= playback_duck_engaged_us_ &&
         now_us - playback_duck_engaged_us_ < kMaxDuckWindowUs;
-    // A persistent direct request cannot restart the same expired window.
-    if (!direct && (!vad_fresh || !within_window)) playback_duck_engaged_ = false;
-    return within_window && (direct || vad_fresh);
+    // A persistent direct or early request cannot restart the same expired window.
+    if (!requested && (!vad_fresh || !within_window)) playback_duck_engaged_ = false;
+    return within_window && (requested || vad_fresh);
 }
 
 void VoiceAssistantService::PlaybackTask() {

@@ -296,14 +296,15 @@ RODAK_TEST("Dual mic clears stale evidence on playback, gain and volume changes"
     for (int i = 0; i < 16; ++i) RODAK_CHECK_FALSE(room.Step(1300, 100, true, true));
     for (int i = 0; i < 4; ++i) RODAK_CHECK_FALSE(room.Step(1300));
     RODAK_CHECK_FALSE(room.Step(1300, 100, false));
-    for (int i = 0; i < 60; ++i) RODAK_CHECK_FALSE(room.Step(1300, 84));
+    for (int i = 0; i < 60; ++i) RODAK_CHECK_FALSE(room.Step(1300, 59));
     room.Train();
-    for (int i = 0; i < 20; ++i) room.Step(1300, 85);
+    for (int i = 0; i < 20; ++i) room.Step(1300, 80);
     RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
+    RODAK_CHECK(room.Step(1300, 85));
     RODAK_CHECK_FALSE(room.Step(1300, 86));
     for (int i = 0; i < 3; ++i) RODAK_CHECK_FALSE(room.Step(1300, 86));
     RODAK_CHECK_EQ(room.detector.stats().candidates, 1U);
-    RODAK_CHECK_FALSE(room.Step(1300, 84));
+    RODAK_CHECK_FALSE(room.Step(1300, 59));
 }
 
 RODAK_TEST("Two-slot capture and PSRAM exhaustion cannot enable the detector") {

@@ -821,7 +821,8 @@ bool VoiceAudioFrontend::PlaybackDuckRequested() const {
     }
     if (read_duck_volume_) {
         const auto volume = read_duck_volume_();
-        if (volume.effective <= 85 || volume.epoch != duck_volume_epoch_.load(std::memory_order_acquire)) {
+        if (volume.effective < VoiceDualMicSidechannel::kMinActiveVolume ||
+            volume.epoch != duck_volume_epoch_.load(std::memory_order_acquire)) {
             return false;
         }
     }
@@ -1867,6 +1868,7 @@ void VoiceAudioFrontend::CaptureTask() {
                                   read_epoch == afe_stream_epoch_;
             const uint32_t stream_epoch = afe_stream_epoch_;
             bool transitioning = false;
+            bool adc_headroom_snapshot = false;
             if (can_feed) {
                 afe_feed_active_ = true;
                 // EnsureInputForMode set this for the read that just returned; the selector
@@ -1899,7 +1901,8 @@ void VoiceAudioFrontend::CaptureTask() {
 #endif
                 RecordConversationInputPowerLocked(
                     selected_samples, raw_observed_us, adc_headroom_active_ && !gain_settling);
-                transitioning = !adc_headroom_active_ || GainTransitionLocked(raw_observed_us);
+                adc_headroom_snapshot = adc_headroom_active_;
+                transitioning = GainTransitionLocked(raw_observed_us);
             } else if (mode_ == mode && generation == conversation_generation_ &&
                        afe_data_ != nullptr && (afe_resync_pending_ || read_epoch != afe_stream_epoch_)) {
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
@@ -1934,14 +1937,20 @@ void VoiceAudioFrontend::CaptureTask() {
                     }
                     const int effective = read_duck_volume_ ? volume.effective :
                         (read_volume_ ? read_volume_() : 0);
-                    if (effective <= 85 || transitioning) {
+                    const bool pending_headroom =
+                        effective >= kHighPlaybackHeadroomVolume && !adc_headroom_snapshot;
+                    const bool effective_transition = transitioning || pending_headroom;
+                    if (effective < VoiceDualMicSidechannel::kMinActiveVolume ||
+                        effective_transition) {
                         duck_revoked = true;
                     }
                     request = dual_mic_.Process(samples.data(), samples.size() / kInputChannels,
-                                                effective, true, transitioning) && effective > 85;
+                                                effective, true, effective_transition) &&
+                              effective >= VoiceDualMicSidechannel::kMinActiveVolume;
                 }
 #else
                 (void)transitioning;
+                (void)adc_headroom_snapshot;
                 (void)analysis_epoch;
 #endif
                 for (size_t i = 0; i < samples.size() / kInputChannels; ++i) {

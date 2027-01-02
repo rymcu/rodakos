@@ -80,6 +80,7 @@ public:
     bool Observe(uint32_t frame_end_ms, uint32_t duration_ms, bool vad_valid, bool vad_speech,
                  uint32_t pcm_power, uint32_t input_power, uint32_t& onset_ms,
                  bool adc_headroom = false, bool gain_transition = false);
+    bool early_duck_requested() const { return early_duck_requested_; }
     const Stats& stats() const { return stats_; }
 
 private:
@@ -114,6 +115,7 @@ private:
     SpeechWindow RecentSpeechEvidence(uint32_t frame_end_ms) const;
     bool playing_ = false;
     bool fired_ = false;
+    bool early_duck_requested_ = false;
     bool armed_ = false;
     bool armed_headroom_ = false;
     bool have_frame_ = false;

@@ -857,7 +857,7 @@ RODAK_TEST("Voice duck never touches the integer path and resets on close or a l
     RODAK_CHECK_FALSE(changed);
     RODAK_CHECK(output.WriteForOwner(owner, probe.data(), 640, Duck::kMinus9Db, &changed));
     RODAK_CHECK(changed);
-    for (const int volume : {85, 0, 84}) {
+    for (const int volume : {59, 0, 58}) {
         RODAK_CHECK(output.SetVolume(volume));
         fake_codec::written.clear();
         RODAK_CHECK(output.WriteForOwner(owner, probe.data(), bytes, Duck::kMinus9Db, &changed));
@@ -902,6 +902,61 @@ RODAK_TEST("A claimed duck cannot cross a temporary volume ceiling before the DA
     RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), 640, rodakos::PlaybackDuck::kMinus9Db,
                                      &changed, output.duck_ineligible_epoch()));
     RODAK_CHECK(changed);
+}
+
+RODAK_TEST("Medium-volume voice ducking applies pure envelope attenuation in 60..85 without EQ or limiter") {
+    using Duck = rodakos::PlaybackDuck;
+    constexpr const char* owner = "voice-assistant";
+    constexpr int kRate = 16000;
+    const int attack = 15 * kRate / 1000;
+    const int release = 160 * kRate / 1000;
+    std::vector<int16_t> pcm(2 * release);
+    for (int i = 0; i < release; ++i) {
+        pcm[2 * i] = 26000;
+        pcm[2 * i + 1] = -13000;
+    }
+    const int bytes = static_cast<int>(pcm.size() * sizeof(int16_t));
+    for (const int volume : {60, 80, 85}) {
+        ResetCodec();
+        rodakos::AudioOutputService output;
+        RODAK_CHECK(output.SetVolume(volume));
+        RODAK_CHECK(output.OpenForOwner(owner, kRate, 2, 16));
+        const int writes = volume_writes;
+        bool changed = true;
+        // Without an active duck, 60..85 stays bit-exact with zero limiter compression (26000 stays 26000).
+        RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, Duck::kRelease, &changed));
+        RODAK_CHECK_FALSE(changed);
+        RODAK_CHECK_EQ(fake_codec::written[fake_codec::written.size() - 4], 26000);
+        RODAK_CHECK_EQ(fake_codec::written.back(), -13000);
+
+        fake_codec::written.clear();
+        RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, Duck::kMinus9Db, &changed));
+        RODAK_CHECK(changed);
+        const double target = std::pow(10., -9. / 20.);
+        auto check_gain = [&](int at, double gain) {
+            const auto offset = static_cast<size_t>(at - 1) * 4;
+            RODAK_CHECK(std::abs(fake_codec::written[offset] / 26000. - gain) < .001);
+            RODAK_CHECK(std::abs(fake_codec::written[offset + 3] / -13000. - gain) < .001);
+            RODAK_CHECK_EQ(fake_codec::written[offset], fake_codec::written[offset + 1]);
+            RODAK_CHECK_EQ(fake_codec::written[offset + 2], fake_codec::written[offset + 3]);
+        };
+        check_gain(attack, target + (1. - target) * std::exp(-1.));
+        check_gain(release, target);
+
+        fake_codec::written.clear();
+        RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, Duck::kRelease, &changed));
+        RODAK_CHECK(changed);
+        check_gain(release, 1. - (1. - target) * std::exp(-1.));
+
+        fake_codec::written.clear();
+        RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, Duck::kOff, &changed));
+        RODAK_CHECK_FALSE(changed);
+        RODAK_CHECK_EQ(fake_codec::written[0], 26000);
+        RODAK_CHECK_EQ(fake_codec::written[3], -13000);
+        RODAK_CHECK_EQ(volume_writes, writes);
+        RODAK_CHECK_EQ(output.volume(), volume);
+        RODAK_CHECK_EQ(codec_volume, Codec(volume));
+    }
 }
 
 RODAK_TEST("Audio output recovers from a single transient open or open-volume I2C failure") {

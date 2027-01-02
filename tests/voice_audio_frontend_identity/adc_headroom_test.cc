@@ -735,8 +735,10 @@ RODAK_TEST("The effective volume epoch invalidates direct requests between captu
     frontend.duck_volume_epoch_.store(volume.epoch);
     frontend.duck_epoch_.store(frontend.playback_epoch_.load());
     RODAK_CHECK(frontend.PlaybackDuckRequested());
-    volume.effective = 85;
+    volume.effective = 59;
     RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+    volume.effective = 80;
+    RODAK_CHECK(frontend.PlaybackDuckRequested());
     volume = {8, 100};
     RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
     frontend.duck_volume_epoch_.store(volume.epoch);
