@@ -208,6 +208,8 @@ private:
     bool StartPlaybackTask();
     void PlaybackTask();
     void ClearPlaybackLocked();
+    bool HasQueuedSpeakingStopLocked(uint32_t generation) const;
+    void QuiescePlaybackOnInterruptConfirmLocked();
     void WaitForPlaybackIdle();
     void HandleInbound(VoiceInboundEvent&& event);
     void ProcessInbound(VoiceInboundEvent&& event);
@@ -219,7 +221,9 @@ private:
     bool BeginFollowUpTurn();
     void StopRecorderForPlayback();
     void PlayWakeChime();
-    void RecordPlaybackFrameLocked(int frame_duration_ms, int64_t now_us);
+    void ResetPlaybackDuckStateLocked();
+    bool RequestPlaybackDuckLocked(bool continuing, uint32_t volume_epoch);
+    void RecordPlaybackFrameLocked(uint32_t frame_epoch, int frame_duration_ms, int64_t now_us);
     void DrainPlayback();
     void DiscardPendingRecorderFrames();
 
@@ -251,7 +255,11 @@ private:
     bool follow_up_rearm_pending_ = false;
     bool speaking_interrupted_ = false;
     bool interrupt_pending_ = false;
+    bool interrupt_processing_ = false;
     bool interrupt_manual_ = false;
+    bool interrupt_was_draining_tail_ = false;
+    bool playback_interrupt_close_pending_ = false;
+    bool playback_closing_ = false;
     bool stopping_ = false;
     // 当前交互是服务端发起的只放音播报：不录音、不续轮、断线不重连。
     bool announce_ = false;
@@ -289,11 +297,24 @@ private:
     VoicePlaybackEpochPolicy playback_epoch_policy_;
     VoiceAssistantReconnectCoordinator reconnect_coordinator_;
     bool playback_vad_started_ = false;
+    bool playback_duck_engaged_ = false;
+    bool playback_vad_speech_active_ = false;
+    int64_t playback_duck_engaged_us_ = 0;
+    int64_t playback_vad_speech_updated_us_ = 0;
+    uint32_t playback_duck_revocation_epoch_ = 0;
+    uint32_t playback_duck_volume_epoch_ = 0;
+    uint32_t last_written_playback_epoch_ = 0;
+    bool last_written_epoch_valid_ = false;
     // A hybrid-fallback barge-in entered listening without input.start. If the server drops
     // that utterance as an empty recognition, only a device vad:start/end pair can open the
     // next turn; turn.accepted, output.start or a real input.start ends this fallback.
     bool barge_in_listening_vad_fallback_ = false;
-    uint8_t listening_speech_frames_ = 0;
+    struct ListeningSpeechRun {
+        uint32_t end_ms = 0;
+        uint16_t span_ms = 0;
+        uint8_t duration_ms = 0;
+        bool above_start_floor = false;
+    } last_listening_speech_;
     VoiceStatusLightTracker status_light_;
     VoiceDisplayState display_;
     VoiceAssistantPhase phase_ = VoiceAssistantPhase::kIdle;

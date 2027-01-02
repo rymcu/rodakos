@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 namespace rodakos {
 class AudioCodecInput {
@@ -24,6 +25,9 @@ public:
     void CloseForOwner(const char*);
     bool ReadForOwner(const char*, void*, int);
     bool IsReady() const { return true; }
+    bool IsFourSlotTdm() const { return four_slot; }
+    bool four_slot = true;
+    void (*fill_tdm)(int16_t*, size_t, size_t) = nullptr;
     bool IsOpen() const;
 };
 }

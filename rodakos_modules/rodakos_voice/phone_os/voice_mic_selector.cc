@@ -30,6 +30,38 @@ constexpr int64_t kStrongReferencePower = 1024 * 1024;
 int64_t AcPower(int64_t sum, int64_t squares, int64_t count) {
     return (squares - sum * sum / count) / count;
 }
+
+int64_t SmoothedPower(int64_t previous, int64_t raw, int64_t filtered) {
+    // A rejected read invalidates the bias pulse that preceded it. Otherwise
+    // the average alone can satisfy the five-read switch threshold.
+    if (raw >= kMinSwitchPower && !filtered) return 0;
+    return (previous * 7 + filtered * 3) / 10;
+}
+
+// The two-sample sum rejects interference near one quarter of the 16 kHz
+// sampling rate. A local mean also removes bias drift within a 20 ms read.
+// Keep the unfiltered levels for ADC headroom and playback hold.
+int64_t SelectionPower(const int16_t* slot, size_t frames, int64_t power) {
+    constexpr size_t kWindow = 16;
+    constexpr size_t kLag = 2;
+    constexpr size_t kStride = VoiceMicSelector::kChannels;
+    if (power < kMinSwitchPower || frames % kWindow != 0) return power;
+    int64_t squares = 0;
+    int64_t means = 0;
+    for (size_t i = 0; i < frames; i += kWindow) {
+        int32_t sum = 0;
+        for (size_t j = 0; j < kWindow - kLag; ++j) {
+            const int32_t sample = slot[(i + j) * kStride] + slot[(i + j + kLag) * kStride];
+            sum += sample;
+            squares += static_cast<int64_t>(sample) * sample;
+        }
+        means += static_cast<int64_t>(sum) * sum;
+    }
+    constexpr int64_t kSamples = kWindow - kLag;
+    const auto count = static_cast<int64_t>(frames / kWindow) * kSamples;
+    const int64_t local = (squares - means / kSamples) / (4 * count);
+    return local * 20 < power ? 0 : std::min(power, 2 * local);
+}
 }
 
 void VoiceMicSelector::Reset() {
@@ -77,10 +109,12 @@ void VoiceMicSelector::Update(const int16_t* tdm, size_t frames, int headroom_le
     const int64_t n = static_cast<int64_t>(frames);
     const int64_t block_power1 = AcPower(sum1, sq1, n);
     const int64_t block_power2 = AcPower(sum2, sq2, n);
-    mic1_power_ = (mic1_power_ * 7 + block_power1 * 3) / 10;
-    mic2_power_ = (mic2_power_ * 7 + block_power2 * 3) / 10;
     const int64_t reference_power = AcPower(sum_ref, sq_ref, n);
     const bool playing = reference_power >= kReferenceActivePower;
+    const auto first = playing ? block_power1 : SelectionPower(tdm, frames, block_power1);
+    const auto second = playing ? block_power2 : SelectionPower(tdm + 2, frames, block_power2);
+    mic1_power_ = SmoothedPower(mic1_power_, block_power1, first);
+    mic2_power_ = SmoothedPower(mic2_power_, block_power2, second);
     if (playing) {
         hold_samples_ = kPlaybackHoldSamples;
     } else {

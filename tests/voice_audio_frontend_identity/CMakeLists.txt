@@ -13,6 +13,7 @@ rodak_resolve_source(_rodak_src_7_voice_diagnostic_audio_buffer "main/phone_os/v
 rodak_resolve_source(_rodak_src_8_voice_wake_evaluator "main/phone_os/voice_wake_evaluator.cc")
 rodak_resolve_source(_rodak_src_9_voice_wake_frontend "main/phone_os/voice_wake_frontend.cc")
 rodak_resolve_source(_rodak_src_10_voice_tick_observer "main/phone_os/voice_tick_observer.cc")
+rodak_resolve_source(_dual_mic "phone_os/voice_dual_mic_sidechannel.cc")
 rodak_resolve_source(_wake_echo_filter "main/phone_os/wake_echo_filter.cc")
 rodak_resolve_source(_wake_echo_onset "main/phone_os/wake_echo_onset.cc")
 rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
@@ -82,11 +83,24 @@ add_executable(rodakos_voice_audio_frontend_identity_tests
     "${_rodak_src_7_voice_diagnostic_audio_buffer}"
     "${_rodak_src_8_voice_wake_evaluator}"
     "${_rodak_src_9_voice_wake_frontend}"
+    "${_dual_mic}"
     "${_wake_echo_filter}"
     "${_wake_echo_onset}"
     wake_frontend_runtime.cc)
 if(NOT RODAK_FRONTEND_NEGATIVE_CHILD)
-    target_sources(rodakos_voice_audio_frontend_identity_tests PRIVATE wake_frontend_test.cc)
+    add_executable(rodakos_dual_mic_replay dual_mic_replay.cc "${_dual_mic}")
+    target_compile_features(rodakos_dual_mic_replay PRIVATE cxx_std_20)
+    target_compile_definitions(rodakos_dual_mic_replay PRIVATE
+        RODAKOS_HOST_DUAL_MIC_REPLAY=1 RODAKOS_VOICE_HAS_LOCAL_WAKE=0 RODAKOS_VOICE_HAS_DIAGNOSTICS=0)
+    target_include_directories(rodakos_dual_mic_replay PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/fakes" ${_rodak_inc_MAIN})
+    target_compile_options(rodakos_dual_mic_replay PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME voice_dual_mic_replay
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/dual_mic_replay_test.py"
+            "${RODAKOS_ROOT}/tools/replay_dual_mic.py" $<TARGET_FILE:rodakos_dual_mic_replay>)
+
+    target_sources(rodakos_voice_audio_frontend_identity_tests PRIVATE
+        wake_frontend_test.cc dual_mic_sidechannel_test.cc dual_mic_kernels_test.cc)
     # Frozen negative-control frontends predate the wake evaluation and announce work APIs.
     target_sources(rodakos_voice_audio_frontend_identity_tests PRIVATE
         wake_evaluation_test.cc
@@ -126,6 +140,7 @@ if(RODAK_FRONTEND_TEST_OBSERVER_INTEGRATION)
         "${_rodak_src_7_voice_diagnostic_audio_buffer}"
         "${_rodak_src_8_voice_wake_evaluator}"
         "${_rodak_src_9_voice_wake_frontend}"
+        "${_dual_mic}"
         "${_wake_echo_filter}"
         "${_wake_echo_onset}"
         wake_frontend_runtime.cc

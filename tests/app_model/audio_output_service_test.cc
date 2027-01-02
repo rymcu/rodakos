@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <limits>
 #include <thread>
 #include <vector>
@@ -667,4 +668,325 @@ RODAK_TEST("WakeEchoDuckController decouples attack, mid-release, and final-rele
     fail_volume_write = false;
     RODAK_CHECK(output.OpenForOwner("next-owner", 16000, 1, 16));
     RODAK_CHECK_EQ(codec_volume, Codec(100));
+}
+
+RODAK_TEST("High-volume playback damps speaker resonance bands and soft-limits crest peaks while preserving <= 85 identity") {
+    constexpr uint32_t kRate = 24000;
+    constexpr size_t kFrames = 2400;
+    constexpr double kTwoPi = 6.28318530717958647692;
+
+    auto make_sine = [&](double freq_hz, double amplitude) {
+        std::vector<int16_t> pcm(kFrames);
+        for (size_t i = 0; i < kFrames; ++i) {
+            const double v = amplitude * std::sin(kTwoPi * freq_hz * static_cast<double>(i) /
+                                                  static_cast<double>(kRate));
+            pcm[i] = static_cast<int16_t>(std::lround(v));
+        }
+        return pcm;
+    };
+
+    auto tail_rms = [](const std::vector<int16_t>& written_slots, size_t start_frame) {
+        double sum_sq = 0.0;
+        const size_t total_frames = written_slots.size() / 4;
+        for (size_t i = start_frame; i < total_frames; ++i) {
+            const double s = static_cast<double>(written_slots[i * 4]);
+            sum_sq += s * s;
+        }
+        return std::sqrt(sum_sq / static_cast<double>(total_frames - start_frame));
+    };
+
+    // 1. Volume <= 85 is bit-exact identity passthrough.
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    RODAK_CHECK(output.SetVolume(85));
+    RODAK_CHECK(output.OpenForOwner("tts", kRate, 1, 16));
+    const int16_t raw_probe[] = {100, -200, 18000, -24000, 32767};
+    RODAK_CHECK(output.WriteForOwner("tts", raw_probe, sizeof(raw_probe)));
+    for (size_t i = 0; i < 5; ++i) {
+        for (size_t slot = 0; slot < 4; ++slot) {
+            RODAK_CHECK_EQ(fake_codec::written[i * 4 + slot], raw_probe[i]);
+        }
+    }
+
+    // 2. Measure frequency-selective resonance damping below the limiter threshold (amp = 4000).
+    auto measure_gain = [&](int volume, double freq_hz) {
+        const auto tone = make_sine(freq_hz, 4000.0);
+        double in_sq = 0.0;
+        for (size_t i = kFrames / 2; i < kFrames; ++i) {
+            const double s = static_cast<double>(tone[i]);
+            in_sq += s * s;
+        }
+        const double in_rms = std::sqrt(in_sq / static_cast<double>(kFrames - kFrames / 2));
+
+        fake_codec::written.clear();
+        output.CloseForOwner("tts");
+        RODAK_CHECK(output.SetVolume(volume));
+        RODAK_CHECK(output.OpenForOwner("tts", kRate, 1, 16));
+        RODAK_CHECK(output.WriteForOwner(
+            "tts", tone.data(), static_cast<int>(tone.size() * sizeof(int16_t))));
+        RODAK_CHECK_EQ(fake_codec::written.size(), tone.size() * 4);
+        for (size_t i = 0; i < tone.size(); ++i) {
+            RODAK_CHECK_EQ(fake_codec::written[i * 4], fake_codec::written[i * 4 + 1]);
+            RODAK_CHECK_EQ(fake_codec::written[i * 4 + 2], fake_codec::written[i * 4 + 3]);
+            RODAK_CHECK_EQ(fake_codec::written[i * 4], fake_codec::written[i * 4 + 2]);
+        }
+        return tail_rms(fake_codec::written, kFrames / 2) / in_rms;
+    };
+
+    const double g400_v100 = measure_gain(100, 400.0);
+    const double g880_v100 = measure_gain(100, 880.0);
+    const double g1650_v90 = measure_gain(90, 1650.0);
+    const double g1650_v100 = measure_gain(100, 1650.0);
+
+    // Speech low-frequency body (400 Hz -> ~0.92x at Vol 100) stays near unity, while the
+    // cascaded 880 Hz (~0.42x at Vol 100) and 1650 Hz (~0.25x at Vol 100, ~0.56x at Vol 90)
+    // resonance + high-shelf stages selectively damp the enclosure cavity peak.
+    RODAK_CHECK(g400_v100 > 0.89 && g400_v100 <= 1.01);
+    RODAK_CHECK(g880_v100 > 0.37 && g880_v100 < 0.49);
+    RODAK_CHECK(g1650_v90 > 0.50 && g1650_v90 < 0.63);
+    RODAK_CHECK(g1650_v100 > 0.20 && g1650_v100 < 0.31);
+    RODAK_CHECK(g1650_v100 < g1650_v90);
+
+    // 3. Smooth peak limiter compresses high-crest peaks at Vol 100 without clipping or frame loss.
+    const auto crest = make_sine(400.0, 24000.0);
+    fake_codec::written.clear();
+    output.CloseForOwner("tts");
+    RODAK_CHECK(output.SetVolume(100));
+    RODAK_CHECK(output.OpenForOwner("tts", kRate, 1, 16));
+    RODAK_CHECK(output.WriteForOwner(
+        "tts", crest.data(), static_cast<int>(crest.size() * sizeof(int16_t))));
+    int max_tail_abs = 0;
+    for (size_t i = kFrames / 4; i < kFrames; ++i) {
+        max_tail_abs = std::max(max_tail_abs, std::abs(static_cast<int>(fake_codec::written[i * 4])));
+    }
+    RODAK_CHECK(max_tail_abs > 6200 && max_tail_abs <= 12500);
+
+    // 4. Lowering volume back to <= 85 mid-stream immediately restores bit-exact passthrough.
+    fake_codec::written.clear();
+    RODAK_CHECK(output.SetVolume(80));
+    RODAK_CHECK(output.WriteForOwner("tts", raw_probe, sizeof(raw_probe)));
+    for (size_t i = 0; i < 5; ++i) {
+        RODAK_CHECK_EQ(fake_codec::written[i * 4], raw_probe[i]);
+    }
+}
+
+RODAK_TEST("Limiter participation follows smoothstep above 85 and is unchanged at 90 and above") {
+    for (int volume : {85, 86, 87, 88, 89, 90, 95, 100}) {
+        ResetCodec();
+        rodakos::AudioOutputService output;
+        RODAK_CHECK(output.SetVolume(volume));
+        RODAK_CHECK(output.OpenForOwner("music", 16000, 1, 16));
+        // At DC all three EQ stages have unity gain. Only the limiter affects the plateau.
+        constexpr double level = 24000;
+        const std::vector<int16_t> pcm(1600, static_cast<int16_t>(level));
+        RODAK_CHECK(output.WriteForOwner("music", pcm.data(),
+                                         static_cast<int>(pcm.size() * sizeof(int16_t))));
+        const double t = std::clamp((volume - 85) / 5.0, 0.0, 1.0);
+        const double mix = t * t * (3.0 - 2.0 * t);
+        const double threshold = 11200.0 - 5000.0 * (volume - 85) / 15.0;
+        const double expected = level - mix * .80 * (level - threshold);
+        RODAK_CHECK(std::abs(fake_codec::written.back() - expected) < 4);
+    }
+}
+
+RODAK_TEST("Voice duck follows the limiter with one envelope per stereo frame and no volume writes") {
+    using Duck = rodakos::PlaybackDuck;
+    for (const int rate : {16000, 24000, 48000}) {
+        constexpr const char* owner = "voice-assistant";
+        const int attack = 15 * rate / 1000;
+        const int release = 160 * rate / 1000;
+        std::vector<int16_t> pcm(2 * release);
+        for (int i = 0; i < release; ++i) {
+            pcm[2 * i] = 26000;
+            pcm[2 * i + 1] = -13000;
+        }
+        const int bytes = static_cast<int>(pcm.size() * sizeof(int16_t));
+        for (const auto depth : {Duck::kMinus6Db, Duck::kMinus9Db}) {
+            ResetCodec();
+            rodakos::AudioOutputService output;
+            RODAK_CHECK(output.SetVolume(100));
+            RODAK_CHECK(output.OpenForOwner(owner, rate, 2, 16));
+            const int writes = volume_writes;
+            bool changed = true;
+            RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, Duck::kRelease, &changed));
+            RODAK_CHECK_FALSE(changed);
+            const double left = fake_codec::written[fake_codec::written.size() - 4];
+            const double right = fake_codec::written.back();
+            RODAK_CHECK(left < 11000 && left > 9000);
+            fake_codec::written.clear();
+            RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, depth, &changed));
+            RODAK_CHECK(changed);
+            const double target = std::pow(10., (depth == Duck::kMinus6Db ? -6. : -9.) / 20.);
+            auto check_gain = [&](int at, double gain) {
+                const auto offset = static_cast<size_t>(at - 1) * 4;
+                RODAK_CHECK(std::abs(fake_codec::written[offset] / left - gain) < .001);
+                RODAK_CHECK(std::abs(fake_codec::written[offset + 3] / right - gain) < .001);
+                RODAK_CHECK_EQ(fake_codec::written[offset], fake_codec::written[offset + 1]);
+                RODAK_CHECK_EQ(fake_codec::written[offset + 2], fake_codec::written[offset + 3]);
+            };
+            check_gain(attack, target + (1. - target) * std::exp(-1.));
+            check_gain(release, target);
+            fake_codec::written.clear();
+            RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, Duck::kRelease, &changed));
+            RODAK_CHECK(changed);
+            check_gain(release, 1. - (1. - target) * std::exp(-1.));
+            fake_codec::written.clear();
+            RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, Duck::kOff, &changed));
+            RODAK_CHECK_FALSE(changed);
+            check_gain(1, 1.);
+            RODAK_CHECK_EQ(volume_writes, writes);
+            RODAK_CHECK_EQ(output.volume(), 100);
+            RODAK_CHECK_EQ(codec_volume, Codec(100));
+        }
+    }
+}
+
+RODAK_TEST("Voice duck never touches the integer path and resets on close or a low volume") {
+    using Duck = rodakos::PlaybackDuck;
+    constexpr const char* owner = "voice-assistant";
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    RODAK_CHECK(output.SetVolume(100));
+    RODAK_CHECK(output.OpenForOwner(owner, 16000, 1, 16));
+    std::vector<int16_t> probe;
+    for (int n = -32768; n <= 32767; ++n) probe.push_back(static_cast<int16_t>(n));
+    const int bytes = static_cast<int>(probe.size() * sizeof(int16_t));
+    const std::vector<int16_t> silence(320);
+    bool changed = true;
+    RODAK_CHECK(output.WriteForOwner(owner, silence.data(), 640, Duck::kMinus9Db, &changed));
+    RODAK_CHECK_FALSE(changed);
+    RODAK_CHECK(output.WriteForOwner(owner, probe.data(), 640, Duck::kMinus9Db, &changed));
+    RODAK_CHECK(changed);
+    for (const int volume : {59, 0, 58}) {
+        RODAK_CHECK(output.SetVolume(volume));
+        fake_codec::written.clear();
+        RODAK_CHECK(output.WriteForOwner(owner, probe.data(), bytes, Duck::kMinus9Db, &changed));
+        RODAK_CHECK_FALSE(changed);
+        RODAK_CHECK_EQ(fake_codec::written.size(), probe.size() * 4);
+        for (size_t i = 0; i < fake_codec::written.size(); ++i)
+            RODAK_CHECK_EQ(fake_codec::written[i], probe[i / 4]);
+    }
+    RODAK_CHECK(output.SetVolume(100));
+    RODAK_CHECK(output.WriteForOwner(owner, probe.data(), 640, Duck::kRelease, &changed));
+    RODAK_CHECK_FALSE(changed);
+    RODAK_CHECK(output.WriteForOwner(owner, probe.data(), 640, Duck::kMinus6Db, &changed));
+    RODAK_CHECK(changed);
+    output.CloseForOwner(owner);
+    RODAK_CHECK(output.OpenForOwner(owner, 16000, 1, 16));
+    RODAK_CHECK(output.WriteForOwner(owner, probe.data(), 640, Duck::kRelease, &changed));
+    RODAK_CHECK_FALSE(changed);
+    output.CloseForOwner(owner);
+    RODAK_CHECK(output.OpenForOwner("music", 16000, 1, 16));
+    RODAK_CHECK_FALSE(output.WriteForOwner(owner, probe.data(), 640, Duck::kMinus6Db, &changed));
+    RODAK_CHECK_FALSE(changed);
+    RODAK_CHECK(output.WriteForOwner("music", probe.data(), 640, Duck::kMinus9Db, &changed));
+    RODAK_CHECK_FALSE(changed);
+}
+
+RODAK_TEST("A claimed duck cannot cross a temporary volume ceiling before the DAC write") {
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    constexpr auto owner = "voice-assistant";
+    RODAK_CHECK(output.SetVolume(100));
+    RODAK_CHECK(output.OpenForOwner(owner, 16000, 1, 16));
+    const auto claimed = output.duck_ineligible_epoch();
+    RODAK_CHECK(output.LimitVolumeForOwner(owner, 85));
+    RODAK_CHECK_EQ(output.effective_volume(), 85);
+    RODAK_CHECK(output.LimitVolumeForOwner(owner, 100));
+    RODAK_CHECK_EQ(output.effective_volume(), 100);
+    const std::vector<int16_t> pcm(320, 1000);
+    bool changed = true;
+    RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), 640, rodakos::PlaybackDuck::kMinus9Db,
+                                     &changed, claimed));
+    RODAK_CHECK_FALSE(changed);
+    RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), 640, rodakos::PlaybackDuck::kMinus9Db,
+                                     &changed, output.duck_ineligible_epoch()));
+    RODAK_CHECK(changed);
+}
+
+RODAK_TEST("Medium-volume voice ducking applies pure envelope attenuation in 60..85 without EQ or limiter") {
+    using Duck = rodakos::PlaybackDuck;
+    constexpr const char* owner = "voice-assistant";
+    constexpr int kRate = 16000;
+    const int attack = 15 * kRate / 1000;
+    const int release = 160 * kRate / 1000;
+    std::vector<int16_t> pcm(2 * release);
+    for (int i = 0; i < release; ++i) {
+        pcm[2 * i] = 26000;
+        pcm[2 * i + 1] = -13000;
+    }
+    const int bytes = static_cast<int>(pcm.size() * sizeof(int16_t));
+    for (const int volume : {60, 80, 85}) {
+        ResetCodec();
+        rodakos::AudioOutputService output;
+        RODAK_CHECK(output.SetVolume(volume));
+        RODAK_CHECK(output.OpenForOwner(owner, kRate, 2, 16));
+        const int writes = volume_writes;
+        bool changed = true;
+        // Without an active duck, 60..85 stays bit-exact with zero limiter compression (26000 stays 26000).
+        RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, Duck::kRelease, &changed));
+        RODAK_CHECK_FALSE(changed);
+        RODAK_CHECK_EQ(fake_codec::written[fake_codec::written.size() - 4], 26000);
+        RODAK_CHECK_EQ(fake_codec::written.back(), -13000);
+
+        fake_codec::written.clear();
+        RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, Duck::kMinus9Db, &changed));
+        RODAK_CHECK(changed);
+        const double target = std::pow(10., -9. / 20.);
+        auto check_gain = [&](int at, double gain) {
+            const auto offset = static_cast<size_t>(at - 1) * 4;
+            RODAK_CHECK(std::abs(fake_codec::written[offset] / 26000. - gain) < .001);
+            RODAK_CHECK(std::abs(fake_codec::written[offset + 3] / -13000. - gain) < .001);
+            RODAK_CHECK_EQ(fake_codec::written[offset], fake_codec::written[offset + 1]);
+            RODAK_CHECK_EQ(fake_codec::written[offset + 2], fake_codec::written[offset + 3]);
+        };
+        check_gain(attack, target + (1. - target) * std::exp(-1.));
+        check_gain(release, target);
+
+        fake_codec::written.clear();
+        RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, Duck::kRelease, &changed));
+        RODAK_CHECK(changed);
+        check_gain(release, 1. - (1. - target) * std::exp(-1.));
+
+        fake_codec::written.clear();
+        RODAK_CHECK(output.WriteForOwner(owner, pcm.data(), bytes, Duck::kOff, &changed));
+        RODAK_CHECK_FALSE(changed);
+        RODAK_CHECK_EQ(fake_codec::written[0], 26000);
+        RODAK_CHECK_EQ(fake_codec::written[3], -13000);
+        RODAK_CHECK_EQ(volume_writes, writes);
+        RODAK_CHECK_EQ(output.volume(), volume);
+        RODAK_CHECK_EQ(codec_volume, Codec(volume));
+    }
+}
+
+RODAK_TEST("Audio output recovers from a single transient open or open-volume I2C failure") {
+    ResetCodec();
+    rodakos::AudioOutputService output;
+    RODAK_CHECK(output.SetVolume(100));
+    fake_codec::fail_open_count = 1;
+    RODAK_CHECK(output.OpenForOwner("voice-assistant", 16000, 1, 16));
+    RODAK_CHECK_EQ(fake_codec::opens, 2);
+    RODAK_CHECK_EQ(fake_codec::closes, 0);
+    RODAK_CHECK_EQ(codec_volume, Codec(100));
+    output.CloseForOwner("voice-assistant");
+
+    ResetCodec();
+    rodakos::AudioOutputService output2;
+    RODAK_CHECK(output2.SetVolume(90));
+    fake_codec::fail_volume_write_count = 1;
+    RODAK_CHECK(output2.OpenForOwner("voice-assistant", 16000, 1, 16));
+    RODAK_CHECK_EQ(fake_codec::opens, 1);
+    RODAK_CHECK_EQ(fake_codec::closes, 0);
+    RODAK_CHECK_EQ(volume_writes, 2);
+    RODAK_CHECK_EQ(codec_volume, Codec(90));
+    output2.CloseForOwner("voice-assistant");
+
+    ResetCodec();
+    rodakos::AudioOutputService output3;
+    RODAK_CHECK(output3.SetVolume(90));
+    fake_codec::fail_volume_write_count = 2;
+    RODAK_CHECK_FALSE(output3.OpenForOwner("voice-assistant", 16000, 1, 16));
+    RODAK_CHECK_EQ(fake_codec::opens, 1);
+    RODAK_CHECK_EQ(fake_codec::closes, 1);
+    RODAK_CHECK_EQ(volume_writes, 2);
 }

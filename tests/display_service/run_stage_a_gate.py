@@ -387,6 +387,7 @@ def resolved_sdkconfig(build_components, board, product_json=None):
             values[f"CONFIG_RODAKOS_WAKE_{option}"] = "y"
         values["CONFIG_RODAKOS_VOICE_LOCAL_WAKE"] = "y"
         values["CONFIG_RODAKOS_VOICE_DIAGNOSTICS"] = "y"
+        values["CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK"] = "y"
     if "rodakos_apps" in build_components:
         for app in APP_LEAVES:
             values[f"CONFIG_RODAKOS_APP_{app}"] = "y"

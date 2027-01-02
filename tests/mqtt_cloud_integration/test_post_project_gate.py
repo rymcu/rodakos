@@ -199,7 +199,8 @@ def resolved_config(components, *, adc, **overrides):
         values.update({"CONFIG_RODAKOS_WAKE_AEC": "y", "CONFIG_RODAKOS_WAKE_AGC": "y",
                        "CONFIG_RODAKOS_WAKE_CHIME": "y",
                        "CONFIG_RODAKOS_VOICE_LOCAL_WAKE": "y",
-                       "CONFIG_RODAKOS_VOICE_DIAGNOSTICS": "y"})
+                       "CONFIG_RODAKOS_VOICE_DIAGNOSTICS": "y",
+                       "CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK": "y"})
     if "rodakos_apps" in components:
         values.update({symbol: "y" for symbol in APP_LEAVES})
     for name, value in overrides.items():
@@ -1271,6 +1272,7 @@ class PostProjectGateTests(unittest.TestCase):
             ("rodakos_camera", "CONFIG_RODAKOS_CAMERA_CALIBRATION"),
             ("rodakos_voice", "CONFIG_RODAKOS_VOICE_LOCAL_WAKE"),
             ("rodakos_voice", "CONFIG_RODAKOS_VOICE_DIAGNOSTICS"),
+            ("rodakos_voice", "CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK"),
         )
         for owner, symbol in owned:
             with self.subTest(owner=owner, symbol=symbol):

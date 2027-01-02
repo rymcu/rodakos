@@ -360,7 +360,8 @@ STAGE_B_OWNERS = (
     ("CONFIG_RODAKOS_WAKE_", "rodakos_voice", (
         "CONFIG_RODAKOS_WAKE_AEC", "CONFIG_RODAKOS_WAKE_AGC", "CONFIG_RODAKOS_WAKE_CHIME")),
     ("CONFIG_RODAKOS_VOICE_", "rodakos_voice", (
-        "CONFIG_RODAKOS_VOICE_LOCAL_WAKE", "CONFIG_RODAKOS_VOICE_DIAGNOSTICS")),
+        "CONFIG_RODAKOS_VOICE_LOCAL_WAKE", "CONFIG_RODAKOS_VOICE_DIAGNOSTICS",
+        "CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK")),
     ("CONFIG_RODAKOS_APP_", "rodakos_apps", tuple(f"CONFIG_RODAKOS_APP_{name}" for name in (
         "ASSISTANT", "CALENDAR", "CAMERA", "CLOCK", "FILES", "GYRO", "MESSAGES", "MUSIC",
         "PHOTOS", "RECORDER", "SMART", "SYSTEM_INFO", "THEMES", "WOL"))),
@@ -441,6 +442,8 @@ STAGE_B_LEAF_UNITS = {
                                          _VOICE + "voice_wake_settings.cc"),
                                         (r"\brodakos::VoiceWakeService::", r"\brodakos::VoiceWakeFrontend::",
                                          r"^_binary_rodakos_voice_models_start$")),
+    "CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK": ((_VOICE + "voice_dual_mic_sidechannel.cc",),
+                                           (r"\brodakos::VoiceDualMicSidechannel::",)),
     "CONFIG_RODAKOS_VOICE_DIAGNOSTICS": ((_VOICE + "voice_aec_diagnostic_capture.cc",
                                           _VOICE + "voice_aec_diagnostic_console.cc",
                                           _VOICE + "voice_diagnostic_audio_buffer.cc",

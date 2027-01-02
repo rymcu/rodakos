@@ -157,6 +157,10 @@ bool AudioCodecInput::ReadForOwner(const char*, void* output, int bytes) {
     }
     auto* samples = static_cast<int16_t*>(output);
     const size_t count = static_cast<size_t>(bytes) / sizeof(int16_t);
+    if (fill_tdm) {
+        fill_tdm(samples, count / 4, read_call);
+        return true;
+    }
     std::fill_n(samples, count, sample_value);
     if (reference_amplitude != 0) {
         for (size_t frame = 0; frame * 4 + 1 < count; ++frame) {

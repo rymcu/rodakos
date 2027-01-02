@@ -21,6 +21,7 @@ set(_rodak_voice_srcs
     "phone_os/voice_assistant_reconnect_coordinator.cc"
     "phone_os/voice_assistant_service.cc"
     "phone_os/voice_audio_frontend.cc"
+    "phone_os/voice_dual_mic_sidechannel.cc"
     "phone_os/voice_barge_in_policy.cc"
     "phone_os/voice_caption_timeline.cc"
     "phone_os/voice_conversation_policy.cc"
@@ -42,7 +43,7 @@ set(_rodak_voice_srcs
 )
 
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
-    foreach(_rodak_voice_leaf LOCAL_WAKE DIAGNOSTICS)
+    foreach(_rodak_voice_leaf LOCAL_WAKE DIAGNOSTICS DUAL_MIC_DUCK)
         if(NOT DEFINED CONFIG_RODAKOS_VOICE_${_rodak_voice_leaf})
             message(FATAL_ERROR
                 "rodakos_voice: CONFIG_RODAKOS_VOICE_${_rodak_voice_leaf} is missing from "
@@ -70,6 +71,10 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
             "phone_os/voice_wake_echo_diagnostic.cc"
             "phone_os/voice_wake_evaluator.cc")
     endif()
+    if(NOT CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK)
+        list(REMOVE_ITEM _rodak_voice_srcs
+            "phone_os/voice_dual_mic_sidechannel.cc")
+    endif()
 endif()
 
 idf_component_register(
@@ -77,6 +82,24 @@ idf_component_register(
     INCLUDE_DIRS "." "phone_os"
     REQUIRES ${_rodak_voice_requires}
 )
+
+if(CONFIG_IDF_TARGET_ESP32S3)
+    # Keep hot code compact for the 16 KiB shared ICache while preserving FP contraction
+    # and hand-written PIE kernels inside the dual-mic detector.
+    set_source_files_properties("phone_os/voice_dual_mic_sidechannel.cc" PROPERTIES
+        COMPILE_OPTIONS "-Os;-ffast-math")
+endif()
+
+set(RODAKOS_VOICE_DUCK_DB "9" CACHE STRING "Conversation duck depth in dB (0 observes only)")
+set_property(CACHE RODAKOS_VOICE_DUCK_DB PROPERTY STRINGS 0 6 9)
+if(NOT RODAKOS_VOICE_DUCK_DB MATCHES "^(0|6|9)$")
+    message(FATAL_ERROR "RODAKOS_VOICE_DUCK_DB must be 0, 6 or 9")
+endif()
+set_source_files_properties(
+    "phone_os/voice_assistant_service.cc"
+    "phone_os/voice_audio_frontend.cc"
+    PROPERTIES
+    COMPILE_DEFINITIONS "RODAKOS_VOICE_DUCK_DB=${RODAKOS_VOICE_DUCK_DB}")
 
 idf_build_get_property(_rodak_release_tests RODAKOS_RELEASE_TESTS)
 if(_rodak_release_tests OR RODAKOS_RELEASE_TESTS)

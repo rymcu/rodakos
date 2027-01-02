@@ -115,12 +115,17 @@ public:
     // playback task and so it cannot end the interaction itself.
     bool FinishWrite(bool written, uint32_t claimed_generation) {
         writing_ = false;
+        if (claimed_generation != clear_generation_) return false;
         if (!written) {
             ++stats.write_failures;
             failed_ = true;
         }
-        return written && claimed_generation == clear_generation_;
+        return written;
     }
+
+    // Abandons an unwritten claimed frame after a cancel or clear without
+    // flagging a playback write failure.
+    void AbandonWrite() { writing_ = false; }
 
     // The playback task is leaving; no frame of it is in flight any more.
     void ReleaseWriter() { writing_ = false; }

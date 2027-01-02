@@ -160,6 +160,7 @@ CancelledStartResult RunCancelledStart(Fixture& fixture, const CancelledStartPtr
         started = value ? 1 : 0;
     });
     result.paused = probe->pause.Wait();
+    std::atomic<bool> probe_open{result.paused};
     std::atomic<int> running{-1};
     std::atomic<int> signaled{-1};
     std::atomic<int> replaced{-1};
@@ -168,6 +169,10 @@ CancelledStartResult RunCancelledStart(Fixture& fixture, const CancelledStartPtr
         running = service.IsRunning() ? 1 : 0;
         const uint8_t sdp[] = {'v', '=', '0'};
         signaled = service.HandleRemoteMessage(ESP_PEER_MSG_TYPE_SDP, sdp, sizeof(sdp)) ? 1 : 0;
+        // A broken Stop can hold the outer Start lock until the timeout
+        // releases the callback. Starting a peer then races the old cleanup
+        // and can strand a task. Leave the timed-out probe unanswered.
+        if (!probe_open.load()) return;
         const bool admitted = service.Start({}, [](auto, auto&&) {});
         // A wrongly admitted replacement is stopped before the pause can be released. Otherwise
         // the cancelled generation's settlement would clear the replacement's peer task handle
@@ -182,6 +187,7 @@ CancelledStartResult RunCancelledStart(Fixture& fixture, const CancelledStartPtr
     std::this_thread::sleep_for(30ms);
     // An external Stop must wait for this Start generation's cleanup and terminal callback.
     result.stop_returned_early = stop_returned.load();
+    probe_open = false;
     probe->pause.Release();
     entries.join();
     stopping.join();

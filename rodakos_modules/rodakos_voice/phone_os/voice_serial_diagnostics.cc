@@ -5,6 +5,9 @@
 #include "phone_os/voice_assistant_service.h"
 #include "phone_os/voice_audio_frontend.h"
 #include "phone_os/voice_features.h"
+#if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS && RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+#include "phone_os/voice_dual_mic_sidechannel.h"
+#endif
 #include "phone_os/voice_wake_echo_diagnostic.h"
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE
 #include "phone_os/voice_wake_service.h"
@@ -84,6 +87,38 @@ bool HandleVoiceSerialDiagnosticCommand(const VoiceSerialDiagnosticTargets& targ
         PrintVoiceStartup(voice_assistant->GetStartupMilestones());
         return true;
     }
+#if defined(ESP_PLATFORM) && RODAKOS_VOICE_HAS_DIAGNOSTICS && RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+    if (command == "voice_diag dual_mic_bench") {
+        if (audio_frontend->IsRunning() ||
+            voice_assistant->GetPhaseSnapshot() != VoiceAssistantPhase::kIdle) {
+            return false;
+        }
+        VoiceDualMicSidechannel::BenchmarkResult result{};
+        if (!VoiceDualMicSidechannel::RunSilentBenchmark(result)) return false;
+        std::fprintf(stdout,
+            "RODAK_DUAL_MIC_BENCH {\"state_bytes\":%" PRIu32
+            ",\"in_dram\":%s,\"hot_in_dram\":%s"
+            ",\"warm_blocks\":%" PRIu32 ",\"warm_cpu_blocks\":%" PRIu32
+            ",\"warm_mean_cpu_us\":%" PRIu32 ",\"warm_max_cpu_us\":%" PRIu32
+            ",\"warm_cpu_ge_350us\":%" PRIu32
+            ",\"warm_evidence_hops\":%" PRIu32 ",\"warm_candidates\":%" PRIu32
+            ",\"cold_blocks\":%" PRIu32 ",\"cold_cpu_blocks\":%" PRIu32
+            ",\"cold_mean_cpu_us\":%" PRIu32 ",\"cold_max_cpu_us\":%" PRIu32
+            ",\"cold_cpu_ge_350us\":%" PRIu32
+            ",\"cold_evidence_hops\":%" PRIu32 ",\"cold_candidates\":%" PRIu32 "}\n",
+            result.state_bytes,
+            result.in_dram ? "true" : "false",
+            result.hot_in_dram ? "true" : "false",
+            result.warm_blocks, result.warm_cpu_blocks, result.warm_mean_cpu_us,
+            result.warm_max_cpu_us, result.warm_cpu_ge_350us,
+            result.warm_evidence_hops, result.warm_candidates,
+            result.cold_blocks, result.cold_cpu_blocks, result.cold_mean_cpu_us,
+            result.cold_max_cpu_us, result.cold_cpu_ge_350us,
+            result.cold_evidence_hops, result.cold_candidates);
+        std::fflush(stdout);
+        return true;
+    }
+#endif
     if (command == "voice_diag jitter" || command == "voice_diag burst") {
         const auto mode = command == "voice_diag burst" ? VoiceReplayMode::kBurst : VoiceReplayMode::kJitter;
         return voice_assistant->StartPlaybackDiagnostic(mode, PrintVoiceReplayResult) ==

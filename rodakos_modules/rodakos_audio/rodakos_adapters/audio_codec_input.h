@@ -46,6 +46,7 @@ public:
 
     bool IsReady() const { return initialized_; }
     bool IsOpen() const;
+    bool IsFourSlotTdm() const;
 
 private:
     bool InitLocked();
@@ -59,6 +60,7 @@ private:
 
     bool initialized_ = false;
     bool codec_open_ = false;
+    bool is_tdm_4slot_ = false;
     uint32_t sample_rate_ = 0;
     uint16_t channels_ = 0;
     uint16_t bits_per_sample_ = 0;

@@ -580,6 +580,17 @@ STAGE_B_CATALOG: tuple[dict[str, Any], ...] = (
         "help": "Compiles USB serial voice diagnostic commands, AEC capture, and synthetic wake evaluation.",
     },
     {
+        "key": "CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK",
+        "title": "Dual-Mic Spatial Playback Ducking",
+        "zh_title": "播报期双麦空间残差压低 (DUAL_MIC_DUCK)",
+        "type": "bool",
+        "default": True,
+        "owner_component": "rodakos_voice",
+        "owner_feature": "voice",
+        "flash_delta_bytes": 6_144,
+        "help": "Compiles VoiceDualMicSidechannel for four-slot TDM high-volume far-field double-talk ducking.",
+    },
+    {
         "key": "CONFIG_RODAKOS_WAKE_AEC",
         "title": "Wake-Time Speaker Echo Cancellation (AEC)",
         "zh_title": "本地唤醒回声消除 (WAKE_AEC)",
