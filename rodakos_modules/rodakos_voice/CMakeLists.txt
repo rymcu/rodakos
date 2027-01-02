@@ -24,6 +24,7 @@ set(_rodak_voice_srcs
     "phone_os/voice_dual_mic_sidechannel.cc"
     "phone_os/voice_barge_in_policy.cc"
     "phone_os/voice_caption_timeline.cc"
+    "phone_os/voice_conversation_output_mixer.cc"
     "phone_os/voice_conversation_policy.cc"
     "phone_os/voice_diagnostic_audio_buffer.cc"
     "phone_os/voice_identity.cc"
@@ -95,11 +96,20 @@ set_property(CACHE RODAKOS_VOICE_DUCK_DB PROPERTY STRINGS 0 6 9)
 if(NOT RODAKOS_VOICE_DUCK_DB MATCHES "^(0|6|9)$")
     message(FATAL_ERROR "RODAKOS_VOICE_DUCK_DB must be 0, 6 or 9")
 endif()
+set(RODAKOS_VOICE_WIDEBAND_BYPASS "1" CACHE STRING "Enable wideband non-playback uplink bypass (0 disables)")
+set_property(CACHE RODAKOS_VOICE_WIDEBAND_BYPASS PROPERTY STRINGS 0 1)
+if(NOT RODAKOS_VOICE_WIDEBAND_BYPASS MATCHES "^(0|1)$")
+    message(FATAL_ERROR "RODAKOS_VOICE_WIDEBAND_BYPASS must be 0 or 1")
+endif()
 set_source_files_properties(
     "phone_os/voice_assistant_service.cc"
-    "phone_os/voice_audio_frontend.cc"
     PROPERTIES
     COMPILE_DEFINITIONS "RODAKOS_VOICE_DUCK_DB=${RODAKOS_VOICE_DUCK_DB}")
+set_source_files_properties(
+    "phone_os/voice_audio_frontend.cc"
+    PROPERTIES
+    COMPILE_DEFINITIONS
+    "RODAKOS_VOICE_DUCK_DB=${RODAKOS_VOICE_DUCK_DB};RODAKOS_VOICE_WIDEBAND_BYPASS=${RODAKOS_VOICE_WIDEBAND_BYPASS}")
 
 idf_build_get_property(_rodak_release_tests RODAKOS_RELEASE_TESTS)
 if(_rodak_release_tests OR RODAKOS_RELEASE_TESTS)
