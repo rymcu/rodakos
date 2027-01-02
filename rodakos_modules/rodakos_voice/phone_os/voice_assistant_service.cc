@@ -830,6 +830,7 @@ void VoiceAssistantService::ProcessInterrupt() {
     bool manual = false;
     bool active = false;
     bool was_draining_tail = false;
+    const int64_t process_enter_us = esp_timer_get_time();
     xSemaphoreTake(mutex_, portMAX_DELAY);
     active = initialized_ && !deinitializing_ && !stopping_ && transport_active_ &&
              phase_ == VoiceAssistantPhase::kSpeaking;
@@ -842,6 +843,10 @@ void VoiceAssistantService::ProcessInterrupt() {
         HasQueuedSpeakingStopLocked(generation);
     interrupt_was_draining_tail_ = false;
     if (active) {
+        interrupt_timing_.generation = generation;
+        interrupt_timing_.playback_epoch = playback_epoch;
+        interrupt_timing_.manual = manual;
+        interrupt_timing_.interrupt_process_enter_us = process_enter_us;
         ClearPlaybackLocked();
         playback_.ClearDeadline();
         if (playback_.running() && playback_task_ != nullptr) {
@@ -889,7 +894,16 @@ void VoiceAssistantService::ProcessInterrupt() {
         vTaskDelay(1);
     }
     if (local_playback_idle && audio_output_.IsOpenForOwner(kFocusOwner)) {
+        const int64_t close_begin_us = esp_timer_get_time();
         audio_output_.CloseForOwner(kFocusOwner);
+        const int64_t close_return_us = esp_timer_get_time();
+        xSemaphoreTake(mutex_, portMAX_DELAY);
+        if (interrupt_timing_.output_close_return_us == 0) {
+            interrupt_timing_.output_close_begin_us = close_begin_us;
+            interrupt_timing_.output_close_return_us = close_return_us;
+            interrupt_timing_.closed_by_playback_task = false;
+        }
+        xSemaphoreGive(mutex_);
     }
 
     // Commit local playback-stopped state and refresh natural tail classification once
@@ -926,12 +940,16 @@ void VoiceAssistantService::ProcessInterrupt() {
     // open a pre-input.start VAD sequence whose later vad:end would be rejected as unpaired.
     const bool send_vad_events = device_vad && !suppress_vad && !was_draining_tail;
     const uint32_t vad_sequence = send_vad_events ? ++vad_sequence_ : 0;
+    const int64_t vad_start_begin_us = send_vad_events ? esp_timer_get_time() : 0;
     const bool vad_sent = !send_vad_events || transport_.SendVadStart(
         "esp-sr", vad_sequence, onset_ms, generation, playback_epoch);
+    const int64_t vad_start_return_us = send_vad_events ? esp_timer_get_time() : 0;
     const auto vad_failure = vad_sent ? VoiceTransportFailure{} : transport_.last_failure();
+    const int64_t abort_begin_us = esp_timer_get_time();
     const bool sent = transport_.SendAbortSpeaking(
         device_vad ? VoiceAbortReason::kVadDetected : VoiceAbortReason::kWakeWordDetected,
         generation, playback_epoch);
+    const int64_t abort_return_us = esp_timer_get_time();
     const auto abort_failure = sent ? VoiceTransportFailure{} : transport_.last_failure();
     // Ensure any speaker write that was still in flight during control sends has finished
     // and the DAC is closed before committing listening state.
@@ -944,12 +962,28 @@ void VoiceAssistantService::ProcessInterrupt() {
     xSemaphoreGive(mutex_);
     WaitForPlaybackIdle();
     if (audio_output_.IsOpenForOwner(kFocusOwner)) {
+        const int64_t close_begin_us = esp_timer_get_time();
         audio_output_.CloseForOwner(kFocusOwner);
+        const int64_t close_return_us = esp_timer_get_time();
+        xSemaphoreTake(mutex_, portMAX_DELAY);
+        if (interrupt_timing_.output_close_return_us == 0) {
+            interrupt_timing_.output_close_begin_us = close_begin_us;
+            interrupt_timing_.output_close_return_us = close_return_us;
+            interrupt_timing_.closed_by_playback_task = false;
+        }
+        xSemaphoreGive(mutex_);
     }
     // After output.stop the server has already closed that reply and waits for input.start
     // before opening the next turn, so tail barge-in re-arms follow-up listening explicitly.
     const bool rearm_follow_up = !device_vad || was_draining_tail;
+    VoiceInterruptTimingSnapshot timing_snapshot{};
     xSemaphoreTake(mutex_, portMAX_DELAY);
+    interrupt_timing_.was_draining_tail = was_draining_tail;
+    interrupt_timing_.vad_start_begin_us = vad_start_begin_us;
+    interrupt_timing_.vad_start_return_us = vad_start_return_us;
+    interrupt_timing_.abort_begin_us = abort_begin_us;
+    interrupt_timing_.abort_return_us = abort_return_us;
+    timing_snapshot = interrupt_timing_;
     interrupt_processing_ = false;
     if (!stopping_ && transport_generation_ == generation) {
         playback_.ClearDeadline();
@@ -988,6 +1022,25 @@ void VoiceAssistantService::ProcessInterrupt() {
              generation, vad_sequence, onset_ms,
              device_vad ? (suppress_vad ? "suppressed" : (vad_sent ? "yes" : "no")) : "not-needed",
              sent ? "yes" : "no", manual ? "wake-word" : "esp-sr");
+    const auto delta_ms = [](int64_t end_us, int64_t begin_us) -> long long {
+        return (end_us > 0 && begin_us > 0 && end_us >= begin_us)
+            ? static_cast<long long>((end_us - begin_us) / 1000)
+            : -1LL;
+    };
+    ESP_LOGI(TAG, "Interrupt timing: confirm_to_quiesce_us=%lld confirm_to_close_ms=%lld"
+             " close_us=%lld confirm_to_vad_ms=%lld confirm_to_abort_ms=%lld closed_by=%s",
+             static_cast<long long>(
+                 timing_snapshot.playback_quiesced_us >= timing_snapshot.interrupt_confirm_us
+                     ? timing_snapshot.playback_quiesced_us - timing_snapshot.interrupt_confirm_us
+                     : 0),
+             delta_ms(timing_snapshot.output_close_return_us, timing_snapshot.interrupt_confirm_us),
+             static_cast<long long>(
+                 timing_snapshot.output_close_return_us >= timing_snapshot.output_close_begin_us
+                     ? timing_snapshot.output_close_return_us - timing_snapshot.output_close_begin_us
+                     : 0),
+             delta_ms(timing_snapshot.vad_start_return_us, timing_snapshot.interrupt_confirm_us),
+             delta_ms(timing_snapshot.abort_return_us, timing_snapshot.interrupt_confirm_us),
+             timing_snapshot.closed_by_playback_task ? "playback-task" : "process-interrupt");
     if (!vad_sent || !sent) {
         HandleTransportFailure(!vad_sent ? vad_failure : abort_failure);
         return;
@@ -1113,6 +1166,16 @@ VoiceAssistantState VoiceAssistantService::GetState() {
     state.recorder_name = recorder_.name();
     xSemaphoreGive(mutex_);
     return state;
+}
+
+VoiceInterruptTimingSnapshot VoiceAssistantService::GetLastInterruptTimingSnapshot() {
+    if (mutex_ == nullptr) {
+        return {};
+    }
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const VoiceInterruptTimingSnapshot copy = interrupt_timing_;
+    xSemaphoreGive(mutex_);
+    return copy;
 }
 
 VoiceStatusLightSnapshot VoiceAssistantService::GetStatusLightSnapshot() {
@@ -1731,8 +1794,15 @@ void VoiceAssistantService::PlaybackTask() {
 #endif
         xSemaphoreGive(mutex_);
         if (close_for_interrupt) {
+            const int64_t close_begin_us = esp_timer_get_time();
             audio_output_.CloseForOwner(kFocusOwner);
+            const int64_t close_return_us = esp_timer_get_time();
             xSemaphoreTake(mutex_, portMAX_DELAY);
+            if (interrupt_timing_.output_close_return_us == 0) {
+                interrupt_timing_.output_close_begin_us = close_begin_us;
+                interrupt_timing_.output_close_return_us = close_return_us;
+                interrupt_timing_.closed_by_playback_task = true;
+            }
             playback_closing_ = false;
             xSemaphoreGive(mutex_);
             continue;
@@ -1859,7 +1929,12 @@ void VoiceAssistantService::PlaybackTask() {
             if (replay) write_us = esp_timer_get_time() - write_start;
 #endif
         }
+        const int64_t write_return_us = codec_open ? esp_timer_get_time() : 0;
         xSemaphoreTake(mutex_, portMAX_DELAY);
+        if (write_return_us != 0 &&
+            (interrupt_pending_ || interrupt_processing_ || playback_interrupt_close_pending_)) {
+            interrupt_timing_.last_write_return_us = write_return_us;
+        }
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
         if (replay) VoiceReplayStats::Peak(replay_.speaker_write_max_us, write_us);
 #endif
@@ -1922,6 +1997,12 @@ bool VoiceAssistantService::HasQueuedSpeakingStopLocked(uint32_t generation) con
 }
 
 void VoiceAssistantService::QuiescePlaybackOnInterruptConfirmLocked() {
+    const int64_t confirm_us = esp_timer_get_time();
+    interrupt_timing_ = {};
+    interrupt_timing_.generation = transport_generation_;
+    interrupt_timing_.playback_epoch = playback_epoch_policy_.current_epoch();
+    interrupt_timing_.manual = interrupt_manual_;
+    interrupt_timing_.interrupt_confirm_us = confirm_us;
     interrupt_was_draining_tail_ =
         playback_.end_pending() || follow_up_rearm_pending_ ||
         HasQueuedSpeakingStopLocked(transport_generation_);
@@ -1933,6 +2014,7 @@ void VoiceAssistantService::QuiescePlaybackOnInterruptConfirmLocked() {
     if (playback_task_ != nullptr) {
         xTaskNotifyGive(playback_task_);
     }
+    interrupt_timing_.playback_quiesced_us = esp_timer_get_time();
 }
 
 void VoiceAssistantService::WaitForPlaybackIdle() {
@@ -3042,10 +3124,12 @@ bool VoiceAssistantService::SendNextAudioFrame() {
     playback_vad_speech_active_ = speaking_active && fresh_vad && frame.vad_speech;
     playback_vad_speech_updated_us_ = playback_vad_speech_active_
         ? frame_now_us - std::max<int32_t>(0, frame_age_ms) * 1000 : 0;
+    bool confirmed_barge_in_this_frame = false;
     if (speaking_active &&
         barge_in_policy_.Observe(frame.timestamp_ms, frame.config.frame_duration_ms,
                                  fresh_vad, frame.vad_speech, evidence_power, frame.input_power,
                                  onset_ms, frame.adc_headroom, frame.gain_transition)) {
+        confirmed_barge_in_this_frame = true;
         interrupt_pending_ = true;
         interrupt_manual_ = false;
         interrupt_onset_ms_ = onset_ms;
@@ -3089,7 +3173,18 @@ bool VoiceAssistantService::SendNextAudioFrame() {
         return true;
     }
     if (!transport_.SendAudio(packet, transport_generation)) {
+        if (confirmed_barge_in_this_frame) {
+            const int64_t send_return_us = esp_timer_get_time();
+            xSemaphoreTake(mutex_, portMAX_DELAY);
+            interrupt_timing_.send_audio_return_us = send_return_us;
+            xSemaphoreGive(mutex_);
+        }
         HandleTransportFailure(transport_.last_failure());
+    } else if (confirmed_barge_in_this_frame) {
+        const int64_t send_return_us = esp_timer_get_time();
+        xSemaphoreTake(mutex_, portMAX_DELAY);
+        interrupt_timing_.send_audio_return_us = send_return_us;
+        xSemaphoreGive(mutex_);
     }
     return true;
 }

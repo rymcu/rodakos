@@ -2459,6 +2459,99 @@ RODAK_TEST("barge-in closes output and resets downlink decoder before SendVadSta
     }
 }
 
+RODAK_TEST("interrupt timing records monotonic close-before-network milestones and blocks duplicate interrupt") {
+    struct ReleaseGatesOnExit {
+        std::vector<retirement_host::Gate*> gates;
+        decltype(Fixture::transport)* transport = nullptr;
+        ~ReleaseGatesOnExit() {
+            if (transport != nullptr) {
+                transport->on_send_vad_start = {};
+                transport->on_send_abort = {};
+                transport->on_send_audio = {};
+            }
+            fake_codec::SetOnWrite({});
+            for (auto* g : gates) g->Release();
+        }
+    };
+    struct EmitPayloadScope {
+        EmitPayloadScope() { fake_opus_encoder::emit_payload = true; }
+        ~EmitPayloadScope() { fake_opus_encoder::emit_payload = false; }
+    } emit_payload_scope;
+
+    Fixture f;
+    f.StartInitialized();
+    retirement_host::Gate write_gate;
+    retirement_host::Gate send_audio_gate;
+    retirement_host::Gate abort_gate;
+    ReleaseGatesOnExit cleanup{{&write_gate, &send_audio_gate, &abort_gate}, &f.transport};
+    std::atomic<int> writes{0};
+    fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 1);
+    for (uint8_t marker = 1; marker <= 6; ++marker) f.transport.SpeakingAudio(marker, 1);
+    RODAK_CHECK(write_gate.Wait());
+    std::this_thread::sleep_for(480ms);
+
+    uint32_t frame_ts = NowMs();
+    rodakos::VoicePcmFrame quiet = SpeechFrame(0);
+    quiet.vad_speech = false;
+    std::fill(quiet.samples.begin(), quiet.samples.end(), 0);
+    for (int i = 0; i < 4; ++i) {
+        quiet.timestamp_ms = frame_ts;
+        f.recorder.PushFrame(quiet);
+        std::this_thread::sleep_for(60ms);
+        frame_ts += 60;
+    }
+    for (int i = 0; i < 5; ++i) {
+        f.recorder.PushFrame(SpeechFrame(frame_ts));
+        std::this_thread::sleep_for(60ms);
+        frame_ts += 60;
+    }
+    const unsigned expected_popped = f.recorder.popped.load();
+    RODAK_CHECK(WaitUntil([&] { return f.transport.audio_sends.load() >= expected_popped; }));
+    const unsigned sends_before_confirm = f.transport.audio_sends.load();
+    f.transport.on_send_audio = [&](unsigned send_index) {
+        if (send_index == sends_before_confirm + 1U) send_audio_gate.Enter();
+    };
+    f.transport.on_send_abort = [&] { abort_gate.Enter(); };
+
+    f.recorder.PushFrame(SpeechFrame(frame_ts));
+    RODAK_CHECK(send_audio_gate.Wait());
+    // Release the in-flight speaker write while SendAudio stalls for 250 ms; PlaybackTask
+    // must close hardware immediately and finish long before SendAudio unblocks.
+    write_gate.Release();
+    RODAK_CHECK(WaitUntil([&] { return !fake_codec::open; }));
+    std::this_thread::sleep_for(250ms);
+    send_audio_gate.Release();
+
+    // While ProcessInterrupt is blocked in SendAbortSpeaking, a duplicate manual
+    // InterruptSpeaking request must be rejected with zero extra aborts.
+    RODAK_CHECK(abort_gate.Wait());
+    RODAK_CHECK_FALSE(f.service.InterruptSpeaking());
+    abort_gate.Release();
+
+    RODAK_CHECK(WaitUntil([&] {
+        return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
+    }));
+    RODAK_CHECK_EQ(f.transport.aborts.load(), 1U);
+
+    const auto timing = f.service.GetLastInterruptTimingSnapshot();
+    RODAK_CHECK(timing.closed_by_playback_task);
+    RODAK_CHECK_FALSE(timing.manual);
+    RODAK_CHECK_FALSE(timing.was_draining_tail);
+    RODAK_CHECK(timing.interrupt_confirm_us > 0);
+    RODAK_CHECK(timing.playback_quiesced_us >= timing.interrupt_confirm_us);
+    RODAK_CHECK(timing.last_write_return_us >= timing.interrupt_confirm_us);
+    RODAK_CHECK(timing.output_close_begin_us >= timing.playback_quiesced_us);
+    RODAK_CHECK(timing.output_close_return_us >= timing.output_close_begin_us);
+    RODAK_CHECK(timing.output_close_return_us - timing.interrupt_confirm_us <= 80 * 1000);
+    RODAK_CHECK(timing.send_audio_return_us > timing.output_close_return_us);
+    RODAK_CHECK(timing.interrupt_process_enter_us >= timing.send_audio_return_us);
+    RODAK_CHECK(timing.vad_start_begin_us >= timing.interrupt_process_enter_us);
+    RODAK_CHECK(timing.vad_start_return_us >= timing.vad_start_begin_us);
+    RODAK_CHECK(timing.abort_begin_us >= timing.vad_start_return_us);
+    RODAK_CHECK(timing.abort_return_us >= timing.abort_begin_us);
+}
+
 RODAK_TEST("turn.accepted shows waiting for a reply until output.start") {
     Fixture f;
     f.StartInitialized();
