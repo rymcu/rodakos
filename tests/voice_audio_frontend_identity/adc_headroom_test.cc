@@ -605,7 +605,7 @@ RODAK_TEST("Active conversation TTS playback latches 24 dB across inter-clause p
     RODAK_CHECK(OpenedAtNormalGain(frontend));
 }
 
-RODAK_TEST("Active conversation TTS playback pre-engages 24 dB immediately when user volume is >= 85") {
+RODAK_TEST("Active conversation TTS playback pre-engages 24 dB immediately when user volume is >= 75") {
     static int volume = 100;
     host::Reset();
     rodakos::AudioCodecInput input;
@@ -623,17 +623,19 @@ RODAK_TEST("Active conversation TTS playback pre-engages 24 dB immediately when 
     volume = 100;
     check(30, Profile::kAecReference0Db);
 
-    // Below volume 85, playback start keeps 30 dB unless acoustic reference trips headroom.
-    volume = 84;
+    // Below volume 75, playback start keeps 30 dB unless acoustic reference trips headroom.
+    volume = 74;
     frontend.SetPlaybackActive(true);
-    check(30, Profile::kAecReference3Db);
+    check(30, Profile::kAecReference6Db);
     RODAK_CHECK_FALSE(frontend.adc_headroom_active_);
 
-    // At volume >= 85 (85..100), playback start pre-engages 24 dB immediately without waiting
-    // for a mid-utterance loud syllable peak, and holds it steady across inter-clause silence.
-    volume = 85;
-    check(24, Profile::kAecReference0Db);
-    RODAK_CHECK(frontend.adc_headroom_active_);
+    // At volume >= 75 (75..100, covering Vol 80), playback start pre-engages 24 dB immediately
+    // without waiting for a mid-utterance loud syllable peak, and holds it steady across pauses.
+    for (const int engaged_volume : {75, 80, 85}) {
+        volume = engaged_volume;
+        check(24, Profile::kAecReference0Db);
+        RODAK_CHECK(frontend.adc_headroom_active_);
+    }
 
     volume = 100;
     PlaybackStopped(frontend);
