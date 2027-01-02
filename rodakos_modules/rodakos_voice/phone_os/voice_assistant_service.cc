@@ -345,8 +345,11 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
     barge_in_listening_vad_fallback_ = false;
     last_listening_speech_ = {};
     interrupt_onset_ms_ = 0;
+    interrupt_processing_ = false;
     interrupt_manual_ = false;
     interrupt_was_draining_tail_ = false;
+    playback_interrupt_close_pending_ = false;
+    playback_closing_ = false;
     reconnect_pending_ = false;
     playback_epoch_policy_.Reset();
     interaction_generation = NextRealtimeVoiceGeneration(interaction_generation_);
@@ -809,7 +812,7 @@ bool VoiceAssistantService::InterruptSpeaking() {
     const bool accepted = initialized_ && !deinitializing_ && !stopping_ &&
                           io_running_ && transport_active_ &&
                           phase_ == VoiceAssistantPhase::kSpeaking &&
-                          !interrupt_pending_ && !speaking_interrupted_;
+                          !interrupt_pending_ && !interrupt_processing_ && !speaking_interrupted_;
     if (accepted) {
         interrupt_pending_ = true;
         interrupt_manual_ = true;
@@ -841,6 +844,12 @@ void VoiceAssistantService::ProcessInterrupt() {
     if (active) {
         ClearPlaybackLocked();
         playback_.ClearDeadline();
+        if (playback_.running() && playback_task_ != nullptr) {
+            playback_interrupt_close_pending_ = true;
+            xTaskNotifyGive(playback_task_);
+        }
+    } else {
+        interrupt_processing_ = false;
     }
     const bool announce = announce_;
     xSemaphoreGive(mutex_);
@@ -850,7 +859,64 @@ void VoiceAssistantService::ProcessInterrupt() {
     if (announce) {
         // 播报会话没有对话可接：打断就是结束播报。
         ESP_LOGI(TAG, "Announce interrupted; ending session");
+        xSemaphoreTake(mutex_, portMAX_DELAY);
+        interrupt_processing_ = false;
+        xSemaphoreGive(mutex_);
         StopInteraction();
+        return;
+    }
+
+    // Reset the downlink decoder immediately (it belongs exclusively to assistant_io).
+    // Wait for PlaybackTask to finish closing when no codec write is stalled (bounded
+    // to 15 ms if a write is still in flight so a blocked speaker write never stalls
+    // barge-in control signaling or uplink frame draining).
+    if (audio_codec_ != nullptr) {
+        audio_codec_->ResetDecoder();
+    }
+    const int64_t write_wait_deadline_us = esp_timer_get_time() + 15 * 1000;
+    bool local_playback_idle = false;
+    while (true) {
+        xSemaphoreTake(mutex_, portMAX_DELAY);
+        const bool write_in_flight = playback_.running() && !playback_.Idle();
+        local_playback_idle =
+            (!playback_.running() || (playback_.Idle() && !playback_interrupt_close_pending_)) &&
+            !playback_closing_;
+        xSemaphoreGive(mutex_);
+        if (local_playback_idle ||
+            (write_in_flight && esp_timer_get_time() >= write_wait_deadline_us)) {
+            break;
+        }
+        vTaskDelay(1);
+    }
+    if (local_playback_idle && audio_output_.IsOpenForOwner(kFocusOwner)) {
+        audio_output_.CloseForOwner(kFocusOwner);
+    }
+
+    // Commit local playback-stopped state and refresh natural tail classification once
+    // before the first control send. Any output.stop arriving after vad/playback.abort
+    // may be the server's abort acknowledgement and must not trigger follow-up rearm.
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool still_active = !stopping_ && transport_active_ &&
+                              transport_generation_ == generation &&
+                              phase_ == VoiceAssistantPhase::kSpeaking &&
+                              !speaking_interrupted_;
+    if (still_active) {
+        playback_.ClearDeadline();
+        if (local_playback_idle) {
+            barge_in_policy_.StopPlayback();
+            playback_vad_started_ = false;
+            ResetPlaybackDuckStateLocked();
+            recorder_.SetPlaybackActive(false);
+        }
+        if (!was_draining_tail) {
+            was_draining_tail = playback_.end_pending() || follow_up_rearm_pending_ ||
+                                HasQueuedSpeakingStopLocked(generation);
+        }
+    } else {
+        interrupt_processing_ = false;
+    }
+    xSemaphoreGive(mutex_);
+    if (!still_active) {
         return;
     }
 
@@ -862,26 +928,29 @@ void VoiceAssistantService::ProcessInterrupt() {
     const uint32_t vad_sequence = send_vad_events ? ++vad_sequence_ : 0;
     const bool vad_sent = !send_vad_events || transport_.SendVadStart(
         "esp-sr", vad_sequence, onset_ms, generation, playback_epoch);
+    const auto vad_failure = vad_sent ? VoiceTransportFailure{} : transport_.last_failure();
     const bool sent = transport_.SendAbortSpeaking(
         device_vad ? VoiceAbortReason::kVadDetected : VoiceAbortReason::kWakeWordDetected,
         generation, playback_epoch);
-    // Stop the speaker before closing it: drop queued frames and wait out the one
-    // write in flight, so the close never races a DMA write on the playback task.
-    // Only the pre-abort snapshot can tell a natural reply end from the server's abort
-    // acknowledgement; an output.stop queued after vad/playback.abort is the ack, and
-    // re-arming input.start for it would discard the barge-in utterance the server kept.
+    const auto abort_failure = sent ? VoiceTransportFailure{} : transport_.last_failure();
+    // Ensure any speaker write that was still in flight during control sends has finished
+    // and the DAC is closed before committing listening state.
     xSemaphoreTake(mutex_, portMAX_DELAY);
     ClearPlaybackLocked();
+    if (playback_.running() && playback_task_ != nullptr && !local_playback_idle) {
+        playback_interrupt_close_pending_ = true;
+        xTaskNotifyGive(playback_task_);
+    }
     xSemaphoreGive(mutex_);
     WaitForPlaybackIdle();
-    audio_output_.CloseForOwner(kFocusOwner);
-    if (audio_codec_ != nullptr) {
-        audio_codec_->ResetDecoder();
+    if (audio_output_.IsOpenForOwner(kFocusOwner)) {
+        audio_output_.CloseForOwner(kFocusOwner);
     }
     // After output.stop the server has already closed that reply and waits for input.start
     // before opening the next turn, so tail barge-in re-arms follow-up listening explicitly.
     const bool rearm_follow_up = !device_vad || was_draining_tail;
     xSemaphoreTake(mutex_, portMAX_DELAY);
+    interrupt_processing_ = false;
     if (!stopping_ && transport_generation_ == generation) {
         playback_.ClearDeadline();
         barge_in_policy_.StopPlayback();
@@ -919,8 +988,8 @@ void VoiceAssistantService::ProcessInterrupt() {
              generation, vad_sequence, onset_ms,
              device_vad ? (suppress_vad ? "suppressed" : (vad_sent ? "yes" : "no")) : "not-needed",
              sent ? "yes" : "no", manual ? "wake-word" : "esp-sr");
-    if (!sent || !vad_sent) {
-        HandleTransportFailure(transport_.last_failure());
+    if (!vad_sent || !sent) {
+        HandleTransportFailure(!vad_sent ? vad_failure : abort_failure);
         return;
     }
     // The realtime uplink is already running. Another listen/start would risk
@@ -1241,8 +1310,10 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     reconnect_pending_ = false;
     transport_generation_ = 0;
     interrupt_pending_ = false;
+    interrupt_processing_ = false;
     interrupt_manual_ = false;
     interrupt_was_draining_tail_ = false;
+    playback_interrupt_close_pending_ = false;
     interrupt_onset_ms_ = 0;
     barge_in_policy_.Reset();
     vad_end_policy_.Reset();
@@ -1639,14 +1710,33 @@ void VoiceAssistantService::PlaybackTask() {
 #endif
     while (true) {
         VoicePlaybackQueue::Frame frame;
+        bool close_for_interrupt = false;
+        VoicePlaybackBuffer::Claim claim{};
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        const VoicePlaybackBuffer::Claim claim = playback_.ClaimNext(frame);
+        if (playback_.running() && playback_interrupt_close_pending_) {
+            playback_interrupt_close_pending_ = false;
+            playback_closing_ = true;
+            barge_in_policy_.StopPlayback();
+            playback_vad_started_ = false;
+            ResetPlaybackDuckStateLocked();
+            recorder_.SetPlaybackActive(false);
+            close_for_interrupt = true;
+        } else {
+            claim = playback_.ClaimNext(frame);
+        }
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
         const bool replay = replay_active_;
 #else
         constexpr bool replay = false;
 #endif
         xSemaphoreGive(mutex_);
+        if (close_for_interrupt) {
+            audio_output_.CloseForOwner(kFocusOwner);
+            xSemaphoreTake(mutex_, portMAX_DELAY);
+            playback_closing_ = false;
+            xSemaphoreGive(mutex_);
+            continue;
+        }
         if (!claim.running) {
             break;
         }
@@ -1663,12 +1753,14 @@ void VoiceAssistantService::PlaybackTask() {
             bool close = false;
             bool interrupt_waiting = false;
             xSemaphoreTake(mutex_, portMAX_DELAY);
-            interrupt_waiting = interrupt_pending_;
+            interrupt_waiting = interrupt_pending_ || interrupt_processing_ ||
+                                playback_interrupt_close_pending_;
             if (playback_.CompleteDrain(interrupt_waiting)) {
                 barge_in_policy_.StopPlayback();
                 playback_vad_started_ = false;
                 ResetPlaybackDuckStateLocked();
                 recorder_.SetPlaybackActive(false);
+                playback_closing_ = true;
                 close = true;
                 display_.EndReply();
                 if (!stopping_ && phase_ == VoiceAssistantPhase::kSpeaking &&
@@ -1682,6 +1774,9 @@ void VoiceAssistantService::PlaybackTask() {
             xSemaphoreGive(mutex_);
             if (close) {
                 audio_output_.CloseForOwner(kFocusOwner);
+                xSemaphoreTake(mutex_, portMAX_DELAY);
+                playback_closing_ = false;
+                xSemaphoreGive(mutex_);
             } else if (interrupt_waiting) {
                 // assistant_io clears the interrupt at a lower priority on this core; block
                 // instead of spinning so it can run ClearPlaybackLocked.
@@ -1704,7 +1799,9 @@ void VoiceAssistantService::PlaybackTask() {
         bool written = false;
         const auto claim_current = [&] {
             return playback_.running() && !stopping_ && !speaking_interrupted_ &&
-                   !interrupt_pending_ && playback_.clear_generation() == claim.clear_generation;
+                   !interrupt_pending_ && !interrupt_processing_ &&
+                   !playback_interrupt_close_pending_ &&
+                   playback_.clear_generation() == claim.clear_generation;
         };
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
         int64_t write_us = 0;
@@ -1798,6 +1895,8 @@ void VoiceAssistantService::PlaybackTask() {
     }
 #endif
     xSemaphoreTake(mutex_, portMAX_DELAY);
+    playback_interrupt_close_pending_ = false;
+    playback_closing_ = false;
     playback_.ReleaseWriter();
     playback_task_ = nullptr;
     InteractionCompletion completion{};
@@ -1826,6 +1925,9 @@ void VoiceAssistantService::QuiescePlaybackOnInterruptConfirmLocked() {
     interrupt_was_draining_tail_ =
         playback_.end_pending() || follow_up_rearm_pending_ ||
         HasQueuedSpeakingStopLocked(transport_generation_);
+    if (playback_.running() && playback_task_ != nullptr) {
+        playback_interrupt_close_pending_ = true;
+    }
     ClearPlaybackLocked();
     playback_.ClearDeadline();
     if (playback_task_ != nullptr) {
@@ -1838,7 +1940,9 @@ void VoiceAssistantService::WaitForPlaybackIdle() {
     // a clear, and after the queued audio when called at the end of a reply.
     while (true) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        const bool idle = playback_.Idle();
+        const bool idle =
+            (!playback_.running() || (playback_.Idle() && !playback_interrupt_close_pending_)) &&
+            !playback_closing_;
         xSemaphoreGive(mutex_);
         if (idle) {
             return;
@@ -2090,7 +2194,8 @@ void VoiceAssistantService::IoTask() {
         // Leave a burst in the bounded compressed FIFO while DMA makes room
         // for another decoded frame. The uplink and interrupts must keep running.
         bool defer_audio = false;
-        if (running && transport_active_ && !interrupt_pending_ && !speaking_interrupted_ &&
+        if (running && transport_active_ && !interrupt_pending_ && !interrupt_processing_ &&
+            !speaking_interrupted_ &&
             phase_ == VoiceAssistantPhase::kSpeaking &&
             playback_.queued_frames() >= kMaxQueuedPlaybackFrames && inbound_events_.CanDeferAudio()) {
             const int64_t now_us = esp_timer_get_time();
@@ -2103,6 +2208,7 @@ void VoiceAssistantService::IoTask() {
             playback_failed = true;
         } else if (running && transport_active_ && interrupt_pending_) {
             interrupt_pending_ = false;
+            interrupt_processing_ = true;
             should_interrupt = true;
         } else if (running && transport_active_ && !defer_audio && inbound_events_.Pop(event)) {
             has_event = true;
@@ -2255,7 +2361,7 @@ bool VoiceAssistantService::DecodeAndQueue(VoiceInboundEvent&& event) {
     {
         SemaphoreLock lock(mutex_);
         if (!stopping_ && playback_.running() && !speaking_interrupted_ && !interrupt_pending_ &&
-            event.transport_generation == transport_generation_) {
+            !interrupt_processing_ && event.transport_generation == transport_generation_) {
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
             if (replay_active_) {
                 VoiceReplayStats::Peak(replay_.decode_max_us, decode_us);
@@ -2542,7 +2648,10 @@ void VoiceAssistantService::HandleTransportFailure(VoiceTransportFailure failure
             reconnect_pending_ = true;
             inbound_events_.Clear();
             interrupt_pending_ = false;
+            interrupt_processing_ = false;
             interrupt_manual_ = false;
+            interrupt_was_draining_tail_ = false;
+            playback_interrupt_close_pending_ = false;
             interrupt_onset_ms_ = 0;
             speaking_interrupted_ = false;
             playback_.ClearDeadline();
@@ -2929,7 +3038,7 @@ bool VoiceAssistantService::SendNextAudioFrame() {
     const bool speaking_active = !stopping_ && phase_ == VoiceAssistantPhase::kSpeaking &&
         playback_epoch_policy_.current_epoch() != 0 &&
         !vad_end_policy_.pending() &&
-        !speaking_interrupted_ && !interrupt_pending_;
+        !speaking_interrupted_ && !interrupt_pending_ && !interrupt_processing_;
     playback_vad_speech_active_ = speaking_active && fresh_vad && frame.vad_speech;
     playback_vad_speech_updated_us_ = playback_vad_speech_active_
         ? frame_now_us - std::max<int32_t>(0, frame_age_ms) * 1000 : 0;
@@ -3035,7 +3144,7 @@ void VoiceAssistantService::RecordPlaybackFrameLocked(uint32_t frame_epoch,
                                                       int64_t now_us) {
     if (frame_duration_ms <= 0 || stopping_ || !io_running_ || !transport_active_ ||
         transport_generation_ == 0 || phase_ != VoiceAssistantPhase::kSpeaking ||
-        speaking_interrupted_ || interrupt_pending_) {
+        speaking_interrupted_ || interrupt_pending_ || interrupt_processing_) {
         return;
     }
     const uint32_t current_epoch = playback_epoch_policy_.current_epoch();
