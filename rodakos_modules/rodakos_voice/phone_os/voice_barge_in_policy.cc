@@ -207,6 +207,7 @@ void VoiceBargeInPolicy::ClearEvidence() {
 }
 
 void VoiceBargeInPolicy::ClearSpeechEvidence() {
+    early_duck_requested_ = false;
     stable_headroom_ms_ = 0;
     awaiting_post_echo_evidence_ = false;
     evidence_.fill({});
@@ -406,6 +407,7 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     if (!adc_headroom || gain_transition) stable_headroom_ms_ = 0;
     const bool is_armed = armed_ || (adc_headroom && armed_headroom_);
     if (gain_transition) {
+        early_duck_requested_ = false;
         stats_.transition_exempted_ms += duration_ms;
         silence_ms_ = 0;
         pre_onset_count_ = 0;
@@ -427,6 +429,7 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
 
     silence_ms_ = 0;
     if (!is_armed) {
+        early_duck_requested_ = false;
         pre_onset_count_ = 0;
         return false;
     }
@@ -537,7 +540,13 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
                (input_power != 0 && pcm_power < kHeadroomSilencePower)) {
         awaiting_post_echo_evidence_ = true;
     }
-    if (awaiting_post_echo_evidence_) return false;
+    if (awaiting_post_echo_evidence_) {
+        early_duck_requested_ = false;
+        return false;
+    }
+    constexpr uint32_t kEarlyDuckClearMs = 60;
+    early_duck_requested_ =
+        !energy.echo && window.clear_measured_ms >= kEarlyDuckClearMs;
     // A single less attenuated syllable must not promote deep 24 dB echo
     // into the shorter window. Independent speech can still interrupt over it.
     const bool fast_clear = adc_headroom && speech_ms_ >= kHeadroomFastClearConfirmMs &&
@@ -587,6 +596,7 @@ bool VoiceBargeInPolicy::Observe(uint32_t frame_end_ms, uint32_t duration_ms,
     stats_.window_clear_ms = window.clear_measured_ms;
     stats_.window_low_loss_ms = window.low_attenuation_ms;
     fired_ = true;
+    early_duck_requested_ = false;
     onset_ms = onset_ms_;
     return true;
 }

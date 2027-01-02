@@ -54,7 +54,6 @@ constexpr struct {
 // Linear span of the codec's default curve for volumes 1..100.
 constexpr float kCodecDefaultMinDb = -50.0f;
 constexpr float kCodecDefaultMaxDb = 0.0f;
-constexpr int kHighVolumeConditioningStart = 85;
 constexpr uint32_t kMinConditioningSampleRate = 8000;
 constexpr float kPi = 3.14159265358979323846f;
 
@@ -293,10 +292,12 @@ bool AudioCodecOutput::Write(const void* data, int bytes, PlaybackDuck duck, boo
     }
 
     auto& buffer = *frame_buffer_;
-    if (duck == PlaybackDuck::kOff || !conditioning_active_) buffer.reduction = 0.0f;
+    if (duck == PlaybackDuck::kOff || !duck_eligible_) buffer.reduction = 0.0f;
     float target = 0.0f;
-    if (duck == PlaybackDuck::kMinus6Db) target = 1.0f - 0.50118723f;
-    if (duck == PlaybackDuck::kMinus9Db) target = 1.0f - 0.35481339f;
+    if (duck_eligible_) {
+        if (duck == PlaybackDuck::kMinus6Db) target = 1.0f - 0.50118723f;
+        if (duck == PlaybackDuck::kMinus9Db) target = 1.0f - 0.35481339f;
+    }
     const auto* samples = static_cast<const int16_t*>(data);
     // A trailing partial frame cannot be played and is dropped.
     size_t frames = static_cast<size_t>(bytes) / (channels_ * sizeof(int16_t));
@@ -305,15 +306,43 @@ bool AudioCodecOutput::Write(const void* data, int bytes, PlaybackDuck duck, boo
         int16_t* slot = buffer.slots;
         bool changed = false;
         if (!conditioning_active_) {
-            for (size_t i = 0; i < chunk; ++i) {
-                const int16_t left = samples[0];
-                const int16_t right = channels_ == 2 ? samples[1] : left;
-                slot[0] = left;
-                slot[1] = left;
-                slot[2] = right;
-                slot[3] = right;
-                samples += channels_;
-                slot += kCodecFrameSlots;
+            if (target == 0.0f && buffer.reduction == 0.0f) {
+                for (size_t i = 0; i < chunk; ++i) {
+                    const int16_t left = samples[0];
+                    const int16_t right = channels_ == 2 ? samples[1] : left;
+                    slot[0] = left;
+                    slot[1] = left;
+                    slot[2] = right;
+                    slot[3] = right;
+                    samples += channels_;
+                    slot += kCodecFrameSlots;
+                }
+            } else {
+                for (size_t i = 0; i < chunk; ++i) {
+                    const int16_t raw_left = samples[0];
+                    const int16_t raw_right = channels_ == 2 ? samples[1] : raw_left;
+                    if (target != 0.0f || buffer.reduction != 0.0f) {
+                        const float step = target > buffer.reduction ? buffer.attack : buffer.release;
+                        buffer.reduction += step * (target - buffer.reduction);
+                        if (buffer.reduction < 1e-7f) buffer.reduction = 0.0f;
+                    }
+                    const float duck_gain = 1.0f - buffer.reduction;
+                    const int16_t left = buffer.reduction > 0.0f
+                        ? QuantizePcm16(static_cast<float>(raw_left) * duck_gain) : raw_left;
+                    const int16_t right = channels_ == 2
+                        ? (buffer.reduction > 0.0f
+                            ? QuantizePcm16(static_cast<float>(raw_right) * duck_gain) : raw_right)
+                        : left;
+                    if (attenuated && !changed && buffer.reduction > 0.0f) {
+                        changed = left != raw_left || (channels_ == 2 && right != raw_right);
+                    }
+                    slot[0] = left;
+                    slot[1] = left;
+                    slot[2] = right;
+                    slot[3] = right;
+                    samples += channels_;
+                    slot += kCodecFrameSlots;
+                }
             }
         } else {
             for (size_t i = 0; i < chunk; ++i) {
@@ -427,15 +456,33 @@ bool AudioCodecOutput::MatchesOpenFormat(uint32_t sample_rate,
 }
 
 void AudioCodecOutput::UpdateConditioningForVolume(int volume) {
-    if (!codec_open_ || volume <= kHighVolumeConditioningStart ||
-        sample_rate_ < kMinConditioningSampleRate) {
+    const bool duck_eligible = codec_open_ &&
+                               volume >= kMinConversationDuckVolume &&
+                               sample_rate_ >= kMinConditioningSampleRate;
+    if (!duck_eligible) {
+        duck_eligible_ = false;
+        if (conditioning_active_) {
+            conditioning_active_ = false;
+            ResetConditioningState();
+        } else if (frame_buffer_) {
+            frame_buffer_->reduction = 0.0f;
+        }
+        return;
+    }
+    const float sr = static_cast<float>(sample_rate_);
+    frame_buffer_->attack = 1.0f - std::exp(-1.0f / (0.015f * sr));
+    frame_buffer_->release = 1.0f - std::exp(-1.0f / (0.160f * sr));
+    duck_eligible_ = true;
+    if (volume <= kHighVolumeConditioningStart) {
         if (conditioning_active_) {
             conditioning_active_ = false;
             ResetConditioningState();
         }
         return;
     }
-    const float sr = static_cast<float>(sample_rate_);
+    if (!conditioning_active_) {
+        ResetConditioningState();
+    }
     auto make_peaking = [sr](float center_hz, float q, float gain_db) -> BiquadCoeffs {
         if (std::fabs(gain_db) < 1e-4f || center_hz <= 0.0f || center_hz >= 0.45f * sr) {
             return {};
@@ -485,8 +532,6 @@ void AudioCodecOutput::UpdateConditioningForVolume(int volume) {
     const float t = std::clamp(static_cast<float>(volume - kHighVolumeConditioningStart) / 5.0f,
                                0.0f, 1.0f);
     frame_buffer_->limiter_mix = t * t * (3.0f - 2.0f * t);
-    frame_buffer_->attack = 1.0f - std::exp(-1.0f / (0.015f * sr));
-    frame_buffer_->release = 1.0f - std::exp(-1.0f / (0.160f * sr));
     conditioning_active_ = true;
 }
 
@@ -503,6 +548,7 @@ void AudioCodecOutput::ResetConditioningState() {
 
 void AudioCodecOutput::ClearOpenFormat() {
     codec_open_ = false;
+    duck_eligible_ = false;
     conditioning_active_ = false;
     sample_rate_ = 0;
     channels_ = 0;

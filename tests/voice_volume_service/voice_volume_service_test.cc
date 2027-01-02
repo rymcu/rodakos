@@ -162,8 +162,10 @@ public:
     void WaitForAudioChannelClosed() override {}
     bool IsAudioChannelOpen() const override { return open; }
     uint32_t connection_generation() const override { return generation; }
+    std::function<void(unsigned)> on_send_audio;
     bool SendAudio(const rodakos::VoiceAudioPacket&, uint32_t expected) override {
-        ++audio_sends;
+        const unsigned send_index = ++audio_sends;
+        if (on_send_audio) on_send_audio(send_index);
         return Current(expected);
     }
     bool SendStartListening(rodakos::VoiceListeningMode, uint32_t expected) override {
@@ -184,12 +186,16 @@ public:
     bool SendWakeWordDetected(const std::string&, uint32_t expected) override {
         return Current(expected);
     }
+    std::function<void()> on_send_abort;
+    std::function<void()> on_send_vad_start;
     bool SendAbortSpeaking(rodakos::VoiceAbortReason, uint32_t expected, uint32_t) override {
+        if (on_send_abort) on_send_abort();
         ++aborts;
         return Current(expected);
     }
     bool SendVadStart(const char*, uint32_t sequence, uint32_t onset, uint32_t expected,
                       uint32_t epoch) override {
+        if (on_send_vad_start) on_send_vad_start();
         {
             std::lock_guard<std::mutex> lock(mutex);
             vad_start_log.emplace_back(sequence, epoch);
@@ -2045,6 +2051,97 @@ RODAK_TEST("VAD duck keep-alive expires on stale VAD and bounded 1400 ms total d
         RODAK_CHECK(std::abs(fake_codec::written[17 * kFrame - 1] - released) <= 1.);
     }
 }
+
+RODAK_TEST("Early measured-clear speech initiates smooth ducking at volume 80 before barge-in confirmation") {
+    static_assert(RODAKOS_VOICE_DUCK_DB == 0 || RODAKOS_VOICE_DUCK_DB == 6 || RODAKOS_VOICE_DUCK_DB == 9);
+    Fixture f;
+    RODAK_CHECK(f.output.SetVolume(80));
+    f.StartInitialized();
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 1);
+    constexpr size_t kFrame = 960 * 4;
+    auto written = [](size_t frames) {
+        return WaitUntil([&] {
+            std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+            return fake_codec::written.size() >= frames * kFrame;
+        });
+    };
+    auto push_and_settle = [&](rodakos::VoicePcmFrame pcm) {
+        const unsigned next_popped = f.recorder.popped.load() + 1;
+        f.recorder.PushFrame(std::move(pcm));
+        RODAK_CHECK(WaitUntil([&] { return f.recorder.popped.load() >= next_popped; }));
+        const unsigned empty_after_pop = f.recorder.empty_polls.load();
+        RODAK_CHECK(WaitUntil([&] { return f.recorder.empty_polls.load() > empty_after_pop; }));
+    };
+
+    f.transport.SpeakingAudio(100, 1);
+    RODAK_CHECK(written(1));
+    std::this_thread::sleep_for(480ms);
+    uint32_t frame_ts = NowMs();
+    for (int i = 0; i < 4; ++i) {
+        rodakos::VoicePcmFrame quiet = SpeechFrame(frame_ts);
+        quiet.vad_speech = false;
+        quiet.adc_headroom = true;
+        quiet.input_power = 50000;
+        std::fill(quiet.samples.begin(), quiet.samples.end(), 0);
+        push_and_settle(std::move(quiet));
+        std::this_thread::sleep_for(60ms);
+        frame_ts += 60;
+    }
+
+    // One 60 ms armed 24 dB measured-clear speech frame (< 240 ms confirm) ducks output at Vol 80
+    // without triggering playback.abort or altering user volume.
+    rodakos::VoicePcmFrame clear_onset = SpeechFrame(frame_ts);
+    clear_onset.adc_headroom = true;
+    clear_onset.input_power = 300000;
+    for (size_t i = 0; i < clear_onset.samples.size(); ++i) {
+        clear_onset.samples[i] = static_cast<int16_t>(i % 2 ? 330 : -330);
+    }
+    push_and_settle(std::move(clear_onset));
+    for (int i = 0; i < 4; ++i) f.transport.SpeakingAudio(100, 1);
+    RODAK_CHECK(written(5));
+
+    const double target = 100. * std::pow(10., -RODAKOS_VOICE_DUCK_DB / 20.);
+    {
+        std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+        RODAK_CHECK(std::abs(fake_codec::written[5 * kFrame - 1] - target) <= 1.);
+    }
+    RODAK_CHECK_EQ(f.transport.aborts.load(), 0U);
+    RODAK_CHECK_EQ(f.output.volume(), 80);
+
+    // Silence before confirmation releases smoothly back toward unity; dropping below 60 revokes.
+    rodakos::VoicePcmFrame silence = SpeechFrame(NowMs());
+    silence.vad_speech = false;
+    silence.adc_headroom = true;
+    silence.input_power = 50000;
+    std::fill(silence.samples.begin(), silence.samples.end(), 0);
+    push_and_settle(std::move(silence));
+    for (int i = 0; i < 4; ++i) f.transport.SpeakingAudio(100, 1);
+    RODAK_CHECK(written(9));
+    const double released = 100. - (100. - target) * std::exp(-240. / 160.);
+    {
+        std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+        RODAK_CHECK(std::abs(fake_codec::written[9 * kFrame - 1] - released) <= 1.);
+    }
+
+    // Re-engage via direct request at Vol 80, then bounce 80 -> 59 -> 80 to verify low-volume reset.
+    f.recorder.duck = true;
+    for (int i = 0; i < 4; ++i) f.transport.SpeakingAudio(100, 1);
+    RODAK_CHECK(written(13));
+    f.recorder.duck = false;
+    rodakos::VoicePcmFrame hold_vad = SpeechFrame(NowMs());
+    hold_vad.vad_speech = true;
+    std::fill(hold_vad.samples.begin(), hold_vad.samples.end(), 10);
+    push_and_settle(std::move(hold_vad));
+    RODAK_CHECK(f.output.SetVolume(59));
+    RODAK_CHECK(f.output.SetVolume(80));
+    for (int i = 0; i < 4; ++i) f.transport.SpeakingAudio(100, 1);
+    RODAK_CHECK(written(17));
+    {
+        std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+        RODAK_CHECK(std::abs(fake_codec::written[17 * kFrame - 1] - 100) <= 1);
+    }
+    RODAK_CHECK_EQ(f.transport.aborts.load(), 0U);
+}
 #endif
 
 RODAK_TEST("TTS frames reach the codec in order on the playback task") {
@@ -2114,6 +2211,252 @@ RODAK_TEST("device barge-in during playback aborts the reply and drops queued au
     std::this_thread::sleep_for(50ms);
     for (int16_t marker = 3; marker <= 6; ++marker) RODAK_CHECK_EQ(CountMarker(marker), size_t{0});
     RODAK_CHECK_FALSE(fake_codec::open);
+}
+
+RODAK_TEST("barge-in confirmation drops queued playback immediately before uplink and control sends") {
+    fake_opus_encoder::emit_payload = true;
+    Fixture f;
+    f.StartInitialized();
+    retirement_host::Gate write_gate;
+    retirement_host::Gate send_audio_gate;
+    std::atomic<int> writes{0};
+    fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 1);
+    for (uint8_t marker = 1; marker <= 6; ++marker) f.transport.SpeakingAudio(marker, 1);
+    const bool writing = write_gate.Wait();
+    std::this_thread::sleep_for(480ms);
+    uint32_t frame_ts = NowMs();
+    rodakos::VoicePcmFrame quiet = SpeechFrame(0);
+    quiet.vad_speech = false;
+    std::fill(quiet.samples.begin(), quiet.samples.end(), 0);
+    for (int i = 0; i < 4; ++i) {
+        quiet.timestamp_ms = frame_ts;
+        f.recorder.PushFrame(quiet);
+        std::this_thread::sleep_for(60ms);
+        frame_ts += 60;
+    }
+    for (int i = 0; i < 5; ++i) {
+        f.recorder.PushFrame(SpeechFrame(frame_ts));
+        std::this_thread::sleep_for(60ms);
+        frame_ts += 60;
+    }
+    const unsigned expected_popped = f.recorder.popped.load();
+    RODAK_CHECK(WaitUntil([&] { return f.transport.audio_sends.load() >= expected_popped; }));
+    const unsigned sends_before_confirm = f.transport.audio_sends.load();
+    f.transport.on_send_audio = [&](unsigned send_index) {
+        if (send_index == sends_before_confirm + 1U) send_audio_gate.Enter();
+    };
+    f.recorder.PushFrame(SpeechFrame(frame_ts));
+    const bool send_parked = send_audio_gate.Wait();
+    // ProcessInterrupt has not run yet (aborts == 0), and SendAudio is still blocked.
+    // Releasing the in-flight speaker write must close the output immediately without
+    // claiming or writing queued frames 3..6.
+    const unsigned aborts_while_parked = f.transport.aborts.load();
+    write_gate.Release();
+    const bool closed_while_send_blocked = WaitUntil([&] { return !fake_codec::open; });
+    size_t leaked_while_send_blocked = 0;
+    for (int16_t marker = 3; marker <= 6; ++marker) {
+        leaked_while_send_blocked += CountMarker(marker);
+    }
+    send_audio_gate.Release();
+    const bool aborted = WaitUntil([&] { return f.transport.aborts.load() == 1; });
+    const bool listening = WaitUntil([&] {
+        return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
+    });
+    f.transport.on_send_audio = {};
+    fake_codec::SetOnWrite({});
+    fake_opus_encoder::emit_payload = false;
+    RODAK_CHECK(writing);
+    RODAK_CHECK(send_parked);
+    RODAK_CHECK_EQ(aborts_while_parked, 0U);
+    RODAK_CHECK(closed_while_send_blocked);
+    RODAK_CHECK_EQ(leaked_while_send_blocked, size_t{0});
+    RODAK_CHECK(aborted);
+    RODAK_CHECK(listening);
+    RODAK_CHECK_FALSE(fake_codec::open);
+}
+
+RODAK_TEST("barge-in closes output and resets downlink decoder before SendVadStart and SendAbortSpeaking") {
+    struct ReleaseGatesOnExit {
+        std::vector<retirement_host::Gate*> gates;
+        decltype(Fixture::transport)* transport = nullptr;
+        ~ReleaseGatesOnExit() {
+            if (transport != nullptr) {
+                transport->on_send_vad_start = {};
+                transport->on_send_abort = {};
+                transport->on_send_audio = {};
+            }
+            fake_codec::SetOnWrite({});
+            for (auto* g : gates) g->Release();
+        }
+    };
+    struct EmitPayloadScope {
+        EmitPayloadScope() { fake_opus_encoder::emit_payload = true; }
+        ~EmitPayloadScope() { fake_opus_encoder::emit_payload = false; }
+    } emit_payload_scope;
+    {
+        // Auto barge-in: block SendVadStart, then block SendAbortSpeaking.
+        Fixture f;
+        f.StartInitialized();
+        retirement_host::Gate write_gate;
+        retirement_host::Gate vad_gate;
+        retirement_host::Gate abort_gate;
+        ReleaseGatesOnExit cleanup{{&write_gate, &vad_gate, &abort_gate}, &f.transport};
+        std::atomic<int> writes{0};
+        fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
+        f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 1);
+        for (uint8_t marker = 1; marker <= 6; ++marker) f.transport.SpeakingAudio(marker, 1);
+        RODAK_CHECK(write_gate.Wait());
+        std::this_thread::sleep_for(480ms);
+        const int destructions_before = fake_opus_decoder::destructions.load();
+
+        std::atomic<bool> open_at_vad{true};
+        std::atomic<int> destructions_at_vad{0};
+        std::atomic<bool> open_at_abort{true};
+        std::atomic<int> destructions_at_abort{0};
+        std::atomic<unsigned> vad_count_at_abort{0};
+        f.transport.on_send_vad_start = [&] {
+            open_at_vad.store(fake_codec::open.load());
+            destructions_at_vad.store(fake_opus_decoder::destructions.load());
+            vad_gate.Enter();
+        };
+        f.transport.on_send_abort = [&] {
+            open_at_abort.store(fake_codec::open.load());
+            destructions_at_abort.store(fake_opus_decoder::destructions.load());
+            vad_count_at_abort.store(f.transport.vad_starts.load());
+            abort_gate.Enter();
+        };
+
+        uint32_t frame_ts = NowMs();
+        rodakos::VoicePcmFrame quiet = SpeechFrame(0);
+        quiet.vad_speech = false;
+        std::fill(quiet.samples.begin(), quiet.samples.end(), 0);
+        for (int i = 0; i < 4; ++i) {
+            quiet.timestamp_ms = frame_ts;
+            f.recorder.PushFrame(quiet);
+            std::this_thread::sleep_for(60ms);
+            frame_ts += 60;
+        }
+        write_gate.Release();
+        for (int i = 0; i < 6; ++i) {
+            f.recorder.PushFrame(SpeechFrame(frame_ts));
+            std::this_thread::sleep_for(60ms);
+            frame_ts += 60;
+        }
+
+        RODAK_CHECK(vad_gate.Wait());
+        RODAK_CHECK_FALSE(open_at_vad.load());
+        RODAK_CHECK(destructions_at_vad.load() > destructions_before);
+        vad_gate.Release();
+
+        RODAK_CHECK(abort_gate.Wait());
+        RODAK_CHECK_FALSE(open_at_abort.load());
+        RODAK_CHECK(destructions_at_abort.load() > destructions_before);
+        RODAK_CHECK_EQ(vad_count_at_abort.load(), 1U);
+        // Late server output.stop ack arriving while abort is in flight must not cause
+        // a false follow-up input.start rearm.
+        const unsigned listen_before_abort = f.transport.listen_starts.load();
+        f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStopped, 1);
+        abort_gate.Release();
+
+        RODAK_CHECK(WaitUntil([&] {
+            return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
+        }));
+        std::this_thread::sleep_for(60ms);
+        RODAK_CHECK_EQ(f.transport.listen_starts.load(), listen_before_abort);
+    }
+
+    {
+        // Manual barge-in: output closed and decoder reset before SendAbortSpeaking,
+        // no device VAD start emitted, and follow-up listening explicitly re-arms.
+        Fixture f;
+        f.StartInitialized();
+        retirement_host::Gate write_gate;
+        retirement_host::Gate abort_gate;
+        ReleaseGatesOnExit cleanup{{&write_gate, &abort_gate}, &f.transport};
+        std::atomic<int> writes{0};
+        fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 1) write_gate.Enter(); });
+        f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 1);
+        for (uint8_t marker = 1; marker <= 4; ++marker) f.transport.SpeakingAudio(marker, 1);
+        RODAK_CHECK(write_gate.Wait());
+        const int destructions_before = fake_opus_decoder::destructions.load();
+        const unsigned listen_before = f.transport.listen_starts.load();
+
+        std::atomic<bool> open_at_abort{true};
+        std::atomic<int> destructions_at_abort{0};
+        f.transport.on_send_abort = [&] {
+            open_at_abort.store(fake_codec::open.load());
+            destructions_at_abort.store(fake_opus_decoder::destructions.load());
+            abort_gate.Enter();
+        };
+
+        RODAK_CHECK(f.service.InterruptSpeaking());
+        write_gate.Release();
+        RODAK_CHECK(abort_gate.Wait());
+        RODAK_CHECK_FALSE(open_at_abort.load());
+        RODAK_CHECK(destructions_at_abort.load() > destructions_before);
+        RODAK_CHECK_EQ(f.transport.vad_starts.load(), 0U);
+        abort_gate.Release();
+
+        RODAK_CHECK(WaitUntil([&] { return f.transport.listen_starts.load() == listen_before + 1U; }));
+        RODAK_CHECK(WaitUntil([&] {
+            return f.service.GetPhaseSnapshot() == rodakos::VoiceAssistantPhase::kListening;
+        }));
+    }
+
+    {
+        // Tail barge-in (auto VAD): natural output.stop arrives while playback drains before barge-in.
+        // Output closes and decoder resets before abort, no unpaired vad:start is sent,
+        // and follow-up listening explicitly re-arms once.
+        Fixture f;
+        f.StartInitialized();
+        retirement_host::Gate write_gate;
+        retirement_host::Gate abort_gate;
+        ReleaseGatesOnExit cleanup{{&write_gate, &abort_gate}, &f.transport};
+        std::atomic<int> writes{0};
+        fake_codec::SetOnWrite([&] { if (writes.fetch_add(1) == 2) write_gate.Enter(); });
+        f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 1);
+        for (uint8_t marker = 1; marker <= 6; ++marker) f.transport.SpeakingAudio(marker, 1);
+        RODAK_CHECK(write_gate.Wait());
+        const int destructions_before = fake_opus_decoder::destructions.load();
+        f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStopped, 1);
+        std::this_thread::sleep_for(480ms);
+        const unsigned listen_before = f.transport.listen_starts.load();
+
+        std::atomic<bool> open_at_abort{true};
+        std::atomic<int> destructions_at_abort{0};
+        f.transport.on_send_abort = [&] {
+            open_at_abort.store(fake_codec::open.load());
+            destructions_at_abort.store(fake_opus_decoder::destructions.load());
+            abort_gate.Enter();
+        };
+
+        uint32_t frame_ts = NowMs();
+        rodakos::VoicePcmFrame quiet = SpeechFrame(0);
+        quiet.vad_speech = false;
+        std::fill(quiet.samples.begin(), quiet.samples.end(), 0);
+        for (int i = 0; i < 4; ++i) {
+            quiet.timestamp_ms = frame_ts;
+            f.recorder.PushFrame(quiet);
+            std::this_thread::sleep_for(60ms);
+            frame_ts += 60;
+        }
+        write_gate.Release();
+        for (int i = 0; i < 6; ++i) {
+            f.recorder.PushFrame(SpeechFrame(frame_ts));
+            std::this_thread::sleep_for(60ms);
+            frame_ts += 60;
+        }
+        RODAK_CHECK(abort_gate.Wait());
+        RODAK_CHECK_FALSE(open_at_abort.load());
+        RODAK_CHECK(destructions_at_abort.load() > destructions_before);
+        RODAK_CHECK_EQ(f.transport.vad_starts.load(), 0U);
+        abort_gate.Release();
+
+        RODAK_CHECK(WaitUntil([&] { return f.transport.listen_starts.load() == listen_before + 1U; }));
+        std::this_thread::sleep_for(60ms);
+        RODAK_CHECK_EQ(f.transport.listen_starts.load(), listen_before + 1U);
+    }
 }
 
 RODAK_TEST("turn.accepted shows waiting for a reply until output.start") {

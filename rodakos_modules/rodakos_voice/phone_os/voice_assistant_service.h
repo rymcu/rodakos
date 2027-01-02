@@ -208,6 +208,8 @@ private:
     bool StartPlaybackTask();
     void PlaybackTask();
     void ClearPlaybackLocked();
+    bool HasQueuedSpeakingStopLocked(uint32_t generation) const;
+    void QuiescePlaybackOnInterruptConfirmLocked();
     void WaitForPlaybackIdle();
     void HandleInbound(VoiceInboundEvent&& event);
     void ProcessInbound(VoiceInboundEvent&& event);
@@ -253,7 +255,11 @@ private:
     bool follow_up_rearm_pending_ = false;
     bool speaking_interrupted_ = false;
     bool interrupt_pending_ = false;
+    bool interrupt_processing_ = false;
     bool interrupt_manual_ = false;
+    bool interrupt_was_draining_tail_ = false;
+    bool playback_interrupt_close_pending_ = false;
+    bool playback_closing_ = false;
     bool stopping_ = false;
     // 当前交互是服务端发起的只放音播报：不录音、不续轮、断线不重连。
     bool announce_ = false;

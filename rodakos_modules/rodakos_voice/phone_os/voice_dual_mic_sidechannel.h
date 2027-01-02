@@ -10,6 +10,9 @@ namespace rodakos {
 // Capture-task state. A request can change playback gain only.
 class VoiceDualMicSidechannel {
 public:
+    static constexpr int kMinActiveVolume = 60;
+    static constexpr int kUnconditionedMaxVolume = 85;
+
     struct Stats {
         uint32_t hops = 0;
         uint32_t candidates = 0;

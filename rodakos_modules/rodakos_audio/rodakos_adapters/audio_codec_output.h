@@ -4,6 +4,9 @@
 
 namespace rodakos {
 
+inline constexpr int kMinConversationDuckVolume = 60;
+inline constexpr int kHighVolumeConditioningStart = 85;
+
 // Maps a user volume (0-100) to the esp_codec_dev volume that produces this project's output curve.
 int AudioCodecVolumeForUserVolume(int volume);
 
@@ -53,6 +56,7 @@ private:
 
     bool initialized_ = false;
     bool codec_open_ = false;
+    bool duck_eligible_ = false;
     bool conditioning_active_ = false;
     uint32_t sample_rate_ = 0;
     uint16_t channels_ = 0;
