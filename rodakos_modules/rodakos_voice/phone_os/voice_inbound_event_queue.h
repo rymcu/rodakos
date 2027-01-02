@@ -90,6 +90,11 @@ public:
         });
     }
 
+    bool CanDeferAudio() const {
+        return !events_.empty() && events_.front().type == VoiceInboundEventType::kAudio &&
+               events_.size() < kMaxEvents && bytes_ < kMaxBytes && !HasTerminal();
+    }
+
     bool empty() const { return events_.empty(); }
     size_t size() const { return events_.size(); }
     size_t bytes() const { return bytes_; }

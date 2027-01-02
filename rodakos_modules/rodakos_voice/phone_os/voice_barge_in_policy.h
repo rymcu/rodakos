@@ -46,6 +46,10 @@ public:
         uint32_t quiet_rejected_ms = 0;
         uint32_t echo_rejected_ms = 0;
         uint32_t transition_exempted_ms = 0;
+        // Totals for the confirming window, independent of the per-reply counters.
+        uint32_t window_pass_ms = 0;
+        uint32_t window_clear_ms = 0;
+        uint32_t window_low_loss_ms = 0;
     };
 
     static constexpr uint32_t kMinimumSpeechPower = 256 * 256;
@@ -64,6 +68,8 @@ public:
     }
 
     static uint32_t CalculatePcmPower(const int16_t* samples, size_t count);
+    static uint32_t HeadroomEvidencePower(const int16_t* samples, size_t count, uint32_t pcm_power,
+                                          uint32_t input_power = 0);
     void Reset();
     void StartPlayback(uint32_t timestamp_ms);
     void StopPlayback();
@@ -77,14 +83,18 @@ public:
     const Stats& stats() const { return stats_; }
 
 private:
-    enum class Clarity : uint8_t { kNone, kMeasured, kNearCandidate, kLowAttenuation };
+    enum class Clarity : uint8_t {
+        kNone, kLoudPeak, kMeasured, kNearCandidate, kLowAttenuation, kStrongNear,
+    };
+    enum class Residual : uint8_t { kNone, kLoud, kDeep };
     struct SpeechEvidence {
         uint32_t frame_end_ms = 0;
         uint8_t evidence_ms = 0;
-        bool loud_residual = false;
-        bool deep_residual = false;
+        Residual residual = Residual::kNone;
         Clarity clarity = Clarity::kNone;
+        bool strong_measured = false;
     };
+    static_assert(sizeof(SpeechEvidence) == 8);
     struct PreOnsetFrame {
         uint32_t frame_end_ms = 0;
         uint8_t duration_ms = 0;
@@ -92,6 +102,7 @@ private:
     struct SpeechWindow {
         uint32_t duration_ms = 0;
         bool has_clear_frame = false;
+        bool has_strong_measurement = false;
         uint32_t non_deep_ms = 0;
         uint32_t clear_measured_ms = 0;
         uint32_t near_candidate_ms = 0;
@@ -106,6 +117,7 @@ private:
     bool armed_ = false;
     bool armed_headroom_ = false;
     bool have_frame_ = false;
+    bool awaiting_post_echo_evidence_ = false;
     uint32_t playback_start_ms_ = 0;
     uint32_t last_frame_ms_ = 0;
     uint32_t silence_ms_ = 0;

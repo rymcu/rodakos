@@ -1,4 +1,5 @@
 #include "rodakos_adapters/audio_codec_output.h"
+#include "rodakos_adapters/i2c_bus_guard.h"
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +11,10 @@
 #include <esp_err.h>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
+#ifdef ESP_PLATFORM
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#endif
 
 namespace rodakos {
 namespace {
@@ -102,11 +107,27 @@ esp_codec_dev_handle_t CodecFromHandle(void* dac_handle) {
     auto* handle = static_cast<dev_audio_codec_handles_t*>(dac_handle);
     return handle != nullptr ? handle->codec_dev : nullptr;
 }
+
+void TransientI2cRetryDelay() {
+#ifdef ESP_PLATFORM
+    vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(5)));
+#endif
+}
 }  // namespace
 
 int AudioCodecVolumeForUserVolume(int volume) {
     return ToCodecVolume(volume);
 }
+
+// Share the existing PSRAM allocation. Store the reduction so the release
+// can reach exact unity without rounding to a fixed gain just below one.
+struct AudioCodecOutput::FrameBuffer {
+    int16_t slots[kWriteChunkFrames * kCodecFrameSlots];
+    float limiter_mix;
+    float attack;
+    float release;
+    float reduction;
+};
 
 AudioCodecOutput::~AudioCodecOutput() {
     // Board Manager devices outlive this adapter; only release memory the adapter owns.
@@ -118,7 +139,11 @@ bool AudioCodecOutput::Init() {
         return true;
     }
 
-    esp_err_t ret = esp_board_manager_init_device_by_name(kAudioDacDeviceName);
+    esp_err_t ret = ESP_OK;
+    {
+        I2cBusAccessLock i2c_lock;
+        ret = esp_board_manager_init_device_by_name(kAudioDacDeviceName);
+    }
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to initialize audio DAC (%s)", esp_err_to_name(ret));
         return false;
@@ -127,7 +152,10 @@ bool AudioCodecOutput::Init() {
     ret = esp_board_manager_get_device_handle(kAudioDacDeviceName, &dac_handle_);
     if (ret != ESP_OK || dac_handle_ == nullptr) {
         ESP_LOGE(TAG, "Failed to get audio DAC handle (%s)", esp_err_to_name(ret));
-        esp_board_manager_deinit_device_by_name(kAudioDacDeviceName);
+        {
+            I2cBusAccessLock i2c_lock;
+            esp_board_manager_deinit_device_by_name(kAudioDacDeviceName);
+        }
         dac_handle_ = nullptr;
         return false;
     }
@@ -140,7 +168,11 @@ bool AudioCodecOutput::Init() {
 void AudioCodecOutput::Deinit() {
     Close();
     if (initialized_) {
-        const esp_err_t ret = esp_board_manager_deinit_device_by_name(kAudioDacDeviceName);
+        esp_err_t ret = ESP_OK;
+        {
+            I2cBusAccessLock i2c_lock;
+            ret = esp_board_manager_deinit_device_by_name(kAudioDacDeviceName);
+        }
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Audio DAC release failed: %s", esp_err_to_name(ret));
         }
@@ -180,8 +212,8 @@ bool AudioCodecOutput::Open(uint32_t sample_rate, uint16_t channels, uint16_t bi
         return false;
     }
     if (frame_buffer_ == nullptr) {
-        frame_buffer_ = static_cast<int16_t*>(heap_caps_malloc(
-            kWriteChunkFrames * kCodecFrameSlots * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        frame_buffer_ = static_cast<FrameBuffer*>(heap_caps_malloc(
+            sizeof(FrameBuffer), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         if (frame_buffer_ == nullptr) {
             ESP_LOGE(TAG, "Playback frame buffer unavailable");
             return false;
@@ -195,7 +227,18 @@ bool AudioCodecOutput::Open(uint32_t sample_rate, uint16_t channels, uint16_t bi
     sample_info.sample_rate = sample_rate;
     sample_info.mclk_multiple = (sample_rate % 11025U) == 0 ? 384 : 256;
 
-    const int ret = esp_codec_dev_open(codec, &sample_info);
+    int ret = ESP_CODEC_DEV_OK;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        {
+            I2cBusAccessLock i2c_lock;
+            ret = esp_codec_dev_open(codec, &sample_info);
+        }
+        if (ret == ESP_CODEC_DEV_OK) break;
+        if (attempt == 0) {
+            ESP_LOGW(TAG, "Transient codec open error (%d); retrying once", ret);
+            TransientI2cRetryDelay();
+        }
+    }
     if (ret != ESP_CODEC_DEV_OK) {
         ESP_LOGE(TAG, "Failed to open codec: %d", ret);
         ClearOpenFormat();
@@ -206,7 +249,19 @@ bool AudioCodecOutput::Open(uint32_t sample_rate, uint16_t channels, uint16_t bi
     sample_rate_ = sample_rate;
     channels_ = channels;
     bits_per_sample_ = bits_per_sample;
-    const int vol_ret = esp_codec_dev_set_out_vol(codec, ToCodecVolume(volume));
+    int vol_ret = ESP_CODEC_DEV_OK;
+    const int codec_vol = ToCodecVolume(volume);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        {
+            I2cBusAccessLock i2c_lock;
+            vol_ret = esp_codec_dev_set_out_vol(codec, codec_vol);
+        }
+        if (vol_ret == ESP_CODEC_DEV_OK) break;
+        if (attempt == 0) {
+            ESP_LOGW(TAG, "Transient open volume write error (%d); retrying once", vol_ret);
+            TransientI2cRetryDelay();
+        }
+    }
     if (vol_ret != ESP_CODEC_DEV_OK) {
         ESP_LOGW(TAG, "Failed to set volume to %d", volume);
         Close();
@@ -220,12 +275,14 @@ bool AudioCodecOutput::Open(uint32_t sample_rate, uint16_t channels, uint16_t bi
 void AudioCodecOutput::Close() {
     esp_codec_dev_handle_t codec = CodecFromHandle(dac_handle_);
     if (codec_open_ && codec != nullptr) {
+        I2cBusAccessLock i2c_lock;
         esp_codec_dev_close(codec);
     }
     ClearOpenFormat();
 }
 
-bool AudioCodecOutput::Write(const void* data, int bytes) {
+bool AudioCodecOutput::Write(const void* data, int bytes, PlaybackDuck duck, bool* attenuated) {
+    if (attenuated) *attenuated = false;
     if (data == nullptr || bytes <= 0 || !codec_open_ || frame_buffer_ == nullptr) {
         return false;
     }
@@ -235,12 +292,18 @@ bool AudioCodecOutput::Write(const void* data, int bytes) {
         return false;
     }
 
+    auto& buffer = *frame_buffer_;
+    if (duck == PlaybackDuck::kOff || !conditioning_active_) buffer.reduction = 0.0f;
+    float target = 0.0f;
+    if (duck == PlaybackDuck::kMinus6Db) target = 1.0f - 0.50118723f;
+    if (duck == PlaybackDuck::kMinus9Db) target = 1.0f - 0.35481339f;
     const auto* samples = static_cast<const int16_t*>(data);
     // A trailing partial frame cannot be played and is dropped.
     size_t frames = static_cast<size_t>(bytes) / (channels_ * sizeof(int16_t));
     while (frames > 0) {
         const size_t chunk = std::min(frames, kWriteChunkFrames);
-        int16_t* slot = frame_buffer_;
+        int16_t* slot = buffer.slots;
+        bool changed = false;
         if (!conditioning_active_) {
             for (size_t i = 0; i < chunk; ++i) {
                 const int16_t left = samples[0];
@@ -297,10 +360,24 @@ bool AudioCodecOutput::Write(const void* data, int bytes) {
                                         ? limiter_attack_coeff_
                                         : limiter_release_coeff_;
                 limiter_gain_ = coeff * limiter_gain_ + (1.0f - coeff) * target_gain;
-                const int16_t left = QuantizePcm16(y_left * limiter_gain_);
+                const float gain = buffer.limiter_mix == 1.0f
+                    ? limiter_gain_ : 1.0f - buffer.limiter_mix * (1.0f - limiter_gain_);
+                const float left_limited = y_left * gain;
+                const float right_limited = y_right * gain;
+                // The detector must not change the EQ state, limiter detector or codec volume.
+                if (target != 0.0f || buffer.reduction != 0.0f) {
+                    const float step = target > buffer.reduction ? buffer.attack : buffer.release;
+                    buffer.reduction += step * (target - buffer.reduction);
+                    if (buffer.reduction < 1e-7f) buffer.reduction = 0.0f;
+                }
+                const float duck_gain = 1.0f - buffer.reduction;
+                const int16_t left = QuantizePcm16(left_limited * duck_gain);
                 const int16_t right = channels_ == 2
-                                          ? QuantizePcm16(y_right * limiter_gain_)
-                                          : left;
+                    ? QuantizePcm16(right_limited * duck_gain) : left;
+                if (attenuated && !changed && buffer.reduction > 0.0f) {
+                    changed = left != QuantizePcm16(left_limited) ||
+                              (channels_ == 2 && right != QuantizePcm16(right_limited));
+                }
                 slot[0] = left;
                 slot[1] = left;
                 slot[2] = right;
@@ -310,11 +387,12 @@ bool AudioCodecOutput::Write(const void* data, int bytes) {
             }
         }
         const int ret = esp_codec_dev_write(
-            codec, frame_buffer_, static_cast<int>(chunk * kCodecFrameSlots * sizeof(int16_t)));
+            codec, buffer.slots, static_cast<int>(chunk * kCodecFrameSlots * sizeof(int16_t)));
         if (ret != ESP_CODEC_DEV_OK) {
             ESP_LOGE(TAG, "Codec write failed: %d", ret);
             return false;
         }
+        if (attenuated && changed) *attenuated = true;
         frames -= chunk;
     }
     return true;
@@ -326,7 +404,11 @@ bool AudioCodecOutput::SetVolume(int volume) {
         return true;
     }
 
-    const int ret = esp_codec_dev_set_out_vol(codec, ToCodecVolume(volume));
+    int ret = ESP_CODEC_DEV_OK;
+    {
+        I2cBusAccessLock i2c_lock;
+        ret = esp_codec_dev_set_out_vol(codec, ToCodecVolume(volume));
+    }
     if (ret != ESP_CODEC_DEV_OK) {
         ESP_LOGW(TAG, "Failed to set volume to %d", volume);
         return false;
@@ -400,6 +482,11 @@ void AudioCodecOutput::UpdateConditioningForVolume(int volume) {
     limiter_threshold_ = 11200.0f - 5000.0f * lin;
     limiter_attack_coeff_ = std::exp(-1.0f / (0.001f * sr));
     limiter_release_coeff_ = std::exp(-1.0f / (0.015f * sr));
+    const float t = std::clamp(static_cast<float>(volume - kHighVolumeConditioningStart) / 5.0f,
+                               0.0f, 1.0f);
+    frame_buffer_->limiter_mix = t * t * (3.0f - 2.0f * t);
+    frame_buffer_->attack = 1.0f - std::exp(-1.0f / (0.015f * sr));
+    frame_buffer_->release = 1.0f - std::exp(-1.0f / (0.160f * sr));
     conditioning_active_ = true;
 }
 
@@ -411,6 +498,7 @@ void AudioCodecOutput::ResetConditioningState() {
     stage3_state_[0] = {};
     stage3_state_[1] = {};
     limiter_gain_ = 1.0f;
+    if (frame_buffer_) frame_buffer_->reduction = 0.0f;
 }
 
 void AudioCodecOutput::ClearOpenFormat() {

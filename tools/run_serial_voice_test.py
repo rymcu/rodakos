@@ -256,8 +256,116 @@ def validate_same_session_turns(text, turns):
     }
 
 
-def validate_cycle_sessions(text, cycles, *, expected_interruptions=None):
+def _check_no_duck(window, live_lines, volume, errors, verify_cpu_budget):
+    """Require evidence from the current high-volume playback, including shutdown counters."""
+    data = {}
+
+    def report(marker, keys):
+        rows = [(i, line.split(marker, 1)[1]) for i, line in enumerate(window) if marker in line]
+        if len(rows) != 1:
+            errors.append(f"expected one {marker} report, got {len(rows)}")
+            return -1
+        index, fields = rows[0]
+        for key in keys:
+            values = re.findall(rf"\b{key}=(\d+)\b", fields)
+            if len(values) != 1:
+                errors.append(f"missing or duplicate {key} in {marker} report")
+            else:
+                data[key] = int(values[0])
+        return index
+
+    start = report("Playback started:", ("playback_epoch",))
+    stats = report("Playback audio stats:", ("decoded_frames", "volume"))
+    output = report("Conversation output:", ("frames", "attenuated_frames"))
+    detector = report("Dual-mic stats:", ("hops", "blocks", "candidates", "reference_windows",
+                                          "mean_wall_us", "max_wall_us", "wall_ge_350us"))
+    if detector >= 0:
+        fields = window[detector].split("Dual-mic stats:", 1)[1]
+        for key in ("cpu_blocks", "mean_cpu_us", "max_cpu_us", "cpu_ge_350us"):
+            values = re.findall(rf"\b{key}=(\d+)\b", fields)
+            if len(values) == 1:
+                data[key] = int(values[0])
+            elif len(values) > 1:
+                errors.append(f"duplicate {key} in Dual-mic stats: report")
+    stop = report("Interaction stopped:", ())
+    if (len(live_lines) != 1 or not start < live_lines[0] < stats < min(output, detector)
+            or max(output, detector) >= stop):
+        errors.append("physical microphone or shutdown evidence is out of order")
+    if data.get("volume") != volume:
+        errors.append(f"expected playback volume {volume}")
+    start_epoch = data.get("playback_epoch", 0)
+    stops = [(i, line) for i, line in enumerate(window) if "Realtime voice output.stop:" in line]
+    if (start_epoch <= 0 or len(stops) != 1 or len(live_lines) != 1
+            or not live_lines[0] < stops[0][0] < stats
+            or not re.search(rf"Realtime voice output\.stop: epoch={start_epoch} reason=completed\b",
+                             stops[0][1])):
+        errors.append("expected one matching output completion between live microphone and playback stats")
+    # First eligible hop is hop 44 (1-based), so the first 5-hop window completes at hop 48.
+    if data.get("hops", 0) < 48 or not data.get("blocks") or not data.get("frames"):
+        errors.append("insufficient detector activity or missing written playback frames")
+    if data.get("decoded_frames") is not None and data.get("frames") != data.get("decoded_frames"):
+        errors.append("written playback frames do not match decoded frames")
+    # The first eligible window ends no earlier than hop 44 + 5 - 1 = 48 (1-based).
+    if not 0 < data.get("reference_windows", 0) <= data.get("hops", 0) - 47:
+        errors.append("missing or inconsistent active loopback windows")
+    # A single continuous reply has 320 input frames per read and 160 per 10 ms hop (2 hops/block).
+    blocks = data.get("blocks", 0)
+    if data.get("hops") != blocks * 320 // 160:
+        errors.append("inconsistent block and hop counts")
+    # Interrupts count towards wall time. Check the counters for consistency
+    # without treating a slow wall-clock interval as an acoustic failure.
+    slow = data.get("wall_ge_350us", 0)
+    peak = data.get("max_wall_us", 0)
+    mean = data.get("mean_wall_us", 0)
+    least = peak + max(0, slow - 1) * 350
+    most = slow * peak + (blocks - slow) * min(peak, 349)
+    if (slow > blocks or bool(slow) != (peak >= 350)
+            or least >= (mean + 1) * blocks or mean * blocks > most):
+        errors.append("inconsistent wall-time counters")
+    cpu_keys = ("cpu_blocks", "mean_cpu_us", "max_cpu_us", "cpu_ge_350us")
+    present_cpu = [key for key in cpu_keys if key in data]
+    if present_cpu:
+        if len(present_cpu) != len(cpu_keys):
+            errors.append("incomplete CPU PMU counters")
+        else:
+            cblocks = data["cpu_blocks"]
+            cslow = data["cpu_ge_350us"]
+            cpeak = data["max_cpu_us"]
+            cmean = data["mean_cpu_us"]
+            if cblocks > blocks or cslow > cblocks:
+                errors.append("inconsistent CPU PMU counters")
+            elif cblocks == 0:
+                if cpeak != 0 or cmean != 0 or cslow != 0:
+                    errors.append("inconsistent CPU PMU counters")
+            else:
+                cleast = cpeak + max(0, cslow - 1) * 350
+                cmost = cslow * cpeak + (cblocks - cslow) * min(cpeak, 349)
+                if (not cpeak or cpeak > peak or cslow > slow or bool(cslow) != (cpeak >= 350)
+                        or cleast >= (cmean + 1) * cblocks or cmean * cblocks > cmost):
+                    errors.append("inconsistent CPU PMU counters")
+    if verify_cpu_budget:
+        if not data.get("cpu_blocks") or not data.get("mean_cpu_us"):
+            errors.append("missing interrupt-free CPU measurements")
+        elif data.get("cpu_ge_350us") != 0:
+            errors.append("interrupt-free dual-mic processing reached the 350 us limit")
+    if (data.get("candidates") != 0 or data.get("attenuated_frames") != 0
+            or any("First dual-mic candidate:" in line for line in window)):
+        errors.append("expected zero candidates and zero attenuated frames")
+    for key in ("internal_largest", "dma_largest", "internal_min", "dma_min"):
+        sizes = [int(value) for line in window for value in re.findall(rf"\b{key}=(\d+)\b", line)]
+        data[key] = min(sizes, default=None)
+        if not sizes or not data[key]:
+            errors.append(f"missing {key}")
+        elif key.endswith("_largest") and data[key] < 8192:
+            errors.append(f"{key} below 8192 bytes")
+    return data
+
+
+def validate_cycle_sessions(text, cycles, *, expected_interruptions=None, verify_no_duck=None,
+                            verify_cpu_budget=False):
     """Keep each software wake's playback and cleanup inside its own serial window."""
+    if verify_cpu_budget and verify_no_duck is None:
+        raise ValueError("CPU budget checks require a live playback volume")
     lines = text.splitlines()
     results = _voice_test_results(text)
     beginnings = [result["line"] for result in results
@@ -332,20 +440,43 @@ def validate_cycle_sessions(text, cycles, *, expected_interruptions=None):
                  and result.get("command") == "wake" and result.get("ok") is True]
         if len(wakes) != 1:
             cycle_errors.append("missing unique successful wake command in this upload window")
+        cycle_text = "\n".join(window)
+        # Codec control can fail while reopening the DAC for a follow-up,
+        # before the first PCM write contributes to playback statistics.
+        if any(marker in cycle_text for marker in (
+            "I2C_If: Fail to write to dev", "I2C_If: Fail to read from dev",
+            "AudioCodecOutput: Failed to open codec:", "AudioCodecOutput: Failed to set volume to",
+            "AudioCodecOutput: Transient codec open error",
+            "AudioCodecOutput: Transient open volume write error",
+        )):
+            cycle_errors.append("codec control failed during this cycle")
+        if "Codec write failed:" in cycle_text:
+            cycle_errors.append("codec write failed during playback")
+        if "Playback queue full; dropped a TTS frame" in cycle_text:
+            cycle_errors.append("the playback queue dropped a TTS frame")
         interruption_counts = {
-            name: "\n".join(window).count(marker) for name, marker in (
+            name: cycle_text.count(marker) for name, marker in (
                 ("vad_interruptions", "TTS interrupted:"),
                 ("afe_vad_confirmations", "AFE VAD confirmed:"),
                 ("vad_ends", "VAD end sent:"),
             )
         }
-        output_stops = output_stop_counts("\n".join(window))
+        output_stops = output_stop_counts(cycle_text)
         if output_stops["server_interruptions"]:
             cycle_errors.append("server interrupted playback")
         if expected_interruptions is not None:
             for name, count in interruption_counts.items():
                 if count != expected_interruptions:
                     cycle_errors.append(f"expected {expected_interruptions} {name}, got {count}")
+        dual_mic = None
+        if verify_no_duck is not None:
+            live_lines = [result["line"] - beginning for result in results if beginning <= result["line"] < end
+                          and result.get("command") == "audio_live" and result.get("ok") is True]
+            dual_mic = _check_no_duck(window, live_lines, verify_no_duck, cycle_errors, verify_cpu_budget)
+            if (interruption_counts["vad_interruptions"] or interruption_counts["afe_vad_confirmations"]
+                    or output_stops["unknown_output_stops"]
+                    or output_stops["completed_outputs"] != 1):
+                cycle_errors.append("expected one uninterrupted playback completion")
         # A follow-up timeout can finish the interaction before the explicit stop ACK.
         if len(stops) != 1 or (ready and stops[0]["line"] <= ready[0][0]):
             cycle_errors.append("missing unique successful stop command after session ready")
@@ -353,7 +484,7 @@ def validate_cycle_sessions(text, cycles, *, expected_interruptions=None):
                          "playback_start_events": len(plays), "playback_stats_events": len(stats),
                          "stop_line": stopped[0][0] if len(stopped) == 1 else None,
                          "rearm_lines": [index for index, _ in rearmed],
-                         **interruption_counts, **output_stops,
+                         **interruption_counts, **output_stops, "dual_mic": dual_mic,
                          "passed": not cycle_errors, "errors": cycle_errors})
         errors.extend(f"cycle {cycle + 1}: {error}" for error in cycle_errors)
 
@@ -389,11 +520,19 @@ def main():
                         help="Replay the fixture during real TTS; require AFE VAD interruption")
     parser.add_argument("--live-mic-playback", action="store_true",
                         help="Restore physical microphones at TTS start; require no local interruption")
+    parser.add_argument("--verify-no-duck", type=int, choices=(90, 100), metavar="VOLUME",
+                        help="Require no candidates or attenuated frames at the specified playback volume")
+    parser.add_argument("--verify-cpu-budget", action="store_true",
+                        help="With --verify-no-duck, require interrupt-free PMU samples below 350 us")
     parser.add_argument("--interruptions", type=int, default=1,
                         help="Repeated playback interruptions in each session (1-3)")
     parser.add_argument("--late-follow-up", action="store_true",
                         help="Replay at 28 seconds of follow-up; require a reply and eventual idle timeout")
     args = parser.parse_args()
+    if args.verify_cpu_budget and args.verify_no_duck is None:
+        parser.error("--verify-cpu-budget requires --verify-no-duck")
+    if args.verify_no_duck is not None and not args.live_mic_playback:
+        parser.error("--verify-no-duck requires --live-mic-playback")
     if args.barge_in and args.live_mic_playback:
         parser.error("barge-in injection and live-mic playback are separate tests")
     if args.late_follow_up and (args.barge_in or args.live_mic_playback):
@@ -509,9 +648,12 @@ def main():
     summary["vad_ends"] = text.count("VAD end sent:")
     turn_trace = validate_same_session_turns(text, turns) if turns is not None else None
     summary["same_session_trace"] = turn_trace
+    summary["verify_cpu_budget"] = args.verify_cpu_budget
     cycle_trace = validate_cycle_sessions(
         text, cycles or 0,
         expected_interruptions=args.interruptions if args.barge_in else None,
+        verify_no_duck=args.verify_no_duck if args.live_mic_playback else None,
+        verify_cpu_budget=args.verify_cpu_budget,
     ) if turns is None else None
     summary["cycle_session_trace"] = cycle_trace
     stats = []

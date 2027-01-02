@@ -1,6 +1,7 @@
 #include "test_framework.h"
 #include "phone_os/voice_mic_selector.h"
 
+#include <cmath>
 #include <vector>
 
 namespace {
@@ -21,6 +22,82 @@ std::vector<int16_t> Read(int16_t mic1, int16_t reference, int16_t mic2, int16_t
 void Feed(VoiceMicSelector& selector, const std::vector<int16_t>& tdm, int reads) {
     for (int i = 0; i < reads; ++i) selector.Update(tdm.data(), tdm.size() / 4);
 }
+}
+
+RODAK_TEST("Low-frequency drift in one slot cannot steal selection or lock out speech") {
+    VoiceMicSelector selector;
+    for (int frame = 0; frame < 40; ++frame) {
+        auto tdm = Read(16, 0, 20);
+        for (size_t i = 0; i < 320; ++i) {
+            const double phase = (frame * 320 + i) * 6.283185307179586 / 16000;
+            tdm[i * 4] += static_cast<int16_t>(3200 * std::sin(9 * phase));
+            if (frame >= 20) tdm[i * 4] += static_cast<int16_t>(700 * std::sin(375 * phase));
+        }
+        const auto original = tdm;
+        Feed(selector, tdm, 1);
+        RODAK_CHECK(original == tdm);
+        if (frame < 20) RODAK_CHECK_EQ(selector.selected_slot(), size_t{2});
+    }
+    RODAK_CHECK_EQ(selector.selected_slot(), size_t{0});
+    selector.ResetSession();
+    for (int frame = 0; frame < 20; ++frame) {
+        auto tdm = Read(10, 0, 10);
+        for (size_t i = 0; i < 320; ++i) {
+            const double phase = (frame * 320 + i) * 6.283185307179586 / 16000;
+            tdm[i * 4 + 2] += static_cast<int16_t>(1800 * std::sin(20 * phase));
+        }
+        Feed(selector, tdm, 1);
+        RODAK_CHECK_EQ(selector.selected_slot(), size_t{0});
+    }
+}
+
+RODAK_TEST("Slow bias and a quarter-rate interferer together cannot select a microphone") {
+    VoiceMicSelector selector;
+    for (int frame = 0; frame < 35; ++frame) {
+        auto tdm = Read(18, 0, 21);
+        for (size_t i = 0; i < 320; ++i) {
+            const double phase = (frame * 320 + i) * 6.283185307179586 / 16000;
+            tdm[4 * i] += static_cast<int16_t>(480 * std::sin(13 * phase) +
+                                                130 * std::sin(4100 * phase));
+        }
+        Feed(selector, tdm, 1);
+        RODAK_CHECK_EQ(selector.selected_slot(), size_t{2});
+    }
+    for (int frame = 0; frame < 10; ++frame) {
+        auto tdm = Read(18, 0, 21);
+        for (size_t i = 0; i < 320; ++i) {
+            const double phase = (frame * 320 + i) * 6.283185307179586 / 16000;
+            tdm[4 * i] += static_cast<int16_t>(320 * std::sin(500 * phase) +
+                                                130 * std::sin(4100 * phase));
+        }
+        Feed(selector, tdm, 1);
+    }
+    RODAK_CHECK_EQ(selector.selected_slot(), size_t{0});
+}
+
+RODAK_TEST("A startup pulse cannot keep the selection power high through four rejected reads") {
+    VoiceMicSelector selector;
+    Feed(selector, Read(248, 0, 35), 1);
+    auto drift = Read(10, 0, 35);
+    for (size_t i = 0; i < 320; ++i) {
+        drift[4 * i] = static_cast<int16_t>(2400 * std::sin(i * 6.283185307179586 / 320));
+    }
+    Feed(selector, drift, 4);
+    RODAK_CHECK_EQ(selector.selected_slot(), size_t{2});
+    Feed(selector, Read(240, 0, 35), 5);
+    RODAK_CHECK_EQ(selector.selected_slot(), size_t{0});
+}
+
+RODAK_TEST("Selection rejects slow bias without hiding ADC overload or changing playback hold") {
+    VoiceMicSelector selector;
+    auto tdm = Read(10, 2200, 10);
+    for (size_t i = 0; i < 320; ++i) {
+        tdm[i * 4] = static_cast<int16_t>(14000 * std::sin(i * 6.283185307179586 / 320));
+    }
+    Feed(selector, tdm, 1);
+    RODAK_CHECK(selector.needs_adc_headroom());
+    RODAK_CHECK(selector.playback_hold());
+    RODAK_CHECK_EQ(selector.selected_slot(), size_t{2});
 }
 
 RODAK_TEST("mic selector switches to the louder microphone without playback") {

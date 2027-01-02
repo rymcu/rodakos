@@ -41,12 +41,11 @@ constexpr const char* kConversationAudioInputOwner = "voice-conversation-fronten
 constexpr int kWakeInputPriority = 10;
 constexpr int kConversationInputPriority = 30;
 constexpr uint32_t kSampleRate = 16000;
-// ES7210 TDM: slot0=MIC1, slot1=MIC3 (ES8311 speaker reference), slot2=MIC2, slot3=MIC4.
+// BigSmart TDM order: MIC2, MIC3 (ES8311 loopback), MIC1, unused.
 // Keep all slots so MIC1/MIC2 can be selected between utterances; MIC3 remains the AEC reference.
 constexpr uint16_t kInputChannels = 4;
 constexpr uint16_t kMainMicTdmSlot = 2;
 constexpr uint16_t kBitsPerSample = 16;
-// BigSmart raw TDM order is MIC1, MIC3(reference), MIC2, MIC4.
 constexpr uint16_t kInputChannelMask = 0;
 constexpr int kInputGain = 30;
 constexpr int kHighPlaybackInputGain = 24;
@@ -298,8 +297,9 @@ private:
 
 }  // namespace
 
-VoiceAudioFrontend::VoiceAudioFrontend(AudioCodecInput& input, VolumeReader read_volume)
-    : input_(input), read_volume_(read_volume) {
+VoiceAudioFrontend::VoiceAudioFrontend(AudioCodecInput& input, VolumeReader read_volume,
+                                       DuckVolumeReader read_duck_volume)
+    : input_(input), read_volume_(read_volume), read_duck_volume_(read_duck_volume) {
     mutex_ = xSemaphoreCreateMutex();
     lifecycle_mutex_ = xSemaphoreCreateRecursiveMutex();
 }
@@ -488,14 +488,12 @@ bool VoiceAudioFrontend::StartListening(
 
     std::string wake_word;
     unsigned selected_slot = 0;
-    int selected_mic = 2;
     xSemaphoreTake(mutex_, portMAX_DELAY);
     wake_word = wake_identity_.wake_word;
     selected_slot = static_cast<unsigned>(mic_selector_.selected_slot());
-    selected_mic = mic_selector_.selected_mic();
     xSemaphoreGive(mutex_);
-    ESP_LOGI(TAG, "Always-on wake monitoring armed for %s on TDM slot %u (MIC%d)",
-             wake_word.c_str(), selected_slot, selected_mic);
+    ESP_LOGI(TAG, "Always-on wake monitoring armed for %s on TDM slot %u",
+             wake_word.c_str(), selected_slot);
     return true;
 #endif
 }
@@ -685,6 +683,13 @@ bool VoiceAudioFrontend::Start(const VoiceRecorderConfig& config) {
         return false;
     }
 
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+#if !defined(RODAKOS_VOICE_DUCK_DB) || RODAKOS_VOICE_DUCK_DB != 0 || RODAKOS_VOICE_HAS_DIAGNOSTICS
+    if (input_.IsFourSlotTdm() && !dual_mic_.Start(true)) {
+        ESP_LOGW(TAG, "No PSRAM for dual-mic analysis, continuing at unity gain");
+    }
+#endif
+#endif
     xSemaphoreTake(mutex_, portMAX_DELAY);
     conversation_starting_ = false;
     input_open_ = true;
@@ -728,6 +733,43 @@ void VoiceAudioFrontend::Stop() {
     ResetAdcHeadroomLocked();
     xSemaphoreGive(mutex_);
     StopAfe();
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    if (dual_mic_.enabled()) {
+        const auto stats = dual_mic_.stats();
+        if (stats.candidates) {
+            const auto& first = stats.first_candidate;
+            ESP_LOGI(TAG, "First dual-mic candidate: hop=%u score=%.2f lateral=%u low=%u "
+                          "peaks=%u broadband=%u first_pct=%u previous_pct=%u last_pct=%u",
+                     static_cast<unsigned>(first.hop), static_cast<double>(first.score),
+                     static_cast<unsigned>(first.lateral), static_cast<unsigned>(first.low),
+                     static_cast<unsigned>(first.peaks), static_cast<unsigned>(first.broadband),
+                     static_cast<unsigned>(first.first_pct), static_cast<unsigned>(first.previous_pct),
+                     static_cast<unsigned>(first.last_pct));
+        }
+        ESP_LOGI(TAG, "Dual-mic stats: hops=%u evidence=%u longest=%u candidates=%u "
+                      "blocks=%u mean_wall_us=%u max_wall_us=%u reference_windows=%u wall_ge_350us=%u "
+                      "cpu_blocks=%u mean_cpu_us=%u max_cpu_us=%u cpu_ge_350us=%u "
+                      "max_i_stall_us=%u max_d_stall_us=%u fading_windows=%u rising_windows=%u",
+                 static_cast<unsigned>(stats.hops), static_cast<unsigned>(stats.evidence_hops),
+                 static_cast<unsigned>(stats.longest_run), static_cast<unsigned>(stats.candidates),
+                 static_cast<unsigned>(stats.blocks),
+                 static_cast<unsigned>(stats.blocks ? stats.total_wall_us / stats.blocks : 0),
+                 static_cast<unsigned>(stats.max_wall_us),
+                 static_cast<unsigned>(stats.reference_windows),
+                 static_cast<unsigned>(stats.wall_ge_350us),
+                 static_cast<unsigned>(stats.cpu_blocks),
+                 static_cast<unsigned>(stats.cpu_blocks ? stats.total_cpu_us / stats.cpu_blocks : 0),
+                 static_cast<unsigned>(stats.max_cpu_us),
+                 static_cast<unsigned>(stats.cpu_ge_350us),
+                 static_cast<unsigned>(stats.max_i_stall_us),
+                 static_cast<unsigned>(stats.max_d_stall_us),
+                 static_cast<unsigned>(stats.fading_windows),
+                 static_cast<unsigned>(stats.rising_windows));
+    }
+#endif
+    dual_mic_.Stop();
+#endif
     input_.CloseForOwner(kConversationAudioInputOwner);
 }
 
@@ -757,7 +799,46 @@ bool VoiceAudioFrontend::PopFrame(VoicePcmFrame& frame) {
 }
 
 void VoiceAudioFrontend::SetPlaybackActive(bool active) {
-    conversation_playback_active_.store(active, std::memory_order_relaxed);
+    const uint32_t epoch = playback_epoch_.load(std::memory_order_relaxed);
+    if (static_cast<bool>(epoch & 1U) != active) {
+        playback_epoch_.store(epoch + 1, std::memory_order_release);
+    }
+}
+
+bool VoiceAudioFrontend::PlaybackDuckRequested() const {
+    // The S3 PSRAM workaround allows plain aligned loads and stores only.
+    static_assert(sizeof(duck_epoch_) == 4 && alignof(decltype(duck_epoch_)) == 4);
+    static_assert(sizeof(duck_published_ms_) == 4 && alignof(decltype(duck_published_ms_)) == 4);
+    static_assert(sizeof(duck_revocation_epoch_) == 4 &&
+                  alignof(decltype(duck_revocation_epoch_)) == 4);
+#ifndef ESP_PLATFORM
+    static_assert(std::atomic<uint32_t>::is_always_lock_free);
+#endif
+    constexpr uint32_t kDuckFreshnessMs = 250U;
+    const uint32_t request = duck_epoch_.load(std::memory_order_acquire);
+    if (!(request & 1U) || request != playback_epoch_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (read_duck_volume_) {
+        const auto volume = read_duck_volume_();
+        if (volume.effective <= 85 || volume.epoch != duck_volume_epoch_.load(std::memory_order_acquire)) {
+            return false;
+        }
+    }
+    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    const uint32_t published_ms = duck_published_ms_.load(std::memory_order_acquire);
+    return static_cast<uint32_t>(now_ms - published_ms) <= kDuckFreshnessMs;
+}
+
+uint32_t VoiceAudioFrontend::PlaybackDuckRevocationEpoch() const {
+    return duck_revocation_epoch_.load(std::memory_order_acquire);
+}
+
+void VoiceAudioFrontend::RevokeDuckLocked() {
+    duck_epoch_.store(0, std::memory_order_release);
+    duck_revocation_epoch_.store(
+        duck_revocation_epoch_.load(std::memory_order_relaxed) + 1U,
+        std::memory_order_release);
 }
 
 bool VoiceAudioFrontend::ArmAecDiagnosticCapture(uint32_t duration_ms) {
@@ -1601,7 +1682,7 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
             use_reference && read_volume_ != nullptr &&
             read_volume_() >= kHighPlaybackHeadroomVolume;
         if (!use_adc_headroom &&
-            conversation_playback_active_.load(std::memory_order_relaxed) &&
+            (playback_epoch_.load(std::memory_order_acquire) & 1U) &&
             (adc_headroom_active_ || high_volume_playback)) {
             // Pre-engage 24 dB at playback start when volume >= 85 and keep it latched
             // across inter-clause TTS pauses so the linear AEC path never steps mid-reply.
@@ -1643,7 +1724,8 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
                                             kBitsPerSample, mic_gain, kInputChannelMask,
                                             reference.profile);
     const bool keep_streaming = !opened && was_open && input_.IsOpen();
-    input_open_ = opened || keep_streaming;
+    const bool ready = opened || keep_streaming;
+    input_open_ = ready;
     if (mode == Mode::kConversation) {
         if (opened) {
             const bool next_headroom = use_adc_headroom;
@@ -1670,7 +1752,8 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
                           : "Microphone unavailable for assistant session";
     }
     xSemaphoreGive(mutex_);
-    return input_open_;
+    // Capture may already have published the next read failure.
+    return ready;
 }
 
 void VoiceAudioFrontend::CaptureTask() {
@@ -1680,6 +1763,11 @@ void VoiceAudioFrontend::CaptureTask() {
     std::vector<int16_t> selected_samples;
     uint32_t feed_generation = 0;
     uint32_t feed_epoch = 0;
+    uint32_t analysis_epoch = 0;
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+    uint32_t analysis_volume_epoch = 0;
+    uint32_t analysis_revocation = 0;
+#endif
     uint32_t read_sequence = 0;
     while (true) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
@@ -1687,6 +1775,8 @@ void VoiceAudioFrontend::CaptureTask() {
         const Mode mode = mode_;
         const uint32_t generation = conversation_generation_;
         const uint32_t read_epoch = afe_stream_epoch_;
+        const uint32_t playback = playback_epoch_.load(std::memory_order_acquire);
+        const uint32_t revocation = PlaybackDuckRevocationEpoch();
         const uint32_t wake_generation = wake_generation_;
         const size_t read_samples = ResolveReadSamples(mode) * kInputChannels;
         xSemaphoreGive(mutex_);
@@ -1729,6 +1819,10 @@ void VoiceAudioFrontend::CaptureTask() {
                                 ? kConversationAudioInputOwner
                                 : kWakeAudioInputOwner;
         const int64_t read_begin_us = mode == Mode::kConversation ? esp_timer_get_time() : 0;
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+        const auto volume = (playback & 1U) && read_duck_volume_
+            ? read_duck_volume_() : DuckVolume{0, 0};
+#endif
         if (mode == Mode::kConversation)
             afe_producer_diagnostics_.Publish(AfeProducerStage::kRawRead, generation, read_epoch,
                                               ++read_sequence, read_begin_us);
@@ -1748,6 +1842,8 @@ void VoiceAudioFrontend::CaptureTask() {
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
                 aec_diagnostic_capture_.MarkDiscontinuity(true, generation);
 #endif
+                analysis_epoch = 0;
+                RevokeDuckLocked();
                 adc_headroom_active_ = false;
             }
             input_open_ = false;
@@ -1769,6 +1865,7 @@ void VoiceAudioFrontend::CaptureTask() {
                                   afe_data_ != nullptr && !afe_fetch_stopping_ && !afe_resync_pending_ &&
                                   read_epoch == afe_stream_epoch_;
             const uint32_t stream_epoch = afe_stream_epoch_;
+            bool transitioning = false;
             if (can_feed) {
                 afe_feed_active_ = true;
                 // EnsureInputForMode set this for the read that just returned; the selector
@@ -1801,12 +1898,15 @@ void VoiceAudioFrontend::CaptureTask() {
 #endif
                 RecordConversationInputPowerLocked(
                     selected_samples, raw_observed_us, adc_headroom_active_ && !gain_settling);
+                transitioning = !adc_headroom_active_ || GainTransitionLocked(raw_observed_us);
             } else if (mode_ == mode && generation == conversation_generation_ &&
                        afe_data_ != nullptr && (afe_resync_pending_ || read_epoch != afe_stream_epoch_)) {
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
                 // 此 raw read 已消耗但未 AppendRaw；取消/旧代不计入当前 capture。
                 aec_diagnostic_capture_.MarkDiscontinuity(true, generation);
 #endif
+                analysis_epoch = 0;
+                RevokeDuckLocked();
             }
             xSemaphoreGive(mutex_);
             if (can_feed) {
@@ -1816,7 +1916,33 @@ void VoiceAudioFrontend::CaptureTask() {
                     afe_feed_buffer.clear();
                     feed_generation = generation;
                     feed_epoch = stream_epoch;
+                    analysis_epoch = 0;
                 }
+                // Analyze the raw read before the AFE can evict it from cache.
+                // StopAfe waits for this lease and the epoch check follows the feed.
+                bool request = false;
+                bool duck_revoked = false;
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+                if (dual_mic_.enabled() && (playback & 1U)) {
+                    if (analysis_epoch != playback || analysis_volume_epoch != volume.epoch ||
+                        analysis_revocation != revocation) {
+                        dual_mic_.ResetPlayback();
+                        analysis_epoch = playback;
+                        analysis_volume_epoch = volume.epoch;
+                        duck_revoked = true;
+                    }
+                    const int effective = read_duck_volume_ ? volume.effective :
+                        (read_volume_ ? read_volume_() : 0);
+                    if (effective <= 85 || transitioning) {
+                        duck_revoked = true;
+                    }
+                    request = dual_mic_.Process(samples.data(), samples.size() / kInputChannels,
+                                                effective, true, transitioning) && effective > 85;
+                }
+#else
+                (void)transitioning;
+                (void)analysis_epoch;
+#endif
                 for (size_t i = 0; i < samples.size() / kInputChannels; ++i) {
                     afe_feed_buffer.push_back(selected_samples[i]);
                     afe_feed_buffer.push_back(samples[i * 4 + 1]);
@@ -1902,6 +2028,27 @@ void VoiceAudioFrontend::CaptureTask() {
                     afe_feed_buffer.erase(afe_feed_buffer.begin(), afe_feed_buffer.begin() + feed_size);
                 }
                 xSemaphoreTake(mutex_, portMAX_DELAY);
+                // A dropped feed or fetch can invalidate continuity without a full AFE reset.
+                const bool current = generation == conversation_generation_ &&
+                    stream_epoch == afe_stream_epoch_ && !afe_resync_pending_ &&
+                    playback == playback_epoch_.load(std::memory_order_acquire) &&
+                    revocation == PlaybackDuckRevocationEpoch();
+                if (request && current) {
+                    duck_published_ms_.store(static_cast<uint32_t>(raw_observed_us / 1000),
+                                             std::memory_order_release);
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+                    duck_volume_epoch_.store(volume.epoch, std::memory_order_release);
+#endif
+                    duck_epoch_.store(playback, std::memory_order_release);
+                } else if (!current || duck_revoked) {
+                    if (!current) analysis_epoch = 0;
+                    RevokeDuckLocked();
+                } else {
+                    duck_epoch_.store(0, std::memory_order_release);
+                }
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+                analysis_revocation = PlaybackDuckRevocationEpoch();
+#endif
                 afe_feed_active_ = false;
                 if (!afe_fetch_stopping_ && afe_fetch_task_ != nullptr && afe_resync_pending_) {
                     xTaskNotifyGive(afe_fetch_task_);
@@ -2017,7 +2164,9 @@ void VoiceAudioFrontend::AfeFetchTask() {
                 afe_resync_pending_ = false;
                 ++afe_stream_epoch_;
                 conversation_input_power_ = {};
-                ResetAdcHeadroomLocked();
+                // Preserve the active playback epoch across AFE resync so dual-mic
+                // analysis rebuilds its baseline and resumes for the same reply.
+                ResetAdcHeadroomLocked(false);
                 ++resyncs;
                 resync_errors = 0;
                 InvalidateAfeContinuityLocked();
@@ -2650,9 +2799,7 @@ void VoiceAudioFrontend::ProcessConversationSamples(const int16_t* samples, size
     const bool frame_adc_headroom = adc_headroom_last_read_valid_ &&
         observed_us >= adc_headroom_last_read_us_ &&
         (observed_us - adc_headroom_last_read_us_) < kAdcHeadroomWindowUs;
-    const bool frame_gain_transition = adc_gain_transition_valid_ &&
-        observed_us >= adc_gain_transition_last_read_us_ &&
-        (observed_us - adc_gain_transition_last_read_us_) < kAdcHeadroomWindowUs;
+    const bool frame_gain_transition = GainTransitionLocked(observed_us);
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     aec_diagnostic_capture_.AppendAfe(samples, count, generation, observed_us);
 #endif
@@ -2663,7 +2810,12 @@ void VoiceAudioFrontend::ProcessConversationSamples(const int16_t* samples, size
     xSemaphoreGive(mutex_);
 }
 
-void VoiceAudioFrontend::ResetAdcHeadroomLocked() {
+bool VoiceAudioFrontend::GainTransitionLocked(int64_t observed_us) const {
+    return adc_gain_transition_valid_ && observed_us >= adc_gain_transition_last_read_us_ &&
+           (observed_us - adc_gain_transition_last_read_us_) < kAdcHeadroomWindowUs;
+}
+
+void VoiceAudioFrontend::ResetAdcHeadroomLocked(bool clear_playback) {
     adc_headroom_active_ = false;
     adc_headroom_speech_hold_active_ = false;
     adc_headroom_speech_hold_until_us_ = 0;
@@ -2676,7 +2828,10 @@ void VoiceAudioFrontend::ResetAdcHeadroomLocked() {
     adc_aec_reconverge_samples_ = 0;
     adc_gain_transition_valid_ = false;
     adc_gain_transition_last_read_us_ = 0;
-    conversation_playback_active_.store(false, std::memory_order_relaxed);
+    if (clear_playback) {
+        SetPlaybackActive(false);
+    }
+    RevokeDuckLocked();
 }
 
 size_t VoiceAudioFrontend::ResolveReadSamples(Mode mode) const {
@@ -2698,6 +2853,7 @@ void VoiceAudioFrontend::SetErrorLocked(const char* error) {
 
 void VoiceAudioFrontend::InvalidateAfeContinuityLocked() {
     conversation_assembler_.InvalidateContinuity();
+    RevokeDuckLocked();
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     aec_diagnostic_capture_.MarkDiscontinuity(false, afe_generation_);
 #endif

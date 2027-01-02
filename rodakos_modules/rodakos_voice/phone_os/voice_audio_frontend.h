@@ -19,6 +19,9 @@
 #endif
 #include "phone_os/voice_mic_selector.h"
 #include "phone_os/voice_input_power_history.h"
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+#include "phone_os/voice_dual_mic_sidechannel.h"
+#endif
 
 #include <array>
 #include <atomic>
@@ -45,7 +48,13 @@ class AudioCodecInput;
 class VoiceAudioFrontend final : public VoiceWakeRuntime, public VoiceRecorderService {
 public:
     using VolumeReader = int (*)();
-    explicit VoiceAudioFrontend(AudioCodecInput& input, VolumeReader read_volume = nullptr);
+    struct DuckVolume {
+        uint32_t epoch;
+        int effective;
+    };
+    using DuckVolumeReader = DuckVolume (*)();
+    explicit VoiceAudioFrontend(AudioCodecInput& input, VolumeReader read_volume = nullptr,
+                                DuckVolumeReader read_duck_volume = nullptr);
     ~VoiceAudioFrontend() override;
 
     bool Init() override;
@@ -63,6 +72,8 @@ public:
     bool IsRunning() const override;
     bool PopFrame(VoicePcmFrame& frame) override;
     void SetPlaybackActive(bool active) override;
+    bool PlaybackDuckRequested() const override;
+    uint32_t PlaybackDuckRevocationEpoch() const override;
 
     // Production voice.announce tickets share the internal-stack wake_notify worker
     // because starting a session reads NVS and opens sockets with lwIP pre-init.
@@ -153,12 +164,15 @@ private:
     void SelectMainMicrophone(const std::vector<int16_t>& input, std::vector<int16_t>& output);
     void RecordConversationInputPowerLocked(const std::vector<int16_t>& samples, int64_t read_end_us,
                                             bool settled_24db = false);
-    void ResetAdcHeadroomLocked();
+    void ResetAdcHeadroomLocked(bool clear_playback = true);
+    void RevokeDuckLocked();
+    bool GainTransitionLocked(int64_t observed_us) const;
     size_t ResolveReadSamples(Mode mode) const;
     void SetErrorLocked(const char* error);
 
     AudioCodecInput& input_;
     const VolumeReader read_volume_;
+    const DuckVolumeReader read_duck_volume_;
     int reference_headroom_level_ = VoiceMicSelector::kReferenceHeadroomLevel;
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     VoiceAecDiagnosticCapture aec_diagnostic_capture_;
@@ -241,7 +255,16 @@ private:
     size_t adc_aec_reconverge_samples_ = 0;
     bool adc_gain_transition_valid_ = false;
     int64_t adc_gain_transition_last_read_us_ = 0;
-    std::atomic<bool> conversation_playback_active_{false};
+    // The playback owner publishes odd epochs during output. A late capture
+    // result from an earlier reply must never duck the next one.
+    std::atomic<uint32_t> playback_epoch_{0};
+    std::atomic<uint32_t> duck_epoch_{0};
+    std::atomic<uint32_t> duck_volume_epoch_{0};
+    std::atomic<uint32_t> duck_published_ms_{0};
+    std::atomic<uint32_t> duck_revocation_epoch_{0};
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
+    VoiceDualMicSidechannel dual_mic_;
+#endif
     const esp_afe_sr_iface_t* afe_iface_ = nullptr;
     esp_afe_sr_data_t* afe_data_ = nullptr;
     TaskHandle_t afe_fetch_task_ = nullptr;

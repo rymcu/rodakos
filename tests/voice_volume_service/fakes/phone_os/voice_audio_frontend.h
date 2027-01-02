@@ -6,6 +6,7 @@
 namespace rodakos {
 class VoiceAudioFrontend {
 public:
+    bool IsRunning() const { return false; }
     bool ReplayDiagnosticAudio() { return false; }
     void ClearDiagnosticAudio() {}
     bool QueueDiagnosticCommand(std::function<void()>) { return false; }

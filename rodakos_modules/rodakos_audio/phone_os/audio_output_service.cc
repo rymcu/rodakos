@@ -104,6 +104,7 @@ bool AudioOutputService::OpenForOwner(const char* owner,
         if (ok) {
             owner_ = owner;
             applied_effective_volume_ = effective;
+            UpdateEffectiveVolumeLocked(effective);
         } else if (!output_.IsOpen()) {
             // Queued frames may retry before the focus owner can stop the worker.
             CloseLocked(restore_ == RestoreState::kNone);
@@ -128,7 +129,10 @@ void AudioOutputService::CloseForOwner(const char* owner) {
     }
 }
 
-bool AudioOutputService::WriteForOwner(const char* owner, const void* data, int bytes) {
+bool AudioOutputService::WriteForOwner(const char* owner, const void* data, int bytes,
+                                       PlaybackDuck duck, bool* attenuated,
+                                       std::optional<uint32_t> duck_volume_epoch) {
+    if (attenuated) *attenuated = false;
     if (owner == nullptr || owner[0] == '\0' || data == nullptr || bytes <= 0) {
         return false;
     }
@@ -136,7 +140,13 @@ bool AudioOutputService::WriteForOwner(const char* owner, const void* data, int 
     if (mutex_ != nullptr) {
         xSemaphoreTake(mutex_, portMAX_DELAY);
     }
-    const bool ok = owner_ == owner && output_.Write(data, bytes);
+    // A ceiling can cross the unity boundary twice while the writer waits for this lock.
+    if (duck != PlaybackDuck::kOff &&
+        (owner_ != "voice-assistant" ||
+         (duck_volume_epoch && *duck_volume_epoch != duck_ineligible_epoch()))) {
+        duck = PlaybackDuck::kOff;
+    }
+    const bool ok = owner_ == owner && output_.Write(data, bytes, duck, attenuated);
     if (mutex_ != nullptr) {
         xSemaphoreGive(mutex_);
     }
@@ -155,10 +165,12 @@ bool AudioOutputService::LimitVolumeForOwner(const char* owner, int ceiling) {
             std::min(ceiling, volume_.load(std::memory_order_relaxed));
         if (effective == applied_effective_volume_) {
             owner_ceiling_ = ceiling;
+            UpdateEffectiveVolumeLocked(effective);
             ok = true;
         } else if (output_.SetVolume(effective)) {
             owner_ceiling_ = ceiling;
             applied_effective_volume_ = effective;
+            UpdateEffectiveVolumeLocked(effective);
             ok = true;
         }
     }
@@ -209,6 +221,7 @@ AudioVolumeResult AudioOutputService::ApplyVolume(AudioVolumeOperation operation
             }
             // 同一锁区生成回执；不能在另一次查询时推断本次写入是否经过 codec。
             volume_.store(requested, std::memory_order_release);
+            UpdateEffectiveVolumeLocked(effective);
             ++configuration_revision_;
             result.accepted = true;
             result.volume = requested;
@@ -224,6 +237,23 @@ AudioVolumeResult AudioOutputService::ApplyVolume(AudioVolumeOperation operation
 
 int AudioOutputService::volume() const {
     return volume_.load(std::memory_order_acquire);
+}
+
+int AudioOutputService::effective_volume() const {
+    return effective_volume_.load(std::memory_order_acquire);
+}
+
+uint32_t AudioOutputService::duck_ineligible_epoch() const {
+    return duck_ineligible_epoch_.load(std::memory_order_acquire);
+}
+
+void AudioOutputService::UpdateEffectiveVolumeLocked(int effective) {
+    effective_volume_.store(effective, std::memory_order_release);
+    if (effective <= 85) {
+        duck_ineligible_epoch_.store(
+            duck_ineligible_epoch_.load(std::memory_order_relaxed) + 1U,
+            std::memory_order_release);
+    }
 }
 
 bool AudioOutputService::IsReady() const {
@@ -269,6 +299,7 @@ void AudioOutputService::CloseLocked(bool release_owner) {
     }
     owner_ceiling_ = 100;
     applied_effective_volume_ = -1;
+    effective_volume_.store(volume_.load(std::memory_order_relaxed), std::memory_order_release);
 }
 
 }  // namespace rodakos

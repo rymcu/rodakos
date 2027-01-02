@@ -1,6 +1,9 @@
 #include "test_framework.h"
 #include "phone_os/voice_barge_in_policy.h"
 #include "phone_os/voice_input_power_history.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <vector>
 
 namespace {
@@ -189,6 +192,310 @@ RODAK_TEST("barge in PCM energy excludes DC and handles full scale without overf
     for (size_t i = 0; i < samples.size(); ++i) samples[i] = i % 2 ? 32767 : -32768;
     RODAK_CHECK(VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size()) > 1000000000U);
     RODAK_CHECK_EQ(VoiceBargeInPolicy::CalculatePcmPower(nullptr, 960), uint32_t{0});
+}
+
+namespace {
+constexpr int16_t kFrameBias = 1234;
+
+std::vector<int16_t> VoicedFrame(double hz, double fundamental, double harmonics, double phase = 0) {
+    std::vector<int16_t> samples(960);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        const double t = 6.283185307179586 * hz * i / 16000 + phase;
+        samples[i] = static_cast<int16_t>(kFrameBias + fundamental * std::sin(t) +
+            harmonics * (std::sin(2 * t) + .6 * std::sin(3 * t) + .4 * std::sin(5 * t)));
+    }
+    return samples;
+}
+
+uint32_t Evidence(const std::vector<int16_t>& samples, uint32_t input = 0) {
+    const auto power = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+    return VoiceBargeInPolicy::HeadroomEvidencePower(samples.data(), samples.size(), power, input);
+}
+}
+
+RODAK_TEST("A narrow playback resonance cannot supply the third headroom speech frame") {
+    for (double frequency : {1800., 1850., 1950.}) {
+        auto samples = VoicedFrame(frequency, 600., 0.);
+        const auto before = samples;
+        const auto raw = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+        const auto power = Evidence(samples, 2153683);
+        RODAK_CHECK_EQ(samples, before);
+        RODAK_CHECK(power < 16384U);
+        RODAK_CHECK_EQ(Evidence(samples, 1499999), raw);
+        RODAK_CHECK_EQ(Evidence(samples), raw);
+        const auto near = VoicedFrame(frequency, 800., 0.);
+        RODAK_CHECK_EQ(Evidence(near, 2000000), Evidence(near));
+
+        VoiceBargeInPolicy policy;
+        uint32_t time = 0, onset = 0;
+        policy.StartPlayback(time);
+        Arm(policy, time, onset);
+        for (uint32_t pcm : {70566U, 84913U, power, 0U, 0U, 0U}) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, pcm, 2153683, onset, true));
+        }
+        const auto voice = VoicedFrame(185., 400., 270.);
+        for (size_t i = 0; i < samples.size(); ++i) samples[i] += voice[i] - kFrameBias;
+        RODAK_CHECK_EQ(Evidence(samples, 3000000),
+                       VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size()));
+    }
+}
+
+RODAK_TEST("Mixed playback ringing cannot complete a short 24 dB speech window") {
+    // COM6 Vol 90 had a second peak near 470 Hz alongside the 1.9 kHz
+    // resonance. The notch left about 30% of a 134,927-power frame.
+    constexpr uint32_t input = 2326185;
+    const auto mixture = [](double gain, double phase) {
+        auto samples = VoicedFrame(1900., gain * 425., 0., phase);
+        const auto low = VoicedFrame(450., gain * 300., 0.);
+        for (size_t i = 0; i < samples.size(); ++i) samples[i] += low[i] - kFrameBias;
+        return samples;
+    };
+    for (double phase : {0., .5, 1.5, 3.}) {
+        const auto samples = mixture(1., phase);
+        const auto raw = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+        const auto power = Evidence(samples, input);
+        RODAK_CHECK(raw > 130000U && raw < 140000U);
+        RODAK_CHECK(power * 8U > raw && power * 3U < raw);
+        RODAK_CHECK_EQ(Evidence(samples, raw * 16U), power);
+        RODAK_CHECK_EQ(Evidence(samples, raw * 16U - 1U), raw);
+        RODAK_CHECK_EQ(Evidence(samples, 1499999), raw);
+
+        VoiceBargeInPolicy policy;
+        uint32_t time = 0, onset = 0;
+        policy.StartPlayback(time);
+        Arm(policy, time, onset);
+        for (uint32_t pcm : {0U, 0U, 0U, 106000U, 118000U, power}) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, pcm, input, onset, true));
+        }
+        RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 350000, input, onset, true));
+
+        const auto strong = mixture(1.5, phase);
+        const auto strong_raw = VoiceBargeInPolicy::CalculatePcmPower(strong.data(), strong.size());
+        RODAK_CHECK_EQ(Evidence(strong, strong_raw * 16U), strong_raw);
+    }
+}
+
+RODAK_TEST("A single tone at the microphone cannot become a low-loss speech anchor") {
+    // COM6 recorded narrow lines near 433 Hz and 583 Hz with very different
+    // input levels. Both survived VAD through the entire confirmation window.
+    for (const auto [hz, amplitude, input] : {
+             std::array<uint32_t, 3>{433, 220, 100960}, {583, 463, 1303968}}) {
+        VoiceBargeInPolicy policy;
+        uint32_t time = 0, onset = 0;
+        policy.StartPlayback(time);
+        Arm(policy, time, onset);
+        for (int i = 0; i < 8; ++i) {
+            auto frame = VoicedFrame(hz, amplitude, 0., i * .7);
+            const auto noise = VoicedFrame(1050., amplitude / 35., 0., i * .3);
+            for (size_t j = 0; j < frame.size(); ++j) frame[j] += noise[j] - kFrameBias;
+            const auto before = frame;
+            const auto raw = VoiceBargeInPolicy::CalculatePcmPower(frame.data(), frame.size());
+            const auto power = Evidence(frame, input);
+            RODAK_CHECK(raw > 16384U);
+            RODAK_CHECK(power < 3072U);
+            RODAK_CHECK_EQ(frame, before);
+            RODAK_CHECK_EQ(Evidence(frame), raw);
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, power, input, onset, true));
+        }
+        RODAK_CHECK_EQ(policy.stats().quiet_rejected_ms, 480U);
+        // Two low-loss frames with independent harmonics can still use
+        // the sparse confirmation path during the same sustained VAD run.
+        for (int i = 1; i <= 2; ++i) {
+            const auto voice = VoicedFrame(hz, amplitude, 365., i * .3);
+            const auto raw = VoiceBargeInPolicy::CalculatePcmPower(voice.data(), voice.size());
+            const auto power = Evidence(voice, input);
+            RODAK_CHECK_EQ(power, raw);
+            RODAK_CHECK(raw * 8U > input);
+            RODAK_CHECK_EQ(policy.Observe(time += 60, 60, true, true, power, input, onset, true),
+                           i == 2);
+        }
+    }
+}
+
+RODAK_TEST("A narrow tone can drift across a follow-up reply without anchoring a second abort") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int i = 0; i < 10; ++i) {
+        auto frame = VoicedFrame(483. - 5. * i, 400., 0., i * .45);
+        const auto noise = VoicedFrame(1200., 20., 0.);
+        for (size_t j = 0; j < frame.size(); ++j) frame[j] += noise[j] - kFrameBias;
+        const auto raw = VoiceBargeInPolicy::CalculatePcmPower(frame.data(), frame.size());
+        const auto power = Evidence(frame, 318846);
+        RODAK_CHECK(power * 128U > raw && power * 64U < raw);
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, power, 318846, onset, true));
+        const auto voiced = VoicedFrame(185., 400., 250., i * .3);
+        for (size_t j = 0; j < frame.size(); ++j) frame[j] += voiced[j] - kFrameBias;
+        RODAK_CHECK_EQ(Evidence(frame, 318846),
+                       VoiceBargeInPolicy::CalculatePcmPower(frame.data(), frame.size()));
+    }
+    RODAK_CHECK_EQ(policy.stats().quiet_rejected_ms, 600U);
+}
+
+RODAK_TEST("Quiet playback tones with a lower pitch cannot form a sparse speech pair") {
+    for (double hz : {270., 300., 320.}) {
+        VoiceBargeInPolicy policy;
+        uint32_t time = 0, onset = 0;
+        policy.StartPlayback(time);
+        Arm(policy, time, onset);
+        for (int i = 0; i < 4; ++i) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 52966, onset, true));
+        }
+        for (int i = 0; i < 2; ++i) {
+            auto frame = VoicedFrame(hz, 200., 0., i * .8);
+            const auto noise = VoicedFrame(1200., 12., 0., i * .3);
+            for (size_t j = 0; j < frame.size(); ++j) frame[j] += noise[j] - kFrameBias;
+            const auto raw = VoiceBargeInPolicy::CalculatePcmPower(frame.data(), frame.size());
+            const auto power = Evidence(frame, 52966);
+            RODAK_CHECK(power * 64U > raw && power * 32U < raw);
+            RODAK_CHECK_EQ(Evidence(frame, 200000), power);
+            RODAK_CHECK_EQ(Evidence(frame, 200001), raw);
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, power, 52966, onset, true));
+        }
+        for (int i = 0; i < 2; ++i) {
+            const auto voice = VoicedFrame(hz, 200., 100., i * .8);
+            const auto raw = VoiceBargeInPolicy::CalculatePcmPower(voice.data(), voice.size());
+            const auto power = Evidence(voice, 52966);
+            RODAK_CHECK_EQ(power, raw);
+            RODAK_CHECK_EQ(policy.Observe(time += 60, 60, true, true, power, 52966, onset, true),
+                           i == 1);
+        }
+    }
+}
+
+RODAK_TEST("The single-tone fit tolerates DC, clipping and frame length extremes") {
+    for (size_t count : {320U, 960U, 16000U}) {
+        std::vector<int16_t> samples(count);
+        for (size_t i = 0; i < count; ++i) {
+            samples[i] = static_cast<int16_t>(30000. + 2400. *
+                std::sin(6.283185307179586 * 520. * i / 16000));
+        }
+        RODAK_CHECK(Evidence(samples, 1000000) < 3072U);
+        for (size_t i = 0; i < count; ++i) samples[i] = i % 2 ? 32767 : -32768;
+        RODAK_CHECK_EQ(Evidence(samples, 1000000), Evidence(samples));
+        std::fill(samples.begin(), samples.end(), 32000);
+        samples.front() = -32000;
+        RODAK_CHECK_EQ(Evidence(samples, 1000000), Evidence(samples));
+    }
+}
+
+RODAK_TEST("headroom rejects low rumble even when VAD stays positive throughout a playback pause") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int i = 0; i < 8; ++i) {
+        const auto samples = VoicedFrame(i % 2 ? 50 : 60, 210, 0, i * .4);
+        const auto copy = samples;
+        const auto raw = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+        RODAK_CHECK(raw > 16000);
+        const auto power = Evidence(samples);
+        RODAK_CHECK(samples == copy);
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, power, 23000, onset, true));
+    }
+    RODAK_CHECK_EQ(policy.stats().quiet_rejected_ms, 480U);
+}
+
+RODAK_TEST("strong rumble can exceed the short AC floor without supplying speech detail") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int i = 0; i < 8; ++i) {
+        const auto samples = VoicedFrame(i % 2 ? 50 : 60, i % 2 ? 1120 : 800, 0, i * .45);
+        const auto copy = samples;
+        const auto raw = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+        RODAK_CHECK(raw > 300000U);
+        const auto power = Evidence(samples);
+        RODAK_CHECK(samples == copy);
+        RODAK_CHECK(power < 3072U);
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, power, raw, onset, true));
+    }
+    RODAK_CHECK_EQ(policy.stats().quiet_rejected_ms, 480U);
+}
+
+RODAK_TEST("Strong low-frequency vibration cannot establish speech over active playback") {
+    constexpr uint32_t input = 3871144;
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int n = 0; n < 10; ++n) {
+        auto frame = VoicedFrame(67., 1314., 0., n * .53);
+        const auto noise = VoicedFrame(750., 82., 0., n * .37);
+        for (size_t i = 0; i < frame.size(); ++i) frame[i] += noise[i] - kFrameBias;
+        const auto raw = VoiceBargeInPolicy::CalculatePcmPower(frame.data(), frame.size());
+        const auto power = Evidence(frame, input);
+        RODAK_CHECK(raw > 800000U);
+        RODAK_CHECK(power < 16384U);
+        RODAK_CHECK_EQ(Evidence(frame, 200000), raw);
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, power, input, onset, true));
+
+        const auto voiced = VoicedFrame(67., 1314., 500., n * .53);
+        RODAK_CHECK_EQ(Evidence(voiced, input),
+                       VoiceBargeInPolicy::CalculatePcmPower(voiced.data(), voiced.size()));
+        const auto speech = VoicedFrame(150., 450., 250.);
+        for (size_t i = 0; i < frame.size(); ++i) frame[i] += speech[i] - kFrameBias;
+        RODAK_CHECK_EQ(Evidence(frame, input),
+                       VoiceBargeInPolicy::CalculatePcmPower(frame.data(), frame.size()));
+    }
+    RODAK_CHECK_EQ(policy.stats().quiet_rejected_ms, 600U);
+}
+
+RODAK_TEST("strong low fundamentals and independent harmonics retain full headroom evidence") {
+    auto unchanged = [](const auto& samples) {
+        const auto raw = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+        RODAK_CHECK_EQ(Evidence(samples), raw);
+    };
+    for (int i = 0; i < 16; ++i) {
+        unchanged(VoicedFrame(65, 700, 0, i * .4));
+        auto samples = VoicedFrame(50, 1100, 0, i * .4);
+        const auto voice = VoicedFrame(95, 100, 65, i * .35);
+        for (size_t j = 0; j < samples.size(); ++j) samples[j] += voice[j] - kFrameBias;
+        unchanged(samples);
+    }
+    std::vector<int16_t> full(16000);
+    const auto period = VoicedFrame(50, 30000, 0);
+    for (size_t i = 0; i < full.size(); ++i) full[i] = period[i % period.size()];
+    unchanged(full);
+    for (size_t i = 0; i < full.size(); ++i) full[i] = i % 2 ? 32767 : -32768;
+    unchanged(full);
+}
+
+RODAK_TEST("low fundamentals with speech harmonics retain full evidence and confirmation time") {
+    for (const double hz : {65., 75., 85., 100., 120.}) {
+        VoiceBargeInPolicy policy;
+        uint32_t time = 0, onset = 0;
+        policy.StartPlayback(time);
+        Arm(policy, time, onset);
+        for (int i = 1; i <= 4; ++i) {
+            const auto samples = VoicedFrame(hz, 225, 105, i * .5);
+            const auto raw = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+            const auto power = Evidence(samples);
+            RODAK_CHECK_EQ(power, raw);
+            const bool hit = policy.Observe(time += 60, 60, true, true, power, 48000, onset, true);
+            RODAK_CHECK_EQ(hit, i == 4);
+        }
+        RODAK_CHECK_EQ(onset, 600U);
+    }
+}
+
+RODAK_TEST("overlapping windows retain on-boundary changes and speech mixed with strong rumble") {
+    auto samples = VoicedFrame(50, 1100, 0);
+    for (size_t i = 0; i < samples.size(); ++i) samples[i] += (i / 8) % 2 ? 100 : -100;
+    auto check = [&] {
+        const auto raw = VoiceBargeInPolicy::CalculatePcmPower(samples.data(), samples.size());
+        RODAK_CHECK_EQ(Evidence(samples), raw);
+    };
+    check();
+    for (size_t i = 0; i < samples.size(); ++i) samples[i] = (i / 32) % 2 ? 210 : -210;
+    check();
+    for (size_t i = 0; i < samples.size(); ++i) samples[i] = i % 2 ? 32767 : -32768;
+    check();
+    samples.resize(319);
+    check();
+    RODAK_CHECK_EQ(VoiceBargeInPolicy::HeadroomEvidencePower(nullptr, 960, 0), 0U);
 }
 
 RODAK_TEST("playback epoch rejects interrupted start audio stop and accepts fresh response") {
@@ -1063,10 +1370,27 @@ RODAK_TEST("barge in cannot verify a pending prefix across a gain transition") {
     RODAK_CHECK_EQ(onset, settled_start);
 }
 
-RODAK_TEST("barge in preserves measured clear status on 32x to 47x strong 24 dB speech below 3M") {
-    constexpr PowerFrame strong37x{69688, 2557600};  // >= 65,536, < 3,000,000, ratio 36.7x < 48x.
+RODAK_TEST("barge in preserves measured clear status on 32x to 47x strong 24 dB speech below 2.6M") {
+    constexpr PowerFrame strong37x{69688, 2557600};
     constexpr PowerFrame gap{};
     RODAK_CHECK(ConfirmHeadroomWindow({{strong37x, strong37x, strong37x, gap, gap, gap}}));
+}
+
+RODAK_TEST("Strongly attenuated frames near the Vol 90 input peak require residual evidence") {
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame tail{83486, 2874215};
+    constexpr PowerFrame below{80000, 2599999};
+    constexpr PowerFrame at_limit{80000, 2600000};
+    constexpr PowerFrame tail_90{147967, 2898229};
+    constexpr PowerFrame boundary{167000, 167000 * 16};
+    constexpr PowerFrame speech{167000, 167000 * 16 - 1};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, tail, tail, tail}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, tail_90, tail_90, tail_90}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, boundary, boundary, boundary}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, at_limit, at_limit, at_limit}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, below, below, below}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, speech, speech, speech}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, tail, tail, tail, tail, tail}}));
 }
 
 RODAK_TEST("barge in rejects Vol 100 single-moderate-clear residual and quiet tails at 24 dB") {
@@ -1090,6 +1414,293 @@ RODAK_TEST("barge in rejects Vol 100 single-moderate-clear residual and quiet ta
         {{gap, gap, gap, {235617, 3637305}, {73799, 2797924}, {76214, 2412895}}}));
     RODAK_CHECK(ConfirmHeadroomWindow(
         {{moderate, moderate, loud_res, quiet_tail, quiet_tail, quiet_tail}}));
+}
+
+RODAK_TEST("A quiet pair on the Vol 90 playback tail cannot trigger the sparse speech shortcut") {
+    // COM6: VAD stayed positive as the microphone peak decayed below the normal speech floor.
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{
+        {12, 674166}, {2, 427437}, {8, 125715},
+        {2259, 20371}, {3360, 7978}, {4942, 7978},
+    }}));
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame soft{16383, 30000};
+    constexpr PowerFrame regular{16384, 30000};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, gap, soft, soft}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, regular, soft}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, soft, regular}}));
+}
+
+RODAK_TEST("Two near-floor frames cannot use a weak power ratio as the only speech anchor") {
+    // Use the Vol 100 decision frame and a controlled preceding frame
+    // at the same microphone peak. Both passed the old 8x test.
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame first{19110, 139195};
+    constexpr PowerFrame last{22602, 139195};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, gap, first, last}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, gap, last, first}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, gap, {32767, 131068}, last}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, {32767, 131067}, last}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, {32768, 139195}, last}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, first, last, first}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, gap, {17247, 40477}, {3448, 40477}}}));
+}
+
+RODAK_TEST("An echo rejection cannot finish a short 24 dB interruption on the playback tail") {
+    // Pair the COM6 decision frames with a controlled prefix to exercise
+    // both short confirmation paths.
+    constexpr PowerFrame echo{31083, 2241776};
+    constexpr PowerFrame repeated_echo{36687, 2077795};
+    constexpr PowerFrame masked{158, 2757436};
+    constexpr PowerFrame quiet{700, 1000000};
+    constexpr PowerFrame clear{100000, 2241776};
+    constexpr PowerFrame residual{182000, 4000000};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{clear, clear, clear, echo, quiet, quiet}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{clear, clear, clear, repeated_echo, quiet, quiet}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{quiet, clear, clear, residual, echo, quiet}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{clear, clear, clear, masked, quiet, quiet}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{echo, clear, residual, clear, residual, masked}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{clear, clear, clear, quiet, quiet, quiet}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{clear, clear, clear, echo, quiet, clear}}));
+}
+
+RODAK_TEST("Two clear syllable frames can confirm before the next Vol 90 playback burst") {
+    // COM6: the 360 ms frame was already masked by the next number in the count.
+    constexpr PowerFrame first{159212, 308464};
+    constexpr PowerFrame second{63069, 308464};
+    RODAK_CHECK(ConfirmHeadroomWindow({{
+        {276, 8571}, {392, 308464}, {74, 308464}, first, second, {7178, 435198},
+    }}));
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame marginal{65536, 65536 * 4};
+    constexpr PowerFrame weak{65535, 65535 * 2};
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, second, first, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, first, second, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, marginal, second, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, weak, second, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, first, gap, second, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, first, {5000, 8000}, gap}}));
+}
+
+RODAK_TEST("An isolated loud peak cannot complete a short mixed playback window at 24 dB") {
+    // Match the COM6 Vol 90 decision frame and the 240/120/0 ms
+    // passing/clear/low-loss totals. The preceding powers are synthetic.
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame residual{1725459, 25571840};
+    constexpr PowerFrame clear{5650661, 25571840};
+    constexpr PowerFrame peak{16003263, 25571840};
+    constexpr std::array<PowerFrame, kConfirmFrames> mixed{{
+        gap, gap, residual, residual, clear, peak,
+    }};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow(mixed));
+    RODAK_CHECK(ConfirmWindow(mixed, false));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, residual, residual, peak, peak}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, residual, clear, clear, peak}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, residual, residual, {100000, 250000}, peak}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{residual, residual, residual, residual, residual, peak}}));
+}
+
+RODAK_TEST("A fading peak needs fresh speech even when its tail supplies the fifth frame") {
+    constexpr PowerFrame peak{8388608, 16777216};
+    constexpr PowerFrame residual{1000000, 16777216};
+    for (const auto tail : {2097152U, 2097153U}) {
+        VoiceBargeInPolicy policy;
+        uint32_t time = 0, onset = 0;
+        policy.StartPlayback(time);
+        Arm(policy, time, onset);
+        for (int i = 0; i < 2; ++i) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 0, onset, true));
+        }
+        for (const auto frame : {residual, residual, residual, peak}) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, frame.pcm, frame.input,
+                                             onset, true));
+        }
+        RODAK_CHECK_EQ(policy.Observe(time += 60, 60, true, true, tail, peak.input, onset, true),
+                       tail > 2097152U);
+        if (tail == 2097152U) {
+            RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 0, onset, true));
+            RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 100000, 250000, onset, true));
+        }
+    }
+}
+
+RODAK_TEST("The peak guard preserves the ordinary loud and attenuated speech boundaries") {
+    constexpr PowerFrame gap{};
+    constexpr PowerFrame residual{1000000, 16777216};
+    for (const auto frame : {PowerFrame{8388608, 16777215}, PowerFrame{8388607, 16777216}}) {
+        RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, residual, residual, frame}}));
+    }
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int i = 0; i < 16; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 20, 20, true, true, i < 9 ? 0 : residual.pcm,
+                                         residual.input, onset, true));
+    }
+    for (int i = 0; i < 2; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 20, 20, true, true, 8388608, 16777216, onset, true));
+    }
+    RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 100000, 250000, onset, true));
+}
+
+RODAK_TEST("Confirmation reports only the current evidence window and resets between replies") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int i = 0; i < 6; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 0, 0, onset, true));
+    }
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 159212, 308464, onset, true));
+    RODAK_CHECK_EQ(policy.stats().window_pass_ms, 0U);
+    RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 63069, 308464, onset, true));
+    RODAK_CHECK_EQ(policy.stats().vad_speech_ms, 480U);
+    RODAK_CHECK_EQ(policy.stats().window_pass_ms, 120U);
+    RODAK_CHECK_EQ(policy.stats().window_clear_ms, 120U);
+    RODAK_CHECK_EQ(policy.stats().window_low_loss_ms, 120U);
+    policy.StartPlayback(time);
+    RODAK_CHECK_EQ(policy.stats().window_pass_ms, 0U);
+    RODAK_CHECK_EQ(policy.stats().window_clear_ms, 0U);
+    RODAK_CHECK_EQ(policy.stats().window_low_loss_ms, 0U);
+}
+
+RODAK_TEST("A weak playback tail needs independent evidence before short confirmation") {
+    // Use the Vol 100 decision frame after a controlled window with the
+    // measured 240 ms of passes, 180 ms clear and no low-loss frames.
+    constexpr PowerFrame residual{300000, 4500000};
+    constexpr PowerFrame clear{94000, 1100000};
+    constexpr PowerFrame quiet{9200, 100000};
+    constexpr PowerFrame tail{3470, 21758};
+    constexpr PowerFrame near{100000, 450000};
+    constexpr PowerFrame gap{};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{residual, clear, quiet, tail, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{residual, clear, quiet, {6143, 21758}, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{residual, clear, quiet, {6144, 21758}, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{residual, near, quiet, tail, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{residual, clear, quiet, tail, tail, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{residual, clear, quiet, tail, gap, near}}));
+
+    // The other observed tails were below the speech floor at the measured input level.
+    for (const auto masked : {PowerFrame{1776, 113539}, PowerFrame{14745, 459566},
+                              PowerFrame{11960, 1253002}}) {
+        RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{clear, clear, clear, masked, gap, gap}}));
+        RODAK_CHECK(ConfirmHeadroomWindow({{near, clear, clear, masked, gap, gap}}));
+    }
+}
+
+RODAK_TEST("Quiet playback below both normal floors cannot confirm the short speech window") {
+    // Vol 100 ended with this power pair after 240 ms clear and no
+    // low-loss frame. Both powers are below the normal 24 dB floor.
+    constexpr PowerFrame soft{8100, 12000};
+    constexpr PowerFrame tail{6151, 9516};
+    constexpr PowerFrame gap{};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{soft, soft, soft, tail, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{soft, soft, soft, {9000, 16383}, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{soft, soft, soft, {9000, 16384}, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{soft, soft, soft, {16384, 16383}, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{soft, {20000, 33000}, soft, tail, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{soft, soft, soft, tail, tail, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{soft, soft, soft, tail, gap, {26000, 33000}}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, soft, soft, tail}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, soft, soft, tail, gap}}));
+}
+
+RODAK_TEST("A soft fourth frame needs stronger evidence before early confirmation") {
+    // Two Vol 90 tails ended on 7,148 and 13,996. Use a controlled
+    // four-frame window with and without an earlier low-loss syllable.
+    constexpr PowerFrame first{20575, 110000};
+    constexpr PowerFrame peak{36594, 110000};
+    constexpr PowerFrame third{21341, 110000};
+    constexpr PowerFrame tail{13996, 71835};
+    constexpr PowerFrame gap{};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{first, peak, third, tail, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{first, third, first, {7148, 73925}, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{first, {65535, 110000}, third, tail, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{first, {65536, 110000}, third, tail, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{first, peak, third, {16384, 71835}, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{first, peak, third, {13996, 55984}, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{first, peak, third, {13996, 55983}, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{first, peak, third, tail, tail, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{first, peak, third, tail, gap, first}}));
+}
+
+RODAK_TEST("The soft near-end syllable after a delayed VAD edge retains its original onset") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    const uint32_t first = time;
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 21264, 57793, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 31084, 57793, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 6133, 56730, onset, true));
+    RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 11230, 38083, onset, true));
+    RODAK_CHECK_EQ(onset, first);
+}
+
+RODAK_TEST("Strong pre-onset power cannot promote a weak tail to early confirmation") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = UINT32_MAX - 800, onset = 0;
+    policy.StartPlayback(time);
+    Arm(policy, time, onset);
+    for (int i = 0; i < 2; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 99000, 110000, onset, true));
+    }
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 20575, 110000, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 13996, 71835, onset, true));
+    RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 13996, 71835, onset, true));
+    RODAK_CHECK_EQ(policy.stats().window_clear_ms, 300U);
+}
+
+RODAK_TEST("An active microphone with a silent AFE output cannot confirm a stale mixed window") {
+    constexpr PowerFrame residual{300000, 4500000};
+    constexpr PowerFrame clear{94000, 1100000};
+    constexpr PowerFrame near{100000, 450000};
+    constexpr PowerFrame suppressed{9, 593087};  // COM6 Vol 100, 180 ms passed and 120 ms clear.
+    constexpr PowerFrame gap{};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{residual, near, clear, suppressed, gap, gap}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, residual, near, clear, suppressed}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{residual, near, clear, suppressed, gap, near}}));
+}
+
+RODAK_TEST("A strong Vol 90 residual cannot finish the 240 ms clear-speech shortcut") {
+    // Only the last power pair and the 240/180/0 ms window totals came
+    // from COM6. Use synthetic predecessors with no low-loss anchor.
+    constexpr PowerFrame clear{220000, 2640979};
+    constexpr PowerFrame tail{137106, 2640979};
+    constexpr PowerFrame gap{};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{clear, clear, clear, tail, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{clear, clear, clear, tail, gap, clear}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{clear, clear, {100000, 400000}, tail, gap, gap}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{clear, clear, clear, tail, tail, gap}}));
+}
+
+RODAK_TEST("The 24 dB echo-tail band uses the same 16x ratio for classification and confirmation") {
+    constexpr PowerFrame clear{220000, 2640979};
+    constexpr PowerFrame gap{};
+    for (const auto frame : {PowerFrame{162500, 2600000}, PowerFrame{170000, 2999999}}) {
+        RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{gap, gap, gap, clear, clear, frame}}));
+    }
+    for (const auto frame : {PowerFrame{150000, 2599999}, PowerFrame{162501, 2600000},
+                             PowerFrame{170000, 3000000}}) {
+        RODAK_CHECK(ConfirmHeadroomWindow({{gap, gap, gap, clear, clear, frame}}));
+    }
+}
+
+RODAK_TEST("Marginal residuals require sustained speech or an independent near-end frame") {
+    constexpr PowerFrame quiet{688, 697916};
+    constexpr PowerFrame clear{98000, 1798831};
+    constexpr PowerFrame marginal{60150, 1798831};
+    constexpr PowerFrame near{300000, 1798831};
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{quiet, quiet, quiet, clear, clear, marginal}}));
+    RODAK_CHECK_FALSE(ConfirmHeadroomWindow({{quiet, quiet, clear, clear, marginal, quiet}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{quiet, quiet, quiet, clear, near, marginal}}));
+    RODAK_CHECK(ConfirmHeadroomWindow({{quiet, marginal, marginal, marginal, marginal, marginal}}));
+    // The last weak syllable in the COM6 loudspeaker trace followed two
+    // low-attenuation frames. A blanket veto on a weak tail loses this phrase.
+    RODAK_CHECK(ConfirmHeadroomWindow({{
+        {686, 1010645}, {165, 1010645}, {261582, 1010645},
+        {341549, 1010645}, {36304, 1010645}, quiet,
+    }}));
 }
 
 RODAK_TEST("barge in lowers 24 dB speech floor only on quiet-reference VAD-positive speech") {

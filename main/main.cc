@@ -597,7 +597,11 @@ bool ComposeBigSmart(rodak::ProductContext& ctx) {
     RODAK_EXT_BSS static rodakos::RodakRealtimeVoiceTransport voice_assistant_transport(
         device_cloud_config_service);
     RODAK_EXT_BSS static rodakos::VoiceAudioFrontend voice_audio_frontend(
-        audio_input, +[]() { return audio_output_service.volume(); });
+        audio_input, +[]() { return audio_output_service.volume(); },
+        +[]() {
+            return rodakos::VoiceAudioFrontend::DuckVolume{
+                audio_output_service.duck_ineligible_epoch(), audio_output_service.effective_volume()};
+        });
     RODAK_EXT_BSS static rodakos::VoiceAssistantService voice_assistant_service(
         audio_focus_service,
         voice_assistant_transport,

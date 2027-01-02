@@ -1,5 +1,6 @@
 #include "phone_os/wake_echo_filter.h"
 
+#include "phone_os/voice_echo_analysis.h"
 #include "phone_os/wake_echo_mask.h"
 
 #include <algorithm>
@@ -9,17 +10,19 @@
 
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
-#ifdef ESP_PLATFORM
-#include <dsps_dotprod.h>
-#endif
-#ifdef __XTENSA__
-#include <xtensa/config/core-isa.h>
-#endif
 
 namespace rodakos {
 namespace {
-constexpr size_t kTaps = 64;
-constexpr size_t kTapRing = kTaps + 4;
+using echo_analysis::AddScaledQuad;
+using echo_analysis::BitsToFloat;
+using echo_analysis::Complex;
+using echo_analysis::DotProduct;
+using echo_analysis::FastRecip;
+using echo_analysis::FloatToBits;
+using echo_analysis::HalfBand;
+using echo_analysis::kTapRing;
+using echo_analysis::kTaps;
+using echo_analysis::Pair;
 constexpr size_t kHbTaps = 12;
 constexpr size_t kHbRing = kHbTaps + 4;
 constexpr size_t kSubHop = WakeEchoFilter::kHop / 2;
@@ -38,68 +41,8 @@ constexpr float kFloor = 49.f * kSpectrumSize;
 constexpr float kOutputGain = 1.75f;
 constexpr float kPeakLimit = 22000.f;
 
-struct Pair {
-    float x, y;
-};
-
-struct Complex {
-    float re, im;
-
-    Complex operator+(Complex b) const { return {re + b.re, im + b.im}; }
-    Complex operator-(Complex b) const { return {re - b.re, im - b.im}; }
-    Complex operator*(float f) const { return {re * f, im * f}; }
-    Complex operator*(Complex b) const {
-        return {re * b.re - im * b.im, re * b.im + im * b.re};
-    }
-    Complex conjugate() const { return {re, -im}; }
-    float power() const { return re * re + im * im; }
-};
-
-float DotProduct(const float* a, const float* b, size_t len) {
-#ifdef ESP_PLATFORM
-    float out = 0.f;
-    dsps_dotprod_f32(a, b, &out, static_cast<int>(len));
-    return out;
-#else
-    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
-    for (size_t i = 0; i < len; i += 4) {
-        acc0 += a[i] * b[i];
-        acc1 += a[i + 1] * b[i + 1];
-        acc2 += a[i + 2] * b[i + 2];
-        acc3 += a[i + 3] * b[i + 3];
-    }
-    return (acc0 + acc1) + (acc2 + acc3);
-#endif
-}
-
 #define RODAKOS_WAKE_STAGE_NOINLINE __attribute__((noinline))
 #define RODAKOS_WAKE_ALWAYS_INLINE __attribute__((always_inline)) inline
-
-RODAKOS_WAKE_ALWAYS_INLINE uint32_t FloatToBits(float x) {
-#if defined(__XTENSA__) && defined(XCHAL_HAVE_FP) && XCHAL_HAVE_FP
-    uint32_t bits;
-    asm("rfr %0, %1" : "=a"(bits) : "f"(x));
-    return bits;
-#else
-    return __builtin_bit_cast(uint32_t, x);
-#endif
-}
-
-RODAKOS_WAKE_ALWAYS_INLINE float BitsToFloat(uint32_t bits) {
-#if defined(__XTENSA__) && defined(XCHAL_HAVE_FP) && XCHAL_HAVE_FP
-    float x;
-    asm("wfr %0, %1" : "=f"(x) : "a"(bits));
-    return x;
-#else
-    return __builtin_bit_cast(float, bits);
-#endif
-}
-
-RODAKOS_WAKE_ALWAYS_INLINE float FastRecip(float x) {
-    float r = BitsToFloat(0x7ef311c3u - FloatToBits(x));
-    r = r * (2.f - x * r);
-    return r * (2.f - x * r);
-}
 
 RODAKOS_WAKE_ALWAYS_INLINE float FastInvSqrt(float x) {
     const float xhalf = .5f * x;
@@ -249,47 +192,6 @@ struct Frame {
     }
 };
 
-// Unrolled 15-tap half-band FIR. Avoiding per-sample memmove keeps inner
-// decimation and synthesis loops register-resident.
-struct HalfBand {
-    float even[8];
-    float odd[4];
-
-    RODAKOS_WAKE_ALWAYS_INLINE float Advance(float sample) {
-        const float e6 = even[6];
-        const float e5 = even[5];
-        const float e4 = even[4];
-        const float e3 = even[3];
-        const float e2 = even[2];
-        const float e1 = even[1];
-        const float e0 = even[0];
-        even[7] = e6;
-        even[6] = e5;
-        even[5] = e4;
-        even[4] = e3;
-        even[3] = e2;
-        even[2] = e1;
-        even[1] = e0;
-        even[0] = sample;
-        return -.003651454f * (sample + e6) + .016179253f * (e0 + e5)
-               - .068411777f * (e1 + e4) + .304947517f * (e2 + e3);
-    }
-
-    RODAKOS_WAKE_ALWAYS_INLINE float Decimate(float a, float b) {
-        const float o2 = odd[2];
-        odd[3] = o2;
-        odd[2] = odd[1];
-        odd[1] = odd[0];
-        odd[0] = a;
-        return Advance(b) + .50187292f * o2;
-    }
-
-    RODAKOS_WAKE_ALWAYS_INLINE Pair Interpolate(float sample) {
-        const float a = 2.f * Advance(sample);
-        return {a, 1.00374584f * even[3]};
-    }
-};
-
 // Symmetric 3-tap second-difference 16 kHz high-pass ([-0.25, +0.50, -0.25], 1-sample
 // center delay) extracts > 3.5 kHz speaker treble reference in 3 FPU ops/sample.
 struct RefHighPass3 {
@@ -367,27 +269,6 @@ struct History {
     float limiter;
 };
 
-RODAKOS_WAKE_ALWAYS_INLINE void AddScaledQuad(
-    float* __restrict__ px, float* __restrict__ py,
-    const float* __restrict__ r0, const float* __restrict__ r1,
-    const float* __restrict__ r2, const float* __restrict__ r3,
-    float da0, float db0, float da1, float db1,
-    float da2, float db2, float da3, float db3) {
-    for (size_t j = 0; j < kTaps; j += 4) {
-        const float a0 = r0[j], a1 = r0[j + 1], a2 = r0[j + 2], a3 = r0[j + 3];
-        const float b0 = r1[j], b1 = r1[j + 1], b2 = r1[j + 2], b3 = r1[j + 3];
-        const float c0 = r2[j], c1 = r2[j + 1], c2 = r2[j + 2], c3 = r2[j + 3];
-        const float d0 = r3[j], d1 = r3[j + 1], d2 = r3[j + 2], d3 = r3[j + 3];
-        px[j] += a0 * da0 + b0 * da1 + c0 * da2 + d0 * da3;
-        px[j + 1] += a1 * da0 + b1 * da1 + c1 * da2 + d1 * da3;
-        px[j + 2] += a2 * da0 + b2 * da1 + c2 * da2 + d2 * da3;
-        px[j + 3] += a3 * da0 + b3 * da1 + c3 * da2 + d3 * da3;
-        py[j] += a0 * db0 + b0 * db1 + c0 * db2 + d0 * db3;
-        py[j + 1] += a1 * db0 + b1 * db1 + c1 * db2 + d1 * db3;
-        py[j + 2] += a2 * db0 + b2 * db1 + c2 * db2 + d2 * db3;
-        py[j + 3] += a3 * db0 + b3 * db1 + c3 * db2 + d3 * db3;
-    }
-}
 }  // namespace
 
 struct WakeEchoFilter::State {
@@ -674,11 +555,7 @@ struct WakeEchoFilter::State {
         Peaks first{}, second{};
         float sum = 0.f;
         for (size_t k = 0; k < kBins; ++k) {
-            // One FFT carries the two real microphone signals as real and imaginary parts.
-            const Complex u = blk[k];
-            const Complex v = blk[k ? (kFft - k) : 0].conjugate();
-            const Complex x = u + v;
-            const Complex y = {u.im - v.im, v.re - u.re};
+            const auto [x, y] = echo_analysis::Unpack(blk[k], blk[k ? kFft - k : 0]);
             float a, b;
             const Features feat = bands[k].Observe(
                 x, y, ratio, inv_count, spatial_weight, rate, h.frame_index, &a, &b);

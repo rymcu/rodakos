@@ -73,6 +73,7 @@ bool AudioCodecInput::InitLocked() {
         return false;
     }
 
+    is_tdm_4slot_ = UsesFourSlotTdmAdc();
     initialized_ = true;
     ESP_LOGI(TAG, "Audio codec input initialized");
     return true;
@@ -95,6 +96,7 @@ void AudioCodecInput::Deinit() {
             ESP_LOGW(TAG, "Audio ADC release failed: %s", esp_err_to_name(ret));
         }
         initialized_ = false;
+        is_tdm_4slot_ = false;
         adc_handle_ = nullptr;
         ESP_LOGI(TAG, "Audio codec input deinitialized");
     }
@@ -270,7 +272,7 @@ bool AudioCodecInput::SetGainLocked(int gain, InputGainProfile gain_profile) {
     }
 
     const bool use_tdm_channel_gains =
-        gain_profile != InputGainProfile::kUniform && UsesFourSlotTdmAdc();
+        gain_profile != InputGainProfile::kUniform && is_tdm_4slot_;
     const bool microphones_unchanged = gain_configured_ && gain_ == gain &&
                                        gain_profile_ != InputGainProfile::kUniform &&
                                        use_tdm_channel_gains;
@@ -326,6 +328,16 @@ bool AudioCodecInput::IsOpen() const {
     const bool open = codec_open_;
     xSemaphoreGive(mutex_);
     return open;
+}
+
+bool AudioCodecInput::IsFourSlotTdm() const {
+    if (mutex_ == nullptr) return false;
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    // A requested four-channel format alone does not identify the ADC wiring.
+    const bool available = codec_open_ && is_tdm_4slot_ && channels_ == 4 &&
+                           (channel_mask_ == 0 || channel_mask_ == 0xf);
+    xSemaphoreGive(mutex_);
+    return available;
 }
 
 bool AudioCodecInput::MatchesOpenFormat(uint32_t sample_rate,

@@ -720,6 +720,7 @@ include("${PROJECT_ROOT}/CMakeLists.txt")
                 'CONFIG_RODAKOS_WAKE_CHIME': 'y',
                 'CONFIG_RODAKOS_VOICE_LOCAL_WAKE': 'y',
                 'CONFIG_RODAKOS_VOICE_DIAGNOSTICS': 'y',
+                'CONFIG_RODAKOS_VOICE_DUAL_MIC_DUCK': 'y',
                 'CONFIG_RODAKOS_APP_ASSISTANT': 'y',
                 'CONFIG_RODAKOS_APP_CALENDAR': 'y',
                 'CONFIG_RODAKOS_APP_CAMERA': 'y',

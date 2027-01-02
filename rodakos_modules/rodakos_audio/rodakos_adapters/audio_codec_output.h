@@ -7,6 +7,10 @@ namespace rodakos {
 // Maps a user volume (0-100) to the esp_codec_dev volume that produces this project's output curve.
 int AudioCodecVolumeForUserVolume(int volume);
 
+// Off clears the envelope at an ownership or reply boundary. Release is
+// the smooth return to unity within an uninterrupted reply.
+enum class PlaybackDuck : uint8_t { kOff, kRelease, kMinus6Db, kMinus9Db };
+
 class AudioCodecOutput {
 public:
     AudioCodecOutput() = default;
@@ -19,7 +23,8 @@ public:
 
     bool Open(uint32_t sample_rate, uint16_t channels, uint16_t bits_per_sample, int volume);
     void Close();
-    bool Write(const void* data, int bytes);
+    bool Write(const void* data, int bytes, PlaybackDuck duck = PlaybackDuck::kOff,
+               bool* attenuated = nullptr);
     bool SetVolume(int volume);
 
     bool IsReady() const { return initialized_; }
@@ -64,7 +69,8 @@ private:
     float limiter_gain_ = 1.0f;
     void* dac_handle_ = nullptr;
     // PSRAM staging for the codec's four-slot frame; kept until Deinit.
-    int16_t* frame_buffer_ = nullptr;
+    struct FrameBuffer;
+    FrameBuffer* frame_buffer_ = nullptr;
 };
 
 }  // namespace rodakos

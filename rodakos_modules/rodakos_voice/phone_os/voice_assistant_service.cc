@@ -24,6 +24,13 @@ namespace rodakos {
 namespace {
 constexpr const char* TAG = "VoiceAssistantService";
 constexpr const char* kFocusOwner = "voice-assistant";
+#if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK && RODAKOS_VOICE_DUCK_DB == 6
+constexpr auto kConversationDuck = PlaybackDuck::kMinus6Db;
+#elif RODAKOS_VOICE_HAS_DUAL_MIC_DUCK && RODAKOS_VOICE_DUCK_DB == 9
+constexpr auto kConversationDuck = PlaybackDuck::kMinus9Db;
+#else
+constexpr auto kConversationDuck = PlaybackDuck::kOff;
+#endif
 constexpr uint32_t kIoTaskStackBytes = 48 * 1024;
 constexpr UBaseType_t kIoTaskPriority = 4;
 constexpr uint32_t kPlaybackTaskStackBytes = 6 * 1024;
@@ -33,9 +40,11 @@ constexpr UBaseType_t kPlaybackTaskPriority = 5;
 // 3 s of 60 ms frames: covers the server's prebuffer burst and network jitter without
 // letting a stalled speaker hold a whole reply in PSRAM.
 constexpr size_t kMaxQueuedPlaybackFrames = 50;
+constexpr int64_t kPlaybackRefillGraceUs = 120 * 1000;
 // 100 Hz 下 5 ms 会折算为 0 tick，导致空转并饿死 IDLE1。
 constexpr TickType_t kIoIdleDelay = 1;
 constexpr int64_t kFollowUpControlGraceUs = 100 * 1000;
+constexpr uint8_t kHybridSpeechEvidenceMs = 180;
 constexpr uint32_t kChimeSampleRate = 16000;
 
 // Two rising 60 ms tones (E6 then A6) with 8 ms fades so the speaker does not click.
@@ -104,7 +113,7 @@ const char* TriggerName(VoiceAssistantTrigger trigger) {
 void LogVoiceMemorySnapshot(const char* event, uint32_t generation) {
     ESP_LOGI(TAG,
              "%s: generation=%" PRIu32 " internal_free=%u internal_min=%u "
-             "internal_largest=%u psram_free=%u psram_min=%u psram_largest=%u dma_min=%u",
+             "internal_largest=%u psram_free=%u psram_min=%u psram_largest=%u dma_min=%u dma_largest=%u",
              event, generation,
              static_cast<unsigned>(
                  heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
@@ -119,6 +128,8 @@ void LogVoiceMemorySnapshot(const char* event, uint32_t generation) {
              static_cast<unsigned>(
                  heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
              static_cast<unsigned>(heap_caps_get_minimum_free_size(
+                 MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(
                  MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
 }
 
@@ -329,9 +340,10 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
     vad_end_sequence_ = 0;
     vad_end_epoch_ = 0;
     playback_vad_started_ = false;
+    ResetPlaybackDuckStateLocked();
     recorder_.SetPlaybackActive(false);
     barge_in_listening_vad_fallback_ = false;
-    listening_speech_frames_ = 0;
+    last_listening_speech_ = {};
     interrupt_onset_ms_ = 0;
     interrupt_manual_ = false;
     reconnect_pending_ = false;
@@ -642,9 +654,10 @@ bool VoiceAssistantService::StartAnnounce(uint32_t announce_seq, int64_t claim_d
         vad_end_sequence_ = 0;
         vad_end_epoch_ = 0;
         playback_vad_started_ = false;
+        ResetPlaybackDuckStateLocked();
         recorder_.SetPlaybackActive(false);
         barge_in_listening_vad_fallback_ = false;
-        listening_speech_frames_ = 0;
+        last_listening_speech_ = {};
         interrupt_onset_ms_ = 0;
         interrupt_manual_ = false;
         reconnect_pending_ = false;
@@ -872,8 +885,9 @@ void VoiceAssistantService::ProcessInterrupt() {
         playback_.ClearDeadline();
         barge_in_policy_.StopPlayback();
         playback_vad_started_ = false;
+        ResetPlaybackDuckStateLocked();
         recorder_.SetPlaybackActive(false);
-        listening_speech_frames_ = 0;
+        last_listening_speech_ = {};
         playback_epoch_policy_.Interrupt();
         if (rearm_follow_up) {
             vad_end_policy_.Reset();
@@ -1234,9 +1248,10 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     vad_end_epoch_ = 0;
     playback_epoch_policy_.Reset();
     playback_vad_started_ = false;
+    ResetPlaybackDuckStateLocked();
     if (!offline) recorder_.SetPlaybackActive(false);
     barge_in_listening_vad_fallback_ = false;
-    listening_speech_frames_ = 0;
+    last_listening_speech_ = {};
     follow_up_rearm_pending_ = false;
     follow_up_rearm_not_before_us_ = 0;
     conversation_policy_.Reset();
@@ -1583,13 +1598,49 @@ bool VoiceAssistantService::StartPlaybackTask() {
     return true;
 }
 
+bool VoiceAssistantService::RequestPlaybackDuckLocked(bool continuing, uint32_t volume_epoch) {
+    if constexpr (kConversationDuck == PlaybackDuck::kOff) return false;
+    constexpr int64_t kMaxDuckWindowUs = 1400 * 1000;
+    constexpr int64_t kMaxVadSpeechFreshnessUs = 300 * 1000;
+    const uint32_t revocation = recorder_.PlaybackDuckRevocationEpoch();
+    if (!continuing || audio_output_.effective_volume() <= 85 ||
+        revocation != playback_duck_revocation_epoch_ || volume_epoch != playback_duck_volume_epoch_) {
+        playback_duck_engaged_ = false;
+        playback_duck_engaged_us_ = 0;
+        playback_duck_revocation_epoch_ = revocation;
+        playback_duck_volume_epoch_ = volume_epoch;
+        return false;
+    }
+
+    const int64_t now_us = esp_timer_get_time();
+    const bool direct = recorder_.PlaybackDuckRequested();
+    if (direct && !playback_duck_engaged_) {
+        playback_duck_engaged_ = true;
+        playback_duck_engaged_us_ = now_us;
+    }
+    const bool vad_fresh = playback_vad_speech_active_ && playback_vad_speech_updated_us_ > 0 &&
+        now_us >= playback_vad_speech_updated_us_ &&
+        now_us - playback_vad_speech_updated_us_ <= kMaxVadSpeechFreshnessUs;
+    const bool within_window = playback_duck_engaged_ && now_us >= playback_duck_engaged_us_ &&
+        now_us - playback_duck_engaged_us_ < kMaxDuckWindowUs;
+    // A persistent direct request cannot restart the same expired window.
+    if (!direct && (!vad_fresh || !within_window)) playback_duck_engaged_ = false;
+    return within_window && (direct || vad_fresh);
+}
+
 void VoiceAssistantService::PlaybackTask() {
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    uint32_t attenuated_frames = 0;
+    uint32_t conversation_frames = 0;
+#endif
     while (true) {
         VoicePlaybackQueue::Frame frame;
         xSemaphoreTake(mutex_, portMAX_DELAY);
         const VoicePlaybackBuffer::Claim claim = playback_.ClaimNext(frame);
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
         const bool replay = replay_active_;
+#else
+        constexpr bool replay = false;
 #endif
         xSemaphoreGive(mutex_);
         if (!claim.running) {
@@ -1612,6 +1663,7 @@ void VoiceAssistantService::PlaybackTask() {
             if (playback_.CompleteDrain(interrupt_waiting)) {
                 barge_in_policy_.StopPlayback();
                 playback_vad_started_ = false;
+                ResetPlaybackDuckStateLocked();
                 recorder_.SetPlaybackActive(false);
                 close = true;
                 display_.EndReply();
@@ -1643,19 +1695,66 @@ void VoiceAssistantService::PlaybackTask() {
         const uint8_t light_level = VoiceStatusLightModel::LevelFromRmsDbfs(frame_level.RmsDbfs());
 
         // Open on first use so a reply plays at the rate its decoder produced.
+        // On transient open/I2C errors, back off once and retry this exact claimed
+        // frame unless the reply was stopped or cleared while backing off.
         bool written = false;
+        const auto claim_current = [&] {
+            return playback_.running() && !stopping_ && !speaking_interrupted_ &&
+                   !interrupt_pending_ && playback_.clear_generation() == claim.clear_generation;
+        };
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
         int64_t write_us = 0;
 #endif
-        if (audio_output_.IsOpenForOwner(kFocusOwner) ||
-            audio_output_.OpenForOwner(kFocusOwner, frame.sample_rate, 1, 16)) {
+        bool codec_open = audio_output_.IsOpenForOwner(kFocusOwner) ||
+            audio_output_.OpenForOwner(kFocusOwner, frame.sample_rate, 1, 16);
+        if (!codec_open) {
+            // A tick delay can start just before a tick boundary.
+            const int64_t retry_after_us = esp_timer_get_time() + 20 * 1000;
+            vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(20)));
+            while (esp_timer_get_time() < retry_after_us) vTaskDelay(1);
+            xSemaphoreTake(mutex_, portMAX_DELAY);
+            const bool retry_allowed = claim_current();
+            xSemaphoreGive(mutex_);
+            if (retry_allowed) {
+                codec_open = audio_output_.IsOpenForOwner(kFocusOwner) ||
+                    audio_output_.OpenForOwner(kFocusOwner, frame.sample_rate, 1, 16);
+            }
+        }
+        // Either open can block on I2C while an interrupt drops this reply.
+        xSemaphoreTake(mutex_, portMAX_DELAY);
+        if (!claim_current()) {
+            playback_.AbandonWrite();
+            xSemaphoreGive(mutex_);
+            continue;
+        }
+        const bool conversation = !replay && !announce_ && recorder_active_ &&
+            phase_ == VoiceAssistantPhase::kSpeaking;
+        const bool continuing = conversation && playback_vad_started_ && last_written_epoch_valid_ &&
+            frame.playback_epoch == last_written_playback_epoch_;
+        const uint32_t volume_epoch = audio_output_.duck_ineligible_epoch();
+        const bool request_duck = RequestPlaybackDuckLocked(continuing, volume_epoch);
+        xSemaphoreGive(mutex_);
+        if (codec_open) {
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
             const int64_t write_start = replay ? esp_timer_get_time() : 0;
 #endif
+            // The first write after a clear or new reply epoch must start at unity,
+            // even when the same owner keeps the DAC open across two playback epochs.
+            auto duck = PlaybackDuck::kOff;
+            if (continuing && kConversationDuck != PlaybackDuck::kOff) {
+                duck = request_duck ? kConversationDuck : PlaybackDuck::kRelease;
+            }
+            bool* changed = nullptr;
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+            bool attenuated = false;
+            if (conversation) changed = &attenuated;
+#endif
             written = audio_output_.WriteForOwner(
                 kFocusOwner, frame.pcm.data(),
-                static_cast<int>(frame.pcm.size() * sizeof(int16_t)));
+                static_cast<int>(frame.pcm.size() * sizeof(int16_t)), duck, changed, volume_epoch);
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
+            if (attenuated) ++attenuated_frames;
+            if (conversation && written) ++conversation_frames;
             if (replay) write_us = esp_timer_get_time() - write_start;
 #endif
         }
@@ -1677,7 +1776,7 @@ void VoiceAssistantService::PlaybackTask() {
             }
 #endif
             status_light_.OnPlaybackFrame(light_level, now_us);
-            RecordPlaybackFrameLocked(frame.frame_duration_ms, now_us);
+            RecordPlaybackFrameLocked(frame.playback_epoch, frame.frame_duration_ms, now_us);
             if (display_.OnFrameWritten(frame.playback_epoch, frame.audio_seq)) {
                 // The text is household reply speech; log its length only.
                 ESP_LOGI(TAG, "Caption shown: epoch=%" PRIu32 " seq=%" PRIu32 " bytes=%u",
@@ -1688,6 +1787,12 @@ void VoiceAssistantService::PlaybackTask() {
         xSemaphoreGive(mutex_);
     }
 
+#if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    if (conversation_frames || attenuated_frames) {
+        ESP_LOGI(TAG, "Conversation output: frames=%" PRIu32 " attenuated_frames=%" PRIu32,
+                 conversation_frames, attenuated_frames);
+    }
+#endif
     xSemaphoreTake(mutex_, portMAX_DELAY);
     playback_.ReleaseWriter();
     playback_task_ = nullptr;
@@ -1702,6 +1807,7 @@ void VoiceAssistantService::PlaybackTask() {
 void VoiceAssistantService::ClearPlaybackLocked() {
     playback_.Clear();
     display_.ClearCaption();
+    ResetPlaybackDuckStateLocked();
 }
 
 void VoiceAssistantService::WaitForPlaybackIdle() {
@@ -1941,6 +2047,7 @@ void VoiceAssistantService::IoTask() {
     if (mode != VoiceReplayMode::kNone) RunPlaybackDiagnostic(generation, mode);
 #endif
     bool first_audio_frame_logged = false;
+    int64_t refill_deadline_us = 0;
     while (true) {
         VoiceInboundEvent event;
         bool has_event = false;
@@ -1957,12 +2064,24 @@ void VoiceAssistantService::IoTask() {
         bool playback_failed = false;
         xSemaphoreTake(mutex_, portMAX_DELAY);
         const bool running = io_running_;
+        // Leave a burst in the bounded compressed FIFO while DMA makes room
+        // for another decoded frame. The uplink and interrupts must keep running.
+        bool defer_audio = false;
+        if (running && transport_active_ && !interrupt_pending_ && !speaking_interrupted_ &&
+            phase_ == VoiceAssistantPhase::kSpeaking &&
+            playback_.queued_frames() >= kMaxQueuedPlaybackFrames && inbound_events_.CanDeferAudio()) {
+            const int64_t now_us = esp_timer_get_time();
+            if (!refill_deadline_us) refill_deadline_us = now_us + kPlaybackRefillGraceUs;
+            defer_audio = now_us < refill_deadline_us;
+        } else {
+            refill_deadline_us = 0;
+        }
         if (running && playback_.TakeFailure()) {
             playback_failed = true;
         } else if (running && transport_active_ && interrupt_pending_) {
             interrupt_pending_ = false;
             should_interrupt = true;
-        } else if (running && transport_active_ && inbound_events_.Pop(event)) {
+        } else if (running && transport_active_ && !defer_audio && inbound_events_.Pop(event)) {
             has_event = true;
         } else if (running && transport_active_) {
             const int64_t now_ms = esp_timer_get_time() / 1000;
@@ -2109,6 +2228,7 @@ bool VoiceAssistantService::DecodeAndQueue(VoiceInboundEvent&& event) {
     frame.audio_seq = event.audio_sequence;
     frame.pcm = std::move(pcm);
     bool queued = false;
+    bool dropped = false;
     {
         SemaphoreLock lock(mutex_);
         if (!stopping_ && playback_.running() && !speaking_interrupted_ &&
@@ -2120,13 +2240,14 @@ bool VoiceAssistantService::DecodeAndQueue(VoiceInboundEvent&& event) {
             }
 #endif
             queued = playback_.Enqueue(std::move(frame));
+            dropped = !queued;
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
             if (replay_active_ && !queued) ++replay_.playback_drops;
 #endif
         }
         if (queued && playback_task_ != nullptr) xTaskNotifyGive(playback_task_);
     }
-    if (!queued) ESP_LOGW(TAG, "Playback queue full; dropped a TTS frame");
+    if (dropped) ESP_LOGW(TAG, "Playback queue full; dropped a TTS frame");
     return true;
 }
 
@@ -2159,6 +2280,7 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
         if (accepted && previous_epoch != playback_epoch_policy_.current_epoch()) {
             barge_in_policy_.StopPlayback();
             playback_vad_started_ = false;
+            ResetPlaybackDuckStateLocked();
             recorder_.SetPlaybackActive(false);
         }
         xSemaphoreGive(mutex_);
@@ -2178,6 +2300,7 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
             conversation_policy_.OnSpeakingStarted(esp_timer_get_time() / 1000);
             display_.BeginReply(playback_epoch_policy_.current_epoch(), std::move(event.payload));
             playback_.BeginReply();
+            ResetPlaybackDuckStateLocked();
             // A queued reply supersedes the previous stop's delayed listen rearm.
             follow_up_rearm_pending_ = false;
             follow_up_rearm_not_before_us_ = 0;
@@ -2236,6 +2359,7 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
             if (!can_play || !tail_active) {
                 barge_in_policy_.StopPlayback();
                 playback_vad_started_ = false;
+                ResetPlaybackDuckStateLocked();
                 recorder_.SetPlaybackActive(false);
             }
             if (can_play) {
@@ -2400,9 +2524,10 @@ void VoiceAssistantService::HandleTransportFailure(VoiceTransportFailure failure
             playback_.ClearDeadline();
             playback_epoch_policy_.Reset();
             playback_vad_started_ = false;
+            ResetPlaybackDuckStateLocked();
             recorder_.SetPlaybackActive(false);
             barge_in_listening_vad_fallback_ = false;
-            listening_speech_frames_ = 0;
+            last_listening_speech_ = {};
             barge_in_policy_.Reset();
             vad_end_policy_.Reset();
             vad_end_sequence_ = 0;
@@ -2654,7 +2779,7 @@ bool VoiceAssistantService::BeginFollowUpTurn() {
         vad_end_sequence_ = 0;
         vad_end_epoch_ = 0;
         barge_in_listening_vad_fallback_ = false;
-        listening_speech_frames_ = 0;
+        last_listening_speech_ = {};
         conversation_policy_.OnFollowUpStarted(
             esp_timer_get_time() / 1000);
         completed_turns = conversation_policy_.completed_turns();
@@ -2708,8 +2833,9 @@ bool VoiceAssistantService::SendNextAudioFrame() {
     bool send_listen_vad_start = false;
     uint32_t listen_vad_sequence = 0;
     uint32_t listen_vad_onset_ms = 0;
+    const int64_t frame_now_us = esp_timer_get_time();
     const int32_t frame_age_ms = static_cast<int32_t>(
-        static_cast<uint32_t>(esp_timer_get_time() / 1000) - frame.timestamp_ms);
+        static_cast<uint32_t>(frame_now_us / 1000) - frame.timestamp_ms);
     const bool fresh_vad = frame.vad_valid && frame_age_ms >= -30 && frame_age_ms <= 300;
     const uint32_t pcm_power = VoiceBargeInPolicy::CalculatePcmPower(
         frame.samples.data(), frame.samples.size());
@@ -2720,45 +2846,72 @@ bool VoiceAssistantService::SendNextAudioFrame() {
     const bool effective_vad_speech =
         frame.vad_speech && pcm_power >= min_listening_speech_power;
     if (!stopping_ && phase_ == VoiceAssistantPhase::kListening && fresh_vad) {
-        if (effective_vad_speech) {
-            if (listening_speech_frames_ < 2) ++listening_speech_frames_;
-            if (listening_speech_frames_ >= 2) {
+        if (effective_vad_speech && frame.config.frame_duration_ms > 0 &&
+            frame.config.frame_duration_ms <= 120) {
+            const auto duration_ms = static_cast<uint8_t>(frame.config.frame_duration_ms);
+            const uint32_t delta_ms = frame.timestamp_ms - last_listening_speech_.end_ms;
+            const bool consecutive = last_listening_speech_.duration_ms != 0 &&
+                                     delta_ms > 0 && delta_ms <= duration_ms + 30U;
+            if (consecutive) {
                 // Follow-up timeout measures sustained speech activity, not single-frame noise clicks.
                 conversation_policy_.OnUserSpeech(esp_timer_get_time() / 1000);
             }
             status_light_.OnUserSpeech(esp_timer_get_time());
-            // An accepted turn may still be in slow ASR; a new boundary would flush its buffer.
-            const bool allow_listen_vad_start =
-                device_authoritative_vad ||
-                (barge_in_listening_vad_fallback_ && !suppress_vad_events &&
-                 !conversation_policy_.waiting_for_reply());
-            if (allow_listen_vad_start && !vad_end_policy_.pending() &&
-                pcm_power >= min_speech_power) {
+            // A short burst spanning two packets can preempt ASR before
+            // turn.accepted. Only captured audio contributes to speech time.
+            // Bound the onset lookback if a long weak sound precedes speech.
+            const bool above_start_floor = pcm_power >= min_speech_power;
+            auto& run = last_listening_speech_;
+            if (!consecutive) run = {};
+            run.end_ms = frame.timestamp_ms;
+            run.span_ms = consecutive
+                ? static_cast<uint16_t>(std::min<uint32_t>(
+                    run.span_ms + delta_ms, 2 * kHybridSpeechEvidenceMs))
+                : duration_ms;
+            run.duration_ms = static_cast<uint8_t>(std::min<int>(
+                run.duration_ms + duration_ms, kHybridSpeechEvidenceMs));
+            run.above_start_floor |= above_start_floor;
+            const bool fallback_start = barge_in_listening_vad_fallback_ && !suppress_vad_events &&
+                !conversation_policy_.waiting_for_reply() &&
+                run.duration_ms >= kHybridSpeechEvidenceMs && run.above_start_floor;
+            if (!vad_end_policy_.pending() &&
+                (device_authoritative_vad ? above_start_floor : fallback_start)) {
                 send_listen_vad_start = true;
                 listen_vad_sequence = ++vad_sequence_;
-                listen_vad_onset_ms =
-                    frame.timestamp_ms - static_cast<uint32_t>(frame.config.frame_duration_ms);
+                listen_vad_onset_ms = frame.timestamp_ms -
+                    (device_authoritative_vad ? duration_ms : run.span_ms);
                 vad_end_sequence_ = listen_vad_sequence;
                 vad_end_epoch_ = 0;
                 vad_end_policy_.Start(frame.timestamp_ms);
             }
         } else {
-            listening_speech_frames_ = 0;
+            last_listening_speech_ = {};
         }
     } else {
-        listening_speech_frames_ = 0;
+        last_listening_speech_ = {};
     }
     const bool send_vad_end = !stopping_ && !send_listen_vad_start &&
         vad_end_policy_.Observe(frame.timestamp_ms, frame.config.frame_duration_ms,
                                 fresh_vad, effective_vad_speech);
     const uint32_t vad_end_sequence = vad_end_sequence_;
     const uint32_t vad_end_epoch = vad_end_epoch_;
-    if (!stopping_ && phase_ == VoiceAssistantPhase::kSpeaking &&
+    // Keep listening, endpoint detection and uplink audio at their original levels.
+    uint32_t evidence_power = pcm_power;
+    if (phase_ == VoiceAssistantPhase::kSpeaking && fresh_vad && frame.adc_headroom &&
+        !frame.gain_transition && frame.config.sample_rate == 16000 && frame.config.channels == 1) {
+        evidence_power = VoiceBargeInPolicy::HeadroomEvidencePower(
+            frame.samples.data(), frame.samples.size(), pcm_power, frame.input_power);
+    }
+    const bool speaking_active = !stopping_ && phase_ == VoiceAssistantPhase::kSpeaking &&
         playback_epoch_policy_.current_epoch() != 0 &&
         !vad_end_policy_.pending() &&
-        !speaking_interrupted_ && !interrupt_pending_ &&
+        !speaking_interrupted_ && !interrupt_pending_;
+    playback_vad_speech_active_ = speaking_active && fresh_vad && frame.vad_speech;
+    playback_vad_speech_updated_us_ = playback_vad_speech_active_
+        ? frame_now_us - std::max<int32_t>(0, frame_age_ms) * 1000 : 0;
+    if (speaking_active &&
         barge_in_policy_.Observe(frame.timestamp_ms, frame.config.frame_duration_ms,
-                                 fresh_vad, frame.vad_speech, pcm_power, frame.input_power,
+                                 fresh_vad, frame.vad_speech, evidence_power, frame.input_power,
                                  onset_ms, frame.adc_headroom, frame.gain_transition)) {
         interrupt_pending_ = true;
         interrupt_manual_ = false;
@@ -2767,9 +2920,11 @@ bool VoiceAssistantService::SendNextAudioFrame() {
         ESP_LOGI(TAG, "AFE VAD confirmed: onset_ms=%" PRIu32 " frame_age_ms=%" PRId32
                      " pcm_power=%" PRIu32 " input_power=%" PRIu32 " vad_speech_ms=%" PRIu32
                      " quiet_rejected_ms=%" PRIu32 " echo_rejected_ms=%" PRIu32
-                     " transition_exempted_ms=%" PRIu32,
+                     " transition_exempted_ms=%" PRIu32 " evidence_power=%" PRIu32
+                     " window_pass_ms=%" PRIu32 " window_clear_ms=%" PRIu32 " window_low_loss_ms=%" PRIu32,
                  onset_ms, frame_age_ms, pcm_power, frame.input_power, stats.vad_speech_ms,
-                 stats.quiet_rejected_ms, stats.echo_rejected_ms, stats.transition_exempted_ms);
+                 stats.quiet_rejected_ms, stats.echo_rejected_ms, stats.transition_exempted_ms,
+                 evidence_power, stats.window_pass_ms, stats.window_clear_ms, stats.window_low_loss_ms);
     }
     xSemaphoreGive(mutex_);
 
@@ -2839,10 +2994,27 @@ void VoiceAssistantService::StopRecorderForPlayback() {
     // device-VAD gate need the uplink (including pre-roll) to detect barge-in.
 }
 
-void VoiceAssistantService::RecordPlaybackFrameLocked(int frame_duration_ms, int64_t now_us) {
+void VoiceAssistantService::ResetPlaybackDuckStateLocked() {
+    playback_duck_engaged_ = false;
+    playback_duck_engaged_us_ = 0;
+    playback_vad_speech_active_ = false;
+    playback_vad_speech_updated_us_ = 0;
+    last_written_playback_epoch_ = 0;
+    last_written_epoch_valid_ = false;
+    playback_duck_revocation_epoch_ = recorder_.PlaybackDuckRevocationEpoch();
+    playback_duck_volume_epoch_ = audio_output_.duck_ineligible_epoch();
+}
+
+void VoiceAssistantService::RecordPlaybackFrameLocked(uint32_t frame_epoch,
+                                                      int frame_duration_ms,
+                                                      int64_t now_us) {
     if (frame_duration_ms <= 0 || stopping_ || !io_running_ || !transport_active_ ||
         transport_generation_ == 0 || phase_ != VoiceAssistantPhase::kSpeaking ||
         speaking_interrupted_) {
+        return;
+    }
+    const uint32_t current_epoch = playback_epoch_policy_.current_epoch();
+    if (frame_epoch != current_epoch) {
         return;
     }
     // Even if output.stop already arrived for a fast burst, start barge-in when the first
@@ -2850,10 +3022,11 @@ void VoiceAssistantService::RecordPlaybackFrameLocked(int frame_duration_ms, int
     if (!playback_vad_started_) {
         barge_in_policy_.StartPlayback(static_cast<uint32_t>(now_us / 1000));
         playback_vad_started_ = true;
-        ESP_LOGI(TAG, "Playback started: playback_epoch=%" PRIu32,
-                 playback_epoch_policy_.current_epoch());
+        ESP_LOGI(TAG, "Playback started: playback_epoch=%" PRIu32, current_epoch);
         recorder_.SetPlaybackActive(true);
     }
+    last_written_playback_epoch_ = frame_epoch;
+    last_written_epoch_valid_ = true;
     playback_.ExtendDeadline(frame_duration_ms, now_us);
 }
 

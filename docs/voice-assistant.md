@@ -154,6 +154,12 @@ VAD 裁决权通过 `vadStrategies` 与 `preferredVadStrategy` 协商：服务�
 
 在 `hybrid-fallback` 模式下，回复播报期间检出打断会在该回复的播报代次上发送 `vad:start` 与 `playback.abort`，不发送 `input.start`（避免冲掉服务端预卷缓冲）。静默满 600 ms 后设备发送配对的 `vad:end`，随后在无活跃 `input.start` 的状态下继续聆听。若服务端将该段语音判为空识别而不返回 `turn.accepted` 或 `output.start`（协议契约 §6.1），下一段人声会以代次 `0` 发送新的 `vad:start` 与 `vad:end`。收到 `turn.accepted`、`output.start` 或常规追问轮次发送 `input.start` 后退出该回退态。已受理轮次等待回复期间，设备不再发送新的 `vad:start`，避免环境噪声或尾音冲掉较慢的识别结果。
 
+在此回退态下，跨越两帧的短噪声也可能在 `turn.accepted` 到达前抢占正在进行的识别。
+设备要求连续、新鲜且达到聆听门限的 VAD 语音累计满 180 ms，才会再次发送 `vad:start`。
+其中至少一帧须达到起音门限。相邻帧的结束时间须递增，间隔不得超过后一帧时长加 30 ms。
+设备仅累计音频帧的时长。起音时间取首帧开始时间，最多回溯 360 ms。等待期间音频继续上行。
+`device-authoritative` 模式仍在第一帧达到起音门限时发送边界。
+
 大音量播放会将 ES7210 麦克风增益从 30 dB 降至 24 dB，期间采集的每帧携带 `adc_headroom` 标志，语音助手同步将打断底噪门限、聆听人声门限与 `vad:start` 门限下调 6 dB（功率降至四分之一），回声功率比保持不变。宿主测试已覆盖该缩放逻辑（24 dB 余量锁存与高音量硬件实测见 [语音 AEC 与打断集成](voice-aec-integration.md)）。
 
 同一会话内后续非终态回复结束后直接发送新的 `input.start`，不重复发送 `wake.detected`。`output.start` 开启新的播报代次，设备解码二进制 Opus 帧并送入播放队列。`output.stop` 在排空预估尾部音频后开启下一轮追问；收到 `output.stop` 时，设备通过 `VoiceOutputStopLabel()` 将线级 `reason` 归类为 `completed`（缺省或 `"completed"`）、`interrupted`（服务端打断）或 `unknown`，并在 `Playback audio stats` 之前记录 `Realtime voice output.stop: epoch=<n> reason=<label>`。TTS 播报期间麦克风采集保持常开以供 AEC/VAD 前端检测打断，`StopRecorderForPlayback()` 在当前服务中保留为空操作。
@@ -161,6 +167,11 @@ VAD 裁决权通过 `vadStrategies` 与 `preferredVadStrategy` 协商：服务�
 当设备在本地主动退出已建立的常规实时语音会话（包括显式调用 `StopInteraction` / `StopInteractionIfCurrent`、追问静默超时、受理轮次超时、回复卡顿看门狗超时或关闭唤醒监听）时，`FinishInteraction(..., local_stop=true)` 会在关闭传输层前发送携带 `reason: "local-stop"` 的 `session.end`，而非 `input.stop`，从而直接结束会话而不把末尾静音提交给服务端识别。收到服务端下发的 `session.end` 时，设备仅在本地收口（`local_stop=false`），不会回显 `session.end`。
 
 回复播放运行在独立线程上：`assistant_io` 线程解码每帧 TTS 并推入最多容纳 50 帧（约 3 秒）的 `VoicePlaybackQueue`；`assistant_play` 线程（core 1、优先级 5、6 KiB PSRAM 栈）从队列取帧并按首帧解码采样率打开并写入编解码器。拆分前，I/O 线程单个 60 ms 周期内串行执行阻塞式扬声器写入（约 43 ms）与上行 Opus 编码（约 14 ms），导致上行帧落后于打断判定的 300 ms 新鲜度窗口。拆分后，打断发生时立即清空队列并等待当前单帧写完后关闭输出；收到 `output.stop` 后排空队列尾部、关闭输出并重置追问窗口；会话结束、重连与清理流程均先清空队列并汇合播放线程，再关闭输出与释放音频焦点；扬声器写入失败则通知 I/O 线程终止会话。
+
+若已解码的 50 帧占满队列，`assistant_io` 会将下一包音频暂留在原有压缩队列中。
+同一次满载期间，最多推迟解码 120 ms。任务仍会发送麦克风音频并处理打断。
+若压缩队列已满，或队列中有会话结束或错误事件，任务不会推迟解码。
+超过时限后若仍无空位，固件记录丢帧，串口测试会报告失败。
 
 MQTT 命令 `voice.announce` 用于请求纯播报会话。若当前正处于对话中，语音助手可暂存最新一条播报请求；返回 `ok` 回执仅代表受理成功。纯播报会话不打开麦克风、不进入追问轮次、断线不重连，且可被本地唤醒词直接打断终止。消息时序见 [Rodak 实时语音协议 v1](rodak-realtime-voice-contract-v1.md) 第 8 节，命令与 `busy` 规则见 [Rodak AIoT 协议契约 v1](rodak-aiot-contract-v1.md)。`tests/voice_volume_service/` 中的宿主测试覆盖了纯播报状态机与[准入规则](architecture.md)，目前尚无独立硬件播报专项记录。
 

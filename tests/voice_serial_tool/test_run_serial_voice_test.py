@@ -169,6 +169,174 @@ class SerialVoiceToolTests(unittest.TestCase):
 
 
 class CycleSessionTests(unittest.TestCase):
+    @staticmethod
+    def live_cycle(cycle=1, final=True):
+        stats = "I (111) VoiceAssistantService: Playback audio stats:"
+        text = cycle_log(1, cycle, final).replace(stats, "\n".join([
+            result("audio_live"),
+            "I (110) VoiceAssistantService: Realtime voice output.stop: epoch=1 reason=completed",
+            stats + " volume=90",
+        ]))
+        return text.replace(result("stop"), "\n".join([
+            result("stop"),
+            "I (130) VoiceAssistantService: Conversation output: frames=3 attenuated_frames=0",
+            "I (132) VoiceAudioFrontend: Dual-mic stats: hops=96 evidence=6 longest=4 candidates=0 "
+            "blocks=48 mean_wall_us=241 max_wall_us=520 reference_windows=24 wall_ge_350us=3",
+            "I (133) VoiceAssistantService: Resources: internal_min=16080 dma_min=16076 "
+            "internal_largest=16384 dma_largest=8192",
+        ]))
+
+    def test_live_playback_verifies_the_detector_and_actual_written_frames(self):
+        text = self.live_cycle()
+        trace = validate_cycle_sessions(text, 1, verify_no_duck=90)
+        self.assertTrue(trace["passed"], trace)
+        report = trace["sessions"][0]["dual_mic"]
+        self.assertEqual((report["frames"], report["attenuated_frames"], report["candidates"]), (3, 0, 0))
+        self.assertEqual((report["hops"], report["blocks"], report["dma_largest"]), (96, 48, 8192))
+        self.assertEqual((report["reference_windows"], report["wall_ge_350us"]), (24, 3))
+        self.assertEqual((report["mean_wall_us"], report["max_wall_us"]), (241, 520))
+        self.assertEqual((report["internal_min"], report["dma_min"]), (16080, 16076))
+        self.assertFalse(validate_cycle_sessions(text, 1, verify_no_duck=100)["passed"])
+
+    def test_live_playback_distinguishes_rejected_windows_from_candidate_evidence(self):
+        text = self.live_cycle().replace("candidates=0", "candidates=0 fading_windows=2")
+        self.assertTrue(validate_cycle_sessions(text, 1, verify_no_duck=90)["passed"])
+        inconsistent = text.replace(
+            "I (132) VoiceAudioFrontend: Dual-mic stats:",
+            "I (131) VoiceAudioFrontend: First dual-mic candidate: hop=80 score=63.2\n"
+            "I (132) VoiceAudioFrontend: Dual-mic stats:")
+        self.assertFalse(validate_cycle_sessions(inconsistent, 1, verify_no_duck=90)["passed"])
+
+    def test_live_playback_accepts_exact_five_hop_reference_window_bounds_and_validates_pmu(self):
+        # First eligible hop is hop 44 (1-based), so hop 48 yields 1 window and hop 96 yields 49.
+        short = (self.live_cycle()
+                 .replace("hops=96", "hops=48")
+                 .replace("blocks=48", "blocks=24")
+                 .replace("reference_windows=24", "reference_windows=1")
+                 .replace("mean_wall_us=241", "mean_wall_us=220")
+                 .replace("wall_ge_350us=3", "wall_ge_350us=1"))
+        self.assertTrue(validate_cycle_sessions(short, 1, verify_no_duck=90)["passed"])
+        full = self.live_cycle().replace("reference_windows=24", "reference_windows=49")
+        self.assertTrue(validate_cycle_sessions(full, 1, verify_no_duck=90)["passed"])
+        over = self.live_cycle().replace("reference_windows=24", "reference_windows=50")
+        self.assertFalse(validate_cycle_sessions(over, 1, verify_no_duck=90)["passed"])
+
+        with_pmu = self.live_cycle().replace(
+            "wall_ge_350us=3",
+            "wall_ge_350us=3 cpu_blocks=40 mean_cpu_us=150 max_cpu_us=260 cpu_ge_350us=0",
+        )
+        self.assertTrue(validate_cycle_sessions(with_pmu, 1, verify_no_duck=90)["passed"])
+        for bad_pmu in (
+            "wall_ge_350us=3 cpu_blocks=99 mean_cpu_us=150 max_cpu_us=260 cpu_ge_350us=0",
+            "wall_ge_350us=3 cpu_blocks=40 mean_cpu_us=150 max_cpu_us=360 cpu_ge_350us=0",
+            "wall_ge_350us=3 cpu_blocks=40 mean_cpu_us=150 max_cpu_us=260 cpu_ge_350us=1",
+            "wall_ge_350us=3 cpu_blocks=40 mean_cpu_us=150 max_cpu_us=260",
+        ):
+            with self.subTest(bad_pmu=bad_pmu):
+                mutated = self.live_cycle().replace("wall_ge_350us=3", bad_pmu)
+                self.assertFalse(validate_cycle_sessions(mutated, 1, verify_no_duck=90)["passed"])
+
+    def test_live_playback_keeps_the_wall_clock_separate_from_the_acoustic_result(self):
+        for peak, slow in ((349, 0), (350, 1), (10123, 4)):
+            with self.subTest(peak=peak):
+                text = self.live_cycle().replace("max_wall_us=520", f"max_wall_us={peak}")
+                text = text.replace("wall_ge_350us=3", f"wall_ge_350us={slow}")
+                trace = validate_cycle_sessions(text, 1, verify_no_duck=90)
+                self.assertTrue(trace["passed"], trace)
+
+    def test_live_playback_completion_must_belong_to_the_live_mic_interval(self):
+        text = self.live_cycle()
+        stop = next(line for line in text.splitlines() if "Realtime voice output.stop:" in line) + "\n"
+        for marker in (result("wake"), "Conversation output:"):
+            moved = text.replace(stop, "").replace(marker, stop + marker)
+            self.assertFalse(validate_cycle_sessions(moved, 1, verify_no_duck=90)["passed"])
+        extra = text.replace(stop, stop + stop.replace("completed", "malformed"))
+        self.assertFalse(validate_cycle_sessions(extra, 1, verify_no_duck=90)["passed"])
+
+    def test_cpu_budget_requires_nonempty_consistent_interrupt_free_measurements(self):
+        def check(fields):
+            text = self.live_cycle().replace("wall_ge_350us=3", "wall_ge_350us=3 " + fields)
+            return validate_cycle_sessions(text, 1, verify_no_duck=90, verify_cpu_budget=True)["passed"]
+
+        self.assertTrue(check("cpu_blocks=40 mean_cpu_us=150 max_cpu_us=349 cpu_ge_350us=0"))
+        for fields in (
+            "",
+            "cpu_blocks=0 mean_cpu_us=0 max_cpu_us=0 cpu_ge_350us=0",
+            "cpu_blocks=40 mean_cpu_us=0 max_cpu_us=0 cpu_ge_350us=0",
+            "cpu_blocks=40 mean_cpu_us=150 max_cpu_us=350 cpu_ge_350us=1",
+            "cpu_blocks=40 mean_cpu_us=150 max_cpu_us=360 cpu_ge_350us=2",
+        ):
+            with self.subTest(fields=fields):
+                self.assertFalse(check(fields))
+
+    def test_live_playback_needs_independent_nonempty_evidence_in_every_cycle(self):
+        for old, new in (
+            ("candidates=0", "candidates=1"), ("candidates=0", ""),
+            ("attenuated_frames=0", "attenuated_frames=1"), ("attenuated_frames=0", ""),
+            ("frames=3 attenuated", "frames=0 attenuated"), ("hops=96", "hops=0"),
+            ("blocks=48", "blocks=0"), (result("audio_live"), ""),
+            ("reference_windows=24", ""), ("reference_windows=24", "reference_windows=0"),
+            ("reference_windows=24", "reference_windows=50"),
+            ("frames=3 attenuated", "frames=1 attenuated"),
+            ("epoch=1 reason=completed", "epoch=2 reason=completed"),
+            ("wall_ge_350us=3", ""), ("wall_ge_350us=3", "wall_ge_350us=49"),
+            ("wall_ge_350us=3", "wall_ge_350us=0"), ("blocks=48", "blocks=1"),
+            ("mean_wall_us=241", ""), ("mean_wall_us=241", "mean_wall_us=521"),
+            ("max_wall_us=520", "max_wall_us=349"), ("max_wall_us=520", ""),
+            ("max_wall_us=520", "max_wall_us=12000"),
+            ("mean_wall_us=241", "mean_wall_us=519"),
+            ("max_wall_us=520", "max_wall_us=520 max_wall_us=520"),
+            ("internal_min=16080", "internal_min=0"), ("dma_min=16076", "dma_min=0"),
+            ("I (110)", "AFE VAD confirmed: power=4096\nI (110)"),
+            ("I (110)", "Codec write failed: 1\nI (110)"),
+            ("I (110)", "Playback queue full; dropped a TTS frame\nI (110)"),
+            ("hops=96", "hops=44"), ("dma_min=16076", ""), ("internal_min=16080", ""),
+            ("dma_largest=8192", "dma_largest=8191"), ("internal_largest=16384", ""),
+            ("reason=completed", "reason=unknown"), ("volume=90", "volume=9"),
+            ("Conversation output:", "Missing:"), ("Dual-mic stats:", "Missing:"),
+        ):
+            with self.subTest(old=old, new=new):
+                text = self.live_cycle(final=False) + self.live_cycle(2).replace(old, new)
+                trace = validate_cycle_sessions(text, 2, verify_no_duck=90)
+                self.assertTrue(trace["sessions"][0]["passed"], trace)
+                self.assertFalse(trace["sessions"][1]["passed"], trace)
+                self.assertFalse(trace["passed"])
+
+    def test_codec_control_errors_fail_only_the_affected_cycle_despite_clean_pcm_stats(self):
+        for message in ("I2C_If: Fail to write to dev 30", "I2C_If: Fail to read from dev 30",
+                        "AudioCodecOutput: Failed to set volume to 100",
+                        "AudioCodecOutput: Failed to open codec: 1", "AudioCodecOutput: Codec write failed: 1",
+                        "AudioCodecOutput: Transient codec open error (-1); retrying once",
+                        "AudioCodecOutput: Transient open volume write error (-1); retrying once"):
+            with self.subTest(message=message):
+                second = cycle_log(2, 2, True).replace("I (110)", f"E (109) {message}\nI (110)", 1)
+                trace = validate_cycle_sessions(cycle_log(2) + second, 2)
+                self.assertTrue(trace["sessions"][0]["passed"], trace)
+                self.assertFalse(trace["sessions"][1]["passed"], trace)
+                self.assertFalse(trace["passed"])
+
+    def test_live_playback_checks_codec_errors_without_matching_other_i2c_clients(self):
+        text = self.live_cycle().replace("I (110)", "I (109) Touch: I2C poll complete\nI (110)")
+        self.assertTrue(validate_cycle_sessions(text, 1, verify_no_duck=90)["passed"])
+        text = text.replace("I (109) Touch: I2C poll complete", "E (109) I2C_If: Fail to write to dev 30")
+        self.assertFalse(validate_cycle_sessions(text, 1, verify_no_duck=90)["passed"])
+
+    def test_live_playback_rejects_borrowed_or_reordered_counters(self):
+        text = self.live_cycle()
+        for marker in ("Dual-mic stats:", "Conversation output:", result("audio_live")):
+            line = next(line for line in text.splitlines() if marker in line) + "\n"
+            self.assertFalse(validate_cycle_sessions(text.replace(line, line * 2), 1, verify_no_duck=90)["passed"])
+            early = text.replace(line, "").replace(result("wake"), line + result("wake"))
+            self.assertFalse(validate_cycle_sessions(early, 1, verify_no_duck=90)["passed"])
+
+    def test_live_gate_requires_a_physical_microphone_run(self):
+        argv = ["run_serial_voice_test.py", "--wav", "missing.wav", "--log", "missing.log",
+                "--verify-no-duck", "90"]
+        with patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()) as errors:
+            with self.assertRaises(SystemExit):
+                tool.main()
+        self.assertIn("requires --live-mic-playback", errors.getvalue())
+
     def test_server_interruptions_are_distinct_from_local_vad_and_scoped_to_one_cycle(self):
         marker = "I (111) VoiceAssistantService: Realtime voice output.stop: epoch=1 reason="
         stats = "I (111) VoiceAssistantService: Playback audio stats:"
@@ -250,7 +418,8 @@ class CycleSessionTests(unittest.TestCase):
                 context = dict(turns=None, text=text, error=None, summary=summary, cycles=2, completed=2,
                                stats=[dict(packets=3, decoded_frames=3, pcm_bytes=12, write_failures=0)] * 2,
                                validate_cycle_sessions=validate_cycle_sessions,
-                               args=SimpleNamespace(live_mic_playback=False, barge_in=True, interruptions=1))
+                               args=SimpleNamespace(live_mic_playback=False, barge_in=True, interruptions=1,
+                                                    verify_cpu_budget=False))
                 self.assertTrue(eval(legacy_gate, context))
                 context["cycle_trace"] = eval(expressions["cycle_trace"], context)
                 self.assertFalse(eval(expressions["cycle_gate"], context))

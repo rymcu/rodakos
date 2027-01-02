@@ -585,7 +585,7 @@ bool SerialProvisioningService::HandleLine(const std::string& line) {
         const bool wake_filter = command.rfind("wake_filter ", 0) == 0;
 #if defined(CONFIG_RODAKOS_VOICE_DIAGNOSTICS) && CONFIG_RODAKOS_VOICE_DIAGNOSTICS
         const bool voice_diag = command == "voice_diag startup" || command == "voice_diag jitter" ||
-                                command == "voice_diag burst";
+                                command == "voice_diag burst" || command == "voice_diag dual_mic_bench";
 #else
         constexpr bool voice_diag = false;
 #endif

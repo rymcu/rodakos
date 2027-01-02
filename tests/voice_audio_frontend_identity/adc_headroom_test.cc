@@ -7,6 +7,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <esp_heap_caps.h>
 #include <thread>
 #include <vector>
 
@@ -121,8 +123,8 @@ void DisarmInjection() {
 
 struct StreamingFixture {
     rodakos::AudioCodecInput input;
-    Frontend frontend{input};
-    StreamingFixture() {
+    Frontend frontend;
+    explicit StreamingFixture(Frontend::VolumeReader volume = nullptr) : frontend(input, volume) {
         host::Reset();
         control::BeginStreaming();
     }
@@ -148,6 +150,30 @@ template<class T> bool WaitUntil(T predicate) {
     }
     return true;
 }
+}
+
+RODAK_TEST("Microphone open reports its own result even if the next capture read fails") {
+    for (auto mode : {Frontend::Mode::kWakeOnly, Frontend::Mode::kConversation}) {
+        DirectFixture fixture;
+        auto& frontend = fixture.frontend;
+        frontend.mode_ = mode;
+        observe::ArmSemaphore(frontend.mutex_, "external", observe::SemaphorePoint::kAfterGive);
+        bool opened = false;
+        std::thread opener([&] { opened = frontend.EnsureInputForMode(mode); });
+        const bool paused = observe::WaitSemaphoreBlocked();
+        if (paused) {
+            // Model the capture task publishing a read failure after the
+            // open released the mutex but before the caller received its result.
+            xSemaphoreTake(frontend.mutex_, portMAX_DELAY);
+            frontend.input_open_ = false;
+            xSemaphoreGive(frontend.mutex_);
+        }
+        observe::ReleaseSemaphore();
+        opener.join();
+        RODAK_CHECK(paused);
+        RODAK_CHECK(opened);
+        RODAK_CHECK_FALSE(frontend.input_open_);
+    }
 }
 
 RODAK_TEST("Conversation and wake AEC track volume and protect the same acoustic peaks at every gain") {
@@ -442,6 +468,38 @@ RODAK_TEST("Wake stop and assistant handoff keep the selected microphone for the
     RODAK_CHECK_EQ(frontend.mic_selector_.selected_mic(), 2);
 }
 
+RODAK_TEST("Conversation continues without analysis on a two-slot codec or failed PSRAM allocation") {
+    for (bool four_slot : {false, true}) {
+        StreamingFixture fixture;
+        fixture.input.four_slot = four_slot;
+        host::SupplyAudioReads(10);
+        rodakos_test::fail_large_aligned_allocation = four_slot;
+        const bool started = fixture.frontend.Start({});
+        rodakos_test::fail_large_aligned_allocation = false;
+        RODAK_CHECK(started);
+        RODAK_CHECK_FALSE(fixture.frontend.dual_mic_.enabled());
+        fixture.frontend.SetPlaybackActive(true);
+        RODAK_CHECK(control::WaitFlowSamples(2560));
+        RODAK_CHECK_FALSE(fixture.frontend.PlaybackDuckRequested());
+        RODAK_CHECK(WaitUntil([&] {
+            rodakos::VoicePcmFrame frame;
+            return fixture.frontend.PopFrame(frame);
+        }));
+    }
+}
+
+RODAK_TEST("Four-slot analysis starts once and releases its PSRAM when the session ends") {
+    StreamingFixture fixture;
+    host::SupplyAudioReads(10);
+    RODAK_CHECK(fixture.frontend.Start({}));
+    RODAK_CHECK(fixture.frontend.dual_mic_.enabled());
+    RODAK_CHECK(control::WaitFlowSamples(2560));
+    host::ReleaseAllAudioReads();
+    fixture.frontend.Stop();
+    RODAK_CHECK_FALSE(fixture.frontend.dual_mic_.enabled());
+    RODAK_CHECK_FALSE(fixture.frontend.PlaybackDuckRequested());
+}
+
 RODAK_TEST("ADC headroom capture marks frames read at 24 dB after AFE delay") {
     StreamingFixture fixture;
     host::SetAudioReferenceAmplitude(kLoudReference);
@@ -586,4 +644,132 @@ RODAK_TEST("Active conversation TTS playback pre-engages 24 dB immediately when 
     frontend.SetPlaybackActive(false);
     check(30, Profile::kAecReference0Db);
     RODAK_CHECK_FALSE(frontend.adc_headroom_active_);
+}
+
+RODAK_TEST("Successful AFE resync preserves active playback epoch and resumes dual-mic analysis") {
+    StreamingFixture fixture([] { return 100; });
+    auto& frontend = fixture.frontend;
+    host::SetAudioReferenceAmplitude(kLoudReference);
+    host::BlockAudioReadAt(1);
+    host::SupplyAudioReads(6);
+    RODAK_CHECK(frontend.Start({}));
+    RODAK_CHECK(host::WaitAudioReadBlocked());
+    frontend.SetPlaybackActive(true);
+    const uint32_t active_epoch = frontend.playback_epoch_.load();
+    RODAK_CHECK((active_epoch & 1U) != 0U);
+    // The in-flight read sampled the pre-playback epoch. Park the producer
+    // between reads before inspecting its non-atomic detector statistics.
+    host::BlockAudioReadAt(6);
+    host::ReleaseAudioRead();
+    RODAK_CHECK(host::WaitAudioReadBlocked());
+    RODAK_CHECK_EQ(frontend.dual_mic_.stats().hops, 8U);
+    const uint32_t revocation_before = frontend.PlaybackDuckRevocationEpoch();
+
+    for (int index = 0; index < 4; ++index) control::QueueStreamingFailure(0);
+    host::BlockAudioReadAt(15);
+    host::SupplyAudioReads(9);
+    host::ReleaseAudioRead();
+    RODAK_CHECK(host::WaitAudioReadBlocked());
+    RODAK_CHECK(control::WaitFlowResets(1));
+    RODAK_CHECK(WaitUntil([&] {
+        return fixture.Locked([&] { return !frontend.afe_resync_pending_; }) &&
+               frontend.PlaybackDuckRevocationEpoch() > revocation_before;
+    }));
+    RODAK_CHECK_EQ(frontend.playback_epoch_.load(), active_epoch);
+    RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+
+    const uint32_t hops_after_resync = frontend.dual_mic_.stats().hops;
+    host::BlockAudioReadAt(19);
+    host::SupplyAudioReads(4);
+    host::ReleaseAudioRead();
+    RODAK_CHECK(host::WaitAudioReadBlocked());
+    RODAK_CHECK(frontend.dual_mic_.stats().hops >= hops_after_resync + 4U);
+    RODAK_CHECK_EQ(frontend.playback_epoch_.load(), active_epoch);
+}
+
+RODAK_TEST("A dropped AFE feed revokes an active request without waiting for a stream reset") {
+    StreamingFixture fixture([] { return 100; });
+    auto& frontend = fixture.frontend;
+    fixture.input.fill_tdm = [](int16_t* tdm, size_t frames, size_t read) {
+        observe::AdvanceUs(20 * kMs);
+        for (size_t i = 0; i < frames; ++i) {
+            const double t = static_cast<double>(i) * 6.283185307179586 / 16000.;
+            const double ref = 6000. * (std::sin(375 * t) + .4 * std::sin(875 * t));
+            const double echo = 900. * (std::cos(750 * t) + std::sin(1250 * t) + .6 * std::cos(1750 * t));
+            const double voice = read <= 50 ? 0. : 1200. * (std::sin(500 * t) + std::sin(1000 * t) +
+                                                            std::cos(1500 * t) + std::sin(2000 * t));
+            tdm[4 * i] = static_cast<int16_t>(-.24 * ref - .8 * echo + .85 * voice);
+            tdm[4 * i + 1] = static_cast<int16_t>(ref);
+            tdm[4 * i + 2] = static_cast<int16_t>(.3 * ref + echo + voice);
+            tdm[4 * i + 3] = 0;
+        }
+    };
+    host::BlockAudioReadAt(60);
+    RODAK_CHECK(frontend.Start({}));
+    frontend.SetPlaybackActive(true);
+    host::SupplyAudioReads(62);
+    RODAK_CHECK(host::WaitAudioReadBlocked());
+    RODAK_CHECK(frontend.PlaybackDuckRequested());
+    const auto revocation = frontend.PlaybackDuckRevocationEpoch();
+    control::SetFeedResult(0);
+    for (size_t read : {61U, 62U}) {
+        host::BlockAudioReadAt(read);
+        host::ReleaseAudioRead();
+        RODAK_CHECK(host::WaitAudioReadBlocked());
+        RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+    }
+    RODAK_CHECK(frontend.PlaybackDuckRevocationEpoch() != revocation);
+    RODAK_CHECK_EQ(control::FlowSnapshot().resets, 0U);
+}
+
+RODAK_TEST("The effective volume epoch invalidates direct requests between capture reads") {
+    host::Reset();
+    static Frontend::DuckVolume volume;
+    volume = {7, 100};
+    rodakos::AudioCodecInput input;
+    Frontend frontend(input, [] { return 100; }, [] { return volume; });
+    frontend.SetPlaybackActive(true);
+    frontend.duck_published_ms_.store(static_cast<uint32_t>(observe::NowUs() / 1000));
+    frontend.duck_volume_epoch_.store(volume.epoch);
+    frontend.duck_epoch_.store(frontend.playback_epoch_.load());
+    RODAK_CHECK(frontend.PlaybackDuckRequested());
+    volume.effective = 85;
+    RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+    volume = {8, 100};
+    RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+    frontend.duck_volume_epoch_.store(volume.epoch);
+    RODAK_CHECK(frontend.PlaybackDuckRequested());
+}
+
+RODAK_TEST("A late sidechannel result cannot cross a playback edge, expiry or session reset") {
+    DirectFixture fixture;
+    auto& frontend = fixture.frontend;
+    const auto stamp_now = [&] {
+        frontend.duck_published_ms_.store(
+            static_cast<uint32_t>(observe::NowUs() / 1000), std::memory_order_release);
+    };
+    RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+    frontend.SetPlaybackActive(true);
+    const auto epoch = frontend.playback_epoch_.load();
+    stamp_now();
+    frontend.duck_epoch_.store(epoch);
+    RODAK_CHECK(frontend.PlaybackDuckRequested());
+    observe::AdvanceUs(260 * kMs);
+    RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+    stamp_now();
+    RODAK_CHECK(frontend.PlaybackDuckRequested());
+    frontend.SetPlaybackActive(true);
+    RODAK_CHECK(frontend.PlaybackDuckRequested());
+    frontend.SetPlaybackActive(false);
+    RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+    frontend.SetPlaybackActive(true);
+    stamp_now();
+    frontend.duck_epoch_.store(epoch);
+    RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+    frontend.duck_epoch_.store(frontend.playback_epoch_.load());
+    RODAK_CHECK(frontend.PlaybackDuckRequested());
+    const uint32_t revocation_before = frontend.PlaybackDuckRevocationEpoch();
+    frontend.ResetAdcHeadroomLocked();
+    RODAK_CHECK_FALSE(frontend.PlaybackDuckRequested());
+    RODAK_CHECK(frontend.PlaybackDuckRevocationEpoch() > revocation_before);
 }

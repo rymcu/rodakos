@@ -5,8 +5,8 @@
 
 namespace rodakos {
 
-// Chooses MIC1 or MIC2 from the BigSmart four-slot TDM stream
-// (slot0=MIC1, slot1=speaker loopback, slot2=MIC2, slot3=MIC4).
+// The selector uses logical channel numbers 1 and 2 for slots 0 and 2.
+// BigSmart wires these slots to MIC2 and MIC1, with MIC3 loopback in slot 1.
 class VoiceMicSelector {
 public:
     static constexpr size_t kChannels = 4;
