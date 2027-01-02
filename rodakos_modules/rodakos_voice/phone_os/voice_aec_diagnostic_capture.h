@@ -15,6 +15,7 @@ public:
         size_t capacity_samples = 0;
         size_t raw_samples = 0;
         size_t afe_samples = 0;
+        size_t uplink_samples = 0;
         uint32_t generation = 0;
         int64_t raw_first_sample_us = 0;
         int64_t afe_first_sample_us = 0;
@@ -39,12 +40,14 @@ public:
                    int64_t observed_us, int mic_slot);
     void AppendAfe(const int16_t* samples, size_t count, uint32_t generation,
                    int64_t observed_us);
+    void AppendUplink(const int16_t* samples, size_t count, uint32_t generation);
     void MarkDiscontinuity(bool raw, uint32_t generation);
 private:
     void CheckComplete();
     Status status_;
     int16_t* raw_ = nullptr;
     int16_t* afe_ = nullptr;
+    int16_t* uplink_ = nullptr;
 };
 
 }  // namespace rodakos

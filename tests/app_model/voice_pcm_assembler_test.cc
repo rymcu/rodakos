@@ -226,3 +226,24 @@ RODAK_TEST("pcm assembly normalizes mixed-gain input power to emitted scale and 
     RODAK_CHECK_FALSE(frames[1].gain_transition);
     RODAK_CHECK_EQ(frames[1].input_power, uint32_t{20000});
 }
+
+RODAK_TEST("pcm assembly isolates AFE decision evidence from wideband uplink samples") {
+    VoicePcmAssembler assembler;
+    std::deque<VoicePcmFrame> frames;
+    std::vector<int16_t> loud_uplink(960);
+    std::vector<int16_t> quiet_afe(960);
+    for (size_t i = 0; i < 960; ++i) {
+        loud_uplink[i] = (i & 1U) ? -12000 : 12000;
+        quiet_afe[i] = (i & 1U) ? -100 : 100;
+    }
+    assembler.Append(loud_uplink.data(), 512, Config(), 1032000, true, true, frames, 80,
+                     50000, true, false, quiet_afe.data());
+    assembler.Append(loud_uplink.data() + 512, 448, Config(), 1060000, true, true, frames, 80,
+                     50000, true, false, quiet_afe.data() + 512);
+    RODAK_CHECK_EQ(frames.size(), size_t{1});
+    RODAK_CHECK(frames[0].samples == loud_uplink);
+    RODAK_CHECK(frames[0].afe_decision_evidence_valid);
+    // Decision power must reflect quiet_afe (100^2 = 10,000), not loud_uplink (144,000,000).
+    RODAK_CHECK_EQ(frames[0].afe_pcm_power, uint32_t{10000});
+    RODAK_CHECK(frames[0].afe_headroom_evidence_power < uint32_t{100000});
+}

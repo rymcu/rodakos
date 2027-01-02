@@ -1,5 +1,6 @@
 #include "phone_os/voice_pcm_assembler.h"
 
+#include "phone_os/voice_barge_in_policy.h"
 #include "phone_os/voice_input_power_history.h"
 
 #include <algorithm>
@@ -14,6 +15,8 @@ constexpr int64_t kMaxClockLagUs = 250 * 1000;
 
 void VoicePcmAssembler::Reset() {
     samples_.clear();
+    afe_decision_samples_.clear();
+    afe_decision_valid_samples_ = 0;
     input_power_30db_ = 0;
     saw_headroom_ = false;
     saw_normal_gain_ = false;
@@ -38,7 +41,8 @@ void VoicePcmAssembler::Append(const int16_t* samples, size_t count,
                                bool vad_valid, bool vad_speech,
                                std::deque<VoicePcmFrame>& frames, size_t queue_limit,
                                uint32_t input_power, bool adc_headroom,
-                               bool gain_transition) {
+                               bool gain_transition,
+                               const int16_t* afe_decision_samples) {
     if (samples == nullptr || count == 0 || config.sample_rate <= 0 ||
         config.frame_duration_ms <= 0 || queue_limit == 0) return;
     const size_t frame_samples = static_cast<size_t>(
@@ -73,6 +77,12 @@ void VoicePcmAssembler::Append(const int16_t* samples, size_t count,
     while (offset < count) {
         const size_t take = std::min(frame_samples - samples_.size(), count - offset);
         samples_.insert(samples_.end(), samples + offset, samples + offset + take);
+        if (afe_decision_samples != nullptr) {
+            afe_decision_samples_.insert(afe_decision_samples_.end(),
+                                         afe_decision_samples + offset,
+                                         afe_decision_samples + offset + take);
+            afe_decision_valid_samples_ += take;
+        }
         vad_valid_samples_ += vad_valid ? take : 0;
         vad_speech_samples_ += vad_valid && vad_speech ? take : 0;
         input_power_30db_ = std::max(input_power_30db_, chunk_power_30db);
@@ -102,12 +112,27 @@ void VoicePcmAssembler::Append(const int16_t* samples, size_t count,
         frame.gain_transition = gain_transition_ || (saw_headroom_ && saw_normal_gain_);
         frame.input_power =
             VoiceInputPowerHistory::ScaleFrom30Db(input_power_30db_, frame.adc_headroom);
+        if (afe_decision_valid_samples_ == frame_samples &&
+            afe_decision_samples_.size() == frame_samples) {
+            frame.afe_decision_evidence_valid = true;
+            frame.afe_pcm_power = VoiceBargeInPolicy::CalculatePcmPower(
+                afe_decision_samples_.data(), afe_decision_samples_.size());
+            frame.afe_headroom_evidence_power =
+                frame.adc_headroom && !frame.gain_transition &&
+                        frame.config.sample_rate == 16000 && frame.config.channels == 1
+                    ? VoiceBargeInPolicy::HeadroomEvidencePower(
+                          afe_decision_samples_.data(), afe_decision_samples_.size(),
+                          frame.afe_pcm_power, frame.input_power)
+                    : frame.afe_pcm_power;
+        }
         input_power_30db_ = 0;
         saw_headroom_ = false;
         saw_normal_gain_ = false;
         gain_transition_ = false;
         discontinuity_ = false;
         samples_.clear();
+        afe_decision_samples_.clear();
+        afe_decision_valid_samples_ = 0;
         vad_valid_samples_ = 0;
         vad_speech_samples_ = 0;
         if (frames.size() >= queue_limit) frames.pop_front();

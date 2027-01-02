@@ -15,10 +15,13 @@ public:
                 int64_t fetched_at_us, bool vad_valid, bool vad_speech,
                 std::deque<VoicePcmFrame>& frames, size_t queue_limit,
                 uint32_t input_power = 0, bool adc_headroom = false,
-                bool gain_transition = false);
+                bool gain_transition = false,
+                const int16_t* afe_decision_samples = nullptr);
 
 private:
     std::vector<int16_t> samples_;
+    std::vector<int16_t> afe_decision_samples_;
+    size_t afe_decision_valid_samples_ = 0;
     uint32_t input_power_30db_ = 0;
     bool saw_headroom_ = false;
     bool saw_normal_gain_ = false;

@@ -23,6 +23,7 @@ rodak_resolve_source(_rodak_src_15_voice_overlay_model "main/phone_os/voice_over
 rodak_resolve_source(_rodak_src_16_inbox_model "main/phone_os/inbox_model.cc")
 rodak_resolve_source(_rodak_src_17_cloud_binding_coordinator "main/phone_os/cloud_binding_coordinator.cc")
 rodak_resolve_source(_rodak_src_18_voice_pcm_assembler "main/phone_os/voice_pcm_assembler.cc")
+rodak_resolve_source(_rodak_src_59_voice_conversation_output_mixer "main/phone_os/voice_conversation_output_mixer.cc")
 rodak_resolve_source(_rodak_src_19_voice_aec_diagnostic_capture "main/phone_os/voice_aec_diagnostic_capture.cc")
 rodak_resolve_source(_rodak_src_20_voice_wake_settings "main/phone_os/voice_wake_settings.cc")
 rodak_resolve_source(_rodak_src_21_voice_identity "main/phone_os/voice_identity.cc")
@@ -82,6 +83,7 @@ add_executable(rodakos_app_model_tests
     inbox_model_test.cc
     cloud_binding_coordinator_test.cc
     voice_pcm_assembler_test.cc
+    voice_conversation_output_mixer_test.cc
     pcm_level_meter_test.cc
     voice_aec_diagnostic_capture_test.cc
     voice_wake_settings_test.cc
@@ -131,6 +133,7 @@ add_executable(rodakos_app_model_tests
     "${_rodak_src_16_inbox_model}"
     "${_rodak_src_17_cloud_binding_coordinator}"
     "${_rodak_src_18_voice_pcm_assembler}"
+    "${_rodak_src_59_voice_conversation_output_mixer}"
     "${_rodak_src_19_voice_aec_diagnostic_capture}"
     "${_rodak_src_20_voice_wake_settings}"
     "${_rodak_src_21_voice_identity}"

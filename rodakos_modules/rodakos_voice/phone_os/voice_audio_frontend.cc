@@ -28,6 +28,10 @@
 #include <lwip/api.h>
 #include <freertos/idf_additions.h>
 
+#ifndef RODAKOS_VOICE_WIDEBAND_BYPASS
+#define RODAKOS_VOICE_WIDEBAND_BYPASS 1
+#endif
+
 #if RODAKOS_VOICE_HAS_LOCAL_WAKE
 extern const uint8_t rodakos_voice_models_start[]
     asm("_binary_rodakos_voice_models_start");
@@ -805,6 +809,23 @@ void VoiceAudioFrontend::SetPlaybackActive(bool active) {
     }
 }
 
+void VoiceAudioFrontend::SetPlaybackOutputPending(bool pending) {
+    static_assert(sizeof(playback_output_pending_) == 4 &&
+                  alignof(decltype(playback_output_pending_)) == 4);
+#ifndef ESP_PLATFORM
+    static_assert(std::atomic<uint32_t>::is_always_lock_free);
+#endif
+    playback_output_pending_.store(pending ? 1U : 0U, std::memory_order_release);
+}
+
+VoiceConversationOutputMixer::Stats VoiceAudioFrontend::GetOutputMixerStats() const {
+    if (mutex_ == nullptr) return {};
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const auto stats = output_mixer_.GetStats();
+    xSemaphoreGive(mutex_);
+    return stats;
+}
+
 bool VoiceAudioFrontend::PlaybackDuckRequested() const {
     // The S3 PSRAM workaround allows plain aligned loads and stores only.
     static_assert(sizeof(duck_epoch_) == 4 && alignof(decltype(duck_epoch_)) == 4);
@@ -1547,6 +1568,8 @@ bool VoiceAudioFrontend::StartAfe(uint32_t generation) {
     afe_stream_epoch_ = 0;
     afe_feed_calls_ = afe_feed_returns_ = afe_feed_errors_ = 0;
     afe_started_us_ = esp_timer_get_time();
+    output_mixer_.SetEnabled(RODAKOS_VOICE_WIDEBAND_BYPASS != 0);
+    output_mixer_.Reset(generation, afe_stream_epoch_);
 #if defined(RODAKOS_RELEASE_TESTS)
     BeginVoiceTickObservation(generation, 0, afe_started_us_, &tick_begin);
 #endif
@@ -1763,6 +1786,7 @@ void VoiceAudioFrontend::CaptureTask() {
     std::vector<int16_t> afe_feed_buffer;
     std::vector<int16_t> samples;
     std::vector<int16_t> selected_samples;
+    std::vector<int16_t> mixer_ref_samples;
     uint32_t feed_generation = 0;
     uint32_t feed_epoch = 0;
     uint32_t analysis_epoch = 0;
@@ -1844,6 +1868,7 @@ void VoiceAudioFrontend::CaptureTask() {
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
                 aec_diagnostic_capture_.MarkDiscontinuity(true, generation);
 #endif
+                output_mixer_.InvalidateContinuity();
                 analysis_epoch = 0;
                 RevokeDuckLocked();
                 adc_headroom_active_ = false;
@@ -1899,6 +1924,18 @@ void VoiceAudioFrontend::CaptureTask() {
                     generation, raw_observed_us, mic_selector_.selected_slot());
                 diagnostic_audio_.ReplacePlaybackSamples(selected_samples);
 #endif
+                mixer_ref_samples.resize(read_frames);
+                for (size_t i = 0; i < read_frames; ++i) {
+                    mixer_ref_samples[i] = samples[i * kInputChannels + 1];
+                }
+                VoiceConversationOutputMixer::CaptureState mixer_state{};
+                mixer_state.playback_pending =
+                    playback_output_pending_.load(std::memory_order_acquire) != 0;
+                mixer_state.playback_active = (playback & 1U) != 0;
+                mixer_state.adc_headroom = adc_headroom_active_;
+                mixer_state.gain_settling = gain_settling;
+                output_mixer_.PushRaw(selected_samples.data(), mixer_ref_samples.data(),
+                                      read_frames, mixer_state);
                 RecordConversationInputPowerLocked(
                     selected_samples, raw_observed_us, adc_headroom_active_ && !gain_settling);
                 adc_headroom_snapshot = adc_headroom_active_;
@@ -2248,7 +2285,10 @@ void VoiceAudioFrontend::AfeFetchTask() {
             if (!stall_reported && now - waiting_since_us >= kAfeStallUs) {
                 stall_reported = true;
                 ++stalls;
-                InvalidateAfeContinuityLocked();
+                // A transient scheduling stall (e.g. TLS handshake on core 0) does not
+                // drop samples from the feed/fetch streams; only real feed/fetch/resync
+                // sample loss invalidates the logical sample-index mixer ring.
+                InvalidateAfeContinuityLocked(false);
                 if (gap.began_us == 0)
                     gap = {waiting_since_us, generation, epoch, stalls, stalls,
                            waiting_max_observation_gap_us, waiting_max_observation_lock_us};
@@ -2449,11 +2489,24 @@ void VoiceAudioFrontend::AfeFetchTask() {
     const unsigned feed_errors = afe_feed_errors_;
     const unsigned credits = static_cast<unsigned>(afe_credit_bytes_);
     const unsigned uncertain = static_cast<unsigned>(afe_uncertain_bytes_);
+    const auto mixer_stats = output_mixer_.GetStats();
     xSemaphoreGive(mutex_);
     ESP_LOGI(TAG, "AFE fetch stopped: generation=%u current_failures=%u cancelled_results=%u",
              static_cast<unsigned>(generation), fetch_errors, cancelled_results);
     ESP_LOGI(TAG, "AFE flow stopped: generation=%u feed_errors=%u stalls=%u resyncs=%u resync_discarded=%u credits=%u uncertain=%u",
              static_cast<unsigned>(generation), feed_errors, stalls, resyncs, resync_discarded, credits, uncertain);
+    ESP_LOGI(TAG, "Wideband bypass stats: generation=%u state=%d raw_frames=%u afe_frames=%u "
+                  "switches=%u fallbacks=%u overruns=%u clips=%u delay=%u aligned=%d gain_db=%.2f",
+             static_cast<unsigned>(generation), static_cast<int>(mixer_stats.state),
+             static_cast<unsigned>(mixer_stats.raw_active_frames),
+             static_cast<unsigned>(mixer_stats.afe_protected_frames),
+             static_cast<unsigned>(mixer_stats.source_switch_count),
+             static_cast<unsigned>(mixer_stats.fallback_frames),
+             static_cast<unsigned>(mixer_stats.ring_overruns),
+             static_cast<unsigned>(mixer_stats.clip_samples),
+             static_cast<unsigned>(mixer_stats.alignment_delay_samples),
+             mixer_stats.alignment_valid ? 1 : 0,
+             static_cast<double>(mixer_stats.gain_match_db));
 #if defined(RODAKOS_RELEASE_TESTS)
     RetireVoiceFeedProgress(generation);
     VoiceTickSnapshot stopped_snapshot;
@@ -2810,13 +2863,24 @@ void VoiceAudioFrontend::ProcessConversationSamples(const int16_t* samples, size
         observed_us >= adc_headroom_last_read_us_ &&
         (observed_us - adc_headroom_last_read_us_) < kAdcHeadroomWindowUs;
     const bool frame_gain_transition = GainTransitionLocked(observed_us);
+    output_mixer_.SetPlaybackPending(
+        playback_output_pending_.load(std::memory_order_acquire) != 0);
+    output_mixer_.SetPlaybackActive(
+        (playback_epoch_.load(std::memory_order_acquire) & 1U) != 0);
+    const int16_t* uplink_samples = samples;
+    if (count <= mixer_output_scratch_.size() &&
+        output_mixer_.Process(samples, count, vad_valid, vad_speech,
+                              mixer_output_scratch_.data(), mixer_output_scratch_.size())) {
+        uplink_samples = mixer_output_scratch_.data();
+    }
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
+    aec_diagnostic_capture_.AppendUplink(uplink_samples, count, generation);
     aec_diagnostic_capture_.AppendAfe(samples, count, generation, observed_us);
 #endif
-    conversation_assembler_.Append(samples, count, recorder_config_, observed_us,
+    conversation_assembler_.Append(uplink_samples, count, recorder_config_, observed_us,
                                    vad_valid, vad_speech, frames_, kMaxQueuedFrames,
                                    conversation_input_power_.Peak(observed_us, frame_adc_headroom),
-                                   frame_adc_headroom, frame_gain_transition);
+                                   frame_adc_headroom, frame_gain_transition, samples);
     xSemaphoreGive(mutex_);
 }
 
@@ -2840,6 +2904,7 @@ void VoiceAudioFrontend::ResetAdcHeadroomLocked(bool clear_playback) {
     adc_gain_transition_last_read_us_ = 0;
     if (clear_playback) {
         SetPlaybackActive(false);
+        SetPlaybackOutputPending(false);
     }
     RevokeDuckLocked();
 }
@@ -2861,8 +2926,11 @@ void VoiceAudioFrontend::SetErrorLocked(const char* error) {
     ESP_LOGW(TAG, "%s", last_error_.c_str());
 }
 
-void VoiceAudioFrontend::InvalidateAfeContinuityLocked() {
+void VoiceAudioFrontend::InvalidateAfeContinuityLocked(bool sample_loss) {
     conversation_assembler_.InvalidateContinuity();
+    if (sample_loss) {
+        output_mixer_.InvalidateContinuity();
+    }
     RevokeDuckLocked();
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
     aec_diagnostic_capture_.MarkDiscontinuity(false, afe_generation_);
