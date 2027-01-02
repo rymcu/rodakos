@@ -344,6 +344,7 @@ bool VoiceAssistantService::StartInteraction(VoiceAssistantTrigger trigger,
     listening_speech_frames_ = 0;
     interrupt_onset_ms_ = 0;
     interrupt_manual_ = false;
+    interrupt_was_draining_tail_ = false;
     reconnect_pending_ = false;
     playback_epoch_policy_.Reset();
     interaction_generation = NextRealtimeVoiceGeneration(interaction_generation_);
@@ -811,6 +812,7 @@ bool VoiceAssistantService::InterruptSpeaking() {
         interrupt_pending_ = true;
         interrupt_manual_ = true;
         interrupt_onset_ms_ = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+        QuiescePlaybackOnInterruptConfirmLocked();
     }
     xSemaphoreGive(mutex_);
     return accepted;
@@ -823,13 +825,6 @@ void VoiceAssistantService::ProcessInterrupt() {
     bool manual = false;
     bool active = false;
     bool was_draining_tail = false;
-    const auto has_queued_speaking_stop_locked = [&]() {
-        return inbound_events_.Any([&](const VoiceInboundEvent& ev) {
-            return ev.type == VoiceInboundEventType::kSpeakingStopped &&
-                   ev.transport_generation == generation &&
-                   playback_epoch_policy_.AcceptStop(ev.playback_epoch);
-        });
-    };
     xSemaphoreTake(mutex_, portMAX_DELAY);
     active = initialized_ && !deinitializing_ && !stopping_ && transport_active_ &&
              phase_ == VoiceAssistantPhase::kSpeaking;
@@ -838,7 +833,13 @@ void VoiceAssistantService::ProcessInterrupt() {
     playback_epoch = playback_epoch_policy_.current_epoch();
     manual = interrupt_manual_;
     was_draining_tail =
-        playback_.end_pending() || follow_up_rearm_pending_ || has_queued_speaking_stop_locked();
+        interrupt_was_draining_tail_ || playback_.end_pending() || follow_up_rearm_pending_ ||
+        HasQueuedSpeakingStopLocked(generation);
+    interrupt_was_draining_tail_ = false;
+    if (active) {
+        ClearPlaybackLocked();
+        playback_.ClearDeadline();
+    }
     const bool announce = announce_;
     xSemaphoreGive(mutex_);
     if (!active) {
@@ -1239,6 +1240,7 @@ void VoiceAssistantService::FinishInteraction(VoiceAssistantPhase final_phase,
     transport_generation_ = 0;
     interrupt_pending_ = false;
     interrupt_manual_ = false;
+    interrupt_was_draining_tail_ = false;
     interrupt_onset_ms_ = 0;
     barge_in_policy_.Reset();
     vad_end_policy_.Reset();
@@ -1611,7 +1613,8 @@ void VoiceAssistantService::PlaybackTask() {
         constexpr bool replay = false;
 #endif
         const bool playback_live = !replay && !announce_ && recorder_active_ &&
-            !stopping_ && !speaking_interrupted_ && phase_ == VoiceAssistantPhase::kSpeaking;
+            !stopping_ && !speaking_interrupted_ && !interrupt_pending_ &&
+            phase_ == VoiceAssistantPhase::kSpeaking;
         const bool conversation = claim.has_frame && playback_live;
         const bool same_written_epoch =
             last_written_epoch_valid_ && frame.playback_epoch == last_written_playback_epoch_;
@@ -1723,7 +1726,7 @@ void VoiceAssistantService::PlaybackTask() {
             vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(20)));
             xSemaphoreTake(mutex_, portMAX_DELAY);
             const bool retry_allowed = playback_.running() && !stopping_ &&
-                !speaking_interrupted_ &&
+                !speaking_interrupted_ && !interrupt_pending_ &&
                 playback_.clear_generation() == claim.clear_generation;
             if (!retry_allowed) {
                 playback_.AbandonWrite();
@@ -1810,6 +1813,25 @@ void VoiceAssistantService::ClearPlaybackLocked() {
     playback_.Clear();
     display_.ClearCaption();
     ResetPlaybackDuckStateLocked();
+}
+
+bool VoiceAssistantService::HasQueuedSpeakingStopLocked(uint32_t generation) const {
+    return inbound_events_.Any([&](const VoiceInboundEvent& ev) {
+        return ev.type == VoiceInboundEventType::kSpeakingStopped &&
+               ev.transport_generation == generation &&
+               playback_epoch_policy_.AcceptStop(ev.playback_epoch);
+    });
+}
+
+void VoiceAssistantService::QuiescePlaybackOnInterruptConfirmLocked() {
+    interrupt_was_draining_tail_ =
+        playback_.end_pending() || follow_up_rearm_pending_ ||
+        HasQueuedSpeakingStopLocked(transport_generation_);
+    ClearPlaybackLocked();
+    playback_.ClearDeadline();
+    if (playback_task_ != nullptr) {
+        xTaskNotifyGive(playback_task_);
+    }
 }
 
 void VoiceAssistantService::WaitForPlaybackIdle() {
@@ -2219,7 +2241,7 @@ bool VoiceAssistantService::DecodeAndQueue(VoiceInboundEvent&& event) {
     bool queued = false;
     {
         SemaphoreLock lock(mutex_);
-        if (!stopping_ && playback_.running() && !speaking_interrupted_ &&
+        if (!stopping_ && playback_.running() && !speaking_interrupted_ && !interrupt_pending_ &&
             event.transport_generation == transport_generation_) {
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
             if (replay_active_) {
@@ -2292,6 +2314,7 @@ void VoiceAssistantService::ProcessInbound(VoiceInboundEvent&& event) {
             follow_up_rearm_pending_ = false;
             follow_up_rearm_not_before_us_ = 0;
             speaking_interrupted_ = false;
+            interrupt_was_draining_tail_ = false;
             barge_in_listening_vad_fallback_ = false;
             xSemaphoreGive(mutex_);
             StopRecorderForPlayback();
@@ -2885,6 +2908,7 @@ bool VoiceAssistantService::SendNextAudioFrame() {
         interrupt_pending_ = true;
         interrupt_manual_ = false;
         interrupt_onset_ms_ = onset_ms;
+        QuiescePlaybackOnInterruptConfirmLocked();
         const auto& stats = barge_in_policy_.stats();
         ESP_LOGI(TAG, "AFE VAD confirmed: onset_ms=%" PRIu32 " frame_age_ms=%" PRId32
                      " pcm_power=%" PRIu32 " input_power=%" PRIu32 " vad_speech_ms=%" PRIu32
@@ -2977,7 +3001,7 @@ void VoiceAssistantService::RecordPlaybackFrameLocked(uint32_t frame_epoch,
                                                       int64_t now_us) {
     if (frame_duration_ms <= 0 || stopping_ || !io_running_ || !transport_active_ ||
         transport_generation_ == 0 || phase_ != VoiceAssistantPhase::kSpeaking ||
-        speaking_interrupted_) {
+        speaking_interrupted_ || interrupt_pending_) {
         return;
     }
     const uint32_t current_epoch = playback_epoch_policy_.current_epoch();
