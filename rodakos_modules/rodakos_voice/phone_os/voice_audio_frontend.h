@@ -3,6 +3,7 @@
 #include "phone_os/voice_features.h"
 #include "phone_os/voice_recorder_service.h"
 #include "phone_os/voice_pcm_assembler.h"
+#include "phone_os/voice_conversation_output_mixer.h"
 #include "phone_os/voice_aec_diagnostic_capture.h"
 #if RODAKOS_VOICE_HAS_DIAGNOSTICS
 #include "phone_os/voice_diagnostic_audio_buffer.h"
@@ -72,8 +73,10 @@ public:
     bool IsRunning() const override;
     bool PopFrame(VoicePcmFrame& frame) override;
     void SetPlaybackActive(bool active) override;
+    void SetPlaybackOutputPending(bool pending) override;
     bool PlaybackDuckRequested() const override;
     uint32_t PlaybackDuckRevocationEpoch() const override;
+    VoiceConversationOutputMixer::Stats GetOutputMixerStats() const;
 
     // Production voice.announce tickets share the internal-stack wake_notify worker
     // because starting a session reads NVS and opens sockets with lwIP pre-init.
@@ -133,7 +136,7 @@ private:
     bool StartAfe(uint32_t generation);
     void StopAfe();
     void AfeFetchTask();
-    void InvalidateAfeContinuityLocked();
+    void InvalidateAfeContinuityLocked(bool sample_loss = true);
     void FeedWakeSamples(const std::vector<int16_t>& tdm, std::vector<int16_t>& selected,
                          uint32_t generation);
     void ProcessWakeSamples(std::vector<int16_t>& samples, uint32_t generation);
@@ -258,10 +261,13 @@ private:
     // The playback owner publishes odd epochs during output. A late capture
     // result from an earlier reply must never duck the next one.
     std::atomic<uint32_t> playback_epoch_{0};
+    std::atomic<uint32_t> playback_output_pending_{0};
     std::atomic<uint32_t> duck_epoch_{0};
     std::atomic<uint32_t> duck_volume_epoch_{0};
     std::atomic<uint32_t> duck_published_ms_{0};
     std::atomic<uint32_t> duck_revocation_epoch_{0};
+    VoiceConversationOutputMixer output_mixer_;
+    std::array<int16_t, 512> mixer_output_scratch_{};
 #if RODAKOS_VOICE_HAS_DUAL_MIC_DUCK
     VoiceDualMicSidechannel dual_mic_;
 #endif

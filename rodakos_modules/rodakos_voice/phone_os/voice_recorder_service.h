@@ -26,6 +26,11 @@ struct VoicePcmFrame {
     // Frame spans a 30<->24 dB analog gain step or RX DMA settling window; upstream
     // PCM/VAD continues normally, while local barge-in confirmation is exempted.
     bool gain_transition = false;
+    // Decision evidence derived strictly from unmodified AFE PCM, isolated from
+    // wideband non-playback uplink PCM so #110 barge-in and VAD thresholds stay invariant.
+    bool afe_decision_evidence_valid = false;
+    uint32_t afe_pcm_power = 0;
+    uint32_t afe_headroom_evidence_power = 0;
 };
 
 class VoiceRecorderService {
@@ -39,6 +44,10 @@ public:
     virtual bool IsRunning() const = 0;
     virtual bool PopFrame(VoicePcmFrame& frame) = 0;
     virtual void SetPlaybackActive(bool active) { (void)active; }
+    // Pre-playback wideband inhibit: set before the first downlink frame hits the DAC
+    // (output.start / PlaybackTask open-write / wake chime) without altering #110
+    // SetPlaybackActive semantics.
+    virtual void SetPlaybackOutputPending(bool pending) { (void)pending; }
     virtual bool PlaybackDuckRequested() const { return false; }
     virtual uint32_t PlaybackDuckRevocationEpoch() const { return 0; }
     virtual const char* name() const = 0;
