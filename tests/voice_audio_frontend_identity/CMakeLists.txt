@@ -7,6 +7,8 @@ rodak_resolve_source(_rodak_src_1_voice_audio_frontend "main/phone_os/voice_audi
 rodak_resolve_source(_rodak_src_2_voice_feed_progress_observer "main/phone_os/voice_feed_progress_observer.cc")
 rodak_resolve_source(_rodak_src_3_voice_identity "main/phone_os/voice_identity.cc")
 rodak_resolve_source(_rodak_src_4_voice_pcm_assembler "main/phone_os/voice_pcm_assembler.cc")
+rodak_resolve_source(_rodak_src_11_voice_barge_in_policy "main/phone_os/voice_barge_in_policy.cc")
+rodak_resolve_source(_rodak_src_12_voice_conversation_output_mixer "main/phone_os/voice_conversation_output_mixer.cc")
 rodak_resolve_source(_rodak_src_5_voice_mic_selector "main/phone_os/voice_mic_selector.cc")
 rodak_resolve_source(_rodak_src_6_voice_aec_diagnostic_capture "main/phone_os/voice_aec_diagnostic_capture.cc")
 rodak_resolve_source(_rodak_src_7_voice_diagnostic_audio_buffer "main/phone_os/voice_diagnostic_audio_buffer.cc")
@@ -78,6 +80,8 @@ add_executable(rodakos_voice_audio_frontend_identity_tests
     "${RODAK_VOICE_FRONTEND_SOURCE}"
     "${_rodak_src_3_voice_identity}"
     "${_rodak_src_4_voice_pcm_assembler}"
+    "${_rodak_src_11_voice_barge_in_policy}"
+    "${_rodak_src_12_voice_conversation_output_mixer}"
     "${_rodak_src_5_voice_mic_selector}"
     "${_rodak_src_6_voice_aec_diagnostic_capture}"
     "${_rodak_src_7_voice_diagnostic_audio_buffer}"
@@ -135,6 +139,8 @@ if(RODAK_FRONTEND_TEST_OBSERVER_INTEGRATION)
         "${RODAK_VOICE_FRONTEND_SOURCE}"
         "${_rodak_src_3_voice_identity}"
         "${_rodak_src_4_voice_pcm_assembler}"
+        "${_rodak_src_11_voice_barge_in_policy}"
+        "${_rodak_src_12_voice_conversation_output_mixer}"
         "${_rodak_src_5_voice_mic_selector}"
         "${_rodak_src_6_voice_aec_diagnostic_capture}"
         "${_rodak_src_7_voice_diagnostic_audio_buffer}"

@@ -103,6 +103,16 @@ public:
     std::atomic<unsigned> popped{0};
     std::atomic<bool> duck{false};
     std::atomic<uint32_t> duck_revocation_epoch{0};
+    std::atomic<bool> playback_active{false};
+    std::atomic<bool> playback_output_pending{false};
+    std::atomic<unsigned> playback_pending_true_calls{0};
+    std::atomic<unsigned> playback_pending_false_calls{0};
+    void SetPlaybackActive(bool active) override { playback_active.store(active); }
+    void SetPlaybackOutputPending(bool pending) override {
+        playback_output_pending.store(pending);
+        if (pending) ++playback_pending_true_calls;
+        else ++playback_pending_false_calls;
+    }
     bool PlaybackDuckRequested() const override { return duck.load(); }
     uint32_t PlaybackDuckRevocationEpoch() const override { return duck_revocation_epoch.load(); }
     const char* name() const override { if (on_name) on_name(); return "esp-sr-multinet"; }
@@ -4693,5 +4703,77 @@ RODAK_TEST("display state clears an interrupted caption and leaves speaking capt
     display.OnPhaseChanged(rodakos::VoiceAssistantPhase::kListening);
     RODAK_CHECK_FALSE(display.caption_active());
     RODAK_CHECK_FALSE(display.OnFrameWritten(10, 1));
+}
+
+RODAK_TEST("voice assistant asserts pre-playback wideband inhibit before first DAC write and clears on stop") {
+    Fixture f;
+    f.StartInitialized();
+    RODAK_CHECK_FALSE(f.recorder.playback_output_pending.load());
+
+    std::atomic<bool> pending_at_first_write{false};
+    std::atomic<bool> saw_write{false};
+    fake_codec::SetOnWrite([&] {
+        if (!saw_write.exchange(true)) {
+            pending_at_first_write.store(f.recorder.playback_output_pending.load());
+        }
+    });
+
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 1);
+    f.transport.SpeakingAudio(0x11, 1);
+    RODAK_CHECK(WaitUntil([&] { return saw_write.load(); }));
+    RODAK_CHECK(pending_at_first_write.load());
+    RODAK_CHECK(f.recorder.playback_output_pending.load());
+
+    // Interrupting clears playback_output_pending once DAC closes.
+    RODAK_CHECK(f.service.InterruptSpeaking());
+    RODAK_CHECK(WaitUntil([&] {
+        return !f.recorder.playback_output_pending.load() &&
+               !f.recorder.playback_active.load() &&
+               f.transport.aborts.load() >= 1U;
+    }));
+    fake_codec::SetOnWrite({});
+}
+
+RODAK_TEST("voice assistant uses isolated AFE decision evidence rather than wideband uplink PCM") {
+    Fixture f;
+    f.transport.device_authoritative_vad = true;
+    f.StartInitialized();
+
+    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    // Loud uplink PCM (amplitude 12000) paired with quiet AFE decision evidence (power 0)
+    // must NOT trigger listening vad:start.
+    for (int i = 0; i < 4; ++i) {
+        rodakos::VoicePcmFrame frame;
+        frame.config.frame_duration_ms = 60;
+        frame.timestamp_ms = now_ms - static_cast<uint32_t>((3 - i) * 60);
+        frame.vad_valid = true;
+        frame.vad_speech = true;
+        frame.samples.assign(960, 12000);
+        for (size_t s = 0; s < frame.samples.size(); ++s) {
+            if (s & 1U) frame.samples[s] = -12000;
+        }
+        frame.afe_decision_evidence_valid = true;
+        frame.afe_pcm_power = 0;
+        frame.afe_headroom_evidence_power = 0;
+        f.recorder.PushFrame(std::move(frame));
+    }
+    RODAK_CHECK(WaitUntil([&] { return f.recorder.popped.load() >= 4U; }));
+    const unsigned empty_after_quiet = f.recorder.empty_polls.load();
+    RODAK_CHECK(WaitUntil([&] { return f.recorder.empty_polls.load() > empty_after_quiet; }));
+    RODAK_CHECK_EQ(f.transport.vad_starts.load(), 0U);
+
+    // Silent uplink PCM paired with loud AFE decision evidence (power 2,000,000) MUST trigger
+    // listening vad:start identically to unmodified AFE PCM.
+    rodakos::VoicePcmFrame speech;
+    speech.config.frame_duration_ms = 60;
+    speech.timestamp_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    speech.vad_valid = true;
+    speech.vad_speech = true;
+    speech.samples.assign(960, 0);
+    speech.afe_decision_evidence_valid = true;
+    speech.afe_pcm_power = 2000000;
+    speech.afe_headroom_evidence_power = 2000000;
+    f.recorder.PushFrame(std::move(speech));
+    RODAK_CHECK(WaitUntil([&] { return f.transport.vad_starts.load() >= 1U; }));
 }
 #endif
