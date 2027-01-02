@@ -49,7 +49,7 @@ constexpr uint16_t kBitsPerSample = 16;
 constexpr uint16_t kInputChannelMask = 0;
 constexpr int kInputGain = 30;
 constexpr int kHighPlaybackInputGain = 24;
-constexpr int kHighPlaybackHeadroomVolume = 85;
+constexpr int kHighPlaybackHeadroomVolume = 75;
 
 struct ReferenceSetting {
     AudioCodecInput::InputGainProfile profile;
@@ -1665,8 +1665,9 @@ bool VoiceAudioFrontend::EnsureInputForMode(Mode mode) {
         if (!use_adc_headroom &&
             (playback_epoch_.load(std::memory_order_acquire) & 1U) &&
             (adc_headroom_active_ || high_volume_playback)) {
-            // Pre-engage 24 dB at playback start when volume >= 85 and keep it latched
-            // across inter-clause TTS pauses so the linear AEC path never steps mid-reply.
+            // Pre-engage 24 dB at playback start when volume >= 75 (including default Vol 80)
+            // and keep it latched across inter-clause TTS pauses so the linear AEC path never
+            // steps mid-reply.
             use_adc_headroom = true;
         }
         if (use_adc_headroom) {
