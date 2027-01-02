@@ -24,6 +24,7 @@ rodak_resolve_source(_rodak_src_17_display_service "main/phone_os/display_servic
 rodak_resolve_source(_rodak_src_18_screen_jpeg_allocation "main/phone_os/screen_jpeg_allocation.cc")
 rodak_resolve_source(_rodak_src_19_rodak_appearance "components/rodak_appearance/rodak_appearance.cc")
 rodak_resolve_source(_rodak_src_20_rodak_appearance_json "components/rodak_appearance/rodak_appearance_json.c")
+rodak_resolve_source(_rodak_src_21_phone_widget_registry "rodakos_modules/rodakos_ui/phone_os/phone_widget_registry.cc")
 rodak_resolve_include_dirs(_rodak_inc_APPEARANCE APPEARANCE)
 rodak_resolve_include_dirs(_rodak_inc_FONTS FONTS)
 rodak_resolve_include_dirs(_rodak_inc_MAIN MAIN)
@@ -67,6 +68,7 @@ add_executable(rodakos_home_ui_tests
     "${_rodak_src_7_home_layout_codec}"
     "${_rodak_src_8_home_layout_store}"
     "${_rodak_src_9_phone_app_registry}"
+    "${_rodak_src_21_phone_widget_registry}"
     "${_rodak_src_10_phone_components}"
     "${_rodak_src_11_boot_animation}"
     "${_rodak_src_12_phone_theme}"

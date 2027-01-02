@@ -38,6 +38,10 @@
     { "zh": "docs/esp-peer-integration.md", "en": "docs/en/esp-peer-integration.md" },
     { "zh": "docs/firmware-ci.md", "en": "docs/en/firmware-ci.md" },
     { "zh": "docs/firmware-download.md", "en": "docs/en/firmware-download.md" },
+    {
+      "zh": "docs/home-bento-widget-design.md",
+      "en": "docs/en/home-bento-widget-design.md"
+    },
     { "zh": "docs/home-layout-design.md", "en": "docs/en/home-layout-design.md" },
     { "zh": "docs/host-ci.md", "en": "docs/en/host-ci.md" },
     { "zh": "docs/icon-visual-refresh.md", "en": "docs/en/icon-visual-refresh.md" },

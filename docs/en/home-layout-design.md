@@ -4,7 +4,7 @@
 
 Status: active-plus-neighbors page residency is implemented in `rodakos_modules/rodakos_apps/apps/home/`. Pure policy unit tests and the production `HomeApp` host LVGL suite pass. Multi-page hardware swipes, physical touch readability, and embedded out-of-memory recovery remain open hardware gates.
 
-Home projects a persisted layout onto `4×3` LVGL `tileview` pages and supports single-level folder browsing. It provides draft-based root and folder editing without a dynamic script runtime or weakened app lifecycle.
+Home projects a persisted layout onto `4×3` LVGL `tileview` pages and supports single-level folder browsing. It provides draft-based root and folder editing without a dynamic script runtime or weakened app lifecycle. For the `1×1 / 2×1 / 2×2` app-declared widget runtime and compact `v:2` tuple layout specification, see [Home Bento V2 App-Declared Widget Architecture Design](home-bento-widget-design.md).
 
 ## Data Contract
 

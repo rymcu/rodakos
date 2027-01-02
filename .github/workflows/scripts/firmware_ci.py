@@ -276,11 +276,13 @@ GATED_TRANSLATION_UNITS = (
     (("ui", "apps"), tuple("rodakos_modules/rodakos_ui/phone_os/" + name for name in (
         "button_binding_service.cc", "deferred_navigation.cc", "input_router.cc",
         "phone_app_host.cc", "phone_app_registry.cc", "phone_navigation.cc", "phone_shell.cc",
-        "phone_system.cc", "remote_input_controller.cc", "voice_overlay_model.cc"))
+        "phone_system.cc", "phone_widget_alloc.cc", "phone_widget_registry.cc",
+        "remote_input_controller.cc", "voice_overlay_model.cc"))
      + ("rodakos_modules/rodakos_ui/phone_ui/soft_keyboard.cc",),
      ("button_binding_service.h", "deferred_navigation.h", "input_router.h", "lunar_calendar.h",
       "lunar_calendar_data.inc", "phone_app_host.h", "phone_app_registry.h", "phone_navigation.h",
-      "phone_shell.h", "phone_system.h", "remote_input_controller.h", "voice_overlay_model.h",
+      "phone_shell.h", "phone_system.h", "phone_widget.h", "phone_widget_registry.h",
+      "phone_widget_types.h", "remote_input_controller.h", "voice_overlay_model.h",
       "phone_app.h", "phone_app_context.h", "phone_services.h", "touch_pointer_state.h",
       "remote_text_input.h", "soft_keyboard.h")),
     (("ui", "jpeg_alloc"), ("rodakos_modules/rodakos_ui/phone_ui/image_library.cc",
@@ -312,7 +314,11 @@ FORBIDDEN_FEATURE_SYMBOLS = {
     "miniapp": (r"\brodakos::MiniAppSandbox::", r"\brodakos::VerifyMiniAppPackage\b",
                 r"^wasm_runtime_full_init$"),
 }
-FORBIDDEN_FEATURE_SYMBOLS["apps"] += (r"^SoftKeyboard::",)
+FORBIDDEN_FEATURE_SYMBOLS["apps"] += (
+    r"^SoftKeyboard::",
+    r"\brodakos::PhoneWidgetRegistry::",
+    r"\brodakos::(?:Allocate|Free)PhoneWidgetStorage\b",
+)
 STAGE_A_FEATURES = tuple(STAGE_A_MODULE_DIRS)
 APP_REGISTRATION = re.compile(r"^Register(\w+)App\(PhoneAppRegistry&\)$")
 RETAINED_MID_APPS = ("Calendar", "Clock", "Home", "Messages", "Settings", "Smart", "SystemInfo", "Wol")
