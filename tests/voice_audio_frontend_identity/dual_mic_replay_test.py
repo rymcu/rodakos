@@ -43,7 +43,10 @@ def main():
         active = replay("--volume", "100")
         assert active["candidates"] == 1
         assert 1240 <= active["first_candidate_ms"] <= 1380
-        assert replay("--volume", "84")["first_candidate_ms"] is None
+        medium = replay("--volume", "80")
+        assert medium["candidates"] == 1
+        assert 1240 <= medium["first_candidate_ms"] <= 1380
+        assert replay("--volume", "59")["first_candidate_ms"] is None
         assert not replay("--volume", "90", "--gain-settling-ms", "2000")["candidates"]
         assert not replay("--volume", "90", "--start-sample", "19200")["candidates"]
         score = Path(sys.argv[1]).with_name("score_dual_mic.py")
@@ -65,14 +68,14 @@ def main():
         assert early["early"] == 1 and early["recall"] == 0
         negative = check_trial(dict(positive, speech_ms=None))
         assert negative["false_trigger_rate"] == 1 and negative["recall"] is None
-        for config in ({"volume": 84}, {"start_sample": 25600}, {"gain_settling_ms": 2000}):
+        for config in ({"volume": 59}, {"start_sample": 25600}, {"gain_settling_ms": 2000}):
             inactive = check_trial(dict(positive, **config, speech_ms=None))
             assert inactive["false_trigger_rate"] is None and inactive["negatives"] == 0
             assert inactive["inactive_negatives"] == 1
         missed = check_trial(dict(positive, gain_settling_ms=2000))
         assert missed["positives"] == 1 and missed["recall"] == 0
         assert active["reference_windows"] > 0
-        assert replay("--volume", "84")["reference_windows"] == 0
+        assert replay("--volume", "59")["reference_windows"] == 0
 
         # Preserve both microphone channels and mute only MIC3.
         with wave.open(str(directory / "tdm-slot-1.wav"), "wb") as ref:

@@ -1254,3 +1254,45 @@ RODAK_TEST("barge in does not arm 24 dB headroom across a gain transition withou
             policy.Observe(time += 60, 60, true, true, 157079, 456817, onset, true, false));
     }
 }
+
+RODAK_TEST("barge in requests early ducking only on armed measured-clear near-end speech") {
+    VoiceBargeInPolicy policy;
+    uint32_t time = 0, onset = 0;
+    policy.StartPlayback(time);
+    RODAK_CHECK_FALSE(policy.early_duck_requested());
+
+    // Unarmed speech during playback grace never requests early ducking.
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true));
+    RODAK_CHECK_FALSE(policy.early_duck_requested());
+
+    Arm(policy, time, onset);
+    RODAK_CHECK_FALSE(policy.early_duck_requested());
+
+    // Unmeasured speech (input_power == 0), loud residual, echo, and gain transitions stay false.
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 108856, 0, onset, true));
+    RODAK_CHECK_FALSE(policy.early_duck_requested());
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 0, 50000, onset, true));
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 532886, 9041238, onset, true));
+    RODAK_CHECK_FALSE(policy.early_duck_requested());
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 0, 50000, onset, true));
+    RODAK_CHECK_FALSE(
+        policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true, true));
+    RODAK_CHECK_FALSE(policy.early_duck_requested());
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 0, 50000, onset, true));
+
+    // A single armed 60 ms measured-clear frame requests early ducking without aborting yet.
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true));
+    RODAK_CHECK(policy.early_duck_requested());
+
+    // A brief false start ending before confirmation releases early ducking with zero abort.
+    RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, false, 0, 50000, onset, true));
+    RODAK_CHECK_FALSE(policy.early_duck_requested());
+
+    // Sustained clear speech holds early ducking across the confirmation window, then clears on fire.
+    for (int i = 0; i < 3; ++i) {
+        RODAK_CHECK_FALSE(policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true));
+        RODAK_CHECK(policy.early_duck_requested());
+    }
+    RODAK_CHECK(policy.Observe(time += 60, 60, true, true, 108856, 292818, onset, true));
+    RODAK_CHECK_FALSE(policy.early_duck_requested());
+}

@@ -1624,7 +1624,8 @@ void VoiceAssistantService::PlaybackTask() {
         const int64_t claim_now_us = esp_timer_get_time();
         const uint32_t revocation_epoch = recorder_.PlaybackDuckRevocationEpoch();
         const uint32_t volume_epoch = audio_output_.duck_ineligible_epoch();
-        const bool duck_volume_eligible = audio_output_.effective_volume() > 85;
+        const bool duck_volume_eligible =
+            audio_output_.effective_volume() >= kMinConversationDuckVolume;
         bool request_duck = false;
         if (!playback_live || !playback_vad_started_ || kConversationDuck == PlaybackDuck::kOff ||
             !duck_volume_eligible || revocation_epoch != playback_duck_revocation_epoch_ ||
@@ -1640,7 +1641,9 @@ void VoiceAssistantService::PlaybackTask() {
                 playback_vad_speech_updated_us_ > 0 &&
                 claim_now_us >= playback_vad_speech_updated_us_ &&
                 (claim_now_us - playback_vad_speech_updated_us_) <= kMaxVadSpeechFreshnessUs;
-            if (direct_request) {
+            const bool early_barge_in_request =
+                vad_fresh && barge_in_policy_.early_duck_requested();
+            if (direct_request || early_barge_in_request) {
                 if (!playback_duck_engaged_) {
                     playback_duck_engaged_ = true;
                     playback_duck_engaged_us_ = claim_now_us;

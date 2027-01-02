@@ -612,7 +612,7 @@ RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::Process(
     const int16_t* tdm, size_t frames, int volume, bool playback_active, bool gain_transition) {
     if (!state_) return false;
     Analysis& a = state_->a;
-    if (!tdm || !playback_active || volume < 85) {
+    if (!tdm || !playback_active || volume < kMinActiveVolume) {
         if (a.age || a.filled || a.phase) ResetPlayback();
         return false;
     }
@@ -634,12 +634,13 @@ RODAKOS_DUAL_MIC_HOT bool VoiceDualMicSidechannel::Process(
     }
 #endif
 #endif
-    // An observation at the unity-gain boundary must never turn into a live
-    // request when the user raises the volume into the conditioned range.
-    if (gain_transition || a.unity != (volume == 85)) {
+    // An observation in the unconditioned speaker regime (<= 85) must never
+    // carry into the conditioned EQ+limiter regime (> 85) or vice versa.
+    const bool unconditioned = volume <= kUnconditionedMaxVolume;
+    if (gain_transition || a.unity != unconditioned) {
         if (a.hold) a.cooldown = kCooldown;
         a.run = a.hold = a.remaining = 0;
-        a.unity = volume == 85;
+        a.unity = unconditioned;
         a.transition = true;
     }
     // Borrow only whole, 8-byte-aligned frames from this read. After a

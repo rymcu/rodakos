@@ -242,8 +242,11 @@ uint32_t AudioOutputService::duck_ineligible_epoch() const {
 }
 
 void AudioOutputService::UpdateEffectiveVolumeLocked(int effective) {
-    effective_volume_.store(effective, std::memory_order_release);
-    if (effective <= 85) {
+    const int previous = effective_volume_.exchange(effective, std::memory_order_acq_rel);
+    const bool crossed_conditioning =
+        (previous > kHighVolumeConditioningStart) !=
+        (effective > kHighVolumeConditioningStart);
+    if (effective < kMinConversationDuckVolume || crossed_conditioning) {
         duck_ineligible_epoch_.store(
             duck_ineligible_epoch_.load(std::memory_order_relaxed) + 1U,
             std::memory_order_release);

@@ -1950,6 +1950,97 @@ RODAK_TEST("VAD duck keep-alive expires on stale VAD and bounded 1400 ms total d
         RODAK_CHECK(std::abs(fake_codec::written[17 * kFrame - 1] - released) <= 1.);
     }
 }
+
+RODAK_TEST("Early measured-clear speech initiates smooth ducking at volume 80 before barge-in confirmation") {
+    static_assert(RODAKOS_VOICE_DUCK_DB == 0 || RODAKOS_VOICE_DUCK_DB == 6 || RODAKOS_VOICE_DUCK_DB == 9);
+    Fixture f;
+    RODAK_CHECK(f.output.SetVolume(80));
+    f.StartInitialized();
+    f.transport.SpeakingEvent(VoiceInboundEventType::kSpeakingStarted, 1);
+    constexpr size_t kFrame = 960 * 4;
+    auto written = [](size_t frames) {
+        return WaitUntil([&] {
+            std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+            return fake_codec::written.size() >= frames * kFrame;
+        });
+    };
+    auto push_and_settle = [&](rodakos::VoicePcmFrame pcm) {
+        const unsigned next_popped = f.recorder.popped.load() + 1;
+        f.recorder.PushFrame(std::move(pcm));
+        RODAK_CHECK(WaitUntil([&] { return f.recorder.popped.load() >= next_popped; }));
+        const unsigned empty_after_pop = f.recorder.empty_polls.load();
+        RODAK_CHECK(WaitUntil([&] { return f.recorder.empty_polls.load() > empty_after_pop; }));
+    };
+
+    f.transport.SpeakingAudio(100, 1);
+    RODAK_CHECK(written(1));
+    std::this_thread::sleep_for(480ms);
+    uint32_t frame_ts = NowMs();
+    for (int i = 0; i < 4; ++i) {
+        rodakos::VoicePcmFrame quiet = SpeechFrame(frame_ts);
+        quiet.vad_speech = false;
+        quiet.adc_headroom = true;
+        quiet.input_power = 50000;
+        std::fill(quiet.samples.begin(), quiet.samples.end(), 0);
+        push_and_settle(std::move(quiet));
+        std::this_thread::sleep_for(60ms);
+        frame_ts += 60;
+    }
+
+    // One 60 ms armed 24 dB measured-clear speech frame (< 240 ms confirm) ducks output at Vol 80
+    // without triggering playback.abort or altering user volume.
+    rodakos::VoicePcmFrame clear_onset = SpeechFrame(frame_ts);
+    clear_onset.adc_headroom = true;
+    clear_onset.input_power = 300000;
+    for (size_t i = 0; i < clear_onset.samples.size(); ++i) {
+        clear_onset.samples[i] = static_cast<int16_t>(i % 2 ? 330 : -330);
+    }
+    push_and_settle(std::move(clear_onset));
+    for (int i = 0; i < 4; ++i) f.transport.SpeakingAudio(100, 1);
+    RODAK_CHECK(written(5));
+
+    const double target = 100. * std::pow(10., -RODAKOS_VOICE_DUCK_DB / 20.);
+    {
+        std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+        RODAK_CHECK(std::abs(fake_codec::written[5 * kFrame - 1] - target) <= 1.);
+    }
+    RODAK_CHECK_EQ(f.transport.aborts.load(), 0U);
+    RODAK_CHECK_EQ(f.output.volume(), 80);
+
+    // Silence before confirmation releases smoothly back toward unity; dropping below 60 revokes.
+    rodakos::VoicePcmFrame silence = SpeechFrame(NowMs());
+    silence.vad_speech = false;
+    silence.adc_headroom = true;
+    silence.input_power = 50000;
+    std::fill(silence.samples.begin(), silence.samples.end(), 0);
+    push_and_settle(std::move(silence));
+    for (int i = 0; i < 4; ++i) f.transport.SpeakingAudio(100, 1);
+    RODAK_CHECK(written(9));
+    const double released = 100. - (100. - target) * std::exp(-240. / 160.);
+    {
+        std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+        RODAK_CHECK(std::abs(fake_codec::written[9 * kFrame - 1] - released) <= 1.);
+    }
+
+    // Re-engage via direct request at Vol 80, then bounce 80 -> 59 -> 80 to verify low-volume reset.
+    f.recorder.duck = true;
+    for (int i = 0; i < 4; ++i) f.transport.SpeakingAudio(100, 1);
+    RODAK_CHECK(written(13));
+    f.recorder.duck = false;
+    rodakos::VoicePcmFrame hold_vad = SpeechFrame(NowMs());
+    hold_vad.vad_speech = true;
+    std::fill(hold_vad.samples.begin(), hold_vad.samples.end(), 10);
+    push_and_settle(std::move(hold_vad));
+    RODAK_CHECK(f.output.SetVolume(59));
+    RODAK_CHECK(f.output.SetVolume(80));
+    for (int i = 0; i < 4; ++i) f.transport.SpeakingAudio(100, 1);
+    RODAK_CHECK(written(17));
+    {
+        std::lock_guard<std::mutex> lock(fake_codec::written_mutex);
+        RODAK_CHECK(std::abs(fake_codec::written[17 * kFrame - 1] - 100) <= 1);
+    }
+    RODAK_CHECK_EQ(f.transport.aborts.load(), 0U);
+}
 #endif
 
 RODAK_TEST("TTS frames reach the codec in order on the playback task") {
