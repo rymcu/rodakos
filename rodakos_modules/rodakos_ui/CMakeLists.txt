@@ -76,6 +76,8 @@ if(_rodak_ui_shell)
         "phone_os/phone_navigation.cc"
         "phone_os/phone_shell.cc"
         "phone_os/phone_system.cc"
+        "phone_os/phone_widget_alloc.cc"
+        "phone_os/phone_widget_registry.cc"
         "phone_os/remote_input_controller.cc"
         "phone_os/voice_overlay_model.cc"
         # Only rodakos_apps pages (Home, Settings, WoL) open the on-screen keyboard.

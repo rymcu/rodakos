@@ -96,6 +96,7 @@ BASELINE_UI_SOURCES = {
     "phone_os/deferred_navigation.cc", "phone_os/input_router.cc", "phone_os/lunar_calendar.cc",
     "phone_os/motion_service.cc", "phone_os/phone_app_host.cc", "phone_os/phone_app_registry.cc",
     "phone_os/phone_navigation.cc", "phone_os/phone_shell.cc", "phone_os/phone_system.cc",
+    "phone_os/phone_widget_alloc.cc", "phone_os/phone_widget_registry.cc",
     "phone_os/remote_input_controller.cc", "phone_os/voice_overlay_model.cc",
     "phone_ui/image_library.cc", "phone_ui/jpg/jpeg_to_image.c", "phone_os/display_service.cc",
 }
@@ -122,6 +123,7 @@ SHELL_SOURCES = {
     "phone_os/button_binding_service.cc", "phone_os/deferred_navigation.cc", "phone_os/input_router.cc",
     "phone_os/lunar_calendar.cc", "phone_os/phone_app_host.cc", "phone_os/phone_app_registry.cc",
     "phone_os/phone_navigation.cc", "phone_os/phone_shell.cc", "phone_os/phone_system.cc",
+    "phone_os/phone_widget_alloc.cc", "phone_os/phone_widget_registry.cc",
     "phone_os/remote_input_controller.cc", "phone_os/voice_overlay_model.cc", "phone_ui/soft_keyboard.cc",
 }
 JPEG_SOURCES = {"phone_ui/image_library.cc", "phone_ui/jpg/jpeg_to_image.c", "phone_os/display_service.cc"}
@@ -791,6 +793,25 @@ def run_ui_component(harness, results, ui_dir=UI_DIR):
         check(source in light and re.search(rf"\b{re.escape(symbol)}\(", (UI_DIR / source).read_text(encoding="utf-8")),
               f"{symbol} is not defined in light source {source}")
     results.append({"case": "env-references-light-layer", "headers": sorted(referenced)})
+
+    widget_sources = {"phone_os/phone_widget_registry.cc", "phone_os/phone_widget_alloc.cc"}
+    check(widget_sources <= SHELL_SOURCES and widget_sources <= BASELINE_UI_SOURCES,
+          "widget shell units missing from SHELL_SOURCES or BASELINE_UI_SOURCES")
+    without_apps = tuple(f for f in FULL if f != "apps")
+    for early in (True, False):
+        code, output, no_apps = harness.component(ui_dir, "rodakos_ui", without_apps, early=early)
+        check(code == 0, output)
+        check(not no_apps["srcs"] & widget_sources,
+              f"rodakos_ui without 'apps' still compiled widget shell sources: {no_apps['srcs'] & widget_sources}")
+        check(no_apps["srcs"] == BASELINE_UI_SOURCES - SHELL_SOURCES,
+              f"rodakos_ui without 'apps' sources drifted (early={early}): {no_apps['srcs']}")
+        code, output, shell_only = harness.component(ui_dir, "rodakos_ui", ("ui", "apps"), early=early)
+        check(code == 0, output)
+        check(widget_sources <= shell_only["srcs"],
+              f"rodakos_ui with ('ui', 'apps') omitted widget shell sources: {widget_sources - shell_only['srcs']}")
+        check(shell_only["srcs"] == light | SHELL_SOURCES,
+              f"rodakos_ui ('ui', 'apps') sources drifted (early={early}): {shell_only['srcs']}")
+        results.append({"case": "ui-apps-widget-gate", "early": early})
 
 
 def run_rtc_component(harness, results):
