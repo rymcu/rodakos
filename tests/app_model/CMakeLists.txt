@@ -6,6 +6,7 @@ enable_testing()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/rodak_sources.cmake")
 rodak_resolve_source(_rodak_src_1_phone_app_registry "main/phone_os/phone_app_registry.cc")
+rodak_resolve_source(_rodak_src_59_phone_widget_registry "rodakos_modules/rodakos_ui/phone_os/phone_widget_registry.cc")
 rodak_resolve_source(_rodak_src_2_phone_app_host "main/phone_os/phone_app_host.cc")
 rodak_resolve_source(_rodak_src_3_phone_navigation "main/phone_os/phone_navigation.cc")
 rodak_resolve_source(_rodak_src_4_home_layout_model "main/apps/home/home_layout_model.cc")
@@ -114,6 +115,7 @@ add_executable(rodakos_app_model_tests
     ../appearance/policy_test.cc
     ../appearance/json_allocator_test.cc
     "${_rodak_src_1_phone_app_registry}"
+    "${_rodak_src_59_phone_widget_registry}"
     "${_rodak_src_2_phone_app_host}"
     "${_rodak_src_3_phone_navigation}"
     "${_rodak_src_4_home_layout_model}"
@@ -173,6 +175,7 @@ target_include_directories(rodakos_app_model_tests BEFORE PRIVATE
 
 target_compile_features(rodakos_app_model_tests PRIVATE cxx_std_17)
 target_compile_definitions(rodakos_app_model_tests PRIVATE
+    RODAKOS_WIDGET_MODEL_TEST=1
     RODAK_AIOT_CONTRACT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/rodak-aiot/v1"
     RODAK_VOICE_CONTRACT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../contracts/rodak-realtime-voice/v1")
 
@@ -255,3 +258,70 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     )
 endif()
 add_test(NAME crash_hooks COMMAND crash_hook_tests)
+
+# Paired strict C++17 -pedantic-errors positive and negative compile probes for MakeForModelTest.
+set(_widget_model_probe_src "${CMAKE_CURRENT_BINARY_DIR}/widget_model_test_probe.cc")
+file(WRITE "${_widget_model_probe_src}" [=[
+#include "phone_os/phone_widget_registry.h"
+#include "phone_os/phone_widget_types.h"
+
+int main() {
+    const auto desc = rodakos::PhoneWidgetDescriptor::MakeForModelTest(
+        "clock.digital", "clock", "Clock", "C",
+        static_cast<uint8_t>(rodakos::PhoneWidgetSpan::k2x1),
+        rodakos::PhoneWidgetSpan::k2x1, 1, rodakos::kWidgetFlagNone, 1000);
+    rodakos::PhoneWidgetRegistry registry;
+    return registry.Register(desc) ? 0 : 1;
+}
+]=])
+
+add_executable(widget_model_test_probe_positive
+    "${_widget_model_probe_src}"
+    "${_rodak_src_59_phone_widget_registry}"
+)
+target_include_directories(widget_model_test_probe_positive PRIVATE ${_rodak_inc_MAIN})
+target_compile_features(widget_model_test_probe_positive PRIVATE cxx_std_17)
+target_compile_definitions(widget_model_test_probe_positive PRIVATE RODAKOS_WIDGET_MODEL_TEST=1)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(widget_model_test_probe_positive PRIVATE
+        -std=c++17 -Wall -Wextra -Wpedantic -pedantic-errors -Werror
+    )
+endif()
+add_test(NAME widget_model_test_probe_positive COMMAND widget_model_test_probe_positive)
+
+add_library(widget_model_test_probe_negative OBJECT "${_widget_model_probe_src}")
+target_include_directories(widget_model_test_probe_negative PRIVATE ${_rodak_inc_MAIN})
+target_compile_features(widget_model_test_probe_negative PRIVATE cxx_std_17)
+set_target_properties(widget_model_test_probe_negative PROPERTIES
+    EXCLUDE_FROM_ALL ON
+    EXCLUDE_FROM_DEFAULT_BUILD ON
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(widget_model_test_probe_negative PRIVATE
+        -std=c++17 -Wall -Wextra -Wpedantic -pedantic-errors -Werror
+    )
+endif()
+
+set(_expect_probe_fail_script "${CMAKE_CURRENT_BINARY_DIR}/expect_widget_probe_fail.cmake")
+file(WRITE "${_expect_probe_fail_script}" [=[
+execute_process(
+    COMMAND "${CMAKE_CMD}" --build "${BUILD_DIR}" --target "${TARGET_NAME}"
+    RESULT_VARIABLE _rc
+    OUTPUT_VARIABLE _out
+    ERROR_VARIABLE _err
+)
+if(_rc EQUAL 0)
+    message(FATAL_ERROR "Negative compile probe '${TARGET_NAME}' unexpectedly succeeded")
+endif()
+set(_combined "${_out}\n${_err}")
+if(NOT _combined MATCHES "MakeForModelTest")
+    message(FATAL_ERROR "Negative compile probe '${TARGET_NAME}' failed without MakeForModelTest diagnostic:\n${_combined}")
+endif()
+]=])
+add_test(NAME widget_model_test_probe_negative
+    COMMAND "${CMAKE_COMMAND}"
+        "-DCMAKE_CMD=${CMAKE_COMMAND}"
+        "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+        "-DTARGET_NAME=widget_model_test_probe_negative"
+        -P "${_expect_probe_fail_script}"
+)

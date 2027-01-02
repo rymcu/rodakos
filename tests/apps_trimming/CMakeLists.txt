@@ -90,12 +90,20 @@ foreach(_pair
         "#pragma once\nclass PhoneAppRegistry;\nvoid ${_fn}(PhoneAppRegistry& registry);\n")
 endforeach()
 file(WRITE "${_stub_dir}/phone_os/phone_app_registry.h"
-    "#pragma once\nclass PhoneAppRegistry {};\n")
+    "#pragma once\n#include <string>\n#include <vector>\n"
+    "struct PhoneAppDescriptor { std::string id; bool show_on_home = true; };\n"
+    "class PhoneAppRegistry {\npublic:\n"
+    "    const std::vector<PhoneAppDescriptor>& apps() const { return apps_; }\n"
+    "private:\n    std::vector<PhoneAppDescriptor> apps_;\n};\n")
 # The real app_features.h, built_in_apps.h and home_layout_model.h are reached through a second
 # include root that holds no app headers, so an edit to any of them rebuilds these tests.
 set(_real_dir "${CMAKE_CURRENT_BINARY_DIR}/registry_real")
 foreach(_header app_features.h built_in_apps.h home/home_layout_model.h)
     file(WRITE "${_real_dir}/apps/${_header}" "#include \"${RODAK_APPS_DIR}/apps/${_header}\"\n")
+endforeach()
+foreach(_ui_header phone_widget_types.h phone_widget_registry.h)
+    file(WRITE "${_real_dir}/phone_os/${_ui_header}"
+        "#include \"${RODAKOS_ROOT}/rodakos_modules/rodakos_ui/phone_os/${_ui_header}\"\n")
 endforeach()
 
 set(_full_ids "home,settings,photos,camera,clock,calendar,files,gyro,system,music,recorder,assistant,smart,wol,themes,messages")
@@ -142,6 +150,7 @@ set(_registry_cases
 )
 set(_macro_names STORAGE USB_MSC JPEG_ALLOC AUDIO VOICE CAMERA APPEARANCE MOTION)
 rodak_resolve_source(_rodak_home_layout_model "main/apps/home/home_layout_model.cc")
+rodak_resolve_source(_rodak_phone_widget_registry "rodakos_modules/rodakos_ui/phone_os/phone_widget_registry.cc")
 # Writes a sdkconfig.h that defines the listed base-app leaves as Kconfig does and omits the rest.
 function(rodak_write_strict_sdkconfig dir on_leaves)
     set(_text "#pragma once\n")
@@ -168,7 +177,8 @@ foreach(_case IN LISTS _registry_cases)
     list(GET _parts 4 _base_mode)
     set(_target apps_registry_${_name})
     add_executable(${_target} built_in_apps_registry_test.cc
-        "${RODAK_APPS_DIR}/apps/built_in_apps.cc" "${_rodak_home_layout_model}")
+        "${RODAK_APPS_DIR}/apps/built_in_apps.cc" "${_rodak_home_layout_model}"
+        "${_rodak_phone_widget_registry}")
     target_include_directories(${_target} BEFORE PRIVATE "${_stub_dir}" "${_real_dir}")
     target_compile_definitions(${_target} PRIVATE "RODAK_EXPECTED_IDS=\"${_ids}\"")
     if(NOT _host_default)
